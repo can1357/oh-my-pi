@@ -114,12 +114,12 @@ describe("inline builtin actions", () => {
 
 	it("rechecks a picked effort level against the live session, then accepts a supported one", async () => {
 		let levels = ["low", "high"];
-		const setThinkingLevel = vi.fn();
+		const pickThinkingLevel = vi.fn();
 		const t = makeCtx(false, [], {
 			model: { reasoning: true, thinking: { efforts: ["low", "high"] } },
 			getAvailableEffortSelectors: () => levels,
 			configuredThinkingLevel: () => undefined,
-			setThinkingLevel,
+			pickThinkingLevel,
 		});
 		const picker = inlinePicker(t);
 		const complete = picker.command("effort")!.getInlineArgumentCompletions!;
@@ -127,13 +127,13 @@ describe("inline builtin actions", () => {
 		levels = ["low"];
 		high!.inlineAction!.run();
 		await picker.dispatched();
-		expect(setThinkingLevel).not.toHaveBeenCalled();
+		expect(pickThinkingLevel).not.toHaveBeenCalled();
 		expect(t.ctx.showError).not.toHaveBeenCalled();
 		expect(complete("hi")).toBeNull();
 
 		complete("")![0]!.inlineAction!.run();
 		await picker.dispatched();
-		expect(setThinkingLevel).toHaveBeenCalledWith("low");
+		expect(pickThinkingLevel).toHaveBeenCalledWith("low");
 	});
 
 	it("reports a failed inline command without restoring its text over the draft", async () => {

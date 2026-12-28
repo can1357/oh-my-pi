@@ -29,7 +29,7 @@ import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-cred
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { canCacheTurnEndSideTurn } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
-import { getModelPricingStatus, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import {
 	getSupportedEfforts,
 	mapEffortToAnthropicAdaptiveEffort,
@@ -51,9 +51,9 @@ import streamStallContinueTemplate from "../prompts/system/stream-stall-continue
 import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry.md" with { type: "text" };
 import {
 	AUTO_THINKING,
-	clampThinkingLevelToCeiling,
+	automaticThinkingLevel,
 	modelSupportsEffortCeiling,
-	resolveThinkingLevelForModel,
+	resolveThinkingLevelForModelWithinCeiling,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { EditModeSetting } from "../edit/settings";
@@ -100,6 +100,7 @@ import {
 	type RetryFallbackSelector,
 	resolveRetryFallbackChainKey,
 	retryFallbackAdmits,
+	retryFallbackCandidateLevel,
 	type ServingModel,
 	type PreferredModel,
 	validateRetryFallbackChains,
@@ -357,8 +358,17 @@ export interface TurnRecoveryHost {
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
 	textOutput(): TextOutputSink;
 	thinkingLevel(): ThinkingLevel | undefined;
-	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
+	/** The selected level, `auto` included, without what `chillax` lowers for the running task only. */
+	selectedThinkingLevel(): ConfiguredThinkingLevel | undefined;
+	/** Selector the user asked for, which later model switches start from. */
+	requestedThinkingLevel(): ConfiguredThinkingLevel;
+	/** Runs at `level` and makes `requested` what later model switches start from. */
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, requested: ConfiguredThinkingLevel | undefined): void;
+	/** What a session starting now on `model` runs at, when its role entry names `entryLevel`. */
+	newSessionThinkingLevel(
+		model: Model,
+		entryLevel: ConfiguredThinkingLevel | undefined,
+	): ConfiguredThinkingLevel | undefined;
 	/** Hard per-session effort ceiling on `model`; fallback recovery must never raise thinking above it. */
 	thinkingLevelCeiling(model: Model): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
@@ -616,7 +626,8 @@ export class TurnRecovery {
 		if (options.initialRetryFallback) {
 			this.#activeRetryFallback = {
 				...options.initialRetryFallback,
-				lastAppliedFallbackThinkingLevel: host.configuredThinkingLevel(),
+				lastAppliedFallbackThinkingLevel: host.selectedThinkingLevel(),
+				requestedThinkingLevel: host.requestedThinkingLevel(),
 				pinned: options.initialRetryFallback.pinned ?? false,
 			};
 			this.#markFallbackRouted();
@@ -2446,6 +2457,11 @@ export class TurnRecovery {
 		);
 	}
 
+	/** The user picked a thinking level: a return from the active fallback keeps it. */
+	notePickedThinkingLevel(): void {
+		if (this.#activeRetryFallback) this.#activeRetryFallback.levelPicked = true;
+	}
+
 	/** Clears fallback ownership after an explicit model change or a restore. */
 	clearActiveRetryFallback(): void {
 		this.#activeRetryFallback = undefined;
@@ -2772,25 +2788,31 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Whether applying `candidate` at `selector`'s thinking level would leave the
-	 * request unchanged: the same routed model identity (provider, id AND the
-	 * `@upstream` route `formatModelStringWithRouting` preserves) and the same
-	 * effective thinking level after the ceiling clamp in
-	 * {@link applyRetryFallbackCandidate} and the per-model clamp in
-	 * `setThinkingLevel`. A different route or a different effective level is a
-	 * real change of request and stays eligible.
+	 * Level a hop to `candidate` runs at: the one its entry names (`entryLevel`), else the one the user asked
+	 * for, never what the failing model made of it. Limited to what the candidate and the session's
+	 * per-spawn effort ceiling allow; `auto` stays `auto`.
 	 */
-	#isNoOpRetryFallback(candidate: Model, selector: RetryFallbackSelector): boolean {
+	#fallbackThinkingLevel(
+		candidate: Model,
+		entryLevel: ConfiguredThinkingLevel | undefined,
+	): ConfiguredThinkingLevel | undefined {
+		const level = entryLevel ?? this.#host.requestedThinkingLevel();
+		return level === AUTO_THINKING
+			? level
+			: resolveThinkingLevelForModelWithinCeiling(candidate, level, this.#host.thinkingLevelCeiling(candidate));
+	}
+
+	/**
+	 * Whether running `candidate` at `level` (its {@link #fallbackThinkingLevel})
+	 * would leave the request unchanged: the same routed model identity (provider,
+	 * id AND the `@upstream` route `formatModelStringWithRouting` preserves) and
+	 * the same level. A different route or a different effective level is a real
+	 * change of request and stays eligible.
+	 */
+	#isNoOpRetryFallback(candidate: Model, level: ConfiguredThinkingLevel | undefined): boolean {
 		const active = this.#host.model();
 		if (!active || formatModelStringWithRouting(candidate) !== formatModelStringWithRouting(active)) return false;
-		const configured = this.#host.configuredThinkingLevel();
-		const requested = selector.thinkingLevel ?? configured;
-		if (requested === AUTO_THINKING || configured === AUTO_THINKING) return requested === configured;
-		const effective = resolveThinkingLevelForModel(
-			candidate,
-			clampThinkingLevelToCeiling(candidate, requested, this.#host.thinkingLevelCeiling(candidate)),
-		);
-		return effective === configured;
+		return level === this.#host.selectedThinkingLevel();
 	}
 
 	async applyRetryFallbackCandidate(
@@ -2821,19 +2843,7 @@ export class TurnRecovery {
 
 		// Capture the configured selector (auto-aware) so a fallback chain preserves
 		// `auto` instead of collapsing it to the level it resolved to this turn.
-		const currentThinkingLevel = this.#host.configuredThinkingLevel();
-		const requestedThinkingLevel = selector.thinkingLevel ?? currentThinkingLevel;
-		// A fallback selector's explicit level (or the carried level after the
-		// replacement model's floor clamp) must never exceed the session's
-		// per-spawn effort ceiling.
-		const nextThinkingLevel =
-			requestedThinkingLevel === AUTO_THINKING
-				? requestedThinkingLevel
-				: clampThinkingLevelToCeiling(
-						candidate,
-						requestedThinkingLevel,
-						this.#host.thinkingLevelCeiling(candidate),
-					);
+		const currentThinkingLevel = this.#host.selectedThinkingLevel();
 		const candidateSelector = formatModelStringWithRouting(candidate);
 		const previousModel = this.#host.model();
 		// Capture the edit mode under the outgoing model so the base system prompt
@@ -2867,18 +2877,23 @@ export class TurnRecovery {
 			fallback: { from: currentSelector, ...options.cause },
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
-		this.#host.setThinkingLevel(nextThinkingLevel);
+		this.#host.setThinkingLevel(
+			this.#fallbackThinkingLevel(candidate, retryFallbackCandidateLevel(selector, resolved, this.#host.settings)),
+			this.#host.requestedThinkingLevel(),
+		);
+		const lastAppliedFallbackThinkingLevel = this.#host.selectedThinkingLevel();
 		if (!this.#activeRetryFallback) {
 			this.#activeRetryFallback = {
 				role,
 				originalSelector: currentSelector,
 				originalThinkingLevel: currentThinkingLevel,
-				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
+				lastAppliedFallbackThinkingLevel,
+				requestedThinkingLevel: this.#host.requestedThinkingLevel(),
 				pinned: options.pinFallback === true,
 				usageResetAt: options.usageResetAt,
 			};
 		} else {
-			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
+			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = lastAppliedFallbackThinkingLevel;
 			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options.pinFallback === true;
 		}
 		await this.#host.reconcileHead();
@@ -2939,9 +2954,7 @@ export class TurnRecovery {
 		// compares a candidate: the configured level (auto included), never the
 		// level `auto` happened to resolve to for this turn. Captured before any
 		// swap so the applied candidate's thinking level cannot leak into the key.
-		const leftKey = sourceModel
-			? this.#fallbackWalkKey(sourceModel, this.#host.configuredThinkingLevel())
-			: undefined;
+		const leftKey = sourceModel ? this.#fallbackWalkKey(sourceModel, this.#host.selectedThinkingLevel()) : undefined;
 		for (const role of this.retryFallbackChainKeys(currentSelector)) {
 			for (const selector of this.findRetryFallbackCandidates(role, currentSelector, undefined, options)) {
 				if (this.isRetryFallbackSelectorSuppressed(selector)) continue;
@@ -2953,16 +2966,17 @@ export class TurnRecovery {
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
+				const candidateLevel = this.#fallbackThinkingLevel(
+					candidate,
+					retryFallbackCandidateLevel(selector, resolved, this.#host.settings),
+				);
 				// A model this saga already left is not a fresh chance: its failure was
 				// not the cooldown's, so re-entering it only re-runs the same failed
 				// request while the switch resets the retry budget (`A -> B -> A`).
 				// `wrapAround` is the long-usage-limit last resort: it deliberately
 				// revisits earlier cross-provider entries, whose cooldowns keep those
 				// revisits finite instead of this walk set.
-				if (
-					!options?.wrapAround &&
-					this.#fallbackWalkTried.has(this.#fallbackWalkKey(candidate, selector.thinkingLevel))
-				)
+				if (!options?.wrapAround && this.#fallbackWalkTried.has(this.#fallbackWalkKey(candidate, candidateLevel)))
 					continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and
@@ -2972,7 +2986,7 @@ export class TurnRecovery {
 				// disagree, the swap "succeeds" onto the failing request, the caller
 				// sets `switchedModel`, and the retry budget is reset to 1 on every
 				// failure — an unbounded retry loop against a model that cannot work.
-				if (this.#isNoOpRetryFallback(candidate, selector)) continue;
+				if (this.#isNoOpRetryFallback(candidate, candidateLevel)) continue;
 				// A provider quota bills only priced models; OpenCode Go's free models keep
 				// answering once its usage limit is reached (issue #23359).
 				if (
@@ -3091,23 +3105,13 @@ export class TurnRecovery {
 
 	/**
 	 * Identity of one fallback-walk request shape: the routed model plus the
-	 * thinking level a request to it would run at, resolved the same way
-	 * {@link #isNoOpRetryFallback} compares a candidate — the configured level
-	 * (`auto` stays `auto`) unless the chain entry pins one. A hop that leaves a
-	 * model at a level is never routed back to that same shape in the saga; the
-	 * same model at a different level is a genuinely different request.
+	 * level it runs at (`auto` stays `auto`): the configured one for the model a
+	 * hop leaves, {@link #fallbackThinkingLevel} for a candidate. A hop that
+	 * leaves a model at a level is never routed back to that same shape in the
+	 * saga; the same model at a different level is a genuinely different request.
 	 */
-	#fallbackWalkKey(model: Model, requestedThinkingLevel: ConfiguredThinkingLevel | undefined): string {
-		const configured = this.#host.configuredThinkingLevel();
-		const requested = requestedThinkingLevel ?? configured;
-		if (requested !== AUTO_THINKING && configured !== AUTO_THINKING) {
-			const effective = resolveThinkingLevelForModel(
-				model,
-				clampThinkingLevelToCeiling(model, requested, this.#host.thinkingLevelCeiling(model)),
-			);
-			return `${formatModelStringWithRouting(model)}:${effective ?? ""}`;
-		}
-		return `${formatModelStringWithRouting(model)}:${requested === configured ? AUTO_THINKING : requested}`;
+	#fallbackWalkKey(model: Model, level: ConfiguredThinkingLevel | undefined): string {
+		return `${formatModelStringWithRouting(model)}:${level ?? ""}`;
 	}
 
 	/** The active model when it is a Fireworks Fast (`-fast`) variant, else undefined. */
@@ -3248,8 +3252,7 @@ export class TurnRecovery {
 		const active = this.#activeRetryFallback;
 		if (!active || !this.#canRestorePrimary(active)) return false;
 
-		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
-		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
+		const originalSelector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
 		if (!originalSelector) {
 			// Defensive: the stored selector is always produced by
 			// `formatRetryFallbackSelector`, so it should never fail to parse. If it
@@ -3271,12 +3274,8 @@ export class TurnRecovery {
 		}
 		if (this.isRetryFallbackSelectorSuppressed(originalSelector)) return false;
 
-		const resolvedPrimary = resolveModelOverride(
-			[originalSelector.raw],
-			this.#host.modelRegistry,
-			this.#host.settings,
-		);
-		const primaryModel =
+		let resolvedPrimary = resolveModelOverride([originalSelector.raw], this.#host.modelRegistry, this.#host.settings);
+		let primaryModel =
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
@@ -3301,14 +3300,38 @@ export class TurnRecovery {
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
 		if (!apiKey) return false;
+		if (!resolvedPrimary.model) {
+			// The lookup adopted a login another process stored, so the entry, with its level and route, resolves now.
+			const adopted = resolveModelOverride([originalSelector.raw], this.#host.modelRegistry, this.#host.settings);
+			if (adopted.model && modelsAreEqual(adopted.model, primaryModel)) {
+				resolvedPrimary = adopted;
+				primaryModel = adopted.model;
+			}
+		}
 		// The lookup awaited: an abort, or an explicit model choice since then wins.
 		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
 			return false;
 		}
 
-		const currentThinkingLevel = this.#host.configuredThinkingLevel();
-		const thinkingToApply =
-			currentThinkingLevel === lastAppliedFallbackThinkingLevel ? originalThinkingLevel : currentThinkingLevel;
+		// A pick is recorded as one; a level plan mode or a preset set on the fallback only shows as a change.
+		const requestedThinkingLevel = this.#host.requestedThinkingLevel();
+		const levelReplaced =
+			active.levelPicked === true ||
+			requestedThinkingLevel !== active.requestedThinkingLevel ||
+			this.#host.selectedThinkingLevel() !== active.lastAppliedFallbackThinkingLevel;
+		let level = levelReplaced ? requestedThinkingLevel : active.originalThinkingLevel;
+		let requested: ConfiguredThinkingLevel | undefined = requestedThinkingLevel;
+		if (active.selectorNamesLevel && !levelReplaced) {
+			// Nothing ran on the selector yet, so its entry now in use starts as a new session on it would.
+			const entryLevel = resolvedPrimary.explicitThinkingLevel
+				? (resolvedPrimary.requestedThinkingLevel ?? resolvedPrimary.thinkingLevel)
+				: undefined;
+			level = this.#host.newSessionThinkingLevel(primaryModel, entryLevel);
+			requested = level;
+		}
+		// Persistent effort asked for at launch or on the fallback ends on a primary without it.
+		level = automaticThinkingLevel(primaryModel, level);
+		requested = automaticThinkingLevel(primaryModel, requested);
 		const primarySelector = formatModelStringWithRouting(primaryModel);
 		// Clear before the swap: `setModelWithProviderSessionReset` and
 		// `setThinkingLevel` both notify subscribers, and an observer reading
@@ -3318,7 +3341,7 @@ export class TurnRecovery {
 		await this.#host.setModelWithProviderSessionReset(primaryModel);
 		this.#host.sessionManager.appendModelChange(primarySelector, EPHEMERAL_MODEL_CHANGE_ROLE);
 		this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
-		this.#host.setThinkingLevel(thinkingToApply);
+		this.#host.setThinkingLevel(level, requested);
 		// The primary's head is kept while its cache is warm, so a short episode returns to it unchanged.
 		await this.#host.reconcileHead();
 		if (active.usageResetAt !== undefined) {

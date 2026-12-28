@@ -171,8 +171,13 @@ class FakeAgentSession {
 	agent: { sessionId: string; waitForIdle: () => Promise<void> };
 	model: Model | undefined;
 	thinkingLevel: ConfiguredThinkingLevel | undefined;
+	/** Selector asked for, when it is not the running `thinkingLevel`. */
+	requested: ConfiguredThinkingLevel | undefined;
+	/** Level selected, when `chillax` caps the running `thinkingLevel` below it. */
+	selected: ConfiguredThinkingLevel | undefined;
 	customCommands: unknown[] = [];
 	extensionRunner: ExtensionRunner | undefined = undefined;
+	extensionRuntime?: ExtensionRuntime;
 	isStreaming = false;
 	queuedMessageCount = 0;
 	systemPrompt = "system";
@@ -299,11 +304,30 @@ class FakeAgentSession {
 		return this.thinkingLevel;
 	}
 
+	selectedThinkingLevel(): ConfiguredThinkingLevel | undefined {
+		return this.selected ?? this.thinkingLevel;
+	}
+
+	requestedThinkingLevel(): ConfiguredThinkingLevel {
+		return this.requested ?? this.thinkingLevel ?? ThinkingLevel.Inherit;
+	}
+
 	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
 		return resolveModelRoleValue(this.settings.getModelRole(role), this.#models);
 	}
 
+	pickThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
+		this.sessionManager.appendThinkingLevelChange(level, level, { picked: true });
+		this.setThinkingLevel(level);
+	}
+
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
+		this.restoreThinkingLevel(level);
+	}
+
+	restoreThinkingLevel(level: ConfiguredThinkingLevel | undefined, requested?: ConfiguredThinkingLevel): void {
+		this.requested = requested;
+		this.selected = undefined;
 		if (this.thinkingLevel === level) return;
 		this.thinkingLevel = level;
 		this.emit({ type: "thinking_level_changed", thinkingLevel: level });
@@ -315,9 +339,18 @@ class FakeAgentSession {
 		if (changing) this.emit({ type: "model_changed" });
 	}
 
-	async setModelTemporary(model: Model, thinkingLevel?: ConfiguredThinkingLevel): Promise<void> {
+	async setModelTemporary(
+		model: Model,
+		thinkingLevel?: ConfiguredThinkingLevel,
+		options?: { requestedThinkingLevel?: ConfiguredThinkingLevel },
+	): Promise<void> {
 		await this.setModel(model);
-		if (thinkingLevel !== undefined) this.setThinkingLevel(thinkingLevel);
+		const requested = options?.requestedThinkingLevel;
+		const level = thinkingLevel ?? requested;
+		if (level !== undefined) {
+			if (requested === undefined) this.pickThinkingLevel(level);
+			else this.restoreThinkingLevel(level, requested);
+		}
 	}
 
 	async retry(): Promise<boolean> {
@@ -627,9 +660,10 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 		if (options.undiscoveredModels) session.undiscoveredModels = [...options.undiscoveredModels];
 		if (options.authStorage) session.authStorage = options.authStorage;
 		if (options.extensionRunners) {
+			session.extensionRuntime = new ExtensionRuntime();
 			session.extensionRunner = new ExtensionRunner(
 				[],
-				new ExtensionRuntime(),
+				session.extensionRuntime,
 				cwd,
 				session.sessionManager,
 				{} as ModelRegistry,
@@ -862,6 +896,16 @@ describe("ACP agent", () => {
 		await prompt;
 	});
 
+	it("only records the ACP user selection, not an extension hook, as a pick", async () => {
+		const { harness, sessionId, session } = await openSession({ extensionRunners: true });
+		const runtime: { setThinkingLevel(level: ThinkingLevel): void } = session.extensionRuntime!;
+		runtime.setThinkingLevel(ThinkingLevel.Low);
+		expect(session.thinkingLevel).toBe(ThinkingLevel.Low);
+		await harness.agent.setSessionConfigOption({ sessionId, configId: "thinking", value: "high" });
+		const picks = session.sessionManager.getBranchView().filter(e => e.type === "thinking_level_change" && e.picked);
+		expect(picks).toMatchObject([{ thinkingLevel: ThinkingLevel.High }]);
+	});
+
 	it("keeps the ACP handle after the durable session changes", async () => {
 		const elicitations: CreateElicitationRequest[] = [];
 		const permissions: RequestPermissionRequest[] = [];
@@ -1075,6 +1119,122 @@ describe("ACP agent", () => {
 
 		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
 		expect(session.sessionManager.buildSessionContext().mode).toBe("none");
+	});
+
+	it.each([
+		["another model", MODEL_B],
+		["the active model", MODEL_A],
+	])("keeps the requested effort when plan mode ran on %s, also after a reload", async (_label, planModel) => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${planModel}:low`);
+		});
+		// Max was asked for; the active model runs high.
+		session.thinkingLevel = ThinkingLevel.High;
+		session.requested = ThinkingLevel.Max;
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		expect(session.requestedThinkingLevel()).toBe(ThinkingLevel.Low);
+		const journal = session.sessionManager.buildSessionContext().modeData;
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+		expect([session.thinkingLevel, session.requestedThinkingLevel()]).toEqual([
+			ThinkingLevel.High,
+			ThinkingLevel.Max,
+		]);
+
+		const stored = await storeSession(harness, [userMessage("plan this")]);
+		stored.sessionManager.appendModeChange("plan", journal);
+		await stored.sessionManager.flush();
+		await loadSession(harness, stored.sessionId);
+		const reopened = harness.sessions.at(-1)!;
+		expect([reopened.thinkingLevel, reopened.requestedThinkingLevel()]).toEqual([
+			ThinkingLevel.High,
+			ThinkingLevel.Max,
+		]);
+	});
+
+	it.each([MODEL_A, MODEL_B])("returns to the selected level, not chillax's cap, after planning on %s", async plan => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${plan}:medium`);
+		});
+		session.thinkingLevel = ThinkingLevel.Low;
+		session.selected = ThinkingLevel.High;
+		session.requested = ThinkingLevel.High;
+
+		await harness.agent.setSessionMode({ sessionId, modeId: "plan" });
+		await harness.agent.setSessionMode({ sessionId, modeId: "default" });
+
+		expect([session.thinkingLevel, session.requestedThinkingLevel()]).toEqual([
+			ThinkingLevel.High,
+			ThinkingLevel.High,
+		]);
+	});
+
+	it("keeps the effort asked for before planning when a live session's pre-plan model lost its credentials", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", `${MODEL_B}:low`);
+		});
+		const setMode = (modeId: string) => harness.agent.setSessionMode({ sessionId, modeId });
+		const selection = () => [session.model?.id, session.thinkingLevel, session.requestedThinkingLevel()];
+		session.thinkingLevel = ThinkingLevel.High;
+		await setMode("plan");
+		vi.spyOn(session, "setModelTemporary").mockRejectedValueOnce(new Error("No API key"));
+		await setMode("default");
+		expect(selection()).toEqual([TEST_MODELS[1]!.id, ThinkingLevel.Low, ThinkingLevel.High]);
+
+		// The next plan round trip returns to what the user chose since, not to the lost selection.
+		session.pickThinkingLevel(ThinkingLevel.Medium);
+		await setMode("plan");
+		await setMode("default");
+		expect(selection()).toEqual([TEST_MODELS[1]!.id, ThinkingLevel.Medium, ThinkingLevel.Medium]);
+	});
+
+	it.each([
+		{ name: "the level picked while planning", role: MODEL_B, picked: "low", runs: "low" },
+		{ name: "a pick of the old plan role's own level", role: `${MODEL_B}:medium`, picked: "medium", runs: "medium" },
+		{ name: "the level asked for before planning", role: `${MODEL_B}:medium`, picked: undefined, runs: "high" },
+	])("re-enters plan mode within a turn at $name", async ({ role, picked, runs }) => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgPlanEnabled.set(Settings.instance, true);
+			Settings.instance.setModelRole("plan", role);
+		});
+		const setOption = (configId: string, value: string) =>
+			harness.agent.setSessionConfigOption({ sessionId, configId, value });
+		await setOption("thinking", "high");
+		await setOption("mode", "plan");
+
+		const idle = Promise.withResolvers<void>();
+		session.waitForIdleBlocker = () => idle.promise;
+		session.isStreaming = true;
+		await setOption("model", MODEL_A);
+		if (picked) await setOption("thinking", picked);
+		await setOption("mode", "default");
+		Settings.instance.setModelRole("plan", MODEL_B);
+		await setOption("mode", "plan");
+		session.isStreaming = false;
+		idle.resolve();
+		await promptText(harness, sessionId, "plan this");
+		expect([session.model?.id, session.requestedThinkingLevel()]).toEqual([TEST_MODELS[1]!.id, runs]);
+
+		await setOption("mode", "default");
+		expect([session.model?.id, session.requestedThinkingLevel()]).toEqual([TEST_MODELS[0]!.id, "high"]);
+	});
+
+	it("keeps the effort asked for before planning when a reopened session lost its pre-plan model", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("plan this")]);
+		stored.sessionManager.appendModeChange("plan", {
+			planFilePath: "local://PLAN.md",
+			prePlanModelIdentity: "anthropic/claude-retired",
+			prePlanThinkingLevel: "max",
+		});
+		await stored.sessionManager.flush();
+
+		await loadSession(harness, stored.sessionId);
+		const reopened = harness.sessions.at(-1)!;
+		expect(reopened.thinkingLevel).not.toBe(ThinkingLevel.Max);
+		expect(reopened.requestedThinkingLevel()).toBe(ThinkingLevel.Max);
 	});
 
 	it("reopens a session closed in plan mode on its pre-plan model and effort", async () => {
@@ -1397,7 +1557,7 @@ describe("ACP agent", () => {
 	// Internal callers (slash commands, prewalk hand-offs, retry-fallback) change the session directly;
 	// once lifetime delivery opens, clients must still see a `config_option_update`.
 	it.each([
-		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.setThinkingLevel(ThinkingLevel.High) },
+		{ configId: "thinking", value: "high", change: (s: FakeAgentSession) => s.pickThinkingLevel(ThinkingLevel.High) },
 		{ configId: "model", value: MODEL_B, change: (s: FakeAgentSession) => s.setModel(TEST_MODELS[1]!) },
 	])("pushes config_option_update when $configId changes internally", async ({ configId, value, change }) => {
 		const { harness, sessionId, session } = await openWithFakeTimers();
@@ -1415,7 +1575,7 @@ describe("ACP agent", () => {
 
 	it("suppresses lifetime config_option_update during the bootstrap window until a prompt arrives (#1060)", async () => {
 		const { harness, sessionId, session } = await openWithFakeTimers({}, false);
-		session.setThinkingLevel(ThinkingLevel.Medium);
+		session.pickThinkingLevel(ThinkingLevel.Medium);
 		expect(updatesOf(harness, "config_option_update", sessionId)).toHaveLength(0);
 		// A prompt establishes that the client knows the session: /effort pushes exactly one update before the timer.
 		await promptText(harness, sessionId, "/effort high");

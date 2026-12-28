@@ -6,6 +6,7 @@ import {
 	type CompactionOutcome,
 	ManualCompactionNoOpError,
 } from "@oh-my-pi/pi-agent-core/compaction";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import {
 	getEnvApiKey,
 	getProviderDetails,
@@ -1695,8 +1696,9 @@ export class CommandController {
 			const activeModel = this.ctx.session.model;
 			if (activeProfile) childArgs.push("--profile", activeProfile);
 			if (activeModel) childArgs.push("--model", `${activeModel.provider}/${activeModel.id}`);
-			const activeThinkingLevel = this.ctx.session.configuredThinkingLevel();
-			if (activeThinkingLevel !== undefined) childArgs.push("--thinking", activeThinkingLevel);
+			// The level asked for, not the one a shorter ladder left running: the fork's later switches start from it.
+			const requestedLevel = this.ctx.session.requestedThinkingLevel();
+			if (requestedLevel !== ThinkingLevel.Inherit) childArgs.push("--thinking", requestedLevel);
 			// Forcing --model/--thinking marks the fork's cache shape as changed, which would
 			// drop the inherited key. Automatic candidates travel in the source header;
 			// forwarding them as --prompt-cache-key would bypass their model gate.

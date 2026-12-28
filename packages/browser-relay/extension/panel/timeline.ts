@@ -88,6 +88,7 @@ type StepGroup = Extract<TimelineItem, { kind: "steps" }>;
 class Builder {
 	items: TimelineItem[] = [];
 	#group: StepGroup | null = null;
+	#thinkingLevel: string | null | undefined;
 
 	constructor(
 		readonly results: ReadonlyMap<string, ToolResultMessage>,
@@ -98,6 +99,7 @@ class Builder {
 	fork(): Builder {
 		const copy = new Builder(this.results, this.active);
 		copy.items = [...this.items];
+		copy.#thinkingLevel = this.#thinkingLevel;
 		const open = this.#group;
 		if (open !== null) {
 			const group: StepGroup = { ...open, rows: [...open.rows] };
@@ -239,6 +241,8 @@ class Builder {
 				if (this.#started()) this.items.push({ kind: "marker", key: entry.id, label: `model → ${entry.model}` });
 				break;
 			case "thinking_level_change":
+				if (this.#thinkingLevel === (entry.thinkingLevel ?? null)) break;
+				this.#thinkingLevel = entry.thinkingLevel ?? null;
 				if (this.#started()) {
 					this.items.push({ kind: "marker", key: entry.id, label: `thinking → ${entry.thinkingLevel ?? "off"}` });
 				}

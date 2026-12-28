@@ -131,6 +131,8 @@ export function pickDefaultAvailableModel(
 export interface ScopedModel {
 	model: Model<Api>;
 	thinkingLevel?: ThinkingLevel;
+	/** The explicit level as written, only when `model` cannot run it and `thinkingLevel` is another. */
+	requestedThinkingLevel?: ThinkingLevel;
 	explicitThinkingLevel: boolean;
 }
 
@@ -1664,6 +1666,13 @@ export function resolveAgentAdvisorRolePattern(pattern: string, settings?: Model
 export interface ResolvedModelRoleValue {
 	model: Model<Api> | undefined;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The explicit level as written, only when `model` cannot run it and `thinkingLevel` is another. */
+	requestedThinkingLevel?: ThinkingLevel;
+	/**
+	 * The level the matched pattern names, or the first one named when no pattern matched. Assigning the role another
+	 * model keeps it, so unlike `requestedThinkingLevel` it also names persistent effort `model` lacks.
+	 */
+	writtenThinkingLevel?: ConfiguredThinkingLevel;
 	/** matchedPatternIndex identifies the first configured pattern that matched an available model. */
 	matchedPatternIndex?: number;
 	explicitThinkingLevel: boolean;
@@ -1676,6 +1685,21 @@ function resolveExplicitThinkingLevel(model: Model<Api>, level: ThinkingLevel | 
 	return level === ThinkingLevel.Persistent ? resolved : (resolved ?? level);
 }
 
+/**
+ * The levels of a selector naming `level` for `model`: what the model runs, plus the level as written when that
+ * differs, for later model switches to start from. Persistent effort ends on a model without it.
+ */
+function explicitThinkingLevels<T extends ConfiguredThinkingLevel | undefined>(
+	model: Model<Api>,
+	level: T,
+): { thinkingLevel: T | ThinkingLevel | undefined; requestedThinkingLevel?: ThinkingLevel } {
+	if (level === AUTO_THINKING) return { thinkingLevel: level };
+	const thinkingLevel = resolveExplicitThinkingLevel(model, level);
+	return level === thinkingLevel || level === ThinkingLevel.Persistent
+		? { thinkingLevel }
+		: { thinkingLevel, requestedThinkingLevel: level };
+}
+
 function toResolvedRoleValue(
 	model: Model<Api>,
 	parsed: ParsedModelResult,
@@ -1684,11 +1708,9 @@ function toResolvedRoleValue(
 	return {
 		model,
 		matchedPatternIndex,
-		thinkingLevel: parsed.explicitThinkingLevel
-			? parsed.thinkingLevel === AUTO_THINKING
-				? AUTO_THINKING
-				: resolveExplicitThinkingLevel(model, parsed.thinkingLevel)
-			: parsed.thinkingLevel,
+		...(parsed.explicitThinkingLevel
+			? { ...explicitThinkingLevels(model, parsed.thinkingLevel), writtenThinkingLevel: parsed.thinkingLevel }
+			: { thinkingLevel: parsed.thinkingLevel }),
 		explicitThinkingLevel: parsed.explicitThinkingLevel,
 		warning: parsed.warning,
 	};
@@ -1717,10 +1739,35 @@ export function resolveImplicitDefaultRole(
 	return toResolvedRoleValue(pin ? applyUpstreamRouting(parsed.model, pin) : parsed.model, parsed, 0);
 }
 
+/** Whether `pattern` is, in full, the id of a model in `catalog` that ends like a level (`router:max`). */
+function isLiteralModelId(
+	pattern: string,
+	catalog: Model<Api>[],
+	preferences: ModelMatchPreferences | undefined,
+): boolean {
+	const context = buildPreferenceContext(catalog, preferences);
+	return [pattern, splitUpstreamRouting(pattern)?.base].some(selector => {
+		const { level } = splitThinkingSuffix(selector ?? "", -1, MAX_THINKING_SUFFIX_OPTIONS);
+		if (!selector || !level) return false;
+		return matchExactModel(selector, catalog, context)?.id.toLowerCase().endsWith(`:${level}`) === true;
+	});
+}
+
+export interface ModelRoleValueOptions {
+	settings?: Settings;
+	roleLookup?: ModelRoleLookup;
+	matchPreferences?: ModelMatchPreferences;
+	/**
+	 * Every known model, for a caller that uses the level and passes fewer: only it tells the id of an absent model
+	 * that ends in `:max` from a level, and such an id names none. Read only when the value names a level.
+	 */
+	catalog?: () => Model<Api>[];
+}
+
 export function resolveModelRoleValue(
 	roleValue: string | undefined,
 	availableModels: Model<Api>[],
-	options?: { settings?: Settings; roleLookup?: ModelRoleLookup; matchPreferences?: ModelMatchPreferences },
+	options?: ModelRoleValueOptions,
 ): ResolvedModelRoleValue {
 	if (!roleValue) {
 		return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning: undefined };
@@ -1745,59 +1792,47 @@ export function resolveModelRoleValue(
 	for (const [patternIndex, effectivePattern] of effectivePatterns.entries()) {
 		const resolved = matchPatternWithContext(effectivePattern, availableModels, preferenceContext);
 		if (resolved.model) {
-			return toResolvedRoleValue(resolved.model, resolved, patternIndex);
+			const value = toResolvedRoleValue(resolved.model, resolved, patternIndex);
+			if (
+				value.writtenThinkingLevel &&
+				options?.catalog &&
+				isLiteralModelId(effectivePattern, options.catalog(), matchPreferences)
+			) {
+				return {
+					model: value.model,
+					matchedPatternIndex: patternIndex,
+					explicitThinkingLevel: false,
+					warning: value.warning,
+				};
+			}
+			return value;
 		}
 		if (!warning && resolved.warning) {
 			warning = resolved.warning;
 		}
 	}
 
-	return { model: undefined, thinkingLevel: undefined, explicitThinkingLevel: false, warning };
-}
-
-interface ExplicitThinkingSelectorOptions {
-	/** Exact ID lookup; an undefined provider checks unqualified IDs across the caller's model set. */
-	isLiteralModelId?: (provider: string | undefined, id: string) => boolean;
-}
-
-function isLiteralModelSelector(value: string, options?: ExplicitThinkingSelectorOptions): boolean {
-	const parsed = parseModelString(value);
-	if (parsed) return options?.isLiteralModelId?.(parsed.provider, parsed.id) === true;
-	return options?.isLiteralModelId?.(undefined, value) === true;
-}
-
-export function extractExplicitThinkingSelector(
-	value: string | undefined,
-	settings?: Settings,
-	options?: ExplicitThinkingSelectorOptions,
-): ConfiguredThinkingLevel | undefined {
-	if (!value) return undefined;
-	const normalized = value.trim();
-	if (!normalized || normalized === DEFAULT_MODEL_ROLE) return undefined;
-
-	const visited = new Set<string>();
-	let current = normalized;
-	while (!visited.has(current)) {
-		visited.add(current);
-		const rolePrefixLength = modelRoleAliasPrefixLength(current) ?? 0;
-		const strictSelector = splitThinkingSuffix(current, rolePrefixLength).level;
-		if (strictSelector) {
-			return strictSelector;
-		}
-		const maxSelector = splitThinkingSuffix(current, rolePrefixLength, MAX_THINKING_SUFFIX_OPTIONS).level;
-		if (
-			maxSelector &&
-			(modelRoleAliasPrefixLength(current) !== undefined || !isLiteralModelSelector(current, options))
-		) {
-			return maxSelector;
-		}
-		const expanded = expandRoleAlias(current, settings).trim();
-		if (!expanded || expanded === current) break;
-		if (expanded === DEFAULT_MODEL_ROLE) return undefined;
-		current = expanded;
+	let writtenThinkingLevel: ConfiguredThinkingLevel | undefined;
+	for (const pattern of effectivePatterns) {
+		writtenThinkingLevel = splitThinkingSuffix(pattern, -1, MAX_THINKING_SUFFIX_OPTIONS).level;
+		if (writtenThinkingLevel) break;
 	}
-
-	return undefined;
+	if (writtenThinkingLevel && options?.catalog) {
+		const known = resolveModelRoleValue(roleValue, options.catalog(), { ...options, catalog: undefined });
+		return {
+			model: undefined,
+			writtenThinkingLevel: known.writtenThinkingLevel,
+			explicitThinkingLevel: false,
+			warning,
+		};
+	}
+	return {
+		model: undefined,
+		thinkingLevel: undefined,
+		writtenThinkingLevel,
+		explicitThinkingLevel: false,
+		warning,
+	};
 }
 
 /**
@@ -1830,8 +1865,16 @@ export interface RoleChainCandidate {
 	replaces?: string;
 }
 
-/** Resolve a role's primary and retry candidates in effective attempt order. */
-export function resolveRoleChain(role: string, settings: Settings, pool: Model<Api>[]): RoleChainCandidate[] {
+/**
+ * Resolve a role's primary and retry candidates in effective attempt order. A caller that uses their level passes
+ * `catalog` ({@link ModelRoleValueOptions.catalog}).
+ */
+export function resolveRoleChain(
+	role: string,
+	settings: Settings,
+	pool: Model<Api>[],
+	catalog?: () => Model<Api>[],
+): RoleChainCandidate[] {
 	const configuredRoles = settings.getModelRoles();
 	const configured = settings.getModelRole(role)?.trim();
 	const primarySelector = configured || formatModelRoleAlias(role);
@@ -1848,7 +1891,7 @@ export function resolveRoleChain(role: string, settings: Settings, pool: Model<A
 	// nothing; the next candidate carries it so callers can say what replaced it.
 	let unresolvedExplicit: string | undefined;
 	for (const { selector, explicit } of selectors) {
-		const resolved = resolveModelRoleValue(selector, pool, { settings });
+		const resolved = resolveModelRoleValue(selector, pool, { settings, catalog });
 		// An explicit value that resolved nothing, or a list that matched on a later
 		// entry, skipped expanded patterns (role aliases included): record the first
 		// provider-qualified one among them.
@@ -1886,8 +1929,9 @@ export function resolveModelOverride(
 	modelPatterns: string[],
 	modelRegistry: ModelLookupRegistry,
 	settings?: Settings,
-	options?: { exactOnly?: boolean },
-): { model?: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel; explicitThinkingLevel: boolean; warning?: string } {
+	options?: { exactOnly?: boolean } & Pick<ModelRoleValueOptions, "catalog">,
+): Partial<Pick<ResolvedModelRoleValue, "model" | "thinkingLevel" | "requestedThinkingLevel" | "warning">> &
+	Pick<ResolvedModelRoleValue, "explicitThinkingLevel"> {
 	if (modelPatterns.length === 0) return { explicitThinkingLevel: false };
 	const availableModels = modelRegistry.getAvailable();
 	if (options?.exactOnly) {
@@ -1904,7 +1948,7 @@ export function resolveModelOverride(
 			if (!model) return undefined;
 			return {
 				model,
-				thinkingLevel: level === AUTO_THINKING ? AUTO_THINKING : resolveExplicitThinkingLevel(model, level),
+				...explicitThinkingLevels(model, level),
 				explicitThinkingLevel: true,
 			};
 		};
@@ -1927,14 +1971,16 @@ export function resolveModelOverride(
 		const {
 			model,
 			thinkingLevel,
+			requestedThinkingLevel,
 			explicitThinkingLevel,
 			warning: patternWarning,
 		} = resolveModelRoleValue(pattern, availableModels, {
+			catalog: options?.catalog,
 			settings,
 			matchPreferences,
 		});
 		if (model) {
-			return { model, thinkingLevel, explicitThinkingLevel, warning: patternWarning };
+			return { model, thinkingLevel, requestedThinkingLevel, explicitThinkingLevel, warning: patternWarning };
 		}
 		if (!warning && patternWarning) warning = patternWarning;
 	}
@@ -2077,6 +2123,7 @@ export async function resolveModelOverrideWithAuthFallback(
 ): Promise<{
 	model?: Model<Api>;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	requestedThinkingLevel?: ThinkingLevel;
 	explicitThinkingLevel: boolean;
 	authFallbackUsed: boolean;
 	warning?: string;
@@ -2133,18 +2180,21 @@ export async function resolveModelOverrideWithAuthFallback(
 }
 
 /**
- * Resolve a list of role patterns to the first matching model.
+ * Resolve a list of role patterns to the first matching model. A caller that uses its level passes `catalog`
+ * ({@link ModelRoleValueOptions.catalog}).
  */
 export function resolveRoleSelection(
 	roles: readonly string[],
 	settings: Settings,
 	availableModels: Model<Api>[],
+	catalog?: () => Model<Api>[],
 ): { role: string; model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const matchPreferences = getModelMatchPreferences(settings);
 	for (const role of roles) {
 		const resolved = resolveModelRoleValue(settings.getModelRole(role), availableModels, {
 			settings,
 			matchPreferences,
+			catalog,
 		});
 		if (resolved.model) {
 			return { role, model: resolved.model, thinkingLevel: resolved.thinkingLevel };
@@ -2164,12 +2214,15 @@ export function resolveRoleSelection(
 export function resolveAdvisorRoleSelection(
 	settings: Settings,
 	availableModels: Model<Api>[],
-): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
+	catalog?: () => Model<Api>[],
+): (Pick<ResolvedModelRoleValue, "thinkingLevel" | "requestedThinkingLevel"> & { model: Model<Api> }) | undefined {
 	const resolved = resolveModelRoleValue(formatModelRoleAlias("advisor"), availableModels, {
 		settings,
+		catalog,
 		matchPreferences: getModelMatchPreferences(settings),
 	});
-	return resolved.model ? { model: resolved.model, thinkingLevel: resolved.thinkingLevel } : undefined;
+	const { model, thinkingLevel, requestedThinkingLevel } = resolved;
+	return model ? { model, thinkingLevel, requestedThinkingLevel } : undefined;
 }
 
 /**
@@ -2193,11 +2246,11 @@ export async function resolveModelScope(
 	const matchPreferences = mergeModelMatchPreferences(settings, preferences);
 	const context = buildPreferenceContext(availableModels, matchPreferences);
 	const scopedModels: ScopedModel[] = [];
-	const addScopedModel = (model: Model<Api>, thinkingLevel: ThinkingLevel | undefined, explicit: boolean) => {
+	const addScopedModel = (model: Model<Api>, level: ThinkingLevel | undefined, explicit: boolean) => {
 		if (scopedModels.some(sm => routedModelsAreEqual(sm.model, model))) return;
 		scopedModels.push({
 			model,
-			thinkingLevel: explicit ? resolveExplicitThinkingLevel(model, thinkingLevel) : thinkingLevel,
+			...(explicit ? explicitThinkingLevels(model, level) : { thinkingLevel: level }),
 			explicitThinkingLevel: explicit,
 		});
 	};
@@ -2254,7 +2307,11 @@ export async function resolveModelScope(
 			if (resolved.thinkingLevel === AUTO_THINKING) {
 				addScopedModel(resolved.model, undefined, false);
 			} else {
-				addScopedModel(resolved.model, resolved.thinkingLevel, resolved.explicitThinkingLevel);
+				addScopedModel(
+					resolved.model,
+					resolved.requestedThinkingLevel ?? resolved.thinkingLevel,
+					resolved.explicitThinkingLevel,
+				);
 			}
 			continue;
 		}
@@ -2419,6 +2476,11 @@ export interface ResolveCliModelResult {
 	configuredPatternIndex?: number;
 	selector?: string;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * Any `thinkingLevel` is not one the user typed: the selector names a role without a `:level` of its own, or is in
+	 * full the id of an absent model (`router:max`) and matched another one (`router`).
+	 */
+	thinkingLevelNotTyped?: boolean;
 	warning: string | undefined;
 	error: string | undefined;
 	/**
@@ -2499,17 +2561,25 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	}
 
 	const scoped = { ...options, cliModel };
+	const markLiteralId = (result: ResolveCliModelResult): ResolveCliModelResult => {
+		if (cliProvider || !result.model || result.configuredPatterns || result.thinkingLevel === undefined)
+			return result;
+		const preferences = mergeModelMatchPreferences(settings, options.preferences);
+		return isLiteralModelId(cliModel.trim(), modelRegistry.getAll("all"), preferences)
+			? { ...result, thinkingLevelNotTyped: true }
+			: result;
+	};
 	const scope: CliModelScope = {
 		all: modelRegistry.getAll(),
 		available: available ?? modelRegistry.getAvailable(),
 	};
-	if (disabled.size === 0) return resolveCliModelInScope(scoped, scope);
+	if (disabled.size === 0) return markLiteralId(resolveCliModelInScope(scoped, scope));
 
 	const enabled = resolveCliModelInScope(scoped, {
 		all: scope.all.filter(model => !disabled.has(model.provider)),
 		available: scope.available.filter(model => !disabled.has(model.provider)),
 	});
-	if (enabled.model) return enabled;
+	if (enabled.model) return markLiteralId(enabled);
 
 	// Nothing enabled matched. An explicit `--provider` names its target
 	// directly; otherwise re-resolve unfiltered to see what the selector was
@@ -2829,12 +2899,13 @@ function resolveCliModelInScope(
 					? `${formatModelRoleAlias(bareRoleName)}${bareRoleThinkingLevel ? `:${bareRoleThinkingLevel}` : ""}`
 					: undefined;
 		if (roleSelector) {
-			const { base: roleAlias } = splitThinkingSuffix(
+			const { base: roleAlias, level: typedLevel } = splitThinkingSuffix(
 				roleSelector,
 				modelRoleAliasPrefixLength(roleSelector) ?? -1,
 				MAX_THINKING_SUFFIX_OPTIONS,
 			);
 			const configuredRole = getModelRoleAlias(roleAlias, settings);
+			const thinkingLevelNotTyped = typedLevel === undefined || typedLevel === ThinkingLevel.Inherit;
 			configuredPatterns = resolveConfiguredModelPatterns([roleSelector], settings);
 			const availableResolved = resolveModelRoleValue(roleSelector, availableModels, {
 				settings,
@@ -2853,7 +2924,9 @@ function resolveCliModelInScope(
 					configuredRole,
 					configuredPatterns,
 					configuredPatternIndex: resolved.matchedPatternIndex,
-					thinkingLevel: resolved.thinkingLevel,
+					// As written, like any other selector's: the session runs what the model supports of it.
+					thinkingLevel: resolved.requestedThinkingLevel ?? resolved.thinkingLevel,
+					thinkingLevelNotTyped,
 					warning: resolved.warning,
 					error: undefined,
 				};

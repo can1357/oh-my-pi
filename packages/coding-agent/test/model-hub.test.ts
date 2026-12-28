@@ -196,8 +196,8 @@ function createHub(models: Model[] | (() => Model[]), options: HubOptions = {}) 
 }
 
 function assignment(onAssign: AssignMock, index = 0) {
-	const [model, role, thinking, selector, scope] = onAssign.mock.calls[index] ?? [];
-	return { model, role, thinking, selector, scope };
+	const [model, role, thinking, selector, options] = onAssign.mock.calls[index] ?? [];
+	return { model, role, thinking, selector, scope: options?.scope };
 }
 
 describe("ModelHub", () => {
@@ -462,6 +462,21 @@ describe("ModelHub", () => {
 			expect(assignment(onAssign)).toMatchObject({ model: GPT_55, role: "default", scope: "global" });
 		});
 
+		test.each([
+			{ name: "auto on unverified thinking", thinking: { ...GPT_55.thinking!, unverified: true }, level: "auto" },
+			{ name: "persistent on a model without it", thinking: GPT_55.thinking!, level: "persistent" },
+		])("a role's $level stays the current level and inherit clears it: $name", ({ thinking, level }) => {
+			const model: Model = { ...GPT_55, thinking };
+			const settings = { modelRoles: { default: `openai/gpt-5.5:${level}` } };
+			const { hub, onAssign } = createHub([model], { scoped: true, settings });
+			press(hub, UP, ENTER, "t", ENTER); // Confirming the level in use writes nothing.
+			expect(onAssign).not.toHaveBeenCalled();
+			press(hub, "t");
+			expect(footer(hub)).toContain(level);
+			press(hub, LEFT, ENTER);
+			expect(assignment(onAssign)).toMatchObject({ role: "default", thinking: ThinkingLevel.Inherit });
+		});
+
 		test("on a model preset, thinking-only edits keep the session's model and pick no scope", () => {
 			const settings = Settings.isolated({ modelRoleStorage: "project" });
 			settings.setModelRole("default", "openai/gpt-5.5");
@@ -723,7 +738,9 @@ describe("ModelHub", () => {
 			press(hub, ENTER, ENTER); // sidebar → model list → strip
 			expectText(footer(hub), ["default", "retry-fallback"], ["project default", "global default"]);
 			press(hub, ENTER); // assign to default (first chip)
-			expect(onAssign.mock.calls).toEqual([[GPT_55, "default", ThinkingLevel.Inherit, "openai/gpt-5.5", "global"]]);
+			expect(onAssign.mock.calls).toEqual([
+				[GPT_55, "default", ThinkingLevel.Inherit, "openai/gpt-5.5", { scope: "global" }],
+			]);
 		});
 
 		// After assigning the first chip, the thinking strip follows the model's real ladder: no invented

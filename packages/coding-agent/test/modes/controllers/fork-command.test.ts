@@ -66,7 +66,9 @@ function createContext(options: ContextOptions = {}) {
 		sessionId: "parent-session-id",
 		agent: { promptCacheKey: options.promptCacheKey },
 		model: options.activeModel ?? { provider: "provider", id: "model" },
-		configuredThinkingLevel: () => options.thinkingLevel,
+		// The model runs lower than what was asked for; the fork must get the latter.
+		configuredThinkingLevel: () => (options.thinkingLevel === undefined ? undefined : "low"),
+		requestedThinkingLevel: () => options.thinkingLevel ?? "inherit",
 	};
 	const launchTerminal = vi.fn(async (request: TerminalLaunchRequest): Promise<TerminalLaunchResult> => ({
 		multiplexer: request.multiplexer,

@@ -99,6 +99,10 @@ export interface ModelBrowserRoleInfo {
 export interface ResolvedModelRoleValue {
 	model: Model | undefined;
 	thinkingLevel?: ConfiguredThinkingLevel;
+	/** The explicit level as written, only when `model` cannot run it and `thinkingLevel` is another. */
+	requestedThinkingLevel?: ConfiguredThinkingLevel;
+	/** The level the role value names, also when no model matched or `model` lacks the persistent effort it names. */
+	writtenThinkingLevel?: ConfiguredThinkingLevel;
 	explicitThinkingLevel: boolean;
 	warning?: string;
 }
@@ -125,7 +129,13 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	serviceTierFor?(model: Model): string | undefined;
 	getRoleInfo(role: string): ModelBrowserRoleInfo;
 	defaultRoleChain(role: string): string[];
-	resolveRoleValue(value: string | undefined, models: Model[], roleLookup?: ModelRoleLookup): ResolvedModelRoleValue;
+	/** `catalog`: every known model, when `models` holds fewer and `writtenThinkingLevel` is read. */
+	resolveRoleValue(
+		value: string | undefined,
+		models: Model[],
+		roleLookup?: ModelRoleLookup,
+		catalog?: () => Model[],
+	): ResolvedModelRoleValue;
 	/** Auto-compaction point for `model`; absent hosts show no compaction fact. */
 	compactionPointFor?(model: Model): ModelCompactionPoint | undefined;
 }
@@ -164,6 +174,7 @@ export interface ModelBrowserRegistry {
 /** Resolved role assignment as displayed by the browser and the hub. */
 export interface RoleAssignment {
 	model: Model;
+	/** What `model` runs, for display; saving a role takes {@link ResolvedModelRoleValue.writtenThinkingLevel}. */
 	thinkingLevel: ConfiguredThinkingLevel;
 	/** True when the role has no configured value and fell back to auto-selection. */
 	autoSelected: boolean;

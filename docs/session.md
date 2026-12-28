@@ -369,7 +369,13 @@ can echo request content.
 }
 ```
 
-`configured` may additionally preserve the selector the user chose (`"auto"` or a concrete level). Readers of older entries fall back to `thinkingLevel`. Both fields can be `null`; a null/missing resolved level reconstructs as `"off"`.
+`configured` may additionally preserve the selected level (`"auto"` or a concrete level); it is above `thinkingLevel` while `chillax` lowers the running task only. Readers of older entries fall back to `thinkingLevel`. Both fields can be `null`; a null/missing resolved level reconstructs as `"off"`.
+
+`requestedThinkingLevel` is present only when the selector the user asked for differs from `configured`, because the model supports fewer levels or a retry fallback runs at its own. After a resume, switching models without a level starts from it.
+
+`picked: true` marks an entry where the user settled the requested level, by picking one or by `chillax` on a pinned level. Picking the level already in use writes such an entry too, so it can be told from an equal level a role set.
+
+`userThinkingLevel` is the level the user last set themselves, by picking one or through a role, or `null` when they set none. A subagent's effort cap does not hold the user's own model switches below it, also after a resume. For older entries without the field it is inferred from the last pick and from a saved level above the cap.
 
 ### `compaction`
 
@@ -532,7 +538,8 @@ fields include `agent`, `modelRole`, `resolvedModel`, `perCallModel` (boolean),
 For `perCallModel: true`, cold revival requires both `perCallModelIdentity` (the
 exact `provider/model-id[@upstream]`, without an effort suffix) and
 `perCallThinkingLevel` (the configured effort selector, including `auto`, or
-`null` for unset). Legacy per-call records missing either field refuse revival
+`null` for unset); the effort asked for comes from the latest
+`thinking_level_change`. Legacy per-call records missing either field refuse revival
 rather than guessing from the historical-display `resolvedModel`. These fields
 are preserved in anonymized exports under the same flag, model-identity and
 effort rules as other session metadata.
@@ -634,7 +641,7 @@ Algorithm:
    - otherwise fallback to last entry.
 2. Walk `parentId` to root, stopping on a repeated id to bound corrupt cycles, then reverse to root->leaf.
 3. Derive runtime state across the path:
-   - resolved and configured thinking selectors from latest `thinking_level_change`
+   - resolved, configured, and requested thinking selectors from latest `thinking_level_change`
    - service tier from latest `service_tier_change`
    - model map from `model_change` entries (`role ?? "default"`); assistant-message inference is legacy fallback only until an explicit default is seen
    - deduplicated `injectedTtsrRules`

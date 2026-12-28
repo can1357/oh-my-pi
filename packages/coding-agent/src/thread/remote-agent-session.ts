@@ -37,7 +37,15 @@
  */
 import { type AgentMessage, type AgentTool, ThinkingLevel, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTier, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
-import { AUTO_THINKING } from "../thinking/levels";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import {
+	AUTO_THINKING,
+	automaticThinkingLevel,
+	effortCeilingFor,
+	resolveThinkingLevelForModel,
+	previewCarriedThinkingLevel,
+	raisedEffortCeiling,
+} from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { JobWidgetEntry } from "../tools/details/job-widget";
@@ -236,6 +244,10 @@ function emptyViewState(): SessionViewState {
 		hasInterruptibleInput: false,
 		autoResolvedThinkingLevel: undefined,
 		configuredThinkingLevel: undefined,
+		requestedThinkingLevel: ThinkingLevel.Inherit,
+		thinkingLevelCeiling: undefined,
+		userThinkingLevel: undefined,
+		chillaxCeiling: undefined,
 		availableEffortSelectors: [],
 		serviceTierByFamily: {},
 		fastModeActive: false,
@@ -660,18 +672,57 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.configuredThinkingLevel;
 	}
 
+	requestedThinkingLevel(): ConfiguredThinkingLevel {
+		return this.#view.requestedThinkingLevel;
+	}
+
+	get chillaxCeiling(): Effort | undefined {
+		return this.#view.chillaxCeiling;
+	}
+
+	thinkingLevelOn(model: Model): ConfiguredThinkingLevel | undefined {
+		const view = this.#view;
+		if (routedModelsAreEqual(this.#state.model, model)) {
+			return view.autoResolvedThinkingLevel ?? view.configuredThinkingLevel;
+		}
+		return previewCarriedThinkingLevel(
+			model,
+			view.requestedThinkingLevel,
+			raisedEffortCeiling(effortCeilingFor(view.thinkingLevelCeiling, model), view.userThinkingLevel),
+			view.chillaxCeiling,
+		);
+	}
+
 	getAvailableEffortSelectors(): ConfiguredThinkingLevel[] {
 		return this.#view.availableEffortSelectors;
 	}
 
-	/** Applied to the mirror at once; the home worker applies it (with clamping) and its next patch reconciles. */
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void {
-		this.#view = { ...this.#view, configuredThinkingLevel: level, isAutoThinking: level === AUTO_THINKING };
-		if (level !== AUTO_THINKING) this.#state = { ...this.#state, thinkingLevel: level };
-		this.#notify("setThinkingLevel", level, persist);
+	/**
+	 * Applied to the mirror at once; the home worker applies it (with clamping) and its next patch reconciles.
+	 * A patch carries only what changed on the worker, so the resolved effort must survive here whenever
+	 * `ModelControls.pickThinkingLevel` keeps it: on picking auto while it is on and not lowered by `chillax`.
+	 */
+	pickThinkingLevel(level: ConfiguredThinkingLevel | undefined, persist?: boolean): void {
+		const view = this.#view;
+		// Resolved as the worker does: a level its model lacks changes nothing there, so no patch would correct it.
+		const requested = automaticThinkingLevel(this.#state.model, level);
+		const running =
+			requested === AUTO_THINKING ? requested : resolveThinkingLevelForModel(this.#state.model, requested);
+		const keepsAuto = level === AUTO_THINKING && view.isAutoThinking && view.chillaxCeiling === undefined;
+		this.#view = {
+			...view,
+			configuredThinkingLevel: running,
+			requestedThinkingLevel: requested ?? ThinkingLevel.Inherit,
+			userThinkingLevel: requested,
+			chillaxCeiling: undefined,
+			autoResolvedThinkingLevel: keepsAuto ? view.autoResolvedThinkingLevel : undefined,
+			isAutoThinking: level === AUTO_THINKING,
+		};
+		if (running !== AUTO_THINKING) this.#state = { ...this.#state, thinkingLevel: running };
+		this.#notify("pickThinkingLevel", level, persist);
 	}
 
-	/** Next selector in the mirrored cycle order (off → auto → minimal..max → off), applied like {@link setThinkingLevel}. */
+	/** Next selector in the mirrored cycle order (off → auto → minimal..max → off), applied like {@link pickThinkingLevel}. */
 	cycleThinkingLevel(): ConfiguredThinkingLevel | undefined {
 		const levels = this.#view.availableEffortSelectors;
 		if (levels.length === 0) return undefined;
@@ -680,7 +731,7 @@ export class RemoteAgentSession implements AgentViewSession {
 		const index = current ? levels.indexOf(current) : -1;
 		const next = levels[(index + 1) % levels.length];
 		if (!next) return undefined;
-		this.setThinkingLevel(next);
+		this.pickThinkingLevel(next);
 		return next;
 	}
 

@@ -370,13 +370,15 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 	const activeProvider = session.getActiveModel?.()?.provider;
 	const available = registry?.getAvailable() ?? [];
 	const pool = offline ? available.filter(candidate => candidate.provider === activeProvider) : available;
+	const catalog = registry && (() => registry.getAll("all"));
 	const selector = cfgEditMagicModel.get(session.settings);
 	const resolved = selector
 		? resolveModelRoleValue(selector, pool, {
 				settings: session.settings,
 				matchPreferences: getModelMatchPreferences(session.settings),
+				catalog,
 			})
-		: resolveRoleSelection(["smol"], session.settings, pool);
+		: resolveRoleSelection(["smol"], session.settings, pool, catalog);
 	const model = resolved?.model;
 	// Typing a described change needs no deliberation: reasoning runs only when the selector asks (`…:low`).
 	const reasoning = toReasoningEffort(concreteThinkingLevel(resolved?.thinkingLevel));

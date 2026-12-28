@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -134,3 +135,14 @@ it("revives a subagent stored under the parent cap at its saved level and lets i
 
 	expect(applied.effort).toBe(Effort.High);
 }, 30_000);
+
+it.each([
+	["a role", { taskRole: "mock/mock-model:max" }],
+	["an agent definition", { thinkingLevel: Effort.Max }],
+] as const)("keeps %s's level as written for the child's later model switches", async (_source, written) => {
+	const { ref } = await spawnTaskAgent({ parent: Effort.High, ...written });
+	const child = localSession(ref.session);
+	expect(child.configuredThinkingLevel()).toBe(Effort.High);
+	expect(child.requestedThinkingLevel()).toBe(Effort.Max);
+	expect(child.thinkingLevelOn(getBundledModel("anthropic", "claude-opus-5-6")!)).toBe(Effort.Max);
+});

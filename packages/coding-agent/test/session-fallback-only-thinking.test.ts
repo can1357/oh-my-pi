@@ -170,7 +170,7 @@ describe("fallback-only thinking entries", () => {
 			sessionOptions(SessionManager.create(tempDir, path.join(tempDir, "active"))),
 		);
 		try {
-			session.setThinkingLevel(Effort.Medium);
+			session.pickThinkingLevel(Effort.Medium);
 			expect(session.configuredThinkingLevel()).toBe(Effort.Medium);
 			await expect(session.switchSession(target)).resolves.toBe(true);
 			expect(session.model?.id).toBe("claude-sonnet-4-5");

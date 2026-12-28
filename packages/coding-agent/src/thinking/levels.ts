@@ -11,6 +11,7 @@ import {
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { matchModelPattern, type ModelPatternEntry } from "../utils/model-patterns";
 
 /**
  * Metadata used to render thinking selector values in the coding-agent UI.
@@ -388,18 +389,45 @@ export function resolveTaskEffortLevel(
 }
 
 /**
- * Per-session effort ceiling: one level for every model, or a resolver giving
- * each model its own (e.g. `task.maxEffort` lowered by `task.maxEffortByModel`),
- * so model swaps and retry fallbacks re-clamp to the ceiling of the model they land on.
+ * Effort ceiling of a task spawn: one level for every model, or limits giving each model its own
+ * (`task.maxEffort` lowered by `task.maxEffortByModel`, capped at the parent's effort).
+ * Plain data, so the main thread's mirror of a subagent can apply it too.
  */
-export type ThinkingLevelCeiling = Effort | ((model: Model | undefined) => Effort | undefined);
+export type TaskEffortCeiling =
+	| Effort
+	| {
+			readonly max?: Effort;
+			/** Lowers `max` on the models a pattern matches. */
+			readonly byModel?: readonly ModelPatternEntry<Effort>[];
+			/** See {@link capEffortCeilingAtParent}. */
+			readonly parent?: Effort;
+	  };
+
+/**
+ * Per-session effort ceiling: one level for every model, or limits or a resolver giving
+ * each model its own, so model swaps and retry fallbacks re-clamp to the ceiling of the model they land on.
+ */
+export type ThinkingLevelCeiling = TaskEffortCeiling | ((model: Model | undefined) => Effort | undefined);
+
+function lowerEffort(a: Effort | undefined, b: Effort | undefined): Effort | undefined {
+	if (a === undefined || b === undefined) return a ?? b;
+	return THINKING_EFFORTS.indexOf(a) < THINKING_EFFORTS.indexOf(b) ? a : b;
+}
 
 /** The effort ceiling `ceiling` imposes on `model`. */
 export function effortCeilingFor(
 	ceiling: ThinkingLevelCeiling | undefined,
 	model: Model | undefined,
 ): Effort | undefined {
-	return typeof ceiling === "function" ? ceiling(model) : ceiling;
+	if (typeof ceiling === "function") return ceiling(model);
+	if (typeof ceiling !== "object") return ceiling;
+	const { max, byModel, parent } = ceiling;
+	const own = model && byModel ? lowerEffort(matchModelPattern(byModel, `${model.provider}/${model.id}`), max) : max;
+	if (parent === undefined) return own;
+	const floor = model && minimumSupportedEffort(model);
+	const cap =
+		floor !== undefined && THINKING_EFFORTS.indexOf(floor) > THINKING_EFFORTS.indexOf(parent) ? floor : parent;
+	return lowerEffort(own, cap);
 }
 
 /**
@@ -407,17 +435,8 @@ export function effortCeilingFor(
  * harder than the agent that spawned it. On a model whose lowest effort is above `parent` the cap is that floor:
  * unlike a `task.maxEffort` breach, the child runs as low as its model allows instead of failing or skipping it.
  */
-export function capEffortCeilingAtParent(
-	ceiling: ThinkingLevelCeiling | undefined,
-	parent: Effort,
-): ThinkingLevelCeiling {
-	return model => {
-		const floor = model && minimumSupportedEffort(model);
-		const cap =
-			floor !== undefined && THINKING_EFFORTS.indexOf(floor) > THINKING_EFFORTS.indexOf(parent) ? floor : parent;
-		const own = effortCeilingFor(ceiling, model);
-		return own !== undefined && THINKING_EFFORTS.indexOf(own) < THINKING_EFFORTS.indexOf(cap) ? own : cap;
-	};
+export function capEffortCeilingAtParent(ceiling: TaskEffortCeiling | undefined, parent: Effort): TaskEffortCeiling {
+	return typeof ceiling === "object" ? { ...ceiling, parent } : { max: ceiling, parent };
 }
 
 /**
@@ -471,14 +490,87 @@ export function clampThinkingLevelToCeiling(
  */
 export function resolveThinkingLevelForModelWithinCeiling(
 	model: Model | undefined,
+	level: ThinkingLevel | undefined,
+	ceiling: Effort | undefined,
+): ResolvedThinkingLevel | undefined;
+
+export function resolveThinkingLevelForModelWithinCeiling(
+	model: Model | undefined,
 	level: ConfiguredThinkingLevel | undefined,
 	ceiling: Effort | undefined,
-): ConfiguredThinkingLevel | undefined {
+): ResolvedThinkingLevel | typeof AUTO_THINKING | undefined;
+
+export function resolveThinkingLevelForModelWithinCeiling(
+	model: Model | undefined,
+	level: ConfiguredThinkingLevel | undefined,
+	ceiling: Effort | undefined,
+): ResolvedThinkingLevel | typeof AUTO_THINKING | undefined {
 	if (level === undefined || level === AUTO_THINKING) return level;
 	const clamped = clampThinkingLevelToCeiling(model, level, ceiling);
 	const resolved = resolveThinkingLevelForModel(model, clamped);
-	if (resolved === undefined) return undefined;
+	if (resolved === undefined || resolved === ThinkingLevel.Off) return resolved;
 	return clampThinkingLevelToCeiling(model, resolved, ceiling);
+}
+
+/** `level` lowered to `effort` where it names a higher one; `auto`, `off` and an unset level stay. */
+export function loweredThinkingLevel<T extends ConfiguredThinkingLevel | undefined>(
+	level: T,
+	effort: Effort,
+): T | Effort {
+	const index = THINKING_EFFORTS.findIndex(candidate => candidate === level);
+	return index > THINKING_EFFORTS.indexOf(effort) ? effort : level;
+}
+
+/** `ceiling` for a change the user makes: raised to the level they set themselves when that one is above it. */
+export function raisedEffortCeiling(
+	ceiling: Effort | undefined,
+	userLevel: ConfiguredThinkingLevel | undefined,
+): Effort | undefined {
+	if (ceiling === undefined) return undefined;
+	return (
+		THINKING_EFFORTS.find(
+			effort => effort === userLevel && THINKING_EFFORTS.indexOf(effort) > THINKING_EFFORTS.indexOf(ceiling),
+		) ?? ceiling
+	);
+}
+
+/**
+ * Selector a switch to `model` without its own level applies: the `requested` one, or `modelDefault` when
+ * nothing was asked for. Persistent effort ends on a model without it.
+ */
+export function carriedThinkingLevel(
+	model: Model | undefined,
+	requested: ConfiguredThinkingLevel | undefined,
+	modelDefault: ThinkingLevel | undefined,
+): ConfiguredThinkingLevel | undefined {
+	return automaticThinkingLevel(
+		model,
+		requested === undefined || requested === ThinkingLevel.Inherit ? modelDefault : requested,
+	);
+}
+
+/** The level `level` runs at on `model` in a task `chillax` caps at `chillaxCeiling`; unchanged without one. */
+export function chillaxedThinkingLevel(
+	model: Model | undefined,
+	level: ResolvedThinkingLevel | undefined,
+	chillaxCeiling: Effort | undefined,
+): ResolvedThinkingLevel | undefined {
+	if (chillaxCeiling === undefined) return level;
+	// A model whose lowest effort is above the ceiling runs at that one.
+	return resolveThinkingLevelForModel(model, loweredThinkingLevel(level, chillaxCeiling));
+}
+
+/** What {@link carriedThinkingLevel} runs at on `model`, for previewing a model pick; `auto` stays `auto`. */
+export function previewCarriedThinkingLevel(
+	model: Model,
+	requested: ConfiguredThinkingLevel | undefined,
+	ceiling: Effort | undefined,
+	chillaxCeiling: Effort | undefined,
+): ConfiguredThinkingLevel | undefined {
+	const carried = carriedThinkingLevel(model, requested, model.thinking?.defaultLevel);
+	if (carried === AUTO_THINKING) return carried;
+	const level = resolveThinkingLevelForModelWithinCeiling(model, carried, ceiling);
+	return chillaxedThinkingLevel(model, level, chillaxCeiling);
 }
 
 /**

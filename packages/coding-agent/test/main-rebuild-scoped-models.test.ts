@@ -82,7 +82,7 @@ class FakeSession implements ScopedModelSink {
 }
 
 async function startupScope(patterns: string[], registry: FakeRegistry, settings: Settings) {
-	return toSessionScopedModels(await resolveModelScope(patterns, registry, undefined, settings), settings);
+	return toSessionScopedModels(await resolveModelScope(patterns, registry, undefined, settings));
 }
 
 const ids = (session: FakeSession) => session.scopedModels.map(entry => entry.model.id);

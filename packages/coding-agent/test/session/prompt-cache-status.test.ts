@@ -9,6 +9,7 @@ import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import { COMMITTED_HEAD_CUSTOM_TYPE, type ModelUsageRecord } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgProvidersCacheRetention, cfgProvidersCacheWarming } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { useSessionHarness } from "../helpers/agent-session-9";
 
@@ -158,6 +159,58 @@ describe("AgentSession prompt-cache status", () => {
 		}
 	});
 
+	it("journals the request separately from the capped level without claiming a pick", () => {
+		const manager = session.sessionManager;
+		manager.appendThinkingLevelChange("low", "medium", { requested: "high", userLevel: null });
+		const entry = manager.getBranchView().at(-1);
+		expect(entry).toMatchObject({
+			thinkingLevel: "low",
+			configured: "medium",
+			requestedThinkingLevel: "high",
+			userThinkingLevel: null,
+		});
+		expect(entry).not.toHaveProperty("picked");
+	});
+
+	it("restarts the lifetime when a side turn follows a pick of the level already running", () => {
+		session.restoreThinkingLevel(ThinkingLevel.Low);
+		append(usage({ cacheWrite: 50_000 }));
+		const repliedLeaf = session.sessionManager.getLeafId();
+		session.pickThinkingLevel(ThinkingLevel.Low);
+		expect(session.sessionManager.getLeafId()).not.toBe(repliedLeaf);
+		vi.advanceTimersByTime(200_000);
+		const readAt = recordSideTurn(usage({ cacheRead: 50_000 }));
+		expectStatus(readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: readAt });
+	});
+
+	describe("on a session that starts on auto, which records no level", () => {
+		beforeEach(() => {
+			session = harness.create({ model, settings, cacheWarmer: warmer, thinkingLevel: AUTO_THINKING }).session;
+			append(usage({ cacheWrite: 50_000 }));
+			expect(session.sessionManager.getBranch().some(entry => entry.type === "thinking_level_change")).toBe(false);
+			vi.advanceTimersByTime(200_000);
+		});
+
+		it.each([
+			{ how: "picked", set: () => session.pickThinkingLevel(AUTO_THINKING) },
+			{ how: "set through a role", set: () => session.restoreThinkingLevel(AUTO_THINKING) },
+		])("restarts the lifetime when a side turn follows auto $how again", ({ set }) => {
+			const running = session.thinkingLevel;
+			set();
+			expect(session.thinkingLevel).toBe(running);
+			expect(session.sessionManager.getBranch().at(-1)?.type).toBe("thinking_level_change");
+			const readAt = recordSideTurn(usage({ cacheRead: 50_000 }));
+			expectStatus(readAt + SHORT_TTL_MS - 1, { state: "warm", touchedAt: readAt });
+		});
+
+		it("keeps the lifetime when a side turn follows a pick of another level", () => {
+			const sentAt = Date.now() - 200_000;
+			session.pickThinkingLevel(ThinkingLevel.Low);
+			recordSideTurn(usage({ cacheRead: 50_000 }));
+			expectStatus(sentAt + SHORT_TTL_MS, expired(sentAt + SHORT_TTL_MS));
+		});
+	});
+
 	it.each<{ name: string; replyUsage?: Usage; fallback?: boolean; record: () => void }>([
 		{ name: "part of the entry", record: () => recordSideTurn(usage({ cacheRead: 45_000 })) },
 		{
@@ -236,8 +289,8 @@ describe("AgentSession prompt-cache status", () => {
 			},
 			{
 				name: "another thinking level",
-				before: () => session.setThinkingLevel(ThinkingLevel.Low),
-				after: () => session.setThinkingLevel(ThinkingLevel.High),
+				before: () => session.pickThinkingLevel(ThinkingLevel.Low),
+				after: () => session.pickThinkingLevel(ThinkingLevel.High),
 				expected: () => ({ state: "cold", reason: { kind: "thinking", from: "low", to: "high" } }),
 			},
 			toolChange({ strict: true }),

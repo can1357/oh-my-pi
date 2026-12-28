@@ -578,7 +578,7 @@ describe("model presets", () => {
 
 		const settings = Settings.isolated();
 		const session = createSession(settings);
-		const thinkingSpy = vi.spyOn(session, "setThinkingLevel");
+		const thinkingSpy = vi.spyOn(session, "restoreThinkingLevel");
 		const { result } = await applyPreset(settings, { modelRoles: { default: `${OPUS}:inherit` } }, session);
 		expect(result.kind).toBe("switched");
 		expect(thinkingSpy).not.toHaveBeenCalled();

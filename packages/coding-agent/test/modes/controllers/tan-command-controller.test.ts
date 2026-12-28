@@ -134,6 +134,8 @@ interface ContextOptions {
 	extensionPaths?: unknown;
 	messages?: AgentMessage[];
 	generateTitle?: (context: string) => Promise<string | null>;
+	thinkingLevel?: string;
+	requestedThinkingLevel?: string;
 }
 
 function createContext(overrides: ContextOptions = {}) {
@@ -158,7 +160,10 @@ function createContext(overrides: ContextOptions = {}) {
 		model: { provider: "anthropic", id: "claude-sonnet-4-5" },
 		asyncJobManager: { register },
 		sessionId: "parent-session",
-		configuredThinkingLevel: vi.fn(() => undefined),
+		// `chillax` caps the parent's running task; the clone's work is a task of its own.
+		configuredThinkingLevel: () => (overrides.thinkingLevel === undefined ? undefined : "low"),
+		selectedThinkingLevel: () => overrides.thinkingLevel,
+		requestedThinkingLevel: () => overrides.requestedThinkingLevel ?? "inherit",
 		systemPrompt: ["system prompt"],
 		getActiveToolNames: vi.fn(() => activeToolNames),
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
@@ -505,6 +510,14 @@ describe("TanCommandController", () => {
 		expect(opts?.parentTaskPrefix).not.toBe("FocusedParent");
 		expect(opts?.providerPromptCacheKey).toBe("grandparent-cache-key");
 		expect(opts?.providerSessionId).toMatch(/^parent-session:tan:/);
+	});
+
+	it("runs the clone at the parent's level but hands it the level asked for", async () => {
+		const tan = await dispatch("follow the tangent", {
+			context: { thinkingLevel: "high", requestedThinkingLevel: "max" },
+		});
+		await tan.run();
+		expect(tan.created()).toMatchObject({ thinkingLevel: "high", requestedThinkingLevel: "max" });
 	});
 
 	it("parks the finished tan in the registry so it stays visible in the Agent Hub", async () => {

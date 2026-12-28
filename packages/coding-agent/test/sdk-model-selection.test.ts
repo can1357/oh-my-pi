@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type Api, Effort, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -35,9 +36,10 @@ import {
 	type ExtensionFactory,
 	loadSessionExtensions,
 } from "@oh-my-pi/pi-coding-agent/sdk";
+import { RpcModelPicker } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
@@ -753,6 +755,411 @@ describe("createAgentSession deferred model pattern resolution", () => {
 			expect(modelFallbackMessage).toBeUndefined();
 		},
 	);
+
+	const OPUS = "anthropic/claude-opus-5-6";
+	const pick = (selector: string) => {
+		const slash = selector.indexOf("/");
+		return getBundledModel(selector.slice(0, slash), selector.slice(slash + 1)) as Model<Api>;
+	};
+
+	test.each([
+		{
+			name: "--thinking over the unavailable primary's suffix",
+			primary: `${MISSING}:low`,
+			chain: "openai/gpt-5.5",
+			thinkingLevel: Effort.High,
+			starts: Effort.High,
+			carries: Effort.High,
+		},
+		{
+			name: "the configured default over the fallback entry's suffix",
+			primary: MISSING,
+			chain: "openai/gpt-5.5:low",
+			starts: Effort.Low,
+			carries: Effort.High,
+		},
+		{
+			name: "the primary's suffix over the fallback entry's",
+			primary: `${MISSING}:xhigh`,
+			chain: "openai/gpt-5.5:low",
+			starts: Effort.Low,
+			carries: Effort.XHigh,
+		},
+		{
+			name: "the role's suffix over its fallback entry's for --model",
+			primary: `${MISSING}:xhigh`,
+			chain: "openai/gpt-5.5:low",
+			modelPattern: "default",
+			starts: Effort.Low,
+			carries: Effort.XHigh,
+		},
+		{
+			name: "the level of a list's first entry",
+			primary: `${MISSING}:xhigh,${MISSING}-too:low`,
+			chain: "openai/gpt-5.5:low",
+			starts: Effort.Low,
+			carries: Effort.XHigh,
+		},
+		{
+			name: "the configured default over the fallback model's own default",
+			primary: MISSING,
+			chain: "zai/glm-5.3:low",
+			starts: Effort.Low,
+			carries: Effort.High,
+		},
+	])("a model switch after a startup fallback carries $name", async options => {
+		const { primary, chain, thinkingLevel, modelPattern, starts, carries } = options;
+		const { session } = await start({
+			...authed(["openai", "anthropic", "zai"]),
+			settings: withRoles(
+				{ default: primary },
+				{ "retry.fallbackChains": { default: [chain] }, defaultThinkingLevel: Effort.High },
+			),
+			thinkingLevel,
+			modelPattern,
+		});
+		expect(modelKey(session.model)).toBe(chain.split(":")[0]);
+		expect(session.configuredThinkingLevel()).toBe(starts);
+
+		await session.setModelTemporary(pick(OPUS));
+		expect(session.configuredThinkingLevel()).toBe(carries);
+	});
+
+	test.each([
+		{ role: `${MISSING}:xhigh,${MISSING}-too:low`, key: `${MISSING}:xhigh` },
+		{ role: "@slow", key: "missing-provider/*" },
+	])("a startup fallback of default role $role walks its own chain, not the one keyed $key", async ({ role, key }) => {
+		const { session } = await start({
+			...authed(["openai", "anthropic"]),
+			settings: withRoles(
+				{ default: role, slow: `${MISSING}:xhigh` },
+				{ "retry.fallbackChains": { [key]: [OPUS], default: ["openai/gpt-5.5:low"] } },
+			),
+		});
+		expect([modelKey(session.model), session.configuredThinkingLevel(), session.requestedThinkingLevel()]).toEqual([
+			"openai/gpt-5.5",
+			Effort.Low,
+			Effort.XHigh,
+		]);
+	});
+
+	test.each([
+		{ entry: `${OPUS}:medium`, returns: Effort.Medium, carries: Effort.Medium },
+		// The level its model cannot run stays the request.
+		{ entry: "anthropic/claude-sonnet-4-6:max", returns: Effort.High, carries: Effort.XHigh },
+		// Without a level: the model's own default, as in a new session, or the configured `auto`.
+		{ entry: OPUS, returns: Effort.Medium, carries: Effort.Medium },
+		{ entry: OPUS, defaultLevel: "auto", returns: "auto", carries: "auto" },
+		// A level from the launch or picked on the fallback wins over the entry's.
+		{ entry: `${OPUS}:medium`, launch: Effort.High, starts: Effort.High, returns: Effort.High, carries: Effort.High },
+		{ entry: `${OPUS}:medium`, picked: Effort.High, returns: Effort.High, carries: Effort.High },
+		{ entry: OPUS, picked: Effort.High, returns: Effort.High, carries: Effort.High },
+		// Also when it is the level the session already runs at and asks for.
+		{ first: Effort.Low, entry: `${OPUS}:medium`, picked: Effort.Low, returns: Effort.Low, carries: Effort.Low },
+	])(
+		"returns from a startup fallback to listed entry $entry at $returns (launch $launch, picked $picked, default $defaultLevel)",
+		async row => {
+			const { first = Effort.XHigh, entry, defaultLevel = Effort.Low, launch, starts = Effort.Low } = row;
+			const { picked, returns, carries } = row;
+			const env = authed(["openai"]);
+			hideEnvAuth(env.authStorage);
+			const { session } = await start({
+				...env,
+				settings: withRoles(
+					{ default: `${MISSING}:${first},${entry}` },
+					{
+						"compaction.enabled": false,
+						"retry.fallbackChains": { default: ["openai/gpt-5.5:low"] },
+						defaultThinkingLevel: defaultLevel,
+					},
+				),
+				thinkingLevel: launch,
+			});
+			expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual(["openai/gpt-5.5", starts]);
+			if (picked) session.pickThinkingLevel(picked);
+
+			env.authStorage.keys.setRuntime("anthropic", "test-key");
+			session.agent.streamFn = createMockModel({ responses: [{ content: ["ok"] }] }).stream;
+			await session.prompt("Return");
+			await session.waitForIdle();
+			expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([entry.split(":")[0], returns]);
+
+			await session.setModelTemporary(pick("openai/gpt-5.5"));
+			expect(session.configuredThinkingLevel()).toBe(carries);
+		},
+	);
+
+	/** An environment signed in to openai only; `login` signs in to anthropic as another process would. */
+	async function sharedLogins() {
+		const dbPath = path.join(tempDir, "shared-auth.db");
+		const authStorage = await AuthStorage.create(dbPath);
+		authStoragesToClose.push(authStorage);
+		authStorage.keys.setRuntime("openai", "test-key");
+		hideEnvAuth(authStorage);
+		const login = async () => {
+			const other = await AuthStorage.create(dbPath);
+			try {
+				await other.credentials.set("anthropic", { type: "api_key", key: "test-key" });
+			} finally {
+				other.close();
+			}
+		};
+		return { env: { authStorage, modelRegistry: new ModelRegistry(authStorage, modelsPath()) }, login };
+	}
+
+	test("a return from a startup fallback keeps the role's level when another process signed in", async () => {
+		const { env, login } = await sharedLogins();
+		const { session } = await start({
+			...env,
+			settings: withRoles(
+				{ default: `${OPUS}:high` },
+				{ "compaction.enabled": false, "retry.fallbackChains": { default: ["openai/gpt-5.5:low"] } },
+			),
+		});
+		expect(modelKey(session.model)).toBe("openai/gpt-5.5");
+
+		await login();
+		session.agent.streamFn = createMockModel({ responses: [{ content: ["ok"] }] }).stream;
+		await session.prompt("Return");
+		await session.waitForIdle();
+		expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([OPUS, Effort.High]);
+	});
+
+	test.each([undefined, "default"])(
+		"a startup fallback reads the id of an unavailable model that ends in :max as no level (--model %s)",
+		async modelPattern => {
+			const env = authed(["openai", "anthropic"]);
+			hideEnvAuth(env.authStorage);
+			const literal = "nanogpt/nanogpt/coding-router:max";
+			const { session } = await start({
+				...env,
+				settings: withRoles(
+					{ default: literal },
+					{
+						"retry.fallbackChains": { default: ["openai/gpt-5.5:low"] },
+						defaultThinkingLevel: Effort.High,
+					},
+				),
+				modelPattern,
+			});
+			expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual(["openai/gpt-5.5", Effort.Low]);
+			await session.setModelTemporary(pick(OPUS));
+			expect(session.configuredThinkingLevel()).toBe(Effort.High);
+		},
+	);
+
+	test.each([undefined, "default"])(
+		"a model switch after a startup fallback carries the level of a role naming a bare id (--model %s)",
+		async modelPattern => {
+			const env = authed(["openai"]);
+			hideEnvAuth(env.authStorage);
+			const { session } = await start({
+				...env,
+				settings: withRoles(
+					{ default: "claude-opus-5-6:xhigh" },
+					{ "retry.fallbackChains": { default: ["openai/gpt-5.5:low"] } },
+				),
+				modelPattern,
+			});
+			expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual(["openai/gpt-5.5", Effort.Low]);
+
+			env.authStorage.keys.setRuntime("anthropic", "test-key");
+			await session.setModelTemporary(pick(OPUS));
+			expect(session.configuredThinkingLevel()).toBe(Effort.XHigh);
+		},
+	);
+
+	test.each([
+		{ role: "claude-opus-5-6:xhigh", chain: "openai/gpt-5.5", starts: Effort.XHigh, returns: Effort.XHigh },
+		{ role: "claude-opus-5-6:xhigh", chain: "openai/gpt-5.5:low", starts: Effort.Low, returns: Effort.XHigh },
+		// Without a role level, the fallback model's own default decides only what the fallback runs at.
+		{ role: "openai/gpt-5.5", chain: OPUS, starts: Effort.Medium, returns: Effort.XHigh },
+		{ role: OPUS, chain: "zai/glm-5.3", starts: Effort.Max, returns: Effort.Medium },
+		// The fallback cannot authenticate, so a subagent starts on its parent's model and level.
+		{
+			role: `${OPUS}:xhigh`,
+			chain: "openai/gpt-5.5",
+			parent: "anthropic/claude-sonnet-4-6:low",
+			starts: Effort.Low,
+			returns: Effort.XHigh,
+		},
+	])(
+		"returns from a startup usage fallback to $role at $returns (chain $chain, starts at $starts)",
+		async ({ role, chain, parent, starts, returns }) => {
+			const env = authed(["openai", "anthropic", "zai"]);
+			const primary = role.startsWith("openai/") ? "openai/gpt-5.5" : OPUS;
+			let state: UsageState = "depleted";
+			vi.spyOn(env.authStorage.health, "model").mockImplementation(async provider =>
+				usage(primary.startsWith(`${provider}/`) ? state : "healthy"),
+			);
+			if (parent) {
+				vi.spyOn(env.modelRegistry, "getApiKey").mockImplementation(async requested =>
+					requested.provider === "anthropic" ? "test-key" : undefined,
+				);
+			}
+			const { session } = await start({
+				...env,
+				settings: withRoles(
+					{ task: role },
+					{
+						"compaction.enabled": false,
+						"retry.usageAwareFallback": true,
+						"retry.fallbackChains": { task: [chain] },
+						defaultThinkingLevel: Effort.XHigh,
+					},
+				),
+				modelPattern: "task",
+				modelPatternParentFallback: parent,
+				hasUI: false,
+			});
+			expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([
+				(parent ?? chain).split(":")[0],
+				starts,
+			]);
+
+			state = "healthy";
+			session.agent.streamFn = createMockModel({ responses: [{ content: ["ok"] }] }).stream;
+			await session.prompt("Return");
+			await session.waitForIdle();
+			expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([primary, returns]);
+		},
+	);
+
+	test("a session given a running and a requested level runs at the first and carries the second", async () => {
+		const { session } = await start({
+			...authed(["anthropic"]),
+			settings: Settings.isolated(),
+			model: pick("anthropic/claude-sonnet-4-6"),
+			thinkingLevel: Effort.High,
+			requestedThinkingLevel: Effort.Max,
+		});
+		expect(session.configuredThinkingLevel()).toBe(Effort.High);
+
+		await session.setModelTemporary(pick(OPUS));
+		expect(session.configuredThinkingLevel()).toBe(Effort.Max);
+	});
+
+	test.each([
+		{ first: "anthropic/claude-sonnet-4-6", asked: Effort.XHigh, starts: Effort.High },
+		{ first: "openai/gpt-4o", asked: Effort.Max, starts: undefined },
+	])("a session started on $first at $asked carries $asked to the next model", async ({ first, asked, starts }) => {
+		const { session } = await start({
+			...authed(["openai", "anthropic"]),
+			settings: Settings.isolated(),
+			model: pick(first),
+			thinkingLevel: asked,
+		});
+		expect(session.configuredThinkingLevel()).toBe(starts);
+
+		await session.setModelTemporary(pick(OPUS));
+		expect(session.configuredThinkingLevel()).toBe(asked);
+	});
+
+	const ASTRA = "openai-codex/gpt-6.3-astra";
+
+	test("persistent effort from --thinking ends on a launch model without it, also after /new", async () => {
+		const flags = ["--model", "anthropic/claude-sonnet-4-6", "--thinking", "persistent"];
+		const { session } = await launch(flags, { modelRoleStorage: "session" });
+		session.modelRegistry.authStorage.keys.setRuntime("openai-codex", "test-key");
+		const ran = session.configuredThinkingLevel();
+		expect(ran).not.toBe(Effort.Persistent);
+		await session.setModelTemporary(pick(ASTRA));
+		expect(session.configuredThinkingLevel()).toBe(ran);
+
+		expect(await session.newSession()).toBe(true);
+		expect(modelKey(session.model)).toBe("anthropic/claude-sonnet-4-6");
+		await session.setModelTemporary(pick(ASTRA));
+		expect(session.configuredThinkingLevel()).toBe(ran);
+	});
+
+	test("persistent effort from a preset ends on a default model without it", async () => {
+		const { session } = await launch([], {
+			modelPreset: "deep",
+			modelPresets: { deep: { modelRoles: { default: HIGH_ONLY }, defaultThinkingLevel: "persistent" } },
+		});
+		session.modelRegistry.authStorage.keys.setRuntime("openai-codex", "test-key");
+		expect(modelKey(session.model)).toBe(HIGH_ONLY);
+		await session.setModelTemporary(pick(ASTRA));
+		expect(session.configuredThinkingLevel()).not.toBe(Effort.Persistent);
+	});
+
+	test.each(["startup", "switch"])("persistent effort ends when a %s resumes on a model without it", async via => {
+		const env = authed(["anthropic", "openai-codex"]);
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+		const options = { ...env, settings: Settings.isolated() };
+		await start({ ...options, sessionManager, model: pick(ASTRA), thinkingLevel: Effort.Persistent });
+		await sessionManager.ensureOnDisk();
+		await sessionManager.flush();
+		const file = sessionManager.getSessionFile()!;
+
+		const { session } = await start({
+			...options,
+			sessionManager:
+				via === "startup"
+					? await SessionManager.open(file, path.join(tempDir, "sessions"))
+					: SessionManager.create(tempDir, path.join(tempDir, "sessions")),
+			model: pick(HIGH_ONLY),
+		});
+		if (via === "switch") await session.switchSession(file, { keepModel: true });
+		expect(modelKey(session.model)).toBe(HIGH_ONLY);
+		await session.setModelTemporary(pick(ASTRA));
+		expect(session.configuredThinkingLevel()).not.toBe(Effort.Persistent);
+	});
+
+	test.each([
+		{ primary: ASTRA, ends: false },
+		{ primary: "anthropic/claude-sonnet-4-6", ends: true },
+	])("persistent effort from --thinking survives a startup fallback, ending on $primary: $ends", async row => {
+		const { primary, ends } = row;
+		const env = authed(["openai"]);
+		hideEnvAuth(env.authStorage);
+		const { session } = await start({
+			...env,
+			settings: withRoles(
+				{ default: primary },
+				{ "compaction.enabled": false, "retry.fallbackChains": { default: ["openai/gpt-5.5"] } },
+			),
+			thinkingLevel: Effort.Persistent,
+		});
+		expect(modelKey(session.model)).toBe("openai/gpt-5.5");
+
+		env.authStorage.keys.setRuntime("anthropic", "test-key");
+		env.authStorage.keys.setRuntime("openai-codex", "test-key");
+		session.agent.streamFn = createMockModel({ responses: [{ content: ["ok"] }] }).stream;
+		await session.prompt("Return");
+		await session.waitForIdle();
+		expect(modelKey(session.model)).toBe(primary);
+
+		await session.setModelTemporary(pick(ASTRA));
+		expect(session.configuredThinkingLevel() === Effort.Persistent).toBe(!ends);
+	});
+
+	test.each([
+		{ first: OPUS, detour: "anthropic/claude-sonnet-4-6", resumed: Effort.High },
+		// Startup itself lands on the shorter ladder.
+		{ first: "anthropic/claude-sonnet-4-6", detour: undefined, resumed: Effort.High },
+	])("a session from $first resumed after $detour carries the level asked for", async ({ first, detour, resumed }) => {
+		const env = authed(["anthropic"]);
+		const sessionManager = SessionManager.create(tempDir, path.join(tempDir, "sessions"));
+		const { session } = await start({
+			...env,
+			settings: Settings.isolated(),
+			sessionManager,
+			model: pick(first),
+			thinkingLevel: Effort.Max,
+		});
+		if (detour) await session.setModelTemporary(pick(detour));
+		await sessionManager.ensureOnDisk();
+		await sessionManager.flush();
+
+		const reopened = await SessionManager.open(sessionManager.getSessionFile()!, path.join(tempDir, "sessions"));
+		const { session: next } = await start({ ...env, settings: Settings.isolated(), sessionManager: reopened });
+		expect(modelKey(next.model)).toBe("anthropic/claude-sonnet-4-6");
+		expect(next.configuredThinkingLevel()).toBe(resumed);
+
+		await next.setModelTemporary(pick(OPUS));
+		expect(next.configuredThinkingLevel()).toBe(Effort.Max);
+	});
 
 	test("uses a default fallback whose provider authenticates only through a cross-provider env alias", async () => {
 		const fallback = `xai-oauth/${DEFAULT_MODEL_PER_PROVIDER["xai-oauth"]}`;
@@ -1615,9 +2022,10 @@ describe("createAgentSession deferred model pattern resolution", () => {
 	);
 
 	test.each([
-		{ flags: ["--model", `${SONNET}:low`], thinking: Effort.Low },
+		{ flags: ["--model", `${SONNET}:low`], model: SONNET, thinking: Effort.Low },
 		// No default role: like startup, a fresh transcript takes the scope's first entry at its own level.
-		{ flags: ["--models", `${SONNET}:low,openai/gpt-4o-mini`], thinking: Effort.Low },
+		{ flags: ["--models", `${SONNET}:low,openai/gpt-4o-mini`], model: SONNET, thinking: Effort.Low },
+		{ flags: ["--models", `${OPUS},openai/gpt-4o-mini`], model: OPUS, thinking: Effort.Medium },
 	])("with session storage, /new after a preset switch starts on the launch selection again: $flags", async row => {
 		const env = authed(["openai", "anthropic"]);
 		const settings = Settings.isolated({
@@ -1628,12 +2036,113 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
 		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
 		const { session } = await start({ ...env, settings }, cli);
-		expect(modelKey(session.model)).toBe(SONNET);
+		expect(modelKey(session.model)).toBe(row.model);
 
 		expect((await applyModelPreset(settings, session, "next")).kind).toBe("switched");
 		expect(modelKey(session.model)).toBe("openai/gpt-4o-mini");
 		expect(await session.newSession()).toBe(true);
-		expect(modelKey(session.model)).toBe(SONNET);
+		expect(modelKey(session.model)).toBe(row.model);
 		expect(session.thinkingLevel).toBe(row.thinking);
+	});
+
+	test.each([
+		{ entry: "anthropic/claude-sonnet-4-6", there: Effort.High, back: Effort.Max },
+		{ entry: "anthropic/claude-sonnet-4-6:low", there: Effort.Low, back: Effort.Max },
+	])("cycling scoped models through $entry runs it at $there and the next one at $back", async row => {
+		const env = authed(["anthropic"]);
+		const settings = Settings.isolated({ enabledModels: [OPUS, row.entry], defaultThinkingLevel: Effort.High });
+		const parsed = parseArgs([]);
+		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
+		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
+		const { session } = await start({ ...env, settings }, cli);
+		expect(modelKey(session.model)).toBe(OPUS);
+		session.pickThinkingLevel(Effort.Max);
+
+		await session.cycleModel();
+		expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([
+			"anthropic/claude-sonnet-4-6",
+			row.there,
+		]);
+		await session.cycleModel();
+		expect([modelKey(session.model), session.configuredThinkingLevel()]).toEqual([OPUS, row.back]);
+	});
+
+	const HIGH_ONLY = "anthropic/claude-sonnet-4-6";
+	const levels = (session: AgentSession) => [modelKey(session.model), session.configuredThinkingLevel()];
+
+	/** A session started as the CLI starts one with `flags`. */
+	async function launch(flags: string[], values: Record<string, unknown> = {}, roles: Record<string, string> = {}) {
+		const env = authed(["anthropic", "openai"]);
+		const settings = withRoles(roles, values);
+		const parsed = parseArgs(flags);
+		const scopedModels = await resolveScopedModels(parsed, env.modelRegistry, settings);
+		const cli = await cliOptions(parsed, env.modelRegistry, settings, scopedModels);
+		return { settings, ...(await start({ ...env, settings }, cli)) };
+	}
+
+	test.each<{ name: string; flags: string[]; roles: Record<string, string> }>([
+		{ name: "the default role", flags: [], roles: { default: `${HIGH_ONLY}:max` } },
+		{ name: "a scoped default role", flags: ["--models", HIGH_ONLY], roles: { default: `${HIGH_ONLY}:max` } },
+		{ name: "a --models entry", flags: ["--models", `${HIGH_ONLY}:max`], roles: {} },
+		{ name: "a --model role", flags: ["--model", "@slow"], roles: { slow: `${HIGH_ONLY}:max` } },
+	])("a level named by $name at startup reaches the next model as written", async ({ flags, roles }) => {
+		const { session } = await launch(flags, {}, roles);
+		expect(levels(session)).toEqual([HIGH_ONLY, Effort.High]);
+
+		await session.setModelTemporary(pick(OPUS));
+		expect(session.configuredThinkingLevel()).toBe(Effort.Max);
+	});
+
+	test("a level named by the default role reaches the next model as written after /new", async () => {
+		const { session } = await launch([], { modelRoleStorage: "session" }, { default: `${HIGH_ONLY}:max` });
+		expect(await session.newSession()).toBe(true);
+		expect(levels(session)).toEqual([HIGH_ONLY, Effort.High]);
+
+		await session.setModelTemporary(pick(OPUS));
+		expect(session.configuredThinkingLevel()).toBe(Effort.Max);
+	});
+
+	test("a role's own level does not replace the request for a bare role", async () => {
+		const { session } = await launch([], {}, { default: OPUS, smol: `${HIGH_ONLY}:low` });
+		session.pickThinkingLevel(Effort.XHigh);
+		await session.cycleRoleModels(["default", "smol"]);
+		expect(levels(session)).toEqual([HIGH_ONLY, Effort.Low]);
+		await session.cycleRoleModels(["default", "smol"]);
+		expect(levels(session)).toEqual([OPUS, Effort.XHigh]);
+	});
+
+	test("Ctrl+P through --models opus,sonnet:low,gpt-5.5 keeps xhigh for both bare entries", async () => {
+		const { session } = await launch(["--models", "opus,sonnet:low,gpt-5.5"]);
+		session.pickThinkingLevel(Effort.XHigh);
+		const opus = modelKey(session.model);
+		expect(opus).toContain("opus");
+		expect(session.configuredThinkingLevel()).toBe(Effort.XHigh);
+		await session.cycleModel();
+		expect(modelKey(session.model)).toContain("sonnet");
+		expect(session.configuredThinkingLevel()).toBe(Effort.Low);
+		await session.cycleModel();
+		expect(levels(session)).toEqual(["openai/gpt-5.5", Effort.XHigh]);
+		await session.cycleModel();
+		expect(levels(session)).toEqual([opus, Effort.XHigh]);
+	});
+
+	test("the RPC picker lists a quick role at its level as written", async () => {
+		const { session } = await launch([], {}, { default: OPUS, smol: `${HIGH_ONLY}:max` });
+		expect(new RpcModelPicker(session).query("@smol", 5).rows).toMatchObject([
+			{ role: "smol", thinkingLevel: "max" },
+		]);
+	});
+
+	test("a level named by a preset's default role reaches the next model as written", async () => {
+		const { session, settings } = await launch(
+			[],
+			{ modelPresets: { next: { modelRoles: { default: `${HIGH_ONLY}:max` } } } },
+			{ default: `${OPUS}:low` },
+		);
+		expect((await applyModelPreset(settings, session, "next")).kind).toBe("switched");
+		expect(levels(session)).toEqual([HIGH_ONLY, Effort.High]);
+
+		await session.setModelTemporary(pick(OPUS));
+		expect(session.configuredThinkingLevel()).toBe(Effort.Max);
 	});
 });

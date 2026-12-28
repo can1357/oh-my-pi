@@ -44,9 +44,10 @@ function harness(
 			agent: { setThinkingLevel: () => {}, setDisableReasoning: () => {} },
 			model: () => model,
 			promptGeneration: () => 0,
-			sessionManager: { appendThinkingLevelChange: () => Promise.resolve() },
+			sessionManager: { appendThinkingLevelChange: () => Promise.resolve(), getBranchView: () => [] },
 			notePromptShapeChanging: () => {},
 			clearActiveRetryFallback: () => {},
+			notePickedThinkingLevel: () => {},
 			emit: () => {},
 		} as unknown as ModelControlsHost,
 		{ thinkingLevelCeiling: options.ceiling },
@@ -54,7 +55,7 @@ function harness(
 	const session = {
 		model,
 		configuredThinkingLevel: () => configured,
-		setThinkingLevel: (level: ConfiguredThinkingLevel | undefined) => {
+		pickThinkingLevel: (level: ConfiguredThinkingLevel | undefined) => {
 			configured = level;
 		},
 		getAvailableThinkingLevels: () => controls.getAvailableThinkingLevels(),
