@@ -2212,8 +2212,8 @@ async fn read_output_bytes(
 	#[cfg(unix)]
 	let mut drain = None;
 	let mut complete = true;
+	let mut buf = vec![0u8; BUF];
 	loop {
-		let mut buf = vec![0u8; BUF];
 		#[cfg(unix)]
 		let n = match next_read(&reader, &mut buf, &cancel_token, &mut drain).await {
 			Ok(Some(n)) => n,
@@ -2235,12 +2235,18 @@ async fn read_output_bytes(
 			}
 		};
 		let _ = activity.try_send(());
-		buf.truncate(n);
+		let Some(tx) = sink.as_ref() else {
+			continue;
+		};
+		let chunk = if n <= 8192 {
+			Bytes::copy_from_slice(&buf[..n])
+		} else {
+			buf.truncate(n);
+			Bytes::from(std::mem::replace(&mut buf, vec![0u8; BUF]))
+		};
 		// Awaited, as in `emit_chunk`: a full bounded sink parks this task, which
 		// the post-exit wait can abort, not the runtime thread under it.
-		if let Some(tx) = sink.as_ref()
-			&& tx.send_async(Bytes::from(buf)).await.is_err()
-		{
+		if tx.send_async(chunk).await.is_err() {
 			// Keep draining so a disconnected consumer cannot change the writer's
 			// exit status.
 			sink = None;
