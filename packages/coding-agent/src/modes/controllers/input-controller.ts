@@ -83,7 +83,7 @@ import { loadImageInput } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
 import { type ImageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
-import { holdAcceptedRun, resendProgramStatus } from "../../utils/run-status";
+import { prepareCommandReport, resendProgramStatus } from "../../utils/run-status";
 import { resendProgramResume } from "../../utils/program-resume";
 import { truncateToWidth } from "../../utils/text-width";
 import { commandUsage, hintUsage } from "../../utils/usage-counter";
@@ -1920,6 +1920,7 @@ export class InputController {
 			if (text) {
 				this.#recordSlashCommandUsage(text);
 				const input = { richText, images: inputImages, imageLinks: inputImageLinks };
+				const reportCommand = prepareCommandReport();
 				let slashResult: string | boolean;
 				try {
 					slashResult = await executeBuiltinSlashCommand(text, { ctx: this.ctx, input, draftDetached });
@@ -1937,9 +1938,9 @@ export class InputController {
 				// slash command so Up Arrow recalls "/loop 10 fix bug", not "fix bug".
 				const remaining = this.#settleSlashCommand(text, slashResult, richText);
 				if (remaining === undefined) {
-					// A command run here starts no turn. Report one anyway: a program that sent it, such as
-					// Tern's `agents ask`, shows the session as working until it sees the prompt taken up.
-					holdAcceptedRun()();
+					// A command run here starts no turn, so report it: a program that sent it, such as Tern's
+					// `agents ask`, waits to see it taken up. A turn it queued, as `/retry` does, reports itself.
+					if (!this.ctx.session.hasPostPromptWork) reportCommand();
 					return;
 				}
 				if (remaining !== text) {

@@ -281,6 +281,22 @@ export function holdAcceptedRun(): () => void {
 }
 
 /**
+ * Cover a command the UI runs itself, which starts no turn to report. A program
+ * that sent one, such as Tern's `agents ask`, waits to see it taken up, so the
+ * returned function reports `working` and then the status as it was, keeping an
+ * unread `done` or `error`. It reports nothing if the run reported anything since
+ * this call.
+ */
+export function prepareCommandReport(): () => void {
+	const before = runtime.status;
+	return () => {
+		if (runtime.status !== before || before.state === "working") return;
+		setRunStatus({ state: "working" });
+		setRunStatus(before);
+	};
+}
+
+/**
  * Show the run as `blocked` while a dialog waits on the user, whatever the event
  * flow reports meanwhile: a run that ends under an open dialog still waits on
  * the user. The returned release drops the hold, and the surfaces show the next
