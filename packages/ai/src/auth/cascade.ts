@@ -10,7 +10,7 @@ import {
 import { getEnvApiKey, getEnvApiKeyName } from "../env-api-key";
 import * as AIError from "../error";
 import { getProviderDefinition } from "../registry";
-import { assertProviderEnabled, providerPauseReason } from "../registry/oauth";
+import { assertProviderEnabled, formatStructuredOAuthApiKey, providerPauseReason } from "../registry/oauth";
 import { AUTHENTICATED_SENTINEL, type ProviderDefinition } from "../registry/types";
 import type { SessionAffinity, SessionCredential } from "./affinity";
 import { type CredentialBlocks, providerTypeKey, serviceTierBlockScope } from "./blocks";
@@ -331,6 +331,9 @@ export class KeyCascade implements KeysApi {
 				});
 			}
 			if (getApiKey) return this.#encodeOAuthKey(getApiKey, oauthSelection.credential);
+			if (provider === "antigravity-cli") {
+				return formatStructuredOAuthApiKey(oauthSelection.credential);
+			}
 			return oauthSelection.credential.access;
 		}
 

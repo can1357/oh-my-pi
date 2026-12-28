@@ -33,6 +33,16 @@ export async function resolveAgyBinary(fetchImpl: FetchImpl = fetch): Promise<st
 	return ensureAgyInstalled(path.join(getAntigravityCliDir(), "bin"), fetchImpl);
 }
 
+/** Returns `PI_AGY_PATH` or an already-installed managed `agy` binary without downloading. */
+export async function resolveInstalledAgyBinary(): Promise<string | undefined> {
+	const override = $env.PI_AGY_PATH;
+	if (override) return override;
+	const directory = path.join(getAntigravityCliDir(), "bin");
+	const record = await readRecord(directory);
+	const installed = record ? releasePath(directory, record.version) : undefined;
+	return installed && (await Bun.file(installed).exists()) ? installed : undefined;
+}
+
 /** Installs a verified release into `directory`; versioned paths keep running processes valid during updates. */
 export async function ensureAgyInstalled(directory: string, fetchImpl: FetchImpl = fetch): Promise<string> {
 	const record = await readRecord(directory);

@@ -67,6 +67,9 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// A Nexus key's roster is the models its plan includes (Pro/Team vs Ultra/Enterprise),
 	// and discovery is authoritative.
 	"fireworks-nexus": true,
+	// `agy acp` advertises each signed-in account's selectable roster, and
+	// discovery is authoritative.
+	"antigravity-cli": true,
 };
 
 function stencilCacheScope(baseUrl: string, apiKey: string | undefined): string {
@@ -166,6 +169,22 @@ function jwtCredentialSubject(apiKey: string): string | undefined {
 	}
 }
 
+/** Stable account scope for Antigravity CLI's structured OAuth envelope, matching `agyCredentialKey`. */
+function antigravityCliCacheScope(apiKey: string): string {
+	try {
+		const parsed: unknown = JSON.parse(apiKey);
+		if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+			const email = Reflect.get(parsed, "email");
+			if (typeof email === "string" && email.trim().length > 0) return `email:${email.trim().toLowerCase()}`;
+			const accountId = Reflect.get(parsed, "accountId");
+			if (typeof accountId === "string" && accountId.trim().length > 0) return `sub:${accountId}`;
+		}
+	} catch {
+		// Fall through to raw-key isolation below.
+	}
+	return `invalid:${apiKey}`;
+}
+
 /** Resolve the cache namespace used by a provider's model-manager options without constructing those options. */
 export function resolveModelCacheProviderId(providerId: string, options: ModelCacheProviderIdOptions = {}): string {
 	switch (providerId) {
@@ -197,6 +216,10 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 				scope = `invalid:${options.apiKey}`;
 			}
 			return `kiro:models-v2:${Bun.hash(scope).toString(36)}`;
+		}
+		case "antigravity-cli": {
+			if (!options.apiKey) return providerId;
+			return `antigravity-cli:models-v1:${Bun.hash(antigravityCliCacheScope(options.apiKey)).toString(36)}`;
 		}
 		case "ollama":
 			return resolveOllamaModelCacheProviderId(providerId, options.baseUrl);

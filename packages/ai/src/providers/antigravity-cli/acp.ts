@@ -2,10 +2,25 @@
  * The `agy acp` subprocess and agy's notice grammar, shared by the chat host
  * ({@link ./host}) and Antigravity image generation (`images/antigravity-cli`).
  */
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { ClientSideConnection, ndJsonStream, RequestError, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
+import { logger } from "@oh-my-pi/pi-utils";
+import {
+	ClientSideConnection,
+	ndJsonStream,
+	RequestError,
+	type SessionConfigOption,
+	type SessionNotification,
+} from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
-import { agyCredentialEnv } from "./credentials";
+import agentDefinition from "./agent.md" with { type: "text" };
+import { agyGeminiDir, resolveInstalledAgyBinary } from "./binary";
+import { deleteConversation } from "./conversation-store";
+import { agyCredentialEnv, agyCredentialKey, stageAgyCredentials } from "./credentials";
+
+/** Agent definition name shared by chat and account model discovery. */
+export const AGY_BRIDGE_AGENT = "bridge";
 
 /** agy ≥1.5.14 retries silently and ends a turn whose retries all failed with one "⚠ <error>" line. */
 export const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
@@ -115,4 +130,62 @@ export async function writeAgentDefinition(geminiDir: string, name: string, defi
 	const file = Bun.file(path.join(geminiDir, "config", "agents", `${name}.md`));
 	if ((await file.exists()) && (await file.text()) === definition) return;
 	await Bun.write(file, definition);
+}
+
+/** Extract the advertised `model` select option values, or `undefined` when no model roster was reported. */
+export function modelValues(options: SessionConfigOption[] | null | undefined): string[] | undefined {
+	const option = options?.find(candidate => candidate.id === "model");
+	return option?.type === "select" ? option.options.map(choice => choice.value) : undefined;
+}
+
+/**
+ * Query an account's advertised ACP `model` option values via a one-shot `agy acp` session.
+ * Returns `undefined` when no `agy` binary is installed or when `session/new` omits the `model`
+ * select option, distinguishing an unknown roster from an explicit empty one (`[]`).
+ */
+export async function listAntigravityCliModels(apiKey: string, signal?: AbortSignal): Promise<string[] | undefined> {
+	signal?.throwIfAborted();
+	const binary = await resolveInstalledAgyBinary();
+	if (!binary) return undefined;
+	signal?.throwIfAborted();
+	const geminiDir = path.join(agyGeminiDir(), agyCredentialKey(apiKey));
+	await stageAgyCredentials(apiKey, geminiDir);
+	await writeAgentDefinition(geminiDir, AGY_BRIDGE_AGENT, agentDefinition);
+	signal?.throwIfAborted();
+	const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-agy-models-"));
+	const agy = spawnAgyAcp({
+		binary,
+		agent: AGY_BRIDGE_AGENT,
+		geminiDir,
+		cwd: workDir,
+		onUpdate: () => undefined,
+	});
+	const abort = () => agy.close();
+	signal?.addEventListener("abort", abort, { once: true });
+	let conversationId: string | undefined;
+	try {
+		await agy.connection.initialize({
+			protocolVersion: 1,
+			clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+			clientInfo: { name: AGY_BRIDGE_AGENT, title: "Host model discovery", version: "1" },
+		});
+		const session = await agy.connection.newSession({ cwd: workDir, mcpServers: [] });
+		conversationId = session.sessionId;
+		return modelValues(session.configOptions);
+	} catch (error) {
+		signal?.throwIfAborted();
+		throw mapAgyError(error);
+	} finally {
+		signal?.removeEventListener("abort", abort);
+		agy.close();
+		await agy.exited.catch(() => undefined);
+		await Promise.all([
+			fs.rm(workDir, { recursive: true, force: true }),
+			conversationId
+				? deleteConversation(geminiDir, conversationId).catch(error =>
+						logger.debug("Antigravity CLI discovery cleanup failed", { error: String(error) }),
+					)
+				: undefined,
+		]);
+	}
 }

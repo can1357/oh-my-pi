@@ -2,6 +2,7 @@ import { logger, once } from "@oh-my-pi/pi-utils";
 import { buildModel } from "../build";
 import { apiRouteFor } from "../compat/behavior";
 import { providerEntry, seedModels } from "../compat/providers";
+import { collapseVariantId } from "../compat/taxonomy";
 import { type CodexModelDiscoveryResult, fetchCodexModels } from "../discovery/codex";
 import type { DevinModelDiscoveryOptions } from "../discovery/devin";
 import { fetchKiroModels } from "../discovery/kiro";
@@ -11,10 +12,11 @@ import { normalizeSubqBaseUrl, subqSystemOneBaseUrl } from "../wire/subq";
 import { decodeKiroCredential } from "../wire/kiro";
 import { fetchTypeSafeModels, TYPESAFE_DEFAULT_BASE_URL } from "../discovery/typesafe";
 import { buildGitLabDuoWorkflowFallbackModel, fetchGitLabDuoWorkflowModels } from "../discovery/gitlab-duo-workflow";
+import type { Effort } from "../effort";
 import type { ModelManagerOptions } from "../model-manager";
 import type { ModelManagerConfig } from "./descriptor-types";
-import { getBundledModel } from "../models";
-import type { Api, FetchImpl, Model, ModelSpec } from "../types";
+import { getBundledModel, getBundledModels } from "../models";
+import { type Api, type FetchImpl, type Model, modelKind, type ModelSpec } from "../types";
 import { DEVIN_DEFAULT_BASE_URL } from "../wire/devin";
 import { unionAccountCatalogs } from "./account-access";
 import { toModelSpec } from "./bundled-references";
@@ -549,6 +551,168 @@ export function kiroModelManagerOptions(config: KiroModelManagerConfig = {}): Mo
 				}
 			: apiKey
 				? { fetchDynamicModels: async () => discover(apiKey) }
+				: undefined),
+	};
+}
+
+// ---------------------------------------------------------------------------
+// Antigravity CLI
+// ---------------------------------------------------------------------------
+
+export interface AntigravityCliDiscoveryAccount {
+	apiKey: string;
+	accountKey?: string;
+}
+
+export interface AntigravityCliModelManagerConfig {
+	apiKey?: string;
+	resolveAccounts?: () => Promise<readonly AntigravityCliDiscoveryAccount[] | null>;
+	/** Return the advertised ACP `model` option values, or `undefined` when no roster was reported. */
+	listModels?: (apiKey: string, signal?: AbortSignal) => Promise<readonly string[] | undefined>;
+}
+
+/**
+ * Map `agy acp`'s advertised `model` config option values to bundled chat model specs.
+ *
+ * Exact catalog ids match before effort-suffix collapse so ids whose suffix is
+ * part of the model name (`gpt-oss-120b-medium`) stay intact. Non-catalog entries
+ * such as `gemini-4-carbon-disabled` and orchestrators are ignored. When a model
+ * is advertised only through effort-suffixed ids, its thinking ladder is narrowed
+ * to those advertised efforts.
+ */
+export function mapAntigravityCliRoster(advertised: readonly string[]): ModelSpec<"antigravity-acp">[] {
+	const bundled = getBundledModels("antigravity-cli").filter(
+		model => model.api === "antigravity-acp",
+	) as Model<"antigravity-acp">[];
+	const bundledChat = bundled.filter(model => modelKind(model) === "chat");
+	const bundledNonChat = bundled.filter(model => modelKind(model) !== "chat");
+	const byId = new Map<string, Model<"antigravity-acp">>(bundledChat.map(model => [model.id, model]));
+	const bareIds = new Set<string>();
+	const advertisedEfforts = new Map<string, Set<Effort>>();
+
+	for (const value of advertised) {
+		if (byId.has(value)) {
+			bareIds.add(value);
+			continue;
+		}
+		const collapsed = collapseVariantId("antigravity-cli", value);
+		if (collapsed.effort !== undefined && collapsed.effort !== "off" && byId.has(collapsed.logicalId)) {
+			let efforts = advertisedEfforts.get(collapsed.logicalId);
+			if (!efforts) {
+				efforts = new Set();
+				advertisedEfforts.set(collapsed.logicalId, efforts);
+			}
+			efforts.add(collapsed.effort);
+		}
+	}
+
+	const specs: ModelSpec<"antigravity-acp">[] = [];
+	for (const model of bundledChat) {
+		const isBare = bareIds.has(model.id);
+		const efforts = advertisedEfforts.get(model.id);
+		if (!isBare && !efforts) continue;
+		const spec = toModelSpec(model);
+		if (!isBare && efforts && spec.thinking) {
+			const narrowed = spec.thinking.efforts.filter(effort => efforts.has(effort));
+			if (narrowed.length > 0) {
+				spec.thinking = {
+					...spec.thinking,
+					efforts: narrowed,
+					defaultLevel:
+						spec.thinking.defaultLevel && narrowed.includes(spec.thinking.defaultLevel)
+							? spec.thinking.defaultLevel
+							: narrowed[0],
+				};
+			}
+		}
+		specs.push(spec);
+	}
+	// Keep non-chat rows (e.g. image generation) in the resolved catalog so a
+	// checked empty chat roster stays non-empty and is cached as authoritative
+	// instead of reverting to bundled chat models on the next lookup.
+	for (const model of bundledNonChat) specs.push(toModelSpec(model));
+	return specs;
+}
+
+/**
+ * Union per-account Antigravity CLI catalogs, preserving `accountAccess` tags
+ * and combining effort ladders when accounts expose different effort variants
+ * of the same model.
+ */
+function unionAntigravityCliCatalogs(
+	catalogs: readonly (readonly ModelSpec<"antigravity-acp">[])[],
+): ModelSpec<"antigravity-acp">[] {
+	const merged = unionAccountCatalogs(catalogs);
+	if (catalogs.length <= 1) return merged;
+	const bundledById = new Map(getBundledModels("antigravity-cli").map(model => [model.id, model]));
+	const effortsById = new Map<string, Set<Effort>>();
+	for (const catalog of catalogs) {
+		for (const model of catalog) {
+			if (!model.thinking?.efforts.length) continue;
+			let efforts = effortsById.get(model.id);
+			if (!efforts) {
+				efforts = new Set();
+				effortsById.set(model.id, efforts);
+			}
+			for (const effort of model.thinking.efforts) efforts.add(effort);
+		}
+	}
+	return merged.map(model => {
+		const efforts = effortsById.get(model.id);
+		if (!model.thinking || !efforts || efforts.size === model.thinking.efforts.length) return model;
+		const bundled = bundledById.get(model.id)?.thinking;
+		const ordered = bundled
+			? [
+					...bundled.efforts.filter(effort => efforts.has(effort)),
+					...[...efforts].filter(effort => !bundled.efforts.includes(effort)),
+				]
+			: [...efforts];
+		const defaultLevel =
+			bundled?.defaultLevel && ordered.includes(bundled.defaultLevel) ? bundled.defaultLevel : ordered[0];
+		return { ...model, thinking: { ...model.thinking, efforts: ordered, defaultLevel } };
+	});
+}
+
+export function antigravityCliModelManagerOptions(
+	config: AntigravityCliModelManagerConfig = {},
+): ModelManagerOptions<"antigravity-acp"> {
+	const { apiKey, resolveAccounts, listModels } = config;
+	const discover = async (key: string, signal?: AbortSignal) => {
+		if (!listModels) return null;
+		const advertised = await listModels(key, signal);
+		return advertised === undefined ? null : mapAntigravityCliRoster(advertised);
+	};
+	return {
+		providerId: "antigravity-cli",
+		cacheProviderId: resolveModelCacheProviderId("antigravity-cli", { apiKey }),
+		dynamicModelsAuthoritative: true,
+		...(resolveAccounts && listModels
+			? {
+					fetchDynamicModels: async signal => {
+						if (signal?.aborted) return null;
+						const accounts = await resolveAccounts();
+						if (!accounts || accounts.length === 0 || signal?.aborted) return null;
+						const rosters = await Promise.all(accounts.map(account => discover(account.apiKey, signal)));
+						const tagAccess = accounts.every(account => account.accountKey !== undefined);
+						const catalogs: ModelSpec<"antigravity-acp">[][] = [];
+						for (const [i, models] of rosters.entries()) {
+							if (!models) return null;
+							const accountKey = accounts[i].accountKey;
+							catalogs.push(
+								tagAccess && accountKey !== undefined
+									? models.map(model =>
+											modelKind(model) === "chat"
+												? { ...model, accountAccess: { [accountKey]: {} } }
+												: model,
+										)
+									: models,
+							);
+						}
+						return unionAntigravityCliCatalogs(catalogs);
+					},
+				}
+			: apiKey && listModels
+				? { fetchDynamicModels: signal => discover(apiKey, signal) }
 				: undefined),
 	};
 }
