@@ -17,7 +17,7 @@
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
 - Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
 - `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
-- Cross-instance messaging no longer starts a background daemon when only one omp instance is open.
+- Cross-instance messaging no longer starts a background daemon when only one omp instance is open ([#24822](https://github.com/can1357/oh-my-pi/pull/24822) by [@wraithen0](https://github.com/wraithen0)).
 - `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
 
 ### Fixed
