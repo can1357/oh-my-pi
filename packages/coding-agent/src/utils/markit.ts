@@ -20,6 +20,17 @@ import {
  * binary-file handling.
  */
 export const CONVERTIBLE_EXTENSIONS: ReadonlySet<string> = new Set([".pdf", ".docx", ".pptx", ".xlsx", ".epub"]);
+/**
+ * Whether a file/payload header starts with the PDF magic marker. The version
+ * digit keeps a text file that merely starts with the marker on the plain-text
+ * path; every real PDF header is `%PDF-<digit>.<digit>`. Shared by the local
+ * read path and the fetch path so the strictness cannot drift between them.
+ */
+export function isPdfHeader(header: Uint8Array): boolean {
+	return /^%PDF-\d/.test(
+		Buffer.from(header.buffer, header.byteOffset, Math.min(header.byteLength, 8)).toString("latin1"),
+	);
+}
 
 export interface MarkitConversionResult {
 	content: string;

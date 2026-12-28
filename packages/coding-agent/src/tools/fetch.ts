@@ -29,7 +29,7 @@ import { resolveGitlabApiToken } from "../utils/gitlab";
 import { redactUrlForLog } from "../utils/redact-url";
 import { isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
-import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
+import { CONVERTIBLE_EXTENSIONS, isPdfHeader } from "../utils/markit";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
 import { type ReadOutput, readUrl } from "../web/read";
@@ -226,9 +226,7 @@ function markitExtension(mime: string, extensionHint: string, bytes: Uint8Array)
 	const byMime = CONVERTIBLE_MIME_EXTENSIONS.get(mime);
 	if (byMime) return byMime;
 	// `%PDF-`: a PDF served as octet-stream from an extensionless URL.
-	return Buffer.from(bytes.buffer, bytes.byteOffset, Math.min(bytes.byteLength, 5)).toString("latin1") === "%PDF-"
-		? ".pdf"
-		: undefined;
+	return isPdfHeader(bytes) ? ".pdf" : undefined;
 }
 
 function resolveImageMimeType(mime: string, extensionHint: string): string | null {

@@ -15,6 +15,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { postProcessToolResult, wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool, SNAPSHOT_MAX_BYTES } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { splitPdfPageReadPath } from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
 import * as pdfRead from "@oh-my-pi/pi-coding-agent/tools/read-pdf";
 import { ternShowsMedia } from "@oh-my-pi/pi-coding-agent/tools/tern-media";
 import { ToolAbortError, ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
@@ -440,18 +441,44 @@ it("renders framed read results inside the standard tool container", () => {
 	expect(lines.findIndex((line, index) => index > top && line.includes("╰"))).toBeGreaterThan(top);
 });
 describe("extensionless PDF routing", () => {
+	const SENTINEL = "Local PDF text sentinel";
+
+	/** A minimal one-page PDF whose extracted text contains {@link SENTINEL}. */
+	function textPdf(): Uint8Array {
+		const stream = `BT /F1 12 Tf 72 720 Td (${SENTINEL}) Tj ET`;
+		const objects = [
+			"<< /Type /Catalog /Pages 2 0 R >>",
+			"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+			"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+			`<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`,
+			"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>",
+		];
+		// The binary comment marker keeps this from parsing as plain UTF-8 text.
+		let document = "%PDF-1.4\n%\x80\x81\x82\x83\n";
+		const offsets: number[] = [];
+		for (const [index, object] of objects.entries()) {
+			offsets.push(document.length);
+			document += `${index + 1} 0 obj\n${object}\nendobj\n`;
+		}
+		const xrefOffset = document.length;
+		document += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+		for (const offset of offsets) document += `${offset.toString().padStart(10, "0")} 00000 n \n`;
+		document += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+		return Buffer.from(document, "latin1");
+	}
+
 	it("converts a PDF stored without its extension instead of reporting a binary file", async () => {
-		// Minimal valid PDF: magic header plus a body the converter can parse.
-		const pdf = Buffer.from("%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
-		fs.writeFileSync(path.join(dir, "blob-96ec29e7"), pdf);
+		write("blob-96ec29e7", textPdf());
 		const result = await read("blob-96ec29e7");
+		expect(textOf(result)).toContain(SENTINEL);
 		expect(textOf(result)).not.toContain("Cannot read binary file");
+		expect(textOf(result)).not.toMatch(/\[[^\n]+#[A-F0-9]{4}\]/);
 	});
 
 	it("routes a PDF named .txt to the document converter by magic bytes", async () => {
-		const pdf = Buffer.from("%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF\n");
-		write("misnamed.txt", pdf);
+		write("misnamed.txt", textPdf());
 		const result = await read("misnamed.txt");
+		expect(textOf(result)).toContain(SENTINEL);
 		expect(textOf(result)).not.toContain("Cannot read binary file");
 	});
 
@@ -461,11 +488,48 @@ describe("extensionless PDF routing", () => {
 		expect(textOf(result)).toContain("Cannot read binary file");
 	});
 
-	it("does not convert an extensionless file that merely starts with %PDF- followed by text", async () => {
-		write("pdf-ish", Buffer.from("%PDF- not really a pdf\njust some text\n"));
-		const result = await read("pdf-ish");
-		// A text file starting with the magic is not a PDF; it stays text (or fails
-		// conversion gracefully) but must not crash or hang.
-		expect(textOf(result)).toBeDefined();
+	it("resolves :page<N>.png recovery reads for extensionless PDFs under dotted directories", async () => {
+		// splitExtensionlessPdfPageReadPath must accept a dotted directory (a git
+		// object path) while keeping dotted basenames out.
+		expect(splitPdfPageReadPath(".git/objects/96ec29e7:page2.png")).toEqual({
+			pdfPath: ".git/objects/96ec29e7",
+			member: "page2.png",
+			page: 2,
+		});
+		expect(splitPdfPageReadPath("blob-96ec29e7:p3-img0.png")).toEqual({
+			pdfPath: "blob-96ec29e7",
+			member: "p3-img0.png",
+			page: 3,
+		});
+		// A dotted basename is an archive/member or SQLite path, never a page read.
+		expect(splitPdfPageReadPath("archive.zip:page1.png")).toBeNull();
+		expect(splitPdfPageReadPath("db.sqlite:page1.png")).toBeNull();
+		// A .pdf-named file keeps its existing member form.
+		expect(splitPdfPageReadPath("doc.pdf:page1.png")).toEqual({
+			pdfPath: "doc.pdf",
+			member: "page1.png",
+			page: 1,
+		});
+	});
+
+	it("renders a page image for an extensionless PDF via :page1.png", async () => {
+		fs.mkdirSync(path.join(dir, "objects"));
+		fs.writeFileSync(path.join(dir, "objects", "96ec29e7"), textPdf());
+		const result = await read("objects/96ec29e7:page1.png");
+		const rendered = result.content.some(block => block.type === "image");
+		const text = textOf(result);
+		// The page reader either renders the page or reports a renderer failure;
+		// either way the read must resolve as a PDF page read, not a binary notice
+		// or a path-not-found error.
+		expect(rendered || text.includes("PDF")).toBe(true);
+		expect(text).not.toContain("Cannot read binary file");
+	});
+
+	it("reads a text file that merely starts with %PDF- as text, not a document", async () => {
+		const lines = "%PDF- not really a pdf\njust some text\n";
+		write("pdf-ish", lines);
+		const text = await readText("pdf-ish");
+		expect(text).toContain("%PDF- not really a pdf");
+		expect(text).toContain("just some text");
 	});
 });

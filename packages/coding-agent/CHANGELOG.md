@@ -21,6 +21,7 @@
 
 ### Fixed
 
+- `read` now converts a local PDF stored without a `.pdf` name — a content-addressed blob, git object, or pruned download — instead of reporting it as a binary file, and `:page<N>.png` works for those names too ([#24831](https://github.com/can1357/oh-my-pi/pull/24831) by [@aykoooo](https://github.com/aykoooo)).
 - `/review pr://<N>` now reviews that PR in the checkout's repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).

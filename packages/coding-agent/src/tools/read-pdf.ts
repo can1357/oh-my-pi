@@ -12,7 +12,11 @@ import type { ScreenshotResult } from "./browser/tab-protocol";
 import { ToolAbortError, ToolError } from "./tool-errors";
 
 const PDF_IMAGE_MEMBER_RE = /^(.*\.pdf):(.*)$/i;
-const PDF_PAGE_MEMBER_RE = /^(?:p|page[-_]?)(\d+)(?:[-_].*)?\.png$/i;
+const PDF_PAGE_MEMBER_PATTERN = "(?:p|page[-_]?)(\\d+)(?:[-_].*)?\\.png";
+const PDF_PAGE_MEMBER_RE = new RegExp(`^${PDF_PAGE_MEMBER_PATTERN}$`, "i");
+// An extensionless PDF file: any directory prefix, then a basename with no dot
+// (a dotted basename stays an archive/member or SQLite path, never a PDF page read).
+const PDF_BARE_PAGE_READ_RE = new RegExp(`^((?:.*\\/)?[^./:]+):${PDF_PAGE_MEMBER_PATTERN}$`, "i");
 const PDF_RENDER_TIMEOUT_MS = 30_000;
 // The viewer fits the page into the tab (`view=Fit`); a square viewport gives portrait and landscape pages
 // the same long side. In the default 1024x576 tab a letter page came back 441x568, too small for 8 pt print.
@@ -76,13 +80,32 @@ export interface PdfPageReadOptions {
 	signal?: AbortSignal;
 }
 
+/** The one-indexed page a member name such as `p2-img0.png` or `page-3.png` selects; `page1.png` defaults apply. */
+function pageFromMember(member: string): number {
+	const page = Number(PDF_PAGE_MEMBER_RE.exec(member)?.[1] ?? 1);
+	return Number.isSafeInteger(page) && page > 0 ? page : 1;
+}
+
 /** Parse a former PDF image-member path as a page screenshot request. */
 export function splitPdfImageReadPath(readPath: string): PdfImageReadTarget | null {
 	const match = PDF_IMAGE_MEMBER_RE.exec(readPath);
 	if (!match) return null;
 	const member = match[2]!;
-	const page = Number(PDF_PAGE_MEMBER_RE.exec(member)?.[1] ?? 1);
-	return { pdfPath: match[1]!, member, page: Number.isSafeInteger(page) && page > 0 ? page : 1 };
+	return { pdfPath: match[1]!, member, page: pageFromMember(member) };
+}
+
+/** A `:page<N>.png` read against an extensionless local PDF file (content-addressed blob, git object). */
+export function splitExtensionlessPdfPageReadPath(readPath: string): PdfImageReadTarget | null {
+	const match = PDF_BARE_PAGE_READ_RE.exec(readPath);
+	if (!match) return null;
+	const pdfPath = match[1]!;
+	const member = readPath.slice(pdfPath.length + 1);
+	return { pdfPath, member, page: pageFromMember(member) };
+}
+
+/** A `:page<N>.png` read for either a `.pdf`-named or extensionless local PDF. */
+export function splitPdfPageReadPath(readPath: string): PdfImageReadTarget | null {
+	return splitPdfImageReadPath(readPath) ?? splitExtensionlessPdfPageReadPath(readPath);
 }
 
 /** A command-line PDF rasterizer on PATH: poppler's `pdftoppm` or MuPDF's `mutool`. */
