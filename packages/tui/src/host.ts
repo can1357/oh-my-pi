@@ -291,9 +291,11 @@ export function nativeFeature(name: string): boolean {
 
 /**
  * How long an optimistic native start (a Tern pane) waits for the terminal's
- * `hello` reply before it falls back to the terminal renderer.
+ * `hello` reply before it falls back to the terminal renderer. As long as the
+ * driver waits for any probe reply: a Tern busy restarting many panes answers
+ * seconds late, and the fallback lasts for the whole session.
  */
-export const HELLO_CONFIRM_MS = 1000;
+export const HELLO_CONFIRM_MS = 5000;
 /**
  * A confirm deadline that fired later than this ran after an event-loop stall,
  * possibly with the reply already queued on stdin: it re-arms this long so

@@ -182,6 +182,8 @@ const DA1 = "\x1b[c";
 const KITTY_FILE_QUERY_ID = 1;
 /** Bound a shutdown drain even on a silent terminal. After the barrier, wait out one quiet input window. */
 const DRAIN_MAX_MS = 1000;
+/** A DA1 fence is awaited as long as a probe: a reply given up on is read by whatever owns the tty next. */
+const DRAIN_FENCE_MAX_MS = 5000;
 const DRAIN_IDLE_MS = 50;
 /**
  * Startup probes go out between these: cursor saved, autowrap off and text
@@ -581,7 +583,7 @@ export class ProcessTerminalInput implements TerminalInput {
 		void flush().then(() => {
 			if (finished) return;
 			// The driver bounds the flush. Only now can the last DA1 have reached the terminal.
-			cancelDeadline = this.#clock.schedule(DRAIN_MAX_MS, finish);
+			cancelDeadline = this.#clock.schedule(fence ? DRAIN_FENCE_MAX_MS : DRAIN_MAX_MS, finish);
 			flushed = true;
 			activity();
 		}, reject);

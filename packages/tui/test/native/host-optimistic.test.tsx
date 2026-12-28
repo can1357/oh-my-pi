@@ -5,7 +5,7 @@
  * reads it late), adopts the reply when it comes, and falls back to rows when
  * the terminal never confirms it.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { EventEmitter } from "node:events";
 import {
 	createSurface,
@@ -17,6 +17,8 @@ import {
 	startHost,
 	type UiNode,
 } from "@oh-my-pi/pi-tui";
+import { HELLO_CONFIRM_MS } from "@oh-my-pi/pi-tui/host";
+import { SYSTEM_CLOCK } from "@oh-my-pi/pi-tui/native/connection";
 import { encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 
@@ -41,12 +43,17 @@ const HELLO_REPLY = encodeTspJson("r", { r: "hello", v: 1, term: "tern", kinds: 
 /** `output` without its APC strings (TSP messages): what the terminal shows as rows. */
 const rows = (output: string) => output.replace(/\x1b_[\s\S]*?\x1b\\/g, "");
 
-const running: { host: Host; surface: Surface }[] = [];
+const running: { host: Host; surface: Surface; stdin: Stdin }[] = [];
 afterEach(async () => {
-	for (const { host, surface } of running.splice(0)) {
-		await host.stop();
+	for (const { host, surface, stdin } of running.splice(0)) {
+		const stopping = host.stop();
+		// Answer the shutdown fence as a live terminal does: silence holds the stop for the whole drain.
+		await Bun.sleep(1);
+		stdin.emit("data", Buffer.from(DA1.repeat(8)));
+		await stopping;
 		surface.dispose();
 	}
+	vi.restoreAllMocks();
 });
 
 /** Starts a host on in-memory streams whose terminal answers nothing until the test feeds `stdin`. */
@@ -78,7 +85,7 @@ async function launch(
 	});
 	beforeReady?.();
 	const host = await starting;
-	running.push({ host, surface });
+	running.push({ host, surface, stdin });
 	return host;
 }
 
@@ -101,6 +108,29 @@ async function start(env: Record<string, string>, screen?: HostOptions["screen"]
 	};
 }
 
+/** Takes over the clock the confirm deadline runs on, so a test moves it instead of waiting. */
+function fakeConfirmClock(): (ms: number) => void {
+	let now = 0;
+	const timers = new Set<{ due: number; run: () => void }>();
+	vi.spyOn(SYSTEM_CLOCK, "now").mockImplementation(() => now);
+	vi.spyOn(SYSTEM_CLOCK, "setTimeout").mockImplementation((run, ms) => {
+		const timer = { due: now + ms, run };
+		timers.add(timer);
+		return () => void timers.delete(timer);
+	});
+	// In small ticks: one long jump reads as an event-loop stall, which the deadline waits out.
+	return ms => {
+		for (const end = now + ms; now < end;) {
+			now = Math.min(end, now + 10);
+			for (const timer of timers) {
+				if (timer.due > now) continue;
+				timers.delete(timer);
+				timer.run();
+			}
+		}
+	};
+}
+
 const TERN = { TERM_PROGRAM: "tern" };
 
 describe("startHost optimistic native start in a Tern pane", () => {
@@ -120,21 +150,24 @@ describe("startHost optimistic native start in a Tern pane", () => {
 		expect(before).not.toContain("\x1b[?1049h");
 	});
 
-	it("renders natively before the hello reply and stays native once it arrives", async () => {
+	it("renders natively before the hello reply and stays native when it comes seconds later", async () => {
+		const advance = fakeConfirmClock();
 		const h = await start(TERN);
 		// Nothing answered yet: the surface is already open and drawn natively.
 		expect([h.host.native, nativeRendering(), h.host.hour12, h.sent("o")]).toEqual([true, true, undefined, 1]);
 		await Bun.sleep(5);
+		advance(100);
 		expect(h.sent("f")).toBeGreaterThanOrEqual(1);
 		// Drawn by the terminal from the frame, not painted as rows.
 		expect(rows(h.out())).not.toContain("hello there");
 
-		// The reply, then the DA1 sentinels of the startup probes, in order.
+		// A Tern restarting many panes at once answers seconds late: the reply, then the DA1 sentinels.
+		advance(3000);
 		h.feed(HELLO_REPLY);
 		h.feed(DA1 + DA1 + DA1);
 		expect([h.host.native, h.host.hour12, h.changes()]).toEqual([true, true, 1]);
 		// Past the confirm deadline: still native, the surface never reopened.
-		await Bun.sleep(1100);
+		advance(HELLO_CONFIRM_MS);
 		expect([h.host.native, h.sent("o"), h.sent("x")]).toEqual([true, 1, 0]);
 	});
 
@@ -192,10 +225,11 @@ describe("startHost optimistic native start in a Tern pane", () => {
 	});
 
 	it("falls back to rows when no reply comes within the confirm deadline", async () => {
+		const advance = fakeConfirmClock();
 		const h = await start(TERN);
-		await Bun.sleep(900);
+		advance(HELLO_CONFIRM_MS - 1);
 		expect(h.host.native).toBe(true);
-		await Bun.sleep(300);
+		advance(1);
 		expect(h.host.native).toBe(false);
 	});
 

@@ -154,6 +154,26 @@ describe("ProcessTerminalInput lifecycle", () => {
 		expect(h.received).toEqual([]);
 	});
 
+	it("keeps reading for a fence reply a busy Tern sends seconds later", async () => {
+		const h = setup({ env: { TERM_PROGRAM: "tern" }, hello: "\x1b_tsp;q;{}\x1b\\" });
+		const starting = h.input.start();
+		h.feed('\x1b_tsp;r;{"r":"hello","v":1,"term":"tern","kinds":[]}\x1b\\');
+		h.settle();
+		await starting;
+		h.feed(DA1);
+		const flushed = Promise.resolve();
+		const draining = h.input.drainInput(() => flushed).then(() => h.input.stop());
+		await flushed;
+		h.clock.advance(3000);
+		await Promise.resolve();
+		// Still raw: a DA1 reply left unread here reaches the program that restarts in this pane.
+		expect(h.stdin.isRaw).toBe(true);
+		h.feed(DA1);
+		h.clock.advance(50);
+		await draining;
+		expect(h.stdin.isRaw).toBe(false);
+	});
+
 	it("enters raw mode, normalizes the keypad, and guards every startup probe behind DA1 sentinels", async () => {
 		const h = setup();
 		const done = h.input.start();
