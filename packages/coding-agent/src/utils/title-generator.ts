@@ -392,8 +392,12 @@ async function generateTitleOnlineWithModels(
 	const systemPrompt = titleSystemPrompt ? [titleSystemPrompt, TITLE_MARKER_INSTRUCTION] : [TITLE_SYSTEM_PROMPT];
 	const userMessage = formatTitleUserMessage(firstMessage);
 
-	/** The key `model`'s request sends, seeded from the foreground session's credential when it has one. */
-	const keyFor = (model: Model<Api>): Promise<string | undefined> => {
+	/**
+	 * The key `model`'s request sends, seeded from the foreground session's
+	 * credential when it has one. A look-ahead (`probe`) only asks whether a key
+	 * exists, so it does not record the account it finds as the session's.
+	 */
+	const keyFor = (model: Model<Api>, probe = false): Promise<string | undefined> => {
 		if (credentialSourceSessionId && sessionId && credentialSourceSessionId !== sessionId) {
 			const foregroundCredential = registry.authStorage.oauth
 				.accounts(model.provider, credentialSourceSessionId)
@@ -402,7 +406,7 @@ async function generateTitleOnlineWithModels(
 				registry.authStorage.sessions.pin(model.provider, sessionId, foregroundCredential.credentialId);
 			}
 		}
-		return registry.getApiKey(model, sessionId, { signal });
+		return registry.getApiKey(model, sessionId, probe ? { signal, recordAffinity: false } : { signal });
 	};
 	// Whether a model after `from` has a key. A model whose rate limit a later
 	// model can take fails after one request; the last such model keeps the
@@ -411,7 +415,7 @@ async function generateTitleOnlineWithModels(
 	const laterModelUsable = async (from: number): Promise<boolean> => {
 		for (let index = from; index < models.length; index++) {
 			try {
-				if (await keyFor(models[index])) return true;
+				if (await keyFor(models[index], true)) return true;
 			} catch (err) {
 				if (signal?.aborted) return false;
 				logger.debug("title-generator: credential lookup failed", {

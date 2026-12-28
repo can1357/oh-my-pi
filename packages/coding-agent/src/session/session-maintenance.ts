@@ -7879,15 +7879,19 @@ export class SessionMaintenance {
 				// A candidate's key, or `undefined` when its lookup fails: the walk and its
 				// look-ahead both pass over such a candidate, so a look-ahead never counts a
 				// candidate the walk would stop on. A cancelled lookup ends the walk.
-				// `onError` sees a failed lookup's error.
+				// `onError` sees a failed lookup's error. A look-ahead (`probe`) only asks
+				// whether a key exists, so it leaves the session on the account its
+				// requests use: only the candidate's own attempt records its account.
 				const resolveKey = async (
 					candidate: Model,
+					probe: boolean,
 					onError?: (error: unknown) => void,
 				): Promise<string | undefined> => {
+					const options = probe
+						? { signal: autoCompactionSignal, recordAffinity: false }
+						: { signal: autoCompactionSignal };
 					try {
-						return await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), {
-							signal: autoCompactionSignal,
-						});
+						return await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), options);
 					} catch (error) {
 						if (autoCompactionSignal.aborted) throw error;
 						logger.warn("Auto-compaction candidate credential lookup failed", {
@@ -7905,7 +7909,7 @@ export class SessionMaintenance {
 				// an earlier attempt runs or waits.
 				const laterCandidateUsable = async (from: number): Promise<boolean> => {
 					for (let next = from; next < candidates.length; next++) {
-						if (await resolveKey(candidates[next])) return true;
+						if (await resolveKey(candidates[next], true)) return true;
 					}
 					return false;
 				};
@@ -7915,7 +7919,7 @@ export class SessionMaintenance {
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
 					const hasMoreMethods = methodIndex + 1 < methods.length;
 					// With no candidate sent, a failed lookup is the error compaction reports.
-					const apiKey = await resolveKey(candidate, error => {
+					const apiKey = await resolveKey(candidate, false, error => {
 						lastError ??= error;
 					});
 					if (!apiKey) continue;

@@ -30,6 +30,8 @@ const PROVIDER = "ratelimit-fixture";
 const FIXTURE_KEY = "fixture-key";
 /** An Anthropic Messages provider whose key command fails: auth configured, no key to send. */
 const KEYLESS_PROVIDER = "ratelimit-keyless";
+/** The session key a stdio request sends as `prompt_cache_key`. */
+const STDIO_SESSION = "stdio-session";
 const MAIN = "model-main";
 const A = "model-a";
 const B = "model-b";
@@ -237,6 +239,9 @@ function createKit(upstream: Upstream, keyed: string[], options: RegistryOptions
 	}
 	return kit;
 }
+
+/** The options a test records from each key lookup for one model. */
+type KeyLookupOptions = { modelId?: string; recordAffinity?: boolean } | undefined;
 
 async function createSession(kit: LeanSessionKit, modelId: string, settings: Settings): Promise<AgentSession> {
 	const model = kit.modelRegistry.find(PROVIDER, modelId) as Model | undefined;
@@ -487,6 +492,29 @@ describe("auto-compaction's candidate walk", () => {
 		expect(summary).toContain(`served by ${A}`);
 		expect(upstream.requests[B] ?? 0).toBe(0);
 		expect(fs.existsSync(ran)).toBe(true);
+	});
+
+	// The look-ahead only asks whether B has a key, so its lookup does not make
+	// B's credential the session's; the lookup of B's own attempt does.
+	it.each<{ name: string; healthyA: boolean }>([
+		{ name: "looks up a fallback it does not send to without recording its credential", healthyA: true },
+		{ name: "records the fallback's credential from the lookup of its own attempt", healthyA: false },
+	])("$name", async ({ healthyA }) => {
+		const lookups: KeyLookupOptions[] = [];
+		const { summary } = await compactAfterTwoTurns([A, B], [], { smol: selector(PROVIDER, B) }, undefined, {
+			healthyA,
+			beforeCompaction: kit => {
+				const get = kit.authStorage.keys.get.bind(kit.authStorage.keys);
+				vi.spyOn(kit.authStorage.keys, "get").mockImplementation((provider, sessionId, options) => {
+					if (options?.modelId === B) lookups.push(options);
+					return get(provider, sessionId, options);
+				});
+			},
+		});
+
+		expect(summary).toContain(`served by ${healthyA ? A : B}`);
+		expect(lookups.length).toBeGreaterThan(0);
+		expect(lookups.some(options => options?.recordAffinity !== false)).toBe(!healthyA);
 	});
 });
 
@@ -822,6 +850,8 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 			setup?: (upstream: Upstream) => void;
 			/** Runs once the registry exists, before the request. */
 			beforeRoute?: (kit: LeanSessionKit, upstream: Upstream) => void;
+			/** Sent as the body's `prompt_cache_key`: the credential session the gateway resolves under. */
+			sessionKey?: string;
 		} = {},
 	): Promise<{ upstream: Upstream; status: number; text: string }> {
 		mockSchedulerWaitWithClock();
@@ -845,6 +875,7 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 					model: options.selector ?? selector(PROVIDER, A),
 					max_tokens: 64,
 					...(stream === undefined ? {} : { stream }),
+					...(options.sessionKey === undefined ? {} : { prompt_cache_key: options.sessionKey }),
 					...(piNative
 						? { context: { systemPrompt: [], messages: [{ role: "user", content: "Say hi" }] } }
 						: { messages: [{ role: "user", content: "Say hi" }] }),
@@ -1119,5 +1150,30 @@ describe("omp auth-gateway stdio's selector candidates", () => {
 		expect(text).toContain(`served by ${A}`);
 		expect(upstream.requests[A]).toBe(1);
 		expect(fs.existsSync(ran)).toBe(true);
+	});
+
+	// The look-ahead only asks whether the fallback's credential resolves, so its
+	// lookup does not make that credential the request session's; dispatch does.
+	it.each<{ name: string; healthyA: boolean }>([
+		{ name: "checks a fallback it does not send to without recording its credential", healthyA: true },
+		{ name: "records the fallback's credential when dispatch sends to it", healthyA: false },
+	])("$name", async ({ healthyA }) => {
+		const lookups: KeyLookupOptions[] = [];
+		const { status, text } = await ask([A, B], [selector(PROVIDER, B)], false, undefined, {
+			healthyA,
+			sessionKey: STDIO_SESSION,
+			beforeRoute: kit => {
+				const getWithCredential = kit.authStorage.keys.getWithCredential.bind(kit.authStorage.keys);
+				vi.spyOn(kit.authStorage.keys, "getWithCredential").mockImplementation((provider, sessionId, options) => {
+					if (options?.modelId === B) lookups.push(options);
+					return getWithCredential(provider, sessionId, options);
+				});
+			},
+		});
+
+		expect(status).toBe(200);
+		expect(text).toContain(`served by ${healthyA ? A : B}`);
+		expect(lookups.length).toBeGreaterThan(0);
+		expect(lookups.some(options => options?.recordAffinity !== false)).toBe(!healthyA);
 	});
 });

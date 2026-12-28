@@ -2598,15 +2598,24 @@ export class SessionAdvisors {
 		}
 	}
 
-	/** `candidate`'s key for this advisor, or `undefined` when none resolves: a lookup that fails is no key. */
+	/**
+	 * `candidate`'s key for this advisor, or `undefined` when none resolves: a
+	 * lookup that fails is no key. A look-ahead (`probe`) only asks whether a key
+	 * exists, so it does not record the account it finds as the advisor's.
+	 */
 	async #advisorFallbackKey(
 		advisor: ActiveAdvisor,
 		candidate: Model,
 		selector: RetryFallbackSelector,
 		signal: AbortSignal | undefined,
+		probe = false,
 	): Promise<string | undefined> {
 		try {
-			return await this.#host.modelRegistry.getApiKey(candidate, advisor.providerSessionId, { signal });
+			return await this.#host.modelRegistry.getApiKey(
+				candidate,
+				advisor.providerSessionId,
+				probe ? { signal, recordAffinity: false } : { signal },
+			);
 		} catch (error) {
 			signal?.throwIfAborted();
 			logger.debug("advisor fallback credential lookup failed", {
@@ -2643,7 +2652,7 @@ export class SessionAdvisors {
 			currentSelector,
 			chainKeys,
 		)) {
-			if (await this.#advisorFallbackKey(advisor, candidate, selector, signal)) return true;
+			if (await this.#advisorFallbackKey(advisor, candidate, selector, signal, true)) return true;
 		}
 		return false;
 	}
