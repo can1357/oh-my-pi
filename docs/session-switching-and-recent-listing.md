@@ -35,7 +35,7 @@ There are two different listing pipelines:
 1. `getRecentSessions(sessionDir, limit = 4)` (welcome/summary view)
    - Lists files and sorts by `mtime` descending.
    - Uses the `history.db` session-title index to select a current-header check, never to authorize a rejected file or supply a stale display name.
-   - Checks each ordinary indexed candidate with a 4 KiB prefix, including candidates later omitted. An eligible current header with a non-empty title needs no tail or line scan.
+   - Checks each ordinary indexed candidate with a 4 KiB prefix, including candidates later omitted. An eligible current header with a non-empty title needs no tail or line scan. The checked header is cached under the file's `mtime` and size, so an unchanged file is not read again.
    - With 50 ordinary indexed sessions and limit four, reads only four headers when the four newest candidates are eligible and titled. Zero-byte indexed files are omitted.
    - Uses each file's current adopted title and refreshes the index when needed. Files without an indexed title and files with cleared titles use the existing prefix/tail scan and assistant-detection fallback, skip untitled empty stubs, preserve first-prompt naming, and backfill current titles.
    - Understands current fixed-width title-slot files and legacy header-first files.

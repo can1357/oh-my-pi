@@ -119,6 +119,50 @@ describe("recent sessions title index", () => {
 		}
 	});
 
+	it("reads an indexed file whose header the 4 KiB prefix cannot settle once, until the file changes", async () => {
+		const sessionDir = SessionManager.getDefaultSessionDir(dirs.cwd);
+		const timestamp = "2024-01-01T00:00:00.000Z";
+		const [longId, brokenId] = [Bun.randomUUIDv7(), Bun.randomUUIDv7()];
+		const fileOf = (id: string) => path.join(sessionDir, `2024-01-01T00-00-00-000Z_${id}.jsonl`);
+		const longHeader = (title: string) => ({
+			type: "session",
+			version: 4,
+			id: longId,
+			timestamp,
+			cwd: dirs.cwd,
+			additionalDirectories: [path.join(dirs.cwd, "d".repeat(5000))],
+			title,
+		});
+		const message = {
+			type: "message",
+			id: "m1",
+			parentId: null,
+			message: { role: "user", content: "hi", timestamp: 1 },
+		};
+		await writeJsonl(fileOf(longId), [longHeader("Long header"), message]);
+		await Bun.write(
+			fileOf(brokenId),
+			`{"type":"session","id":"${brokenId}","cwd":"${"x".repeat(5000)}\n${JSON.stringify(message)}\n`,
+		);
+		recordSessionTitle(longId, "Long header");
+		recordSessionTitle(brokenId, "Broken header");
+
+		const storage = new ReadCountingStorage();
+		const rows = [{ path: fileOf(longId), name: "Long header" }];
+		expect(await getRecentSessions(sessionDir, 4, storage)).toMatchObject(rows);
+		const wholeReads = storage.reads.filter(([method]) => method === "readText").map(([, file]) => file);
+		expect(wholeReads.sort()).toEqual([fileOf(longId), fileOf(brokenId)].sort());
+
+		storage.reads.length = 0;
+		expect(await getRecentSessions(sessionDir, 4, storage)).toMatchObject(rows);
+		expect(storage.reads).toEqual([]);
+
+		await writeJsonl(fileOf(longId), [longHeader("Renamed"), message]);
+		expect(await getRecentSessions(sessionDir, 4, storage)).toMatchObject([
+			{ path: fileOf(longId), name: "Renamed" },
+		]);
+	});
+
 	it("reads exactly four 4 KiB headers and no other content for fifty valid indexed sessions", async () => {
 		const sessionDir = SessionManager.getDefaultSessionDir(dirs.cwd);
 		const titles = new Map<string, string>();

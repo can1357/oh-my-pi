@@ -140,6 +140,8 @@ interface SessionScanCacheEntry {
 	mtimeMs: number;
 	size: number;
 	info: SessionInfo | undefined;
+	/** What {@link adoptedListHeader} found, in the entries it caches. */
+	header?: SessionListHeader;
 }
 
 type SessionScanCache = LRUCache<string, SessionScanCacheEntry>;
@@ -147,7 +149,7 @@ type SessionScanCache = LRUCache<string, SessionScanCacheEntry>;
 function createSessionScanCache(): SessionScanCache {
 	return new LRUCache({
 		maxSize: SESSION_SCAN_CACHE_BYTES,
-		sizeCalculation: ({ info }, key) => {
+		sizeCalculation: ({ info, header }, key) => {
 			let chars = key.length;
 			if (info) {
 				chars += info.path.length + info.id.length + info.cwd.length + (info.title?.length ?? 0);
@@ -155,6 +157,7 @@ function createSessionScanCache(): SessionScanCache {
 				chars += info.firstMessage.length + (info.lastPrompt?.length ?? 0) + (info.lastReply?.length ?? 0);
 				if (info.allMessagesText !== info.firstMessage) chars += info.allMessagesText.length;
 			}
+			if (header) chars += header.id.length + (header.cwd?.length ?? 0) + (header.title?.length ?? 0);
 			// Approximate object, map, date and string overhead plus UTF-16 payloads.
 			return 512 + 2 * chars;
 		},
@@ -629,15 +632,24 @@ async function listedHeader(
 	return sessionListHeaderFromRecord(header, title ?? null, titleSlot !== undefined);
 }
 
-/** Validate an indexed candidate without reading its tail or any other transcript. */
+/**
+ * Validate an indexed candidate without reading its tail or any other transcript. Cached under its stat identity,
+ * rejections too: a header that the prefix cannot settle costs a read of the whole file.
+ */
 async function adoptedListHeader(
 	file: string,
 	storage: SessionStorage,
-	size: number,
+	stat: SessionStorageStat,
 ): Promise<SessionListHeader | undefined> {
+	const cache = getSessionScanCache(storage);
+	const cacheKey = `a\0${file}`;
+	const cached = validScanEntry(cache, cacheKey, stat);
+	if (cached) return cached.header;
 	try {
 		const [head] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
-		return await listedHeader(file, storage, size, head);
+		const header = await listedHeader(file, storage, stat.size, head);
+		cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined, header });
+		return header;
 	} catch {
 		return undefined;
 	}
@@ -656,11 +668,11 @@ function getSessionListWorkerCount(fileCount: number): number {
 async function readSessionOrigin(
 	file: string,
 	storage: SessionStorage,
-	size: number,
+	stat: SessionStorageStat,
 ): Promise<SessionOrigin | undefined> {
 	try {
 		if (storage instanceof FileSessionStorage || storage instanceof MemorySessionStorage) {
-			return (await adoptedListHeader(file, storage, size))?.origin;
+			return (await adoptedListHeader(file, storage, stat))?.origin;
 		}
 		const [content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
 		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content))?.origin;
@@ -1959,7 +1971,7 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 		if (sessions.length >= query.limit || (since !== undefined && stat.mtimeMs < since)) break;
 		// Another client's sessions are usually a few among many: rule them out by the origin of the header a load
 		// adopts. That reads the 4 KiB prefix, and reads further through the loader only when the prefix cannot settle it.
-		if (query.origin !== undefined && (await readSessionOrigin(file, storage, stat.size)) !== query.origin) continue;
+		if (query.origin !== undefined && (await readSessionOrigin(file, storage, stat)) !== query.origin) continue;
 		const info = await scanSessionFile(file, storage, true, stat);
 		if (info && !isEmptySession(info) && sessionInWindow(info, query.window)) sessions.push(info);
 	}
@@ -2138,7 +2150,7 @@ export async function getRecentSessions(
 		const id = useIndex ? sessionIdFromSessionPath(file) : undefined;
 		const indexed = id ? lookupSessionTitle(id) : undefined;
 		if (indexed) {
-			const header = await adoptedListHeader(file, storage, stat.size);
+			const header = await adoptedListHeader(file, storage, stat);
 			if (!header || header.origin) continue;
 			const current = sanitizeSessionName(header.title);
 			const known = header.id === id ? indexed : lookupSessionTitle(header.id);
