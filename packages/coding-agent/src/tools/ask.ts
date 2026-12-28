@@ -70,6 +70,7 @@ const HEADLESS_FORK_ASK_ERROR = prompt.render(askHeadlessForkMessage);
 const NO_NAMED_CONTROLS_ERROR =
 	"Error: the form has no named controls. Put at least one <input>, <select> or <textarea> with a `name` attribute inside the <form>.";
 
+/** Persisted in session files; toolReplayStart matches this exact text to reopen interrupted Ask forms. */
 export const ASK_INPUT_CANCELLED = "Ask input was cancelled";
 const ASK_TIMED_OUT_UNANSWERED = "The ask timed out before the user answered its required fields; no answer was given.";
 const INVALID_ASK_ERROR = "Error: ask takes one `html` string holding a <form>.";

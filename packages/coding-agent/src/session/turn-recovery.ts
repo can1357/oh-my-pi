@@ -269,6 +269,12 @@ function abortedToolCallTail(messages: readonly AgentMessage[]): boolean {
 }
 
 type ToolReplay = true | { interruptedAskId: string };
+
+/**
+ * Omit `replayTools` or set it to `true` to replay any eligible fully failed batch.
+ * `{ interruptedAskId }` restricts replay to that lone Ask call interrupted by process exit.
+ * `false` skips replay and lets the model continue from the recorded results.
+ */
 export type RetryToolOptions = { replayTools?: false | ToolReplay };
 
 /**
@@ -278,7 +284,8 @@ export type RetryToolOptions = { replayTools?: false | ToolReplay };
  * Qualifies when the transcript ends in a fully failed/aborted tool batch
  * whose anchor assistant turn completed with runnable arguments
  * (`toolUse`/`stop`) — optionally followed by an aborted boundary with no tool
- * calls of its own (a live Esc; a restored session has already dropped it).
+ * calls of its own. Ordinary retry accepts a live Esc. In interrupted Ask mode,
+ * a remaining abort boundary must indicate process exit (see {@link RetryToolOptions}).
  * Stripping from the returned index leaves that assistant as the transcript
  * tail, which `Agent.continue()` resumes by re-executing the calls. A
  * partially successful batch never qualifies: re-running a completed call
@@ -4386,7 +4393,8 @@ export class TurnRecovery {
 	 * the same tool calls directly rather than paying a model call to re-issue
 	 * them.
 	 *
-	 * `replayTools: false` never replays: the model answers from the failed results.
+	 * Restore can restrict the default replay to one interrupted Ask or disable
+	 * replay entirely (see {@link RetryToolOptions}).
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */

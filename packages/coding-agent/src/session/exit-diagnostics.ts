@@ -169,6 +169,7 @@ function lastToolBatch(entries: readonly SessionEntry[]): { index: number; callI
 
 /** Why an interrupted-turn abort record ends a turn its process never finished. */
 export const INTERRUPTED_TURN_ERROR = "Previous OMP process exited before completing the turn.";
+/** Persisted in session files; toolReplayStart matches this exact text to reopen interrupted Ask forms. */
 export const INTERRUPTED_TOOL_ERROR = "Previous OMP process exited before this tool returned; its outcome is unknown.";
 
 /** How exit recovery reads a branch whose last process may have died without recording its exit. */
