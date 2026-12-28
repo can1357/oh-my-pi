@@ -59,6 +59,48 @@ it("get_state reports dictation as available offline when a dictation model matc
 	}
 }, 30_000);
 
+it("get_state reports where the session compacts, and nothing once automatic compaction is turned off", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-compaction-");
+	const client = clientFor(dir.path(), ["compaction"]);
+	try {
+		await client.start();
+		expect((await client.getState()).compactionBoundaries).toEqual({
+			thresholdPercent: 50,
+			speculationPercent: 43.75,
+		});
+
+		await client.setAutoCompaction(false);
+		expect((await client.getState()).compactionBoundaries).toBeNull();
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
+it("get_state reports no preparation point when background compaction is off", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-compaction-sync-");
+	const client = clientFor(dir.path(), ["compaction", "compaction-sync"]);
+	try {
+		await client.start();
+		expect((await client.getState()).compactionBoundaries).toEqual({
+			thresholdPercent: 50,
+			speculationPercent: null,
+		});
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
+it("get_state reports no compaction positions when no compaction method is configured", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-compaction-no-method-");
+	const client = clientFor(dir.path(), ["compaction", "compaction-no-method"]);
+	try {
+		await client.start();
+		expect(await client.getState()).toMatchObject({ autoCompactionEnabled: false, compactionBoundaries: null });
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
 it("get_state reports every mode off when settings leave them off", async () => {
 	using dir = TempDir.createSync("omp-rpc-mode-state-off-");
 	const client = clientFor(dir.path());

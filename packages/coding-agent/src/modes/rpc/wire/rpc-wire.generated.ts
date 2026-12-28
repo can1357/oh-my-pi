@@ -444,6 +444,14 @@ export interface ContextUsage {
 	percent: number;
 }
 
+/** Automatic compaction positions, in percent (0-100) of the context window. */
+export interface CompactionBoundaries {
+	/** Where automatic compaction runs. */
+	thresholdPercent: number;
+	/** Where omp starts preparing the summary in the background; null when it prepares none. */
+	speculationPercent: number | null;
+}
+
 /** Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it. */
 export interface QueuedMessagesState {
 	steering: string[];
@@ -611,6 +619,8 @@ export interface SessionState {
 	systemPrompt?: string[];
 	dumpTools?: ToolDescriptor[];
 	contextUsage?: ContextUsage;
+	/** Where automatic compaction runs; null when omp will not compact on its own or the window is unknown. */
+	compactionBoundaries?: CompactionBoundaries | null;
 	/** Current goal mode; null when the session has no goal. */
 	goal?: GoalModeState | null;
 	/** Loop mode; null when off. `/loop` switches it. */

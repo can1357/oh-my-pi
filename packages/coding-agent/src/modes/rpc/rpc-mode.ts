@@ -69,6 +69,7 @@ import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import { CACHE_WARMING_MODES } from "../../session/cache-warmer";
 import { saveLocalHandoff } from "../../session/compaction/local-handoff";
 import { cfgExtendedContext } from "../../session/context-settings";
+import { getSessionCompactionBoundaries } from "../../session/context-usage-runtime";
 import type { NewSessionOptions } from "../../session/session-entries";
 import {
 	assertSessionIdFormat,
@@ -2890,6 +2891,11 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						examples: tool.examples,
 					})),
 					contextUsage: session.getContextUsage(),
+					compactionBoundaries: getSessionCompactionBoundaries(
+						session.settings,
+						session.model?.contextWindow ?? 0,
+						session.model,
+					),
 					goal: session.getGoalModeState() ?? null,
 					loop: loopController.state,
 				};

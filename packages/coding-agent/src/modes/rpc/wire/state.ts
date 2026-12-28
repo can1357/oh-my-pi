@@ -38,6 +38,16 @@ export const stateDefs = {
 	},
 	TodoPhase: { name: "string", tasks: "TodoItem[]" },
 	ContextUsage: { tokens: "number.integer", contextWindow: "number.integer", percent: "number" },
+	CompactionBoundaries: doc(
+		{
+			thresholdPercent: doc("number", "Where automatic compaction runs."),
+			speculationPercent: doc(
+				"number | null",
+				"Where omp starts preparing the summary in the background; null when it prepares none.",
+			),
+		},
+		"Automatic compaction positions, in percent (0-100) of the context window.",
+	),
 	QueuedMessagesState: doc(
 		{
 			steering: "string[]",
@@ -220,6 +230,13 @@ export const stateDefs = {
 		systemPrompt: absentAs(doc("string[]", "System prompt sections, for session dumps."), []),
 		dumpTools: absentAs("ToolDescriptor[]", []),
 		"contextUsage?": "ContextUsage",
+		compactionBoundaries: absentAs(
+			doc(
+				"CompactionBoundaries | null",
+				"Where automatic compaction runs; null when omp will not compact on its own or the window is unknown.",
+			),
+			null,
+		),
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 		loop: absentAs(doc("LoopState | null", "Loop mode; null when off. `/loop` switches it."), null),
 	},

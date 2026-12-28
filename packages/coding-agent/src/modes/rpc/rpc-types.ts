@@ -23,6 +23,7 @@ import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
+import type { CompactionBoundaries } from "../../session/context-usage";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
@@ -265,6 +266,8 @@ export interface RpcSessionState {
 	dumpTools?: Array<{ name: string; description: string; parameters: unknown; examples?: readonly ToolExample[] }>;
 	/** Current context window usage. */
 	contextUsage?: ContextUsage;
+	/** Where automatic compaction runs, in percent of the context window; `null` when omp will not compact on its own or the window is unknown. */
+	compactionBoundaries: CompactionBoundaries | null;
 	/** Current goal-mode state; `null` when the session has no goal. */
 	goal: GoalModeState | null;
 	/** Current loop-mode state; `null` when loop mode is off. */

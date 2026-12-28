@@ -2526,6 +2526,31 @@
 				"percent"
 			]
 		},
+		"CompactionBoundaries": {
+			"type": "object",
+			"properties": {
+				"thresholdPercent": {
+					"type": "number",
+					"description": "Where automatic compaction runs."
+				},
+				"speculationPercent": {
+					"anyOf": [
+						{
+							"type": "number"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where omp starts preparing the summary in the background; null when it prepares none."
+				}
+			},
+			"required": [
+				"thresholdPercent",
+				"speculationPercent"
+			],
+			"description": "Automatic compaction positions, in percent (0-100) of the context window."
+		},
 		"QueuedMessagesState": {
 			"type": "object",
 			"properties": {
@@ -3052,6 +3077,18 @@
 				},
 				"contextUsage": {
 					"$ref": "#/$defs/ContextUsage"
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where automatic compaction runs; null when omp will not compact on its own or the window is unknown.",
+					"default": null
 				},
 				"goal": {
 					"anyOf": [

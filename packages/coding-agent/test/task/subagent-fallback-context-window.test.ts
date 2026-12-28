@@ -45,7 +45,7 @@ describe("subagent context window after a model swap", () => {
 		vi.restoreAllMocks();
 	});
 
-	it("follows the serving model's window", async () => {
+	it("follows the serving model's window and compaction positions", async () => {
 		const primary = model("sub-omp", "k3-256k", 256_000);
 		const fallback = model("openai-codex", "gpt-6-sol", 500_000);
 		const snapshots: AgentProgress[] = [];
@@ -61,12 +61,19 @@ describe("subagent context window after a model swap", () => {
 		} as unknown as TurnRecoveryHost);
 		const session = {
 			...childSessionDefaults(["yield"]),
+			settings: Settings.isolated({
+				"compaction.enabled": true,
+				"compaction.methodOrder": ["soft"],
+				"compaction.asyncEnabled": false,
+				"compaction.thresholdTokens": 128_000,
+			}),
 			model: primary,
 			subscribe,
 			get servingModel() {
 				return recovery.servingModel;
 			},
 			prompt: async () => {
+				emit({ type: "agent_start" });
 				activeModel = fallback;
 				session.model = fallback;
 				await recovery.onAssistantSettledSuccessfully(servedTurn);
@@ -100,9 +107,15 @@ describe("subagent context window after a model swap", () => {
 
 		expect(result.resolvedModelIdentity).toBe("openai-codex/gpt-6-sol");
 		expect(result.contextWindow).toBe(500_000);
+		expect(result.compactionBoundaries).toEqual({ thresholdPercent: 25.6, speculationPercent: null });
 		// The hub polls streamed progress, not just the settled result.
-		expect(
-			snapshots.findLast(snapshot => snapshot.resolvedModelIdentity === "openai-codex/gpt-6-sol")?.contextWindow,
-		).toBe(500_000);
+		const swapped = snapshots.findLast(snapshot => snapshot.resolvedModelIdentity === "openai-codex/gpt-6-sol");
+		expect(swapped?.contextWindow).toBe(500_000);
+		expect(swapped?.compactionBoundaries).toEqual({ thresholdPercent: 25.6, speculationPercent: null });
+		// Until the fallback answered, the positions belonged to the model the run started on.
+		expect(snapshots.find(snapshot => snapshot.compactionBoundaries !== undefined)).toMatchObject({
+			contextWindow: 256_000,
+			compactionBoundaries: { thresholdPercent: 50 },
+		});
 	});
 });

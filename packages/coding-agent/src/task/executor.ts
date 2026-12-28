@@ -113,6 +113,7 @@ import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
+import { getSessionCompactionBoundaries } from "../session/context-usage-runtime";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
@@ -2130,6 +2131,17 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// Keep the current preview when it is unchanged, so its identity marks a change.
 		if (!progress.streaming || !sameFields(progress.streaming, next)) progress.streaming = next;
 	};
+	/** Where the session compacts, read at the emit boundary so it follows model switches and settings changes. */
+	const refreshCompactionBoundaries = () => {
+		const model = activeSession?.model;
+		// A switched-to model that has not answered yet does not own `contextWindow`: keep the last positions.
+		if (!activeSession || !model || !progress.contextWindow) return;
+		if (formatModelStringWithRouting(model) !== progress.resolvedModelIdentity) return;
+		const current = progress.compactionBoundaries;
+		const next = getSessionCompactionBoundaries(activeSession.settings, progress.contextWindow, model);
+		// Keep the current object when the positions are unchanged, so its identity marks a change.
+		if (!current || !next || !sameFields(current, next)) progress.compactionBoundaries = next;
+	};
 	/** What the model now produces, other than a call it is writing; undefined once nothing streams. */
 	const setStreaming = (state: AgentStreaming | undefined) => {
 		streamingCall = undefined;
@@ -2167,6 +2179,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const emitProgressNow = (force = false) => {
 		refreshRecentOutput();
 		refreshStreamingCall();
+		refreshCompactionBoundaries();
 		const now = Date.now();
 		lastProgressCheckMs = now;
 		// The registry's liveness follows the agent's work, not the published cadence: a reasoning
@@ -3865,6 +3878,7 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		requests: progress.requests,
 		contextTokens: progress.contextTokens,
 		contextWindow: progress.contextWindow,
+		compactionBoundaries: progress.compactionBoundaries,
 		modelOverride,
 		modelRole,
 		resolvedModel: progress.resolvedModel,

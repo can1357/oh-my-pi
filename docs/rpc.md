@@ -613,9 +613,15 @@ field is absent outside both stages. No event carries it, so re-read
 		"contextWindow": 200000,
 		"percent": 0.55
 	},
+	"compactionBoundaries": {
+		"thresholdPercent": 85,
+		"speculationPercent": 74.375
+	},
 	"goal": null
 }
 ```
+
+`compactionBoundaries` reports where automatic compaction runs for the active model, in percent (0-100) of its context window: `thresholdPercent` is where omp compacts, `speculationPercent` where it starts preparing the summary in the background, or `null` when it prepares none (`compaction.asyncEnabled` off, or the first available method needs no preparation). The whole field is `null` when omp will not compact on its own or the window is unknown. Both follow the compaction settings, including per-model thresholds, so re-read `get_state` after a model or settings change.
 
 Fields whose values are `undefined` are omitted from JSON, including an unset
 model/thinking level, session name/file, or unavailable `contextUsage`.
@@ -1167,6 +1173,10 @@ Subagent forwarding defaults to `"off"`. `set_subagent_subscription` selects:
 - `"off"`: no forwarded subagent frames
 - `"progress"`: lifecycle and progress frames
 - `"events"`: lifecycle, progress, and full subagent event frames
+
+Subagents compact on their own model and window: `progress.compactionBoundaries`
+has the shape of the `get_state` field, relative to `progress.contextWindow`. It
+is absent until the subagent's session reports.
 
 `get_subagents` returns the registry snapshot sorted by subagent index and id.
 `get_subagent_messages` selects a transcript by `subagentId` or a registered

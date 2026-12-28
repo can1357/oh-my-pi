@@ -2297,6 +2297,30 @@ func (v *ContextUsage) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// Automatic compaction positions, in percent (0-100) of the context window.
+type CompactionBoundaries struct {
+	// Where automatic compaction runs.
+	ThresholdPercent float64 `json:"thresholdPercent"`
+	// Where omp starts preparing the summary in the background; null when it prepares none.
+	SpeculationPercent *float64 `json:"speculationPercent"`
+}
+
+func (v *CompactionBoundaries) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CompactionBoundaries", v.decodeFrom)
+}
+
+func (v *CompactionBoundaries) decodeFrom(raw map[string]json.RawMessage) error {
+	var out CompactionBoundaries
+	d := fieldDecoder{raw: raw, owner: "CompactionBoundaries"}
+	d.required("thresholdPercent", &out.ThresholdPercent)
+	d.nullable("speculationPercent", &out.SpeculationPercent)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 type QueuedMessagesState struct {
 	Steering []string `json:"steering"`
@@ -2884,6 +2908,8 @@ type SessionState struct {
 	SystemPrompt []string         `json:"systemPrompt"`
 	DumpTools    []ToolDescriptor `json:"dumpTools"`
 	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
+	// Where automatic compaction runs; null when omp will not compact on its own or the window is unknown.
+	CompactionBoundaries *CompactionBoundaries `json:"compactionBoundaries"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
 	// Loop mode; null when off. `/loop` switches it.
@@ -2935,6 +2961,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("systemPrompt", &out.SystemPrompt, `[]`)
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
 	d.optional("contextUsage", &out.ContextUsage)
+	d.defaulted("compactionBoundaries", &out.CompactionBoundaries, `null`)
 	d.defaulted("goal", &out.Goal, `null`)
 	d.defaulted("loop", &out.Loop, `null`)
 	if d.err != nil {

@@ -10,7 +10,12 @@ import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/prelu
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import {
+	cfgCompactionAsyncEnabled,
+	cfgCompactionMethodOrder,
+	cfgCompactionThresholdTokens,
+	cfgExtendedContext,
+} from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgSttEnabled } from "@oh-my-pi/pi-coding-agent/stt/settings";
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
@@ -76,8 +81,18 @@ const agent = new Agent({
 	streamFn: mock.stream,
 });
 // Config values, not overrides, so the slash commands can turn them off again.
-const settings = Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] });
+const settings = Settings.isolated({
+	...(defaultOn.has("compaction") ? {} : { "compaction.enabled": false }),
+	"goal.continuationModes": ["rpc"],
+});
 if (defaultOn.has("extended-context")) cfgExtendedContext.set(settings, true);
+// `compaction` compacts at half of the session model's 200K window, with a summary it can prepare in the background.
+if (defaultOn.has("compaction")) {
+	cfgCompactionThresholdTokens.set(settings, 100_000);
+	cfgCompactionMethodOrder.set(settings, ["soft"]);
+}
+if (defaultOn.has("compaction-sync")) cfgCompactionAsyncEnabled.set(settings, false);
+if (defaultOn.has("compaction-no-method")) cfgCompactionMethodOrder.set(settings, []);
 if (defaultOn.has("computer")) cfgComputerEnabled.set(settings, true);
 if (defaultOn.has("stt")) cfgSttEnabled.set(settings, true);
 if (defaultOn.has("offline")) cfgOffline.set(settings, true);

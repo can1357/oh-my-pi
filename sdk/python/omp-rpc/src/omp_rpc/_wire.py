@@ -607,6 +607,15 @@ class ContextUsage:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class CompactionBoundaries:
+    """Automatic compaction positions, in percent (0-100) of the context window."""
+    threshold_percent: float
+    """Where automatic compaction runs."""
+    speculation_percent: float | None
+    """Where omp starts preparing the summary in the background; null when it prepares none."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class QueuedMessagesState:
     """Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it."""
     steering: tuple[str, ...]
@@ -775,6 +784,8 @@ class SessionState:
     """System prompt sections, for session dumps."""
     dump_tools: tuple[ToolDescriptor, ...] = ()
     context_usage: ContextUsage | None = None
+    compaction_boundaries: CompactionBoundaries | None = None
+    """Where automatic compaction runs; null when omp will not compact on its own or the window is unknown."""
     goal: GoalModeState | None = None
     """Current goal mode; null when the session has no goal."""
     loop: LoopState | None = None
@@ -2260,6 +2271,14 @@ def parse_context_usage(value: object, path: str = "ContextUsage") -> ContextUsa
     )
 
 
+def parse_compaction_boundaries(value: object, path: str = "CompactionBoundaries") -> CompactionBoundaries:
+    payload = expect_object(value, path)
+    return CompactionBoundaries(
+        threshold_percent=required(payload, "thresholdPercent", decode_float, path),
+        speculation_percent=required(payload, "speculationPercent", nullable(decode_float), path),
+    )
+
+
 def parse_queued_messages_state(value: object, path: str = "QueuedMessagesState") -> QueuedMessagesState:
     payload = expect_object(value, path)
     return QueuedMessagesState(
@@ -2421,6 +2440,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         system_prompt=defaulted(payload, "systemPrompt", scalar_or_array(decode_str), path, ()),
         dump_tools=defaulted(payload, "dumpTools", array(parse_tool_descriptor), path, ()),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
+        compaction_boundaries=defaulted(payload, "compactionBoundaries", nullable(parse_compaction_boundaries), path, None),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
         loop=defaulted(payload, "loop", nullable(parse_loop_state), path, None),
     )
@@ -4680,6 +4700,7 @@ __all__ = [
     "CancellationResult",
     "ClearContextResult",
     "CommandOutputEvent",
+    "CompactionBoundaries",
     "CompactionResult",
     "CompactionSummaryMessage",
     "ConfigUpdateEvent",
@@ -4898,6 +4919,7 @@ __all__ = [
     "parse_cancellation_result",
     "parse_clear_context_result",
     "parse_command_output_event",
+    "parse_compaction_boundaries",
     "parse_compaction_result",
     "parse_compaction_summary_message",
     "parse_config_update_event",

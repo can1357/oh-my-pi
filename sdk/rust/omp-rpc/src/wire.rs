@@ -3080,6 +3080,17 @@ pub struct ContextUsage {
 	pub percent: f64,
 }
 
+/// Automatic compaction positions, in percent (0-100) of the context window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionBoundaries {
+	/// Where automatic compaction runs.
+	#[serde(rename = "thresholdPercent")]
+	pub threshold_percent: f64,
+	/// Where omp starts preparing the summary in the background; null when it prepares none.
+	#[serde(rename = "speculationPercent", deserialize_with = "Deserialize::deserialize")]
+	pub speculation_percent: Option<f64>,
+}
+
 /// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedMessagesState {
@@ -3426,6 +3437,9 @@ pub struct SessionState {
 	pub dump_tools: Vec<ToolDescriptor>,
 	#[serde(rename = "contextUsage", default, skip_serializing_if = "Option::is_none")]
 	pub context_usage: Option<ContextUsage>,
+	/// Where automatic compaction runs; null when omp will not compact on its own or the window is unknown.
+	#[serde(rename = "compactionBoundaries", default = "default_session_state_compaction_boundaries")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	/// Current goal mode; null when the session has no goal.
 	#[serde(default = "default_session_state_goal")]
 	pub goal: Option<GoalModeState>,
@@ -6795,6 +6809,10 @@ fn default_session_state_system_prompt() -> Vec<String> {
 
 fn default_session_state_dump_tools() -> Vec<ToolDescriptor> {
 	serde_json::from_str("[]").expect("valid wire default")
+}
+
+fn default_session_state_compaction_boundaries() -> Option<CompactionBoundaries> {
+	serde_json::from_str("null").expect("valid wire default")
 }
 
 fn default_session_state_goal() -> Option<GoalModeState> {
