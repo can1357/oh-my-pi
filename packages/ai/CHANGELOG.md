@@ -10,6 +10,7 @@
 - The omp log now records when a session moves to another OAuth account, with both accounts' credential ids and the rule that moved it ([#24498](https://github.com/can1357/oh-my-pi/pull/24498) by [@will-bogusz](https://github.com/will-bogusz))
 - Added `ContextSnapshot.archiveFrames`, how many snapcompact archive frames a reply's request carried ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
 - Codex usage reports carry the purchased credit balance, whether credits can still pay, and the plan's own included-usage verdict (`UsageReport.credits`), through the usage cache, auth broker/gateway `/v1/usage` and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
+- DeepSeek V4.1 Flash and Muse Glimmer 1.5 on Stencil now hold edits to the edit tool's format as they write them, so an edit can no longer start with a markdown fence or a missing file header.
 - Added `ContextSnapshot.archiveFrames` to report how many snapcompact archive frames were included in the request that produced a reply ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz)).
 - Codex usage reports now show the purchased credit balance, whether credits are still usable, and whether the plan reports any included usage remaining. These details are available in `UsageReport.credits`, the auth broker and gateway `/v1/usage` endpoint, and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
 
@@ -21,6 +22,7 @@
 - Antigravity CLI requests no longer hit the setup timeout while the managed download is still progressing. The timeout still applies to starting and initializing the CLI ([#24637](https://github.com/can1357/oh-my-pi/pull/24637) by [@eggpeat](https://github.com/eggpeat)).
 - HTTP errors now keep the correct `type`, `param`, and `code` labels even when some fields are missing ([#24521](https://github.com/can1357/oh-my-pi/pull/24521) by [@eggpeat](https://github.com/eggpeat)).
 - Fixed Antigravity CLI follow-up side requests incorrectly hitting the 150,000-byte replay limit after an earlier side chat was deleted ([#24455](https://github.com/can1357/oh-my-pi/pull/24455) by [@eggpeat](https://github.com/eggpeat)).
+- Requests on Bun's `fetch` (OpenAI, Codex, xAI, Gemini, Anthropic-compatible and others) that lose the connection before any response now say how long the request ran and how large its body was, instead of a bare `ECONNRESET` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.15] - 2026-12-27
 

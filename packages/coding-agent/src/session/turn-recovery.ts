@@ -1701,6 +1701,7 @@ export class TurnRecovery {
 								errorMessage: usageMessage.errorMessage,
 								duration: usageMessage.duration,
 								ttft: usageMessage.ttft,
+								conversationReadAt: usageMessage.timestamp,
 								completion,
 							},
 							{ sessionId, parentId: leafId },

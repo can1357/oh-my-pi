@@ -583,6 +583,7 @@ import {
 	USER_INTERRUPT_LABEL,
 	VIBE_MODE_CONTEXT_MESSAGE_TYPE,
 } from "./messages";
+import { snapcompactRecoveryHint } from "./snapcompact-recovery";
 import { ModelControls, type ModelControlsHost } from "./model-controls";
 import {
 	isPrewalkPlanNudge,
@@ -657,6 +658,7 @@ import {
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
 	isAutomaticForkTrigger,
+	type ModelUsageEntry,
 	type NewSessionOptions,
 	type PersistedSessionInit,
 	type SamplingOverrides,
@@ -731,6 +733,7 @@ export type { AdvisorStats, AdvisorStatusOverviewEntry, PerAdvisorStat } from ".
 const SESSION_STOP_CONTINUATION_CAP = 8;
 /** Hidden notice carrying image descriptions that settled after their images were sent. */
 const IMAGE_DESCRIPTION_NOTICE_MESSAGE_TYPE = "image-description-notice";
+const SNAPCOMPACT_RECOVERY_NOTICE = "snapcompact-recovery";
 /** Assistant thinking+reply words a deferred auto-title waits for before retitling from context. */
 const DEFERRED_TITLE_MIN_WORDS = 40;
 /** Cap on the forked title request itself (measured p90 2.3s). */
@@ -819,6 +822,7 @@ import {
 	cfgBranchSummaryReserveTokens,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
+	cfgCompactionSnapcompactReminder,
 	cfgCompactionV2RetainedMessageBudget,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
@@ -1038,10 +1042,12 @@ function historyRevision(messages: readonly AgentMessage[], length: number): num
 /** What a branch says about the prompt cache its newest cached reply left. */
 interface BranchPromptCacheObservation {
 	reply: AssistantMessage;
-	/** Send time of the latest warm refresh after the reply that left the entry cached; 0 without one. */
+	/** Send time of the latest warm refresh or side turn after the reply that left the entry cached; 0 without one. */
 	warmedAt: number;
 	/** The latest warm refresh after the reply neither read nor wrote the cache. */
 	refreshMissed: boolean;
+	/** A model, thinking or speed change, or a side turn that wrote its own entry, means later side turns may read another entry. */
+	switched: boolean;
 	/** A compaction follows the reply. */
 	compacted: boolean;
 }
@@ -1077,6 +1083,22 @@ interface BranchPromptCacheScan {
 	lastReply: AssistantMessage | undefined;
 }
 
+/** Share of the last prompt a side turn must read: a reply that reports no cache writes understates what it cached. */
+const SIDE_TURN_MIN_PROMPT_SHARE = 0.8;
+
+/** Whether `entry` is a side turn that read all `reply` cached. */
+function readsCachedPrompt(entry: ModelUsageEntry, reply: AssistantMessage): boolean {
+	if (entry.provider !== reply.provider || entry.model !== reply.model) return false;
+	// The reply's entry is the requested model's; the served model's cache says nothing about it.
+	if (reply.content.some(block => block.type === "fallback")) return false;
+	const { cacheRead, cacheWrite } = reply.usage;
+	// A proxied provider can settle a request without usage.
+	return (
+		entry.usage?.cacheRead >=
+		Math.max(cacheRead + cacheWrite, promptTokensOf(reply.usage) * SIDE_TURN_MIN_PROMPT_SHARE)
+	);
+}
+
 /** Folds `scan.branch`'s unscanned entries into what the newest reply that read or wrote the prompt cache left. */
 function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 	const { branch } = scan;
@@ -1105,11 +1127,32 @@ function scanBranchPromptCache(scan: BranchPromptCacheScan): void {
 			observation.refreshMissed = !cached;
 			continue;
 		}
+		// The provider keeps a separate entry per model, thinking level and speed.
+		if (
+			entry.type === "model_change" ||
+			entry.type === "thinking_level_change" ||
+			entry.type === "service_tier_change"
+		) {
+			if (observation) observation.switched = true;
+			continue;
+		}
+		// A read restarts the entry's lifetime.
+		if (entry.type === "model_usage") {
+			const readAt = entry.conversationReadAt;
+			if (readAt === undefined || !observation || observation.switched) continue;
+			if (readsCachedPrompt(entry, observation.reply)) {
+				if (readAt > observation.warmedAt) observation.warmedAt = readAt;
+			} else if (entry.usage?.cacheWrite > 0) {
+				// It missed and wrote an entry of its own, which later side turns read instead.
+				observation.switched = true;
+			}
+			continue;
+		}
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		const reply = entry.message;
 		scan.lastReply = reply;
 		if (reply.stopReason === "error" || reply.usage.cacheRead + reply.usage.cacheWrite <= 0) continue;
-		scan.observation = { reply, warmedAt: 0, refreshMissed: false, compacted: false };
+		scan.observation = { reply, warmedAt: 0, refreshMissed: false, switched: false, compacted: false };
 		scan.byModel.set(cacheModelKey(reply.provider, reply.model), scan.observation);
 	}
 	scan.scanned = branch.length;
@@ -6018,6 +6061,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// nudges are consumed once; plan and Vibe context are rebuilt only while active.
 			if (
 				!isPrewalkPlanNudge(message) &&
+				message.customType !== SNAPCOMPACT_RECOVERY_NOTICE &&
 				message.customType !== VIBE_MODE_CONTEXT_MESSAGE_TYPE &&
 				message.customType !== PLAN_MODE_CONTEXT_MESSAGE_TYPE
 			) {
@@ -8010,8 +8054,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A replaced transcript (rewind, branch switch, reload, compaction) no longer extends the
 		// armed request; the branch now on screen says what its own replies cached.
 		const live = confirmed !== undefined && change?.kind !== "history";
+		// The warmer sees only its own requests and the conversation's; side turns are read off the branch.
+		// The branch records no upstream, so its side turns speak only for the newest entry, not `own`.
+		const observed = live && !own ? this.#branchPromptCacheObservation() : undefined;
+		const sideReadAt =
+			observed?.reply.provider === confirmed?.model.provider && observed?.reply.model === confirmed?.model.id
+				? (observed?.warmedAt ?? 0)
+				: 0;
 		const entry: ObservedPromptCacheEntry | undefined = live
-			? { ...confirmed, change, inferred: false }
+			? { ...confirmed, touchedAt: Math.max(confirmed.touchedAt, sideReadAt), change, inferred: false }
 			: this.#inferredPromptCacheEntry();
 		// A miss on the current model can leave the previous model's cache entry in place.
 		if (!entry || entry.change?.kind === "model") {
@@ -8284,6 +8335,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				? previous === undefined
 				: previous !== undefined && samePromptBlocks(previous, override);
 		if (!same) this.noteExtensionPrefixRewrite("before_agent_start");
+	}
+
+	/** Recheck access after a context rebuild rather than replaying a stale tool or branch hint. */
+	#snapcompactRecoveryNotice(): CustomMessage | undefined {
+		if (!cfgCompactionSnapcompactReminder.get(this.settings)) return;
+		if (this.messages[0]?.role !== "compactionSummary" || !this.#evalToolSession) return;
+		if (this.messages.some(m => m.role === "custom" && m.customType === SNAPCOMPACT_RECOVERY_NOTICE)) return;
+		const content = snapcompactRecoveryHint(this.#evalToolSession).trimStart();
+		if (!content) return;
+		return {
+			role: "custom",
+			customType: SNAPCOMPACT_RECOVERY_NOTICE,
+			content,
+			display: false,
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
 	}
 
 	/**
@@ -12883,6 +12951,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 			const sessionAgentNotice = isUserQueuedMessage(message) ? this.#tools.takeSessionAgentNotice() : undefined;
 			const skillNotice = isUserQueuedMessage(message) ? this.#tools.takeSkillNotice() : undefined;
+			const recoveryNotice = isUserAuthoredQueuedMessage(message) ? this.#snapcompactRecoveryNotice() : undefined;
 			const imageDescriptionNotice = this.#takeImageDescriptionNotice();
 			if (
 				toolCommandMountNotice ||
@@ -12891,6 +12960,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				mcpInstructionsNotice ||
 				sessionAgentNotice ||
 				skillNotice ||
+				recoveryNotice ||
 				imageDescriptionNotice
 			) {
 				messages.splice(
@@ -12902,6 +12972,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
 					...(imageDescriptionNotice ? [imageDescriptionNotice] : []),
+					...(recoveryNotice ? [recoveryNotice] : []),
 					// Last, adjacent to the prompt's preludes: a session-agent notice is a typed
 					// companion a rewind takes with the prompt, and the cut must not take the
 					// session notices above it along.
@@ -17966,7 +18037,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const cacheSessionId = this.sessionId;
 		// Created with the snapshot so the entry sits on the leaf the turn read.
 		const usageReporter =
-			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
+			args.onUsage ??
+			(args.purpose
+				? journalCompletion(this.sessionManager, {
+						purpose: args.purpose,
+						// Without tools, under an output cap or after an earlier side turn it can read an entry of its own.
+						readsConversation: args.tools !== false && args.maxTokens === undefined && !args.history?.length,
+					})
+				: undefined);
 		if (args.readTools && args.tools === false)
 			throw new Error("readTools needs the tool catalog; omit tools: false.");
 		// Only names the factory can build and main declares: the reminder never offers a tool that would not
