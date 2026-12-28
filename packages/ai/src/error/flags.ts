@@ -1258,22 +1258,10 @@ export function isClientAccessDisabledMessage(errorMessage: string | undefined):
 	return errorMessage !== undefined && CLIENT_ACCESS_DISABLED_PATTERN.test(errorMessage);
 }
 
-export const MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE = "client_attestation_denied";
+const MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE = "client_attestation_denied";
 
 const CLIENT_ATTESTATION_DENIED_MESSAGE_PATTERN =
 	/(?:^|[\s({,])(?:code|param)=client_attestation_denied\b|"(?:code|param)"\s*:\s*"client_attestation_denied"|(?:^|\n|\b403\s+)(?:Error Code\s+)?client_attestation_denied:/;
-
-function isClientAttestationDenialRecord(record: Record<string, unknown>): boolean {
-	if (record.code === MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE) return true;
-	if (record.param === MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE) return true;
-	const nested = record.error;
-	return (
-		typeof nested === "object" &&
-		nested !== null &&
-		((nested as Record<string, unknown>).code === MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE ||
-			(nested as Record<string, unknown>).param === MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE)
-	);
-}
 
 /**
  * Whether `errorMessage` (under optional HTTP `errorStatus`) is Muse Code's
@@ -1290,10 +1278,9 @@ export function isClientAttestationDenialMessage(errorMessage: string | undefine
 }
 
 /**
- * Whether `error` (a thrown error, `OpenAIHttpError`, stream error record, or
- * bare message) is Muse Code's `client_attestation_denied` refusal. Checks
- * structured `code`/`param` fields (including a captured HTTP error payload)
- * as well as the formatted message forms.
+ * Whether `error` is Muse Code's `client_attestation_denied` refusal. Checks
+ * `error.code`, the formatted message text (`errorClassificationMessage`,
+ * `errorMessage`, or `message`), and the `cause` chain.
  */
 export function isClientAttestationDenialError(
 	error: unknown,
@@ -1302,65 +1289,36 @@ export function isClientAttestationDenialError(
 	depth = 0,
 ): boolean {
 	if (depth > 6) return false;
+	const errorObject = typeof error === "object" && error !== null ? error : undefined;
 	const rawErrorStatus =
 		explicitStatus ??
 		status(error) ??
-		(typeof error === "object" && error !== null && "errorStatus" in error && typeof error.errorStatus === "number"
-			? error.errorStatus
+		(errorObject && "errorStatus" in errorObject && typeof errorObject.errorStatus === "number"
+			? errorObject.errorStatus
 			: undefined);
 	if (rawErrorStatus !== undefined && rawErrorStatus !== 403) return false;
 
-	if (typeof error === "object" && error !== null) {
-		if (isClientAttestationDenialRecord(error as Record<string, unknown>)) return true;
-		if ("captured" in error && typeof error.captured === "object" && error.captured !== null) {
-			const captured = error.captured as { status?: unknown; bodyJson?: unknown; bodyText?: unknown };
-			const capturedStatus = typeof captured.status === "number" ? captured.status : rawErrorStatus;
-			if (capturedStatus !== undefined && capturedStatus !== 403) return false;
-			const payload =
-				typeof captured.bodyJson === "object" && captured.bodyJson !== null
-					? (captured.bodyJson as Record<string, unknown>)
-					: typeof captured.bodyText === "string"
-						? parseJsonBody(captured.bodyText)
-						: undefined;
-			if (payload && isClientAttestationDenialRecord(payload)) return true;
-		}
-	}
-
-	if (isClientAttestationDenialMessage(explicitMessage, rawErrorStatus)) return true;
-	const classificationMessage =
-		typeof error === "object" &&
-		error !== null &&
-		"errorClassificationMessage" in error &&
-		typeof error.errorClassificationMessage === "string"
-			? error.errorClassificationMessage
-			: undefined;
-	if (
-		classificationMessage !== explicitMessage &&
-		isClientAttestationDenialMessage(classificationMessage, rawErrorStatus)
-	) {
+	if (errorObject && "code" in errorObject && errorObject.code === MUSE_CODE_CLIENT_ATTESTATION_DENIED_CODE) {
 		return true;
 	}
-	const errorMessage =
-		typeof error === "string"
+
+	const message =
+		explicitMessage ??
+		(typeof error === "string"
 			? error
-			: error instanceof Error
-				? error.message
-				: typeof error === "object" &&
-					  error !== null &&
-					  "errorMessage" in error &&
-					  typeof error.errorMessage === "string"
-					? error.errorMessage
-					: undefined;
-	if (
-		errorMessage !== explicitMessage &&
-		errorMessage !== classificationMessage &&
-		isClientAttestationDenialMessage(errorMessage, rawErrorStatus)
-	) {
-		return true;
-	}
+			: errorObject &&
+				  "errorClassificationMessage" in errorObject &&
+				  typeof errorObject.errorClassificationMessage === "string"
+				? errorObject.errorClassificationMessage
+				: errorObject && "errorMessage" in errorObject && typeof errorObject.errorMessage === "string"
+					? errorObject.errorMessage
+					: errorObject && "message" in errorObject && typeof errorObject.message === "string"
+						? errorObject.message
+						: undefined);
+	if (isClientAttestationDenialMessage(message, rawErrorStatus)) return true;
 
-	if (typeof error === "object" && error !== null && "cause" in error && error.cause !== undefined) {
-		return isClientAttestationDenialError(error.cause, rawErrorStatus, undefined, depth + 1);
+	if (errorObject && "cause" in errorObject && errorObject.cause !== undefined) {
+		return isClientAttestationDenialError(errorObject.cause, rawErrorStatus, undefined, depth + 1);
 	}
 	return false;
 }
