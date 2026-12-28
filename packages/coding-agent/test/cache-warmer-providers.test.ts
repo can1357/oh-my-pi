@@ -8,20 +8,26 @@ import type {
 	SimpleStreamOptions,
 	Usage,
 } from "@oh-my-pi/pi-ai/types";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { registerCustomApi, unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
+import { setProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
+import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
 import { withEnv } from "../../ai/test/helpers";
 import { encodeBedrockFrame as encodeBedrockTestFrame } from "../../ai/test/helpers/bedrock-stream";
+import { GW_TOKEN, startMockGateway } from "../../ai/test/helpers/tai7";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { Settings } from "../src/config/settings";
 import {
 	CacheWarmer,
 	type CacheWarmerDeps,
 	type CacheWarmingRefreshEnd,
 	type CacheWarmStream,
 } from "../src/session/cache-warmer";
+import { createSettingsAwareStreamFn } from "../src/session/settings-stream-fn";
 
 const PROMPT_TOKENS = 100_000;
 const CONTEXT: Context = {
@@ -405,4 +411,211 @@ describe("cache warmer provider replay behavior", () => {
 		expect(warmer.status).toMatchObject({ state: "inactive", reason: "request cannot be refreshed" });
 		expect(stream).not.toHaveBeenCalled();
 	});
+});
+
+describe("cache warmer expiry check at the send", () => {
+	const BEDROCK_AUTH = { providerOptions: { bearerToken: "test-bedrock-token" } };
+	const LATE_REASON = "cache expiry safety margin reached";
+
+	afterEach(() => {
+		__providerInFlightForTesting.setWaitObserver(undefined);
+		vi.restoreAllMocks();
+	});
+
+	test.each([
+		{ freedAt: 0, sent: true },
+		{ freedAt: 10_002, sent: false },
+	])(
+		"a refresh through the Bedrock compaction transport whose provider slot frees $freedAt ms after the touch is sent: $sent",
+		async ({ freedAt, sent }) => {
+			// `anthropicCompaction` routes the request through the Anthropic stream's Bedrock wrapping transport.
+			const model = makeConverseModel();
+			model.compat.supportsServerCompaction = true;
+			const slot = { maxInFlightRequests: { "amazon-bedrock": 1 } };
+			const holderSent = Promise.withResolvers<void>();
+			const releaseHolder = Promise.withResolvers<void>();
+			const holder = streamSimple(model, CONTEXT, {
+				...BEDROCK_AUTH,
+				...slot,
+				fetch: async () => {
+					holderSent.resolve();
+					await releaseHolder.promise;
+					return new Response("{}", { status: 400 });
+				},
+			}).result();
+			await holderSent.promise;
+			const queued = Promise.withResolvers<void>();
+			__providerInFlightForTesting.setWaitObserver(provider => {
+				if (provider === "amazon-bedrock") queued.resolve();
+			});
+			const urls: string[] = [];
+			const sessionOnPayload = vi.fn();
+			const touchedAt = Date.now();
+			const h = startWarmer(model, streamSimple, {
+				...BEDROCK_AUTH,
+				...slot,
+				anthropicCompaction: {},
+				onPayload: sessionOnPayload,
+				fetch: async input => {
+					urls.push(input instanceof Request ? input.url : String(input));
+					return new Response("{}", { status: 400 });
+				},
+			});
+			await advanceWarmTimer();
+			await queued.promise;
+			vi.spyOn(Date, "now").mockReturnValue(touchedAt + freedAt);
+			releaseHolder.resolve();
+			await holder;
+			await h.refreshEnded;
+			if (sent) {
+				expect(urls).toHaveLength(1);
+				expect(urls[0]).toEndWith("/invoke-with-response-stream");
+				expect(sessionOnPayload).toHaveBeenCalledTimes(1);
+			} else {
+				expect(urls).toEqual([]);
+				expect(sessionOnPayload).not.toHaveBeenCalled();
+				expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+			}
+		},
+	);
+
+	test.each([
+		{ caller: "a plain fetch", stamped: false },
+		{ caller: "a fetch transportFetch already built", stamped: true },
+	])(
+		"Converse does not resend a refresh once its entry reached the expiry floor, for $caller",
+		async ({ stamped }) => {
+			const model = makeConverseModel();
+			const touchedAt = Date.now();
+			const attempts: number[] = [];
+			const send: FetchImpl = async () => {
+				attempts.push(Date.now());
+				// Answered after the entry reached its floor, with the error Converse resends on without the payload hook.
+				vi.spyOn(Date, "now").mockReturnValue(touchedAt + 10_002);
+				return Response.json(
+					{ message: "Invalid signature in thinking block: it is bound to a different conversation prefix" },
+					{ status: 400 },
+				);
+			};
+			const h = startWarmer(model, streamSimple, {
+				...BEDROCK_AUTH,
+				fetch: stamped ? transportFetch(model, send) : send,
+			});
+			await advanceWarmTimer();
+			await h.refreshEnded;
+			expect(attempts).toHaveLength(1);
+			expect(h.warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+		},
+	);
+
+	test("a refresh behind an auth gateway rides the session's default delta tunnel when the request leaves it unset", async () => {
+		const provider = "r38-gateway";
+		setRuntimeProviderRule(provider, { "prompt-cache-refresh": "replay" });
+		// The gateway and its tunnel run on the real clock; only the warmer's schedule is faked below.
+		vi.useRealTimers();
+		await using gw = await startMockGateway({ provider: "openrouter", id: "r38-gateway-model" });
+		vi.useFakeTimers();
+		try {
+			const model = makeModel<"openai-completions">({
+				id: "r38-gateway-model",
+				api: "openai-completions",
+				provider,
+				baseUrl: gw.url,
+				transport: "pi-native",
+			});
+			// Over the ten-second margin this unchecked route keeps: due 108 s in, with 12 s left.
+			model.promptCache = { short: 120 };
+			let httpPosts = 0;
+			const http: FetchImpl = (input, init) => {
+				httpPosts++;
+				return fetch(input, init);
+			};
+			gw.mock.push({ content: ["warm"], usage: { input: 1, output: 1 } });
+			const touchedAt = Date.now();
+			const h = startWarmer(model, createSettingsAwareStreamFn(Settings.isolated()), {
+				apiKey: GW_TOKEN,
+				sessionId: "r38-gateway",
+				fetch: http,
+			});
+			const clock = vi.spyOn(Date, "now").mockReturnValue(touchedAt + 108_000);
+			vi.advanceTimersByTime(108_000);
+			// The decision has run; the refresh's socket and HTTP traffic need the real clock.
+			clock.mockRestore();
+			vi.useRealTimers();
+			await h.refreshEnded;
+			expect(gw.mock.calls).toHaveLength(1);
+			expect(httpPosts).toBe(0);
+		} finally {
+			setRuntimeProviderRule(provider, undefined);
+		}
+	});
+
+	const UNCHECKED_PROVIDER = "r38-unchecked-route";
+	const UNCHECKED_SOURCE = "test://r38-unchecked-route";
+	const uncheckedModel = (api: Api) =>
+		({
+			...makeModel({ api: "openai-responses", provider: UNCHECKED_PROVIDER, baseUrl: "https://example.invalid/v1" }),
+			api,
+		}) as Model;
+	const routeStream = () => {
+		throw new Error("the route's own stream is not called here");
+	};
+	const uncheckedRoutes = [
+		{
+			route: "an auth gateway",
+			arrange: (): Model => {
+				const model = makeConverseModel();
+				model.transport = "pi-native";
+				model.baseUrl = "https://gateway.example.invalid";
+				return model;
+			},
+		},
+		{
+			route: "an extension's provider stream",
+			arrange: (): Model => {
+				setProviderHooks(UNCHECKED_PROVIDER, { stream: routeStream });
+				return uncheckedModel("openai-responses");
+			},
+		},
+		{
+			route: "an extension's custom API",
+			arrange: (): Model => {
+				registerCustomApi("r38-unchecked-api", routeStream, UNCHECKED_SOURCE);
+				return uncheckedModel("r38-unchecked-api");
+			},
+		},
+	];
+	test.each([
+		...uncheckedRoutes.flatMap(route => [
+			{ ...route, late: 4_000, sent: true },
+			{ ...route, late: 6_000, sent: false },
+		]),
+		{ route: "pi-ai's Converse adapter", arrange: makeConverseModel, late: 6_000, sent: true },
+	])(
+		"a 150-second entry's refresh through $route whose timer fires $late ms late is sent: $sent",
+		async ({ arrange, late, sent }) => {
+			setRuntimeProviderRule(UNCHECKED_PROVIDER, { "prompt-cache-refresh": "replay" });
+			try {
+				const model = arrange();
+				// Due 15 s before expiry: 6 s late leaves 9 s, under the ten-second margin but over the 7.5 s floor
+				// that applies where the refresh is checked again as it is sent.
+				model.promptCache = { short: 150 };
+				const stream = vi.fn((): CacheWarmStream => ({
+					async *[Symbol.asyncIterator]() {},
+					result: () => Promise.reject(new Error("no reply")),
+				}));
+				const touchedAt = Date.now();
+				const { warmer } = startWarmer(model, stream, {});
+				vi.spyOn(Date, "now").mockReturnValue(touchedAt + 135_000 + late);
+				vi.advanceTimersByTime(135_000);
+				await drain();
+				expect(stream).toHaveBeenCalledTimes(sent ? 1 : 0);
+				if (!sent) expect(warmer.status).toMatchObject({ state: "inactive", reason: LATE_REASON });
+			} finally {
+				setRuntimeProviderRule(UNCHECKED_PROVIDER, undefined);
+				setProviderHooks(UNCHECKED_PROVIDER, undefined);
+				unregisterCustomApis(UNCHECKED_SOURCE);
+			}
+		},
+	);
 });
