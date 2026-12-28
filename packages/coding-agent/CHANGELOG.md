@@ -18,7 +18,7 @@
 
 ### Fixed
 
-- In Tern, `/usage` Details no longer shows a tall blank gap instead of an account's saved resets or purchased credits when the account name is long.
+- In Tern, `/usage` Details no longer shows a tall blank gap instead of an account's saved resets or purchased credits when the account name is long ([#24706](https://github.com/can1357/oh-my-pi/pull/24706) by [@ggombee](https://github.com/ggombee)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
