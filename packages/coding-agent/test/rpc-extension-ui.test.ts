@@ -17,6 +17,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { ipcEndpoint } from "@oh-my-pi/pi-natives";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "./helpers/rejection";
 
 type Frame = Record<string, unknown>;
 
@@ -225,8 +226,8 @@ describe("RPC extension UI over a live process", () => {
 		expect(JSON.parse((await reload()).stdout)).toEqual({ sessions: [] });
 		expect(await fs.readdir(dir)).toEqual([]);
 		if (process.platform !== "win32") {
-			await expect(fs.stat(endpoint)).rejects.toMatchObject({ code: "ENOENT" });
-			await expect(fs.stat(`${endpoint}.bind.lock`)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await rejectionOf(fs.stat(endpoint))).toMatchObject({ code: "ENOENT" });
+			expect(await rejectionOf(fs.stat(`${endpoint}.bind.lock`))).toMatchObject({ code: "ENOENT" });
 		}
 	}, 30_000);
 
