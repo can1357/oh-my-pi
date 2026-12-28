@@ -19,6 +19,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/composer-prediction";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { LIVE_DELEGATION_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { getHistoryDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { Composer } from "../src/ui/composer/composer";
@@ -99,6 +100,18 @@ const MODEL = { id: "claude-sonnet-4-5", provider: "anthropic", api: "anthropic-
 
 function userMessage(content: string, timestamp: number): Message {
 	return { role: "user", content, timestamp } as Message;
+}
+
+/** A background job's result, delivered to the agent rather than typed by the user. */
+function jobResult(timestamp: number): AgentMessage {
+	return {
+		role: "custom",
+		customType: "async-result",
+		content: "job finished",
+		display: true,
+		attribution: "agent",
+		timestamp,
+	} as AgentMessage;
 }
 
 function harness(options: HarnessOptions = {}) {
@@ -344,6 +357,87 @@ describe("ComposerPredictionController", () => {
 		expect(controller.choices).toBeUndefined();
 	});
 
+	it("keeps the prediction through a turn the user did not start, until they send a message", async () => {
+		const { controller, messages, turns, type, renders } = await offer();
+
+		// A background job reports and the agent answers it: the run starts without the user.
+		messages.push(jobResult(2));
+		controller.hold();
+		messages.push(createAssistantMessage("The build passed."));
+		expect(controller.choices).toEqual(["now run the tests"]);
+
+		// A draft blocks the next request, which leaves the standing prediction alone.
+		type("now");
+		controller.request();
+		expect(turns).toHaveLength(1);
+		expect(controller.choices).toEqual(["now run the tests"]);
+
+		// Their message retires it as it starts to land, in a repaint: the transcript itself is not reactive.
+		const painted = renders();
+		controller.observe(jobResult(3));
+		expect(renders()).toBe(painted);
+		controller.observe(userMessage("something else", 4));
+		expect(renders()).toBe(painted + 1);
+		expect(controller.choices).toBeUndefined();
+	});
+
+	it("retires the prediction for a prompt the harness sends, a spoken request, and a rewritten transcript", async () => {
+		// A continue the user asked for looks like an automatic one, so neither holds the prediction.
+		const continued = await offer();
+		continued.messages.push({
+			role: "developer",
+			content: "continue",
+			synthetic: true,
+			attribution: "agent",
+			timestamp: 2,
+		} as AgentMessage);
+		expect(continued.controller.choices).toBeUndefined();
+
+		// A voice call delegates what the user said under the agent's attribution.
+		const spoken = await offer();
+		spoken.messages.push({ ...jobResult(2), customType: LIVE_DELEGATION_MESSAGE_TYPE } as AgentMessage);
+		expect(spoken.controller.choices).toBeUndefined();
+
+		// A compaction that drops the turn the prediction answered leaves only the agent's side behind.
+		const rewritten = await offer();
+		rewritten.messages.push(jobResult(2));
+		expect(rewritten.controller.choices).toEqual(["now run the tests"]);
+		rewritten.messages.splice(0, rewritten.messages.length, createAssistantMessage("Summary so far."));
+		expect(rewritten.controller.choices).toBeUndefined();
+	});
+
+	it("hands the standing alternatives to the next request and shows them until its reply replaces them", async () => {
+		const { controller, messages, turns, reply } = await offer(
+			{ alternatives: true },
+			"now run the tests\nopen a PR",
+		);
+		expect(turns[0]!.options.promptText).not.toContain("now run the tests");
+
+		messages.push(jobResult(2), createAssistantMessage("The tests passed."));
+		controller.request();
+
+		expect(turns[1]!.options.promptText).toContain("now run the tests\n");
+		expect(turns[1]!.options.promptText).toContain("open a PR\n");
+		expect(controller.choices).toEqual(["now run the tests", "open a PR"]);
+
+		await reply(1, "open a PR\nship it");
+		expect(controller.choices).toEqual(["open a PR", "ship it"]);
+	});
+
+	it("drops the standing prediction when the next request declines, and keeps it when that request fails", async () => {
+		const declined = await offer();
+		declined.messages.push(jobResult(2), createAssistantMessage("The tests passed."));
+		declined.controller.request();
+		await declined.reply(1, "NO_PREDICTION");
+		expect(declined.controller.choices).toBeUndefined();
+
+		const failed = await offer();
+		failed.messages.push(jobResult(2), createAssistantMessage("The tests passed."));
+		failed.controller.request();
+		await failed.fail(1, new Error("529 overloaded_error"));
+		expect(failed.controller.choices).toEqual(["now run the tests"]);
+	});
+
 	it("keeps the prediction when a silent advisor card lands during or after the request", async () => {
 		const advisorCard = (timestamp: number) =>
 			({ role: "custom", customType: "advisor", content: "note", display: true, timestamp }) as AgentMessage;
@@ -571,7 +665,8 @@ describe("ComposerPredictionController resume", () => {
 				.map(entry => entry.completion),
 		).toEqual([
 			{ reply: "run the tests", offered: true },
-			{ reply: "cancelled prediction", offered: false },
+			// The second request carried the prediction still standing: the one part of its prompt that varies.
+			{ prompt: "run the tests", reply: "cancelled prediction", offered: false },
 		]);
 		// The newest record was never offered, so a resume revives nothing.
 		const resumed = harness({ sessionManager: manager });
@@ -747,6 +842,37 @@ describe("ComposerPredictionController metrics", () => {
 		await metrics.shutdown();
 	});
 
+	it("counts a held prediction once when the next reply repeats it, and again when the reply changes it", async () => {
+		const metrics = sink();
+		const { meterProvider } = metrics;
+		const shown = () => metrics.counts("omp.composer.prediction.shown", "omp.composer.prediction.model");
+		const resolved = () => metrics.counts("omp.composer.prediction.resolved", "omp.composer.prediction.result");
+
+		const held = await offer({ alternatives: true, meterProvider }, "now run the tests\nopen a PR");
+		held.paint();
+		held.messages.push(jobResult(2), createAssistantMessage("The tests passed."));
+		held.controller.request();
+		const repaints = held.renders();
+		await held.reply(1, "now run the tests\nopen a PR");
+		held.paint();
+
+		// The same lines stay on screen: nothing repaints, nothing was ignored, nothing is shown a second time.
+		expect(held.controller.choices).toEqual(["now run the tests", "open a PR"]);
+		expect(held.renders()).toBe(repaints);
+		expect(await shown()).toEqual({ "anthropic/claude-sonnet-4-5": 1 });
+		expect(await resolved()).toEqual({});
+
+		held.messages.push(jobResult(3), createAssistantMessage("The build finished."));
+		held.controller.request();
+		await held.reply(2, "open a PR\nship it");
+		held.paint();
+
+		expect(held.controller.choices).toEqual(["open a PR", "ship it"]);
+		expect(await shown()).toEqual({ "anthropic/claude-sonnet-4-5": 2 });
+		expect(await resolved()).toEqual({ ignored: 1 });
+		await metrics.shutdown();
+	});
+
 	it("resolves each shown prediction once, accepted or ignored", async () => {
 		const metrics = sink();
 		const { meterProvider } = metrics;
@@ -756,10 +882,12 @@ describe("ComposerPredictionController metrics", () => {
 		tab.accept(0);
 		expect(tab.editor.text()).toBe("now run the tests");
 		// The submitted message ends the turn; the next request retires the accepted prediction.
+		tab.advance("now run the tests");
 		tab.controller.request();
 
 		const ignored = await offer({ meterProvider });
 		ignored.paint();
+		ignored.advance("something else");
 		ignored.controller.request();
 
 		// Offered behind a diverging draft: never on screen, so neither accepted nor ignored.
@@ -809,6 +937,7 @@ describe("ComposerPredictionController metrics", () => {
 		swapped.paint();
 		swapped.accept(1);
 		expect(swapped.editor.text()).toBe("ship it");
+		swapped.advance("ship it");
 		swapped.controller.request();
 
 		// The ghost follows the first alternative the draft is a prefix of.
