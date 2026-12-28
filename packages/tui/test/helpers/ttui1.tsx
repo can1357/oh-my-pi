@@ -1,3 +1,4 @@
+import { onTestFinished } from "bun:test";
 import { createSurface, type HostOptions, type SurfaceTemplate, startHost } from "@oh-my-pi/pi-tui";
 import type {
 	FramePlan,
@@ -9,10 +10,14 @@ import type {
 import { type MemoryTerminalInit, memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { once } from "@oh-my-pi/pi-utils";
 
 const theme = loadThemeSync("dark");
 
-/** A host started on a 20×6 memory terminal; `await using` stops it and disposes its surface. */
+/**
+ * A host started on a 20×6 memory terminal. Call it inside a test: `await using`, or the end of that test,
+ * stops the host and disposes its surface.
+ */
 export async function memoryHost(
 	template: () => SurfaceTemplate,
 	options: { terminal?: Partial<MemoryTerminalInit>; host?: Partial<HostOptions> } = {},
@@ -20,18 +25,16 @@ export async function memoryHost(
 	const term = memoryTerminal({ columns: 20, rows: 6, ...options.terminal });
 	const surface = createSurface(template);
 	const host = await startHost({ surface, theme: () => theme, native: false, driver: term.options, ...options.host });
-	return {
-		term,
-		surface,
-		host,
-		async [Symbol.asyncDispose]() {
-			try {
-				await host.stop();
-			} finally {
-				surface.dispose();
-			}
-		},
-	};
+	const stop = once(async () => {
+		try {
+			await host.stop();
+		} finally {
+			surface.dispose();
+		}
+	});
+	// A test that times out is abandoned inside its `await using` scope, which then never disposes.
+	onTestFinished(stop);
+	return { term, surface, host, [Symbol.asyncDispose]: stop };
 }
 
 export const CAPABILITIES: TerminalCapabilities = {

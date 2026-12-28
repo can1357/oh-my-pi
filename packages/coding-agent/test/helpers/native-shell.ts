@@ -1,7 +1,9 @@
+import { onTestFinished } from "bun:test";
 import type { TerminalDriverOptions } from "@oh-my-pi/pi-tui/driver/index";
 import { encodeTsp, encodeTspJson } from "@oh-my-pi/pi-tui/native/apc";
 import { memoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { once } from "@oh-my-pi/pi-utils";
 import type { TspEvent, TspNode } from "@oh-my-pi/pi-wire";
 import { FakeTern } from "../../../tui/test/native/fake-tern";
 import { Shell } from "../../src/ui/shell/shell";
@@ -44,7 +46,10 @@ export interface NativeShellOptions {
 	readonly start?: (driver: TerminalDriverOptions) => Promise<void>;
 }
 
-/** Start the app's shell on a byte stream with a Tern peer and inspect its negotiated native document. */
+/**
+ * Start the app's shell on a byte stream with a Tern peer and inspect its negotiated native document.
+ * Call it inside a test: `await using`, or the end of that test, stops the shell.
+ */
 export async function nativeShell(shell = new Shell(), options?: NativeShellOptions) {
 	const tern = new FakeTern({
 		features: ["aside", "settle", ...(options?.features ?? [])],
@@ -68,6 +73,17 @@ export async function nativeShell(shell = new Shell(), options?: NativeShellOpti
 	});
 	const start = options?.start ?? (driver => shell.start({ theme: currentTheme, driver, role: "omp.session" }));
 	await start(term.options);
+	const stop = once(async () => {
+		try {
+			await shell.stop();
+		} finally {
+			unsubscribe();
+			shell.overlays.closeAll();
+			shell.surface.dispose();
+		}
+	});
+	// A test that times out is abandoned inside its `await using` scope, which then never disposes.
+	onTestFinished(stop);
 	const sf = tern.frames[0]?.sf;
 	if (!shell.native() || !sf || !shell.host?.feature("aside")) throw new Error("The shell did not negotiate Tern");
 	const flush = () => {
@@ -184,14 +200,6 @@ export async function nativeShell(shell = new Shell(), options?: NativeShellOpti
 			term.feed(text);
 			flush();
 		},
-		async [Symbol.asyncDispose]() {
-			try {
-				await shell.stop();
-			} finally {
-				unsubscribe();
-				shell.overlays.closeAll();
-				shell.surface.dispose();
-			}
-		},
+		[Symbol.asyncDispose]: stop,
 	};
 }

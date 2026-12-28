@@ -7,6 +7,7 @@
  * so the samples taken during a block name the code that caused it.
  */
 import { profile, type SamplingProfileStackTraces, samplingProfilerStackTraces, startSamplingProfiler } from "bun:jsc";
+import * as fs from "node:fs";
 
 // Exported by bun:jsc at runtime but not yet declared by bun-types.
 declare module "bun:jsc" {
@@ -54,9 +55,12 @@ const UNKNOWN_LINE = 4294967295;
 /** Most callers `top` lists. */
 const TOP_LIMIT = 4;
 
-// One JSC profiler serves every sampler in the process, and runs while any of
-// them does. Each sample it records keeps the functions on its stack, and what
-// they close over, alive until drained.
+// One JSC profiler serves the whole VM, and runs while any sampler of this
+// module instance does. Each sample it records keeps the functions on its
+// stack, and what they close over, alive until drained. This count and `holds`
+// exist once per JS realm: a test runner that gives each file a new global on
+// the same VM can start a realm while a retired realm's sampler still runs the
+// profiler (see resetSamplingProfilerForTest).
 let runningSamplers = 0;
 // Outstanding holdLoopSampling() calls; while nonzero, samplers leave the
 // shared buffer to the profile holder.
@@ -81,17 +85,20 @@ export function holdLoopSampling(): () => void {
 }
 const SAMPLE_INTERVAL_US = 10_000;
 
+/** Whether sampling is disabled, in the cases {@link createJscLoopSampler} names. */
+function samplingDisabled(): boolean {
+	const env = Bun.env.PI_LOOP_SAMPLER;
+	if (env === "0" || env === "false") return true;
+	return process.execArgv.some(arg => arg.startsWith("--cpu-prof"));
+}
+
 /**
  * The bun:jsc-backed sampler, or null when sampling is disabled: by env
  * `PI_LOOP_SAMPLER=0|false`, or because the process runs under `--cpu-prof`,
  * whose profiler and this one would steal each other's samples.
  */
 export function createJscLoopSampler(): LoopSampler | null {
-	const env = Bun.env.PI_LOOP_SAMPLER;
-	if (env === "0" || env === "false") return null;
-	for (const arg of process.execArgv) {
-		if (arg.startsWith("--cpu-prof")) return null;
-	}
+	if (samplingDisabled()) return null;
 	let running = false;
 	return {
 		start(): void {
@@ -123,6 +130,71 @@ export function createJscLoopSampler(): LoopSampler | null {
 			}));
 		},
 	};
+}
+
+/**
+ * Whether any spelling of the option asks JSC for its whole-run sampling
+ * profile. Bun hands each `BUN_JSC_<option>` variable to JSC, which matches the
+ * option name in any case and reads a boolean value as on for `1`, `true` or
+ * `yes` in any case and off for `0`, `false` or `no`; Bun refuses to start on
+ * any other value.
+ */
+function wholeRunProfileRequested(): boolean {
+	for (const [name, value] of Object.entries(Bun.env)) {
+		if (!name.startsWith("BUN_JSC_") || name.slice(8).toLowerCase() !== "usesamplingprofiler") continue;
+		if (/^(1|true|yes)$/i.test(value ?? "")) return true;
+	}
+	return false;
+}
+
+/**
+ * Whether this process may have asked Bun for a CPU profile, which Bun 1.5.0
+ * starts on this VM's sampling profiler before the first test file loads.
+ * `process.execArgv`, which {@link samplingDisabled} reads, stops at the first
+ * positional, so it misses a flag after `test` and anything `BUN_OPTIONS` adds
+ * once that holds a command. Rather than re-parse Bun's command grammar, any
+ * non-empty `BUN_OPTIONS` counts, and so does any token of the command line in
+ * `commandLinePath` (Linux's `/proc/self/cmdline`) that contains `--cpu-prof`,
+ * wherever it is, as a flag, a flag's value or a positional. Where the command
+ * line cannot be read (macOS, Windows, a Linux without `/proc`), a profile may
+ * have been asked for too. A false yes only skips the reset for that run.
+ */
+function cpuProfileMayBeRequested(commandLinePath: string): boolean {
+	if (Bun.env.BUN_OPTIONS) return true;
+	let cmdline: string;
+	try {
+		cmdline = fs.readFileSync(commandLinePath, "utf8");
+	} catch {
+		return true;
+	}
+	return cmdline.split("\0").some(token => token.includes("--cpu-prof"));
+}
+
+/**
+ * Pauses and empties the VM's sampling profiler, if one exists. It exists for
+ * test runners that give each test file a new global on one VM (`bun test
+ * --isolate`): a file that ends with a watchdog started never ticks again, so
+ * nothing drains or pauses the profiler, and its samples keep every later
+ * file's global alive. Call it from the test preload, before a file's code
+ * runs. Product code never calls it: a process has one realm per VM. Does
+ * nothing, and reads nothing from the profiler, when sampling is disabled
+ * (`--cpu-prof` in `process.execArgv` included), when
+ * {@link cpuProfileMayBeRequested}, or when `BUN_JSC_useSamplingProfiler`
+ * (the option name in any case) turns on JSC's whole-run profile: even a drain
+ * would take samples from those profiles. So it acts only where it can read
+ * the command line (Linux), and elsewhere leaves the profiler as it is. A test
+ * passes `commandLinePath` to read another file in place of
+ * `/proc/self/cmdline`.
+ */
+export function resetSamplingProfilerForTest(commandLinePath = "/proc/self/cmdline"): void {
+	if (samplingDisabled() || cpuProfileMayBeRequested(commandLinePath) || wholeRunProfileRequested()) return;
+	try {
+		// Throws when the VM has no profiler, without creating one and its thread as profile() would.
+		samplingProfilerStackTraces();
+	} catch {
+		return;
+	}
+	profile(() => {}, SAMPLE_INTERVAL_US);
 }
 
 interface FrameStat {
