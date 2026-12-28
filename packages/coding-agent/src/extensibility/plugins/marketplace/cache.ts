@@ -2,7 +2,8 @@
  * Plugin cache management.
  *
  * Cache layout: `<cacheDir>/<marketplace>___<pluginName>___<version>/`
- * Further copies of the same version have an `@` generation suffix.
+ * Further copies of the same version have an `@` generation suffix. An install prepares its copy
+ * in `<cacheDir>/.stage-<marketplace>___<pluginName>___<version>-<generation>/` first.
  *
  * All three components are validated before any filesystem operation:
  *   - marketplace / pluginName: isValidNameSegment (alnum + . - , max 64)
@@ -11,11 +12,12 @@
  * This ensures cache paths cannot be crafted to escape the cache directory.
  */
 
+import { randomBytes } from "node:crypto";
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
-import { hasFsCode, isEnoent } from "@oh-my-pi/pi-utils";
+import { type FileLockHandle, hasFsCode, isEnoent, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import { runBunCli } from "../bun-cli";
 
 import { isValidNameSegment } from "./types";
@@ -24,6 +26,7 @@ import { isValidNameSegment } from "./types";
 // version strings. Only printable, unambiguous characters are allowed.
 const VERSION_RE = /^[a-zA-Z0-9._+-]+$/;
 const GENERATION_SUFFIX_RE = /@[a-zA-Z0-9]{6}$/;
+const STAGING_GENERATION_RE = /^[0-9a-f]{6}$/;
 
 /** Return true when `version` is safe for use as a cache path component. */
 export function isValidVersionForCache(version: string): boolean {
@@ -144,6 +147,50 @@ async function installDeclaredDependencies(dir: string, pluginName: string): Pro
 	}
 }
 
+/** The path prefix every staging directory of `logicalPath`'s key shares; a generation completes it. */
+function stagingPrefix(logicalPath: string): string {
+	return path.join(path.dirname(logicalPath), `.stage-${path.basename(logicalPath)}-`);
+}
+
+/**
+ * Release a staging directory's lease and remove its lock file. Nothing names the directory any more:
+ * it was published, removed, or never created.
+ */
+async function releaseStagingLease(stagingPath: string, lease: FileLockHandle): Promise<void> {
+	lease.release();
+	// The lease's lock file on Unix (`<path>.lock`); Windows names a mutex instead and leaves no file.
+	await fs.rm(`${stagingPath}.lock`, { force: true });
+}
+
+/**
+ * Remove each staging directory of `logicalPath`'s key that no install still prepares. An install takes
+ * its directory's lease before it creates the directory and keeps it until it publishes or removes it,
+ * so a directory whose lease is free belongs to an install that stopped.
+ */
+export async function removeAbandonedStagingCopies(logicalPath: string): Promise<void> {
+	const prefix = stagingPrefix(logicalPath);
+	const cacheDir = path.dirname(prefix);
+	let entries: nodeFs.Dirent[];
+	try {
+		entries = await fs.readdir(cacheDir, { withFileTypes: true });
+	} catch (error) {
+		if (isEnoent(error)) return;
+		throw error;
+	}
+	for (const entry of entries) {
+		const stagingPath = path.join(cacheDir, entry.name);
+		if (!entry.isDirectory() || !stagingPath.startsWith(prefix)) continue;
+		if (!STAGING_GENERATION_RE.test(stagingPath.slice(prefix.length))) continue;
+		const lease = tryAcquireFileLock(stagingPath);
+		if (!lease) continue;
+		try {
+			await fs.rm(stagingPath, { recursive: true, force: true });
+		} finally {
+			await releaseStagingLease(stagingPath, lease);
+		}
+	}
+}
+
 export interface StagedPluginCache extends AsyncDisposable {
 	readonly logicalPath: string;
 	publish(): Promise<string>;
@@ -159,10 +206,14 @@ export async function stagePluginCache(
 	prepare?: (stagingPath: string) => Promise<void>,
 ): Promise<StagedPluginCache> {
 	const logicalPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
-	const stagingPrefix = path.join(cacheDir, ".stage-");
 	await fs.mkdir(cacheDir, { recursive: true });
-	const stagingPath = await fs.mkdtemp(stagingPrefix);
+	const generation = randomBytes(3).toString("hex");
+	const stagingPath = `${stagingPrefix(logicalPath)}${generation}`;
+	// The lease comes first, so the directory is never visible without a live owner.
+	const lease = tryAcquireFileLock(stagingPath);
+	if (!lease) throw new Error(`Plugin cache staging directory is in use: ${stagingPath}`);
 	try {
+		await fs.mkdir(stagingPath);
 		const mode = process.platform === "win32" ? undefined : (await fs.stat(sourcePath)).mode & 0o777;
 		await fs.cp(sourcePath, stagingPath, { recursive: true });
 		await installDeclaredDependencies(stagingPath, pluginName);
@@ -170,6 +221,7 @@ export async function stagePluginCache(
 		if (mode !== undefined) await fs.chmod(stagingPath, mode);
 	} catch (error) {
 		await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => {});
+		await releaseStagingLease(stagingPath, lease).catch(() => {});
 		throw error;
 	}
 
@@ -195,7 +247,7 @@ export async function stagePluginCache(
 					if (!hasFsCode(error, "EEXIST") && !hasFsCode(error, "ENOTEMPTY")) throw error;
 				}
 			}
-			const targetPath = `${logicalPath}@${stagingPath.slice(stagingPrefix.length)}`;
+			const targetPath = `${logicalPath}@${generation}`;
 			if (await lstatIfPresent(targetPath)) throw new Error(`Plugin cache generation exists: ${targetPath}`);
 			await fs.rename(stagingPath, targetPath);
 			published = true;
@@ -203,6 +255,7 @@ export async function stagePluginCache(
 		},
 		async [Symbol.asyncDispose]() {
 			if (!published) await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => {});
+			await releaseStagingLease(stagingPath, lease).catch(() => {});
 		},
 	};
 }

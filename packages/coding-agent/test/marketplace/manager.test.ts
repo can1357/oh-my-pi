@@ -778,16 +778,13 @@ describe("MarketplaceManager", () => {
 		expect((await pluginManager.doctor()).filter(check => /csharp|ruby/.test(check.name))).toEqual([]);
 	});
 
-	it("reinstall requires force, and force keeps the old copy and enabled state", async () => {
+	it("reinstall requires force, and force replaces the copy and keeps the enabled state", async () => {
 		const [first] = await installHelloIn("user");
 		await expect(installHello()).rejects.toThrow(/already installed/);
 		await manager.setPluginEnabled(HELLO, false);
 
 		const second = await installHello({ force: true });
-		expect(second.installPath).not.toBe(first.installPath);
-		expect(await Bun.file(path.join(first.installPath, "package.json")).json()).toMatchObject({
-			name: "hello-plugin",
-		});
+		expect(fs.existsSync(first.installPath)).toBe(false);
 		expect(fs.existsSync(second.installPath)).toBe(true);
 		expect((await registered("user"))?.[0]?.installPath).toBe(second.installPath);
 		expect(realLink("hello-plugin")).toBe(fs.realpathSync(second.installPath));
