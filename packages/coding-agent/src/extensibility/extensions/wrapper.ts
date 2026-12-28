@@ -738,6 +738,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				callers: context?.origin?.callers,
 				tier: resolved.tier,
 				prompted,
+				preparatory: context?.cursorEditRead,
 				name: calledName,
 				// The calls of one message start together: the guard judges this one only once the earlier calls
 				// that can change what it reads for it have run.

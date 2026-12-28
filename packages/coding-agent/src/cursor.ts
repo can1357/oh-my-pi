@@ -65,7 +65,9 @@ import { cursorMcpPrefersReplaceEdit, normalizeCursorReplaceArgs } from "./curso
 import { createCheckoutNotice } from "./edit/checkout-notice";
 import { normalizeToLF, stripBom } from "./edit/normalize";
 import type { ToolGuardCall } from "./extensibility/extensions/runner";
+import { InternalUrlRouter } from "./internal-urls";
 import type { MCPResourceReadResult } from "./mcp/types";
+import type { TtsrTool } from "./session/ttsr-outputs";
 import nativeDeleteDescription from "./prompts/tools/cursor-native-delete.md" with { type: "text" };
 import nativeReadResourceDescription from "./prompts/tools/cursor-native-read-resource.md" with { type: "text" };
 import {
@@ -77,6 +79,7 @@ import {
 import { approvalTargetKey } from "./tools/approval-targets";
 import { getApprovalGrants } from "./tools/approval-cache";
 import { assertJudgedTarget, type TargetFindingTool } from "./tools/earlier-calls";
+import { openedPaths } from "./tools/opened-paths";
 import {
 	confineToWorkspace,
 	isInternalUrlPath,
@@ -446,13 +449,16 @@ function withoutEvents(options: CursorExecBridgeOptions): CursorExecBridgeOption
 	return { ...options, emitEvent: undefined };
 }
 
-/** Bridge options for the read behind StrReplace, which writes the bytes back: Spotlight must not cut or record it. */
+/**
+ * Bridge options for the read behind StrReplace, which writes the bytes back: Spotlight must not cut or record it, and
+ * the tool guard counts the read and the write as one call.
+ */
 function forEditRead(options: CursorExecBridgeOptions): CursorExecBridgeOptions {
 	return {
 		...withoutEvents(options),
 		getToolContext: () => {
 			const context = options.getToolContext?.();
-			return context && { ...context, programmatic: true };
+			return context && { ...context, programmatic: true, cursorEditRead: true };
 		},
 	};
 }
@@ -621,7 +627,8 @@ async function refuseByToolGuard(
 	description: Pick<
 		AgentTool,
 		"name" | "customWireName" | "description" | "parameters" | "approvalCacheTargets" | "matcherSections"
-	>,
+	> &
+		Pick<TtsrTool, "openedPaths">,
 	args: Record<string, unknown>,
 	tier: ToolTier,
 	target: FrameTarget | undefined,
@@ -1336,6 +1343,17 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		}
 		const mcp = this.options.mcpResources;
 		if (!mcp) return null;
+		// What rules know the resource by, as in a `read` of `mcp://<uri>`. That URL itself too: `read` takes
+		// `mcp://a:conflict://1` for another one. And `uri` as the server gets it when `read` would decode part of it,
+		// but not otherwise: on its own, `mcp://a` names the resource `a`.
+		const resourceNames = (args: unknown): string[] => {
+			if (!isRecord(args) || typeof args.uri !== "string") return [];
+			const url = `mcp://${args.uri}`;
+			const cwd = this.options.getCwd?.() ?? this.options.cwd;
+			const names = [url, ...(openedPaths([url], { cwd }) ?? [])];
+			if (!InternalUrlRouter.instance().openedNames(url)?.includes(args.uri)) names.push(args.uri);
+			return names;
+		};
 		// Names no approval targets: a download inside the working directory still sends the uri away, so it is judged.
 		const { refusal, judged } = await refuseByToolGuard(
 			this.options,
@@ -1345,14 +1363,23 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 				name: "read_mcp_resource",
 				description: nativeReadResourceDescription,
 				parameters: type({ server: "string", uri: "string", "download_path?": "string" }),
+				openedPaths: resourceNames,
 				...(downloadPath && {
 					// Rules on `write` cover a download too: it writes a file.
 					customWireName: "write",
 					// The path comes from the arguments, which are masked in what a judge is shown. Partial, since they do
-					// not hold the text written: no rule prefilter can rule the file out.
+					// not hold the text written: no rule prefilter can rule the file out. One section under the names of
+					// both the file and the resource, so a call is judged once.
 					matcherSections: (args: unknown) =>
 						isRecord(args) && typeof args.download_path === "string"
-							? [{ path: args.download_path, text: JSON.stringify(args), partial: true }]
+							? [
+									{
+										path: args.download_path,
+										text: JSON.stringify(args),
+										partial: true,
+										paths: [args.download_path, ...resourceNames(args)],
+									},
+								]
 							: undefined,
 				}),
 			},

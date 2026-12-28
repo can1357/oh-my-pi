@@ -79,8 +79,11 @@ function linkedFiles(name: string, cwd: string, cache: Map<string, PathSpellings
 	}
 }
 
+/** What of a session tells the files its paths name. */
+type NamingSession = Pick<ToolSession, "cwd" | "state">;
+
 /** The local file a `conflict://N` URL shows, when its handler can name it. */
-function fileBehindUrl(url: string, session: ToolSession): string | undefined {
+function fileBehindUrl(url: string, session: NamingSession): string | undefined {
 	try {
 		return InternalUrlRouter.instance().rewrittenFile(url, session) ?? undefined;
 	} catch {
@@ -98,7 +101,7 @@ interface EntryNames {
 	missing: Set<string>;
 }
 
-function entryNames(entries: readonly string[], session: ToolSession): EntryNames {
+function entryNames(entries: readonly string[], session: NamingSession): EntryNames {
 	const { cwd } = session;
 	const router = InternalUrlRouter.instance();
 	const names = new Set<string>();
@@ -175,7 +178,7 @@ export function missingNames(entries: readonly string[], session: ToolSession): 
  */
 export function openedPaths(
 	entries: readonly string[],
-	session: ToolSession,
+	session: NamingSession,
 	{ moved = false }: { moved?: boolean } = {},
 ): string[] | undefined {
 	const { cwd } = session;

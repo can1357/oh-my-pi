@@ -125,6 +125,8 @@ declare module "@oh-my-pi/pi-agent-core" {
 		rawImages?: boolean;
 		/** A program consumes the result (eval's tool bridge, tool commands): no artifact spill or display notices; `:raw` and web URLs read whole. */
 		programmatic?: boolean;
+		/** Cursor's own read for a native StrReplace, whose write frame follows as the same call of the model's. */
+		cursorEditRead?: boolean;
 		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */
 		parentToolCallId?: string;
 		/**

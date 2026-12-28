@@ -5,6 +5,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import {
 	PiEditExecArgsSchema,
 	PiEditReplacementSchema,
+	ReadArgsSchema,
 	ShellArgsSchema,
 	WriteArgsSchema,
 } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
@@ -51,7 +52,7 @@ describe("gate rules on Cursor calls that run another tool than they are recorde
 	) {
 		kit = new LeanSessionKit("pi-gate-cursor-names-", { keys: ["cursor", "openai"] });
 		const { dir } = kit;
-		await Bun.write(dir.join("WATCHDOG.yml"), "advisors:\n  - name: Reviewer\n    tools: [write]\n");
+		await Bun.write(dir.join("WATCHDOG.yml"), "advisors:\n  - name: Reviewer\n    tools: [read, write]\n");
 		await Bun.write(dir.join("guarded.ts"), BEFORE);
 		const settings = Settings.isolated({
 			"advisor.enabled": caller === "advisor",
@@ -184,6 +185,56 @@ describe("gate rules on Cursor calls that run another tool than they are recorde
 		expect(requests).toHaveLength(1);
 	});
 
+	/**
+	 * Sends the read and write frames of one StrReplace per text, under a rule that covers both and refuses the writes
+	 * of `AFTER` alone.
+	 */
+	async function replaceInTurn(caller: Caller, texts: string[]) {
+		const { session, agent, handlers, judge, requests } = await start(caller, {});
+		const allowing = fakeJudge({ [QUESTION]: 0 }).judge;
+		const refusing = judge.judge;
+		const judged: string[] = [];
+		judge.judge = (request, options) => {
+			const { content } = request.state as { content: string };
+			judged.push(content);
+			return content.includes("changed") ? refusing(request, options) : allowing.judge(request, options);
+		};
+		const stops = [vi.spyOn(session, "abort"), vi.spyOn(agent, "abort")];
+		const refused: boolean[] = [];
+		for (const [index, fileText] of texts.entries()) {
+			const toolCallId = `edit-${index}`;
+			const frame = { editMaterialization: true };
+			const read = await handlers.read(create(ReadArgsSchema, { path: "guarded.ts", toolCallId }), frame);
+			expect(read.isError).toBe(false);
+			const write = create(WriteArgsSchema, { path: "guarded.ts", fileText, toolCallId });
+			refused.push((await handlers.write(write, frame)).isError);
+		}
+		return { refused, judged, requests, stopped: stops.some(stop => stop.mock.calls.length > 0) };
+	}
+
+	it.each(callers)(
+		"[gate-199] stops the %s after three refused StrReplace calls in a row whose own reads a rule judged and allowed",
+		async caller => {
+			const two = await replaceInTurn(caller, [AFTER, AFTER]);
+			expect(two).toMatchObject({ refused: [true, true], stopped: false });
+			await kit?.[Symbol.asyncDispose]();
+			vi.restoreAllMocks();
+
+			const three = await replaceInTurn(caller, [AFTER, AFTER, AFTER]);
+			expect(three).toMatchObject({ refused: [true, true, true], stopped: true });
+			// The rule covers `read` too, so each read is judged as well as its write.
+			expect(three.judged).toHaveLength(6);
+			expect(three.requests).toHaveLength(3);
+		},
+	);
+
+	it("[gate-200] ends a run of refusals at a StrReplace whose write a rule allowed", async () => {
+		const { refused, stopped } = await replaceInTurn("session", [AFTER, AFTER, "harmless\n", AFTER, AFTER]);
+
+		expect(refused).toEqual([true, true, false, true, true]);
+		expect(stopped).toBe(false);
+	});
+
 	const streamed = { onStdout: () => {}, onStderr: () => {} };
 	const command = "printf 'changed\\n' > guarded.ts";
 	const edits = [create(PiEditReplacementSchema, { oldText: "keep", newText: "changed" })];
@@ -215,7 +266,7 @@ describe("gate rules on Cursor calls that run another tool than they are recorde
 	it.each(
 		callers.flatMap(caller =>
 			Object.keys(changes)
-				// The advisor of these tests holds `write` alone.
+				// The advisor of these tests holds `read` and `write` alone.
 				.filter(change => caller === "session" || change === "StrReplace")
 				.flatMap(change => [0, 1].map(verdict => [change, caller, verdict] as const)),
 		),

@@ -198,6 +198,11 @@ export interface ToolGuardCall {
 	/** The user approved this call in a prompt. */
 	prompted?: boolean;
 	/**
+	 * The call only prepares another one that the guard judges as the same call of the model's (the read of a Cursor
+	 * StrReplace, before its write): a refusal counts, but letting it through ends no run of refusals.
+	 */
+	preparatory?: boolean;
+	/**
 	 * The name the model called the tool by: `tool.name`, its custom wire name `apply_patch`, or for a Cursor call
 	 * that runs another tool the name it is recorded under (`edit` for a StrReplace that runs `write`). Unset for a
 	 * call that is not the model's own (bridged from an eval cell), which may have used either of the tool's names.
