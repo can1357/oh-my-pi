@@ -809,6 +809,68 @@ describe("MarketplaceManager", () => {
 		await expect(validate({ force: true })).rejects.toThrow(/lspServers path escapes the plugin directory/);
 	});
 
+	/** The message `run` rejects with, or "ok". */
+	const outcome = (run: () => Promise<unknown>): Promise<string> =>
+		run().then(
+			() => "ok",
+			(error: unknown) => (error instanceof Error ? error.message : String(error)),
+		);
+	/** Install a second plugin that holds the runtime name hello-plugin's source now declares. */
+	async function takeRuntimeName(): Promise<void> {
+		await manager.addMarketplace(
+			namedMarketplace(path.join(root, "other"), "other-market", "other", "taken-runtime"),
+		);
+		await manager.installPlugin("other", "other-market");
+		await editJson(helloFile("package.json"), json => setField(json, "name", "taken-runtime"));
+	}
+	function linkCheckout(): void {
+		const checkout = path.join(root, "checkout");
+		put(path.join(checkout, "package.json"), { name: "hello-plugin", version: "9.9.9" });
+		const link = path.join(root, "node_modules", "hello-plugin");
+		fs.unlinkSync(link);
+		fs.symlinkSync(checkout, link, "dir");
+	}
+
+	// Each row is the state after hello-plugin 1.0.0 is installed in user scope and its source moves to
+	// `version`; the last field is whether the real command succeeds there.
+	describe.each<[string, string, (() => Promise<void> | void) | undefined, boolean]>([
+		["nothing in the way", "2.0.0", undefined, true],
+		["a manifest version unsafe as a cache path", "2.0.0/1", undefined, false],
+		["a runtime name another installed plugin holds", "2.0.0", takeRuntimeName, false],
+		["an unsafe manifest version and a runtime name another plugin holds", "2.0.0/1", takeRuntimeName, false],
+		["a local checkout linked at the runtime path", "2.0.0", linkCheckout, true],
+	])("with %s, a dry run reports what the command does", (_state, version, arrange, succeeds) => {
+		async function arrangeState(): Promise<void> {
+			await installHelloIn("user");
+			await setPluginJsonVersion(version);
+			await arrange?.();
+		}
+
+		it("for a forced reinstall", async () => {
+			await arrangeState();
+			const preview = await outcome(() =>
+				manager.validateInstallPlugin("hello-plugin", "test-marketplace", { force: true }),
+			);
+			const real = await outcome(() => installHello({ force: true }));
+			expect({ preview, succeeds: real === "ok" }).toEqual({ preview: real, succeeds });
+		});
+
+		it("for an upgrade", async () => {
+			await arrangeState();
+			const preview = await outcome(() => manager.previewUpgradePlugin(HELLO, "user"));
+			const real = await outcome(() => manager.upgradePlugin(HELLO, "user"));
+			expect({ preview, succeeds: real === "ok" }).toEqual({ preview: real, succeeds });
+		});
+
+		it("for an upgrade of every plugin", async () => {
+			await arrangeState();
+			const preview = await manager.previewUpgradeAllPlugins();
+			const real = await manager.upgradeAllPlugins();
+			const upgraded = real.some(row => row.pluginId === HELLO);
+			expect({ preview, upgraded }).toEqual({ preview: real, upgraded: succeeds });
+		});
+	});
+
 	// ── Scopes ────────────────────────────────────────────────────────────
 
 	it("a plugin in both scopes needs an explicit scope; user-scope uninstall keeps the shared cache", async () => {
