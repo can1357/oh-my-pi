@@ -53,6 +53,7 @@ import type {
 	SubmittedUserInput,
 } from "../../modes/types";
 import { AgentRegistry } from "../../registry/agent-registry";
+import type { NavigateTreeResult } from "../../session/agent-session";
 import { type AgentViewSession, localObfuscator } from "../../session/agent-session-handle";
 import type { SessionOAuthAccountList } from "../../session/agent-session-types";
 import type { AiuTotals } from "../../session/aiu-billing";
@@ -1892,7 +1893,7 @@ export class SelectorController {
 			// becomes a sibling branch (issue #5642).
 			if (result.reopenAsk) {
 				done();
-				const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
+				const reanswer = await this.#reanswerAsk(result.reopenAsk);
 				if (!reanswer) return;
 				result = await this.ctx.session.navigateTree(entryId, {
 					summarize,
@@ -2161,13 +2162,16 @@ export class SelectorController {
 	}
 
 	/**
-	 * Re-open the `ask` form with the original `html` (issue #5642):
+	 * Re-open the `ask` form with its submitted values:
 	 * runs a standalone `AskTool.execute()` outside a normal agent turn,
 	 * reusing the same dialog primitives a live `ask` tool call gets.
 	 * Returns `undefined` when the user cancels — mirrors `navigateTree`'s
 	 * cancellation contract instead of throwing.
 	 */
-	async #reanswerAsk(html: string): Promise<AgentToolResult<AskToolDetails> | undefined> {
+	async #reanswerAsk({
+		html,
+		initialData,
+	}: NonNullable<NavigateTreeResult["reopenAsk"]>): Promise<AgentToolResult<AskToolDetails> | undefined> {
 		const uiContext = this.ctx.getToolUIContext();
 		if (!uiContext) {
 			this.ctx.showError("Ask tool UI is not ready");
@@ -2181,7 +2185,7 @@ export class SelectorController {
 			getSessionSpawns: () => null,
 			getPlanModeState: () => this.ctx.session.getPlanModeState(),
 		};
-		const askTool = new AskTool(toolSession);
+		const askTool = new AskTool(toolSession, initialData);
 		const context = this.ctx.session.buildAskReanswerContext(uiContext);
 		try {
 			return await askTool.execute("tree-reanswer", { html }, undefined, undefined, context);

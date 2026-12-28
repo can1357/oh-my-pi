@@ -336,8 +336,7 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval, resolveToolTier } from "../tools/approval";
-import { type AskToolDetails } from "../tools/details/ask";
-import { recoverAskHtml } from "../tools/ask";
+import { recoverAskData, recoverAskHtml } from "../tools/ask";
 import {
 	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
@@ -346,6 +345,8 @@ import {
 	releaseIdleTabsForOwner,
 	releaseTabsForOwner,
 } from "../tools/browser/tab-supervisor";
+import { type AskToolDetails } from "../tools/details/ask";
+import type { HtmlFormData } from "../tools/html-form/data";
 import type { CheckpointState, CompletedRewindState } from "../tools/checkpoint";
 import {
 	beginComputerTurnForOwner,
@@ -964,12 +965,12 @@ export interface NavigateTreeResult {
 	/**
 	 * Set when `targetId` is an `ask` toolResult, `options.allowAskReopen`
 	 * was set, and `options.reanswerAskResult` was not supplied: nothing was
-	 * mutated. The caller must re-open the ask form from this `html`,
+	 * mutated. The caller must re-open the ask form with the saved submission,
 	 * then call `navigateTree(targetId, { ...options,
 	 * reanswerAskResult })` with the produced result to actually branch
 	 * (issue #5642).
 	 */
-	reopenAsk?: { toolCallId: string; html: string };
+	reopenAsk?: { toolCallId: string; html: string; initialData?: HtmlFormData };
 	/**
 	 * `true` when this call committed a new sibling answer for an `ask`
 	 * re-answer (`reanswerAskResult` was applied). The interactive caller
@@ -19334,10 +19335,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			targetEntry.message.role === "toolResult" &&
 			targetEntry.message.toolName === "ask"
 		) {
-			const toolCallId = targetEntry.message.toolCallId;
+			const { toolCallId, content, isError } = targetEntry.message;
 			const html = this.#recoverAskReanswerHtml(targetEntry.parentId, toolCallId);
 			if (html !== undefined) {
-				return { cancelled: false, reopenAsk: { toolCallId, html } };
+				const first = content[0];
+				const initialData = !isError && first?.type === "text" ? recoverAskData(first.text) : undefined;
+				return { cancelled: false, reopenAsk: { toolCallId, html, initialData } };
 			}
 			// Original arguments couldn't be recovered (corrupted/legacy session
 			// data) — fall through to a plain leaf move so navigation still works.
