@@ -128,16 +128,22 @@ function addRemoved(removed: Removed | undefined, shown: unknown, now: unknown, 
 /** A name that argument repair reads as a path if it has an index, such as `edits[0].old`. */
 const NAME_PATH = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\d+\])*$/;
 
-/** The steps to the field that a sent key names, `[` for an index: models also send a key quoted or as a path. */
-function stepsOf(name: string, declared: object): string[] {
+/**
+ * The fields that a key sent for `schema`, which lost `lost`, can name, each as the steps to it, `[` for an index:
+ * models also send a key quoted or as a path. Repair keeps some of these keys as they are, so one that is itself the
+ * name of a field, removed or not, is that field.
+ */
+function fieldsNamedBy(name: string, lost: Removed, schema: Schema): string[][] {
 	let key = name;
 	try {
 		while (key.startsWith('"')) key = String(JSON.parse(key));
 	} catch {
 		// What is left is not quoted.
 	}
-	const isPath = key.includes("[") && !Object.hasOwn(declared, key) && NAME_PATH.test(key);
-	return isPath ? key.match(/\[|[A-Za-z_$][\w$]*/g)! : [key];
+	const isField = (lost instanceof Map && lost.has(key)) || Object.hasOwn(schema.properties ?? {}, key);
+	const isPath = !isField && key.includes("[") && NAME_PATH.test(key);
+	const steps = isPath ? key.match(/\[|[A-Za-z_$][\w$]*/g)! : [key];
+	return key === name ? [steps] : [[name], steps];
 }
 
 /**
@@ -181,10 +187,13 @@ function removedIn({ args, spilled, validated }: Sent, now: Schema, removed: Rem
 		}
 	};
 	const readField = (name: string, value: unknown, within: Removed, schema: Schema, parent: string): void => {
+		for (const steps of fieldsNamedBy(name, within, schema)) readAt(steps, value, within, schema, parent);
+	};
+	const readAt = (steps: string[], value: unknown, within: Removed, schema: Schema, parent: string): void => {
 		let lost: Removed | undefined = within;
 		let field: unknown = schema;
 		let path = parent;
-		for (const step of stepsOf(name, (schema.properties as Schema | undefined) ?? {})) {
+		for (const step of steps) {
 			if (Array.isArray(lost)) {
 				lost = lost[0];
 				field = (field as Schema).items;

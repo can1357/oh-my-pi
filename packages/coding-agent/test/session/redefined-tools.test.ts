@@ -322,6 +322,38 @@ describe("fields an MCP tool no longer has", () => {
 		},
 	);
 
+	// Under the earlier definition each of these reached the server by its literal name.
+	const indexed = object({ x: text, "b[0]": text });
+	it.each<[string, Json, Json, Json, string]>([
+		["a path", at(indexed), at(pointX), { at: { x: "1", "b[0]": "2" } }, "at.b[0]"],
+		[
+			"a path, in a closed object",
+			at({ ...indexed, ...closed }),
+			at({ ...pointX, ...closed }),
+			{ at: { x: "1", "b[0]": "2" } },
+			"at.b[0]",
+		],
+		["a path, in a list item", at(list(indexed)), at(list(pointX)), { at: [{ "b[0]": "2" }] }, "at.b[0]"],
+		["a path, in text", at(indexed), at(pointX), { at: JSON.stringify({ "b[0]": "2" }) }, "at.b[0]"],
+		["a path, quoted", at(indexed), at(pointX), { at: { '"b[0]"': "2" } }, "at.b[0]"],
+		[
+			"a path, beside a collision",
+			object({ tags: list(text), "b[0]": text }),
+			object({ tags: list(text) }),
+			{ ...collision, "b[0]": "2" },
+			"b[0]",
+		],
+		[
+			"a quoted key, beside the unquoted one",
+			at(object({ x: text, '"x"': text })),
+			at(pointX),
+			{ at: { x: "1", '"x"': "2" } },
+			'at."x"',
+		],
+	])("refuses a removed field whose own name reads as %s", async (_name, before, now, args, field) => {
+		expect(await refusal(before, now, args)).toEqual(naming(field));
+	});
+
 	it("runs a call whose quoted and flattened keys hold no removed field", async () => {
 		const quotedEmpty = { a: "1", b: null, '"b"': "" };
 		expect(await refusal(ab, a, quotedEmpty)).toBeUndefined();
