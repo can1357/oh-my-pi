@@ -192,7 +192,7 @@ async function withTern(
 }
 
 test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
-	"clicking a provider in Tern opens and saves that provider's request limit",
+	"clicking a provider in Tern edits its request limit and Clear all removes every limit",
 	async () => {
 		await withTern(
 			async ({ ctl, visible, click, enterText }) => {
@@ -201,11 +201,12 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 				const openLimits = async () => {
 					await click(await visible(".pf-row .btn", node => node.text === "Edit…", "Edit limits", viewport));
 				};
-				const openai = (limit: number) =>
+				const rows = `${editor} .sf-item`;
+				const provider = (name: string, detail: string) =>
 					visible(
-						`${editor} .sf-item`,
-						node => node.text?.startsWith("OpenAI") === true && node.text.includes(`Limit: ${limit}`),
-						`OpenAI with limit ${limit}`,
+						rows,
+						node => node.text?.toLowerCase().startsWith(name) === true && node.text.endsWith(detail),
+						`${name} with ${detail}`,
 						viewport,
 					);
 
@@ -214,7 +215,7 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 				await click(await visible(".pf-search", () => true, "settings search", viewport));
 				await enterText("flight");
 				await openLimits();
-				await click(await openai(8));
+				await click(await provider("openai", "Limit: 8"));
 				await visible(
 					`${editor} .sf-text`,
 					node => node.text === "Max In-Flight Requests: OpenAI",
@@ -226,10 +227,19 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 				await ctl("key", "Enter");
 				await waitForClose(ctl, `${editor}.on`, 10_000);
 				await openLimits();
-				await openai(3);
+				await provider("openai", "Limit: 3");
+				await provider("smoke", "Limit: 4");
+
+				const clearAll = (node: Element) => node.text?.startsWith("Clear all limits") === true;
+				await click(await visible(rows, clearAll, "Clear all limits", viewport));
+				await waitForClose(ctl, `${editor}.on`, 10_000);
+				await openLimits();
+				// Only the available fixture provider remains in the picker without a configured limit.
+				await provider("smoke", "Unlimited");
+				expect((await ctl("tree", rows)).nodes?.some(clearAll)).toBe(false);
 			},
 			undefined,
-			"providers:\n  maxInFlightRequests:\n    openai: 8\n",
+			"providers:\n  maxInFlightRequests:\n    openai: 8\n    smoke: 4\n",
 		);
 	},
 	40_000,
