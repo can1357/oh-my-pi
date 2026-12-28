@@ -390,9 +390,12 @@ export async function prepareAudioContent(
 		mimeType?: string;
 		/** Attach only this part of the recording. */
 		range?: MediaRange;
+		/** Decode amplitude peaks for composer waveform rendering. Off by default. */
+		waveform?: boolean;
 	},
 ): Promise<PreparedAudioResult> {
 	const signal = options?.signal;
+	const wantWaveform = options?.waveform === true;
 	const meta = options?.meta ?? (await probeAudio(absolutePath, signal));
 	const range = options?.range;
 	const durationSec = checkedAudioDuration(absolutePath, meta, range, ":start-end (e.g. :0-1200)");
@@ -412,7 +415,9 @@ export async function prepareAudioContent(
 
 	if (nativeOk) {
 		const bytes = Buffer.from(await file.arrayBuffer());
-		const waveform = await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal, bytes);
+		const waveform = wantWaveform
+			? await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal, bytes)
+			: undefined;
 		return {
 			audio: {
 				type: "audio",
@@ -444,7 +449,8 @@ export async function prepareAudioContent(
 			`Audio '${path.basename(absolutePath)}' exceeds the 50 MiB inline limit even after transcoding.`,
 		);
 	}
-	const waveform = range ? undefined : await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal);
+	const waveform =
+		wantWaveform && !range ? await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal) : undefined;
 	return {
 		audio: {
 			type: "audio",

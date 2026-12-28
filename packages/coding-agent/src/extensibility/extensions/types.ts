@@ -1014,6 +1014,8 @@ export interface ExtensionLiveSession {
 }
 
 export interface ExtensionContext {
+	/** Effective session mode (ACP reports `always-ask` for the implicit `yolo` default), not a decision for a particular call; `undefined` without a session. */
+	getApprovalMode(): ApprovalMode | undefined;
 	/** UI methods for user interaction */
 	ui: ExtensionUIContext;
 	/** Current run mode. Use `"tui"` to guard terminal-only UI such as custom components. */
@@ -1885,6 +1887,15 @@ export interface AgentViewChangedEvent {
 	sessionId: string;
 }
 
+/** Veto only, after rewrites and approval. Each handler gets its own sanitized copy. */
+export interface FinalToolCallEvent extends ToolEventIdentity {
+	type: "tool_call_final";
+	toolName: string;
+	input: Record<string, unknown>;
+	/** The tool runs with named secrets that `input` shows as placeholders. */
+	masked: boolean;
+}
+
 interface ToolCallEventBase extends ToolEventIdentity {
 	type: "tool_call";
 }
@@ -2017,6 +2028,7 @@ export type ExtensionEvent =
 	| UserPythonEvent
 	| InputEvent
 	| ToolCallEvent
+	| FinalToolCallEvent
 	| ToolResultEvent
 	| ToolApprovalRequestedEvent
 	| ToolApprovalResolvedEvent
@@ -2210,6 +2222,9 @@ export type ShortcutConflict =
  * Methods retain their extension binding when destructured or passed as callbacks.
  */
 export interface ExtensionAPI {
+	/** Feature detection for extensions that must fall back to tool_call on older hosts. */
+	readonly supportsFinalToolCall?: true;
+
 	// =========================================================================
 	// Module Access
 	// =========================================================================
@@ -2307,6 +2322,7 @@ export interface ExtensionAPI {
 	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;
 	on(event: "agent_view_changed", handler: ExtensionHandler<AgentViewChangedEvent>): void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): void;
+	on(event: "tool_call_final", handler: ExtensionHandler<FinalToolCallEvent, { block: true; reason: string }>): void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): void;
 	on(event: "user_python", handler: ExtensionHandler<UserPythonEvent, UserPythonEventResult>): void;
