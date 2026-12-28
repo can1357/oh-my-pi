@@ -17,6 +17,7 @@ import { setCfgApprovalHost } from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
+import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -1499,12 +1500,13 @@ describe("an MCP server's sign-in while a run is open", () => {
 		async function subagent(id: string): Promise<AgentSession> {
 			const tools = createMCPProxyTools(manager, id);
 			const { session } = await kit.create({
+				agentId: id,
+				taskDepth: 1,
 				settings: Settings.isolated({ "tools.approvalMode": "yolo", "compaction.enabled": false }),
 				customTools: tools,
 				toolNames: tools.map(tool => tool.name),
 			});
 			session.agent.streamFn = createMockModel({ responses: [call(tools[0]!.name, {}), DONE] }).stream;
-			AgentRegistry.global().register({ id, displayName: id, kind: "sub", session, status: "running" });
 			return session;
 		}
 		const waits = (session: AgentSession) => session.userWaits?.since !== undefined;
@@ -1548,6 +1550,44 @@ describe("an MCP server's sign-in while a run is open", () => {
 			});
 			expect(seen).toEqual([[true, true, false]]);
 			expect([waits(first), waits(second)]).toEqual([false, false]);
+		});
+
+		it("does not block a subagent whose call joins the reconnect once the sign-in is finished", async () => {
+			await connect(true);
+			const [first, second] = [await subagent("W1"), await subagent("W2")];
+			answerSignIn(finish);
+			// The reconnect goes on after its sign-in for as long as the handler's answer is held back.
+			const signedIn = Promise.withResolvers<void>();
+			const goOn = Promise.withResolvers<void>();
+			const signIn = MCPCommandController.prototype.handleMCPAuthChallenge;
+			vi.spyOn(MCPCommandController.prototype, "handleMCPAuthChallenge").mockImplementation(async function (
+				this: MCPCommandController,
+				...args
+			) {
+				const config = await signIn.apply(this, args);
+				signedIn.resolve();
+				await goOn.promise;
+				return config;
+			});
+			const { awaits } = AgentRegistry.global();
+			const blocked = new Set<string>();
+			const stop = awaits.onChange(() => {
+				for (const id of ["W1", "W2"]) if (awaits.blocksOn(id, USER_AWAIT_ID, Date.now())) blocked.add(id);
+			});
+			const reconnects = vi.spyOn(manager, "reconnectServer");
+			try {
+				const signingIn = first.prompt("go");
+				await signedIn.promise;
+				expect(waits(first)).toBe(false);
+				const joining = second.prompt("go");
+				await waitFor(() => reconnects.mock.calls.length === 2, "the second call never joined the reconnect");
+				goOn.resolve();
+				await Promise.all([signingIn, joining]);
+			} finally {
+				goOn.resolve();
+				stop();
+			}
+			expect([...blocked]).toEqual(["W1"]);
 		});
 
 		it.each([

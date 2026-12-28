@@ -281,6 +281,7 @@ export type MCPAuthHandler = (
 class SignInWait {
 	readonly #sessions: WaitForUser[] = [];
 	readonly #host: WaitForUser;
+	/** Set only while the sign-in shows: the reconnect goes on after it, and a call that joins then waits for no user. */
 	#shown: Promise<void> | undefined;
 
 	/** `host` runs around the wait of each session. */
@@ -288,7 +289,7 @@ class SignInWait {
 		this.#host = host;
 	}
 
-	/** Add the session of a call that needs the reconnect, also once the sign-in shows. */
+	/** Add the session of a call that needs the reconnect, also while the sign-in shows. */
 	add(session: WaitForUser | undefined): void {
 		if (!session) return;
 		if (this.#shown) this.#wait(session, this.#shown);
@@ -298,6 +299,10 @@ class SignInWait {
 	readonly run: WaitForUser = dialog => {
 		const shown = dialog();
 		this.#shown = shown;
+		const over = () => {
+			this.#shown = undefined;
+		};
+		void shown.then(over, over);
 		for (const session of this.#sessions.splice(0)) this.#wait(session, shown);
 		return shown;
 	};
