@@ -245,6 +245,45 @@ it("says in the pane why a file cannot be shown", () =>
 		expect([app.pane.state, app.pane.emptyMessage]).toEqual(["empty", "this file cannot be aligned"]);
 	}));
 
+it("says in the pane why a file cannot be compared again without whitespace", () =>
+	withGitScreen(async (term, app) => {
+		let broken = false;
+		app.model.streamContents = async () =>
+			({
+				kind: "text",
+				newText: "b\n",
+				get oldText(): string {
+					if (broken) throw new Error("this file cannot be aligned");
+					return "a\n";
+				},
+			}) as never;
+		await app.refresh(true);
+		await term.waitFor(() => app.pane.state === "ready");
+		broken = true;
+		term.press("b");
+		await term.waitFor(screen => screen.some(row => row.includes("this file cannot be aligned")));
+		expect([app.pane.state, app.pane.emptyMessage]).toEqual(["empty", "this file cannot be aligned"]);
+	}));
+
+it("shows only the reason in the native pane when the picked file cannot be shown", async () => {
+	ensureTheme();
+	await using ui = await nativeShell();
+	const model = fixtureModel({
+		kind: "text",
+		newText: "",
+		get oldText(): string {
+			throw new Error("this file cannot be aligned");
+		},
+	});
+	const closed = presentGitApp(ui.shell, offlineHost(model));
+	await settle();
+	const shown = ui.children(ui.node("col", "empty"));
+	expect(JSON.stringify(shown.map(node => node.p))).toContain("this file cannot be aligned");
+	expect(shown).toHaveLength(1);
+	ui.type("q");
+	await closed;
+});
+
 it("routes bracketed paste to the active Git field only", () =>
 	withGitScreen(async (term, app) => {
 		term.paste("cqs");
