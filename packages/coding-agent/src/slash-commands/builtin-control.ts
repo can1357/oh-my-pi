@@ -113,7 +113,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return usage(errorMessage(err), runtime);
 			}
 			await runtime.output(`Next turn forced to use ${toolName}.`);
-			return prompt ? { prompt } : commandConsumed();
+			return prompt ? { prompt, typedRequest: true } : commandConsumed();
 		},
 		handleTui: (command, runtime) => {
 			const spaceIdx = command.args.indexOf(" ");
@@ -138,7 +138,7 @@ export const BUILTIN_CONTROL_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			clearSubmittedText(runtime);
 
 			// If a prompt was provided, pass it through as input
-			if (prompt) return { prompt };
+			if (prompt) return { prompt, typedRequest: true };
 		},
 	},
 	{

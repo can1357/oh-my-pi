@@ -1,4 +1,5 @@
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
+import { richTextToLlmText } from "../../../atoms/format";
 
 const QUEUE_PREFIXES: readonly string[] = ["->", "=>"];
 
@@ -191,7 +192,12 @@ export function stripDraftPrefix(
 	const [first, ...rest] = rich;
 	if (typeof first !== "string") return undefined;
 	const source = first.trimStart();
-	return length <= source.length ? flattenRichText([source.slice(length).trimStart(), ...rest]) : undefined;
+	if (length <= source.length) return flattenRichText([source.slice(length).trimStart(), ...rest]);
+	// A command's trimmed arguments also lack the blank start of a paste that opens them.
+	const [paste] = rest;
+	if (typeof paste !== "object" || paste.type !== "paste") return undefined;
+	const blank = richTextToLlmText([paste]).slice(0, length - source.length);
+	return blank.length === length - source.length && !blank.trim() ? rest : undefined;
 }
 
 /** Split a queue list using only text boundaries; each atom occupies one indivisible position. */

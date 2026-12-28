@@ -515,8 +515,9 @@ fn expand_path(value: &str, home: &Path) -> String {
 	if value
 		.get(..7)
 		.is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+		&& let Some(decoded) = stencil_encoding::percent::decode_str_strict(&value[7..])
 	{
-		value = percent_decode(value.get(7..).unwrap_or_default()).unwrap_or(value);
+		value = decoded.into_owned();
 	}
 	let stripped = strip_windows_verbatim(&value);
 	if stripped.len() != value.len() {
@@ -604,26 +605,6 @@ fn plain_prefix(prefix: Prefix<'_>, rooted: bool) -> Option<OsString> {
 		},
 		_ => None,
 	}
-}
-
-fn percent_decode(value: &str) -> Result<String, String> {
-	let bytes = value.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%' {
-			if i + 2 >= bytes.len() {
-				return Err("Invalid URL encoding".into());
-			}
-			let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| "Invalid URL encoding")?;
-			out.push(u8::from_str_radix(hex, 16).map_err(|_| "Invalid URL encoding")?);
-			i += 3;
-		} else {
-			out.push(bytes[i]);
-			i += 1;
-		}
-	}
-	String::from_utf8(out).map_err(|_| "Invalid URL encoding".into())
 }
 
 fn lexical_absolute(path: &Path, cwd: &Path) -> PathBuf {

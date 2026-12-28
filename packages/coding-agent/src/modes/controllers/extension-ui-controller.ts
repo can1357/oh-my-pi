@@ -453,7 +453,7 @@ export class ExtensionUiController {
 				await this.ctx.unfocusSession();
 				this.ctx.eventController.resetTranscriptAnchors();
 				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
-				await options?.setup?.(sessionManager);
+				if (options?.setup) await sessionManager.runExtensionSetup(options.setup);
 				this.ctx.statusLine.refresh();
 				this.ctx.statusLine.resetActiveTime();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });

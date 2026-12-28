@@ -153,6 +153,7 @@ describe("/security", () => {
 	test("validate returns a static OMP-native residual prompt", async () => {
 		expect(await command("validate secscan_fixture secf_fixture")).toEqual({
 			prompt: expect.stringContaining("security://scans/secscan_fixture/findings/secf_fixture"),
+			typedRequest: "/security validate secscan_fixture secf_fixture",
 		});
 	});
 

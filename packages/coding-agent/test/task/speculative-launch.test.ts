@@ -270,7 +270,7 @@ describe("discarded speculative launch", () => {
 describe("speculative launch authorization", () => {
 	it("allows launches only under auto-allow approval without lifecycle handlers", async () => {
 		const launch = { tool: { name: "task", approval: "exec" as const }, toolCall, args: { context: "ctx" } };
-		const authorize = (approvalMode: string, handlers: boolean, guard = false, gateRules = false) => {
+		const authorize = (approvalMode: string, handler?: string, guard = false, gateRules = false) => {
 			const settings = Settings.isolated({ "tools.approvalMode": approvalMode, "tools.guard.enabled": guard });
 			const session = {
 				cwd: "/tmp",
@@ -282,18 +282,19 @@ describe("speculative launch authorization", () => {
 			return createSpeculativeToolExecutionConfig(
 				settings,
 				session,
-				{ hasHandlers: event => handlers && event === "tool_call" },
+				{ hasHandlers: event => event === handler },
 				() => gateRules,
 			).host?.authorizeLaunch(launch);
 		};
 
-		expect(await authorize("yolo", false)).toMatchObject({ allowed: true });
-		expect(await authorize("yolo", true)).toMatchObject({ allowed: false });
-		expect(await authorize("always-ask", false)).toMatchObject({ allowed: false });
+		expect(await authorize("yolo")).toMatchObject({ allowed: true });
+		expect(await authorize("yolo", "tool_call")).toMatchObject({ allowed: false });
+		expect(await authorize("yolo", "tool_call_final")).toMatchObject({ allowed: false });
+		expect(await authorize("always-ask")).toMatchObject({ allowed: false });
 		// The tool guard judges the parent call only once it has streamed whole: no child may start before.
-		expect(await authorize("yolo", false, true)).toMatchObject({ allowed: false, reason: "tool guard enabled" });
+		expect(await authorize("yolo", undefined, true)).toMatchObject({ allowed: false, reason: "tool guard enabled" });
 		// TTSR gate rules judge it then too, with the guard off.
-		expect(await authorize("yolo", false, false, true)).toMatchObject({
+		expect(await authorize("yolo", undefined, false, true)).toMatchObject({
 			allowed: false,
 			reason: "active TTSR gate rule",
 		});

@@ -26,6 +26,8 @@ export interface CustomMessage<T = unknown> {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** An extension sent this, whatever its type and attribution say: no proof the user asked for it. */
+	fromExtension?: true;
 	timestamp: number;
 }
 
@@ -296,11 +298,13 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 
 	switch (message.role) {
 		case "user": {
-			const { richText: _richText, ...user } = message;
+			const { richText: _richText, typedRequest: _typedRequest, ...user } = message;
 			return { ...user, attribution: user.attribution ?? "user" };
 		}
-		case "developer":
-			return { ...message, attribution: message.attribution ?? "agent" };
+		case "developer": {
+			const { typedRequest: _typedRequest, ...developer } = message;
+			return { ...developer, attribution: developer.attribution ?? "agent" };
+		}
 		case "assistant":
 			return message;
 		case "toolResult": {

@@ -104,6 +104,60 @@ function normalizeAtPrefix(filePath: string): string {
 	return filePath;
 }
 
+/**
+ * Whether opening `file` contacts another host: on Windows a UNC path (`\\host\share`, in either slash, behind a device
+ * prefix or as a `file:` URL), which also offers that host the user's network credentials. A drive behind a device
+ * prefix (`\\?\C:\`) is local.
+ */
+export function namesUncPath(file: string): boolean {
+	if (process.platform !== "win32") return false;
+	const url = /^file:/i.test(file) ? URL.parse(file) : null;
+	if (url?.host) return true;
+	return /^[\\/]{2,}(?![?.][\\/][a-z]:)[^\\/]|^[\\/]\?\?[\\/](?![a-z]:)/i.test(url?.pathname ?? expandPath(file));
+}
+
+/** A UNC path as `\\host\share\...`, whatever its spelling, by its text alone; `undefined` for any other path. */
+export function canonicalUncPath(file: string): string | undefined {
+	if (!namesUncPath(file)) return undefined;
+	const url = /^file:/i.test(file) ? URL.parse(file) : null;
+	let text = expandPath(file);
+	if (url) {
+		text = `//${url.host}${url.pathname}`;
+		try {
+			text = decodeURIComponent(text);
+		} catch {
+			// A stray percent sign stays as written.
+		}
+	}
+	const names = text.split(/[\\/]+/).filter(Boolean);
+	if (/^(?:\?\??|\.)$/.test(names[0] ?? "")) names.shift();
+	if (names[0]?.toLowerCase() === "unc") names.shift();
+	return path.win32.normalize(`\\\\${names.join("\\")}`);
+}
+
+/** The host a UNC path is on, lowercased; `undefined` for any other path. */
+export function uncHost(file: string): string | undefined {
+	return canonicalUncPath(file)?.split("\\")[2]?.toLowerCase();
+}
+
+/**
+ * Whether merely looking `file` up on disk contacts a host that `cwd` is not on already. What runs before a call is
+ * allowed (approval keys, previews, the tool guard) must not look such a path up: the host name alone can carry a
+ * secret out, and a refusal would come too late.
+ */
+export function lookupContactsHost(file: string, cwd?: string): boolean {
+	const host = uncHost(file);
+	return host !== undefined && (cwd === undefined || uncHost(cwd) !== host);
+}
+
+/**
+ * Whether what runs before a call is allowed must leave `file` alone on disk: the tool guard is on (`guardedCwd` is
+ * the session's directory then, undefined otherwise) and the lookup would contact another host.
+ */
+export function lookupWaitsForGuard(file: string, guardedCwd: string | undefined): boolean {
+	return guardedCwd !== undefined && lookupContactsHost(file, guardedCwd);
+}
+
 function stripFileUrl(filePath: string): string {
 	if (!filePath.toLowerCase().startsWith("file://")) return filePath;
 
@@ -290,7 +344,12 @@ export async function splitPathAndSelPreferringLiteral(
  * as long as the filesystem takes to answer. The error-code handling matches
  * the async version exactly.
  */
-export function probeLiteralPathExistsSync(filePath: string, cwd: string): "exists" | "missing" | "unknown" {
+export function probeLiteralPathExistsSync(
+	filePath: string,
+	cwd: string,
+	guardedCwd?: string,
+): "exists" | "missing" | "unknown" {
+	if (lookupWaitsForGuard(filePath, guardedCwd)) return "unknown";
 	const resolved = resolveReadPathSync(filePath, cwd);
 	try {
 		fs.lstatSync(resolved);
@@ -306,13 +365,19 @@ export function probeLiteralPathExistsSync(filePath: string, cwd: string): "exis
  * Synchronous sibling of {@link splitPathAndSelPreferringLiteral}. It applies
  * the same platform-specific handling for inconclusive literal-path probes.
  */
-export function splitPathAndSelPreferringLiteralSync(rawPath: string, cwd: string): { path: string; sel?: string } {
+export function splitPathAndSelPreferringLiteralSync(
+	rawPath: string,
+	cwd: string,
+	guardedCwd?: string,
+): { path: string; sel?: string } {
 	const strict = splitPathAndSel(rawPath);
 	if (strict.sel === undefined) return strict;
-	const probe = probeLiteralPathExistsSync(rawPath, cwd);
+	const probe = probeLiteralPathExistsSync(rawPath, cwd, guardedCwd);
 	if (probe === "exists" || (probe === "unknown" && process.platform !== "win32")) return { path: rawPath };
 	const unfolded = splitPathAndSel(rawPath, { foldListColons: false });
-	if (unfolded.path !== strict.path && probeLiteralPathExistsSync(unfolded.path, cwd) === "exists") return unfolded;
+	if (unfolded.path !== strict.path && probeLiteralPathExistsSync(unfolded.path, cwd, guardedCwd) === "exists") {
+		return unfolded;
+	}
 	return strict;
 }
 
@@ -1683,6 +1748,8 @@ export interface ToolScopeOptions {
 	fanOutFileTargets?: boolean;
 	/** Extra hint appended to "Path not found" when stat fails and the user supplied multiple paths. */
 	multipathStatHint?: string;
+	/** Resolve recovery advice only after a local lookup fails. */
+	missingPathHint?: (paths: readonly string[]) => string;
 	/** Materialize readable external URLs to local text files before scope derivation. */
 	resolveExternalUrl?: (rawPath: string) => Promise<ResolvedExternalSearchUrl | undefined>;
 }
@@ -1808,7 +1875,8 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 	if (resolvedPathInputs.length > 1) {
 		const partition = await partitionExistingPaths(resolvedPathInputs, cwd, parseSearchPath, opts.filesystem);
 		if (partition.valid.length === 0) {
-			throw new ToolError(`Path not found: ${partition.missing.join(", ")}`);
+			const hint = opts.missingPathHint?.(partition.missing) ?? "";
+			throw new ToolError(`Path not found: ${partition.missing.join(", ")}${hint}`);
 		}
 		effectivePaths = partition.valid;
 		missingPaths = partition.missing;
@@ -1863,7 +1931,7 @@ export async function resolveToolSearchScope(opts: ToolScopeOptions): Promise<To
 			);
 		}
 		const hint = opts.multipathStatHint && rawPaths.length > 1 ? opts.multipathStatHint : "";
-		throw new ToolError(`Path not found: ${scopePath}${hint}`);
+		throw new ToolError(`Path not found: ${scopePath}${hint}${opts.missingPathHint?.(effectivePaths) ?? ""}`);
 	}
 
 	return {

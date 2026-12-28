@@ -36,6 +36,7 @@ describe("InputController orphaned submit", () => {
 		await t.submit("do not lose me");
 		expect(t.session.prompt).toHaveBeenCalledWith("do not lose me", {
 			richText: ["do not lose me"],
+			typedRequest: true,
 			streamingBehavior: "steer",
 			images: undefined,
 		});
@@ -49,6 +50,7 @@ describe("InputController orphaned submit", () => {
 		await t.submit("look at this [Image #1]");
 		expect(t.session.prompt).toHaveBeenLastCalledWith("look at this [Image #1]", {
 			richText: ["look at this ", { type: "image", n: 1 }],
+			typedRequest: true,
 			streamingBehavior: "steer",
 			images: [image],
 		});

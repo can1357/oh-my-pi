@@ -410,7 +410,7 @@ describe("ExtensionContext.startAgent", () => {
 			async () => "turn 1",
 		);
 		await untilStatus(id, "idle");
-		expect(await handleRpcSteerSubagent(rpcRoster(id), id, "wake")).toBe(`Subagent not running: ${id}`);
+		expect(await handleRpcSteerSubagent(rpcRoster(id), id, "wake", true)).toBe(`Subagent not running: ${id}`);
 	});
 
 	it("does not let RPC cancel_subagent kill a local spawn still opening its session", async () => {
@@ -648,8 +648,8 @@ describe("ExtensionContext.startAgent", () => {
 		expect(await sendOperatorMessage(id, "from helper", { lifecycle: AgentLifecycleManager.global() })).toBe(
 			"receiver",
 		);
-		expect(await handleRpcSteerSubagent(rpcRoster(id), id, "from rpc")).toBeUndefined();
-		expect(await handleRpcSteerSubagent(rpcRoster(id), id, "refuse")).toBe(
+		expect(await handleRpcSteerSubagent(rpcRoster(id), id, "from rpc", true)).toBeUndefined();
+		expect(await handleRpcSteerSubagent(rpcRoster(id), id, "refuse", true)).toBe(
 			"Subagent refused the message: remote busy",
 		);
 		expect(received).toEqual([

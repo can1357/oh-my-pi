@@ -57,7 +57,8 @@ export interface PlanReviewCallbacks {
 	onAnnotationExternalEditor?(draft: string, commit: (text: string | null) => void): void;
 	onPlanEdited?(content: string): void;
 	/** The Refine feedback ("" when the plan has none). */
-	onFeedbackChange?(feedback: string): void;
+	/** `notes` are the user's own words in `feedback`, whose quotes and section titles are the plan's. */
+	onFeedbackChange?(feedback: string, notes: string): void;
 	onAnnotationStateChange?(state: PlanReviewAnnotationState): void;
 }
 
@@ -584,7 +585,7 @@ export class PlanReviewModel {
 		const annotated = this.sections.filter(section => section.annotations.length > 0);
 		this.#setHasFeedback(annotated.length > 0 || this.deleted.length > 0);
 		if (!this.hasFeedback) {
-			this.callbacks.onFeedbackChange?.("");
+			this.callbacks.onFeedbackChange?.("", "");
 			return;
 		}
 		let feedback = "Refinement feedback on the plan:\n";
@@ -606,7 +607,8 @@ export class PlanReviewModel {
 				}
 			}
 		}
-		this.callbacks.onFeedbackChange?.(feedback);
+		const notes = annotated.flatMap(section => section.annotations.map(annotation => annotation.note)).join("\n");
+		this.callbacks.onFeedbackChange?.(feedback, notes);
 	}
 
 	#setHasFeedback(hasFeedback: boolean): void {

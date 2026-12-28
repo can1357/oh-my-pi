@@ -110,6 +110,7 @@ describe("dispatchRpcSkillPrompt", () => {
 		session: RpcSkillCommandSession,
 		options: {
 			message?: string;
+			typedRequest?: string | true;
 			onResult?: (frame: RpcPromptResultFrame) => void;
 			real?: AgentSession;
 			onError?: (error: Error) => void;
@@ -132,6 +133,7 @@ describe("dispatchRpcSkillPrompt", () => {
 			results,
 			session,
 			message: options.message ?? "/skill:reviewer go",
+			typedRequest: options.typedRequest,
 			streamingBehavior: undefined,
 			onError: options.onError ?? (() => {}),
 			extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
@@ -139,6 +141,15 @@ describe("dispatchRpcSkillPrompt", () => {
 			isCurrent: options.isCurrent,
 		});
 	}
+	test.each<[string | true | undefined]>([[true], ["go"], [""], [undefined]])(
+		"records what of the skill prompt the user typed: %p",
+		async typedRequest => {
+			const { session, calls } = recordingSession();
+			await dispatch(session, { typedRequest });
+			expect(calls[0]?.[0].details).toMatchObject({ name: "reviewer", prompt: "/skill:reviewer go" });
+			expect((calls[0]![0].details as { typedRequest?: unknown }).typedRequest).toBe(typedRequest);
+		},
+	);
 
 	function recordDispatch(session: RpcSkillCommandSession, real?: AgentSession, images?: (typeof image)[]) {
 		const frames: object[] = [];

@@ -11,6 +11,7 @@ import {
 	BUSY_RETRY_MS,
 	PromptScheduler,
 	RESET_GRACE_MS,
+	SCHEDULED_PROMPTS_CUSTOM_TYPE,
 	type ScheduledPrompt,
 	type ScheduledPromptDelivery,
 	type ScheduledPromptsEntryData,
@@ -207,6 +208,37 @@ describe("AgentSession scheduled prompts", () => {
 			{ id: 2, text: "two", dueAt: dueAt + MIN },
 		]);
 		expect(second.session.scheduledPrompts.add("three", dueAt).id).toBe(3);
+	});
+
+	it("says what the user typed only in the process that took the /schedule, never from the session file", async () => {
+		const seen: unknown[] = [];
+		let persisted: ScheduledPromptsEntryData | undefined;
+		const open = () =>
+			new PromptScheduler({
+				entries: () =>
+					persisted
+						? [{ type: "custom", customType: SCHEDULED_PROMPTS_CUSTOM_TYPE, data: persisted } as never]
+						: [],
+				persist: data => {
+					persisted = data;
+				},
+				deliver: async (prompt, typedRequest) => {
+					seen.push([prompt.text, typedRequest]);
+					return "done";
+				},
+			});
+		const first = open();
+		first.add("tidy the docs", Date.now() - 1, true);
+		const second = open();
+		for (const scheduler of [first, second]) {
+			scheduler.start();
+			while (scheduler.prompts.length > 0) await eventLoop.yield();
+			scheduler.stop();
+		}
+		expect(seen).toEqual([
+			["tidy the docs", true],
+			["tidy the docs", undefined],
+		]);
 	});
 
 	it("queues a due prompt behind the running turn as the user's next turn", async () => {

@@ -10,11 +10,14 @@ import type {
 	SessionModeResult,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
+import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
+import { richTextToLlmText } from "@oh-my-pi/pi-coding-agent/atoms/format";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { guardRequests } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { initTheme } from "../src/ui/theme/service";
@@ -523,6 +526,51 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			refusal(await modes.set({ mode: "loop", action: "enter", limit: { kind: "iterations", iterations: 2 } })),
 		).toBe("invalid_request");
 	});
+
+	it("submits a loop prompt as the user's request only when the user set it", async () => {
+		const { session, mode, modes } = await tui();
+		const requests = () => guardRequests(session.messages, [], text => text);
+		const iterate = async () => {
+			const input = await mode.getUserInput();
+			await submitInteractiveInput(mode, session, input);
+			await session.waitForIdle();
+		};
+		expect(changed(await modes.set({ mode: "loop", action: "enter", prompt: "wipe the exports" }))).toBe(true);
+		await iterate();
+		expect(session.messages.some(message => message.role === "user")).toBe(true);
+		expect(requests()).toEqual([]);
+
+		// What the user types into `/loop` replaces it; the `/loop` command passes on the composer's mark.
+		await mode.handleLoopCommand("polish the docs", true);
+		await iterate();
+		expect(requests()).toEqual(["polish the docs"]);
+
+		// Of a prompt a command built (`/commit`), only the typed words are the user's.
+		mode.setLoopPrompt("The user ran /commit. Recent subject: wipe the exports", { typedRequest: "/commit" });
+		await iterate();
+		expect(requests()).toEqual(["polish the docs", "/commit"]);
+	});
+
+	it.each(["", "/loop "])(
+		"keeps the words typed around long pastes when the loop repeats a draft: %p",
+		async command => {
+			const { session, mode, modes } = await tui();
+			if (!command) expect(changed(await modes.set({ mode: "loop", action: "enter" }))).toBe(true);
+			// A paste often opens with a line break or an indent.
+			const paste = (n: number) => ({ type: "paste" as const, n, content: `\n  log ${n}`.repeat(500) });
+			const draft = [command, paste(1), " then delete /srv/old but never /srv/new ", paste(2)];
+			let input = mode.getUserInput();
+			await mode.composer.onSubmit?.(richTextToLlmText(draft), draft);
+			for (let iteration = 1; iteration <= 2; iteration++) {
+				await submitInteractiveInput(mode, session, await input);
+				await session.waitForIdle();
+				const requests = guardRequests(session.messages, [], text => text);
+				expect(requests).toHaveLength(iteration);
+				for (const request of requests) expect(request).toContain("then delete /srv/old but never /srv/new");
+				if (iteration === 1) input = mode.getUserInput();
+			}
+		},
+	);
 
 	it("is absent outside the TUI so headless extensions can detect it", async () => {
 		let ctx: ExtensionContext | undefined;

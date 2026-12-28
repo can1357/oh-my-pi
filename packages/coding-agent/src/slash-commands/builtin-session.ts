@@ -22,6 +22,7 @@ import {
 	type PromptScheduler,
 	resolveScheduleWhen,
 } from "../session/scheduled-prompts";
+import { flatRequest } from "../session/typed-request";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { AgentSession } from "../session/agent-session";
@@ -127,7 +128,9 @@ async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashC
 		return;
 	}
 	clearSubmittedText(runtime);
-	const prompt = scheduler.add(parsed.text, when.dueAt);
+	const { input } = runtime;
+	const typedRequest = flatRequest(input?.typedRequest, input?.richText, ctx.session.obfuscator);
+	const prompt = scheduler.add(parsed.text, when.dueAt, typedRequest);
 	ctx.showStatus(formatScheduledConfirmation(prompt, Date.now()));
 }
 

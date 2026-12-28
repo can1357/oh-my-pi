@@ -15,6 +15,7 @@ import type { MCPManager } from "../mcp/manager";
 import { resolveMCPTimeoutMs } from "../mcp/timeout";
 import { MNEMOPI_NOTICE_SOURCE } from "../mnemopi/embedding-notice";
 import { type AgentSession, type AgentSessionEvent, SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "../session/agent-session";
+import type { TypedRequest } from "../session/typed-request";
 import { toWireEvent } from "../session/loop-end-wire";
 import { COST_GATE_NOTICE_SOURCE } from "../session/cost-gate";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "../session/credential-disabled-notice";
@@ -64,6 +65,8 @@ export interface PrintModeOptions {
 	initialAudios?: AudioContent[];
 	/** Offset in `initialMessage` where the positional prompt starts, after stdin and `@file` text. */
 	initialCommandStart?: number;
+	/** What of `initialMessage` the user typed. See `PromptOptions.typedRequest`. */
+	initialTypedRequest?: TypedRequest;
 	/** If true, include thinking blocks in text output */
 	printThoughts?: boolean;
 	/** Whether the caller explicitly started the headless plan flow. */
@@ -237,6 +240,7 @@ async function runPrintModeCore(
 		initialImages,
 		initialAudios,
 		initialCommandStart,
+		initialTypedRequest,
 		printThoughts,
 		planYolo = false,
 	} = options;
@@ -607,6 +611,7 @@ async function runPrintModeCore(
 	 */
 	const promptTurn = async (
 		text: string,
+		typedRequest: TypedRequest | undefined,
 		images?: PrintModeOptions["initialImages"],
 		commandStart?: number,
 		audios?: PrintModeOptions["initialAudios"],
@@ -619,13 +624,15 @@ async function runPrintModeCore(
 			forgetYield();
 			consecutiveYieldErrors = 0;
 		}
-		await logger.time("print:prompt", () => submitCliPrompt(cliPromptHost, text, { images, audios, commandStart }));
+		await logger.time("print:prompt", () =>
+			submitCliPrompt(cliPromptHost, text, { images, audios, commandStart, typedRequest }),
+		);
 	};
 
 	// Inputs run in order. The merged stdin/@file message is never dispatched
 	// (see dispatchCliMessage): it always prompts the model with its text.
 	if (initialMessage !== undefined) {
-		await promptTurn(initialMessage, initialImages, initialCommandStart, initialAudios);
+		await promptTurn(initialMessage, initialTypedRequest, initialImages, initialCommandStart, initialAudios);
 	}
 	// Remaining messages are CLI-authored: dispatch the recovery command as
 	// reached, prompt everything else.
@@ -635,7 +642,7 @@ async function runPrintModeCore(
 			readinessDirty = true;
 			continue;
 		}
-		await promptTurn(message);
+		await promptTurn(message, true);
 	}
 	// A run with no model turn (every input consumed locally, or none) still
 	// reports strict unreadiness: `OMP_MCP_REQUIRE_READY=1 omp -p '/mcp reauth

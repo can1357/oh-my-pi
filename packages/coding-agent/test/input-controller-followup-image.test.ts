@@ -79,6 +79,7 @@ describe("InputController.handleFollowUp image forwarding", () => {
 				images: [image],
 				imageLinks: ["local://draft.png"],
 				richText: ["set Ship the release ", { type: "image", n: 1, link: "local://draft.png" }],
+				typedRequest: true,
 			},
 		);
 		expect(t.editor.pendingImages).toEqual([]);

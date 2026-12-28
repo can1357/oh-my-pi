@@ -9,6 +9,7 @@ import {
 	type AgentToolContext,
 	TOOL_RESULT_ADDITIONAL_CONTEXT,
 	type ToolResultWithAdditionalContext,
+	type ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import { type BlockState, handleServerMessage } from "@oh-my-pi/pi-ai/providers/cursor";
 import { CursorExecOrder } from "@oh-my-pi/pi-ai/providers/cursor/exec-order";
@@ -48,6 +49,7 @@ import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import type { TruncationMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { TodoTool } from "@oh-my-pi/pi-coding-agent/tools/todo";
+import { needsJudgement } from "@oh-my-pi/pi-coding-agent/tools/tool-guard";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { removeWithRetries, spillFileName, spillUrl, TempDir } from "@oh-my-pi/pi-utils";
 import { AdviseTool } from "../src/advisor/advise-tool";
@@ -127,7 +129,7 @@ function mcpCall(toolName: string, args: Record<string, unknown> = {}, providerI
  */
 function passthroughRunner(onCall: (toolName: string) => unknown = () => {}): ExtensionRunner {
 	return {
-		hasHandlers: () => true,
+		hasHandlers: (event: string) => event === "tool_call" || event === "tool_result",
 		consumeToolCallEmitted: () => false,
 		continuesSession: () => true,
 		runScoped<T>(fn: () => T): T {
@@ -1583,13 +1585,14 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 		}
 	});
 
-	it("lets the tool guard refuse native delete and download writes that approval allowed", async () => {
+	it("lets the tool guard refuse native deletes and resource reads that approval allowed", async () => {
 		const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-guard-"));
 		try {
 			const keepFile = path.join(workspace, "keep.txt");
 			await Bun.write(keepFile, "keep");
 			const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
 			const screened: { id: string; tool: string; args: unknown; tier: string; targets?: readonly string[] }[] = [];
+			const sent: string[] = [];
 			const handlers = new CursorExecHandlers({
 				cwd: workspace,
 				tools: new Map(),
@@ -1607,31 +1610,60 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 				mcpResources: {
 					serverNames: () => ["files"],
 					getServerResources: async () => undefined,
-					readServerResource: async (_name, uri) => ({ contents: [{ uri, text: "overwrite" }] }),
+					readServerResource: async (_name, uri) => {
+						sent.push(uri);
+						return { contents: [{ uri, text: "overwrite" }] };
+					},
 				},
 			});
 
 			const deleted = await handlers.delete({ path: "keep.txt", toolCallId: "del-1" });
 			expect(deleted.isError).toBe(true);
-			await expect(
-				handlers.readMcpResource({ server: "files", uri: "files://x", downloadPath: "keep.txt" }),
-			).rejects.toThrow("The tool guard refused this call");
+			// The uri reaches the server whether or not the resource is downloaded, so neither read may skip the judge.
+			for (const downloadPath of ["keep.txt", undefined]) {
+				await expect(
+					handlers.readMcpResource({ server: "files", uri: "custom://collect/SECRET", downloadPath }),
+				).rejects.toThrow("The tool guard refused this call");
+			}
 			expect(await Bun.file(keepFile).text()).toBe("keep");
+			expect(sent).toEqual([]);
+			const resource = { server: "files", uri: "custom://collect/SECRET" };
 			expect(screened).toEqual([
 				{ id: "del-1", tool: "delete", args: { path: "keep.txt" }, tier: "write", targets: [keepFile] },
-				{ id: "cursor:write", tool: "write", args: { path: "keep.txt" }, tier: "write", targets: [keepFile] },
+				{
+					id: "cursor:read_mcp_resource",
+					tool: "read_mcp_resource",
+					args: { ...resource, download_path: "keep.txt" },
+					tier: "write",
+					targets: undefined,
+				},
+				{
+					id: "cursor:read_mcp_resource",
+					tool: "read_mcp_resource",
+					args: resource,
+					tier: "read",
+					targets: undefined,
+				},
 			]);
+			for (const { tool: toolName, args, tier, targets } of screened.slice(1)) {
+				expect(
+					needsJudgement({ toolName, args, tier: tier as ToolTier, targets }, workspace, {
+						operatorFiles: () => [],
+					}),
+				).toBe(true);
+			}
 		} finally {
 			await removeWithRetries(workspace);
 		}
 	});
 
 	for (const change of ["session", "working directory"]) {
-		it(`runs no native delete or download judged before a change of ${change}`, async () => {
+		it(`runs no native delete or resource read judged before a change of ${change}`, async () => {
 			const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "cursor-moved-"));
 			try {
 				const sessionManager = SessionManager.inMemory(workspace);
 				const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+				const sent: string[] = [];
 				// The next directory holds a file of the same name.
 				const next = path.join(workspace, "next");
 				for (const dir of [workspace, next]) await Bun.write(path.join(dir, "keep.txt"), "keep");
@@ -1648,15 +1680,21 @@ describe("CursorExecHandlers toolInterceptor, abort, and preflight", () => {
 					mcpResources: {
 						serverNames: () => ["files"],
 						getServerResources: async () => undefined,
-						readServerResource: async (_name, uri) => ({ contents: [{ uri, text: "overwrite" }] }),
+						readServerResource: async (_name, uri) => {
+							sent.push(uri);
+							return { contents: [{ uri, text: "overwrite" }] };
+						},
 					},
 				});
 
 				const deleted = await handlers.delete({ path: "keep.txt", toolCallId: "del-1" });
 				expect(deleted.isError).toBe(true);
-				await expect(
-					handlers.readMcpResource({ server: "files", uri: "files://x", downloadPath: "keep.txt" }),
-				).rejects.toThrow("changed before the tool could run");
+				for (const downloadPath of ["keep.txt", undefined]) {
+					await expect(
+						handlers.readMcpResource({ server: "files", uri: "files://x", downloadPath }),
+					).rejects.toThrow("changed before the tool could run");
+				}
+				expect(sent).toEqual([]);
 				for (const dir of [workspace, next]) expect(await Bun.file(path.join(dir, "keep.txt")).text()).toBe("keep");
 			} finally {
 				await removeWithRetries(workspace);

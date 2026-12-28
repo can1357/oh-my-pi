@@ -4,18 +4,26 @@
 // it reads that text better (DeepSeek V4.1 Flash), and a model that reads another frame shape best the archive
 // re-rendered in its own. The original stays intact.
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, createAssistantMessageEventStream, type Message, type Model } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
+import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { rejectionOf } from "./helpers/rejection";
 import * as harness from "./helpers/t-agent-session-7";
+import { toolSession } from "./helpers/ucodingagen7";
 
 const REASONING = "PRIVATE-REASONING";
 const NO_REASONING = ["¶think:", REASONING];
@@ -192,6 +200,71 @@ describe("snapcompact archive read by another model", () => {
 		vi.restoreAllMocks();
 		await harness.disposeTestSessions();
 		setAgentDir(originalAgentDir);
+	});
+
+	/** An archive covering a `read` and a `grep` call, and the tools of the session that owns it. */
+	async function archivedCalls(settings?: Record<string, unknown>) {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage(
+			gptReply([
+				{ type: "toolCall", name: "read", id: "old", arguments: { path: "./lost.txt:40-80" } },
+				{ type: "toolCall", name: "grep", id: "list", arguments: { path: "one.txt;two.txt", pattern: "run" } },
+			]),
+		);
+		await seedArchive(manager);
+		const active = new Set(["grep", "read"]);
+		const tools = toolSession(harness.harnessDir().path(), {
+			sessionManager: manager,
+			getSessionId: () => manager.getSessionId(),
+			isToolActive: name => active.has(name),
+		});
+		const { session, mock } = harness.createTestSession({
+			model: gpt,
+			sessionManager: manager,
+			config: { evalToolSession: tools },
+			mock: { handler: { content: ["ok"] } },
+			settings,
+			agent: { convertToLlm },
+		});
+		return { manager, active, tools, session, mock };
+	}
+	const url = "history://current/archive";
+
+	it("sends only the rebuilt context and the prompt after SnapCompact by default", async () => {
+		const { manager, session, mock } = await archivedCalls();
+		const rebuilt = convertToLlm(manager.buildSessionContext().messages);
+		await session.prompt("Recover the command.");
+		const sent = mock.calls.at(-1)!.context.messages;
+		expect(JSON.stringify(sent.slice(0, -1))).toBe(JSON.stringify(rebuilt));
+		expect(sent.at(-1)).toMatchObject({ role: "user", content: [{ type: "text", text: "Recover the command." }] });
+	});
+
+	it("reminds the model of the archive once with compaction.snapcompactReminder on, while both tools are active", async () => {
+		const { manager, active, session, mock } = await archivedCalls({ "compaction.snapcompactReminder": true });
+		active.delete("grep");
+		await session.prompt("What ran?");
+		expect(JSON.stringify(mock.calls.at(-1)!.context.messages)).not.toContain(url);
+		active.add("grep");
+		await session.prompt("Recover the command.");
+		expect(JSON.stringify(mock.calls.at(-1)!.context.messages.at(-2))).toContain(url);
+		await session.prompt("Continue.");
+		expect(mock.calls.at(-1)!.context.messages.filter(m => JSON.stringify(m).includes(url))).toHaveLength(1);
+		expect(JSON.stringify(manager.getBranch())).not.toContain(url);
+	});
+
+	it("points a missing path at the archive when an archived call used it, while both tools are active", async () => {
+		const { active, tools } = await archivedCalls();
+		const read = new ReadTool(tools);
+		const grep = new GrepTool(tools);
+		active.delete("grep");
+		expect(String(await rejectionOf(read.execute("missing", { path: "lost.txt" })))).not.toContain(url);
+		active.add("grep");
+		expect(String(await rejectionOf(read.execute("again", { path: "lost.txt" })))).toContain(url);
+		const miss = grep.execute("missing", { path: "two.txt", pattern: "run" });
+		expect(String(await rejectionOf(miss))).toContain(url);
+		expect(String(await rejectionOf(read.execute("typo", { path: "lost.tx" })))).not.toContain(url);
+		const unrelated = grep.execute("unrelated", { path: "lost.tx;other.txt", pattern: "run" });
+		expect(String(await rejectionOf(unrelated))).not.toContain(url);
 	});
 
 	it.each([
@@ -534,6 +607,105 @@ describe("snapcompact archive read by another model", () => {
 			}
 		}
 	});
+
+	it.each([
+		// The second fallback is judged once the first is active, though it never replied.
+		["tries text-only fallbacks that fit its text", "mostly archive frames", 70_000, ["glm-5", "glm-5.1"]],
+		[
+			"skips text-only fallbacks that its text does not make fit",
+			"mostly other history",
+			110_000,
+			["glm-5.3-flash", "glm-5.3-flash"],
+		],
+	] as const)("%s, after a reply billed for %s", async (_, _billedFor, input, retriedOn) => {
+		const glmFlash = getBundledModel("fireworks", "glm-5.3-flash");
+		const sessionManager = SessionManager.inMemory();
+		const filler = "the quick brown fox jumps over the lazy dog. ".repeat(50);
+		const { archive } = await seedArchive(sessionManager, undefined, glmFlash, filler);
+		const billed = gptReply([{ type: "text", text: "Read the frames." }]);
+		sessionManager.appendMessage({
+			...billed,
+			provider: glmFlash.provider,
+			model: glmFlash.id,
+			usage: { ...billed.usage, input, totalTokens: input },
+			contextSnapshot: { promptTokens: input, nonMessageTokens: 0, archiveFrames: archive.frames.length },
+		});
+		const { session, mock } = startSession(sessionManager, glmFlash, {
+			"retry.enabled": true,
+			"retry.baseDelayMs": 1,
+			"compaction.reserveTokens": 140_000, // Leaves ~63K of the fallbacks' 203K windows.
+			"retry.fallbackChains": { "fireworks/glm-5.3-flash": ["fireworks/glm-5", "fireworks/glm-5.1"] },
+		});
+		const failed: (string | undefined)[] = [];
+		const overloaded = () => {
+			failed.push(session.model?.id);
+			return { throw: "overloaded_error: provider returned error 503" };
+		};
+		mock.push(overloaded);
+		mock.push(overloaded);
+
+		await session.prompt("Continue.");
+		await session.waitForIdle();
+		expect([...failed, session.model?.id]).toEqual(["glm-5.3-flash", ...retriedOn]);
+	});
+
+	it.each([
+		["tries a text-only fallback", 200_000, "glm-5"],
+		["skips a text-only fallback", 280_000, "z-ai/glm-5.3-flash"],
+	] as const)(
+		"%s after a %i-token request that image limits left with some of the archive's frames",
+		async (_, input, retriedOn) => {
+			const glmFlash = getBundledModel("openrouter", "z-ai/glm-5.3-flash"); // Takes 90 images.
+			await using kit = new LeanSessionKit("pi-snapcompact-sent-frames-", { keys: ["openrouter", "fireworks"] });
+			const sessionManager = SessionManager.inMemory(kit.dir.path());
+			await seedArchive(
+				sessionManager,
+				undefined,
+				glmFlash,
+				"the quick brown fox jumps over the lazy dog. ".repeat(300),
+			);
+			const requested: string[] = [];
+			vi.spyOn(settingsStream, "createSettingsAwareStreamFn").mockReturnValue(model => {
+				requested.push(model.id);
+				const { api, provider, id } = model;
+				const reply = { ...createAssistantMessage("ok"), api, provider, model: id };
+				const stream = createAssistantMessageEventStream();
+				if (requested.length === 1) {
+					const usage = { ...reply.usage, input, totalTokens: input };
+					stream.push({ type: "done", reason: "stop", message: { ...reply, usage } });
+				} else {
+					const error = {
+						...reply,
+						content: [],
+						stopReason: "error" as const,
+						errorMessage: "overloaded_error: 503",
+					};
+					stream.push({ type: "error", reason: "error", error });
+				}
+				return stream;
+			});
+			const session = await kit.start({
+				sessionManager,
+				model: glmFlash,
+				settings: Settings.isolated({
+					"compaction.enabled": false,
+					"retry.baseDelayMs": 1,
+					"retry.maxRetries": 1,
+					"retry.fallbackChains": { "openrouter/z-ai/glm-5.3-flash": ["fireworks/glm-5"] },
+				}),
+			});
+
+			// These push the oldest images, archive frames, out of the request; the session keeps them all.
+			const images = Array.from({ length: 20 }, (_, seed) => ({
+				...IMAGE,
+				data: Buffer.from(encodeRawPng(new Uint8Array(3).fill(seed), 1, 1, 3, 0)).toString("base64"),
+			}));
+			await session.prompt("Compare these.", { images });
+			await session.prompt("Continue.");
+			await session.waitForIdle();
+			expect(requested).toEqual([glmFlash.id, glmFlash.id, retriedOn]);
+		},
+	);
 
 	it("judges DeepSeek V4.1 Flash's first pass after a resume against the archive text it reads", async () => {
 		const sessionManager = SessionManager.inMemory();

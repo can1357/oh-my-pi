@@ -60,7 +60,9 @@ import {
 	writeFileWithFallback,
 } from "../tools/file-write-fallback";
 import { outputMeta, resolveOutputMaxColumns } from "../tools/output-meta";
-import { formatPathRelativeToCwd } from "../tools/path-utils";
+import { formatPathRelativeToCwd, lookupContactsHost, lookupWaitsForGuard } from "../tools/path-utils";
+import { guardedCwdOf, toolGuardEnabled } from "../tools/settings";
+import type { PathRecoveringTool } from "../tools/tool-guard";
 import { ToolError } from "../tools/tool-errors";
 import { DEFAULT_MAX_COLUMN } from "../tools/streaming-output";
 import { type EditMode, getPatchInputMode } from "../tools/details/edit";
@@ -473,6 +475,12 @@ function deferredPlaceholder(path: string): PerFileDiffPreview {
 	return { path, notice: DEFERRED_PREVIEW_NOTICE };
 }
 
+/** What the preview entry of a file on another host says while the tool guard is on. */
+const UNJUDGED_PREVIEW_NOTICE = "Preview skipped: the file is on another host and is opened only once the edit may run";
+
+/** Text that could begin a UNC path, as typed or JSON-escaped: two slashes of either kind, or `\\??\\`. */
+const MAYBE_UNC = /[\\/]{2}|\\\?|\\u00(?:2f|5c)/i;
+
 /** Whether the authored edit target `authored` names the internal URL `url` as the native engine keys it. */
 function namesUrl(authored: string, url: string): boolean {
 	const normalized = InternalUrlRouter.instance().normalize(
@@ -573,7 +581,9 @@ function bytesEqual(left: Uint8Array, right: Uint8Array): boolean {
 	return Buffer.from(left.buffer, left.byteOffset, left.byteLength).equals(right);
 }
 
-export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFindingTool {
+export class EditTool
+	implements AgentTool<TInput>, FileTouchingTool, TargetFindingTool, PathRecoveringTool
+{
 	readonly name = "edit";
 	readonly label = "Edit";
 	readonly loadMode = "essential";
@@ -689,8 +699,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 	 */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const keys: string[] = [];
+		const guarded = guardedCwdOf(this.session.settings, this.session.cwd);
 		for (const target of this.#writtenTargets(args)) {
-			const key = approvalTargetKey(this.session.cwd, target);
+			const key = approvalTargetKey(this.session.cwd, target, guarded);
 			if (key !== undefined) keys.push(key);
 		}
 		return keys.length > 0 ? keys : undefined;
@@ -702,6 +713,29 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 	/** The files the payload writes, keyed as {@link approvalCacheTargets} keys them. */
 	touchedFiles(args: unknown): readonly string[] | undefined {
 		return this.approvalCacheTargets(args);
+	}
+
+	/**
+	 * The section targets the engine reads first, so it searches the working directory (or, by a hashline tag, the
+	 * session's sandbox) for one that is missing. A target whose first section creates it is never searched for.
+	 */
+	recoverableTargets(args: unknown): readonly string[] {
+		if (isRecord(args)) {
+			if (this.mode === "patch" && Array.isArray(args.edits)) {
+				const first: unknown = args.edits[0];
+				if (isRecord(first) && first.op === "create") return [];
+			}
+			if (this.mode === "apply_patch" && typeof args.input === "string") {
+				const seen = new Set<string>();
+				const targets: string[] = [];
+				for (const { path: target, kind } of patchFileHeaders(args.input, this.mode)) {
+					if (!seen.has(target) && kind !== "Add") targets.push(target);
+					seen.add(target);
+				}
+				return targets;
+			}
+		}
+		return this.#inspect(args).paths;
 	}
 
 	/** Every path the payload writes: section targets plus move/rename destinations. */
@@ -790,6 +824,10 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 		};
 		let open = startPreview(rawInput);
 		let streamed = "";
+		// The preview opens the files a payload names while it still streams, before the tool guard can judge the call.
+		// Text that could name another host is held back until the whole payload shows which files it names.
+		const screens = process.platform === "win32" && toolGuardEnabled(this.session.settings);
+		let held = false;
 		open.argsJson = () => (rawInput ? JSON.stringify({ input: streamed }) : streamed);
 		this.#sessions.delete(init.toolCallId);
 		this.#sessions.set(init.toolCallId, open);
@@ -803,12 +841,24 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 			push: delta => {
 				streamed += delta;
 				open.argsVersion++;
-				open.native.push(delta);
+				held ||= screens && MAYBE_UNC.test(streamed.slice(-delta.length - 6));
+				if (!held) open.native.push(delta);
 			},
 			end: args => {
 				if (this.#sessions.get(init.toolCallId) !== open) return;
 				const json = JSON.stringify(args);
-				const matches = rawInput ? isRecord(args) && args.input === streamed : json === streamed;
+				if (screens) {
+					const targets = this.#writtenTargets(args);
+					if (targets.some(target => lookupContactsHost(unwrapHashlineHeaderPath(target), this.session.cwd))) {
+						// Running the edit opens a session of its own, once the call was allowed.
+						open.native.close();
+						this.#sessions.delete(init.toolCallId);
+						const files = targets.map(path => ({ path, notice: UNJUDGED_PREVIEW_NOTICE }));
+						init.emit({ generation: 0, streaming: false, files } satisfies SettledPreviewBatch);
+						return;
+					}
+				}
+				const matches = !held && (rawInput ? isRecord(args) && args.input === streamed : json === streamed);
 				if (!matches) {
 					// Providers can omit or revise deltas. A raw session would treat JSON as patch text.
 					if (rawInput) {
@@ -1029,10 +1079,16 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 		if (cached?.mode === this.mode) return cached.inspection;
 		let inspection: EditInspection;
 		try {
-			inspection = editInspect(this.mode, JSON.stringify(args ?? {}), {
-				cwd: this.session.cwd,
-				homeDir: os.homedir(),
-			});
+			const json = JSON.stringify(args ?? {});
+			const guardedCwd = guardedCwdOf(this.session.settings, this.session.cwd);
+			// Resolving paths looks them up on disk, and approval asks before the tool guard has judged the call.
+			const unresolved =
+				process.platform === "win32" && guardedCwd !== undefined && MAYBE_UNC.test(json)
+					? editInspect(this.mode, json)
+					: undefined;
+			inspection = unresolved?.paths.some(file => lookupWaitsForGuard(unwrapHashlineHeaderPath(file), guardedCwd))
+				? unresolved
+				: editInspect(this.mode, json, { cwd: this.session.cwd, homeDir: os.homedir() });
 		} catch {
 			inspection = { paths: [], entries: [], fileOps: [], sections: [], unseen: [] };
 		}

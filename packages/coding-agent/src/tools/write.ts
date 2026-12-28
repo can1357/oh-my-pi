@@ -45,6 +45,7 @@ import {
 	cfgLspRequestTimeout,
 	cfgOperatorLspSources,
 } from "../lsp/settings";
+import { guardedCwdOf } from "./settings";
 import writeDescription from "../prompts/tools/write.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import { shortenPath } from "../utils/render-utils";
@@ -433,11 +434,14 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 		`Path: ${truncateForPrompt(stringArg(args, "path") ?? "(missing)")}`,
 		`Content:\n${truncateForPrompt(stringArg(args, "content") ?? "")}`,
 	];
+	#targetKey(target: string): string | undefined {
+		return approvalTargetKey(this.session.cwd, target, guardedCwdOf(this.session.settings, this.session.cwd));
+	}
 	/** `always-ask-cached` key: the unwrapped target path, so all writes to one file share a grant. */
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const rawPath = stringArg(args, "path");
 		if (!rawPath) return undefined;
-		const key = approvalTargetKey(this.session.cwd, unwrapHashlineHeaderPath(rawPath));
+		const key = this.#targetKey(unwrapHashlineHeaderPath(rawPath));
 		return key === undefined ? undefined : [key];
 	};
 	/**
@@ -455,7 +459,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 			return undefined;
 		}
 		if (rewritten === null) return this.approvalCacheTargets(args);
-		const key = rewritten === undefined ? undefined : approvalTargetKey(this.session.cwd, rewritten);
+		const key = rewritten === undefined ? undefined : this.#targetKey(rewritten);
 		return key === undefined ? undefined : [key];
 	}
 	readonly label = "Write";

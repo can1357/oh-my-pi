@@ -116,7 +116,7 @@ describe("inline builtin actions", () => {
 		let levels = ["low", "high"];
 		const setThinkingLevel = vi.fn();
 		const t = makeCtx(false, [], {
-			model: { reasoning: true },
+			model: { reasoning: true, thinking: { efforts: ["low", "high"] } },
 			getAvailableEffortSelectors: () => levels,
 			configuredThinkingLevel: () => undefined,
 			setThinkingLevel,
@@ -169,6 +169,7 @@ describe("input controller — slash command history (#3148)", () => {
 		expect(t.session.prompt).toHaveBeenCalledWith("/id [Image #1]", {
 			images: [image],
 			richText: ["/id ", { type: "image", n: 1, link: "file:///draft.png" }],
+			typedRequest: true,
 		});
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/id [Image #1]");
 		expect(t.onInput).not.toHaveBeenCalled();

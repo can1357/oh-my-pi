@@ -10,6 +10,6 @@ describe("/tan slash command", () => {
 		const h = tuiSlash({ handleTanCommand: vi.fn(async (_work: string, _images?: ImageContent[]) => true) });
 		expect(await h.run(input)).toBe(true);
 		expect(h.composer.clearDraft).toHaveBeenCalled();
-		expect(h.handleTanCommand).toHaveBeenCalledWith(work, undefined);
+		expect(h.handleTanCommand).toHaveBeenCalledWith(work, undefined, undefined);
 	});
 });

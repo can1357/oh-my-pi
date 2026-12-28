@@ -606,10 +606,19 @@ export interface PromptOptions {
 	toolChoice?: ToolChoice;
 	/** Send as a developer/system message instead of user. */
 	synthetic?: boolean;
+	/**
+	 * What of the text the user typed: `true` for all of it, a string for only these words (empty: none). Without it the
+	 * text is not known to be typed, and the tool guard never takes it as a request. The mark describes the text as
+	 * passed: where the session expands a command or template in it, only the text as passed counts.
+	 * {@link followUps} share it: all typed with `true`, none with a string.
+	 */
+	typedRequest?: string | true;
 	/** Whether this prompt is a deliberate user action. */
 	userInitiated?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** An extension wrote this text, not the user: the tool guard never takes it as a request. */
+	fromExtension?: boolean;
 	/** Skip pre-send compaction checks for this prompt. */
 	skipCompactionCheck?: boolean;
 	/** Delegator's open-endedness description (task tool `solutionSpace`); replaces the prompt as `auto` thinking classification input. */
@@ -684,10 +693,14 @@ export interface FollowUpOptions {
 	audios?: AudioContent[];
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
+	/** See {@link PromptOptions.typedRequest}. */
+	typedRequest?: string | true;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** The `/live` voice server sent this text, not the user. See {@link SteerOptions.liveControl}. */
+	liveControl?: boolean;
 	/** Called synchronously with the messages pushed onto the follow-up queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
@@ -700,6 +713,12 @@ export interface SteerOptions {
 	audios?: AudioContent[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** The `/live` voice server sent this text, not the user: the tool guard never takes it as a request. */
+	liveControl?: boolean;
+	/** See {@link PromptOptions.typedRequest}. */
+	typedRequest?: string | true;
+	/** The session's own parent agent sent this text: recorded for the tool guard as its request ({@link ParentRequest}). */
+	parentRequest?: boolean;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];
 }
@@ -710,6 +729,10 @@ export interface SendUserMessageOptions {
 	deliverAs?: "steer" | "followUp" | "aside";
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
+	/** See {@link PromptOptions.fromExtension}. Set for every `pi.sendUserMessage`, whatever the extension passes. */
+	fromExtension?: boolean;
+	/** See {@link PromptOptions.typedRequest}. Ignored in a message an extension sent. */
+	typedRequest?: string | true;
 }
 
 /** Result from cycleModel(). */
@@ -741,6 +764,8 @@ export interface RoleModelCycle {
 export interface ContextUsageBreakdown {
 	contextWindow: number;
 	anchored: boolean;
+	/** The reply whose billed usage `usedTokens` rests on, also through an in-flight snapshot; absent for a local count. */
+	anchor?: AssistantMessage;
 	usedTokens: number;
 	systemPromptTokens: number;
 	systemToolsTokens: number;

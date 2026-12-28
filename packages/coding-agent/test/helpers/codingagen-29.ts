@@ -11,7 +11,7 @@ import type { SlashCommandRuntime, TuiSlashCommandRuntime } from "@oh-my-pi/pi-c
 export function tuiSlash<T extends object>(members: T) {
 	const composer = { setText: vi.fn(), clearDraft: vi.fn(), addToHistory: vi.fn() };
 	const surfaces = { showStatus: vi.fn(), showError: vi.fn(), showWarning: vi.fn() };
-	const ctx = { composer, ...surfaces, ...members } as unknown as InteractiveModeContext;
+	const ctx = { composer, session: {}, ...surfaces, ...members } as unknown as InteractiveModeContext;
 	return {
 		...surfaces,
 		...members,

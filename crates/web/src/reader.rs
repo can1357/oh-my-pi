@@ -887,7 +887,7 @@ impl Reader {
 	}
 
 	/// Queue the probes for a rendered page and start the first.
-	fn html(&mut self, mut html: Html) -> Step {
+	fn html(&mut self, html: Html) -> Step {
 		let mut queue = VecDeque::new();
 		if !self.probed {
 			self.probed = true;

@@ -181,6 +181,11 @@ export interface SkillPromptDetails {
 	bodyRichText?: readonly RichTextPart[];
 	/** The skill actually entered the steering queue; delivery mode alone does not set this. */
 	steering?: true;
+	/**
+	 * What of the draft the user typed: `true` for all of it, a string for only these words (empty: none). Without it
+	 * the draft is not known to be typed, and the tool guard never takes it as a request.
+	 */
+	typedRequest?: string | true;
 	lineCount: number;
 	/** Internal: compact label shown for a queued custom message. Optional —
 	 *  non-streaming skill prompts never set it. Stripped from persisted
@@ -366,6 +371,8 @@ export interface CustomMessage<T = unknown> {
 	attribution?: MessageAttribution;
 	/** Rendered and saved, never sent to the model (like `!!` bash rows). */
 	excludeFromContext?: boolean;
+	/** An extension sent this, whatever its type and attribution say: no proof the user asked for it. */
+	fromExtension?: true;
 	timestamp: number;
 }
 

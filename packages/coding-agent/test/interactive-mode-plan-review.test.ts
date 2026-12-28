@@ -169,7 +169,7 @@ function planReviewRecorder(
 interface ReviewDialog {
 	annotationState?: PlanReviewAnnotationState;
 	onAnnotationStateChange?: (state: PlanReviewAnnotationState) => void;
-	onFeedbackChange?: (feedback: string) => void;
+	onFeedbackChange?: (feedback: string, notes: string) => void;
 	onPlanEdited?: (content: string) => void;
 	onSave?: (content: string) => void;
 }
@@ -722,7 +722,8 @@ describe("InteractiveMode plan review rendering", () => {
 
 		expect(await second.resolved).toMatchObject({ choice: "refine", by: "extension" });
 		expect(accepted).toBe(true);
-		expect(prompt).toHaveBeenCalledWith("  split step 2\n");
+		// The extension wrote it, so the tool guard must not take it for the user's words.
+		expect(prompt).toHaveBeenCalledWith("  split step 2\n", { fromExtension: true });
 		expect(second.events.map(event => event.type)).toEqual(["plan_review_requested", "plan_review_resolved"]);
 	});
 
@@ -775,7 +776,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 
 		expect(answers).toEqual([true, false]);
-		expect(prompt).toHaveBeenCalledWith("FIRST choice");
+		expect(prompt).toHaveBeenCalledWith("FIRST choice", { fromExtension: true });
 		expect(prompt).not.toHaveBeenCalledWith("SECOND choice");
 		const resolved = events.filter(event => event.type === "plan_review_resolved");
 		expect(resolved).toHaveLength(1);
@@ -986,7 +987,7 @@ describe("InteractiveMode plan review rendering", () => {
 		const restored = scriptReviews(
 			dialog => {
 				dialog.onAnnotationStateChange?.(state);
-				dialog.onFeedbackChange?.(REFINE_FEEDBACK);
+				dialog.onFeedbackChange?.(REFINE_FEEDBACK, "split step 2");
 				return "refine";
 			},
 			() => undefined,
@@ -996,7 +997,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await approve();
 		await approve();
 
-		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK);
+		expect(prompt).toHaveBeenCalledWith(REFINE_FEEDBACK, { fromExtension: false, typedRequest: "split step 2" });
 		expect(restored).toEqual([undefined, undefined]);
 	});
 
@@ -1004,7 +1005,7 @@ describe("InteractiveMode plan review rendering", () => {
 		await planReady("# Plan\n\nbody");
 		const state = annotation("Plan", "body", "Clarify the rollback path.");
 		const refine: ReviewRound = dialog => {
-			dialog.onFeedbackChange?.(REFINE_FEEDBACK);
+			dialog.onFeedbackChange?.(REFINE_FEEDBACK, "");
 			return "refine";
 		};
 		const restored = scriptReviews(
@@ -1037,7 +1038,7 @@ describe("InteractiveMode plan review rendering", () => {
 		// State still points at the previously reviewed (older) plan.
 		session.setPlanModeState({ enabled: true, planFilePath: oldPlan, workflow: "parallel", reentry: true });
 		scriptReviews(dialog => {
-			dialog.onFeedbackChange?.("Refinement feedback:\n- add more detail\n");
+			dialog.onFeedbackChange?.("Refinement feedback:\n- add more detail\n", "");
 			return "refine";
 		});
 		stubPrompt();

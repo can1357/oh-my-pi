@@ -174,7 +174,7 @@ describe("InteractiveMode goal mode integration", () => {
 
 		await mode.startGoalAtStartup(objective);
 
-		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer" });
+		expect(prompt).toHaveBeenCalledWith(objective, { streamingBehavior: "steer", typedRequest: true });
 		expect(session.getGoalModeState()?.goal.status).toBe("active");
 	});
 
@@ -799,11 +799,14 @@ describe("InteractiveMode goal mode integration", () => {
 			const prompt = vi.spyOn(session, "prompt").mockResolvedValue(true);
 			const images = [image()];
 
-			await mode.handleGuidedGoalCommand("automate flaky test triage", { images, imageLinks: ["file:///shot.png"] });
+			// The input as `/guided-goal` gets it from the composer.
+			const input = { images, imageLinks: ["file:///shot.png"], typedRequest: true as const };
+			await mode.handleGuidedGoalCommand("automate flaky test triage", input);
 
 			expect(prompt).toHaveBeenCalledTimes(1);
 			const [text, promptOptions] = prompt.mock.calls[0]!;
-			expect(promptOptions).toEqual({ synthetic: true, images });
+			// The tool guard counts only the user's words as the request, not the template around them.
+			expect(promptOptions).toEqual({ synthetic: true, typedRequest: "automate flaky test triage", images });
 			// The rough objective rides inside the kickoff, which tells the agent to finish via `goal` op create.
 			expect(text).toContain("automate flaky test triage");
 			expect(text).toContain('op: "create"');
@@ -827,11 +830,11 @@ describe("InteractiveMode goal mode integration", () => {
 			const prompt = vi.spyOn(session, "prompt").mockRejectedValue(new AgentBusyError());
 			const followUp = vi.spyOn(session, "followUp").mockResolvedValue();
 
-			await mode.handleGuidedGoalCommand("ship it");
+			await mode.handleGuidedGoalCommand("ship it", { typedRequest: true });
 
 			expect(prompt).toHaveBeenCalledTimes(streaming ? 0 : 1);
 			expect(followUp).toHaveBeenCalledTimes(1);
-			expect(followUp.mock.calls[0]?.[2]).toEqual({ synthetic: true });
+			expect(followUp.mock.calls[0]?.[2]).toEqual({ synthetic: true, typedRequest: "ship it" });
 		});
 
 		it("refuses to start while goal mode is active, paused, or disabled", async () => {

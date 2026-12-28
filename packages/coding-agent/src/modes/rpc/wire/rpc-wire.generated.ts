@@ -104,6 +104,8 @@ export interface Usage {
 	aiu?: Record<string, unknown>;
 	/** The model reports AI credits and this call's billing frame never arrived. */
 	aiuMissing?: boolean;
+	/** The provider omitted the cache-read count. Zero is not an observed miss. */
+	cacheReadMissing?: boolean;
 	/** The provider reported no token counts: they and `cost` are unknown, not zero. */
 	tokensMissing?: boolean;
 }
@@ -1806,18 +1808,24 @@ export interface PromptParams {
 	/** Images attached to the message. */
 	images?: ImageContent[];
 	streamingBehavior?: StreamingBehavior;
+	/** The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed. */
+	typedRequest?: string;
 }
 
 export interface SteerParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed. */
+	typedRequest?: string;
 }
 
 export interface FollowUpParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed. */
+	typedRequest?: string;
 }
 
 export interface RemoveQueuedMessageParams {
@@ -1833,6 +1841,8 @@ export interface AbortAndPromptParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed. */
+	typedRequest?: string;
 }
 
 export interface AbortAndDeliverQueueResult {
@@ -1952,6 +1962,8 @@ export interface CancelSubagentResult {
 export interface SteerSubagentParams {
 	subagentId: string;
 	message: string;
+	/** The words of `message` the user typed, when it also holds text they did not. Absent, all of it counts as typed. */
+	typedRequest?: string;
 }
 
 export interface LiveStartParams {
