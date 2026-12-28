@@ -18,7 +18,10 @@ describe("plan mode thinking level", () => {
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+		modelRegistry = new ModelRegistry(authStorage, undefined, {
+			ignoreLocalModelConfig: true,
+			cacheDbPath: ":memory:",
+		});
 		sessionSettings = Settings.isolated();
 		const sonnet = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!sonnet) throw new Error("Expected claude-sonnet-4-5 to exist in registry");

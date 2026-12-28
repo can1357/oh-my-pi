@@ -65,8 +65,7 @@ function brokerEnv(url: string, cachePath?: string): void {
 }
 
 /** A live broker serving one API key for PROVIDER. */
-const startBroker = (dir: string) =>
-	startTestBroker(path.join(dir, "broker.db"), TOKEN, store => store.saveApiKey(PROVIDER, "broker-api-key"));
+const startBroker = () => startTestBroker(TOKEN, store => store.saveApiKey(PROVIDER, "broker-api-key"));
 
 describe("discoverAuthStorage auth-broker snapshot cache", () => {
 	let tempDir = "";
@@ -103,7 +102,7 @@ describe("discoverAuthStorage auth-broker snapshot cache", () => {
 
 	test("seeds the encrypted cache after an initial broker fetch", async () => {
 		const cachePath = path.join(tempDir, "snapshot.enc");
-		await using broker = await startBroker(tempDir);
+		await using broker = await startBroker();
 		brokerEnv(broker.url, cachePath);
 		const storage = await discoverAuthStorage(tempDir);
 		try {
@@ -138,7 +137,7 @@ describe("discoverAuthStorage auth-broker snapshot cache", () => {
 			status: undefined,
 		},
 	])("retries the initial snapshot when the broker $name, reporting the retry", async ({ firstReply, status }) => {
-		await using broker = await startBroker(tempDir);
+		await using broker = await startBroker();
 		const brokerPort = Number(new URL(broker.url).port);
 		let connections = 0;
 		const proxy = Bun.listen<{ first: boolean; upstream?: Promise<Bun.Socket> }>({

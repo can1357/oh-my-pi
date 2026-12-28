@@ -1,27 +1,20 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { RETRY_AFTER_WINDOW_ID, type UsageProvider, type UsageReport } from "@oh-my-pi/pi-ai/usage";
-import { removeWithRetries } from "../../utils/src/temp";
 
 const PROVIDER = "unit-retry-after";
 const MODEL = "unit-model";
 const HOUR = 3_600_000;
 
 describe("usage reports derived from retry-after blocks", () => {
-	let tempDir: string;
 	let store: SqliteAuthCredentialStore;
 
 	beforeEach(async () => {
-		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-retry-after-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 	});
 
-	afterEach(async () => {
+	afterEach(() => {
 		store.close();
-		await removeWithRetries(tempDir);
 	});
 
 	/** Two stored keys, the session pinned to one; returns the pinned and sibling row ids. */

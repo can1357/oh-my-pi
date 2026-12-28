@@ -96,7 +96,7 @@ describe("restoreSession (omp --restore)", () => {
 			}),
 			sessionManager,
 			settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 			ownedAsyncJobManager: manager,
 		});
 		return root;

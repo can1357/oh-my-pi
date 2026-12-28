@@ -449,7 +449,7 @@ describe("subagent runtime fallback on a real provider error", () => {
 		const authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("primary", "test-key");
 		authStorage.keys.setRuntime("fallback", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const primary = createMockModel({
 			provider: "primary",
 			id: "bad-runtime-model",

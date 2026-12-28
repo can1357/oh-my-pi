@@ -82,7 +82,7 @@ describe("live routing config files", () => {
 		const file = tempDir.join("routing.yml");
 		await writeRouting(file, "first");
 		await start(file);
-		const storage = new AuthStorage(await SqliteAuthCredentialStore.open(tempDir.join("auth.db")), {
+		const storage = new AuthStorage(await SqliteAuthCredentialStore.open(":memory:"), {
 			defaultReservePct: cfgRetryUsageReservePct.get(settings),
 			usageProviderResolver: () => ({
 				id: "live-routing-test",

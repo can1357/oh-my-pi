@@ -64,7 +64,7 @@ describe("searchGemini tools serialization", () => {
 	beforeEach(() => {
 		apiKeyAuthStorage = createInMemoryAuthStorage();
 		apiKeyAuthStorage.keys.setRuntime("google", "test-gemini-api-key");
-		apiKeyRegistry = new ModelRegistry(apiKeyAuthStorage);
+		apiKeyRegistry = new ModelRegistry(apiKeyAuthStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	function mockGeminiFetch(responseText = developerResponse(developerModel.id)): FetchImpl {
@@ -156,7 +156,7 @@ describe("searchGemini tools serialization", () => {
 			"cloudflare-ai-gateway",
 			serializeCloudflareCredential({ token: "test-cloudflare-key", accountId: "account", gatewayId: "gateway" }),
 		);
-		const gatewayRegistry = new ModelRegistry(gatewayAuthStorage);
+		const gatewayRegistry = new ModelRegistry(gatewayAuthStorage, undefined, { cacheDbPath: ":memory:" });
 		const gatewayModel = geminiDeveloperModel(
 			"gemini-2.5-flash",
 			"cloudflare-ai-gateway",
@@ -351,7 +351,7 @@ describe("searchGemini on the Google AI Ultra plan", () => {
 	beforeEach(() => {
 		storage = createInMemoryAuthStorage();
 		storage.keys.setRuntime("google-ai-ultra", "plan-token");
-		registry = new ModelRegistry(storage);
+		registry = new ModelRegistry(storage, undefined, { cacheDbPath: ":memory:" });
 	});
 	afterEach(() => storage.close());
 

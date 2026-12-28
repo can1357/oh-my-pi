@@ -7,12 +7,12 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ContextBreakdown } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
-import { createAgentSession, discoverAuthStorage, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
+import { createAgentSession, type ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	computeSessionContextBreakdown,
 	estimateSessionSnapcompactSavings,
 } from "@oh-my-pi/pi-coding-agent/session/context-usage-runtime";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
@@ -24,8 +24,8 @@ describe("ExtensionContext.getContextBreakdown", () => {
 	beforeAll(async () => {
 		tempDir = path.join(os.tmpdir(), `pi-ext-context-breakdown-${Snowflake.next()}`);
 		fs.mkdirSync(tempDir, { recursive: true });
-		authStorage = await discoverAuthStorage(tempDir);
-		modelRegistry = new ModelRegistry(authStorage);
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {

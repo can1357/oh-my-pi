@@ -4,8 +4,9 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import { type CreateAgentSessionOptions, createAgentSession, discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
+import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -16,14 +17,15 @@ import { bareSessionOptions } from "../helpers/session-dirs-3";
 // (config reload, another omp process, a parent session) must not re-steer a running session.
 describe("defaultThinkingLevel on running sessions", () => {
 	const dir = TempDir.createSync("pi-thinking-default-");
-	const modelRegistryPromise = discoverAuthStorage(dir.path()).then(auth => new ModelRegistry(auth));
+	const modelRegistryPromise = AuthStorage.create(":memory:").then(
+		auth => new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" }),
+	);
 	const sessions: AgentSession[] = [];
 
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();
 	});
 	afterAll(async () => {
-		// Windows cannot delete the discovered auth DB while open.
 		(await modelRegistryPromise).authStorage.close();
 		dir.removeSync();
 	});

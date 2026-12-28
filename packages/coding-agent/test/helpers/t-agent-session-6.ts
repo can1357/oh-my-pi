@@ -115,7 +115,10 @@ export function useSnapcompactSessions() {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("fireworks", "test-key");
 		// Isolated settings: the process-global ones may hold the user's context windows.
-		modelRegistry = new ModelRegistry(authStorage, undefined, { settings: Settings.isolated() });
+		modelRegistry = new ModelRegistry(authStorage, undefined, {
+			settings: Settings.isolated(),
+			cacheDbPath: ":memory:",
+		});
 	});
 	afterEach(async () => {
 		for (const session of sessions.splice(0)) await session.dispose();

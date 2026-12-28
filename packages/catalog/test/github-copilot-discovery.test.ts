@@ -1,5 +1,4 @@
 import { afterEach, expect, it, spyOn, vi } from "bun:test";
-import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -7,7 +6,7 @@ import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { githubCopilotModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { withTempDir } from "./helpers/ucatalog1";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const opus = "claude-opus-5";
 const longOpus = `${opus}-1m`;
@@ -60,18 +59,17 @@ it("bounds default and long context independently using each billed tier's promp
 });
 
 it("keeps live default-tier limits over bundled limits on cached reads", async () => {
-	await withTempDir(async dir => {
-		const options = {
-			...host(row(opus, 1_000_000, 64_000, 936_000, promptTier(136_000, 936_000))),
-			cacheDbPath: path.join(dir, "models.db"),
-			modelsDev: { additiveOnly: true, fetch: async () => [], map: () => [] },
-		};
-		for (const strategy of ["online", "online-if-uncached", "offline"] as const) {
-			const { models } = await resolveProviderModels(options, strategy);
-			expect(models.find(model => model.id === opus)?.contextWindow).toBe(200_000);
-			expect(models.find(model => model.id === longOpus)?.contextWindow).toBe(1_000_000);
-		}
-	});
+	using _cache = retainModelCacheConnection(":memory:");
+	const options = {
+		...host(row(opus, 1_000_000, 64_000, 936_000, promptTier(136_000, 936_000))),
+		cacheDbPath: ":memory:",
+		modelsDev: { additiveOnly: true, fetch: async () => [], map: () => [] },
+	};
+	for (const strategy of ["online", "online-if-uncached", "offline"] as const) {
+		const { models } = await resolveProviderModels(options, strategy);
+		expect(models.find(model => model.id === opus)?.contextWindow).toBe(200_000);
+		expect(models.find(model => model.id === longOpus)?.contextWindow).toBe(1_000_000);
+	}
 });
 
 it("derives adaptive efforts for unreferenced modern Claude models but not legacy ones", async () => {
@@ -94,19 +92,18 @@ it("derives adaptive efforts for unreferenced modern Claude models but not legac
 });
 
 it("restores the generated 1M sibling's wire id and trusted API headers offline", async () => {
-	await withTempDir(async dir => {
-		const options = {
-			...host(row(opus, 1_000_000, 64_000, undefined, contextTier(200_000, 936_000))),
-			cacheDbPath: path.join(dir, "models.db"),
-		};
-		await resolveProviderModels(options, "online");
-		const { models } = await resolveProviderModels(options, "offline");
-		const base = models.find(model => model.id === opus);
-		const variant = models.find(model => model.id === longOpus);
-		expect(base?.reasoning).toBe(true);
-		expect(variant).toMatchObject({ requestModelId: opus, contextWindow: 1_000_000 });
-		for (const model of [base, variant]) expect(model?.headers?.["X-GitHub-Api-Version"]).toBe("2026-08-01");
-	});
+	using _cache = retainModelCacheConnection(":memory:");
+	const options = {
+		...host(row(opus, 1_000_000, 64_000, undefined, contextTier(200_000, 936_000))),
+		cacheDbPath: ":memory:",
+	};
+	await resolveProviderModels(options, "online");
+	const { models } = await resolveProviderModels(options, "offline");
+	const base = models.find(model => model.id === opus);
+	const variant = models.find(model => model.id === longOpus);
+	expect(base?.reasoning).toBe(true);
+	expect(variant).toMatchObject({ requestModelId: opus, contextWindow: 1_000_000 });
+	for (const model of [base, variant]) expect(model?.headers?.["X-GitHub-Api-Version"]).toBe("2026-08-01");
 });
 
 it("discovers enabled Copilot decision rows as judges on the judgment API their supported_endpoints name", async () => {

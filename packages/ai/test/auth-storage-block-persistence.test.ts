@@ -105,12 +105,20 @@ describe("AuthStorage credential block persistence", () => {
 		await dir?.remove();
 	});
 
-	async function openStore(provider = PROVIDER, ...suffixes: string[]): Promise<SqliteAuthCredentialStore> {
-		const store = await SqliteAuthCredentialStore.open(dbPath);
+	async function openStoreAt(
+		location: string,
+		provider: string,
+		suffixes: string[],
+	): Promise<SqliteAuthCredentialStore> {
+		const store = await SqliteAuthCredentialStore.open(location);
 		connections.add(store);
 		for (const suffix of suffixes) await store.saveOAuth(provider, oauthCredential(suffix));
 		return store;
 	}
+	/** A connection to the file, which a restart or a second connection reopens. */
+	const openStore = (provider = PROVIDER, ...suffixes: string[]) => openStoreAt(dbPath, provider, suffixes);
+	/** A store for a test of one connection's behavior: nothing reopens it. */
+	const openMemoryStore = (provider = PROVIDER, ...suffixes: string[]) => openStoreAt(":memory:", provider, suffixes);
 
 	async function openAuth(store: SqliteAuthCredentialStore, options?: AuthStorageOptions): Promise<AuthStorage> {
 		const auth = new AuthStorage(store, options);
@@ -146,7 +154,7 @@ describe("AuthStorage credential block persistence", () => {
 	});
 
 	it("keeps the later expiry when upserting a shorter block for the same key", async () => {
-		const store = await openStore(PROVIDER, "1");
+		const store = await openMemoryStore(PROVIDER, "1");
 		const [row] = store.listAuthCredentials(PROVIDER);
 		const auth = await openAuth(store);
 		const longer = FUTURE_BLOCK_MS + 60_000;
@@ -176,7 +184,7 @@ describe("AuthStorage credential block persistence", () => {
 	});
 
 	it("keeps an explicit session pin after hundreds of newer sessions evict its in-memory entry", async () => {
-		const store = await openStore(PROVIDER, "1", "2");
+		const store = await openMemoryStore(PROVIDER, "1", "2");
 		const [first, second] = store.listAuthCredentials(PROVIDER);
 		const auth = await openAuth(store, localOptions);
 		expect(auth.sessions.pin(PROVIDER, "pinned-session", second.id)).toBe(true);
@@ -185,7 +193,7 @@ describe("AuthStorage credential block persistence", () => {
 	});
 
 	it("omits expired blocks and bumps credential generation on scoped and bulk deletes", async () => {
-		const store = await openStore(PROVIDER, "1");
+		const store = await openMemoryStore(PROVIDER, "1");
 		const [row] = store.listAuthCredentials(PROVIDER);
 		const auth = await openAuth(store);
 		const live = block(row.id, "tier:fable");

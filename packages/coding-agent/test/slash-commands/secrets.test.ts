@@ -21,7 +21,7 @@ it("/secrets rm #<n> stops protecting only that session-only secret", async () =
 		agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [] } }),
 		sessionManager: SessionManager.create(dir.path(), dir.path()),
 		settings,
-		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
+		modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml"), { cacheDbPath: ":memory:" }),
 		secrets: new SessionSecrets(settings, dir.path(), () => dir.path(), dir.path()),
 	});
 	try {

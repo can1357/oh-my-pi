@@ -22,9 +22,11 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 async function ioDetour(): Promise<void> {
 	for (let index = 0; index < 50; index++) await Bun.file(import.meta.path).text();
 }
-const authStorage = await AuthStorage.create(path.join(process.cwd(), "auth.db"));
+const authStorage = await AuthStorage.create(":memory:");
 authStorage.keys.setRuntime("anthropic", "test-key");
-const modelRegistry = new ModelRegistry(authStorage, path.join(process.cwd(), "models.yml"));
+const modelRegistry = new ModelRegistry(authStorage, path.join(process.cwd(), "models.yml"), {
+	cacheDbPath: ":memory:",
+});
 const sessionManager = SessionManager.inMemory(process.cwd());
 const runtime = new ExtensionRuntime();
 const clearing = Promise.withResolvers<void>();

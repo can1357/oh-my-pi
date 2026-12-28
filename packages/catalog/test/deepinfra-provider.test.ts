@@ -1,10 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { DEEPINFRA_BASE_URL, deepinfraModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { discoverById, jsonFetch, spec, withTempDir } from "./helpers/ucatalog2";
+import { discoverById, jsonFetch, spec } from "./helpers/ucatalog2";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const row = (id: string, metadata: Record<string, unknown>) => ({ id, object: "model", metadata });
 const catalog = (...data: unknown[]) => jsonFetch({ object: "list", data });
@@ -109,16 +109,15 @@ describe("DeepInfra built-in provider", () => {
 			baseUrl: DEEPINFRA_BASE_URL,
 			input: ["text", "image"],
 		});
-		await withTempDir(async dir => {
-			const { models } = await resolveProviderModels<"openai-completions">(
-				{
-					...deepinfraModelManagerOptions({ fetch }),
-					staticModels: [bundled],
-					cacheDbPath: path.join(dir, "models.db"),
-				},
-				"online",
-			);
-			expect(models.find(item => item.id === "vendor/was-vision")?.input).toEqual(["text"]);
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const { models } = await resolveProviderModels<"openai-completions">(
+			{
+				...deepinfraModelManagerOptions({ fetch }),
+				staticModels: [bundled],
+				cacheDbPath: ":memory:",
+			},
+			"online",
+		);
+		expect(models.find(item => item.id === "vendor/was-vision")?.input).toEqual(["text"]);
 	});
 });

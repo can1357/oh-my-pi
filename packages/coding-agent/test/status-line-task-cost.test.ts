@@ -44,7 +44,7 @@ async function costLine(
 ) {
 	const authStorage = await AuthStorage.create(":memory:");
 	cleanups.push(() => authStorage.close());
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const target = modelRegistry.getAll().find(candidate => (candidate.contextWindow ?? 0) > 0) as Model;
 	const manager = SessionManager.inMemory();
 	cleanups.push(() => manager.close());

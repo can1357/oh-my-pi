@@ -341,8 +341,8 @@ describe("always-ask-cached wrapper cycle", () => {
 	let originalAgentDir: string;
 
 	beforeAll(async () => {
-		authStorage = await AuthStorage.create(path.join(root.path(), "testauth.db"));
-		modelRegistry = new ModelRegistry(authStorage);
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 	afterAll(() => {
 		authStorage.close();

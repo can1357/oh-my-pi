@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { writesToolCallsAsText } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
@@ -11,7 +12,7 @@ describe("provider endpoint type (models.yml `type`)", () => {
 	const open = async (providers: Record<string, unknown>, fetch: FetchImpl = offlineFetch) =>
 		new ModelRegistry(fx.auth, await writeProviders(fx.dir.join("models.yml"), providers), {
 			fetch,
-			cacheDbPath: fx.dir.join("models.db"),
+			cacheDbPath: ":memory:",
 		});
 	const sglangProvider = (extra: Record<string, unknown> = {}) => ({
 		type: "sglang",
@@ -220,10 +221,12 @@ describe("provider endpoint type detection", () => {
 	const open = async (providers: Record<string, unknown>, fetch: FetchImpl) =>
 		new ModelRegistry(fx.auth, await writeProviders(fx.dir.join("models.yml"), providers), {
 			fetch,
-			cacheDbPath: fx.dir.join("models.db"),
+			cacheDbPath: ":memory:",
 		});
 
 	test("an untyped provider takes the engine its listing fingerprints, and later registries reuse it", async () => {
+		// The later registry reads the detection the first one cached.
+		using _cache = retainModelCacheConnection(":memory:");
 		const vllm = serve(url =>
 			url === `${HOST}/v1/models` ? Response.json(vllmListing) : new Response("not found", { status: 404 }),
 		);
@@ -258,6 +261,7 @@ describe("provider endpoint type detection", () => {
 	});
 
 	test("an undetectable endpoint stays untyped and is not re-probed while its negative entry is fresh", async () => {
+		using _cache = retainModelCacheConnection(":memory:");
 		const gateway = serve(() => Response.json({ detail: "Not Found" }, { status: 404 }));
 		const registry = await open({ "gpu-box": untyped() }, gateway.fetch);
 		await registry.refresh("online-if-uncached");
@@ -284,6 +288,7 @@ describe("provider endpoint type detection", () => {
 	});
 
 	test("a runtime-registered provider is typed by detection too", async () => {
+		using _cache = retainModelCacheConnection(":memory:");
 		const ollama = serve(url =>
 			url === `${HOST}/` ? new Response("Ollama is running") : new Response("not found", { status: 404 }),
 		);
@@ -316,7 +321,7 @@ describe("text tool-call recovery for custom models (models.yml `compat.streamMa
 	const open = async (providers: Record<string, unknown>) =>
 		new ModelRegistry(fx.auth, await writeProviders(fx.dir.join("models.yml"), providers), {
 			fetch: offlineFetch,
-			cacheDbPath: fx.dir.join("models.db"),
+			cacheDbPath: ":memory:",
 		});
 	const hosted = (extra: Record<string, unknown> = {}) => ({
 		baseUrl: "https://hosted.example.invalid/v1",

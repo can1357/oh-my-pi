@@ -87,8 +87,10 @@ describe("switchSession failure keeps the current session's lease", () => {
 	beforeAll(async () => {
 		daemon = await IsolatedDaemon.running();
 		shared = TempDir.createSync("omp-switch-lease-shared-");
-		authStorage = await AuthStorage.create(path.join(shared.path(), "auth.db"));
-		modelRegistry = new ModelRegistry(authStorage, path.join(shared.path(), "models.yml"));
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage, path.join(shared.path(), "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 	});
 
 	afterEach(async () => {

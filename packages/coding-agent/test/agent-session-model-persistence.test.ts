@@ -55,10 +55,12 @@ describe("AgentSession model persistence", () => {
 
 	beforeAll(async () => {
 		sharedDir = TempDir.createSync("pi-model-persistence-shared-");
-		sharedAuthStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
+		sharedAuthStorage = await AuthStorage.create(":memory:");
 		for (const provider of ["anthropic", "zai", "openrouter", "amazon-bedrock"])
 			sharedAuthStorage.keys.setRuntime(provider, "test-key");
-		sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir.path(), "models.yml"));
+		sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir.path(), "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 	});
 	afterAll(() => {
 		sharedAuthStorage.close();
@@ -623,7 +625,7 @@ describe("AgentSession model persistence", () => {
         maxTokens: 64000
 `,
 			);
-			const modelRegistry = new ModelRegistry(sharedAuthStorage, modelsPath);
+			const modelRegistry = new ModelRegistry(sharedAuthStorage, modelsPath, { cacheDbPath: ":memory:" });
 			const targetModel = modelRegistry.find(toProvider, "claude-sonnet-4-5")!;
 			const target = SessionManager.create(tempDir.path(), path.join(tempDir.path(), "target"));
 			target.appendModelChange(modelValue(targetModel));

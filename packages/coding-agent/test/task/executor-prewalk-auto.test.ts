@@ -62,7 +62,7 @@ async function spawn(routeOnly = false): Promise<{ exitCode: number; requests: s
 			? source(provider, sourceOptions)
 			: undefined,
 	);
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const { requests, sourceSelector, targetSelector } = mockPrewalkModels(modelRegistry, cwd, routeOnly, "auto");
 
 	try {

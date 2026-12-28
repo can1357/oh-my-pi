@@ -89,7 +89,7 @@ async function mainSession(id: string): Promise<AgentSession> {
 		agent,
 		sessionManager: SessionManager.inMemory(),
 		settings: Settings.isolated(),
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		agentId: id,
 	});
 	cleanups.push(async () => {

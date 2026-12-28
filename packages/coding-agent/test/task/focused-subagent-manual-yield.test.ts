@@ -48,7 +48,7 @@ async function spawnKeptAliveChild(options?: { handler?: MockHandler; structured
 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("mock", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const mock = createMockModel({
 		handler:
 			options?.handler ??

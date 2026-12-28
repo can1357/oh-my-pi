@@ -26,7 +26,7 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 
 const authStorage: AuthStorage = createInMemoryAuthStorage();
 for (const provider of ["anthropic", "mock"]) authStorage.keys.setRuntime(provider, "test-key");
-const modelRegistry = new ModelRegistry(authStorage);
+const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 
 afterAll(() => {
 	authStorage.close();

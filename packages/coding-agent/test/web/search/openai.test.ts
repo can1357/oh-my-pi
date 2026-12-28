@@ -29,7 +29,10 @@ function setup(body: unknown | (() => Response), modelOptions: ModelOptions = {}
 	const authStorage = createInMemoryAuthStorage();
 	storages.push(authStorage);
 	authStorage.keys.setRuntime(modelOptions.provider ?? "openai", API_KEY);
-	const modelRegistry = new ModelRegistry(authStorage, undefined, { ignoreLocalModelConfig: true });
+	const modelRegistry = new ModelRegistry(authStorage, undefined, {
+		ignoreLocalModelConfig: true,
+		cacheDbPath: ":memory:",
+	});
 	const model = buildModel({
 		id: "gpt-5.6-luna",
 		name: "Selected OpenAI API model",

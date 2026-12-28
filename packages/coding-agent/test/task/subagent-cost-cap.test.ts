@@ -81,7 +81,7 @@ it.each([
 		const gate = new CostGate(settings, spentBefore, () => {});
 		const authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("mock", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		let requests = 0;
 		const mock = createMockModel({
 			handler: () => {

@@ -11,7 +11,7 @@ import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import { type Signal, signal } from "@oh-my-pi/pi-tui";
 import { memoryTerminal, type MemoryTerminal } from "@oh-my-pi/pi-tui/testing/memory-terminal";
 import { CELL_U32, type Color, decodeCell, KittyTerminal, loadModuleSync } from "kitty-vt-wasm";
-import { APP_HOME, APP_PROJECT, APP_ROOT, resetAppRoot } from "./support/env";
+import { APP_HOME, APP_PROJECT, resetAppRoot } from "./support/env";
 import { ScriptedModel, type Turn } from "./support/model";
 import { PINNED_NOW, reseedRandom, setPinnedNow } from "./support/pin-env";
 import { ModelRegistry } from "../../../src/config/model-registry";
@@ -252,9 +252,11 @@ export class App {
 			agentDir: path.join(APP_HOME, ".omp", "agent"),
 			overrides: { ...BASE_SETTINGS, ...options.settings },
 		});
-		const authStorage = await AuthStorage.create(path.join(APP_ROOT, "auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "corpus-key");
-		const modelRegistry = new ModelRegistry(authStorage, path.join(APP_HOME, ".omp", "agent", "models.yml"));
+		const modelRegistry = new ModelRegistry(authStorage, path.join(APP_HOME, ".omp", "agent", "models.yml"), {
+			cacheDbPath: ":memory:",
+		});
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("claude-sonnet-4-5 missing from the registry");
 

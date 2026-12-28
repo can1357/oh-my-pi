@@ -27,7 +27,7 @@ describe("OAuth refresh budget", () => {
 
 	beforeEach(async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-oauth-refresh-budget-"));
-		store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+		store = await SqliteAuthCredentialStore.open(":memory:");
 		auth = new AuthStorage(store, {});
 	});
 
@@ -176,64 +176,6 @@ describe("OAuth refresh budget", () => {
 		hung.reject(new Error("done"));
 	});
 
-	test("closing auth storage mid-exchange still saves the rotated token and refuses new refreshes", async () => {
-		await seed(oauth("r0", 0));
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		const refresh = auth.oauth.refreshStored(PROVIDER, {
-			credentialFromRow: row => row,
-			refreshTimeoutMs: 1_000,
-			refresh: async () => {
-				started.resolve();
-				await release.promise;
-				return rotated("r1");
-			},
-		});
-		await started.promise;
-		auth.close();
-		await expect(
-			auth.oauth.refreshStored(PROVIDER, {
-				credentialFromRow: row => row,
-				forceRefresh: true,
-				refresh: async () => {
-					throw new Error("a closed auth storage must not start an exchange");
-				},
-			}),
-		).rejects.toMatchObject(SHUTDOWN);
-		release.resolve();
-		await expect(refresh).resolves.toMatchObject({ refreshed: true, credential: { refresh: "r1" } });
-		expect(await reopenedCredential()).toMatchObject({ type: "oauth", refresh: "r1" });
-	});
-
-	test("closing auth storage mid-refresh on a store without leases still saves the rotated token", async () => {
-		// A store without the durable lease concern refreshes outside `refreshStored`.
-		const leaseless = new Proxy(store, {
-			get(target, key) {
-				if (typeof key === "string" && key.endsWith("RefreshLease")) return undefined;
-				if (key === "getCredentialRefreshLeaseExpiresAt") return undefined;
-				const value: unknown = Reflect.get(target, key, target);
-				return typeof value === "function" ? value.bind(target) : value;
-			},
-		});
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		auth = new AuthStorage(leaseless, {
-			refreshOAuthCredential: async () => {
-				started.resolve();
-				await release.promise;
-				return rotated("r1");
-			},
-		});
-		const [credentialId] = await seed(oauth("r0", 0));
-		const refresh = auth.oauth.refresh(credentialId!);
-		await started.promise;
-		auth.close();
-		await expect(auth.oauth.refresh(credentialId!)).rejects.toMatchObject(SHUTDOWN);
-		release.resolve();
-		await refresh;
-		expect(await reopenedCredential()).toMatchObject({ type: "oauth", refresh: "r1" });
-	});
-
 	test.each([
 		{ outcome: "succeeding", fails: false, result: { refreshed: true }, pooled: [0, 2] },
 		{ outcome: "failing", fails: true, result: { removed: true }, pooled: [2] },
@@ -289,5 +231,72 @@ describe("OAuth refresh budget", () => {
 		await expect(caller.promise).rejects.toMatchObject(TIMED_OUT);
 		expect(caller.state.exchanged).toBe(false);
 		expect(acquire(credentialId!, "peer", Date.now() + 15_000)).toBe(true);
+	});
+
+	describe("reopened from its file", () => {
+		// These tests reopen the store from its file to read what the closed one saved.
+		beforeEach(async () => {
+			store.close();
+			store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+			auth = new AuthStorage(store, {});
+		});
+
+		test("closing auth storage mid-exchange still saves the rotated token and refuses new refreshes", async () => {
+			await seed(oauth("r0", 0));
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			const refresh = auth.oauth.refreshStored(PROVIDER, {
+				credentialFromRow: row => row,
+				refreshTimeoutMs: 1_000,
+				refresh: async () => {
+					started.resolve();
+					await release.promise;
+					return rotated("r1");
+				},
+			});
+			await started.promise;
+			auth.close();
+			await expect(
+				auth.oauth.refreshStored(PROVIDER, {
+					credentialFromRow: row => row,
+					forceRefresh: true,
+					refresh: async () => {
+						throw new Error("a closed auth storage must not start an exchange");
+					},
+				}),
+			).rejects.toMatchObject(SHUTDOWN);
+			release.resolve();
+			await expect(refresh).resolves.toMatchObject({ refreshed: true, credential: { refresh: "r1" } });
+			expect(await reopenedCredential()).toMatchObject({ type: "oauth", refresh: "r1" });
+		});
+
+		test("closing auth storage mid-refresh on a store without leases still saves the rotated token", async () => {
+			// A store without the durable lease concern refreshes outside `refreshStored`.
+			const leaseless = new Proxy(store, {
+				get(target, key) {
+					if (typeof key === "string" && key.endsWith("RefreshLease")) return undefined;
+					if (key === "getCredentialRefreshLeaseExpiresAt") return undefined;
+					const value: unknown = Reflect.get(target, key, target);
+					return typeof value === "function" ? value.bind(target) : value;
+				},
+			});
+			const started = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<void>();
+			auth = new AuthStorage(leaseless, {
+				refreshOAuthCredential: async () => {
+					started.resolve();
+					await release.promise;
+					return rotated("r1");
+				},
+			});
+			const [credentialId] = await seed(oauth("r0", 0));
+			const refresh = auth.oauth.refresh(credentialId!);
+			await started.promise;
+			auth.close();
+			await expect(auth.oauth.refresh(credentialId!)).rejects.toMatchObject(SHUTDOWN);
+			release.resolve();
+			await refresh;
+			expect(await reopenedCredential()).toMatchObject({ type: "oauth", refresh: "r1" });
+		});
 	});
 });

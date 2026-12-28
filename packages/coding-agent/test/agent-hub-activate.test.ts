@@ -510,7 +510,7 @@ describe("Agent hub data refresh coalescing", () => {
 	async function billingModel() {
 		const authStorage = await AuthStorage.create(":memory:");
 		cleanups.push(() => authStorage.close());
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const model = modelRegistry.getAll().find(candidate => candidate.contextWindow && candidate.contextWindow > 0)!;
 		/** Live session over a manager seeded with a user turn and a billed assistant turn. */
 		const liveSession = (manager: SessionManager, firstCost: number) => {

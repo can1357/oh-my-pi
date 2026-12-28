@@ -41,7 +41,7 @@ it.each([
 
 		const authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("mock", "test-key");
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const requests: Array<{ assignment: boolean; irc: boolean }> = [];
 		const ircSeen = Promise.withResolvers<void>();
 		const mock = createMockModel({

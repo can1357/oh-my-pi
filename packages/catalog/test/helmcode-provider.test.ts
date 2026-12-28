@@ -1,11 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { helmcodeModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
-import { type FetchCall, listFetch, withTempDir } from "./helpers/ucatalog2";
+import { type FetchCall, listFetch } from "./helpers/ucatalog2";
 
 /** helmcode.com/docs/models "Controlling reasoning"; host class ladders would send `xhigh`. */
 const DEEPSEEK_LADDER = [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.Max];
@@ -16,18 +15,16 @@ const FRONTIER_LADDER = [Effort.Low, Effort.Medium, Effort.High];
 
 async function resolveRoster(ids: readonly string[], calls?: FetchCall[]) {
 	const stub = listFetch(ids.map(id => ({ id, owned_by: "helmcode" })));
-	return withTempDir(async dir => {
-		const result = await resolveProviderModels(
-			{
-				...helmcodeModelManagerOptions({ apiKey: "sk-helmcode", fetch: stub.fetch }),
-				staticModels: getBundledModels("helmcode"),
-				cacheDbPath: path.join(dir, "models.db"),
-			},
-			"online",
-		);
-		calls?.push(...stub.calls);
-		return new Map(result.models.map(model => [model.id, model as Model<"openai-completions">]));
-	});
+	const result = await resolveProviderModels(
+		{
+			...helmcodeModelManagerOptions({ apiKey: "sk-helmcode", fetch: stub.fetch }),
+			staticModels: getBundledModels("helmcode"),
+			cacheDbPath: ":memory:",
+		},
+		"online",
+	);
+	calls?.push(...stub.calls);
+	return new Map(result.models.map(model => [model.id, model as Model<"openai-completions">]));
 }
 
 describe("Helmcode provider support", () => {

@@ -5,7 +5,6 @@ import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import type { UsageLimit, UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { parseClaudeUsagePayload } from "@oh-my-pi/pi-ai/usage/claude";
 import { logger } from "@oh-my-pi/pi-utils";
-import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { oauthCredential } from "./helpers/uai1";
 
 // Running sessions with a warm automatic pin and `reclaimAbovePct` on the
@@ -37,7 +36,6 @@ function limit(provider: Provider, windowId: "5h" | "7d", used: number, resetsAt
 	};
 }
 
-let dir: TempDir;
 let store: SqliteAuthCredentialStore;
 let storage: AuthStorage | undefined;
 const usage = new Map<string, UsageReport>();
@@ -92,8 +90,7 @@ async function advance(auth: AuthStorage, provider: Provider, ms: number): Promi
 }
 
 beforeEach(async () => {
-	dir = await TempDir.create();
-	store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	store = await SqliteAuthCredentialStore.open(":memory:");
 	usage.clear();
 	clock = 0;
 	vi.spyOn(Date, "now").mockImplementation(() => base + clock);
@@ -103,12 +100,11 @@ beforeEach(async () => {
 	});
 });
 
-afterEach(async () => {
+afterEach(() => {
 	vi.restoreAllMocks();
 	if (storage) storage.close();
 	else store?.close();
 	storage = undefined;
-	await dir?.remove();
 });
 
 describe("accountPolicies reclaimAbovePct", () => {

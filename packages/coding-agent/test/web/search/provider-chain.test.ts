@@ -19,7 +19,7 @@ function createRuntime(overrides: Parameters<typeof Settings.isolated>[0] = {}, 
 	storages.add(authStorage);
 	for (const provider in keys) authStorage.keys.setRuntime(provider, keys[provider]!);
 	const settings = Settings.isolated(overrides);
-	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings, cacheDbPath: ":memory:" });
 	return { authStorage, settings, pool: roleCandidatePool("web", settings, modelRegistry) };
 }
 

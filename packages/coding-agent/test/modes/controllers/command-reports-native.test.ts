@@ -1,5 +1,4 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -201,8 +200,8 @@ describe("command reports in Tern", () => {
 			resetSettingsForTest();
 			tempDir = TempDir.createSync("pi-context-native-");
 			await Settings.init({ inMemory: true, cwd: tempDir.path() });
-			authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-			const modelRegistry = new ModelRegistry(authStorage);
+			authStorage = await AuthStorage.create(":memory:");
+			const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 			const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 			if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
 			session = new AgentSession({

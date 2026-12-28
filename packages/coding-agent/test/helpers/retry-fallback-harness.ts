@@ -355,7 +355,7 @@ export function useRetryFallbackHarness(): RetryFallbackHarness {
 	beforeAll(async () => {
 		tempDir = TempDir.createSync("pi-retry-fallback-");
 		initTheme();
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		for (const provider of [
 			"anthropic",
 			"openai",
@@ -368,7 +368,7 @@ export function useRetryFallbackHarness(): RetryFallbackHarness {
 		]) {
 			authStorage.keys.setRuntime(provider, `${provider}-test-key`);
 		}
-		shared = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
+		shared = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), { cacheDbPath: ":memory:" });
 	});
 	afterAll(() => {
 		authStorage.close();

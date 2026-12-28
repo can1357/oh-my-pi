@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
-import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
+import { authFixture, oauthCredential } from "./helpers/uai1";
 
 const SOURCE = "auth-storage-refresh-skew-test";
 const PROVIDER = "unit-oauth-skew";
 
 describe("AuthStorage OAuth refresh skew", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 	afterEach(() => unregisterOAuthProviders(SOURCE));
 
 	test("coalesces concurrent requests inside the expiry skew and persists the refreshed token pair", async () => {

@@ -21,7 +21,7 @@ async function loginWith(provider: string, initial?: Model, refreshed: string[] 
 	restoreEnvValue("AWS_SECRET_ACCESS_KEY", "test-ambient-secret");
 	using dir = TempDir.createSync("omp-login-adopt-");
 	const auth = createInMemoryAuthStorage();
-	const registry = new ModelRegistry(auth, dir.join("models.yml"));
+	const registry = new ModelRegistry(auth, dir.join("models.yml"), { cacheDbPath: ":memory:" });
 	// Discovery is network-bound; the bundled catalog already lists the provider's models.
 	vi.spyOn(registry, "refreshProvider").mockImplementation(async refreshedProvider => {
 		refreshed.push(refreshedProvider);

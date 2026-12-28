@@ -29,9 +29,9 @@ const cwd = process.cwd();
 const holdFirstSetup = Bun.argv[2] === "hold-first-setup";
 const skillPath = path.join(cwd, "SKILL.md");
 await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
-const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+const authStorage = await AuthStorage.create(":memory:");
 authStorage.keys.setRuntime("anthropic", "test-key");
-const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { cacheDbPath: ":memory:" });
 const sessionManager = SessionManager.inMemory(cwd);
 const runtime = new ExtensionRuntime();
 

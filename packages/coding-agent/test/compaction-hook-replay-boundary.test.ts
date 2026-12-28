@@ -58,7 +58,7 @@ it("persists and returns the boundary a session_before_compact hook reports", as
 		}),
 		sessionManager,
 		settings: Settings.isolated({ "compaction.keepRecentTokens": 1 }),
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		extensionRunner: extensionRunner as never,
 	});
 	try {

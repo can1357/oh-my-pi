@@ -232,7 +232,7 @@ describe("notify delivery", () => {
 
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("pi-async-notify-");
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 		manager = new AsyncJobManager({});
 		AsyncJobManager.setInstance(manager);
@@ -284,7 +284,7 @@ describe("notify delivery", () => {
 			agent,
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings,
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 			toolRegistry: new Map([[wait.name, wait as unknown as AgentTool]]),
 			agentId: "Main",
 			asyncJobManager: manager,

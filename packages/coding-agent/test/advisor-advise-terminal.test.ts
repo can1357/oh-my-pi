@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { type FetchImpl, streamSimple } from "@oh-my-pi/pi-ai";
@@ -68,7 +67,7 @@ describe("advisor advise-only turn terminates the review", () => {
 			}),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 			advisorTools: fixedAdvisorTools(readTool),
 			advisorStreamFn: advisorMock.stream,
 		});
@@ -118,9 +117,9 @@ describe("advisor advise-only turn terminates the review", () => {
 describe("advisor silent review on Gemini", () => {
 	it("keeps Gemini 3.6 advisor context and accepts a silent review", async () => {
 		const temp = TempDir.createSync("pi-advisor-gemini-silent-review-");
-		const auth = await AuthStorage.create(path.join(temp.path(), "auth.db"));
+		const auth = await AuthStorage.create(":memory:");
 		auth.keys.setRuntime("google", "test-key");
-		const registry = new ModelRegistry(auth);
+		const registry = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 		const model = getBundledModel("google", "gemini-3.6-flash");
 		if (!model) throw new Error("missing bundled model");
 		const bodies: unknown[] = [];

@@ -14,8 +14,9 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
-import { createAgentSession, discoverAuthStorage } from "@oh-my-pi/pi-coding-agent/sdk";
+import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { FileWriteFallbackRequest } from "@oh-my-pi/pi-coding-agent/tools/file-write-fallback";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
@@ -60,7 +61,6 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 	const locked: string[] = [];
 	const sessions: AgentSession[] = [];
 	let modelRegistry!: ModelRegistry;
-	let registryAuthDir: string;
 
 	// The seam brokers a symlink-RESOLVED path and macOS `os.tmpdir()` sits under the `/var` link.
 	const makeTempDir = (): string => {
@@ -120,14 +120,11 @@ describe("registerFileWriteFallback end-to-end (real extension, real session)", 
 	};
 
 	beforeAll(async () => {
-		registryAuthDir = path.join(os.tmpdir(), `pi-file-write-fallback-e2e-auth-${Snowflake.next()}`);
-		fs.mkdirSync(registryAuthDir, { recursive: true });
-		modelRegistry = new ModelRegistry(await discoverAuthStorage(registryAuthDir));
+		modelRegistry = new ModelRegistry(await AuthStorage.create(":memory:"), undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(() => {
 		modelRegistry.authStorage.close();
-		removeSyncWithRetries(registryAuthDir);
 	});
 
 	// Restore modes BEFORE removal: on macOS/Linux removing a 0o500 tree throws and strands the rest.

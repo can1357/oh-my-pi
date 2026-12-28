@@ -178,7 +178,7 @@ describe("SessionManager.moveTo", () => {
 			sessionManager: journal,
 			ownedAsyncJobManager: jobs,
 			settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-			modelRegistry: new ModelRegistry(auth),
+			modelRegistry: new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" }),
 		});
 		const parked = Promise.withResolvers<void>();
 		const stop = agent.onPauseChange(value => {

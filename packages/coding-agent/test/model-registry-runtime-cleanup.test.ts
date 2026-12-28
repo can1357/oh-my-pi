@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { type AssistantMessageEventStream, clearCustomApis, getCustomApi } from "@oh-my-pi/pi-ai";
 import { getOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { retainModelCacheConnection, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveModelCacheProviderId, resolveOllamaModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
 import { ModelRegistry, type ProviderConfigInput } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { modelHeader, testModel, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
@@ -38,7 +38,8 @@ describe("ModelRegistry runtime source cleanup", () => {
 		vi.restoreAllMocks();
 		clearCustomApis();
 	});
-	const isolatedRegistry = () => new ModelRegistry(fx.auth, undefined, { ignoreLocalModelConfig: true });
+	const isolatedRegistry = () =>
+		new ModelRegistry(fx.auth, undefined, { ignoreLocalModelConfig: true, cacheDbPath: ":memory:" });
 	const registered = (registry: ModelRegistry, provider = "runtime-provider") => ({
 		model: registry.find(provider, "runtime-model") !== undefined,
 		key: registry.authStorage.keys.source(provider) !== undefined,
@@ -81,6 +82,7 @@ describe("ModelRegistry runtime source cleanup", () => {
 	});
 
 	test("rebinding or unloading override-only extensions preserves credential-scoped cached models", async () => {
+		using _cache = retainModelCacheConnection(":memory:");
 		const provider = "opencode-go";
 		const apiKey = "opencode-go-test-key";
 		const cached = testModel({
@@ -91,8 +93,8 @@ describe("ModelRegistry runtime source cleanup", () => {
 		});
 		fx.auth.keys.setRuntime(provider, apiKey);
 		const cacheId = resolveModelCacheProviderId(provider, { apiKey });
-		writeModelCache(cacheId, Date.now(), [cached], true, "", fx.dir.join("models.db"));
-		const registry = new ModelRegistry(fx.auth, fx.dir.join("models.yml"));
+		writeModelCache(cacheId, Date.now(), [cached], true, "", ":memory:");
+		const registry = new ModelRegistry(fx.auth, fx.dir.join("models.yml"), { cacheDbPath: ":memory:" });
 		await registry.hydrateCredentialScopedModelCaches();
 		const hasCached = () => registry.getAvailable().some(m => m.provider === provider && m.id === cached.id);
 		expect(hasCached()).toBe(true);
@@ -111,6 +113,7 @@ describe("ModelRegistry runtime source cleanup", () => {
 	});
 
 	test("extension rebinding re-reads the model config, discarding discoveries whose overrides changed or were removed", async () => {
+		using _cache = retainModelCacheConnection(":memory:");
 		const provider = "configured-ollama";
 		const baseUrl = "http://127.0.0.1:11435";
 		const modelId = "configured-model";
@@ -130,8 +133,8 @@ describe("ModelRegistry runtime source cleanup", () => {
 		await fs.utimes(modelsPath, oldMtime, oldMtime);
 		const discovered = [testModel({ id: modelId, provider, baseUrl })];
 		const cacheId = resolveOllamaModelCacheProviderId(provider, baseUrl);
-		writeModelCache(cacheId, Date.now(), discovered, true, "", fx.dir.join("models.db"));
-		const registry = new ModelRegistry(fx.auth, modelsPath);
+		writeModelCache(cacheId, Date.now(), discovered, true, "", ":memory:");
+		const registry = new ModelRegistry(fx.auth, modelsPath, { cacheDbPath: ":memory:" });
 		await registry.refresh("offline");
 		const header = () => modelHeader(registry, provider, modelId, "X-Override");
 		expect(await header()).toBe("stale");

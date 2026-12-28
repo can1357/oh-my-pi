@@ -269,7 +269,7 @@ describe("dispatchToolCommand", () => {
 	const authStorage = createInMemoryAuthStorage();
 	const context: AgentToolContext = {
 		sessionManager: SessionManager.inMemory(process.cwd()),
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		model: undefined,
 		isIdle: () => true,
 		hasQueuedMessages: () => false,

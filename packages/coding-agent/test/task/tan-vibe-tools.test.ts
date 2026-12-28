@@ -7,6 +7,7 @@
 import { afterEach, expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TanCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/tan-command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
@@ -29,7 +30,7 @@ afterEach(() => {
 
 it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe calls fail", async () => {
 	using dir = TempDir.createSync("omp-tan-vibe-tools-");
-	const auth = await AuthStorage.create(dir.join("auth.db"));
+	const auth = await AuthStorage.create(":memory:");
 	auth.keys.setRuntime("muse-code", "test-key");
 	const sessions: AgentSession[] = [];
 	const requestTools: Array<Array<{ name: string; description: string; parameters: unknown }>> = [];
@@ -58,6 +59,7 @@ it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe call
 			cwd: dir.path(),
 			agentDir: dir.path(),
 			authStorage: auth,
+			modelRegistry: new ModelRegistry(auth, dir.join("models.yml"), { settings, cacheDbPath: ":memory:" }),
 			model,
 			settings,
 			hasUI: true,

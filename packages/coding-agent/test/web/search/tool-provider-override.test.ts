@@ -58,7 +58,7 @@ describe("web_search provider choice", () => {
 		settings = await Settings.init({ inMemory: true });
 		authStorage = createInMemoryAuthStorage();
 		for (const paid of ["kagi", "brave"]) authStorage.keys.setRuntime(paid, `test-${paid}-key`);
-		modelRegistry = new ModelRegistry(authStorage, undefined, { settings });
+		modelRegistry = new ModelRegistry(authStorage, undefined, { settings, cacheDbPath: ":memory:" });
 		attempted = [];
 		settings.setModelRole("web", "web/brave");
 		cfgRetryFallbackChains.set(settings, { web: ["web/kagi"] });

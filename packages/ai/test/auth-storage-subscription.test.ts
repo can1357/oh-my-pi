@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { withEnv } from "./helpers";
-import { diskAuthFixture } from "./helpers/uai1";
+import { authFixture } from "./helpers/uai1";
 
 describe("stored subscription credentials", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 
 	test("Mistral Vibe login keys count as subscription, but pasted and env keys remain metered", async () => {
 		await fixture.auth.credentials.set("mistral", { type: "api_key", key: "pasted-key" });

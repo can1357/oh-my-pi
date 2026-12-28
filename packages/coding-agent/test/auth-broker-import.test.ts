@@ -111,7 +111,7 @@ describe("auth-broker import (CLIProxyAPI)", () => {
 
 describe("auth-broker import (broker-routed)", () => {
 	const routed = async () => {
-		const broker = await startTestBroker(path.join(agentDir, "broker.db"), "broker-import-bearer");
+		const broker = await startTestBroker("broker-import-bearer");
 		process.env.OMP_AUTH_BROKER_URL = broker.url;
 		process.env.OMP_AUTH_BROKER_TOKEN = "broker-import-bearer";
 		return broker;

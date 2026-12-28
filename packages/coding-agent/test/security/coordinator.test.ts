@@ -56,7 +56,7 @@ const gitAdapter: SecurityGitAdapter = {
 // store and registry for the suite; repository/store state remains fresh per test.
 beforeAll(async () => {
 	registryRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-security-coordinator-auth-"));
-	credentialStore = await SqliteAuthCredentialStore.open(path.join(registryRoot, "agent.db"));
+	credentialStore = await SqliteAuthCredentialStore.open(":memory:");
 	authStorage = new AuthStorage(credentialStore);
 	await authStorage.credentials.set("openai-codex", {
 		type: "oauth",
@@ -71,7 +71,7 @@ beforeAll(async () => {
 	const account = authStorage.oauth.accounts("openai-codex")[0];
 	if (!account) throw new Error("expected fixture OAuth account");
 	credentialId = account.credentialId;
-	modelRegistry = new ModelRegistry(authStorage, path.join(registryRoot, "models.yml"));
+	modelRegistry = new ModelRegistry(authStorage, path.join(registryRoot, "models.yml"), { cacheDbPath: ":memory:" });
 });
 
 beforeEach(async () => {

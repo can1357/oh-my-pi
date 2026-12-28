@@ -32,7 +32,7 @@ it.each([
 	"keeps primary, ephemeral, and handoff routing consistent for %s",
 	async (_name, switchToLuna, explicit) => {
 		using dir = TempDir.createSync("omp-task-side-cache-");
-		const auth = await AuthStorage.create(dir.join("auth.db"));
+		const auth = await AuthStorage.create(":memory:");
 		auth.keys.setRuntime("muse-code", "test-key");
 		auth.keys.setRuntime("openai-codex", "test-key");
 		const requests: Request[] = [];

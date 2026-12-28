@@ -219,7 +219,7 @@ describe("print mode async-result wake with a real session", () => {
 			agent,
 			sessionManager: SessionManager.inMemory(),
 			settings,
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 			agentId: "Main",
 			asyncJobManager: manager,
 		});

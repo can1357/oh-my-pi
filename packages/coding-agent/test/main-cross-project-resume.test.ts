@@ -160,7 +160,7 @@ describe("runRootCommand — cross-project --resume", () => {
 
 	/** Runs `omp [...] --resume 019e84ed --print`, stopping once session options are built. */
 	async function resume(settings: Settings, launchArgs: string[] = [], onSession?: (cwd?: string) => void) {
-		const authStorage = await AuthStorage.create(path.join(root, "auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		const rawArgs = [...launchArgs, "--resume", "019e84ed", "--print"];
 		const parsed = parseArgs(rawArgs);
 		Object.assign(parsed, { noExtensions: true, noSkills: true, noRules: true, noTools: true, noLsp: true });

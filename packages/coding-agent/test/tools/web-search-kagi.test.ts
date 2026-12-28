@@ -9,7 +9,7 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const providerAuthStorage = createInMemoryAuthStorage();
 providerAuthStorage.keys.setRuntime("kagi", "test-kagi-key");
-const modelRegistry = new ModelRegistry(providerAuthStorage);
+const modelRegistry = new ModelRegistry(providerAuthStorage, undefined, { cacheDbPath: ":memory:" });
 const kagiModel = modelRegistry.find("web", "kagi");
 if (!kagiModel) throw new Error("Expected bundled web/kagi model");
 

@@ -49,7 +49,7 @@ describe("custom message excludeFromContext", () => {
 
 		beforeEach(async () => {
 			tempDir = TempDir.createSync("pi-exclude-from-context-");
-			authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+			authStorage = await AuthStorage.create(":memory:");
 			authStorage.keys.setRuntime("openai", "openai-test-key");
 		});
 
@@ -100,7 +100,7 @@ describe("custom message excludeFromContext", () => {
 				agent,
 				sessionManager,
 				settings,
-				modelRegistry: new ModelRegistry(authStorage),
+				modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 				toolRegistry: new Map(),
 			});
 			const drawn: string[] = [];

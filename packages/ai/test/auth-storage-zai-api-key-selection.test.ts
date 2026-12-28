@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
-import { diskAuthFixture } from "./helpers/uai1";
+import { authFixture } from "./helpers/uai1";
 
 const HOUR = 3_600_000;
 const references: Record<string, string> = { ZAI_EXHAUSTED_REF: "zai-exhausted", ZAI_HEALTHY_REF: "zai-healthy" };
@@ -20,7 +20,7 @@ function quota(kind: "requests" | "credits" | "zread", usedFraction: number, res
 
 describe("Z.AI API-key usage ranking", () => {
 	const usage = new Map<string, UsageReport>();
-	const fixture = diskAuthFixture({
+	const fixture = authFixture({
 		usageProviderResolver: provider =>
 			provider === "zai"
 				? {

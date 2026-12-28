@@ -84,7 +84,7 @@ describe("session secret boundaries", () => {
 		const cwd = dir.path();
 		authStorage ??= createInMemoryAuthStorage();
 		authStorage.keys.setRuntime(model.provider, "mock-api-key");
-		const registry = new ModelRegistry(authStorage, dir.join("models.yml"));
+		const registry = new ModelRegistry(authStorage, dir.join("models.yml"), { cacheDbPath: ":memory:" });
 		vi.spyOn(registry, "find").mockImplementation((provider, id) =>
 			provider === model.provider && id === model.id ? model : undefined,
 		);

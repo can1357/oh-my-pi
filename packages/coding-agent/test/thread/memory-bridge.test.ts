@@ -53,7 +53,7 @@ describe("memory thread service", () => {
 			agent: new Agent({ initialState: { model, systemPrompt: ["Parent"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated({}),
-			modelRegistry: new ModelRegistry(createInMemoryAuthStorage()),
+			modelRegistry: new ModelRegistry(createInMemoryAuthStorage(), undefined, { cacheDbPath: ":memory:" }),
 		});
 
 		fixture = await startServiceWorker<MemoryProbe>(new URL("../fixtures/memory-bridge-worker.ts", import.meta.url), [

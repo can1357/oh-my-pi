@@ -22,7 +22,7 @@ it("stores SDK task transcripts in the parent backend and revives them without a
 	authStorage.keys.setRuntime("mock", "test-key");
 	const reply = "durable child reply";
 	const model = createMockModel({ handler: () => ({ content: [reply] }) });
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([model]);
 	mockDiscovery([{ name: "task", description: "Test task", systemPrompt: "Reply directly.", source: "bundled" }]);
 	const settings = quietWorkerSettings({

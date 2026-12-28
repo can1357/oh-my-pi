@@ -2,7 +2,7 @@ import { CredentialSources } from "../src/auth/sources";
 import { describe, expect, test } from "bun:test";
 import { withEnv } from "./helpers";
 import { SqliteAuthCredentialStore } from "../src/auth-storage";
-import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
+import { authFixture, oauthCredential } from "./helpers/uai1";
 
 const SUPPRESS_ANTHROPIC_ENV = {
 	ANTHROPIC_API_KEY: undefined,
@@ -10,7 +10,7 @@ const SUPPRESS_ANTHROPIC_ENV = {
 } as const;
 
 describe("AuthStorage config-override apiKey", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 
 	async function seedOAuth(provider: string, access: string): Promise<void> {
 		await fixture.auth.credentials.set(provider, [
@@ -158,7 +158,7 @@ test("a login listed before a malformed entry is lent once the source lists it a
 });
 
 describe("a credential source that lists a malformed login", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture({ disk: true });
 
 	test.each(["access", "accountId", "email", "orgId", "projectId"])(
 		"with a numeric %s lends its other logins and leaves other providers' login changes working",

@@ -17,7 +17,7 @@ describe("advisor auto thinking level", () => {
 	beforeAll(() => {
 		const authStorage = createInMemoryAuthStorage();
 		for (const provider of ["anthropic", "google"]) authStorage.keys.setRuntime(provider, "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	let session: AgentSession | undefined;

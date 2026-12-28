@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from "bun:test";
-import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -81,14 +80,14 @@ describe("InputController orphaned submit", () => {
 		try {
 			const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 			if (!model) throw new Error("Expected built-in anthropic model to exist");
-			authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+			authStorage = await AuthStorage.create(":memory:");
 			authStorage.keys.setRuntime("anthropic", "test-key");
 			const messages = [{ role: "user" as const, content: "stale prompt", timestamp: Date.now() }];
 			session = new AgentSession({
 				agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages } }),
 				sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
 				settings: Settings.isolated({}),
-				modelRegistry: new ModelRegistry(authStorage),
+				modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 			});
 			const prompt = vi.spyOn(session.agent, "prompt").mockResolvedValue();
 			const resume = vi.spyOn(session.agent, "continue").mockResolvedValue();

@@ -26,7 +26,7 @@ it("live resize settings take effect on the next terminal resize", async () => {
 		}),
 		sessionManager: SessionManager.create(dir.path(), dir.path()),
 		settings,
-		modelRegistry: new ModelRegistry(auth),
+		modelRegistry: new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" }),
 	});
 	const term = createModeTerminal({ columns: 100, rows: 24, settings });
 	const mode = new InteractiveMode(session, "test", () => {}, undefined, undefined, undefined, term.frame);

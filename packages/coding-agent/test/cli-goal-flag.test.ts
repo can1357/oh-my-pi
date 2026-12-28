@@ -33,8 +33,7 @@ function writeSourceSession(dir: string): string {
 
 /** Run the root command as an interactive launch, recording which session-resolution side channels it touched. */
 async function launchInteractive(rawArgs: string[]): Promise<{ thrown: unknown; touched: string[] }> {
-	using authDir = TempDir.createSync("omp-goal-auth-");
-	const authStorage = await AuthStorage.create(path.join(authDir.path(), "auth.db"));
+	const authStorage = await AuthStorage.create(":memory:");
 	const touched: string[] = [];
 	const parsed = { ...parseArgs(rawArgs), noExtensions: true, noSkills: true, noRules: true, noLsp: true };
 	const previousHost = setInteractiveHost(false);

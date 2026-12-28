@@ -27,7 +27,7 @@ it("describes an @-mentioned image for a text-only model (#16853)", async () => 
 	const textOnly: Model = { ...bundled, input: ["text"] };
 	const mock = createMockModel({ responses: [{ content: ["ok"] }] });
 	const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
-	const modelRegistry = new ModelRegistry(authStorage);
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	const descriptions = createTestImageDescriptions({
 		modelRegistry,
 		settings,

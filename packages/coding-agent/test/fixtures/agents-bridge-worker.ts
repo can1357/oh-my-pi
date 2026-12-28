@@ -168,7 +168,7 @@ async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenO
 			: SessionManager.inMemory(),
 		extensionRoots: options.extensionRoots,
 		settings: Settings.isolated(),
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 		agentId: id,
 	});
 	sessions.set(id, session);

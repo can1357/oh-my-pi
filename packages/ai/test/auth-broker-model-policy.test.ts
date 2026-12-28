@@ -3,7 +3,6 @@ import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@o
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
-import { TempDir } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
 
 const MODEL_ID = "claude-mythos-5-2";
@@ -23,8 +22,7 @@ function credential(suffix: string) {
 
 test("broker clients rotate an Anthropic model 404 without blocking the account for other models", async () => {
 	await withEnv({ ANTHROPIC_API_KEY: undefined, ANTHROPIC_OAUTH_TOKEN: undefined }, async () => {
-		await using temp = await TempDir.create("auth-broker-model-policy-");
-		const store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
+		const store = await SqliteAuthCredentialStore.open(":memory:");
 		const brokerStorage = new AuthStorage(store, { usageProviderResolver: () => undefined });
 		await brokerStorage.credentials.set("anthropic", [credential("a"), credential("b")]);
 		const broker = startAuthBroker({ storage: brokerStorage, ...BROKER_OPTIONS });

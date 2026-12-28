@@ -92,9 +92,9 @@ describe("session exit diagnostics", () => {
 	async function setup(prefix: string): Promise<{ dir: TempDir; modelRegistry: ModelRegistry }> {
 		const dir = TempDir.createSync(prefix);
 		tempDir = dir;
-		authStorage = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		return { dir, modelRegistry: new ModelRegistry(authStorage) };
+		return { dir, modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }) };
 	}
 
 	function createSession(sessionManager: SessionManager, modelRegistry: ModelRegistry): Agent {

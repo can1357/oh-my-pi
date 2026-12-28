@@ -33,9 +33,9 @@ describe("a reply wait on an agent in `ask`", () => {
 	beforeAll(async () => {
 		initTheme();
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), `pi-wait-reply-ask-${Snowflake.next()}-`));
-		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	beforeEach(() => {

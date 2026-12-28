@@ -1,12 +1,12 @@
 import { describe, expect, it } from "bun:test";
-import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
-import * as path from "node:path";
+import { fixtureModel } from "./helpers/ucatalog1";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { xaiModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { type Api, type Usage } from "@oh-my-pi/pi-catalog/types";
 import { applyPricingPeerFallback } from "../scripts/generated-policies";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const baseUrl = "https://api.x.ai/v1";
 const id = "grok-4.5";
@@ -78,33 +78,32 @@ describe("paid xAI Responses", () => {
 	});
 
 	it("drops stale Chat Completions cache rows so Responses takes effect immediately", async () => {
-		await withTempDir(async tempDir => {
-			const dbPath = path.join(tempDir, "models.db");
-			await resolveProviderModels(
-				{
-					providerId: "xai",
-					staticModels: [completions],
-					fetchDynamicModels: async () => [completions],
-					cacheDbPath: dbPath,
-				},
-				"online",
-			);
-
-			let fetches = 0;
-			const options = {
-				...xaiModelManagerOptions(),
-				staticModels: [responses],
+		using _cache = retainModelCacheConnection(":memory:");
+		const dbPath = ":memory:";
+		await resolveProviderModels(
+			{
+				providerId: "xai",
+				staticModels: [completions],
+				fetchDynamicModels: async () => [completions],
 				cacheDbPath: dbPath,
-				fetchDynamicModels: async () => {
-					fetches++;
-					return [responses];
-				},
-			};
-			for (const strategy of ["online-if-uncached", "offline"] as const) {
-				const { models } = await resolveProviderModels(options, strategy);
-				expect(models.find(model => model.id === id)?.api).toBe("openai-responses");
-			}
-			expect(fetches).toBe(1);
-		});
+			},
+			"online",
+		);
+
+		let fetches = 0;
+		const options = {
+			...xaiModelManagerOptions(),
+			staticModels: [responses],
+			cacheDbPath: dbPath,
+			fetchDynamicModels: async () => {
+				fetches++;
+				return [responses];
+			},
+		};
+		for (const strategy of ["online-if-uncached", "offline"] as const) {
+			const { models } = await resolveProviderModels(options, strategy);
+			expect(models.find(model => model.id === id)?.api).toBe("openai-responses");
+		}
+		expect(fetches).toBe(1);
 	});
 });

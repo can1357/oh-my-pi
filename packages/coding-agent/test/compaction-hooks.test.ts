@@ -83,7 +83,9 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("Compaction hooks", () => {
 			},
 		});
 		const sessionManager = SessionManager.create(tempDir, tempDir);
-		const modelRegistry = new ModelRegistry(await AuthStorage.create(path.join(tempDir, "testauth.db")));
+		const modelRegistry = new ModelRegistry(await AuthStorage.create(":memory:"), undefined, {
+			cacheDbPath: ":memory:",
+		});
 		const hookRunner = new HookRunner(hooks, tempDir, sessionManager, modelRegistry);
 		hookRunner.initialize({
 			getModel: () => session.model,

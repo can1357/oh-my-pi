@@ -144,7 +144,7 @@ describe("ExtensionContext.startAgent", () => {
 			cwd: tempDir,
 			agentDir: tempDir,
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), { cacheDbPath: ":memory:" }),
 			settings,
 			sessionManager: SessionManager.create(tempDir, path.join(tempDir, "sessions"), storage),
 			eventBus,

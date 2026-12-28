@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import { diskAuthFixture } from "./helpers/uai1";
+import { authFixture } from "./helpers/uai1";
 
 const SIGN_IN_URL = "https://console.mistral.ai/api/vibe/sign-in";
 const POLL_URL = "https://console.mistral.ai/api/vibe/sign-in/proc-1";
@@ -181,7 +181,7 @@ describe("mistral vibe browser sign-in", () => {
 });
 
 describe("mistral vibe sign-in persistence", () => {
-	const fixture = diskAuthFixture();
+	const fixture = authFixture();
 
 	it("stores the minted key as a plain API-key credential, not an OAuth row", async () => {
 		const mistral = mockConsole({ polls: [completed()] });

@@ -59,8 +59,8 @@ describe("BTW session boundaries", () => {
 		setKeybindings(KeybindingsManager.inMemory());
 		directory = TempDir.createSync("omp-btw-session-lifecycle-");
 		await Settings.init({ inMemory: true, cwd: directory.path() });
-		auth = await AuthStorage.create(path.join(directory.path(), "auth.db"));
-		const registry = new ModelRegistry(auth);
+		auth = await AuthStorage.create(":memory:");
+		const registry = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 		const model = registry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected bundled model");
 		manager = SessionManager.create(directory.path(), directory.path());

@@ -43,9 +43,9 @@ describe("createAgentSession process-state holds", () => {
 		releases.push(initializeWithSettings(Settings.isolated({ disabledProviders: ["claude"] })));
 		const otherAuth = createInMemoryAuthStorage();
 		releases.push(() => otherAuth.close());
-		await expect(kit.create({ modelRegistry: new ModelRegistry(otherAuth) })).rejects.toThrow(
-			"must be the same instance",
-		);
+		await expect(
+			kit.create({ modelRegistry: new ModelRegistry(otherAuth, undefined, { cacheDbPath: ":memory:" }) }),
+		).rejects.toThrow("must be the same instance");
 		expect(effectsSettings()).toBe(previousEffects);
 		expect(isProviderEnabled("claude")).toBe(false);
 	});

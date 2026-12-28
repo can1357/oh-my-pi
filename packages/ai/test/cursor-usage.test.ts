@@ -1,7 +1,4 @@
 import { describe, expect, it, vi } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import {
 	type AuthCredentialStore,
 	AuthStorage,
@@ -137,8 +134,7 @@ async function withCursorAccounts(
 		id: "cursor",
 		fetchUsage: async params => reports[params.credential.accountId ?? ""] ?? null,
 	};
-	const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-ai-cursor-usage-"));
-	const store = await SqliteAuthCredentialStore.open(path.join(tempDir, "agent.db"));
+	const store = await SqliteAuthCredentialStore.open(":memory:");
 	const storage = new AuthStorage(store, {
 		usageProviderResolver: provider => (provider === "cursor" ? usageProvider : undefined),
 	});
@@ -163,7 +159,6 @@ async function withCursorAccounts(
 		vi.restoreAllMocks();
 		storage.close();
 		store.close();
-		await fs.rm(tempDir, { recursive: true, force: true });
 	}
 }
 

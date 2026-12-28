@@ -18,7 +18,7 @@ describe("AgentSession advisor effort (#4579)", () => {
 	beforeAll(() => {
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const anthropic = getBundledModel("anthropic", "claude-sonnet-4-5");
 		if (!anthropic) throw new Error("Expected bundled anthropic/claude-sonnet-4-5 to exist");
 		anthropicModel = anthropic;

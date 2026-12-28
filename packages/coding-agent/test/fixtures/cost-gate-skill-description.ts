@@ -32,7 +32,7 @@ const rejectingFetch = async () => {
 };
 rejectingFetch.preconnect = originalFetch.preconnect;
 if (mode === "supplied" || mode === "root") globalThis.fetch = rejectingFetch;
-const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
+const auth = await AuthStorage.create(":memory:");
 try {
 	const settings = Settings.isolated({
 		"session.maxCost": 1,
@@ -45,7 +45,7 @@ try {
 	});
 	settings.setModelRole("default", "denied/probe");
 	settings.setModelRole("smol", "denied/probe");
-	const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), { settings });
+	const registry = new ModelRegistry(auth, path.join(dir.path(), "models.yml"), { settings, cacheDbPath: ":memory:" });
 	const api = mode === "metered" || mode === "queued" ? "test-skill-metered" : "openai-completions";
 	const firstStarted = Promise.withResolvers<void>();
 	const releaseFirst = Promise.withResolvers<void>();

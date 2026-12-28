@@ -99,8 +99,8 @@ describe("AgentSession model-change prompt refresh", () => {
 
 	beforeEach(async () => {
 		tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-prompt-model-session-"));
-		authStorage = await AuthStorage.create(path.join(tempDir, "auth.db"));
-		modelRegistry = new ModelRegistry(authStorage);
+		authStorage = await AuthStorage.create(":memory:");
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterEach(async () => {

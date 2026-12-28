@@ -18,9 +18,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 // build) answers with a steering block; anything else streams two chunks naming the number of
 // replayed context messages.
 const cwd = process.cwd();
-const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
+const authStorage = await AuthStorage.create(":memory:");
 authStorage.keys.setRuntime("anthropic", "test-key");
-const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
+const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"), { cacheDbPath: ":memory:" });
 const settings = await Settings.init({
 	inMemory: true,
 	cwd,

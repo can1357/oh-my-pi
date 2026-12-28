@@ -21,7 +21,10 @@ async function createRegistry(settings: Settings, models: Model[]): Promise<Mode
 	}
 	const configDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-speech-enhancer-"));
 	modelConfigDirs.push(configDir);
-	const registry = new ModelRegistry(authStorage, path.join(configDir, "models.yml"), { settings });
+	const registry = new ModelRegistry(authStorage, path.join(configDir, "models.yml"), {
+		settings,
+		cacheDbPath: ":memory:",
+	});
 	vi.spyOn(registry, "getAvailable").mockReturnValue(models);
 	return registry;
 }

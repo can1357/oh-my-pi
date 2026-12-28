@@ -88,7 +88,7 @@ describe("task sibling prompt-cache routing", () => {
 	async function createHarness(options: { keys: string[]; online?: [string, string]; agentModel?: string }) {
 		const directory = TempDir.createSync("omp-task-cache-");
 		vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Network is disabled in this test"));
-		const authStorage = await AuthStorage.create(directory.join("auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		cleanups.push(() => directory.remove().catch(() => {}));
 		cleanups.push(() => authStorage.close());
 		for (const provider of options.keys) {
@@ -103,6 +103,7 @@ describe("task sibling prompt-cache routing", () => {
 		const modelRegistry = new ModelRegistry(authStorage, directory.join("models.yml"), {
 			fetch: async () =>
 				Response.json({ data: [{ id: online?.[1], object: "model", created: 0, owned_by: "meta" }] }),
+			cacheDbPath: ":memory:",
 		});
 		if (online) await modelRegistry.refreshProvider(online[0], "online");
 		const settings = Settings.isolated({
@@ -438,6 +439,7 @@ describe("task sibling prompt-cache routing", () => {
 		async (requested, provider, modelId, expected) => {
 			const h = await createHarness({ keys: [provider] });
 			const session = await h.createSession({
+				// The SDK refreshes in the background only a registry that it opened itself.
 				modelRegistry: undefined,
 				modelPattern: requested,
 				modelPatternParentFallback: `${provider}/${modelId}`,

@@ -51,7 +51,9 @@ function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean;
 	});
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("p", "test-key");
-	const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-batch-models.yml");
+	const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-batch-models.yml", {
+		cacheDbPath: ":memory:",
+	});
 	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([
 		opts.vision ? makeModel("p", "smol", { input: ["text", "image"] }) : SMOL,
 	]);

@@ -1,5 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -11,7 +10,8 @@ import {
 	modelsDevCatalogFallback,
 	PROVIDER_DESCRIPTORS,
 } from "@oh-my-pi/pi-catalog/provider-models";
-import { spec, withTempDir } from "./helpers/ucatalog2";
+import { spec } from "./helpers/ucatalog2";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const azureSpec = (id: string, overrides = {}) => spec("azure-openai-responses", "azure", id, overrides);
 
@@ -45,23 +45,22 @@ describe("azure catalog provider", () => {
 	});
 
 	test("discovers and caches Azure models with runtime-resolved endpoints", async () => {
-		await withTempDir(async dir => {
-			const options = {
-				providerId: "azure",
-				staticModels: [],
-				cacheDbPath: path.join(dir, "models.db"),
-				modelsDev: {
-					...modelsDevCatalogFallback("azure")!,
-					fetch: async () => ({ azure: { models: { "gpt-6.1-terra": { name: "Terra", tool_call: true } } } }),
-				},
-			};
-			for (const mode of ["online", "offline"] as const) {
-				const { models } = await resolveProviderModels(options, mode);
-				expect(models.map(model => [model.provider, model.id, model.baseUrl])).toEqual([
-					["azure", "gpt-6.1-terra", ""],
-				]);
-			}
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const options = {
+			providerId: "azure",
+			staticModels: [],
+			cacheDbPath: ":memory:",
+			modelsDev: {
+				...modelsDevCatalogFallback("azure")!,
+				fetch: async () => ({ azure: { models: { "gpt-6.1-terra": { name: "Terra", tool_call: true } } } }),
+			},
+		};
+		for (const mode of ["online", "offline"] as const) {
+			const { models } = await resolveProviderModels(options, mode);
+			expect(models.map(model => [model.provider, model.id, model.baseUrl])).toEqual([
+				["azure", "gpt-6.1-terra", ""],
+			]);
+		}
 	});
 
 	test("bundled-shape specs resolve Azure compat flags, effort vocabulary, and computer use", () => {

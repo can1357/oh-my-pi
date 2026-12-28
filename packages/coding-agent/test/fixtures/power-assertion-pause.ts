@@ -58,7 +58,7 @@ using tempDir = TempDir.createSync("omp-power-pause-");
 const session = new AgentSession({
 	agent,
 	sessionManager: SessionManager.inMemory(),
-	modelRegistry: new ModelRegistry(auth, tempDir.join("models.yml")),
+	modelRegistry: new ModelRegistry(auth, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 	settings,
 	toolRegistry: new Map([[tool.name, tool]]),
 });

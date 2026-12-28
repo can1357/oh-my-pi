@@ -30,7 +30,7 @@ const emitters: Record<string, () => Emitter> = {
 			agent: new Agent({ initialState: { model: sonnet(), systemPrompt: ["t"], tools: [], messages: [] } }),
 			sessionManager: SessionManager.inMemory(),
 			settings: Settings.isolated(),
-			modelRegistry: new ModelRegistry(createInMemoryAuthStorage()),
+			modelRegistry: new ModelRegistry(createInMemoryAuthStorage(), undefined, { cacheDbPath: ":memory:" }),
 		});
 		return {
 			subscribe: listener => session.subscribe(listener),

@@ -1,13 +1,13 @@
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { calculateCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { type StepfunProviderId, stepfunModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { jsonFetch, listFetch, restoreEnvAfterEach, withTempDir } from "./helpers/ucatalog2";
+import { jsonFetch, listFetch, restoreEnvAfterEach } from "./helpers/ucatalog2";
 
 restoreEnvAfterEach("STEPFUN_API_KEY", "STEPFUN_CN_API_KEY", "STEPFUN_PLAN_API_KEY", "STEPFUN_PLAN_CN_API_KEY");
 
@@ -114,58 +114,57 @@ describe("StepFun provider support", () => {
 
 	test.each(DEPLOYMENTS)("$id resolves its live roster over the bundled rows", async ({ id, baseUrl }) => {
 		const { fetch, calls } = listFetch(LIVE_ROSTER);
-		await withTempDir(async dir => {
-			const options = {
-				...stepfunModelManagerOptions(id, { apiKey: "stepfun-key", fetch }),
-				cacheDbPath: path.join(dir, "models.db"),
-			};
-			for (const strategy of ["online", "offline"] as const) {
-				const { models } = await resolveProviderModels(options, strategy);
-				const byId = new Map(models.map(model => [model.id, model]));
-				// Non-chat rows are dropped, and bundled rows missing from the roster are pruned.
-				expect([...byId.keys()].sort()).toEqual([
-					"deepseek-v4.1-flash",
-					"step-3.7-flash",
-					"step-5",
-					"step-5-preview",
-					"step-6-mini",
-					"step-router",
-				]);
-				// The vision flag revokes image but says nothing about video; 128K output is capped to the model card.
-				expect(byId.get("step-5")).toMatchObject({
-					name: "Step 5",
-					baseUrl,
-					contextWindow: 1_024_000,
-					maxTokens: 64_000,
-					input: ["text", "video"],
-					thinking: { efforts: [...THREE_TIERS, Effort.XHigh, Effort.Max] },
-					compat: { maxTokensField: "max_tokens", supportsStore: false, supportsDeveloperRole: false },
-				});
-				expect(byId.get("step-5-preview")).toMatchObject({ maxTokens: 64_000, thinking: { efforts: THREE_TIERS } });
-				// A live `enable_reason: false` removes the bundled effort selector...
-				expect(byId.get("step-3.7-flash")).toMatchObject({
-					contextWindow: 262_144,
-					maxTokens: 256_000,
-					reasoning: false,
-				});
-				expect(byId.get("step-3.7-flash")?.thinking).toBeUndefined();
-				// ...except on DeepSeek, whose roster row is known to be wrong.
-				expect(byId.get("deepseek-v4.1-flash")).toMatchObject({
-					contextWindow: 1_000_000,
-					maxTokens: 384_000,
-					reasoning: true,
-					thinking: { efforts: [Effort.Low, Effort.High, Effort.Max], defaultLevel: "high" },
-					compat: { reasoningDisableMode: "none-effort" },
-				});
-				expect(byId.get("step-6-mini")).toMatchObject({
-					contextWindow: 524_288,
-					maxTokens: 32_768,
-					input: ["text", "image"],
-					reasoning: true,
-					thinking: { efforts: THREE_TIERS },
-				});
-			}
-			expect(calls).toMatchObject([{ url: `${baseUrl}/models`, authorization: "Bearer stepfun-key" }]);
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const options = {
+			...stepfunModelManagerOptions(id, { apiKey: "stepfun-key", fetch }),
+			cacheDbPath: ":memory:",
+		};
+		for (const strategy of ["online", "offline"] as const) {
+			const { models } = await resolveProviderModels(options, strategy);
+			const byId = new Map(models.map(model => [model.id, model]));
+			// Non-chat rows are dropped, and bundled rows missing from the roster are pruned.
+			expect([...byId.keys()].sort()).toEqual([
+				"deepseek-v4.1-flash",
+				"step-3.7-flash",
+				"step-5",
+				"step-5-preview",
+				"step-6-mini",
+				"step-router",
+			]);
+			// The vision flag revokes image but says nothing about video; 128K output is capped to the model card.
+			expect(byId.get("step-5")).toMatchObject({
+				name: "Step 5",
+				baseUrl,
+				contextWindow: 1_024_000,
+				maxTokens: 64_000,
+				input: ["text", "video"],
+				thinking: { efforts: [...THREE_TIERS, Effort.XHigh, Effort.Max] },
+				compat: { maxTokensField: "max_tokens", supportsStore: false, supportsDeveloperRole: false },
+			});
+			expect(byId.get("step-5-preview")).toMatchObject({ maxTokens: 64_000, thinking: { efforts: THREE_TIERS } });
+			// A live `enable_reason: false` removes the bundled effort selector...
+			expect(byId.get("step-3.7-flash")).toMatchObject({
+				contextWindow: 262_144,
+				maxTokens: 256_000,
+				reasoning: false,
+			});
+			expect(byId.get("step-3.7-flash")?.thinking).toBeUndefined();
+			// ...except on DeepSeek, whose roster row is known to be wrong.
+			expect(byId.get("deepseek-v4.1-flash")).toMatchObject({
+				contextWindow: 1_000_000,
+				maxTokens: 384_000,
+				reasoning: true,
+				thinking: { efforts: [Effort.Low, Effort.High, Effort.Max], defaultLevel: "high" },
+				compat: { reasoningDisableMode: "none-effort" },
+			});
+			expect(byId.get("step-6-mini")).toMatchObject({
+				contextWindow: 524_288,
+				maxTokens: 32_768,
+				input: ["text", "image"],
+				reasoning: true,
+				thinking: { efforts: THREE_TIERS },
+			});
+		}
+		expect(calls).toMatchObject([{ url: `${baseUrl}/models`, authorization: "Bearer stepfun-key" }]);
 	});
 });

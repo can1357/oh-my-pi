@@ -28,7 +28,9 @@ describe("skillful setting and /skillful session toggle", () => {
 	let originalHome: string | undefined;
 	const sharedDir = TempDir.createSync("pi-skillful-shared-");
 	const sharedAuthStorage = createInMemoryAuthStorage();
-	const sharedModelRegistry = new ModelRegistry(sharedAuthStorage, sharedDir.join("models.yml"));
+	const sharedModelRegistry = new ModelRegistry(sharedAuthStorage, sharedDir.join("models.yml"), {
+		cacheDbPath: ":memory:",
+	});
 	let session: AgentSession | undefined;
 
 	afterAll(() => {

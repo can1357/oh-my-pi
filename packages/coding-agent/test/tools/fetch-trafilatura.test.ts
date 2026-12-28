@@ -221,7 +221,10 @@ describe("URL site handlers use their session settings", () => {
 		const url = "https://x.com/jack/status/20";
 
 		await fetchReadUrl(
-			{ ...session(settings), modelRegistry: new ModelRegistry(authStorage, undefined, { settings }) },
+			{
+				...session(settings),
+				modelRegistry: new ModelRegistry(authStorage, undefined, { settings, cacheDbPath: ":memory:" }),
+			},
 			{ path: url },
 		);
 
@@ -406,7 +409,7 @@ describe("URL site handlers use their session settings", () => {
 			const authStorage = createInMemoryAuthStorage();
 			authStorages.push(authStorage);
 			authStorage.keys.setRuntime("xai", "test-xai-key");
-			return new ModelRegistry(authStorage, undefined, { settings });
+			return new ModelRegistry(authStorage, undefined, { settings, cacheDbPath: ":memory:" });
 		}
 
 		function offlineSession(settings: Settings, modelRegistry: ModelRegistry, activeModel?: Model<Api>): ToolSession {

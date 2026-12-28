@@ -44,9 +44,11 @@ let session: AgentSession | undefined;
 beforeAll(async () => {
 	sharedDir = path.join(os.tmpdir(), `pi-ttsr-latch-${Snowflake.next()}`);
 	fs.mkdirSync(sharedDir, { recursive: true });
-	sharedAuthStorage = await AuthStorage.create(path.join(sharedDir, "auth.db"));
+	sharedAuthStorage = await AuthStorage.create(":memory:");
 	sharedAuthStorage.keys.setRuntime("anthropic", "test-key");
-	sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir, "models.yml"));
+	sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir, "models.yml"), {
+		cacheDbPath: ":memory:",
+	});
 });
 
 afterAll(() => {

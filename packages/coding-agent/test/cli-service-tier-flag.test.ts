@@ -13,7 +13,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 describe("--service-tier", () => {
 	async function fixture() {
 		const auth = await AuthStorage.create(":memory:");
-		return { auth, registry: new ModelRegistry(auth) };
+		return { auth, registry: new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" }) };
 	}
 
 	async function readTiers(cwd: string, options: CreateAgentSessionOptions) {

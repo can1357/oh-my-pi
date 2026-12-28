@@ -49,7 +49,9 @@ export class LeanSessionKit {
 		this.authStorage = createInMemoryAuthStorage();
 		for (const provider of keys) this.authStorage.keys.setRuntime(provider, "test-key");
 		const modelsPath = this.dir.join("models.yml");
-		this.modelRegistry = registry?.(this.authStorage, modelsPath) ?? new ModelRegistry(this.authStorage, modelsPath);
+		this.modelRegistry =
+			registry?.(this.authStorage, modelsPath) ??
+			new ModelRegistry(this.authStorage, modelsPath, { cacheDbPath: ":memory:" });
 	}
 
 	async create(options: Partial<CreateAgentSessionOptions> = {}): Promise<CreateAgentSessionResult> {

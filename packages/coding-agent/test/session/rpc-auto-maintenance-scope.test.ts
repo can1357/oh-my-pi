@@ -66,7 +66,7 @@ describe("AgentSession auto-maintenance controls and cache-warming retention", (
 			sessionManager: SessionManager.create(agentDir, agentDir),
 			settings,
 			cacheWarmer: warmer,
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 			obfuscator: new SecretObfuscator([]),
 		});
 	});

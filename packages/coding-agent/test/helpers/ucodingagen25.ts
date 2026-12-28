@@ -24,8 +24,8 @@ export function interactiveFixture(prefix: string, dimensions?: { columns: numbe
 		resetSettingsForTest();
 		dir = TempDir.createSync(prefix);
 		await Settings.init({ inMemory: true, cwd: dir.path() });
-		auth = await AuthStorage.create(dir.join("testauth.db"));
-		const modelRegistry = new ModelRegistry(auth);
+		auth = await AuthStorage.create(":memory:");
+		const modelRegistry = new ModelRegistry(auth, undefined, { cacheDbPath: ":memory:" });
 		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
 		if (!model) throw new Error("Expected claude-sonnet-4-5 in registry");
 		session = new AgentSession({

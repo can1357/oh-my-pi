@@ -245,7 +245,7 @@ describe("--warn-cost / --max-cost", () => {
 
 	it("override the configured thresholds for the session", async () => {
 		using tempDir = TempDir.createSync("omp-cost-gate-");
-		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		const settings = Settings.isolated({
 			"marketplace.autoUpdate": "off",
 			"session.warnCost": 1,
@@ -326,14 +326,16 @@ describe("cost gate in a running session", () => {
 		extra: Partial<CreateAgentSessionOptions> = {},
 	): Promise<AgentSession> {
 		const tempDir = sessionDirectory();
-		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
 		const { session } = await createAgentSession({
 			cwd: tempDir.path(),
 			agentDir: tempDir.path(),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+				cacheDbPath: ":memory:",
+			}),
 			settings: Settings.isolated({ "compaction.enabled": false, ...values }),
 			model: createCostModel(api),
 			disableExtensionDiscovery: true,

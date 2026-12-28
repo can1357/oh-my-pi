@@ -1,6 +1,5 @@
 import { describe, expect, it, spyOn } from "bun:test";
-import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
-import * as path from "node:path";
+import { fixtureModel } from "./helpers/ucatalog1";
 import { applyCatalogCorrections, buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import {
@@ -15,6 +14,7 @@ import {
 import type { ModelCost, ModelSpec, TokenCost, Usage } from "@oh-my-pi/pi-catalog/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { isTimeBasedCost, materializeTimeBasedCost } from "../src/pricing";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const card = (input: number, output: number, cacheRead: number, cacheWrite = 0): TokenCost => ({
 	input,
@@ -352,23 +352,22 @@ describe("financial schedule validation", () => {
 
 describe("pricing discovery and cache", () => {
 	it("retains custom static schedules when merging discovery ratecards and restoring cache", async () => {
-		await withTempDir(async tempDir => {
-			const base = spec("scheduled-model", "custom-scheduled");
-			base.cost.timeBased = { offPeakMultiplier: 0.5, peakWindows: [] };
-			const dynamic = { ...base, cost: { input: 4, output: 3, cacheRead: 2, cacheWrite: 1 } };
-			const options = {
-				providerId: base.provider,
-				staticModels: [base],
-				cacheDbPath: path.join(tempDir, "models.db"),
-			};
-			const online = await resolveProviderModels<"openai-completions">(
-				{ ...options, fetchDynamicModels: async () => [dynamic] },
-				"online",
-			);
-			expect(calculateCost(online.models[0]!, usage(), offPeak).total).toBeCloseTo(5, 12);
-			const offline = await resolveProviderModels<"openai-completions">(options, "offline");
-			expect(calculateCost(offline.models[0]!, usage(), offPeak).total).toBeCloseTo(5, 12);
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const base = spec("scheduled-model", "custom-scheduled");
+		base.cost.timeBased = { offPeakMultiplier: 0.5, peakWindows: [] };
+		const dynamic = { ...base, cost: { input: 4, output: 3, cacheRead: 2, cacheWrite: 1 } };
+		const options = {
+			providerId: base.provider,
+			staticModels: [base],
+			cacheDbPath: ":memory:",
+		};
+		const online = await resolveProviderModels<"openai-completions">(
+			{ ...options, fetchDynamicModels: async () => [dynamic] },
+			"online",
+		);
+		expect(calculateCost(online.models[0]!, usage(), offPeak).total).toBeCloseTo(5, 12);
+		const offline = await resolveProviderModels<"openai-completions">(options, "offline");
+		expect(calculateCost(offline.models[0]!, usage(), offPeak).total).toBeCloseTo(5, 12);
 	});
 });
 

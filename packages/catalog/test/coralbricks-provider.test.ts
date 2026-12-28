@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { fixtureModel, withTempDir } from "./helpers/ucatalog1";
-import * as path from "node:path";
+import { fixtureModel } from "./helpers/ucatalog1";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
@@ -14,6 +13,7 @@ import {
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { applyGeneratedModelPolicies } from "../scripts/generated-policies";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 const DISCOVERY_URL = `${CORALBRICKS_BASE_URL}/models`;
 
@@ -86,79 +86,77 @@ describe("CoralBricks built-in provider", () => {
 	});
 
 	test("uses live reasoning metadata for new models and overrides stale bundled controls through cache reload", async () => {
-		await withTempDir(async tempDir => {
-			const { options, calls } = host([
-				coralRow({
-					id: "coral-future-reasoner",
-					supports_reasoning: true,
-					reasoning: {
-						supported_efforts: ["max", "low", "low", "none", "unknown", 7],
-						default_effort: "max",
-						mandatory: true,
-						disable: null,
-					},
-				}),
-				coralRow({
-					supports_reasoning: true,
-					reasoning: {
-						supported_efforts: ["high", "low"],
-						default_effort: "high",
-						mandatory: false,
-						disable: { reasoning_effort: "none" },
-					},
-				}),
-				coralRow({ id: flashId, supports_reasoning: false }),
-			]);
-			const cacheDbPath = path.join(tempDir, "models.db");
-			for (const strategy of ["online", "offline"] as const) {
-				const { models } = await resolveProviderModels({ ...options, cacheDbPath }, strategy);
-				const future = models.find(model => model.id === "coral-future-reasoner");
-				expect(future?.reasoning).toBe(true);
-				expect(future?.thinking?.efforts).toEqual([Effort.Low, Effort.Max]);
-				expect(future?.thinking?.defaultLevel).toBe(Effort.Max);
-				expect(future?.thinking?.requiresEffort).toBe(true);
-				const glm = models.find(model => model.id === "glm-5.3-fast");
-				expect(glm?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
-				expect(glm?.thinking?.defaultLevel).toBe(Effort.High);
-				expect(glm?.thinking?.requiresEffort).toBe(false);
-				expect(glm?.compat?.reasoningDisableMode).toBe("none-effort");
-				const disabled = models.find(model => model.id === "deepseek-v4.1-flash-fast");
-				expect(disabled?.reasoning).toBe(false);
-				expect(disabled?.thinking).toBeUndefined();
-			}
-			expect(calls).toEqual([[DISCOVERY_URL, `Bearer ${apiKey}`]]);
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const { options, calls } = host([
+			coralRow({
+				id: "coral-future-reasoner",
+				supports_reasoning: true,
+				reasoning: {
+					supported_efforts: ["max", "low", "low", "none", "unknown", 7],
+					default_effort: "max",
+					mandatory: true,
+					disable: null,
+				},
+			}),
+			coralRow({
+				supports_reasoning: true,
+				reasoning: {
+					supported_efforts: ["high", "low"],
+					default_effort: "high",
+					mandatory: false,
+					disable: { reasoning_effort: "none" },
+				},
+			}),
+			coralRow({ id: flashId, supports_reasoning: false }),
+		]);
+		const cacheDbPath = ":memory:";
+		for (const strategy of ["online", "offline"] as const) {
+			const { models } = await resolveProviderModels({ ...options, cacheDbPath }, strategy);
+			const future = models.find(model => model.id === "coral-future-reasoner");
+			expect(future?.reasoning).toBe(true);
+			expect(future?.thinking?.efforts).toEqual([Effort.Low, Effort.Max]);
+			expect(future?.thinking?.defaultLevel).toBe(Effort.Max);
+			expect(future?.thinking?.requiresEffort).toBe(true);
+			const glm = models.find(model => model.id === "glm-5.3-fast");
+			expect(glm?.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+			expect(glm?.thinking?.defaultLevel).toBe(Effort.High);
+			expect(glm?.thinking?.requiresEffort).toBe(false);
+			expect(glm?.compat?.reasoningDisableMode).toBe("none-effort");
+			const disabled = models.find(model => model.id === "deepseek-v4.1-flash-fast");
+			expect(disabled?.reasoning).toBe(false);
+			expect(disabled?.thinking).toBeUndefined();
+		}
+		expect(calls).toEqual([[DISCOVERY_URL, `Bearer ${apiKey}`]]);
 	});
 
 	test("does not invent a dial for an advertised empty or unrecognized ladder through a failed-refresh reload, while missing metadata keeps the fallback", async () => {
-		await withTempDir(async tempDir => {
-			let fail = false;
-			const { options } = host(
-				[
-					coralRow({ supports_reasoning: true, reasoning: { supported_efforts: [] } }),
-					coralRow({
-						id: "coral-unknown-efforts",
-						supports_reasoning: true,
-						reasoning: { supported_efforts: ["turbo", null] },
-					}),
-					coralRow({ id: flashId, supports_reasoning: "true", reasoning: { supported_efforts: "high" } }),
-				],
-				() => fail,
-			);
-			const cacheDbPath = path.join(tempDir, "models.db");
-			for (const failing of [false, true]) {
-				fail = failing;
-				const { models, stale } = await resolveProviderModels({ ...options, cacheDbPath }, "online");
-				expect(stale).toBe(failing);
-				expect(models.find(model => model.id === "glm-5.3-fast")?.thinking).toBeUndefined();
-				expect(models.find(model => model.id === "coral-unknown-efforts")?.thinking).toBeUndefined();
-				expect(models.find(model => model.id === "deepseek-v4.1-flash-fast")?.thinking?.efforts).toEqual([
-					Effort.Low,
-					Effort.High,
-					Effort.Max,
-				]);
-			}
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		let fail = false;
+		const { options } = host(
+			[
+				coralRow({ supports_reasoning: true, reasoning: { supported_efforts: [] } }),
+				coralRow({
+					id: "coral-unknown-efforts",
+					supports_reasoning: true,
+					reasoning: { supported_efforts: ["turbo", null] },
+				}),
+				coralRow({ id: flashId, supports_reasoning: "true", reasoning: { supported_efforts: "high" } }),
+			],
+			() => fail,
+		);
+		const cacheDbPath = ":memory:";
+		for (const failing of [false, true]) {
+			fail = failing;
+			const { models, stale } = await resolveProviderModels({ ...options, cacheDbPath }, "online");
+			expect(stale).toBe(failing);
+			expect(models.find(model => model.id === "glm-5.3-fast")?.thinking).toBeUndefined();
+			expect(models.find(model => model.id === "coral-unknown-efforts")?.thinking).toBeUndefined();
+			expect(models.find(model => model.id === "deepseek-v4.1-flash-fast")?.thinking?.efforts).toEqual([
+				Effort.Low,
+				Effort.High,
+				Effort.Max,
+			]);
+		}
 	});
 
 	test("keeps live effort ladders through the generator's thinking re-bake", async () => {
@@ -202,21 +200,17 @@ describe("CoralBricks built-in provider", () => {
 	});
 
 	test("falls back to the bundled subscription roster when discovery fails", async () => {
-		await withTempDir(async tempDir => {
-			const fetch: FetchImpl = async () => new Response(null, { status: 503 });
-			const options = coralbricksModelManagerOptions({ apiKey, fetch }, "coralbricks-subscription");
-			const { models } = await resolveProviderModels(
-				{ ...options, cacheDbPath: path.join(tempDir, "models.db") },
-				"online",
-			);
-			expect(models.map(model => model.id).sort()).toEqual([
-				"amazon-ergo-1.0-value",
-				"deepseek-v4.1-flash-abliterated",
-				"deepseek-v4.1-flash-value",
-			]);
-			expect(models.find(model => model.id === "amazon-ergo-1.0-value")?.reasoning).toBe(false);
-			expect(models.find(model => model.id === "deepseek-v4.1-flash-abliterated")?.reasoning).toBe(true);
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const fetch: FetchImpl = async () => new Response(null, { status: 503 });
+		const options = coralbricksModelManagerOptions({ apiKey, fetch }, "coralbricks-subscription");
+		const { models } = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+		expect(models.map(model => model.id).sort()).toEqual([
+			"amazon-ergo-1.0-value",
+			"deepseek-v4.1-flash-abliterated",
+			"deepseek-v4.1-flash-value",
+		]);
+		expect(models.find(model => model.id === "amazon-ergo-1.0-value")?.reasoning).toBe(false);
+		expect(models.find(model => model.id === "deepseek-v4.1-flash-abliterated")?.reasoning).toBe(true);
 	});
 
 	test("discovers the subscription roster under its own provider id", async () => {

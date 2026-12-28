@@ -51,7 +51,7 @@ async function createSession(autoResize: boolean): Promise<{ session: AgentSessi
 		}),
 		sessionManager: SessionManager.inMemory(),
 		settings,
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 	});
 	cleanups.push(() => session.dispose());
 	return { session, mock };
@@ -157,7 +157,7 @@ describe("image attachments honour images.noAutoResize", () => {
 				{ preconnect: globalThis.fetch.preconnect },
 			),
 		);
-		const authStorage = await AuthStorage.create(tempDir.join("auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		cleanups.push(() => authStorage.close());
 		authStorage.keys.setRuntime("managed-primary", "test-key");
 		const { session } = await createAgentSession({
@@ -165,7 +165,7 @@ describe("image attachments honour images.noAutoResize", () => {
 			agentDir: tempDir.path(),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" }),
 			settings: Settings.isolated({ "compaction.enabled": false, "images.noAutoResize": true }),
 			model: buildVisionModel(),
 			disableExtensionDiscovery: true,

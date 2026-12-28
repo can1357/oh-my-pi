@@ -45,7 +45,7 @@ describe("IRC wake turn with a yield superseded by a background job result", () 
 	beforeEach(async () => {
 		resetGlobals();
 		tempDir = TempDir.createSync("omp-wake-superseded-");
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openai", "openai-test-key");
 	});
 
@@ -132,7 +132,7 @@ describe("IRC wake turn with a yield superseded by a background job result", () 
 			agent,
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			settings,
-			modelRegistry: new ModelRegistry(authStorage),
+			modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 			toolRegistry: new Map(tools.map(tool => [tool.name, tool])),
 			agentId: CHILD,
 			ownedAsyncJobManager: manager,

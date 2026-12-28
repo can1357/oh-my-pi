@@ -48,7 +48,9 @@ function makeSession(opts: { typesafe?: boolean; vision?: boolean; cwd?: string 
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("p", "test-key");
 	if (opts.typesafe) authStorage.keys.setRuntime("typesafe", "ts-key");
-	const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-bridge-models.yml");
+	const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-bridge-models.yml", {
+		cacheDbPath: ":memory:",
+	});
 	vi.spyOn(modelRegistry, "getAvailable").mockReturnValue(
 		opts.typesafe ? [opts.vision ? JEV_VISION : JEV_PREVIEW, SMOL] : [opts.vision ? VISION : SMOL],
 	);

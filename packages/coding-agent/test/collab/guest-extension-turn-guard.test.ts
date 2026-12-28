@@ -9,7 +9,6 @@
  * the guest's `GuestLifecycleEmitter` feeding a mirrored `agent_end`.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import type { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
@@ -35,7 +34,7 @@ describe("collab guest extension turn guard", () => {
 
 	beforeEach(async () => {
 		tempDir = TempDir.createSync("pi-guest-ext-turn-guard-");
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 	});
 
 	afterEach(async () => {
@@ -46,7 +45,7 @@ describe("collab guest extension turn guard", () => {
 	});
 
 	it("refuses extension-initiated turns triggered by a mirrored agent_end, and allows them after leaving", async () => {
-		const modelRegistry = new ModelRegistry(authStorage);
+		const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const sessionManager = SessionManager.inMemory(tempDir.path());
 		const runtime = new ExtensionRuntime();
 

@@ -14,10 +14,10 @@ import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-in
 import {
 	type CreateAgentSessionOptions,
 	createAgentSession,
-	discoverAuthStorage,
 	type ExtensionFactory,
 } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
@@ -50,12 +50,9 @@ describe("restricted sessions and extension tools (#20291)", () => {
 	const tempDirs: string[] = [];
 	const sessions: AgentSession[] = [];
 	let modelRegistry!: ModelRegistry;
-	let authDir: string;
 
 	beforeAll(async () => {
-		authDir = path.join(os.tmpdir(), `pi-restricted-ext-tools-auth-${Snowflake.next()}`);
-		fs.mkdirSync(authDir, { recursive: true });
-		modelRegistry = new ModelRegistry(await discoverAuthStorage(authDir));
+		modelRegistry = new ModelRegistry(await AuthStorage.create(":memory:"), undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterEach(async () => {
@@ -66,7 +63,6 @@ describe("restricted sessions and extension tools (#20291)", () => {
 
 	afterAll(() => {
 		modelRegistry.authStorage.close();
-		removeSyncWithRetries(authDir);
 	});
 
 	const open = async (options: Partial<CreateAgentSessionOptions>): Promise<AgentSession> => {

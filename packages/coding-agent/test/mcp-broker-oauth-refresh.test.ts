@@ -10,14 +10,12 @@ import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@o
 import { createBrokerAuthStorage, refreshBrokerOAuthCredential } from "@oh-my-pi/pi-coding-agent/cli/auth-broker-cli";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { mcpOAuthCredentialId } from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
-import { TempDir } from "@oh-my-pi/pi-utils";
 
 const SERVER_URL = "https://mcp.granola.ai/mcp";
 const MCP_PROVIDER = mcpOAuthCredentialId(SERVER_URL, "default");
 const BEARER = "e2e-broker-mcp-token";
 
 test("remote MCP token refreshes repeatedly through the broker", async () => {
-	using tempDir = TempDir.createSync("omp-broker-mcp-refresh-");
 	const tokenRequests: URLSearchParams[] = [];
 	using tokenServer = Bun.serve({
 		port: 0,
@@ -31,7 +29,7 @@ test("remote MCP token refreshes repeatedly through the broker", async () => {
 			});
 		},
 	});
-	const serverStore = await SqliteAuthCredentialStore.open(tempDir.join("broker.db"));
+	const serverStore = await SqliteAuthCredentialStore.open(":memory:");
 	const serverStorage = createBrokerAuthStorage(serverStore);
 	await serverStorage.credentials.reload();
 	// Expired MCP OAuth credential with embedded refresh material, as the vault holds it.

@@ -288,7 +288,9 @@ function findTool(cwd: string, settings: Record<string, unknown> = {}, modelRegi
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated({ "find.enabled": "on", ...settings }),
-		modelRegistry: modelRegistry ?? (new ModelRegistry(createInMemoryAuthStorage()) as never),
+		modelRegistry:
+			modelRegistry ??
+			(new ModelRegistry(createInMemoryAuthStorage(), undefined, { cacheDbPath: ":memory:" }) as never),
 	});
 }
 

@@ -6,7 +6,6 @@ import {
 	importAuthCredentials,
 	parseAuthExport,
 } from "@oh-my-pi/pi-coding-agent/commands/auth";
-import { TempDir } from "@oh-my-pi/pi-utils";
 
 const apiKey: AuthCredential = { type: "api_key", key: "test-laptop-key" };
 const login: OAuthCredential = {
@@ -22,9 +21,8 @@ const other = { ...login, email: "other@example.com", accountId: "acct-2" };
 it.each([[false], [true]])(
 	"round-trips refreshable credentials and replaces matching accounts (seeded: %s)",
 	async seeded => {
-		using dir = TempDir.createSync("omp-auth-transfer-");
-		const laptop = await SqliteAuthCredentialStore.open(dir.join("laptop.db"));
-		const cloud = await SqliteAuthCredentialStore.open(dir.join("cloud.db"));
+		const laptop = await SqliteAuthCredentialStore.open(":memory:");
+		const cloud = await SqliteAuthCredentialStore.open(":memory:");
 		try {
 			await laptop.upsertAuthCredential("openai", apiKey);
 			await laptop.upsertAuthCredential("anthropic", login);

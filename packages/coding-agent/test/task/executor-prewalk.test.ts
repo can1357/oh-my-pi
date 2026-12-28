@@ -355,7 +355,9 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 				assignment: ASSIGNMENT,
 				description: "test",
 				settings,
-				modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+				modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+					cacheDbPath: ":memory:",
+				}),
 				restrictToolNames: options.restrictToolNames,
 				agent: { ...taskAgent, model: [options.openRouter ? "openrouter/anthropic/claude-sonnet-4.6" : P] },
 			},

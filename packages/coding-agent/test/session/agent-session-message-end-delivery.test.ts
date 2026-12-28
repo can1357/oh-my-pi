@@ -28,7 +28,7 @@ it("saves and delivers a reply whose message_end bookkeeping throws", async () =
 		}),
 		sessionManager,
 		settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
-		modelRegistry: new ModelRegistry(authStorage),
+		modelRegistry: new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" }),
 	});
 	await using _sessionCleanup = { [Symbol.asyncDispose]: () => session.dispose() };
 	spyOn(session.requests, "finish").mockImplementation(() => {

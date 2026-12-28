@@ -8,7 +8,7 @@ import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const anonymous = createInMemoryAuthStorage();
-const modelRegistry = new ModelRegistry(anonymous);
+const modelRegistry = new ModelRegistry(anonymous, undefined, { cacheDbPath: ":memory:" });
 const model = modelRegistry.find("web", "parallel");
 if (!model) throw new Error("Expected bundled web/parallel model");
 afterAll(() => anonymous.close());

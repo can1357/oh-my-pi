@@ -54,9 +54,9 @@ describe("SDK workpool yield schema", () => {
 	beforeAll(async () => {
 		registryDir = path.join(os.tmpdir(), `pi-workpool-yield-${Snowflake.next()}`);
 		fs.mkdirSync(registryDir, { recursive: true });
-		authStorage = await AuthStorage.create(path.join(registryDir, "auth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("openai", "test-key");
-		modelRegistry = new ModelRegistry(authStorage);
+		modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 	});
 
 	afterAll(async () => {

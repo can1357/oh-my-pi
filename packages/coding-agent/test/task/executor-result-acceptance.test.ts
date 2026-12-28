@@ -11,6 +11,7 @@ import { AgentBusyError, type AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import { type CursorExecResolvedCarrier, kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AsyncJobManager, type AsyncJobManagerOptions } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { resetRegisteredArtifactDirsForTests } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
@@ -36,6 +37,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { fakeSession, mockCreateAgentSession, taskAgent } from "../helpers/ucodingagen9";
 
 const AGENT_ID = "accepted-result";
@@ -264,8 +266,17 @@ describe("runSubprocess result acceptance", () => {
 		tempDir.removeSync();
 	});
 
+	// Without a caller's registry the executor discovers <agentDir>/agent.db and builds one over models.db.
 	const runOnce = (signal?: AbortSignal) =>
-		runSubprocess({ cwd: "/tmp", agent: taskAgent, task: "do the work", index: 0, id: AGENT_ID, signal });
+		runSubprocess({
+			cwd: "/tmp",
+			agent: taskAgent,
+			task: "do the work",
+			index: 0,
+			id: AGENT_ID,
+			signal,
+			modelRegistry: new ModelRegistry(createInMemoryAuthStorage(), undefined, { cacheDbPath: ":memory:" }),
+		});
 
 	it("terminalizes the ref and stamps the run lifecycle when the yield is accepted", async () => {
 		const harness = createHarness();

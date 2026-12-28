@@ -1,5 +1,4 @@
 import { afterEach, beforeAll, describe, expect, it, spyOn, vi } from "bun:test";
-import * as path from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-utils";
 // Import from source, not the package specifier: the workspace `node_modules`
 // copy resolves to the primary checkout, not this worktree.
@@ -23,12 +22,12 @@ import {
 } from "../src/discovery/devin-proto";
 import { create, fromBinary, toBinary } from "../src/discovery/protobuf";
 import { Effort } from "../src/effort";
-import { readModelCache, writeModelCache } from "../src/model-cache";
+import { readModelCache, retainModelCacheConnection, writeModelCache } from "../src/model-cache";
 import { resolveProviderModels } from "../src/model-manager";
 import { calculateUncachedInputCost, getEffectiveTokenCost, getTimeBasedPricingPeriod } from "../src/models";
 import { devinModelManagerOptions } from "../src/provider-models/special";
 import type { ModelCost, ModelSpec, ThinkingConfig } from "../src/types";
-import { card, modelSpec, withTempDir } from "./helpers/tcatalog2";
+import { card, modelSpec } from "./helpers/tcatalog2";
 
 /** `DISPLAY_OPTION_INTERNAL_DEFAULT`, absent from the vendored descriptor's enum. */
 const DISPLAY_OPTION_INTERNAL_DEFAULT = 6 as DisplayOption;
@@ -594,38 +593,40 @@ describe("devin catalog seed", () => {
 	});
 
 	it("refetches a catalog cached before context windows came from modelInfo", async () => {
-		await withTempDir(async tempDir => {
-			let fetches = 0;
-			const options = devinModelManagerOptions({
-				apiKey: "fixture-token",
-				fetch: async () => {
-					fetches++;
-					return catalogResponse([
-						config({ uid: "info-context", contextWindow: 0, modelInfoContextWindow: 1_048_576 }),
-					]);
-				},
-			});
-			const cacheProviderId = options.cacheProviderId!;
-			// Discover once into a scratch cache for the row and its fingerprint.
-			const scratchDbPath = path.join(tempDir, "scratch.db");
-			const online = await resolveProviderModels({ ...options, cacheDbPath: scratchDbPath }, "online");
-			const current = online.models.find(model => model.id === "info-context")!;
-			const written = readModelCache(cacheProviderId, Number.POSITIVE_INFINITY, Date.now, scratchDbPath)!;
-			// The fresh authoritative cache a release reading only `ClientModelConfig.maxTokens` left behind.
-			const cacheDbPath = path.join(tempDir, "models.db");
-			writeModelCache(
-				"devin:models-v2",
-				Date.now(),
-				[{ ...current, contextWindow: 200_000 }],
-				true,
-				written.staticFingerprint,
-				cacheDbPath,
-			);
-			fetches = 0;
-			const upgraded = await resolveProviderModels({ ...options, cacheDbPath }, "online-if-uncached");
-			expect(fetches).toBe(1);
-			expect(upgraded.models.find(model => model.id === "info-context")?.contextWindow).toBe(1_048_576);
+		let fetches = 0;
+		const options = devinModelManagerOptions({
+			apiKey: "fixture-token",
+			fetch: async () => {
+				fetches++;
+				return catalogResponse([
+					config({ uid: "info-context", contextWindow: 0, modelInfoContextWindow: 1_048_576 }),
+				]);
+			},
 		});
+		const cacheProviderId = options.cacheProviderId!;
+		// Discover once into a scratch cache for the row and its fingerprint; the scratch cache closes on return.
+		const { current, written } = await (async () => {
+			using _scratch = retainModelCacheConnection(":memory:");
+			const online = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online");
+			return {
+				current: online.models.find(model => model.id === "info-context")!,
+				written: readModelCache(cacheProviderId, Number.POSITIVE_INFINITY, Date.now, ":memory:")!,
+			};
+		})();
+		// The fresh authoritative cache a release reading only `ClientModelConfig.maxTokens` left behind.
+		using _cache = retainModelCacheConnection(":memory:");
+		writeModelCache(
+			"devin:models-v2",
+			Date.now(),
+			[{ ...current, contextWindow: 200_000 }],
+			true,
+			written.staticFingerprint,
+			":memory:",
+		);
+		fetches = 0;
+		const upgraded = await resolveProviderModels({ ...options, cacheDbPath: ":memory:" }, "online-if-uncached");
+		expect(fetches).toBe(1);
+		expect(upgraded.models.find(model => model.id === "info-context")?.contextWindow).toBe(1_048_576);
 	});
 });
 

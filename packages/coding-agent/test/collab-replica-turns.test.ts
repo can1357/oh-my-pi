@@ -50,7 +50,7 @@ describe("collab replica session", () => {
 			throw new Error("the provider must not be called");
 		});
 		using tempDir = TempDir.createSync("omp-collab-replica-");
-		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
+		const authStorage = await AuthStorage.create(":memory:");
 		const model = buildModel({
 			id: "replica-model",
 			name: "Replica Model",
@@ -68,7 +68,9 @@ describe("collab replica session", () => {
 			agentDir: tempDir.path(),
 			sessionManager: SessionManager.inMemory(tempDir.path()),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+				cacheDbPath: ":memory:",
+			}),
 			settings: Settings.isolated({ "compaction.enabled": false }),
 			model,
 			disableExtensionDiscovery: true,

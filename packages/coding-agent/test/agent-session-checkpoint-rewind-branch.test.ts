@@ -151,7 +151,9 @@ async function createHarness(
 	/** Session on `sessionManager`; a second call resumes the persisted branch the way a reload does. */
 	async function open(sessionTools: AgentTool[], source: MockResponseSource, messages: AgentMessage[] = []) {
 		const mock = createMockModel({ responses: source });
-		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), `models-${registries++}.yml`));
+		const modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), `models-${registries++}.yml`), {
+			cacheDbPath: ":memory:",
+		});
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"retry.enabled": false,

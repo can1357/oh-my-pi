@@ -68,7 +68,6 @@ const makeRecordingExtension = () => {
 
 describe("createAgentSession credential_disabled subscription", () => {
 	const tempDirs: string[] = [];
-	// Windows cannot delete a file-backed auth DB while open.
 	const authStorages: AuthStorage[] = [];
 
 	const makeDirs = (label: string) => {
@@ -85,7 +84,7 @@ describe("createAgentSession credential_disabled subscription", () => {
 	const setup = async (label: string, embedder?: CredentialDisabledEvent[]) => {
 		const dirs = makeDirs(label);
 		const authStorage = await AuthStorage.create(
-			path.join(dirs.agentDir, "agent.db"),
+			":memory:",
 			embedder ? { onCredentialDisabled: event => void embedder.push(event) } : undefined,
 		);
 		authStorages.push(authStorage);
@@ -102,7 +101,9 @@ describe("createAgentSession credential_disabled subscription", () => {
 		agentDir: dirs.agentDir,
 		authStorage,
 		// An explicit models.json path keeps the developer's ~/.omp config out and skips background discovery.
-		modelRegistry: new ModelRegistry(authStorage, path.join(dirs.agentDir, "models.json")),
+		modelRegistry: new ModelRegistry(authStorage, path.join(dirs.agentDir, "models.json"), {
+			cacheDbPath: ":memory:",
+		}),
 		settings: Settings.isolated(),
 		extensions,
 		rules: [],
@@ -219,7 +220,7 @@ describe("createAgentSession credential_disabled subscription", () => {
 
 	it("rejects when options.authStorage and options.modelRegistry.authStorage are different instances", async () => {
 		const { dirs, authStorage: registryStorage } = await setup("mismatch");
-		const otherStorage = await AuthStorage.create(path.join(dirs.agentDir, "agent-other.db"));
+		const otherStorage = await AuthStorage.create(":memory:");
 		authStorages.push(otherStorage);
 		await expect(
 			createAgentSession({ ...baseOptions(dirs, registryStorage), authStorage: otherStorage }),
@@ -247,7 +248,7 @@ describe("createAgentSession credential_disabled subscription", () => {
 			runtime,
 			dirs.cwd,
 			SessionManager.inMemory(),
-			new ModelRegistry(authStorage, path.join(dirs.agentDir, "models.json")),
+			new ModelRegistry(authStorage, path.join(dirs.agentDir, "models.json"), { cacheDbPath: ":memory:" }),
 		);
 		await runner.emitCredentialDisabled({ provider: "anthropic", disabledCause: "test" });
 		runner.initialize(noopExtensionActions(), noopContextActions(), undefined, undefined);

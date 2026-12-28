@@ -1,9 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import * as path from "node:path";
 import { createModelManager } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { chutesModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import { discoverById, listFetch, withTempDir } from "./helpers/ucatalog2";
+import { discoverById, listFetch } from "./helpers/ucatalog2";
+import { retainModelCacheConnection } from "@oh-my-pi/pi-catalog/model-cache";
 
 // Mirrors live `llm.chutes.ai/v1/models` rows; `chutes-test/` ids are never bundled.
 const FULL_ROW = {
@@ -22,18 +22,17 @@ describe("Chutes provider discovery", () => {
 		const bundled = getBundledModels("chutes").find(model => model.reasoning && model.input.includes("image"))!;
 		expect(bundled.thinking).toBeDefined();
 		const { fetch } = listFetch([{ ...FULL_ROW, ...TOOLS_ONLY, id: bundled.id }]);
-		await withTempDir(async dir => {
-			const options = {
-				...chutesModelManagerOptions({ apiKey: "k", fetch }),
-				cacheDbPath: path.join(dir, "models.db"),
-			};
-			for (const strategy of ["online", "offline"] as const) {
-				const { models } = await createModelManager(options).refresh(strategy);
-				const model = models.find(entry => entry.id === bundled.id);
-				expect(model).toMatchObject({ reasoning: false, input: ["text"] });
-				expect(model?.thinking).toBeUndefined();
-			}
-		});
+		using _cache = retainModelCacheConnection(":memory:");
+		const options = {
+			...chutesModelManagerOptions({ apiKey: "k", fetch }),
+			cacheDbPath: ":memory:",
+		};
+		for (const strategy of ["online", "offline"] as const) {
+			const { models } = await createModelManager(options).refresh(strategy);
+			const model = models.find(entry => entry.id === bundled.id);
+			expect(model).toMatchObject({ reasoning: false, input: ["text"] });
+			expect(model?.thinking).toBeUndefined();
+		}
 	});
 
 	test("maps catalog metadata, missing features, and bare rows", async () => {

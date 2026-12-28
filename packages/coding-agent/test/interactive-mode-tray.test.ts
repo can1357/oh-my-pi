@@ -132,7 +132,7 @@ describe("InteractiveMode tray", () => {
 		jobsFeature.set(false);
 		tempDir = TempDir.createSync("pi-tray-");
 		await Settings.init({ inMemory: true, cwd: tempDir.path(), overrides: { "startup.quiet": true } });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
+		authStorage = await AuthStorage.create(":memory:");
 		eventBus = new EventBus();
 		manager = new AsyncJobManager({});
 	});
@@ -179,7 +179,7 @@ describe("InteractiveMode tray", () => {
 	async function open(built?: AgentSession): Promise<InteractiveMode> {
 		if (built) session = built;
 		else {
-			const modelRegistry = new ModelRegistry(authStorage);
+			const modelRegistry = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 			session = new AgentSession({
 				agent: new Agent({
 					initialState: { model: model(modelRegistry), systemPrompt: ["Test"], tools: [], messages: [] },
@@ -469,7 +469,7 @@ describe("InteractiveMode tray", () => {
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		await open();
 		const rootModel = session.model;
-		const models = new ModelRegistry(authStorage);
+		const models = new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" });
 		const agent = childSession(models, ThinkingLevel.Low);
 		const other = childSession(models, ThinkingLevel.Low);
 		sub("TrayNext", { session: agent, status: "running" });
@@ -515,7 +515,7 @@ describe("InteractiveMode tray", () => {
 		sub("TrayOld");
 		sub("TrayNext", {
 			parentId: "TrayOld",
-			session: childSession(new ModelRegistry(authStorage)),
+			session: childSession(new ModelRegistry(authStorage, undefined, { cacheDbPath: ":memory:" })),
 			status: "running",
 		});
 		// The main session shows no header: the tray's MAIN bar is where the user is.
@@ -1092,7 +1092,9 @@ describe("InteractiveMode tray", () => {
 				}),
 				sessionManager: SessionManager.inMemory(tempDir.path()),
 				settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false, "todo.enabled": false }),
-				modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml")),
+				modelRegistry: new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"), {
+					cacheDbPath: ":memory:",
+				}),
 			}),
 		);
 		// A card, so the tray node is sent: a running agent only the registry knows.

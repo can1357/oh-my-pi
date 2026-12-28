@@ -83,7 +83,7 @@ describe("/tan extension auth over a shared registry", () => {
 			const extPath = path.join(cwd, "provider-ext.ts");
 			await Bun.write(extPath, EXTENSION_SOURCE);
 			const authStorage = createInMemoryAuthStorage();
-			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+			const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"), { cacheDbPath: ":memory:" });
 			const create = async (options: Partial<CreateAgentSessionOptions>) =>
 				(
 					await createAgentSession({

@@ -10,18 +10,22 @@ import {
 } from "@oh-my-pi/pi-ai/auth-storage";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 
-interface DiskAuthFixture {
+interface AuthFixture {
 	dbPath: string;
 	store: SqliteAuthCredentialStore;
 	auth: AuthStorage;
 }
 
-export function diskAuthFixture(options?: AuthStorageOptions): DiskAuthFixture {
+/**
+ * A fresh auth store per test, in memory. `disk: true` keeps it in a temp file instead, for a test that reads
+ * `dbPath` through a second connection.
+ */
+export function authFixture({ disk = false, ...options }: AuthStorageOptions & { disk?: boolean } = {}): AuthFixture {
 	let dir: TempDir | undefined;
-	let fixture: DiskAuthFixture | undefined;
+	let fixture: AuthFixture | undefined;
 	beforeEach(async () => {
-		dir = await TempDir.create();
-		const dbPath = dir.join("agent.db");
+		if (disk) dir = await TempDir.create();
+		const dbPath = dir ? dir.join("agent.db") : ":memory:";
 		const store = await SqliteAuthCredentialStore.open(dbPath);
 		fixture = { dbPath, store, auth: new AuthStorage(store, options) };
 	});

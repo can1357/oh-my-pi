@@ -58,7 +58,7 @@ async function roleChain(role: provider.SearchProvider, others: provider.SearchP
 	cfgRetryFallbackChains.set(config, { web: [] });
 	const authStorage = createInMemoryAuthStorage();
 	openAuthStorages.push(authStorage);
-	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: config });
+	const modelRegistry = new ModelRegistry(authStorage, undefined, { settings: config, cacheDbPath: ":memory:" });
 	const known = [role, ...others];
 	vi.spyOn(provider, "getSearchProvider").mockImplementation(async requested => {
 		const match = known.find(candidate => candidate.id === requested);

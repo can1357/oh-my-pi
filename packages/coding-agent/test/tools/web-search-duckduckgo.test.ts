@@ -7,7 +7,7 @@ import { applyQueryConstraints, parseSearchQuery } from "@oh-my-pi/pi-coding-age
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const sharedAuthStorage = createInMemoryAuthStorage();
-const modelRegistry = new ModelRegistry(sharedAuthStorage);
+const modelRegistry = new ModelRegistry(sharedAuthStorage, undefined, { cacheDbPath: ":memory:" });
 const duckDuckGoModel = modelRegistry.find("web", "duckduckgo")!;
 
 afterAll(() => sharedAuthStorage.close());
