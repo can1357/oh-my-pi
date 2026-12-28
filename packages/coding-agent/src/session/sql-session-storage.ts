@@ -61,7 +61,8 @@ export interface SqlSessionStorageOptions {
 	/**
 	 * If true, run `CREATE TABLE IF NOT EXISTS` during `create()`.
 	 * Default: true. Disable when the table is owned by an external
-	 * migration.
+	 * migration. On PostgreSQL that table needs `path` with `COLLATE "C"`, as
+	 * this statement declares it, or deleting a session scans the table.
 	 */
 	createTable?: boolean;
 }
@@ -82,6 +83,8 @@ interface DialectQueries {
 	updateTitle: string;
 	/** Delete a single row by path. */
 	delete: string;
+	/** Delete the row at a path and the rows in a range of paths, which the primary key serves. */
+	deleteWithRange: string;
 	/** Move a row from one path to another. */
 	rename: string;
 	/** Warm the synchronous index without transferring full content. */
@@ -156,6 +159,8 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 				`ON DUPLICATE KEY UPDATE content = CONCAT(content, ?), mtime_ms = ?`,
 			updateTitle: `UPDATE ${table} SET title = ?, title_source = ?, title_updated_at = ?, mtime_ms = ? WHERE path = ?`,
 			delete: `DELETE FROM ${table} WHERE path = ?`,
+			// An external table may have a collation that sorts or matches other names inside the range.
+			deleteWithRange: `DELETE FROM ${table} WHERE path = ? OR (path >= ? AND path < ? AND left(path, char_length(?)) = ?)`,
 			rename: `UPDATE ${table} SET path = ?, mtime_ms = ? WHERE path = ?`,
 			loadIndex: `SELECT path, mtime_ms, length(content) AS byte_len, title, title_source, title_updated_at FROM ${table}`,
 			readFull: `SELECT content AS content FROM ${table} WHERE path = ?`,
@@ -170,6 +175,9 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 	const mtimeType = adapter === "postgres" ? "BIGINT" : "INTEGER";
 	const tableQualifier = `${table}.content`;
 	const byteLengthExpr = adapter === "postgres" ? "octet_length(content)" : "length(cast(content AS blob))";
+	// Only byte order keeps a directory's paths together, and a PostgreSQL database's own collation may be another.
+	// A table whose `path` has another collation gives the same rows, by a scan.
+	const byteOrder = adapter === "postgres" ? ' COLLATE "C"' : "";
 	const readSlices =
 		adapter === "postgres"
 			? `SELECT substring(convert_to(content, 'UTF8') from 1 for ${placeholder(1)}) AS head, ` +
@@ -183,7 +191,7 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 	return {
 		createTable:
 			`CREATE TABLE IF NOT EXISTS ${table} (` +
-			`path TEXT PRIMARY KEY, ` +
+			`path TEXT PRIMARY KEY${byteOrder}, ` +
 			`content TEXT NOT NULL, ` +
 			`mtime_ms ${mtimeType} NOT NULL, ` +
 			`title TEXT, ` +
@@ -213,6 +221,7 @@ function buildQueries(adapter: SqlSessionStorageAdapter, table: string): Dialect
 			`ON CONFLICT (path) DO UPDATE SET content = ${tableQualifier} || excluded.content, mtime_ms = excluded.mtime_ms`,
 		updateTitle: `UPDATE ${table} SET title = ${placeholder(1)}, title_source = ${placeholder(2)}, title_updated_at = ${placeholder(3)}, mtime_ms = ${placeholder(4)} WHERE path = ${placeholder(5)}`,
 		delete: `DELETE FROM ${table} WHERE path = ${placeholder(1)}`,
+		deleteWithRange: `DELETE FROM ${table} WHERE path = ${placeholder(1)} OR (path${byteOrder} >= ${placeholder(2)} AND path${byteOrder} < ${placeholder(3)})`,
 		rename: `UPDATE ${table} SET path = ${placeholder(1)}, mtime_ms = ${placeholder(2)} WHERE path = ${placeholder(3)} RETURNING path`,
 		loadIndex: `SELECT path, mtime_ms, ${byteLengthExpr} AS byte_len, title, title_source, title_updated_at FROM ${table}`,
 		readFull: `SELECT content AS content FROM ${table} WHERE path = ${placeholder(1)}`,
@@ -409,6 +418,14 @@ class SqlSessionStorageBackend implements SessionStorageBackend {
 		for (const path of paths) {
 			await this.#client.unsafe(this.#q.delete, [path]);
 		}
+	}
+
+	async removeWithDirectory(path: string, directory: string): Promise<void> {
+		// "0" follows "/", so this is the first path after every path under `directory`.
+		const end = `${directory.slice(0, -1)}0`;
+		const values = [path, directory, end];
+		if (this.#adapter === "mysql") values.push(directory, directory);
+		await this.#client.unsafe(this.#q.deleteWithRange, values);
 	}
 
 	async move(src: string, dst: string, mtimeMs: number): Promise<void> {
