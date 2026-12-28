@@ -13,6 +13,7 @@
 ### Changed
 
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- The default prompt now distinguishes “keep working, start with X” from a request to fix just X ([#24604](https://github.com/can1357/oh-my-pi/pull/24604) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Fixed
 
