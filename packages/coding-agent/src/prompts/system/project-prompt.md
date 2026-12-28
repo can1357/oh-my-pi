@@ -49,10 +49,6 @@ Additional workspace directories. This CURRENT workspace state supersedes worksp
 {% for workspace_root in additionalWorkspaceRoots %}
 - {{ workspace_root }}
 {% endfor %}
-{% if hasSshWorkspaceRoots %}
-- Use full `ssh://` paths for remote files and search scopes. Before modifying a remote project, read its applicable `AGENTS.md` via SSH.
-{% if "bash" in tools %}- To run commands on the SSH host, pass the directory URI as `remoteCwd` to `{{ toolRefs.bash }}`.{% endif %}
-{% endif %}
 </workspace-roots>
 {% endif %}
 {% if activeRepoContext %}

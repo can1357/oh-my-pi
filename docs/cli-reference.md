@@ -82,7 +82,7 @@ Argument handling:
 
 In an existing session, `/add-dir ssh://devbox/srv/app` checks the SSH directory and adds it to the workspace. `/dirs` lists both local and remote directories. Use `/remove-dir` with the same URL to detach it. Workspace roots are saved with the session.
 
-Use full `ssh://` URLs for remote file operations. When asking the agent to build or test on a remote host, name that workspace so it can run `bash` with `remoteCwd` set to the SSH directory URL. Relative paths and commands without a remote target still start from the local working directory.
+Use full `ssh://` URLs for remote file operations. To run commands on the remote host, use a regular SSH command such as `ssh devbox 'cd /srv/app && bun test'`. Relative paths resolve from the local working directory.
 
 #### Session history
 

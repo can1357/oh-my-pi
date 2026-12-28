@@ -62,8 +62,6 @@ import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-exec
 import { LiveFrames } from "../exec/live-frames";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
-import { executeRemoteBash } from "../exec/ssh-executor";
-import { isSshUrl, normalizeSshDirectory } from "../ssh/url-path";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
 import { InternalUrlRouter } from "../internal-urls";
 import { sessionResolveContext } from "../internal-urls/context";
@@ -523,7 +521,6 @@ const SERVICE_READY = type({
 
 const bashSchemaBase = type({
 	command: "string",
-	"remoteCwd?": type("string").describe("SSH directory URI on which to run the command, e.g. ssh://devbox/srv/app"),
 	"timeout?": type("number").describe(BASH_TIMEOUT_DESCRIPTION),
 	"pty?": "boolean",
 	"notify?": "string",
@@ -542,7 +539,6 @@ type BashToolSchema = typeof bashSchemaBase | typeof bashSchemaWithService | typ
 
 export interface BashToolInput {
 	command: string;
-	remoteCwd?: string;
 	timeout?: number;
 	name?: string;
 	ready?: ServiceReady;
@@ -877,7 +873,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
-		const remote = typeof input.remoteCwd === "string";
 		// An intercepted call is refused outright; asking first would only approve a doomed call.
 		const cwdCommand = extractLeadingCdTarget(command)?.rest ?? command;
 		const name = typeof input.name === "string" ? blankToUndefined(input.name) : undefined;
@@ -896,7 +891,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// A line made only of tool commands runs no program: its text is tool arguments, so
 		// `bash.patterns` and critical patterns would only match data. Each tool command passes
 		// its own approval when it runs; the line itself only reads.
-		if (!remote && isToolCommandLine(command, toolCommands)) return "read";
+		if (isToolCommandLine(command, toolCommands)) return "read";
 		const { session: policy, authority } = this.#patternPolicies();
 		// Without `bash.patterns` rules the native analysis only feeds critical-command prompts,
 		// which a caller that cannot prompt (yolo, tier-only reads) never shows.
@@ -905,7 +900,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		}
 		const allowCompound = cfgBashAllowCompoundCommands.get(this.session.settings);
 		const shell = this.session.settings.getShellConfig().shell;
-		const dialect = remote ? "bash" : bashApprovalDialect(shell);
+		const dialect = bashApprovalDialect(shell);
 		const analysis = dialect ? analyzeBashApproval(command, dialect) : null;
 		const repaired = dialect ? repairHeredocContinuations(command) : null;
 		const extraRestrictionSegments = repaired ? analyzeBashApproval(repaired, dialect!).restrictionSegments : [];
@@ -973,7 +968,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 			}
 		}
-		if (!remote && decision.kind === "allow") return { tier: "write", policy: "allow" };
+		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
 		return "exec";
 	};
 	/**
@@ -1084,11 +1079,8 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	}
 
 	readonly formatApprovalDetails = (args: unknown): string[] => {
-		const { command: rawCommand, remoteCwd } = (args ?? {}) as Partial<BashToolInput>;
+		const rawCommand = (args as Partial<BashToolInput>).command;
 		const command = typeof rawCommand === "string" ? rawCommand : "(missing)";
-		if (typeof remoteCwd === "string") {
-			return [`SSH directory: ${truncateForPrompt(remoteCwd)}`, `Command: ${truncateForPrompt(command)}`];
-		}
 		if (typeof rawCommand === "string") {
 			const compound = this.#formatCompoundApprovalDetails(command);
 			if (compound) return compound;
@@ -1540,7 +1532,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 
 		// Non-timeout cancellations and missing exit status still propagate as thrown errors.
 		this.#throwIfUnfinished(result, timeoutSec, outputText);
-		if (!isSshUrl(options.cwd)) await invalidateGithubCacheForBashResult(options.command, options.cwd, result);
+		await invalidateGithubCacheForBashResult(options.command, options.cwd, result);
 
 		// No-op for already-bounded output; see `inlineCap` above.
 		const cappedOutputText = await enforceInlineByteCap(outputText, inlineCap);
@@ -2002,7 +1994,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		toolCallId: string,
 		{
 			command: rawCommand,
-			remoteCwd,
 			timeout: rawTimeout,
 			name: rawName,
 			ready: rawReady,
@@ -2025,45 +2016,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// so it follows every earlier call, an earlier `ask` or pty included.
 		const earlier = earlierCalls(ctx, signal, pty === true ? everyCall : OBSERVED_BY.exec);
 		if (earlier) await earlier;
-
-		if (remoteCwd !== undefined) {
-			const approval = this.approval({ command, remoteCwd }, ctx, { prompts: false });
-			if (typeof approval !== "string" && approval.policy === "deny") {
-				throw new ToolError(approval.reason ?? "SSH command rejected");
-			}
-			if (rawName !== undefined || rawReady !== undefined || rawNotify !== undefined || pty === true) {
-				throw new ToolError(
-					"SSH commands support foreground, non-interactive execution only. Omit name, ready, notify, and pty.",
-				);
-			}
-			const cwd = normalizeSshDirectory(remoteCwd);
-			ran.cwd = cwd;
-			const maxTimeout = cfgToolsMaxTimeout.get(this.session.settings);
-			validateShellJobTimeout(this.session, rawTimeout, maxTimeout);
-			const timeoutSec =
-				rawTimeout === 0 && !(maxTimeout > 0)
-					? undefined
-					: clampTimeout("bash", rawTimeout === 0 ? maxTimeout : rawTimeout, maxTimeout);
-			const sanitizeOutput = ctx?.toolSecrets?.sanitizeText;
-			const started = performance.now();
-			const result = await executeRemoteBash(this.session, cwd, command, {
-				signal,
-				timeoutMs: timeoutSec === undefined ? undefined : timeoutSec * 1000,
-				sanitizeOutput,
-				onPreview: onUpdate && (text => onUpdate({ content: [{ type: "text", text }], details: {} })),
-				onRawChunk: sanitizeOutput ? undefined : this.session.getClientBridge?.()?.openToolOutput?.(toolCallId),
-			});
-			if (result.cancelled && !result.timedOut) throw new ToolAbortError(result.output || "[aborted]");
-			return this.#buildCompletedResult(result, timeoutSec, {
-				command,
-				cwd,
-				toolCallId,
-				sanitizeOutput,
-				requestedTimeoutSec: rawTimeout,
-				wallTimeMs: performance.now() - started,
-				programmatic: ctx?.programmatic === true,
-			});
-		}
 
 		// Extract a leading `cd <path> && ...` / `cd <path>; ...` into the working
 		// directory. The scanner captures only a single path token and defers to the

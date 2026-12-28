@@ -32,6 +32,7 @@ export function normalizeWorkspaceDirectory(directory: string, base?: string): s
 	return base ? path.resolve(base, expanded) : path.resolve(expanded);
 }
 
+/** Resolve a local root against cwd or normalize an SSH directory URL without connecting. */
 export function normalizeAdditionalWorkspaceDirectory(directory: string, cwd: string): string {
 	return isSshUrl(directory) ? normalizeSshDirectory(directory) : normalizeWorkspaceDirectory(directory, cwd);
 }

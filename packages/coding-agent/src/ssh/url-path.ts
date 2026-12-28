@@ -1,6 +1,7 @@
 import { parseInternalUrl } from "../internal-urls/parse";
 import type { InternalUrl } from "../internal-urls/types";
 
+/** Check the SSH scheme prefix without parsing or validating the URL. */
 export function isSshUrl(value: string): boolean {
 	return /^ssh:\/\//i.test(value);
 }

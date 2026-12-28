@@ -13,7 +13,6 @@ import { sanitizeText, spillUrl } from "@oh-my-pi/pi-utils";
 import type { JSXNode, UiEvent } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
-import { isSshUrl } from "../../ssh/url-path";
 import type { OutputMeta } from "../../tools/output-meta-format";
 import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
 import {
@@ -249,10 +248,7 @@ function commandLine(
 ): CommandLine {
 	const dir = displayWorkdir(cwd);
 	const parts: string[] = [];
-	if (dir) {
-		const display = shellLineText(dir);
-		parts.push(isSshUrl(dir) ? `[${display}]` : `cd ${display}${separator ?? " &&"}`);
-	}
+	if (dir) parts.push(`cd ${shellLineText(dir)}${separator ?? " &&"}`);
 	const assignments = envAssignments(env);
 	if (assignments) parts.push(assignments);
 	const body = replaceTabs(sanitizeText(command || "…"));
@@ -666,7 +662,6 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 /** Shell args of the `bash` tool. */
 export interface BashArgs {
 	readonly command?: string;
-	readonly remoteCwd?: string;
 	readonly env?: Record<string, unknown>;
 	readonly timeout?: number;
 	readonly name?: string;
@@ -675,7 +670,6 @@ export interface BashArgs {
 export const bashPresenter = shellPresenter<BashArgs>({
 	title: args => (args?.name ? `Bash · ${String(args.name)}` : "Bash"),
 	command: args => args?.command,
-	cwd: args => args?.remoteCwd,
 	env: args => args?.env,
 	header: false,
 });
