@@ -3,8 +3,14 @@
  * immediately; turn results self-deliver through the async job manager.
  */
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import { prompt } from "@oh-my-pi/pi-utils";
+import {
+	type AgentTool,
+	type AgentToolContext,
+	type AgentToolResult,
+	type AgentToolUpdateCallback,
+	TOOL_INTERRUPT_ABORT_REASON,
+} from "@oh-my-pi/pi-agent-core";
+import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import vibeKillDescription from "../prompts/tools/vibe-kill.md" with { type: "text" };
 import vibeListDescription from "../prompts/tools/vibe-list.md" with { type: "text" };
 import vibeSendDescription from "../prompts/tools/vibe-send.md" with { type: "text" };
@@ -132,6 +138,7 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 	readonly parameters = vibeWaitSchema;
 	readonly strict = true;
 	readonly interruptible = true;
+	readonly handlesToolInterrupt = true;
 	constructor(readonly session: ToolSession) {}
 
 	async execute(
@@ -142,6 +149,18 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<VibeToolDetails>> {
 		const registry = vibeRegistry(this.session);
+		const call = context?.toolCall;
+		const earlierSpawns = call?.earlierSettled?.(earlier => earlier.name === "vibe_spawn");
+		if (earlierSpawns) {
+			try {
+				await untilAborted(signal, earlierSpawns);
+			} catch (error) {
+				if (signal?.reason !== TOOL_INTERRUPT_ABORT_REASON) throw error;
+				// Steering stops the job wait, not registration. The batch cannot advance until
+				// these noninterruptible spawns settle, and named lookups may need their sessions.
+				await earlierSpawns;
+			}
+		}
 		// Live TV-wall frames while the wait blocks. Cards on the wall when the wait starts stay for its
 		// duration, so a worker killed mid-wait can't vanish from the frame that settles it.
 		const shown = new Set(wallOf(this.session, params.sessions).screens.map(screen => screen.id));
@@ -158,7 +177,6 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 		const progressTimer = onUpdate ? setInterval(emitProgress, WAIT_PROGRESS_INTERVAL_MS) : undefined;
 		emitProgress();
 		let outcome: VibeWaitOutcome;
-		const call = context?.toolCall;
 		try {
 			outcome = await registry.wait(this.session, {
 				sessions: params.sessions,
@@ -182,7 +200,8 @@ export class VibeWaitTool implements AgentTool<typeof vibeWaitSchema, VibeToolDe
 			},
 		};
 		if (outcome.settled.length === 0 && outcome.stillRunning.length === 0) {
-			return { ...textResult("No turns in flight to wait for.", details), useless: true, noop: true };
+			const result = { ...textResult("No turns in flight to wait for.", details), useless: true };
+			return signal?.reason === TOOL_INTERRUPT_ABORT_REASON ? result : { ...result, noop: true };
 		}
 		const lines = outcome.settled.flatMap(entry => [`## \`${entry.id}\` — ${entry.status}`, entry.resultText, ""]);
 		if (outcome.stillRunning.length > 0) {

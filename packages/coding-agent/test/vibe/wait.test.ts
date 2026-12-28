@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { MAX_TIMER_DELAY_MS } from "@oh-my-pi/pi-utils";
 import { AsyncJobManager } from "../../src/async/job-manager";
+import * as executorModule from "../../src/task/executor";
 import type { ToolSession } from "../../src/tools";
 import { VibeWaitTool } from "../../src/tools/vibe";
 import { VibeSessionRegistry } from "../../src/vibe/runtime";
 
-import { vibeParent } from "../helpers/Ucodingagen20";
+import { finishedVibeRun, vibeParent } from "../helpers/Ucodingagen20";
 
 const OWNER = "test-owner";
 const WORKER = "test-worker";
@@ -49,6 +51,7 @@ beforeEach(() => {
 
 afterEach(async () => {
 	vi.useRealTimers();
+	vi.restoreAllMocks();
 	await manager.dispose({ timeoutMs: 100 });
 	VibeSessionRegistry.resetGlobalForTests();
 });
@@ -79,6 +82,50 @@ describe("vibe wait completion classification", () => {
 			{ id: WORKER, jobId: turn.jobId, status: "completed", resultText: "worker result" },
 		]);
 		expect(manager.isJobResultConsumed(turn.jobId)).toBe(true);
+	});
+
+	it("waits for a running worker when the explicit timeout exceeds the platform timer limit", async () => {
+		const turn = startTurn();
+		const pending = new VibeWaitTool(session).execute("wait-long", {
+			timeout: Math.ceil(MAX_TIMER_DELAY_MS / 1_000) + 1,
+		});
+		// Fake timers don't reproduce overflow in the platform's real setTimeout.
+		await Bun.sleep(25);
+		turn.complete("worker result");
+
+		const result = await pending;
+
+		expect(result.details?.wait?.timedOut).toBe(false);
+		expect(result.details?.wait?.settled).toEqual([{ id: WORKER, jobId: turn.jobId, status: "completed" }]);
+		expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining("worker result") });
+	});
+
+	it("returns a just-settled worker's retained result once with no arguments, before host delivery", async () => {
+		const receipt = Promise.withResolvers<void>();
+		const output = "retained worker output";
+		manager.registerDeliverySink(OWNER, () => receipt.promise);
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => ({
+			...finishedVibeRun(options),
+			output,
+		}));
+		try {
+			const spawned = await VibeSessionRegistry.global().spawn(session, { cli: "fast", prompt: "initial work" });
+			await manager.getJob(spawned.jobId)?.promise;
+			expect(manager.getJob(spawned.jobId)?.status).toBe("completed");
+			expect(manager.isJobResultConsumed(spawned.jobId)).toBe(false);
+
+			const tool = new VibeWaitTool(session);
+			const result = await tool.execute("wait-retained", {});
+			expect(result.details?.wait?.settled).toEqual([{ ...spawned, status: "completed" }]);
+			expect(result.content[0]).toMatchObject({ type: "text", text: expect.stringContaining(output) });
+			expect(manager.isJobResultConsumed(spawned.jobId)).toBe(true);
+
+			const again = await tool.execute("wait-again", {});
+			expect(again.noop).toBe(true);
+			expect(again.details?.wait?.settled).toEqual([]);
+		} finally {
+			receipt.resolve();
+		}
 	});
 
 	it("does not render an abort as an elapsed wait window, even with a long timeout", async () => {

@@ -40,13 +40,13 @@ The tier always selects the bundled `sonic` or `task` definition, not a same-nam
 | ------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `vibe_spawn` | `{ cli: "fast" \| "good", prompt, name? }`. Starts a blank worker with a complete, self-contained first brief. `name` is sanitized/capped at 48 characters; an id is generated when omitted.         |
 | `vibe_send`  | `{ session, message }`. Steers a streaming turn at its next step; if a turn exists but cannot be steered, queues an automatic next turn; if idle/parked, starts the next turn immediately.           |
-| `vibe_wait`  | `{ sessions?, timeout? }`. Waits for the first watched turn to settle (all in-flight workers when omitted), default 30 seconds. It acknowledges settled jobs so their result is not delivered twice. A wait that elapses while a worker is still running is exempt from the tool-call loop guard. A wait with no worker in flight is not, so repeating it draws the loop guard's redirect. |
+| `vibe_wait`  | `{ sessions?, timeout? }`. Waits for the first watched turn to settle, default 30 seconds. With no `sessions`, it watches all in-flight workers and can return a finished turn whose result hasn't been delivered yet. A wait that elapses while a worker is still running is exempt from the tool-call loop guard; repeating an empty wait is not. |
 | `vibe_kill`  | `{ session }`. Cancels an in-flight turn, clears queued messages, releases the worker, and retains any initialized transcript at `history://<id>`.                                                   |
 | `vibe_list`  | `{}`. Lists sessions in spawn order with tier, state, turn/queue counts, resolved model, and recent activity.                                                                                        |
 
-Spawn and send return immediately. Each worker-turn result self-delivers into the director conversation through the async job manager; long response text is preview-capped there, with full output available at `agent://<id>`. Running `fast` and `good` workers on independent workstreams concurrently is the normal shape.
+Spawn and send start background work without waiting for the worker to finish. A `vibe_wait` in the same tool batch waits for earlier spawns to register before selecting workers. Each turn result self-delivers unless a wait has already returned it. Long response text is preview-capped, with full output available at `agent://<id>`. Running `fast` and `good` workers on independent workstreams concurrently is the normal shape.
 
-Several messages queued while one worker turn cannot be steered are joined into one automatic next-turn directive. `vibe_list` omits explicitly killed workers from its live wall and reports their ids separately; `vibe_wait` can still watch an explicitly named settled worker.
+Several messages queued while one worker turn cannot be steered are joined into one automatic next-turn directive. The configured `task.maxRuntimeMs` applies to each worker turn, including follow-ups; `0` leaves the limit off. `vibe_list` omits explicitly killed workers from its live wall and reports their ids separately; `vibe_wait` can still watch an explicitly named settled worker.
 
 ## Scope and failure behavior
 
