@@ -319,8 +319,18 @@ fn measured_spawns_end_as_their_program() {
 		let mut p = s.spawn_measured(spec(&a, &env, NEW)).unwrap();
 		#[cfg(target_os = "linux")]
 		{
-			let program = child_of(p.pid() as i32);
-			assert_eq!(program.name, "sleep", "the helper's child is the program");
+			let helper = proc::info(p.pid() as i32).unwrap().name;
+			let mut program = child_of(p.pid() as i32);
+			// The spawn returns once the program's exec has closed the helper's
+			// pipe. The kernel gives the process its new name only after that.
+			while program.name == helper {
+				let Some(now) = proc::info(program.pid) else {
+					break;
+				};
+				program = now;
+				thread::sleep(Duration::from_millis(5));
+			}
+			assert_eq!(program.name, "sleep", "the helper {helper}'s child is the program");
 			assert_eq!(program.pgid, pgid(p.pid()), "in the helper's group");
 		}
 		p.signal(Signal::Term).unwrap();
