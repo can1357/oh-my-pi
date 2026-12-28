@@ -235,13 +235,13 @@ Invalid catalog JSON or invalid required top-level fields reject the catalog. An
 - `/marketplace update [name]` refreshes catalogs only; it does not reinstall plugins.
 - `omp plugin upgrade name@marketplace` reinstalls every installed scope when `--scope` is omitted. `/marketplace upgrade name@marketplace`, uninstall, and enable/disable require `--scope user|project` when the plugin exists in both scopes.
 - Upgrading all plugins compares only catalog entries that declare `version`. Semver versions must be newer; non-semver versions are treated as changed when unequal. Each installed scope is checked independently. Per-plugin failures are skipped, so an all-plugin upgrade can partially succeed. CLI `--scope` is ignored when upgrading all plugins.
-- Reinstall/upgrade preserves disabled state, feature selection, and settings. In the scope being installed, runtime package-name and cache-path collisions with other plugins are rejected.
+- Reinstall and upgrade preserve disabled state, feature selection, and settings. The runtime package name is checked for collisions in the scope being installed. The cache path is checked in the user and active project scopes.
 - Reinstalling the same version prepares a complete copy before switching the version's shared cache link in one rename on POSIX. Every scope whose runtime link uses the version path sees the new copy, including projects missing from the index. On Windows, replacing a junction can briefly leave its path missing.
-- The first reinstall of an existing cache directory moves the directory aside before switching the link. On Linux, 50 conversions traced with `strace` had a median of 1.49 ms and a maximum of 73.33 ms between the two rename returns. If the process stops between those renames, `omp plugin doctor --fix` can restore the cache link.
+- The first reinstall of an existing cache directory moves the directory aside before switching the link. On Linux, 50 conversions traced with `strace` had a median of 1.49 ms and a maximum of 73.33 ms between the two rename returns. If the process stops between those renames, install, uninstall, upgrade, enable, disable, or `omp plugin doctor --fix` can restore the cache link.
 - After conversion, imported modules keep their generation through one more publication. Reads through the version path or runtime link use the current copy. Sessions that started before conversion can read new files through the directory path they saved before the reinstall. A generation named by an installed registry is kept.
 - When a plugin changes its runtime package name, the install links the new name, moves the lock entry and settings, removes the old name, and writes the registry last. The user scope or active project follows the rename when it shares the cache version and can take the new name. A collision or write failure there produces a warning. Other projects continue to use their existing runtime names.
 - Installs prepare copies concurrently and take turns writing the shared marketplace cache and plugin registries. A forced install publishes the copy it prepared. A non-forced install that waited for another install of the same version in the same scope uses the registered install.
-- If uninstall or upgrade stops after changing the registry, the next marketplace write or `omp plugin doctor --fix` finishes removing the retired cache version once all known registries can be read and none names that version.
+- Install, uninstall, upgrade, enable, disable, and `omp plugin doctor --fix` check retirement records. They remove a retired version once all known registries can be read and no scope still uses it. An upgrade that stops before switching the runtime link leaves the old version in use and the new version eligible for removal.
 - `marketplace.autoUpdate` controls startup checks: `off`, `notify` (default), or `auto`. Catalogs older than 24 hours are refreshed best-effort before version checks. Despite its name, current `notify` mode writes update availability only to the debug log; it does not show a user-facing notification.
 - Removing a marketplace removes its registry entry and catalog cache; it does not uninstall plugins already cached and registered.
 
@@ -259,7 +259,8 @@ Invalid catalog JSON or invalid required top-level fields reject the catalog. An
       plugins/<key>              # Version link, <marketplace>___<plugin>___<version>
       plugins/<key>@<generation>/ # Complete cache copy
       plugins/.prev-<key>        # Link to the previous cache copy
-      plugins/.retire-<key>      # Cache version pending a reference check and removal
+      plugins/.prev-next-<key>@<generation> # Previous-copy link prepared for a pending switch
+      plugins/.retire-<key>      # Remembers a new or retired version until its references are checked
 
 <project>/.omp/
   plugins/
