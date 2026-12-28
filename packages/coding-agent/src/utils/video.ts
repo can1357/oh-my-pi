@@ -2,7 +2,7 @@
  * Video attachments via system ffmpeg/ffprobe.
  *
  * Vision models only see images, so videos enter context as a PNG contact
- * sheet (evenly spaced frames tiled into one image) plus a text block with
+ * sheet (evenly spaced, time-stamped frames tiled into one image) plus a text block with
  * the usual metadata (resolution, codecs, duration, fps). A `:selector`
  * suffix extracts a single frame instead: a bare number is a frame index,
  * anything timestamp-shaped is a seek position.
@@ -556,45 +556,82 @@ export interface ContactSheet {
 	readonly rows: number;
 }
 
-const CONTACT_SHEET_THUMBS = 6;
+const CONTACT_SHEET_THUMBS = 12;
 const CONTACT_SHEET_COLS = 3;
-const CONTACT_SHEET_THUMB_WIDTH = 320;
+const CONTACT_SHEET_PORTRAIT_COLS = 4;
+/** Box a thumbnail and its time fit in. Three 16:9 columns make a 1536 px sheet, just under the image resize limit. */
+const CONTACT_SHEET_THUMB_SIZE = 512;
+const THUMB_LABEL_HEIGHT = 30;
+
+/** Extract the frame starting at `seconds` through an ffmpeg `filter`, with `labelSeconds` stamped along its bottom edge. */
+async function extractLabeledThumb(
+	absolutePath: string,
+	seconds: number,
+	labelSeconds: number,
+	filter: string,
+	maxWidth: number,
+	output: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	const labelSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${maxWidth}" height="${THUMB_LABEL_HEIGHT}"><rect width="100%" height="100%" fill="#000" fill-opacity=".7"/><text x="8" y="22" fill="#fff" font-size="18" font-family="monospace">${formatMediaTimestamp(labelSeconds)}</text></svg>`;
+	const label = `${output}.label.png`;
+	await Bun.write(label, await rasterizeSvg(Buffer.from(labelSvg), maxWidth, THUMB_LABEL_HEIGHT));
+	await runFfmpeg(
+		[
+			"-ss",
+			String(Math.max(0, seconds - 0.001)),
+			"-i",
+			absolutePath,
+			"-i",
+			label,
+			"-filter_complex",
+			`[0:v]${filter}[thumb];[thumb][1:v]overlay=0:H-h:format=auto`,
+			"-frames:v",
+			"1",
+			output,
+		],
+		signal,
+	);
+}
 
 /**
  * Build a contact-sheet preview: evenly spaced frames across the duration,
- * tiled into one PNG. Input seeks keep each extraction cheap even on long
- * files; the tile pass only ever sees thumbnail-sized inputs.
+ * each stamped with its time, tiled into one PNG. Input seeks keep each
+ * extraction cheap even on long files; the tile pass only ever sees
+ * thumbnail-sized inputs. `startSec` is where the file begins in the
+ * recording it was cut from, so a clip's frames keep the recording's times.
  */
 export async function buildVideoContactSheetPng(
 	absolutePath: string,
 	meta: VideoMetadata,
 	signal?: AbortSignal,
+	startSec = 0,
 ): Promise<ContactSheet> {
-	const thumbs = CONTACT_SHEET_THUMBS;
-	const cols = CONTACT_SHEET_COLS;
-	const rows = Math.ceil(thumbs / cols);
 	const tmp = await TempDir.create("omp-video-sheet-");
 	try {
-		const duration = meta.durationSec;
-		const times: number[] =
-			duration !== undefined && duration > 0
-				? Array.from({ length: thumbs }, (_, i) => (duration * (i + 0.5)) / thumbs)
-				: Array.from({ length: thumbs }, (_, i) => i);
+		const { durationSec: duration, fps } = meta;
+		const frames = duration && fps ? Math.max(1, Math.round(duration * fps)) : CONTACT_SHEET_THUMBS;
+		const thumbs = Math.min(CONTACT_SHEET_THUMBS, frames);
+		const times = Array.from({ length: thumbs }, (_, i) => {
+			if (!duration || duration < 0) return i;
+			const time = (duration * (i + 0.5)) / thumbs;
+			// Step back to the start of the frame on screen: seeking past the last frame's start finds nothing.
+			return fps ? Math.floor(time * fps) / fps : time;
+		});
 		const thumbPaths = times.map((_, i) => tmp.join(`thumb-${i}.png`));
+		// The time goes in a strip below the frame, where subtitles and terminal output stay readable.
+		// RGB because `pad` rejects the odd sizes scaling produces in subsampled formats.
+		const maxHeight = CONTACT_SHEET_THUMB_SIZE - THUMB_LABEL_HEIGHT;
+		const filter = `scale='min(${CONTACT_SHEET_THUMB_SIZE},iw)':'min(${maxHeight},ih)':force_original_aspect_ratio=decrease,format=rgb24,pad=iw:ih+${THUMB_LABEL_HEIGHT}`;
 		await Promise.all(
 			times.map((time, i) =>
-				runFfmpeg(
-					[
-						"-ss",
-						String(time),
-						"-i",
-						absolutePath,
-						"-frames:v",
-						"1",
-						"-vf",
-						`scale=${CONTACT_SHEET_THUMB_WIDTH}:-1`,
-						thumbPaths[i]!,
-					],
+				extractLabeledThumb(
+					absolutePath,
+					time,
+					startSec + time,
+					filter,
+					CONTACT_SHEET_THUMB_SIZE,
+					thumbPaths[i]!,
 					signal,
 				).catch(error => {
 					// Past-the-end seeks on short/odd files leave a hole; the tile
@@ -605,6 +642,11 @@ export async function buildVideoContactSheetPng(
 			),
 		);
 		const available = materializedThumbs(thumbPaths, "Could not extract any preview frames from this video.");
+		// ffmpeg applies the rotation phones record in metadata, so only the decoded frame tells portrait from landscape.
+		const frame = await new Bun.Image(await Bun.file(available[0]!).bytes()).metadata();
+		const maxCols = frame.height > frame.width ? CONTACT_SHEET_PORTRAIT_COLS : CONTACT_SHEET_COLS;
+		const cols = Math.min(maxCols, available.length);
+		const rows = Math.ceil(available.length / cols);
 		const sheet = tmp.join("sheet.png");
 		await tileThumbs(available, `${cols}x${rows}`, sheet, signal);
 		const bytes = await Bun.file(sheet)
@@ -749,43 +791,18 @@ export async function buildChangedFrameContactSheetPng(
 			signal,
 		);
 		const indexes = await selectChangedFrames(raw, options.threshold, maxTiles, signal);
-		const rawThumbPaths = indexes.map((_, i) => tmp.join(`thumb-raw-${i}.png`));
-		const labelPaths = indexes.map((_, i) => tmp.join(`label-${i}.png`));
 		const thumbPaths = indexes.map((_, i) => tmp.join(`thumb-${i}.png`));
 		await Promise.all(
 			indexes.map(async (index, i) => {
 				const seconds = index / options.fps;
-				const label = formatMediaTimestamp(seconds);
 				try {
-					await runFfmpeg(
-						[
-							"-ss",
-							String(Math.max(0, seconds - 0.001)),
-							"-i",
-							absolutePath,
-							"-frames:v",
-							"1",
-							"-vf",
-							`scale=${RECORDING_CONTACT_THUMB_WIDTH}:-2`,
-							rawThumbPaths[i]!,
-						],
-						signal,
-					);
-					const labelSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${RECORDING_CONTACT_THUMB_WIDTH}" height="30"><rect width="100%" height="100%" fill="#000" fill-opacity=".7"/><text x="8" y="22" fill="#fff" font-size="18" font-family="monospace">${label}</text></svg>`;
-					const labelPng = await rasterizeSvg(Buffer.from(labelSvg), RECORDING_CONTACT_THUMB_WIDTH, 30);
-					await Bun.write(labelPaths[i]!, labelPng);
-					await runFfmpeg(
-						[
-							"-i",
-							rawThumbPaths[i]!,
-							"-i",
-							labelPaths[i]!,
-							"-filter_complex",
-							"[0:v][1:v]overlay=0:H-h",
-							"-frames:v",
-							"1",
-							thumbPaths[i]!,
-						],
+					await extractLabeledThumb(
+						absolutePath,
+						seconds,
+						seconds,
+						`scale=${RECORDING_CONTACT_THUMB_WIDTH}:-2`,
+						RECORDING_CONTACT_THUMB_WIDTH,
+						thumbPaths[i]!,
 						signal,
 					);
 				} catch (error) {

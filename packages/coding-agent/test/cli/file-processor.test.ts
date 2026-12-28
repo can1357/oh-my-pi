@@ -35,7 +35,7 @@ describe.skipIf(!hasFfmpeg)("processFileArguments video attachments", () => {
 		expect(processed.images).toHaveLength(1);
 		expect(processed.images[0]?.mimeType).toBe("image/png");
 		expect(processed.text).toContain("Video:");
-		expect(processed.text).toContain("Preview grid: 6 frames (3x2)");
+		expect(processed.text).toContain("Preview grid: 12 frames (3x4)");
 	});
 });
 

@@ -443,10 +443,10 @@ describe("InputController.handleImagePathPaste unreachable and non-image paths",
 		expect(t.ctx.showStatus).not.toHaveBeenCalled();
 		expect(t.editor.pendingImages.map(image => image.mimeType)).toEqual(["image/png"]);
 		expect(t.editor.richText()).toEqual([
-			expect.objectContaining({ type: "video", n: 1, dims: { w: 960, h: 480 } }),
+			expect.objectContaining({ type: "video", n: 1, dims: { w: 960, h: 1080 } }),
 			" ",
 		]);
-		expect(t.editor.expandedText()).toBe(`<VID id="1" size="960x480" path="${video}"/> `);
+		expect(t.editor.expandedText()).toBe(`<VID id="1" size="960x1080" path="${video}"/> `);
 	});
 });
 

@@ -84,6 +84,38 @@ describe.skipIf(!hasFfmpeg)("read video", () => {
 		expect(pixels.reduce((sum, pixel) => sum + pixel, 0) / pixels.length).toBeGreaterThan(5);
 	});
 
+	/** The preview grid `read` returns for `target`, with a reader for one tile's grayscale pixels: a 320x240 frame over its time. */
+	async function readGrid(target: string) {
+		const result = await tool.execute("call", { path: target });
+		const image = result.content.find(c => c.type === "image");
+		if (image?.type !== "image") throw new Error("expected a preview image");
+		const sheet = path.join(testDir, `sheet-${Bun.hash(target)}`);
+		await Bun.write(sheet, Buffer.from(image.data, "base64"));
+		const tile = (x: number, y: number) =>
+			ffmpeg(`-i ${sheet} -vf crop=320:270:${x * 320}:${y * 270} -frames:v 1 -f rawvideo -pix_fmt gray pipe:1`);
+		return { text: textOf(result), tile };
+	}
+
+	it("stamps each frame of a clip with its time in the whole video", async () => {
+		const black = path.join(testDir, "black.mp4");
+		await ffmpeg(`-y -f lavfi -i color=black:duration=18:size=320x240:rate=10 -pix_fmt yuv420p ${black}`);
+		const [start, later] = [await readGrid(`${black}:0-12`), await readGrid(`${black}:6-18`)];
+
+		// Frames are a second apart, so 6.5 s is tile 7 of the first clip and tile 1 of the second.
+		expect(await later.tile(0, 0)).toEqual(await start.tile(0, 2));
+		expect(await later.tile(0, 0)).not.toEqual(await start.tile(0, 0));
+	});
+
+	it("fits the grid to portrait videos and to clips with few frames", async () => {
+		const portrait = path.join(testDir, "portrait.mp4");
+		await ffmpeg(`-y -f lavfi -i testsrc=duration=2:size=720x1280:rate=10 -pix_fmt yuv420p ${portrait}`);
+		expect((await readGrid(portrait)).text).toContain("(12 frames, 4x3)");
+
+		const brief = path.join(testDir, "brief.mp4");
+		await ffmpeg(`-y -f lavfi -i testsrc=duration=0.2:size=320x240:rate=10 -pix_fmt yuv420p ${brief}`);
+		expect((await readGrid(brief)).text).toContain("(2 frames, 2x1)");
+	});
+
 	it("extracts a single frame for a timestamp, a bare frame index, or a unique workspace suffix", async () => {
 		const timestamp = await tool.execute("call", { path: `${clipPath}:0:05` });
 		expect(textOf(timestamp)).toContain("Video frame");

@@ -2002,7 +2002,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const videoId = `vid_r_${Bun.hash(identity).toString(36).slice(0, 12)}`;
 			let preview: ImageContent | undefined;
 			try {
-				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
+				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal, range?.start);
 				preview = { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType };
 			} catch {
 				// Contact sheet is only needed as a fallback when switching to a model that takes no video.
@@ -2068,7 +2068,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						? `Video frame: ${resolvedDisplayPath} @ ${frame.raw}`
 						: `Video frame: ${resolvedDisplayPath} (frame ${frame.frame})`;
 			} else {
-				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
+				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal, range?.start);
 				png = sheet.png;
 				label = `Video preview grid: ${resolvedDisplayPath} (${sheet.thumbs} frames, ${sheet.cols}x${sheet.rows})`;
 			}
