@@ -33,12 +33,15 @@ function screenshot(id: number): ImageContent {
 
 const pasted = (lines: number) => Array.from({ length: lines }, (_, i) => `page ${i * 7919}`).join("\n");
 
-const imagesIn = (messages: readonly object[]) =>
-	messages.flatMap(message =>
-		"content" in message && Array.isArray(message.content)
-			? message.content.filter(block => block.type === "image").map(block => block.data as string)
-			: [],
-	);
+function imagesIn(messages: readonly AgentMessage[]): string[] {
+	const images: string[] = [];
+	for (const message of messages) {
+		if (message.role !== "user" && message.role !== "toolResult" && message.role !== "assistant") continue;
+		if (typeof message.content === "string") continue;
+		for (const block of message.content) if (block.type === "image") images.push(block.data);
+	}
+	return images;
+}
 
 interface Scenario {
 	methodOrder: CompactionMethod[];
@@ -332,17 +335,72 @@ describe("trim-only compaction that cannot free enough", () => {
 		expect(state.passes).toEqual([0]);
 	});
 
-	it("drops the oldest images down to the recovery band, then not again before the trigger", async () => {
+	it.each([false, true])("does not rewrite or pause when @smol lacks a model or key: configured %p", async smol => {
+		const state = start({ methodOrder: ["smolscan"], smol, seededReads: 3, calls: [] });
+		if (smol) {
+			vi.spyOn(harness.modelRegistry, "getApiKey").mockImplementation(async model =>
+				model.provider === "anthropic" ? undefined : "test-key",
+			);
+		}
+		await state.session.prompt("first");
+		await state.session.prompt("second");
+		expect(state.requests.map(({ images }) => images)).toEqual([state.seeded, state.seeded]);
+		expect(state.requests[0]!.text).toContain("0.1399: value");
+		expect(state.warnings).toEqual([]);
+		expect(state.passes).toContain(1);
+	});
+
+	it("does not publish image removal when cancelled while the append waits", async () => {
+		vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage("nothing to keep"));
+		const state = start({ methodOrder: ["spotlight", "smolscan"], earlierTurn: true, smol: true, calls: [] });
+		const manager = state.sessionManager;
+		const append = manager.appendShakeDelta.bind(manager);
+		const waiting = Promise.withResolvers<void>();
+		const replay = Promise.withResolvers<string[]>();
+		const release = Promise.withResolvers<void>();
+		vi.spyOn(manager, "appendShakeDelta").mockImplementation(async (delta, assertCurrent) => {
+			if (!delta.ops.some(op => op.kind === "images")) return append(delta, assertCurrent);
+			waiting.resolve();
+			await release.promise;
+			try {
+				return await append(delta, assertCurrent);
+			} finally {
+				// Check this append, not a later pass triggered by the reply.
+				replay.resolve(imagesIn(manager.buildSessionContext().messages));
+			}
+		});
+		const prompt = state.session.prompt("go on");
+		await waiting.promise;
+		state.session.abortCompaction();
+		release.resolve();
+		await prompt;
+		expect(await replay.promise).toEqual(state.seeded);
+	});
+
+	it("does not carry a pause to a sibling above the band", async () => {
+		const state = start({ methodOrder: ["spotlight"], singleStep: true, calls: [] });
+		const manager = state.sessionManager;
+		const parent = manager.getLeafId()!;
+		const sibling = manager.appendMessage(assistantMessage("other", { api: "mock", provider: "mock" }));
+		manager.branch(parent);
+		await state.session.prompt("first");
+		expect(state.warnings).toHaveLength(1);
+		await state.session.navigateTree(sibling);
+		await state.session.prompt("second");
+		expect(state.requests[1]!.input).toBeGreaterThan(TRIGGER);
+		expect(state.passes).toEqual([0, 1]);
+	});
+
+	it("keeps every screenshot when only Spotlight is available", async () => {
 		const state = start({ methodOrder: ["spotlight"], calls: repeat("look", 40) });
 		await state.session.prompt("go on");
-		const first = state.requests[0]!;
-		expect(first.input).toBeLessThanOrEqual(BAND);
-		expect(first.input).toBeGreaterThan(BAND - 5_000);
-		expect(first.images).toEqual(state.seeded.slice(-first.images.length));
-		const [second, ...later] = state.rewrites();
-		expect(later).toEqual([]);
-		expect(state.requests[second! - 1]!.input).toBeGreaterThan(TRIGGER - 5_000);
-		expect(state.warnings).toEqual([]);
+		expect(state.requests[0]!.images).toEqual(state.seeded);
+		expect(state.requests.at(-1)!.images).toEqual([
+			...state.seeded,
+			...Array.from({ length: 40 }, (_, i) => screenshot(10_001 + i).data),
+		]);
+		expect(state.passes).toEqual([0]);
+		expect(state.warnings).toEqual([expect.stringContaining(WARNING)]);
 	});
 
 	it("keeps the newest step's images, warns once and resumes after growth", async () => {
@@ -380,7 +438,7 @@ describe("trim-only compaction that cannot free enough", () => {
 		expect(state.warnings).toHaveLength(1);
 	});
 
-	it("drops at most once more when the provider's count falls by less than estimated, then pauses", async () => {
+	it("pauses even when the provider bills a different price for images", async () => {
 		const state = start({
 			methodOrder: ["spotlight"],
 			calls: repeat("look", 12),
@@ -389,58 +447,6 @@ describe("trim-only compaction that cannot free enough", () => {
 		await state.session.prompt("go on");
 		expect(state.rewrites().length).toBeLessThanOrEqual(1);
 		expect(state.warnings).toEqual([expect.stringContaining(WARNING)]);
-	});
-
-	it.each([
-		{ methodOrder: ["spotlight"], earlierTurn: false },
-		{ methodOrder: ["smolscan"], earlierTurn: true },
-	] as const)(
-		"does not pause when a large result follows a drop that worked: $methodOrder",
-		async ({ methodOrder, earlierTurn }) => {
-			vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage("nothing to keep"));
-			const state = start({
-				methodOrder: [...methodOrder],
-				earlierTurn,
-				smol: true,
-				trigger: 100_000,
-				imageTokens: 98_500,
-				calls: ["look", "read"],
-				readLines: 2_800,
-			});
-			// No new prompt, so the screenshots stay in the newest turn.
-			await state.session.agent.continue();
-			const [first, second] = state.passes;
-			expect(state.requests[first!]!.input).toBeLessThanOrEqual(80_000);
-			// The result took the context back over the trigger before any check saw it below.
-			expect(second).toBe(2);
-			expect(state.requests[2]!.input).toBeLessThanOrEqual(80_000);
-			expect(state.requests[2]!.newest).toContain("of the page");
-			expect(state.requests[2]!.images.length).toBeGreaterThan(0);
-			expect(state.warnings).toEqual([]);
-		},
-	);
-
-	it.each([
-		{ trigger: 80_000, window: 400_000, billed: 1 },
-		{ trigger: 108_800, window: 128_000, billed: 1.1 },
-		{ trigger: 230_000, window: 400_000, billed: 1 },
-	])("compacts once per band in a long run of screenshots: trigger $trigger", async ({ trigger, window, billed }) => {
-		const state = start({
-			methodOrder: ["spotlight"],
-			trigger,
-			window,
-			calls: repeat("look", 120),
-			bill: local => Math.round(local * billed),
-		});
-		await state.session.prompt("go on");
-		expect(state.requests).toHaveLength(121);
-		expect(state.overflows).toEqual([]);
-		expect(state.warnings).toEqual([]);
-		// Every later pass follows a whole band of new screenshots, and each one frees enough.
-		const grown = state.requests.at(-1)!.input - state.requests[0]!.input + (state.passes.length - 1) * trigger * 0.2;
-		expect(grown).toBeLessThan(121 * 1_700 * billed);
-		expect(state.rewrites()).toEqual(state.passes.slice(1));
-		expect(Math.max(...state.requests.map(({ input }) => input))).toBeLessThan(trigger + 2_000);
 	});
 
 	it.each([88_000, 94_000])(
@@ -479,13 +485,13 @@ describe("trim-only compaction that cannot free enough", () => {
 		for (const { input } of state.requests) expect(input).toBeLessThan(80_000);
 	});
 
-	it("drops images for a pasted prompt after smolscan replaced a short earlier turn", async () => {
+	it("does not drop images just to fit a pending prompt after smolscan commits", async () => {
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage("nothing to keep"));
 		const state = start({
 			methodOrder: ["smolscan"],
 			earlierTurn: true,
 			smol: true,
-			window: 128_000,
+			window: 200_000,
 			trigger: 100_000,
 			imageTokens: 74_000,
 			calls: [],
@@ -495,10 +501,7 @@ describe("trim-only compaction that cannot free enough", () => {
 		expect(state.sessionManager.getLatestCompaction()?.method).toBe("smolscan");
 		expect(state.overflows).toEqual([]);
 		const [first] = state.requests;
-		expect(first!.input).toBeLessThanOrEqual(80_000);
-		expect(first!.images.length).toBeGreaterThan(0);
-		expect(first!.images).toEqual(state.seeded.slice(-first!.images.length));
-		expect(state.warnings).toEqual([]);
+		expect(first!.images).toEqual(state.seeded);
 	});
 
 	it("keeps Spotlight's configured target before a large pasted prompt that fits the band", async () => {
@@ -577,10 +580,7 @@ describe("trim-only compaction that cannot free enough", () => {
 		},
 	);
 
-	it.each([
-		{ name: "fits", lines: 26_000, dropped: false },
-		{ name: "would not fit", lines: 30_000, dropped: true },
-	])("drops images no reply has followed only as far as the request needs: $name", async ({ lines, dropped }) => {
+	it.each([19_000, 26_000])("keeps unread images even under window pressure: %d lines", async lines => {
 		const state = start({
 			methodOrder: ["spotlight"],
 			window: 200_000,
@@ -602,15 +602,13 @@ describe("trim-only compaction that cannot free enough", () => {
 		expect(state.warnings).toHaveLength(1);
 		await state.session.prompt(pasted(lines));
 		expect(state.requests).toHaveLength(5);
-		expect(state.overflows).toEqual([]);
+		expect(state.overflows).toEqual(lines === 26_000 ? [4] : []);
 		const { images } = state.requests[4]!;
 		const sent = [...unread, newest].map(({ data }) => data);
-		expect(images).toEqual(sent.slice(-images.length));
-		expect(images.length < sent.length).toBe(dropped);
-		expect(images.length).toBeGreaterThan(1);
+		expect(images).toEqual([...state.seeded, ...sent]);
 	});
 
-	it("keeps the turn of a result no reply has followed when a later smolscan pass runs", async () => {
+	it("lets smolscan replace an unread turn when retained screenshots leave no room", async () => {
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage("nothing to keep"));
 		const state = start({
 			methodOrder: ["smolscan"],
@@ -631,7 +629,7 @@ describe("trim-only compaction that cannot free enough", () => {
 		expect(state.overflows).toEqual([]);
 		expect(state.passes).toContain(3);
 		expect(state.sessionManager.getLatestCompaction()?.method).toBe("smolscan");
-		expect(state.requests[3]!.text).toContain("of the page");
+		expect(state.requests[3]!.text).not.toContain("of the page");
 	});
 
 	it("does not let smolscan replace a result that two requests in a row carried without a reply", async () => {
@@ -1141,13 +1139,12 @@ describe("trim-only compaction that cannot free enough", () => {
 		},
 	);
 
-	it("drops only images sent after the last /clear", async () => {
+	it("does not remove images from either side of /clear", async () => {
 		const state = start({ methodOrder: ["spotlight"], clearedImages: 60, calls: [] });
 		await state.session.prompt("go on");
 		const [first] = state.requests;
-		expect(first!.input).toBeLessThanOrEqual(BAND);
-		expect(first!.images).toEqual(state.seeded.slice(-first!.images.length));
-		expect(state.warnings).toEqual([]);
+		expect(first!.images).toEqual(state.seeded);
+		expect(state.warnings).toEqual([expect.stringContaining(WARNING)]);
 	});
 
 	it("keeps images and does not pause when one ranking request fails", async () => {
@@ -1387,15 +1384,14 @@ describe("trim-only compaction that cannot free enough", () => {
 		expect(state.requests[1]!.newest).toContain("of the page");
 	});
 
-	it("keeps the newest images when smolscan commits without freeing enough", async () => {
+	it("keeps the existing image rescue after smolscan commits without freeing enough", async () => {
 		vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage("nothing to keep"));
 		const state = start({ methodOrder: ["spotlight", "smolscan"], earlierTurn: true, smol: true, calls: [] });
 		await state.session.prompt("go on");
 		expect(state.sessionManager.getLatestCompaction()?.method).toBe("smolscan");
 		const [first] = state.requests;
 		expect(first!.input).toBeLessThanOrEqual(BAND);
-		expect(first!.input).toBeGreaterThan(BAND - 5_000);
-		expect(first!.images).toEqual(state.seeded.slice(-first!.images.length));
+		expect(first!.images).toEqual([]);
 		expect(state.warnings).toEqual([]);
 	});
 

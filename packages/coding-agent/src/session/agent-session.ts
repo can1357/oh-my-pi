@@ -4053,7 +4053,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			isSpotlightCompactionAvailable: () => this.isSpotlightCompactionAvailable(),
 			offersSpotlightCompaction: () => this.offersSpotlightCompaction(),
 			shake: (mode, options) => this.shake(mode, options),
-			dropImages: (tokensToFree, tokensOverWindow) => this.dropImages(tokensToFree, tokensOverWindow),
+			dropImages: signal => this.dropImages(signal),
 			generateHandoffDocument: (customInstructions, options) =>
 				this.#handoff.generateDocument(customInstructions, options),
 			removeAssistantMessageFromActiveContext: message =>
@@ -10485,8 +10485,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#maintenance.speculationState;
 	}
 	/** Omit the current branch's images from model requests without removing them from the transcript. */
-	dropImages(tokensToFree?: number, tokensOverWindow?: number): Promise<{ removed: number; tokensFreed: number }> {
-		return this.#maintenance.dropImages(tokensToFree, tokensOverWindow);
+	dropImages(signal?: AbortSignal): Promise<{ removed: number; tokensFreed: number }> {
+		return this.#maintenance.dropImages(signal);
 	}
 
 	/** Reduce the model context on the current branch while keeping the original messages visible. */

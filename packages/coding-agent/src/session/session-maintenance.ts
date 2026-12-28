@@ -614,11 +614,11 @@ interface TrimOnlyRescue {
 	key: string;
 	/** What the methods could still remove afterwards ({@link SessionMaintenance.#trimmableTokens}). */
 	trimmable: number;
-	/** False after a first image drop: one that did not lower the provider's count is followed by at most one more. */
+	/** A rescue gets one more chance if its local savings did not show up on the next bill. */
 	paused: boolean;
 	/** When it ended; a later reply bills what it left. */
 	at: number;
-	/** The provider billed the request after an unpaused drop at or below the trigger: another drop is no repeat. */
+	/** The provider billed a request at or below the trigger after this rescue. */
 	helped: boolean;
 }
 
@@ -754,7 +754,7 @@ export interface SessionMaintenanceHost {
 	/** Whether Spotlight is known to serve the session's Stencil account; probes it in the background while unknown. */
 	offersSpotlightCompaction(): boolean;
 	shake(mode: ShakeMode, options?: SessionShakeOptions): Promise<ShakeResult>;
-	dropImages(tokensToFree?: number, tokensOverWindow?: number): Promise<{ removed: number; tokensFreed: number }>;
+	dropImages(signal?: AbortSignal): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
 		customInstructions: string | undefined,
 		options: HandoffGenerationOptions,
@@ -798,10 +798,6 @@ export interface SessionShakeOptions {
 	requireArtifact?: boolean;
 	isCurrent?: () => boolean;
 	toolResultsOnly?: boolean;
-	/** `images` mode: drop oldest first, only until this much is freed, and keep the newest step's images. */
-	imageTokensToFree?: number;
-	/** With `imageTokensToFree`: drop images no reply has followed only until this much is freed; omitted spares none. */
-	tokensOverWindow?: number;
 	/** Followup query or focus text used when ranking regions with Spotlight. */
 	query?: string;
 	/** Rank eligible regions with Spotlight before progressive trimming. */
@@ -1240,11 +1236,8 @@ export class SessionMaintenance {
 	}
 
 	/** Drop images from the active model's history without deleting them from the transcript. */
-	async dropImages(
-		tokensToFree?: number,
-		tokensOverWindow?: number,
-	): Promise<{ removed: number; tokensFreed: number }> {
-		const result = await this.shake("images", { imageTokensToFree: tokensToFree, tokensOverWindow });
+	async dropImages(signal?: AbortSignal): Promise<{ removed: number; tokensFreed: number }> {
+		const result = await this.shake("images", { signal });
 		return { removed: result.imagesDropped ?? 0, tokensFreed: result.tokensFreed };
 	}
 
@@ -1309,58 +1302,6 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Images to drop, as saved tokens per entry: all of them, or with a `budget` the oldest until that much is freed,
-	 * never those of the newest step. Images of earlier steps that no reply has followed go only until the
-	 * `tokensOverWindow` are freed.
-	 */
-	#planImageDrop(
-		branchEntries: readonly SessionEntry[],
-		budget: number | undefined,
-		tokensOverWindow = Number.POSITIVE_INFINITY,
-	): { removed: number; saved: [entryIndex: number, tokens: number][] } {
-		const saved: [entryIndex: number, tokens: number][] = [];
-		const countOptions = { excludeEncryptedReasoning: true } as const;
-		let removed = 0;
-		let tokensFreed = 0;
-		let start = 0;
-		let end = branchEntries.length;
-		let readEnd = end;
-		if (budget !== undefined) {
-			// Entries before the latest /clear or outside what the compaction keeps are not sent: their images free nothing.
-			const compaction = getReadableCompactionEntry(branchEntries, this.#model);
-			const replaced = getOpenAiRemoteCompactionPayload(compaction) !== undefined;
-			const kept = replaced ? -1 : branchEntries.findIndex(({ id }) => id === compaction?.firstKeptEntryId);
-			start = Math.max(
-				kept < 0 && compaction ? branchEntries.indexOf(compaction) : kept,
-				branchEntries.findLastIndex(({ type }) => type === "reset_boundary") + 1,
-			);
-			// The newest images and their siblings all follow the assistant turn that asked for them.
-			const newest = branchEntries.findLastIndex(entry => applyShakeImages(entry).removed > 0);
-			end = branchEntries.findLastIndex(
-				(entry, index) => index < newest && entry.type === "message" && entry.message.role === "assistant",
-			);
-			readEnd = branchEntries.findLastIndex(entry => entry.type === "message" && isReadingReply(entry.message));
-		}
-		for (const [index, original] of branchEntries.entries()) {
-			if (index < start) continue;
-			if (index >= end || (budget !== undefined && tokensFreed >= budget)) break;
-			if (index >= readEnd && tokensFreed > tokensOverWindow) break;
-			const { entry, removed: dropped } = applyShakeImages(original);
-			if (!dropped) continue;
-			if (!isTranscriptEntry(original) || !isTranscriptEntry(entry)) continue;
-			const message = original.type === "message" ? original.message : customMessageEntryMessage(original);
-			const reduced = entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
-			if (!message || !reduced) continue;
-			const before = this.#tokenizer.countMessage(message, countOptions);
-			const tokens = Math.max(0, before - this.#tokenizer.countMessage(reduced, countOptions));
-			removed += dropped;
-			tokensFreed += tokens;
-			saved.push([index, tokens]);
-		}
-		return { removed, saved };
-	}
-
-	/**
 	 * Surgically reduce context by dropping heavy content ("shake").
 	 *
 	 * - `images` removes image blocks from the projected history.
@@ -1404,13 +1345,23 @@ export class SessionMaintenance {
 		const savings: [entryIndex: number, tokens: number][] = [];
 		if (mode === "images") {
 			const delta: ShakeDelta = { ops: [], at: Date.now() };
-			const { removed, saved } = this.#planImageDrop(branchEntries, opts.imageTokensToFree, opts.tokensOverWindow);
+			const countOptions = { excludeEncryptedReasoning: true } as const;
+			let removed = 0;
 			let tokensFreed = 0;
-			for (const [index, tokens] of saved) {
-				delta.ops.push({ kind: "images", entryId: branchEntries[index]!.id });
-				tokensFreed += tokens;
+			for (const [index, original] of branchEntries.entries()) {
+				const { entry, removed: dropped } = applyShakeImages(original);
+				if (!dropped) continue;
+				if (!isTranscriptEntry(original) || !isTranscriptEntry(entry)) continue;
+				const message = original.type === "message" ? original.message : customMessageEntryMessage(original);
+				const reduced = entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
+				if (!message || !reduced) continue;
+				const before = this.#tokenizer.countMessage(message, countOptions);
+				const saved = Math.max(0, before - this.#tokenizer.countMessage(reduced, countOptions));
+				delta.ops.push({ kind: "images", entryId: original.id });
+				removed += dropped;
+				tokensFreed += saved;
+				savings.push([index, saved]);
 			}
-			savings.push(...saved);
 			const result = { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
 			if (removed === 0) return result;
 			return this.#commitShake(delta, savings, result, opts, assertCurrent);
@@ -6074,13 +6025,8 @@ export class SessionMaintenance {
 	 * `pendingTokens` (see {@link #archiveTextPendingTokens}) shares the band.
 	 */
 	#compactionCreatedHeadroom(pendingTokens = 0): boolean {
-		return this.#tokensOverRecoveryBand(pendingTokens) <= 0;
-	}
-
-	/** Tokens to free before {@link #compactionCreatedHeadroom} holds; 0 or less once it does. */
-	#tokensOverRecoveryBand(pendingTokens: number): number {
 		const contextWindow = this.#model?.contextWindow ?? 0;
-		if (contextWindow <= 0) return 0;
+		if (contextWindow <= 0) return true;
 		const compactionSettings = this.#compactionSettings;
 		const usedTokens = compactionContextTokens(
 			this.#host.getContextUsage({ contextWindow })?.tokens ?? 0,
@@ -6104,7 +6050,7 @@ export class SessionMaintenance {
 		// pass, the trigger is itself sub-band, and requiring a strict reduction
 		// would suppress a valid continuation and emit a false no-progress warning
 		// even though compaction left the session safe.
-		return residualTokens + pendingTokens - recoveryBand;
+		return residualTokens + pendingTokens <= recoveryBand;
 	}
 
 	/**
@@ -6326,10 +6272,8 @@ export class SessionMaintenance {
 			elideConfig?: () => ShakeConfig;
 			hasProgress: () => boolean;
 			pendingTokens?: number;
-			/** Drop only the oldest images, until what this returns is freed; omitted drops every image. */
-			imageTokensToFree?: () => number;
-			/** By how much the next request exceeds the window ({@link SessionShakeOptions.tokensOverWindow}). */
-			tokensOverWindow?: () => number;
+			/** Exhausting the trim order alone is not a reason to remove images. */
+			skipImages?: boolean;
 		},
 	): Promise<boolean> {
 		if (signal.aborted) return false;
@@ -6375,11 +6319,10 @@ export class SessionMaintenance {
 				return true;
 			}
 		}
-		if (signal.aborted) return false;
+		if (signal.aborted || options.skipImages) return false;
 		let imagesDropped = 0;
 		try {
-			imagesDropped = (await this.#host.dropImages(options.imageTokensToFree?.(), options.tokensOverWindow?.()))
-				.removed;
+			imagesDropped = (await this.#host.dropImages(signal)).removed;
 			if (imagesDropped > 0) this.#host.rebaseAfterCompaction();
 		} catch (error) {
 			logger.warn("Dead-end image-drop rescue failed", {
@@ -6405,7 +6348,16 @@ export class SessionMaintenance {
 		const threshold = resolveThresholdTokens(model?.contextWindow ?? 0, settings);
 		const compaction = this.#host.sessionManager.getLatestCompaction()?.id;
 		const methods = this.#usableTrimMethods();
-		return JSON.stringify([this.#host.sessionId(), model?.provider, model?.id, threshold, methods, compaction]);
+		const navigation = this.#host.sessionManager.branchNavigationRevision;
+		return JSON.stringify([
+			this.#host.sessionId(),
+			navigation,
+			model?.provider,
+			model?.id,
+			threshold,
+			methods,
+			compaction,
+		]);
 	}
 
 	/** The configured trim-only methods that can run now, `smolscan` only with a model behind `@smol`. */
@@ -6420,8 +6372,8 @@ export class SessionMaintenance {
 
 	/**
 	 * What a trim-only pass could remove from the history the model has read: every turn before the newest one with
-	 * `smolscan`, and elsewhere the text `spotlight` or `shake` may elide and the images a rescue may drop. Results
-	 * after the last reply do not count: removing those only makes the model ask for them again.
+	 * `smolscan`, and elsewhere the text `spotlight` or `shake` may elide. Results after the last reply do not
+	 * count: removing those only makes the model ask for them again.
 	 */
 	#trimmableTokens(): number {
 		const branch = this.#host.sessionManager.getModelBranch();
@@ -6454,10 +6406,6 @@ export class SessionMaintenance {
 				if (region.entryIndex < turnStart || region.entryIndex > lastReply) continue;
 				tokens += Math.max(0, region.tokens - replacementTokens);
 			}
-		}
-		for (const [index, saved] of this.#planImageDrop(branch, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY)
-			.saved) {
-			if (index >= turnStart) tokens += saved;
 		}
 		return tokens;
 	}
@@ -6525,7 +6473,7 @@ export class SessionMaintenance {
 	/**
 	 * What `spotlight` or `shake` may trim in a trim-only pass over `contextTokens`. A pass that follows a rescue rarely
 	 * gets context below the trigger, so it leaves unread results. Spotlight's target gives way to the recovery band
-	 * where that is lower, or it would leave text and have images dropped instead.
+	 * where that is lower so that a pass can make room for a pending prompt.
 	 */
 	#trimOnlyShakeConfig(action: "shake" | "spotlight", pass: TrimOnlyPass, contextTokens: number): ShakeConfig {
 		const settings = this.#compactionSettings;
@@ -6550,10 +6498,7 @@ export class SessionMaintenance {
 	#trimOnlyRescueConfig(nextRequestTokens: number): ShakeConfig {
 		return this.#keepUnreadResults(RESCUE_SHAKE_CONFIG, nextRequestTokens, kept => {
 			const branch = this.#host.sessionManager.getModelBranch();
-			let tokens = planProgressiveShake(branch, this.#tokenizer, this.#elideConfig(branch, kept)).tokensFreed;
-			for (const [, saved] of this.#planImageDrop(branch, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY).saved)
-				tokens += saved;
-			return tokens;
+			return planProgressiveShake(branch, this.#tokenizer, this.#elideConfig(branch, kept)).tokensFreed;
 		});
 	}
 
@@ -6577,10 +6522,7 @@ export class SessionMaintenance {
 		this.#trimOnlyFailure = this.#trimOnlyKey();
 	}
 
-	/**
-	 * A threshold pass went through a trim-only order and context is still too large: drop the oldest images down to
-	 * the recovery band, so the next pass is a whole band away, or pause.
-	 */
+	/** A threshold pass exhausted a trim-only order. Try archive and text rescue, then pause if still too large. */
 	async #rescueTrimOnlyOrder(
 		pass: TrimOnlyPass,
 		tokensToFree: number,
@@ -6601,13 +6543,12 @@ export class SessionMaintenance {
 				skipElide,
 				elideConfig: () => this.#trimOnlyRescueConfig(nextRequestTokens()),
 				hasProgress: () => tokensOver() <= 0,
-				imageTokensToFree: tokensOver,
-				tokensOverWindow: () => nextRequestTokens() - (this.#model?.contextWindow ?? 0),
+				skipImages: true,
 			});
 			if (controller.signal.aborted) return COMPACTION_CHECK_NONE;
 			const repeated = last !== undefined && !last.helped;
 			this.#noteTrimOnlyRescue(!recovered || repeated);
-			// A drop right after one that did not help will not help either; one that a pause let through did its work.
+			// Repeating a rescue that did not help is unlikely to make progress.
 			if (!recovered || (repeated && !last.paused)) {
 				// The user already knows of a pause that context never left.
 				if (!last?.paused) this.#host.emitNotice("warning", TRIM_ONLY_DEAD_END_WARNING, "compaction");
@@ -7446,6 +7387,8 @@ export class SessionMaintenance {
 			fallbackFromShake?: boolean;
 			/** A preceding method's request failed, so what it could have freed is unknown. */
 			methodFailed?: boolean;
+			/** A usable smolscan inspected the history but could not compact it. */
+			smolscanTried?: boolean;
 			/** What the next request may bill; defaults to the trigger figure. */
 			nextRequestTokens?: number;
 			/**
@@ -7615,7 +7558,7 @@ export class SessionMaintenance {
 				}
 				return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 			}
-			if (startIndex > 0 && trimOnlyPass) {
+			if (trimOnlyPass && (options.fallbackFromShake || options.smolscanTried)) {
 				const band =
 					COMPACTION_RECOVERY_BAND * resolveThresholdTokens(this.#model?.contextWindow ?? 0, compactionSettings);
 				const tokensToFree = contextTokens - Math.floor(band);
@@ -7668,7 +7611,7 @@ export class SessionMaintenance {
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
 		// A shake/spotlight that falls back has already trimmed history, so the rest of
 		// the chain measures against the trigger figure minus what it freed.
-		const tryNextMethod = (tokensFreed = 0, failed = false) =>
+		const tryNextMethod = (tokensFreed = 0, failed = false, smolscanTried = false) =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
 				...(reason === "threshold" &&
@@ -7681,6 +7624,7 @@ export class SessionMaintenance {
 				}),
 				methodIndex: methodIndex + 1,
 				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
+				smolscanTried: options.smolscanTried || smolscanTried,
 				methodFailed: options.methodFailed || failed,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
 			});
@@ -7724,7 +7668,8 @@ export class SessionMaintenance {
 				options.fallbackFromMethod,
 				trimOnlyPass,
 			);
-			if (outcome === "fallback" || outcome === "failed") return await tryNextMethod(0, outcome === "failed");
+			if (outcome === "unavailable") return await tryNextMethod();
+			if (outcome === "fallback" || outcome === "failed") return await tryNextMethod(0, outcome === "failed", true);
 			return outcome;
 		}
 
@@ -8880,7 +8825,8 @@ export class SessionMaintenance {
 			// when auto-continue is disabled, a no-headroom threshold pass must still
 			// block later automatic continuations (todo reminders/session_stop hooks)
 			// from re-entering the same oversized context.
-			const pendingTokens = trimOnly?.pendingTokens ?? this.#archiveTextPendingTokens(args.pendingContextTokens);
+			// Keep the existing post-commit rescue budget: a pending prompt alone must not trigger image removal.
+			const pendingTokens = this.#archiveTextPendingTokens(args.pendingContextTokens);
 			hasHeadroom = this.#compactionCreatedHeadroom(pendingTokens);
 			if (!hasHeadroom && trimOnly?.methodFailed) {
 				this.#noteTrimOnlyFailure();
@@ -8895,8 +8841,6 @@ export class SessionMaintenance {
 					elideConfig: nextRequestTokens && (() => this.#trimOnlyRescueConfig(nextRequestTokens())),
 					pendingTokens,
 					hasProgress: () => this.#compactionCreatedHeadroom(pendingTokens),
-					imageTokensToFree: trimOnly && (() => this.#tokensOverRecoveryBand(pendingTokens)),
-					tokensOverWindow: nextRequestTokens && (() => nextRequestTokens() - (this.#model?.contextWindow ?? 0)),
 				});
 				if (trimOnly && !autoCompactionSignal.aborted) {
 					const { last } = trimOnly;
@@ -8908,6 +8852,14 @@ export class SessionMaintenance {
 			if (!hasHeadroom) {
 				noProgressDeadEnd = true;
 			}
+		}
+
+		if (autoCompactionSignal.aborted) {
+			await emitAuto(
+				{ type: "auto_compaction_end", action, result, aborted: true, willRetry: false },
+				detachPostCommit,
+			);
+			return { ...COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION, historyRewritten: true };
 		}
 
 		if (
@@ -9049,7 +9001,7 @@ export class SessionMaintenance {
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
 		trimOnly?: TrimOnlyPass,
-	): Promise<CompactionCheckResult | "fallback" | "failed"> {
+	): Promise<CompactionCheckResult | "fallback" | "unavailable" | "failed"> {
 		const action = "smolscan";
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		this.#autoCompactionAbortController?.abort();
@@ -9145,7 +9097,7 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
-			return error instanceof SmolscanUnavailableError ? "fallback" : "failed";
+			return error instanceof SmolscanUnavailableError ? "unavailable" : "failed";
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
