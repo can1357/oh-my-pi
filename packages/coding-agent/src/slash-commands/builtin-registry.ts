@@ -284,7 +284,7 @@ function buildTuiSlashCommandRuntime(ctx: InteractiveModeContext, session: Agent
 		warn: text => ctx.showWarning(text),
 		report: (title, text) => ctx.showCommandReport({ title, body: () => reportTextView(text.trim()) }),
 		refreshCommands: () => ctx.refreshSlashCommandState(),
-		reloadPlugins: () => reloadTuiPluginState(ctx),
+		reloadPlugins: restartExtensions => reloadTuiPluginState(ctx, restartExtensions),
 		notifySessionPinChanged: (sessionId: string, pinned: boolean) => ctx.applySessionPin(sessionId, pinned),
 	};
 }
