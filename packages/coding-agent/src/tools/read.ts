@@ -13,6 +13,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
+	countNewlines,
 	BINARY_SNIFF_BYTES,
 	type ImageMetadata,
 	IMAGE_METADATA_HEADER_BYTES,
@@ -33,7 +34,7 @@ import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
 import { normalizeToLF } from "../edit/normalize";
 import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
 import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
-import { getEditStore, recordFullySeenRows } from "../edit/store";
+import { getEditStore, type OutputRows, recordUnseenSnapshot } from "../edit/store";
 import {
 	extractUriScheme,
 	type InternalUrl,
@@ -44,7 +45,6 @@ import {
 import { elicitHandler } from "../mcp/elicitation";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import readDescription from "../prompts/tools/read.md" with { type: "text" };
-import readSourcesDoc from "../prompts/tools/read-sources.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
 import { McpResourceNotFoundError } from "../internal-urls/mcp-protocol";
 import { parseInternalUrl } from "../internal-urls/parse";
@@ -103,7 +103,12 @@ import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls"
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
-import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
+import {
+	creditOutputRows,
+	resolveArtifactSpillThreshold,
+	resolveInlineByteCapBudget,
+	resolveOutputMaxColumns,
+} from "./output-meta";
 import {
 	expandPath,
 	formatPathRelativeToCwd,
@@ -117,6 +122,7 @@ import {
 } from "./path-utils";
 import { type LineRange } from "./line-ranges";
 import { resolveArchiveReadPath } from "./read-archive-path";
+import { getReadDocTopics } from "./read-doc-topics";
 import {
 	appendReadBoundsNotice,
 	appendReadNotice,
@@ -141,6 +147,8 @@ import {
 	RANGE_LEADING_CONTEXT_LINES,
 	RANGE_TRAILING_CONTEXT_LINES,
 	READ_CHUNK_SIZE,
+	noteRawRows,
+	placeReadRows,
 	readHashlineHeaderContext,
 	toReadTruncationStats,
 } from "./read-format";
@@ -192,7 +200,7 @@ import {
 	selToOffsetLimit,
 } from "./read-selector";
 import { splitAddressableFileLines } from "./hashline-format";
-import { formatSingleLine } from "./details/read";
+import { formatSingleLine, kReadRows } from "./details/read";
 import {
 	nativeShapingOff,
 	type ShapePart,
@@ -224,6 +232,7 @@ import {
 import { isSqliteFile, parseSqlitePathCandidates } from "./sqlite-reader";
 import { formatBytes } from "@oh-my-pi/pi-utils";
 import { shortenPath } from "../utils/render-utils";
+import { snapcompactRecoveryHint } from "../session/snapcompact-recovery";
 import { ToolAbortError, throwIfAborted } from "./tool-errors";
 import { getToolConversationState } from "./tool-state";
 import { ToolError } from "./tool-errors";
@@ -1402,20 +1411,27 @@ interface ReadList {
 }
 
 /**
- * The content of `list` with each part's result as `resultOf` gives it, and the layout of its joined text: the
- * list's notes, the blank lines between entries and each part's repeat-read hint (`hints`, after its text) are
- * literal text, each part with text is a slot (its index in `parts`). Entries' texts join with a blank line into one
- * text block until an image ends it; a nested list's entries join as the outer list's. A part's text is placed whole
- * where its first text block was, its images after it.
+ * The content of `list` with each part's result as `resultOf` gives it, and the layout of its joined text: the list's
+ * notes, the blank lines between entries and each part's repeat-read hint (`hints`, after its text) are literal text,
+ * each part with text is a slot (its index in `parts`), its editable rows placed in `rows`. Entries' texts join with a
+ * blank line into one text block until an image ends it; a nested list's entries join as the outer list's. A part's
+ * text is placed whole where its first text block was, its images after it.
  */
 function joinReadList(
 	list: ReadList,
 	resultOf: (part: ShapePart<ReadToolDetails>) => AgentToolResult<ReadToolDetails>,
 	hints?: ReadonlyMap<ShapePart<ReadToolDetails>, string>,
-): { content: Array<UserContentBlock>; layout: (string | number)[]; parts: ShapePart<ReadToolDetails>[] } {
+): {
+	content: Array<UserContentBlock>;
+	layout: (string | number)[];
+	parts: ShapePart<ReadToolDetails>[];
+	rows: OutputRows[];
+} {
 	const content: Array<UserContentBlock> = [];
 	const layout: (string | number)[] = [];
 	const parts: ShapePart<ReadToolDetails>[] = [];
+	const rows: OutputRows[] = [];
+	let flushedLines = 0;
 	let block: (string | number)[] = [];
 	let pendingText = "";
 	let wroteText = false;
@@ -1423,6 +1439,9 @@ function joinReadList(
 		if (pendingText.length > 0) {
 			pendingText += "\n\n";
 			block.push("\n\n");
+		}
+		if (typeof piece === "number") {
+			rows.push(...placeReadRows(resultOf(parts[piece]), flushedLines + countNewlines(pendingText)));
 		}
 		pendingText += text;
 		block.push(piece);
@@ -1434,6 +1453,7 @@ function joinReadList(
 			content.push({ type: "text", text: pendingText });
 			layout.push(...block);
 			wroteText = true;
+			flushedLines += countNewlines(pendingText) + 1;
 		}
 		block = [];
 		pendingText = "";
@@ -1465,7 +1485,7 @@ function joinReadList(
 	};
 	walk(list);
 	flush();
-	return { content, layout, parts };
+	return { content, layout, parts, rows };
 }
 
 /**
@@ -1657,15 +1677,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * `help://read/urls`: internal-URL grammar the system prompt's one-line entries leave out.
 	 */
 	docTopics(): Record<string, string> {
-		return {
-			sources: prompt.render(readSourcesDoc, {
-				BINARY_VIEWS: cfgDisasmBackend.get(this.session.settings) !== undefined,
-			}),
-			urls: InternalUrlRouter.instance()
-				.reference()
-				.map(line => `- ${line}`)
-				.join("\n"),
-		};
+		return getReadDocTopics(this.session.settings, InternalUrlRouter.instance().reference());
 	}
 	readonly parameters = readSchema;
 	readonly strict = true;
@@ -1773,10 +1785,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			}
 		}
 
-		const details: ReadDetailsWithWindow = { notes, displayReadTargets, displayReadTargetLinks, [kReadList]: list };
-		return toolResult<ReadToolDetails>(details)
-			.content(joinReadList(list, part => part.result).content)
-			.done();
+		const joined = joinReadList(list, part => part.result);
+		const details: ReadDetailsWithWindow = {
+			notes,
+			displayReadTargets,
+			displayReadTargetLinks,
+			[kReadList]: list,
+			[kReadRows]: joined.rows,
+		};
+		return toolResult<ReadToolDetails>(details).content(joined.content).done();
 	}
 
 	/**
@@ -1840,15 +1857,16 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				.sourcePath(absolutePath)
 				.done();
 		}
-		const kept = range ? undefined : await this.session.keepMediaFile?.(absolutePath, "audio");
 		try {
 			const prepared = await prepareAudioContent(absolutePath, {
 				signal,
-				sourcePath: kept?.url ?? url ?? absolutePath,
 				meta,
 				mimeType,
 				range,
 			});
+			// Only now: a refused recording must not leave a copy behind.
+			const kept = range ? undefined : await this.session.keepMediaFile?.(absolutePath, "audio");
+			const audio = { ...prepared.audio, sourcePath: kept?.url ?? url ?? absolutePath };
 			const clip = range ? `\nClip: ${range.start}s to ${range.end}s` : "";
 			const note = `${clip}${prepared.transcoded ? "\n(converted to MP3)" : ""}`;
 			return toolResult<ReadToolDetails>({
@@ -1857,7 +1875,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				fileSize,
 				suffixResolution,
 			})
-				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, prepared.audio])
+				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, audio])
 				.sourcePath(absolutePath)
 				.done();
 		} catch (error) {
@@ -2485,29 +2503,21 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// Raw blocks carry their own terminators, so they concatenate to the selected bytes.
 			outputText = blocks.join(rawSelector ? "" : "\n\n…\n\n");
 		}
-		if (shouldAddHashLines && outputText) {
-			const tag = buffered
-				? getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText)
-				: getEditStore(this.session).recordSnapshotFile(absolutePath);
-			if (tag) {
-				recordFullySeenRows(getEditStore(this.session), absolutePath, tag, outputText, cuts.lines);
-				outputText = `${formatReadHashlineHeader(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag)}\n${outputText}`;
-			}
-		} else if (rawSelector && !immutable && visibleSpans.length > 0) {
-			const rawSeenLines = lineNumbersFromSpans(visibleSpans);
-			if (rawSeenLines.length > 0) {
-				if (buffered) {
-					getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText, rawSeenLines);
-				} else {
-					getEditStore(this.session).recordSnapshotFile(absolutePath, rawSeenLines);
-				}
-			}
-		}
 		const details: ReadToolDetails = {
 			...(displayContent && { displayContent }),
 			rowPrefixes,
 			raw: rawSelector || undefined,
 		};
+		if (shouldAddHashLines && outputText) {
+			const tag = recordUnseenSnapshot(getEditStore(this.session), absolutePath, buffered?.normalizedText);
+			if (tag) {
+				outputText = `${formatReadHashlineHeader(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag)}\n${outputText}`;
+				details[kReadRows] = [{ path: absolutePath, tag, at: 0, body: outputText, cutLines: cuts.lines }];
+			}
+		} else if (rawSelector && !immutable) {
+			const lines = lineNumbersFromSpans(visibleSpans);
+			noteRawRows(this.session, details, absolutePath, buffered?.normalizedText, outputText, lines);
+		}
 		if (notices.length > 0) {
 			const notice = notices.join("\n");
 			const allRangesSkipped = skippedRanges === ranges.length;
@@ -2567,6 +2577,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const displayTarget = InternalUrlRouter.instance().locateSync(effectiveParams.path);
 		if (displayTarget && result.details) result.details.displayTarget = displayTarget;
 		if (!programmatic) appendRepeatReadHint(this.session, effectiveParams.path, result);
+		if (result.details?.[kReadRows]) {
+			const rows = list ? result.details[kReadRows] : placeReadRows(result);
+			delete result.details[kReadRows];
+			creditOutputRows(this, result, getEditStore(this.session), rows);
+		}
 		return result;
 	}
 
@@ -2602,8 +2617,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			signal,
 		);
 		const results = new Map(read.parts.map((part, i) => [part, shaped.results[i]]));
-		const { content } = joinReadList(list, part => results.get(part) ?? part.result, hints);
-		const details = shaped.spotlight ? { ...inner.details, spotlight: shaped.spotlight } : inner.details;
+		const { content, rows } = joinReadList(list, part => results.get(part) ?? part.result, hints);
+		const details: ReadToolDetails = {
+			...inner.details,
+			...(shaped.spotlight && { spotlight: shaped.spotlight }),
+			[kReadRows]: rows,
+		};
 		return { ...inner, content, details };
 	}
 
@@ -2991,12 +3010,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 			// `bin:main`, `bin:imports`, `bin:main:10-40`: an executable/IDB prefix
 			// routes to a disassembler view; `:raw` keeps the byte-verbatim escape hatch.
-			// Video frame selectors (`:0`) are no line selectors, and a video is no executable.
-			if (question === undefined && !isVideoPath(literalSplit.path)) {
-				const binaryParsed = parseSel(literalSplit.sel);
-				if (!isRawSelector(binaryParsed)) {
-					const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
-					if (binaryView) return readBinary(this.session, binaryView, binaryParsed, signal);
+			// Its selector is parsed only once the file is known to be one: the end of a
+			// media time (`a.mp3:0-7`) is no line selector.
+			if (question === undefined) {
+				const binaryView = await resolveBinaryViewPath(this.session, literalSplit.path);
+				if (binaryView) {
+					const binaryParsed = parseSel(literalSplit.sel);
+					if (!isRawSelector(binaryParsed)) return readBinary(this.session, binaryView, binaryParsed, signal);
 				}
 			}
 
@@ -3110,7 +3130,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							);
 						}
 					}
-					throw new ToolError(`Path '${localReadPath}' not found`);
+					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
+					throw new ToolError(`Path '${localReadPath}' not found${hint}`);
 				}
 			} else {
 				throw error;
@@ -3316,7 +3337,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			try {
 				notebookJson = await Bun.file(absolutePath).text();
 			} catch (error) {
-				if (isEnoent(error)) throw new Error(`File not found: ${resolvedDisplayPath}`);
+				if (isEnoent(error)) {
+					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
+					throw new Error(`File not found: ${resolvedDisplayPath}${hint}`);
+				}
 				throw error;
 			}
 			const notebookText = notebookToEditableText(notebookJson, resolvedDisplayPath);
@@ -3427,14 +3451,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						: undefined;
 					const bodyText = footer ? `${renderedSummary.text}\n\n${footer}` : renderedSummary.text;
 					const modelText = prependHashlineHeader(bodyText, summaryHashContext);
-					if (summaryHashContext?.tag) {
-						getEditStore(this.session).recordSeenLinesFromBody(
-							absolutePath,
-							summaryHashContext.tag,
-							renderedSummary.text,
-						);
-					}
 					details = {
+						[kReadRows]: summaryHashContext && [
+							{ path: absolutePath, tag: summaryHashContext.tag, at: 0, body: modelText },
+						],
 						displayContent: { text: renderedSummary.displayText, startLine: 1 },
 						rowPrefixes: renderedSummary.rowPrefixes,
 						summary: {
@@ -3735,14 +3755,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							limit === undefined &&
 							!wasTruncated &&
 							prefixLines === undefined;
-						const tag = buffered
-							? getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText)
-							: isWholeFile
-								? getEditStore(this.session).recordSnapshot(
-										absolutePath,
-										normalizeToLF(`${collectedLines.join("\n")}${hasTrailingNewline ? "\n" : ""}`),
-									)
-								: getEditStore(this.session).recordSnapshotFile(absolutePath);
+						const wholeText =
+							buffered?.normalizedText ??
+							(isWholeFile
+								? normalizeToLF(`${collectedLines.join("\n")}${hasTrailingNewline ? "\n" : ""}`)
+								: undefined);
+						const tag = recordUnseenSnapshot(getEditStore(this.session), absolutePath, wholeText);
 						if (tag) {
 							hashContext = hashlineHeaderContext(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag);
 						}
@@ -3893,24 +3911,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						(details as ReadDetailsWithWindow)[kSpotlightWide] = true;
 					}
 
-					if (hashContext?.tag) {
-						recordFullySeenRows(
-							getEditStore(this.session),
-							absolutePath,
-							hashContext.tag,
-							outputText,
-							cuts.lines,
-						);
+					if (hashContext) {
+						details[kReadRows] = [
+							{ path: absolutePath, tag: hashContext.tag, at: 0, body: outputText, cutLines: cuts.lines },
+						];
 					}
-					if (rawSelector && !immutable && !firstLineExceedsLimit && collectedLines.length > 0) {
-						// A raw read emits no header, but recording the range it displayed
-						// lets a same-content hashline tag inherit its provenance.
-						const seenLines = contiguousLineNumbers(startLineDisplay, collectedLines.length);
-						if (buffered) {
-							getEditStore(this.session).recordSnapshot(absolutePath, buffered.normalizedText, seenLines);
-						} else {
-							getEditStore(this.session).recordSnapshotFile(absolutePath, seenLines);
-						}
+					if (rawSelector && !immutable && !firstLineExceedsLimit) {
+						const lines = contiguousLineNumbers(startLineDisplay, collectedLines.length);
+						noteRawRows(this.session, details, absolutePath, buffered?.normalizedText, outputText, lines);
 					}
 
 					if (capturedDisplayContent) {

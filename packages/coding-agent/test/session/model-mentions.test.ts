@@ -43,6 +43,18 @@ function model(provider: string, id: string, name: string, efforts?: readonly Ef
 	return buildModel({ ...BASE, provider, id, name, reasoning: !!efforts, thinking });
 }
 
+const aliased = buildModel({
+	...BASE,
+	provider: "e",
+	id: "s",
+	name: "Aliased",
+	reasoning: true,
+	thinking: {
+		mode: "effort",
+		efforts: [Effort.Low, Effort.High, Effort.Max],
+		effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.Max },
+	},
+});
 const models = [
 	model("a", "x", "X One"),
 	model("b", "y", "Y"),
@@ -50,6 +62,7 @@ const models = [
 	model("d", "r", "R One", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]),
 	model("d", "r:max", "R Max"),
 	model("openai", "g", "G", [Effort.Low, Effort.High]),
+	aliased,
 ];
 let auth: AuthStorage;
 let registry: ModelRegistry;
@@ -117,6 +130,14 @@ function projectMentions(registry: ModelMentionRegistry, text: string): string {
 		}),
 	);
 }
+
+test("canonicalizes an effort alias to its served max tier", () => {
+	expect(mentions.resolve("e/s:xhigh")).toMatchObject({
+		selector: "e/s:max",
+		name: "Aliased · max",
+		thinkingLevel: Effort.Max,
+	});
+});
 
 describe("model mentions", () => {
 	// Inherited parent agents stay available and reserve their pseudonyms (m1), so the new mention is m2.

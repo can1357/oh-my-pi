@@ -243,6 +243,69 @@ describe("session lease bridge", () => {
 		}
 	}, 30_000);
 
+	it("reports nonlocal sessions as unknown when enrollment stalls a probe", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-probe-stall-");
+		const localId = Bun.randomUUIDv7();
+		const remoteId = Bun.randomUUIDv7();
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`
+import { FileSessionStorage, probeSessionLeases } from ${JSON.stringify(STORAGE)};
+const [localId, remoteId, file, cwd] = process.argv.slice(-4);
+const setInterval = globalThis.setInterval;
+globalThis.setInterval = (run, ms) => (ms === 500 ? setInterval(() => {}, 60_000).unref() : setInterval(run, ms));
+const release = new FileSessionStorage().claimSession(localId, file, { draftCwd: cwd });
+if (!release) throw new Error("Expected offline draft claim");
+process.stdout.write("offline");
+const lines = console[Symbol.asyncIterator]();
+await lines.next();
+if (process.platform === "win32") await Bun.sleep(1_100);
+const report = probeSessionLeases([localId, remoteId]);
+release();
+process.stdout.write(JSON.stringify(report));
+await lines.return?.();`,
+				localId,
+				remoteId,
+				dir.join("draft.jsonl"),
+				dir.path(),
+			],
+			{ env: process.env, stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+		);
+		const output = child.stdout.getReader();
+		const decoder = new TextDecoder();
+		try {
+			expect(decoder.decode((await output.read()).value)).toBe("offline");
+			const silent = await exitingDaemon("hold");
+			const silentOutput = silent.stdout.getReader();
+			try {
+				child.stdin.write("\n");
+				child.stdin.flush();
+				expect(decoder.decode((await silentOutput.read()).value)).toBe("asked");
+				let raw = "";
+				for (;;) {
+					const chunk = await output.read();
+					if (chunk.done) break;
+					raw += decoder.decode(chunk.value, { stream: true });
+				}
+				raw += decoder.decode();
+				if (!raw) {
+					await child.exited;
+					throw new Error(`Probe child exited without output: ${await new Response(child.stderr).text()}`);
+				}
+				expect(JSON.parse(raw)).toEqual({ held: [localId], unknown: [remoteId] });
+			} finally {
+				silent.kill("SIGKILL");
+				await silent.exited;
+			}
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
+		}
+	}, 30_000);
+
 	it("gives back an enrollment released on its way before the session is claimed again", async () => {
 		await using daemon = await IsolatedDaemon.create();
 		using dir = TempDir.createSync("omp-lease-retake-");
