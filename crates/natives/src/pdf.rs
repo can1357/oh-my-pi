@@ -1,11 +1,14 @@
-//! PDF inspection and Markdown conversion backed by `pdf-inspector`; page
+//! PDF inspection and Markdown conversion backed by `stencil_pdf`; page
 //! rasterization lives in [`render`].
 
+mod markdown;
 pub mod render;
+
+use std::sync::Arc;
 
 use napi::{Result, bindgen_prelude::Uint8Array};
 use napi_derive::napi;
-use pdf_inspector::{MarkdownOptions, PdfOptions, process_pdf_mem_with_options};
+use stencil_pdf::{DocumentOptions, PdfDocument};
 
 use crate::task;
 
@@ -34,32 +37,14 @@ pub struct PdfMarkdownResult {
 /// be parsed or converted.
 #[napi(js_name = "pdfToMarkdown")]
 pub fn pdf_to_markdown(input: Uint8Array) -> task::Promise<PdfMarkdownResult> {
-	let input = input.to_vec();
-	task::blocking("pdf.to_markdown", (), move |_| convert_pdf(&input))
+	let input = Arc::from(&input[..]);
+	task::blocking("pdf.to_markdown", (), move |_| convert_pdf(input))
 }
 
-fn convert_pdf(input: &[u8]) -> Result<PdfMarkdownResult> {
-	let options = PdfOptions::new()
-		.markdown(MarkdownOptions { include_page_numbers: true, ..Default::default() });
-	let converted = process_pdf_mem_with_options(input, options)
-		.map_err(|error| napi::Error::from_reason(format!("PDF conversion failed: {error}")))?;
-	let markdown = match converted.markdown {
-		Some(markdown) => markdown,
-		None if !converted.pages_needing_ocr.is_empty() => String::new(),
-		None => {
-			return Err(napi::Error::from_reason(
-				"PDF conversion failed: converter returned no Markdown",
-			));
-		},
-	};
-
-	Ok(PdfMarkdownResult {
-		markdown,
-		title: converted.title,
-		page_count: converted.page_count,
-		pages_needing_ocr: converted.pages_needing_ocr,
-		has_encoding_issues: converted.has_encoding_issues,
-	})
+fn convert_pdf(input: Arc<[u8]>) -> Result<PdfMarkdownResult> {
+	PdfDocument::open(input, DocumentOptions::default())
+		.and_then(markdown::convert)
+		.map_err(|error| napi::Error::from_reason(format!("PDF conversion failed: {error}")))
 }
 
 #[cfg(test)]
@@ -132,7 +117,7 @@ mod tests {
 			Some("Fixture Title"),
 		);
 
-		let result = convert_pdf(&pdf).expect("fixture PDF should convert");
+		let result = convert_pdf(pdf.into()).expect("fixture PDF should convert");
 
 		assert_eq!(result.title.as_deref(), Some("Fixture Title"));
 		assert_eq!(result.page_count, 2);
@@ -147,15 +132,79 @@ mod tests {
 	fn reports_empty_pages_as_needing_ocr() {
 		let pdf = pdf_fixture(&[""], None);
 
-		let result = convert_pdf(&pdf).expect("empty-page PDF should still convert");
+		let result = convert_pdf(pdf.into()).expect("empty-page PDF should still convert");
 
 		assert_eq!(result.page_count, 1);
 		assert_eq!(result.pages_needing_ocr, vec![1]);
+		assert!(!result.has_encoding_issues);
+		assert!(result.markdown.is_empty());
+	}
+
+	#[test]
+	fn distinguishes_unmapped_text_from_blank_and_readable_pages() {
+		let pdf = pdf_fixture(
+			&[
+				"BT /F1 12 Tf (Hi) Tj ET",
+				"",
+				"BT /F1 12 Tf <01020304> Tj ET",
+				"BT /F1 12 Tf (Mostly readable\\001) Tj ET",
+			],
+			None,
+		);
+		let result = convert_pdf(pdf.into()).unwrap();
+		assert_eq!(result.pages_needing_ocr, [2, 3]);
+		assert!(result.has_encoding_issues);
+		assert!(result.markdown.contains("<!-- Page 1 -->\n\nHi"));
+		assert!(
+			result
+				.markdown
+				.contains("<!-- Page 4 -->\n\nMostly readable")
+		);
+	}
+
+	#[test]
+	fn reconstructs_reading_order_blocks_and_table_cells() {
+		let pdf = pdf_fixture(
+			&["BT /F1 12 Tf 72 670 Td (A wrapped) Tj 0 -15 Td (paragraph.) Tj 0 -30 Td (Next \
+			   paragraph.) Tj 0 -18 Td (\\225 Apples) Tj 0 -15 Td (\\225 Pears) Tj 0 -32 Td (Fruit) \
+			   Tj 160 0 Td (Price) Tj -160 -15 Td (Apple | red) Tj 160 0 Td ($1) Tj /F1 24 Tf -160 \
+			   175 Td (Shopping) Tj ET"],
+			None,
+		);
+		let result = convert_pdf(pdf.into()).unwrap();
+		assert!(result.pages_needing_ocr.is_empty());
+		assert_eq!(
+			result.markdown,
+			"<!-- Page 1 -->\n\n# Shopping\n\nA wrapped paragraph.\n\nNext paragraph.\n\n- Apples\n- \
+			 Pears\n\n| Fruit | Price |\n| --- | --- |\n| Apple \\| red | $1 |"
+		);
+	}
+
+	#[test]
+	fn reads_parallel_text_columns_top_to_bottom() {
+		let pdf = pdf_fixture(
+			&["BT /F1 12 Tf 72 710 Td (Left column) Tj 0 -16 Td (continues here.) Tj 270 16 Td \
+			   (Right column) Tj 0 -16 Td (comes last.) Tj ET"],
+			None,
+		);
+		let result = convert_pdf(pdf.into()).unwrap();
+		assert!(
+			result
+				.markdown
+				.contains("Left column continues here.\n\nRight column comes last.")
+		);
+	}
+
+	#[test]
+	fn rejects_catalog_without_pages() {
+		let pdf = pdf_fixture(&[], None);
+		let error = convert_pdf(pdf.into()).err().expect("missing pages");
+		assert!(error.reason.starts_with("PDF conversion failed:"));
 	}
 
 	#[test]
 	fn prefixes_malformed_pdf_errors() {
-		let error = convert_pdf(b"not a PDF")
+		let error = convert_pdf(Arc::from(b"not a PDF".as_slice()))
 			.err()
 			.expect("malformed input should fail");
 

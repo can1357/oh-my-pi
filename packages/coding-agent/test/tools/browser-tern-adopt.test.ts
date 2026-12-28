@@ -26,6 +26,8 @@ interface WindowOptions {
 	shown: boolean;
 	release?: FakeAnswer;
 	closed?: Set<number>;
+	/** Whether a `goto` commits its page; none ever finishes loading. */
+	arrives?: boolean;
 }
 
 let daemon: FakeDaemon | undefined;
@@ -45,6 +47,7 @@ afterEach(async () => {
 async function startWindow(opts: WindowOptions): Promise<FakeDaemon> {
 	let seq = 0;
 	let pip = false;
+	let going: string | undefined;
 	daemon = await startFakeDaemon((op): FakeAnswer => {
 		if (typeof op.block === "number" && opts.closed?.has(op.block)) {
 			return { error: { kind: "not_found", message: `no browser block ${op.block} in this window` } };
@@ -58,14 +61,23 @@ async function startWindow(opts: WindowOptions): Promise<FakeDaemon> {
 			case "open":
 				pip = true;
 				return { ok: { block: 9, url: "about:blank" } };
+			case "goto":
+				going = String(op.url);
+				return { ok: {} };
 			case "events": {
+				if (going !== undefined) {
+					const committed = opts.arrives ? [{ seq: ++seq + 40, type: "committed", url: going }] : [];
+					opts.arrives = false;
+					return { ok: { events: committed, next: seq + 40, dropped: 0 } };
+				}
 				// A PiP's initial about:blank load; an adopted block's old events are skipped by `next`.
 				const events = op.after === 0 && op.block === 9 ? [{ seq: ++seq, type: "loaded", url: "about:blank" }] : [];
 				return { ok: { events, next: seq + (op.block === 9 ? 0 : 40), dropped: 0 } };
 			}
 			case "state": {
 				const { url = "about:blank", title = "" } = BLOCKS.find(entry => entry.block === op.block) ?? {};
-				return { ok: { url, title, loading: false, shown: opts.shown, width: 800, height: 600 } };
+				const loading = going !== undefined;
+				return { ok: { url: going ?? url, title, loading, shown: opts.shown, width: 800, height: 600 } };
 			}
 			case "eval":
 				// The kit's `frames`: no child frames.
@@ -186,6 +198,37 @@ describe("Tern block adoption", () => {
 			'6 "Docs B" https://docs.example/b (picture-in-picture over block 3, on screen',
 		);
 		expect(fake.requests.map(request => String(request.op.op))).toEqual(["blocks"]);
+	});
+});
+
+describe("Tern open of a page that never finishes loading", () => {
+	const url = "https://slow.example/page?sig=marker";
+
+	it.each([
+		["a new PiP", undefined, "close"],
+		["an adopted block", "docs", "release"],
+	])("keeps the tab of %s once the page arrived, and only then", async (_case, target, undo) => {
+		for (const arrives of [true, false]) {
+			const { fake, browser } = await ternBrowser({ shown: true, arrives });
+			opened.push("slow");
+			const failure = await acquireTab("slow", browser, { url, target, timeoutMs: 1_000 }).catch(String);
+			expect(getTabsMapForTest().has("slow")).toBe(arrives);
+			expect(fake.requests.some(request => request.op.op === undo)).toBe(!arrives);
+			if (arrives) {
+				expect(failure).toContain('https://slow.example/page arrived, but the wait for "load" did not finish');
+				expect(failure).toContain('reach it with browser.tab("slow")');
+				expect(failure).not.toContain("marker");
+			}
+			await releaseTab("slow", { kill: false });
+			await fake.close();
+		}
+	});
+
+	it("opens a PiP at about:blank without a goto, which a Tern web view would never load", async () => {
+		const { fake, browser } = await ternBrowser({ shown: true });
+		opened.push("blank");
+		await acquireTab("blank", browser, { url: "about:blank", timeoutMs: 1_000 });
+		expect(fake.requests.map(request => request.op.op)).not.toContain("goto");
 	});
 });
 
