@@ -43,7 +43,12 @@ function BodyPlate(props: ParentProps) {
    let plate: HTMLDivElement | undefined;
    createTileFit(() => plate, 12);
    return (
-      <div ref={plate} class="dx-sheet">
+      <div
+         ref={element => {
+            plate = element;
+         }}
+         class="dx-sheet"
+      >
          <div class="dx-sheet-content">{props.children}</div>
       </div>
    );

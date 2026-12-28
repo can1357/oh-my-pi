@@ -57,7 +57,12 @@ export function DocsIndex(props: DocsIndexProps) {
                onClick={() => setOpen(allOpen() ? new Set<DocsSection>() : new Set(SECTIONS))}
             />
          </header>
-         <div ref={list} class="dx-index-list">
+         <div
+            ref={element => {
+               list = element;
+            }}
+            class="dx-index-list"
+         >
             <For each={SECTIONS}>
                {section => {
                   const panel = `dx-index-${section.numeral}`;
