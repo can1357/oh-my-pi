@@ -113,30 +113,29 @@ pub trait ChangeSink: Send + Sync {
 ///
 /// Check before inspecting a path someone else is about to open: on Windows
 /// even a metadata query opens the object, which can take a pipe's only
-/// instance. Always false on Unix, where a metadata query opens nothing.
-pub const fn is_windows_device(path: &Path) -> bool {
-	#[cfg(windows)]
-	{
-		use std::path::{Component, Prefix};
-		let Some(Component::Prefix(prefix)) = path.components().next() else {
-			return false;
-		};
-		match prefix.kind() {
-			// `\\.\C:\file` is an ordinary file.
-			Prefix::DeviceNS(name) => {
-				!matches!(name.as_encoded_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
-			},
-			Prefix::Verbatim(name) | Prefix::UNC(_, name) | Prefix::VerbatimUNC(_, name) => {
-				name.eq_ignore_ascii_case("pipe")
-			},
-			Prefix::VerbatimDisk(_) | Prefix::Disk(_) => false,
-		}
+/// instance.
+#[cfg(windows)]
+pub fn is_windows_device(path: &Path) -> bool {
+	use std::path::{Component, Prefix};
+	let Some(Component::Prefix(prefix)) = path.components().next() else {
+		return false;
+	};
+	match prefix.kind() {
+		// `\\.\C:\file` is an ordinary file.
+		Prefix::DeviceNS(name) => {
+			!matches!(name.as_encoded_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
+		},
+		Prefix::Verbatim(name) | Prefix::UNC(_, name) | Prefix::VerbatimUNC(_, name) => {
+			name.eq_ignore_ascii_case("pipe")
+		},
+		Prefix::VerbatimDisk(_) | Prefix::Disk(_) => false,
 	}
-	#[cfg(not(windows))]
-	{
-		let _ = path;
-		false
-	}
+}
+
+/// Always false on platforms without Windows device paths.
+#[cfg(not(windows))]
+pub const fn is_windows_device(_path: &Path) -> bool {
+	false
 }
 
 /// The real path of an existing host entry, without a Windows drive's

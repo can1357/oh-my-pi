@@ -1585,8 +1585,7 @@ fn touch_changes_rejects_malformed_batches_before_attribution() {
 	]);
 }
 
-/// Any probe of a single-instance pipe connects to it, so the program that
-/// reported the touch would then fail to open it with `ERROR_PIPE_BUSY`.
+/// A metadata probe can take the pipe's only instance before the client.
 #[cfg(windows)]
 #[tokio::test]
 async fn touches_leave_a_single_instance_pipe_for_its_client() {
@@ -1602,14 +1601,17 @@ async fn touches_leave_a_single_instance_pipe_for_its_client() {
 		.into_iter()
 		.enumerate()
 	{
-		let name = format!("{prefix}omp-vfs-touch-{}-{i}", std::process::id());
+		let leaf = format!("omp-vfs-touch-{}-{i}", std::process::id());
+		let name = format!(r"\\.\pipe\{leaf}");
 		let _server = ServerOptions::new()
 			.first_pipe_instance(true)
 			.max_instances(1)
 			.create(&name)
 			.unwrap();
-		assert_eq!(report_filtered_touch(id, Path::new(&name)), TouchDisposition::Handled);
-		assert!(report_touch(id, Path::new(&name)));
+		let reported = format!("{prefix}{leaf}");
+		let reported = Path::new(&reported);
+		assert_eq!(report_filtered_touch(id, reported), TouchDisposition::Handled);
+		assert!(report_touch(id, reported));
 		std::fs::OpenOptions::new()
 			.write(true)
 			.open(&name)
