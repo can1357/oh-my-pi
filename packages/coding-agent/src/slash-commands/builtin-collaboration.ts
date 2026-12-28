@@ -546,7 +546,7 @@ export const BUILTIN_COLLABORATION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpe
 			const arg = command.args.trim().toLowerCase();
 			if (arg && arg !== "link" && arg !== "url") {
 				ctx.showStatus(
-					`Usage: /open [link]  (pick a specific link: /copy, ${formatKeyHint("right")} blocks, ${formatKeyHint("o")})`,
+					`Usage: /open [link]  (pick a specific link: /copy, ${formatKeyHint("tab")} blocks, ${formatKeyHint("o")})`,
 				);
 				return;
 			}
