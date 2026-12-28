@@ -10,6 +10,8 @@
  * imports run, so it restores the user's real working directory in time for
  * import-time snapshots (e.g. `getProjectDir()` in `@oh-my-pi/pi-utils/dirs`).
  */
+import { captureDevLauncher } from "@oh-my-pi/pi-coding-agent/subprocess/dev-launcher";
+
 const launchCwd = process.env.OMP_LAUNCH_CWD;
 if (launchCwd) {
 	delete process.env.OMP_LAUNCH_CWD;
@@ -17,3 +19,5 @@ if (launchCwd) {
 		process.chdir(launchCwd);
 	} catch {}
 }
+
+captureDevLauncher();
