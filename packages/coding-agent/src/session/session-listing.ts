@@ -25,20 +25,21 @@ import {
 	parseSessionOrigin,
 	type SessionEntry,
 	type SessionForkTrigger,
+	type SessionHeader,
 	type SessionOrigin,
 	resolveSessionLeafId,
 } from "./session-entries";
-import { visitEntriesFromFile } from "./session-loader";
+import { adoptedSessionHeader, visitEntriesFromFile } from "./session-loader";
 import { computeDefaultSessionDirAsync } from "./session-paths";
 import {
 	FileSessionStorage,
+	MemorySessionStorage,
 	isSessionLeaseHeld,
 	type SessionStorage,
 	type SessionStorageStat,
 } from "./session-storage";
 import { listSessionTitles, lookupSessionTitle, recordSessionTitle, recordSessionTitles } from "./session-index";
 import { overlapsWindow, type TimeWindow } from "./time-window";
-import { fillIndexedSessionCwds } from "./transcript-index";
 
 /**
  * Coarse lifecycle status of a session, derived from its last persisted message.
@@ -139,6 +140,8 @@ interface SessionScanCacheEntry {
 	mtimeMs: number;
 	size: number;
 	info: SessionInfo | undefined;
+	/** What {@link adoptedListHeader} found, in the entries it caches. */
+	header?: SessionListHeader;
 }
 
 type SessionScanCache = LRUCache<string, SessionScanCacheEntry>;
@@ -146,7 +149,7 @@ type SessionScanCache = LRUCache<string, SessionScanCacheEntry>;
 function createSessionScanCache(): SessionScanCache {
 	return new LRUCache({
 		maxSize: SESSION_SCAN_CACHE_BYTES,
-		sizeCalculation: ({ info }, key) => {
+		sizeCalculation: ({ info, header }, key) => {
 			let chars = key.length;
 			if (info) {
 				chars += info.path.length + info.id.length + info.cwd.length + (info.title?.length ?? 0);
@@ -154,6 +157,7 @@ function createSessionScanCache(): SessionScanCache {
 				chars += info.firstMessage.length + (info.lastPrompt?.length ?? 0) + (info.lastReply?.length ?? 0);
 				if (info.allMessagesText !== info.firstMessage) chars += info.allMessagesText.length;
 			}
+			if (header) chars += header.id.length + (header.cwd?.length ?? 0) + (header.title?.length ?? 0);
 			// Approximate object, map, date and string overhead plus UTF-16 payloads.
 			return 512 + 2 * chars;
 		},
@@ -533,6 +537,8 @@ interface SessionListHeader {
 	id: string;
 	cwd?: string;
 	title?: string;
+	/** Only load-adopted slots suppress the recap fallback; other backends keep their existing defaults. */
+	hasTitleSlot?: boolean;
 	origin?: SessionOrigin;
 	parentSession?: string;
 	forkTrigger?: SessionForkTrigger;
@@ -547,8 +553,9 @@ function normalizeTitleOverride(title: string | undefined): string | null | unde
 }
 
 function sessionListHeaderFromRecord(
-	record: Record<string, unknown> | undefined,
+	record: Record<string, unknown> | SessionHeader | undefined,
 	titleOverride?: string | null,
+	hasTitleSlot?: boolean,
 ): SessionListHeader | undefined {
 	if (record?.type !== "session" || typeof record.id !== "string") return undefined;
 	return {
@@ -560,6 +567,7 @@ function sessionListHeaderFromRecord(
 			titleOverride === null
 				? undefined
 				: (titleOverride ?? (typeof record.title === "string" ? record.title : undefined)),
+		hasTitleSlot,
 		parentSession: typeof record.parentSession === "string" ? record.parentSession : undefined,
 		forkTrigger: parseSessionForkTrigger(record.forkTrigger),
 		branchOf: typeof record.branchOf === "string" ? record.branchOf : undefined,
@@ -612,6 +620,41 @@ function parseSessionListHeader(
 	return undefined;
 }
 
+/** A file/memory listing uses the same first record and physical title slot as normal loading. */
+async function listedHeader(
+	file: string,
+	storage: SessionStorage,
+	size: number,
+	head: string,
+): Promise<SessionListHeader | undefined> {
+	const { header, titleSlot } = await adoptedSessionHeader(file, storage, size, head, SESSION_LIST_PREFIX_BYTES);
+	const title = typeof header?.title === "string" ? normalizeTitleOverride(header.title) : undefined;
+	return sessionListHeaderFromRecord(header, title ?? null, titleSlot !== undefined);
+}
+
+/**
+ * Validate an indexed candidate without reading its tail or any other transcript. Cached under its stat identity,
+ * rejections too: a header that the prefix cannot settle costs a read of the whole file.
+ */
+async function adoptedListHeader(
+	file: string,
+	storage: SessionStorage,
+	stat: SessionStorageStat,
+): Promise<SessionListHeader | undefined> {
+	const cache = getSessionScanCache(storage);
+	const cacheKey = `a\0${file}`;
+	const cached = validScanEntry(cache, cacheKey, stat);
+	if (cached) return cached.header;
+	try {
+		const [head] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
+		const header = await listedHeader(file, storage, stat.size, head);
+		cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined, header });
+		return header;
+	} catch {
+		return undefined;
+	}
+}
+
 function getSessionListWorkerCount(fileCount: number): number {
 	if (fileCount <= SESSION_LIST_PARALLEL_THRESHOLD) return 1;
 	return Math.min(
@@ -621,9 +664,16 @@ function getSessionListWorkerCount(fileCount: number): number {
 	);
 }
 
-/** Header `origin` of a session file from its 4 KB prefix alone; undefined when it has none or cannot be read. */
-async function readSessionOrigin(file: string, storage: SessionStorage): Promise<SessionOrigin | undefined> {
+/** Header origin, using the load-adopted header on file/memory storage. */
+async function readSessionOrigin(
+	file: string,
+	storage: SessionStorage,
+	stat: SessionStorageStat,
+): Promise<SessionOrigin | undefined> {
 	try {
+		if (storage instanceof FileSessionStorage || storage instanceof MemorySessionStorage) {
+			return (await adoptedListHeader(file, storage, stat))?.origin;
+		}
 		const [content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
 		return parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content))?.origin;
 	} catch {
@@ -658,20 +708,24 @@ async function scanSessionFile(
 		return cached.info ? { ...cached.info } : undefined;
 	}
 	try {
+		const adopted = storage instanceof FileSessionStorage || storage instanceof MemorySessionStorage;
 		const [content, suffix] = await storage.readTextSlices(
 			file,
 			SESSION_LIST_PREFIX_BYTES,
 			withStatus ? SESSION_LIST_SUFFIX_BYTES : 0,
 		);
 		const { size, mtime } = stat;
-		const entries = parseJsonlLenient<Record<string, unknown>>(content);
-		const header = parseSessionListHeader(content, entries);
+		let entries = adopted ? undefined : parseJsonlLenient<Record<string, unknown>>(content);
+		const header = entries
+			? parseSessionListHeader(content, entries)
+			: await listedHeader(file, storage, size, content);
 		if (!header) {
 			// Cache the negative result too: an unparseable file stays unparseable
 			// until its stat identity changes.
 			cache.set(cacheKey, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
 			return undefined;
 		}
+		entries ??= parseJsonlLenient<Record<string, unknown>>(content);
 
 		let parsedMessageCount = 0;
 		let assistantTurns = 0;
@@ -778,7 +832,7 @@ async function scanSessionFile(
 			id: header.id,
 			cwd: header.cwd ?? "",
 			origin: header.origin,
-			title: header.title ?? shortSummary,
+			title: header.hasTitleSlot ? header.title : (header.title ?? shortSummary),
 			parentSessionPath: header.parentSession,
 			forkTrigger: header.forkTrigger,
 			branchOf: header.branchOf,
@@ -1020,8 +1074,8 @@ export interface PickerListing extends SessionListing<SessionInfo> {
 
 /**
  * Resume-picker listing of `sessionDir` plus `siblingDirs` (the folder's
- * session directories in other worktrees). `sessions` holds validated cached
- * rows plus rows from history.db's title index. When neither yields a row,
+ * session directories in other worktrees). `sessions` holds stat-validated cached
+ * rows plus header-validated candidates from history.db's title index. When neither yields a row,
  * scan newest files only until there is something to show. `complete` settles
  * with every eligible session, newest first, unpinned empties dropped.
  */
@@ -1040,7 +1094,7 @@ export async function listSessionsForPicker(
 	return pickerListing(files, storage, pinnedIds);
 }
 
-/** Warm session mentions from indexed titles without recovering backups or opening transcripts. */
+/** Warm session mentions from indexed candidates after validating their current headers. */
 export async function listIndexedSessions(sessionDir: string): Promise<SessionInfo[]> {
 	const titles = listSessionTitles();
 	if (titles.size === 0) return [];
@@ -1048,7 +1102,8 @@ export async function listIndexedSessions(sessionDir: string): Promise<SessionIn
 		new Bun.Glob("*.jsonl").scan({ cwd: sessionDir, absolute: true, followSymlinks: true }),
 	);
 	const titled = files.filter(file => titles.has(sessionIdFromSessionPath(file) ?? ""));
-	return indexedSessions(await statNewestFirst(titled), titles).sort(compareNewestFirst);
+	const sessions = await indexedSessions(await statNewestFirst(titled), titles, new FileSessionStorage());
+	return sessions.filter(session => !isForeignSession(session) && !isEmptySession(session)).sort(compareNewestFirst);
 }
 
 /** {@link listSessionsForPicker} across every project directory under `sessionsRoot`. */
@@ -1127,12 +1182,9 @@ async function pickerListing(
 			if (row && visibleInPicker(row, pinnedIds)) visible.push(row);
 		}
 	};
-	let indexed = indexedSessions(missing, titles);
+	let indexed = (await indexedSessions(missing, titles, storage)).filter(row => visibleInPicker(row, pinnedIds));
 	if (dedupeAliases) {
-		fillIndexedSessionCwds(indexed);
-		// All projects needs a real grouping key. For files the index hasn't reached,
-		// publish their rows as soon as their headers have been read instead of guessing
-		// where the hyphens in e.g. `--work-design-system--` used to be slashes.
+		// All projects needs a real grouping key from the adopted header.
 		indexed = indexed.filter(row => row.cwd);
 	}
 	let start = 0;
@@ -1149,35 +1201,28 @@ async function pickerListing(
 }
 
 /**
- * Preliminary picker rows for the `files` whose session id has an indexed
- * title, from the file name, `stat`, and the title alone. What only a content
- * read yields stays neutral: no `cwd`, first message, or status. A titled
- * session is never {@link isEmptySession} and each id gets one row, so the
- * rows are a subset of the full scan's.
+ * Preliminary picker rows for indexed candidates, scanned with the same windows and cache as the full listing.
+ * The index selects candidates, never an identity or a display title. Reusing these scans in the completion pass
+ * avoids a second read of ordinary headers and keeps prompt, status and empty-session filtering consistent.
  */
-function indexedSessions(files: readonly StatedSessionFile[], titles: ReadonlyMap<string, string>): SessionInfo[] {
-	const sessions: SessionInfo[] = [];
-	if (!titles.size) return sessions;
-	const seen = new Set<string>();
-	for (const { file, stat } of files) {
+async function indexedSessions(
+	files: readonly StatedSessionFile[],
+	titles: ReadonlyMap<string, string>,
+	storage: SessionStorage,
+): Promise<SessionInfo[]> {
+	if (!titles.size) return [];
+	const candidates = files.filter(({ file }) => {
 		const id = sessionIdFromSessionPath(file);
-		if (!id || seen.has(id)) continue;
-		const title = sanitizeSessionName(titles.get(id));
-		if (!title) continue;
-		seen.add(id);
-		sessions.push({
-			path: file,
-			id,
-			cwd: "",
-			title,
-			created: sessionCreatedFromSessionPath(file) ?? stat.mtime,
-			modified: stat.mtime,
-			messageCount: 0,
-			size: stat.size,
-			firstMessage: "",
-			allMessagesText: "",
-		});
-	}
+		return id !== undefined && titles.has(id);
+	});
+	const rows = await mapSessionFiles(candidates, ({ file, stat }) => scanSessionFile(file, storage, true, stat));
+	const seen = new Set<string>();
+	const sessions = rows.filter((row): row is SessionInfo => {
+		if (!row || seen.has(row.id)) return false;
+		seen.add(row.id);
+		return true;
+	});
+	indexScannedTitles(sessions, titles);
 	return sessions;
 }
 
@@ -1188,10 +1233,11 @@ function indexedSessions(files: readonly StatedSessionFile[], titles: ReadonlyMa
 function indexScannedTitles(sessions: readonly SessionInfo[], indexed: ReadonlyMap<string, string>): void {
 	const changed = new Map<string, string>();
 	for (const session of sessions) {
-		// Indexed titles become picker rows without a header read.
+		// Foreign sessions belong to their originating client, not the terminal picker.
 		if (isForeignSession(session)) continue;
 		const title = sanitizeSessionName(session.title);
-		if (title && indexed.get(session.id) !== title) changed.set(session.id, title);
+		if (!title && !indexed.has(session.id)) continue;
+		if (indexed.get(session.id) !== (title ?? "")) changed.set(session.id, title ?? "");
 	}
 	recordSessionTitles(changed);
 }
@@ -1703,14 +1749,6 @@ function activityReader(storage: SessionStorage): (copy: SessionInfo) => Promise
 	};
 }
 
-/** Creation time encoded in a `<file-safe-timestamp>_<id>.jsonl` filename (`2026-01-02T03-04-05-678Z_…`), if present. */
-function sessionCreatedFromSessionPath(file: string): Date | undefined {
-	const match = /^(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})-(\d{3})Z_/.exec(path.basename(file));
-	if (!match) return undefined;
-	const created = new Date(`${match[1]}:${match[2]}:${match[3]}.${match[4]}Z`);
-	return Number.isNaN(created.getTime()) ? undefined : created;
-}
-
 /** Session id embedded in a `<file-safe-timestamp>_<id>.jsonl` filename, if present. */
 function sessionIdFromSessionPath(file: string): string | undefined {
 	const base = path.basename(file);
@@ -1931,8 +1969,9 @@ export async function listRecentSessions(query: RecentSessionsQuery): Promise<Se
 		// Newest mtime first: every later file went quiet before the window opened.
 		const since = query.window?.since;
 		if (sessions.length >= query.limit || (since !== undefined && stat.mtimeMs < since)) break;
-		// Another client's sessions are usually a few among many: rule them out on the prefix alone.
-		if (query.origin !== undefined && (await readSessionOrigin(file, storage)) !== query.origin) continue;
+		// Another client's sessions are usually a few among many: rule them out by the origin of the header a load
+		// adopts. That reads the 4 KiB prefix, and reads further through the loader only when the prefix cannot settle it.
+		if (query.origin !== undefined && (await readSessionOrigin(file, storage, stat)) !== query.origin) continue;
 		const info = await scanSessionFile(file, storage, true, stat);
 		if (info && !isEmptySession(info) && sessionInWindow(info, query.window)) sessions.push(info);
 	}
@@ -2091,12 +2130,11 @@ export async function resolveExplicitSessionId(
 /**
  * Get recent sessions for display in the welcome screen.
  *
- * Deliberately avoids {@link scanSessionDir}'s full-directory content scan
- * (multi-hundred-ms with thousands of sessions): lists files, sorts by mtime,
- * and resolves names for the newest `limit` files from the history.db title
- * index. Files without an indexed title (legacy sessions, branch/fork copies)
- * fall back to a per-file header scan whose title — when present — is
- * backfilled into the index so the next launch skips the read.
+ * Lists files and sorts by mtime, without a full-directory content scan. An indexed candidate
+ * gets one 4 KiB header read on ordinary files: only a header normal loading adopts can
+ * supply the row and its current title. Incomplete headers use the loader to read further.
+ * Unindexed files and cleared titles take the existing scan for first-prompt fallback and
+ * empty-session filtering. Current titles backfill or refresh history.db.
  */
 export async function getRecentSessions(
 	sessionDir: string,
@@ -2112,8 +2150,15 @@ export async function getRecentSessions(
 		const id = useIndex ? sessionIdFromSessionPath(file) : undefined;
 		const indexed = id ? lookupSessionTitle(id) : undefined;
 		if (indexed) {
-			recent.push({ path: file, name: indexed, timeAgo: formatTimeAgo(stat.mtime) });
-			continue;
+			const header = await adoptedListHeader(file, storage, stat);
+			if (!header || header.origin) continue;
+			const current = sanitizeSessionName(header.title);
+			const known = header.id === id ? indexed : lookupSessionTitle(header.id);
+			if (known !== (current ?? "")) recordSessionTitle(header.id, current ?? "");
+			if (current) {
+				recent.push({ path: file, name: current, timeAgo: formatTimeAgo(stat.mtime) });
+				continue;
+			}
 		}
 		const info = await scanSessionFile(file, storage, true, stat);
 		if (!info || isForeignSession(info) || isEmptySession(info)) continue;

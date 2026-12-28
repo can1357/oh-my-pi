@@ -439,26 +439,6 @@ GROUP BY session_id`)
 	}
 }
 
-/** Fill preliminary picker rows from indexed transcript headers, without decoding lossy bucket names. */
-export function fillIndexedSessionCwds(rows: readonly { path: string; id: string; cwd: string }[]): void {
-	if (!rows.length || !fs.existsSync(getTranscriptIndexDbPath())) return;
-	const db = openTranscriptIndex();
-	if (!db) return;
-	try {
-		const byPath = new Map(rows.map(row => [row.path, row]));
-		const paths = JSON.stringify(Array.from(byPath.keys()));
-		const statement = db.query<{ path: string; session_id: string; cwd: string }, [string]>(
-			"SELECT path, session_id, cwd FROM files WHERE path IN (SELECT value FROM json_each(?1)) AND typeof(cwd) = 'text'",
-		);
-		for (const match of statement.iterate(paths)) {
-			const row = byPath.get(match.path);
-			if (row?.id === match.session_id) row.cwd = match.cwd;
-		}
-	} catch (error) {
-		logger.debug("Indexed session folder lookup failed", { error: String(error) });
-	}
-}
-
 /**
  * Message records of every role in each of `files` the index holds through its
  * current `size`, by path; a file the index lags behind is missing. Empty when

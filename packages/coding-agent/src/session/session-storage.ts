@@ -24,6 +24,7 @@ import { purgeDeletedSessionRows } from "./session-db-purge";
 /** Shared base flags for the held transcript descriptor; callers add `O_APPEND` or `O_TRUNC`. */
 const SESSION_WRITE_FLAGS = fs.constants.O_WRONLY | fs.constants.O_CREAT;
 const utf8Decoder = new TextDecoder("utf-8");
+const utf8DecoderWithBom = new TextDecoder("utf-8", { ignoreBOM: true });
 
 /**
  * Basename of a rewrite staged by {@link sessionStagingPath}; group 1 is the
@@ -221,7 +222,11 @@ export interface SessionStorage {
 	 * them, and reports the conflict instead on backends without it.
 	 */
 	readTextSync?(path: string): string;
-	/** Read the requested UTF-8 byte windows from the head and tail of the file. */
+	/**
+	 * Read the requested UTF-8 byte windows from the head and tail of the file.
+	 * File and memory heads use their whole-read decoding: file text removes
+	 * one leading BOM, while memory text keeps it. Tail decoding is unchanged.
+	 */
 	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
 	/**
 	 * Feed each line of the file to `visit`, in order, until it returns true or
@@ -1387,12 +1392,18 @@ function joinChunkRange(chunks: readonly string[], start: number, end: number): 
 	return content;
 }
 
-function decodeChunkByteRange(chunk: string, startByte: number, endByte: number, chunkSize: number): string {
+function decodeChunkByteRange(
+	chunk: string,
+	startByte: number,
+	endByte: number,
+	chunkSize: number,
+	preserveBom = false,
+): string {
 	if (startByte >= endByte) return "";
 	if (startByte === 0 && endByte === chunkSize) return chunk;
 	if (chunk.length === chunkSize) return chunk.slice(startByte, endByte);
 	const bytes = Buffer.from(chunk, "utf-8");
-	return utf8Decoder.decode(bytes.subarray(startByte, endByte));
+	return (preserveBom ? utf8DecoderWithBom : utf8Decoder).decode(bytes.subarray(startByte, endByte));
 }
 
 function materializeMemoryEntry(entry: MemoryFileEntry): string {
@@ -1417,7 +1428,8 @@ function sliceChunksHead(entry: MemoryFileEntry, maxBytes: number): string {
 	if (chunkEnd === limit) return joinChunkRange(entry.chunks, 0, boundaryIndex + 1);
 
 	const chunk = entry.chunks[boundaryIndex];
-	const chunkPrefix = decodeChunkByteRange(chunk, 0, limit - chunkStart, chunkEnd - chunkStart);
+	// A head is stored memory text, including a U+FEFF at the start of a cut chunk.
+	const chunkPrefix = decodeChunkByteRange(chunk, 0, limit - chunkStart, chunkEnd - chunkStart, true);
 	return joinChunkRange(entry.chunks, 0, boundaryIndex) + chunkPrefix;
 }
 

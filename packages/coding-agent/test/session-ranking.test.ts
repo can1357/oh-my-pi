@@ -33,7 +33,7 @@ describe("slotted session headers", () => {
 		storage.writeTextSync(
 			"/sessions/project/slotted.jsonl",
 			jsonl(
-				{ type: "title", v: 1, title: "Slot Title", updatedAt },
+				{ type: "title", v: 1, title: "Slot Title", updatedAt, pad: "" },
 				{ type: "session", id: "header-id", cwd: "/repo", title: "Stale Header Title", timestamp: updatedAt },
 				{ type: "message", message: { role: "user", content: "first prompt" } },
 			),
