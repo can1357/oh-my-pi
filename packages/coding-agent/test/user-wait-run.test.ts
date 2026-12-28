@@ -17,6 +17,7 @@ import { setCfgApprovalHost } from "@oh-my-pi/pi-coding-agent/internal-urls/cfg-
 import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
+import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/mcp-command-controller";
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -1383,10 +1384,15 @@ describe("an MCP server's sign-in while a run is open", () => {
 	/** Runs `step` during a run's model call and tells whether the run still waits for the user after it. */
 	async function duringRun(step: () => Promise<unknown>): Promise<boolean> {
 		let after = true;
+		// The session takes an error of the model call for its own: a failed check in `step` is thrown here instead.
+		let failure: unknown = new Error("the step did not run");
 		mock = createMockModel({
 			responses: [
 				async () => {
-					await step();
+					failure = await step().then(
+						() => undefined,
+						error => error,
+					);
 					after = waiting();
 					return DONE;
 				},
@@ -1394,6 +1400,7 @@ describe("an MCP server's sign-in while a run is open", () => {
 		});
 		await h.session.prompt("go");
 		await h.session.waitForIdle();
+		if (failure) throw failure;
 		return after;
 	}
 
@@ -1462,8 +1469,14 @@ describe("an MCP server's sign-in while a run is open", () => {
 			await expect(calling).rejects.toThrow();
 		});
 		const waits = await duringRun(async () => {
-			discovery.resolve();
-			await waitFor(() => shown.length > 0, "the sign-in was never shown");
+			const display = recordDisplayReleases(h.session);
+			try {
+				discovery.resolve();
+				await waitFor(() => shown.length > 0, "the sign-in was never shown");
+				expect(display.releases).toEqual([]);
+			} finally {
+				display.unregister();
+			}
 		});
 		expect(shown).toEqual([false]);
 		expect(waits).toBe(false);
@@ -1499,12 +1512,13 @@ describe("an MCP server's sign-in while a run is open", () => {
 		async function subagent(id: string): Promise<AgentSession> {
 			const tools = createMCPProxyTools(manager, id);
 			const { session } = await kit.create({
+				agentId: id,
+				taskDepth: 1,
 				settings: Settings.isolated({ "tools.approvalMode": "yolo", "compaction.enabled": false }),
 				customTools: tools,
 				toolNames: tools.map(tool => tool.name),
 			});
 			session.agent.streamFn = createMockModel({ responses: [call(tools[0]!.name, {}), DONE] }).stream;
-			AgentRegistry.global().register({ id, displayName: id, kind: "sub", session, status: "running" });
 			return session;
 		}
 		const waits = (session: AgentSession) => session.userWaits?.since !== undefined;
@@ -1550,6 +1564,44 @@ describe("an MCP server's sign-in while a run is open", () => {
 			expect([waits(first), waits(second)]).toEqual([false, false]);
 		});
 
+		it("does not block a subagent whose call joins the reconnect once the sign-in is finished", async () => {
+			await connect(true);
+			const [first, second] = [await subagent("W1"), await subagent("W2")];
+			answerSignIn(finish);
+			// The reconnect goes on after its sign-in for as long as the handler's answer is held back.
+			const signedIn = Promise.withResolvers<void>();
+			const goOn = Promise.withResolvers<void>();
+			const signIn = MCPCommandController.prototype.handleMCPAuthChallenge;
+			vi.spyOn(MCPCommandController.prototype, "handleMCPAuthChallenge").mockImplementation(async function (
+				this: MCPCommandController,
+				...args
+			) {
+				const config = await signIn.apply(this, args);
+				signedIn.resolve();
+				await goOn.promise;
+				return config;
+			});
+			const { awaits } = AgentRegistry.global();
+			const blocked = new Set<string>();
+			const stop = awaits.onChange(() => {
+				for (const id of ["W1", "W2"]) if (awaits.blocksOn(id, USER_AWAIT_ID, Date.now())) blocked.add(id);
+			});
+			const reconnects = vi.spyOn(manager, "reconnectServer");
+			try {
+				const signingIn = first.prompt("go");
+				await signedIn.promise;
+				expect(waits(first)).toBe(false);
+				const joining = second.prompt("go");
+				await waitFor(() => reconnects.mock.calls.length === 2, "the second call never joined the reconnect");
+				goOn.resolve();
+				await Promise.all([signingIn, joining]);
+			} finally {
+				goOn.resolve();
+				stop();
+			}
+			expect([...blocked]).toEqual(["W1"]);
+		});
+
 		it.each([
 			["finishes it", (redirect: URL) => finish(redirect)],
 			[
@@ -1585,6 +1637,84 @@ describe("an MCP server's sign-in while a run is open", () => {
 			expect(display.releases).toHaveLength(2);
 			expect(display.held()).toBe(false);
 			if (child.isDisposed) await finish(page!);
+		});
+
+		/** Starts `child`'s call and interrupts it before its sign-in is shown; the returned function lets that show. */
+		async function interruptBeforeShown(child: AgentSession): Promise<() => void> {
+			const discovery = Promise.withResolvers<void>();
+			held = discovery.promise;
+			const run = child.prompt("go");
+			await waitFor(() => probed.length > 0, "the sign-in never began");
+			await child.abort();
+			await run.catch(() => {});
+			return discovery.resolve;
+		}
+
+		it("keeps main's display awake when its call was interrupted before it is shown", async () => {
+			await connect(true);
+			const child = await subagent("W1");
+			const { shown } = answerSignIn(finish);
+			const display = recordDisplayReleases(h.session);
+			try {
+				await duringRun(async () => {
+					const show = await interruptBeforeShown(child);
+					show();
+					await waitFor(() => shown.length > 0, "the sign-in was never shown");
+					expect(display.releases).toEqual([]);
+					expect(display.held()).toBe(true);
+				});
+			} finally {
+				display.unregister();
+			}
+		});
+
+		it("lets main's display sleep only once a call that was not interrupted needs the sign-in", async () => {
+			await connect(true);
+			const [first, second] = [await subagent("W1"), await subagent("W2")];
+			let page: URL | undefined;
+			answerSignIn(redirect => (page = redirect));
+			const display = recordDisplayReleases(h.session);
+			try {
+				await duringRun(async () => {
+					const show = await interruptBeforeShown(first);
+					show();
+					await waitFor(() => page !== undefined, "the sign-in was never shown");
+					expect(display.releases).toEqual([]);
+					const joined = second.prompt("go");
+					await waitFor(() => waits(second), "the second subagent never waited");
+					expect([display.held(), display.releases.length]).toEqual([false, 1]);
+					await finish(page!);
+					await joined;
+					expect(display.held()).toBe(true);
+				});
+			} finally {
+				display.unregister();
+			}
+		});
+
+		it("lets main's display sleep until the last call that needs the open sign-in is interrupted", async () => {
+			await connect(true);
+			const [first, second] = [await subagent("W1"), await subagent("W2")];
+			let page: URL | undefined;
+			answerSignIn(redirect => (page = redirect));
+			const display = recordDisplayReleases(h.session);
+			try {
+				await duringRun(async () => {
+					const runs = [first.prompt("go")];
+					await waitFor(() => page !== undefined, "the sign-in was never shown");
+					runs.push(second.prompt("go"));
+					await waitFor(() => waits(second), "the second subagent never waited");
+					await first.abort();
+					expect([waits(first), waits(second)]).toEqual([false, true]);
+					expect([display.held(), display.releases.length]).toEqual([false, 1]);
+					await second.abort();
+					await waitFor(() => display.held(), "main's turn never held the display again");
+					await Promise.allSettled(runs);
+					await finish(page!);
+				});
+			} finally {
+				display.unregister();
+			}
 		});
 
 		it("keeps main's display awake when no sign-in page is found", async () => {
