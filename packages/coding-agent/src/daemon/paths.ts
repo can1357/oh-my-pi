@@ -35,6 +35,11 @@ export function daemonLockPath(): string {
 	return path.join(daemonDir(), "daemon.lock");
 }
 
+/** Lock target for the one mesh host waiting for another instance. */
+export function daemonMeshWaiterPath(): string {
+	return path.join(daemonDir(), "mesh-waiter");
+}
+
 /**
  * Written by a daemon right before it releases the lock to re-exec itself:
  * `{ pid, startedAt }`. A daemon that wins the lock while that process is
