@@ -18,6 +18,7 @@
 - Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
 - `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
 - `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
+- SDK: `findSessionContinuation()` and `findRecentSessionContinuation()` read the headers of the later sessions in batches on SQL and Redis session storage, instead of one at a time ([#24775](https://github.com/can1357/oh-my-pi/pull/24775) by [@sjawhar](https://github.com/sjawhar))
 
 ### Fixed
 

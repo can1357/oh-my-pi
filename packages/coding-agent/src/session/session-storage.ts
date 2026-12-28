@@ -224,6 +224,17 @@ export interface SessionStorage {
 	/** Read the requested UTF-8 byte windows from the head and tail of the file. */
 	readTextSlices(path: string, prefixBytes: number, suffixBytes: number): Promise<[string, string]>;
 	/**
+	 * Feed `visit` the first `prefixBytes` of the files at `paths`, as
+	 * {@link readTextSlices} reads them, many files in one round trip. A file
+	 * the storage cannot read is left out. Optional: only backends whose reads
+	 * cost a round trip each provide it.
+	 */
+	scanPrefixes?(
+		paths: readonly string[],
+		prefixBytes: number,
+		visit: (path: string, prefix: string) => void,
+	): Promise<void>;
+	/**
 	 * Feed each line of the file to `visit`, in order, until it returns true or
 	 * the file ends. Lets callers find records that fall between the bounded
 	 * {@link readTextSlices} windows. Optional: backends without cheap full scans

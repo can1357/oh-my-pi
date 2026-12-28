@@ -1657,37 +1657,47 @@ async function continuationsAfter(
 /**
  * The files among `files` whose header names a session in `continuationOf`.
  * Reads only the prefix {@link scanSessionFile} takes the header from, never
- * the rest of the file. A file found not to continue anything is cached under
- * its stat identity.
+ * the rest of the file, and together where the storage can. A file found not
+ * to continue anything is cached under its stat identity.
  */
 async function filterContinuationFiles(files: string[], storage: SessionStorage): Promise<string[]> {
 	const cache = getSessionScanCache(storage);
-	const continues = async (file: string): Promise<boolean> => {
+	const continuing = new Set<string>();
+	const unread = new Map<string, SessionStorageStat>();
+	for (const file of files) {
 		let stat: SessionStorageStat;
 		try {
 			stat = storage.statSync(file);
 		} catch {
-			return false;
+			continue;
 		}
-		for (const key of [`h\0${file}`, `s\0${file}`, `c\0${file}`]) {
-			const cached = cache.get(key);
-			if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-				return cached.info?.continuationOf !== undefined;
-			}
-		}
-		let content: string;
-		try {
-			[content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
-		} catch {
-			return false;
-		}
+		const cached =
+			validScanEntry(cache, `h\0${file}`, stat) ??
+			validScanEntry(cache, `s\0${file}`, stat) ??
+			validScanEntry(cache, `c\0${file}`, stat);
+		if (!cached) unread.set(file, stat);
+		else if (cached.info?.continuationOf !== undefined) continuing.add(file);
+	}
+	const visit = (file: string, content: string): void => {
+		const stat = unread.get(file);
+		if (!stat) return;
+		unread.delete(file);
 		const header = parseSessionListHeader(content, parseJsonlLenient<Record<string, unknown>>(content));
-		if (header?.continuationOf !== undefined) return true;
-		cache.set(`c\0${file}`, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
-		return false;
+		if (header?.continuationOf !== undefined) continuing.add(file);
+		else cache.set(`c\0${file}`, { mtimeMs: stat.mtimeMs, size: stat.size, info: undefined });
 	};
-	const keep = await mapSessionFiles(files, continues);
-	return files.filter((_, i) => keep[i]);
+	try {
+		await storage.scanPrefixes?.([...unread.keys()], SESSION_LIST_PREFIX_BYTES, visit);
+	} catch {
+		// The files a failed batch left are read one by one below, so one failure does not hide them all.
+	}
+	await mapSessionFiles([...unread.keys()], async file => {
+		try {
+			const [content] = await storage.readTextSlices(file, SESSION_LIST_PREFIX_BYTES, 0);
+			visit(file, content);
+		} catch {}
+	});
+	return files.filter(file => continuing.has(file));
 }
 
 /** {@link lastActivity}, read once per session file. */
