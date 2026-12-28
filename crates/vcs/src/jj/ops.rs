@@ -1009,6 +1009,8 @@ fn local_bookmarks_for_commit(repo: &dyn Repo, commit_id: &CommitId) -> Vec<Stri
 mod tests {
 	use std::{collections::BTreeMap, fs, path::Path, process::Command};
 
+	use tokio_util::sync::CancellationToken;
+
 	use super::*;
 
 	fn init_internal_jj(root: &Path) {
@@ -1135,9 +1137,18 @@ mod tests {
 
 		let patch = repo.diff_text(&crate::DiffOptions::default()).unwrap();
 		assert!(patch.contains("diff --git a/alpha.txt b/alpha.txt"));
-		assert_eq!(repo.status_porcelain(&StatusOptions::default()).unwrap(), "A  alpha.txt\n");
+		let cancel = CancellationToken::new();
+		assert_eq!(
+			repo
+				.status_porcelain(&StatusOptions::default(), &cancel)
+				.unwrap(),
+			"A  alpha.txt\n"
+		);
 		let nul = repo
-			.status_porcelain(&StatusOptions { nul_terminated: true, ..StatusOptions::default() })
+			.status_porcelain(
+				&StatusOptions { nul_terminated: true, ..StatusOptions::default() },
+				&cancel,
+			)
 			.unwrap();
 		assert_eq!(parse_status_nul(&nul), vec![("A  ".to_owned(), vec!["alpha.txt".to_owned()])]);
 		assert_eq!(repo.changed_files(&crate::DiffOptions::default()).unwrap(), vec!["alpha.txt"]);

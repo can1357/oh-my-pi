@@ -2,14 +2,25 @@
  * The status line's git facts come from background reads: a cold paint shows
  * nothing until the read lands, repaints reuse the facts until a run starts, a
  * turn ends or a user command finishes (reads at most one interval apart; a
- * skipped one runs once the run yields), and a cwd change drops the old
- * repository's facts.
+ * skipped one runs once the run yields), a cwd change drops the old
+ * repository's facts, and a read the line's disposal aborts reads nothing more.
  */
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { VcsRepo } from "@oh-my-pi/pi-natives";
+import { statusLineHost } from "@oh-my-pi/pi-coding-agent/modes/status-line-host";
+import type { VcsGitRepo, VcsRepo } from "@oh-my-pi/pi-natives";
+import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import * as utils from "@oh-my-pi/pi-utils";
 import { disposeStatusLines, flushStatus, lineText, statusLine, statusSession } from "./helpers/session-status-line";
-import { bar, type GitStatus, gitRepo, mockRepos, paint, refHead, useInMemorySettings } from "./helpers/ucodingagen13";
+import {
+	bar,
+	type GitStatus,
+	gitRepo,
+	mockRepos,
+	PR_7,
+	paint,
+	refHead,
+	useInMemorySettings,
+} from "./helpers/ucodingagen13";
 
 /** The status line's least time between two git/jj reads (`VCS_READ_INTERVAL_MS`). */
 const READ_INTERVAL_MS = 5_000;
@@ -149,5 +160,37 @@ describe("status line VCS refresh", () => {
 		cwd = "/no/repo";
 		line.invalidateVcs();
 		expect(await paint(line)).not.toContain("branch-");
+	});
+
+	it("reads nothing more once disposing the line aborted its git status read", async () => {
+		vi.spyOn(utils, "getProjectDir").mockReturnValue("/repo/disposed");
+		// Like the native read, this one ends when its signal aborts.
+		const statusSummary = vi.fn((signal?: AbortSignal) => {
+			const { promise, reject } = Promise.withResolvers<GitStatus | null>();
+			signal?.addEventListener("abort", () => reject(new Error("Canceled")), { once: true });
+			return promise;
+		});
+		const defaultBranch = vi.fn(async () => "main");
+		mockRepos(gitRepo("/repo/disposed", () => refHead("feature"), statusSummary, { defaultBranch }));
+		const discover = vi
+			.spyOn(vcs, "git")
+			.mockReturnValue({ defaultBranch, headSync: () => refHead("feature") } as unknown as VcsGitRepo);
+		const lookup = vi.spyOn(statusLineHost, "lookupPullRequest").mockResolvedValue(PR_7);
+		const line = statusLine(statusSession(), bar(["git", "pr"]));
+		lineText(line);
+		await flushStatus();
+		expect(statusSummary).toHaveBeenCalledTimes(1);
+		const discoveredBefore = discover.mock.calls.length;
+
+		line.dispose();
+		await flushStatus();
+		await flushStatus();
+
+		expect({
+			statusReads: statusSummary.mock.calls.length,
+			gitHandles: discover.mock.calls.length - discoveredBefore,
+			defaultBranchReads: defaultBranch.mock.calls.length,
+			prLookups: lookup.mock.calls.length,
+		}).toEqual({ statusReads: 1, gitHandles: 0, defaultBranchReads: 0, prLookups: 0 });
 	});
 });

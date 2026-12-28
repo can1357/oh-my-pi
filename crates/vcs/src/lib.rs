@@ -26,6 +26,7 @@ use std::{
 };
 
 pub use error::{Error, Result};
+use tokio_util::sync::CancellationToken;
 pub use types::*;
 
 /// Capability points where the backends genuinely diverge. Everything else
@@ -120,18 +121,24 @@ impl Repo {
 		}
 	}
 
-	/// Count the current staged, unstaged, and untracked changes.
-	pub fn status_summary(&self) -> Result<StatusSummary> {
+	/// Count the current staged, unstaged, and untracked changes. `cancel`
+	/// kills a running git; the in-process Jujutsu read does not check it.
+	pub fn status_summary(&self, cancel: &CancellationToken) -> Result<StatusSummary> {
 		match self {
-			Self::Git(repo) => repo.status_summary(),
+			Self::Git(repo) => repo.status_summary(cancel),
 			Self::Jj(workspace) => workspace.status_summary(),
 		}
 	}
 
-	/// Render current changes in git porcelain-v1 form.
-	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
+	/// Render current changes in git porcelain-v1 form; `cancel` as in
+	/// [`Self::status_summary`].
+	pub fn status_porcelain(
+		&self,
+		options: &StatusOptions,
+		cancel: &CancellationToken,
+	) -> Result<String> {
 		match self {
-			Self::Git(repo) => repo.status_porcelain(options),
+			Self::Git(repo) => repo.status_porcelain(options, cancel),
 			Self::Jj(workspace) => workspace.status_porcelain(options),
 		}
 	}

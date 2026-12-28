@@ -247,11 +247,15 @@ function wantsRefs(subKind: MentionSubKind | undefined): boolean {
 /** The refs half of Git: branches, recent commits, tags, and diffs with warm SWR caching. */
 export class GitRefsMentionPart implements MentionPart {
 	readonly #getCwd: () => string;
+	/** Callers share one refresh, so its `git status` follows the owner's lifetime, never a caller's signal. */
+	readonly #signal: AbortSignal | undefined;
 	#snapshot: VcsSnapshot | undefined;
 	#inflight: { cwd: string; promise: Promise<VcsSnapshot | undefined> } | undefined;
 
-	constructor(getCwd: () => string) {
+	/** `signal` is the owner's lifetime: when it aborts, a `git status` still running ends. */
+	constructor(getCwd: () => string, signal?: AbortSignal) {
 		this.#getCwd = getCwd;
+		this.#signal = signal;
 	}
 
 	/** Synchronously return known dirty paths from the cached VCS snapshot (for boosting Files). */
@@ -288,9 +292,14 @@ export class GitRefsMentionPart implements MentionPart {
 					repo.listBranches(false).catch(() => [] as string[]),
 					repo.logOnelines(COMMIT_LOG_COUNT).catch(() => [] as string[]),
 					listGitTags(repo).catch(() => [] as string[]),
-					repo.statusPorcelain({}).catch(() => ""),
+					repo.statusPorcelain({}, this.#signal).catch(() => ""),
 					repo.defaultBranch().catch(() => null),
 				]);
+				// An aborted status read reports no dirty files, which is not the worktree's state.
+				if (this.#signal?.aborted) {
+					resolve(this.#snapshot);
+					return;
+				}
 				const latest = headCacheKey(repo);
 				const snapshot: VcsSnapshot = {
 					cwd,

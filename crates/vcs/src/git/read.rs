@@ -220,7 +220,7 @@ impl GitRepo {
 	/// `true`.
 	pub fn is_dirty(&self) -> Result<bool> {
 		self
-			.status_porcelain_capped(&StatusOptions::default(), DIRTY_PROBE_CAPTURE_LIMIT)
+			.status_porcelain_capped(&StatusOptions::default(), DIRTY_PROBE_CAPTURE_LIMIT, None)
 			.map(|status| !status.is_empty())
 	}
 
@@ -301,14 +301,26 @@ impl GitRepo {
 	///
 	/// Neither path runs a program the repository's config names; see
 	/// [`passive`](super::passive).
-	pub fn status_porcelain(&self, options: &StatusOptions) -> Result<String> {
-		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES)
+	///
+	/// `cancel` ends the git this runs, its config preflight included, and
+	/// returns [`Error::Canceled`].
+	pub fn status_porcelain(
+		&self,
+		options: &StatusOptions,
+		cancel: &CancellationToken,
+	) -> Result<String> {
+		self.status_porcelain_capped(options, super::cli::OUTPUT_LIMIT_BYTES, Some(cancel))
 	}
 
 	/// [`Self::status_porcelain`] with an explicit retention cap for the
 	/// subprocess capture. The in-process fallback ignores the cap: it builds
 	/// the rendering itself and has nothing to drain.
-	fn status_porcelain_capped(&self, options: &StatusOptions, limit: usize) -> Result<String> {
+	fn status_porcelain_capped(
+		&self,
+		options: &StatusOptions,
+		limit: usize,
+		cancel: Option<&CancellationToken>,
+	) -> Result<String> {
 		let mut args = vec!["status".to_owned(), "--porcelain".to_owned()];
 		args.push(match options.untracked {
 			UntrackedMode::No => "--untracked-files=no".to_owned(),
@@ -319,7 +331,7 @@ impl GitRepo {
 			args.push("-z".to_owned());
 		}
 		let deadline = Instant::now() + super::cli::COMMAND_TIMEOUT;
-		let output = self.status_guard(deadline).and_then(|guard| {
+		let output = self.status_guard(deadline, cancel).and_then(|guard| {
 			if guard.ignore_submodules {
 				args.push("--ignore-submodules=dirty".to_owned());
 			}
@@ -328,7 +340,7 @@ impl GitRepo {
 				args.extend(options.pathspecs.iter().cloned());
 			}
 			let timeout = deadline.saturating_duration_since(Instant::now());
-			Ok(super::cli::run_status(self.root(), &args, &guard.overrides, timeout, limit)?
+			Ok(super::cli::run_status(self.root(), &args, &guard.overrides, timeout, limit, cancel)?
 				.into_checked(&args)?
 				.stdout)
 		});
@@ -466,12 +478,13 @@ impl GitRepo {
 		Ok(out)
 	}
 
-	/// Count staged, unstaged, and untracked status entries.
-	pub fn status_summary(&self) -> Result<StatusSummary> {
-		let text = self.status_porcelain(&StatusOptions {
-			untracked: UntrackedMode::Normal,
-			..Default::default()
-		})?;
+	/// Count staged, unstaged, and untracked status entries; `cancel` as in
+	/// [`Self::status_porcelain`].
+	pub fn status_summary(&self, cancel: &CancellationToken) -> Result<StatusSummary> {
+		let text = self.status_porcelain(
+			&StatusOptions { untracked: UntrackedMode::Normal, ..Default::default() },
+			cancel,
+		)?;
 		let mut summary = StatusSummary::default();
 		for line in text.lines().filter(|line| line.len() >= 2) {
 			let bytes = line.as_bytes();
@@ -2247,7 +2260,7 @@ mod tests {
 		// DIRTY_PROBE_CAPTURE_LIMIT, so the answer has to survive a capture that
 		// was cut short rather than depend on reading the whole listing.
 		untracked_fixture(root, 150)?;
-		let full = repo.status_porcelain(&StatusOptions::default())?;
+		let full = repo.status_porcelain(&StatusOptions::default(), &CancellationToken::new())?;
 		assert!(
 			full.len() > DIRTY_PROBE_CAPTURE_LIMIT,
 			"fixture must outgrow the probe cap, got {} bytes",
@@ -2383,10 +2396,10 @@ mod tests {
 				"x\n",
 			)?;
 		}
-		let text = repo.status_porcelain(&StatusOptions {
-			untracked: UntrackedMode::All,
-			..Default::default()
-		})?;
+		let text = repo.status_porcelain(
+			&StatusOptions { untracked: UntrackedMode::All, ..Default::default() },
+			&CancellationToken::new(),
+		)?;
 		assert_eq!(text.lines().count(), 3000);
 		Ok(())
 	}
@@ -2415,17 +2428,133 @@ mod tests {
 		// entries for empty scaffold dirs).
 		fs::create_dir_all(dir.path().join("empty").join("nested"))?;
 		let expected = git(dir.path(), &["status", "--porcelain", "--untracked-files=normal"])?;
-		let actual = repo.status_porcelain(&StatusOptions::default())?;
+		let actual = repo.status_porcelain(&StatusOptions::default(), &CancellationToken::new())?;
 		assert_eq!(actual.as_bytes(), expected.as_bytes());
 		// The in-process gitoxide fallback (hosts without a git binary) must
 		// render the same bytes as the CLI-first public path.
 		let fallback = repo.status_porcelain_gix(&StatusOptions::default())?;
 		assert_eq!(fallback.as_bytes(), expected.as_bytes());
-		assert_eq!(repo.status_summary()?, StatusSummary {
+		assert_eq!(repo.status_summary(&CancellationToken::new())?, StatusSummary {
 			staged:    2,
 			unstaged:  2,
 			untracked: 2,
 		});
+		Ok(())
+	}
+
+	/// Cancelling a porcelain read ends the `git status` it runs. That git
+	/// blocks opening its excludes file, a FIFO nothing writes, so a read the
+	/// token never reached would wait out the five-minute deadline.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn read_status_porcelain_cancel_ends_a_blocked_status() -> TestResult {
+		use std::{sync::mpsc, time::Duration};
+
+		let (dir, repo) = repo()?;
+		let root = dir.path().canonicalize()?;
+		let excludes = root.join(".git").join("held-excludes");
+		assert!(Command::new("mkfifo").arg(&excludes).status()?.success(), "mkfifo failed");
+		git(&root, &["config", "core.excludesFile", excludes.to_str().ok_or("non-UTF-8 path")?])?;
+		let statuses = || -> Vec<libc::pid_t> {
+			fs::read_dir("/proc")
+				.into_iter()
+				.flatten()
+				.flatten()
+				.filter_map(|entry| {
+					let pid: libc::pid_t = entry.file_name().to_str()?.parse().ok()?;
+					let cwd = fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+					let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+					(cwd == root && cmdline.split(|&byte| byte == 0).any(|arg| arg == b"status"))
+						.then_some(pid)
+				})
+				.collect()
+		};
+		let cancel = CancellationToken::new();
+		let (sender, outcomes) = mpsc::channel();
+		let reader = {
+			let cancel = cancel.clone();
+			std::thread::spawn(move || {
+				let _ = sender.send(repo.status_porcelain(&StatusOptions::default(), &cancel));
+			})
+		};
+		let deadline = Instant::now() + Duration::from_secs(10);
+		let started = loop {
+			if !statuses().is_empty() {
+				break true;
+			}
+			if Instant::now() >= deadline {
+				break false;
+			}
+			std::thread::sleep(Duration::from_millis(10));
+		};
+		cancel.cancel();
+		let outcome = outcomes.recv_timeout(Duration::from_secs(10));
+		let left = statuses();
+		for &pid in &left {
+			// SAFETY: kill(2) on the fixture's own `git status`, so a failing run
+			// does not wait out its deadline.
+			unsafe { libc::kill(pid, libc::SIGKILL) };
+		}
+		reader.join().expect("status thread");
+		assert!(started, "git status never started");
+		assert!(matches!(outcome, Ok(Err(Error::Canceled))), "{outcome:?}");
+		assert_eq!(left, Vec::<libc::pid_t>::new(), "git status still runs");
+		Ok(())
+	}
+
+	/// Cancelling a porcelain read also ends the `git config` preflight that
+	/// runs before the status. The preflight reads a config include that is a
+	/// FIFO: while the test holds its write end open, git waits for data.
+	#[cfg(unix)]
+	#[test]
+	fn read_status_porcelain_cancel_ends_a_blocked_config_preflight() -> TestResult {
+		use std::{io::Write, os::unix::fs::OpenOptionsExt, sync::mpsc, time::Duration};
+
+		let (dir, repo) = repo()?;
+		let config = dir.path().join(".git").join("config");
+		let held = dir.path().join(".git").join("held-config");
+		assert!(Command::new("mkfifo").arg(&held).status()?.success(), "mkfifo failed");
+		let plain = fs::read_to_string(&config)?;
+		fs::write(&config, format!("{plain}[include]\n\tpath = {}\n", held.display()))?;
+		let cancel = CancellationToken::new();
+		let (sender, outcomes) = mpsc::channel();
+		let reader = {
+			let cancel = cancel.clone();
+			std::thread::spawn(move || {
+				let _ = sender.send(repo.status_porcelain(&StatusOptions::default(), &cancel));
+			})
+		};
+		// The write end opens once git opened the include.
+		let deadline = Instant::now() + Duration::from_secs(10);
+		let mut writer = loop {
+			match fs::OpenOptions::new()
+				.write(true)
+				.custom_flags(libc::O_NONBLOCK)
+				.open(&held)
+			{
+				Ok(writer) => break Some(writer),
+				Err(err) if err.raw_os_error() == Some(libc::ENXIO) && Instant::now() < deadline => {
+					std::thread::sleep(Duration::from_millis(10));
+				},
+				Err(_) => break None,
+			}
+		};
+		cancel.cancel();
+		let outcome = outcomes.recv_timeout(Duration::from_secs(10));
+		// The write fails with EPIPE once no process reads the FIFO.
+		let written = writer.as_mut().map(|writer| writer.write_all(b"\n"));
+		// Without the include, and with EOF on it, a git that kept reading
+		// finishes, and so does the status thread.
+		fs::write(&config, plain)?;
+		drop(writer);
+		reader.join().expect("status thread");
+		let written = written.ok_or("git config never opened the include")?;
+		assert!(matches!(outcome, Ok(Err(Error::Canceled))), "{outcome:?}");
+		assert_eq!(
+			written.map_err(|err| err.kind()),
+			Err(std::io::ErrorKind::BrokenPipe),
+			"git config still reads the include"
+		);
 		Ok(())
 	}
 

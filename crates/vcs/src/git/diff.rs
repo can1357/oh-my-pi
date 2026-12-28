@@ -1946,6 +1946,7 @@ mod tests {
 	use std::{fs, path::Path, process::Command};
 
 	use tempfile::TempDir;
+	use tokio_util::sync::CancellationToken;
 
 	use super::*;
 	use crate::types::ApplyOptions;
@@ -2167,15 +2168,16 @@ mod tests {
 		);
 		assert_eq!(
 			repo
-				.status_porcelain(&crate::types::StatusOptions::default())
+				.status_porcelain(&crate::types::StatusOptions::default(), &CancellationToken::new())
 				.expect("status"),
 			git(dir.path(), &["status", "--porcelain"])
 		);
-		assert_eq!(repo.status_summary().expect("summary"), crate::types::StatusSummary {
-			staged:    2,
-			unstaged:  0,
-			untracked: 0,
-		});
+		assert_eq!(
+			repo
+				.status_summary(&CancellationToken::new())
+				.expect("summary"),
+			crate::types::StatusSummary { staged: 2, unstaged: 0, untracked: 0 }
+		);
 		assert_eq!(repo.ls_files(true, true).expect("untracked files"), Vec::<String>::new());
 
 		repo
@@ -2184,7 +2186,7 @@ mod tests {
 		assert!(!repo.is_dirty().expect("clean after commit"));
 		assert_eq!(
 			repo
-				.status_porcelain(&crate::types::StatusOptions::default())
+				.status_porcelain(&crate::types::StatusOptions::default(), &CancellationToken::new())
 				.expect("clean status"),
 			""
 		);

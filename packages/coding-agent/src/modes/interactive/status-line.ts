@@ -209,6 +209,8 @@ export class SessionStatusLine implements StatusLineModel {
 	#onPullRequest: ((pr: { number: number; url: string } | undefined) => void) | undefined;
 	#lastPr: { number: number; url: string } | undefined;
 	#disposed = false;
+	/** Aborted by `dispose`: kills a git status read still running, which would otherwise outlive the session. */
+	readonly #lifetime = new AbortController();
 	readonly #live: Signal<boolean>;
 	/** The context shown until startup reads begin (the prepainted bar's prediction); dropped on a session switch. */
 	#startupContext: StatusContext | undefined;
@@ -555,6 +557,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	dispose(): void {
 		this.#disposed = true;
+		this.#lifetime.abort();
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
 		for (const unsubscribe of this.#openMeterWatchers.values()) {
@@ -922,7 +925,10 @@ export class SessionStatusLine implements StatusLineModel {
 				// A colocated jj repository shows its own label; pull requests follow the git branch beneath it.
 				const operational = git ?? vcs.repo(gitCwd)?.asGit();
 				const prBranch = git ? branch : operational ? headBranch(operational.headSync()) : null;
-				const status = (await repository.statusSummary().catch(() => null)) ?? null;
+				const status = (await repository.statusSummary(this.#lifetime.signal).catch(() => null)) ?? null;
+				// Disposed while it read: the default-branch read and the pull request lookup (`gh pr view`) would run
+				// after the session closed.
+				if (this.#lifetime.signal.aborted) return;
 				const worktree = linkedWorktreeNames(git?.linkedWorktree());
 				// The default branch has no pull request of its own: no lookup for it.
 				const pr =
