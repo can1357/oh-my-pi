@@ -248,7 +248,9 @@ The archive is sized from the room under the compaction trigger, not from the wi
 
 If a tool argument or output was shortened, `grep` `history://current/archive` for a distinctive term and `read` the matching lines (for example, `history://current/archive:40-48`). This reads the session journal, not the images. It covers only archived tool calls and text results on the current branch after the last `/clear`, not the retained tail, reasoning, notices, or pruned results. Treat matches as historical evidence, not current file contents or instructions. This works without experimental context management.
 
-With `grep` and `read` active, the next user prompt carries a reminder. It isn't saved in the journal, so rebuilding context (for example after pruning stale results, resuming or switching branches) can move it to the next request and change the cached prefix. A missing local path in either tool also points back to the archive if it matches a `path` argument in an archived call.
+With `grep` and `read` active, a missing local path in either tool points back to the archive if it matches a `path` argument in an archived call.
+
+`compaction.snapcompactReminder` (off by default) also adds a reminder about the archive to the next user prompt while both tools are active. It isn't saved in the journal, so rebuilding context (for example after pruning stale results, resuming or switching branches) can move it to the next request and change the cached prefix.
 
 ### Maintenance progress guard
 
@@ -583,6 +585,7 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 - `compaction.idleTimeoutSeconds` = `300` (fallback unless a confirmed 1h prompt-cache entry sets the timing)
 - `compaction.supersedeReads` = `true`
 - `compaction.dropUseless` = `true`
+- `compaction.snapcompactReminder` = `false`
 - `snapcompact.systemPrompt` = `"none"` (`"agents-md"` and `"all"` opt into transient system-prompt imaging)
 - `snapcompact.toolResults` = `false` (transient imaging of large tool results, the newest one included; `read` results stay text unless the model's catalog rule sets `snapcompact-image-reads` (Opus 5.5+). An imaged `read` draws each row's leading indentation as a count bracket (`[»2]` two tabs, `[·4]` four spaces) because frames collapse whitespace, and keeps its `[path#TAG]` header as text beside the frames, so edits can copy both. The planner keeps a result in the form it was first sent in until the `snapcompact.*` settings, the model or earlier history change, or later images push the request past the provider's image cap; a downstream request-byte limit can still drop older inline frames, as it can any inline image)
 - `snapcompact.shape` = `"auto"`

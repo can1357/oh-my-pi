@@ -284,6 +284,19 @@ export const cfgCompactionHandoffTimeoutSeconds = register({
 	},
 });
 
+export const cfgCompactionSnapcompactReminder = register({
+	id: "compaction.snapcompactReminder",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "context",
+		group: "Compaction",
+		label: "Snapcompact Recovery Reminder",
+		description:
+			"After SnapCompact, remind the model that it can grep and read earlier tool calls and output at history://current/archive",
+	},
+});
+
 export const cfgCompactionRemoteStreamingV2Enabled = register({
 	id: "compaction.remoteStreamingV2Enabled",
 	type: "boolean",
@@ -479,6 +492,7 @@ export const cfgCompaction = combine({
 	asyncEnabled: cfgCompactionAsyncEnabled,
 	handoffSaveToDisk: cfgCompactionHandoffSaveToDisk,
 	handoffTimeoutSeconds: cfgCompactionHandoffTimeoutSeconds,
+	snapcompactReminder: cfgCompactionSnapcompactReminder,
 	autoContinue: cfgCompactionAutoContinue,
 	remoteEndpoint: cfgCompactionRemoteEndpoint,
 	remoteStreamingV2Enabled: cfgCompactionRemoteStreamingV2Enabled,

@@ -821,6 +821,7 @@ import {
 	cfgBranchSummaryReserveTokens,
 	cfgCompactionModelThresholds,
 	cfgCompactionModelThresholdsEnabled,
+	cfgCompactionSnapcompactReminder,
 	cfgCompactionV2RetainedMessageBudget,
 	cfgExtendedContext,
 	cfgWorkspaceAdditionalDirectories,
@@ -8262,6 +8263,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Recheck access after a context rebuild rather than replaying a stale tool or branch hint. */
 	#snapcompactRecoveryNotice(): CustomMessage | undefined {
+		if (!cfgCompactionSnapcompactReminder.get(this.settings)) return;
 		if (this.messages[0]?.role !== "compactionSummary" || !this.#evalToolSession) return;
 		if (this.messages.some(m => m.role === "custom" && m.customType === SNAPCOMPACT_RECOVERY_NOTICE)) return;
 		const content = snapcompactRecoveryHint(this.#evalToolSession).trimStart();
