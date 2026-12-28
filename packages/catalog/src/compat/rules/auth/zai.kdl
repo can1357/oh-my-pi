@@ -7,4 +7,6 @@ auth "zai" {
 		prompt "Paste your Z.AI API key" placeholder="sk-..."
 		validate "chat-completions" label="Z.AI" base-url="https://api.z.ai/api/coding/paas/v4" model="glm-5.2"
 	}
+	// `zai-coding-plan` sign-ins are stored as `zai`, and refresh dispatches on the stored provider.
+	refresh hook="zai-project-token"
 }

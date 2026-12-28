@@ -38,7 +38,7 @@ import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contr
 import { resultText } from "./default";
 import { type JobTile, JobTiles, type TileClick, tileTitle } from "./jobs/widget";
 import { registerToolPresenter } from "./registry";
-import { NoteText, RunBox, RunFoot, RunOutput, type RunState } from "./run";
+import { NoteText, RunBox, RunFoot, RunOutput, RunSource, type RunState, runSourceLabel } from "./run";
 
 /** Tiles a wait card shows before it counts the rest. */
 const TILES_SHOWN = 9;
@@ -173,7 +173,7 @@ function jobRun(job: JobSnapshot, fleet: FleetView | undefined): JobRun {
 	);
 }
 
-/** A job's output, with command and status only when opened from a tile. */
+/** A job's output (or the stream it writes, under its name), with command and status only when opened from a tile. */
 function JobConsole(props: {
 	readonly job: JobSnapshot;
 	readonly run: JobRun;
@@ -188,6 +188,7 @@ function JobConsole(props: {
 			{!outputOnly && run.step && (
 				<code key="input" role="omp.wait.command" text={plainText(run.step)} lang="bash" wrap />
 			)}
+			{run.source && <RunSource label={runSourceLabel(run.source)} role="omp.wait.source" />}
 			{output ? (
 				<RunOutput output={output} role="omp.wait.output" previewLines={CONSOLE_PREVIEW_LINES} />
 			) : (

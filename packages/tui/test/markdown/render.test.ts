@@ -5,8 +5,10 @@ import {
 	type MarkdownOptions,
 	renderMarkdown,
 	renderMarkdownFrame,
+	shieldLiteral,
 	takeExtensionLinks,
 } from "../../src/text/markdown";
+import { stripEscapes } from "../../src/text/ansi";
 import { setMarkdownLook } from "../../src/text/markdown/look";
 import { setJamoWidth, visibleWidth } from "../../src/text/width";
 import { loadThemeSync } from "../../src/theme";
@@ -208,6 +210,52 @@ describe("styles", () => {
 		// `l (https://x) ` is 14 cells; the chip's glyph and no-break space come before the hash.
 		expect([row[16]!.fg, row[27]!.fg]).toEqual([link, cells("`abcdefg`")[0]![0]!.fg]);
 		expect(link).not.toBe(row[27]!.fg);
+	});
+
+	it("keeps the punctuation of marks and shielded runs out of the Markdown", () => {
+		const label = "#a._b_.c";
+		const shielded = shieldLiteral(label);
+		for (const [source, marks] of [
+			[`*Use* ${label} or \`${label}\``, [{ t: label, s: "accent" }]],
+			[`*Use* ${shielded} or \`${shielded}\``, undefined],
+		] as const) {
+			const row = renderMarkdownFrame(source, 60, { theme, marks }).rows[0]!;
+			expect(stripEscapes(row).trimEnd()).toBe("Use #a._b_.c or #a._b_.c");
+		}
+	});
+
+	it("draws a ranged mark over its own run only, and leaves private-use glyphs as they are", () => {
+		const source = "\ue05f sec lasts 5 seconds, sec";
+		const row = cells(source, 60, { marks: [{ t: "sec", s: "accent", from: 2, to: 5 }] })[0]!;
+		const accent = cellGrid([theme.fg("accent", "x")])[0]![0]!.fg;
+		expect(row.flatMap((cell, at) => (cell.fg === accent ? [at] : []))).toEqual([2, 3, 4]);
+		expect(plain(source, 60, { marks: [{ t: "#x", s: "accent", from: 2, to: 5 }] })).toEqual([source]);
+		expect(plain(`\ue05f ${shieldLiteral("#a_b_")}`, 60)).toEqual(["\ue05f #a_b_"]);
+	});
+
+	it("draws no color swatch in marks and shielded runs that start like a hex color", () => {
+		for (const label of ["#ec2_key", "#facade_token", "#fee.old", "#ec2"]) {
+			const source = `Use ${label} now, not #ec3`;
+			const drawn = [`Use ${label} now, not ■ #ec3`];
+			expect(plain(source, 60, { marks: [{ t: label, s: "accent" }] })).toEqual(drawn);
+			expect(plain(source.replace(label, shieldLiteral(label)), 60)).toEqual(drawn);
+			const row = cells(source, 60, { marks: [{ t: label, s: "accent" }] })[0]!;
+			const accent = cellGrid([theme.fg("accent", "x")])[0]![0]!.fg;
+			expect(new Set(row.slice(4, 4 + label.length).map(cell => cell.fg))).toEqual(new Set([accent]));
+		}
+	});
+
+	it("keeps a label whole when another label is its prefix, in either order", () => {
+		const labels = ["#db_main", "#db_main._old_"];
+		const source = `Use ${labels[0]} and ${labels[1]} now`;
+		for (const order of [labels, labels.toReversed()]) {
+			const marks = order.map(t => ({ t, s: t === labels[0] ? "accent" : "error" }));
+			expect(plain(source, 60, { marks })).toEqual([source]);
+			const row = cells(source, 60, { marks })[0]!;
+			const error = cellGrid([theme.fg("error", "x")])[0]![0]!.fg;
+			const from = source.indexOf(labels[1]!);
+			expect(new Set(row.slice(from, from + labels[1]!.length).map(cell => cell.fg))).toEqual(new Set([error]));
+		}
 	});
 
 	it("strikes GFM `~~` spans, paints hex swatches, marks and the prose style", () => {

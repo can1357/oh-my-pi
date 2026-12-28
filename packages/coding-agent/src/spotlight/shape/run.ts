@@ -1,7 +1,7 @@
 import { encodeRankPart, type SpotlightRank, type SpotlightReason } from "../../tools/details/spotlight";
 import type { CallContext, Scorer, ShapeInput, ShapeSink } from "../types";
 import { alignLines, lineIndex } from "./align";
-import type { ShapeState } from "./state";
+import type { Seen, ShapeState } from "./state";
 
 /** One shaping call: its input, the agent's context, the scorer and sink, the session state and the call's counters. */
 export interface Run {
@@ -31,6 +31,8 @@ export interface Run {
 	collapsed: Set<string>;
 	/** Code spans this call folded, per absolute path; they join {@link ShapeState.folded} only if the text is kept. */
 	folds: Map<string, [number, number][]>;
+	/** What the call itself wrote, seen by its own blocks only (`CallCuts.wrote`). */
+	wrote: Seen;
 	/** Previously folded file ranges present in this input, with the 0-based base row corresponding to `first`. */
 	recoveries?: Map<string, { first: number; last: number; row: number }[]>;
 	/** A cut's saved copy, as its footer names it; written only if the shaped text is kept. */

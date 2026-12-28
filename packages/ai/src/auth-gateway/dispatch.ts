@@ -136,6 +136,8 @@ export function gatewayRequestLogFields(
  * {@link classifyGatewayError}; a provider without any credential is a 401
  * unless its catalog policy allows keyless requests. `serviceTier` is the tier
  * the request asks for, so the credential is one that offers it when any does.
+ * A scoped client's tier is ignored: it is dropped upstream, so it must not pick
+ * who pays either.
  */
 export async function resolveGatewayApiKey(
 	opts: AuthGatewayCredentialOptions,
@@ -145,7 +147,8 @@ export async function resolveGatewayApiKey(
 	peer: string,
 	serviceTier?: ServiceTier,
 ): Promise<ResolvedApiKey | GatewayErrorClassification> {
-	return resolveGatewayProviderKey(opts, model.provider, sessionId, peer, modelKeyOptions(model, signal, serviceTier));
+	const tier = opts.client === undefined ? serviceTier : undefined;
+	return resolveGatewayProviderKey(opts, model.provider, sessionId, peer, modelKeyOptions(model, signal, tier));
 }
 
 /**
@@ -220,6 +223,7 @@ async function refreshGatewayApiKeyAfterAuthError(
 	format: string,
 	peer: string,
 	serviceTier: ServiceTier | undefined,
+	onRotation: ((siblingRetryAtMs: number | undefined) => void) | undefined,
 ): Promise<ResolvedApiKey | undefined> {
 	const rotation = await storage.limits.rotate(provider, sessionId, {
 		error,
@@ -228,6 +232,7 @@ async function refreshGatewayApiKeyAfterAuthError(
 		apiKey: oldKey,
 		signal,
 	});
+	onRotation?.(rotation.retryAtMs);
 	logger.debug("auth-gateway rotated credential after provider error", {
 		format,
 		provider,
@@ -273,7 +278,8 @@ function modelKeyOptions(model: Model<Api>, signal: AbortSignal, serviceTier?: S
  * credential session when `opts.client` binds the provider, so refresh,
  * blocking and sibling rotation stay inside its accounts. `onResolvedKey`
  * observes every rotation; routes that retain provider session state use it
- * to re-key the account lease, one-shot routes pass `undefined`.
+ * to re-key the account lease, one-shot routes pass `undefined`. `onRotation`
+ * receives every step (c)'s `CredentialRotation.retryAtMs`.
  */
 export function buildGatewayApiKeyResolver(
 	opts: AuthGatewayCredentialOptions,
@@ -284,6 +290,7 @@ export function buildGatewayApiKeyResolver(
 	format: string,
 	peer: string,
 	onResolvedKey?: (resolved: ResolvedApiKey) => void,
+	onRotation?: (siblingRetryAtMs: number | undefined) => void,
 ): ApiKeyResolver {
 	const { storage } = opts;
 	let lastKey = initialKey.apiKey;
@@ -330,6 +337,7 @@ export function buildGatewayApiKeyResolver(
 			format,
 			peer,
 			serviceTier,
+			onRotation,
 		);
 		provenance.record(next);
 		lastKey = next?.apiKey ?? lastKey;

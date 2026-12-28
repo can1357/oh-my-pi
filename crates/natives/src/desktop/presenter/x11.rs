@@ -25,6 +25,7 @@ use super::{
 	Anchor, CoreResult, DesktopError, Exclusion, Frame, Rect,
 	ui_thread::{UiThread, bgra},
 };
+use crate::desktop::cursor;
 
 fn xerr(e: impl std::fmt::Display) -> DesktopError {
 	DesktopError::window_unavailable(format!("X11 annotation: {e}"))
@@ -67,6 +68,7 @@ impl Interrupt {
 }
 struct Session {
 	conn:         RustConnection,
+	server:       Option<cursor::ServerId>,
 	root:         u32,
 	visual:       u32,
 	manager:      u32,
@@ -157,7 +159,8 @@ impl Session {
 			.map_err(xerr)?
 			.reply()
 			.map_err(xerr)?;
-		Ok(Self { conn, root, visual, manager_atom, manager })
+		let server = cursor::ServerId::peer(conn.stream());
+		Ok(Self { conn, server, root, visual, manager_atom, manager })
 	}
 
 	fn property(&self, window: u32, name: &[u8], type_: AtomEnum) -> CoreResult<u32> {
@@ -310,7 +313,7 @@ impl Session {
 				continue;
 			}
 			let r = self.bounds(w)?;
-			if intersects(r, a.bounds) {
+			if intersects(r, a.bounds) && !cursor::owns_window(c, self.server.as_ref(), w) {
 				return Err(changed());
 			}
 		}
@@ -548,5 +551,92 @@ impl Native {
 	#[allow(clippy::unused_self, reason = "the same surface interface as the other platforms")]
 	pub(super) const fn exclusion(&self) -> Exclusion {
 		Exclusion { by_system: false, window: None }
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use x11rb::protocol::xproto::PropMode;
+
+	use super::*;
+	use crate::desktop::{cursor::mapped_cursor, error::ErrorCode};
+
+	fn mapped(s: &Session) -> u32 {
+		let c = &s.conn;
+		let id = c.generate_id().unwrap();
+		c.create_window(
+			0,
+			id,
+			s.root,
+			0,
+			0,
+			100,
+			100,
+			0,
+			WindowClass::INPUT_OUTPUT,
+			0,
+			&CreateWindowAux::new(),
+		)
+		.unwrap()
+		.check()
+		.unwrap();
+		c.map_window(id).unwrap().check().unwrap();
+		id
+	}
+
+	fn target(server: &str) -> (Session, Anchor) {
+		let s = Session::connect(server, None).unwrap();
+		let c = &s.conn;
+		let id = mapped(&s);
+		let pid = std::process::id();
+		let atom = |name| c.intern_atom(false, name).unwrap().reply().unwrap().atom;
+		c.change_property32(PropMode::REPLACE, id, atom(b"_NET_WM_PID"), AtomEnum::CARDINAL, &[pid])
+			.unwrap();
+		c.change_property32(
+			PropMode::REPLACE,
+			s.root,
+			atom(b"_NET_ACTIVE_WINDOW"),
+			AtomEnum::WINDOW,
+			&[id],
+		)
+		.unwrap();
+		let display = c
+			.randr_get_monitors(s.root, true)
+			.unwrap()
+			.reply()
+			.unwrap()
+			.monitors[0]
+			.name;
+		let bounds = s.bounds(id).unwrap();
+		let display_bounds = s.bounds(s.root).unwrap();
+		(s, Anchor { window: Some((id, pid, bounds)), display, display_bounds, scale: 1., bounds })
+	}
+
+	#[test]
+	#[ignore = "set OMP_TEST_X11_DISPLAYS to two fresh, identically configured Xvfb + picom displays"]
+	fn only_a_live_cursor_is_exempt_from_canvas_occlusion() {
+		let servers = std::env::var("OMP_TEST_X11_DISPLAYS").unwrap();
+		let (left, right) = servers.split_once(',').unwrap();
+		let (a, anchor_a) = target(left);
+		let (b, anchor_b) = target(right);
+		let cursor = mapped_cursor(left, a.root, a.visual);
+		let guard = cursor.register();
+		// A cursor already over the target must not prevent opening.
+		assert_eq!(a.current(anchor_a, None).unwrap(), Some(anchor_a.window.unwrap().0));
+
+		let canvas = mapped(&b);
+		let other = mapped_cursor(right, b.root, b.visual);
+		assert_eq!(cursor.id(), other.id(), "the two servers must assign the same cursor XID");
+		// The same PID and XID on the other server are not enough.
+		assert_eq!(b.current(anchor_b, Some(canvas)).unwrap_err().code, ErrorCode::WindowUnavailable);
+		let _registered = other.register();
+		// Moving onto an existing canvas must not dismiss it.
+		assert_eq!(b.current(anchor_b, Some(canvas)).unwrap(), Some(anchor_b.window.unwrap().0));
+		drop(guard);
+		// Same PID and XID, but now an unregistered cover on the left only.
+		assert_eq!(a.current(anchor_a, None).unwrap_err().code, ErrorCode::WindowUnavailable);
+		assert_eq!(b.current(anchor_b, Some(canvas)).unwrap(), Some(anchor_b.window.unwrap().0));
+		let _cover = mapped(&b);
+		assert_eq!(b.current(anchor_b, Some(canvas)).unwrap_err().code, ErrorCode::WindowUnavailable);
 	}
 }

@@ -6,7 +6,7 @@ import type { AssistantMessage, FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { getInstallId } from "@oh-my-pi/pi-utils";
-import { anthropicChunks, captureFetch, type CapturedRequest } from "./helpers/factory-droid";
+import { anthropicChunks, captureFetch, type CapturedRequest } from "./helpers/sse-capture";
 
 const MODEL_ID = "claude-mythos-5-2";
 const OPUS_ID = getBundledModel("anthropic", "claude-opus-5-5").id;

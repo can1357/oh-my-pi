@@ -449,6 +449,27 @@ describe("ExtensionUiController editor UI", () => {
 		expect(h.screen()).not.toContain("first widget line");
 	});
 
+	it("reports a widget content that is not a factory instead of crashing the session", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setWidget("bad", { render: () => ["nope"] } as never);
+		expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining('widget "bad" failed to render'));
+		expect(h.ctx.hud.widgets.above().map(entry => entry.key)).not.toContain("bad");
+		h.screen();
+	});
+
+	it("reports a throwing widget factory once instead of crashing the session", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setWidget("bad", () => {
+			throw new Error("boom");
+		});
+		h.screen();
+		h.screen();
+		expect(h.ctx.showWarning).toHaveBeenCalledTimes(1);
+		expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining('widget "bad" failed to render: boom'));
+	});
+
 	it("hands raw terminal input to extension listeners, which can consume it", async () => {
 		const h = makeHarness();
 		const ui = await h.init();
@@ -521,6 +542,28 @@ describe("ExtensionUiController custom view", () => {
 		handle.close();
 		expect(handle.closed).toBe(true);
 		expect(h.ctx.shell.overlays.open()).toBe(false);
+	});
+
+	it("keeps Esc in a fullscreen extension until it closes, then gives the keys to the waiting form", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const view = ui.custom<void>(
+			(_ui, _theme, _kb, done) => ({
+				render: () => ["Reader"],
+				handleInput: data => {
+					if (data === "\x1b") done();
+				},
+			}),
+			{ overlay: true, fullscreen: true },
+		);
+		await flushMicrotasks();
+		const form = h.controller.showFormDialog(formHtml);
+		h.term.press("escape", { text: "\x1b" });
+		expect(h.ctx.shell.overlays.open()).toBe(false);
+		await view;
+		h.press("down", "space", "tab", "enter");
+		expect(await form).toEqual({ data: { db: "postgres" } });
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("captures wheel input for a fullscreen canvas and restores terminal mouse reporting on close", async () => {

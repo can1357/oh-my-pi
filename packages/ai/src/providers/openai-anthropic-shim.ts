@@ -133,6 +133,8 @@ export function streamOpenAIAnthropicShim(
 				const reasoningEffort = standardEffort(options?.reasoning);
 				const innerStream = streamOpenAICompletions(openaiModel, context, {
 					apiKey,
+					textToolCalls: options?.textToolCalls,
+					textCallLacksIntent: options?.textCallLacksIntent,
 					temperature: options?.temperature,
 					topP: options?.topP,
 					topK: options?.topK,
@@ -143,6 +145,7 @@ export function streamOpenAIAnthropicShim(
 					frequencyPenalty: options?.frequencyPenalty,
 					maxTokens: options?.maxTokens ?? model.maxTokens ?? undefined,
 					maxHttpAttempts: options?.maxHttpAttempts,
+					maxRetryDelayMs: options?.maxRetryDelayMs,
 					signal: options?.signal,
 					retryRateLimits: options?.retryRateLimits,
 					onRateLimitRetrySkipped: options?.onRateLimitRetrySkipped,

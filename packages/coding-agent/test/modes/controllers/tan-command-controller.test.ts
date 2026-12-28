@@ -176,6 +176,7 @@ function createContext(overrides: ContextOptions = {}) {
 	};
 	const getArtifactsDir = vi.fn(() => parentArtifactsDir);
 	const getSessionId = vi.fn(() => "parent-local-session");
+	const parentArtifactManager = { dir: path.join(parentArtifactsDir, "local"), sessionDir: parentArtifactsDir };
 	const sessionManager = {
 		getHeader: vi.fn(() => undefined),
 		getSessionFile: vi.fn(() => parentFile),
@@ -183,6 +184,7 @@ function createContext(overrides: ContextOptions = {}) {
 		getSessionDir: vi.fn(() => tempDir.path()),
 		getArtifactsDir,
 		getSessionId,
+		getArtifactManager: vi.fn(() => parentArtifactManager),
 		ensureOnDisk: vi.fn(async () => {}),
 		flush: vi.fn(async () => {}),
 	};
@@ -190,6 +192,7 @@ function createContext(overrides: ContextOptions = {}) {
 		getSessionId: vi.fn(() => "tan-clone-session"),
 		getSessionFile: vi.fn(() => path.join(parentArtifactsDir, "clone.jsonl")),
 		appendCustomEntry: vi.fn(),
+		adoptArtifactManager: vi.fn(),
 	} as unknown as SessionManager;
 	const eventBus = new EventBus();
 	const ctx = {

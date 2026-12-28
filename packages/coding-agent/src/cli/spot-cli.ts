@@ -172,7 +172,11 @@ export async function runSpotCommand(cmd: SpotCommandArgs): Promise<void> {
 	const cwd = process.cwd();
 	const settings = await Settings.init({ cwd });
 	if (!spotlightAllowed(settings)) {
-		console.error(chalk.red("Error: Spotlight calls are disabled by settings (models.noSpotlight / models.offline)"));
+		console.error(
+			chalk.red(
+				"Error: Spotlight calls are disabled by settings (spotlight.experiment.enabled / models.noSpotlight / models.offline)",
+			),
+		);
 		process.exit(1);
 	}
 	let read: ReadText;

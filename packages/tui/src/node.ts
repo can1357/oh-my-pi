@@ -51,6 +51,7 @@ export interface UiHandlers {
 	onEdit?: (event: Extract<UiEvent, { type: "edit" }>) => void;
 	onUndo?: (event: Extract<UiEvent, { type: "undo" }>) => void;
 	onSend?: (text: string, event: Extract<UiEvent, { type: "send" }>) => void;
+	onHold?: (event: Extract<UiEvent, { type: "hold" }>) => void;
 	onFocus?: (event: Extract<UiEvent, { type: "focus" }>) => void;
 	/** Any UI event not taken by a typed handler on the same node. */
 	onEvent?: (event: UiEvent) => void;
@@ -70,6 +71,7 @@ const HANDLER_NAMES: Readonly<Record<string, true>> = {
 	onEdit: true,
 	onUndo: true,
 	onSend: true,
+	onHold: true,
 	onFocus: true,
 	onEvent: true,
 	onKey: true,
@@ -187,6 +189,11 @@ export class UiNode<K extends UiKind = UiKind> {
 	readonly key: Accessor<string | undefined>;
 	readonly reveal: Accessor<RevealAt | Reveal | undefined>;
 	readonly scroll: Accessor<ScrollRequest | undefined>;
+	/**
+	 * While focused, this container handles its keys itself: Tern shows no caret in a text field under it. Unset,
+	 * a focused container edits the first field under it, so that field shows the caret. Set before focusing.
+	 */
+	ownsKeys = false;
 	#disposers: (() => void)[] | null = null;
 	#disposed = false;
 
@@ -311,4 +318,14 @@ const CANVAS_FN_PROPS: Readonly<Record<string, true>> = { paint: true, onMouse: 
 /** Whether `value` is a {@link UiNode}. */
 export function isUiNode(value: unknown): value is UiNode {
 	return value instanceof UiNode;
+}
+
+/**
+ * Whether `node` is a shown modal `overlay`: Tern keeps the pointer from what it covers, and the
+ * shell's overlay stack holds focus requests for what it covers until it closes.
+ */
+export function isModalOverlay(node: UiNode): boolean {
+	if (node.kind !== "overlay") return false;
+	const props = node.props();
+	return "modal" in props && props.modal === true && !props.hidden;
 }

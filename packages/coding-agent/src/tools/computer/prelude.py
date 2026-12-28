@@ -15,7 +15,11 @@ def _make_computer():
                 flags += "s"
             return {"__omp_re": {"source": value.pattern, "flags": flags}}
         if isinstance(value, dict):
-            return {key: _encode_arg(item) for key, item in value.items()}
+            encoded = {key: _encode_arg(item) for key, item in value.items()}
+            # A dict already shaped like a marker (screen or page data can be) is sent as a literal, never run.
+            if len(encoded) == 1 and next(iter(encoded)) in ("__omp_fn", "__omp_re", "__omp_lit"):
+                return {"__omp_lit": encoded}
+            return encoded
         if isinstance(value, (list, tuple)):
             return [_encode_arg(item) for item in value]
         return value
@@ -57,12 +61,12 @@ def _make_computer():
         text = response.get("text")
         if isinstance(text, str) and text:
             # The result ends with the failure's `name: message` line for direct calls; the raise below carries it here.
-            failure_line = f"{error.get('name')}: {error.get('message')}" if response.get("hasError") and error else None
+            failure_line = f"{error.get('name')}: {error.get('message')}" if response.get("isError") and error else None
             if failure_line and text.endswith(failure_line):
                 text = text[: -len(failure_line)]
             if text:
                 print(text)
-        if response.get("hasError"):
+        if response.get("isError"):
             raise RuntimeError(error.get("message", text))
         return details if isinstance(details, dict) else {}
 

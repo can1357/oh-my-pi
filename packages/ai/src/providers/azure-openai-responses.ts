@@ -153,6 +153,7 @@ const streamAzureOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: params,
 						signal: requestSignal,
+						maxRetryDelayMs: options?.maxRetryDelayMs,
 						fetch: options?.fetch,
 						retryRateLimits: options?.retryRateLimits,
 						onRateLimitRetrySkipped: options?.onRateLimitRetrySkipped,

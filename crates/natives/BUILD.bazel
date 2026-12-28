@@ -181,6 +181,7 @@ rust_shared_library(
     ] + glob([
         "src/syntaxes/*.sublime-syntax",
         "data/*.bin.zst",
+        "data/*.ttf.zst",
         "src/utok/claude/testdata/*.json",
         "src/desktop/linux/wayland/testdata/*.xkb",
         "fixtures/*.json",
@@ -194,6 +195,8 @@ rust_shared_library(
             ":input_release_helper",
             ":presenter_darwin_helper",
             ":agent_cursor_darwin_helper",
+            "src/desktop/cursor/helper.m",
+            "src/desktop/cursor/offscreen.m",
             ":system_audio_darwin_helper",
         ],
         "//conditions:default": [":oauth_callback_relay"],

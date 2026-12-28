@@ -135,7 +135,7 @@ Delay override inputs can come from parsed retry headers (`retry-after-ms`, `ret
 
 If the delay exceeds `retry.maxDelayMs` and no switch succeeds, retry normally fails immediately. `retry.waitForUsageReset: true` permits a longer usage-limit wait only when timing is authoritative (parsed provider reset timing or a complete usage-report future reset), not a guessed exhaustion backoff. Long waits remain abortable and are chunked to avoid timer overflow; they also hold unattended/subagent runs.
 
-Usage-limit waits run to a wall-clock deadline, so time the machine spends asleep counts toward the reset; ordinary backoff stays monotonic.
+Usage-limit waits run to a wall-clock deadline, so time the machine spends asleep counts toward the reset; ordinary backoff stays monotonic. They end early when an account signed in during the wait, in this or another omp process, can serve the request.
 
 ## Abort mechanics
 
@@ -235,7 +235,8 @@ Session-level retry events:
 `from`, `to`, and `role` retain their existing selector semantics.
 The optional `reason` explains the decision using the triggering health snapshot
 or provider error. The TUI displays a sanitized, bounded preview below the
-source-to-target warning; extensions and RPC receive the complete reason.
+source-to-target warning, and collab guests get the same warning text from
+their host; extensions and RPC receive the complete reason.
 Usage preflight notices distinguish plan-ineligible accounts, exhausted or
 blocked accounts, and the configured reserve threshold. They include the time
 until the earliest reported future reset when available,
@@ -267,10 +268,10 @@ Final failure surfacing:
 
 ACP delivers retry progress through JSON-RPC extension notifications.
 
-| Method | Params |
-| --- | --- |
+| Method             | Params                                                           |
+| ------------------ | ---------------------------------------------------------------- |
 | `_omp/retry/start` | `sessionId`, `attempt`, `maxAttempts`, `delayMs`, `errorMessage` |
-| `_omp/retry/end` | `sessionId`, `attempt`, `success`, optional `finalError` |
+| `_omp/retry/end`   | `sessionId`, `attempt`, `success`, optional `finalError`         |
 
 `sessionId` is the ACP session handle. A start reports the scheduled retry attempt and its wait in milliseconds. An end reports the result of the retry sequence. `success: false` covers failure and cancellation. For a cancelled prompt, the `session/prompt` response carries `stopReason: "cancelled"`.
 
@@ -298,5 +299,5 @@ A new retry chain can still start later on a future retryable error after counte
 - Model fallback changes append temporary `model_change` entries and may later restore the primary model when its cooldown expires, depending on `retry.fallbackRevertPolicy`.
 - A session's own requests ask the provider not to resend a rate limit (`retryRateLimits: false`) while the provider reports each resend it skips (`reportsSkippedRateLimitRetries`: not a pi-native model, a custom API or a provider stream hook), `retry.enabled` and `retry.modelFallback` allow a switch, `retry.fallbackOn` walks a 429 of either class (`any`, the default; only the response tells a usage limit from another rate limit), and `retry.fallbackChains` holds a candidate the walk could switch to now: not cooling down, with configured auth, within the effort ceiling, and with a window that holds the live context. When the provider honors the option for that refusal (see `StreamOptions.retryRateLimits`), the 429 reaches this retry engine after one request and the chain walk starts at once; otherwise the provider's own retries still run first. A candidate whose key the walk resolved to nothing does not count for the rest of that retry chain. Without such a candidate, the provider keeps its own 429 retries. When the provider reports that it skipped a resend it would otherwise have made (`onRateLimitRetrySkipped`), the walk does not move the session, and the policy would end the turn on a spent budget or a wait past `retry.maxDelayMs`, the session waits the delay the provider reported and sends the 429 once more with the provider's retries, which that model keeps for the rest of the retry chain. A billing cap still ends the turn.
 - A same-provider Anthropic fallback candidate is skipped while the latest assistant turn carries signed or redacted thinking from a different model and another attempt on the signing model follows; a classifier refusal, account-policy denial, non-retryable error, wait past `retry.maxDelayMs`, spent retry budget, or (only when `retry.rateLimitWalksChain` is `true`) a rate limit on the signing model moves to that candidate, and Anthropic drops the earlier thinking blocks the new model cannot read. The exception is a usage-limit wait past `retry.maxDelayMs` that the authoritative usage-reset opt-in (`retry.waitForUsageReset`) waits out: the signing model is retried after the reset, so the candidate stays skipped. While a classifier refusal's fallback credit can still be redeemed, only the credit's target models pass.
-- Usage-aware preflight runs before a provider request when `retry.usageAwareFallback` is enabled. It prefers healthy same-provider coding-plan accounts before configured model fallback; ordinary configured API keys are excluded. Unknown/unmapped usage fails open. `retry.modelFallback` gates model switching, not the preflight's account selection or `"fail-closed"` policy. At the reserve threshold, `"confirm"` asks interactive sessions and keeps the current model when declined; sessions without a confirmation UI automatically apply an eligible fallback. `"auto"` applies an eligible fallback without asking. `"fail-closed"` rejects reserve or depleted usage instead of spending it or selecting a fallback. Depleted usage under the other policies applies an eligible fallback without a reserve confirmation.
+- Usage-aware preflight runs before a provider request when `retry.usageAwareFallback` is enabled. It prefers healthy same-provider coding-plan accounts before configured model fallback; ordinary configured API keys are excluded. Unknown/unmapped usage fails open. `retry.modelFallback` gates model switching, not the preflight's account selection or `"fail-closed"` policy. At the reserve threshold, `"confirm"` asks interactive sessions and keeps the current model when declined; sessions without a confirmation UI automatically apply an eligible fallback. `"auto"` applies an eligible fallback without asking. `"fail-closed"` rejects reserve or depleted usage instead of spending it or selecting a fallback. Depleted usage under the other policies applies an eligible fallback without a reserve confirmation. Under `cooldown-expiry`, a usage fallback returns to the model it left at the next restore point once that model's usage reads healthy, even before its reported reset; `/switch` and `/model` without arguments, and the `/switch` picker, name the model it stands in for. An explicit model pick ends the episode.
 - A prompt whose active model has no usable credential walks `retry.fallbackChains` (gated by `retry.modelFallback`) before failing with `No API key found`. The switch is not pinned, so `cooldown-expiry` restores the primary once its credential returns.

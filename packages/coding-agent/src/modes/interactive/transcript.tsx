@@ -41,7 +41,7 @@ import type {
 	TranscriptPresenter as PresenterFn,
 } from "../../extensibility/extensions/render-types";
 import { buildWireReferenceResolver, type WireReferenceResolver } from "../../atoms";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, isLocalAgentSession, localObfuscator } from "../../session/agent-session-handle";
 import type { RequestTrace } from "../../session/request-trace";
 import type { BashExecutionMessage, PythonExecutionMessage } from "../../session/transcript/messages";
 import type { ToolActivityMode } from "../settings";
@@ -132,6 +132,8 @@ export interface DisplayFlags {
 	readonly readPreview: Signal<boolean>;
 	/** The usage facts replies show (`display.usage.*`). */
 	readonly usageItems: Signal<ReadonlySet<UsageItem>>;
+	/** Wait (ms) before a reply's connection line shows (`display.requestStatusDelaySeconds`). */
+	readonly requestDelayMs: Signal<number>;
 }
 
 /** What the presenter needs from the interactive mode. */
@@ -261,8 +263,7 @@ export class TranscriptPresenter {
 	readonly #obfuscator = (): SecretObfuscator | undefined => {
 		const host = this.#host;
 		if (host.obfuscator) return host.obfuscator();
-		const session = host.viewSession;
-		return isLocalAgentSession(session) ? session.obfuscator : undefined;
+		return localObfuscator(host.viewSession);
 	};
 
 	/** Install the extension transcript presenters; true when the set changed. */
@@ -495,6 +496,7 @@ export class TranscriptPresenter {
 			rewound: signals.rewound,
 			request: signals.request,
 			requestExpanded: display.toolOutputExpanded,
+			requestDelayMs: display.requestDelayMs,
 			thinkingRate,
 			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,
@@ -830,7 +832,10 @@ export class TranscriptPresenter {
 			...(spec.timestamp !== undefined ? { timestamp: spec.timestamp } : {}),
 		});
 		const editMode = toolEditMode(spec.name, spec.tool);
-		const fleet = (spec.name === "task" || spec.name === "wait") && builtIn ? this.#host.fleet : undefined;
+		const fleet =
+			(spec.name === "task" || spec.name === "wait" || spec.name === "bash") && builtIn
+				? this.#host.fleet
+				: undefined;
 		if (editMode || fleet) call.setRenderContext({ ...(editMode ? { editMode } : {}), ...(fleet ? { fleet } : {}) });
 		// A live `todo` result strikes the tasks it completed through on the spinner clock, which the
 		// look plays only while the block is live: the card holds its settle for the strike while it
