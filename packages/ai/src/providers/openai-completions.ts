@@ -2,6 +2,7 @@ import { resolveModelPolicy, resolveOpenAISamplingParameters } from "@oh-my-pi/p
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { toFireworksPublicModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
@@ -123,6 +124,7 @@ import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import { getNativeFinishReasonError } from "./native-finish-reason";
+import { withArgumentGrammar } from "./grammar";
 import { recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
 import {
 	applyChatCompletionsReasoningParams,
@@ -1718,9 +1720,11 @@ const streamOpenAICompletionsOnce = (
 				}
 
 				servedServiceTier = chunk.service_tier ?? servedServiceTier;
-				// A router answers with the id of the model it picked.
+				// A router answers with the id of the model it picked. Nexus answers with the
+				// wire spelling (`kimi-k3p1-pro`); identity lookups need the public one.
 				if (model.compat.modelRouter && chunk.model && chunk.model !== activeRequestParams?.model) {
-					output.upstreamModel ??= chunk.model;
+					output.upstreamModel ??=
+						model.provider === "fireworks-nexus" ? toFireworksPublicModelId(chunk.model) : chunk.model;
 				}
 
 				if (chunk.usage) {
@@ -3476,6 +3480,10 @@ function applyToolSchemaFlavor(
 		// `toolWireSchema` emits for open fields (issue #5914).
 		case "grammar":
 			return sanitizeSchemaForGrammar(parameters);
+		// Tool arguments are always an object, so the added `type` admits the
+		// same calls; the root union stays as the per-variant constraint.
+		case "typed-root":
+			return parameters.type === undefined ? { type: "object", ...parameters } : parameters;
 		default:
 			return parameters;
 	}
@@ -3488,10 +3496,13 @@ function convertTools(
 ): BuiltOpenAICompletionTools {
 	const rejectRootObjectUnion = compat.rejectRootObjectUnion;
 	const adaptedTools = tools.map(tool => {
-		const strict = !NO_STRICT && compat.supportsStrictMode !== false && tool.strict !== false;
 		const baseParameters = rejectRootObjectUnion
 			? flattenExclusiveRequiredRootUnion(toolWireSchema(tool))
 			: toolWireSchema(tool);
+		// A root union typed as object has no strict form: strict mode requires
+		// every object to list its properties and close, which would admit only `{}`.
+		const typesRoot = compat.toolSchemaFlavor === "typed-root" && baseParameters.type === undefined;
+		const strict = !NO_STRICT && compat.supportsStrictMode !== false && tool.strict !== false && !typesRoot;
 		const adapted = adaptSchemaForStrict(baseParameters, strict);
 		return {
 			tool,
@@ -3511,8 +3522,11 @@ function convertTools(
 					: "none"
 				: "mixed";
 
+	// The retry after a refused tool schema overrides strict mode with "none"; grammars go with it.
+	const sendsGrammars = compat.supportsArgumentGrammars && toolStrictModeOverride !== "none";
 	const wireTools: ChatCompletionTool[] = [];
 	let anyStrictEmitted = false;
+	let anyGrammarEmitted = false;
 	for (const { tool, baseParameters, parameters, strict } of adaptedTools) {
 		const includeStrict = toolStrictMode === "all_strict" || (toolStrictMode === "mixed" && strict);
 		// `strict: false` is semantically distinct from omitted `strict` on some
@@ -3533,12 +3547,17 @@ function convertTools(
 			continue;
 		}
 		if (includeStrict) anyStrictEmitted = true;
+		const constrainedParameters =
+			sendsGrammars && tool.customFormat
+				? withArgumentGrammar(emittedParameters, tool.customFormat)
+				: emittedParameters;
+		if (constrainedParameters !== emittedParameters) anyGrammarEmitted = true;
 		wireTools.push({
 			type: "function",
 			function: {
 				name: tool.name,
 				description: tool.description || "",
-				parameters: emittedParameters,
+				parameters: constrainedParameters,
 				// Only include strict if provider supports it. Some reject unknown fields.
 				...(includeStrict ? { strict: true } : includeExplicitFalse ? { strict: false } : {}),
 			},
@@ -3548,7 +3567,7 @@ function convertTools(
 	return {
 		tools: wireTools,
 		toolStrictMode,
-		strictToolsApplied: wireTools.length > 0 && anyStrictEmitted,
+		strictToolsApplied: anyStrictEmitted || anyGrammarEmitted,
 	};
 }
 

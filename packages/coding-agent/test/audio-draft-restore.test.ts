@@ -125,6 +125,35 @@ test("a message to another agent or a tangent takes its recording along", async 
 	expect(submitTangentMessage.mock.calls[0]?.[3]).toEqual([sent]);
 });
 
+test("a message a viewed agent refuses gives its recording back, by Enter and as a follow-up", async () => {
+	const prompt = vi.fn(async (..._args: unknown[]) => {
+		throw new Error("no API key");
+	});
+	const viewSession = { isStreaming: true, queuedMessageCount: 0, prompt, abort: vi.fn() };
+	const options = { ctx: { viewSession, focusedAgentId: "Worker" }, session: { isStreaming: true } };
+	const entered = await submitWithRecording("Transcribe ", options);
+	expect(chips(entered.editor)).toEqual([sent]);
+
+	const followed = createInputContext(options);
+	followed.editor.attachAudio(sent);
+	await new InputController(followed.ctx).handleFollowUp();
+	expect(chips(followed.editor)).toEqual([sent]);
+	expect(prompt.mock.calls.map(call => call[1])).toMatchObject([
+		{ streamingBehavior: "steer", audios: [sent] },
+		{ streamingBehavior: "followUp", audios: [sent] },
+	]);
+});
+
+test("stopping a viewed agent returns its queued message with the recording", async () => {
+	const viewSession = {
+		withdrawQueuedInput: async () => [toRestoredQueuedMessage(message)],
+		abort: vi.fn(async () => {}),
+	};
+	const t = createInputContext({ ctx: { viewSession, focusedAgentId: "Worker", clearIdleAgentRow: () => {} } });
+	await new InputController(t.ctx).stopAgent("Worker", t.ctx.viewSession);
+	expect(chips(t.editor)).toEqual([sent]);
+});
+
 test("a restored follow-up sent after the run stopped still carries its recording", async () => {
 	const t = createInputContext({ session: { isStreaming: false } });
 	const controller = new InputController(t.ctx);

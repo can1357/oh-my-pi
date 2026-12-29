@@ -529,6 +529,7 @@ function otherRequestBytes(context: Context, model: Model, metadataWire: boolean
 			messages,
 			tools: declaredTools(context.tools),
 			inactiveTools: model.api === "anthropic-messages" ? declaredTools(context.inactiveTools) : undefined,
+			supersededTools: declaredTools(context.supersededTools),
 		}),
 	);
 }
@@ -591,6 +592,17 @@ export function clampProviderContextImageBytes(
 		imageRoom -= state.fallbackTextBytes;
 		inlineBytes = state.inlineBytes;
 	}
+}
+
+/** Image blocks of `context`; with `archiveOnly`, those of summary (rewritten-history) messages, as {@link capArchiveFrameBytes}. */
+export function countImageBlocks(context: Context, archiveOnly = false): number {
+	let count = 0;
+	for (const message of context.messages) {
+		if (!Array.isArray(message.content)) continue;
+		if (archiveOnly && (message.role !== "user" || message.historyRewriteAt === undefined)) continue;
+		for (const part of message.content) if (part.type === "image") count++;
+	}
+	return count;
 }
 
 /**

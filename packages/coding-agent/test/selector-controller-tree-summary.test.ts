@@ -99,7 +99,7 @@ function createHarness(summaryChoice: string): TreeSummaryHarness {
 		showHookEditor: vi.fn(),
 		showWorking: vi.fn(),
 		clearWorking: vi.fn(() => true),
-		maintenanceInterruptKey: () => "escape",
+		viewInterruptKey: () => "escape",
 		renderInitialMessages: vi.fn(),
 		reloadTodos: vi.fn(async () => {}),
 		session: {

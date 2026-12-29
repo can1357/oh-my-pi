@@ -213,6 +213,36 @@ describe("planSpotlightCompaction", () => {
 		expect(plan.tokensFreed).toBeGreaterThan(0);
 	});
 
+	it.each([
+		{ name: "a timeout", error: new SpotlightError("no answer", 0, "timeout"), calls: 2 },
+		{ name: "a server error", error: new SpotlightError("HTTP 502", 502, null), calls: 2 },
+		{ name: "a rate limit, which the client holds back", error: new SpotlightError("HTTP 429", 429, null), calls: 1 },
+		{ name: "a refused account", error: new SpotlightError("HTTP 403", 403, "forbidden"), calls: 1 },
+	])("sends $calls request(s) in total after $name", async ({ error, calls }) => {
+		let requests = 0;
+		const { ranking } = await planSpotlightCompaction(
+			[
+				userMsg("Profile parser"),
+				assistantCall("c-1", "bash", { command: "bench-1" }),
+				toolOut("c-1", "bash", bigBody("old benchmark run", 90)),
+				assistantReply("Ready."),
+			],
+			tokenizer,
+			{ ...AGGRESSIVE_SHAKE_CONFIG, protectTokens: 0, targetTokens: 500 },
+			{
+				client: {
+					rank: async () => {
+						requests++;
+						throw error;
+					},
+				},
+				query: "optimize parser",
+			},
+		);
+		expect(requests).toBe(calls);
+		expect(ranking.usedSpotlight).toBe(false);
+	});
+
 	it("switches to single-pass turn-level rich briefs on large multi-turn sessions", async () => {
 		const entries: SessionEntry[] = [];
 		// 6 user turns x 10 tool calls each = 60 regions (>= 40 regions and >= 3 turns -> turn-level mode).
