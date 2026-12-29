@@ -20,6 +20,7 @@ import {
 import { stripGitRepoLocationEnv } from "@oh-my-pi/pi-utils/env";
 import type { Subprocess } from "bun";
 import { restartLauncherArgv0 } from "../cli/restart-supervisor";
+import { devLauncher } from "./dev-launcher";
 
 /**
  * Shared lifecycle scaffolding for the ONNX inference subprocess clients
@@ -158,13 +159,19 @@ export function resolveCliEntryCmd(): string[] {
  * PATH lookup. Never a different `omp` on PATH: a build started by path
  * restarts as itself. On Windows a bare `argv0` names no launcher: `cmd.exe`
  * runs a copy in the current directory before PATH and still passes the bare
- * name, while PowerShell passes the full path. Keep the entry command when no
+ * name, while PowerShell passes the full path. A source run names the dev
+ * launcher (`scripts/omp`) it was started through, except on Windows, which
+ * cannot spawn that shell script. Keep the entry command when no
  * executable launcher is found, and leave workers on
  * {@link resolveExecutablePath} so they stay pinned to the parent build
  * (issues #16262, #19259).
  */
 export function resolveRestartCmd(): string[] {
-	if (!isCompiledBinary()) return resolveCliEntryCmd();
+	if (!isCompiledBinary()) {
+		return process.platform !== "win32" && devLauncher && isExecutable(devLauncher)
+			? [devLauncher]
+			: resolveCliEntryCmd();
+	}
 	const argv0 = stripWindowsExtendedLengthPathPrefix(restartLauncherArgv0());
 	const isPath = argv0.includes("/") || argv0.includes("\\") || argv0.includes(":");
 	const launcher = isPath

@@ -15,6 +15,48 @@
 # preload shim alongside this file.
 set -e
 
+# /restart passes the terminal's resume token to the replacement CLI alone.
+# Keep it out of the environment of readlink, dirname and other helpers.
+unset omp_resume_token
+omp_resume_token=${OSC7577_TOKEN-}
+unset OSC7577_TOKEN
+
+# A terminal may drop PATH entries on restore. If that could expose a different
+# bun, keep the direct command with its absolute runtime path. Avoid splitting
+# directory names on spaces or expanding globs in PATH.
+same_bun_on_restore() {
+	remaining=${PATH-}:/usr/bin:/bin:
+	while [ -n "$remaining" ]; do
+		candidate=${remaining%%:*}
+		remaining=${remaining#*:}
+		case $candidate in
+		/*) ;;
+		*) return 1 ;;
+		esac
+		[ -f "$candidate/bun" ] && [ -x "$candidate/bun" ] || continue
+		[ "$candidate/bun" -ef "$1" ] || return 1
+	done
+}
+
+# Name the launcher before resolving links. If PATH has no bun at all on
+# restore, the first executable below must also be the one used now.
+bun=bun
+unset OMP_DEV_LAUNCHER
+case $0 in
+/*)
+	for dir in "${HOME}/.bun/bin" "${0%/*}" /opt/homebrew/bin /usr/local/bin /usr/bin; do
+		[ -f "$dir/bun" ] && [ -x "$dir/bun" ] || continue
+		if ! command -v bun >/dev/null; then
+			bun=$dir/bun
+		fi
+		same_bun_on_restore "$dir/bun" || break
+		OMP_DEV_LAUNCHER=$0
+		export OMP_DEV_LAUNCHER
+		break
+	done
+	;;
+esac
+
 # Resolve this script's real location even when invoked through a symlink
 # (`$HOME/.bun/bin/omp` -> this file).
 self=$0
@@ -51,10 +93,14 @@ cd "$launch_dir"
 # Herdr 0.7.5 validates the foreground process name. The macOS shell can
 # preserve OMP's identity while still running the development CLI through Bun.
 run_bun() {
+	set -- "$bun" "$@"
 	if [ "${HERDR_ENV:-}" = 1 ] && [ "$(uname -s)" = Darwin ]; then
-		exec -a omp bun "$@"
+		set -- -a omp "$@"
 	fi
-	exec bun "$@"
+	if [ -n "$omp_resume_token" ]; then
+		export OSC7577_TOKEN="$omp_resume_token"
+	fi
+	exec "$@"
 }
 
 # Plain timing measures startup without source instrumentation. Match whole

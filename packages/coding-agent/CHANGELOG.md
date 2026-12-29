@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS and Linux, `/restart` and a terminal's session restore now bring back an omp run from source on the checkout its `omp` launcher currently points to, instead of the one it first ran from ([#24617](https://github.com/can1357/oh-my-pi/pull/24617) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
