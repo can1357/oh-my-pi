@@ -4,6 +4,9 @@
 
 ### Added
 
+- RPC `get_state` and collab guests now see the saved model presets and which one is active ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
+- RPC hosts can show what fills the context window: `get_context_breakdown` returns the categories of the `/context` panel with their tokens ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95))
+- RPC hosts can show where omp prepares and runs automatic compaction: `get_state` and subagent progress report `compactionBoundaries` ([#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95))
 - With `dev.perfSampling` on, `dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of omp's own CPU hotspots and stalls to a service of yours every 12 hours. It leaves out extension, project and evaluated code, and nothing is sent unless both are set.
 - Models that see images, such as Claude, Gemini or GPT-6.3 Astra on a ChatGPT login, can now look closely at part of a video with `view_video`: frames at the rate, size and crop they choose, the real sound for models that take audio, and measured times of sounds and of picture changes, compared at up to 30 frames per second, that would fall between the frames ([#24879](https://github.com/can1357/oh-my-pi/pull/24879) by [@camjac251](https://github.com/camjac251))
 
@@ -21,6 +24,12 @@
 - Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
 - Compacting in Tern no longer crashes after you follow up on an aside and then send another one ([#24926](https://github.com/can1357/oh-my-pi/issues/24926)).
 - `/fast` and the `:fast` suffix now work for Gemini 4 Neon on Stencil with a Max pass, instead of reporting that fast mode is unavailable.
+- Generating an agent in `/agents` no longer stops subagents from messaging the main agent, or parked subagents from being resumed, until omp is restarted ([#24908](https://github.com/can1357/oh-my-pi/pull/24908) by [@Xytronix](https://github.com/Xytronix))
+- A finished security scan no longer releases the parked subagents of the session that started it; only the scan's own agents end with it.
+- When Spotlight or `shake` fails or frees too little during automatic compaction, omp now shortens long tool output before it removes images ([#24869](https://github.com/can1357/oh-my-pi/pull/24869) by [@Xytronix](https://github.com/Xytronix))
+- `/git` no longer fails on files of several hundred thousand lines, and says in the diff pane why a file cannot be shown ([#24843](https://github.com/can1357/oh-my-pi/pull/24843) by [@Xytronix](https://github.com/Xytronix))
+- `/git` no longer hangs on large files with many thousands of changed lines. Past 5,120 added plus removed lines, files with moved or repeated blocks can show more changed lines ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix))
+- A changed line with a carriage return, U+2028 or U+2029 before `diff --git ` no longer shows up as an extra file in reviews, PR diffs, `omp git` or the merged changes of isolated agents ([#24842](https://github.com/can1357/oh-my-pi/pull/24842) by [@Xytronix](https://github.com/Xytronix))
 - When GPT-6.3 Astra looks at part of a video on the OpenAI API, each frame is now the picture on screen at that time. It could be one from slightly later, or missing when the picture held still ([#24878](https://github.com/can1357/oh-my-pi/pull/24878) by [@camjac251](https://github.com/camjac251))
 
 ## [19.8.16] - 2026-12-29
