@@ -2722,6 +2722,97 @@ describe("openai-codex streaming", () => {
 		expect(result.content.some(block => block.type === "toolCall")).toBe(false);
 	});
 
+	/** `count` finished reasoning items that carry no text. */
+	const emptyReasoning = (count: number): Json[] =>
+		Array.from({ length: count }, (_, index) => {
+			const item = { type: "reasoning", id: `rs_${index}`, summary: [], encrypted_content: "enc" };
+			return [itemAdded(item, index), itemDone(item, index)];
+		}).flat();
+	function sendEmptyReasoning(socket: MockWebSocket, count: number) {
+		for (const event of emptyReasoning(count)) socket.sendJson(event);
+	}
+
+	it("replays a turn that streams empty reasoning items without end", async () => {
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index === 0) sendEmptyReasoning(socket, 500);
+			else replyWithAnswer(socket, request, index);
+		});
+		using options = wsSession("ws-empty-reasoning-recovers");
+		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+
+		expect(ws.sockets[0]?.readyState).toBe(MockWebSocket.CLOSED);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "Answer 2" })]);
+	});
+
+	it("surfaces an error without the empty blocks when the reasoning loop never ends", async () => {
+		const ws = installScriptedWebSocket(socket => sendEmptyReasoning(socket, 500));
+		using options = wsSession("ws-empty-reasoning-fails");
+		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+
+		expect(ws.requests).toHaveLength(3);
+		expect(result.stopReason).toBe("error");
+		expect(result.content).toEqual([]);
+	});
+
+	it("keeps a turn whose empty reasoning items come at the pace of real reasoning", async () => {
+		// Every look at the clock moves it on, so 64 items take more than a minute.
+		let now = Date.now();
+		vi.spyOn(Date, "now").mockImplementation(() => (now += 1_000));
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			sendEmptyReasoning(socket, 80);
+			replyWithAnswer(socket, request, index);
+		});
+		using options = wsSession("ws-empty-reasoning-slow");
+		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+
+		expect(ws.requests).toHaveLength(1);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content.at(-1)).toMatchObject({ type: "text", text: "Answer 1" });
+	});
+
+	it("replays an empty reasoning loop over SSE without closing the websocket of another request", async () => {
+		const firstSent = Promise.withResolvers<void>();
+		const events = codexResponseEvents({ text: "Over websocket", responseId: "resp_ws" });
+		const ws = installScriptedWebSocket(socket => {
+			// Hold the rest so this request keeps the socket while the other one loops over SSE.
+			for (const event of events.slice(0, 4)) socket.sendJson(event);
+			firstSent.resolve();
+		});
+		const bodies = [toSse(emptyReasoning(500)), createStatefulCodexSse("Over SSE", "resp_sse")];
+		const fetchMock = captureFetch(() => sseResponse(bodies.shift()!));
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-empty-reasoning-sse", { fetch: fetchMock });
+
+		const first = runCodex(model, createCodexTestContext(), options);
+		await firstSent.promise;
+		const second = await runCodex(model, createCodexTestContext(), options);
+		expect(second.content).toEqual([expect.objectContaining({ type: "text", text: "Over SSE" })]);
+		expect(fetchMock.requests).toHaveLength(2);
+
+		expect(ws.sockets[0]?.readyState).toBe(MockWebSocket.OPEN);
+		for (const event of events.slice(4)) ws.sockets[0]?.sendJson(event);
+		expect((await first).content).toEqual([expect.objectContaining({ type: "text", text: "Over websocket" })]);
+		expect(ws.requests).toHaveLength(1);
+	});
+
+	it("keeps a long turn whose empty reasoning items have tool calls between them", async () => {
+		const ws = installScriptedWebSocket(socket => {
+			for (let index = 0; index < 80; index += 1) {
+				sendEmptyReasoning(socket, 1);
+				socket.sendJson(itemAdded(stalledCall(`step_${index}`)));
+				socket.sendJson(itemDone(stalledCall(`step_${index}`, "{}")));
+			}
+			socket.sendJson(completed());
+		});
+		using options = wsSession("ws-empty-reasoning-interleaved");
+		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+
+		expect(ws.requests).toHaveLength(1);
+		expect(result.stopReason).toBe("toolUse");
+		expect(result.content.filter(block => block.type === "toolCall")).toHaveLength(80);
+	});
+
 	it("drops the degenerate tool call and recovers when a retried websocket stream completes", async () => {
 		const args = '{"ops":[{"op":"start","task":"x"}]}';
 		const ws = installScriptedWebSocket((socket, _request, index) => {

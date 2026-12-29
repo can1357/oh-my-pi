@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A Codex response that streams empty reasoning items without end is now cut and retried instead of filling the session until the connection drops ([#24863](https://github.com/can1357/oh-my-pi/pull/24863) by [@Delije4](https://github.com/Delije4)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
