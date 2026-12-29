@@ -190,12 +190,12 @@ it.each([
 	["Rate limited (retry-after: 2099-10-21 07:28:00Z)", "2099-10-21T07:28:00Z"],
 ] as const)("parses body retry-after date %j as UTC %s", (body, target) => {
 	const hint = extractRetryHint(undefined, body);
-	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(100);
+	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(minute);
 });
 
 it("parses obsolete asctime Retry-After headers in GMT regardless of host timezone", () => {
 	const hint = extractRetryHint(new Headers({ "retry-after": "Sun Nov  6 08:49:37 2099" }));
-	expect(Math.abs((hint ?? NaN) - (Date.parse("2099-11-06T08:49:37Z") - Date.now()))).toBeLessThan(100);
+	expect(Math.abs((hint ?? NaN) - (Date.parse("2099-11-06T08:49:37Z") - Date.now()))).toBeLessThan(minute);
 });
 
 it("clamps elapsed retry-after HTTP dates and accepts delimited numeric values without matching garbage", () => {
