@@ -215,6 +215,10 @@ class _RunnerState:
             "__doc__": None,
             "__builtins__": builtins,
         }
+        # Runtime-owned source stays outside user_ns so %reset can recreate
+        # the prelude without retaining any user bindings.
+        self.base_prelude_source: str | None = None
+        self.prelude_sources: dict[str, str] = {}
         self.last_install_marker: int = 0
         self.loop: asyncio.AbstractEventLoop | None = None
         self.active_executions: int = 0
@@ -1053,6 +1057,14 @@ def _magic_reset(_args: str) -> None:
         {"__name__": "__main__", "__doc__": None, "__builtins__": builtins}
     )
     _install_builtins(_STATE.user_ns)
+    _SYNC_HELPERS.clear()
+    if _STATE.base_prelude_source is not None:
+        exec(
+            compile(_STATE.base_prelude_source, "<omp-prelude>", "exec"),
+            _STATE.user_ns,
+        )
+    for source in _STATE.prelude_sources.values():
+        exec(compile(source, "<omp-prelude>", "exec"), _STATE.user_ns)
     _emit_status("reset")
 
 
@@ -1886,9 +1898,25 @@ def _current_run_id() -> str | None:
     return rid if rid in _STATE.executing_tasks or rid in _TOOL_CALLS else None
 
 
+def _register_prelude(name: str | None, source: str) -> None:
+    """Retain runtime prelude source for reconstruction after %reset."""
+    if name is None:
+        _STATE.base_prelude_source = source
+        return
+    # Reinsert changed capabilities in their latest synchronization order.
+    _STATE.prelude_sources.pop(name, None)
+    _STATE.prelude_sources[name] = source
+
+
+def _unregister_prelude(name: str) -> None:
+    _STATE.prelude_sources.pop(name, None)
+
+
 def _install_builtins(ns: dict) -> None:
     ns["__omp_emit_status"] = _emit_status
     ns["__omp_register_sync_helpers"] = _register_sync_helpers
+    ns["__omp_register_prelude"] = _register_prelude
+    ns["__omp_unregister_prelude"] = _unregister_prelude
     ns["__omp_emit_image"] = _emit_image_dict
     ns["__omp_magic"] = __omp_magic
     ns["__omp_magic_async"] = __omp_magic_async

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Python eval `%reset` now restores the standard helpers and enabled capability preludes while clearing user variables ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - The `perl` builtin runs loops, array access, sub calls and method calls several times faster
 - The `perl` builtin keeps `$1` and the other match variables after an `if` or `unless` whose condition matched, and restores them after a postfix `for`
 - The `perl` builtin runs programs that call `fork`, or that `use threads` or `use B`, on the system `perl`; where it cannot, `fork` dies instead of returning undef
