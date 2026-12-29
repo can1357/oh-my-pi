@@ -81,6 +81,8 @@ export type MnemopiBankProtocol = {
 	getStats: RpcMethod<[], MemoryFacadeStats>;
 	retentionCursorRows: RpcMethod<[sessionId: string], MnemopiRetentionCursorRow[]>;
 	setBusyTimeout: RpcMethod<[timeoutMs: number], void>;
+	/** The connection's busy timeout in milliseconds, as SQLite reports it. */
+	busyTimeout: RpcMethod<[], number>;
 	/** Consolidates this session's eligible working memory, or every session's with `allSessions`. */
 	sleep: RpcMethod<[allSessions: boolean], void>;
 	flushExtractions: RpcMethod<[], void>;

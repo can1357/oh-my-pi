@@ -46,6 +46,7 @@ class RemoteMnemopiBank extends remoteClass<MnemopiBankProtocol>()({
 	getStats: "call",
 	retentionCursorRows: "call",
 	setBusyTimeout: "call",
+	busyTimeout: "call",
 	sleep: "call",
 	flushExtractions: "call",
 	close: "call",
@@ -217,6 +218,11 @@ export class MnemopiBank {
 	/** Caps how long the bank's connection waits on another writer's lock. */
 	setBusyTimeout(timeoutMs: number): Promise<void> {
 		return this.#run(bank => bank.setBusyTimeout(timeoutMs));
+	}
+
+	/** The busy timeout set on the bank's connection, in milliseconds, as `PRAGMA busy_timeout` reports it. */
+	busyTimeout(): Promise<number> {
+		return this.#run(bank => bank.busyTimeout());
 	}
 
 	/** Consolidates age-eligible working memory of the bank's session, or of every session. */

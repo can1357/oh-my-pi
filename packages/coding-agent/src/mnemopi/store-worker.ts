@@ -78,6 +78,12 @@ const serveBank: RpcServe<Mnemopi, MnemopiBankProtocol> = {
 	setBusyTimeout: (bank, timeoutMs) => {
 		bank.beam.db.exec(`PRAGMA busy_timeout=${Math.max(1, Math.floor(timeoutMs))}`);
 	},
+	busyTimeout: bank => {
+		using statement = bank.beam.db.prepare<{ timeout: number }, []>("PRAGMA busy_timeout");
+		const row = statement.get();
+		if (!row) throw new Error("PRAGMA busy_timeout answered no row");
+		return row.timeout;
+	},
 	sleep: (bank, allSessions) => {
 		if (allSessions) bank.sleepAllSessions(false);
 		else bank.sleep(false);
