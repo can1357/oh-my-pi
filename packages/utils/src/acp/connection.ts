@@ -242,6 +242,14 @@ export class ClientSideConnection {
 	closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
 		return this.#connection.request("session/close", params);
 	}
+	/** Deletes a saved session from the agent's store. */
+	async deleteSession(sessionId: string): Promise<void> {
+		await this.#connection.request<Record<string, never>>("session/delete", { sessionId });
+	}
+	/** Sends an extension request, which ACP puts on the wire as `_<method>`. */
+	extMethod(method: string, params: Record<string, unknown>): Promise<Record<string, unknown>> {
+		return this.#connection.request<Record<string, unknown>>(`_${method}`, params);
+	}
 	/** Sets a session mode. */
 	setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		return this.#connection.request("session/set_mode", params);

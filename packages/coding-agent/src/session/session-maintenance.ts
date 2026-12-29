@@ -69,6 +69,7 @@ import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
 import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { vibeCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/vibe-cli";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -377,6 +378,8 @@ interface ThinkingWire {
 	nativeHistoryReplay: boolean;
 	/** Digests of the messages the active Antigravity CLI conversation already holds. */
 	agyDigests: ReadonlySet<string> | undefined;
+	/** Digests of the messages the active Mistral Vibe CLI conversation already holds. */
+	vibeDigests: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -1348,8 +1351,13 @@ export class SessionMaintenance {
 					if (note.content === "" && note.excludeFromContext) continue;
 					const projected = "role" in note ? note : customMessageEntryMessage(note);
 					const messages = projected ? convertToLlm([projected], wire.model) : [];
-					const { agyDigests } = wire;
-					if (agyDigests && messages.some(message => agyDigests.has(transcriptDigest([message])))) continue;
+					const { agyDigests, vibeDigests } = wire;
+					if (
+						(agyDigests && messages.some(message => agyDigests.has(transcriptDigest([message])))) ||
+						(vibeDigests && messages.some(message => vibeDigests.has(transcriptDigest([message]))))
+					) {
+						continue;
+					}
 					saved = this.#tokenizer.countMessages(messages, countOptions);
 					// Keep the ID for forks and compaction cutoffs, and the marker
 					// for its aborted assistant; never emit the emptied note itself.
@@ -1548,6 +1556,7 @@ export class SessionMaintenance {
 			model,
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, sessions),
 			agyDigests: antigravityCliReplayedDigests(model, sessions, this.#host.sessionId()),
+			vibeDigests: vibeCliReplayedDigests(model, sessions, this.#host.sessionId()),
 		};
 	}
 
@@ -1561,6 +1570,7 @@ export class SessionMaintenance {
 		const payload = message.providerPayload;
 		if (
 			wire.agyDigests?.has(payload?.type === "antigravityCli" ? payload.digest : transcriptDigest([message])) ||
+			wire.vibeDigests?.has(payload?.type === "vibeCli" ? payload.digest : transcriptDigest([message])) ||
 			replaysNativeResponsesHistory(message, wire.model, { nativeHistoryReplay: wire.nativeHistoryReplay })
 		) {
 			return undefined;

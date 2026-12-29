@@ -1,0 +1,79 @@
+// Catalog entry for "vibe-cli": Mistral's Vibe CLI (`vibe-acp`) driven as a
+// local subprocess over the Agent Client Protocol.
+
+provider "vibe-cli" {
+	default-model "mistral-5-0-flash"
+	// ACP exposes model/thinking selection, but no per-request output-token cap.
+	preserves-max-output-tokens #false
+	// The Vibe harness executes its own native tools alongside the host's MCP tools.
+	requires-native-tools #true
+
+	// The roster `vibe-acp` 3.2.9 advertises in `session/new` config options.
+	// Context windows are the `usage_update.size` the CLI reports; thinking
+	// ladders are the `thinking` option values per model. Plan quota covers the
+	// request; seeded at $0 so `pricing-peer` mirrors each model's API list price
+	// at build time.
+	seed api="vibe-acp" base-url="https://api.mistral.ai" bundle="always" {
+		model "mistral-large-4-0" name="Mistral Large 4" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576
+			supports-tools #true
+		}
+		model "mistral-5-0-flash" name="Mistral 5 Flash (Preview)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576
+			supports-tools #true
+		}
+		model "mistral-5-0-nano" name="Mistral 5 Nano (Preview)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576
+			supports-tools #true
+		}
+		model "zai-glm-5-3" name="GLM 5.3 (Mistral Hosted)" {
+			reasoning #true
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576
+			supports-tools #true
+		}
+		model "zai-glm-5-3-flash" name="GLM 5.3 Flash (Mistral Hosted)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576
+			supports-tools #true
+		}
+		model "deepseek-v4-1-flash-1017" name="DeepSeek V4.1 Flash (Mistral Hosted)" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576
+			supports-tools #true
+		}
+	}
+
+	// Each model's `thinking` option values in `vibe-acp` 3.2.9; every model
+	// opens at `high` unless Vibe's config pins another level.
+	models "mistral-large-4-0" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high"
+		thinking-default-level "high"
+	}
+	models "mistral-5-0-flash" "mistral-5-0-nano" "zai-glm-5-3" "zai-glm-5-3-flash" {
+		thinking-mode "effort"
+		thinking-efforts "low" "high" "max"
+		thinking-default-level "high"
+	}
+	// DeepSeek also offers `off`, which omp has no effort selector for.
+	models "deepseek-v4-1-flash-1017" {
+		thinking-mode "effort"
+		thinking-efforts "low" "high" "max"
+		thinking-default-level "high"
+	}
+}

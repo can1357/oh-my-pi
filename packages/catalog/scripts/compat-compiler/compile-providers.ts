@@ -66,6 +66,7 @@ const KNOWN_APIS = [
 	"gitlab-duo-agent",
 	"devin-agent",
 	"antigravity-acp",
+	"vibe-acp",
 	"apple-foundation-models",
 ] as const satisfies readonly KnownApi[];
 type _MissingKnownApis = Exclude<KnownApi, (typeof KNOWN_APIS)[number]>;

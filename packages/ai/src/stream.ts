@@ -46,6 +46,7 @@ import { reachesOfficialEndpoint } from "./providers/anthropic-state";
 import type { AnthropicOptions } from "./providers/anthropic";
 import type { AntigravityCliOptions } from "./providers/antigravity-cli";
 import type { AppleFoundationModelsOptions } from "./providers/apple-foundation-models";
+import type { VibeCliOptions } from "./providers/vibe-cli";
 import type { CursorOptions } from "./providers/cursor";
 import type { DevinOptions } from "./providers/devin";
 import { streamGitLabDuo } from "./providers/gitlab-duo";
@@ -76,6 +77,7 @@ import {
 	streamOpenAICodexResponses,
 	streamOpenAICompletions,
 	streamOpenAIResponses,
+	streamVibeCli,
 } from "./providers/register-builtins";
 import { getProviderHooks } from "./provider-hooks";
 import { getProviderDefinition } from "./registry";
@@ -738,6 +740,9 @@ function streamDispatch<TApi extends Api>(
 				context,
 				providerOptions as AntigravityCliOptions,
 			);
+
+		case "vibe-acp":
+			return streamVibeCli(providerModel as Model<"vibe-acp">, context, providerOptions as VibeCliOptions);
 
 		case "apple-foundation-models":
 			return streamAppleFoundationModels(
@@ -2083,6 +2088,14 @@ function mapOptionsForApi<TApi extends Api>(
 					? standardEffort(requireSupportedEffort(agyModel, options.reasoning))
 					: undefined;
 			return castApi<"antigravity-acp">({ ...base, cwd: options?.cwd, reasoning, oneOff: options?.oneOff });
+		}
+		case "vibe-acp": {
+			const vibeModel = model as Model<"vibe-acp">;
+			const reasoning =
+				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff && vibeModel.reasoning
+					? standardEffort(requireSupportedEffort(vibeModel, options.reasoning))
+					: undefined;
+			return castApi<"vibe-acp">({ ...base, cwd: options?.cwd, reasoning, oneOff: options?.oneOff });
 		}
 		default:
 			throw new AIError.ConfigurationError(`Unhandled API in mapOptionsForApi: ${model.api}`);
