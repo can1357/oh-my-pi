@@ -5,6 +5,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
+import { cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
@@ -78,6 +79,9 @@ const agent = new Agent({
 // Config values, not overrides, so the slash commands can turn them off again.
 const settings = Settings.isolated({ "compaction.enabled": false, "goal.continuationModes": ["rpc"] });
 if (defaultOn.has("extended-context")) cfgExtendedContext.set(settings, true);
+if (defaultOn.has("model-preset")) {
+	cfgModelPresets.setEntry(settings, "alpha", { modelRoles: { default: "anthropic/claude-sonnet-4-5" } });
+}
 if (defaultOn.has("computer")) cfgComputerEnabled.set(settings, true);
 if (defaultOn.has("stt")) cfgSttEnabled.set(settings, true);
 if (defaultOn.has("offline")) cfgOffline.set(settings, true);

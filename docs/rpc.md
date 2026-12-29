@@ -249,7 +249,7 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 ### Session
 
 - `{ id?, type: "get_session_stats" }`
-- `{ id?, type: "get_context_breakdown" }` → `data: { contextWindow, usedTokens, autoCompactBufferTokens, freeTokens, thresholdTokens?, categories: { id, label, tokens }[] }`: what fills the context window of the main session, by the categories of the `/context` panel (tool calls, tool output, thinking and so on) in display order. The category estimates are scaled to add up to `usedTokens`. `thresholdTokens` is the configured compaction threshold, absent when `compaction.enabled` is off; it does not promise a compaction, which also needs a method that works with the active model or notes-based rollover (`compaction.experimentalContextManagement`). The command counts every message, so request it when you show it instead of polling. Fails when no model is selected or its context window is unknown.
+- `{ id?, type: "get_context_breakdown" }` → `data: { contextWindow, usedTokens, autoCompactBufferTokens, freeTokens, thresholdTokens?, categories: { id, label, tokens }[] }`: what fills the context window, by the categories of the `/context` panel in display order. Category estimates are scaled to add up to `usedTokens`. `thresholdTokens` is the configured compaction threshold, absent when compaction is off. Counts every message, so request it when you show it instead of polling. Fails when no model is selected or its context window is unknown.
 - `{ id?, type: "get_session_lease", sessionIds: string[] }` → `data: { held: string[], unknown: string[] }`: which sessions a running omp (this process included) owns, probed without taking their ownership leases. Ids in neither list are free; `unknown` ids could not be probed. `omp session lease --json -- <id>...` answers the same without an RPC child (`--` keeps ids starting with `-` from parsing as options).
 - `{ id?, type: "export_html", outputPath?: string }`
 - `{ id?, type: "switch_session", sessionPath?: string, sessionId?: string, provider?: string, modelId?: string }` — give exactly one of `sessionPath` (the session file) or `sessionId`. An id resolves as `--resume <id>` does: this session's directory first, then every project's, and a conversation that went on in another file opens there. An unknown id fails with `Session "<id>" not found` before any session change.
@@ -552,6 +552,12 @@ field is absent outside both stages. No event carries it, so re-read
 
 `advisorEnabled` reports whether the advisor setting is on for the session, including when it is on by default. `advisors` lists every configured advisor with its `name`, its `status` (`running`, `paused`, `quota_exhausted`, `error` or `no_model`) and, as `model: { provider, id }`, the model that reviews the turns. An entry with `model` has a live runtime attached; a runtime that failed or ran out of quota stays attached, so `model` is present while `status` is `error` or `quota_exhausted`. An entry without `model` has no live runtime and cannot review, so clients can derive whether any advisor is attached as `advisors.some(a => a.model)`. `paused` means the advisor is turned off in the roster (`enabled: false`); the process-wide `/pause` gate is not an advisor status. The list is empty while `advisorEnabled` is `false`. Re-read them after slash commands and after the `advisor_*` events. A role or settings change made outside the session emits no event.
 
+`modelPresets` lists the saved model presets (`names`, sorted, project presets
+included) and the `active` one: `null` when the session is on none or has role
+or thinking-level edits of its own. Switch with `/modelpreset switch <name>`,
+which can refuse a listed preset whose config is invalid. No event carries
+changes; re-read `get_state`.
+
 ```json
 {
 	"model": { "provider": "...", "id": "..." },
@@ -613,6 +619,10 @@ field is absent outside both stages. No event carries it, so re-read
 		"tokens": 1100,
 		"contextWindow": 200000,
 		"percent": 0.55
+	},
+	"modelPresets": {
+		"names": ["alpha", "team"],
+		"active": "team"
 	},
 	"goal": null
 }

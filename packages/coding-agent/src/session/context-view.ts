@@ -452,8 +452,8 @@ export function buildSessionContextView(
 
 /** The numbers of the `/context` Overview, without its entries. Undefined when the context window is unknown. */
 export function computeSessionContextCategories(session: AgentSession): ContextCategoryBreakdown | undefined {
-	const contextWindow = session.model?.contextWindow ?? 0;
-	if (!(contextWindow > 0) || !Number.isFinite(contextWindow)) return undefined;
+	const contextWindow = session.model?.contextWindow;
+	if (!contextWindow) return undefined;
 	const { breakdown, categories } = buildSessionContextView(session);
 	const { usedTokens, autoCompactBufferTokens, freeTokens, thresholdTokens } = breakdown;
 	const allocation = allocateUsage(categories, usedTokens);

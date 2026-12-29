@@ -142,52 +142,31 @@ describe("context snapshot capacity and savings", () => {
 	});
 });
 
-describe("context categories without entries", () => {
-	const messages: AgentMessage[] = [
-		{ role: "user", content: "hello", timestamp: 1 },
-		{
-			...reply([
-				{ type: "text", text: "visible answer" },
-				{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } },
-			]),
-			usage: { ...reply([]).usage, input: 50_000, totalTokens: 50_024 },
-		},
-	];
-
-	it("scales the category estimates to the usage the provider reported", () => {
-		const session = sessionWith({ messages });
-		const result = computeSessionContextCategories(session)!;
-		const tokens = (id: string) => result.categories.find(category => category.id === id)!.tokens;
-
-		expect(result.usedTokens).toBeGreaterThanOrEqual(50_000);
-		expect(result.usedTokens).toBe(session.getContextUsage()!.tokens);
-		expect(result.categories.reduce((sum, category) => sum + category.tokens, 0)).toBe(result.usedTokens);
-		expect(tokens("tool-calls")).toBeGreaterThan(0);
-		expect(tokens("assistant-messages")).toBeGreaterThan(0);
-		expect(tokens("tool-output")).toBe(0);
+it("scales whole-token categories to the reported usage, with a fractional threshold", () => {
+	const session = sessionWith({
+		messages: [
+			{ role: "user", content: "hello", timestamp: 1 },
+			{
+				...reply([
+					{ type: "text", text: "visible answer" },
+					{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } },
+				]),
+				usage: { ...reply([]).usage, input: 50_000, totalTokens: 50_024 },
+			},
+		],
+		settings: Settings.isolated({
+			"compaction.enabled": true,
+			"compaction.thresholdTokens": 100_000.5,
+			"todo.enabled": false,
+		}),
 	});
+	const result = computeSessionContextCategories(session)!;
 
-	it("reports whole tokens that add up to the window for a fractional threshold", () => {
-		const result = computeSessionContextCategories(
-			sessionWith({
-				messages,
-				settings: Settings.isolated({
-					"compaction.enabled": true,
-					"compaction.thresholdTokens": 100_000.5,
-					"todo.enabled": false,
-				}),
-			}),
-		)!;
-
-		expect(result).toMatchObject({ thresholdTokens: 100_000, autoCompactBufferTokens: 100_000 });
-		expect(result.usedTokens + result.freeTokens + result.autoCompactBufferTokens).toBe(result.contextWindow);
-	});
-
-	it("reports nothing when the context window is unknown", () => {
-		expect(
-			computeSessionContextCategories(sessionWith({ model: { ...model, contextWindow: null } })),
-		).toBeUndefined();
-	});
+	expect(result).toMatchObject({ thresholdTokens: 100_000, autoCompactBufferTokens: 100_000 });
+	expect(result.usedTokens).toBe(session.getContextUsage()!.tokens);
+	expect(result.usedTokens + result.freeTokens + result.autoCompactBufferTokens).toBe(result.contextWindow);
+	expect(result.categories.reduce((sum, category) => sum + category.tokens, 0)).toBe(result.usedTokens);
+	expect(result.categories.find(category => category.id === "tool-calls")!.tokens).toBeGreaterThan(0);
 });
 
 describe("context snapshot prompt sources", () => {

@@ -73,13 +73,9 @@ export interface ContextViewData {
 }
 
 /** One category's share of the current usage. */
-export interface ContextCategoryUsage {
-	readonly id: ContextCategoryId;
-	readonly label: string;
-	readonly tokens: number;
-}
+export type ContextCategoryUsage = Readonly<Pick<ContextViewCategory, "id" | "label" | "tokens">>;
 
-/** What fills the context window, by the categories of the `/context` panel, without their entries. All counts are integers. */
+/** The `/context` Overview without its entries. All counts are integers. */
 export interface ContextCategoryBreakdown extends Pick<
 	ContextBreakdown,
 	"contextWindow" | "usedTokens" | "autoCompactBufferTokens" | "freeTokens" | "thresholdTokens"
