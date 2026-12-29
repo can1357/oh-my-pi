@@ -31,6 +31,24 @@ export class ProviderHttpError extends Error {
 	}
 }
 
+/**
+ * A media request whose job may still run, and be billed, although the answer is an error. Sending the
+ * request again, to this model or another, would pay twice.
+ */
+export class MediaJobUnsettledError extends ProviderHttpError {
+	override readonly name = "MediaJobUnsettledError";
+
+	constructor(
+		message: string,
+		status: number,
+		/** Provider id of the running job; absent when the provider could not confirm one. */
+		readonly jobId: string | undefined,
+		options?: ProviderHttpErrorOptions,
+	) {
+		super(message, status, options);
+	}
+}
+
 /** Non-2xx response from an OpenAI-wire endpoint, with the decoded body attached. */
 export class OpenAIHttpError extends ProviderHttpError {
 	readonly captured: CapturedHttpErrorResponse;
