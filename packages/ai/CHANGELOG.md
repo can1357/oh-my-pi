@@ -6,6 +6,10 @@
 
 - Added support for serving-priority service tiers on Stencil models that expose them
 
+### Fixed
+
+- The auth gateway keeps streaming `/v1/responses` connections open while the provider is quiet, including before its first event ([#24940](https://github.com/can1357/oh-my-pi/issues/24940)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

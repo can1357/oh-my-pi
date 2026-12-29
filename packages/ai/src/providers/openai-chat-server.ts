@@ -5,6 +5,7 @@ import {
 	isOpenAIServiceTier,
 	openAIErrorResponse,
 	resolvePromptCacheKey,
+	startSseKeepalive,
 } from "../auth-gateway/http";
 /**
  * Parsed inbound OpenAI chat-completions request, ready to feed into pi-ai
@@ -610,13 +611,6 @@ function makeId(): string {
 // encodeStream (SSE)
 // ---------------------------------------------------------------------------
 
-// Keepalive cadence for the SSE encoder. Some upstreams go silent for minutes
-// mid-stream (e.g. xAI emits a large tool call's arguments only when complete);
-// without bytes on the wire the listener's idle timeout and client watchdogs
-// drop a healthy stream. SSE comment lines are ignored by spec-compliant clients.
-const STREAM_KEEPALIVE_INTERVAL_MS = 15_000;
-const SSE_KEEPALIVE = ": keepalive\n\n";
-
 export function encodeStream(
 	events: AssistantMessageEventStream,
 	requestedModelId: string,
@@ -628,17 +622,12 @@ export function encodeStream(
 	const created = Math.floor(Date.now() / 1000);
 	const includeUsage = options?.extra?.includeStreamingUsage === true;
 	let cancelled = control?.signal?.aborted === true;
+	let keepaliveTimer: NodeJS.Timeout | undefined;
 	const markCancelled = () => {
 		cancelled = true;
+		clearInterval(keepaliveTimer);
 	};
 	control?.signal?.addEventListener("abort", markCancelled, { once: true });
-	let keepaliveTimer: NodeJS.Timeout | undefined;
-	const stopKeepalive = () => {
-		if (keepaliveTimer !== undefined) {
-			clearInterval(keepaliveTimer);
-			keepaliveTimer = undefined;
-		}
-	};
 
 	const baseChunk = (delta: Record<string, unknown>, finishReason: string | null, message?: AssistantMessage) => ({
 		id,
@@ -687,24 +676,12 @@ export function encodeStream(
 			let hasToolCalls = false;
 			let finishReason: string = "stop";
 
-			keepaliveTimer = setInterval(() => {
-				try {
-					if (cancelled) {
-						stopKeepalive();
-						return;
-					}
-					controller.enqueue(encoder.encode(SSE_KEEPALIVE));
-				} catch {
-					// Controller already closed/errored (client gone); stop the timer.
-					stopKeepalive();
-				}
-			}, STREAM_KEEPALIVE_INTERVAL_MS);
-
 			try {
 				if (cancelled) {
 					controller.close();
 					return;
 				}
+				keepaliveTimer = startSseKeepalive(controller, encoder);
 				// Initial role chunk.
 				writeSse(controller, baseChunk({ role: "assistant" }, null));
 
@@ -889,13 +866,12 @@ export function encodeStream(
 					controller.close();
 				}
 			} finally {
-				stopKeepalive();
+				clearInterval(keepaliveTimer);
 				control?.signal?.removeEventListener("abort", markCancelled);
 			}
 		},
 		cancel(reason) {
-			cancelled = true;
-			stopKeepalive();
+			markCancelled();
 			control?.signal?.removeEventListener("abort", markCancelled);
 			control?.onCancel?.(reason);
 		},

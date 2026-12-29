@@ -16,6 +16,7 @@ import {
 	isOpenAIServiceTier,
 	openAIErrorResponse,
 	resolvePromptCacheKey,
+	startSseKeepalive,
 } from "../auth-gateway/http";
 import { responseFormatFromTextFormat } from "../auth-gateway/response-format";
 import type { AuthGatewayStreamControl, AuthGatewayParsedRequest as ParsedRequest } from "../auth-gateway/types";
@@ -956,6 +957,7 @@ function sseEvent(name: string, data: unknown): string {
 	return `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
+/** Encodes upstream events and unnumbered keepalives for the gateway's Responses SSE route. */
 export function encodeStream(
 	events: AssistantMessageEventStream,
 	requestedModelId: string,
@@ -964,16 +966,34 @@ export function encodeStream(
 ): ReadableStream<Uint8Array> {
 	const encoder = new TextEncoder();
 	const responseId = makeRespId();
+	const signal = control?.signal;
 	let sequenceNumber = 0;
-	let cancelled = control?.signal?.aborted === true;
-	const markCancelled = () => {
-		cancelled = true;
-	};
-	control?.signal?.addEventListener("abort", markCancelled, { once: true });
+	let cancelled = false;
+	let cancelStream: (() => void) | undefined;
 	const seq = () => sequenceNumber++;
 
 	return new ReadableStream<Uint8Array>({
 		async start(controller) {
+			if (signal?.aborted) {
+				controller.close();
+				return;
+			}
+			const keepalive = startSseKeepalive(controller, encoder);
+			const abort = () => {
+				cancel();
+				controller.close();
+			};
+			const cleanup = () => {
+				clearInterval(keepalive);
+				signal?.removeEventListener("abort", abort);
+				cancelStream = undefined;
+			};
+			const cancel = () => {
+				cancelled = true;
+				cleanup();
+			};
+			cancelStream = cancel;
+			signal?.addEventListener("abort", abort, { once: true });
 			const emit = (name: string, data: Record<string, unknown>) => {
 				if (!cancelled)
 					controller.enqueue(encoder.encode(sseEvent(name, { type: name, sequence_number: seq(), ...data })));
@@ -1226,10 +1246,6 @@ export function encodeStream(
 			let finalMessage: AssistantMessage | undefined;
 			let failureMessage: AssistantMessage | undefined;
 			try {
-				if (cancelled) {
-					controller.close();
-					return;
-				}
 				for await (const ev of events) {
 					if (cancelled) return;
 					if (ev.type !== "done" || ev.reason !== "length") finishHeldCustomCall();
@@ -1426,6 +1442,7 @@ export function encodeStream(
 						}
 					}
 				}
+				if (cancelled) return;
 
 				if (failureMessage) {
 					closeAllOpenItems();
@@ -1447,7 +1464,8 @@ export function encodeStream(
 				}
 
 				closeAllOpenItems();
-				const message = finalMessage ?? ((await events.result().catch(() => null)) as AssistantMessage | null);
+				const message = finalMessage ?? (await events.result().catch(() => null));
+				if (cancelled) return;
 
 				// Preserve final-only metadata without minting new IDs for streamed items.
 				const items = message ? buildOutputItems(message, finishedItems) : finishedItems;
@@ -1507,12 +1525,11 @@ export function encodeStream(
 					controller.close();
 				}
 			} finally {
-				control?.signal?.removeEventListener("abort", markCancelled);
+				cleanup();
 			}
 		},
 		cancel(reason) {
-			cancelled = true;
-			control?.signal?.removeEventListener("abort", markCancelled);
+			cancelStream?.();
 			control?.onCancel?.(reason);
 		},
 	});
