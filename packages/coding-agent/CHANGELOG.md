@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When Spotlight or `shake` fails during automatic compaction, omp now shortens long tool output before it removes images.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

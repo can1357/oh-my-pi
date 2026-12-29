@@ -7016,6 +7016,8 @@ export class SessionMaintenance {
 			methodIndex?: number;
 			/** A preceding shake already rewrote history before this fallback attempt. */
 			fallbackFromShake?: boolean;
+			/** A preceding Spotlight or shake step failed, so a rescue still has text to elide before it drops images. */
+			trimFailed?: boolean;
 			/** A smolscan result that would not free enough by itself, committed if no later method succeeds. */
 			heldSmolscan?: CompactionResult;
 			/**
@@ -7221,7 +7223,7 @@ export class SessionMaintenance {
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
 		// A shake/spotlight that falls back has already trimmed history, so the rest of
 		// the chain measures against the trigger figure minus what it freed.
-		const tryNextMethod = (tokensFreed = 0, heldSmolscan = options.heldSmolscan) =>
+		const tryNextMethod = (tokensFreed = 0, heldSmolscan = options.heldSmolscan, trimFailed = options.trimFailed) =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
 				...(reason === "threshold" &&
@@ -7231,7 +7233,8 @@ export class SessionMaintenance {
 					}),
 				methodIndex: methodIndex + 1,
 				heldSmolscan,
-				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
+				trimFailed,
+				fallbackFromShake: !trimFailed && (fallbackFromShake || inlineShake !== undefined),
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
 			});
 
@@ -7254,7 +7257,7 @@ export class SessionMaintenance {
 				options.fallbackFromMethod,
 			);
 			if (!("tokensFreed" in outcome)) return outcome;
-			return await tryNextMethod(outcome.tokensFreed);
+			return await tryNextMethod(outcome.tokensFreed, options.heldSmolscan, options.trimFailed || outcome.failed);
 		}
 
 		// Smolscan uses the @smol model to extract and mark key turns verbatim.
@@ -8706,7 +8709,7 @@ export class SessionMaintenance {
 		followupQuery?: string,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
-	): Promise<CompactionCheckResult | { tokensFreed: number }> {
+	): Promise<CompactionCheckResult | { tokensFreed: number; failed: boolean }> {
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
@@ -8817,7 +8820,7 @@ export class SessionMaintenance {
 					},
 					detachPostCommit,
 				);
-				return { tokensFreed: result.tokensFreed };
+				return { tokensFreed: result.tokensFreed, failed: spotlightFailed };
 			}
 			await emitAuto(
 				{
@@ -8890,7 +8893,7 @@ export class SessionMaintenance {
 				detachPostCommit,
 			);
 			if (error instanceof CompactionCancelledError || reason === "idle") return COMPACTION_CHECK_NONE;
-			return { tokensFreed: 0 };
+			return { tokensFreed: 0, failed: true };
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;
