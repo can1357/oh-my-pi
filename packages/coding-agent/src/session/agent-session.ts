@@ -10841,8 +10841,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async renderTranscript(options: TranscriptViewOptions): Promise<string> {
 		await this.settleInFlightMessagePersistence();
-		const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
-		return renderTranscriptMessages(transcript.length > 0 ? transcript : this.messages, options).text;
+		return readColdTransiently(() => {
+			const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
+			return renderTranscriptMessages(transcript.length > 0 ? transcript : this.messages, options).text;
+		});
 	}
 
 	#obfuscateTextForProvider(text: string | undefined): string | undefined {

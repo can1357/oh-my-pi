@@ -1461,3 +1461,56 @@ it("hydrates pre-context latest mode_change and custom entries when branching to
 		expect(restoredCustom.data).toEqual({ state: "v1", pad: "c".repeat(5_000) });
 	}
 });
+
+it("stows superseded compaction preserveData only when no leaf keeps it in context", async () => {
+	using dir = TempDir.createSync("omp-cold-history-");
+	const manager = SessionManager.create(dir.path(), dir.path());
+	managers.push(manager);
+
+	const rootId = manager.appendMessage({ role: "user", content: "root", timestamp: 1 });
+	manager.appendMessage(makeAssistantMessage());
+	const keptAId = manager.appendMessage({ role: "user", content: "kept on branch A", timestamp: 2 });
+	manager.appendMessage(makeAssistantMessage());
+	const firstPreserveData = { marker: "first-archive", blob: "p".repeat(5_000) };
+	const firstCompactionId = manager.appendCompaction("compaction A", undefined, keptAId, 1000, {
+		preserveData: firstPreserveData,
+	});
+	const firstEntry = manager.getEntry(firstCompactionId);
+	if (firstEntry?.type !== "compaction") throw new Error("missing first compaction");
+	expect(isColdStowed(firstEntry, "preserveData")).toBe(false);
+
+	manager.branch(rootId);
+	const keptBId = manager.appendMessage({ role: "user", content: "kept on branch B", timestamp: 3 });
+	manager.appendMessage(makeAssistantMessage());
+	const secondCompactionId = manager.appendCompaction("compaction B", undefined, keptBId, 1000, {
+		preserveData: { marker: "second-archive", blob: "q".repeat(5_000) },
+	});
+	// Branch A still keeps its compaction in context, so its payload stays resident.
+	expect(isColdStowed(firstEntry, "preserveData")).toBe(false);
+	expect(isColdStowed(manager.getEntry(secondCompactionId)!, "preserveData")).toBe(false);
+
+	manager.branch(firstCompactionId);
+	const keptCId = manager.appendMessage({ role: "user", content: "kept on branch C", timestamp: 4 });
+	manager.appendMessage(makeAssistantMessage());
+	const thirdCompactionId = manager.appendCompaction("compaction C", undefined, keptCId, 1000, {
+		preserveData: { marker: "third-archive", blob: "r".repeat(5_000) },
+	});
+	expect(isColdStowed(firstEntry, "preserveData")).toBe(true);
+	expect(isColdStowed(manager.getEntry(thirdCompactionId)!, "preserveData")).toBe(false);
+
+	await manager.rewriteEntries();
+	expect(isColdStowed(firstEntry, "preserveData")).toBe(true);
+
+	const sessionFile = manager.getSessionFile();
+	if (!sessionFile) throw new Error("session is not file-backed");
+	const reopened = await SessionManager.open(sessionFile, dir.path());
+	managers.push(reopened);
+	const reopenedFirst = reopened.getEntry(firstCompactionId);
+	if (reopenedFirst?.type !== "compaction") throw new Error("missing first compaction after reopen");
+	expect(isColdStowed(reopenedFirst, "preserveData")).toBe(true);
+	expect(reopenedFirst.preserveData).toEqual(firstPreserveData);
+
+	manager.branch(firstCompactionId);
+	expect(isColdStowed(firstEntry, "preserveData")).toBe(false);
+	expect(firstEntry.preserveData).toEqual(firstPreserveData);
+});

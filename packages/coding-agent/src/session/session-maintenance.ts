@@ -391,7 +391,9 @@ function branchUsageAnchor(
 	latestCompaction = getLatestCompactionEntry(branchEntries),
 ): { anchorIndex: number; isAnchored: (index: number) => boolean } {
 	const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
-	const hasRemoteReplacementHistory = getOpenAiRemoteCompactionPayload(latestCompaction) !== undefined;
+	const hasRemoteReplacementHistory = readColdTransiently(
+		() => getOpenAiRemoteCompactionPayload(latestCompaction) !== undefined,
+	);
 	const anchorIndex = findUsageAnchorIndex(branchEntries, compactionIndex);
 	return {
 		anchorIndex,
@@ -5933,15 +5935,18 @@ export class SessionMaintenance {
 	 * other reader, and this one on an archive whose frames it keeps
 	 * ({@link keepsFrames}), measures persisted history and frames as on main.
 	 */
-	#readsArchiveText(
-		archive = snapcompact.getPreservedArchive(this.#host.sessionManager.getLatestCompaction()?.preserveData),
-	): boolean {
+	#readsArchiveText(archive?: snapcompact.Archive): boolean {
+		const resolvedArchive =
+			archive ??
+			readColdTransiently(() =>
+				snapcompact.getPreservedArchive(this.#host.sessionManager.getLatestCompaction()?.preserveData),
+			);
 		const reader = this.#model && archiveReader(this.#model);
 		return (
 			reader !== undefined &&
 			reader.withoutFrames &&
 			reader.readsImages &&
-			!(archive !== undefined && keepsFrames(reader, archive))
+			!(resolvedArchive !== undefined && keepsFrames(reader, resolvedArchive))
 		);
 	}
 
@@ -5953,7 +5958,11 @@ export class SessionMaintenance {
 	/** Whether `reader` cannot replay the native compaction that the active model reads, nor hold the history behind it. */
 	overrunsNativeCompaction(reader: Model): boolean {
 		const entry = this.#model && getReadableCompactionEntry(this.#host.sessionManager.getBranch(), this.#model);
-		return !!entry && !canReplayRemoteCompaction(entry.preserveData, reader) && !this.contextFitsModel(reader);
+		return (
+			!!entry &&
+			!readColdTransiently(() => canReplayRemoteCompaction(entry.preserveData, reader)) &&
+			!this.contextFitsModel(reader)
+		);
 	}
 
 	/**
@@ -6343,7 +6352,7 @@ export class SessionMaintenance {
 			const message = (entry as { message?: AgentMessage }).message;
 			if (message) keptTailTokens += this.#tokenizer.countMessage(message);
 		}
-		const archive = snapcompact.getPreservedArchive(staleEntry.preserveData);
+		const archive = readColdTransiently(() => snapcompact.getPreservedArchive(staleEntry.preserveData));
 		if (!archive || archive.frames.length <= 1) return undefined;
 		if (!snapcompact.archiveSourceText(archive)) return undefined;
 		// A reader of the archive's text is sent this archive's frames when it keeps them, and is priced as a
@@ -6607,10 +6616,9 @@ export class SessionMaintenance {
 		if (known !== undefined) return known;
 		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
 		if (!entry) return false;
-		const replays = snapcompact.archiveIncludesThinking(
-			message.summary,
-			snapcompact.getPreservedArchive(entry.preserveData)!,
-		);
+		const archive = readColdTransiently(() => snapcompact.getPreservedArchive(entry.preserveData));
+		if (!archive) return false;
+		const replays = snapcompact.archiveIncludesThinking(message.summary, archive);
 		this.#replaysThinking.set(message, replays);
 		return replays;
 	}
@@ -6662,12 +6670,14 @@ export class SessionMaintenance {
 		const cached = this.#summaryEntries.get(message);
 		if (cached) return cached;
 		if (this.#archivelessSummaries.get(message) === entries) return undefined;
-		const entry = entries.findLast(
-			(entry): entry is CompactionEntry =>
-				entry.type === "compaction" &&
-				entry.summary === message.summary &&
-				new Date(entry.timestamp).getTime() === message.timestamp &&
-				snapcompact.getPreservedArchive(entry.preserveData) !== undefined,
+		const entry = readColdTransiently(() =>
+			entries.findLast(
+				(entry): entry is CompactionEntry =>
+					entry.type === "compaction" &&
+					entry.summary === message.summary &&
+					new Date(entry.timestamp).getTime() === message.timestamp &&
+					snapcompact.getPreservedArchive(entry.preserveData) !== undefined,
+			),
 		);
 		if (entry) this.#summaryEntries.set(message, entry);
 		else this.#archivelessSummaries.set(message, entries);

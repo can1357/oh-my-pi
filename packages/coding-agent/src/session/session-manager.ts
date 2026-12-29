@@ -5113,6 +5113,8 @@ export class SessionManager {
 			} else if (entry.type === "custom_message") {
 				if (isColdStowed(entry, "content")) void entry.content;
 				if (isColdStowed(entry, "details")) void entry.details;
+			} else if (entry.type === "compaction") {
+				if (isColdStowed(entry, "preserveData")) void entry.preserveData;
 			} else if (entry.type === "custom") {
 				seenCustomTypes.add(entry.customType);
 				if (isColdStowed(entry, "data")) {
@@ -5147,11 +5149,13 @@ export class SessionManager {
 
 	/**
 	 * Stow the bulky fields of entries outside the model's context (before the kept point of the active
-	 * branch's latest compaction or reset boundary, or off the branch) and superseded `mode_change` snapshots
-	 * in {@link ColdStore} spill space next to the session file. The latest `mode_change` and latest `custom`
-	 * entry per `customType` on every branch in the tree, plus all shake deltas, stay hot so switching
-	 * branches preserves active state reference identity. Stowed `task` results retain only a small in-memory
-	 * `Usage` summary for index rebuilds. Reading a stowed field loads it back. File-backed sessions only.
+	 * branch's latest compaction or reset boundary, or off the branch), superseded `mode_change` snapshots,
+	 * and `preserveData` of compactions outside the active context on every leaf in {@link ColdStore} spill
+	 * space next to the session file. The latest `mode_change` and latest `custom` entry per `customType`
+	 * on every branch in the tree, compactions active on any leaf, plus all shake deltas, stay hot so
+	 * switching branches preserves active state reference identity. Stowed `task` results retain only a small
+	 * in-memory `Usage` summary for index rebuilds. Reading a stowed field loads it back. File-backed sessions
+	 * only.
 	 */
 	#stowColdEntries(): void {
 		const sessionFile = this.#sessionFile;
@@ -5164,16 +5168,20 @@ export class SessionManager {
 
 		const protectedModeIds = new Set<string>();
 		const protectedCustomIds = new Set<string>();
+		const protectedCompactionIds = new Set<string>();
 		const activeLeafId = this.#index.leafId();
 		const roots = this.#index.tree(this.#entries);
 		const stack: Array<{
 			node: SessionTreeNode;
 			latestModeId: string | undefined;
 			latestCustom: Map<string, string>;
-		}> = roots.map(node => ({ node, latestModeId: undefined, latestCustom: new Map() }));
+			path: SessionEntry[];
+		}> = roots.map(node => ({ node, latestModeId: undefined, latestCustom: new Map(), path: [] }));
 		for (let frame = stack.pop(); frame; frame = stack.pop()) {
 			const { node } = frame;
 			const entry = node.entry;
+			const path = frame.path;
+			path.push(entry);
 			let latestModeId = frame.latestModeId;
 			const latestCustom = frame.latestCustom;
 			if (entry.type === "mode_change") latestModeId = entry.id;
@@ -5181,12 +5189,17 @@ export class SessionManager {
 			if (node.children.length === 0 || entry.id === activeLeafId) {
 				if (latestModeId) protectedModeIds.add(latestModeId);
 				for (const id of latestCustom.values()) protectedCustomIds.add(id);
+				const contextStart = this.#activeContextStart(path);
+				for (let index = contextStart; index < path.length; index++) {
+					const contextEntry = path[index]!;
+					if (contextEntry.type === "compaction") protectedCompactionIds.add(contextEntry.id);
+				}
 			}
 			if (node.children.length === 1) {
-				stack.push({ node: node.children[0]!, latestModeId, latestCustom });
+				stack.push({ node: node.children[0]!, latestModeId, latestCustom, path });
 			} else {
 				for (const child of node.children) {
-					stack.push({ node: child, latestModeId, latestCustom: new Map(latestCustom) });
+					stack.push({ node: child, latestModeId, latestCustom: new Map(latestCustom), path: path.slice() });
 				}
 			}
 		}
@@ -5205,6 +5218,13 @@ export class SessionManager {
 				continue;
 			}
 			if (context.has(entry.id)) continue;
+			if (entry.type === "compaction") {
+				if (protectedCompactionIds.has(entry.id)) continue;
+				const cold = ensureColdStore();
+				if (!cold) return;
+				cold.stow(entry, "preserveData");
+				continue;
+			}
 			if (entry.type === "custom") {
 				if (protectedCustomIds.has(entry.id) || entry.customType === SHAKE_DELTA_TYPE) continue;
 				const cold = ensureColdStore();

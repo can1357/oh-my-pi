@@ -436,12 +436,14 @@ export function getReadableCompactionEntry(
 	path: readonly SessionEntry[],
 	model: Model | undefined,
 ): CompactionEntry | null {
-	for (let i = path.length - 1; i >= 0; i--) {
-		const entry = path[i];
-		if (entry.type !== "compaction") continue;
-		if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
-	}
-	return null;
+	return readColdTransiently(() => {
+		for (let i = path.length - 1; i >= 0; i--) {
+			const entry = path[i];
+			if (entry.type !== "compaction") continue;
+			if (!model || canReplayRemoteCompaction(entry.preserveData, model)) return entry;
+		}
+		return null;
+	});
 }
 
 export function buildSessionContext(
@@ -744,7 +746,9 @@ export function buildBranchContext(
 					continue;
 				}
 				const active = entry.id === compaction?.id;
-				const snapcompactArchive = active ? snapcompact.getPreservedArchive(entry.preserveData) : undefined;
+				const snapcompactArchive = active
+					? readColdTransiently(() => snapcompact.getPreservedArchive(entry.preserveData))
+					: undefined;
 				pushMessage(
 					createCompactionSummaryMessage(
 						active ? entry.summary : SUPERSEDED_COMPACTION_SUMMARY,
@@ -785,11 +789,12 @@ export function buildBranchContext(
 			appendMessage(path[i]);
 		}
 	} else if (compaction) {
-		const remotePayload = getOpenAiRemoteCompactionPayload(compaction);
+		const preserveData = readColdTransiently(() => compaction.preserveData);
+		const remotePayload = getOpenAiRemoteCompactionPayload({ preserveData });
 		const remoteReplacementHistory = remotePayload?.items;
 		// Anthropic server compaction persists a plain-text summary plus its
 		// native replay; the kept tail still comes from entries below.
-		const anthropicPayload = getAnthropicCompactionPayload(compaction.preserveData);
+		const anthropicPayload = getAnthropicCompactionPayload(preserveData);
 		const providerPayload = remotePayload ?? anthropicPayload;
 
 		// Find compaction index in path
@@ -836,9 +841,9 @@ export function buildBranchContext(
 
 		// Re-attach any archived snapcompact frames so the model can keep
 		// reading the archived history after every context rebuild.
-		const snapcompactArchive = snapcompact.getPreservedArchive(compaction.preserveData);
+		const snapcompactArchive = snapcompact.getPreservedArchive(preserveData);
 		const snapcompactBlocks = snapcompactHistoryBlocksForContext(snapcompactArchive, options);
-		const savedBudget = savedRetainedPromptBudget(compaction.preserveData);
+		const savedBudget = savedRetainedPromptBudget(preserveData);
 		const configuredBudget = options?.retainedMessageTokenBudget ?? V2_RETAINED_MESSAGE_TOKEN_BUDGET;
 		const retainedPrompts =
 			snapcompactArchive && snapcompactBlocks

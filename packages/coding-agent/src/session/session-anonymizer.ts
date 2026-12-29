@@ -18,6 +18,7 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { getBundledAgentsMap } from "../task/agents";
 import { BUILTIN_TOOL_NAMES, isMCPToolName } from "../tools/builtin-names";
 import { lexShellCommand } from "../tools/shell-tokenize";
+import { readColdTransiently } from "./cold-store";
 import type { SessionEntry, SessionHeader } from "./session-entries";
 import { collectSubSessions, type SubSession } from "./sub-sessions";
 
@@ -1866,7 +1867,7 @@ export async function anonymizeSessionTranscripts(session: AnonymizeSessionInput
 	const anonymizer = new SessionAnonymizer();
 	const toJsonl = (header: SessionHeader | null, entries: readonly SessionEntry[]): string => {
 		const records: unknown[] = header ? [header, ...entries] : [...entries];
-		return `${records.map(record => JSON.stringify(anonymizer.entry(record))).join("\n")}\n`;
+		return `${readColdTransiently(() => records.map(record => JSON.stringify(anonymizer.entry(record))).join("\n"))}\n`;
 	};
 	const files: Array<readonly [string, string]> = [["session.jsonl", toJsonl(session.header, session.entries)]];
 	const malformed: Array<readonly [string, number]> = [];

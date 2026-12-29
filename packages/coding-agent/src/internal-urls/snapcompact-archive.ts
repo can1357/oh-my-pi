@@ -5,6 +5,7 @@
  */
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { readColdTransiently } from "../session/cold-store";
 import { getReadableCompactionEntry } from "../session/session-context";
 import type { CompactionEntry, SessionEntry } from "../session/session-entries";
 import type { ToolSession } from "../tools";
@@ -33,7 +34,9 @@ export function snapcompactArchiveSpan(session: ToolSession): SnapcompactArchive
 	if (typeof manager === "string") return undefined;
 	const branch = manager.getModelBranchView?.() ?? manager.getBranch();
 	const compaction = getReadableCompactionEntry(branch, session.getActiveModel?.());
-	if (!compaction || !snapcompact.getPreservedArchive(compaction.preserveData)) return undefined;
+	if (!compaction || !readColdTransiently(() => snapcompact.getPreservedArchive(compaction.preserveData))) {
+		return undefined;
+	}
 	const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
 	const index = branch.lastIndexOf(compaction);
 	if (index <= start) return undefined;
