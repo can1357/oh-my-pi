@@ -12,7 +12,7 @@
 
 ### Fixed
 
-- Fixed `type()` losing most of the text in Windows 11 Notepad while reporting it delivered.
+- Fixed `type()` losing most of the text in Windows 11 Notepad while reporting it delivered ([#24964](https://github.com/can1357/oh-my-pi/pull/24964) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.16] - 2026-12-29
 
