@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- The default prompt now distinguishes “keep working, start with X” from a request to fix just X ([#24604](https://github.com/can1357/oh-my-pi/pull/24604) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
