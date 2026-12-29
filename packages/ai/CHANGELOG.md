@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/usage` and `omp usage` now show a Neuralwatt API key's daily, weekly or monthly spending cap, when it resets, and whether the key is blocked.
+
+### Fixed
+
+- `/usage` no longer shows Neuralwatt's daily free energy as blocked once the subscription's energy is used up.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

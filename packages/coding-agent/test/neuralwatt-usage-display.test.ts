@@ -1,6 +1,7 @@
 import { beforeAll, expect, it } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import type { UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
+import { neuralwattUsageProvider } from "@oh-my-pi/pi-ai/usage/neuralwatt";
 import { formatUsageBreakdown } from "@oh-my-pi/pi-coding-agent/cli/usage-cli";
 import { renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -44,6 +45,24 @@ it("shows what is left of Neuralwatt energy and credits in omp usage and /usage"
 		expect(credits[view]).toContain("$2.80 / $12.00 · $9.20 left");
 		expect(plan[view]).toContain("1.2 / 4 kWh · 2.8 kWh left");
 	}
+});
+
+it("does not show free energy or a key's spending cap as blocked by another spent Neuralwatt quota", async () => {
+	const inHours = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
+	const tui = async (freeUsed: number) => {
+		const quota = {
+			daily_free_energy: { kwh_included: 0.2, kwh_used: freeUsed, reset_at: inHours(9) },
+			subscription: { kwh_included: 4, kwh_used: 4, kwh_reset_date: inHours(200) },
+			key: { allowance: { limit_usd: 3, period: "daily", spent_usd: 1, remaining_usd: 2, reset_at: inHours(9) } },
+		};
+		const report = await neuralwattUsageProvider.fetchUsage(
+			{ provider: "neuralwatt", credential: { type: "api_key", apiKey: "nw-key" } },
+			{ fetch: Object.assign(async () => Response.json(quota), { preconnect: fetch.preconnect }) },
+		);
+		return stripVTControlCharacters(renderUsageReports([report!], currentTheme(), Date.now(), 100));
+	};
+	expect(await tui(0.05)).toContain("0.05 / 0.2 kWh · 0.15 kWh left");
+	expect(await tui(0.2)).toContain("$1.00 / $3.00 · $2.00 left");
 });
 
 it("shows an overdrawn dollar balance as debt for any provider", () => {

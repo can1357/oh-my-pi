@@ -11,7 +11,7 @@ function quotaLimit(
 	label: string,
 	unit: UsageAmount["unit"],
 	counters: { used: unknown; limit: unknown; remaining: unknown },
-	window?: UsageWindow,
+	window?: Omit<UsageWindow, "id">,
 ): UsageLimit | undefined {
 	const limit = toNumber(counters.limit);
 	let used = toNumber(counters.used);
@@ -29,7 +29,8 @@ function quotaLimit(
 		scope: { provider },
 		amount,
 		status: remaining !== undefined && remaining <= 0 ? "exhausted" : usageStatus(amount.usedFraction),
-		...(window && { window }),
+		// One id for every row marks them as parallel quotas, so a spent one never shows another as blocked.
+		...(window && { window: { id: "quota", ...window } }),
 	};
 }
 
@@ -66,7 +67,7 @@ function monthlyMeter(usage: unknown): string | undefined {
 	return parts.length > 0 ? `Metered this month: ${parts.join(" · ")}` : undefined;
 }
 
-/** Daily free energy, subscription energy and API credits from the key's `/quota` endpoint. */
+/** Daily free energy, subscription energy, API credits and the key's spending cap from its `/quota` endpoint. */
 export const neuralwattUsageProvider: UsageProvider = {
 	id: provider,
 	validatesCredentials: true,
@@ -86,14 +87,14 @@ export const neuralwattUsageProvider: UsageProvider = {
 		if (!isRecord(data)) return null;
 
 		const limits: UsageLimit[] = [];
-		const { daily_free_energy: daily, subscription, balance } = data;
+		const { daily_free_energy: daily, subscription, balance, key } = data;
 		if (isRecord(daily)) {
 			const row = quotaLimit(
 				"daily-free",
 				"Daily free",
 				"kwh",
 				{ used: daily.kwh_used, limit: daily.kwh_included, remaining: daily.kwh_remaining },
-				{ id: "1d", label: "Daily free", durationMs: DAY_MS, resetsAt: parseIsoTimestamp(daily.reset_at) },
+				{ label: "Daily free", durationMs: DAY_MS, resetsAt: parseIsoTimestamp(daily.reset_at) },
 			);
 			if (row) {
 				const strip = dailyStrip(row, ctx.history);
@@ -107,7 +108,7 @@ export const neuralwattUsageProvider: UsageProvider = {
 				"Subscription",
 				"kwh",
 				{ used: subscription.kwh_used, limit: subscription.kwh_included, remaining: subscription.kwh_remaining },
-				{ id: "plan", label: "Subscription", resetsAt: parseIsoTimestamp(subscription.kwh_reset_date) },
+				{ label: "Subscription", resetsAt: parseIsoTimestamp(subscription.kwh_reset_date) },
 			);
 			if (row) {
 				// Requests keep working past the included energy, billed as overage.
@@ -122,6 +123,22 @@ export const neuralwattUsageProvider: UsageProvider = {
 				remaining: balance.credits_remaining_usd,
 			});
 			if (row) limits.push(row);
+		}
+		if (isRecord(key) && isRecord(key.allowance)) {
+			const { limit_usd, period, spent_usd, remaining_usd, blocked, reset_at } = key.allowance;
+			const label = typeof period === "string" ? `Key allowance (${period})` : "Key allowance";
+			const row = quotaLimit(
+				"key-allowance",
+				label,
+				"usd",
+				{ used: spent_usd, limit: limit_usd, remaining: remaining_usd },
+				// No duration: it would pool a daily cap with the daily free window.
+				{ label, resetsAt: parseIsoTimestamp(reset_at) },
+			);
+			if (row) {
+				if (blocked === true) row.status = "exhausted";
+				limits.push(row);
+			}
 		}
 		const meter = monthlyMeter(data.usage);
 		if (limits.length === 0 && !meter) return null;

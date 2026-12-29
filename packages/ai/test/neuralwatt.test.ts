@@ -57,6 +57,40 @@ describe("neuralwatt", () => {
 		]);
 	});
 
+	it("shows a key's spending cap apart from the daily free window, and nothing for an uncapped key", async () => {
+		const quota = (allowance: unknown) => usage(() => Response.json({ key: { allowance } })).report;
+		const capped = await quota({
+			limit_usd: 20,
+			period: "daily",
+			spent_usd: 5,
+			remaining_usd: 15,
+			blocked: false,
+			reset_at: "2100-01-01T00:00:00Z",
+		});
+		expect(capped?.limits).toMatchObject([
+			{
+				label: "Key allowance (daily)",
+				amount: { used: 5, limit: 20, remaining: 15, usedFraction: 0.25, unit: "usd" },
+				window: { resetsAt: Date.UTC(2100, 0, 1) },
+				status: "ok",
+			},
+		]);
+		// A duration would pool the cap with the daily free energy in `omp usage` totals.
+		expect(capped?.limits[0]?.window?.durationMs).toBeUndefined();
+		expect(await quota(null)).toBeNull();
+	});
+
+	it("marks a blocked key exhausted even when its counters show money left", async () => {
+		const { report } = usage(() =>
+			Response.json({
+				key: { allowance: { limit_usd: 20, period: "weekly", spent_usd: 19, remaining_usd: 1, blocked: true } },
+			}),
+		);
+		expect((await report)?.limits.map(limit => [limit.label, limit.status])).toEqual([
+			["Key allowance (weekly)", "exhausted"],
+		]);
+	});
+
 	it("shows the last recorded use of each day for this key only, and the monthly meter", async () => {
 		const day = 86_400_000;
 		const reset = (Math.floor(Date.now() / day) + 1) * day;
