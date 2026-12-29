@@ -7,6 +7,10 @@
 - Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 
+### Fixed
+
+- In Tern, `/usage` Details keeps the Account column when an account name is long, shortening the name instead, and no longer repeats the email for Anthropic accounts with the default organization name ([#24892](https://github.com/can1357/oh-my-pi/issues/24892)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

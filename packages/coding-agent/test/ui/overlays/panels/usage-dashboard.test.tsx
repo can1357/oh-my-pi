@@ -32,6 +32,34 @@ const report = (
 	extra: Partial<UsageReport> = {},
 ): UsageReport => ({ provider, fetchedAt: NOW - 90_000, limits, metadata: { email }, ...extra });
 
+// Anthropic names a personal account's organization `<email>'s Organization`.
+it("names an account's organization in Details only when it adds to the email", () => {
+	const claude = (email: string, orgName: string) =>
+		report("anthropic", email, [limit("anthropic", "7d", "Claude 7 Day", 0.4, "ok")], {
+			metadata: { email, orgName },
+		});
+	const model = new UsageDashboardModel({
+		reports: [claude("me@test", "me@test's Organization"), claude("me@test", "Team Org")],
+		renderDetail: () => "",
+		loadActivity: async () => {},
+		onClose: () => {},
+		terminalRows: () => 40,
+		now: () => NOW,
+	});
+	model.setView("detail");
+	createRoot(dispose => {
+		try {
+			const nodes = resolveChildren(() => <UsageDashboard model={model} />);
+			const tern = JSON.stringify(describeTree(nodes()[0]!, corpusEnvironment("dark"), 120));
+			expect(tern).toContain('"me@test"');
+			expect(tern).toContain('"me@test (Team Org)"');
+			expect(tern).not.toContain("me@test's Organization");
+		} finally {
+			dispose();
+		}
+	});
+});
+
 // Two workspaces of one email, one paying with credits and one its spend cap stops, beside an account
 // whose spend cap is no stop while included usage still covers it.
 it("names each credit-funded workspace on the card and in Details", () => {
