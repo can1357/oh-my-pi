@@ -876,7 +876,7 @@ export class SessionMaintenance {
 	 * local, and skips itself while there is too little to remove.
 	 */
 	#failedCompactionKey: string | undefined;
-	/** Context the last failed full pass left, less what `shake` freed since. Only read while the failure holds. */
+	/** Context the last failed full pass left, or the smallest request since. Only read while the failure holds. */
 	#failedCompactionTokens = 0;
 	/** Bumped by whatever makes another pass worthwhile; part of {@link #compactionKey}. */
 	#compactionEpoch = 0;
@@ -3794,11 +3794,15 @@ export class SessionMaintenance {
 
 	/**
 	 * Whether a failed pass holds back the next full one before a request of `requestTokens`. It does until the
-	 * request nearly fills the window, and then until context has grown by half that margin or the request no longer
-	 * fits, so a context that stays near the window does not repeat failing requests at every step.
+	 * request nearly fills the window, and then until context has grown by half that margin or a request first no
+	 * longer fits. A context that stays near the window, or one estimated over it whose requests the provider still
+	 * accepts, does not repeat failing requests at every step.
 	 */
 	#waitsForTurnEnd(requestTokens: number, contextWindow: number): boolean {
-		if (!this.#compactionFailed() || requestTokens >= contextWindow) return false;
+		if (!this.#compactionFailed()) return false;
+		// Growth counts from the smallest request since: the failed pass may have counted input withdrawn later.
+		this.#failedCompactionTokens = Math.min(this.#failedCompactionTokens, requestTokens);
+		if (requestTokens >= contextWindow && this.#failedCompactionTokens < contextWindow) return false;
 		const threshold = resolveThresholdTokens(contextWindow, this.#compactionSettings);
 		const margin = Math.min(SPECULATION_LEAD_MIN_TOKENS, (contextWindow - threshold) / 2);
 		return requestTokens < contextWindow - margin || requestTokens - this.#failedCompactionTokens < margin / 2;
@@ -4115,11 +4119,16 @@ export class SessionMaintenance {
 		return queuedSubmissionQuery(steering.length > 0 || context?.willContinue ? steering : agent.peekFollowUpQueue());
 	}
 
-	/** Tokens of the input the loop adds to the next request after this turn, which no reply or transcript counts yet. */
+	/**
+	 * Tokens of the steering or follow-ups the loop adds to the next request after this turn, which no reply or
+	 * transcript counts yet. Asides such as background job results are left out: reading them takes them.
+	 */
 	#queuedInputTokens(context: AgentTurnEndContext | undefined): number {
 		const agent = this.#host.agent;
 		// Steering a provider took during the reply goes out ahead of the queue, and holds follow-ups back too.
 		const live = agent.peekLiveSteeredMessages();
+		// Once the model has any of it, the next request carries nothing else.
+		if (context?.liveSteeringAccepted) return this.#tokenizer.countMessages(live);
 		const steers = context?.willContinue || live.length > 0 || agent.peekSteeringQueue().length > 0;
 		return (
 			this.#tokenizer.countMessages(live) +

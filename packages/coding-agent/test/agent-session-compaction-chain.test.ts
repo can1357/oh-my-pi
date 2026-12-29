@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
-import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockHandler, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction/types";
 import { cfgCompactionMethodOrder } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -27,7 +27,7 @@ describe("automatic compaction method chain", () => {
 
 	async function start(
 		methodOrder: CompactionMethod[],
-		responses: MockResponse[],
+		responses: MockHandler[],
 		seed?: (m: SessionManager) => void,
 		hookSummarizes = true,
 		idle = false,
@@ -94,7 +94,7 @@ describe("automatic compaction method chain", () => {
 	}
 
 	/** A small finished turn, then one whose tool result alone is over the recovery band. */
-	function largeLastTurn(manager: SessionManager): void {
+	function largeLastTurn(manager: SessionManager, wordCount = 50_000): void {
 		const now = Date.now();
 		manager.appendMessage({ role: "user", content: "first", timestamp: now });
 		manager.appendMessage(assistantMessage("first answer"));
@@ -108,7 +108,7 @@ describe("automatic compaction method chain", () => {
 			role: "toolResult",
 			toolCallId: "big",
 			toolName: "noop",
-			content: [{ type: "text", text: words(50_000) }],
+			content: [{ type: "text", text: words(wordCount) }],
 			isError: false,
 			timestamp: now,
 		});
@@ -364,6 +364,87 @@ describe("automatic compaction method chain", () => {
 
 		expect(state.passesBefore).toEqual([...passes]);
 		expect(state.notices).toEqual([FAILED]);
+	});
+
+	it.each([
+		{ name: "stays the same", result: "ok", passes: [1, 7] },
+		{ name: "grows", result: words(3_000), passes: [1, 3, 7] },
+	])("runs a failing pass over the window again only when context grows: it $name", async ({ result, passes }) => {
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		const steps = Array.from({ length: 6 }, (_, i): MockResponse => ({
+			...toolCallResponse("noop", {}, `a-${i}`),
+			usage: { input: 300_000 },
+		}));
+		const responses = [...steps, { content: ["done"], usage: { input: 300_000 } }];
+		// The estimate is over the window, yet the provider bills less and accepts every request.
+		const state = await start(["soft"], responses, manager => largeLastTurn(manager, 160_000), false);
+		const [tool] = state.session.agent.state.tools;
+		let calls = 0;
+		vi.spyOn(tool!, "execute").mockImplementation(async () => ({
+			content: [{ type: "text", text: ++calls === 3 ? result : "ok" }],
+		}));
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+
+		expect(state.mock.calls).toHaveLength(7);
+		expect(state.passesBefore).toEqual([...passes]);
+	});
+
+	it.each([
+		{ name: "waits behind live steering the model accepted", accepted: true, passes: [1, 3] },
+		{ name: "goes out with live steering that was deferred", accepted: false, passes: [1, 2] },
+	])("counts a queued message that $name", async ({ accepted, passes }) => {
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		const step = (id: string, input: number): MockResponse => ({
+			...toolCallResponse("noop", {}, id),
+			usage: { input },
+		});
+		const responses: MockHandler[] = [
+			step("a", 190_000),
+			async (_context, options) => {
+				const { liveSteering: live, signal } = options ?? {};
+				if (!live || !signal) throw new Error("live steering was not offered");
+				await state.session.steer("short");
+				const claim = await live.claim(signal);
+				if (accepted) claim?.accept();
+				else claim?.reject();
+				await state.session.steer(words(12_000));
+				return step("b", 370_000);
+			},
+			step("c", 370_000),
+			{ content: ["done"], usage: { input: 1_000 } },
+		];
+		const state = await start(["soft"], responses, largeLastTurn, false);
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+
+		expect(state.passesBefore.slice(0, 2)).toEqual([...passes]);
+	});
+
+	it("runs every method again over the window after a queued message it counted was withdrawn", async () => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async () => {
+			state.session.clearQueue();
+			throw new Error("400 invalid request");
+		});
+		const steps = [190_000, 370_000, 370_000, 400_000].map((input, i): MockResponse => ({
+			...toolCallResponse("noop", {}, `a-${i}`),
+			usage: { input },
+		}));
+		const responses = [...steps, { content: ["done"], usage: { input: 1_000 } }];
+		const state = await start(["soft"], responses, largeLastTurn, false);
+		const [tool] = state.session.agent.state.tools;
+		let calls = 0;
+		vi.spyOn(tool!, "execute").mockImplementation(async () => {
+			if (++calls === 2) await state.session.steer(words(20_000));
+			return { content: [{ type: "text", text: "ok" }] };
+		});
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+
+		expect(state.passesBefore.slice(0, 3)).toEqual([1, 2, 4]);
 	});
 
 	it("counts a queued message in the request that delivers it", async () => {

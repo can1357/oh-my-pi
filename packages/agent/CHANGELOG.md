@@ -5,6 +5,7 @@
 ### Added
 
 - Added `Agent.peekNextQueuedBatch(queue)` to inspect the queued messages the next request will deliver without dequeuing them. ([#24877](https://github.com/can1357/oh-my-pi/pull/24877) by [@Xytronix](https://github.com/Xytronix))
+- Added `liveSteeringAccepted` to the turn-end context, set when the next request adds only live steering and leaves the queue waiting. ([#24877](https://github.com/can1357/oh-my-pi/pull/24877) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.16] - 2026-12-29
 

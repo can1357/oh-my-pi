@@ -2076,6 +2076,7 @@ async function runLoopBody(
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
 					unresolvedToolCallIds,
 					continuesTurn,
+					liveSteeringAccepted: liveAccepted.length > 0,
 				});
 				turnOpen = false;
 
