@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `generate_media` calls show their prompt and images like `generate_image` calls in older sessions
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
