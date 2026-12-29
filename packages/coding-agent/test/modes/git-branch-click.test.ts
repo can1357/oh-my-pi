@@ -1,0 +1,166 @@
+/** The status line's branch (`status.git`) opens `/git`, and unlike the typed command can be clicked at any time. */
+import { afterEach, beforeEach, expect, it, vi } from "bun:test";
+import * as path from "node:path";
+import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
+import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
+import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
+import * as piUtils from "@oh-my-pi/pi-utils";
+import type { TspEvent } from "@oh-my-pi/pi-wire";
+import * as gitTui from "../../src/cli/git-tui";
+import * as hookSelector from "../../src/ui/overlays/pickers/hook-selector";
+import { type NativeNode, nativeShell } from "../helpers/native-shell";
+import { useModeHarness } from "../helpers/tcodingagen19";
+import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "../helpers/tcodingagen38";
+
+interface NativeUi extends AsyncDisposable {
+	readonly sf: string;
+	node(kind: string, key?: string): NativeNode;
+	children(node: NativeNode): NativeNode[];
+	send(event: TspEvent): void;
+	type(text: string): void;
+}
+
+const h = useModeHarness();
+let ui: NativeUi;
+let current: string;
+
+beforeEach(async () => {
+	const other = await tempDir();
+	current = await tempDir();
+	for (const repo of [current, other]) {
+		await initRepo(repo);
+		await commitFiles(repo, { "a.ts": "a\n" });
+	}
+	vi.spyOn(piUtils, "getProjectDir").mockReturnValue(current);
+	ChangeJournal.at(h.session.sessionManager.getArtifactsDir()!).recordChange({
+		agent: "Main",
+		tool: "write",
+		path: path.join(other, "a.ts"),
+		before: null,
+		after: "a\n",
+	});
+	ui = await nativeShell(h.mode.shell);
+});
+
+afterEach(async () => {
+	await ui[Symbol.asyncDispose]();
+	HistoryStorage.close();
+	await cleanupTempDirs();
+});
+
+const click = () => {
+	const composer = ui.children(ui.node("col", "composer")).find(node => node.p.role === "omp.editor");
+	if (!composer) throw new Error("No composer in the native document");
+	ui.send({ ev: "action", sf: ui.sf, id: composer.id, act: "status.git" });
+};
+const pickerOpen = (open: boolean) => vi.waitFor(() => expect(h.mode.editorAreaDialogOpen()).toBe(open));
+
+it("opens one picker over a draft while omp works, and Escape gives the draft the keys back", async () => {
+	const select = vi.spyOn(hookSelector, "HookSelector");
+	const git = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
+	const prompt = vi.spyOn(h.session, "prompt");
+	const abort = vi.spyOn(h.session, "abort");
+	Object.defineProperty(h.session, "isStreaming", { configurable: true, get: () => true });
+	h.mode.composer.setText("half a thought");
+
+	click();
+	click();
+	await pickerOpen(true);
+	click();
+	ui.type("\x1b[27u");
+	await pickerOpen(false);
+
+	expect(select).toHaveBeenCalledTimes(1);
+	expect(git).not.toHaveBeenCalled();
+	expect(h.mode.composer.text()).toBe("half a thought");
+	expect(h.mode.shell.focused()).toBe(h.mode.composer.field);
+	expect(prompt).not.toHaveBeenCalled();
+	expect(abort).not.toHaveBeenCalled();
+});
+
+it("opens the current repository on Enter, once until the view closes", async () => {
+	const closed = Promise.withResolvers<void>();
+	const git = vi.spyOn(gitTui, "showGitOverlay").mockReturnValue(closed.promise);
+	const select = vi.spyOn(hookSelector, "HookSelector");
+	click();
+	await pickerOpen(true);
+	ui.type("\r");
+	await vi.waitFor(() => expect(git).toHaveBeenCalledTimes(1));
+	click();
+	closed.resolve();
+	await vi.waitFor(() => {
+		click();
+		expect(select).toHaveBeenCalledTimes(2);
+	});
+	expect(git).toHaveBeenCalledTimes(1);
+	expect(path.basename(git.mock.calls[0]![1]!.cwd!)).toBe(path.basename(current));
+});
+
+it("opens a revision in the current repository without asking", async () => {
+	const git = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
+	const select = vi.spyOn(hookSelector, "HookSelector");
+	h.mode.showGitUi("HEAD~1");
+	await vi.waitFor(() => expect(git).toHaveBeenCalledTimes(1));
+	expect(git.mock.calls[0]![1]).toMatchObject({ cwd: current, revision: "HEAD~1" });
+	expect(select).not.toHaveBeenCalled();
+});
+
+const refused = () => {
+	const status = vi.spyOn(h.mode, "showStatus");
+	click();
+	return vi.waitFor(() => expect(status).toHaveBeenCalledTimes(1));
+};
+
+it("leaves an open selector as it is", async () => {
+	const answer = h.mode.showHookSelector("Pick", ["one", "two"]);
+	await refused();
+	ui.type("\r");
+	expect(await answer).toBe("one");
+	expect(h.mode.editorAreaDialogOpen()).toBe(false);
+});
+
+it("leaves a picker outside the dialog queue as it is", async () => {
+	h.mode.showThinkingSelector();
+	const focused = h.mode.shell.focused();
+	await refused();
+	expect(h.mode.shell.focused()).toBe(focused);
+	expect(h.mode.editorAreaDialogOpen()).toBe(true);
+});
+
+it("leaves an agent's question waiting", async () => {
+	const controller = new ExtensionUiController(h.mode);
+	const answered = vi.fn();
+	const answer = controller
+		.showAskDialog([{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] }])
+		.then(answered);
+	await refused();
+	expect(answered).not.toHaveBeenCalled();
+	expect(controller.composerAsk()).toBe("pending");
+	controller.cancelAsk();
+	await answer;
+	expect(h.mode.editorAreaDialogOpen()).toBe(false);
+});
+
+it("gives way to a question, and works again afterwards", async () => {
+	click();
+	await pickerOpen(true);
+	const answer = h.mode.showHookSelector("Pick", ["one", "two"]);
+	ui.type("\r");
+	expect(await answer).toBe("one");
+	await vi.waitFor(() => {
+		click();
+		expect(h.mode.editorAreaDialogOpen()).toBe(true);
+	});
+});
+
+it("does not hold back later questions when another menu replaces it", async () => {
+	click();
+	await pickerOpen(true);
+	h.mode.showThinkingSelector();
+	ui.type("\x1b[27u");
+	await pickerOpen(false);
+	const answer = h.mode.showHookSelector("Pick", ["one", "two"]);
+	await pickerOpen(true);
+	ui.type("\r");
+	expect(await answer).toBe("one");
+});

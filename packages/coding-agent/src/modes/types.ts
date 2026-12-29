@@ -1118,7 +1118,7 @@ export interface InteractiveModeContext {
 	showHistorySearch(): void;
 	showExtensionsDashboard(): void;
 	showAgentsDashboard(): void;
-	/** Open the fullscreen git UI, optionally pinned to a revision (`/git <rev>`). */
+	/** Open the fullscreen git UI: at a revision (`/git <rev>`), or else in a worktree the session changed. */
 	showGitUi(revision?: string): void;
 	showModelSelector(options?: { temporaryOnly?: boolean }): void;
 	/** Session-only switch to an already-resolved model (`/switch`, `/model <selector>`), then its `:<speed>`; compacts first when over context. */

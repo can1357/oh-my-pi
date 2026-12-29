@@ -159,7 +159,7 @@ See [Subagents](/docs/subagents).
 | Command | What it does |
 |---|---|
 | `/commit [instructions]` | Commit only the changes this session and its subagents made. |
-| `/git [revision]` | Open the git view: diffs, staging, and a commit box. |
+| `/git [revision]` | Open the git view: diffs, staging, and a commit box. Without a revision, you first pick a worktree if this session or its subagents changed files in another worktree. Outside a repository, it opens the only changed worktree, or lets you pick from several. |
 | `/review` | Start a code review of local changes, a commit, or a pull request. |
 | `/annotate [last\|session\|code-review]` | Add notes to the latest reply, a message from this session, or a diff, and send them back to omp. A file path or quoted text also works as the target. |
 | `/green` | Send a prompt that has omp iterate on CI failures until the branch is green. |

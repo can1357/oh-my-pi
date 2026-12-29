@@ -3,16 +3,27 @@ import type { Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { createRoot, effect, type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import {
+	createRoot,
+	effect,
+	type JSXNode,
+	type KeyEvent,
+	onCleanup,
+	signal,
+	type UiNode,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
+	formatCount,
 	getAgentDir,
 	getProjectDir,
 	logger,
 	normalizePathForComparison,
+	resolveEquivalentPath,
 	sanitizeText,
 } from "@oh-my-pi/pi-utils";
 import { ADVISOR_DEFAULT_TOOL_NAMES } from "../../advisor/advise-tool";
@@ -20,6 +31,15 @@ import { loadWatchdogConfigFile, resolveAdvisorConfigEditPath, saveWatchdogConfi
 import { reset as resetCapabilities } from "../../capability";
 import type { AdvisorConfigScope } from "../../advisor/advisor-config-types";
 import { showGitOverlay } from "../../cli/git-tui";
+import { literalInlineMarkdown } from "../../ui/styles/pickers/common";
+import {
+	changedWorktrees,
+	headLabel,
+	isBare,
+	repositoryRoot,
+	type SessionChanges,
+} from "../../commit/selective/changed-worktrees";
+import { ChangeJournal } from "../../commit/selective/journal";
 import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
 	acquireModelRoleMutation,
@@ -143,6 +163,7 @@ import { AgentHub, type AgentHubHandle, type AgentHubProps } from "../../ui/over
 import { AgentsHub, type AgentsHubHandle } from "../../ui/overlays/pickers/agents-hub";
 import { CopySelector } from "../../ui/overlays/pickers/copy-selector";
 import { HistorySearch } from "../../ui/overlays/pickers/history-search";
+import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
 import { LogoutAccountSelector } from "../../ui/overlays/pickers/logout-account-selector";
 import { ModelHub, type ModelHubProps } from "../../ui/overlays/pickers/model-hub";
 import type { ModelHubState } from "../../ui/overlays/pickers/model-hub-state";
@@ -341,6 +362,8 @@ export class SelectorController {
 	#agentHub: AgentHubHandle | undefined;
 	/** A history picker waiting for its loading notice's frame. */
 	#historyPickerOpening: Promise<void> | undefined;
+	/** {@link showGit} is reading the journal, or its picker or view is open. */
+	#gitOpen = false;
 
 	constructor(private ctx: InteractiveModeContext) {}
 
@@ -844,10 +867,10 @@ export class SelectorController {
 	 * diff viewer, staging sidebar, and commit composer. Resolves focus back
 	 * to the editor when the user closes it.
 	 */
-	async showGitTui(revision?: string): Promise<void> {
+	async showGitTui(revision?: string, cwd = getProjectDir()): Promise<void> {
 		try {
 			await showGitOverlay(this.ctx.shell, {
-				cwd: getProjectDir(),
+				cwd,
 				revision,
 				usageLedger: this.ctx.sessionManager,
 			});
@@ -855,6 +878,87 @@ export class SelectorController {
 			this.ctx.showStatus(error instanceof Error ? error.message : String(error));
 		}
 		this.focusActiveEditorArea();
+	}
+
+	/** Open the git UI, after a picker if this session or its subagents also changed other worktrees. */
+	async showGit(): Promise<void> {
+		// The status line's branch can be clicked again meanwhile.
+		if (this.#gitOpen) return;
+		this.#gitOpen = true;
+		try {
+			const folder = await this.#gitFolder();
+			if (folder) await this.showGitTui(undefined, folder);
+		} finally {
+			this.#gitOpen = false;
+		}
+	}
+
+	/** The folder {@link showGit} opens; undefined when there is none or the user cancels. */
+	async #gitFolder(): Promise<string | undefined> {
+		const cwd = getProjectDir();
+		let current: string | undefined;
+		let changes: SessionChanges;
+		try {
+			const dir = this.ctx.sessionManager.getArtifactsDir();
+			const records = dir ? await ChangeJournal.at(dir).read() : [];
+			if (records.length === 0) return cwd;
+			current = repositoryRoot(resolveEquivalentPath(cwd));
+			if (current && (await isBare(current))) current = undefined;
+			changes = await changedWorktrees(records, current);
+		} catch (error) {
+			logger.warn("Could not read the changes of this session", { error: String(error) });
+			return cwd;
+		}
+		const { worktrees, outside } = changes;
+		if (worktrees.length === 0) {
+			if (current || outside === 0) return cwd;
+			this.ctx.showStatus(`This session changed ${formatCount("file", outside)}, none in a Git repository`);
+			return undefined;
+		}
+		if (!current && worktrees.length === 1) return worktrees[0]!.root;
+		// The selector reads labels and descriptions as inline markdown.
+		const row = (root: string, detail: string) => ({
+			root,
+			label: literalInlineMarkdown(sanitizeText(shortenPath(root))),
+			description: literalInlineMarkdown(sanitizeText(detail)),
+		});
+		const options = worktrees.map(({ root, head, files, agents }) =>
+			row(root, `${head} · ${formatCount("file", files)} · ${agents.join(", ")}`),
+		);
+		if (current) options.unshift(row(current, `${await headLabel(current)} · current repository`));
+		// A click can arrive while a dialog is up, which the picker would close or wait behind.
+		const { dock, overlays } = this.ctx.shell;
+		const focused = this.ctx.shell.focused();
+		const top = overlays.top()?.node;
+		if (
+			this.ctx.editorAreaDialogOpen() ||
+			dock.slot("ask").occupied() ||
+			dock.slot("approval").occupied() ||
+			(top && focused && (focused === top || within(focused, top)))
+		) {
+			this.ctx.showStatus("Answer or close the open dialog first");
+			return undefined;
+		}
+		const title = "Choose a worktree";
+		const { promise, resolve } = Promise.withResolvers<string | undefined>();
+		this.#showInEditorArea(
+			done => {
+				onCleanup(() => resolve(undefined));
+				return HookSelector({
+					title: outside > 0 ? `${title}\n${formatCount("file", outside)} changed outside any repository` : title,
+					options,
+					inline: this.ctx.shell.native(),
+					maxVisible: Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12)),
+					onSelect: label => {
+						resolve(options.find(option => option.label === label)?.root);
+						done();
+					},
+					onCancel: done,
+				});
+			},
+			root => firstOfKind(root, "picker", "list"),
+		);
+		return promise;
 	}
 
 	/**
