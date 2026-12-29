@@ -1045,15 +1045,16 @@ describe("a gate on the files an ast_edit rewrites", () => {
 	});
 
 	it("[gate-243] asks an astCondition rule about text that does not parse outside its place", async () => {
-		await Bun.write(path.join(cwd, "src/secret/a.json"), '{ "old": 1 }\n');
+		// Cut out of its function, the `else` is indented and its `if` is not.
+		const block = "def f(a):\n    if a:\n        old()\n    else:\n        new()\n";
+		await Bun.write(path.join(cwd, "src/secret/a.py"), block);
 		const { judge, requests } = fakeJudge({ "Is this file guarded?": 1 });
-		const { refusal } = await preview(["src/**/*.json"], {
-			fields: { astCondition: ['{ "old": $V }'] },
+		const { refusal } = await preview(["src/**/*.py"], {
+			fields: { astCondition: ["def $F($A): $$$B"] },
 			judge,
-			ops: [{ pat: '"old": $V', out: '"new": $V' }],
+			ops: [{ pat: "if $A:\n    $B\nelse:\n    $C", out: "pick($A)" }],
 		});
-		expect(refusal).toContain(refused);
-		expect(requests).toHaveLength(1);
+		expect([refusal, requests.length]).toEqual([expect.stringContaining(refused), 1]);
 	});
 
 	it("[gate-244] writes what was judged when several paths cover a file", async () => {
