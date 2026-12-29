@@ -292,6 +292,11 @@ export const getModelsConfigSchemaBundle = once(() => {
 			output: "number",
 			cacheRead: "number",
 			cacheWrite: "number",
+			"image?": {
+				"output?": "number",
+				"input?": "number",
+				"unit?": "'image' | 'megapixel' | 'request'",
+			},
 		},
 		"promptCache?": {
 			"short?": "number",
@@ -356,6 +361,11 @@ export const getModelsConfigSchemaBundle = once(() => {
 			"output?": "number",
 			"cacheRead?": "number",
 			"cacheWrite?": "number",
+			"image?": {
+				"output?": "number",
+				"input?": "number",
+				"unit?": "'image' | 'megapixel' | 'request'",
+			},
 		},
 		"promptCache?": {
 			"short?": "number",

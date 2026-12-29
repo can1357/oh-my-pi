@@ -11,7 +11,7 @@ import {
 	getBundledProviderModelHash,
 	isBundledModelSlice,
 } from "./models";
-import { TimeBasedCostShape } from "./pricing";
+import { ImageCostShape, PriceChargeShape, TimeBasedCostShape } from "./pricing";
 import {
 	type Api,
 	INPUT_MODALITIES,
@@ -827,6 +827,7 @@ function mergeDynamicModel<TApi extends Api>(
 			dynamicModel.pricingStatus === "free"
 				? dynamicModel.cost
 				: mergeDiscoveryCost(dynamicModel.cost, existingModel.cost, authority.cost),
+		priceCharges: dynamicModel.priceCharges,
 		contextWindow: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
 		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
 		headers: resolveHeaders
@@ -843,6 +844,7 @@ function mergeDynamicModel<TApi extends Api>(
 function mergeDiscoveryCost(live: ModelCost, fallback: ModelCost, zeroIsPrice: boolean): ModelCost {
 	const longContext = live.longContext ?? fallback.longContext;
 	const timeBased = live.timeBased ?? fallback.timeBased;
+	const image = mergeDiscoveryImageCost(live.image, fallback.image, zeroIsPrice);
 	return {
 		input: preferDiscoveryCost(live.input, fallback.input, zeroIsPrice),
 		output: preferDiscoveryCost(live.output, fallback.output, zeroIsPrice),
@@ -850,6 +852,39 @@ function mergeDiscoveryCost(live: ModelCost, fallback: ModelCost, zeroIsPrice: b
 		cacheWrite: preferDiscoveryCost(live.cacheWrite, fallback.cacheWrite, zeroIsPrice),
 		...(longContext && { longContext }),
 		...(timeBased && { timeBased }),
+		...(image && { image }),
+	};
+}
+
+/** Merge the per-unit image price axis field by field; a zero discovery price is not a quote. */
+function mergeDiscoveryImageCost(
+	live: ModelCost["image"],
+	fallback: ModelCost["image"],
+	zeroIsPrice: boolean,
+): ModelCost["image"] {
+	// A rate for one billing unit cannot be relabeled as another: when the live
+	// card changes units, it replaces the fallback card as a whole.
+	if (live && fallback && (live.unit ?? "image") !== (fallback.unit ?? "image")) {
+		const output = live.output !== undefined && live.output > 0 ? live.output : undefined;
+		const input = live.input !== undefined && live.input > 0 ? live.input : undefined;
+		if (output === undefined && input === undefined) return undefined;
+		return {
+			...(output !== undefined && { output }),
+			...(input !== undefined && { input }),
+			...(live.unit !== undefined ? { unit: live.unit } : {}),
+		};
+	}
+	const output =
+		live?.output !== undefined
+			? preferDiscoveryCost(live.output, fallback?.output ?? 0, zeroIsPrice)
+			: fallback?.output;
+	const input =
+		live?.input !== undefined ? preferDiscoveryCost(live.input, fallback?.input ?? 0, zeroIsPrice) : fallback?.input;
+	if (!((output ?? 0) > 0) && !((input ?? 0) > 0)) return undefined;
+	return {
+		...(output !== undefined && output > 0 && { output }),
+		...(input !== undefined && input > 0 && { input }),
+		...(live?.unit !== undefined || fallback?.unit !== undefined ? { unit: live?.unit ?? fallback?.unit } : {}),
 	};
 }
 
@@ -942,7 +977,9 @@ const ModelSpecShape = type({
 	cost: FiniteTokenCost.and({
 		"timeBased?": TimeBasedCostShape.or("undefined"),
 		"longContext?": FiniteTokenCost.and({ inputThreshold: "number > 0" }).or("undefined"),
+		"image?": ImageCostShape.or("undefined"),
 	}),
 	contextWindow: "number > 0 | null",
 	maxTokens: "number > 0 | null",
+	"priceCharges?": PriceChargeShape.array().or("undefined"),
 });

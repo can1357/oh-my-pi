@@ -20,6 +20,7 @@ export function emptyUsage(input = 0, output = 0, cost = 0): Usage {
 		cacheWrite: 0,
 		totalTokens: input + output,
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: cost },
+		...(cost === 0 ? { costMissing: true } : {}),
 	};
 }
 
@@ -27,11 +28,23 @@ export function usageFromWire(value: unknown): Usage {
 	if (value === null || typeof value !== "object") return emptyUsage();
 	const usage = value as Record<string, unknown>;
 	const number = (key: string): number => (typeof usage[key] === "number" ? usage[key] : 0);
-	return emptyUsage(
+	const rawCost = usage.cost;
+	const cost =
+		typeof rawCost === "number" && Number.isFinite(rawCost) && rawCost >= 0
+			? rawCost
+			: typeof rawCost === "string" &&
+				  rawCost.trim() !== "" &&
+				  Number.isFinite(Number(rawCost)) &&
+				  Number(rawCost) >= 0
+				? Number(rawCost)
+				: undefined;
+	const result = emptyUsage(
 		number("input_tokens") || number("prompt_tokens"),
 		number("output_tokens") || number("completion_tokens"),
-		number("cost"),
+		cost ?? 0,
 	);
+	if (cost !== undefined) delete result.costMissing;
+	return result;
 }
 
 export function imageBaseUrl(model: Model): string {

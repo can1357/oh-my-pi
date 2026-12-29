@@ -4,6 +4,7 @@
 
 ### Added
 
+- OpenRouter image and rerank models now carry their live per-image, per-megapixel, per-request, or token prices in the catalog, so the model picker and cost estimates no longer treat them as unknown or free ([#24838](https://github.com/can1357/oh-my-pi/pull/24838)).
 - Added the `supportsArgumentGrammars` compat flag for chat-completions hosts that hold a tool's string argument to a grammar sent as `x-grammar` in its schema.
 - Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, plus the `step-5` and `deepseek-v4.1-flash` models on `stepfun`. Step 5 Preview reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
 

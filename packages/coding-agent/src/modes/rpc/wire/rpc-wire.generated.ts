@@ -108,6 +108,8 @@ export interface Usage {
 	cacheReadMissing?: boolean;
 	/** The provider reported no token counts: they and `cost` are unknown, not zero. */
 	tokensMissing?: boolean;
+	/** The provider omitted its monetary cost: zero is a placeholder, not a reported zero. */
+	costMissing?: boolean;
 }
 
 /** Parent-agent IRC message carried by a steer; render it instead of the model-facing `content` envelope. */

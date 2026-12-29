@@ -305,6 +305,8 @@ class Usage(TypedDict):
     """The provider omitted the cache-read count. Zero is not an observed miss."""
     tokensMissing: NotRequired[bool]
     """The provider reported no token counts: they and `cost` are unknown, not zero."""
+    costMissing: NotRequired[bool]
+    """The provider omitted its monetary cost: zero is a placeholder, not a reported zero."""
 
 
 ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})
