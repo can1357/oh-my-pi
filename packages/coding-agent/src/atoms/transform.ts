@@ -298,10 +298,14 @@ export function obfuscateRichText(rich: RichText, obfuscator?: SecretObfuscator)
 					const label = safe(part.label) ? part.label : "Mention";
 					const fallbackLabel = safe(part.fallbackLabel) ? part.fallbackLabel : undefined;
 					const agent = safe(part.agent) ? part.agent : undefined;
+					const link = safe(part.link) ? part.link : undefined;
 					out.push(
-						label === part.label && fallbackLabel === part.fallbackLabel && agent === part.agent
+						label === part.label &&
+							fallbackLabel === part.fallbackLabel &&
+							agent === part.agent &&
+							link === part.link
 							? part
-							: { ...part, label, fallbackLabel, agent },
+							: { ...part, label, fallbackLabel, agent, link },
 					);
 					break;
 				}
