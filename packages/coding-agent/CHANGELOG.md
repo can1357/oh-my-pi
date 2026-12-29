@@ -19,6 +19,7 @@
 
 ### Fixed
 
+- The auth gateway no longer sends requests for an explicitly selected provider to another provider when the selected provider loses its last credential ([#24953](https://github.com/can1357/oh-my-pi/issues/24953)).
 - A credential setting with a value of the wrong type (such as an unquoted number) no longer has that value written to the log.
 - Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
 - Compacting in Tern no longer crashes after you follow up on an aside and then send another one ([#24926](https://github.com/can1357/oh-my-pi/issues/24926)).

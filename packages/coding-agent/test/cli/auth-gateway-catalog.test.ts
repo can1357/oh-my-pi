@@ -257,13 +257,20 @@ describe("resolveGatewayModel", () => {
 		expect(resolveGatewayModel("claude-x", index, { ...unranked, api: "openai-completions" })).toBe(venice);
 	});
 
-	test("a refused provider/id never resolves to another provider's bare id spelled the same way", () => {
-		const aggregated = servedModel("openrouter", "anthropic/claude-x", "openai-completions");
-		const index = indexModelsByRequestId([anthropic, aggregated], new Set(["anthropic", "openrouter"]));
-		expect(resolveGatewayModel("anthropic/claude-x", index)).toBe(anthropic);
-		expect(
-			resolveGatewayModel("anthropic/claude-x", index, { accepts: model => model !== anthropic }),
-		).toBeUndefined();
+	test("a refused or uncredentialed provider/id never resolves to another provider's matching bare id", () => {
+		const mirror = servedModel("openrouter", "anthropic/claude-x", "openai-completions");
+		const variant = servedModel("openrouter", "anthropic/claude-x:extended", "openai-completions");
+		const models = [anthropic, mirror, variant];
+		const credentials = new Set(["anthropic", "openrouter"]);
+		const index = indexModelsByRequestId(models, credentials);
+		expect(resolveGatewayModel(mirror.id, index)).toBe(anthropic);
+		expect(resolveGatewayModel(mirror.id, index, { accepts: model => model !== anthropic })).toBeUndefined();
+
+		credentials.delete("anthropic");
+		const rebuilt = indexModelsByRequestId(models, credentials);
+		expect(resolveGatewayModel(mirror.id, rebuilt)).toBeUndefined();
+		expect(resolveGatewayModel(`openrouter/${mirror.id}`, rebuilt)).toBe(mirror);
+		expect(resolveGatewayModel(variant.id, rebuilt)).toBe(variant);
 	});
 
 	describe("role selectors", () => {

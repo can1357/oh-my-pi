@@ -277,11 +277,10 @@ export interface GatewayModelIndex {
 
 /**
  * Index the models of credentialed providers by the request ids clients may
- * send: `provider/id` names one model, a bare `id` every served model of that
- * id. Bare ids rank by provider priority (`providerOrder`, the
- * `modelProviderOrder` setting, ahead of the built-in native-before-mirror
- * order), then provider id — never catalog position, which every discovery
- * refresh reshuffles.
+ * send. A catalogued `provider/id` takes precedence over a bare `id` even
+ * when the named provider has no credentials. Bare ids rank by provider
+ * priority (`modelProviderOrder` ahead of the built-in native-before-mirror
+ * order), then provider id — never catalog position, which refresh reshuffles.
  */
 export function indexModelsByRequestId(
 	models: readonly Model<Api>[],
@@ -298,6 +297,10 @@ export function indexModelsByRequestId(
 		const sameId = byId.get(model.id);
 		if (sameId) sameId.push(model);
 		else byId.set(model.id, [model]);
+	}
+	// A catalogued provider/id stays reserved when its provider loses credentials.
+	for (const model of models) {
+		if (!providersWithCreds.has(model.provider)) byId.delete(`${model.provider}/${model.id}`);
 	}
 	const bare = new Map<string, Model<Api>[][]>();
 	for (const [id, candidates] of byId) {
@@ -322,7 +325,8 @@ export function indexModelsByRequestId(
  * OpenRouter routing-variant selector the catalog does not list
  * (`openrouter/<id>:floor`, `:nitro`, …), cloned from its base model under the
  * requested id so the suffix reaches OpenRouter — the same selectors `--model`
- * accepts. A refused `provider/id` resolves to nothing.
+ * accepts. A catalogued `provider/id` that is unavailable or refused resolves
+ * to nothing.
  *
  * With `settings`, an id that is no served `provider/id` but a role selector
  * (`@smol`, as `--model` accepts) resolves to the first served candidate of the
