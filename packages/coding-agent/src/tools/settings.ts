@@ -951,16 +951,16 @@ export const cfgLaunchOwnerNotifications = register({
 	default: true,
 });
 
-export const cfgGenerateMediaEnabled = register({
-	id: "generate_media.enabled",
+export const cfgMediaEnabled = register({
+	id: "media.enabled",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "tools",
 		group: "Available Tools",
-		label: "Generate Media",
+		label: "Media",
 		description:
-			"Enable the generate_media tool: images and speech files through their model roles, and video, 3D, music and other fal models on the omp pass. It offers only what your logins can run. Mounted as a tool command when tools.commands is on.",
+			"Enable media in eval: images, speech and transcription, audio, video, 3D meshes, and hosted jobs. Available actions depend on local models and provider logins",
 	},
 });
 
@@ -1585,6 +1585,5 @@ export const cfgBuiltinToolGates = combine({
 /** Settings that add or remove the built-in tools they gate (`AgentSession.reconcileBuiltinTools`). */
 export const cfgSessionToolGates = combine({
 	builtins: cfgBuiltinToolGates,
-	generateMedia: cfgGenerateMediaEnabled,
 	toolCommands: cfgToolsCommands,
 });

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed subagent transcripts in Tern missing their beginning, with blank space below and nothing to scroll up to, when opened from a long session.
+
 ## [19.8.15] - 2026-12-27
 
 ### Fixed
