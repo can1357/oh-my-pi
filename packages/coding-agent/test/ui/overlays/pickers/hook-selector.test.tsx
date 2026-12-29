@@ -4,6 +4,7 @@ import {
 	HookSelector,
 	type HookSelectorProps,
 } from "../../../../src/ui/overlays/pickers/hook-selector";
+import { literalInlineMarkdown } from "../../../../src/ui/styles/pickers/common";
 import { withPainted } from "../../../helpers/codingagen-11";
 import { mountLayer } from "../../../helpers/layer-terminal";
 
@@ -48,6 +49,32 @@ test("pages a wrapped review without moving its choices or emitting terminal con
 		expect(layer.text()).not.toContain("Final step");
 		layer.press("enter");
 		expect(selected).toEqual(["Save"]);
+	} finally {
+		layer.dispose();
+	}
+});
+
+test("search matches the text options show, not the escapes in their markdown", () => {
+	const commits = ["0b1c2d3 feat(git): add list", "9e8d7c6 fix(tui): wrap rows", "41ac9d2 docs: explain worktrees"];
+	const options = commits.map(commit => ({
+		label: literalInlineMarkdown(commit),
+		description: literalInlineMarkdown("Eve (work)"),
+	}));
+	const selected: string[] = [];
+	const layer = mountLayer(() => (
+		<HookSelector
+			title="Choose"
+			options={options}
+			searchable
+			onSelect={label => selected.push(label)}
+			onCancel={() => {}}
+		/>
+	));
+	try {
+		layer.handleInput("41");
+		expect(commits.filter(commit => layer.text().includes(commit))).toEqual([commits[2]!]);
+		layer.press("enter");
+		expect(selected).toEqual([options[2]!.label]);
 	} finally {
 		layer.dispose();
 	}

@@ -113,6 +113,11 @@ function normalize(option: HookSelectorOptionInput): HookSelectorOption {
 
 export function HookSelector(props: HookSelectorProps): JSXNode {
 	const options = props.options.map(normalize);
+	/** Each option as shown, without its inline markdown: also what search matches. */
+	const shown = options.map(({ label, description }) => ({
+		label: plainInlineMarkdown(label),
+		description: description && plainInlineMarkdown(description),
+	}));
 	const initialTitle = read(props.title);
 	const [heading = "", ...details] = unstyledText(initialTitle).split(/\r?\n/);
 	const detailPage = signal(0);
@@ -152,7 +157,7 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 		const query = search().text.trim();
 		const all = options.map((_, index) => index);
 		if (!query) return all;
-		return fuzzyFilter(all, query, index => `${options[index]!.label} ${options[index]!.description ?? ""}`);
+		return fuzzyFilter(all, query, index => `${shown[index]!.label} ${shown[index]!.description ?? ""}`);
 	});
 	const isDisabled = (position: number): boolean => disabled.has(visible()[position] ?? -1);
 	/** Position of the cursor in `visible`. */
@@ -332,8 +337,8 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 	if (!card) {
 		const items: TspPickerItem[] = options.map((option, index) => ({
 			id: String(index),
-			label: plainInlineMarkdown(option.label),
-			...(option.description ? { detail: plainInlineMarkdown(option.description) } : {}),
+			label: shown[index]!.label,
+			...(shown[index]!.description ? { detail: shown[index]!.description } : {}),
 			...(option.icon ? { icon: option.icon } : {}),
 			...(disabled.has(index) ? { disabled: true as const } : {}),
 		}));
@@ -378,8 +383,8 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 	/** A confirm's options as buttons, the first (the default) rightmost; the highlighted one is primary. */
 	const optionButtons = (): JSXNode =>
 		options
-			.map((option, index) => {
-				const label = plainInlineMarkdown(option.label);
+			.map((_, index) => {
+				const { label } = shown[index]!;
 				const highlighted = (): boolean => selectedIndex() === index;
 				return (
 					<ActionButton
@@ -473,11 +478,11 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 
 	function OptionItem(itemProps: { index: number }): JSXNode {
 		const { index } = itemProps;
-		const option = options[index]!;
+		const { icon } = options[index]!;
+		const { label: text, description } = shown[index]!;
 		const isDisabled = disabled.has(index);
 		const radio = props.selectionMarker === "radio" && index < markable;
 		const label = (): TspSpan[] => {
-			const text = plainInlineMarkdown(option.label);
 			if (radio) {
 				const filled = selectedIndex() === index;
 				const marker = currentTheme().symbols.symbol(filled ? "radio.selected" : "radio.unselected");
@@ -493,9 +498,9 @@ export function HookSelector(props: HookSelectorProps): JSXNode {
 		return (
 			<item
 				key={String(index)}
-				icon={option.icon}
+				icon={icon}
 				label={label}
-				detail={option.description ? [{ t: plainInlineMarkdown(option.description), s: "muted" }] : undefined}
+				detail={description ? [{ t: description, s: "muted" }] : undefined}
 				disabled={isDisabled || undefined}
 			/>
 		);
