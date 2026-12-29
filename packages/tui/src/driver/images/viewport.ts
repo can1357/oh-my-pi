@@ -94,16 +94,22 @@ export function clipViewportImages(
 	}
 }
 
-/** Assign an alternate-screen position to a direct Kitty band and encode how to remove just that placement. */
-export function alternatePlacement(row: string, y: number): { row: string; deletion: string } | undefined {
+/** A row drawing a direct Kitty band under an id of its own, and the sequence removing just that band. */
+export interface PlacedBand {
+	readonly row: string;
+	readonly deletion: string;
+}
+
+/**
+ * Put the direct Kitty band `row` draws under id `placement`. The painter's ids are per image: the same
+ * blob can appear twice at the same fitted size (an attachment reused in two turns), and showing one
+ * copy must never move the other. Ids start above the 24-bit range reserved for virtual placements.
+ */
+export function placeBand(row: string, placement: number): PlacedBand | undefined {
 	if (!row.includes("\x1b_Ga=p,")) return undefined;
 	const match = DIRECT_KITTY.exec(row);
 	if (!match) return undefined;
-	// Direct placement IDs are per image. The same blob can appear twice at the same fitted size
-	// (an attachment reused in two turns). Address its alternate placements by screen row, outside
-	// the 24-bit range reserved for virtual placements, so showing one copy never moves the other.
 	const id = Number(match[1]);
-	const placement = 0x100_0000 + y;
 	const at = match.index + match[0].length - match[2]!.length - 1;
 	const multiplexer = row.includes(TMUX) ? "tmux" : row.includes("\x1bP\x1b_G") ? "screen" : null;
 	return {

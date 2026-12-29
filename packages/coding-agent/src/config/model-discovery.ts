@@ -14,6 +14,7 @@ import { hasModelScopedEffortLadder, resolveModelPolicy } from "@oh-my-pi/pi-cat
 import { AmbiguousIdentityError } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
 	getBundledModelReferenceIndex,
+	inheritReferenceInput,
 	inheritReferenceThinking,
 	resolveModelReference,
 	stripBracketedModelIdAffixes,
@@ -1332,7 +1333,7 @@ export async function discoverOpenAIModelsList(
 		const advertisedName = typeof metadata?.display_name === "string" ? metadata.display_name.trim() : "";
 		const input = nativeMetadataForModel?.input ??
 			extractOpenAIModelsListInputCapabilities(item) ??
-			reference?.input ?? ["text"];
+			(reference && inheritReferenceInput(reference, providerConfig.provider)) ?? ["text"];
 		const limits = isRecord(item.limits) ? item.limits : undefined;
 		const reportedLimitsContextWindow = nestedLimitsContextWindow(limits);
 		const reportedMaxTokens = advertisedOutputTokenLimit(item, limits);
@@ -1612,7 +1613,8 @@ export async function discoverProxyModels(
 		// `input_modalities`, OpenRouter-style `architecture.input_modalities`,
 		// and a flat `input` array. Keep the bundled reference as the fallback so
 		// silent rows behave exactly as before.
-		const input = extractOpenAIModelsListInputCapabilities(item) ?? reference?.input ?? ["text"];
+		const input = extractOpenAIModelsListInputCapabilities(item) ??
+			(reference && inheritReferenceInput(reference, providerConfig.provider)) ?? ["text"];
 		const limits = isRecord(item.limits) ? item.limits : undefined;
 		const reportedMaxTokens = advertisedOutputTokenLimit(item, limits);
 		const contextWindow =

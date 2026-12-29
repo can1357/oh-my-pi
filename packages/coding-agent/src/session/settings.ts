@@ -1056,7 +1056,8 @@ export const cfgRetryFallbackRevertPolicy = register({
 			{
 				value: "cooldown-expiry",
 				label: "Cooldown expiry",
-				description: "Return to the primary model after its suppression window ends",
+				description:
+					"Return to the primary model after its suppression window ends, or once its usage recovers after a usage fallback",
 			},
 			{ value: "never", label: "Never", description: "Stay on the fallback model until manually changed" },
 		],

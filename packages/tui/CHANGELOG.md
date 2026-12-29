@@ -5,6 +5,13 @@
 ### Fixed
 
 - Fixed an inline anchored (SIXEL) image leaving stale pixels after shifting up a row: every destination row is now erased and redrawn, like the alternate-screen path ([#22800](https://github.com/can1357/oh-my-pi/issues/22800), [#22922](https://github.com/can1357/oh-my-pi/pull/22922) by [@JamieJ5926](https://github.com/JamieJ5926)).
+## [19.8.15] - 2026-12-27
+
+### Fixed
+
+- Fixed dropped scroll requests when Tern rebuilds a pane in the same update ([#24211](https://github.com/can1357/oh-my-pi/issues/24211)).
+- Fixed inline images disappearing when displayed again or lingering after being moved or removed in terminals that support Kitty graphics without placeholders, such as Konsole ([#24556](https://github.com/can1357/oh-my-pi/issues/24556)).
+- Fixed deleted text remaining visible in the Tern prompt after inserting, deleting, or replacing an emoji next to another emoji ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
 
 ## [19.8.13] - 2026-12-24
 
