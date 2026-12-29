@@ -426,13 +426,19 @@ export function outputMeta(): OutputMetaBuilder {
 // Tool wrapper
 // =============================================================================
 
+const noticeAppliedMeta = new WeakSet<OutputMeta>();
+
 /**
- * Append output notice to tool result content if meta is present.
+ * Append output notice to tool result content if meta is present and its notice
+ * has not already been appended (for example, when a shadowing extension tool
+ * delegates to a wrapped built-in via `ctx.invokeTool`).
  */
 function appendOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
+	if (!meta || noticeAppliedMeta.has(meta)) return content;
 	const notice = formatOutputNotice(meta);
 	if (!notice) return content;
 
+	noticeAppliedMeta.add(meta);
 	const result = [...content];
 	for (let i = result.length - 1; i >= 0; i--) {
 		const item = result[i];
