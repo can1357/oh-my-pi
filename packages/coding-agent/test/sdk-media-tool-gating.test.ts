@@ -6,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { cfgMediaEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const customTool = (name: string, extra: Partial<CustomTool> = {}) =>
@@ -27,10 +28,7 @@ const rpcTool = (name: string): AgentTool => ({
 });
 const commandNames = (session: AgentSession) => session.getToolCommandEntries().map(entry => entry.name);
 
-// Regression for issue #5305: media generation is registered as a custom tool, and custom tools are
-// force-activated regardless of the `toolNames` filter. Before the fix, it survived `--no-tools` (an empty
-// `toolNames`) and any explicit whitelist that omitted it.
-describe("generate_media tool gating", () => {
+describe("media prelude and explicit tool lists", () => {
 	const kit = new LeanSessionKit("pi-generate-media-gating-", { keys: ["openai"] });
 	// The developer's own keys and Tern pane would count as logins.
 	const ambient = Object.keys(process.env)
@@ -55,83 +53,77 @@ describe("generate_media tool gating", () => {
 	const explicit = (toolNames: string[], customTools: CustomTool[]) =>
 		start({ settings: Settings.isolated({ "plan.enabled": false }), toolNames, customTools });
 
-	it.each<{ lane: string; setting?: boolean; toolNames: string[]; active: boolean }>([
-		{ lane: "a whitelist omitting it", setting: undefined, toolNames: ["read"], active: false },
-		{ lane: "--no-tools (empty whitelist)", setting: undefined, toolNames: [], active: false },
-		{ lane: "generate_media.enabled=false", setting: false, toolNames: ["read", "generate_media"], active: false },
-		{ lane: "an explicit, enabled request", setting: true, toolNames: ["read", "generate_media"], active: true },
-	])("activates generate_media top-level under $lane: $active", async ({ setting, toolNames, active }) => {
-		const settings = Settings.isolated(setting === undefined ? {} : { "generate_media.enabled": setting });
-		const session = await start({ settings, toolNames });
-		expect(session.getActiveToolNames().includes("generate_media")).toBe(active);
+	const mediaPrelude = (session: AgentSession) => session.getEvalPreludes().find(prelude => prelude.name === "media");
+
+	it("offers the media prelude by default, never as a tool or command, and follows its setting", async () => {
+		const settings = Settings.isolated();
+		const session = await start({ settings });
+		expect(mediaPrelude(session)).toBeDefined();
+		expect(session.getAllToolNames()).not.toContain("generate_media");
+		expect(commandNames(session)).not.toContain("generate_media");
+		cfgMediaEnabled.override(settings, false);
+		expect(mediaPrelude(session)).toBeUndefined();
 	});
 
-	describe("across logins", () => {
-		it.each([
-			["as a top-level tool", ["read", "generate_media"]],
-			["as a tool command", undefined],
-		])("offers on-device speech without a login, then follows each login's shape %s", async (_as, toolNames) => {
-			await using keyless = new LeanSessionKit("pi-generate-media-logins-");
-			await using cloud = Bun.serve({
-				port: 0,
-				fetch(request) {
-					const url = new URL(request.url);
-					if (url.pathname !== "/v1/media/models") return Response.json({ data: [] });
-					const kind = url.searchParams.get("kind") ?? "";
-					const row = { id: `fal/${kind}`, name: kind, kind, category: kind, description: "" };
-					return Response.json({ data: kind === "video" ? [row] : [], next_cursor: null });
-				},
-			});
-			process.env.STENCIL_CLOUD_URL = `http://127.0.0.1:${cloud.port}`;
-			try {
-				const session = await keyless.start({
-					rules: [],
-					settings: Settings.isolated({ "generate_media.enabled": true }),
-					toolNames,
-					model: { ...getBundledModel("openai", "gpt-4o-mini") },
-				});
-				const { authStorage } = session.modelRegistry;
-				const media = () =>
-					toolNames
-						? session.agent.state.tools.find(tool => tool.name === "generate_media")
-						: session.getToolByName("generate_media");
-				/** The tool once `ready` holds for it, as tool changes land in the background. */
-				const until = async (ready: (tool: AgentTool | undefined) => boolean) => {
-					const deadline = Date.now() + 5_000;
-					while (!ready(media()) && Date.now() < deadline) await Bun.sleep(5); // real HTTP to the fake Cloud
-					return media();
-				};
-				const keylessTool = media();
-				expect(keylessTool?.description).toContain("on-device");
-				expect(keylessTool?.description).not.toMatch(/image|video/);
+	it("keeps the media guide out of the prompt, which names only its help topic", async () => {
+		const session = await start();
+		const description = session.agent.state.tools.find(tool => tool.name === "eval")?.description;
+		expect(description).toContain("help://eval/media");
+		expect(description).not.toContain("media.speech.speak(");
+		expect(mediaPrelude(session)?.documentation).toContain("help://eval/media.speech");
+		const read = session.getToolByName("read");
+		if (!read) throw new Error("Expected read tool");
+		const guide = await read.execute("speech-guide", { path: "help://eval/media.speech" });
+		const text = guide.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+		expect(text).toContain("media.speech.speak(");
+		expect(text).not.toContain("media.speech.convert(");
+	});
 
-				await authStorage.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
-				const hosted = await until(tool => tool?.description.includes("video") === true);
-				expect(hosted?.description).toContain("video");
+	it.each([[["read"]], [[]]])("offers no media generation when the tool list %j omits eval", async toolNames => {
+		expect(mediaPrelude(await start({ toolNames }))).toBeUndefined();
+	});
 
-				authStorage.keys.setRuntime("openai", "test-key");
-				await authStorage.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-other" }]);
-				const both = await until(tool => tool?.description.includes('op: "image"') === true);
-				expect(both?.description).toContain('op: "image"');
-
-				await authStorage.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-third" }]);
-				await session.reconcileBuiltinTools();
-				expect(media()).toBe(both);
-
-				await authStorage.credentials.set("stencil", []);
-				const loggedOut = await until(tool => tool?.description.includes("video") === false);
-				expect(loggedOut?.description).toContain('op: "image"');
-				expect(loggedOut?.description).toContain('op: "speech"');
-			} finally {
-				delete process.env.STENCIL_CLOUD_URL;
-			}
+	it("offers on-device speech without a login, then follows each login", async () => {
+		await using keyless = new LeanSessionKit("pi-media-logins-");
+		await using cloud = Bun.serve({
+			port: 0,
+			fetch(request) {
+				const url = new URL(request.url);
+				if (url.pathname !== "/v1/media/models") return Response.json({ data: [] });
+				const kind = url.searchParams.get("kind") ?? "";
+				const row = { id: `fal/${kind}`, name: kind, kind, category: kind, description: "" };
+				return Response.json({ data: kind === "video" ? [row] : [], next_cursor: null });
+			},
 		});
-	});
+		process.env.STENCIL_CLOUD_URL = `http://127.0.0.1:${cloud.port}`;
+		try {
+			const session = await keyless.start({
+				rules: [],
+				settings: Settings.isolated(),
+				model: { ...getBundledModel("openai", "gpt-4o-mini") },
+			});
+			const { authStorage } = session.modelRegistry;
+			const guide = () => mediaPrelude(session)?.documentation ?? "";
+			expect(guide()).toContain("media.speech");
+			expect(guide()).not.toMatch(/media\.(image|job)/);
 
-	it("mounts generate_media as a command in a default session", async () => {
-		const session = await start({ settings: Settings.isolated({ "generate_media.enabled": true }) });
-		expect(session.getActiveToolNames()).not.toContain("generate_media");
-		expect(commandNames(session)).toContain("generate_media");
+			await authStorage.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+			const deadline = Date.now() + 5_000;
+			while (!guide().includes("video") && Date.now() < deadline) await Bun.sleep(5); // real HTTP to the fake Cloud
+			expect(guide()).toContain("media.job");
+			expect(mediaPrelude(session)?.topics?.video).toContain("media.video.edit(");
+
+			authStorage.keys.setRuntime("openai", "test-key");
+			expect(guide()).toContain("media.image");
+
+			await authStorage.credentials.set("stencil", []);
+			expect(guide()).not.toContain("media.job");
+			expect(mediaPrelude(session)?.topics?.video).toBeUndefined();
+			expect(guide()).toContain("media.image");
+			expect(guide()).toContain("media.speech");
+		} finally {
+			delete process.env.STENCIL_CLOUD_URL;
+		}
 	});
 
 	it("keeps ambient MCP-shaped and newly discovered RPC tools top-level when the explicit list omits bash", async () => {
@@ -145,11 +137,10 @@ describe("generate_media tool gating", () => {
 			},
 		});
 		const session = await start({
-			settings: Settings.isolated({ "generate_media.enabled": true }),
-			toolNames: ["read", "generate_media"],
+			toolNames: ["read"],
 			customTools: [mcpTool],
 		});
-		expect(session.getActiveToolNames()).toEqual(expect.arrayContaining(["generate_media", mcpTool.name]));
+		expect(session.getActiveToolNames()).toContain(mcpTool.name);
 		expect(session.getActiveToolNames()).not.toContain("write");
 		expect(commandNames(session)).not.toContain(mcpTool.name);
 		const result = await session.getToolByName(mcpTool.name)!.execute("mcp-direct-dispatch", {});

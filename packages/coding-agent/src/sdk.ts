@@ -428,8 +428,9 @@ import { createRatchetPrelude } from "./ratchet/prelude-definition";
 import { createArchivePrelude } from "./archive/prelude-definition";
 import { ToolContextStore, type ToolSecretBoundary } from "./tools/context";
 import { isIrcEnabled } from "./irc/messaging";
-import { mediaAvailability, mediaGenTool } from "./tools/media-gen";
-import { MEDIA_TOOL_NAME } from "./tools/media-job";
+import { mediaAvailability } from "./tools/media/availability";
+import type { MediaAvailability } from "./tools/media/types";
+import { createMediaPrelude } from "./tools/media/prelude-definition";
 import { isFindEnabled } from "./tools/jfind";
 import { wrapToolWithMetaNotice } from "./tools/output-meta";
 import { isFilesystemSourcePath } from "./tools/path-utils";
@@ -457,7 +458,7 @@ import {
 	cfgAsyncWidgets,
 	cfgComputerEnabled,
 	cfgRatchetEnabled,
-	cfgGenerateMediaEnabled,
+	cfgMediaEnabled,
 	cfgSecurityEnabled,
 	cfgToolsAbortOnFabricatedResult,
 	cfgToolsIntentTracing,
@@ -1592,8 +1593,6 @@ const TOOL_DEFINITION_MARKER = Symbol("__isToolDefinition");
 /** Matches the truncation applied to per-server instructions inside `rebuildSystemPrompt`. */
 const MAX_MCP_INSTRUCTIONS_LENGTH = 4000;
 
-/** How long a session that has never seen Stencil Cloud's media kinds waits for them before it starts without. */
-const MEDIA_ROSTER_GRACE_MS = 1_500;
 /** Built-ins `createTools` force-includes into explicit tool lists; the active set mirrors them. */
 const SESSION_MANAGED_BUILTIN_TOOL_NAMES = ["manage_skill", "learn", "context_notes", "new_context"];
 
@@ -3298,6 +3297,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		let archivePrelude: EvalPreludeDefinition | undefined;
 		let commitPrelude: EvalPreludeDefinition | undefined;
 		let dsmPrelude: EvalPreludeDefinition | undefined;
+		let mediaPrelude: EvalPreludeDefinition | undefined;
+		/**
+		 * Kernel setup and prelude listings share one catalog scan until a login, catalog, model,
+		 * roster or setting changes. Help reads and calls also pick up runtime key overrides.
+		 */
+		let mediaCapabilities: MediaAvailability | undefined;
+		const availableMedia = (options?: { refresh: boolean }): MediaAvailability => {
+			if (!options?.refresh && mediaCapabilities) return mediaCapabilities;
+			const loggedIn = peekStencilAuth(authStorage).status !== "missing";
+			const kinds = (loggedIn && knownMediaKinds(settings.getStorage())) || [];
+			mediaCapabilities = mediaAvailability(settings, modelRegistry, session?.model ?? model, kinds);
+			return mediaCapabilities;
+		};
 		// MCP servers as eval globals: every server under `mcp.evalNamespaces` (exclusive), plus servers
 		// with more than `mcp.namespaceThreshold` tools (auto-namespaced). The catalog is built with the
 		// skill description catalog below; until then (and before any MCP tool exists) no namespace is listed.
@@ -3335,6 +3347,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			if (cfgDisasmBackend.get(settings) !== undefined) {
 				dsmPrelude ??= createDsmPrelude(toolSession);
 				builtins.push(dsmPrelude);
+			}
+			if (cfgMediaEnabled.get(settings)) {
+				mediaPrelude ??= createMediaPrelude({
+					available: availableMedia,
+					context: () => ({ sessionManager, modelRegistry, model: session?.model ?? model, settings }),
+				});
+				builtins.push(mediaPrelude);
 			}
 			const enabled = getEnabledEvalPreludes(builtins);
 			if (!mcpNamespaces) return enabled;
@@ -4589,8 +4608,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			}),
 		];
 		// `wrapToolWithMetaNotice` runs the centralized large-output → artifact spill.
-		// Built-in tools get it in `createTools`; extension, SDK-custom, media-gen,
-		// TTS, and startup (non-deferred) MCP tools all funnel through here, so apply
+		// Built-in tools get it in `createTools`; extension, SDK-custom,
+		// and startup (non-deferred) MCP tools all funnel through here, so apply
 		// it once at this adapter boundary (idempotent — a no-op if already wrapped).
 		const wrappedExtensionTools: Tool[] = deduplicateMCPToolsByName(
 			wrapRegisteredTools(allCustomTools, extensionRunner).map(wrapToolWithMetaNotice),
@@ -4649,77 +4668,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		for (const tool of toolRegistry.values()) {
 			toolRegistry.set(tool.name, new ExtensionToolWrapper(tool, extensionRunner));
 		}
-		// Media generation is an optional custom tool gated by a live setting. It installs
-		// here, not through the custom-tools extension, so the settings reconcile can add
-		// and remove exactly the entry it owns and never a same-named extension tool,
-		// which keeps precedence over it.
-		const settingsGatedCustomEntries = new Map<string, { source: CustomTool; entry: Tool }>();
-		// Media generation also honors an explicit tool whitelist: custom tools are
-		// force-activated, so `--no-tools` or a list without it must keep it out (issue #5305).
-		const mediaToolRequested =
-			!restrictToolNames && (!options.toolNames || options.toolNames.includes(MEDIA_TOOL_NAME));
-		const mediaToolWanted = (): boolean => mediaToolRequested && cfgGenerateMediaEnabled.get(settings);
-		/** The `generate_media` tool for what the session's logins and model can generate now. */
-		const currentMediaTool = (): CustomTool | undefined => {
-			if (!mediaToolWanted()) return undefined;
-			const kinds =
-				peekStencilAuth(authStorage).status === "missing" ? [] : (knownMediaKinds(settings.getStorage()) ?? []);
-			return mediaGenTool(mediaAvailability(settings, modelRegistry, session?.model ?? model, kinds));
-		};
-		/** Set once the session can apply a changed `generate_media` shape. */
-		let followMediaTool: (() => void) | undefined;
-		/** Ask Stencil Cloud which media kinds it has, when that is unknown, old, or `force`d by a new login. */
-		const refreshMediaRoster = async (force = false): Promise<void> => {
-			if (!mediaToolWanted() || peekStencilAuth(authStorage).status === "missing") return;
-			const cloud = { authStorage, sessionId: sessionManager.getSessionId() };
-			await refreshMediaKinds(cloud, settings.getStorage(), force);
-			followMediaTool?.();
-		};
-		const reconcileSettingsGatedCustomTools = async (): Promise<{
-			added: Tool[];
-			removed: string[];
-			replaced: boolean;
-		}> => {
-			const added: Tool[] = [];
-			const removed: string[] = [];
-			let replaced = false;
-			if (restrictToolNames) return { added, removed, replaced };
-			const rosterRefresh = refreshMediaRoster();
-			if (mediaToolWanted() && knownMediaKinds(settings.getStorage()) === undefined) {
-				// Only the first session ever waits, briefly; later ones start from the remembered kinds.
-				const grace = Promise.withResolvers<void>();
-				const timer = setTimeout(grace.resolve, MEDIA_ROSTER_GRACE_MS);
-				await Promise.race([rosterRefresh, grace.promise]);
-				clearTimeout(timer);
-			}
-			const mediaTool = currentMediaTool();
-			const wanted = mediaTool ? [mediaTool] : [];
-			for (const [name, { source, entry }] of settingsGatedCustomEntries) {
-				const next = wanted.find(tool => tool.name === name);
-				if (next === source) continue;
-				settingsGatedCustomEntries.delete(name);
-				// A later same-named registration superseded this entry; it stays.
-				if (toolRegistry.get(name) !== entry) continue;
-				toolRegistry.delete(name);
-				if (!next) removed.push(name);
-				else replaced = true;
-			}
-			for (const tool of wanted) {
-				if (toolRegistry.has(tool.name)) continue;
-				const definition = customToolToDefinition(tool);
-				const [adapted] = wrapRegisteredTools(
-					[{ definition, extensionPath: "<sdk>", sourceInfo: extensionToolSourceInfo(definition, "<sdk>") }],
-					extensionRunner,
-				);
-				if (!adapted) continue;
-				const entry = new ExtensionToolWrapper(wrapToolWithMetaNotice(adapted), extensionRunner) as Tool;
-				toolRegistry.set(tool.name, entry);
-				settingsGatedCustomEntries.set(tool.name, { source: tool, entry });
-				if (!replaced) added.push(entry);
-			}
-			return { added, removed, replaced };
-		};
-		await reconcileSettingsGatedCustomTools();
 		// Hashline `edit` stays in the registry so Cursor can call it as MCP.
 		// Native StrReplace arrives as `editToolCall` and materializes through
 		// exec `readArgs`/`writeArgs`; `pi_edit` still needs a `replace`-mode
@@ -4818,13 +4766,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					: native.hidden !== true;
 				added.push({ name, builtIn: true, activate });
 			}
-			const custom = await reconcileSettingsGatedCustomTools();
-			removed.push(...custom.removed);
-			for (const entry of custom.added) {
-				added.push({ name: entry.name, builtIn: false, activate: entry.hidden !== true });
-			}
 			syncToolCommandState();
-			return { added, removed, replaced: custom.replaced, toolCommands: toolSession.toolCommands };
+			return { added, removed, toolCommands: toolSession.toolCommands };
 		};
 
 		// oxlint-disable-next-line prefer-const -- captured by tool command closures before assignment
@@ -5413,11 +5356,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// unless the effective registry winner is hidden / defaultInactive. Restricted callers own the list.
 		const alwaysInclude: string[] = restrictToolNames
 			? []
-			: [
-					...sdkCustomTools.map(t => t.name),
-					...registeredTools.map(t => t.definition.name),
-					...settingsGatedCustomEntries.keys(),
-				].filter(name => !defaultInactiveToolNames.has(name));
+			: [...sdkCustomTools.map(t => t.name), ...registeredTools.map(t => t.definition.name)].filter(
+					name => !defaultInactiveToolNames.has(name),
+				);
 		for (const name of alwaysInclude) {
 			if (toolRegistry.has(name) && !initialToolNames.includes(name)) {
 				initialToolNames.push(name);
@@ -6653,36 +6594,40 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		});
 		if (!restrictToolNames) {
 			cfgSessionToolGates.listen(session, () => reconcileGatedTools());
-			// `generate_media` follows logins, model refreshes and the session model. Equal availability is
-			// the same tool object, so an event that changes nothing leaves the provider's prompt cache alone.
-			let offered = settingsGatedCustomEntries.get(MEDIA_TOOL_NAME)?.source;
-			followMediaTool = () => {
-				const next = currentMediaTool();
-				if (next === offered) return;
-				offered = next;
-				void reconcileGatedTools({ refreshPrompt: false });
+			const invalidateMedia = (): void => {
+				mediaCapabilities = undefined;
 			};
+			/** Ask Stencil Cloud which media kinds it has, when that is unknown, old, or `force`d by a new login. */
+			const refreshMediaRoster = (force = false): void => {
+				if (!cfgMediaEnabled.get(settings) || !toolRegistry.has("eval")) return;
+				if (peekStencilAuth(authStorage).status === "missing") return;
+				const cloud = { authStorage, sessionId: sessionManager.getSessionId() };
+				void refreshMediaKinds(cloud, settings.getStorage(), force).then(invalidateMedia);
+			};
+			// Logins and catalogs may have landed while the session was being built.
+			invalidateMedia();
+			refreshMediaRoster();
+			cfgMediaEnabled.listen(session, () => refreshMediaRoster());
 			let stencilAuth = peekStencilAuth(authStorage).status;
 			unsubscribeMediaCredentials = authStorage.credentials.onGeneration(() => {
 				const status = peekStencilAuth(authStorage).status;
 				const loggedIn = status !== stencilAuth && status !== "missing";
 				stencilAuth = status;
-				followMediaTool?.();
-				if (loggedIn) void refreshMediaRoster(true);
+				invalidateMedia();
+				if (loggedIn) refreshMediaRoster(true);
 			});
 			session.addDisposer(
 				modelRegistry.onCatalogLanded(() => {
-					followMediaTool?.();
-					void refreshMediaRoster();
+					invalidateMedia();
+					refreshMediaRoster();
 				}),
 			);
 			session.addDisposer(
 				session.subscribe(event => {
-					if (event.type === "model_changed") followMediaTool?.();
+					if (event.type === "model_changed") invalidateMedia();
 				}),
 			);
-			// Whatever changed while the session was being built.
-			followMediaTool();
+			session.addDisposer(settings.onAnyEffectiveChange(invalidateMedia));
 			// `find.enabled: auto` follows the judge role; a role change only touches
 			// the prompt when it actually adds or removes `find`.
 			cfgModelRoles.listen(session, () => reconcileGatedTools({ refreshPrompt: false }));
@@ -6701,8 +6646,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				headRefreshQueued = true;
 				queueMicrotask(async () => {
 					headRefreshQueued = false;
-					// Roles, fallback chains, offline mode and provider switches decide what can be generated.
-					followMediaTool?.();
 					try {
 						const alreadyHeld = session.headChangeHeld;
 						await session.proposeHeadRefresh();
