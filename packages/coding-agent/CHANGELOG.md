@@ -15,9 +15,15 @@
 - Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
 - `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
 - `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
+- Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
 - Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 - Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
+- Questions in Tern rise out of the composer like approvals and secret prompts, with the answer count beside Cancel and Submit, instead of a card at the end of the chat.
+
+### Fixed
+
+- Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
 
 ## [19.8.16] - 2026-12-29
 
