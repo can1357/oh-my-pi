@@ -71,3 +71,49 @@ export interface ContextViewData {
 	/** Snapshot caveats shown under the Overview legend. */
 	readonly notices?: readonly string[];
 }
+
+/** One category's share of the current usage. */
+export type ContextCategoryUsage = Readonly<Pick<ContextViewCategory, "id" | "label" | "tokens">>;
+
+/** The `/context` Overview without its entries. All counts are integers. */
+export interface ContextCategoryBreakdown extends Pick<
+	ContextBreakdown,
+	"contextWindow" | "usedTokens" | "autoCompactBufferTokens" | "freeTokens" | "thresholdTokens"
+> {
+	readonly categories: readonly ContextCategoryUsage[];
+}
+
+/** Largest-remainder split of `total` by `weights`. */
+function allocateTokens(weights: readonly number[], total: number): number[] | undefined {
+	const sum = weights.reduce((value, weight) => value + weight, 0);
+	if (!(sum > 0) || !Number.isFinite(sum)) return undefined;
+	const shares = weights.map((weight, index) => {
+		const exact = (total * weight) / sum;
+		return { index, tokens: Math.floor(exact), remainder: exact - Math.floor(exact) };
+	});
+	const remaining = total - shares.reduce((value, share) => value + share.tokens, 0);
+	const ranked = shares.toSorted((a, b) => b.remainder - a.remainder || a.index - b.index);
+	for (let index = 0; index < remaining; index++) ranked[index]!.tokens++;
+	return shares.map(share => share.tokens);
+}
+
+/** Current usage attributed to categories by weight, then each share to its children. */
+export function allocateUsage(
+	categories: readonly ContextViewCategory[],
+	usage: number,
+): Map<ContextViewCategory, number> | undefined {
+	const allocation = new Map<ContextViewCategory, number>();
+	const allocate = (siblings: readonly ContextViewCategory[], total: number): boolean => {
+		const shares = allocateTokens(
+			siblings.map(category => category.tokens),
+			total,
+		);
+		if (!shares) return false;
+		siblings.forEach((category, index) => {
+			allocation.set(category, shares[index]!);
+			if (category.children) allocate(category.children, shares[index]!);
+		});
+		return true;
+	};
+	return allocate(categories, usage) ? allocation : undefined;
+}

@@ -113,6 +113,7 @@ import { type ArtifactManagerApi, writeArtifact } from "../session/artifacts";
 import type { AuthStorage } from "../session/auth-storage";
 import { type CostCapRefusal, CostCapError, type CostGateApi } from "../session/cost-gate";
 import { type ContinuingSubagents, INTERRUPTED_TURN_ERROR } from "../session/exit-diagnostics";
+import type { CompactionBoundaries } from "../session/context-usage";
 import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messages";
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
@@ -2088,6 +2089,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	// Shallow copy of the last emitted progress: a snapshot that differs from it only in `durationMs` is dropped.
 	// Sound because every progress field is replaced, never mutated in place, and only when its value changes.
 	let lastEmittedProgress: AgentProgress | undefined;
+	let compactionBoundaries: CompactionBoundaries | null | undefined;
 
 	// Recompute progress.recentOutput from the capped tail. Deferred: text_delta
 	// appends only extend the tail and mark it dirty; the (up to 8KB) split/filter
@@ -2175,6 +2177,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
 		if (activityGist && activeSession) reportActivity(activityGist, activeSession, now);
 		if (!force && now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS && !progressChangedSinceEmit()) return;
+		// A switched-to model that has not answered yet is not the one `progress` describes: keep the last positions.
+		const model = activeSession?.model;
+		if (activeSession && model && formatModelStringWithRouting(model) === progress.resolvedModelIdentity) {
+			compactionBoundaries = activeSession.compactionBoundaries;
+		}
 		progress.durationMs = now - startTime;
 		lastEmittedProgress = { ...progress };
 		onProgress?.({ ...progress });
@@ -2187,6 +2194,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			detached: args.detached,
 			assignment,
 			progress: { ...progress },
+			compactionBoundaries,
 			sessionFile: args.sessionFile,
 		};
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
