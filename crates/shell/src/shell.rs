@@ -265,7 +265,8 @@ pub struct MinimizerResult {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShellRunResult {
-	/// A separate stream reader was stopped before it finished delivering data.
+	/// A stream requested from [`Shell::run_streams`] or
+	/// [`execute_shell_streams`] was not delivered up to its end of file.
 	#[serde(default, skip_serializing_if = "std::ops::Not::not")]
 	pub incomplete:  bool,
 	pub jobs:        Vec<UnitInfo>,
@@ -2107,23 +2108,27 @@ async fn run_shell_command_streams(
 	let reader_cancel = CancellationToken::new();
 	let (activity_tx, activity_rx) = flume::bounded::<()>(1);
 
-	let StreamSinks { stdout: stdout_sink, stderr: stderr_sink } = streams;
-	let capture_stdout = stdout_sink.is_some();
-	let capture_stderr = stderr_sink.is_some();
-	let mut stdout_handle = AbortOnDropHandle::new(tokio::spawn(Box::pin(read_output_bytes(
-		stdout_reader,
-		stdout_sink,
-		reader_cancel.clone(),
-		activity_tx.clone(),
-		on_disconnect,
-	))));
-	let mut stderr_handle = AbortOnDropHandle::new(tokio::spawn(Box::pin(read_output_bytes(
-		stderr_reader,
-		stderr_sink,
-		reader_cancel.clone(),
-		activity_tx,
-		on_disconnect,
-	))));
+	// One task for both pipes: true once every requested stream was delivered.
+	let mut readers = AbortOnDropHandle::new(tokio::spawn({
+		let stdout = read_output_bytes(
+			stdout_reader,
+			streams.stdout,
+			reader_cancel.clone(),
+			activity_tx.clone(),
+			on_disconnect,
+		);
+		let stderr = read_output_bytes(
+			stderr_reader,
+			streams.stderr,
+			reader_cancel.clone(),
+			activity_tx,
+			on_disconnect,
+		);
+		async move {
+			let (stdout, stderr) = tokio::join!(stdout, stderr);
+			stdout && stderr
+		}
+	}));
 
 	let cancel_bridge = AbortOnDropHandle::new(tokio::spawn({
 		let cancel_token = cancel_token.clone();
@@ -2152,83 +2157,63 @@ async fn run_shell_command_streams(
 	drop(diagnostics);
 
 	// As in `run_shell_command_once`: a short wait for more after the run
-	// (250 ms of quiet, and at most 2 s), which a cancel ends. On Unix it ends
-	// it without losing what the pipes hold; elsewhere the readers stop at the
-	// cancel. A reader still running past the drain deadline
-	// is aborted. A cancelled run's readers stay open for its TERM traps until
-	// the cancel bridge releases them.
+	// (250 ms of quiet, and at most 2 s), then the readers take what the pipes
+	// hold and stop. A cancelled run's readers stay open for its TERM traps
+	// until the cancel bridge releases them. Readers parked on a full sink never
+	// see the cancel, so they are aborted at the shutdown deadline.
 	const POST_EXIT_IDLE: Duration = Duration::from_millis(250);
 	const POST_EXIT_MAX: Duration = Duration::from_secs(2);
-	// The cancellation bridge already spent CANCEL_READER_GRACE waiting
-	// for TERM traps. Leave room for session cleanup within CANCEL_RUN_GRACE.
-	const CANCEL_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+	const READER_SHUTDOWN_TIMEOUT: Duration = CANCEL_READER_GRACE;
+	// A cancelled run may have spent `CANCEL_READER_GRACE` already; end within
+	// `CANCEL_RUN_GRACE`, or the session is dropped.
+	const CANCELLED_SHUTDOWN_TIMEOUT: Duration = Duration::from_millis(250);
 
-	let mut incomplete = false;
-	let mut stdout_finished = false;
-	let mut stderr_finished = false;
+	let mut delivered = None;
 	let mut idle_timer = Box::pin(time::sleep(POST_EXIT_IDLE));
 	let mut max_timer = Box::pin(time::sleep(POST_EXIT_MAX));
-
 	loop {
-		if stdout_finished && stderr_finished {
-			break;
-		}
 		tokio::select! {
-			res = &mut stdout_handle, if !stdout_finished => {
-				incomplete |= capture_stdout && !matches!(res, Ok(true));
-				stdout_finished = true;
+			res = &mut readers => {
+				delivered = Some(res.unwrap_or(false));
+				break;
 			}
-			res = &mut stderr_handle, if !stderr_finished => {
-				incomplete |= capture_stderr && !matches!(res, Ok(true));
-				stderr_finished = true;
-			}
-			msg = activity_rx.recv_async() => {
-				if msg.is_err() {
-					break;
-				}
+			Ok(()) = activity_rx.recv_async() => {
 				idle_timer.as_mut().reset(time::Instant::now() + POST_EXIT_IDLE);
 			}
-			// A full sink can park send_async even after reader cancellation.
 			() = reader_cancel.cancelled() => break,
 			() = &mut idle_timer, if !cancel_token.is_cancelled() => break,
 			() = &mut max_timer, if !cancel_token.is_cancelled() => break,
 		}
 	}
-
-	let timeout = if reader_cancel.is_cancelled() {
-		CANCEL_DRAIN_TIMEOUT
+	let delivered = if let Some(delivered) = delivered {
+		delivered
 	} else {
-		CANCEL_READER_GRACE
-	};
-	reader_cancel.cancel();
-	// Both readers share one deadline.
-	let deadline = time::Instant::now() + timeout;
-	for (finished, captured, mut handle) in [
-		(stdout_finished, capture_stdout, stdout_handle),
-		(stderr_finished, capture_stderr, stderr_handle),
-	] {
-		if finished {
-			continue;
-		}
-		if let Ok(joined) = time::timeout_at(deadline, &mut handle).await {
-			incomplete |= captured && !matches!(joined, Ok(true));
+		reader_cancel.cancel();
+		let timeout = if cancel_token.is_cancelled() {
+			CANCELLED_SHUTDOWN_TIMEOUT
 		} else {
-			incomplete |= captured;
-			handle.abort();
-			let _ = handle.await;
+			READER_SHUTDOWN_TIMEOUT
+		};
+		if let Ok(res) = time::timeout(timeout, &mut readers).await {
+			res.unwrap_or(false)
+		} else {
+			readers.abort();
+			let _ = readers.await;
+			false
 		}
-	}
+	};
 	cancel_bridge.abort();
 	let _ = cancel_bridge.await;
 
 	let outcome = result.map_err(|err| Error::msg(format!("Shell execution failed: {err}")))?;
 	let mut result =
 		CommandResult::ended(session, &started_in, outcome.status, outcome.exited, None);
-	result.incomplete = incomplete;
+	result.incomplete = !delivered;
 	Ok(result)
 }
 
-/// Returns whether every read was delivered to its configured receiver.
+/// Copies an output pipe to `sink`. Returns whether the sink, if there is one,
+/// got everything up to end of file.
 async fn read_output_bytes(
 	reader: fs::File,
 	mut sink: Option<Sender<Bytes>>,
@@ -2237,65 +2222,67 @@ async fn read_output_bytes(
 	on_disconnect: OnDisconnect,
 ) -> bool {
 	const BUF: usize = 65536;
+	let captured = sink.is_some();
 
 	#[cfg(unix)]
 	let Ok(reader) = register_nonblocking_pipe(reader) else {
-		return false;
+		return !captured;
 	};
 	#[cfg(not(unix))]
 	let mut reader = tokio::fs::File::from_std(reader);
 
 	#[cfg(unix)]
 	let mut drain = None;
-	let mut complete = true;
+	// Time left to wait on reads after a cancel, in place of the Unix snapshot:
+	// enough to take what the pipe holds, while a writer that keeps writing or
+	// stays silent uses it up. A slow sink is not charged.
+	#[cfg(not(unix))]
+	let mut cancelled_grace = Duration::from_millis(100);
 	let mut buf = vec![0u8; BUF];
 	loop {
 		#[cfg(unix)]
-		let n = match next_read(&reader, &mut buf, &cancel_token, &mut drain).await {
-			Ok(Some(n)) => n,
-			// Exhausting the cancellation snapshot preserves queued bytes but
-			// does not establish EOF: a writer may still hold the pipe.
-			Ok(None) if drain.is_some() => return false,
-			Ok(None) => break,
-			Err(_) => return false,
-		};
+		let read = next_read(&reader, &mut buf, &cancel_token, &mut drain).await;
 		#[cfg(not(unix))]
-		let n = {
-			let read_future = reader.read(&mut buf);
-			tokio::pin!(read_future);
-			match tokio::select! {
-				res = &mut read_future => res,
-				() = cancel_token.cancelled() => return false,
-			} {
-				Ok(0) => break,
-				Ok(n) => n,
-				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-				Err(_) => return false,
+		let read = {
+			let cancelled = cancel_token.is_cancelled();
+			let started = time::Instant::now();
+			let read = tokio::select! {
+				res = reader.read(&mut buf) => res.ok(),
+				() = async {
+					cancel_token.cancelled().await;
+					time::sleep(cancelled_grace).await;
+				} => None,
+			};
+			if cancelled {
+				cancelled_grace = cancelled_grace.saturating_sub(started.elapsed());
 			}
+			read
 		};
+		let Some(n) = read else {
+			return !captured;
+		};
+		if n == 0 {
+			return sink.is_some() == captured;
+		}
 		let _ = activity.try_send(());
-		let Some(tx) = sink.as_ref() else {
+		let Some(tx) = &sink else {
 			continue;
 		};
-		let chunk = if n <= 8192 {
-			Bytes::copy_from_slice(&buf[..n])
-		} else {
-			buf.truncate(n);
+		// Exactly sized either way: a full read hands its buffer over.
+		let chunk = if n == BUF {
 			Bytes::from(std::mem::replace(&mut buf, vec![0u8; BUF]))
+		} else {
+			Bytes::copy_from_slice(&buf[..n])
 		};
 		// Awaited, as in `emit_chunk`: a full bounded sink parks this task, which
 		// the post-exit wait can abort, not the runtime thread under it.
 		if tx.send_async(chunk).await.is_err() {
-			if matches!(on_disconnect, OnDisconnect::ClosePipe) {
-				return false;
+			match on_disconnect {
+				OnDisconnect::ClosePipe => return false,
+				OnDisconnect::Drain => sink = None,
 			}
-			// Keep draining so a disconnected consumer cannot change the writer's
-			// exit status.
-			sink = None;
-			complete = false;
 		}
 	}
-	complete
 }
 
 fn ensure_trailing_newline_for_heredoc(command: &mut String) {
@@ -2359,7 +2346,7 @@ async fn read_output(
 	let mut drain = None;
 	loop {
 		#[cfg(unix)]
-		let Ok(Some(n)) = next_read(&reader, &mut buf, &cancel_token, &mut drain).await else {
+		let Some(n @ 1..) = next_read(&reader, &mut buf, &cancel_token, &mut drain).await else {
 			break;
 		};
 		#[cfg(not(unix))]
@@ -2430,7 +2417,7 @@ async fn read_output_buffered(
 	let mut drain = None;
 	loop {
 		#[cfg(unix)]
-		let Ok(Some(n)) = next_read(&reader, &mut buf, &cancel_token, &mut drain).await else {
+		let Some(n @ 1..) = next_read(&reader, &mut buf, &cancel_token, &mut drain).await else {
 			break;
 		};
 		#[cfg(not(unix))]
@@ -2542,9 +2529,9 @@ fn read_nonblocking<T: std::os::fd::AsRawFd>(file: &T, buf: &mut [u8]) -> io::Re
 	}
 }
 
-/// The next read of an output pipe: `Some(n)` bytes read, or `None` at end of
-/// file or once a cancelled reader has read what the pipe held. Propagate
-/// errors so stream consumers can distinguish lost output from a clean EOF.
+/// The next read of an output pipe: `Some(n)` bytes read, `Some(0)` at end of
+/// file, or `None` when reading stopped short of it: on an error, or once a
+/// cancelled reader has read what a still open pipe held.
 ///
 /// A cancel (the run's post-exit wait, or the cancel bridge) ends the wait for
 /// more output, never the read of output already written: on it the reader
@@ -2558,22 +2545,21 @@ async fn next_read(
 	buf: &mut [u8],
 	cancel_token: &CancellationToken,
 	drain: &mut Option<usize>,
-) -> io::Result<Option<usize>> {
+) -> Option<usize> {
 	loop {
 		if let Some(left) = drain {
-			let want = (*left).min(buf.len());
-			if want == 0 {
-				return Ok(None);
-			}
+			// Past the snapshot, one more byte tells a closed pipe from an open
+			// one.
+			let want = (*left).clamp(1, buf.len());
 			return match read_nonblocking(reader.get_ref(), &mut buf[..want]) {
-				Ok(0) => Ok(None),
+				Ok(n) if n > *left => None,
 				Ok(n) => {
 					*left -= n;
-					Ok(Some(n))
+					Some(n)
 				},
 				Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-				Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-				Err(e) => Err(e),
+				// `WouldBlock` included: the pipe is empty but open.
+				Err(_) => None,
 			};
 		}
 		// The cancel first, so the snapshot is taken on it and no normal read
@@ -2581,32 +2567,33 @@ async fn next_read(
 		let mut readiness = tokio::select! {
 			biased;
 			() = cancel_token.cancelled() => {
-				*drain = Some(queued_bytes(reader.get_ref())?);
+				*drain = Some(queued_bytes(reader.get_ref()));
 				continue;
 			}
-			ready = reader.readable() => ready?,
+			ready = reader.readable() => ready.ok()?,
 		};
 		match readiness.try_io(|inner| read_nonblocking(inner.get_ref(), buf)) {
-			Ok(Ok(0)) => return Ok(None),
-			Ok(Ok(n)) => return Ok(Some(n)),
+			Ok(Ok(n)) => return Some(n),
 			Ok(Err(e)) if e.kind() == io::ErrorKind::Interrupted => {},
-			Ok(Err(e)) => return Err(e),
+			Ok(Err(_)) => return None,
 			Err(_would_block) => {},
 		}
 	}
 }
 
-/// How many bytes `file`, a pipe's read end, holds (`FIONREAD`).
+/// How many bytes `file`, a pipe's read end, holds (`FIONREAD`); 0 if that
+/// cannot be read.
 #[cfg(unix)]
-fn queued_bytes<T: std::os::fd::AsRawFd>(file: &T) -> io::Result<usize> {
+fn queued_bytes<T: std::os::fd::AsRawFd>(file: &T) -> usize {
 	let mut queued: libc::c_int = 0;
 	// SAFETY: `FIONREAD` writes one `c_int` through the pointer, which is valid
 	// for that write; the fd stays open for the call.
 	let rc = unsafe { libc::ioctl(file.as_raw_fd(), libc::FIONREAD, &raw mut queued) };
 	if rc < 0 {
-		return Err(io::Error::last_os_error());
+		0
+	} else {
+		usize::try_from(queued).unwrap_or(0)
 	}
-	usize::try_from(queued).map_err(|_| io::ErrorKind::InvalidData.into())
 }
 
 /// Forward one decoded chunk to the streaming callback, honouring channel

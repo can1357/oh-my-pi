@@ -968,6 +968,10 @@ pub struct ShellRunResult {
 	/// output ended: a forward stalled past the per-chunk deadline or the
 	/// callback failed, and later output was discarded so the child could not
 	/// wedge. The exit status is still the command's own.
+	///
+	/// With `runStreams`, also set when a stream was cut off before its end:
+	/// by a read error, a cancel or timeout, or because a background job still
+	/// held it open when the command exited.
 	pub output_incomplete: bool,
 	/// With `observeJobs`: tracked units still live at the run's end. Empty
 	/// otherwise.
@@ -1071,6 +1075,8 @@ impl Shell {
 	/// Rejects before execution when the shell was created with `process: true`.
 	/// Callbacks consume bytes synchronously, in order within each stream.
 	/// Shell redirections apply before capture. Bypasses text minimization.
+	/// Check `outputIncomplete` before trusting the bytes: a callback that
+	/// blocks for over a second after the command exits can lose the rest.
 	#[napi]
 	pub fn run_streams<'env>(
 		&self,
@@ -1332,21 +1338,17 @@ impl ShellRunOptions<'_> {
 	}
 }
 
-// One bounded queue per descriptor. Await JS consumption before queuing
-// another callback, without ever joining or decoding the byte streams.
+/// Forwards one descriptor's chunks, awaiting each JS callback before the next.
+/// Returns `false` when a callback failed or stalled; dropping `rx` then tells
+/// the session's reader to discard the rest, so the writer still runs to its
+/// end.
 async fn pump_bytes<T: Into<Vec<u8>> + Send>(
 	rx: flume::Receiver<T>,
 	callback: ThreadsafeFunction<Buffer, UnknownReturnValue>,
 ) -> bool {
 	while let Ok(chunk) = rx.recv_async().await {
-		let mut data: Vec<u8> = chunk.into();
-		// A short pipe read can retain the full 64 KiB read buffer.
-		data.shrink_to_fit();
-		let forward = callback.call_async(Ok(Buffer::from(data)));
+		let forward = callback.call_async(Ok(Buffer::from(chunk.into())));
 		if !matches!(napi::tokio::time::timeout(FORWARD_STALL_TIMEOUT, forward).await, Ok(Ok(_))) {
-			// Keep draining so a callback failure cannot turn the writer's exit
-			// status into SIGPIPE or block it on a full pipe.
-			while rx.recv_async().await.is_ok() {}
 			return false;
 		}
 	}

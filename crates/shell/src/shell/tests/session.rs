@@ -2943,6 +2943,26 @@ async fn ignored_stderr_cutoff_preserves_complete_stdout() {
 	assert!(!result.incomplete);
 }
 
+/// A background job that keeps writing to an ignored stderr cannot hold its
+/// reader past the cutoff, nor invalidate stdout.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_chatty_ignored_stderr_preserves_complete_stdout() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::unbounded();
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	let options = ShellRunOptions {
+		command: "while :; do echo x >&2; sleep 0.02; done >/dev/null & printf done".into(),
+		..Default::default()
+	};
+	let result = shell
+		.run_streams(options, streams, CancelToken::default())
+		.await
+		.expect("session run");
+	assert_eq!(result.exit_code, Some(0));
+	assert_eq!(&out.try_recv().expect("stdout")[..], b"done");
+	assert!(!result.incomplete);
+}
+
 /// Cancelling a run with an unread sink must close the sender without resetting
 /// the session.
 #[tokio::test(flavor = "multi_thread")]
@@ -3076,6 +3096,34 @@ async fn session_reports_undelivered_bytes_when_a_sink_stops_reading() {
 	.expect("session run");
 	assert_eq!(result.exit_code, Some(0));
 	assert!(result.incomplete);
+}
+
+/// A consumer that pauses past the post-exit idle wait gets every byte, and the
+/// result says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn session_streams_are_complete_after_a_consumer_pause() {
+	let shell = Shell::new(None);
+	let (stdout, out) = flume::bounded(1);
+	let streams = StreamSinks { stdout: Some(stdout), stderr: None };
+	// One chunk taken, one queued, one parked on the sink, the rest in the pipe.
+	let options = ShellRunOptions {
+		command: "for c in a b c d e; do printf $c; sleep 0.05; done".to_owned(),
+		..Default::default()
+	};
+	let consume = async move {
+		let mut read = out.recv_async().await.expect("first chunk").to_vec();
+		time::sleep(Duration::from_millis(1000)).await;
+		while let Ok(chunk) = out.recv_async().await {
+			read.extend_from_slice(&chunk);
+		}
+		read
+	};
+	let (result, read) =
+		tokio::join!(shell.run_streams(options, streams, CancelToken::default()), consume);
+	let result = result.expect("session run");
+	assert_eq!(read, b"abcde");
+	assert_eq!(result.exit_code, Some(0));
+	assert!(!result.incomplete);
 }
 
 /// A consumer can wait for a diagnostic before accepting any stdout.

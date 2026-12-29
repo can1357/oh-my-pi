@@ -74,6 +74,19 @@ async fn a_cancelled_byte_reader_keeps_what_the_pipe_holds() {
 	assert_eq!(read, WRITTEN.as_bytes());
 }
 
+/// A reader cancelled while its sink was slow still ends complete when the
+/// writer has closed the pipe.
+#[tokio::test(flavor = "current_thread")]
+async fn a_cancelled_byte_reader_is_complete_at_end_of_file() {
+	let (reader, writer, cancel) = written_and_cancelled();
+	drop(writer);
+	let (tx, rx) = flume::unbounded::<Bytes>();
+	let (activity, _seen) = flume::bounded::<()>(1);
+	assert!(read_output_bytes(reader, Some(tx), cancel, activity, OnDisconnect::Drain).await);
+	let read: Vec<u8> = rx.drain().flat_map(|chunk| chunk.to_vec()).collect();
+	assert_eq!(read, WRITTEN.as_bytes());
+}
+
 /// A failed read must flag lost output even if the writer exited successfully.
 #[tokio::test(flavor = "current_thread")]
 async fn byte_reader_marks_eio_incomplete() {
