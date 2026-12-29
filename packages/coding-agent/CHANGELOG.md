@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- Models a provider added since the last omp release no longer vanish from `/model` and `^` mentions when a sign-in token rotates or you switch accounts: the last discovered list stays until a new one is fetched, instead of falling back to the built-in list
 - The `perl` builtin runs loops, array access, sub calls and method calls several times faster
 - The `perl` builtin keeps `$1` and the other match variables after an `if` or `unless` whose condition matched, and restores them after a postfix `for`
 - The `perl` builtin runs programs that call `fork`, or that `use threads` or `use B`, on the system `perl`; where it cannot, `fork` dies instead of returning undef
