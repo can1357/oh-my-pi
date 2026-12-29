@@ -34,7 +34,14 @@ const mediaModelSchema = type({
 	description: "string",
 });
 const mediaModelPageSchema = type({ data: mediaModelSchema.array(), "next_cursor?": "string | null" });
-const mediaModelDetailSchema = type({ id: "string > 0", input_schema: { "[string]": "unknown" } });
+const mediaModelDetailSchema = type({
+	id: "string > 0",
+	"name?": "string",
+	"kind?": "string",
+	"category?": "string",
+	"description?": "string",
+	input_schema: { "[string]": "unknown" },
+});
 const mediaOutputSchema = type({
 	url: "string > 0",
 	"content_type?": "string | null",
@@ -59,6 +66,10 @@ const mediaUploadSchema = type({
 
 /** One row of the media model listing. */
 export type MediaModel = typeof mediaModelSchema.infer;
+/** One model's listing metadata and input JSON Schema. */
+export interface MediaModelDetail extends MediaModel {
+	inputSchema: Record<string, unknown>;
+}
 /** One file a finished job made. */
 export type MediaOutput = typeof mediaOutputSchema.infer;
 /** A generation job as Cloud reports it. */
@@ -69,9 +80,8 @@ const REFUSAL_HINTS: Record<string, string> = {
 	plan_required: "This needs an omp pass.",
 	plan_past_due: "The omp pass payment is past due; update billing on stencil.so.",
 	insufficient_credits: "Add credits on stencil.so or use an omp pass.",
-	model_not_found: "Find a model id with op=models.",
-	invalid_request: "Check the input against op=schema.",
-	model_not_priced: "This model cannot be priced for this input, so it was not run; change the input or the model.",
+	model_not_found: "Find a model id with media.job.models().",
+	invalid_request: "Check the input against media.job.schema().",
 	request_too_large: "Ask for less (shorter, smaller, fewer outputs) or use a cheaper model.",
 	too_many_jobs: "Wait for a running job to finish.",
 	unsupported_media_type: "Convert the input file to a common image, video, audio or 3D format.",
@@ -83,7 +93,7 @@ const REFUSAL_HINTS: Record<string, string> = {
 
 /** How to come back to a job this session no longer follows. */
 export function jobFollowUp(id: string): string {
-	return `Fetch its result with op=job id=${id}.`;
+	return `Fetch its result with media.job.get("${id}") in eval.`;
 }
 
 /** A request Stencil Cloud answered with an error. */
@@ -155,24 +165,32 @@ export class MediaClient {
 
 	/** One page of the models matching `filter`. */
 	async listModels(
-		filter: { query?: string; kind?: string; cursor?: string; limit: number },
+		filter: { query?: string; kind?: string; category?: string; cursor?: string; limit: number },
 		signal?: AbortSignal,
 	): Promise<{ models: MediaModel[]; nextCursor: string | undefined }> {
 		const query = new URLSearchParams({ limit: String(filter.limit) });
 		if (filter.query) query.set("q", filter.query);
 		if (filter.kind) query.set("kind", filter.kind);
+		if (filter.category) query.set("category", filter.category);
 		if (filter.cursor) query.set("cursor", filter.cursor);
 		const page = mediaModelPageSchema(await this.#request(`/v1/media/models?${query}`, { signal }));
 		if (page instanceof type.errors) throw malformed("model listing", page.summary);
 		return { models: page.data, nextCursor: page.next_cursor || undefined };
 	}
 
-	/** The JSON Schema of `model`'s input. */
-	async inputSchema(model: string, signal?: AbortSignal): Promise<Record<string, unknown>> {
+	/** `model`'s listing metadata and input JSON Schema. */
+	async modelDetail(model: string, signal?: AbortSignal): Promise<MediaModelDetail> {
 		const id = model.split("/").map(encodeURIComponent).join("/");
 		const detail = mediaModelDetailSchema(await this.#request(`/v1/media/models/${id}`, { signal }));
 		if (detail instanceof type.errors) throw malformed("model", detail.summary);
-		return detail.input_schema;
+		return {
+			id: detail.id,
+			name: detail.name ?? detail.id,
+			kind: detail.kind ?? "",
+			category: detail.category ?? "",
+			description: detail.description ?? "",
+			inputSchema: detail.input_schema,
+		};
 	}
 
 	/**
@@ -238,7 +256,46 @@ export class MediaClient {
 	 * changed since, so every stored Stencil login is asked before the job counts as unknown.
 	 */
 	async findJob(id: string, signal?: AbortSignal): Promise<MediaJob> {
-		const read = async () => parseJob(await this.#request(`/v1/media/jobs/${encodeURIComponent(id)}`, { signal }));
+		return this.#acrossLogins(signal, () => this.#request(`/v1/media/jobs/${encodeURIComponent(id)}`, { signal }));
+	}
+
+	/** Poll `job` until it ends. */
+	async wait(job: MediaJob, signal: AbortSignal | undefined): Promise<MediaJob> {
+		let current = job;
+		let delay = POLL_FIRST_MS;
+		let failures = 0;
+		while (current.status === "queued" || current.status === "running") {
+			await scheduler.wait(delay, { signal });
+			delay = Math.min(delay * POLL_GROWTH, POLL_MAX_MS);
+			try {
+				current = parseJob(await this.#request(`/v1/media/jobs/${encodeURIComponent(job.id)}`, { signal }));
+			} catch (error) {
+				if (signal?.aborted) throw error;
+				const permanent =
+					error instanceof MediaRefusal && error.status >= 400 && error.status < 500 && error.status !== 429;
+				if (permanent || ++failures === POLL_FAILURES_MAX) {
+					throw new ToolError(
+						`Lost track of job ${job.id}, which may still run and be billed: ${errorText(error)} ${jobFollowUp(job.id)}`,
+					);
+				}
+				logger.debug("media job poll failed", { job: job.id, failures, error: errorText(error) });
+				continue;
+			}
+			failures = 0;
+		}
+		return current;
+	}
+
+	/** Ask Cloud to stop job `id`; a finished job is left as it is. */
+	async cancel(id: string, signal?: AbortSignal): Promise<MediaJob> {
+		return this.#acrossLogins(signal, () =>
+			this.#request(`/v1/media/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST", signal }),
+		);
+	}
+
+	/** A 404 can mean a job belongs to another stored login after an account switch. */
+	async #acrossLogins(signal: AbortSignal | undefined, request: () => Promise<unknown>): Promise<MediaJob> {
+		const read = async () => parseJob(await request());
 		try {
 			return await read();
 		} catch (error) {
@@ -261,40 +318,6 @@ export class MediaClient {
 			}
 			throw error;
 		}
-	}
-
-	/** Poll `job` until it ends, reporting every state it passes through. */
-	async wait(job: MediaJob, signal: AbortSignal | undefined, onState: (job: MediaJob) => void): Promise<MediaJob> {
-		let current = job;
-		let delay = POLL_FIRST_MS;
-		let failures = 0;
-		onState(current);
-		while (current.status === "queued" || current.status === "running") {
-			await scheduler.wait(delay, { signal });
-			delay = Math.min(delay * POLL_GROWTH, POLL_MAX_MS);
-			try {
-				current = parseJob(await this.#request(`/v1/media/jobs/${encodeURIComponent(job.id)}`, { signal }));
-			} catch (error) {
-				if (signal?.aborted) throw error;
-				const permanent =
-					error instanceof MediaRefusal && error.status >= 400 && error.status < 500 && error.status !== 429;
-				if (permanent || ++failures === POLL_FAILURES_MAX) {
-					throw new ToolError(
-						`Lost track of job ${job.id}, which may still run and be billed: ${errorText(error)} ${jobFollowUp(job.id)}`,
-					);
-				}
-				logger.debug("media job poll failed", { job: job.id, failures, error: errorText(error) });
-				continue;
-			}
-			failures = 0;
-			onState(current);
-		}
-		return current;
-	}
-
-	/** Ask Cloud to stop job `id`; a finished job is left as it is. */
-	async cancel(id: string): Promise<void> {
-		await this.#request(`/v1/media/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" });
 	}
 
 	async #request(path: `/v1/${string}`, request: MediaRequest): Promise<unknown> {

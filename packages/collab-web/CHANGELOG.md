@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [19.9.0] - 2026-12-29
+
 ### Changed
 
-- `generate_media` calls show their prompt and images like `generate_image` calls in older sessions
+- Media generation now displays the prompt and generated images, matching the image generation experience in older sessions.
 
 ## [19.5.1] - 2026-12-11
 
