@@ -121,6 +121,25 @@ it("says a key is blocked without color and counts none of its cap as usable", a
 	expect(blocked).toContain("0.00× quota left");
 });
 
+it("numbers unnamed keys the same way in every /usage row", async () => {
+	const daily = (used: number) => ({ kwh_included: 1, kwh_used: used, reset_at: inHours(9) });
+	const uncapped = await neuralwattReport({ daily_free_energy: daily(0.99), key: { allowance: null } });
+	const capped = await neuralwattReport({
+		daily_free_energy: daily(0.25),
+		key: { allowance: { limit_usd: 20, period: "weekly", spent_usd: 5, remaining_usd: 15, reset_at: inHours(57) } },
+	});
+	for (const reports of [
+		[uncapped, capped],
+		[capped, uncapped],
+	]) {
+		const lines = renderPanel(reports).split("\n");
+		const names = (title: string) => lines[lines.findIndex(line => line.includes(title)) + 1]!.match(/account \d/g);
+		// The fuller, uncapped key leads the shared row; only the other one has a cap row.
+		expect(names("Daily free")).toEqual(["account 1", "account 2"]);
+		expect(names("Key allowance")).toEqual(["account 2"]);
+	}
+});
+
 it("shows an overdrawn dollar balance as debt for any provider", () => {
 	for (const provider of ["neuralwatt", "venice"]) {
 		const { cli, tui } = render(provider, "Balance", { remaining: -1.5, unit: "usd" });
