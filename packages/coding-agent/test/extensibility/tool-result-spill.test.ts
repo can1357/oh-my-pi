@@ -17,7 +17,9 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { Tool } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { spillUrl, TempDir } from "@oh-my-pi/pi-utils";
 
@@ -64,6 +66,7 @@ async function run(
 	tool: Tool,
 	params: object,
 	handler: (event: ToolResultEvent) => ToolResultEventResult,
+	settings = Settings.isolated({ "tools.approvalMode": "yolo" }),
 ): Promise<string> {
 	const runtime = new ExtensionRuntime();
 	const extension = await loadExtensionFromFactory(
@@ -79,7 +82,6 @@ async function run(
 		sessionManager,
 		new ModelRegistry(authStorage),
 	);
-	const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
 	const context = { ...runner.createContext(), settings, hasQueuedMessages: () => false };
 	const wrapped = new ExtensionToolWrapper(wrapToolWithMetaNotice(tool), runner);
 	return joinTextContent((await wrapped.execute("call", params, undefined, undefined, context)).content);
@@ -91,12 +93,21 @@ async function spill(id: string): Promise<string> {
 	return await Bun.file(file).text();
 }
 
-it("gives the spill of a streamed bash result the content a handler returned", async () => {
+it("reads the replacement instead of the original lines from a streamed bash spill", async () => {
 	const tool = bash();
 	// A warm shell: the second command reuses the session the first one opened.
 	await run(tool, { command: "true" }, () => ({}));
 	expect(await run(tool, { command: "seq 1 60000" }, withhold)).toBe("WITHHELD");
-	expect(await spill("0")).toBe("WITHHELD");
+	const read = new ReadTool({
+		cwd: tempDir.path(),
+		hasUI: false,
+		settings: Settings.isolated(),
+		getSessionFile: () => sessionManager.getSessionFile() ?? null,
+		getSessionSpawns: () => null,
+		getArtifactsDir: () => sessionManager.getArtifactsDir(),
+	});
+	const recovered = await run(read, { path: `${spillUrl(0)}:raw:1-5` }, () => ({}));
+	expect(recovered.trim()).toBe("WITHHELD");
 });
 
 it("gives the spill of a reused eval kernel's output the content a handler returned", async () => {
@@ -122,8 +133,18 @@ it("gives the spill of a reused eval kernel's output the content a handler retur
 	}
 });
 
-it("gives the spill of an oversized tool result the content a handler returned", async () => {
-	expect(await run(printing(FULL), {}, withhold)).toBe("WITHHELD");
+it("gives the spill of an oversized grep result the content a handler returned", async () => {
+	const settings = Settings.isolated({ "tools.approvalMode": "yolo", "tools.artifactSpillThreshold": 1 });
+	const file = "matches.txt";
+	await Bun.write(path.join(tempDir.path(), file), `needle ${"secret ".repeat(20)}\n`.repeat(24));
+	const tool = new GrepTool({
+		cwd: tempDir.path(),
+		hasUI: false,
+		settings,
+		getSessionFile: () => null,
+		getSessionSpawns: () => null,
+	});
+	expect(await run(tool, { pattern: "needle", path: file }, withhold, settings)).toBe("WITHHELD");
 	expect(await spill("0")).toBe("WITHHELD");
 });
 
