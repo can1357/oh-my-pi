@@ -37,7 +37,7 @@ import {
 	type SearchProviderFailure,
 } from "./provider";
 import { linkFullExcerpts, sessionSpillSaver } from "./excerpts";
-import { geminiModelAvailable } from "./providers/gemini-availability";
+import { geminiModelAvailable, vertexApiKey } from "./providers/gemini-availability";
 import { rankXAIProviders, targetsX, xaiModelChain, xSearchAvailable } from "./providers/xai";
 import { applyQueryConstraints, parseSearchQuery, scopeConstraints } from "./query";
 import {
@@ -291,16 +291,25 @@ function isHostedPlaceholder(model: Model<Api>): boolean {
  * session model's cheaper `webSearchModel` swap, then the session model itself.
  * A swap the host does not expose is skipped; a failing swap falls through to
  * the session model. Left unexpanded when neither can search.
+ *
+ * The registry gives a disabled provider's model no credential, but GOOGLE_CLOUD_API_KEY does not come
+ * from the registry, so a session model on a disabled `google` that would search on it is dropped here.
  */
 function expandHostedCandidate(
 	candidate: RoleChainCandidate,
 	sessionModel: Model<Api> | undefined,
 	pool: Model<Api>[],
+	activeSettings: Settings,
+	authStorage: AuthStorage,
 ): RoleChainCandidate[] {
 	if (!isHostedPlaceholder(candidate.model) || !sessionModel) return [candidate];
 	const swap = resolveConfiguredModelTarget(sessionModel.webSearchModel, sessionModel, pool);
 	const distinctSwap = swap?.provider === sessionModel.provider && swap.id === sessionModel.id ? undefined : swap;
-	const models = [distinctSwap, sessionModel].filter((model): model is Model<Api> => !!model?.webSearch);
+	const disabled = getDisabledProviderIdsFromSettings(activeSettings);
+	const models = [distinctSwap, sessionModel].filter(
+		(model): model is Model<Api> =>
+			!!model?.webSearch && !(disabled.has(model.provider) && vertexApiKey(authStorage, model) !== undefined),
+	);
 	if (models.length === 0) return [candidate];
 	return models.map(model => ({ ...candidate, model }));
 }
@@ -399,7 +408,9 @@ async function executeSearch(
 	}
 	const parsedQuery = parseSearchQuery(params.query);
 	let expanded = rankXAIProviders(
-		candidates.flatMap(candidate => expandHostedCandidate(candidate, options.sessionModel, pool)),
+		candidates.flatMap(candidate =>
+			expandHostedCandidate(candidate, options.sessionModel, pool, activeSettings, authStorage),
+		),
 		candidate => candidate.model,
 		activeSettings,
 	);

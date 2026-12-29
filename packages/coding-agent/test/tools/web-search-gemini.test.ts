@@ -359,17 +359,16 @@ describe("searchGemini with a Google Cloud API key", () => {
 		return { url, headers };
 	}
 
-	it("does not send headers configured for a custom google base URL to the Vertex endpoint", async () => {
+	it("does not send a Google Cloud API key to the Vertex endpoint for a custom google base URL", async () => {
 		const gatewayModel: Model = {
 			...geminiDeveloperModel("gemini-2.5-flash", "google", "https://gateway.example.com/v1beta"),
 			headers: { Authorization: "Bearer gateway-secret", "X-Gateway-Tenant": "tenant-1" },
 		};
 
-		const { headers } = await captureVertexRequest(gatewayModel);
-
-		expect(headers.get("authorization")).toBeNull();
-		expect(headers.get("x-gateway-tenant")).toBeNull();
-		expect(headers.get("x-goog-api-key")).toBe("vertex-test-key");
+		// Any request sent would be answered, so a refusal means the key went nowhere.
+		await expect(captureVertexRequest(gatewayModel)).rejects.toThrow(
+			'No Gemini credentials found for selected provider "google"',
+		);
 	});
 
 	it("uses the project's global location URL when GOOGLE_CLOUD_PROJECT is set", async () => {
