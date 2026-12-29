@@ -18,7 +18,10 @@
  * - A run of thinking items shares one collapsible `section`: "Thinking…" with a starburst,
  *   a ticking timer and tok/s while it streams, then "Thought for 12s"
  *   (folded unless thinking stays expanded). Hidden thinking shows only the
- *   live head.
+ *   live head. A terminal draws each item on its own, except neighbours that
+ *   hold only bold headlines (OpenAI reasoning summaries): those run together
+ *   as one paragraph, `Reading the parser... Checking tests...`, the current one
+ *   bold while the thought is live.
  * - Images, then tool-result images, then the turn-ending error (an error
  *   card with the status chip and Retry / Copy error / Switch model, the
  *   abort label, or the recovered-retry note).
@@ -69,6 +72,8 @@ import {
 	canonicalizeMessage,
 	formatThinkingForDisplay,
 	hasDisplayableThinking,
+	type ThinkingHeadlines,
+	thinkingHeadlines,
 } from "../../../session/transcript/thinking-display";
 import {
 	assistantShowsError,
@@ -246,6 +251,8 @@ type Part =
 			 * else the span it was seen streaming here; unset when neither knows.
 			 */
 			took?: number;
+			/** A live headline run in a terminal: the painter types or paces its end. */
+			headlines?: HeadlineProgress;
 			spaceAfter: boolean;
 	  }
 	| {
@@ -282,11 +289,21 @@ interface ThinkingClock {
 
 type ThinkingPart = Extract<Part, { kind: "thinking" }>;
 
+/** How far a live headline run has come (the `term` facet its painter paces the idle dots by). */
+export interface HeadlineProgress {
+	/** Titles shown, the one being typed included. */
+	readonly titles: number;
+	/** The last title is still being typed. */
+	readonly open: boolean;
+}
+
 /** Display-only: each provider item keeps its own timing, signature and extension context. */
 interface ThinkingRun {
 	first: number;
 	last: number;
 	text: string;
+	/** Set while every item of the run holds only headlines (terminal only). */
+	headlines?: ThinkingHeadlines;
 	took?: number;
 	start?: number;
 	tokens: number;
@@ -302,6 +319,36 @@ function thinkingText(block: ThinkingContent & { rawThinking?: string }, proseOn
 	const raw = block.rawThinking;
 	const text = raw === undefined ? formatThinkingForDisplay(block.thinking, proseOnly) : block.thinking;
 	return hasDisplayableThinking(raw ?? block.thinking, text) ? text.trim() : undefined;
+}
+
+/**
+ * The headlines of a block shown as `text`, when it holds nothing else. The whole block decides, not
+ * the revealed prefix: a title whose body has already arrived never reads as a bare headline.
+ */
+function blockHeadlines(
+	block: ThinkingContent & { rawThinking?: string },
+	text: string,
+	proseOnly: boolean,
+): ThinkingHeadlines | undefined {
+	const raw = block.rawThinking;
+	if (raw !== undefined && !thinkingHeadlines(formatThinkingForDisplay(raw, proseOnly))) return undefined;
+	return thinkingHeadlines(text);
+}
+
+/**
+ * Headlines as one paragraph: `A... B... C...` once the thought is over, `A... B... **C` while it is live. The
+ * painter closes the live one's bold after its idle dots ({@link HeadlineProgress}).
+ */
+function headlineText({ titles }: ThinkingHeadlines, live: boolean): string {
+	const plain = live ? titles.slice(0, -1) : titles;
+	// Without its `**`, a first title like `1. Reading files` would open a list, heading, quote or HTML block.
+	const text = plain
+		.map(title => `${title}...`)
+		.join(" ")
+		.replace(/^(\d*)([#<>+\-.)])/, "$1\\$2");
+	const current = live ? titles.at(-1) : undefined;
+	if (current === undefined) return text;
+	return text ? `${text} **${current}` : `**${current}`;
 }
 
 /** Index of the thinking block being produced right now, if the tail of an unsettled reply is thinking. */
@@ -475,24 +522,30 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 		const finishThinking = () => {
 			if (!run) return;
 			// Keep the first key (and any fold choice) as the provider opens more reasoning items.
-			const { first, last, text, took, start, tokens, extensions } = run;
-			run = undefined;
+			const { first, last, headlines, took, start, tokens, extensions } = run;
 			const streaming = live && last === tailIndex;
 			const thinkingLive = last === liveThought;
+			const text = headlines ? headlineText(headlines, thinkingLive) : run.text;
+			run = undefined;
 			const shown = providerTextView(text, obfuscator, streaming, wireRefs);
-			out.set(`k${first}`, {
-				kind: "thinking",
-				text: shown?.text ?? text,
-				marks: shown?.marks,
-				termChips: shown?.termChips,
-				live: thinkingLive,
-				stream: streaming,
-				collapsed: toggles.get(first) ?? (!thinkingLive && !expand),
-				tokens,
-				start,
-				took: thinkingLive ? undefined : took,
-				spaceAfter: lastVisible > last,
-			});
+			// Empty only for a headline that has typed nothing past its opening `**`.
+			if (text) {
+				out.set(`k${first}`, {
+					kind: "thinking",
+					text: shown?.text ?? text,
+					marks: shown?.marks,
+					termChips: shown?.termChips,
+					live: thinkingLive,
+					stream: streaming,
+					collapsed: toggles.get(first) ?? (!thinkingLive && !expand),
+					tokens,
+					start,
+					took: thinkingLive ? undefined : took,
+					headlines:
+						headlines && thinkingLive ? { titles: headlines.titles.length, open: headlines.open } : undefined,
+					spaceAfter: lastVisible > last,
+				});
+			}
 			if (extensions) {
 				for (const extension of extensions) out.set(`x${extension.contentIndex - offset}`, extension);
 			}
@@ -630,11 +683,21 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				}
 				const took = content.duration ?? (clock?.end === undefined ? undefined : clock.end - clock.start);
 				const count = thinkingLive ? tokens : (clock?.tokens ?? 0);
+				// Plain terminals render independent Markdown blocks, with extension output beneath each;
+				// only bare headlines join.
+				const headlines = native ? undefined : blockHeadlines(content, text, proseOnly);
+				if (!native && !(headlines && run?.headlines && thinkingRenderers.length === 0)) finishThinking();
 				if (!run) {
-					run = { first: i, last: i, text, took, start: clock?.start, tokens: count };
+					run = { first: i, last: i, text, headlines, took, start: clock?.start, tokens: count };
 				} else {
 					run.last = i;
 					run.text += `\n\n${text}`;
+					if (run.headlines && headlines) {
+						run.headlines = {
+							titles: [...run.headlines.titles, ...headlines.titles],
+							open: headlines.open,
+						};
+					}
 					run.start ??= clock?.start;
 					if (took !== undefined) run.took = (run.took ?? 0) + took;
 					run.tokens = count || run.tokens;
@@ -647,8 +710,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 						text: providerDisplayText(content.thinking, obfuscator, streaming),
 					});
 				}
-				// Plain terminals render independent Markdown blocks, with extension output beneath each.
-				if (!native) finishThinking();
 			} else if (content.type === "image" && content.data && content.mimeType && showImages) {
 				out.set(`i${i}`, { kind: "image", image: content, tool: false });
 			}
@@ -1084,7 +1145,11 @@ function ReplyPart(props: {
 					}}
 					marks={() => thinking()?.marks}
 					stream={() => (thinking()?.stream ? true : undefined)}
-					term={() => ({ source: thinking()?.text, chips: thinking()?.termChips })}
+					term={() => ({
+						source: thinking()?.text,
+						chips: thinking()?.termChips,
+						headlines: thinking()?.headlines,
+					})}
 				/>
 			</section>
 		);
