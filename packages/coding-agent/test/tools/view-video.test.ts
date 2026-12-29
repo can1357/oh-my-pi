@@ -37,7 +37,7 @@ const hearing = codexModel("gpt-6.3-astra");
 const deaf = codexModel("gpt-6.2-astra");
 
 async function decode(data: string, ...args: string[]): Promise<Uint8Array> {
-	const child = Bun.spawn(["ffmpeg", "-v", "error", "-i", "-", ...args, "-"], {
+	const child = Bun.spawn([findMediaBinary("ffmpeg")!, "-v", "error", "-i", "-", ...args, "-"], {
 		stdin: Buffer.from(data, "base64"),
 		stdout: "pipe",
 	});
@@ -99,8 +99,6 @@ describeMedia("view_video", () => {
 			...lavfi("anullsrc=r=16000:cl=mono:d=15"),
 			"-vf",
 			"geq=lum='if(lt(N,13),0,if(lt(N,90),60,if(lt(N,106),140,220)))',select='eq(n,0)+eq(n,13)+eq(n,90)+eq(n,106)',format=yuv420p",
-			"-fps_mode",
-			"vfr",
 			"-c:v",
 			"libx264",
 			"-c:a",
