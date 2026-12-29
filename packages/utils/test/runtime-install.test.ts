@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as Module from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import {
 	type BunRunResult,
 	type EnsureRuntimeInstalledOptions,
@@ -274,7 +275,8 @@ test("terminates descendant processes before returning on timeout", async () => 
 	expect(result.timedOut).toBe(true);
 	const childPid = Number(await Bun.file(pidFile).text());
 	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
-	expect(() => process.kill(childPid, 0)).toThrow();
+	// Until something reaps the killed process, signal 0 still finds its PID.
+	expect(Process.fromPid(childPid)?.status()).not.toBe(ProcessStatus.Running);
 });
 
 test("terminates a running install's tree when the process quits", async () => {
@@ -304,7 +306,7 @@ test("terminates a running install's tree when the process quits", async () => {
 	expect(await child.exited).toBe(0);
 	const childPid = Number(await Bun.file(pidFile).text());
 	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
-	expect(() => process.kill(childPid, 0)).toThrow();
+	expect(Process.fromPid(childPid)?.status()).not.toBe(ProcessStatus.Running);
 });
 
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
