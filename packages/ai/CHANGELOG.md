@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- omp now pauses less on slow filesystems at startup, in `/model`, and while subagents run. Amazon Bedrock and Bedrock Mantle pick up shared profile changes when checked two seconds or more after an edit.
+- omp now pauses less on slow filesystems at startup, in `/model`, and while subagents run. Amazon Bedrock and Bedrock Mantle pick up shared profile changes when checked two seconds or more after an edit ([#24881](https://github.com/can1357/oh-my-pi/pull/24881) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.9.0] - 2026-12-29
 
