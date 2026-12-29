@@ -6183,7 +6183,7 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * Make one compaction pass for an undersized retry fallback or restored primary.
+	 * Make one compaction pass for a retry fallback or restored primary that cannot hold the history.
 	 * The model may still not be switched, so the pass never discards attachments.
 	 */
 	async compactForTargetModel(model: Model, options: CompactForTargetOptions): Promise<boolean> {

@@ -359,7 +359,7 @@ export interface TurnRecoveryHost {
 	 */
 	contextFitsModel(model: Model, excludedMessage?: AssistantMessage): boolean;
 	textOutput(): TextOutputSink;
-	/** Compact for a smaller reader without switching models or scheduling a continuation. */
+	/** Compact for another reader without switching models or scheduling a continuation. */
 	compactForTargetModel(target: Model, options: CompactForTargetOptions): Promise<boolean>;
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
@@ -498,7 +498,7 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
-	/** Window the saga last compacted for: only a smaller fallback compacts again, and none does after a pass that did not fit. */
+	/** Window the saga last compacted for: only a candidate with a smaller window compacts again, and none does after a pass that did not fit. */
 	#retrySagaCompactedWindow = Number.POSITIVE_INFINITY;
 	/**
 	 * `abortRetry()` reached an open saga outside a wait (before its backoff, with its
@@ -2465,14 +2465,9 @@ export class TurnRecovery {
 		if (this.#activeRetryFallback?.usageResetAt !== undefined) this.clearActiveRetryFallback();
 	}
 
-	#shouldCompactBeforeFallback(current: Model | undefined, target: Model): boolean {
-		const targetWindow = target.contextWindow ?? 0;
-		return (
-			targetWindow > 0 &&
-			targetWindow < (current?.contextWindow ?? 0) &&
-			cfgRetryCompactBeforeFallback.get(this.#host.settings) &&
-			cfgCompactionEnabled.get(this.#host.settings)
-		);
+	/** Whether a switch to a model that cannot hold the history may compact it first. */
+	#compactsBeforeSwitch(): boolean {
+		return cfgRetryCompactBeforeFallback.get(this.#host.settings) && cfgCompactionEnabled.get(this.#host.settings);
 	}
 
 	/**
@@ -3061,7 +3056,7 @@ export class TurnRecovery {
 					needsCompaction &&
 					(options?.refusalWalk ||
 						(candidate.contextWindow ?? 0) >= this.#retrySagaCompactedWindow ||
-						!this.#shouldCompactBeforeFallback(sourceModel, candidate))
+						!this.#compactsBeforeSwitch())
 				) {
 					this.#contextFitRejections.push(`${candidate.provider}/${candidate.id}`);
 					continue;
@@ -3378,7 +3373,7 @@ export class TurnRecovery {
 		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
 			return false;
 		}
-		if (this.#shouldCompactBeforeFallback(currentModel, primaryModel) && !this.#host.contextFitsModel(primaryModel)) {
+		if (this.#compactsBeforeSwitch() && !this.#host.contextFitsModel(primaryModel)) {
 			// A running turn owns its message array, so history is only rewritten between runs.
 			if (midRun || active.revertCompactionAttempted) return false;
 			active.revertCompactionAttempted = true;

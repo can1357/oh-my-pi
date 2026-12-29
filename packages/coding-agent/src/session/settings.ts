@@ -932,9 +932,9 @@ export const cfgRetryCompactBeforeFallback = register({
 	ui: {
 		tab: "model",
 		group: "Retry & Fallback",
-		label: "Compact Before Smaller Fallback",
+		label: "Compact Before Fallback",
 		description:
-			"Compact before retrying on a smaller model or restoring a smaller primary, and switch only if the conversation fits. Requires Auto-Compact.",
+			"Compact before switching to a fallback or back to the primary when the conversation does not fit it, and switch only if it then fits. Requires Auto-Compact.",
 	},
 });
 
