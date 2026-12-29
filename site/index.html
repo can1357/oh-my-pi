@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en"  class="dark">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
@@ -10,12 +10,14 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/favicon-180x180.png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="color-scheme" content="dark  light" />
+    <meta name="color-scheme" content="dark light" />
     <meta name="theme-color" content="#000000" />
 
     <meta name="author" content="Stencil Labs" />
     <!--seo-head-->
-    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <script>
+      document.documentElement.dataset.theme = localStorage.getItem('stencil-theme') === 'light' ? 'light' : 'dark';
+    </script>
     <meta
       name="keywords"
       content="omp, coding agent, terminal, LSP, DAP, subagents, plan mode, hashline, snapcompact, claude, rust, AI coding"
@@ -82,18 +84,12 @@
     </script>
 
 
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Geist:wght@300..700&family=JetBrains+Mono:wght@400;500;600&display=swap"
-      rel="stylesheet"
-    />
     <script defer src="https://um.can.ac/script.js" data-website-id="fed049b6-d324-41d6-9087-c94ebeb62146"></script>
   </head>
   <body>
     <!-- Cloudflare email obfuscation turned addresses in docs code into
          /cdn-cgi/l/email-protection links: a 404 for crawlers, and markup
-         React could not hydrate. -->
+         altered markup would not hydrate. -->
     <!--email_off-->
     <a href="#main" class="skip-link">Skip to content</a>
     <div id="root"><!--ssr-html--></div>
