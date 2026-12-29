@@ -157,6 +157,44 @@ async fn matches_only_complete_lines_through_codex_normalization_passes() {
 }
 
 #[tokio::test]
+async fn loosely_matched_context_keeps_the_files_original_text() {
+	let mut mismatches = Vec::new();
+	for (before, body, after) in [
+		(
+			"def one():\n    return 1\n\ndef two():\n    return 2\n",
+			"@@\n-    return 1\n+    return 3\n@@\n     def two():",
+			"def one():\n    return 3\n\ndef two():\n    return 2\n",
+		),
+		(
+			"def record():\n        pass\n",
+			"@@\n     def record():\n-        pass\n+    pass",
+			"def record():\n    pass\n",
+		),
+		("old\nhead – one\n", "@@\n-old\n+new\n+extra\n head - one", "new\nextra\nhead – one\n"),
+		(
+			"label “a” and ‘b’\nold\n",
+			"@@\n label \"a\" and 'b'\n-old\n+new",
+			"label “a” and ‘b’\nnew\n",
+		),
+		("old\npart\u{a0}name\n", "@@\n-old\n+new\n part name", "new\npart\u{a0}name\n"),
+		("x\n    x\nold\n", "@@\n x\n x\n-old\n+new", "x\n    x\nnew\n"),
+		("    x\nx\n", "@@\n-x\n x", "x\n"),
+	] {
+		let workspace = common::Workspace::new(EditMode::ApplyPatch);
+		workspace.write("fixture.txt", before);
+		workspace
+			.apply_raw(&update(body), &common::DiskWriter::default())
+			.await
+			.unwrap_or_else(|error| panic!("{body:?}: {error}"));
+		let actual = workspace.read("fixture.txt");
+		if actual.as_deref() != Some(after) {
+			mismatches.push(format!("{body:?}: got {actual:?}, expected {after:?}"));
+		}
+	}
+	assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[tokio::test]
 async fn wrong_context_in_a_later_file_rejects_the_entire_envelope() {
 	let workspace = common::Workspace::new(EditMode::ApplyPatch);
 	workspace.write("first.txt", "before\n");
