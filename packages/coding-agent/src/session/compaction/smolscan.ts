@@ -23,6 +23,7 @@ import { type CompactionResult, estimateShakeEntryTokens, type SessionEntry } fr
 import {
 	type AssistantMessage,
 	completeSimple,
+	retryTransientCompletion,
 	type Context,
 	type Effort,
 	type Model,
@@ -964,17 +965,25 @@ export async function runSmolscanCompaction(options: RunSmolscanOptions): Promis
 	});
 
 	const complete = options.completeImpl ?? completeSimple;
-	const reply = await complete(
-		options.smolModel,
-		{ messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }] },
+	const reply = await retryTransientCompletion(
+		() =>
+			complete(
+				options.smolModel,
+				{ messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }] },
+				{
+					apiKey: options.apiKey,
+					reasoning: options.reasoning,
+					signal: options.signal,
+					oneOff: true,
+				},
+			),
 		{
-			apiKey: options.apiKey,
-			reasoning: options.reasoning,
+			maxAttempts: 2,
 			signal: options.signal,
-			oneOff: true,
+			provider: options.smolModel.provider,
+			onAttempt: options.onAttempt,
 		},
 	);
-	options.onAttempt?.(reply);
 	if (reply.stopReason === "aborted") return undefined;
 	if (reply.stopReason === "error") {
 		throw new Error(reply.errorMessage?.trim() || "smolscan model call failed");
