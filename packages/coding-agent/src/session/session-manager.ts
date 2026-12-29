@@ -2415,7 +2415,6 @@ export class SessionManager {
 			do {
 				if (this.#diskEpoch !== epoch) return false;
 				this.#atomicRewriteDirty = false;
-<<<<<<< HEAD
 				let body: SessionFileBody | undefined;
 				if (sliced) {
 					// Before closing the writer, ordinary appends can still land on the old
@@ -2432,9 +2431,7 @@ export class SessionManager {
 				}
 
 				this.#atomicRewriteFenceEpoch = epoch;
-=======
 				this.#writer?.assertLease?.();
->>>>>>> 6266b8bba5 (fix(coding-agent): restore the typed-reply lease rework after the main rebase)
 				await this.#closeWriterHandle();
 				if (this.#diskEpoch !== epoch) return false;
 				if (this.#sessionOwnedElsewhere()) this.#moveOffSessionFile("open-elsewhere");
