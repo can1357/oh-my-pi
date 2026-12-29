@@ -11,7 +11,7 @@ function quotaLimit(
 	label: string,
 	unit: UsageAmount["unit"],
 	counters: { used: unknown; limit: unknown; remaining: unknown },
-	window?: Omit<UsageWindow, "id">,
+	window?: UsageWindow,
 ): UsageLimit | undefined {
 	const limit = toNumber(counters.limit);
 	let used = toNumber(counters.used);
@@ -26,11 +26,10 @@ function quotaLimit(
 	return {
 		id: `${provider}:${id}`,
 		label,
-		scope: { provider },
+		scope: { provider, pool: id },
 		amount,
 		status: remaining !== undefined && remaining <= 0 ? "exhausted" : usageStatus(amount.usedFraction),
-		// One id for every row marks them as parallel quotas, so a spent one never shows another as blocked.
-		...(window && { window: { id: "quota", ...window } }),
+		...(window && { window }),
 	};
 }
 
@@ -70,6 +69,7 @@ function monthlyMeter(usage: unknown): string | undefined {
 /** Daily free energy, subscription energy, API credits and the key's spending cap from its `/quota` endpoint. */
 export const neuralwattUsageProvider: UsageProvider = {
 	id: provider,
+	cacheVersion: 1,
 	validatesCredentials: true,
 	supports: params => params.provider === provider && params.credential.type === "api_key",
 	async fetchUsage(params, ctx) {
@@ -94,7 +94,7 @@ export const neuralwattUsageProvider: UsageProvider = {
 				"Daily free",
 				"kwh",
 				{ used: daily.kwh_used, limit: daily.kwh_included, remaining: daily.kwh_remaining },
-				{ label: "Daily free", durationMs: DAY_MS, resetsAt: parseIsoTimestamp(daily.reset_at) },
+				{ id: "1d", label: "Daily free", durationMs: DAY_MS, resetsAt: parseIsoTimestamp(daily.reset_at) },
 			);
 			if (row) {
 				const strip = dailyStrip(row, ctx.history);
@@ -108,7 +108,7 @@ export const neuralwattUsageProvider: UsageProvider = {
 				"Subscription",
 				"kwh",
 				{ used: subscription.kwh_used, limit: subscription.kwh_included, remaining: subscription.kwh_remaining },
-				{ label: "Subscription", resetsAt: parseIsoTimestamp(subscription.kwh_reset_date) },
+				{ id: "plan", label: "Subscription", resetsAt: parseIsoTimestamp(subscription.kwh_reset_date) },
 			);
 			if (row) {
 				// Requests keep working past the included energy, billed as overage.
@@ -133,9 +133,11 @@ export const neuralwattUsageProvider: UsageProvider = {
 				"usd",
 				{ used: spent_usd, limit: limit_usd, remaining: remaining_usd },
 				// No duration: it would pool a daily cap with the daily free window.
-				{ label, resetsAt: parseIsoTimestamp(reset_at) },
+				{ id: "key", label, resetsAt: parseIsoTimestamp(reset_at) },
 			);
 			if (row) {
+				// No pool: a spent cap stops every request on the key.
+				row.scope = { provider };
 				if (blocked === true) row.status = "exhausted";
 				limits.push(row);
 			}

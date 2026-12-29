@@ -47,22 +47,56 @@ it("shows what is left of Neuralwatt energy and credits in omp usage and /usage"
 	}
 });
 
-it("does not show free energy or a key's spending cap as blocked by another spent Neuralwatt quota", async () => {
-	const inHours = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
-	const tui = async (freeUsed: number) => {
-		const quota = {
-			daily_free_energy: { kwh_included: 0.2, kwh_used: freeUsed, reset_at: inHours(9) },
-			subscription: { kwh_included: 4, kwh_used: 4, kwh_reset_date: inHours(200) },
-			key: { allowance: { limit_usd: 3, period: "daily", spent_usd: 1, remaining_usd: 2, reset_at: inHours(9) } },
-		};
-		const report = await neuralwattUsageProvider.fetchUsage(
-			{ provider: "neuralwatt", credential: { type: "api_key", apiKey: "nw-key" } },
-			{ fetch: Object.assign(async () => Response.json(quota), { preconnect: fetch.preconnect }) },
-		);
-		return stripVTControlCharacters(renderUsageReports([report!], currentTheme(), Date.now(), 100));
-	};
-	expect(await tui(0.05)).toContain("0.05 / 0.2 kWh · 0.15 kWh left");
-	expect(await tui(0.2)).toContain("$1.00 / $3.00 · $2.00 left");
+const inHours = (hours: number) => new Date(Date.now() + hours * 3_600_000).toISOString();
+
+async function neuralwattReport(quota: object): Promise<UsageReport> {
+	const report = await neuralwattUsageProvider.fetchUsage(
+		{ provider: "neuralwatt", credential: { type: "api_key", apiKey: "nw-key" } },
+		{ fetch: Object.assign(async () => Response.json(quota), { preconnect: fetch.preconnect }) },
+	);
+	return report!;
+}
+
+function renderPanel(reports: UsageReport[]): string {
+	return stripVTControlCharacters(renderUsageReports(reports, currentTheme(), Date.now(), 100));
+}
+
+it("does not show free energy or a key's spending cap as blocked by spent energy", async () => {
+	const panel = async (freeUsed: number) =>
+		renderPanel([
+			await neuralwattReport({
+				daily_free_energy: { kwh_included: 0.2, kwh_used: freeUsed, reset_at: inHours(9) },
+				subscription: { kwh_included: 4, kwh_used: 4, kwh_reset_date: inHours(200) },
+				key: { allowance: { limit_usd: 3, period: "daily", spent_usd: 1, remaining_usd: 2, reset_at: inHours(9) } },
+			}),
+		]);
+	expect(await panel(0.05)).toContain("0.05 / 0.2 kWh · 0.15 kWh left");
+	expect(await panel(0.2)).toContain("$1.00 / $3.00 · $2.00 left");
+});
+
+it("shows daily free energy as unusable while the key's spending cap blocks it", async () => {
+	for (const [period, resetHours] of [
+		["daily", 9],
+		["weekly", 57],
+	] as const) {
+		const panel = renderPanel([
+			await neuralwattReport({
+				daily_free_energy: { kwh_included: 0.2, kwh_used: 0.05, reset_at: inHours(9) },
+				key: {
+					allowance: {
+						limit_usd: 20,
+						period,
+						spent_usd: 20,
+						remaining_usd: 0,
+						blocked: true,
+						reset_at: inHours(resetHours),
+					},
+				},
+			}),
+		]);
+		expect(panel).toContain("· 0 kWh left");
+		expect(panel).toContain(`Blocked until Key allowance (${period}) resets`);
+	}
 });
 
 it("shows an overdrawn dollar balance as debt for any provider", () => {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/usage` no longer shows Neuralwatt's daily free energy as blocked once the subscription's energy is used up ([#24888](https://github.com/can1357/oh-my-pi/pull/24888) by [@wondercrash](https://github.com/wondercrash)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

@@ -249,6 +249,7 @@ const usageScopeSchema = type({
 	"windowId?": "string",
 	"shared?": "boolean",
 	"sharedGroup?": "string",
+	"pool?": "string",
 });
 
 const usageLimitSchema = type({

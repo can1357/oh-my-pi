@@ -63,6 +63,8 @@ export interface UsageScope {
 	shared?: boolean;
 	/** Stable identity shared by routing-specific copies of one upstream quota. */
 	sharedGroup?: string;
+	/** Independent quota this limit meters: spending it leaves limits outside the pool usable. Unset gates them too. */
+	pool?: string;
 }
 
 /** A model's share of usage so far, not a limit or a fraction of the full allowance. */
@@ -412,6 +414,7 @@ export const usageScopeSchema = type({
 	"windowId?": "string",
 	"shared?": "boolean",
 	"sharedGroup?": "string",
+	"pool?": "string",
 });
 
 /** Validates the optional model breakdown on local and brokered quota reports. */
