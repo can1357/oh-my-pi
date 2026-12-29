@@ -104,7 +104,12 @@ function Fence(props: FenceProps) {
             <CopyButton text={() => pre?.textContent ?? ''} label="Copy code" size="sm" />
          }
       >
-         <pre ref={pre} {...rest} />
+         <pre
+            ref={element => {
+               pre = element;
+            }}
+            {...rest}
+         />
       </CodeBlock>
    );
 }
