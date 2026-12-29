@@ -1,10 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fsSync from "node:fs";
 import * as fs from "node:fs/promises";
 import * as Module from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
+	type BunRunResult,
 	type EnsureRuntimeInstalledOptions,
 	ensureRuntimeInstalled,
 	installRuntimeModuleResolver,
@@ -240,10 +241,36 @@ test("terminates descendant processes before returning on timeout", async () => 
 	const script = [
 		'const fs = require("node:fs");',
 		'const child = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"], { stdout: "inherit", stderr: "inherit" });',
-		`fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));`,
+		// The deadline passes as soon as pidFile exists. Publish it only after the PID is fully written.
+		`const pidFile = ${JSON.stringify(pidFile)};`,
+		'fs.writeFileSync(pidFile + ".tmp", String(child.pid));',
+		'fs.renameSync(pidFile + ".tmp", pidFile);',
 		"setInterval(() => {}, 1000);",
 	].join("\n");
-	const result = await runAsBun(["-e", script], { cwd, timeoutMs: 400 });
+	// Hold only the run's deadline until the descendant exists. Fake timers would also freeze the
+	// kill sweep's own sleeps, which start inside the deadline's callback.
+	const timeoutMs = 400;
+	const deadline = Promise.withResolvers<() => void>();
+	const schedule = globalThis.setTimeout;
+	const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+		callback: (...args: unknown[]) => void,
+		delay?: number,
+		...args: unknown[]
+	) => {
+		if (delay !== timeoutMs) return schedule(callback, delay, ...args);
+		deadline.resolve(() => callback(...args));
+		return schedule(() => {}, 0);
+	}) as typeof globalThis.setTimeout);
+	let result: BunRunResult;
+	try {
+		const run = runAsBun(["-e", script], { cwd, timeoutMs });
+		const expire = await deadline.promise;
+		while (!(await Bun.file(pidFile).exists())) await Bun.sleep(5);
+		expire();
+		result = await run;
+	} finally {
+		setTimeoutSpy.mockRestore();
+	}
 	expect(result.timedOut).toBe(true);
 	const childPid = Number(await Bun.file(pidFile).text());
 	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);

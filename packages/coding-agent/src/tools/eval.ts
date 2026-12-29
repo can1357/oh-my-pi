@@ -467,6 +467,8 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				const showJobFrame = (text: string, details: EvalToolDetails | undefined, state: JobFrameState) => {
 					if (backgrounded) emitToolUpdate?.(text, { ...details, async: asyncState(state) });
 				};
+				// The delivery attaches these; the cell's card frames, which are persisted too, never carry them.
+				let images: ImageContent[] | undefined;
 				try {
 					const result = await run(
 						runSignal,
@@ -484,12 +486,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 						formatOutputNotice(result.details?.meta);
 					latestText = finalText;
 					latestDetails = result.details;
+					images = result.content.filter(block => block.type === "image");
 					// Hand the full result (images included) to the foreground waiter first.
 					completion.resolve({ kind: "completed", result });
 					// An errored cell re-enters the failure path so the job manager records it as failed.
 					if (result.isError === true) throw new ToolError(finalText || "Eval cell failed");
 					showJobFrame(finalText, result.details, "completed");
-					await reportProgress(finalText, { ...result.details, async: asyncState("completed") });
+					await reportProgress(finalText, { ...result.details, images, async: asyncState("completed") });
 					return finalText;
 				} catch (error) {
 					const message = error instanceof Error ? error.message : String(error);
@@ -506,7 +509,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					latestDetails = failedDetails;
 					completion.resolve({ kind: "failed", error });
 					showJobFrame(message, failedDetails, runSignal.aborted ? "cancelled" : "failed");
-					await reportProgress(message, { ...failedDetails, async: asyncState("failed") });
+					await reportProgress(message, { ...failedDetails, images, async: asyncState("failed") });
 					throw error;
 				} finally {
 					journal.end();

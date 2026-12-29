@@ -478,8 +478,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		: undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
 	// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel, and a per-call worker, keep the
-	// live ceiling, so a later level change or retry fallback stops there as before the revive; the parent's effort
-	// caps it again on top unless task.capEffortAtParent is now off. Older files carry neither mark.
+	// live ceiling, so a later agent-originated level change or retry fallback stops there as before the revive; the
+	// parent's effort caps it again on top unless task.capEffortAtParent is now off. Older files carry neither mark.
+	// The saved concrete level itself is restored unclamped, so an explicit user override survives the revive.
 	const taskCeiling = init.taskEffortCeiling || assertApprovedModel ? taskEffortCeiling(spec.settings) : undefined;
 	const thinkingLevelCeiling =
 		init.parentEffortCeiling && cfgTaskCapEffortAtParent.get(spec.settings)

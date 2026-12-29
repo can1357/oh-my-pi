@@ -775,6 +775,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 		if (message) session.withdrawQueuedMessage(message);
 		publisher.schedule();
 	},
+	withdrawQueuedInput: async publisher => settle(publisher, publisher.session.withdrawQueuedInput().then(toWireData)),
 	setTodoPhases: (publisher, phases) => {
 		publisher.session.setTodoPhases(phases);
 		publisher.schedule();
