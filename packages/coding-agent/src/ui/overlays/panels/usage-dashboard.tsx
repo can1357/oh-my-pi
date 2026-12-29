@@ -111,17 +111,16 @@ function StatTile(props: {
 	readonly title?: string;
 	readonly chart?: JSXNode;
 }): JSXNode {
+	const value = props.chart ? (
+		<text role="omp.usage.stat.value" spans={props.value as TspSpan[]} shrink={0} wrap="none" />
+	) : (
+		<text role="omp.usage.stat.value" spans={props.value as TspSpan[]} truncate="end" />
+	);
 	return (
 		<col key={props.id} role="omp.usage.stat" gap="xs" title={props.title}>
 			<text role="omp.usage.stat.label" spans={[{ t: props.label }]} truncate="end" />
-			<row key="figure" gap="md" align="end" wrap={props.chart ? true : undefined}>
-				<text
-					role="omp.usage.stat.value"
-					spans={props.value as TspSpan[]}
-					shrink={props.chart ? 0 : undefined}
-					wrap={props.chart ? "none" : undefined}
-					truncate={props.chart ? undefined : "end"}
-				/>
+			<row key="figure" gap="md" align="end" wrap={props.chart !== undefined}>
+				{value}
 				{props.chart}
 			</row>
 			<text role="omp.usage.stat.sub" spans={props.sub as TspSpan[]} truncate="end" />
@@ -241,7 +240,8 @@ function Stats(props: {
 	const counted = (requests: number) =>
 		figures.priced ? requestsText(requests) : `request${requests === 1 ? "" : "s"}`;
 	const statTitle = (cost: number, requests: number, date?: Date) => {
-		const parts = figures.priced ? [formatCost(cost), requestsText(requests)] : [requestsText(requests)];
+		const exactRequests = `${requests.toLocaleString("en-US")} request${requests === 1 ? "" : "s"}`;
+		const parts = figures.priced ? [formatCost(cost), exactRequests] : [exactRequests];
 		if (date) parts.push(shortDate(date));
 		return parts.join(" · ");
 	};
