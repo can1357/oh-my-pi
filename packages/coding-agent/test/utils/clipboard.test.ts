@@ -65,7 +65,7 @@ describe("readImageFromClipboard", () => {
 	});
 
 	it.each([
-		// arboard would reject without a display, so the read short-circuits.
+		// A native read without a display would fail.
 		["headless WSL after PowerShell yields nothing", { WSL_DISTRO_NAME: "Ubuntu" }, 1],
 		["linux without a display server", {}, 0],
 		["Termux", { TERMUX_VERSION: "0.118", WSL_DISTRO_NAME: "Ubuntu" }, 0],
@@ -82,7 +82,7 @@ describe("readImageFromClipboard", () => {
 		// A text-only clipboard used to wait ~1s on a cold powershell.exe GetImage().
 		["trusts the native no-image answer on Windows", "win32", {}, false],
 		["delegates straight to the native bridge on non-WSL linux with a display", "linux", { DISPLAY: ":0" }, false],
-		// An xclip-written text selection makes arboard throw; smart paste depends on a null return.
+		// Smart paste needs a null result even when a selection owner rejects the image request.
 		["treats a throwing native image read as no image on linux with a display", "linux", { DISPLAY: ":0" }, true],
 	] as const)("%s without spawning", async (_name, platform, env, throws) => {
 		on(platform, env);
@@ -96,46 +96,52 @@ describe("readImageFromClipboard", () => {
 	});
 
 	it.each(["image/png", "image/jpeg", "image/gif", "image/webp"])(
-		"reads %s bytes through wl-paste before the native bridge on Wayland-only Linux",
+		"can still read %s through wl-paste when a compositor denies native data-control",
 		async mimeType => {
 			on("linux", { WAYLAND_DISPLAY: "wayland-0" });
 			const data = Uint8Array.from([0x89, 0x50, 0x4e, 0x47]);
 			const spawn = sequence([`text/plain\n${mimeType}\n`, data]);
-			const nativeSpy = vi.spyOn(native, "readImageFromClipboard");
+			vi.spyOn(native, "readImageFromClipboard").mockRejectedValue(new Error("data-control unavailable"));
 
 			expect(await readImageFromClipboard()).toEqual({ data, mimeType });
 			expect(spawn.cmds()).toEqual([
 				["wl-paste", "--list-types"],
 				["wl-paste", "--type", mimeType],
 			]);
-			expect(nativeSpy).not.toHaveBeenCalled();
 		},
 	);
+
+	it("keeps a copied Wayland animation without launching a clipboard utility", async () => {
+		on("linux", { WAYLAND_DISPLAY: "wayland-0" });
+		const spawn = spySpawn();
+		const data = new TextEncoder().encode("GIF89a");
+		vi.spyOn(native, "readImageFromClipboard").mockImplementation(async options =>
+			options?.preserveEncoding ? { data, mimeType: "image/gif" } : null,
+		);
+		expect(await readImageFromClipboard()).toEqual({ data, mimeType: "image/gif" });
+		expect(spawn.spy).not.toHaveBeenCalled();
+	});
 });
 
 describe("readMacFileUrlsFromClipboard", () => {
-	it("returns an empty list on non-darwin platforms without spawning osascript", async () => {
+	it("does not probe Finder outside macOS", async () => {
 		on("linux");
-		const spawn = spySpawn();
+		const read = vi.spyOn(native, "readMacFileUrlsFromClipboard");
 		expect(await readMacFileUrlsFromClipboard()).toEqual([]);
+		expect(read).not.toHaveBeenCalled();
+	});
+
+	it("keeps whitespace and newlines inside selected filenames", async () => {
+		on("darwin");
+		const spawn = spySpawn();
+		vi.spyOn(native, "readMacFileUrlsFromClipboard").mockResolvedValue(["/tmp/a\nb.png", "/tmp/file.jpg "]);
+		expect(await readMacFileUrlsFromClipboard()).toEqual(["/tmp/a\nb.png", "/tmp/file.jpg "]);
 		expect(spawn.spy).not.toHaveBeenCalled();
 	});
 
-	it("splits osascript output into one path per non-empty line on darwin, piping the script as stdin", async () => {
+	it("still allows a bitmap or text paste when Finder access fails", async () => {
 		on("darwin");
-		const spawn = sequence(["/Users/me/Pictures/photo.png\n/Users/me/Pictures/clip.jpg\n\n"]);
-		expect(await readMacFileUrlsFromClipboard()).toEqual([
-			"/Users/me/Pictures/photo.png",
-			"/Users/me/Pictures/clip.jpg",
-		]);
-		expect(spawn.cmds()).toEqual([["osascript", "-"]]);
-		expect(Buffer.isBuffer(spawn.calls[0]!.options.stdin)).toBe(true);
-		expect(spawn.calls[0]!.stdin).toContain("«class furl»");
-	});
-
-	it("returns an empty list when osascript exits non-zero (e.g. binary missing)", async () => {
-		on("darwin");
-		sequence([""], [127]);
+		vi.spyOn(native, "readMacFileUrlsFromClipboard").mockRejectedValue(new Error("pasteboard unavailable"));
 		expect(await readMacFileUrlsFromClipboard()).toEqual([]);
 	});
 });
@@ -154,6 +160,7 @@ describe("readTextFromClipboard", () => {
 		],
 	])("falls back to %s", async (_name, env, cmds) => {
 		on("linux", env);
+		vi.spyOn(native, "readTextFromClipboard").mockRejectedValue(new Error("selection unavailable"));
 		const failures = cmds.slice(1).map(() => 1);
 		const spawn = sequence([...failures.map(() => ""), "from xsel"], [...failures, 0]);
 		expect(await readTextFromClipboard()).toBe("from xsel");
@@ -162,6 +169,7 @@ describe("readTextFromClipboard", () => {
 
 	it("does not warn when wl-paste reports no text and the X11 tools fail too, but reads X11 text if any", async () => {
 		on("linux", { WAYLAND_DISPLAY: "wayland-0", DISPLAY: ":0" });
+		vi.spyOn(native, "readTextFromClipboard").mockRejectedValue(new Error("selection unavailable"));
 		const noText = 'Clipboard content is not available as requested type "text"\n';
 		vi.spyOn(Bun, "spawn").mockImplementation(() => fakeProcess("", 1, noText));
 		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
@@ -176,6 +184,7 @@ describe("readTextFromClipboard", () => {
 
 	it("requests UTF-8-capable text instead of the first Wayland MIME offer", async () => {
 		on("linux", { WAYLAND_DISPLAY: "wayland-0" });
+		vi.spyOn(native, "readTextFromClipboard").mockRejectedValue(new Error("selection unavailable"));
 		const spawn = spySpawn(call =>
 			fakeProcess(call.cmd.includes("text") ? "已提交75个样本" : "<strong>formatted text</strong>"),
 		);
@@ -184,18 +193,19 @@ describe("readTextFromClipboard", () => {
 	});
 
 	it.each([
-		[0, "hello from pbpaste"],
-		[1, ""],
-	])("returns pbpaste stdout on darwin only for exit code %p", async (exitCode, text) => {
-		on("darwin");
-		const spawn = sequence(["hello from pbpaste"], [exitCode]);
-		expect(await readTextFromClipboard()).toBe(text);
-		expect(spawn.cmds()).toEqual([["pbpaste"]]);
+		["darwin", {}],
+		["linux", { DISPLAY: ":0" }],
+		["linux", { WAYLAND_DISPLAY: "wayland-0" }],
+	] as const)("reads native text on %s without spawning tools", async (platform, env) => {
+		on(platform, env);
+		const spawn = spySpawn();
+		vi.spyOn(native, "readTextFromClipboard").mockResolvedValue("café\n");
+		expect(await readTextFromClipboard()).toBe("café\n");
+		expect(spawn.spy).not.toHaveBeenCalled();
 	});
 
-	it("keeps the event loop responsive while the clipboard tool runs (#4235)", async () => {
-		on("darwin");
-		// A slow pbpaste whose stdout emits after a real sleep: a blocking read would starve the interval.
+	it("keeps the event loop responsive while the Termux clipboard tool runs (#4235)", async () => {
+		on("linux", { TERMUX_VERSION: "0.118" });
 		const slowProc = {
 			pid: 1,
 			stdout: new ReadableStream<Uint8Array>({
