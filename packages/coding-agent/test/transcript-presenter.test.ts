@@ -687,12 +687,9 @@ describe("extension transcript presenters", () => {
 		expect(tools).toHaveLength(3);
 
 		const resets = replays();
-		const host = mode.shell.host!;
-		// A frame already scheduled keeps its own deadline, and one presented between two late
-		// results would replay twice. Present it now, then hold the next frame until all three arrive.
+		// A 200 ms frame, so a loaded runner still lands all three results inside it.
 		const interval = term.frame.frameInterval.peek();
-		term.frame.frameInterval.set(60_000);
-		host.presentNow();
+		term.frame.frameInterval.set(200);
 		try {
 			// Drain any frame scheduled at the old interval before delivering the three results.
 			await mode.shell.nextFrame();
@@ -701,11 +698,10 @@ describe("extension transcript presenters", () => {
 				// The next result lands in a later event-loop turn, as background results do.
 				await nextTick();
 			}
+			await term.waitFor(() => !buffer().includes("ROW-call"));
 		} finally {
 			term.frame.frameInterval.set(interval);
 		}
-		host.presentNow();
-		await term.waitFor(() => !buffer().includes("ROW-call"));
 		expect(resets).toHaveBeenCalledTimes(1);
 		expect(buffer()).toContain("First reply.");
 	});
