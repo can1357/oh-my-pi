@@ -5,6 +5,14 @@
 import { register } from "../config/registry";
 
 // Mnemopi local SQLite memory backend.
+const EMPTY_STRING_ARRAY: string[] = [];
+
+export const cfgMnemopiExcludedDirectories = register({
+	id: "mnemopi.excludedDirectories",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+});
+
 export const cfgMnemopiDbPath = register({
 	id: "mnemopi.dbPath",
 	type: "string",

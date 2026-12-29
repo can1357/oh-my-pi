@@ -4,7 +4,7 @@ import { pluralize, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { formatCurrentTime, formatMemories } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgActiveMemoryBackend } from "../memory-backend/settings";
 import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const memoryRecallSchema = type({
@@ -43,7 +43,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 
 	/** The backend's matches, formatted; `undefined` when nothing matched. */
 	#recall(query: string): Promise<{ count: number; formatted: string } | undefined> {
-		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
+		if (cfgActiveMemoryBackend.get(this.session.settings) === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("recall", { backend: "mnemopi", bank: state.config.bank }, async () => {
 				const results = await state.recallResultsScoped(query);

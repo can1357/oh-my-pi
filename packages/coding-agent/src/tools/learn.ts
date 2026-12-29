@@ -6,7 +6,7 @@ import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { isNameClaimedByAuthoredSkill, type Skill } from "../extensibility/skills";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { localBackend } from "../memory-backend/local-backend";
-import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgActiveMemoryBackend } from "../memory-backend/settings";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
@@ -77,7 +77,7 @@ export class LearnTool implements AgentTool<LearnSchema> {
 		const params = args as Partial<LearnParams>;
 		return requestedSkill(params.skill) ||
 			params.scope === "global" ||
-			cfgMemoryBackend.get(this.session.settings) === "local"
+			cfgActiveMemoryBackend.get(this.session.settings) === "local"
 			? "write"
 			: "read";
 	};
@@ -96,7 +96,7 @@ export class LearnTool implements AgentTool<LearnSchema> {
 
 	static createIf(session: ToolSession): LearnTool | null {
 		if (!cfgAutolearnEnabled.get(session.settings)) return null;
-		const stores = cfgMemoryBackend.get(session.settings) === "local" || hasRecallBackend(session);
+		const stores = cfgActiveMemoryBackend.get(session.settings) === "local" || hasRecallBackend(session);
 		return stores ? new LearnTool(session) : null;
 	}
 
@@ -137,7 +137,7 @@ export class LearnTool implements AgentTool<LearnSchema> {
 
 	/** Stores (or queues) the lesson and returns how; throws when nothing was stored, so no skill is written. */
 	async #storeLesson(toolCallId: string, params: LearnParams): Promise<string> {
-		const backend = cfgMemoryBackend.get(this.session.settings);
+		const backend = cfgActiveMemoryBackend.get(this.session.settings);
 		if (params.scope === "global" && backend !== "mnemopi" && backend !== "hindsight") {
 			throw new Error(`Global memory scope is not available with the ${backend} memory backend.`);
 		}

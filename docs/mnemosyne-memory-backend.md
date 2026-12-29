@@ -18,6 +18,14 @@ mnemopi:
    scoping: per-project-tagged
 ```
 
+To skip Mnemopi in disposable workspaces, set `mnemopi.excludedDirectories`
+to a list of directory paths, for example `["~/scratch/workers", "/tmp/evals"]`.
+The default is `[]`. A directory and its descendants match by path component,
+so `/tmp/evals-other` still uses memory. Paths match by name or through
+symlinks after expanding `~`. In a matching working directory
+the effective backend is `off` for all Mnemopi scoping modes. No bank is
+opened or created, and existing banks are left intact.
+
 With this backend enabled, the coding agent:
 
 1. Opens one or more local Mnemopi SQLite databases according to the configured bank scoping.
@@ -46,6 +54,7 @@ The first-turn recall is part of the transcript's history and is stored in the s
 | Setting                        | Default            | Description                                                                                                                                                                                                                                                                                                   |
 | ------------------------------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `memory.backend`               | `off`              | Set to `mnemopi` to enable this backend.                                                                                                                                                                                                                                                                      |
+| `mnemopi.excludedDirectories`  | `[]`               | Skip Mnemopi in these directories and their descendants. A project list replaces the global list. |
 | `mnemopi.dbPath`               | agent memories dir | Optional SQLite database path. A leading `~` is the home directory.                                                                                                                                                                                                                                           |
 | `mnemopi.bank`                 | unset              | Optional shared bank base name passed to `Mnemopi`; the coding-agent wrapper scopes from this base according to `mnemopi.scoping`. Unset → shared bank `default`; per-project modes derive a project bank from the working-directory basename plus a stable hash of its absolute path.                        |
 | `mnemopi.scoping`              | `per-project`      | Memory visibility mode: `global` = one shared bank, `per-project` = isolated project memory, `per-project-tagged` = project-local writes plus global recall visibility.                                                                                                                                       |
