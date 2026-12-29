@@ -37,6 +37,17 @@ const CREDITS_EXHAUSTED_PATTERN =
 // in unrelated diagnostics ("Failed to fetch usage credits from billing
 // service"), which must not rotate a healthy credential.
 const ANTHROPIC_CREDITS_REQUIRED_PATTERN = /\busage credits are required\b|\bcredits_required\b/i;
+
+/**
+ * Whether an Anthropic `credits_required` response explicitly reports that the
+ * account's included subscription allowance is NOT exhausted — meaning the wall
+ * is model-specific (paid usage credits required for that model), not
+ * account-wide quota exhaustion.
+ */
+export function isAnthropicModelCreditsRequired(message: string | undefined): boolean {
+	if (!message || !ANTHROPIC_CREDITS_REQUIRED_PATTERN.test(message)) return false;
+	return /"exhausted_included_allowance"\s*:\s*false\b/i.test(message);
+}
 // Prepaid-balance exhaustion: Cursor ERROR_USAGE_PRICING_REQUIRED (code 44,
 // surfaced as 429) "Your prepaid balance is used up: Add funds or enable auto
 // top-up …". Account-local until topped up, so rotate to a sibling. The `\b`
@@ -343,6 +354,10 @@ export function parseRateLimitReason(errorMessage: string): RateLimitReason {
 		return "QUOTA_EXHAUSTED";
 	}
 
+	if (isAnthropicModelCreditsRequired(errorMessage)) {
+		return "UNKNOWN";
+	}
+
 	if (ANTHROPIC_CREDITS_REQUIRED_PATTERN.test(errorMessage)) {
 		return "QUOTA_EXHAUSTED";
 	}
@@ -494,6 +509,7 @@ const IN_FLIGHT_CREDIT_RESERVATION_PATTERN = /\bin-flight requests\b/i;
  */
 export function isBillingCapUsageLimit(status: number | undefined, message: string | undefined): boolean {
 	if (message === undefined) return false;
+	if (isAnthropicModelCreditsRequired(message)) return false;
 	const reason = parseRateLimitReason(message);
 	if (reason === "CONCURRENT_LIMIT" && status !== 402) return false;
 	if (isDashScopeTokenLimitText(message) || IN_FLIGHT_CREDIT_RESERVATION_PATTERN.test(message)) return false;
@@ -535,6 +551,7 @@ export function isUsageLimitOutcome(status: number | undefined, message: string 
 	const structuredReason = message ? parseGoogleRpcRateLimitReason(message) : undefined;
 	if (structuredReason !== undefined) return isQuotaExhaustedReason(structuredReason);
 	if (isConcurrencyCapExclusion(status, message)) return false;
+	if (isAnthropicModelCreditsRequired(message)) return false;
 	if (message && matchesUsageLimitText(message)) return true;
 	// A 403 is normally an auth failure, but several providers deliver an
 	// account-scoped cap with it (Devin/Codeium Connect `permission_denied`,
@@ -589,6 +606,7 @@ export function matchesUsageLimitText(errorMessage: string): boolean {
 	const structuredReason = parseGoogleRpcRateLimitReason(errorMessage);
 	if (structuredReason !== undefined) return isQuotaExhaustedReason(structuredReason);
 	if (isDashScopeTokenLimitText(errorMessage)) return false;
+	if (isAnthropicModelCreditsRequired(errorMessage)) return false;
 	// Rolling TPM/RPM windows self-heal, so they never rotate a credential. The
 	// reason re-check is the precedence guard: an account-scoped cap that merely
 	// quotes a TPM number resolves to QUOTA_EXHAUSTED earlier in that ladder and
