@@ -4,6 +4,7 @@ import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { setImmediate } from "node:timers/promises";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type {
 	ImageContent,
 	Message,
@@ -202,6 +203,10 @@ export interface SessionBranchOrigin {
 
 /** Bytes read from a session file to find its header when walking a rewind's `branchOf` chain. */
 const SESSION_HEADER_PEEK_BYTES = 64 * 1024;
+/** How long after opening a session its history outside the context starts moving to disk. */
+const COLD_STOW_DELAY_MS = 3_000;
+/** The longest one step of that move holds the event loop (one large message may exceed it). */
+const COLD_STOW_STEP_MS = 8;
 
 /** A fresh session id. */
 export function mintSessionId(): string {
@@ -1372,6 +1377,8 @@ export class SessionManager {
 	 * `undefined` until first needed, `null` when it could not be created.
 	 */
 	#cold: ColdStore | null | undefined;
+	/** Bumped by {@link close}: ends the {@link #stowColdEntriesLater} passes started before. */
+	#coldPasses = 0;
 
 	/** File reflects all current entries; appends can go incrementally. */
 	#fileIsCurrent = false;
@@ -3379,7 +3386,7 @@ export class SessionManager {
 		this.#artifactManagerLocalRoot = null;
 
 		if (this.sanitizeLoadedOpenAIResponsesReplayMetadata()) this.#rewriteRequired = true;
-		this.#stowColdEntries();
+		this.#stowColdEntriesLater();
 	}
 
 	/** Settles once the background artifact copy into this session file (a branch or move-off) is done. */
@@ -4093,6 +4100,7 @@ export class SessionManager {
 
 	/** Flush, then close the append writer. */
 	async close(): Promise<void> {
+		this.#coldPasses++;
 		using _writer = this.#moveWriter.enter();
 		if (!this.#persist) return;
 		// Closing gives up this process's ownership claims, those that switches in flight hold
@@ -5057,15 +5065,36 @@ export class SessionManager {
 	}
 
 	/**
+	 * {@link #stowColdEntries} for a session just opened: once whoever waits for it has had time to
+	 * draw it, in short steps, so typing never waits for the whole history.
+	 */
+	#stowColdEntriesLater(): void {
+		const passes = this.#coldPasses;
+		const step = (messages: readonly AgentMessage[], from: number): void => {
+			if (passes !== this.#coldPasses) return;
+			const deadline = performance.now() + COLD_STOW_STEP_MS;
+			for (let index = from; index < messages.length; index++) {
+				this.#stowMessage(messages[index]!);
+				if (performance.now() < deadline) continue;
+				setTimeout(() => step(messages, index + 1), 0).unref();
+				return;
+			}
+		};
+		setTimeout(() => step(this.#coldMessages(), 0), COLD_STOW_DELAY_MS).unref();
+	}
+
+	/**
 	 * Stow the bulky fields of messages outside the model's context (before the kept point of the active
 	 * branch's latest compaction, or off the branch) in {@link ColdStore} spill space next to the session
 	 * file. Compaction shrinks the context, never the journal: without this a long session's memory grows
 	 * with its whole history. Reading a stowed field loads it back. File-backed sessions only.
 	 */
 	#stowColdEntries(): void {
-		const sessionFile = this.#sessionFile;
-		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
-		if (this.#cold === null) return;
+		for (const message of this.#coldMessages()) this.#stowMessage(message);
+	}
+
+	/** The messages {@link #stowColdEntries} stows. */
+	#coldMessages(): AgentMessage[] {
 		const branch = this.#index.branchView();
 		const compactionAt = branch.findLastIndex(entry => entry.type === "compaction");
 		let contextStart = 0;
@@ -5077,30 +5106,36 @@ export class SessionManager {
 		}
 		const context = new Set<string>();
 		for (let index = contextStart; index < branch.length; index++) context.add(branch[index].id);
+		const messages: AgentMessage[] = [];
 		for (const entry of this.#entries) {
-			if (entry.type !== "message" || context.has(entry.id)) continue;
-			this.#cold ??= ColdStore.open(path.dirname(sessionFile)) ?? null;
-			if (!this.#cold) return;
-			const message = entry.message;
-			let stowed = false;
-			switch (message.role) {
-				case "assistant":
-					stowed = this.#cold.stow(message, "content");
-					stowed = this.#cold.stow(message, "providerPayload") || stowed;
-					break;
-				case "toolResult":
-					stowed = this.#cold.stow(message, "content");
-					// Task results stay: the usage index reads their details on every rebuild.
-					if (message.toolName !== "task") stowed = this.#cold.stow(message, "details") || stowed;
-					break;
-				case "user":
-					stowed = this.#cold.stow(message, "content");
-					break;
-			}
-			// The journal keeps the message alive as a cache key, and its cached model conversion still
-			// references the payload just moved to disk.
-			if (stowed) invalidateMessageCache(message);
+			if (entry.type === "message" && !context.has(entry.id)) messages.push(entry.message);
 		}
+		return messages;
+	}
+
+	#stowMessage(message: AgentMessage): void {
+		const sessionFile = this.#sessionFile;
+		if (this.#released || !this.#persist || !sessionFile || !(this.#storage instanceof FileSessionStorage)) return;
+		if (this.#cold === undefined) this.#cold = ColdStore.open(path.dirname(sessionFile)) ?? null;
+		if (!this.#cold) return;
+		let stowed = false;
+		switch (message.role) {
+			case "assistant":
+				stowed = this.#cold.stow(message, "content");
+				stowed = this.#cold.stow(message, "providerPayload") || stowed;
+				break;
+			case "toolResult":
+				stowed = this.#cold.stow(message, "content");
+				// Task results stay: the usage index reads their details on every rebuild.
+				if (message.toolName !== "task") stowed = this.#cold.stow(message, "details") || stowed;
+				break;
+			case "user":
+				stowed = this.#cold.stow(message, "content");
+				break;
+		}
+		// The journal keeps the message alive as a cache key, and its cached model conversion still
+		// references the payload just moved to disk.
+		if (stowed) invalidateMessageCache(message);
 	}
 
 	/**

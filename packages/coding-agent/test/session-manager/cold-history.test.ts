@@ -75,6 +75,83 @@ it(
 	2 * COLLECT_DEADLINE_MS + 5_000,
 );
 
+/** A reopened session with 20 bulky results before the compaction's kept point; its move to disk starts at once, one message a step. */
+async function reopenedInSteps(dir: TempDir) {
+	const manager = SessionManager.create(dir.path(), dir.path());
+	managers.push(manager);
+	const oldIds = Array.from({ length: 20 }, (_, i) =>
+		manager.appendMessage(toolResult(`old-${i}`, `${i} `.repeat(8_000))),
+	);
+	manager.appendMessage(makeAssistantMessage());
+	const keptId = manager.appendMessage({ role: "user", content: "kept ".repeat(4_000), timestamp: 3 });
+	manager.appendCompaction("summary", undefined, keptId, 1000);
+	await manager.flush();
+	const original = oldIds.map(id => messageJson(manager, id));
+
+	let clock = 0;
+	vi.spyOn(performance, "now").mockImplementation(() => (clock += 100));
+	const later = globalThis.setTimeout;
+	vi.spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, ms?: number) =>
+		later(run, ms === 3_000 ? 0 : ms)) as typeof setTimeout);
+	const reopened = await SessionManager.open(manager.getSessionFile()!, dir.path());
+	managers.push(reopened);
+	const messages = [...oldIds, keptId].map(id => {
+		const entry = reopened.getEntry(id);
+		if (entry?.type !== "message") throw new Error(`${id} is not a message`);
+		return entry.message;
+	});
+	const onDisk = () => messages.map(message => Object.getOwnPropertyDescriptor(message, "content")?.get !== undefined);
+	return { reopened, oldIds, original, onDisk };
+}
+
+it("moves a reopened session's old history to disk in steps that leave the event loop free", async () => {
+	using dir = TempDir.createSync("omp-cold-steps-");
+	try {
+		const { reopened, oldIds, original, onDisk } = await reopenedInSteps(dir);
+		const moved = () => onDisk().filter(Boolean).length;
+		const seen = new Set<number>();
+		for (let turn = 0; turn < 500 && moved() < 20; turn++) {
+			seen.add(moved());
+			await Bun.sleep(1);
+		}
+		// Other work ran between the steps, and everything but the kept prompt ended up on disk.
+		expect(seen.size).toBeGreaterThan(3);
+		expect(onDisk()).toEqual([...oldIds.map(() => true), false]);
+		expect(oldIds.map(id => messageJson(reopened, id))).toEqual(original);
+	} finally {
+		vi.restoreAllMocks();
+	}
+});
+
+it("still moves old history to disk when the session is relocated right after opening", async () => {
+	using dir = TempDir.createSync("omp-cold-moved-");
+	using target = TempDir.createSync("omp-cold-target-");
+	try {
+		const { reopened, oldIds, original, onDisk } = await reopenedInSteps(dir);
+		await reopened.moveTo(target.path(), target.path());
+		for (let turn = 0; turn < 500 && onDisk().filter(Boolean).length < 20; turn++) await Bun.sleep(1);
+		expect(onDisk()).toEqual([...oldIds.map(() => true), false]);
+		expect(oldIds.map(id => messageJson(reopened, id))).toEqual(original);
+	} finally {
+		vi.restoreAllMocks();
+	}
+});
+
+it("stops moving old history once the session is closed", async () => {
+	using dir = TempDir.createSync("omp-cold-closed-");
+	try {
+		const { reopened, onDisk } = await reopenedInSteps(dir);
+		while (!onDisk().includes(true)) await setImmediate();
+		await reopened.close();
+		const atClose = onDisk().filter(Boolean).length;
+		await Bun.sleep(100);
+		expect(atClose).toBeLessThan(20);
+		expect(onDisk().filter(Boolean).length).toBe(atClose);
+	} finally {
+		vi.restoreAllMocks();
+	}
+});
+
 it("services an append between cold reads without publishing the replacement early", async () => {
 	using dir = TempDir.createSync("omp-cold-rewrite-");
 	const manager = SessionManager.create(dir.path(), dir.path());
