@@ -5,6 +5,7 @@
 ### Fixed
 
 - Replanning todos no longer renames a session whose generated title still fits the work ([#24292](https://github.com/can1357/oh-my-pi/issues/24292), [#24293](https://github.com/can1357/oh-my-pi/pull/24293) by [@koeria](https://github.com/koeria)).
+- Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.9.0] - 2026-12-29
 
