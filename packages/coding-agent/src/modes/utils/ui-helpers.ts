@@ -1631,7 +1631,43 @@ export class UiHelpers {
 		const pass = ++this.#olderPass;
 		// A rebuild drops the older history when it takes over the transcript, not when it is asked for.
 		const dropped = () => pass !== this.#olderPass || !transcript.olderPending;
-		transcript.beginOlder();
+		const target: ReplayTarget = {
+			shell: ctx.shell,
+			pendingTools: new Map(),
+			viewSession: ctx.viewSession,
+			lastAssistantUsage: undefined,
+			servedModelTracker: new ServedModelTracker(),
+			statusLine: ctx.statusLine,
+			updateEditorBorderColor: () => ctx.updateEditorBorderColor(),
+			settings: ctx.settings,
+			get toolActivity() {
+				return ctx.toolActivity;
+			},
+			transcriptBlocks: ctx.transcriptBlocks,
+			present: (factory, options) => ctx.present(factory, options),
+			presentAssistant: (message, options) => ctx.presentAssistant(message, options),
+			presentMessage: (message, options) => ctx.presentMessage(message, options),
+			presentToolCall: (spec, options) => ctx.presentToolCall(spec, options),
+			presentFileChanges: (toolCallId, toolName, details, at) =>
+				ctx.presentFileChanges(toolCallId, toolName, details, at),
+			presentReadGroup: options => ctx.presentReadGroup(options),
+			presentExecRun: (shellRun, options) => ctx.presentExecRun(shellRun, options),
+		};
+		const steps = this.#renderSessionContextSteps(context, { range: { from: 0, end } }, target);
+		let done = false;
+		/** Build until `deadline`; false when the older history was dropped. */
+		const build = (deadline: number): boolean =>
+			transcript.buildOlder(() => {
+				while (!done && performance.now() < deadline) done = steps.next().done === true;
+			});
+		transcript.beginOlder(() => {
+			try {
+				build(Number.POSITIVE_INFINITY);
+			} catch (error) {
+				logger.error("Drawing the rest of the older transcript failed", { error: String(error) });
+			}
+			transcript.commitOlder();
+		});
 		const run = async (): Promise<void> => {
 			// The newest messages get their frame first.
 			await ctx.shell.nextFrame();
@@ -1642,37 +1678,8 @@ export class UiHelpers {
 				await waitForImmediate();
 			}
 			if (dropped()) return;
-			const target: ReplayTarget = {
-				shell: ctx.shell,
-				pendingTools: new Map(),
-				viewSession: ctx.viewSession,
-				lastAssistantUsage: undefined,
-				servedModelTracker: new ServedModelTracker(),
-				statusLine: ctx.statusLine,
-				updateEditorBorderColor: () => ctx.updateEditorBorderColor(),
-				settings: ctx.settings,
-				get toolActivity() {
-					return ctx.toolActivity;
-				},
-				transcriptBlocks: ctx.transcriptBlocks,
-				present: (factory, options) => ctx.present(factory, options),
-				presentAssistant: (message, options) => ctx.presentAssistant(message, options),
-				presentMessage: (message, options) => ctx.presentMessage(message, options),
-				presentToolCall: (spec, options) => ctx.presentToolCall(spec, options),
-				presentFileChanges: (toolCallId, toolName, details, at) =>
-					ctx.presentFileChanges(toolCallId, toolName, details, at),
-				presentReadGroup: options => ctx.presentReadGroup(options),
-				presentExecRun: (shellRun, options) => ctx.presentExecRun(shellRun, options),
-			};
-			const steps = this.#renderSessionContextSteps(context, { range: { from: 0, end } }, target);
-			let done = false;
 			while (!done) {
-				const start = performance.now();
-				const kept = transcript.buildOlder(() => {
-					while (!done && performance.now() - start < TRANSCRIPT_RENDER_CHUNK_MS)
-						done = steps.next().done === true;
-				});
-				if (!kept) return;
+				if (!build(performance.now() + TRANSCRIPT_RENDER_CHUNK_MS)) return;
 				await waitForImmediate();
 				if (dropped()) return;
 			}

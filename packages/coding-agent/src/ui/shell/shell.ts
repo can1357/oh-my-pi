@@ -327,6 +327,8 @@ export class Shell {
 		// Cancels a start still awaiting its host; detaching stays synchronous for callers that do not await.
 		this.#generation++;
 		const host = this.#host;
+		// Scrollback keeps what is drawn now: it gets the whole transcript.
+		if (host) this.transcript.finishOlder();
 		this.#host = undefined;
 		this.#unwatchResize?.();
 		this.#unwatchResize = undefined;

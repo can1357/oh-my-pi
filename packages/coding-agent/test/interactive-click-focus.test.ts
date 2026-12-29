@@ -16,6 +16,7 @@ import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details"
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { jsx, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import * as mux from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { cfgTuiMouse } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal, transcriptText } from "./helpers/mode-terminal";
@@ -618,6 +619,58 @@ describe("inline click-to-focus geometry", () => {
 		term.feed("\x1bo");
 		await term.waitFor(browsing);
 		expect(statuses.filter(status => status === "No extension links in the transcript")).toHaveLength(1);
+	});
+
+	/** A session long enough that its newest part is drawn first, after a prompt. */
+	function appendLongSession(): void {
+		appendReply("Early reply here.", 1);
+		scrollPastReply(90);
+		session.sessionManager.appendMessage({ role: "user", content: "the latest prompt", timestamp: 200 });
+		for (let index = 0; index < 40; index++) appendReply(`Newest paragraph ${index}.`, 300 + index);
+	}
+
+	it("redraws a reply of the older history while that is still being built", async () => {
+		vi.spyOn(mux, "insideMultiplexer").mockReturnValue(false);
+		const { extension } = installDemoLinkExtension();
+		const { transcript } = mode.shell;
+		let ready = false;
+		let pendingAtRedraw = false;
+		// Draws a placeholder, and asks for a redraw once its async work is done.
+		extension.assistantTextRenderers.push(({ text, message }) => {
+			if (message.timestamp !== 1) return undefined;
+			if (ready) return text.replace("Early reply", "Finished reply");
+			queueMicrotask(() => {
+				if (ready) return;
+				ready = true;
+				pendingAtRedraw = transcript.olderPending;
+				session.extensionRunner!.getUIContext().rerenderMessage(1);
+			});
+			return text.replace("Early reply", "Placeholder reply");
+		});
+		await start();
+		appendLongSession();
+		await mode.renderInitialMessages({ newestFirst: true });
+		expect(transcript.olderPending).toBe(true);
+		await term.waitFor(() => !transcript.olderPending && term.text().includes("Filler paragraph 0."));
+		expect(pendingAtRedraw).toBe(true);
+		expect(term.text()).toContain("Finished reply here.");
+		expect(term.text()).not.toContain("Placeholder reply");
+	});
+
+	it("leaves the whole transcript in scrollback when it quits before the older history landed", async () => {
+		vi.spyOn(mux, "insideMultiplexer").mockReturnValue(false);
+		await start();
+		appendLongSession();
+		await mode.renderInitialMessages({ newestFirst: true });
+		expect(mode.shell.transcript.olderPending).toBe(true);
+		await mode.shell.stop();
+
+		const text = term.text();
+		const at = ["Early reply here.", "Filler paragraph 89.", "the latest prompt", "Newest paragraph 39."].map(row => {
+			expect(text.split(row)).toHaveLength(2);
+			return text.indexOf(row);
+		});
+		expect(at).toEqual(at.toSorted((a, b) => a - b));
 	});
 
 	it("closes the link browser when extension renderers are turned off or the extension is suspended", async () => {

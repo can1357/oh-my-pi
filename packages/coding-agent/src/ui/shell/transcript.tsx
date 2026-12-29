@@ -180,6 +180,8 @@ export class Transcript {
 	#insertionPoint: TranscriptBlock | undefined;
 	/** History above the shown blocks, still being built off-screen ({@link beginOlder}). */
 	#older: ViewList<TranscriptBlock> | undefined;
+	/** Builds the rest of {@link #older} at once and shows it. */
+	#finishOlder: (() => void) | undefined;
 
 	/** A `select` no handler inside its block took: an extension link label clicked in Markdown (its href). */
 	onSelect: ((item: string) => void) | undefined;
@@ -191,6 +193,12 @@ export class Transcript {
 
 	/** Blocks in order (reactive); while {@link stage}d, the staged ones. */
 	readonly blocks: Accessor<readonly TranscriptBlock[]> = () => this.#target().entries();
+
+	/** {@link blocks} and the older history still being built: every block a redraw has to reach. */
+	builtBlocks(): readonly TranscriptBlock[] {
+		const older = this.#older;
+		return older ? [...older.peek(), ...this.blocks()] : this.blocks();
+	}
 
 	/** The committed blocks (reactive); consumers acting on the visible view never index an off-screen replay. */
 	readonly shownBlocks = this.#shown.entries;
@@ -420,10 +428,17 @@ export class Transcript {
 	/**
 	 * Start building the history above the shown blocks off-screen, while those stay in use. Any
 	 * rebuild of the whole transcript drops it: that rebuild draws the older history itself.
+	 * `finish` builds what is left in one go and commits it ({@link finishOlder}).
 	 */
-	beginOlder(): void {
+	beginOlder(finish: () => void): void {
 		this.dropOlder();
 		this.#older = new ViewList<TranscriptBlock>();
+		this.#finishOlder = finish;
+	}
+
+	/** Show the whole older history now, if it is still being built: the terminal is about to be handed back. */
+	finishOlder(): void {
+		if (this.#older) this.#finishOlder?.();
 	}
 
 	/** Whether older history is still being built ({@link beginOlder}). */
