@@ -41,6 +41,11 @@ describe("automatic compaction method chain", () => {
 			pi.on("session_stop", () => {
 				state.stopHooks++;
 			});
+			pi.on("before_agent_start", async () => {
+				const hook = state.onAgentStart;
+				state.onAgentStart = undefined;
+				await hook?.();
+			});
 			if (!hookSummarizes) return;
 			pi.on("session_before_compact", event => ({ compaction: compactionResult(event.preparation) }));
 		});
@@ -73,6 +78,8 @@ describe("automatic compaction method chain", () => {
 			methods: [] as string[],
 			passesBefore: [] as number[],
 			stopHooks: 0,
+			/** Runs once, while the next prompt is still being set up. */
+			onAgentStart: undefined as (() => Promise<void>) | undefined,
 		};
 		session.subscribe(event => {
 			if (event.type === "notice" && event.level === "warning") state.notices.push(event.message);
@@ -577,6 +584,84 @@ describe("automatic compaction method chain", () => {
 		await state.session.waitForIdle();
 
 		expect(state.passesBefore).toEqual([1, 1]);
+	});
+
+	it.each([
+		{ mode: "all", passes: [1, 1] },
+		// The first request takes only the short message; the long one goes out with the third.
+		{ mode: "one-at-a-time", passes: [1, 2] },
+	] as const)("counts steering sent during prompt setup, delivered $mode", async ({ mode, passes }) => {
+		const compact = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		const responses: MockResponse[] = [
+			{ content: ["done"], usage: { input: 370_000 } },
+			{ content: ["again"], usage: { input: 370_000 } },
+			{ content: ["last"], usage: { input: 1_000 } },
+		];
+		const state = await start(["soft"], responses, largeLastTurn, false);
+		state.session.agent.setSteeringMode(mode);
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+		compact.mockImplementation(async preparation => compactionResult(preparation));
+		state.onAgentStart = async () => {
+			await state.session.steer("short");
+			await state.session.steer(words(12_000));
+		};
+		await state.session.prompt("two");
+		await state.session.waitForIdle();
+
+		expect(state.passesBefore.slice(0, 2)).toEqual([...passes]);
+	});
+
+	it("counts only the queued batch a queue-started turn sends first, and only once", async () => {
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		const responses = Array.from({ length: 3 }, (): MockResponse => ({
+			content: ["done"],
+			usage: { input: 370_000 },
+		}));
+		const state = await start(["soft"], responses, largeLastTurn, false);
+		state.session.agent.setFollowUpMode("one-at-a-time");
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+		// Either message fits. Both together, or one counted twice, would nearly fill the window.
+		state.session.agent.followUp({ role: "user", content: words(5_000), timestamp: Date.now() });
+		await state.session.followUp(words(5_000));
+		await state.session.waitForIdle();
+
+		expect(state.mock.calls).toHaveLength(3);
+		expect(state.passesBefore).toEqual([1, 3]);
+	});
+
+	it("counts steering taken before a replayed tool batch", async () => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			if (state.mock.calls.length < 3) throw new Error("400 invalid request");
+			return compactionResult(preparation);
+		});
+		const responses: MockResponse[] = [
+			{ content: ["done"], usage: { input: 370_000 } },
+			{ ...toolCallResponse("noop", {}, "a"), usage: { input: 370_000 } },
+			{ content: [], stopReason: "error", errorMessage: "invalid_request_error: bad request" },
+			{ content: ["again"], usage: { input: 1_000 } },
+		];
+		const state = await start(["soft"], responses, largeLastTurn, false);
+		const [tool] = state.session.agent.state.tools;
+		let calls = 0;
+		vi.spyOn(tool!, "execute").mockImplementation(async () => {
+			if (++calls === 1) throw new Error("interrupted");
+			return { content: [{ type: "text", text: "ok" }] };
+		});
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+		await state.session.prompt("two");
+		await state.session.waitForIdle();
+		expect(await state.session.retry()).toBe(true);
+		state.session.agent.steer({ role: "user", content: words(12_000), timestamp: Date.now() });
+		await state.session.waitForIdle();
+
+		expect(calls).toBe(2);
+		expect(state.passesBefore).toEqual([1, 3]);
 	});
 
 	it("compacts again when the model rejects a request as too long", async () => {

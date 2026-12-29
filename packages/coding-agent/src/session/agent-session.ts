@@ -7179,7 +7179,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const steering = this.agent.peekSteeringQueue();
 				const queued = !queuedOnly ? [] : steering.length > 0 ? steering : this.agent.peekFollowUpQueue();
 				const submission = queuedSubmissionQuery(queued);
-				await this.#maintenance.runPrePromptCompactionIfNeeded([...queued], {
+				await this.#maintenance.runPrePromptCompactionIfNeeded([], {
+					queuedOnly,
 					followupQuery: submission,
 					isUserTurn: submission !== undefined,
 				});

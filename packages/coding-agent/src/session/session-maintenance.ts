@@ -3973,12 +3973,13 @@ export class SessionMaintenance {
 
 	/**
 	 * Context maintenance before a new turn goes out: the cold-resume or model-switch pass a user turn owes, then
-	 * the threshold pass sized with the turn's pending `messages`. The caller sends the turn itself, so no pass
-	 * here schedules a continuation.
+	 * the threshold pass sized with the turn's own `messages` and the queued batch its first request takes along:
+	 * steering, or for a `queuedOnly` turn the follow-ups when no steering waits. The caller sends the turn itself,
+	 * so no pass here schedules a continuation.
 	 */
 	async runPrePromptCompactionIfNeeded(
 		messages: AgentMessage[],
-		options?: { followupQuery?: string; isUserTurn?: boolean },
+		options?: { followupQuery?: string; isUserTurn?: boolean; queuedOnly?: boolean },
 	): Promise<void> {
 		const model = this.#model;
 		const cold = options?.isUserTurn ? this.#takeColdCompactionState(model) : undefined;
@@ -3989,7 +3990,11 @@ export class SessionMaintenance {
 
 		if (cold) await this.#runColdResumePass(model, contextWindow, cold, options?.followupQuery);
 
-		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
+		const agent = this.#host.agent;
+		const steering = agent.peekNextQueuedBatch("steering");
+		const queued = steering.length > 0 || !options?.queuedOnly ? steering : agent.peekNextQueuedBatch("followUp");
+		const pending = queued.length > 0 ? [...messages, ...queued] : messages;
+		const contextTokens = this.#estimatePrePromptContextTokens(pending, contextWindow);
 		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
 			return;
@@ -4028,7 +4033,7 @@ export class SessionMaintenance {
 			autoContinue: false,
 			suppressContinuation: true,
 			triggerContextTokens: contextTokens,
-			pendingContextTokens: this.#tokenizer.countMessages(messages, { excludeEncryptedReasoning: true }),
+			pendingContextTokens: this.#tokenizer.countMessages(pending, { excludeEncryptedReasoning: true }),
 			preparedContextTokens: this.#estimateStoredContextTokens(),
 			phase: "pre_turn",
 		});
@@ -4128,12 +4133,16 @@ export class SessionMaintenance {
 	 * Tokens of the steering or follow-ups the loop adds to the next request after this turn, which no reply or
 	 * transcript counts yet. Asides such as background job results are left out: reading them takes them.
 	 */
-	#queuedInputTokens(context: AgentTurnEndContext | undefined): number {
+	#queuedInputTokens(context: AgentTurnEndContext | undefined, activeMessages: AgentMessage[]): number {
 		const agent = this.#host.agent;
 		// Steering a provider took during the reply goes out ahead of the queue, and holds follow-ups back too.
 		const live = agent.peekLiveSteeredMessages();
 		// Once the model has any of it, the next request carries nothing else.
 		if (context?.liveSteeringAccepted) return this.#tokenizer.countMessages(live);
+		// A resumed tool batch ran after the run took its first steering, and the queue waits behind that. A record
+		// can outlast its message entering the context, which counts it already.
+		const taken = agent.peekDeliveringMessages().filter(message => !activeMessages.includes(message));
+		if (taken.length > 0) return this.#tokenizer.countMessages(taken);
 		const steers = context?.willContinue || live.length > 0 || agent.peekSteeringQueue().length > 0;
 		return (
 			this.#tokenizer.countMessages(live) +
@@ -4286,7 +4295,7 @@ export class SessionMaintenance {
 		}
 		// The reply's usage leaves out the tool results and queued messages that go out with the next request.
 		const failed = this.#compactionFailed();
-		const pendingTokens = failed ? this.#queuedInputTokens(context) : 0;
+		const pendingTokens = failed ? this.#queuedInputTokens(context, activeMessages) : 0;
 		const requestTokens =
 			pendingTokens +
 			(failed && serverTokens === undefined && !coldPassRan
