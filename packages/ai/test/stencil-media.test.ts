@@ -66,19 +66,19 @@ describe("fal models over Stencil Cloud", () => {
 		const cloud = serve(() =>
 			Response.json({ created: 1, model: "m", data: [{ b64_json: "aW1hZ2U=", mime_type: "image/webp" }] }),
 		);
-		const model = falModel("openai-images", "fal/fal-ai/flux-2", cloud.origin);
+		const model = falModel("openai-images", "fal/flux-2", cloud.origin);
 		const { images } = await generateImage(model, { prompt: "a lighthouse" }, options);
 		expect(images).toEqual([{ data: "aW1hZ2U=", mimeType: "image/webp" }]);
 		expect(cloud.seen[0]).toMatchObject({
 			route: "POST /v1/images/generations",
-			body: { model: "fal/fal-ai/flux-2", prompt: "a lighthouse" },
+			body: { model: "fal/flux-2", prompt: "a lighthouse" },
 		});
 		expectCloudHeaders(cloud.seen[0].headers);
 	});
 
 	it("sends a fal image model only the controls the caller chose", async () => {
 		const cloud = serve(() => Response.json({ data: [{ b64_json: "aW1hZ2U=" }] }));
-		const model = falModel("openai-images", "fal/fal-ai/flux-2", cloud.origin);
+		const model = falModel("openai-images", "fal/flux-2", cloud.origin);
 		await generateImage(model, { prompt: "x" }, options);
 		await generateImage(model, { prompt: "x", aspectRatio: "16:9" }, options);
 		await generateImage(model, { prompt: "x", imageSize: "1536x1024" }, options);
@@ -118,13 +118,13 @@ describe("fal models over Stencil Cloud", () => {
 
 	it("synthesizes speech and reports the container the model returned", async () => {
 		const cloud = serve(() => new Response(WAV, { headers: { "content-type": "audio/wav" } }));
-		const model = falModel("openai-speech", "fal/fal-ai/gemini-tts", cloud.origin);
+		const model = falModel("openai-speech", "fal/gemini-tts", cloud.origin);
 		const speech = await synthesizeSpeech(model, { text: "hello", format: "mp3", voice: "Kore" }, options);
 		expect(speech.audio).toEqual(WAV);
 		expect(speech).toMatchObject({ format: "wav", mimeType: "audio/wav" });
 		expect(cloud.seen[0]).toMatchObject({
 			route: "POST /v1/audio/speech",
-			body: { model: "fal/fal-ai/gemini-tts", input: "hello", response_format: "mp3", voice: "Kore" },
+			body: { model: "fal/gemini-tts", input: "hello", response_format: "mp3", voice: "Kore" },
 		});
 		expectCloudHeaders(cloud.seen[0].headers);
 	});
@@ -136,7 +136,7 @@ describe("fal models over Stencil Cloud", () => {
 			if (route === "GET /v1/videos/job_1") return Response.json({ id: "job_1", status: "completed" });
 			return new Response(null, { status: 302, headers: { location: `${files.origin}/out.mp4` } });
 		});
-		const model = falModel("openrouter-video", "fal/fal-ai/veo3.1", cloud.origin);
+		const model = falModel("openrouter-video", "fal/veo3.1", cloud.origin);
 		const job = await submitVideo(model, { prompt: "waves", duration: 8 }, options);
 		expect(await pollVideo(model, job.id, options)).toMatchObject({ status: "completed" });
 		const content = await downloadVideo(model, job.id, options);
@@ -148,7 +148,7 @@ describe("fal models over Stencil Cloud", () => {
 			"GET /v1/videos/job_1",
 			"GET /v1/videos/job_1/content",
 		]);
-		expect(cloud.seen[0].body).toEqual({ model: "fal/fal-ai/veo3.1", prompt: "waves", duration: 8 });
+		expect(cloud.seen[0].body).toEqual({ model: "fal/veo3.1", prompt: "waves", duration: 8 });
 		for (const request of cloud.seen) expectCloudHeaders(request.headers);
 		expect(files.seen[0].headers.get("authorization")).toBeNull();
 	});
