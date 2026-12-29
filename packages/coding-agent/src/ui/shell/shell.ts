@@ -303,6 +303,25 @@ export class Shell {
 		return rows;
 	}
 
+	/** Whether the transcript being staged is at least `screens` terminal heights tall; true natively or before start. */
+	stagedFills(screens: number): boolean {
+		const theme = this.#theme;
+		if (!theme || this.#native.peek()) return true;
+		ensureTerminalStylesLoaded();
+		const env = staticEnvironment(untrack(theme));
+		const { columns, rows } = this.#size.peek();
+		let missing = rows * screens;
+		let above: UiNode | undefined;
+		for (const { node } of this.transcript.targetBlocks) {
+			const drawn = renderBlock(node, columns, { env }).rows.length;
+			if (drawn === 0) continue;
+			missing -= drawn + (above ? untrack(() => this.transcript.separator(above!, node)) : 0);
+			if (missing <= 0) return true;
+			above = node;
+		}
+		return false;
+	}
+
 	/** Stop rendering and restore the terminal; the surface stays mounted. */
 	async stop(): Promise<void> {
 		// Cancels a start still awaiting its host; detaching stays synchronous for callers that do not await.

@@ -840,7 +840,7 @@ async function runInteractiveMode(
 		const checkedVersionPromise = versionCheckPromise.catch(() => undefined);
 		try {
 			await logger.time("InteractiveMode.renderInitialMessages", () =>
-				mode.renderInitialMessages({ preserveExistingChat: true }),
+				mode.renderInitialMessages({ preserveExistingChat: true, newestFirst: true }),
 			);
 		} finally {
 			// The resumed transcript is drawn: a pane Tern woke from hibernation shows it in place of the frozen one.

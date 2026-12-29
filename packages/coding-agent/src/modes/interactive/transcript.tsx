@@ -197,6 +197,12 @@ interface PromptReaction {
 	consumed: boolean;
 }
 
+interface PendingReaction {
+	readonly block: TranscriptBlock;
+	readonly index: number;
+	readonly target: PromptReaction;
+}
+
 /** A deferred run and the block that shows it until the turn ends. */
 interface PendingRun {
 	readonly run: ExecRun;
@@ -223,7 +229,9 @@ export class TranscriptPresenter {
 	#frameWatch: { readonly host: Host; readonly unwatch: () => void } | undefined;
 	#pendingRuns: PendingRun[] = [];
 	/** The last prompt drawn with no reply after it yet: the next reply's opening emoji reacts on it. */
-	#pendingReaction: { block: TranscriptBlock; index: number; target: PromptReaction } | undefined;
+	#shownReaction: PendingReaction | undefined;
+	/** The same for the older history, built while the shown transcript goes on. */
+	#olderReaction: PendingReaction | undefined;
 	#wireRefsCache:
 		| {
 				messages: readonly AgentMessage[];
@@ -371,6 +379,15 @@ export class TranscriptPresenter {
 	}
 
 	// ─── Assistant replies ──────────────────────────────────────────────────
+
+	get #pendingReaction(): PendingReaction | undefined {
+		return this.#host.shell.transcript.buildingOlder ? this.#olderReaction : this.#shownReaction;
+	}
+
+	set #pendingReaction(pending: PendingReaction | undefined) {
+		if (this.#host.shell.transcript.buildingOlder) this.#olderReaction = pending;
+		else this.#shownReaction = pending;
+	}
 
 	get #reactionTarget(): PromptReaction | undefined {
 		const pending = this.#pendingReaction;
