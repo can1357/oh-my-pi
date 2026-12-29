@@ -799,10 +799,14 @@ export class OAuthRefresher {
 						handedBack,
 					});
 					// A transient failure, so the caller's failure policy applies to it.
+					// Flagged explicitly: a bare `token-refresh` error reads as a missing key.
 					return {
-						failure: new AIError.OAuthError(
-							`OAuth refresh for ${provider} waits for a stalled refresher that may still save its token`,
-							{ kind: "token-refresh", provider },
+						failure: AIError.attach(
+							new AIError.OAuthError(
+								`OAuth refresh for ${provider} waits for a stalled refresher that may still save its token`,
+								{ kind: "token-refresh", provider },
+							),
+							AIError.create(AIError.Flag.Transient),
 						),
 					};
 				}
