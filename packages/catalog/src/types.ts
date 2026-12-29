@@ -549,6 +549,11 @@ export interface OpenAICompat {
 	 * `x-litellm-session-id`). Declaring it turns the generic `x-session-id` off. Default: unset.
 	 */
 	sessionHeader?: string;
+	/**
+	 * Longest id the host accepts in {@link sessionHeader}. A host that sets it rejects malformed ids, so
+	 * one that is longer, blank or not printable ASCII is sent as a stable hash. Default: unset, sent as is.
+	 */
+	sessionHeaderMaxLength?: number;
 	/** Whether chat-completions payloads should include provider-specific prompt-cache markers. */
 	cacheControlFormat?: "anthropic" | undefined;
 	/**
@@ -1173,6 +1178,7 @@ export interface ResolvedOpenAISharedCompat {
 	usesOpenAIToolCallIdLimit: boolean;
 	promptCacheSessionHeader?: OpenAICompat["promptCacheSessionHeader"];
 	sessionHeader?: OpenAICompat["sessionHeader"];
+	sessionHeaderMaxLength?: OpenAICompat["sessionHeaderMaxLength"];
 	/**
 	 * Whether this model accepts explicit OpenAI prompt-cache breakpoints.
 	 * Built catalog models always materialize this false-by-default value;
@@ -1255,6 +1261,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "dosePresets"
 			| "promptCacheSessionHeader"
 			| "sessionHeader"
+			| "sessionHeaderMaxLength"
 			| "supportsPromptCacheBreakpoints"
 			| "promptCacheBreakpointTtl"
 			| "openRouterRouting"

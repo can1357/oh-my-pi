@@ -93,6 +93,17 @@ export function setHeaderIfAbsent(headers: Record<string, string>, name: string,
 }
 
 /**
+ * `sessionId` as a host with an id limit (KDL `session-header-max-length`) accepts it: one that is too long,
+ * blank or not printable ASCII becomes a stable hash, so its conversation still routes together.
+ */
+function acceptedSessionId(sessionId: string, compat: object | undefined): string {
+	const maxLength = compat && "sessionHeaderMaxLength" in compat ? compat.sessionHeaderMaxLength : undefined;
+	if (typeof maxLength !== "number") return sessionId;
+	if (sessionId.length <= maxLength && /^[\x20-\x7e]*[\x21-\x7e][\x20-\x7e]*$/.test(sessionId)) return sessionId;
+	return `session_${Bun.hash(sessionId).toString(36)}`;
+}
+
+/**
  * Label a request with the conversation id under the model's resolved
  * `compat.sessionHeader` (KDL `session-header`). A header the caller or config
  * already set wins; without a conversation id nothing is sent.
@@ -104,11 +115,12 @@ export function applySessionHeader(
 ): void {
 	const name = compat && "sessionHeader" in compat ? compat.sessionHeader : undefined;
 	if (typeof name !== "string" || !sessionId) return;
+	const value = acceptedSessionId(sessionId, compat);
 	if (headers instanceof Headers) {
-		if (!headers.has(name)) headers.set(name, sessionId);
+		if (!headers.has(name)) headers.set(name, value);
 		return;
 	}
-	setHeaderIfAbsent(headers, name, sessionId);
+	setHeaderIfAbsent(headers, name, value);
 }
 
 function setHeader(headers: Record<string, string>, name: string, value: string): void {

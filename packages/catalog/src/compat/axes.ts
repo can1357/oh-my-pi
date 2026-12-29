@@ -128,6 +128,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"reject-root-object-union": wire("rejectRootObjectUnion", OAI),
 	"retry-without-strict-on-grammar-error": wire("retryWithoutStrictOnGrammarError", OAI),
 	"session-header": wire("sessionHeader", OAI),
+	"session-header-max-length": wire("sessionHeaderMaxLength", OAI),
 	"reasoning-content-field": wire("reasoningContentField", OAI, "scalar", [
 		"reasoning_content",
 		"reasoning",
