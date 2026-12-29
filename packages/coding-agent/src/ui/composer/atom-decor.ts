@@ -11,5 +11,8 @@ export function nativeAtomDecoration(
 ): TspEditorDecoration {
 	const chip = formatAtomChip(data, symbols);
 	const blob = image?.data && !loading ? draftImageBlob(image) : chip.blob;
-	return { from, to, s: chip.style, atom: true, richAtom: data, plain: chip.plainCopy, ...(blob ? { blob } : {}) };
+	const decor: TspEditorDecoration = { from, to, s: chip.style, atom: true, richAtom: data, plain: chip.plainCopy };
+	if (blob) decor.blob = blob;
+	if (data.type === "model") decor.leadingIcon = chip.leadingIcon;
+	return decor;
 }
