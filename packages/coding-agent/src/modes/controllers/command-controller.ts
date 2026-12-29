@@ -1729,6 +1729,8 @@ export class CommandController {
 				command,
 				this.ctx.sessionManager.getCwd(),
 				shellGrammar,
+				// Keep the `/fork` tab name Winc-only; other providers keep their existing launch argv.
+				placementInfo.multiplexer === "winc" ? { name: "omp fork" } : undefined,
 			);
 			if ("error" in launchPlan) {
 				this.ctx.showError(launchPlan.error);

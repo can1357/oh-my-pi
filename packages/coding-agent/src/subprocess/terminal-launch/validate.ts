@@ -1,11 +1,11 @@
 import * as path from "node:path";
-import type { MultiplexerId } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { terminalLaunchCapabilities } from "./providers";
 import { launchError } from "./shared";
 import {
 	type PlacementCapabilities,
 	TerminalLaunchError,
 	type TerminalLaunchMultiplexer,
+	type TerminalLaunchProviderId,
 	type TerminalLaunchRequest,
 } from "./types";
 
@@ -26,15 +26,15 @@ export function validateRequest(value: unknown): asserts value is TerminalLaunch
 		throw new TypeError("The requested terminal placement is not supported.");
 	}
 
-	const provider = terminalLaunchCapabilities[multiplexer as MultiplexerId];
+	const provider = terminalLaunchCapabilities[multiplexer as TerminalLaunchProviderId];
 	if (!provider.supported) {
-		throw new TerminalLaunchError(provider.reason, multiplexer as MultiplexerId, placement, "capability");
+		throw new TerminalLaunchError(provider.reason, multiplexer as TerminalLaunchProviderId, placement, "capability");
 	}
 	const capabilities = provider[placement] as PlacementCapabilities | undefined;
 	if (!capabilities) {
 		throw new TerminalLaunchError(
 			`${multiplexer} does not support ${placement} launches.`,
-			multiplexer as MultiplexerId,
+			multiplexer as TerminalLaunchProviderId,
 			placement,
 			"capability",
 		);
