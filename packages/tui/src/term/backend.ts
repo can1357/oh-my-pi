@@ -36,7 +36,7 @@ import { dropCutImages, holdsImage } from "../driver/images/anchor";
 import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
-import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
+import { clipViewportImages, hasImageDraw, maskOverlayImages } from "../driver/images/viewport";
 import { bubbleEvent, bubbleKey, bubblePaste, keypathOf, pathTo } from "../dispatch";
 import type { KeyEvent } from "../events";
 import type { ScrollRequest, UiNode } from "../node";
@@ -552,7 +552,13 @@ export class TermBackend {
 	/** The owed replay releases a dock held at the bottom instead of keeping it there. */
 	#unpin = false;
 	#nextHistoryId = 1;
-	#hits: { readonly hit: Hit; readonly top: number; readonly left: number }[] = [];
+	#hits: {
+		readonly hit: Hit;
+		readonly top: number;
+		readonly left: number;
+		readonly minRow?: number;
+		readonly maxRow?: number;
+	}[] = [];
 	/** Layer stack these hits were painted for; queued reports cannot click through a newly opened modal. */
 	#hitLayer: readonly UiNode[] | undefined;
 	/** The driver lost history: the next frame replays the committed ledger. */
@@ -1104,7 +1110,7 @@ export class TermBackend {
 		const width = Math.max(1, this.#driver.columns);
 		const height = Math.max(1, this.#driver.rows);
 		const flush = this.#flushing;
-		const hits: { hit: Hit; top: number; left: number }[] = [];
+		const hits: { hit: Hit; top: number; left: number; minRow?: number; maxRow?: number }[] = [];
 		let cursor: Cell | null = null;
 
 		// The shutdown flush writes the transcript inline: transient layers are no part of it.
@@ -1505,7 +1511,11 @@ export class TermBackend {
 			else dropCutImages(viewport, start);
 			if (block.cursor && block.cursor.row >= from && this.#surface.focused())
 				cursor = { row: top + block.cursor.row, col: block.cursor.col };
-			for (const hit of block.hits ?? []) if (hit.row >= from) hits.push({ hit, top, left: 0 });
+			for (const hit of block.hits ?? []) {
+				const minRow = Math.max(start, top + hit.row);
+				const maxRow = Math.min(viewport.length, top + hit.row + hit.height);
+				if (minRow < maxRow) hits.push({ hit, top, left: 0, minRow, maxRow });
+			}
 		}
 		const clipped = Math.max(0, viewport.length - capacity);
 		if (clipped > 0) {
@@ -1513,7 +1523,18 @@ export class TermBackend {
 			dropCutImages(viewport, 0);
 			joinedEnd = 0;
 			if (cursor) cursor = cursor.row >= clipped ? { row: cursor.row - clipped, col: cursor.col } : null;
-			for (const entry of hits) (entry as { top: number }).top -= clipped;
+			for (const entry of hits) {
+				(entry as { top: number }).top -= clipped;
+				if (entry.minRow !== undefined) (entry as { minRow: number }).minRow = Math.max(0, entry.minRow - clipped);
+				if (entry.maxRow !== undefined) (entry as { maxRow: number }).maxRow -= clipped;
+			}
+		}
+		for (let i = hits.length - 1; i >= 0; i--) {
+			const entry = hits[i]!;
+			const minRow = entry.minRow ?? 0;
+			const maxRow = entry.maxRow ?? viewport.length;
+			if (minRow >= maxRow || (entry.hit.node.kind === "image" && !hasImageDraw(viewport, minRow, maxRow)))
+				hits.splice(i, 1);
 		}
 		// Once the viewport reached the bottom of the screen it keeps its height there when its content
 		// shrinks: blank rows between the live main rows and the dock (no live rows: retirement and
@@ -1658,7 +1679,7 @@ export class TermBackend {
 	#composeSession(
 		screenWidth: number,
 		height: number,
-		hits: { hit: Hit; top: number; left: number }[],
+		hits: { hit: Hit; top: number; left: number; minRow?: number; maxRow?: number }[],
 		wheel: boolean,
 	): { rows: string[]; cursor: Cell | null } {
 		let cursor: Cell | null = null;
@@ -1734,10 +1755,17 @@ export class TermBackend {
 				if (row >= 0 && row < window.length) cursor = { row, col: block.cursor.col };
 			}
 			for (const hit of block.hits ?? []) {
-				if (top + hit.row >= 0 && top + hit.row + hit.height <= window.length) hits.push({ hit, top, left: 0 });
+				const minRow = Math.max(0, top + hit.row);
+				const maxRow = Math.min(window.length, top + hit.row + hit.height);
+				if (minRow < maxRow) hits.push({ hit, top, left: 0, minRow, maxRow });
 			}
 		}
 		dropCutImages(window, 0);
+		for (let i = hits.length - 1; i >= 0; i--) {
+			const entry = hits[i]!;
+			if (entry.hit.node.kind === "image" && !hasImageDraw(window, entry.minRow ?? 0, entry.maxRow ?? window.length))
+				hits.splice(i, 1);
+		}
 		if (indicator) {
 			const theme = this.#options.theme();
 			window.push(truncate(theme.fg("dim", `↓ ${below} ${below === 1 ? "line" : "lines"} below`), width, ""));
@@ -1880,7 +1908,9 @@ export class TermBackend {
 		// Unfocused, only wheel reports reach here and no motion follows, so a hover they set would stick.
 		if (this.#pointerFocused || !this.#window) this.#trackHover(viewportRow, mouse.col, firstHit);
 		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
-			const { hit, top, left } = this.#hits[i]!;
+			const { hit, top, left, minRow, maxRow } = this.#hits[i]!;
+			if ((minRow !== undefined && viewportRow < minRow) || (maxRow !== undefined && viewportRow >= maxRow))
+				continue;
 			const row = viewportRow - top - hit.row;
 			const col = mouse.col - left - hit.col;
 			if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;
@@ -1911,7 +1941,9 @@ export class TermBackend {
 	#trackHover(viewportRow: number, column: number, firstHit: number): void {
 		let next: PointerHover | null = null;
 		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
-			const { hit, top, left } = this.#hits[i]!;
+			const { hit, top, left, minRow, maxRow } = this.#hits[i]!;
+			if ((minRow !== undefined && viewportRow < minRow) || (maxRow !== undefined && viewportRow >= maxRow))
+				continue;
 			const row = viewportRow - top - hit.row;
 			const col = column - left - hit.col;
 			if (row < 0 || col < 0 || row >= hit.height || col >= hit.width) continue;

@@ -6,6 +6,7 @@
 
 ### Fixed
 
+- Routed terminal mouse input on `<image onMouse>` to the fitted picture cells and preserved hit targets when fullscreen scrolling clips an image ([#22185](https://github.com/can1357/oh-my-pi/issues/22185), [#23144](https://github.com/can1357/oh-my-pi/pull/23144) by [@Yahiro025](https://github.com/Yahiro025)).
 - Fixed dropped scroll requests when Tern rebuilds a pane in the same update ([#24211](https://github.com/can1357/oh-my-pi/issues/24211)).
 - Fixed inline images disappearing when displayed again or lingering after being moved or removed in terminals that support Kitty graphics without placeholders, such as Konsole ([#24556](https://github.com/can1357/oh-my-pi/issues/24556)).
 - Fixed deleted text remaining visible in the Tern prompt after inserting, deleting, or replacing an emoji next to another emoji ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
