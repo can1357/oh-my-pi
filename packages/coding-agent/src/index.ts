@@ -57,6 +57,7 @@ export * from "./session/redis-session-storage";
 export * from "./session/session-context";
 export * from "./session/session-dump-format";
 export * from "./session/session-entries";
+export { parseSessionFileName } from "./session/session-header-id";
 export * from "./session/session-listing";
 export * from "./session/session-loader";
 export * from "./session/session-manager";

@@ -5,6 +5,7 @@
 ### Added
 
 - Added `ModelPresetsState` and an optional `SessionState.modelPresets` carrying the session's saved model presets and active one ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
+- Added `link` to `mention` rich-text atoms: what a click on the chip opens in place of its `url` ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.13] - 2026-12-24
 

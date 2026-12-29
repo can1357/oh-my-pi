@@ -8,6 +8,7 @@
 - RPC hosts can show what fills the context window: `get_context_breakdown` returns the categories of the `/context` panel with their tokens ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95))
 - RPC hosts can show where omp prepares and runs automatic compaction: `get_state` and subagent progress report `compactionBoundaries` ([#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95))
 - With `dev.perfSampling` on, `dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of omp's own CPU hotspots and stalls to a service of yours every 12 hours. It leaves out extension, project and evaluated code, and nothing is sent unless both are set.
+- A chat link copied from Tern (`tern://omp?…`) now pastes into the composer as a chip with the session's title. The agent gets a `session://` reference it can read, or the original link when the session isn't on this machine ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 
@@ -29,6 +30,8 @@
 - `/git` no longer fails on files of several hundred thousand lines, and says in the diff pane why a file cannot be shown ([#24843](https://github.com/can1357/oh-my-pi/pull/24843) by [@Xytronix](https://github.com/Xytronix))
 - `/git` no longer hangs on large files with many thousands of changed lines. Past 5,120 added plus removed lines, files with moved or repeated blocks can show more changed lines ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix))
 - A changed line with a carriage return, U+2028 or U+2029 before `diff --git ` no longer shows up as an extra file in reviews, PR diffs, `omp git` or the merged changes of isolated agents ([#24842](https://github.com/can1357/oh-my-pi/pull/24842) by [@Xytronix](https://github.com/Xytronix))
+- `session://<id>?turns=…` mentions show the session's title instead of the start of its id ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
+- Word completion no longer continues the label of a chip right before the caret ([#24198](https://github.com/can1357/oh-my-pi/pull/24198) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.16] - 2026-12-29
 
