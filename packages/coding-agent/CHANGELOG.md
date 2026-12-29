@@ -80,6 +80,7 @@
 - Anthropic classifier-refusal fallbacks now redeem prompt-cache credit tokens on fallback models and mask fallback-credit tokens in saved refusal records, reports, and raw SSE logs ([#23809](https://github.com/can1357/oh-my-pi/pull/23809) by [@eggpeat](https://github.com/eggpeat))
 - `--untrusted-project` ignores all configuration, prompts and code a project supplies to omp and turns off LSP, for working on code you do not trust; start omp outside the project and pass `--cwd`
 - `web_search` results whose source excerpts were cut at 240 characters end with a `local://` read path per shortened source, which returns the provider's full excerpt without fetching the page ([#23426](https://github.com/can1357/oh-my-pi/pull/23426) by [@will-bogusz](https://github.com/will-bogusz)).
+- Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
 
 ## [19.8.16] - 2026-12-29
 
@@ -104,6 +105,7 @@
 ### Fixed
 
 - Switching back to a recently used model compacts context before your next message when enough has accumulated. Resuming a long session shortly after a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz)).
+- Returning to a session with an expired prompt cache no longer shakes away old output to save a few percent: idle Shake and Spotlight now run, and show on the context meter, only when they free at least 20% of the context.
 - Tern updates background job cards in place instead of posting a new card for every progress update.
 - `/review pr://<N>` reviews the pull request in the checkout’s repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
 - Spotlight keeps tool-call secrets out of the search-ranking model even when secret masking is disabled, and preserves section headers when shortening non-test `bash` output ([#23878](https://github.com/can1357/oh-my-pi/pull/23878), [#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz)).
