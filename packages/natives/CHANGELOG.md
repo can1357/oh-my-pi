@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.16] - 2026-12-29
+
 ### Added
 
 - Read Finder file selections from the macOS clipboard with `readMacFileUrlsFromClipboard()`, and preserve original clipboard image formats on Linux with `readImageFromClipboard({ preserveEncoding: true })`.

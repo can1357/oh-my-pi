@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.16] - 2026-12-29
+
 ### Added
 
 - DeepSeek V4.1 Flash and Muse Glimmer 1.5 on Stencil now generate edits in the edit tool’s required format, without leading Markdown fences or missing file headers.

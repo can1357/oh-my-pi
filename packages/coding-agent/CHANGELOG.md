@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.16] - 2026-12-29
+
 ### Added
 
 - Connect StepFun China and Step Plan accounts through `/login` or their respective API-key environment variables. The `stepfun` provider now supports Step 5, DeepSeek V4.1 Flash, and video input ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).

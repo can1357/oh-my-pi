@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.8.16] - 2026-12-29
+
 ### Added
 
 - Added the `supportsArgumentGrammars` compatibility flag for Chat Completions hosts that enforce `x-grammar` constraints on string tool arguments.
