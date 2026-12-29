@@ -989,6 +989,24 @@ describe("openai-completions wire-quirk compat detection", () => {
 			}),
 		).compat;
 		expect(openrouterResponses.supportsObfuscationOptOut).toBe(false);
+		// A proxy declared under the `openai` provider is not the OpenAI host. Sending
+		// `stream_options.include_obfuscation` there can reach a proxy that translates Responses to
+		// chat completions, drops `stream` and keeps `stream_options`, and the call answers 400.
+		expect(
+			resolveModelPolicy(
+				responsesSpec({
+					id: "gpt-proxied",
+					provider: "openai",
+					name: "GPT proxied",
+					baseUrl: "https://gateway.example.com/v1",
+				}),
+			).compat.supportsObfuscationOptOut,
+		).toBe(false);
+		// The provider's own default endpoint still opts out: an empty baseUrl means api.openai.com.
+		expect(
+			resolveModelPolicy(responsesSpec({ id: "gpt-5", provider: "openai", name: "GPT 5", baseUrl: "" }))
+				.compat.supportsObfuscationOptOut,
+		).toBe(true);
 		expect(openrouterResponses.wireModelIdMode).toBe("openrouter");
 	});
 });
