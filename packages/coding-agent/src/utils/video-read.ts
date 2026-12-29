@@ -261,7 +261,7 @@ async function extractVideoReadFrames(
 		filters.push(`scale=${info.metadata.width}:${info.metadata.height}:flags=bilinear`);
 	}
 	if (crop) {
-		filters.push(`crop=${w}:${h}:${x}:${y}:exact=1`);
+		filters.push(`crop=${w}:${h}:${x}:${y}`);
 	}
 	if (size && (size.width !== w || size.height !== h)) {
 		filters.push(`scale=${size.width}:${size.height}:flags=lanczos`);

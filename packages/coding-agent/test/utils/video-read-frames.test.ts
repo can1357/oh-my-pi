@@ -10,7 +10,18 @@ const describeMedia = findMediaBinary("ffmpeg") && findMediaBinary("ffprobe") ? 
 /** The gray level of a picture, which the test videos use to say when it was taken. */
 async function grayLevel(jpeg: string): Promise<number> {
 	const child = Bun.spawn(
-		["ffmpeg", "-v", "error", "-i", "-", "-vf", "scale=1:1:flags=area,format=gray", "-f", "rawvideo", "-"],
+		[
+			findMediaBinary("ffmpeg")!,
+			"-v",
+			"error",
+			"-i",
+			"-",
+			"-vf",
+			"scale=1:1:flags=area,format=gray",
+			"-f",
+			"rawvideo",
+			"-",
+		],
 		{ stdin: Buffer.from(jpeg, "base64"), stdout: "pipe" },
 	);
 	return (await new Response(child.stdout).bytes())[0]!;
@@ -37,8 +48,6 @@ describeMedia("the frames of video_read", () => {
 			...lavfi("anullsrc=r=16000:cl=mono:d=15"),
 			"-vf",
 			"geq=lum='if(lt(N,13),0,if(lt(N,90),60,if(lt(N,106),140,220)))',select='eq(n,0)+eq(n,13)+eq(n,90)+eq(n,106)',format=yuv420p",
-			"-fps_mode",
-			"vfr",
 			"-c:v",
 			"libx264",
 			"-c:a",
