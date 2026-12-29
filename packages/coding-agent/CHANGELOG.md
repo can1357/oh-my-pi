@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- With `dev.perfSampling` on, `dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of omp's own CPU hotspots and stalls to a service of yours every 12 hours. It leaves out extension, project and evaluated code, and nothing is sent unless both are set.
+
 ### Changed
 
 - Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
@@ -12,6 +16,7 @@
 
 ### Fixed
 
+- A credential setting with a value of the wrong type (such as an unquoted number) no longer has that value written to the log.
 - Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
 
 ## [19.8.16] - 2026-12-29
