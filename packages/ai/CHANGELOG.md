@@ -6,6 +6,9 @@
 
 - Muse Code client attestation denials no longer rotate to other saved accounts or put valid logins into auth backoff ([#24847](https://github.com/can1357/oh-my-pi/pull/24847) by [@eggpeat](https://github.com/eggpeat)).
 - Streamed Responses errors now include the rejected `param` when provided, matching HTTP errors ([#24847](https://github.com/can1357/oh-my-pi/pull/24847) by [@eggpeat](https://github.com/eggpeat)).
+### Added
+
+- Added support for serving-priority service tiers on Stencil models that expose them
 
 ## [19.8.16] - 2026-12-29
 

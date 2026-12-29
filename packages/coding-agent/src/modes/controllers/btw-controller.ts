@@ -225,6 +225,11 @@ function recordThrough(record: BtwHistoryRecord, count: number): BtwHistoryRecor
 	return count > 1 ? { ...first, followUps: followUps.slice(0, count - 1) } : first;
 }
 
+/** Whether `record` lacks turns that `other`, a record of the same topic, already has. */
+function isBehind(record: BtwHistoryRecord, other: BtwHistoryRecord): boolean {
+	return (record.followUps?.length ?? 0) < (other.followUps?.length ?? 0);
+}
+
 /** Whether two records of a topic end in the same turn, in the same state. */
 function sameLatestTurn(a: BtwHistoryRecord, b: BtwHistoryRecord): boolean {
 	if (getBtwTurnKey(a) !== getBtwTurnKey(b)) return false;
@@ -342,10 +347,12 @@ export class BtwController {
 		return this.#activeBtwRequest !== undefined && isRunning(this.#activeBtwRequest.record);
 	}
 
+	/** The request holding the topic's newest turn: `/btw` and aside requests may both have asked on one topic. */
 	#requestFor(recordId: string): BtwRequest | undefined {
-		if (this.#activeBtwRequest?.record.id === recordId) return this.#activeBtwRequest;
-		if (this.#activeSpanRequest?.record.id === recordId) return this.#activeSpanRequest;
-		return undefined;
+		const btw = this.#activeBtwRequest?.record.id === recordId ? this.#activeBtwRequest : undefined;
+		const span = this.#activeSpanRequest?.record.id === recordId ? this.#activeSpanRequest : undefined;
+		if (btw && span) return isBehind(btw.record, span.record) ? span : btw;
+		return btw ?? span;
 	}
 
 	/** Whether /btw owns Escape: an open plain-terminal `/btw` sheet, or a focused card in Tern. */
@@ -1808,15 +1815,16 @@ export class BtwController {
 		return panel;
 	}
 
+	/**
+	 * The store's topics, with what active requests have streamed since their last save. A settled request
+	 * stays active, so one the topic has moved past since must not bring its older record back.
+	 */
 	#historyRecords(store: BtwHistoryStore): readonly BtwHistoryRecord[] {
 		const records = store.getRecords();
-		const activeBtw = this.#activeBtwRequest?.store === store ? this.#activeBtwRequest : undefined;
-		const activeSpan = this.#activeSpanRequest?.store === store ? this.#activeSpanRequest : undefined;
-		if (!activeBtw && !activeSpan) return records;
+		if (!this.#activeBtwRequest && !this.#activeSpanRequest) return records;
 		return records.map(record => {
-			if (activeBtw && record.id === activeBtw.record.id) return activeBtw.record;
-			if (activeSpan && record.id === activeSpan.record.id) return activeSpan.record;
-			return record;
+			const request = this.#requestFor(record.id);
+			return request?.store === store && !isBehind(request.record, record) ? request.record : record;
 		});
 	}
 
