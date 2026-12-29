@@ -355,6 +355,7 @@ export interface ToolSession {
 			Pick<
 				SessionManager,
 				| "getSessionId"
+				| "getModelBranchView"
 				| "getLeafId"
 				| "appendModelUsage"
 				| "saveArtifact"

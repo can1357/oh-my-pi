@@ -1,0 +1,154 @@
+/* The docs frame on the 18-tile column of omp.sh: index 3 tiles, page 12, margin 3. The bar floats over the first tile row. */
+
+.dx-docs {
+   padding-top: var(--u);
+}
+
+.dx-frame {
+   display: grid;
+   grid-template-columns: calc(3 * var(--u)) calc(12 * var(--u)) calc(3 * var(--u));
+   grid-template-rows: auto 1fr;
+   width: calc(18 * var(--u));
+   min-height: calc(100svh - var(--u));
+   margin: 0 auto;
+}
+
+/* The index plate keeps to the viewport and scrolls inside itself. */
+.dx-rail {
+   position: sticky;
+   top: calc(var(--u) + 1px);
+   grid-column: 1;
+   grid-row: 1 / span 2;
+   align-self: start;
+   height: calc(100dvh - var(--u) - 2px);
+   margin: 1px;
+   overflow: clip;
+   border-radius: var(--r-tile);
+   background: var(--pane);
+   box-shadow: inset 0 1px 0 var(--key-top);
+}
+
+.dx-head {
+   grid-column: 2;
+   grid-row: 1;
+   min-width: 0;
+}
+
+.dx-sign {
+   grid-column: 3;
+   grid-row: 1;
+   min-width: 0;
+}
+
+.dx-main {
+   grid-column: 2;
+   grid-row: 2;
+   min-width: 0;
+}
+
+.dx-margin {
+   grid-column: 3;
+   grid-row: 2;
+   min-width: 0;
+}
+
+/* The page body: one plate, twelve tiles wide. Text keeps to a reading measure at its left;
+   code, tables and figures take the whole width of the plate. */
+.dx-sheet {
+   --dx-measure: 44rem;
+   margin: 1px;
+   padding: 2.5rem 2.75rem 3.5rem;
+   border-radius: var(--r-tile);
+   background: var(--pane);
+   box-shadow: inset 0 1px 0 var(--key-top);
+}
+
+.dx-loading {
+   display: grid;
+   gap: 1.25rem;
+   max-width: var(--dx-measure);
+}
+
+/* "On this page": a plate that follows the reader down the margin. */
+.dx-toc {
+   position: sticky;
+   top: calc(var(--u) + 1px);
+   max-height: calc(100dvh - var(--u) - 2px);
+   margin: 1px;
+   padding: 1rem 0.75rem 1.25rem 1rem;
+   overflow-y: auto;
+   border-radius: var(--r-tile);
+   background: var(--pane);
+   box-shadow: inset 0 1px 0 var(--key-top);
+   scrollbar-width: thin;
+   scrollbar-color: var(--line-3) transparent;
+}
+
+/* The compact strip (index key and the reader's place) is only for the narrow wall. */
+.dx-strip {
+   display: none;
+}
+
+.dx-drawer {
+   margin: calc(-1 * var(--s-4));
+}
+
+@media (max-width: 1079px) {
+   .dx-docs {
+      padding-top: 4.5rem;
+   }
+
+   .dx-frame {
+      display: block;
+      width: 100%;
+      min-height: 0;
+   }
+
+   .dx-rail,
+   .dx-sign,
+   .dx-margin {
+      display: none;
+   }
+
+   .dx-strip {
+      position: sticky;
+      top: 4.5rem;
+      z-index: var(--z-rail);
+      display: flex;
+      align-items: center;
+      gap: 0.625rem;
+      height: 2.75rem;
+      margin: 0 0.5rem 0.5rem;
+      padding: 0 0.75rem 0 0.4375rem;
+   }
+
+   .dx-strip-place {
+      display: flex;
+      gap: 0.5rem;
+      min-width: 0;
+      overflow: hidden;
+      color: var(--ink-2);
+      font-size: var(--t-sm);
+      white-space: nowrap;
+      text-overflow: ellipsis;
+   }
+
+   .dx-strip-place b {
+      color: var(--blue-ink);
+      font-weight: 500;
+   }
+
+   .dx-sheet {
+      padding: 1.5rem 1.125rem 2.5rem;
+   }
+}
+
+/* An unknown slug: the shared 404 takes the full wall under the bar, at least a viewport tall. */
+.dx-missing {
+   min-height: calc(100svh - var(--u));
+}
+
+/* The reading measure of the docs, a little wider than the library's default now the column is twelve tiles. */
+.dx-sheet .prose {
+   --prose-measure: var(--dx-measure);
+}

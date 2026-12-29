@@ -1,9 +1,9 @@
 /**
  * Contract tests for the transcript-based `/copy` picker: Enter copies the
- * outlined turn's text, Right descends into its inner blocks (fenced code,
+ * outlined turn's text, Tab descends into its inner blocks (fenced code,
  * commands, tool output) and Enter copies the outlined block verbatim,
- * Left/Esc ascend before Esc cancels, and turns without prose fall back to
- * their blocks.
+ * Left/Esc ascend before Esc cancels, turns without prose fall back to
+ * their blocks, Left/Right jump between user turns, and `f` filters.
  */
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
@@ -185,11 +185,19 @@ describe("copy selector", () => {
 		]);
 	});
 
+	it("lists no row for a hidden context message, such as the reminder a resume adds", () => {
+		const hidden = { role: "custom", customType: "reminder", content: "<system-reminder>", timestamp: 4 } as const;
+		const entries = [...bashTurn(), entry("c", "t-call-1", { ...hidden, display: false })];
+		expect(pickWith(entries, ["enter"]).picks).toEqual([{ content: ASSISTANT_TEXT, label: "assistant message" }]);
+		const shown = [...bashTurn(), entry("c", "t-call-1", { ...hidden, display: true })];
+		expect(pickWith(shown, ["enter"]).picks).toEqual([{ content: "<system-reminder>", label: "message" }]);
+	});
+
 	it("keeps block content and metadata exact while retaining each block's source entry", () => {
 		const quote = "quoted first line\nquoted second line";
 		const entries = bashTurn([text(`${ASSISTANT_TEXT}\n> ${quote.replace("\n", "\n> ")}`)]);
 		const [, assistant, toolResult] = entries;
-		const { picks, sources } = pickWith(entries, ["right", ...Array(4).fill(["enter", "down"]).flat(), "enter"]);
+		const { picks, sources } = pickWith(entries, ["tab", ...Array(4).fill(["enter", "down"]).flat(), "enter"]);
 		const blocks = [
 			{ content: CODE, label: "ts code", entry: assistant, language: "ts", kind: "code" },
 			{ content: quote, label: "quote", entry: assistant, kind: "quote" },
@@ -233,21 +241,87 @@ describe("copy selector", () => {
 
 	it("lists the turn's links as blocks after code; Enter copies the URL, o opens it", () => {
 		// Blocks: ts code, link, bash command, bash result; o on a non-link block is ignored.
-		const { picks, opens } = pickWith(bashTurn(), ["right", "down", "enter", "o", "down", "o"], { open: true });
+		const { picks, opens } = pickWith(bashTurn(), ["tab", "down", "enter", "o", "down", "o"], { open: true });
 		expect(picks).toEqual([{ content: LINK, label: LINK_LABEL }]);
 		expect(opens).toEqual([{ content: LINK, label: LINK_LABEL }]);
-		expect(pickWith(bashTurn(), ["right", "down", "o"]).picks).toEqual([]);
+		expect(pickWith(bashTurn(), ["tab", "down", "o"]).picks).toEqual([]);
 	});
 
 	it("Esc ascends from the block view before it cancels the picker", () => {
 		const onCancel = vi.fn();
 		// Post-ascend Enter copies the whole turn again; the second Esc cancels.
-		const { picks } = pickWith(bashTurn(), ["right", "escape", "enter", "escape"], { onCancel });
+		const { picks } = pickWith(bashTurn(), ["tab", "escape", "enter", "escape"], { onCancel });
 		expect(picks).toEqual([{ content: ASSISTANT_TEXT, label: "assistant message" }]);
 		expect(onCancel).toHaveBeenCalledTimes(1);
 		onCancel.mockClear();
-		pickWith(bashTurn(), ["right", "escape"], { onCancel });
+		pickWith(bashTurn(), ["tab", "escape"], { onCancel });
 		expect(onCancel).not.toHaveBeenCalled();
+	});
+
+	it("Left and Right jump between user turns, skipping replies", () => {
+		const entries = [
+			...bashTurn(),
+			entry("u2", "t-call-1", { role: "user", content: "second prompt", timestamp: 4 }),
+			entry("a2", "u2", reply([text("second reply")])),
+		];
+		const { picks } = pickWith(entries, ["left", "enter", "left", "enter", "right", "enter"]);
+		expect(picks.map(pick => pick.content)).toEqual(["second prompt", "fix the logging", "second prompt"]);
+	});
+
+	it("filters the whole session, picks only matches, and Esc shows all before it cancels", () => {
+		const onCancel = vi.fn();
+		const seven = ["f", ..."prompt", "space", "7"];
+		// Prompt 7 lies far above the replayed tail; whole words keep 70 and 897 out.
+		expect(pickWith(promptChain(900), [...seven, "up", "enter"], { onCancel }).picks).toEqual([
+			{ content: "prompt 7", label: "user message" },
+		]);
+		// No match picks nothing; Esc closes the filter with the outline where it was.
+		const { picks } = pickWith(promptChain(3), ["f", ..."zebra", "enter", "tab", "escape", "enter"], { onCancel });
+		expect(picks).toEqual([{ content: "prompt 2", label: "user message" }]);
+		expect(onCancel).not.toHaveBeenCalled();
+	});
+
+	it("rests on the match nearest where typing began, not where a half-typed word led", () => {
+		const entries = ["target old", "targ", "target new", "latest"].map((content, i) =>
+			entry(`u${i}`, i === 0 ? null : `u${i - 1}`, { role: "user", content, timestamp: i }),
+		);
+		const picked = (keys: string[]) => pickWith(entries, keys).picks.map(pick => pick.content);
+		expect(picked(["f", ..."target", "enter"])).toEqual(["target new"]);
+		// A step moves on: what is typed next rests from the turn stepped to.
+		expect(picked(["f", ..."target", "up", "space", "enter"])).toEqual(["target old"]);
+	});
+
+	it("types the picker's own letter keys into an open filter", () => {
+		const entries = [
+			entry("u1", null, { role: "user", content: "bake a loaf", timestamp: 1 }),
+			entry("u2", "u1", { role: "user", content: "something else", timestamp: 2 }),
+		];
+		// Were `o`, `a` or `f` to act instead, the query would match no turn.
+		expect(pickWith(entries, ["f", ..."loaf", "enter"]).picks.map(pick => pick.content)).toEqual(["bake a loaf"]);
+	});
+
+	it.each([
+		["tui.select.cancel", 1],
+		["app.tools.expand", 0],
+	] as const)("Tab bound to %s keeps that action instead of opening blocks", (action, cancels) => {
+		setKeybindings(KeybindingsManager.inMemory({ [action]: "tab" }));
+		const onCancel = vi.fn();
+		const { picks } = pickWith(bashTurn(), ["tab", "enter"], { onCancel });
+		expect(picks.map(pick => pick.content)).toEqual([ASSISTANT_TEXT]);
+		expect(onCancel).toHaveBeenCalledTimes(cancels);
+	});
+
+	it("steps only matching turns and descends into a match's blocks, returning to the filter", () => {
+		const entries = [
+			...bashTurn(),
+			entry("u2", "t-call-1", { role: "user", content: "unrelated", timestamp: 4 }),
+			entry("a2", "u2", reply([text("also logging")])),
+		];
+		// "bun" is only in the first reply's command.
+		const { picks } = pickWith(entries, ["f", ..."bun", "tab", "enter", "escape", "enter"]);
+		expect(picks.map(pick => pick.content)).toEqual([CODE, ASSISTANT_TEXT]);
+		const stepped = pickWith(entries, ["f", ..."logging", "up", "enter"]);
+		expect(stepped.picks.map(pick => pick.content)).toEqual(["fix the logging"]);
 	});
 
 	it.each([
