@@ -18,6 +18,7 @@
 ### Changed
 
 - `lsp` no longer applies edits a language server sends outside a running command or raw request ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- Requests that judge TTSR `question` rules now count toward the session cost cap and stop once it is reached ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
 - Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
@@ -33,6 +34,8 @@
 - `resolve`, `reject` and `propose` run from the shell now reach extension tool hooks and follow `tools.approval` policies, as the top-level tools do ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - Stopping a reply from a Cursor model now also cancels the tool call it is running or waiting to run, such as a shell command or an edit ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - `security_scan` now resolves a relative `output_root` in the session's working directory and expands `~` in it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- `ast_edit` now rewrites a file only once when several of its `paths` cover it ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- `lsp` `rename_file` now moves a directory that contains a link cycle, and no longer counts files behind linked directories as moved ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - Fixed a resource attached to an ACP prompt being able to start a slash command, skill or prompt template when its text came first ([#19903](https://github.com/can1357/oh-my-pi/pull/19903) by [@Xytronix](https://github.com/Xytronix)).
 - `/review pr://<N>` now reviews that PR in the checkout's repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
 - In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
