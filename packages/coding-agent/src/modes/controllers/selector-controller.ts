@@ -893,11 +893,12 @@ export class SelectorController {
 		}
 	}
 
-	/** The folder {@link showGit} opens; undefined when there is none, the user cancels, or a dialog is open. */
+	/** The folder {@link showGit} opens; undefined when there is none, the user cancels, or a dialog is in the way. */
 	async #gitFolder(): Promise<string | undefined> {
 		const cwd = getProjectDir();
-		// A dialog can open during the lookup, and the git UI would take the keys from it.
-		const unlessDialog = (folder: string) => (this.#dialogBlocksGit() ? undefined : folder);
+		// The git UI opens over a dialog that already waits, but takes no keys from one that opens during the lookup.
+		const waiting = this.#openDialogs();
+		const unlessDialog = (folder: string) => (this.#dialogBlocksGit(waiting) ? undefined : folder);
 		let current: string | undefined;
 		let changes: SessionChanges;
 		try {
@@ -952,21 +953,24 @@ export class SelectorController {
 		return promise;
 	}
 
-	/** Whether a dialog has the keyboard, which the git UI or its pickers would take; tells the user if so. */
-	#dialogBlocksGit(): boolean {
-		const { dock, overlays } = this.ctx.shell;
-		const focused = this.ctx.shell.focused();
-		const top = overlays.top()?.node;
-		if (
-			this.ctx.editorAreaDialogOpen() ||
-			dock.slot("ask").occupied() ||
-			dock.slot("approval").occupied() ||
-			(top && focused && (focused === top || within(focused, top)))
-		) {
-			this.ctx.showStatus("Answer or close the open dialog first");
-			return true;
-		}
-		return false;
+	/** The open dialogs, questions and approvals the git UI or its picker would take the keyboard from. */
+	#openDialogs(): JSXNode[] {
+		const { shell } = this.ctx;
+		const focused = shell.focused();
+		const top = shell.overlays.top()?.node;
+		return [
+			this.ctx.editorAreaDialogOpen() && shell.home,
+			shell.dock.slot("ask").view(),
+			shell.dock.slot("approval").view(),
+			top && focused && (focused === top || within(focused, top)) && top,
+		].filter(Boolean);
+	}
+
+	/** Whether a dialog other than those in `except` is open; tells the user if so. */
+	#dialogBlocksGit(except: readonly JSXNode[] = []): boolean {
+		if (this.#openDialogs().every(dialog => except.includes(dialog))) return false;
+		this.ctx.showStatus("Answer or close the open dialog first");
+		return true;
 	}
 
 	/**
