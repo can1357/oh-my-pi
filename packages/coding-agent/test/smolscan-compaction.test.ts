@@ -223,6 +223,34 @@ describe("smolscan compaction", () => {
 		);
 	});
 
+	it("asks @smol again once after a temporary failure and not after a permanent one", async () => {
+		const entries: SessionEntry[] = [
+			userMsg("First turn to compact"),
+			assistantText("First answer."),
+			userMsg("Second turn kept live"),
+			assistantText("Ready."),
+		];
+		const run = async (failure: { errorStatus: number; errorMessage: string }, failures: number) => {
+			let requests = 0;
+			const result = await runSmolscanCompaction({
+				entries,
+				tokenizer,
+				smolModel: SMOL_MODEL,
+				completeImpl: async () =>
+					requests++ < failures ? { ...fakeReply(""), stopReason: "error", ...failure } : fakeReply("no marks"),
+			}).catch((error: Error) => error.message);
+			return { requests, result };
+		};
+		const temporary = { errorStatus: 529, errorMessage: "529 overloaded_error" };
+
+		const recovered = await run(temporary, 1);
+		expect(recovered.requests).toBe(2);
+		expect(recovered.result).toMatchObject({ summary: expect.stringContaining("First") });
+		expect(await run(temporary, 5)).toEqual({ requests: 2, result: temporary.errorMessage });
+		const permanent = { errorStatus: 400, errorMessage: "400 invalid request" };
+		expect(await run(permanent, 5)).toEqual({ requests: 1, result: permanent.errorMessage });
+	});
+
 	describe("manual /compact fallback", () => {
 		afterEach(() => vi.restoreAllMocks());
 
