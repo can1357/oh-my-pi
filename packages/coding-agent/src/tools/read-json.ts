@@ -289,9 +289,9 @@ async function runJq(
 
 	const stderrPath = path.join(os.tmpdir(), `omp-jq-${crypto.randomUUID()}.err`);
 	// `--` keeps filters such as `-.price` positional, even where jq would
-	// read them as options. `env -i` keeps this process's environment out of
-	// `$ENV` and `env`: a query reads the file it names, nothing else.
-	const command = `env -i PATH="$PATH" jq ${flags.join(" ")} -- ${quotePosixArgument(query)} ${quotePosixArgument(filePath)} 2>${quotePosixArgument(stderrPath)}`;
+	// read them as options. `env -i` keeps this process's environment, which may
+	// hold API keys, out of `$ENV` and `env`; jq's local time still needs `TZ`.
+	const command = `env -i PATH="$PATH" \${TZ+"TZ=$TZ"} jq ${flags.join(" ")} -- ${quotePosixArgument(query)} ${quotePosixArgument(filePath)} 2>${quotePosixArgument(stderrPath)}`;
 
 	let output = "";
 	let lines = 0;
