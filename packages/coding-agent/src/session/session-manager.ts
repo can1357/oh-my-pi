@@ -5918,8 +5918,19 @@ export class SessionManager {
 			launchSessionDir?: string;
 		},
 	): Promise<SessionManager> {
-		const probed = await loadSessionFile(filePath, storage, { throwIfMissing: options?.throwIfMissing });
-		const header = probed.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		const probed = options?.throwIfMissing ? undefined : await loadSessionFile(filePath, storage);
+		let header = probed?.entries.find(entry => entry.type === "session") as SessionHeader | undefined;
+		if (!probed) {
+			// The file is read whole below: the header is enough here. A failed probe reports as that read does.
+			const takeHeader = (entry: FileEntry): boolean => {
+				if (entry.type === "session") header = entry;
+				return false;
+			};
+			await visitEntriesFromFile(filePath, takeHeader, storage).catch(async () => {
+				const { entries } = await loadSessionFile(filePath, storage, { throwIfMissing: true });
+				header = entries.find(entry => entry.type === "session");
+			});
+		}
 		// Resume into the session's recorded cwd only when it is verifiably
 		// accessible. A deleted or permission-blocked (macOS TCC denial) project
 		// dir would make the constructor's #cwd — and the `setProjectDir` chdir
@@ -5940,13 +5951,11 @@ export class SessionManager {
 		}
 		manager.#suppressBreadcrumb = options?.suppressBreadcrumb === true;
 		// Freshness gate for fail-closed callers (revive): the cwd probe above
-		// yields, so re-read after it and adopt only the fresh snapshot. A
+		// yields, so read after it and adopt only the fresh snapshot. A
 		// transcript deleted, truncated, or replaced mid-probe then fails
 		// closed here (ENOENT / holds-no-entries, without minting) instead of
 		// reviving stale history. Other callers keep the single probe read.
-		const loaded = options?.throwIfMissing
-			? await loadSessionFile(filePath, storage, { throwIfMissing: true })
-			: probed;
+		const loaded = probed ?? (await loadSessionFile(filePath, storage, { throwIfMissing: true }));
 		await manager.#setSessionFile(filePath, loaded, {
 			throwIfMissing: options?.throwIfMissing,
 			newSession: { parentSession: options?.parentSession, forkTrigger: options?.forkTrigger },
