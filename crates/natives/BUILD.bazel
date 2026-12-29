@@ -26,30 +26,6 @@ _DARWIN_RUSTC_ENV_FILES = select({
     "//conditions:default": [],
 })
 
-rust_binary(
-    name = "generate_syntax_set",
-    lint_config = "//bazel/lints:workspace_lints",
-    srcs = [
-        "src/syntaxes/builder.rs",
-        "src/syntaxes/generate.rs",
-    ],
-    compile_data = glob(["src/syntaxes/*.sublime-syntax"]),
-    crate_root = "src/syntaxes/generate.rs",
-    edition = "2024",
-    rustc_env_files = _DARWIN_RUSTC_ENV_FILES,
-    deps = [
-        "@crates//:syntect",
-        "@crates//:two-face",
-    ],
-)
-
-genrule(
-    name = "syntax_set",
-    outs = ["syntaxes.packdump"],
-    cmd = "$(execpath :generate_syntax_set) $@",
-    tools = [":generate_syntax_set"],
-)
-
 darwin_helper(
     name = "oauth_callback_darwin_helper",
     src = "src/oauth_callback/darwin-helper.m",
@@ -156,7 +132,7 @@ rust_binary(
 # The Linux addon's only export: the N-API entry point. Linked in place of
 # rustc's version script, which lists every #[no_mangle] function in the crate
 # graph (wasmtime's C API for tree-sitter, src/bundled_libc.rs). Generated
-# rather than checked in: next to the generated :syntax_set, rules_rust moves
+# rather than checked in: alongside generated helpers, rules_rust moves
 # source compile_data, so a source file's $(execpath) misses the action input.
 write_file(
     name = "exports_map",
@@ -165,8 +141,8 @@ write_file(
 )
 
 # The NAPI cdylib. build.rs is intentionally not wired in: napi_build::setup()
-# link args are hardcoded below, and the OAuth relay executable and the
-# `:syntax_set` genrule output are separate targets embedded as compile data.
+# link args are hardcoded below, and helper binaries are separate targets
+# embedded as compile data.
 # TypeScript typedef regeneration stays a cargo-side dev flow
 # (`bun --cwd packages/natives run build:bindings`); index.js/index.d.ts are
 # committed, so artifact builds never need the napi CLI.
@@ -177,9 +153,7 @@ rust_shared_library(
     aliases = aliases(),
     compile_data = [
         ":exports_map",
-        ":syntax_set",
     ] + glob([
-        "src/syntaxes/*.sublime-syntax",
         "data/*.bin.zst",
         "data/*.ttf.zst",
         "src/utok/claude/testdata/*.json",
@@ -208,7 +182,6 @@ rust_shared_library(
         "@platforms//os:macos": {
             "OMP_APPLEFM_BRIDGE": "$(execpath :applefm_bridge)",
             "OMP_OAUTH_DARWIN_HELPER": "$(execpath :oauth_callback_darwin_helper)",
-            "OMP_SYNTAX_SET": "$(execpath :syntax_set)",
             "OMP_CAPTURE_DARWIN_HELPER": "$(execpath :capture_darwin_helper)",
             "OMP_KEYMAP_DARWIN_HELPER": "$(execpath :keymap_darwin_helper)",
             "OMP_INPUT_RELEASE_HELPER": "$(execpath :input_release_helper)",
@@ -218,7 +191,6 @@ rust_shared_library(
         },
         "//conditions:default": {
             "OMP_OAUTH_RELAY_BINARY": "$(execpath :oauth_callback_relay)",
-            "OMP_SYNTAX_SET": "$(execpath :syntax_set)",
         },
     }),
     rustc_env_files = _DARWIN_RUSTC_ENV_FILES,
@@ -267,7 +239,6 @@ rust_shared_library(
     deps = all_crate_deps(normal = True) + [
         "//crates/ast",
         "//crates/builtins",
-        "//crates/diff",
         "//crates/edit",
         "//crates/xfs",
         "//crates/iso",

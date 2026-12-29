@@ -82,7 +82,7 @@ import {
 } from "@oh-my-pi/pi-catalog/compat/side-turn-cache";
 import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { formatNumber, isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { createSpotlightClient, forgetSpotlightDenial } from "../spotlight/access";
 import type { SpotlightClient } from "../spotlight/client";
 import { cfgSpotlightThinking } from "../spotlight/settings";
@@ -219,7 +219,7 @@ const COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION: CompactionCheckResult = {
 };
 
 const FIXED_CONTEXT_DEAD_END_WARNING =
-	"Compaction cannot create headroom — pausing automatic maintenance. " +
+	"Compaction cannot create headroom. " +
 	"The system prompt and always-sent tool schemas alone exceed the recovery band; " +
 	"reduce fixed context or adjust compaction.modelThresholds.";
 
@@ -594,6 +594,8 @@ function handoffSummaryFromDocument(
 	};
 }
 
+type AutoCompactionOptions = NonNullable<Parameters<SessionMaintenance["runAutoCompaction"]>[2]>;
+
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
@@ -867,18 +869,13 @@ export class SessionMaintenance {
 	#deferredResumeGeneration: number | undefined;
 	#autoCompactionAbortController: AbortController | undefined;
 	/**
-	 * Live tool-loop contexts parked after mid-turn maintenance hit a no-progress
-	 * dead end. Membership suppresses the repeated rescue + warning while no cut
-	 * point exists; {@link maintainContextMidRun} re-arms the entry once a later
-	 * tool result makes `prepareCompaction` viable again.
+	 * {@link #compactionKey} of the last threshold pass that could not get context under the ceiling. While it still
+	 * matches, only the end of a turn or a request the model rejects as too long starts another full pass. A
+	 * configured `shake` still runs at every step: it is local, and skips itself while there is too little to remove.
 	 */
-	readonly #midTurnCompactionDeadEnds = new WeakMap<AgentMessage[], string | null>();
-	/**
-	 * Carries a mid-turn dead end across the loop's final answer to the next
-	 * pre-prompt check. That check must not warn again for the same oversized
-	 * persisted turn, but a new agent loop still gets its own live-array guard.
-	 */
-	#midTurnDeadEndPendingPrePrompt: string | null | undefined = undefined;
+	#failedCompactionKey: string | undefined;
+	/** Bumped by whatever makes another pass worthwhile; part of {@link #compactionKey}. */
+	#compactionEpoch = 0;
 	/** Suppress repeated fixed-context notices only within the transcript that received one. */
 	#fixedContextDeadEndNotifiedSessionId: string | undefined;
 	/** In-flight or armed background speculative compaction, if any. */
@@ -1236,6 +1233,7 @@ export class SessionMaintenance {
 		) {
 			return result;
 		}
+		if (!this.#autoCompactionAbortController) this.clearCompactionFailure();
 		// History was just reduced explicitly or automatically; clear any queued switch/suppression state.
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
@@ -1682,6 +1680,7 @@ export class SessionMaintenance {
 		) {
 			throw new Error("Compaction already in progress");
 		}
+		this.clearCompactionFailure();
 		if (background && (this.#host.isSessionTransitioning() || this.#host.isDisposed())) {
 			throw new ManualCompactionNoOpError("Conversation is changing; cannot compact");
 		}
@@ -2880,6 +2879,7 @@ export class SessionMaintenance {
 		if (this.#host.isStreaming() || this.isCompacting || this.isBackgroundCompacting || this.#idleCompactionCleanup) {
 			return;
 		}
+		if (this.#compactionFailed()) return;
 		const cleanup = Promise.withResolvers<void>();
 		this.#idleCompactionCleanup = cleanup.promise;
 		try {
@@ -2961,6 +2961,10 @@ export class SessionMaintenance {
 	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
 		const settings = this.#compactionSettings;
+		if (this.#compactionFailed()) {
+			if (contextTokens > COMPACTION_RECOVERY_BAND * resolveThresholdTokens(contextWindow, settings)) return;
+			this.clearCompactionFailure();
+		}
 		if (this.#usesExperimentalContextManagement()) {
 			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
 			return;
@@ -3098,7 +3102,7 @@ export class SessionMaintenance {
 	 */
 	startBridgeCompaction(): Promise<CacheBridgeOutcome> {
 		const method = this.#bridgeMethod();
-		if (!method) return Promise.resolve("failed-unaccepted");
+		if (!method || this.#compactionFailed()) return Promise.resolve("failed-unaccepted");
 		let run = this.#speculation;
 		if (run && run.method !== "soft") {
 			run.bridge = true;
@@ -3767,10 +3771,75 @@ export class SessionMaintenance {
 		this.#coldCompactionSuppressed = undefined;
 	}
 
-	/** Reset transient model-switch and cancellation state after a session or branch switch. */
+	/** Reset transient model-switch, cancellation and failure state after a session or branch switch. */
 	resetColdCompactionState(): void {
 		this.#modelBeforeSwitch = undefined;
 		this.#coldCompactionSuppressed = undefined;
+		this.clearCompactionFailure();
+	}
+
+	/** Forget that context could not get under the ceiling, so automatic compaction runs again. */
+	clearCompactionFailure(): void {
+		this.#failedCompactionKey = undefined;
+		this.#compactionEpoch++;
+	}
+
+	#compactionFailed(): boolean {
+		return this.#failedCompactionKey !== undefined && this.#failedCompactionKey === this.#compactionKey();
+	}
+
+	/**
+	 * Runs a threshold pass. One that leaves context over the ceiling is logged, and shown unless the previous one
+	 * failed too: the running turn goes on, and automatic follow-up turns stay blocked.
+	 */
+	async #runThresholdPass(options: AutoCompactionOptions): Promise<CompactionCheckResult> {
+		const alreadyShown = this.#compactionFailed();
+		this.#failedCompactionKey = undefined;
+		const key = this.#compactionKey();
+		const compactionBefore = this.#host.sessionManager.getLatestCompaction()?.id;
+		const storedBefore = this.#estimateStoredContextTokens();
+		const result = await this.runAutoCompaction("threshold", false, options);
+		if (!result.automaticContinuationBlocked) return result;
+		// A model, session or branch that replaced the one this pass measured gets a pass of its own.
+		if (this.#compactionKey() !== key) return { ...result, automaticContinuationBlocked: false };
+		const contextWindow = this.#model?.contextWindow ?? 0;
+		const committed = this.#host.sessionManager.getLatestCompaction()?.id !== compactionBefore;
+		const tokens = committed
+			? (this.#host.getContextUsage({ contextWindow })?.tokens ?? 0) + (options.pendingContextTokens ?? 0)
+			: (options.triggerContextTokens ?? storedBefore) -
+				Math.max(0, storedBefore - this.#estimateStoredContextTokens());
+		const settings = this.#compactionSettings;
+		if (!shouldCompact(tokens, contextWindow, settings)) return { ...result, automaticContinuationBlocked: false };
+		const ceiling = resolveThresholdTokens(contextWindow, settings);
+		this.#failedCompactionKey = key;
+		if (alreadyShown) return result;
+		logger.warn("Automatic compaction failed to get context under the ceiling; continuing", {
+			model: `${this.#model?.provider}/${this.#model?.id}`,
+			tokens,
+			ceiling,
+			methods: resolveCompactionMethodOrder(settings.methodOrder),
+		});
+		this.#host.emitNotice(
+			"warning",
+			`Compaction failed: context is still ~${formatNumber(tokens)} tokens, over the ${formatNumber(ceiling)}-token ceiling. ` +
+				"omp tries again at the end of each turn, and starts no goal or other follow-up turns until it succeeds.",
+			"compaction",
+		);
+		return result;
+	}
+
+	/** What a threshold pass measures against. */
+	#compactionKey(): string {
+		const settings = this.#compactionSettings;
+		const model = this.#model;
+		return JSON.stringify([
+			this.#compactionEpoch,
+			this.#host.sessionId(),
+			model?.provider,
+			model?.id,
+			resolveThresholdTokens(model?.contextWindow ?? 0, settings),
+			settings.methodOrder,
+		]);
 	}
 
 	/** Cancel any pending cold-resume or model-switch compaction for the next user turn. */
@@ -3855,7 +3924,7 @@ export class SessionMaintenance {
 		if (contextWindow <= 0) return undefined;
 		const compactionSettings = this.#compactionSettings;
 		if (!compactionSettings.idleEnabled) return undefined;
-		if (this.#isColdCompactionSuppressed()) return undefined;
+		if (this.#isColdCompactionSuppressed() || this.#compactionFailed()) return undefined;
 		const decision = this.#evaluateColdResume(
 			model,
 			contextWindow,
@@ -3902,29 +3971,11 @@ export class SessionMaintenance {
 		}
 
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
-		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
-		this.#midTurnDeadEndPendingPrePrompt = undefined;
 		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
 			return;
 		}
-		if (pendingMidTurnDeadEnd !== undefined) {
-			const prep = prepareCompaction(
-				this.#host.sessionManager.getModelBranch(),
-				compactionSettings,
-				model,
-				this.#tokenizer,
-			);
-			if (
-				prep === undefined ||
-				(pendingMidTurnDeadEnd !== null && prep.firstKeptEntryId === pendingMidTurnDeadEnd)
-			) {
-				// The prior tool loop already attempted compaction/rescue at this
-				// exact cut point and could not make progress. Only a later
-				// persisted cut point makes a pre-prompt retry useful.
-				return;
-			}
-		}
+		if (this.#compactionFailed()) return;
 		// Grace band: a live (or just-started) background speculation absorbs the
 		// blocking summarization; the user's prompt goes out immediately and the
 		// armed result is spliced in at the next boundary.
@@ -3954,7 +4005,7 @@ export class SessionMaintenance {
 			contextWindow,
 			model: `${model.provider}/${model.id}`,
 		});
-		await this.runAutoCompaction("threshold", false, {
+		await this.#runThresholdPass({
 			autoContinue: false,
 			suppressContinuation: true,
 			triggerContextTokens: contextTokens,
@@ -3992,7 +4043,7 @@ export class SessionMaintenance {
 		},
 	): Promise<boolean> {
 		const settings = this.#compactionSettings;
-		if (!settings.idleEnabled) return false;
+		if (!settings.idleEnabled || this.#compactionFailed()) return false;
 		let decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
 		// Access still unknown: the evaluation (or the preview) started a probe; a short wait lets the run use its
 		// verdict.
@@ -4113,18 +4164,13 @@ export class SessionMaintenance {
 			// An abort or disposal that raced the awaited persistence barrier must
 			// not commit a boundary the interrupted turn never observed.
 			if (signal?.aborted || this.#host.isDisposed()) return;
-			const result = await this.runAutoCompaction("threshold", false, {
+			await this.#runThresholdPass({
 				autoContinue: false,
 				suppressContinuation: true,
 				phase: "mid_turn",
 				detachPostCommit: true,
 				explicitNewContextRequest: true,
 			});
-
-			if (result.automaticContinuationBlocked) {
-				this.#midTurnCompactionDeadEnds.set(activeMessages, null);
-				this.#midTurnDeadEndPendingPrePrompt = null;
-			}
 			if (signal?.aborted) return;
 			this.#replaceActiveMessages(activeMessages);
 			return;
@@ -4165,7 +4211,7 @@ export class SessionMaintenance {
 			);
 		// A bridge compaction replaced the long tool call's prompt-cache entry: its result lands here, whatever
 		// the threshold says. One still summarizing leaves this turn on the old, still warm, context.
-		if (this.#speculation?.bridge && this.#speculation.armed) {
+		if (this.#speculation?.bridge && this.#speculation.armed && !this.#compactionFailed()) {
 			const bridged = this.#claimArmedSpeculation(contextTokens);
 			if (bridged) {
 				if (!(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
@@ -4187,33 +4233,15 @@ export class SessionMaintenance {
 				return;
 			}
 		}
-		const persistedDeadEnd = this.#midTurnCompactionDeadEnds.has(activeMessages);
-		if (persistedDeadEnd) {
-			if (!(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
-			if (signal?.aborted || this.#host.isDisposed()) return;
-			// A prior boundary already ran maintenance/rescue and could not reduce
-			// this turn. Re-running on every following tool boundary is wasted work
-			// while no new cut point exists. Once a later tool turn advances the
-			// cut point (`firstKeptEntryId`), compaction can summarize new history
-			// and MUST re-arm rather than stay suppressed until provider overflow.
-			const deadEndFirstKeptId = this.#midTurnCompactionDeadEnds.get(activeMessages);
-			const prep = model
-				? prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
-				: undefined;
-			if (prep === undefined || (deadEndFirstKeptId !== null && prep.firstKeptEntryId === deadEndFirstKeptId)) {
-				return;
-			}
-			this.#midTurnCompactionDeadEnds.delete(activeMessages);
-			this.#midTurnDeadEndPendingPrePrompt = undefined;
-		}
 		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
 			return;
 		}
+		const shakeOnly = this.#compactionFailed();
+		if (shakeOnly && !resolveCompactionMethodOrder(compactionSettings.methodOrder).includes("shake")) return;
 		// Grace band: keep the tool loop moving while a background speculation
-		// (live or started here) produces the summary. Unless a prior dead end
-		// needed its cut point rechecked, deferred boundaries never await the journal.
-		if (this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow)) {
+		// (live or started here) produces the summary. Deferred boundaries never await the journal.
+		if (!shakeOnly && this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow)) {
 			logger.debug("Mid-run threshold deferred to speculative compaction", {
 				contextTokens,
 				contextWindow,
@@ -4221,7 +4249,7 @@ export class SessionMaintenance {
 			return;
 		}
 
-		if (!persistedDeadEnd && !(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
+		if (!(await this.#host.persistTurnMessagesForMidRunCompaction(context))) return;
 
 		// Promote to a larger-context sibling before compacting, mirroring the
 		// pre-prompt (runPrePromptCompactionIfNeeded) and post-turn threshold
@@ -4239,22 +4267,14 @@ export class SessionMaintenance {
 		}
 
 		const messagesBefore = activeMessages.length;
-		const result = await this.runAutoCompaction("threshold", false, {
+		const result = await this.#runThresholdPass({
 			autoContinue: false,
 			suppressContinuation: true,
 			triggerContextTokens: contextTokens,
 			phase: "mid_turn",
 			detachPostCommit: true,
+			...(shakeOnly && { methodsOverride: ["shake"] }),
 		});
-		if (result.automaticContinuationBlocked) {
-			const deadEndFirstKeptId = model
-				? (prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
-						?.firstKeptEntryId ?? null)
-				: null;
-			this.#midTurnCompactionDeadEnds.set(activeMessages, deadEndFirstKeptId);
-			this.#midTurnDeadEndPendingPrePrompt = deadEndFirstKeptId;
-		}
-
 		if (signal?.aborted) return;
 		this.#replaceActiveMessages(activeMessages);
 		const outcome = result.vetoedByHook
@@ -4898,7 +4918,7 @@ export class SessionMaintenance {
 			// Try promotion first — if a larger model is available, switch instead of compacting
 			const promoted = await this.#tryContextPromotion(assistantMessage);
 			if (!promoted) {
-				return await this.runAutoCompaction("threshold", false, {
+				return await this.#runThresholdPass({
 					autoContinue,
 					triggerContextTokens: postMaintenanceContextTokens,
 					phase: "pre_turn",
@@ -5832,7 +5852,7 @@ export class SessionMaintenance {
 	#compactionDeadEndWarning(remedies: string): string {
 		if (this.#fixedContextExceedsRecoveryBand()) return FIXED_CONTEXT_DEAD_END_WARNING;
 		return (
-			"Compaction freed too little context to make progress — pausing automatic maintenance to avoid a compaction loop. " +
+			"Compaction freed too little context to make progress. " +
 			`The most recent turn alone is too large to reduce further; ${remedies} or switch to a larger-context model.`
 		);
 	}
@@ -6987,6 +7007,8 @@ export class SessionMaintenance {
 			methodIndex?: number;
 			/** A preceding shake already rewrote history before this fallback attempt. */
 			fallbackFromShake?: boolean;
+			/** A smolscan result that would not free enough by itself, committed if no later method succeeds. */
+			heldSmolscan?: CompactionResult;
 			/**
 			 * This call services an explicit model-requested rollover
 			 * (`new_context`): it bypasses the Auto-Compact toggle, and never
@@ -7047,21 +7069,17 @@ export class SessionMaintenance {
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
 		// Whether a method after `index` can still run for this reason on the live model; `skip` excludes one kind.
 		const availability = this.#availability();
+		const usable = (candidate: CompactionMethod) =>
+			isCompactionMethodUsable(
+				candidate,
+				reason,
+				this.#model,
+				compactionSettings,
+				options.excludeMediaMethods === true,
+				availability,
+			);
 		const laterMethodUsable = (index: number, skip?: CompactionMethod) =>
-			methods
-				.slice(index + 1)
-				.some(
-					next =>
-						next !== skip &&
-						isCompactionMethodUsable(
-							next,
-							reason,
-							this.#model,
-							compactionSettings,
-							options.excludeMediaMethods === true,
-							availability,
-						),
-				);
+			methods.slice(index + 1).some(next => next !== skip && usable(next));
 		const generation = this.#host.promptGeneration();
 		const terminalTextAnswer =
 			options.terminalTextAnswer ?? isTerminalTextAssistantAnswer(this.#host.findLastAssistantMessage());
@@ -7071,6 +7089,31 @@ export class SessionMaintenance {
 		// Only a threshold pass at a turn end may hand off on the live session. Typing cancels an idle pass, which
 		// would leave the prompt a cold session, and an incomplete reply already left the transcript behind.
 		const betweenTurns = reason === "threshold" && options.phase !== "mid_turn";
+		const runSmolscan = (laterUsable: boolean, held?: CompactionResult) =>
+			this.#runAutoSmolscan(
+				reason,
+				willRetry,
+				generation,
+				shouldAutoContinue,
+				terminalTextAnswer,
+				suppressContinuation,
+				options.detachPostCommit === true,
+				options.followupQuery,
+				options.pendingContextTokens,
+				options.idleTrigger,
+				options.fallbackFromMethod,
+				laterUsable,
+				held,
+			);
+		/** Commits the held result once the order ran out, unless the branch it belongs to is gone. */
+		const commitHeldSmolscan = async (): Promise<CompactionCheckResult | undefined> => {
+			const held = options.heldSmolscan;
+			if (!held || !this.#host.sessionManager.getModelBranch().some(entry => entry.id === held.firstKeptEntryId)) {
+				return undefined;
+			}
+			const outcome = await runSmolscan(false, held);
+			return outcome === "fallback" || "held" in outcome ? undefined : outcome;
+		};
 		const bridgeSpec = options.bridgeSpeculation;
 		const startIndex = options.methodIndex ?? 0;
 		// Past the last method: a bridge commit that fails leaves the uncompacted history in place.
@@ -7078,17 +7121,7 @@ export class SessionMaintenance {
 		let method: CompactionMethod | undefined = bridgeSpec?.method;
 		for (let index = startIndex; !bridgeSpec && index < methods.length; index++) {
 			const candidate = methods[index];
-			if (
-				!isCompactionMethodUsable(
-					candidate,
-					reason,
-					this.#model,
-					compactionSettings,
-					options.excludeMediaMethods === true,
-					availability,
-				)
-			)
-				continue;
+			if (!usable(candidate)) continue;
 			const liveModel = this.#model;
 			// Re-sending a request that just failed for good only delays the
 			// fallback. Skip it while a later method can still run.
@@ -7138,9 +7171,9 @@ export class SessionMaintenance {
 		}
 
 		if (!method) {
-			return startIndex > 0 && reason === "threshold"
-				? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION
-				: COMPACTION_CHECK_NONE;
+			const committed = await commitHeldSmolscan();
+			if (committed) return committed;
+			return reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 		}
 
 		// A speculative pass may have already produced this compaction's summary
@@ -7179,7 +7212,7 @@ export class SessionMaintenance {
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
 		// A shake/spotlight that falls back has already trimmed history, so the rest of
 		// the chain measures against the trigger figure minus what it freed.
-		const tryNextMethod = (tokensFreed = 0) =>
+		const tryNextMethod = (tokensFreed = 0, heldSmolscan = options.heldSmolscan) =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
 				...(reason === "threshold" &&
@@ -7188,6 +7221,7 @@ export class SessionMaintenance {
 						triggerContextTokens: Math.max(0, options.triggerContextTokens - tokensFreed),
 					}),
 				methodIndex: methodIndex + 1,
+				heldSmolscan,
 				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
 				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
 			});
@@ -7216,21 +7250,10 @@ export class SessionMaintenance {
 
 		// Smolscan uses the @smol model to extract and mark key turns verbatim.
 		if (method === "smolscan" && !armedSpec) {
-			const outcome = await this.#runAutoSmolscan(
-				reason,
-				willRetry,
-				generation,
-				shouldAutoContinue,
-				terminalTextAnswer,
-				suppressContinuation,
-				options.detachPostCommit === true,
-				options.followupQuery,
-				options.pendingContextTokens,
-				options.idleTrigger,
-				options.fallbackFromMethod,
-			);
-			if (outcome !== "fallback") return outcome;
-			return await tryNextMethod();
+			const outcome = await runSmolscan(laterMethodUsable(methodIndex));
+			if (outcome === "fallback") return await tryNextMethod();
+			if ("held" in outcome) return await tryNextMethod(0, outcome.held);
+			return outcome;
 		}
 
 		const emitAuto = this.#autoCompactionEmitter(armedSpec?.method ?? method, options.idleTrigger);
@@ -8155,6 +8178,9 @@ export class SessionMaintenance {
 				if (laterUsable) {
 					return await tryNextMethod();
 				}
+				if (autoCompactionSignal.aborted) return COMPACTION_CHECK_NONE;
+				const committed = await commitHeldSmolscan();
+				if (committed) return committed;
 				return reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			}
 			if (projectedAfter < candidateTokensBefore) {
@@ -8246,7 +8272,12 @@ export class SessionMaintenance {
 				this.#autoCompactionAbortController = undefined;
 			}
 		}
-		return COMPACTION_CHECK_NONE;
+		// Only a failed last method gets here. It may have failed after its commit, or been cancelled while reporting.
+		if (compactionCommitted || autoCompactionSignal.aborted) return COMPACTION_CHECK_NONE;
+		return (
+			(await commitHeldSmolscan()) ??
+			(reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE)
+		);
 	}
 
 	/**
@@ -8529,7 +8560,11 @@ export class SessionMaintenance {
 		pendingContextTokens?: number,
 		idleTrigger?: IdleCompactionTrigger,
 		fallbackFromMethod?: CompactionMethod,
-	): Promise<CompactionCheckResult | "fallback"> {
+		/** Hand back a result that would not free enough instead of committing it, so a later method can try. */
+		laterUsable = false,
+		/** A result handed back earlier in this pass, to commit now. */
+		held?: CompactionResult,
+	): Promise<CompactionCheckResult | "fallback" | { held: CompactionResult }> {
 		const action = "smolscan";
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		this.#autoCompactionAbortController?.abort();
@@ -8539,7 +8574,7 @@ export class SessionMaintenance {
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			const branchEntries = this.#host.sessionManager.getModelBranch();
-			const result = await this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal);
+			const result = held ?? (await this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal));
 			if (signal.aborted) {
 				await emitAuto(
 					{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },
@@ -8561,6 +8596,40 @@ export class SessionMaintenance {
 					detachPostCommit,
 				);
 				return "fallback";
+			}
+			// A summarizer cannot follow a fresh compaction entry, so later methods get the original history.
+			if (laterUsable && reason !== "idle") {
+				const settings = this.#compactionSettings;
+				const projected = this.#projectCompactedContextTokens({
+					summary: result.summary,
+					shortSummary: result.shortSummary,
+					firstKeptEntryId: result.firstKeptEntryId,
+					tokensBefore: result.tokensBefore,
+					details: result.details,
+					preserveData: undefined,
+					method: "smolscan",
+				});
+				const tooLarge = willRetry
+					? projected > this.#contextTokenBudget(settings)
+					: this.#snapcompactLeavesNoHeadroom(
+							projected + this.#archiveTextPendingTokens(pendingContextTokens),
+							settings,
+						);
+				if (tooLarge) {
+					await emitAuto(
+						{
+							type: "auto_compaction_end",
+							action,
+							result: undefined,
+							aborted: false,
+							willRetry: false,
+							skipped: true,
+							errorMessage: "Auto-smolscan could not free enough context; trying the next method.",
+						},
+						detachPostCommit,
+					);
+					return { held: result };
+				}
 			}
 			return await this.#commitAutoCompactionResult({
 				summary: result.summary,
@@ -8811,8 +8880,8 @@ export class SessionMaintenance {
 				},
 				detachPostCommit,
 			);
-			// Overflow still needs recovery even if shake threw.
-			return reason === "overflow" ? { tokensFreed: 0 } : COMPACTION_CHECK_NONE;
+			if (error instanceof CompactionCancelledError || reason === "idle") return COMPACTION_CHECK_NONE;
+			return { tokensFreed: 0 };
 		} finally {
 			if (this.#autoCompactionAbortController === controller) {
 				this.#autoCompactionAbortController = undefined;

@@ -21,24 +21,15 @@ use bstr::ByteSlice;
 
 use crate::bash::EnvView;
 
-const NAME: &[u8] = b"PYTHONUNBUFFERED";
+pub(super) const NAME: &[u8] = b"PYTHONUNBUFFERED";
 
 /// The agent's value; `1` is what a command sets itself.
 const OURS: &[u8] = b"2";
 
-/// The environment to launch `path` with instead of `env`: `env` without the
-/// agent's `PYTHONUNBUFFERED` when `path` is no Python launcher. `None`
-/// launches with `env`.
-pub(super) fn scoped_env(path: &[u8], env: &EnvView) -> Option<EnvView> {
-	if env.get(NAME)? != OURS || launches_python(path) {
-		return None;
-	}
-	let kept = env
-		.iter()
-		.filter(|&(name, _)| name != NAME)
-		.map(|(name, value)| (name.to_owned(), value.to_owned()))
-		.collect();
-	Some(EnvView::new(kept))
+/// Whether `path` launches without `env`'s [`NAME`]: the value is the agent's
+/// and `path` is no Python launcher.
+pub(super) fn withheld(path: &[u8], env: &EnvView) -> bool {
+	env.get(NAME).is_some_and(|value| value == OURS) && !launches_python(path)
 }
 
 /// Whether the program at `path` is a Python launcher: named like one
@@ -121,7 +112,7 @@ fn basename(path: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-	use bstr::{BStr, BString};
+	use bstr::BString;
 
 	use super::*;
 
@@ -171,17 +162,9 @@ mod tests {
 
 	#[test]
 	fn only_the_agents_value_leaves_other_programs() {
-		let env = |value: &str| {
-			EnvView::new(vec![
-				(BString::from("PATH"), BString::from("/bin")),
-				(BString::from(NAME), BString::from(value)),
-			])
-		};
-		let ours = env("2");
-		let stripped = scoped_env(b"/usr/bin/git", &ours).expect("git goes without it");
-		assert_eq!(stripped.get(NAME), None);
-		assert_eq!(stripped.get(b"PATH"), Some(BStr::new("/bin")));
-		assert_eq!(scoped_env(b"/usr/bin/python3", &ours), None, "a launcher keeps it");
-		assert_eq!(scoped_env(b"/usr/bin/git", &env("1")), None, "a command's own value passes");
+		let env = |value: &str| EnvView::new(vec![(BString::from(NAME), BString::from(value))]);
+		assert!(withheld(b"/usr/bin/git", &env("2")));
+		assert!(!withheld(b"/usr/bin/python3", &env("2")), "a launcher keeps it");
+		assert!(!withheld(b"/usr/bin/git", &env("1")), "a command's own value passes");
 	}
 }
