@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A Codex response that streams empty reasoning items without end is now cut and retried instead of filling the session until the connection drops ([#24863](https://github.com/can1357/oh-my-pi/pull/24863) by [@Delije4](https://github.com/Delije4)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
@@ -19,13 +23,6 @@
 - HTTP errors now preserve the correct `type`, `param`, and `code` labels even when some fields are missing ([#24521](https://github.com/can1357/oh-my-pi/pull/24521) by [@eggpeat](https://github.com/eggpeat)).
 - Antigravity CLI follow-up side requests no longer incorrectly hit the 150,000-byte replay limit after an earlier side chat is deleted ([#24455](https://github.com/can1357/oh-my-pi/pull/24455) by [@eggpeat](https://github.com/eggpeat)).
 - When Bun’s `fetch` loses a connection before receiving a response, the error now reports the elapsed time and request body size instead of showing only `ECONNRESET` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
-- Codex now retries gateway stream interruptions that occur before any output is delivered, rather than ending the turn immediately ([#24654](https://github.com/can1357/oh-my-pi/pull/24654) by [@nakayama-shizuno](https://github.com/nakayama-shizuno)).
-- Large streamed tool calls, such as `write` and `edit`, stay responsive with the Google Interactions provider ([#24639](https://github.com/can1357/oh-my-pi/pull/24639) by [@eggpeat](https://github.com/eggpeat)).
-- Antigravity CLI requests no longer hit the setup timeout while the managed download is still progressing. The timeout still applies to starting and initializing the CLI ([#24637](https://github.com/can1357/oh-my-pi/pull/24637) by [@eggpeat](https://github.com/eggpeat)).
-- HTTP errors now keep the correct `type`, `param`, and `code` labels even when some fields are missing ([#24521](https://github.com/can1357/oh-my-pi/pull/24521) by [@eggpeat](https://github.com/eggpeat)).
-- Fixed Antigravity CLI follow-up side requests incorrectly hitting the 150,000-byte replay limit after an earlier side chat was deleted ([#24455](https://github.com/can1357/oh-my-pi/pull/24455) by [@eggpeat](https://github.com/eggpeat)).
-- Requests on Bun's `fetch` (OpenAI, Codex, xAI, Gemini, Anthropic-compatible and others) that lose the connection before any response now say how long the request ran and how large its body was, instead of a bare `ECONNRESET` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz))
-- A Codex response that streams empty reasoning items without end is now cut and retried instead of filling the session until the connection drops ([#24863](https://github.com/can1357/oh-my-pi/pull/24863) by [@Delije4](https://github.com/Delije4)).
 
 ## [19.8.15] - 2026-12-27
 
