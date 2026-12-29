@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { parsePromptDiff } from "@oh-my-pi/pi-coding-agent/commit/conventional/diff";
+import { parseReviewDiffSnapshot } from "@oh-my-pi/pi-coding-agent/extensibility/custom-commands/bundled/review/diff";
+import { parsePrUnifiedDiff } from "@oh-my-pi/pi-coding-agent/tools/gh-pr-diff";
 import { decodeGitDiffPath, splitPatchSections } from "@oh-my-pi/pi-coding-agent/utils/git-diff-paths";
 
 describe("decodeGitDiffPath", () => {
@@ -8,8 +11,12 @@ describe("decodeGitDiffPath", () => {
 	});
 });
 
-test("splitPatchSections starts a section only at a line feed", () => {
+test("a diff header inside a changed line does not start another file", () => {
 	const section = (line: string) => `diff --git a/log b/log\n--- a/log\n+++ b/log\n@@ -0,0 +1 @@\n+${line}\n`;
 	const sections = [section("100%\rdiff --git a/x b/x"), section("a\u2028diff --git a/x b/x")];
-	expect(splitPatchSections(sections.join(""))).toEqual(sections);
+	const patch = sections.join("");
+	expect(splitPatchSections(patch)).toEqual(sections);
+	expect(parsePrUnifiedDiff(patch).files).toHaveLength(2);
+	expect(parseReviewDiffSnapshot(patch).files).toHaveLength(2);
+	expect(parsePromptDiff(patch)).toHaveLength(2);
 });
