@@ -45,6 +45,28 @@ function cellValue(cell: Bun.XML.Node, shared: string[]): string {
 	}
 }
 
+const CELL_REFERENCE = /^\$?([A-Z]{1,3})\$?\d+$/i;
+
+/** Characters of blank cells a table may hold before a mostly blank sheet is listed by column name instead. */
+const MAX_BLANK_PADDING = 16_384;
+
+/** 1-based column of an A1-style cell reference; 0 when the optional reference is missing or malformed. */
+function cellColumn(reference: string | undefined): number {
+	const letters = reference && CELL_REFERENCE.exec(reference)?.[1];
+	if (!letters) return 0;
+	let column = 0;
+	for (const letter of letters.toUpperCase()) column = column * 26 + letter.charCodeAt(0) - 64;
+	return column;
+}
+
+function columnName(column: number): string {
+	let name = "";
+	for (let rest = column; rest > 0; rest = Math.floor((rest - 1) / 26)) {
+		name = String.fromCharCode(65 + ((rest - 1) % 26)) + name;
+	}
+	return name;
+}
+
 export class XlsxConverter implements Converter {
 	name = "xlsx";
 
@@ -68,23 +90,57 @@ export class XlsxConverter implements Converter {
 			const worksheet = await readXmlPart(zip, sheetPath, "worksheet", NAMESPACES);
 			const rows = childElements(firstChild(worksheet, "sheetData"), "row");
 
-			const tableRows: string[][] = [];
-			let maxCols = 0;
+			// Files leave out blank cells, so a cell's reference gives its column, not its place in the row.
+			// Only columns holding a value are printed: a stray cell in column XFD must not pad every row to 16,384.
+			const tableRows: Map<number, string>[] = [];
+			const usedColumns = new Set<number>();
+			let valueCount = 0;
+			let valueChars = 0;
 			for (const row of rows) {
-				const values: string[] = [];
-				for (const cell of childElements(row, "c")) {
-					values.push(cellValue(cell, shared));
+				const cells = Array.from(childElements(row, "c"), cell => ({
+					cell,
+					column: cellColumn(cell.attributes.r),
+				}));
+				const referenced = new Set(cells.map(({ column }) => column));
+				const values = new Map<number, string>();
+				let lastColumn = 0;
+				for (const { cell, column: ownColumn } of cells) {
+					let column = ownColumn;
+					// No usable reference, or a repeated one: take the next column no other cell claims.
+					if (!column || values.has(column)) {
+						column = lastColumn + 1;
+						while (referenced.has(column)) column++;
+					}
+					lastColumn = Math.max(lastColumn, column);
+					const value = cellValue(cell, shared);
+					values.set(column, value);
+					if (!value) continue;
+					usedColumns.add(column);
+					valueCount++;
+					valueChars += value.length + 3;
 				}
-				maxCols = Math.max(maxCols, values.length);
 				tableRows.push(values);
 			}
 			if (tableRows.length === 0) continue;
 
+			const columns = [...usedColumns].sort((a, b) => a - b);
 			const lines: string[] = [];
+			const paddingChars = (tableRows.length * columns.length - valueCount) * 3;
+			if (paddingChars > MAX_BLANK_PADDING && paddingChars > valueChars) {
+				lines.push("(mostly blank sheet: one line per row, each value quoted after its column)");
+				for (const row of tableRows) {
+					const labeled: string[] = [];
+					for (const [column, value] of row) {
+						if (value) labeled.push(`${columnName(column)}: ${JSON.stringify(value)}`);
+					}
+					lines.push(labeled.join(" | "));
+				}
+				sections.push(`## ${sheet.attributes.name}`, lines.join("\n"));
+				continue;
+			}
 			for (const row of tableRows) {
-				while (row.length < maxCols) row.push("");
-				lines.push(`| ${row.join(" | ")} |`);
-				if (lines.length === 1) lines.push(`| ${row.map(() => "---").join(" | ")} |`);
+				lines.push(`| ${columns.map(column => row.get(column) ?? "").join(" | ")} |`);
+				if (lines.length === 1) lines.push(`| ${columns.map(() => "---").join(" | ")} |`);
 			}
 			sections.push(`## ${sheet.attributes.name}`, lines.join("\n"));
 		}
