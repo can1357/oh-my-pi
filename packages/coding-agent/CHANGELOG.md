@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `/git` no longer hangs on large files with many thousands of changed lines. Past 5,120 added plus removed lines, files with moved or repeated blocks can show noticeably more changed lines, and distant edits in them can end up in one hunk; you can still stage selected lines ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
+- `/git` no longer hangs on large files with many thousands of changed lines. Past 5,120 added plus removed lines, files with moved or repeated blocks can show more changed lines ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.16] - 2026-12-29
 

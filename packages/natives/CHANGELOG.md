@@ -4,7 +4,7 @@
 
 ### Changed
 
-- `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines, where hunks can differ from jsdiff's: files with moved or repeated blocks can show noticeably more changed lines and join distant edits in one hunk ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
+- `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines; files with moved or repeated blocks can show more changed lines there ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.16] - 2026-12-29
 
