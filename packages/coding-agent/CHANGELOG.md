@@ -8,6 +8,10 @@
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 - Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
 
+### Fixed
+
+- Opening and closing a subagent view in Tern no longer duplicates `/btw` and aside cards in the main chat transcript ([#24904](https://github.com/can1357/oh-my-pi/pull/24904) by [@jackjinke](https://github.com/jackjinke)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
