@@ -35,6 +35,11 @@ export type IdleCompactionGateInput = {
 			compactionTriggerTokens?: number;
 			promptCacheStatus?: PromptCacheStatus;
 			lastAssistantTimestamp?: number;
+			/**
+			 * Whether `shake`/`spotlight` would free enough of the context to be worth the lost history. Planning a
+			 * trim reads the whole branch, so this is asked last, once every cheaper condition holds.
+			 */
+			trimPaysOff?: (contextTokens: number) => boolean;
 	  }
 );
 
@@ -47,7 +52,8 @@ export type IdleCompactionGateSkipReason =
 	| "no-eligible-methods"
 	| "not-user-turn"
 	| "cache-warm"
-	| "below-timeout";
+	| "below-timeout"
+	| "low-savings";
 
 type ColdReason = "expired" | "refresh-missed" | "idle-timeout" | "model-switch";
 
@@ -129,10 +135,14 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 	} else {
 		return { shouldRun: false, reason: "below-timeout" };
 	}
+	let methods = plan.coldResumeMethods;
+	const untrimmed = methods.filter(method => method !== "shake" && method !== "spotlight");
+	if (untrimmed.length < methods.length && input.trimPaysOff?.(contextTokens) === false) methods = untrimmed;
+	if (methods.length === 0) return { shouldRun: false, reason: "low-savings" };
 	return {
 		shouldRun: true,
 		mode: input.mode,
-		methods: plan.coldResumeMethods,
+		methods,
 		coldReason,
 		contextTokens,
 		thresholdTokens: runAtTokens,

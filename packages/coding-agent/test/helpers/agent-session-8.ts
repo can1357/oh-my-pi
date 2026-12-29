@@ -42,6 +42,26 @@ export function userMessage(content: UserMessage["content"]): UserMessage {
 	return { role: "user", content, timestamp: Date.now() };
 }
 
+/** Appends a finished turn that is nearly all tool output, so an idle shake with a small target has plenty to free. */
+export function appendTrimmableTurn(manager: SessionManager, timestamp = Date.now()): void {
+	manager.appendMessage({ ...userMessage("list the logs"), timestamp });
+	manager.appendMessage(
+		assistantMessage([{ type: "toolCall", id: "trimmable", name: "bash", arguments: { command: "list" } }], {
+			timestamp,
+			stopReason: "toolUse",
+		}),
+	);
+	manager.appendMessage({
+		role: "toolResult",
+		toolCallId: "trimmable",
+		toolName: "bash",
+		content: [{ type: "text", text: "old noisy log line ".repeat(1_000) }],
+		isError: false,
+		timestamp,
+	});
+	manager.appendMessage(assistantMessage("listed", { timestamp }));
+}
+
 /** A mock turn that calls one tool. */
 export function toolCallResponse(name: string, args: Record<string, unknown> = {}, id?: string): MockResponse {
 	const call: ToolCall = { type: "toolCall", id: id ?? `${name}-call`, name, arguments: args };

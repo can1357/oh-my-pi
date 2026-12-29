@@ -1374,12 +1374,7 @@ export class SessionMaintenance {
 			return this.#commitShake(delta, savings, result, opts, assertCurrent);
 		}
 
-		const wire = this.#thinkingWire();
-		const config = this.#withPlanProtection<ShakeConfig>({
-			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
-			keepBoundaryId: this.#readBoundaryId(branchEntries),
-			thinkingSavings: message => this.#thinkingSavings(message, wire),
-		});
+		const config = this.#shakePlanConfig(opts.config ?? AGGRESSIVE_SHAKE_CONFIG, branchEntries);
 
 		// Pre-check candidate eligibility before paying for Spotlight ranking or artifact allocation.
 		const probePlan = planProgressiveShake(branchEntries, this.#tokenizer, config, {
@@ -1540,6 +1535,53 @@ export class SessionMaintenance {
 	/** The {@link probeSpotlightAccess} request in flight, if any; settles once the account's access is known. */
 	get spotlightAccessProbe(): Promise<void> | undefined {
 		return this.#spotlightProbe;
+	}
+
+	/** `config` with what every shake plan of this session's `entries` adds: plan protection, the kept boundary, thinking costs. */
+	#shakePlanConfig(config: ShakeConfig, entries: readonly SessionEntry[]): ShakeConfig {
+		const wire = this.#thinkingWire();
+		return this.#withPlanProtection<ShakeConfig>({
+			...config,
+			keepBoundaryId: this.#readBoundaryId(entries),
+			thinkingSavings: message => this.#thinkingSavings(message, wire),
+		});
+	}
+
+	/** Config of an idle `shake`/`spotlight` pass over `contextTokens`: nothing forces one, so it must free a real share. */
+	#idleShakeConfig(contextTokens: number): ShakeConfig {
+		return {
+			...AGGRESSIVE_SHAKE_CONFIG,
+			targetTokens: this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
+			minSavings: Math.ceil(contextTokens * IDLE_SHAKE_MIN_SAVINGS_RATIO),
+		};
+	}
+
+	/** Whether an idle `shake`/`spotlight` pass over `contextTokens` would free enough to run. Plans once per branch state. */
+	#idleTrimPaysOff(contextTokens: number): boolean {
+		const { minSavings, ...config } = this.#idleShakeConfig(contextTokens);
+		const manager = this.#host.sessionManager;
+		const sessionId = manager.getSessionId();
+		const leafId = manager.getLeafId();
+		const revision = manager.bodyRevision;
+		const model = this.#model;
+		let trim = this.#idleTrim;
+		if (
+			trim?.sessionId !== sessionId ||
+			trim.leafId !== leafId ||
+			trim.revision !== revision ||
+			trim.model !== model ||
+			trim.targetTokens !== config.targetTokens
+		) {
+			const entries = manager.getModelBranch();
+			const { tokensFreed } = planProgressiveShake(
+				entries,
+				this.#tokenizer,
+				this.#shakePlanConfig({ ...config, minSavings: 0 }, entries),
+			);
+			trim = { sessionId, leafId, revision, model, targetTokens: config.targetTokens, tokensFreed };
+			this.#idleTrim = trim;
+		}
+		return trim.tokensFreed > 0 && trim.tokensFreed >= minSavings;
 	}
 
 	/** Provider replay state for {@link #thinkingSavings}, read once per shake pass. */
@@ -3764,6 +3806,15 @@ export class SessionMaintenance {
 	#modelBeforeSwitch?: { sessionId: string; model: Model };
 	/** User explicitly cancelled the pending cold-resume/model-switch compaction for this branch state. */
 	#coldCompactionSuppressed?: { sessionId: string; leafId: string | null };
+	/** What an idle trim would free from one branch state; planning is too slow to repeat on every composer refresh. */
+	#idleTrim?: {
+		sessionId: string;
+		leafId: string | null;
+		revision: number;
+		model: Model | undefined;
+		targetTokens: number | undefined;
+		tokensFreed: number;
+	};
 
 	noteModelSwitch(previous: Model): void {
 		const sessionId = this.#host.sessionManager.getSessionId();
@@ -3915,6 +3966,7 @@ export class SessionMaintenance {
 				: {}),
 			promptCacheStatus: this.#host.getPromptCacheStatus(),
 			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+			trimPaysOff: tokens => this.#idleTrimPaysOff(tokens),
 		});
 	}
 
@@ -8715,22 +8767,17 @@ export class SessionMaintenance {
 		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
-			const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 			const tokensBefore =
 				typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
 					? Math.max(0, Math.round(triggerContextTokens))
 					: Math.max(0, Math.round(this.#projectCurrentBranchContextTokens()));
-			// Nothing forces an idle pass, so it must free a real share of the context. The other reasons
-			// need whatever they can get.
+			const idleConfig = this.#idleShakeConfig(tokensBefore);
+			// A forced pass needs whatever it can get.
 			const shakeConfig: ShakeConfig =
 				reason === "idle"
-					? {
-							...AGGRESSIVE_SHAKE_CONFIG,
-							targetTokens,
-							minSavings: Math.ceil(tokensBefore * IDLE_SHAKE_MIN_SAVINGS_RATIO),
-						}
+					? idleConfig
 					: action === "spotlight"
-						? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
+						? { ...idleConfig, minSavings: 0 }
 						: DEFAULT_SHAKE_CONFIG;
 			const result = await this.#host.shake("elide", {
 				config: shakeConfig,
