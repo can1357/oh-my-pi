@@ -14,6 +14,10 @@ import {
 } from "@oh-my-pi/pi-coding-agent/capability";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { parseModelPattern } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
+import {
+	SERVICE_TIER_INHERIT_SETTING_VALUES,
+	type ServiceTierInheritSettingValue,
+} from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -387,6 +391,86 @@ describe("structured subagent policy", () => {
 			const reloaded = await resolveEffectiveSubagentPolicy(request({ session: liveSession }));
 			expect(reloaded.serviceTierOverride).toBe(tier);
 		}
+	});
+});
+
+describe("structured subagent serviceTier", () => {
+	it("prefers explicit serviceTier over agent.serviceTier and task.agentServiceTierOverrides", async () => {
+		mockDiscovery({ ...AGENT, serviceTier: "flex" });
+		const policy = await resolveEffectiveSubagentPolicy(
+			request({
+				serviceTier: "priority",
+				session: session({ config: { "task.agentServiceTierOverrides": { worker: "ultrafast" } } }),
+			}),
+		);
+		expect(policy.serviceTierOverride).toBe("priority");
+	});
+
+	it("prefers explicit serviceTier over a user-tagged session agent's serviceTier", async () => {
+		mockDiscovery(AGENT);
+		const taggedAgent: AgentDefinition = { ...AGENT, serviceTier: "flex" };
+		const policy = await resolveEffectiveSubagentPolicy(
+			request({
+				serviceTier: "ultrafast",
+				session: session({ sessionAgents: [taggedAgent] }),
+			}),
+		);
+		expect(policy.serviceTierOverride).toBe("ultrafast");
+	});
+
+	it("falls back to agent.serviceTier, then task.agentServiceTierOverrides, then undefined (tier.subagent)", async () => {
+		mockDiscovery({ ...AGENT, serviceTier: "ultrafast" });
+		const configured = session({ config: { "task.agentServiceTierOverrides": { worker: "priority" } } });
+		expect((await resolveEffectiveSubagentPolicy(request({ session: configured }))).serviceTierOverride).toBe(
+			"ultrafast",
+		);
+
+		mockDiscovery(AGENT);
+		expect((await resolveEffectiveSubagentPolicy(request({ session: configured }))).serviceTierOverride).toBe(
+			"priority",
+		);
+		expect((await resolveEffectiveSubagentPolicy(request())).serviceTierOverride).toBeUndefined();
+	});
+
+	it.each(["turbo", "", "Priority"])("rejects invalid serviceTier %j at preflight", async serviceTier => {
+		mockDiscovery();
+		const error = await resolveEffectiveSubagentPolicy(
+			request({ serviceTier: serviceTier as unknown as ServiceTierInheritSettingValue }),
+		).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect(error).toBeInstanceOf(StructuredSubagentError);
+		expect((error as StructuredSubagentError).kind).toBe("preflight");
+		for (const valid of SERVICE_TIER_INHERIT_SETTING_VALUES) {
+			expect((error as Error).message).toContain(valid);
+		}
+	});
+
+	it("rejects non-string serviceTier values at preflight", async () => {
+		mockDiscovery();
+		for (const value of [42, true, ["priority"], { tier: "priority" }]) {
+			const error = await resolveEffectiveSubagentPolicy(
+				request({ serviceTier: value as unknown as ServiceTierInheritSettingValue }),
+			).then(
+				() => undefined,
+				(caught: unknown) => caught,
+			);
+			expect(error).toBeInstanceOf(StructuredSubagentError);
+			expect((error as StructuredSubagentError).kind).toBe("preflight");
+			expect((error as Error).message).toContain(SERVICE_TIER_INHERIT_SETTING_VALUES.join(", "));
+		}
+	});
+
+	it("passes an explicit serviceTier through runStructuredSubagent to the executor", async () => {
+		mockDiscovery({ ...AGENT, serviceTier: "none" });
+		const dispatched = captureDispatch();
+		await settle({
+			serviceTier: "ultrafast",
+			session: session({ config: { "task.agentServiceTierOverrides": { worker: "flex" } } }),
+		});
+		expect(dispatched).toHaveLength(1);
+		expect(dispatched[0]?.serviceTierOverride).toBe("ultrafast");
 	});
 });
 

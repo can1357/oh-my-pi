@@ -39,6 +39,9 @@ export interface SubagentEventPayload {
 const outputSchemaInputSchema = type("object | boolean | string | null");
 // Coarse per-spawn thinking effort; must stay in sync with TASK_EFFORTS in ../thinking.
 const effortRule = '"lo" | "med" | "hi"' as const;
+// Must stay in sync with SERVICE_TIER_INHERIT_SETTING_VALUES in ../config/service-tier.
+const serviceTierRule =
+	'"inherit" | "none" | "auto" | "default" | "flex" | "scale" | "priority" | "ultrafast"' as const;
 
 /**
  * Keep a batch item's `model` key through undeclared-key deletion: argument
@@ -65,6 +68,7 @@ export const taskItemSchema = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"serviceTier?": serviceTierRule,
 	"wake?": '"each" | "all"',
 	"+": "delete",
 });
@@ -76,6 +80,7 @@ const taskItemSchemaIsolated = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"serviceTier?": serviceTierRule,
 	"isolated?": "boolean",
 	"wake?": '"each" | "all"',
 	"+": "delete",
@@ -89,6 +94,7 @@ export const taskSchema = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"serviceTier?": serviceTierRule,
 	"isolated?": "boolean",
 	"+": "delete",
 });
@@ -100,6 +106,7 @@ const taskSchemaNoIsolation = type({
 	"outputSchema?": outputSchemaInputSchema,
 	"schemaMode?": '"permissive" | "strict"',
 	"tools?": "string[]",
+	"serviceTier?": serviceTierRule,
 	"+": "delete",
 });
 function guardBatchAgent(schema: BaseType): BaseType {
@@ -165,6 +172,7 @@ function createTaskSchema(options: {
 		? { "outputSchema?": outputSchemaInputSchema, "schemaMode?": '"permissive" | "strict"' }
 		: {};
 	const toolsField = options.evalToolsEnabled ? { "tools?": "string[]" } : {};
+	const serviceTierField = { "serviceTier?": serviceTierRule };
 	// `model` is declared only when the caller may send it: a per-call selector
 	// while `task.perCallModel` allows task calls. An
 	// undeclared `model` still reaches preflight (root keys survive lenient
@@ -180,6 +188,7 @@ function createTaskSchema(options: {
 				...effortField,
 				...schemaFields,
 				...toolsField,
+				...serviceTierField,
 				...gatedFields,
 				"isolated?": "boolean",
 				"wake?": '"each" | "all"',
@@ -202,6 +211,7 @@ function createTaskSchema(options: {
 			...effortField,
 			...schemaFields,
 			...toolsField,
+			...serviceTierField,
 			...gatedFields,
 			"wake?": '"each" | "all"',
 			"+": "delete",
@@ -224,6 +234,7 @@ function createTaskSchema(options: {
 			...effortField,
 			...schemaFields,
 			...toolsField,
+			...serviceTierField,
 			...gatedFields,
 			"isolated?": "boolean",
 			"+": "delete",
@@ -237,6 +248,7 @@ function createTaskSchema(options: {
 		...effortField,
 		...schemaFields,
 		...toolsField,
+		...serviceTierField,
 		...gatedFields,
 		"+": "delete",
 	});

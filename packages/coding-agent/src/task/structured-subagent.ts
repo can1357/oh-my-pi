@@ -23,7 +23,12 @@ import {
 	type CompactionThresholdPair,
 	validateAgentCompactionThresholdOverrides,
 } from "../config/compaction-threshold";
-import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
+import {
+	isServiceTierInheritSettingValue,
+	SERVICE_TIER_INHERIT_SETTING_VALUES,
+	type ServiceTierInheritSettingValue,
+	validateAgentServiceTierOverrides,
+} from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
@@ -150,6 +155,11 @@ export interface StructuredSubagentRequest {
 	 * operator-approved models.
 	 */
 	perCallModel?: string;
+	/**
+	 * Per-spawn service tier override (`"inherit"`, `"none"`, `"priority"`, …).
+	 * Outranks the agent's tagged `serviceTier` and `task.agentServiceTierOverrides`.
+	 */
+	serviceTier?: ServiceTierInheritSettingValue;
 
 	/** Presence, rather than truthiness, makes this the highest-priority schema. */
 	outputSchema?: unknown;
@@ -215,7 +225,7 @@ export interface EffectiveSubagentPolicy {
 	modelRole?: string;
 	/** Extension routing note explaining a `before_subagent_spawn` model replacement. */
 	modelRoute?: string;
-	/** The agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
+	/** Per-spawn `serviceTier`, else the agent's tagged tier, else its exact-name `task.agentServiceTierOverrides` entry; applied after model resolution. */
 	serviceTierOverride?: ServiceTierInheritSettingValue;
 	/** Exact-name entry normalized to both child compaction threshold fields. */
 	compactionThresholdOverride?: CompactionThresholdPair;
@@ -502,6 +512,14 @@ function discoverAgentsShared(cwd: string, extensionRoots?: EffectiveExtensionRo
 export async function resolveEffectiveSubagentPolicy(
 	request: StructuredSubagentRequest,
 ): Promise<EffectiveSubagentPolicy> {
+	if (request.serviceTier !== undefined && !isServiceTierInheritSettingValue(request.serviceTier)) {
+		const received =
+			typeof request.serviceTier === "string" ? JSON.stringify(request.serviceTier) : String(request.serviceTier);
+		throw new StructuredSubagentError(
+			"preflight",
+			`Invalid \`serviceTier\` value ${received}. Expected one of: ${SERVICE_TIER_INHERIT_SETTING_VALUES.join(", ")}.`,
+		);
+	}
 	// A per-call model is approved against the operator settings behind any overlay, so reload those too.
 	await request.session.settings.reloadFromDisk({
 		includeParents: request.perCallModel !== undefined,
@@ -556,6 +574,7 @@ export async function resolveEffectiveSubagentPolicy(
 		cfgTaskAgentServiceTierOverrides.get(request.session.settings),
 	);
 	const serviceTierOverride =
+		request.serviceTier ??
 		agent.serviceTier ??
 		(Object.hasOwn(agentServiceTierOverrides, agentName) ? agentServiceTierOverrides[agentName] : undefined);
 	const compactionThresholdOverrides = validateAgentCompactionThresholdOverrides(

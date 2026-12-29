@@ -3,6 +3,11 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { AsyncJob, AsyncJobManagerApi } from "../async";
+import {
+	isServiceTierInheritSettingValue,
+	SERVICE_TIER_INHERIT_SETTING_VALUES,
+	type ServiceTierInheritSettingValue,
+} from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
@@ -123,6 +128,7 @@ const agentArgsSchema = type({
 	"apply?": "boolean",
 	"merge?": "boolean",
 	"tools?": "string[]",
+	"serviceTier?": "unknown",
 	"+": "delete",
 });
 
@@ -130,6 +136,7 @@ interface EvalAgentArgs {
 	prompt: string;
 	agent?: string;
 	model?: string;
+	serviceTier?: ServiceTierInheritSettingValue;
 	label?: string;
 	schema?: unknown;
 	schemaMode?: StructuredSubagentSchemaMode;
@@ -184,7 +191,14 @@ function parseAgentArgs(args: unknown, settings: Settings): EvalAgentArgs {
 	const model = normalizeModelSelector(result.model);
 	const selectorProblem = invalidModelSelectorReason(model, "agent()", { settings, invocationKind: "eval" });
 	if (selectorProblem) throw new ToolError(selectorProblem);
-	return { ...result, model };
+	const serviceTier = result.serviceTier;
+	if (serviceTier !== undefined && !isServiceTierInheritSettingValue(serviceTier)) {
+		const received = typeof serviceTier === "string" ? JSON.stringify(serviceTier) : String(serviceTier);
+		throw new ToolError(
+			`Invalid \`serviceTier\` value ${received} for agent(). Expected one of: ${SERVICE_TIER_INHERIT_SETTING_VALUES.join(", ")}.`,
+		);
+	}
+	return { ...result, model, serviceTier };
 }
 
 function trimToUndefined(value: string | undefined): string | undefined {
@@ -287,6 +301,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 			assignment: parsed.prompt,
 			...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 			...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
+			...(parsed.serviceTier !== undefined ? { serviceTier: parsed.serviceTier } : {}),
 			...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
 			...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 			...(isolation ? { isolation } : {}),
@@ -311,6 +326,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 						assignment: parsed.prompt,
 						...(parsed.agent !== undefined ? { agent: parsed.agent } : {}),
 						...(parsed.model !== undefined ? { perCallModel: parsed.model } : {}),
+						...(parsed.serviceTier !== undefined ? { serviceTier: parsed.serviceTier } : {}),
 						...(Object.hasOwn(parsed, "schema") ? { outputSchema: parsed.schema } : {}),
 						...(parsed.schemaMode !== undefined ? { schemaMode: parsed.schemaMode } : {}),
 						identity: { id, label: parsed.label },

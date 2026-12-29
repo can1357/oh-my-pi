@@ -392,4 +392,24 @@ describe("python prelude", () => {
 		]);
 		expect(requests.every(request => request.name === "__workpool__")).toBe(true);
 	});
+
+	it("serializes service_tier as serviceTier for agent and workpool and omits None", async () => {
+		const { output, requests } = await withBridge(
+			[
+				'_ = agent("go", service_tier="ultrafast")',
+				'_ = agent("plain")',
+				'_ = workpool("scout", service_tier="priority")',
+				'_ = workpool("scout")',
+			].join("\n"),
+			request =>
+				request.name === "__agent__" ? { id: "a-1", agent: "task" } : { name: "p", agent: "scout", limit: 1 },
+		);
+		expect(output).toBe("");
+		expect(requests.map(request => [request.name, request.args])).toEqual([
+			["__agent__", { prompt: "go", serviceTier: "ultrafast" }],
+			["__agent__", { prompt: "plain" }],
+			["__workpool__", { op: "create", agent: "scout", serviceTier: "priority" }],
+			["__workpool__", { op: "create", agent: "scout" }],
+		]);
+	});
 });

@@ -1,5 +1,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type { Usage } from "@oh-my-pi/pi-ai";
+import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { AgentProgress as WireAgentProgress } from "@oh-my-pi/pi-wire";
 import type { HandedOffJob } from "../session/agent-session-types";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -82,6 +83,8 @@ export interface TaskItem {
 	agent?: string;
 	/** One exact per-call model, gated by `task.perCallModel`. */
 	model?: string;
+	/** Per-spawn service tier override; outranks the agent's tagged tier and `task.agentServiceTierOverrides`. */
+	serviceTier?: ServiceTierInheritSettingValue;
 	/** Inline instructions; exactly one of task or steps is required. */
 	task?: string;
 	/** Ordered stages sent instead of `task` (`task.steps`), each once the child delivered the previous (several share a prompt past four). */
@@ -115,6 +118,8 @@ export interface TaskParams {
 	agent?: string;
 	/** See {@link TaskItem.model}. */
 	model?: string;
+	/** See {@link TaskItem.serviceTier}. */
+	serviceTier?: ServiceTierInheritSettingValue;
 	/** The work (flat form). */
 	task?: string;
 	/** Ordered stages (flat form); see {@link TaskItem.steps}. */

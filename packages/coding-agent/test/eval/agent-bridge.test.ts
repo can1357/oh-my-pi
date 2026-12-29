@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import { SERVICE_TIER_INHERIT_SETTING_VALUES } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runEvalAgent } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { runEvalBudget } from "@oh-my-pi/pi-coding-agent/eval/budget-bridge";
 import { runEvalWait } from "@oh-my-pi/pi-coding-agent/eval/handle-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -113,6 +115,53 @@ describe("runEvalAgent turn budget", () => {
 		if (error) expect(snapshot).toMatchObject({ status: "failed", error: expect.stringContaining(error) });
 		else expect(snapshot?.status).toBe("completed");
 		expect(sessionManager.getTurnBudget()).toEqual({ total: 100_000, spent, hard: true });
+	});
+
+	it("resolves an explicit serviceTier above agent settings and passes it to worker execution", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const session = createBudgetSession(sessionManager);
+		vi.spyOn(taskDiscovery, "discoverAgents").mockResolvedValue({
+			agents: [
+				{
+					name: "task",
+					description: "Task agent",
+					systemPrompt: "Handle task",
+					source: "bundled",
+					serviceTier: "flex",
+				},
+			],
+			projectAgentsDir: null,
+		});
+		const tiers: Array<unknown> = [];
+		vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => {
+			tiers.push(options.serviceTierOverride);
+			return createResult(1);
+		});
+
+		const explicit = await runEvalAgent({ prompt: "do work", agent: "task", serviceTier: "ultrafast" }, { session });
+		const [explicitSnap] = (await runEvalWait({ items: [{ kind: "agent", id: explicit.id }] }, { session })).items;
+		expect(explicitSnap?.status).toBe("completed");
+
+		const omitted = await runEvalAgent({ prompt: "do work", agent: "task" }, { session });
+		const [omittedSnap] = (await runEvalWait({ items: [{ kind: "agent", id: omitted.id }] }, { session })).items;
+		expect(omittedSnap?.status).toBe("completed");
+
+		expect(tiers).toEqual(["ultrafast", "flex"]);
+	});
+
+	it.each(["turbo", "", 123, { tier: "priority" }])("rejects invalid serviceTier %j before spawning", async value => {
+		const session = createBudgetSession(SessionManager.inMemory());
+		const discover = vi.spyOn(taskDiscovery, "discoverAgents");
+		const run = vi.spyOn(taskExecutor, "runSubprocess");
+
+		await expect(runEvalAgent({ prompt: "do work", serviceTier: value }, { session })).rejects.toBeInstanceOf(
+			ToolError,
+		);
+		await expect(runEvalAgent({ prompt: "do work", serviceTier: value }, { session })).rejects.toThrow(
+			SERVICE_TIER_INHERIT_SETTING_VALUES.join(", "),
+		);
+		expect(discover).not.toHaveBeenCalled();
+		expect(run).not.toHaveBeenCalled();
 	});
 
 	it("blocks agent() once the Goal Mode budget budget() reports as hard is exhausted", async () => {

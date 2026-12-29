@@ -1,4 +1,9 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
+import {
+	isServiceTierInheritSettingValue,
+	SERVICE_TIER_INHERIT_SETTING_VALUES,
+	type ServiceTierInheritSettingValue,
+} from "../config/service-tier";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
 import {
@@ -56,6 +61,18 @@ function optionalTools(args: Record<string, unknown>): string[] | undefined {
 	return args.tools;
 }
 
+function optionalServiceTier(args: Record<string, unknown>): ServiceTierInheritSettingValue | undefined {
+	const value = args.serviceTier;
+	if (value === undefined) return undefined;
+	if (!isServiceTierInheritSettingValue(value)) {
+		const received = typeof value === "string" ? JSON.stringify(value) : String(value);
+		throw new ToolError(
+			`Invalid \`serviceTier\` value ${received} for workpool(). Expected one of: ${SERVICE_TIER_INHERIT_SETTING_VALUES.join(", ")}.`,
+		);
+	}
+	return value;
+}
+
 function optionalBoolean(args: Record<string, unknown>, key: string): boolean | undefined {
 	const value = args[key];
 	if (value === undefined) return undefined;
@@ -82,6 +99,7 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 		const context = optionalString(record, "context");
 		const tools = optionalTools(record);
 		const freshAgents = optionalBoolean(record, "freshAgents");
+		const serviceTier = optionalServiceTier(record);
 		const model = normalizeModelSelector(record.model);
 		const modelProblem = invalidModelSelectorReason(model, "workpool()", {
 			settings: options.session.settings,
@@ -99,6 +117,7 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 			assignment: `Create workpool ${requestedName ?? agent ?? "worker"}`,
 			...(agent ? { agent } : {}),
 			...(perCallModel !== undefined ? { perCallModel } : {}),
+			...(serviceTier !== undefined ? { serviceTier } : {}),
 		});
 		const customTools = tools?.length
 			? createEvalCustomTools(options.session, await describeEvalTools(options.session, tools, options.signal))
@@ -117,6 +136,7 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 			name,
 			policy,
 			...(perCallModel !== undefined ? { model: perCallModel } : {}),
+			...(serviceTier !== undefined ? { serviceTier } : {}),
 			...(context ? { context } : {}),
 			...(freshAgents !== undefined ? { freshAgents } : {}),
 			customTools,

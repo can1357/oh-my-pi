@@ -5,6 +5,7 @@ import workpoolTurnResultTemplate from "../prompts/tools/workpool-turn-result.md
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import type { CustomMessage } from "../session/messages";
+import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { ToolSession } from "../tools";
 import { isSessionIrcEnabled } from "../irc/messaging";
 import { ToolError } from "../tools/tool-errors";
@@ -91,6 +92,8 @@ export interface WorkPoolCreateOptions {
 	name: string;
 	/** Raw selector applied to each worker at creation, never to follow-up turns. */
 	model?: string;
+	/** Explicit per-pool service tier override forwarded to worker spawns. */
+	serviceTier?: ServiceTierInheritSettingValue;
 	policy: EffectiveSubagentPolicy;
 	context?: string;
 	customTools?: CustomTool[];
@@ -116,6 +119,7 @@ export class WorkPool {
 	readonly session: ToolSession;
 	readonly policy: EffectiveSubagentPolicy;
 	readonly #model?: string;
+	readonly #serviceTier?: ServiceTierInheritSettingValue;
 	readonly context?: string;
 	readonly customTools: CustomTool[];
 	readonly freshAgents: boolean;
@@ -139,6 +143,7 @@ export class WorkPool {
 		this.session = session;
 		this.policy = options.policy;
 		this.#model = options.model;
+		this.#serviceTier = options.serviceTier;
 		this.context = options.context;
 		this.customTools = options.customTools ?? [];
 		this.freshAgents = options.freshAgents ?? cfgEvalWorkpoolFreshAgents.get(session.settings);
@@ -392,6 +397,7 @@ export class WorkPool {
 							...(this.context ? { context: this.context } : {}),
 							agent: this.policy.agentName,
 							...(this.#model !== undefined ? { perCallModel: this.#model } : {}),
+							...(this.#serviceTier !== undefined ? { serviceTier: this.#serviceTier } : {}),
 							identity: { id: agent.id },
 							customTools: this.customTools,
 							outputSchema,

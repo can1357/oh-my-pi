@@ -52,6 +52,7 @@ BLOCKING agents return inline.
 {% if effortEnabled %}
 - `effort`: `"lo"`|`"med"`|`"hi"` by how open-ended the problem is.
 {% endif %}
+- `serviceTier`: per-spawn service tier (`"inherit"` | `"none"` | `"auto"` | `"default"` | `"flex"` | `"scale"` | `"priority"` | `"ultrafast"`){% if batchEnabled %}; per `tasks[]` item{% endif %}. Applies when the spawned model's provider family supports it (otherwise runs with no tier); overrides `task.agentServiceTierOverrides` and the agent's tagged tier. Omit to use the configured tier.
 {% if perCallModelEnabled %}
 - `model`: one exact `provider/model-id[@upstream][:level]` string for this spawn only{% if batchEnabled %}; per `tasks[]` item{% endif %}.
   - `@upstream` pins an aggregator route and is part of the model identity.

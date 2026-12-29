@@ -3,7 +3,9 @@ import { type } from "@oh-my-pi/omptype";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { TaskTool, taskSchema } from "@oh-my-pi/pi-coding-agent/task";
+import { SERVICE_TIER_INHERIT_SETTING_VALUES } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
+import * as structuredSubagentModule from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import { cfgTaskPerCallModel, cfgTaskPerCallModelAllow } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { getTaskSchema } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -120,6 +122,83 @@ describe("task schema per-call model field", () => {
 	});
 
 	afterEach(() => vi.restoreAllMocks());
+});
+
+describe("task schema serviceTier field", () => {
+	afterEach(() => vi.restoreAllMocks());
+
+	it("accepts every inherit-capable tier at top level and per batch item across schema shapes", () => {
+		for (const batchEnabled of [false, true]) {
+			for (const isolationEnabled of [false, true]) {
+				for (const perCallModel of [false, true]) {
+					const schema = getTaskSchema({ batchEnabled, isolationEnabled, perCallModel });
+					for (const serviceTier of SERVICE_TIER_INHERIT_SETTING_VALUES) {
+						const item = { task: "Inspect.", solutionSpace: "c", serviceTier };
+						const input = batchEnabled ? { context: "shared", tasks: [item] } : item;
+						const parsed = schema(input);
+						if (parsed instanceof type.errors) throw new Error(parsed.summary);
+						expect(parsed).toMatchObject(batchEnabled ? { tasks: [item] } : item);
+					}
+					const wire = JSON.stringify(schema.toJsonSchema());
+					expect(wire).toContain('"serviceTier"');
+				}
+			}
+		}
+	});
+
+	it("refuses invalid serviceTier values in task execution with the valid list", async () => {
+		for (const serviceTier of ["turbo", 42]) {
+			const text = await executeTextHelper({ task: "Inspect.", solutionSpace: "c", serviceTier });
+			expect(text).toContain("serviceTier");
+			for (const valid of SERVICE_TIER_INHERIT_SETTING_VALUES) expect(text).toContain(valid);
+		}
+	});
+
+	it("rejects top-level serviceTier in batch shape", async () => {
+		mockDiscovery([]);
+		const batchTool = await TaskTool.create(createSession({ "task.batch": true }));
+		const result = await batchTool.execute("call-batch-top-tier", {
+			context: "shared",
+			serviceTier: "ultrafast",
+			tasks: [{ task: "Inspect.", solutionSpace: "c" }],
+		});
+		const text = result.content.find(part => part.type === "text")?.text ?? "";
+		expect(text).toContain("Top-level `serviceTier` is not part of the batch shape");
+	});
+
+	it("forwards flat and batch item serviceTier into spawn execution", async () => {
+		mockDiscovery([
+			{ name: "scout", description: "Scout", systemPrompt: "Look.", source: "bundled", blocking: true },
+		]);
+		const seen: Array<string | undefined> = [];
+		vi.spyOn(structuredSubagentModule, "runStructuredSubagent").mockImplementation(async req => {
+			seen.push(req.serviceTier);
+			throw new Error("stop after preflight");
+		});
+
+		const flatTool = await TaskTool.create(createSession({ "task.agentServiceTierOverrides": { scout: "flex" } }));
+		await flatTool.execute("call-flat-tier", {
+			agent: "scout",
+			task: "Inspect.",
+			solutionSpace: "c",
+			serviceTier: "priority",
+		});
+
+		const batchTool = await TaskTool.create(createSession({ "task.batch": true }));
+		await batchTool.execute("call-batch-tier", {
+			context: "shared",
+			tasks: [{ agent: "scout", task: "Inspect.", solutionSpace: "c", serviceTier: "ultrafast" }],
+		});
+
+		expect(seen).toEqual(["priority", "ultrafast"]);
+	});
+
+	async function executeTextHelper(params: unknown): Promise<string> {
+		mockDiscovery([]);
+		const tool = await TaskTool.create(createSession());
+		const result = await tool.execute("tool-call-service-tier", params);
+		return result.content.find(part => part.type === "text")?.text ?? "";
+	}
 });
 
 describe("task schema wake field", () => {

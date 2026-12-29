@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "../../src/async";
+import { SERVICE_TIER_INHERIT_SETTING_VALUES } from "../../src/config/service-tier";
 import { Settings } from "../../src/config/settings";
 import { runEvalWorkpool } from "../../src/eval/workpool-bridge";
+import { ToolError } from "../../src/tools/tool-errors";
 import { AgentRegistry } from "../../src/registry/agent-registry";
 import * as discovery from "../../src/task/discovery";
 import * as structured from "../../src/task/structured-subagent";
@@ -85,6 +87,33 @@ describe("runEvalWorkpool", () => {
 });
 
 describe("workpool model validation", () => {
+	it("passes an explicit serviceTier to pool workers above overrides and agent tiers, and rejects invalid ones", async () => {
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({
+			agents: [{ ...SCOUT, serviceTier: "none" }],
+			projectAgentsDir: null,
+		});
+		const requested = Promise.withResolvers<{ serviceTier: unknown }>();
+		vi.spyOn(structured, "runStructuredSubagent").mockImplementation(async request => {
+			requested.resolve({ serviceTier: request.serviceTier });
+			throw new Error("stop after dispatch");
+		});
+		const session = makeSession({ "task.agentServiceTierOverrides": { scout: "flex" } });
+		await runEvalWorkpool({ op: "create", name: "tiered", agent: "scout", serviceTier: "ultrafast" }, { session });
+		await runEvalWorkpool({ op: "push", name: "tiered", items: ["one"] }, { session });
+		expect(await requested.promise).toEqual({ serviceTier: "ultrafast" });
+		expect(WorkPoolRegistry.global().get("Main", "tiered")?.policy.serviceTierOverride).toBe("ultrafast");
+
+		for (const serviceTier of ["turbo", 7, true]) {
+			await expect(
+				runEvalWorkpool({ op: "create", name: "bad-tier", agent: "scout", serviceTier }, { session }),
+			).rejects.toBeInstanceOf(ToolError);
+			await expect(
+				runEvalWorkpool({ op: "create", name: "bad-tier", agent: "scout", serviceTier }, { session }),
+			).rejects.toThrow(SERVICE_TIER_INHERIT_SETTING_VALUES.join(", "));
+		}
+		expect(WorkPoolRegistry.global().get("Main", "bad-tier")).toBeUndefined();
+	});
+
 	it("eval mode admits an approved pinned worker and rejects an unapproved model before creating a pool", async () => {
 		const approved = createMockModel();
 		const unapproved = createMockModel({ id: "unapproved" });
