@@ -64,8 +64,9 @@ const CLEANUP_GRACE_MS = 5_000;
 const LOCAL_IDLE_POLL_MS = 5_000;
 /**
  * How long one caller waits for a database to open. Initial auto-analysis of a large binary
- * can run for hours; it keeps going in the daemon past this while a session that asked for it
- * lives, and a later call picks up the result.
+ * can run for hours; it keeps going in its unit (the daemon's, or this process's while the
+ * sandbox is on) past this while a session that asked for it lives, and a later call picks up
+ * the result.
  */
 const OPEN_WAIT_MS = 120_000;
 /** Find-or-start rounds before giving up on a unit that keeps closing under us. */
