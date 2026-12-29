@@ -18,6 +18,7 @@ import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 
+import { appendTrimmableTurn } from "../helpers/agent-session-8";
 import { nativeShell } from "../helpers/native-shell";
 import { toolEnd } from "../helpers/tcodingagen17";
 import { useModeHarness } from "../helpers/tcodingagen19";
@@ -242,13 +243,12 @@ describe("turn states", () => {
 
 	it("marks a cancellable compaction on the context meter on cold resume and model switch, cancelled by Backspace at offset 0 or a click", async () => {
 		const { mode, session } = harness;
-		session.sessionManager.appendMessage({ role: "user", content: "initial prompt", timestamp: 1 });
-		session.sessionManager.appendMessage(message);
+		appendTrimmableTurn(session.sessionManager, 1);
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
 		cfgCompactionIdleEnabled.set(session.settings, true);
 		cfgCompactionIdleMethodOrder.set(session.settings, ["shake"]);
 		cfgCompactionIdleThresholdTokens.set(session.settings, 1);
-		cfgCompactionSpotlightTargetTokens.set(session.settings, 80_000);
+		cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
 		session.modelRegistry.authStorage.keys.setRuntime("openai", "test-key");
 		mode.eventController.subscribeToAgent();
 		new InputController(mode).setupKeyHandlers();
@@ -261,13 +261,13 @@ describe("turn states", () => {
 		expect(session.getPendingColdCompaction()).toMatchObject({
 			method: "shake",
 			reason: "idle-timeout",
-			targetTokens: 80_000,
+			targetTokens: 1_000,
 		});
 		expect(meter().p.marks).toContainEqual({
 			at: expect.any(Number),
 			icon: "context.shrink",
 			tone: "accent",
-			title: "Shake to <80k tokens on send (cold resume) · ⌫ at start or click to cancel",
+			title: "Shake to <1k tokens on send (cold resume) · ⌫ at start or click to cancel",
 			act: "compaction.cancel",
 		});
 		expect(ui.get(parentOf(ui.node("editor"))).c).toHaveLength(1);
@@ -284,11 +284,11 @@ describe("turn states", () => {
 		expect(session.getPendingColdCompaction()).toMatchObject({
 			method: "shake",
 			reason: "model-switch",
-			targetTokens: 80_000,
+			targetTokens: 1_000,
 		});
 		expect(meter().p.marks).toContainEqual(
 			expect.objectContaining({
-				title: "Shake to <80k tokens on send (model switch) · ⌫ at start or click to cancel",
+				title: "Shake to <1k tokens on send (model switch) · ⌫ at start or click to cancel",
 				act: "compaction.cancel",
 			}),
 		);
