@@ -30,6 +30,7 @@ import { getApprovalGrants } from "../../tools/approval-cache";
 import { withToolApprovalScope } from "../../tools/approval-scope";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
 import { withFileMutationSession } from "../../tools/file-write-fallback";
+import { SpillScope } from "../../session/spill-scope";
 import { cfgJudgmentAttemptTimeoutMs } from "../../config/model-settings";
 import type { InterceptionResult } from "../../tools/bash-interceptor";
 import { checkToolInterception, formatInterceptionDenyReason } from "../../tools/tool-interceptor";
@@ -730,6 +731,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 		// Execute the actual tool
 		let result: AgentToolResult<TDetails, TParameters>;
 		let executionError: Error | undefined;
+		// Only a `tool_result` handler can replace what the call's spill files hold.
+		const spills = this.runner.hasHandlers("tool_result") ? new SpillScope() : undefined;
 
 		try {
 			// Name the owning session for process-wide file-mutation fallbacks and
@@ -739,7 +742,8 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			result = await this.runner.runScoped(() =>
 				withFileMutationSession(this.runner.sessionId, () => {
 					signal?.throwIfAborted();
-					return this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
+					const execute = () => this.tool.execute(toolCallId, privateParams, signal, onUpdate, context);
+					return spills ? spills.run(execute) : execute();
 				}),
 			);
 		} catch (err) {
@@ -759,6 +763,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 		// Emit tool_result event - extensions can modify the result and error status
 		if (this.runner.hasHandlers("tool_result")) {
+			const shown = spills?.capture(result);
 			const resultResult = await this.runner.emitToolResult(
 				{
 					type: "tool_result",
@@ -775,6 +780,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				},
 				this.#agent,
 			);
+			await spills?.reconcile(shown, resultResult?.content ?? result.content);
 
 			// Handler context reports into this call's sink like tool-authored
 			// context: it is delivered even for a failed call (the handler saw

@@ -8,6 +8,7 @@ import {
 	isNonBlankContext,
 } from "@oh-my-pi/pi-agent-core";
 import type { Static, TSchema } from "@oh-my-pi/pi-ai";
+import { SpillScope } from "../../session/spill-scope";
 import { applyToolCallResult, normalizeToolEventInput, resolveToolEventInput } from "../tool-event-input";
 import { applyToolProxy } from "../tool-proxy";
 import type { HookRunner } from "./runner";
@@ -85,11 +86,15 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 
 		// Execute the actual tool, forwarding onUpdate for progress streaming
 		try {
-			const result = await this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context);
+			const spills = new SpillScope();
+			const result = await spills.run(() =>
+				this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context),
+			);
 
 			// Emit tool_result event - hooks can modify the result
 			let resultResult: ToolResultEventResult | undefined;
 			if (this.hookRunner.hasHandlers("tool_result")) {
+				const shown = spills.capture(result);
 				resultResult = (await this.hookRunner.emit({
 					type: "tool_result",
 					toolName: this.tool.name,
@@ -102,6 +107,7 @@ export class HookToolWrapper<TParameters extends TSchema = TSchema, TDetails = u
 					details: result.details,
 					isError: result.isError === true,
 				})) as ToolResultEventResult | undefined;
+				await spills.reconcile(shown, resultResult?.content ?? result.content);
 				// tool_result context precedes the call's tool_call context, as in the agent loop.
 				if (isNonBlankContext(resultResult?.additionalContext)) {
 					context?.addAdditionalContext?.(resultResult.additionalContext);
