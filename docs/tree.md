@@ -91,7 +91,7 @@ Initial mode comes from `treeFilterMode` (default `branches`; a session that nev
 
 ### `branches`
 
-The conversation's branches as a lane graph: one row per split (where branches part, after the prompt above it) and per branch end (named by the prompt it went on with, and where it ended). Enter on a split switches to it; on an end, to that branch's last entry. Search matches the row text and labels. In Tern the same graph also stands above the preview on every tab, following the selection.
+The conversation's branches as a lane graph: one row per split (where branches part, after the prompt above it) and per branch end (named by the prompt it went on with, and where it ended). Enter on a split switches to it; on an end, it selects that branch's last entry (see [Selection outcomes](#selection-outcomes-important)). Search matches the row text and labels. In Tern the same graph also stands above the preview on every tab, following the selection.
 
 ### `default`
 

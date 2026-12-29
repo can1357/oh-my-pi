@@ -242,6 +242,8 @@ export interface Usage {
 	output: number;
 	/** Conversation tokens read from the prompt cache. */
 	cacheRead: number;
+	/** The provider omitted its cache counter; `cacheRead` is zero for accounting, not an observed miss. */
+	cacheReadMissing?: boolean;
 	/** Conversation tokens written to the prompt cache (cache creation). */
 	cacheWrite: number;
 	/** Sum of input + output + cacheRead + cacheWrite plus provider-side orchestration tokens when reported. */
@@ -678,6 +680,12 @@ export interface OpenAICompat {
 	 * guard) nor parses them as token IDs. Rule-owned: the DeepSeek class.
 	 */
 	neutralizeDeepseekSpecialTokens?: boolean;
+	/**
+	 * The host holds a tool's string argument to the grammar in its schema's `x-grammar`
+	 * (`{ syntax: "lark" | "regex", definition }`) and hides it from the model. Chat completions
+	 * only: Responses has custom tools for this. Default: false.
+	 */
+	supportsArgumentGrammars?: boolean;
 	/** Drop assistant thinking blocks from replayed chat-completions history. Default: false. */
 	stripThinkingHistory?: boolean;
 	/** Heal leaked chat-template/tool-call/thinking markup from visible content deltas. Default: auto-detected. */
@@ -1239,6 +1247,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "requiresAssistantAfterToolResult"
 			| "requiresAssistantContentForToolCalls"
 			| "stripThinkingHistory"
+			| "supportsArgumentGrammars"
 			| "streamMarkupHealingPattern"
 			| "reasoningDeltasMayBeCumulative"
 			| "emptyLengthFinishIsContextError"
@@ -1283,6 +1292,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 		thinkingKeep?: OpenAICompat["thinkingKeep"];
 		streamIdleTimeoutMs?: number;
 		stripThinkingHistory?: boolean;
+		supportsArgumentGrammars?: boolean;
 		dosePresets?: OpenAICompat["dosePresets"];
 		/** The configured `baseUrl` is the official OpenAI API (provider `openai`); unset otherwise. */
 		officialEndpoint?: boolean;

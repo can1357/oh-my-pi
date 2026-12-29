@@ -88,6 +88,8 @@ const BOOLEAN_FIELDS = {
 	"--version": "version",
 	"-v": "version",
 	"--allow-home": "allowHome",
+	/** Ignore everything the project would configure; see `isProjectTrusted`. */
+	"--untrusted-project": "untrustedProject",
 	"--continue": "continue",
 	"-c": "continue",
 	"--from-claude": "fromClaude",

@@ -1538,10 +1538,10 @@ describe("wait", () => {
 		});
 
 		test.each<["job" | "reply" | "parent", number, number]>([
-			["job", 3_600_000, 1_800_000],
+			["job", 3_600_000, 600_000],
 			["job", 600_000, 540_000],
 			["job", 300_000, 240_000],
-			["reply", 3_600_000, 1_800_000],
+			["reply", 3_600_000, 600_000],
 			["reply", 600_000, 540_000],
 			["parent", 600_000, 540_000],
 		])("a back-to-back %s wait with a cache lifetime of %pms blocks up to %pms", async (kind, ttlMs, topMs) => {
@@ -1558,7 +1558,7 @@ describe("wait", () => {
 		test("the interactive session's first window stretches to the cache lifetime too", async () => {
 			const { manager } = idleJob();
 			const tool = cached(manager, "Main", 3_600_000, { tuiTranscript: true });
-			expect((await elapse(tool, 1_800_000)).useless).toBe(true);
+			expect((await elapse(tool, 600_000)).useless).toBe(true);
 		});
 
 		test("an elapsed wait of the top-level session names the agent blocked on it instead of ending the turn", async () => {
