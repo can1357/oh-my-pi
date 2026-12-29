@@ -1,24 +1,26 @@
 /**
- * Lexical prior: per-file keyword occurrence counts from one native grep pass,
- * turned into IDF weights and a file score that ranks candidates before any
- * judgment is spent.
+ * Lexical prior: per-file matching-line counts per keyword from native count-mode
+ * grep passes, turned into IDF weights and a file score that ranks candidates
+ * alongside or ahead of model judgments.
  */
 import * as natives from "@oh-my-pi/pi-natives";
-import { ptree, untilAborted } from "@oh-my-pi/pi-utils";
-import { countOccurrences } from "./text";
+import { untilAborted } from "@oh-my-pi/pi-utils";
+
+/** Maximum native grep walks in flight at once. Count mode returns one integer per file with no line streaming. */
+const GREP_CONCURRENCY = 8;
 
 export interface GrepIndex {
 	/** Lowercased, non-empty keywords; `perFileKw` vectors align with this. */
 	keywords: string[];
-	/** rel file path → per-keyword occurrence counts over matching lines. */
+	/** rel file path → per-keyword matching-line counts. */
 	perFileKw: Map<string, number[]>;
 	/** Files the walk offered for scanning, including oversized ones. */
 	filesScanned: number;
-	/** The scan budget expired; only batches delivered before it fired are counted. */
+	/** The scan budget expired; only counts delivered before it fired are retained. */
 	partial?: boolean;
 }
 
-/** Regex-escape a literal keyword for the native grep alternation. */
+/** Regex-escape a literal keyword for native grep. */
 function escapeRegex(keyword: string): string {
 	return keyword.replace(/[\\.+*?()|[\]{}^$#&\-~]/g, "\\$&");
 }
@@ -31,15 +33,16 @@ export interface GrepIndexOptions {
 	timeoutMs?: number;
 	/** Stop indexing early and keep streamed counts, unlike caller cancellation. */
 	budgetMs?: number;
+	/** External budget signal (such as a tool deadline) that stops indexing cleanly as partial. */
+	budgetSignal?: AbortSignal;
 }
 
 /**
- * Count keyword occurrences (case-insensitive, any keyword) in every file under
+ * Count matching lines per keyword (case-insensitive) in every file under
  * `root`, keyed like `FileEntry.rel`: root-relative, or a file root's own
- * path. Only lines containing a keyword are inspected, so counts are per
- * matching line rather than per file byte. Matching lines stream from the
- * native scan and are folded into counts as they arrive, so memory stays
- * bounded by the batches in flight however many lines match.
+ * path. Native count-mode walks avoid streaming raw matching lines into JS
+ * while still streaming per-file counts incrementally so budget expiries keep
+ * partial evidence.
  */
 export async function grepIndex(
 	root: string,
@@ -50,40 +53,53 @@ export async function grepIndex(
 	const index: GrepIndex = { keywords, perFileKw: new Map(), filesScanned: 0 };
 	if (keywords.length === 0) return index;
 	const { perFileKw } = index;
-	const signal = ptree.combineSignals(options.signal, options.budgetMs);
-	const scan = natives.grep({
-		pattern: keywords.map(escapeRegex).join("|"),
-		path: root,
-		ignoreCase: true,
-		hidden: options.includeHidden,
-		gitignore: true,
-		mode: natives.GrepOutputMode.Content,
-		filesystem: options.filesystem,
-		signal,
-		timeoutMs: options.timeoutMs,
-		onMatches: matches => {
-			// Native delivery may already have queued another batch on abort.
-			if (signal?.aborted) return;
-			for (const match of matches) {
-				let counts = perFileKw.get(match.path);
-				if (!counts) {
-					counts = Array.from({ length: keywords.length }, () => 0);
-					perFileKw.set(match.path, counts);
-				}
-				const line = match.line.toLowerCase();
-				for (let k = 0; k < keywords.length; k++) {
-					counts[k]! += countOccurrences(line, keywords[k]!);
-				}
+	const timeoutSignal = options.budgetMs === undefined ? undefined : AbortSignal.timeout(options.budgetMs);
+	const signals = [options.signal, options.budgetSignal, timeoutSignal].filter(
+		(candidate): candidate is AbortSignal => candidate !== undefined,
+	);
+	const signal = signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+	const record = (k: number, matches: readonly natives.GrepMatch[]) => {
+		for (const match of matches) {
+			let counts = perFileKw.get(match.path);
+			if (!counts) {
+				counts = Array.from({ length: keywords.length }, () => 0);
+				perFileKw.set(match.path, counts);
 			}
-		},
-	});
-	try {
-		const result = await untilAborted(signal, scan);
-		index.filesScanned = result.filesSearched + (result.skippedOversized ?? 0);
-	} catch (error) {
-		if (!signal?.aborted || options.signal?.aborted) throw error;
-		index.partial = true;
-	}
+			counts[k]! += match.matchCount ?? 1;
+		}
+	};
+
+	let next = 0;
+	const worker = async () => {
+		while (next < keywords.length) {
+			if (signal?.aborted) {
+				if (options.signal?.aborted) throw options.signal.reason;
+				index.partial = true;
+				return;
+			}
+			const k = next++;
+			const scan = natives.grep({
+				pattern: escapeRegex(keywords[k]!),
+				path: root,
+				ignoreCase: true,
+				hidden: options.includeHidden,
+				gitignore: true,
+				mode: natives.GrepOutputMode.Count,
+				filesystem: options.filesystem,
+				signal,
+				timeoutMs: options.timeoutMs,
+			});
+			try {
+				const result = await untilAborted(signal, scan);
+				if (result.matches.length > 0) record(k, result.matches);
+				index.filesScanned = Math.max(index.filesScanned, result.filesSearched + (result.skippedOversized ?? 0));
+			} catch (error) {
+				if (!signal?.aborted || options.signal?.aborted) throw error;
+				index.partial = true;
+			}
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(GREP_CONCURRENCY, keywords.length) }, worker));
 	return index;
 }
 
