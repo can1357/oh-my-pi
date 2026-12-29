@@ -43,10 +43,6 @@ exceptions = [
     # copyleft, satisfied by upstream source availability; no obligations
     # attach to our unmodified use.
     { allow = ["MPL-2.0"], crate = "uluru@3.1.0" },
-    # Tern's CSS parser and number formatting, distributed unmodified.
-    { allow = ["MPL-2.0"], crate = "cssparser@0.38.0" },
-    { allow = ["MPL-2.0"], crate = "cssparser-macros@0.7.1" },
-    { allow = ["MPL-2.0"], crate = "dtoa-short@0.3.5" },
 ]
 
 [sources]
