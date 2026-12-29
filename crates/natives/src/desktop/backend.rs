@@ -623,6 +623,9 @@ pub trait Backend: Send {
 	}
 }
 
+/// An element's properties and children.
+pub type AxRead = (AxProps, Vec<AxHandle>);
+
 pub trait AxBackend {
 	#[cfg(target_os = "linux")]
 	fn paste_bus(&self) -> Option<(&tokio::runtime::Runtime, &atspi::zbus::Connection)> {
@@ -644,6 +647,14 @@ pub trait AxBackend {
 		Ok(bounds.center())
 	}
 	fn children(&mut self, h: &AxHandle) -> CoreResult<Vec<AxHandle>>;
+	/// Fills in the actions of an element [`Self::walk_node`] read, for a
+	/// backend whose walk leaves them out because they cost a request of their
+	/// own. The app may replace the element's children in answering, so read
+	/// those first. Unreadable actions stay empty; the call fails only when the
+	/// app has stopped answering or the operation ran out of time.
+	fn read_actions(&mut self, _h: &AxHandle, _props: &mut AxProps) -> CoreResult<()> {
+		Ok(())
+	}
 	/// Reads an element and its children for a tree walk, letting a backend
 	/// share one children read and skip bounds the walk does not need. A
 	/// backend may read a subset of up to `max_children` children, counting
@@ -656,6 +667,18 @@ pub trait AxBackend {
 	) -> CoreResult<(AxProps, Vec<AxHandle>)> {
 		Ok((self.props(h)?, self.children(h)?))
 	}
+	/// Reads the elements a walk of `root` will visit, in its order and within
+	/// its limits, where requests about them can overlap. The walk makes a
+	/// read missing here itself, with [`Self::walk_node`].
+	fn walk_reads(
+		&mut self,
+		_root: &AxHandle,
+		_bounds: WalkBounds,
+		_max_nodes: u32,
+		_max_depth: u32,
+	) -> CoreResult<Vec<(AxHandle, CoreResult<AxRead>)>> {
+		Ok(Vec::new())
+	}
 	fn parent(&mut self, h: &AxHandle) -> CoreResult<Option<AxHandle>>;
 	fn perform(&mut self, h: &AxHandle, action: &str) -> CoreResult<()>;
 	/// [`Self::perform`] for an action that opens a menu, then chooses the item
@@ -666,6 +689,10 @@ pub trait AxBackend {
 			"choosing a menu item in the action that opens the menu is available only on macOS, and \
 			 on Linux for a combo box's options",
 		))
+	}
+	/// Whether the app would answer a press of `h` with success and drop it.
+	fn drops_press(&mut self, _h: &AxHandle) -> bool {
+		false
 	}
 	fn set_value(&mut self, h: &AxHandle, value: &str) -> CoreResult<()>;
 	fn focus(&mut self, h: &AxHandle) -> CoreResult<()>;

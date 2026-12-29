@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import {
 	createConfigHeaderResolver,
 	invalidateAllCommandConfigs,
 } from "@oh-my-pi/pi-coding-agent/config/resolve-config-value";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 afterEach(() => {
 	delete process.env.OMP_TEST_LIVE_KEY;
@@ -44,23 +46,21 @@ describe("async config header materialization", () => {
 	});
 
 	it("does not block timers while a command-backed header resolves", async () => {
-		const command =
-			process.platform === "win32"
-				? `!${JSON.stringify(process.execPath)} -e ${JSON.stringify('setTimeout(() => process.stdout.write("token"), 150)')}`
-				: "!sleep 0.15; printf %s token";
-		const resolver = createConfigHeaderResolver([{ Authorization: command }]);
-		let timerFired = false;
-		const timer = setTimeout(() => {
-			timerFired = true;
-		}, 20);
+		using dir = TempDir.createSync("omp-live-headers-");
+		const started = path.join(dir.path(), "started");
+		const gate = path.join(dir.path(), "gate");
+		// The command ends only once this process, while it waits, has seen it start and opened the gate. A blocked
+		// event loop never gets there: the command then dies at its own deadline and yields no header.
+		const resolver = createConfigHeaderResolver([
+			{
+				Authorization: `!: > '${started}'; while [ ! -e '${gate}' ]; do sleep 0.01; done; printf %s token`,
+			},
+		]);
 
 		const pending = resolver?.();
-		// Real time is intentional: fake timers cannot detect event-loop blocking
-		// by a synchronous child-process API, which is the regression under test.
-		await Bun.sleep(50);
-		expect(timerFired).toBe(true);
+		while (!(await Bun.file(started).exists())) await Bun.sleep(5);
+		await Bun.write(gate, "");
 		expect(await pending).toEqual({ Authorization: "token" });
-		clearTimeout(timer);
 	});
 
 	it("resolves a deeply composed parent-child chain once per layer", async () => {
