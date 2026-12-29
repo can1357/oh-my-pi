@@ -1,9 +1,10 @@
 /**
  * Yield-to-ask interception: classifies text-only assistant turn-ends with Jev
  * (`judge` role) to detect prose yields asking the user for confirmation, a
- * trigger word ("say the word", "say \"commit\""), or a decision, then extracts
- * a succinct structured `ask` form with `@smol` and renders it deterministically
- * to valid `ask` HTML.
+ * trigger word ("say the word", "say \"launch\""), or a decision (excluding
+ * end-of-work git/PR/release wrap-ups like "should I commit?" / "should I push?"),
+ * then extracts a succinct structured `ask` form with `@smol` and renders it
+ * deterministically to valid `ask` HTML.
  */
 import type { AgentMessage, AgentTelemetryConfig, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import {
@@ -50,6 +51,7 @@ export const YIELD_TO_ASK_EXTRACT_TIMEOUT_MS = 10_000;
  */
 export const YIELD_TO_ASK_THRESHOLDS = {
 	minAsksGreenlight: 0.85,
+	maxEndOfWorkWrapup: 0.5,
 	maxNeedsUserPrereq: 0.6,
 } as const;
 
@@ -83,6 +85,7 @@ export interface YieldToAskTurnInput {
 export interface YieldToAskScores {
 	asksGreenlight: number;
 	actionKind: YieldToAskActionKind;
+	endOfWorkWrapup: number;
 	triggerPhrase: number;
 	multipleItems: number;
 	needsUserPrereq: number;
@@ -220,6 +223,8 @@ export function evaluateYieldToAskScores(scores: YieldToAskScores): boolean {
 	return (
 		scores.asksGreenlight >= YIELD_TO_ASK_THRESHOLDS.minAsksGreenlight &&
 		scores.actionKind !== "none" &&
+		scores.actionKind !== "commit_ship" &&
+		scores.endOfWorkWrapup < YIELD_TO_ASK_THRESHOLDS.maxEndOfWorkWrapup &&
 		scores.needsUserPrereq < YIELD_TO_ASK_THRESHOLDS.maxNeedsUserPrereq
 	);
 }
@@ -248,6 +253,7 @@ export async function classifyYieldToAsk(
 		const scores: YieldToAskScores = {
 			asksGreenlight: answers.asks_greenlight.noul,
 			actionKind,
+			endOfWorkWrapup: answers.end_of_work_wrapup.noul,
 			triggerPhrase: answers.trigger_phrase.noul,
 			multipleItems: answers.multiple_items.noul,
 			needsUserPrereq: answers.needs_user_prereq.noul,

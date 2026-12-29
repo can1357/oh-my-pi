@@ -294,8 +294,9 @@ export declare class DesktopSession {
 }
 
 /**
- * Incrementally ingests old/new text and computes an exact line diff on a
- * worker thread once both sides finish.
+ * Incrementally ingests old/new text and computes a line diff on a worker
+ * thread once both sides finish, with the limits of
+ * [`structured_patch_hunks`].
  *
  * Complete lines are observable during ingestion. Only equal leading lines
  * are declared stable before EOF; future input can change Myers alignment
@@ -326,7 +327,7 @@ export declare class DiffStream {
    * and back into the differ.
    */
   openFile(side: DiffSide, path: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<DiffStreamProgress>
-  /** Compute exact Myers runs and unified hunks off the JavaScript thread. */
+  /** Compute line runs and unified hunks off the JavaScript thread. */
   finish(context?: number | undefined | null): Promise<DiffStreamResult>
 }
 
@@ -1096,6 +1097,15 @@ export declare class Shell {
    * timed out.
    */
   run(options: ShellRunOptions, onChunk?: ((error: Error | null, chunk: string) => void) | undefined | null): Promise<ShellRunResult>
+  /**
+   * Run in this session with separate raw stdout and stderr buffers.
+   * Rejects before execution when the shell was created with `process: true`.
+   * Callbacks consume bytes synchronously, in order within each stream.
+   * Shell redirections apply before capture. Bypasses text minimization.
+   * Check `outputIncomplete` before trusting the bytes: a callback that
+   * blocks for over a second after the command exits can lose the rest.
+   */
+  runStreams(options: ShellRunOptions, onStdout: (error: Error | null, chunk: Buffer) => void, onStderr: (error: Error | null, chunk: Buffer) => void): Promise<ShellRunResult>
   /**
    * Abort all running commands for this shell session.
    *
@@ -2903,7 +2913,7 @@ export interface DiffStreamProgress {
   tooLarge: boolean
 }
 
-/** Exact line-diff output produced when a [`DiffStream`] finishes. */
+/** Line-diff output produced when a [`DiffStream`] finishes. */
 export interface DiffStreamResult {
   /** Line-token Myers runs used to align the complete files. */
   runs: Array<DiffRun>
@@ -5913,6 +5923,10 @@ export interface ShellRunResult {
    * output ended: a forward stalled past the per-chunk deadline or the
    * callback failed, and later output was discarded so the child could not
    * wedge. The exit status is still the command's own.
+   *
+   * With `runStreams`, also set when a stream was cut off before its end:
+   * by a read error, a cancel or timeout, or because a background job still
+   * held it open when the command exited.
    */
   outputIncomplete: boolean
   /**
@@ -6128,6 +6142,11 @@ export declare function startConsoleInputReader(callback: (err: null | Error, ch
  * Unified-diff hunks with jsdiff
  * `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`
  * semantics. `context` defaults to 4 like jsdiff.
+ *
+ * Past 5,120 added plus removed lines, the hunks still turn the old text into
+ * the new one, but they can differ from jsdiff's. Files with moved or repeated
+ * blocks can then show noticeably more changed lines, and distant edits in
+ * them can end up in one hunk.
  */
 export declare function structuredPatchHunks(oldText: string, newText: string, context?: number | undefined | null): Array<PatchHunk>
 

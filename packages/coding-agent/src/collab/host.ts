@@ -22,6 +22,7 @@ import type {
 	AgentEvent as WireAgentEvent,
 	SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
+import { modelPresetsState } from "../config/model-presets";
 import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
@@ -322,6 +323,7 @@ export class CollabHost {
 	#agentsDebounce: Timer | null = null;
 	#busUnsubscribers: (() => void)[] = [];
 	#registryUnsubscribe?: () => void;
+	#settingsUnsubscribe?: () => void;
 	/** Set the moment `stop()` begins; `#stopped` follows once teardown has run. */
 	#stopping = false;
 	/** The in-flight or finished `stop()`; concurrent callers share it. */
@@ -660,6 +662,9 @@ export class CollabHost {
 			}
 		}
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
+		// Not `onAnyEffectiveChange`: a project preset can shadow or invalidate the active one
+		// without changing any effective value.
+		this.#settingsUnsubscribe = this.#ctx.settings.onLayersChange(() => this.#scheduleStateBroadcast());
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
 				const bounded = serializeReplicatedEntry(
@@ -772,6 +777,8 @@ export class CollabHost {
 		this.#busUnsubscribers = [];
 		this.#registryUnsubscribe?.();
 		this.#registryUnsubscribe = undefined;
+		this.#settingsUnsubscribe?.();
+		this.#settingsUnsubscribe = undefined;
 		clearTimeout(this.#stateDebounce ?? undefined);
 		this.#stateDebounce = null;
 		this.#compactionEndSeen = false;
@@ -1465,6 +1472,7 @@ export class CollabHost {
 				contextWindow: context.window,
 				percent: context.window > 0 ? (context.tokens / context.window) * 100 : 0,
 			},
+			modelPresets: modelPresetsState(this.#ctx.settings),
 			participants: this.participants,
 			continueShortcuts: [...cfgContinueShortcuts.get(this.#ctx.settings)],
 		};

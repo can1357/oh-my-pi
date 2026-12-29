@@ -47,7 +47,8 @@ afterEach(async () => {
 
 const POSITIVE_SCORES: YieldToAskScores = {
 	asksGreenlight: 0.98,
-	actionKind: "commit_ship",
+	actionKind: "remainder",
+	endOfWorkWrapup: 0.01,
 	triggerPhrase: 0.99,
 	multipleItems: 0.05,
 	needsUserPrereq: 0.02,
@@ -164,22 +165,24 @@ async function createYieldAskHarness(
 }
 
 describe("yield-to-ask pure contracts", () => {
-	it("gates on asksGreenlight, non-none actionKind, and manual-prereq veto", () => {
+	it("gates on asksGreenlight, excludes commit_ship / end-of-work wrap-ups, and respects manual-prereq veto", () => {
 		expect(evaluateYieldToAskScores(POSITIVE_SCORES)).toBe(true);
 		expect(evaluateYieldToAskScores({ ...POSITIVE_SCORES, asksGreenlight: 0.84 })).toBe(false);
 		expect(evaluateYieldToAskScores({ ...POSITIVE_SCORES, actionKind: "none" })).toBe(false);
+		expect(evaluateYieldToAskScores({ ...POSITIVE_SCORES, actionKind: "commit_ship" })).toBe(false);
+		expect(evaluateYieldToAskScores({ ...POSITIVE_SCORES, endOfWorkWrapup: 0.5 })).toBe(false);
 		expect(evaluateYieldToAskScores({ ...POSITIVE_SCORES, needsUserPrereq: 0.6 })).toBe(false);
 	});
 
 	it("preserves the closing trigger phrase in tail-biased JudgmentState slicing", () => {
 		const opening = `Summary: ${"x".repeat(400)}`;
 		const middle = "m".repeat(3200);
-		const closing = 'This last change is uncommitted. Say "commit" and I will add it.';
+		const closing = 'I mapped all 19 slices. Say "launch" and I will start the wave.';
 		const state = buildYieldToAskState({
-			userRequest: "fix the crash",
+			userRequest: "refactor the modules",
 			assistantReply: `${opening}\n${middle}\n${closing}`,
 		});
-		expect(state.assistant_reply).toContain('Say "commit" and I will add it.');
+		expect(state.assistant_reply).toContain('Say "launch" and I will start the wave.');
 	});
 
 	it("renders structured JSON deterministically into valid ask HTML with zero label drops", () => {
@@ -302,12 +305,12 @@ describe("AgentSession yield-to-ask lifecycle", () => {
 			kind: "form",
 			fields: [
 				{
-					name: "commit",
-					legend: "Commit the fix?",
+					name: "apply_fix",
+					legend: "Apply the fix and run tests?",
 					multi: false,
 					options: [
-						{ value: "commit", label: "Commit it", checked: true },
-						{ value: "hold", label: "Leave uncommitted" },
+						{ value: "apply", label: "Apply fix and test", checked: true },
+						{ value: "skip", label: "Leave untouched" },
 					],
 				},
 			],
@@ -323,8 +326,11 @@ describe("AgentSession yield-to-ask lifecycle", () => {
 
 		const { session, events } = await createYieldAskHarness(
 			[
-				{ content: ['Fixed the bug and tests pass. Say "commit" and I will add it.'], stopReason: "stop" },
-				{ content: ["Committed the fix as `abc1234`."], stopReason: "stop" },
+				{
+					content: ["Found the root cause. Say the word and I will apply the fix and run tests."],
+					stopReason: "stop",
+				},
+				{ content: ["Applied the fix and verified tests pass."], stopReason: "stop" },
 			],
 			{
 				formDialog: async (_html, options) => {
@@ -344,7 +350,7 @@ describe("AgentSession yield-to-ask lifecycle", () => {
 		expect(agentEndsDuringDialog).toBe(0);
 		expect(dialogTimeout).toBeUndefined();
 
-		dialogAnswer.resolve({ data: { commit: "commit" } });
+		dialogAnswer.resolve({ data: { apply_fix: "apply" } });
 		await promptPromise;
 		await session.waitForRunEnd();
 
@@ -362,7 +368,7 @@ describe("AgentSession yield-to-ask lifecycle", () => {
 							.map(block => block.text)
 							.join(""),
 			);
-		expect(userTexts).toContain("Commit the fix? → Commit it");
+		expect(userTexts).toContain("Apply the fix and run tests? → Apply fix and test");
 	});
 
 	it("lets the turn settle cleanly with no extra turn when the user cancels the extracted ask", async () => {
