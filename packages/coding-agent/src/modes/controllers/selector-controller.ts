@@ -893,9 +893,11 @@ export class SelectorController {
 		}
 	}
 
-	/** The folder {@link showGit} opens; undefined when there is none or the user cancels. */
+	/** The folder {@link showGit} opens; undefined when there is none, the user cancels, or a dialog is open. */
 	async #gitFolder(): Promise<string | undefined> {
 		const cwd = getProjectDir();
+		// A dialog can open during the lookup, and the git UI would take the keys from it.
+		const unlessDialog = (folder: string) => (this.#dialogBlocksGit() ? undefined : folder);
 		let current: string | undefined;
 		let changes: SessionChanges;
 		try {
@@ -907,15 +909,15 @@ export class SelectorController {
 			changes = await changedWorktrees(records, current);
 		} catch (error) {
 			logger.warn("Could not read the changes of this session", { error: String(error) });
-			return cwd;
+			return unlessDialog(cwd);
 		}
 		const { worktrees, outside } = changes;
 		if (worktrees.length === 0) {
-			if (current || outside === 0) return cwd;
+			if (current || outside === 0) return unlessDialog(cwd);
 			this.ctx.showStatus(`This session changed ${formatCount("file", outside)}, none in a Git repository`);
 			return undefined;
 		}
-		if (!current && worktrees.length === 1) return worktrees[0]!.root;
+		if (!current && worktrees.length === 1) return unlessDialog(worktrees[0]!.root);
 		// The selector reads labels and descriptions as inline markdown.
 		const row = (root: string, detail: string) => ({
 			root,
@@ -927,18 +929,7 @@ export class SelectorController {
 		);
 		if (current) options.unshift(row(current, `${await headLabel(current)} · current repository`));
 		// A click can arrive while a dialog is up, which the picker would close or wait behind.
-		const { dock, overlays } = this.ctx.shell;
-		const focused = this.ctx.shell.focused();
-		const top = overlays.top()?.node;
-		if (
-			this.ctx.editorAreaDialogOpen() ||
-			dock.slot("ask").occupied() ||
-			dock.slot("approval").occupied() ||
-			(top && focused && (focused === top || within(focused, top)))
-		) {
-			this.ctx.showStatus("Answer or close the open dialog first");
-			return undefined;
-		}
+		if (this.#dialogBlocksGit()) return undefined;
 		const title = "Choose a worktree";
 		const { promise, resolve } = Promise.withResolvers<string | undefined>();
 		this.#showInEditorArea(
@@ -959,6 +950,23 @@ export class SelectorController {
 			root => firstOfKind(root, "picker", "list"),
 		);
 		return promise;
+	}
+
+	/** Whether a dialog has the keyboard, which the git UI or its pickers would take; tells the user if so. */
+	#dialogBlocksGit(): boolean {
+		const { dock, overlays } = this.ctx.shell;
+		const focused = this.ctx.shell.focused();
+		const top = overlays.top()?.node;
+		if (
+			this.ctx.editorAreaDialogOpen() ||
+			dock.slot("ask").occupied() ||
+			dock.slot("approval").occupied() ||
+			(top && focused && (focused === top || within(focused, top)))
+		) {
+			this.ctx.showStatus("Answer or close the open dialog first");
+			return true;
+		}
+		return false;
 	}
 
 	/**

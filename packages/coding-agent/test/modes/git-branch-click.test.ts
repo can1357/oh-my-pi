@@ -1,6 +1,7 @@
 /** The status line's branch (`status.git`) opens `/git`, and unlike the typed command can be clicked at any time. */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import * as changedWorktrees from "@oh-my-pi/pi-coding-agent/commit/selective/changed-worktrees";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
@@ -163,4 +164,31 @@ it("does not hold back later questions when another menu replaces it", async () 
 	await pickerOpen(true);
 	ui.type("\r");
 	expect(await answer).toBe("one");
+});
+
+it.each([
+	["the lookup fails", undefined, false],
+	["no other worktree was changed", 0, false],
+	["the only changed worktree opens from outside a repository", 1, true],
+] as const)("leaves a dialog opened during the worktree lookup as it is when %s", async (_, count, outside) => {
+	const repo = current;
+	if (outside) vi.spyOn(piUtils, "getProjectDir").mockReturnValue(await tempDir());
+	const git = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
+	const reading = Promise.withResolvers<void>();
+	const read = vi.spyOn(changedWorktrees, "changedWorktrees").mockImplementation(async () => {
+		await reading.promise;
+		if (count === undefined) throw new Error("unreadable");
+		const worktree = { root: repo, head: "main", agents: ["Main"], files: 1 };
+		return { worktrees: Array(count).fill(worktree), outside: 0 };
+	});
+	const status = vi.spyOn(h.mode, "showStatus");
+	click();
+	await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+	const answer = h.mode.showHookSelector("Pick", ["one", "two"]);
+	await pickerOpen(true);
+	reading.resolve();
+	await vi.waitFor(() => expect(status).toHaveBeenCalledTimes(1));
+	ui.type("\r");
+	expect(await answer).toBe("one");
+	expect(git).not.toHaveBeenCalled();
 });
