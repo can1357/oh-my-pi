@@ -340,6 +340,7 @@ export class ComposerPredictionController {
 					errorMessage: message.errorMessage,
 					duration: message.duration,
 					ttft: message.ttft,
+					conversationReadAt: message.timestamp,
 					completion,
 				},
 				{ sessionId: source.sessionId, parentId: source.leafId },

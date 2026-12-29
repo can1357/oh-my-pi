@@ -409,6 +409,73 @@ describe("Gemini Interactions stream", () => {
 		expect(message.stopReason).toBe("length");
 	});
 
+	it("throttles streamed argument preview refreshes while forwarding every delta and parsing the final suffix at toolcall_end", async () => {
+		const bodyChunk = "x".repeat(32);
+		const bodyChunks = 4096;
+		const suffix = "tail!!";
+		const chunks = ['{"path":"a","content":"', ...Array.from({ length: bodyChunks }, () => bodyChunk), `${suffix}"}`];
+		const expectedContent = `${bodyChunk.repeat(bodyChunks)}${suffix}`;
+		const turn = [
+			created,
+			statusUpdate,
+			frame("step.start", {
+				index: 0,
+				step: { id: "call_large", type: "function_call", name: "write", arguments: {} },
+			}),
+			...chunks.map(argumentsChunk =>
+				frame("step.delta", { index: 0, delta: { arguments: argumentsChunk, type: "arguments_delta" } }),
+			),
+			frame("step.stop", { index: 0 }),
+			completed("requires_action", {
+				total_tokens: 100,
+				total_input_tokens: 50,
+				total_cached_tokens: 0,
+				total_output_tokens: 50,
+				total_thought_tokens: 0,
+			}),
+			done,
+		].join("");
+
+		const { fetch } = scripted([() => sse(turn)]);
+		const stream = streamGoogleInteractions(hydrogen, userTurn, { apiKey: "k", fetch });
+		const rawDeltas: string[] = [];
+		let lastArgs: Record<string, unknown> | undefined;
+		let previewRefreshes = 0;
+		let lastPreviewArgs: Record<string, unknown> | undefined;
+		let endedArgs: Record<string, unknown> | undefined;
+
+		for await (const event of stream) {
+			if (event.type === "toolcall_start") {
+				const block = event.partial.content[event.contentIndex];
+				if (block?.type === "toolCall") lastArgs = block.arguments;
+			} else if (event.type === "toolcall_delta") {
+				rawDeltas.push(event.delta);
+				const block = event.partial.content[event.contentIndex];
+				if (block?.type === "toolCall") {
+					if (block.arguments !== lastArgs) {
+						previewRefreshes++;
+						lastArgs = block.arguments;
+					}
+					lastPreviewArgs = block.arguments;
+				}
+			} else if (event.type === "toolcall_end") {
+				endedArgs = event.toolCall.arguments;
+			}
+		}
+		const message = await stream.result();
+
+		expect(rawDeltas).toEqual(chunks);
+		expect(previewRefreshes).toBeGreaterThan(0);
+		expect(previewRefreshes).toBeLessThan(chunks.length);
+		expect(lastPreviewArgs?.path).toBe("a");
+		expect(typeof lastPreviewArgs?.content).toBe("string");
+		expect(lastPreviewArgs?.content).not.toEndWith(suffix);
+		expect(endedArgs).toEqual({ path: "a", content: expectedContent });
+		expect(message.content).toEqual([
+			{ type: "toolCall", id: "call_large", name: "write", arguments: { path: "a", content: expectedContent } },
+		]);
+	});
+
 	it("fails a stream that ends before interaction.completed instead of returning a truncated success", async () => {
 		const interrupted = TOOL_CALL_TURN.slice(0, TOOL_CALL_TURN.indexOf("event: interaction.completed"));
 		const { fetch, captured } = scripted([() => sse(interrupted)]);
