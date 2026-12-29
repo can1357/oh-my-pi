@@ -3881,6 +3881,44 @@ describe("AgentSession retry fallback", () => {
 		}
 	});
 
+	it("compacts for a larger-window fallback that cannot replay the native compaction", async () => {
+		const windowed = await useWindowedRegistry(h);
+		vi.spyOn(h.registry, "getAvailable").mockReturnValue([windowed(GPT4O), windowed(HAIKU)]);
+		const summary = "Retained decisions for the other provider";
+		const primary = { ...windowed(GPT4O), contextWindow: 8000 } as Model<Api>;
+		const { session, agent, requested, contexts } = h.fallback({
+			model: primary,
+			chains: [HAIKU],
+			agent: { convertToLlm },
+			session: { sideStreamFn: summarizeForFallback(summary) },
+			settings: { ...PRE_SWAP_COMPACTION, "compaction.keepRecentTokens": 100 },
+			respond: { [GPT4O]: [{ content: ["kept answer"] }, RATE_LIMITED] },
+		});
+		const archived = { role: "user" as const, content: `archive me: ${BIG_TEXT}`, timestamp: Date.now() };
+		session.sessionManager.appendMessage(archived);
+		await turn(session, "Before the native compaction");
+		const keptId = session.sessionManager.getBranch().at(-1)!.id;
+		const compactionItem = { type: "compaction", encrypted_content: "native-state" };
+		session.sessionManager.appendCompaction("Remote compaction placeholder", undefined, keptId, 20_000, {
+			preserveData: {
+				openaiRemoteCompaction: {
+					provider: primary.provider,
+					replacementHistory: [compactionItem],
+					compactionItem,
+				},
+			},
+		});
+		agent.replaceMessages(session.sessionManager.buildSessionContext({ model: primary }).messages);
+
+		await turn(session, "Retry on the other provider");
+
+		expect(requested).toEqual([GPT4O, GPT4O, HAIKU]);
+		const retryHistory = JSON.stringify(contexts.at(-1)?.messages);
+		expect(retryHistory).toContain(summary);
+		expect(retryHistory).not.toContain("archive me:");
+		expect(retryHistory).toContain("Retry on the other provider");
+	});
+
 	it("compacts again when the chain goes on to an even smaller fallback", async () => {
 		const windowed = await useWindowedRegistry(h);
 		vi.spyOn(h.registry, "getAvailable").mockReturnValue([windowed(SONNET), windowed(GPT4O)]);
