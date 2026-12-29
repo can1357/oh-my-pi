@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- After a failed automatic compaction, omp now tries every method again when the next request would nearly fill the model's window, instead of waiting for the model to reject it as too long.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

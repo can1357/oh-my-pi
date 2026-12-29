@@ -871,10 +871,13 @@ export class SessionMaintenance {
 	#autoCompactionAbortController: AbortController | undefined;
 	/**
 	 * {@link #compactionKey} of the last threshold pass that could not get context under the ceiling. While it still
-	 * matches, only the end of a turn or a request the model rejects as too long starts another full pass. A
-	 * configured `shake` still runs at every step: it is local, and skips itself while there is too little to remove.
+	 * matches, only the end of a turn, a request that would nearly fill the window ({@link #waitsForTurnEnd}) or one
+	 * the model rejects as too long starts another full pass. A configured `shake` still runs at every step: it is
+	 * local, and skips itself while there is too little to remove.
 	 */
 	#failedCompactionKey: string | undefined;
+	/** Context the last failed full pass left, less what `shake` freed since. Only read while the failure holds. */
+	#failedCompactionTokens = 0;
 	/** Bumped by whatever makes another pass worthwhile; part of {@link #compactionKey}. */
 	#compactionEpoch = 0;
 	/** Suppress repeated fixed-context notices only within the transcript that received one. */
@@ -3790,6 +3793,18 @@ export class SessionMaintenance {
 	}
 
 	/**
+	 * Whether a failed pass holds back the next full one before a request of `requestTokens`. It does until the
+	 * request nearly fills the window, and then until context has grown by half that margin or the request no longer
+	 * fits, so a context that stays near the window does not repeat failing requests at every step.
+	 */
+	#waitsForTurnEnd(requestTokens: number, contextWindow: number): boolean {
+		if (!this.#compactionFailed() || requestTokens >= contextWindow) return false;
+		const threshold = resolveThresholdTokens(contextWindow, this.#compactionSettings);
+		const margin = Math.min(SPECULATION_LEAD_MIN_TOKENS, (contextWindow - threshold) / 2);
+		return requestTokens < contextWindow - margin || requestTokens - this.#failedCompactionTokens < margin / 2;
+	}
+
+	/**
 	 * Runs a threshold pass. One that leaves context over the ceiling is logged, and shown unless the previous one
 	 * failed too: the running turn goes on, and automatic follow-up turns stay blocked.
 	 */
@@ -3813,6 +3828,7 @@ export class SessionMaintenance {
 		if (!shouldCompact(tokens, contextWindow, settings)) return { ...result, automaticContinuationBlocked: false };
 		const ceiling = resolveThresholdTokens(contextWindow, settings);
 		this.#failedCompactionKey = key;
+		this.#failedCompactionTokens = options.methodsOverride ? Math.min(this.#failedCompactionTokens, tokens) : tokens;
 		if (alreadyShown) return result;
 		logger.warn("Automatic compaction failed to get context under the ceiling; continuing", {
 			model: `${this.#model?.provider}/${this.#model?.id}`,
@@ -3974,7 +3990,7 @@ export class SessionMaintenance {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
 			return;
 		}
-		if (this.#compactionFailed()) return;
+		if (this.#waitsForTurnEnd(contextTokens, contextWindow)) return;
 		// Grace band: a live (or just-started) background speculation absorbs the
 		// blocking summarization; the user's prompt goes out immediately and the
 		// armed result is spliced in at the next boundary.
@@ -4246,11 +4262,20 @@ export class SessionMaintenance {
 			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
 			return;
 		}
-		const shakeOnly = this.#compactionFailed();
+		// The reply's usage leaves out the tool results that go out with the next request.
+		const requestTokens =
+			serverTokens === undefined && !coldPassRan && this.#compactionFailed()
+				? Math.max(
+						contextTokens,
+						calculateContextTokens(lastAssistant.usage) +
+							countServerOccupancyTail(this.#tokenizer, activeMessages, lastAssistantIndex),
+					)
+				: contextTokens;
+		const shakeOnly = this.#waitsForTurnEnd(requestTokens, contextWindow);
 		if (shakeOnly && !resolveCompactionMethodOrder(compactionSettings.methodOrder).includes("shake")) return;
 		// Grace band: keep the tool loop moving while a background speculation
 		// (live or started here) produces the summary. Deferred boundaries never await the journal.
-		if (!shakeOnly && this.deferThresholdCompactionToSpeculation(contextTokens, contextWindow)) {
+		if (!shakeOnly && this.deferThresholdCompactionToSpeculation(requestTokens, contextWindow)) {
 			logger.debug("Mid-run threshold deferred to speculative compaction", {
 				contextTokens,
 				contextWindow,
@@ -4279,7 +4304,7 @@ export class SessionMaintenance {
 		const result = await this.#runThresholdPass({
 			autoContinue: false,
 			suppressContinuation: true,
-			triggerContextTokens: contextTokens,
+			triggerContextTokens: requestTokens,
 			phase: "mid_turn",
 			detachPostCommit: true,
 			...(shakeOnly && { methodsOverride: ["shake"] }),

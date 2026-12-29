@@ -309,6 +309,80 @@ describe("automatic compaction method chain", () => {
 		expect(state.notices).toEqual([FAILED]);
 	});
 
+	it.each([
+		{ name: "the billed context nearly fills the window", billed: 393_000, result: "ok" },
+		{ name: "a tool result would overflow the window", billed: 370_000, result: words(12_000) },
+	])("runs every method again before the next request when $name", async ({ billed, result }) => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			if (state.mock.calls.length < 3) throw new Error("400 invalid request");
+			return compactionResult(preparation);
+		});
+		const step = (id: string, input: number): MockResponse => ({
+			...toolCallResponse("noop", {}, id),
+			usage: { input },
+		});
+		const responses = [
+			step("a", 190_000),
+			step("b", 300_000),
+			step("c", billed),
+			{ content: ["done"], usage: { input: 1_000 } },
+		];
+		const state = await start(["soft"], responses, largeLastTurn, false);
+		let calls = 0;
+		const [tool] = state.session.agent.state.tools;
+		vi.spyOn(tool!, "execute").mockImplementation(async () => ({
+			content: [{ type: "text", text: ++calls === 3 ? result : "ok" }],
+		}));
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+
+		// Held back at 300,000 tokens, then run before the fourth request.
+		expect(state.passesBefore).toEqual([1, 3]);
+		expect(state.sessionManager.getLatestCompaction()?.method).toBe("soft");
+		expect(state.mock.calls).toHaveLength(4);
+	});
+
+	it.each([
+		{ name: "holds a failing pass back while", billed: [393_000, 393_100, 393_200], passes: [1, 2, 5] },
+		{
+			name: "repeats a failing pass once a request would not fit while",
+			billed: [397_000, 400_000],
+			passes: [1, 2, 3, 4],
+		},
+	])("$name context stays near the window", async ({ billed, passes }) => {
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		const steps = [190_000, ...billed].map((input, i): MockResponse => ({
+			...toolCallResponse("noop", {}, `a-${i}`),
+			usage: { input },
+		}));
+		const responses = [...steps, { content: ["done"], usage: { input: billed.at(-1)! } }];
+		const state = await start(["soft"], responses, largeLastTurn, false);
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+
+		expect(state.passesBefore).toEqual([...passes]);
+		expect(state.notices).toEqual([FAILED]);
+	});
+
+	it("runs every method again before a prompt that would nearly fill the window", async () => {
+		const compact = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		const responses: MockResponse[] = [
+			{ content: ["done"], usage: { input: 370_000 } },
+			{ content: ["again"], usage: { input: 1_000 } },
+		];
+		const state = await start(["soft"], responses, largeLastTurn, false);
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+		compact.mockImplementation(async preparation => compactionResult(preparation));
+		await state.session.prompt(words(12_000));
+		await state.session.waitForIdle();
+
+		expect(state.passesBefore).toEqual([1, 1]);
+	});
+
 	it("compacts again when the model rejects a request as too long", async () => {
 		const overflow: MockResponse = {
 			stopReason: "error",
