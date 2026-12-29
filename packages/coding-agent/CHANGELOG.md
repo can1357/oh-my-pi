@@ -23,6 +23,7 @@
 - Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
 - Compacting in Tern no longer crashes after you follow up on an aside and then send another one ([#24926](https://github.com/can1357/oh-my-pi/issues/24926)).
 - `/fast` and the `:fast` suffix now work for Gemini 4 Neon on Stencil with a Max pass, instead of reporting that fast mode is unavailable.
+- Plan Review now ignores `Enter` and Approve actions during the first 500 ms after opening so a stray key already in flight cannot approve a plan ([#24948](https://github.com/can1357/oh-my-pi/pull/24948) by [@azharpratama](https://github.com/azharpratama), fixes [#24930](https://github.com/can1357/oh-my-pi/issues/24930)).
 
 ## [19.8.16] - 2026-12-29
 
