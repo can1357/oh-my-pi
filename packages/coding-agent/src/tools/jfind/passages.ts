@@ -88,6 +88,42 @@ export function selectWindows(passages: Passage[], limit: number): Passage[] {
 	return [...selected].sort((a, b) => a.start - b.start);
 }
 
+/**
+ * Order indices `0..length-1` by recursive midpoint spread (`0`, middle, quarters, …)
+ * so any prefix covers the whole range evenly rather than clustering at the start.
+ */
+function spreadOrder(length: number): number[] {
+	if (length <= 0) return [];
+	const order: number[] = [0];
+	if (length === 1) return order;
+	const queue: [number, number][] = [[1, length - 1]];
+	for (let head = 0; head < queue.length; head++) {
+		const [lo, hi] = queue[head]!;
+		const mid = (lo + hi) >>> 1;
+		order.push(mid);
+		if (lo < mid) queue.push([lo, mid - 1]);
+		if (mid < hi) queue.push([mid + 1, hi]);
+	}
+	return order;
+}
+
+/**
+ * Order a file's windows for direct verification: lexically matched windows first
+ * (strongest first, then earliest), followed by unmatched windows spread evenly
+ * through the file so giant files without keyword matches are sampled whole-file.
+ */
+export function orderWindowsForVerify(passages: readonly Passage[]): Passage[] {
+	const scored: Passage[] = [];
+	const unscored: Passage[] = [];
+	for (const passage of passages) {
+		if (passage.score > 0) scored.push(passage);
+		else unscored.push(passage);
+	}
+	scored.sort((a, b) => b.score - a.score || a.start - b.start);
+	const spread = spreadOrder(unscored.length).map(index => unscored[index]!);
+	return [...scored, ...spread];
+}
+
 /** Passage text with the generated `L<n>| ` tags stripped; the caller owns the line coordinates. */
 export function plainContent(passage: Passage): string {
 	let out = "";

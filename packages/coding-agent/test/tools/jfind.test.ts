@@ -23,11 +23,13 @@ import { keywordsFromQuery } from "@oh-my-pi/pi-coding-agent/tools/jfind/keyword
 import { grepIndex } from "@oh-my-pi/pi-coding-agent/tools/jfind/lexical";
 import {
 	mergeHeat,
+	orderWindowsForVerify,
 	type Passage,
 	selectWindows,
 	sketch,
 	windows,
 } from "@oh-my-pi/pi-coding-agent/tools/jfind/passages";
+import { multiPassageBatch } from "@oh-my-pi/pi-coding-agent/tools/jfind/questions";
 import { ReadTextError, readText } from "@oh-my-pi/pi-coding-agent/tools/jfind/text";
 import * as jfindTree from "@oh-my-pi/pi-coding-agent/tools/jfind/tree";
 import { resolveSearchResultPath } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
@@ -132,6 +134,36 @@ describe("jfind passages", () => {
 			{ start: 60, end: 70, p: 0.5, snippet: "c" },
 		]);
 	});
+
+	it("orders direct-verification windows with lexical hits first and even spread across unmatched windows", () => {
+		const passages: Passage[] = Array.from({ length: 8 }, (_, i) => ({
+			start: i * 10 + 1,
+			end: i * 10 + 10,
+			text: "",
+			score: i === 5 ? 4 : i === 2 ? 2 : 0,
+		}));
+		const ordered = orderWindowsForVerify(passages).map(p => p.start);
+		// Lexical hits (start 51 score 4, start 21 score 2) precede unmatched windows spread across the rest.
+		expect(ordered.slice(0, 2)).toEqual([51, 21]);
+		expect(ordered.slice(2, 5)).toEqual([1, 41, 11]);
+		expect(new Set(ordered).size).toBe(8);
+	});
+
+	it("packs multi-file verification batches compactly and keeps single-file shape for one file", () => {
+		const pA: Passage = { start: 1, end: 1, text: "L1| const a = 1;\n", score: 0 };
+		const pB: Passage = { start: 1, end: 1, text: "L1| const b = 2;\n", score: 0 };
+		const single = multiPassageBatch("find a", [{ rel: "a.ts", passage: pA }]);
+		expect(single.state).toMatchObject({ file: "a.ts", passages: { p00: "const a = 1;\n" } });
+		const mixed = multiPassageBatch("find a and b", [
+			{ rel: "b.ts", passage: pB },
+			{ rel: "a.ts", passage: pA },
+		]);
+		expect(mixed.state).toMatchObject({
+			files: { f0: "b.ts", f1: "a.ts" },
+			passages: { p00: ["f0", "const b = 2;\n"], p01: ["f1", "const a = 1;\n"] },
+		});
+		expect(Object.keys(mixed.questions)).toEqual(["p00", "p01"]);
+	});
 });
 
 describe("jfind tree", () => {
@@ -187,8 +219,7 @@ describe("jfind readText and lexical index", () => {
 		expect((await readText(filesystem, path.join(dir, "text.txt"), 100)).truncated).toBe(false);
 	});
 
-	it("counts keyword occurrences case-insensitively over every streamed matching line", async () => {
-		// Far more matching lines than one streamed batch carries.
+	it("counts matching lines per keyword case-insensitively across files", async () => {
 		const dir = await tree({
 			"dense.txt": "ΣΊΣΥΦΟΣ Service_Tier service_tier\n".repeat(3_000),
 			"other.txt": "SERVICE_TIER\nunrelated\n",
@@ -198,7 +229,7 @@ describe("jfind readText and lexical index", () => {
 			filesystem: urlFs(dir).shellFilesystem(),
 		});
 		expect(index.filesScanned).toBe(2);
-		expect(Object.fromEntries(index.perFileKw)).toEqual({ "dense.txt": [3_000, 6_000], "other.txt": [0, 1] });
+		expect(Object.fromEntries(index.perFileKw)).toEqual({ "dense.txt": [3_000, 3_000], "other.txt": [0, 1] });
 	});
 });
 
@@ -600,18 +631,23 @@ describe("jfind cascade", () => {
 		return () => phase.abort();
 	}
 
-	it("keeps streamed keyword counts when a stalled scan reaches its share of the deadline", async () => {
+	it("keeps completed keyword counts when a stalled scan reaches its share of the deadline", async () => {
 		const dir = await fillerTree();
 		const expire = stubPhaseTimeout();
 		const finish = Promise.withResolvers<void>();
 		vi.spyOn(natives, "grep").mockImplementation(async options => {
-			options.onMatches!([{ path: fillerName(29), lineNumber: 1, line: "token" }]);
+			if (options.pattern === "token") {
+				return {
+					matches: [{ path: fillerName(29), lineNumber: 0, line: "", matchCount: 3 }],
+					totalMatches: 3,
+					filesWithMatches: 1,
+					filesSearched: 30,
+				};
+			}
 			await Promise.resolve();
 			expire();
-			options.onMatches!([{ path: fillerName(28), lineNumber: 1, line: "token token" }]);
-			// Ignore cancellation until verification has finished, then deliver one last batch.
+			// Ignore cancellation until verification has finished, then reject.
 			await finish.promise;
-			options.onMatches!([{ path: fillerName(27), lineNumber: 1, line: "token" }]);
 			throw new Error("scan cancelled");
 		});
 		const result = await cascade(dir, {
@@ -868,18 +904,18 @@ describe("jfind cascade", () => {
 		{ find: undefined, ranker: "spotlight", requests: 1 },
 		{ find: false, ranker: "judge", requests: 0 },
 	])("uses and journals the $ranker filename ranker with the experiment on", async ({ find, ranker, requests }) => {
-		const cwd = await tree({ "token.ts": "export const token = 1;\n" });
+		const cwd = await fillerTree(60);
 		const settings = await spotlightFindSettings(cwd, find);
 		const manager = SessionManager.inMemory(cwd);
 		const experiment = startSpotlightExperiment(settings, manager)!;
 		const auth = createInMemoryAuthStorage();
-		const rank = vi.spyOn(experiment.client, "rank").mockResolvedValue({
-			scores: { files: [0.9] },
+		const rank = vi.spyOn(experiment.client, "rank").mockImplementation(async request => ({
+			scores: { files: request.items.map(() => 0.9) },
 			inputTokens: 100,
 			costUsd: 0,
 			ms: 1,
 			requestId: null,
-		});
+		}));
 		const judge = new FakeJudge(() => 0.9);
 		vi.spyOn(ChainJudge.prototype, "judge").mockImplementation(request => judge.judge(request));
 		try {
@@ -908,22 +944,55 @@ describe("jfind cascade", () => {
 		}
 	});
 
+	it("verifies small scopes directly in one packed wave when Spotlight is enabled, skipping filename ranking and sketches", async () => {
+		const dir = await tree({
+			"src/target.ts": "export function parseToken(raw: string) { return raw.trim(); }\n",
+			"src/other.ts": "export const unrelated = 1;\n",
+		});
+		const { spotlight, requests } = fakeSpotlight(() => [0.5, 0.5]);
+		const judge = new FakeJudge((request, key) => {
+			const state = stateOf(request);
+			const passages = state.passages as Record<string, string | [string, string]>;
+			const entry = passages[key]!;
+			const text = Array.isArray(entry) ? entry[1] : entry;
+			return text.includes("parseToken") ? 0.95 : 0.05;
+		});
+		const result = await cascade(dir, { judge, spotlight });
+
+		expect(requests).toHaveLength(0);
+		expect(judge.requests).toHaveLength(1);
+		expect(result.ranking.ranker).toBe("direct");
+		expect(result.stats).toMatchObject({ listed: 2, judged: 0, filesRead: 2, filesVerified: 2, mapCards: 0 });
+		expect(result.hits.map(hit => hit.rel)).toEqual(["src/target.ts"]);
+		expect(result.coverage).toBe("complete");
+	});
+
 	it("omits the Spotlight ranker from omp find when only Spotlight filename ranking is disabled", async () => {
 		const spotlight = standaloneFindSpotlight(await spotlightFindSettings(await tree({}), false));
 		spotlight?.client.close();
 		expect(spotlight).toBeUndefined();
 	});
 
-	it("reads the files Spotlight scores highest after the two lexical picks, without judge name batches", async () => {
+	it("reads the files Spotlight scores highest after the two lexical picks, verifying directly without judge name or sketch batches", async () => {
 		const dir = await fillerTree(180);
 		const { spotlight, requests } = fakeSpotlight(request => request.items.map(rel => fillerNumber(rel) / 180));
-		const judge = new FakeJudge(request =>
-			waveOf(request) === "file" && stateOf(request).file !== fillerName(179) ? 0.1 : 0.9,
-		);
+		const judge = new FakeJudge((request, key) => {
+			const state = stateOf(request);
+			const rel =
+				typeof state.file === "string"
+					? state.file
+					: (state.files as Record<string, string>)[
+							(state.passages as Record<string, [string, string]>)[key]![0]
+						]!;
+			return rel === fillerName(179) ? 0.9 : 0.1;
+		});
 		const result = await cascade(dir, { judge, spotlight });
 
 		expect(requests).toHaveLength(1);
 		expect(countWave(judge, "tree")).toBe(0);
+		expect(result.stats.mapCards).toBe(0);
+		// All 20 tiny files pack into at most 2 multi-file verification requests (12 passages/batch).
+		expect(judge.requests.length).toBeLessThanOrEqual(2);
 		const expected = [fillerName(0), fillerName(1)];
 		for (let i = 179; expected.length < 20; i--) expected.push(fillerName(i));
 		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(179)]);
@@ -931,12 +1000,60 @@ describe("jfind cascade", () => {
 		expect(result.ranking).toMatchObject({
 			ranker: "spotlight",
 			candidates: 180,
-			judgeRequestsSaved: 2,
+			judgeRequestsSaved: 3,
 			spotlight: { ms: 300, inputTokens: 900, costUsd: 0.000027 },
 		});
 		expect(result.ranking.spotlight?.error).toBeUndefined();
 		expect(result.stats.judged).toBe(180);
 		expect(result.stats.failures).toEqual([]);
+	});
+
+	it("shards large listings by directory and runs a Pass-2 global tournament for exact cross-shard ranking", async () => {
+		const dir = await tree({ "sample.ts": "export const target = 1;\n" });
+		const file = path.join(dir, "sample.ts");
+		// > 240 KB of paths across many directories, triggering directory-interleaved sharding + Pass-2 tournament.
+		const entries = Array.from({ length: 5_500 }, (_, i) => {
+			const group = String(Math.floor(i / 5)).padStart(4, "0");
+			const rel = `packages/service-${group}/src/module/component-${String(i).padStart(4, "0")}.ts`;
+			return { rel, path: file, size: 25 };
+		});
+		const targetRel = entries[3_210]!.rel;
+		vi.spyOn(jfindTree, "listFiles").mockResolvedValue(entries);
+		const { spotlight, requests } = fakeSpotlight(request =>
+			request.items.map(rel => (rel === targetRel ? 1.0 : rel.includes("service-000") ? 0.4 : 0.1)),
+		);
+		const judge = new FakeJudge((request, key) => {
+			const state = stateOf(request);
+			const rel =
+				typeof state.file === "string"
+					? state.file
+					: (state.files as Record<string, string>)[
+							(state.passages as Record<string, [string, string]>)[key]![0]
+						]!;
+			return rel === targetRel ? 0.95 : 0.05;
+		});
+		const result = await cascade(dir, { judge, spotlight });
+
+		// Multiple shards in Pass 1 plus 1 compact global tournament request in Pass 2.
+		expect(requests.length).toBeGreaterThanOrEqual(4);
+		const tournament = requests.at(-1)!;
+		expect(tournament.items.length).toBeLessThan(entries.length);
+		expect(tournament.items).toContain(targetRel);
+		// Sibling files from the same directory stay together inside one shard.
+		const shards = requests.slice(0, -1);
+		const dirOf = (rel: string) => rel.slice(0, rel.lastIndexOf("/"));
+		const seenDirs = new Set<string>();
+		for (const shard of shards) {
+			const shardDirs = new Set(shard.items.map(dirOf));
+			for (const d of shardDirs) {
+				expect(seenDirs.has(d)).toBe(false);
+				seenDirs.add(d);
+			}
+		}
+		expect(result.ranking.ranker).toBe("spotlight");
+		expect(result.ranking.candidates).toBe(entries.length);
+		expect(result.ranking.read).toContain(targetRel);
+		expect(result.hits.map(hit => hit.rel)).toEqual([targetRel]);
 	});
 
 	it("fits an oversized listing in one path-ordered request, keeping the strongest lexical names", async () => {
@@ -957,18 +1074,22 @@ describe("jfind cascade", () => {
 		expect(items).toEqual([...names.slice(0, items.length - 1), names.at(-1)!]);
 		expect(result.ranking.read[0]).toBe(names.at(-1)!);
 		expect(result.stats).toMatchObject({ listed: names.length, judged: items.length });
-		expect(result.ranking).toMatchObject({ candidates: items.length, judgeRequestsSaved: 2 });
+		expect(result.ranking).toMatchObject({ candidates: items.length, judgeRequestsSaved: 3 });
 	});
 
 	it("times out Spotlight before the find deadline so the judge can still return hits", async () => {
-		const dir = await tree({ "match.ts": "export const match = 1;\n" });
+		const files: Record<string, string> = { "match.ts": "export const token = 1;\n" };
+		for (let i = 0; i < 60; i++) files[fillerName(i)] = `export const filler${i} = ${i};\n`;
+		const dir = await tree(files);
 		const expire = stubPhaseTimeout();
 		const { spotlight } = fakeSpotlight(() => {
 			expire();
 			return new Error("ranking cancelled");
 		});
 		const result = await cascade(dir, {
-			judge: new FakeJudge(() => 0.9),
+			judge: new FakeJudge(request =>
+				waveOf(request) === "file" && stateOf(request).file !== "match.ts" ? 0.1 : 0.9,
+			),
 			spotlight,
 			deadline: new AbortController().signal,
 			deadlineAt: performance.now() + 20_000,
