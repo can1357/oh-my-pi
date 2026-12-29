@@ -8143,11 +8143,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	showGitUi(revision?: string): void {
-		void this.#selectorController.showGitTui(revision);
-	}
-
-	showChanges(): void {
-		void this.#selectorController.showChanges();
+		void (revision ? this.#selectorController.showGitTui(revision) : this.#selectorController.showGit());
 	}
 
 	showModelSelector(options?: { temporaryOnly?: boolean }): void {

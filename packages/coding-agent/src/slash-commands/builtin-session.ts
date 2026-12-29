@@ -776,12 +776,6 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handleTui: thenClear((ctx, command) => ctx.showGitUi(command.args.trim() || undefined)),
 	},
 	{
-		name: "changes",
-		icon: "branch",
-		description: "Pick a worktree this session or its subagents changed and open the git UI there",
-		handleTui: thenClear(ctx => ctx.showChanges()),
-	},
-	{
 		name: "local",
 		icon: "pencil",
 		description: "Open a session local:// file in $EDITOR (picker when no name given)",

@@ -1,15 +1,22 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { changedWorktrees } from "@oh-my-pi/pi-coding-agent/commit/selective/changed-worktrees";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
+import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
+import { CHANGE_JOURNAL_FILE } from "@oh-my-pi/pi-coding-agent/session/artifacts-dir-entries";
 import * as gitTui from "../src/cli/git-tui";
-import { HookSelector, type HookSelectorOption } from "../src/ui/overlays/pickers/hook-selector";
+import * as hookSelector from "../src/ui/overlays/pickers/hook-selector";
+import type { HookSelectorOption } from "../src/ui/overlays/pickers/hook-selector";
 import { literalInlineMarkdown, plainInlineMarkdown } from "../src/ui/styles/pickers/common";
 import { withPainted } from "./helpers/codingagen-11";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 import { cleanupTempDirs, commitFiles, git, initRepo, tempDir } from "./helpers/tcodingagen38";
+
+// Tests that open the picker replace the module export.
+const { HookSelector } = hookSelector;
 
 let root: string;
 let journal: ChangeJournal;
@@ -158,6 +165,107 @@ describe("changedWorktrees", () => {
 		expect((await changes()).worktrees).toEqual([{ root: repo, head: "main", agents: ["Beta", "Alpha"], files: 2 }]);
 	});
 
+	it("counts files with an unresolved merge conflict, also deleted ones and those HEAD lacks", async () => {
+		const repo = await repository("repo");
+		await commitFiles(repo, { "gone.ts": "1\n", "removed.ts": "1\n" });
+		await git(repo, ["checkout", "-q", "-b", "feature"]);
+		await commitFiles(repo, { "a.ts": "feature\n", "gone.ts": "2\n", "removed.ts": "2\n" });
+		await git(repo, ["checkout", "-q", "main"]);
+		await git(repo, ["rm", "-q", "gone.ts", "removed.ts"]);
+		await commitFiles(repo, { "a.ts": "main\n", ".gitignore": "out/\n" });
+		await expect(git(repo, ["merge", "-q", "feature"])).rejects.toThrow();
+		expect((await git(repo, ["status", "--porcelain"])).trimEnd().split("\n")).toEqual([
+			"UU a.ts",
+			"DU gone.ts",
+			"DU removed.ts",
+		]);
+
+		await write("Main", path.join(repo, "out/x"));
+		expect((await changes()).worktrees).toEqual([]);
+		await write("Main", path.join(repo, "a.ts"));
+		expect((await changes()).worktrees).toEqual([{ root: repo, head: "main", agents: ["Main"], files: 1 }]);
+		await write("Main", path.join(repo, "gone.ts"));
+		expect((await changes()).worktrees[0]?.files).toBe(2);
+		const removed = path.join(repo, "removed.ts");
+		await fs.rm(removed);
+		journal.recordChange({ agent: "Main", tool: "bash", path: removed, before: "2\n", after: null });
+		expect((await changes()).worktrees[0]?.files).toBe(3);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"looks only at the changed files, not at other untracked folders",
+		async () => {
+			const home = await repository("home");
+			const gone = path.join(home, ".omp/wt/gone/a.ts");
+			await write("Gone", gone);
+			await fs.rm(path.dirname(gone), { recursive: true });
+			await write("Main", path.join(home, "code/new.ts"));
+			// Git opens the .gitignore of each folder it walks, which lets this writer finish.
+			await Bun.write(path.join(home, "photos/a.jpg"), "a\n");
+			const pipe = path.join(home, "photos/.gitignore");
+			expect(Bun.spawnSync(["mkfifo", pipe]).exitCode).toBe(0);
+			const writer = Bun.spawn(["sh", "-c", ': > "$0"', pipe]);
+			try {
+				const walked = writer.exited.then(() => "walked photos/");
+				expect(await Promise.race([walked, changes()])).toEqual({
+					worktrees: [{ root: home, head: "main", agents: ["Main"], files: 1 }],
+					outside: 0,
+				});
+			} finally {
+				writer.kill();
+				await writer.exited;
+			}
+		},
+	);
+
+	it("counts all new files when their paths are too long for one git command", async () => {
+		const repo = await repository("repo");
+		await commitFiles(repo, { ".gitignore": "*.log\n" });
+		const folder = "f".repeat(200);
+		for (let i = 0; i < 100; i++) await write("Main", path.join(repo, folder, `[${i}].${i % 10 ? "ts" : "log"}`));
+
+		expect((await changes()).worktrees[0]?.files).toBe(90);
+	});
+
+	it("counts a changed file outside the folders of a sparse checkout", async () => {
+		const repo = await repository("repo");
+		await commitFiles(repo, { "in/c.ts": "c\n" });
+		await git(repo, ["sparse-checkout", "init", "--cone", "--sparse-index"]);
+		await git(repo, ["sparse-checkout", "set", "in"]);
+		await write("Main", path.join(repo, "old/b.ts"));
+		expect((await changes()).worktrees[0]?.files).toBe(1);
+	});
+
+	it("counts a new file when Git refuses the repository, from a worktree inside it", async () => {
+		const repo = await repository("repo");
+		const inside = path.join(repo, ".worktrees/feature");
+		await git(repo, ["worktree", "add", "-q", "-b", "feature", inside]);
+		await write("Main", path.join(repo, "src/new.ts"));
+		await journal.flush();
+		// The process folder and the environment matter, so this needs a process of its own.
+		const source = path.join(import.meta.dir, "../src/commit/selective");
+		const script = `
+			import { changedWorktrees } from ${JSON.stringify(path.join(source, "changed-worktrees.ts"))};
+			import { ChangeJournal } from ${JSON.stringify(path.join(source, "journal.ts"))};
+			const records = await ChangeJournal.at(${JSON.stringify(journal.dir)}).read();
+			console.log(JSON.stringify((await changedWorktrees(records, process.cwd())).worktrees));`;
+		const child = Bun.spawn([process.execPath, "-e", script], {
+			cwd: inside,
+			env: { ...process.env, GIT_TEST_ASSUME_DIFFERENT_OWNER: "1" },
+			stdout: "pipe",
+			stderr: "inherit",
+		});
+		expect(JSON.parse(await new Response(child.stdout).text())).toMatchObject([{ root: repo, files: 1 }]);
+	});
+
+	it("leaves out a repository whose files cannot be listed, but not the others", async () => {
+		const [broken, unreadable, repo] = [await repository("one"), await repository("two"), await repository("repo")];
+		for (const dir of [broken, unreadable, repo]) await write("Main", path.join(dir, "a.ts"));
+		await Bun.write(path.join(broken, ".git/index"), "not an index");
+		await Bun.write(path.join(unreadable, ".git/config"), "[core\n");
+		expect((await changes()).worktrees.map(({ root, files }) => [root, files])).toEqual([[repo, 1]]);
+	});
+
 	it("does not count a deleted file whose path a directory took", async () => {
 		const repo = await repository("repo");
 		const file = path.join(repo, "util");
@@ -216,31 +324,174 @@ describe("changedWorktrees", () => {
 	});
 });
 
-describe("/changes", () => {
-	function open(pick = 0) {
+describe("/git", () => {
+	/** `/git` in `cwd`, picking row `pick` when asked (none: Escape). */
+	function open(cwd: string, pick?: number) {
+		vi.spyOn(piUtils, "getProjectDir").mockReturnValue(cwd);
 		const overlay = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
-		const select = vi.fn(async (_title: string, options: Array<string | { label: string }>) => {
-			const option = options[pick];
-			return typeof option === "string" ? option : option?.label;
+		const select = vi.fn((_options: HookSelectorOption[]) => {});
+		vi.spyOn(hookSelector, "HookSelector").mockImplementation(props => {
+			const options = props.options as HookSelectorOption[];
+			select(options);
+			queueMicrotask(() => (pick === undefined ? props.onCancel() : props.onSelect(options[pick]!.label)));
+			return jsx("picker", {});
 		});
 		const showStatus = vi.fn();
 		const ctx = createInteractiveModeContext({
 			sessionManager: { getArtifactsDir: () => path.join(root, "artifacts") },
-			showHookSelector: select,
 			showStatus,
 		});
-		return { overlay, select, showStatus, run: () => new SelectorController(ctx).showChanges() };
+		return {
+			select,
+			showStatus,
+			run: () => new SelectorController(ctx).showGit(),
+			opened: () => overlay.mock.calls.map(([, options]) => options?.cwd),
+			rows: () => select.mock.calls.map(([options]) => options.map(option => plainInlineMarkdown(option.label))),
+		};
 	}
 
-	it("opens /git in the selected worktree of a session started outside any repository", async () => {
-		await write("Alpha", path.join(await repository("__one__"), "a.ts"));
-		await write("Beta", path.join(await repository("two"), "a.ts"));
-		const { overlay, run } = open(1);
+	it("opens the current repository without asking when nothing else was changed", async () => {
+		const repo = await repository("repo");
+		const other = await repository("other");
+		await commitFiles(other, { ".gitignore": "out/\n" });
+		const git = open(repo);
+		await git.run();
+		await write("Main", path.join(repo, "a.ts"));
+		await git.run();
+		await write("Main", path.join(other, "out/built.js"));
+		await write("Main", path.join(root, "notes.txt"));
+		await git.run();
 
-		await run();
+		expect(git.opened()).toEqual([repo, repo, repo]);
+		expect(git.select).not.toHaveBeenCalled();
+		expect(git.showStatus).not.toHaveBeenCalled();
+	});
 
-		expect(overlay).toHaveBeenCalledTimes(1);
-		expect(overlay.mock.calls[0]?.[1]).toMatchObject({ cwd: path.join(root, "__one__") });
+	it("offers the current repository first, then the other worktrees, latest write first", async () => {
+		const repo = await repository("repo");
+		const [one, two] = [await repository("one"), await repository("two")];
+		await write("Main", path.join(one, "a.ts"));
+		await write("Main", path.join(two, "a.ts"));
+		const unwritten = open(repo, 0);
+		await unwritten.run();
+		await write("Main", path.join(repo, "a.ts"));
+		const written = open(repo, 2);
+		await written.run();
+
+		const names = [...unwritten.rows(), ...written.rows()].map(rows => rows.map(row => path.basename(row)));
+		expect(names).toEqual([
+			["repo", "two", "one"],
+			["repo", "two", "one"],
+		]);
+		expect(written.opened()).toEqual([repo, one]);
+	});
+
+	it("lists the current repository once from a subfolder or through a link", async () => {
+		const repo = await repository("repo");
+		const link = path.join(root, "link");
+		await fs.symlink(repo, link, "dir");
+		await write("Main", path.join(repo, "a.ts"));
+		const inside = path.join(link, "old");
+		const direct = open(inside);
+		await direct.run();
+		expect(direct.select).not.toHaveBeenCalled();
+		expect(direct.opened()).toEqual([inside]);
+
+		await write("Main", path.join(await repository("other"), "a.ts"));
+		const asked = open(inside, 0);
+		await asked.run();
+		expect(asked.rows()[0]!.map(row => path.basename(row))).toEqual(["repo", "other"]);
+		expect(asked.opened().at(-1)).toBe(repo);
+	});
+
+	it("opens the only changed worktree from outside a repository, and asks between several", async () => {
+		const one = await repository("one");
+		await write("Main", path.join(one, "a.ts"));
+		const single = open(root);
+		await single.run();
+		expect(single.select).not.toHaveBeenCalled();
+		expect(single.opened()).toEqual([one]);
+
+		await write("Main", path.join(await repository("two"), "a.ts"));
+		const several = open(root, 1);
+		await several.run();
+		expect(several.rows()[0]!.map(row => path.basename(row))).toEqual(["two", "one"]);
+		expect(several.opened()).toEqual([one, one]);
+	});
+
+	it("counts files outside any repository when there is no repository to open", async () => {
+		await write("Main", path.join(root, "notes.txt"));
+		const git = open(root);
+		await git.run();
+		expect(git.showStatus.mock.calls).toEqual([[expect.stringContaining("1 file")]]);
+		expect(git.opened()).toEqual([]);
+	});
+
+	it("opens nothing on Escape", async () => {
+		await write("Main", path.join(await repository("other"), "a.ts"));
+		const git = open(await repository("repo"));
+		await git.run();
+		expect(git.select).toHaveBeenCalledTimes(1);
+		expect(git.opened()).toEqual([]);
+	});
+
+	it("opens the current repository when the journal cannot be read", async () => {
+		const repo = await repository("repo");
+		await fs.mkdir(path.join(root, "artifacts", CHANGE_JOURNAL_FILE), { recursive: true });
+		const git = open(repo);
+		await git.run();
+		expect(git.opened()).toEqual([repo]);
+	});
+
+	describe("with worktrees beside a bare repository", () => {
+		let container: string;
+		let worktree: string;
+
+		beforeEach(async () => {
+			const source = await repository("source");
+			container = path.join(root, "proj");
+			worktree = path.join(container, "main");
+			await fs.mkdir(container);
+			await git(container, ["clone", "-q", "--bare", source, ".bare"]);
+			await Bun.write(path.join(container, ".git"), "gitdir: ./.bare\n");
+			await git(container, ["worktree", "add", "-q", "-b", "work", worktree]);
+		});
+
+		/** What `/git` opens in the worktree, outside any repository and in the container; it must never ask. */
+		async function openedFrom(...folders: string[]) {
+			const opened: Array<string | undefined> = [];
+			for (const folder of folders) {
+				const git = open(folder);
+				await git.run();
+				expect(git.select).not.toHaveBeenCalled();
+				opened.push(git.opened().at(-1));
+				vi.restoreAllMocks();
+			}
+			return opened;
+		}
+
+		it("does not offer the container for a file of a removed worktree", async () => {
+			const removed = path.join(container, "feat");
+			await git(container, ["worktree", "add", "-q", "-b", "feat", removed]);
+			await write("Main", path.join(removed, "a.ts"));
+			await git(container, ["worktree", "remove", "--force", removed]);
+			expect(await changes()).toEqual({ worktrees: [], outside: 0 });
+			expect(await openedFrom(worktree, root)).toEqual([worktree, root]);
+
+			await write("Main", path.join(worktree, "a.ts"));
+			expect(await openedFrom(worktree, root, container)).toEqual([worktree, worktree, worktree]);
+		});
+
+		it("does not offer the container for a file written in it, also one its old index has", async () => {
+			await write("Main", path.join(container, "notes.txt"));
+			expect(await changes()).toEqual({ worktrees: [], outside: 0 });
+			expect(await openedFrom(worktree, root)).toEqual([worktree, root]);
+
+			await git(container, ["read-tree", "HEAD"]);
+			await write("Main", path.join(container, "a.ts"));
+			expect(await changes()).toEqual({ worktrees: [], outside: 0 });
+			expect(await openedFrom(worktree, root)).toEqual([worktree, root]);
+		});
 	});
 
 	it("shows folder, branch and agent names as they are", async () => {
@@ -249,38 +500,42 @@ describe("/changes", () => {
 		const repo = await repository(folder);
 		await git(repo, ["checkout", "-q", "-b", branch]);
 		await write("Fix_*[1]*_", path.join(repo, "a.ts"));
-		const { select, run } = open();
+		const { select, run } = open(await repository("current"));
 		await run();
-		const options = select.mock.calls[0]![1] as HookSelectorOption[];
+		const options = select.mock.calls[0]![0];
 
 		const rows = withPainted(
 			() => HookSelector({ title: "Changes", options, onSelect: () => {}, onCancel: () => {} }),
 			paint => paint(200),
 			{ ascii: true },
 		);
-		const [option] = options;
-		for (const shown of [rows.join("\n"), plainInlineMarkdown(`${option!.label}\n${option!.description}`)]) {
+		const option = options[1]!;
+		for (const shown of [rows.join("\n"), plainInlineMarkdown(`${option.label}\n${option.description}`)]) {
 			expect(shown).toContain(`/${folder}`);
 			expect(shown).toContain(`${branch} · 1 file · Fix_*[1]*_`);
 		}
 	});
 
+	it.skipIf(process.platform === "win32")("keeps control characters in names from the terminal", async () => {
+		const repo = await repository("esc\x1bc bell\x07 end");
+		await git(repo, ["checkout", "-q", "-b", "csi\x9b2J"]);
+		await write("Main", path.join(repo, "new.ts"));
+		const { select, run, opened } = open(await repository("current"), 1);
+		await run();
+		const options = select.mock.calls[0]![0];
+
+		const shown = withPainted(
+			() => HookSelector({ title: "Changes", options, onSelect: () => {}, onCancel: () => {} }),
+			paint => paint(200),
+			{ ascii: true },
+		).join("\n");
+		expect(shown).toContain("bell end");
+		for (const control of ["\x1bc", "\x07", "\x9b"]) expect(shown).not.toContain(control);
+		expect(opened()).toEqual([repo]);
+	});
+
 	it("shows backslashes as they are", () => {
 		const text = "C:\\[web]\\(a)\\_b_\\\\$c$";
 		expect(plainInlineMarkdown(literalInlineMarkdown(text))).toBe(text);
-	});
-
-	it("reports a status, with the files outside any repository, when there is nothing to open", async () => {
-		const { overlay, select, showStatus, run } = open();
-		await run();
-		await write("Main", path.join(root, "notes.txt"));
-		await run();
-
-		const [none, outside, ...more] = showStatus.mock.calls.map(([message]) => message);
-		expect(more).toEqual([]);
-		expect(outside).toContain("1 file");
-		expect(outside).not.toBe(none);
-		expect(select).not.toHaveBeenCalled();
-		expect(overlay).not.toHaveBeenCalled();
 	});
 });
