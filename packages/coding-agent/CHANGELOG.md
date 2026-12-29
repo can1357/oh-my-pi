@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `mnemopi.excludedDirectories` to keep temporary workspaces and their subdirectories from opening or creating memory banks ([#24525](https://github.com/can1357/oh-my-pi/pull/24525) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
