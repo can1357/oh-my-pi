@@ -1924,6 +1924,11 @@ export interface Model<TApi extends Api = Api> {
 	 */
 	imageCountBudget?: number;
 	/**
+	 * Most images the current turn (everything after the last assistant message) may carry, for a host that
+	 * limits new images separately from the ones resent in history. Unset: only the request's budget applies.
+	 */
+	turnImageCountBudget?: number;
+	/**
 	 * Snapcompact frame shape for this model, from user or extension
 	 * configuration. Replaces the model line's eval default (a gateway may
 	 * serve a model whose readers or network path favor another shape); an

@@ -614,6 +614,18 @@ describe("SnapcompactInlineTransformer", () => {
 		expect(result.messages[4]).toBe(context.messages[4]);
 	});
 
+	it("leaves results as text once their frames would overfill the host's per-turn image limit", async () => {
+		const context: Context = {
+			messages: [userMessage("go"), ...[1, 2, 3, 4].map(n => toolResult(`call_${n}`, LARGE))],
+		};
+		// The request may carry 200 images but one turn only 5: a dropped frame would lose the text it replaced.
+		const model: Model = { ...makeModel(), imageCountBudget: 200, turnImageCountBudget: 5 };
+		const result = await transformer().transform(context, model);
+		expect(imageCount(result)).toBe(4);
+		expect(result.messages[3]).toBe(context.messages[3]);
+		expect(result.messages[4]).toBe(context.messages[4]);
+	});
+
 	it("truthfully skips swaps when source images consume the provider budget", async () => {
 		const options = withTestShape(EVERYTHING);
 		const sourceImages: ImageContent[] = Array.from({ length: 5 }, (_, index) => ({

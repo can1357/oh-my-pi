@@ -73,17 +73,21 @@ test("sends no effort to a reasoning model that advertises no ladder", async () 
 	});
 });
 
-test("budgets images by the stricter published limit, or not at all when none is published", async () => {
+test("keeps the published per-turn and whole-conversation image limits apart", async () => {
 	const limits = { max_context_length: 1000, max_output_tokens: 200 };
 	const { models } = await discover([
-		row("per-turn", { limits: { ...limits, max_images: 20, max_images_total: 200 } }),
-		row("per-conversation", { limits: { ...limits, max_images: 20, max_images_total: 4 } }),
+		row("both", { limits: { ...limits, max_images: 20, max_images_total: 200 } }),
+		row("turn-only", { limits: { ...limits, max_images: 20, max_images_total: null } }),
 		row("unpublished", { limits: { ...limits, max_images: null, max_images_total: null } }),
 	]);
-	const budget = (id: string) => resolveImageCountBudget(models.get(id)!, true);
-	expect(budget("per-turn")).toBe(20);
-	expect(budget("per-conversation")).toBe(4);
-	expect(budget("unpublished")).toBeUndefined();
+	const budgets = (id: string) => {
+		const model = models.get(id)!;
+		return [resolveImageCountBudget(model, true), model.turnImageCountBudget];
+	};
+	expect(budgets("both")).toEqual([200, 20]);
+	// Without a published total, the turn limit is the only one known to be safe.
+	expect(budgets("turn-only")).toEqual([20, 20]);
+	expect(budgets("unpublished")).toEqual([undefined, undefined]);
 });
 
 test("keeps a model without a cache price or output cap", async () => {

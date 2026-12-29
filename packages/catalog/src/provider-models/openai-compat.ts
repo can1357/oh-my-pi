@@ -6297,11 +6297,9 @@ function mapNeuralwattModel(
 	// Published both ways so an identity default cannot override the row.
 	if (thinking) thinking.requiresEffort = !canDisable;
 	const contextWindow = toPositiveNumber(limits.max_context_length, toPositiveNumber(entry.max_model_len, null));
-	// The budget counts every image in a request, so the stricter of the per-turn and whole-conversation limits applies.
-	const imageCountBudget = Math.min(
-		toPositiveNumber(limits.max_images, Number.POSITIVE_INFINITY),
-		toPositiveNumber(limits.max_images_total, Number.POSITIVE_INFINITY),
-	);
+	// `max_images` counts only the current turn's images, `max_images_total` also the ones resent in history.
+	const turnImageCountBudget = toPositiveNumber(limits.max_images, null);
+	const imageCountBudget = toPositiveNumber(limits.max_images_total, turnImageCountBudget);
 	const inputCost = toPositiveNumber(pricing.input_per_million, 0);
 	return {
 		...defaults,
@@ -6314,7 +6312,8 @@ function mapNeuralwattModel(
 				: { supportsReasoningEffort: false, reasoningDisableMode: "omit" },
 		}),
 		input: toInputCapabilities(architecture.input_modalities),
-		...(Number.isFinite(imageCountBudget) && { imageCountBudget }),
+		...(imageCountBudget !== null && { imageCountBudget }),
+		...(turnImageCountBudget !== null && { turnImageCountBudget }),
 		...(capabilities.tools === false && { supportsTools: false }),
 		cost: {
 			input: inputCost,

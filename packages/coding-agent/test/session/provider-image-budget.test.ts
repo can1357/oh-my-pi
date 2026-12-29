@@ -295,6 +295,61 @@ describe("provider context image budgets", () => {
 		expect(kept.reduce((bytes, data) => bytes + data.length, 0)).toBeLessThan(limit);
 	});
 
+	describe("on a host that limits new images separately from history", () => {
+		// Neuralwatt's published limits: 20 in the current turn, 200 in the conversation.
+		const model = buildModel({
+			...toModelSpec(
+				testModel("openai-completions", "neuralwatt", "nw", "https://api.neuralwatt.com/v1", 1_000_000),
+			),
+			imageCountBudget: 200,
+			turnImageCountBudget: 20,
+		});
+		const pics = (from: number, count: number) =>
+			user(
+				seq(count, i => image(`image-${from + i}`)),
+				from,
+			);
+		const names = (from: number, count: number) => seq(count, i => `image-${from + i}`);
+		const reply = assistant([text("ok")]);
+
+		it("keeps history a new image would push past the per-turn limit", () => {
+			const context = ctx([pics(0, 20), reply, pics(20, 20), reply, pics(40, 1)]);
+			expect(clampProviderContextImages(context, model)).toBe(context);
+		});
+
+		it("drops only the current turn's oldest images, and never brings them back once they are history", () => {
+			const evicted = new Set<string>();
+			const turn = [pics(0, 5), reply, pics(5, 21)];
+			const kept = [...names(0, 5), ...names(6, 20)];
+			expect(imageData(clampProviderContextImages(ctx(turn), model, undefined, evicted))).toEqual(kept);
+			const next = ctx([...turn, reply, pics(26, 1)]);
+			expect(imageData(clampProviderContextImages(next, model, undefined, evicted))).toEqual([...kept, "image-26"]);
+		});
+
+		it("drops the oldest history past the conversation limit", () => {
+			const history = seq(10, i => [pics(i * 20, 20), reply]).flat();
+			const kept = imageData(clampProviderContextImages(ctx([...history, pics(200, 1)]), model));
+			expect(kept).toEqual(names(50, 151));
+		});
+
+		it("starts a new turn at a tool call, but not at a reply the host never receives", () => {
+			const call = assistant([{ type: "toolCall", id: "call-1", name: "read", arguments: {} }], {
+				stopReason: "toolUse",
+			});
+			const loop = ctx([pics(0, 15), call, toolResult(1, names(15, 15).map(image))]);
+			expect(clampProviderContextImages(loop, model)).toBe(loop);
+
+			for (const unsent of [
+				assistant([], { stopReason: "aborted" }),
+				assistant([text("partial")], { stopReason: "error" }),
+				assistant([text(" ")]),
+			]) {
+				const retried = ctx([pics(0, 15), unsent, pics(15, 15)]);
+				expect(imageData(clampProviderContextImages(retried, model))).toEqual(names(10, 20));
+			}
+		});
+	});
+
 	describe("with eviction memory", () => {
 		// 13 images over UMANS's cap of 10 drop the oldest 2-image steps: images 0-3.
 		const images = (indices: number[]) => ctx(indices.map(i => user([text(`text-${i}`), image(`image-${i}`)], i)));

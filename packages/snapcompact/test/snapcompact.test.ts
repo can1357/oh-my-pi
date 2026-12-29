@@ -1150,6 +1150,8 @@ describe("frame data budget", () => {
 		expect(providerFrameBudget(opus)).toBe(MAX_FRAMES_DEFAULT);
 		const haiku = getBundledModel("anthropic", "claude-haiku-4-5");
 		expect(providerFrameBudget(haiku)).toBe(Math.floor(providerImageBudget(haiku) / 2));
+		// A host's lower per-turn limit sizes the archive, which can open the current turn.
+		expect(providerFrameBudget({ ...opus, turnImageCountBudget: 20 })).toBe(10);
 		// A one-image budget still carries one frame.
 		try {
 			setFallbackProviderImageBudget(1);

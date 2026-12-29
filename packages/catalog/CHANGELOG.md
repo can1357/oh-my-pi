@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Neuralwatt follow-up turns are now routed to the server holding their prompt cache, and requests stay within each model's published image limit, so `gemma-4-31b` no longer fails once a session holds more than four images ([#24883](https://github.com/can1357/oh-my-pi/pull/24883) by [@wondercrash](https://github.com/wondercrash)).
+- Neuralwatt follow-up turns are now routed to the server holding their prompt cache, and requests stay within each model's published per-turn and per-conversation image limits, so `gemma-4-31b` no longer fails once a session holds more than four images ([#24883](https://github.com/can1357/oh-my-pi/pull/24883) by [@wondercrash](https://github.com/wondercrash)).
 
 ## [19.8.16] - 2026-12-29
 

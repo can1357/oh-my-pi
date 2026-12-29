@@ -572,14 +572,21 @@ export function providerImageBudget(model: Model | undefined): number {
 	);
 }
 
+/** Most images the current turn of one request to `model` may carry: {@link providerImageBudget}, or the host's
+ *  lower per-turn limit. */
+export function providerTurnImageBudget(model: Model | undefined): number {
+	return Math.min(providerImageBudget(model), model?.turnImageCountBudget ?? Number.POSITIVE_INFINITY);
+}
+
 /**
  * Archive frame cap for `model`: half its image budget (at least one frame), never above {@link MAX_FRAMES_DEFAULT}.
+ * The per-turn budget where there is one: with no reply after it yet, an archive is part of the current turn.
  * Archive frames are a request's oldest images, so an archive that filled the budget would lose a frame to the
  * eviction of every later screenshot, each loss rewriting the cached prompt from message 0. Half leaves live images
  * the other half.
  */
 export function providerFrameBudget(model: Model | undefined): number {
-	return Math.min(Math.max(1, Math.floor(providerImageBudget(model) / 2)), MAX_FRAMES_DEFAULT);
+	return Math.min(Math.max(1, Math.floor(providerTurnImageBudget(model) / 2)), MAX_FRAMES_DEFAULT);
 }
 
 /** Whether `model` may get a fresh `read` result as frames (catalog `snapcompact-image-reads`, opt-in). */
