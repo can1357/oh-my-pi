@@ -1,6 +1,7 @@
 import { afterAll, afterEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -53,6 +54,8 @@ const reasoningLengthStop: MockResponse = {
 	content: [{ type: "thinking", thinking: "planning", thinkingSignature: "reasoning_content" }],
 	stopReason: "length",
 };
+/** A length stop that ran out of context window rather than output cap. */
+const windowLengthStop: MockResponse = { ...reasoningLengthStop, usage: { input: 195_000, output: 4_000 } };
 const lengthStopToolCall = (id: string): MockResponse => ({ ...recordCall(id, id), stopReason: "length" });
 const partialTextError: MockResponse = {
 	content: ["partial answer"],
@@ -68,11 +71,18 @@ interface HarnessOptions {
 	unexpectedStopJudgeTimeoutMs?: number;
 	lengthRecovery?: boolean;
 	autoRetry?: boolean;
+	settings?: Readonly<Record<string, unknown>>;
 }
 
 function createHarness(
 	responses: MockResponse[],
-	{ mode, unexpectedStopJudgeTimeoutMs, lengthRecovery = false, autoRetry = false }: HarnessOptions = {},
+	{
+		mode,
+		unexpectedStopJudgeTimeoutMs,
+		lengthRecovery = false,
+		autoRetry = false,
+		settings: overrides,
+	}: HarnessOptions = {},
 ) {
 	const tempDir = TempDir.createSync("pi-unexpected-stop-guard-");
 	const mock = createMockModel({ responses });
@@ -89,6 +99,7 @@ function createHarness(
 		...(mode ? { "features.unexpectedStopDetection": mode } : {}),
 		modelRoles: { default: modelSelector, judge: modelSelector },
 		"retry.fallbackChains": { judge: [] },
+		...overrides,
 	});
 	const tools = [recordTool as AgentTool];
 	const agent = new Agent({
@@ -230,9 +241,12 @@ describe("AgentSession unexpected stop guard", () => {
 		]);
 	});
 
-	async function runLengthRecovery(responses: MockResponse[], { autoRetry }: Pick<HarnessOptions, "autoRetry"> = {}) {
+	async function runLengthRecovery(
+		responses: MockResponse[],
+		options: Pick<HarnessOptions, "autoRetry" | "settings"> = {},
+	) {
 		vi.spyOn(logger, "warn").mockImplementation(() => {});
-		const harness = createHarness(responses, { lengthRecovery: true, autoRetry });
+		const harness = createHarness(responses, { ...options, lengthRecovery: true });
 		const errorNotices: string[] = [];
 		harness.session.subscribe(event => {
 			if (event.type === "notice" && event.level === "error") errorNotices.push(event.message);
@@ -257,6 +271,63 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(errorNotices).toEqual([]);
 		expect(mock.calls).toHaveLength(8);
 		expect(assistantText(session)).toContain("final answer");
+	});
+
+	it.each<[string, MockResponse[]]>([
+		["a length stop", [windowLengthStop]],
+		[
+			"a context overflow",
+			[{ stopReason: "error", errorMessage: "prompt is too long: 250000 tokens > 200000 maximum" }],
+		],
+		[
+			"a length stop after the length-stop hint",
+			[{ ...reasoningLengthStop, usage: { input: 1_000, output: 1_000 } }, windowLengthStop],
+		],
+	])("keeps the stop reminder when %s compacts", async (_case, exhausted) => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => ({
+			summary: "compacted",
+			firstKeptEntryId: preparation.firstKeptEntryId,
+			tokensBefore: preparation.tokensBefore,
+			details: {},
+		}));
+		const { session, mock } = await runLengthRecovery(
+			// Enough history for the compaction to shrink the context.
+			[
+				recordCall("one ".repeat(2_000), "call-one"),
+				thinkingStop("planning"),
+				...exhausted,
+				textStop("final answer"),
+			],
+			{ settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 } },
+		);
+
+		expect(compactionModule.compact).toHaveBeenCalledTimes(1);
+		// The retry replays the stopped reply and every reminder that followed it.
+		const retried = mock.calls.at(-1)?.context.messages.slice(1) ?? [];
+		expect(retried.map(message => message.role).join(" ")).toBe(`assistant${" developer".repeat(exhausted.length)}`);
+		expect(assistantText(session)).toContain("final answer");
+		expect(reminderCount(session)).toBe(1);
+	});
+
+	it("keeps the stop reminder ahead of the failed reply when compaction does not commit", async () => {
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		const { session, mock } = await runLengthRecovery(
+			[recordCall("one ".repeat(2_000), "call-one"), thinkingStop("planning"), windowLengthStop],
+			{ settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 } },
+		);
+
+		expect(mock.calls).toHaveLength(3);
+		const saved = session.sessionManager
+			.getBranch()
+			.flatMap(entry => (entry.type === "message" ? [entry.message] : []))
+			.slice(-3);
+		expect(saved.map(message => message.role)).toEqual(["assistant", "developer", "assistant"]);
+		expect(saved.at(-1)).toMatchObject({ stopReason: "length" });
+		expect(session.agent.state.messages.slice(-3).map(message => message.role)).toEqual([
+			"assistant",
+			"developer",
+			"assistant",
+		]);
 	});
 
 	it("still gives up on consecutive reasoning-only length stops after a tool-call turn", async () => {

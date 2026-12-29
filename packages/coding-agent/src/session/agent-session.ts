@@ -3235,6 +3235,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			waitForSessionMessagePersistence: message => this.#waitForSessionMessagePersistence(message),
 			appendSessionMessage: message => this.#appendSessionMessage(message),
+			appendReminder: text => this.#appendReminder(text),
 			persistedAssistantEntryId: message => (message as PersistedAssistantMessage)[kPersistedSessionEntryId],
 			sessionMessageAlreadyPersisted: message => this.#sessionMessageAlreadyPersisted(message),
 			setModelWithProviderSessionReset: model => this.#setModelWithProviderSessionReset(model),
@@ -4070,6 +4071,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			dropImages: () => this.dropImages(),
 			generateHandoffDocument: (customInstructions, options) =>
 				this.#handoff.generateDocument(customInstructions, options),
+			appendReminder: text => this.#appendReminder(text),
 			removeAssistantMessageFromActiveContext: message =>
 				this.#recovery.removeAssistantMessageFromActiveContext(message),
 			dropPersistedAssistantTurn: message => this.#recovery.dropPersistedAssistantTurn(message),
@@ -4926,12 +4928,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (waiters.length === 0 || this.hasWakeAfterTurn()) return false;
 		const notice = this.#stallGuard.take(waiters);
 		if (!notice) return false;
-		this.agent.appendMessage({
-			role: "developer",
-			content: [{ type: "text", text: notice }],
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
+		this.#appendReminder(notice);
 		this.#scheduleAgentContinue({ source: "stalled-waiters", generation: this.#promptGeneration });
 		return true;
 	}
@@ -5868,6 +5865,25 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (key !== undefined) this.#pendingMessageEndPersistence.set(key, pending);
 		this.#messageEndPersistenceTail = pending.catch(() => {});
 		return pending;
+	}
+
+	/**
+	 * Add a hidden instruction for the next model call to active context and the session branch, queued
+	 * behind the reply it follows. A context rebuild (compaction, shake, a switch to a model that reads
+	 * other history) reads only the branch: without the reminder it can end in that reply, which
+	 * `Agent.continue()` rejects. Not for a reminder about a failed turn, which a rebuild drops.
+	 */
+	#appendReminder(text: string): void {
+		const reminder: Message = {
+			role: "developer",
+			content: [{ type: "text", text }],
+			attribution: "agent",
+			timestamp: Date.now(),
+		};
+		this.agent.appendMessage(reminder);
+		this.#queueMessageEndPersistence(reminder, this.#promptGeneration).catch(error => {
+			logger.warn("Failed to save reminder", { error: String(error) });
+		});
 	}
 
 	async #waitForSessionMessagePersistence(message: AgentMessage): Promise<void> {
@@ -16998,12 +17014,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			"You are in an active checkpoint. You MUST call rewind with your investigation findings before yielding. Do NOT yield without completing the checkpoint.",
 			"</system-warning>",
 		].join("\n");
-		this.agent.appendMessage({
-			role: "developer",
-			content: [{ type: "text", text: reminder }],
-			attribution: "agent",
-			timestamp: Date.now(),
-		});
+		this.#appendReminder(reminder);
 		this.#scheduleAgentContinue({
 			source: "checkpoint-rewind-reminder",
 			generation: this.#promptGeneration,
@@ -17169,15 +17180,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			bashToolName: "bash",
 			proposeIsCommand: this.#tools.activeToolCommands !== undefined,
 		});
-		const reminderMessage: Message = {
-			role: "developer",
-			content: [{ type: "text", text: reminder }],
-			attribution: "agent",
-			timestamp: Date.now(),
-		};
-
-		this.agent.appendMessage(reminderMessage);
-		this.sessionManager.appendMessage(reminderMessage);
+		this.#appendReminder(reminder);
 		this.#scheduleAgentContinue({
 			source: "plan-mode-reminder",
 			generation: this.#promptGeneration,

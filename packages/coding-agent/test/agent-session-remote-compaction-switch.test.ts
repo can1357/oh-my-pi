@@ -6,7 +6,8 @@
  */
 import { beforeAll, describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -178,5 +179,107 @@ describe("switch after an OpenAI remote compaction", () => {
 		expect(countFacts(JSON.stringify(compactSpy.mock.calls[0]![0].messagesToSummarize))).toBeGreaterThan(0);
 		const latest = sessionManager.getBranch().findLast(entry => entry.type === "compaction");
 		expect(latest?.type === "compaction" && latest.method).toBe("soft");
+	});
+
+	// The switch rebuilds the context from the session branch while the early-stop reminder is still unanswered.
+	describe("keeps an unanswered early-stop reminder when recovery switches models", () => {
+		type Reply = Partial<AssistantMessage> & { delayMs?: number };
+		const thinking: AssistantMessage["content"] = [
+			{ type: "thinking", thinking: "planning", thinkingSignature: "signature" },
+		];
+		const earlyStop: Reply = { content: thinking, stopReason: "stop" };
+		const windowLengthStop: Reply = {
+			content: thinking,
+			stopReason: "length",
+			usage: { ...assistantMessage().usage, input: 97_000, output: 3_000, totalTokens: 100_000 },
+		};
+		const rateLimited: Reply = {
+			content: [],
+			stopReason: "error",
+			errorMessage: "rate limit exceeded retry-after-ms=20",
+		};
+		const fallback = {
+			"compaction.enabled": false,
+			"retry.enabled": true,
+			"retry.maxRetries": 1,
+			"retry.baseDelayMs": 1,
+			"retry.fallbackChains": { default: [`${claude.provider}/${claude.id}`] },
+			"retry.fallbackRevertPolicy": "cooldown-expiry",
+			modelRoles: { default: `${gpt.provider}/${gpt.id}` },
+		};
+
+		async function run(replies: Reply[], settings: Record<string, unknown>) {
+			const sessionManager = seedRemoteCompaction(6);
+			const requests: { provider: string; messages: Message[] }[] = [];
+			const { session } = harness.create({
+				model: { ...gpt, contextWindow: 100_000, contextPromotionTarget: `${claude.provider}/${claude.id}` },
+				messages: sessionManager.buildSessionContext().messages,
+				sessionManager,
+				settings: { "compaction.enabled": true, ...settings },
+				agent: {
+					convertToLlm,
+					streamFn: (model, context) => {
+						const { delayMs = 0, ...reply } = replies[requests.length] ?? {};
+						requests.push({ provider: model.provider, messages: [...context.messages] });
+						const message = assistantMessage("final answer", {
+							api: model.api,
+							provider: model.provider,
+							model: model.id,
+							...reply,
+						});
+						const stream = new AssistantMessageEventStream();
+						void Bun.sleep(delayMs).then(() => {
+							if (message.stopReason === "error")
+								stream.push({ type: "error", reason: "error", error: message });
+							else {
+								const reason = message.stopReason === "length" ? "length" : "stop";
+								stream.push({ type: "done", reason, message });
+							}
+						});
+						return stream;
+					},
+				},
+			});
+
+			await session.prompt("Do the thing.");
+			await session.waitForIdle();
+			expect(JSON.stringify(session.agent.state.messages.at(-1))).toContain("final answer");
+			return requests;
+		}
+
+		it.each<[string, Reply[], string[], Record<string, unknown>]>([
+			[
+				"context promotion",
+				[earlyStop, windowLengthStop],
+				["openai", "openai", "anthropic"],
+				{ "contextPromotion.enabled": true },
+			],
+			["retry fallback", [earlyStop, rateLimited], ["openai", "openai", "anthropic"], fallback],
+			[
+				"the return to the primary model",
+				[rateLimited, { ...earlyStop, delayMs: 50 }],
+				["openai", "anthropic", "openai"],
+				fallback,
+			],
+		])("%s", async (_label, replies, providers, settings) => {
+			const requests = await run(replies, settings);
+
+			expect(requests.map(request => request.provider)).toEqual(providers);
+			expect(requests.at(-1)?.messages.at(-1)?.role).toBe("developer");
+		});
+
+		it("but not a stalled-stream reminder, whose partial reply the switch drops", async () => {
+			const stalled: Reply = {
+				content: [{ type: "text", text: "partial answer" }],
+				stopReason: "error",
+				errorMessage: "The socket connection was closed unexpectedly",
+				delayMs: 50,
+			};
+			const requests = await run([rateLimited, stalled], fallback);
+
+			expect(requests.map(request => request.provider)).toEqual(["openai", "anthropic", "openai"]);
+			expect(requests.at(-1)?.messages.at(-1)).toMatchObject({ role: "user" });
+			expect(JSON.stringify(requests.at(-1)?.messages)).not.toContain("partial answer");
+		});
 	});
 });
