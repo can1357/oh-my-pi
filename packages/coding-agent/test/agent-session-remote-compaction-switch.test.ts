@@ -124,7 +124,8 @@ describe("switch after an OpenAI remote compaction", () => {
 		// A shake is owed only when it frees a fifth of the context, so give the history output worth dropping.
 		for (let i = 0; i < 8; i++) appendTrimmableTurn(sessionManager);
 		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
-		// The viewed usage fits the target; the history behind the compaction does not.
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		// The viewed usage must fit the target even though the history behind the compaction does not.
 		expect(session.getContextUsage()!.tokens).toBeLessThan(64_000);
 
 		await new SelectorController(createInteractiveModeContext({ session })).switchSessionModel(smallClaude);
