@@ -7,9 +7,10 @@
 - Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 - Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
+
 ### Fixed
 
-- Revived subagents get back the `@tool`/`tool()` tools they were spawned with while the spawner's kernel still defines them, and are told which ones are gone.
+- Subagents revived from their transcript keep the `@tool`/`tool()` tools they were spawned with, for as long as the session that defined them stays open ([#24906](https://github.com/can1357/oh-my-pi/pull/24906) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.8.16] - 2026-12-29
 

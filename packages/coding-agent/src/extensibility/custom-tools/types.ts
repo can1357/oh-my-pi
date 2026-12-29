@@ -23,6 +23,7 @@ import type { RenderResultOptions } from "../../tools/details/renderer";
 import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
+import type { EvalToolSource } from "../../eval/types";
 import type { Settings } from "../../config/settings";
 import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type { HookUIContext } from "../../extensibility/hooks/types";
@@ -224,6 +225,8 @@ export interface CustomTool<TParams extends TSchema = TSchema, TDetails = any> {
 	/** Previous public name when a rename changed minting (e.g. digits kept in
 	 *  MCP names). Approval resolution honors `deny`/`prompt` keyed on it. */
 	legacyName?: string;
+	/** Set on a tool an eval kernel defined. */
+	evalSource?: EvalToolSource;
 
 	/** Capability tier declaration used by approval gates. Omitted means "exec". */
 	approval?: ToolApproval;

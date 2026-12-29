@@ -436,6 +436,7 @@ const FIELD_RULES: Record<string, Rule> = {
 		"hash",
 		"preserveData",
 		"outputSchema",
+		"evalTools",
 		"retryFallback",
 		"workPoolYieldItems",
 		"providerPromptCacheKey",

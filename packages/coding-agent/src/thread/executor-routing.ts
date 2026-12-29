@@ -8,7 +8,7 @@
  * - {@link runFollowUpTurnOnHome} sends a follow-up turn to the thread its session is homed
  *   on; from a worker, to main, which routes it on.
  * - {@link revivePersistedPlaced} cold-revives a parked agent where the pool places it, like
- *   a fresh spawn.
+ *   a fresh spawn, or on its spawner's thread when it was given eval tools.
  * - A worker that dies mid-run or mid-turn turns the call into a failed `SingleResult` whose
  *   error names the worker; the agent's ref is left `parked` (revivable from its transcript)
  *   or `aborted` (no transcript).
@@ -32,7 +32,12 @@ import { isMainThread, type ThreadId } from "./identity";
 import type { WorkerThreadLink } from "./protocol";
 import { RemoteAgentSession } from "./remote-agent-session";
 import { bridgeIntegrationOptions } from "./services/integrations";
-import { existingSubagentWorkerPool, type SubagentWorker, type SubagentWorkerPool } from "./subagent-worker";
+import {
+	existingSubagentWorkerPool,
+	type SubagentPlacement,
+	type SubagentWorker,
+	type SubagentWorkerPool,
+} from "./subagent-worker";
 
 /** This worker's link to main, once the executor thread service installed it. */
 let mainLink: WorkerThreadLink | undefined;
@@ -217,9 +222,17 @@ export async function revivePersistedPlaced(
 	reviveHere: (spec: PersistedReviveSpec, expected: AgentRef) => Promise<AgentSessionHandle>,
 	wait?: AbortSignal,
 ): Promise<AgentSessionHandle> {
-	// Eval tools run in the spawner's kernel, which only the main thread reaches.
-	if (spec.evalTools?.length || customSessionStorage(spec.sessionStorage)) return reviveHere(spec, expected);
-	const placement = await pool.acquire();
+	if (customSessionStorage(spec.sessionStorage)) return reviveHere(spec, expected);
+	let placement: SubagentPlacement;
+	if (spec.evalTools) {
+		// Eval tools run in the spawner's kernel, which only the thread its session is homed on reaches.
+		const spawner = AgentRegistry.global().get(spec.parentId ?? "")?.session;
+		const worker = spawner instanceof RemoteAgentSession ? pool.forThread(spawner.home) : undefined;
+		if (!worker) return reviveHere(spec, expected);
+		placement = { worker, release: worker.beginRun() };
+	} else {
+		placement = await pool.acquire();
+	}
 	if (placement.worker && wait) {
 		if (wait.aborted) placement.release();
 		else wait.addEventListener("abort", placement.release, { once: true });
