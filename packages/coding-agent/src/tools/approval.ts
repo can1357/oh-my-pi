@@ -6,7 +6,14 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
-import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
+import {
+	isRecord,
+	prompt,
+	relativePathWithinNormalizedRoot,
+	sanitizeText,
+	structuredCloneJSON,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
@@ -1024,6 +1031,8 @@ export interface ApprovalRequestOptions {
 export interface ApprovalOutcome {
 	answer: ExtensionApprovalAnswer;
 	by: ApprovalAnswerer;
+	/** Why an extension answered so, with named secrets redacted. */
+	reason?: string;
 }
 
 /** Where a broker reports its approvals: the runner's event handlers and the session journal. */
@@ -1134,7 +1143,7 @@ export class ApprovalBroker {
 		const deniedBy = !ui
 			? "no interactive UI available"
 			: `denied by ${outcome.by === "extension" ? "extension" : "user"}`;
-		await reportResolved(approved, outcome.by, approved ? undefined : deniedBy);
+		await reportResolved(approved, outcome.by, outcome.reason ?? (approved ? undefined : deniedBy));
 		if (signal?.aborted) throw new AbortError(signal);
 		return outcome;
 	}
@@ -1167,8 +1176,8 @@ export class ApprovalBroker {
 				subject: { ...subject },
 				prompt,
 				signal,
-				settle: outcome => {
-					finish(outcome);
+				settle: ({ reason, ...outcome }) => {
+					finish({ ...outcome, ...(reason && { reason: options.sanitizeText?.(reason) ?? reason }) });
 					ui.notify?.(`Approval for ${subject.toolName} answered by extension`, "info");
 				},
 			});
@@ -1190,12 +1199,14 @@ export class ApprovalBroker {
 	}
 
 	/** Answer an open approval as its dialog would ({@link acceptedApprovalAnswer}); false when it is not open or the prompt does not offer `answer`. */
-	resolve(approvalId: string, answer: unknown): boolean {
+	resolve(approvalId: string, answer: unknown, input?: { reason?: string }): boolean {
 		const open = this.#open.get(approvalId);
 		if (!open) return false;
 		const accepted = acceptedApprovalAnswer(open.prompt, answer);
 		if (accepted === undefined) return false;
-		open.settle({ answer: accepted, by: "extension" });
+		// Extensions may be untyped: a reason that is no string is dropped, never the answer.
+		const reason = typeof input?.reason === "string" ? input.reason.trim() : undefined;
+		open.settle({ answer: accepted, by: "extension", reason });
 		return true;
 	}
 
@@ -1214,6 +1225,7 @@ function openEvent(
 	return {
 		type: "tool_approval_requested",
 		...subject,
+		...("input" in subject && { input: structuredCloneJSON(subject.input) }),
 		prompt: structuredClone(prompt),
 		answerable,
 		...(signal ? { signal } : {}),
