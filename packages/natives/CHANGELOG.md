@@ -2,8 +2,6 @@
 
 ## [Unreleased]
 
-## [19.8.16] - 2026-12-29
-
 ### Added
 
 - Shell session command handlers now receive `backgroundJob`, which marks a command running in a background job that outlives the call that started it ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
@@ -13,6 +11,13 @@
 
 - A shell command that finishes successfully no longer reports that it was cancelled ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
 - Read selected Finder files with `readMacFileUrlsFromClipboard()` and keep original Linux clipboard image encodings with `readImageFromClipboard({ preserveEncoding: true })`.
+
+## [19.8.16] - 2026-12-29
+
+### Added
+
+### Fixed
+
 - Read Finder file selections from the macOS clipboard with `readMacFileUrlsFromClipboard()`, and preserve original clipboard image formats on Linux with `readImageFromClipboard({ preserveEncoding: true })`.
 
 ### Changed
