@@ -667,6 +667,79 @@ describe("native reconciler", () => {
 		expect([...h.doc().settled].sort()).toEqual(["main/a", "main/b"]);
 	});
 
+	it("keeps a dirty settled block in place when wire props match, while still catching in-place nested mutations and later edits", async () => {
+		const tick = signal(0);
+		const msg = signal("steady");
+		const lines = ["line-1"];
+		let root!: UiNode;
+		const h = await mount(() => ({
+			main: (
+				<card key="call" ref={n => (root = n)} term={() => ({ tick: tick() })}>
+					<text key="msg" text={msg} />
+					<rows key="out" lines={lines} />
+				</card>
+			),
+		}));
+		h.run(() => settle(root));
+
+		// Terminal-only prop change dirties the settled watcher without changing the wire description.
+		expect(h.run(() => tick.set(1))).toEqual([]);
+		expect(h.doc().settled.has("main/call")).toBe(true);
+
+		// Mutating a nested array prop in place must still be detected when the block is rechecked.
+		const mutated = h.run(() => {
+			lines.push("line-2");
+			tick.set(2);
+		});
+		expect(mutated.map(op => op.slice(0, 2))).toEqual([
+			["del", "main/call"],
+			["add", "main/call"],
+			["settle", "main/call"],
+		]);
+		expect(h.doc().nodes.get("main/call/out")?.p.lines).toEqual(["line-1", "line-2"]);
+
+		// Keeping the block in place earlier must leave its block-wide watcher subscribed for later edits.
+		expect(h.run(() => tick.set(3))).toEqual([]);
+		const edited = h.run(() => msg.set("updated"));
+		expect(edited.map(op => op.slice(0, 2))).toEqual([
+			["del", "main/call"],
+			["add", "main/call"],
+			["settle", "main/call"],
+		]);
+		expect(h.doc().nodes.get("main/call/msg")?.p.text).toBe("updated");
+	});
+
+	it("still hoists and removes an overlay inside a settled block whose wire children stay unchanged", async () => {
+		const open = signal(false);
+		let root!: UiNode;
+		const h = await mount(() => ({
+			main: (
+				<card key="call" ref={n => (root = n)}>
+					<text key="body" text="steady" />
+					{() =>
+						open() ? (
+							<overlay key="tip" head="Tip">
+								<text text="hi" />
+							</overlay>
+						) : null
+					}
+				</card>
+			),
+		}));
+		h.run(() => settle(root));
+
+		const opened = h.run(() => open.set(true));
+		expect(opened.some(op => op[1] === "main/call")).toBe(false);
+		expect(h.doc().shape("layer")).toEqual([
+			{ k: "overlay", p: { head: "Tip" }, c: [{ k: "text", p: { text: "hi" } }] },
+		]);
+		expect(h.doc().settled.has("main/call")).toBe(true);
+
+		const closed = h.run(() => open.set(false));
+		expect(closed.some(op => op[1] === "main/call")).toBe(false);
+		expect(h.doc().shape("layer")).toEqual([]);
+	});
+
 	it("forgets a retention-evicted row without deleting it twice or using it as a live sibling", async () => {
 		const prepend = signal(false);
 		const keep = signal(true);
