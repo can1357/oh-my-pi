@@ -1,8 +1,9 @@
 import { expect, it } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
-import { streamOpenAICompletions } from "../src/providers/openai-completions";
+import { convertMessages, streamOpenAICompletions } from "../src/providers/openai-completions";
 import { defaultUsageProvider } from "../src/usage/registry";
-import { captureFetch as captureSseFetch } from "./helpers/sse-capture";
+import { type CapturedRequest, captureFetch as captureSseFetch } from "./helpers/sse-capture";
 import { captureFetch, loginWith } from "./helpers/uai9";
 
 const auto = getBundledModel<"openai-completions">("fireworks-nexus", "auto");
@@ -50,7 +51,7 @@ it.each([
 			),
 		},
 	).result();
-	expect(result).toMatchObject({ upstreamModel: "glm-5p3", serviceTier: tier });
+	expect(result).toMatchObject({ upstreamModel: "glm-5.3", serviceTier: tier });
 	expect(result.usage.cost.total).toBeCloseTo(cost);
 });
 
@@ -73,3 +74,177 @@ it("meters a pasted key by looking up the user it belongs to", async () => {
 		["monthly", 95, "warning"],
 	]);
 });
+
+const EMPTY_USAGE = {
+	input: 0,
+	output: 0,
+	cacheRead: 0,
+	cacheWrite: 0,
+	totalTokens: 0,
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+const k31Ultrafast = buildModel({
+	id: "kimi-k3.1-pro-ultrafast",
+	requestModelId: "accounts/fireworks/routers/kimi-k3p1-pro-ultrafast",
+	name: "Kimi K3.1 Pro (Ultrafast)",
+	api: "openai-completions",
+	provider: "fireworks-nexus",
+	baseUrl: "https://api.fireworks.ai/inference/v1",
+	reasoning: true,
+	input: ["text", "image"],
+	cost: { input: 5, output: 25, cacheRead: 0.5, cacheWrite: 0 },
+	contextWindow: 1_048_576,
+	maxTokens: 131_072,
+});
+
+it.each([
+	["kimi-k3p1-pro", { content: "OK", reasoning_content: "Plan first." }],
+	// Different weights: the trace stays visible text, out of the native reasoning slot.
+	["kimi-k3", { content: expect.stringContaining("Plan first.") }],
+] as const)("carries Auto reasoning into a pinned K3.1 lane only when K3.1 served it: %s", async (served, expected) => {
+	const deltas = [{ reasoning_content: "Plan first." }, { content: "OK" }];
+	const routed = await streamOpenAICompletions(
+		auto,
+		{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+		{
+			apiKey: "fw",
+			fetch: captureSseFetch(
+				[],
+				deltas.map((delta, i) =>
+					JSON.stringify({
+						id: "1",
+						model: served,
+						choices: [{ index: 0, delta, finish_reason: i === deltas.length - 1 ? "stop" : null }],
+					}),
+				),
+			),
+		},
+	).result();
+	const messages = [routed, { role: "user" as const, content: "go on", timestamp: 1 }];
+	const replayed = convertMessages(k31Ultrafast, { messages }, k31Ultrafast.compat).find(m => m.role === "assistant");
+	expect(replayed).toEqual({ role: "assistant", ...expected });
+});
+
+it("replays real reasoning and omits synthetic '.' placeholders on Fireworks Kimi tool turns", () => {
+	const messages = [
+		{ role: "user" as const, content: "Inspect a.ts and b.ts", timestamp: 1 },
+		// Prior turn from a different model with no text and no thinking (e.g. session handoff).
+		{
+			role: "assistant" as const,
+			api: "google-generative-ai" as const,
+			provider: "antigravity-cli",
+			model: "gemini-helium",
+			content: [{ type: "toolCall" as const, id: "c1", name: "read", arguments: { path: "a.ts" } }],
+			usage: EMPTY_USAGE,
+			stopReason: "toolUse" as const,
+			timestamp: 2,
+		},
+		{
+			role: "toolResult" as const,
+			toolCallId: "c1",
+			toolName: "read",
+			content: [{ type: "text" as const, text: "alpha" }],
+			isError: false,
+			timestamp: 3,
+		},
+		// Same-model turn with real thinking and empty visible text.
+		{
+			role: "assistant" as const,
+			api: "openai-completions" as const,
+			provider: "fireworks-nexus",
+			model: "kimi-k3.1-pro-ultrafast",
+			content: [
+				{ type: "thinking" as const, thinking: "Read b.ts next.", thinkingSignature: "reasoning_content" },
+				{ type: "toolCall" as const, id: "c2", name: "read", arguments: { path: "b.ts" } },
+			],
+			usage: EMPTY_USAGE,
+			stopReason: "toolUse" as const,
+			timestamp: 4,
+		},
+		{
+			role: "toolResult" as const,
+			toolCallId: "c2",
+			toolName: "read",
+			content: [{ type: "text" as const, text: "beta" }],
+			isError: false,
+			timestamp: 5,
+		},
+	];
+
+	const converted = convertMessages(k31Ultrafast, { messages }, k31Ultrafast.compat).filter(
+		m => m.role === "assistant",
+	);
+	expect(converted).toHaveLength(2);
+	expect(converted[0]).toMatchObject({ content: "" });
+	expect(converted[0]).not.toHaveProperty("reasoning_content");
+	expect(converted[1]).toMatchObject({ content: "", reasoning_content: "Read b.ts next." });
+});
+
+it.each(["minimax-m4", "qwen4-max", "glm-5.4"] as const)(
+	"replays own reasoning_content and sends prompt_cache_key on Fireworks Nexus %s",
+	async id => {
+		const model = buildModel({
+			id,
+			requestModelId: `accounts/fireworks/models/${id}`,
+			name: id,
+			api: "openai-completions",
+			provider: "fireworks-nexus",
+			baseUrl: "https://api.fireworks.ai/inference/v1",
+			reasoning: true,
+			input: ["text"],
+			cost: { input: 1, output: 4, cacheRead: 0.1, cacheWrite: 0 },
+			contextWindow: 1_048_576,
+			maxTokens: 131_072,
+		});
+		const captured: CapturedRequest[] = [];
+		const chunks = [{ choices: [{ index: 0, delta: { content: "OK" }, finish_reason: "stop" }] }];
+		await streamOpenAICompletions(
+			model,
+			{
+				messages: [
+					{ role: "user", content: "Read foo.txt", timestamp: 1 },
+					{
+						role: "assistant",
+						api: "openai-completions",
+						provider: "fireworks-nexus",
+						model: id,
+						content: [
+							{ type: "thinking", thinking: "Check foo.txt first.", thinkingSignature: "reasoning_content" },
+							{ type: "toolCall", id: "c1", name: "read", arguments: { path: "foo.txt" } },
+						],
+						usage: EMPTY_USAGE,
+						stopReason: "toolUse",
+						timestamp: 2,
+					},
+					{
+						role: "toolResult",
+						toolCallId: "c1",
+						toolName: "read",
+						content: [{ type: "text", text: "hello" }],
+						isError: false,
+						timestamp: 3,
+					},
+				],
+			},
+			{
+				apiKey: "fw",
+				sessionId: "sess-fw-cache",
+				fetch: captureSseFetch(
+					captured,
+					chunks.map(chunk => JSON.stringify({ id: "1", model: id, ...chunk })),
+				),
+			},
+		).result();
+		expect(captured[0]?.body).toMatchObject({
+			prompt_cache_key: "sess-fw-cache",
+			messages: expect.arrayContaining([
+				expect.objectContaining({
+					role: "assistant",
+					content: "",
+					reasoning_content: "Check foo.txt first.",
+				}),
+			]),
+		});
+	},
+);

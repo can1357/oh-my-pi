@@ -8,6 +8,7 @@ import {
 	parseFrontmatter,
 	prompt,
 	relativePathWithinNormalizedRoot,
+	configBaseDir,
 } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "../atoms/format";
@@ -90,6 +91,11 @@ export function filterSkillsByAllowlist<T extends readonly Skill[]>(
 	if (allowlist === undefined) return skills;
 	const patterns = allowlist.map(pattern => new Bun.Glob(pattern));
 	return skills.filter(skill => patterns.some(pattern => pattern.match(skill.name)));
+}
+
+/** `skills` as a session hands them to its subagents: those an extension hid from its listing stay hidden (still loadable). */
+export function inheritableSkills(skills: readonly Skill[], hidden: ReadonlySet<string> | undefined): Skill[] {
+	return skills.map(skill => (hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
 }
 
 /**
@@ -271,7 +277,8 @@ export function resetActiveSkillsForTests(): void {
 }
 
 /**
- * Whether `name` is already claimed by an active authored (non-managed) skill.
+ * Whether `name` is already claimed by an authored (non-managed) skill of `skills`: the calling
+ * session's, or the process-wide list for a caller without one.
  *
  * Managed (auto-learn) skills resolve dead-last in discovery, so an authored
  * skill of the same name always wins (see `loadSkills`) and a managed skill
@@ -279,10 +286,8 @@ export function resetActiveSkillsForTests(): void {
  * `manage_skill` create consults this to refuse the write up front instead of
  * reporting a false "Created" for a skill that can never appear.
  */
-export function isNameClaimedByAuthoredSkill(name: string): boolean {
-	return getActiveSkills().some(
-		skill => skill.name === name && skill._source?.provider !== MANAGED_SKILLS_PROVIDER_ID,
-	);
+export function isNameClaimedByAuthoredSkill(name: string, skills: readonly Skill[] = getActiveSkills()): boolean {
+	return skills.some(skill => skill.name === name && skill._source?.provider !== MANAGED_SKILLS_PROVIDER_ID);
 }
 
 /**
@@ -538,7 +543,7 @@ export async function loadSkills(options: LoadSkillsOptions = {}): Promise<LoadS
 
 	const customDirectoryResults = await Promise.all(
 		customDirectories.map(async dir => {
-			const expandedDir = expandTilde(dir);
+			const expandedDir = path.resolve(configBaseDir(cwd), expandTilde(dir));
 			const scanResult = await scanSkillsFromDir(
 				{ cwd, home: os.homedir(), repoRoot: null },
 				{

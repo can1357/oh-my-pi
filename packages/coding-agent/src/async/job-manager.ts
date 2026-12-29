@@ -1,7 +1,6 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import type { PipeStreams } from "@oh-my-pi/pi-natives";
 import { isRecord, logger, truncate } from "@oh-my-pi/pi-utils";
-import { collapseCommand } from "../cli/ps-model";
 import type { StructuredSubagentOutput } from "../task/task-details";
 import type { OutputMeta } from "../tools/output-meta-format";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
@@ -29,6 +28,11 @@ const DEFAULT_RETENTION_MS = 5 * 60 * 1000;
 
 /** Maximum characters kept in a command-derived async job label. */
 export const ASYNC_JOB_LABEL_MAX_CHARS = 120;
+
+/** Collapse a launch command to one display line (inline scripts embed newlines/tabs). */
+export function collapseCommand(command: string | undefined): string {
+	return command ? command.replaceAll(/\s+/gu, " ").trim() : "";
+}
 
 /** Format a command into a single-line bounded label stored on a managed job row. */
 export function formatAsyncJobLabel(command: string): string {
@@ -295,6 +299,8 @@ export interface AsyncJobProcess {
 	readonly cwd: string;
 	/** Live pids the command spawned, in spawn order; empty before it starts and after it ends. */
 	pids(): readonly number[];
+	/** Whether the shell child's whole process tree has ended, even while its output is still being saved. */
+	exited?(): boolean;
 	/**
 	 * The command's output that never reaches its own: copies of the bytes crossing its pipes and the files it
 	 * redirects into, kept with the job row (`proc://<id>/streams`).

@@ -102,7 +102,6 @@ const end = (toolName: string, result: unknown, isError = false) => ({
 	result,
 });
 const text = (value: string) => ({ type: "content", content: { type: "text", text: value } });
-const TERMINAL = { type: "terminal", terminalId: "term-1" };
 
 const TEST_MODEL: Model = buildModel({
 	id: "claude-sonnet-4-20250514",
@@ -137,6 +136,7 @@ class ReplayTestSession {
 	getPlanModeState = () => undefined;
 	setClientBridge = () => {};
 	setMcpServerInstructionsSource = () => {};
+	setHostMcpManager = () => {};
 	registerSessionChangeCallback = () => () => {};
 	subscribe = () => () => {};
 	refreshMCPTools = async () => {};
@@ -203,6 +203,25 @@ describe("ACP event mapper", () => {
 		const delta = { type: "text_delta", delta: "final response" };
 		expect(map({ type: "message_update", message, assistantMessageEvent: delta }, streamed.options)).toHaveLength(1);
 		expect(map({ type: "message_end", message }, streamed.options)).toEqual([]);
+	});
+
+	it("shows a finished background job as one line, not the notice written for the model", () => {
+		const note = (customType: string, content: string, details?: unknown) =>
+			map({
+				type: "message_end",
+				message: { role: "custom", customType, content, details, display: true, timestamp: 0 },
+			}).map(update => ("content" in update.update ? update.update.content : undefined));
+		const jobs = [
+			{ jobId: "sh-1", type: "bash", status: "completed", label: "make all", durationMs: 81_000 },
+			{ jobId: "sh-2", type: "bash", status: "failed", label: "make test", exitCode: 2 },
+		];
+		const [shown] = note("async-result", "<system-notice>\nResume your work\nraw output\n</system-notice>", { jobs });
+		const lines = (shown as { text: string }).text.split("\n");
+		expect(lines).toHaveLength(2);
+		expect(lines[0]).toMatch(/sh-1 finished after .*make all$/);
+		expect(lines[1]).toMatch(/sh-2 failed \(exit code 2\).*make test$/);
+
+		expect(note("other", "<system-notice>\nA < b\n</system-notice>")).toEqual([{ type: "text", text: "A < b" }]);
 	});
 
 	it("forwards displayed custom messages live as they replay, and only once", () => {
@@ -435,59 +454,39 @@ describe("ACP event mapper", () => {
 
 	it.each([
 		{
-			name: "command text replaces a details-only update",
-			event: progress("bash", { command: "npm run check" }, { details: { terminalId: "term-1" } }),
-			contains: [text("$ npm run check"), TERMINAL],
-			excludes: [text('{"details":{"terminalId":"term-1"}}')],
-		},
-		{
 			name: "command text beside empty content",
-			event: progress("bash", { command: "echo hi" }, { content: [], details: { terminalId: "term-1" } }),
-			contains: [text("$ echo hi"), TERMINAL],
-			excludes: [text('{"content":[],"details":{"terminalId":"term-1"}}')],
-		},
-		{
-			name: "readable update text",
-			event: progress(
-				"bash",
-				{ command: "echo hi" },
-				{ content: [{ type: "text", text: "running" }], details: { terminalId: "term-1" } },
-			),
-			contains: [text("running"), TERMINAL],
-			excludes: [],
+			event: progress("bash", { command: "echo hi" }, { content: [], details: {} }),
+			contains: [text("$ echo hi")],
+			excludes: [text('{"content":[],"details":{}}')],
 		},
 		{
 			name: "final command text from stored args",
-			event: end("bash", { content: [{ type: "text", text: "done" }], details: { terminalId: "term-1" } }),
+			event: end("bash", { content: [{ type: "text", text: "done" }] }),
 			options: { getToolArgs: () => ({ command: "npm run check" }) },
-			contains: [text("$ npm run check"), text("done"), TERMINAL],
+			contains: [text("$ npm run check"), text("done")],
 			excludes: [],
 		},
 		{
 			name: "error fields",
-			event: end("bash", { errorMessage: "command failed", details: { terminalId: "term-1" } }, true),
-			contains: [text("command failed"), TERMINAL],
+			event: end("bash", { errorMessage: "command failed" }, true),
+			contains: [text("command failed")],
 			excludes: [],
 		},
 		{
 			name: "message fields",
-			event: end("bash", { message: "command completed", details: { terminalId: "term-1" } }),
-			contains: [text("command completed"), TERMINAL],
+			event: end("bash", { message: "command completed" }),
+			contains: [text("command completed")],
 			excludes: [],
 		},
-	] as const)("keeps terminal content with $name", ({ event, contains, excludes, ...rest }) => {
+	] as const)("renders $name", ({ event, contains, excludes, ...rest }) => {
 		const update = one(event, "options" in rest ? rest.options : undefined);
 		expect(update.sessionUpdate).toBe("tool_call_update");
 		for (const item of contains) expect(update.content).toContainEqual(item);
 		for (const item of excludes) expect(update.content).not.toContainEqual(item);
 	});
 
-	it.each([
-		["plain output", "hello from stdout", [text("hello from stdout")]],
-		["a direct terminalId", { terminalId: "term-1" }, [TERMINAL]],
-		["existing terminal content", { content: [TERMINAL], details: { terminalId: "term-1" } }, [TERMINAL]],
-	])("renders %s exactly", (_name, result, content) => {
-		expect(one(end("bash", result)).content).toEqual(content);
+	it("renders plain string output exactly", () => {
+		expect(one(end("bash", "hello from stdout")).content).toEqual([text("hello from stdout")]);
 	});
 
 	it("does not serialize a wait progress envelope into content text", () => {
@@ -536,7 +535,7 @@ describe("ACP event mapper", () => {
 				toolCallId: "toolu_replay_input",
 				toolName: "bash",
 				content: [{ type: "text", text: "done" }],
-				details: { terminalId: "term-replay" },
+				details: {},
 				isError: false,
 				timestamp: Date.now(),
 			});
@@ -548,7 +547,7 @@ describe("ACP event mapper", () => {
 			const find = (kind: string) => updates.find(update => update.update.sessionUpdate === kind)?.update as Update;
 			expect(find("tool_call")).toMatchObject({ rawInput: { command: "echo hi" }, content: [text("$ echo hi")] });
 			const final = find("tool_call_update").content;
-			for (const item of [text("$ echo hi"), text("done"), { type: "terminal", terminalId: "term-replay" }]) {
+			for (const item of [text("$ echo hi"), text("done")]) {
 				expect(final).toContainEqual(item);
 			}
 		} finally {

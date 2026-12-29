@@ -5,6 +5,7 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
+import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { flattenLine } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { PopupItemTerm, PopupTerm } from "../styles/composer/popup";
@@ -71,7 +72,7 @@ export function CompletionPopup(props: CompletionPopupProps): JSXNode {
 						if (marked > 0 && marked < label.length) spans.push({ t: label.slice(marked) });
 						if (glyph && !item.iconName) spans.unshift({ s: "muted", t: `${glyph} ` });
 						const detail = plainLine(item.nativeDetail ?? item.description ?? "");
-						const state = item.state ? plainLine(item.state) : "";
+						const state = typeof item.state === "string" ? plainLine(item.state) : item.state;
 						return (
 							<item
 								key={item.value}
@@ -79,7 +80,7 @@ export function CompletionPopup(props: CompletionPopupProps): JSXNode {
 								label={spans}
 								term={term}
 								detail={detail ? [{ s: "muted", t: detail }] : undefined}
-								value={state ? [{ s: "muted", t: state }] : undefined}
+								value={state ? joinText([state], "", "muted") : undefined}
 							/>
 						);
 					})}

@@ -15,6 +15,11 @@ export interface WireTools {
 	readonly tools: readonly Tool[];
 	/** Standby definitions a provider that keeps withdrawn tools declared re-declares. */
 	readonly standby: readonly Tool[];
+	/**
+	 * The declared definitions of tools {@link tools} has redefined since (`redefinableTools`): the
+	 * provider keeps declaring these, so the cached prefix holds. A full commit clears them.
+	 */
+	readonly superseded?: readonly Tool[];
 	readonly dialect: Dialect | undefined;
 	readonly intentTracing: boolean;
 	/** Whether {@link tools} ship without descriptions (the catalog rides the system prompt). */
@@ -39,6 +44,24 @@ function contentHash(value: object): string {
  */
 export function wireToolsHash(wire: WireTools): string {
 	return contentHash(wire);
+}
+
+/** Whether two definitions of a tool serialize the same. */
+export function sameToolSpec(left: Tool, right: Tool): boolean {
+	return left === right || contentHash(left) === contentHash(right);
+}
+
+/**
+ * Whether two heads offer the model the same callable tools in the same form, whatever else they
+ * keep declared for a provider that carries tool changes.
+ */
+export function sameActiveTools(left: WireTools, right: WireTools): boolean {
+	return (
+		left.dialect === right.dialect &&
+		left.intentTracing === right.intentTracing &&
+		left.pruned === right.pruned &&
+		contentHash(left.tools) === contentHash(right.tools)
+	);
 }
 
 /** {@link wireToolsHash} for system prompt blocks. */

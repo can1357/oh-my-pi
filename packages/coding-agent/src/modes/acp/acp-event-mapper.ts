@@ -9,10 +9,13 @@ import type {
 	ToolCallLocation,
 	ToolKind,
 } from "@oh-my-pi/pi-utils/acp";
+import { formatDuration } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
 import { extractUriScheme } from "../../internal-urls/parse";
 import type { SchemeSpec } from "../../internal-urls/types";
 import type { AgentSessionEvent } from "../../session/agent-session";
+import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
+import type { AsyncResultDetails } from "../../ui/transcript/messages/async-cards";
 import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/details/todo";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
@@ -50,10 +53,6 @@ interface TypedValue {
 
 interface TextLikeContent extends TypedValue {
 	text?: unknown;
-}
-
-interface TerminalIdContainer {
-	terminalId?: unknown;
 }
 
 interface BinaryLikeContent extends TypedValue {
@@ -200,7 +199,7 @@ export function mapAgentSessionEventToAcpSessionUpdates(
 			// Displayed custom notes (advisor, extension `display: true`) render as user-side
 			// chunks, matching `session/load` replay; hidden ones stay model-only.
 			if ((message.role === "custom" || message.role === "hookMessage") && message.display) {
-				return buildUserMessageChunks(sessionId, message.content, options.resolveImageData);
+				return buildUserMessageChunks(sessionId, displayedNoteContent(message), options.resolveImageData);
 			}
 			return mapAssistantMessageEnd(event, sessionId, options);
 		}
@@ -392,6 +391,38 @@ function mapAssistantMessageEnd(
 			messageId,
 		}),
 	];
+}
+
+/** The tags around a note written for the model. */
+const HARNESS_WRAPPER = /^\s*<(system-notice|system-reminder)>\s*([\s\S]*?)\s*<\/\1>\s*$/;
+
+/**
+ * What a client shows of a displayed custom message. Its content addresses the model; a finished
+ * background job becomes one line per job, since its output is on the call's own card or in the
+ * agent's answer, and any other note loses its harness tags.
+ */
+export function displayedNoteContent(message: { customType?: unknown; content?: unknown; details?: unknown }): unknown {
+	// Written only by `buildAsyncResultBatchMessage`; older sessions lack `jobs` and fall through.
+	const jobDetails =
+		message.customType === ASYNC_RESULT_MESSAGE_TYPE
+			? (message.details as AsyncResultDetails | undefined)
+			: undefined;
+	const summary = jobDetails?.jobs
+		?.map(job => {
+			const took = job.durationMs === undefined ? "" : ` after ${formatDuration(job.durationMs)}`;
+			const outcome =
+				job.status === "failed"
+					? `failed${job.exitCode === undefined ? "" : ` (exit code ${job.exitCode})`}`
+					: job.status === "cancelled"
+						? "was cancelled"
+						: "finished";
+			return `Background job ${job.jobId} ${outcome}${took}${job.label ? `: ${job.label}` : ""}`;
+		})
+		.join("\n");
+	const { content } = message;
+	if (typeof content === "string") return summary || (HARNESS_WRAPPER.exec(content)?.[2] ?? content);
+	if (!summary || !Array.isArray(content)) return content;
+	return [{ type: "text", text: summary }, ...content.filter(block => getContentType(block) !== "text")];
 }
 
 /**
@@ -804,14 +835,6 @@ function buildDiffContent(entry: unknown): ToolCallContent | undefined {
 	};
 }
 
-function extractTerminalId(value: unknown): string | undefined {
-	const direct = extractStringProperty<TerminalIdContainer>(value, "terminalId");
-	if (direct) return direct;
-	if (typeof value !== "object" || value === null) return undefined;
-	const details = (value as DetailsContainer).details;
-	return extractStringProperty<TerminalIdContainer>(details, "terminalId");
-}
-
 interface AsyncJobContainer {
 	async?: unknown;
 }
@@ -834,19 +857,10 @@ function toolUpdateStatus(partialResult: unknown): "in_progress" | "completed" |
 	return state === "failed" || state === "cancelled" ? "failed" : "in_progress";
 }
 
-function terminalToolCallContent(terminalId: string): ToolCallContent {
-	return { type: "terminal", terminalId };
-}
-
 function extractToolCallContent(value: unknown, options: AcpEventMapperOptions): ToolCallContent[] {
 	const richContent = extractStructuredToolCallContent(value, options);
 	const detailsImageContent = extractDetailsImageToolCallContent(value, options, richContent);
-	const combinedContent = [...richContent, ...detailsImageContent];
-	const terminalId = extractTerminalId(value);
-	const content =
-		terminalId && !hasTerminalContent(combinedContent, terminalId)
-			? [...combinedContent, terminalToolCallContent(terminalId)]
-			: combinedContent;
+	const content = [...richContent, ...detailsImageContent];
 	const fallbackText = extractReadableText(value);
 	if (!fallbackText) {
 		return content;
@@ -1058,10 +1072,6 @@ function hasEquivalentTextContent(content: ToolCallContent[], text: string): boo
 	return content.some(item => item.type === "content" && item.content.type === "text" && item.content.text === text);
 }
 
-function hasTerminalContent(content: ToolCallContent[], terminalId: string): boolean {
-	return content.some(item => item.type === "terminal" && item.terminalId === terminalId);
-}
-
 function extractReadableText(value: unknown): string | undefined {
 	if (typeof value === "string") {
 		return normalizeText(value);
@@ -1100,22 +1110,8 @@ function extractReadableText(value: unknown): string | undefined {
 	if (extractDetailsImages(value)) {
 		return undefined;
 	}
-	if (isTerminalOnlyDetails(value)) {
-		return undefined;
-	}
 	const serialized = safeJsonStringify(value);
 	return normalizeText(serialized);
-}
-
-function isTerminalOnlyDetails(value: unknown): boolean {
-	if (typeof value !== "object" || value === null) {
-		return false;
-	}
-	if (extractTerminalId(value) === undefined) {
-		return false;
-	}
-	const content = (value as ContentArrayContainer).content;
-	return content === undefined || (Array.isArray(content) && content.length === 0);
 }
 
 export function extractAssistantMessageText(value: unknown): string {

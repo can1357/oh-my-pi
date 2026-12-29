@@ -1,73 +1,78 @@
-import { lazy, Suspense, useEffect } from "react";
-import { Route, Routes, useLocation } from "react-router-dom";
-import { Nav } from "./components/Nav";
-import { NotFound } from "./routes/docs/NotFound";
-import { Landing } from "./routes/Landing";
+import { Route, Router, useLocation } from '@solidjs/router';
+import { flipTheme, Toaster } from '@stencil-hq/ui';
+import { createEffect, onCleanup, onMount, type ParentProps } from 'solid-js';
+import type { LoadedPage } from './docs/shell/pages';
+import './site/theme';
+import MissingScreen from './screens/[...missing].screen';
+import DocsScreen from './screens/docs/[...slug].screen';
+import HomeScreen from './screens/index.screen';
+import OgScreen from './screens/og.screen';
+import { routeHead } from './seo';
+import { OmpSite } from './site/OmpSite';
 
-const DocsRoute = lazy(() => import("./routes/Docs").then(m => ({ default: m.DocsRoute })));
-/* Dev-only social-card artboard; screenshotted into public/og-image.png. */
-const OgCard = lazy(() => import("./routes/OgCard").then(m => ({ default: m.OgCard })));
-
-/* Top-level fallback for the docs shell. Keeps the nav visible while
-   the docs bundle is in flight; the content slot inside DocsRoute has
-   its own per-group Suspense once the shell mounts. */
-function DocsShellFallback() {
-	return (
-		<div className="pt-24 pb-32" aria-busy="true">
-			<div className="mx-auto max-w-[1280px] px-5 sm:px-8">
-				<div className="h-4 w-40 bg-[var(--bg-elev)]" />
-				<div className="mt-6 h-9 w-80 bg-[var(--bg-elev)]" />
-				<div className="mt-10 space-y-3">
-					<div className="h-4 w-full max-w-[66ch] bg-[var(--bg-elev)]" />
-					<div className="h-4 w-4/5 max-w-[60ch] bg-[var(--bg-elev)]" />
-					<div className="h-4 w-3/5 max-w-[48ch] bg-[var(--bg-elev)]" />
-				</div>
-			</div>
-		</div>
-	);
+/** URL and loaded page used by the static renderer before the client router starts. */
+export interface AppProps {
+   url?: string;
+   initial?: LoadedPage;
 }
 
-export function App() {
-	const { hash, pathname } = useLocation();
-	const ogArtboard = import.meta.env.DEV && pathname === "/og";
+/** Landing, manual, link-preview artboard, and the site's 404. */
+export function App(props: AppProps) {
+   function Root(root: ParentProps) {
+      const location = useLocation();
+      const firstPath = location.pathname;
+      let first = true;
+      createEffect(() => {
+         const pathname = location.pathname;
+         if (first && document.head.querySelector('[data-omp-head]')) {
+            first = false;
+            return;
+         }
+         first = false;
+         for (const tag of document.head.querySelectorAll('title, [data-omp-head]')) tag.remove();
+         const template = document.createElement('template');
+         template.innerHTML = routeHead(pathname, pathname === firstPath ? props.initial : undefined);
+         document.head.append(template.content);
+      });
+      onMount(() => {
+         const onKeyDown = (event: KeyboardEvent) => {
+            if (event.key !== 't' || event.defaultPrevented || event.repeat || event.isComposing) return;
+            if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+            const target = event.target;
+            if (target instanceof HTMLElement && (target.isContentEditable || target.matches('input, textarea, select'))) return;
+            flipTheme();
+         };
+         window.addEventListener('keydown', onKeyDown);
+         onCleanup(() => window.removeEventListener('keydown', onKeyDown));
+      });
+      return (
+         <>
+            {root.children}
+            <Toaster />
+         </>
+      );
+   }
 
-	/* honor #anchor inside routes; otherwise scroll to top on path change */
-	useEffect(() => {
-		if (hash) {
-			const el = document.getElementById(hash.slice(1));
-			if (el) {
-				el.scrollIntoView();
-				return;
-			}
-		}
-		window.scrollTo({ top: 0 });
-	}, [hash]);
-
-	if (ogArtboard) {
-		return (
-			<Suspense fallback={null}>
-				<OgCard />
-			</Suspense>
-		);
-	}
-
-	return (
-		<>
-			<Nav />
-			<main id="main">
-				<Routes>
-					<Route path="/" element={<Landing />} />
-					<Route
-						path="/docs/*"
-						element={
-							<Suspense fallback={<DocsShellFallback />}>
-								<DocsRoute />
-							</Suspense>
-						}
-					/>
-					<Route path="*" element={<NotFound standalone />} />
-				</Routes>
-			</main>
-		</>
-	);
+   return (
+      <Router url={props.url} root={Root}>
+         <Route
+            path="/"
+            component={() => (
+               <OmpSite>
+                  <HomeScreen />
+               </OmpSite>
+            )}
+         />
+         <Route path="/docs/*slug" component={() => <DocsScreen initial={props.initial} />} />
+         <Route path="/og" component={OgScreen} />
+         <Route
+            path="/*missing"
+            component={() => (
+               <OmpSite>
+                  <MissingScreen />
+               </OmpSite>
+            )}
+         />
+      </Router>
+   );
 }

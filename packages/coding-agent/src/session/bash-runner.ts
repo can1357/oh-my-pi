@@ -74,6 +74,11 @@ export class BashRunner {
 	#cancelledSessionIds = new Set<string>();
 	#pendingMessages: PendingBashMessage[] = [];
 	#sessionTarget: BashSessionTarget;
+	/** Spill files running commands are still writing. */
+	#openSpills = new Set<string>();
+	/** Artifact writes admitted before a pause; a fork copy waits them out. */
+	#artifactWrites = new Set<Promise<unknown>>();
+	#spillPauses = new Set<Promise<void>>();
 
 	constructor(host: BashRunnerHost) {
 		this.#host = host;
@@ -130,6 +135,7 @@ export class BashRunner {
 					: undefined;
 
 			let result: BashResult;
+			const spills: string[] = [];
 			try {
 				result = await executeBashCommand(command, {
 					onChunk,
@@ -140,6 +146,7 @@ export class BashRunner {
 					isSessionCurrent: () => this.#host.sessionManager.getSessionId() === target.sessionId,
 					cwd,
 					timeout: clampTimeout("bash", undefined, cfgToolsMaxTimeout.get(this.#host.settings)) * 1000,
+					allocateArtifact: () => this.#claimSpill(target, spills),
 					onMinimizedSave: originalText => this.#saveOriginalArtifact(target, originalText),
 					env: {
 						...shellEnv,
@@ -150,6 +157,7 @@ export class BashRunner {
 				});
 			} finally {
 				this.#abortControllers.delete(abortController);
+				for (const spill of spills) this.#openSpills.delete(spill);
 			}
 			if (result.cancelled) this.#cancelledSessionIds.add(target.sessionId);
 			targetTransferred = true;
@@ -302,10 +310,56 @@ export class BashRunner {
 		}
 	}
 
+	/** Holds new artifact writes until the returned resume runs, so an artifact copy never races one. */
+	pauseSpillClaims(): () => void {
+		const pause = Promise.withResolvers<void>();
+		this.#spillPauses.add(pause.promise);
+		return () => {
+			this.#spillPauses.delete(pause.promise);
+			pause.resolve();
+		};
+	}
+
+	/** Spills running commands are still writing, once every artifact write admitted before the pause has settled. */
+	async settledOpenSpills(): Promise<ReadonlySet<string>> {
+		await Promise.allSettled(this.#artifactWrites);
+		return this.#openSpills;
+	}
+
+	/** The session that records the command's result, even after a fork or switch. */
+	async #targetManager(target: BashSessionTarget): Promise<SessionManager | undefined> {
+		return (target.destination ?? (await target.pending))?.manager;
+	}
+
+	/** Starts `write` once no pause holds artifact writes, and lets a later pause wait for it. */
+	async #admitArtifactWrite<T>(write: () => Promise<T>): Promise<T> {
+		while (this.#spillPauses.size) await Promise.all(this.#spillPauses);
+		const pending = write();
+		const settle = () => this.#artifactWrites.delete(pending);
+		this.#artifactWrites.add(pending);
+		pending.then(settle, settle);
+		return await pending;
+	}
+
+	/** Claims an overflow log in the session that records the result; a failed claim reaches the sink. */
+	#claimSpill(target: BashSessionTarget, spills: string[]): Promise<{ id?: string; path?: string }> {
+		return this.#admitArtifactWrite(async () => {
+			const manager = await this.#targetManager(target);
+			if (!manager) return {};
+			const spill = await manager.allocateArtifactPath();
+			if (spill.path) {
+				this.#openSpills.add(spill.path);
+				spills.push(spill.path);
+			}
+			return spill;
+		});
+	}
+
 	async #saveOriginalArtifact(target: BashSessionTarget, originalText: string): Promise<string | undefined> {
 		try {
-			const destination = target.destination ?? (await target.pending);
-			return await destination?.manager.saveArtifact(originalText);
+			return await this.#admitArtifactWrite(async () =>
+				(await this.#targetManager(target))?.saveArtifact(originalText),
+			);
 		} catch {
 			return undefined;
 		}

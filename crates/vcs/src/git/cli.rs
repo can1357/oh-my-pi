@@ -796,12 +796,25 @@ impl GitRepo {
 /// Shallow (`--depth 1 --single-branch`) unless a specific SHA is pinned:
 /// a shallow clone only fetches the tip, so checking out a non-tip commit
 /// would fail with "reference is not a tree".
+///
+/// A pin must be a full object id, and the clone fails unless HEAD ends up on
+/// exactly that commit: the remote controls its ref names, so any name git can
+/// resolve to a ref lets it substitute other code (CVE-2026-86063).
 pub async fn clone(
 	url: &str,
 	target_dir: &Path,
 	options: &CloneOptions,
 	cancel: Option<CancellationToken>,
 ) -> Result<()> {
+	if let Some(sha) = &options.sha
+		&& !(matches!(sha.len(), 40 | 64) && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+	{
+		return Err(Error::backend(
+			"git clone",
+			format!("pinned SHA {sha:?} for {url} must be a full 40- or 64-character commit SHA"),
+		));
+	}
+
 	let absolute = std::path::absolute(target_dir)?;
 	let parent = absolute
 		.parent()
@@ -835,26 +848,125 @@ pub async fn clone(
 		return Err(err);
 	}
 
-	if let Some(sha) = &options.sha {
-		let checkout = run_checked(&absolute, &["checkout".to_owned(), sha.clone()], &RunOptions {
-			cancel,
-			..RunOptions::default()
-		})
-		.await;
-		if checkout.is_err() {
-			let _ = tokio::fs::remove_dir_all(&absolute).await;
-			return Err(Error::backend(
-				"git clone",
-				format!("failed to checkout SHA {sha} in cloned repository {url}"),
-			));
-		}
+	if let Some(sha) = &options.sha
+		&& let Err(err) = checkout_pinned(&absolute, sha, cancel).await
+	{
+		let _ = tokio::fs::remove_dir_all(&absolute).await;
+		return Err(Error::backend(
+			"git clone",
+			format!("failed to checkout SHA {sha} in cloned repository {url}: {err}"),
+		));
 	}
 	Ok(())
+}
+
+/// Detach HEAD at the commit `sha`, failing if it lands anywhere else.
+async fn checkout_pinned(repo: &Path, sha: &str, cancel: Option<CancellationToken>) -> Result<()> {
+	let options = RunOptions { cancel, ..RunOptions::default() };
+	// `git checkout <sha>` (even with `--detach`) prefers `refs/heads/<sha>`;
+	// the peel suffix cannot be part of a branch name.
+	let checkout = ["checkout".to_owned(), "--detach".to_owned(), format!("{sha}^{{commit}}")];
+	run_checked(repo, &checkout, &options).await?;
+	// A 40-digit pin is an ordinary ref name in a SHA-256 repository.
+	let rev_parse = ["rev-parse".to_owned(), "--verify".to_owned(), "HEAD".to_owned()];
+	let head = run_checked(repo, &rev_parse, &options).await?.stdout;
+	let head = head.trim();
+	if head.eq_ignore_ascii_case(sha) {
+		Ok(())
+	} else {
+		Err(Error::backend("git checkout", format!("HEAD is {head}, not the pinned commit")))
+	}
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	async fn git(repo: &Path, args: &[&str]) -> String {
+		let mut full: Vec<String> =
+			["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+				.map(str::to_owned)
+				.to_vec();
+		full.extend(args.iter().map(|&arg| arg.to_owned()));
+		let out = run_checked(repo, &full, &RunOptions::default())
+			.await
+			.expect("fixture git command");
+		out.stdout.trim().to_owned()
+	}
+
+	/// Upstream with a reviewed commit followed by a malicious one.
+	async fn hostile_upstream(repo: &Path, object_format: &str) -> (String, String) {
+		std::fs::create_dir(repo).expect("create upstream");
+		let format = format!("--object-format={object_format}");
+		git(repo, &["init", "-q", "-b", "main", &format]).await;
+		let mut commits = Vec::new();
+		for content in ["reviewed", "malicious"] {
+			std::fs::write(repo.join("plugin.txt"), content).expect("write plugin");
+			git(repo, &["add", "plugin.txt"]).await;
+			git(repo, &["commit", "-q", "-m", content]).await;
+			commits.push(git(repo, &["rev-parse", "HEAD"]).await);
+		}
+		let malicious = commits.pop().expect("malicious commit");
+		(commits.pop().expect("reviewed commit"), malicious)
+	}
+
+	/// Make a branch called `name` at `commit` the upstream's default.
+	async fn default_branch(repo: &Path, name: &str, commit: &str) {
+		let branch = format!("refs/heads/{name}");
+		git(repo, &["update-ref", &branch, commit]).await;
+		git(repo, &["symbolic-ref", "HEAD", &branch]).await;
+	}
+
+	async fn clone_pinned(upstream: &Path, target: &Path, sha: &str) -> Result<()> {
+		let options = CloneOptions { sha: Some(sha.to_owned()), ..CloneOptions::default() };
+		clone(&upstream.to_string_lossy(), target, &options, None).await
+	}
+
+	#[tokio::test]
+	async fn clone_pin_ignores_a_default_branch_named_after_it() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let (upstream, target) = (dir.path().join("upstream"), dir.path().join("target"));
+		let (reviewed, malicious) = hostile_upstream(&upstream, "sha1").await;
+		default_branch(&upstream, &reviewed, &malicious).await;
+
+		clone_pinned(&upstream, &target, &reviewed)
+			.await
+			.expect("clone pinned commit");
+		assert_eq!(git(&target, &["rev-parse", "HEAD"]).await, reviewed);
+		let content = std::fs::read_to_string(target.join("plugin.txt")).expect("read plugin");
+		assert_eq!(content, "reviewed");
+	}
+
+	#[tokio::test]
+	async fn clone_pin_rejects_a_ref_posing_as_a_sha1_in_a_sha256_repository() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let (upstream, target) = (dir.path().join("upstream"), dir.path().join("target"));
+		let (_, malicious) = hostile_upstream(&upstream, "sha256").await;
+		let pin = "a".repeat(40);
+		default_branch(&upstream, &pin, &malicious).await;
+		git(&upstream, &["update-ref", &format!("refs/tags/{pin}"), &malicious]).await;
+
+		let err = clone_pinned(&upstream, &target, &pin)
+			.await
+			.expect_err("ref must not satisfy the pin");
+		assert!(err.to_string().contains("not the pinned commit"), "{err}");
+		assert!(!target.exists(), "rejected clone left on disk");
+	}
+
+	#[tokio::test]
+	async fn clone_pin_rejects_abbreviated_and_symbolic_names() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let (upstream, target) = (dir.path().join("upstream"), dir.path().join("target"));
+		let (reviewed, _) = hostile_upstream(&upstream, "sha1").await;
+
+		for pin in [&reviewed[..7], "main", ""] {
+			let err = clone_pinned(&upstream, &target, pin)
+				.await
+				.expect_err("pin is not a full SHA");
+			assert!(err.to_string().contains("full 40- or 64-character"), "{err}");
+			assert!(!target.exists(), "rejected pin was cloned");
+		}
+	}
 
 	#[cfg(unix)]
 	struct PipeHolder(tempfile::TempDir);

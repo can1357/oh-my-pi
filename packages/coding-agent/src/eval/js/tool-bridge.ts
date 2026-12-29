@@ -81,7 +81,7 @@ type ToolValue =
 			text: string;
 			details?: unknown;
 			images?: Omit<ImageContent, "type">[];
-			hasError?: boolean;
+			isError?: boolean;
 	  };
 function toolResultHasError(result: AgentToolResult): boolean {
 	if (isRecord(result) && result.isError === true) return true;
@@ -145,13 +145,25 @@ const summarizeToolResult: StatusSummarizer = (name, args, result, text, hasErro
 				count: details.fileCount ?? undefined,
 				matches: Array.isArray(details.files) ? details.files.slice(0, 20) : undefined,
 			});
-		case "bash":
+		case "bash": {
+			let backgroundJobIds: string[] | undefined;
+			if (Array.isArray(details.backgroundJobs)) {
+				for (const job of details.backgroundJobs) {
+					if (isRecord(job) && typeof job.id === "string") (backgroundJobIds ??= []).push(job.id);
+				}
+			}
+			const job = details.async;
+			if (isRecord(job) && job.type === "bash" && job.state === "running" && typeof job.jobId === "string") {
+				(backgroundJobIds ??= []).push(job.jobId);
+			}
 			return withError({
 				op: "run",
 				cmd: record.command,
 				code: typeof details.exitCode === "number" ? details.exitCode : undefined,
 				output: text.slice(0, 500),
+				...(backgroundJobIds && { backgroundJobIds }),
 			});
+		}
 		case "todo":
 			return withError({ op: "todo", chars: text.length, committed: committedTodoPhases(result) !== undefined });
 		default:
@@ -202,7 +214,7 @@ export function bridgeValueFromToolResult(
 	if (imageBlocks.length > 0) {
 		value.images = imageBlocks.map(({ type: _type, ...image }) => image);
 	}
-	if (hasError) value.hasError = true;
+	if (hasError) value.isError = true;
 	return value;
 }
 

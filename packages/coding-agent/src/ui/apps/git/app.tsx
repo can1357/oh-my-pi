@@ -242,14 +242,18 @@ function Body(props: { readonly app: GitAppModel; readonly media: () => boolean 
 		return (
 			<col key="empty" gap="xs" role="omp.app.git.empty">
 				<text spans={[{ s: "strong", t: pane.emptyMessage }]} />
-				<text
-					spans={[
-						{
-							s: "muted",
-							t: app.model.clean ? "The working tree is clean." : "Pick a file on the right to see its changes.",
-						},
-					]}
-				/>
+				{file ? null : (
+					<text
+						spans={[
+							{
+								s: "muted",
+								t: app.model.clean
+									? "The working tree is clean."
+									: "Pick a file on the right to see its changes.",
+							},
+						]}
+					/>
+				)}
 			</col>
 		);
 	};
@@ -260,6 +264,8 @@ export interface GitAppProps {
 	readonly app: GitAppModel;
 	/** Whether the terminal shows `media` nodes natively (the media compare). */
 	readonly media?: () => boolean;
+	/** A click into a text field asked for the keys. */
+	readonly onFocus?: () => void;
 }
 
 /** The app (see the module docs). */
@@ -284,12 +290,19 @@ export function GitApp(props: GitAppProps): JSXNode {
 			}}
 			<Body app={app} media={media} />
 		</col>,
-		<GitSidebar model={app.sidebar} nodeKey="side" onInteract={() => app.setFocus("sidebar")} />,
+		<GitSidebar
+			model={app.sidebar}
+			nodeKey="side"
+			onInteract={() => app.setFocus("sidebar")}
+			// The app's shortcuts come first: its root routes the keys.
+			onKey={() => false}
+		/>,
 	];
 	const handlers = {
 		term: { app },
 		onKey: (key: Parameters<GitAppModel["handleKey"]>[0]) => app.handleKey(key),
 		onPaste: (paste: PasteEvent) => app.sidebar.paste(paste.text),
+		onFocus: props.onFocus,
 		onAction: (act: string) => {
 			if (app.runAction(act)) return;
 			if (app.sidebar.runAction(act)) app.setFocus("sidebar");

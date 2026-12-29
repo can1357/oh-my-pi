@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `ModelPresetsState` and an optional `SessionState.modelPresets` carrying the session's saved model presets and active one ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
+
+## [19.8.13] - 2026-12-24
+
+### Added
+
+- Added the `strike` span token to apply strikethrough without changing the text color. Use `del` to apply both strikethrough and the deletion color.
+
 ## [19.8.7] - 2026-12-21
 
 ### Added

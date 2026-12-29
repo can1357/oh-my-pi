@@ -488,6 +488,36 @@ describe("AgentSession shake", () => {
 			expect(persisted).toEqual([["text"], ["thinking", "text"]]);
 		});
 
+		it("drops a signed empty thinking block only from turns whose text it rewrites", async () => {
+			const fence = `\`\`\`ts\n${"const value = compute(a, b, c, d, e);\n".repeat(200)}\`\`\``;
+			const signedEmpty = (id: string) => ({
+				type: "thinking" as const,
+				thinking: "",
+				thinkingSignature: `sig-${id}`,
+			});
+			sessionManager.appendMessage(userText("plan it", Date.now() - 4));
+			sessionManager.appendMessage(
+				assistant([signedEmpty("rewritten"), { type: "text", text: `Plan:\n${fence}` }], {
+					timestamp: Date.now() - 3,
+				}),
+			);
+			sessionManager.appendMessage(
+				assistant([signedEmpty("untouched"), { type: "text", text: "short reply" }], { timestamp: Date.now() - 2 }),
+			);
+			appendRecentProtectedTail();
+
+			expect(await session.shake("elide")).toMatchObject({ blocksDropped: 1, thinkingBlocksDropped: 1 });
+
+			const expected: AssistantMessage["content"][] = [
+				[{ type: "text", text: expect.stringContaining("[shaken ~") }],
+				[signedEmpty("untouched"), { type: "text", text: "short reply" }],
+			];
+			expect(branchAssistants().map(message => message.content)).toEqual(expected);
+			expect(await withPersisted(persisted => branchAssistants(persisted).map(message => message.content))).toEqual(
+				expected,
+			);
+		});
+
 		it("keeps thinking the Responses request replays from native history", async () => {
 			session.agent.setModel(GLM47);
 			const replayed = nativeTurn(
@@ -981,7 +1011,8 @@ describe("AgentSession shake", () => {
 			const projected = branchAssistants()[0]!;
 			expect(projected.content).toEqual([{ type: "text", text: "answer" }]);
 			expect(rebuilt.content[0]?.type).toBe("thinking");
-			expect(result.tokensFreed).toBeGreaterThan(0);
+			// Cold Responses rebuilds already drop plaintext thinking on the wire (#23771), so stripping it frees 0 wire tokens.
+			expect(result.tokensFreed).toBe(0);
 			expect(result.tokensFreed).toBe(before - session.agent.tokenizer.countMessage(projected, PRUNE));
 		});
 
@@ -1174,8 +1205,8 @@ describe("AgentSession shake", () => {
 			endTurn();
 			await session.waitForIdle();
 
-			// Shake fires once; a one-shot fallback replaces the loop.
-			expect(shakeSpy).toHaveBeenCalledTimes(1);
+			// The method fires once; a one-shot fallback replaces the loop. The dead-end rescue sets no `useSpotlight`.
+			expect(shakeSpy.mock.calls.filter(([, options]) => options?.useSpotlight !== undefined)).toHaveLength(1);
 			const shakeEnd = findEvent("auto_compaction_end", "shake");
 			expect(shakeEnd?.type === "auto_compaction_end" && shakeEnd.errorMessage).toMatch(
 				/trying the next preferred compaction method/i,
@@ -1201,8 +1232,9 @@ describe("AgentSession shake", () => {
 			endTurn();
 			await session.waitForIdle();
 
-			expect(shakeSpy).toHaveBeenCalledTimes(2);
-			expect(shakeSpy.mock.calls.map(([, options]) => options?.useSpotlight)).toEqual([true, false]);
+			// The dead-end rescue after a fallback sets no `useSpotlight`.
+			const methods = shakeSpy.mock.calls.map(([, options]) => options?.useSpotlight);
+			expect(methods.filter(method => method !== undefined)).toEqual([true, false]);
 			expect(findEvent("auto_compaction_start", "context-full") !== undefined).toBe(fallsBack);
 		});
 

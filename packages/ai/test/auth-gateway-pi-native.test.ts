@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { noStoreErrorResponse } from "@oh-my-pi/pi-ai/auth-gateway/http";
+import { TUNNEL_MIN_BUN_VERSION } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/pi-native-server";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
@@ -207,7 +208,9 @@ describe("pi-native gateway route", () => {
 		expect(gw.calls).toHaveLength(3);
 	});
 
-	it("streams pi-native turns through the gateway's delta tunnel under the client's attribution", async () => {
+	// `tunnelFetch` stays on HTTP on Bun older than TUNNEL_MIN_BUN_VERSION (package engines still permit 1.4.4).
+	const itTunnel = it.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0);
+	itTunnel("streams pi-native turns through the gateway's delta tunnel under the client's attribution", async () => {
 		await using gw = await startMockGateway({ provider: "openrouter", id: "pi-native-tunnel" });
 		const recorded: Array<{ client?: { app?: string } }> = [];
 		vi.spyOn(gw.storage.usage, "observe").mockImplementation(entry => {
