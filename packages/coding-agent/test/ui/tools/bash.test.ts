@@ -6,6 +6,8 @@ import { createRoot, isUiNode, type UiNode } from "@oh-my-pi/pi-tui";
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import type { FleetView, JobRun } from "../../../src/ui/fleet/types";
+import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import { shellVizRows } from "../../../src/ui/styles/tools/shell-viz";
 import { type BashArgs, bashPresenter } from "../../../src/ui/tools/bash";
 import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { plainToolRows } from "./screens";
@@ -197,4 +199,58 @@ test("repeated commands share a mounted tool lookup only within the current fram
 	} finally {
 		call.dispose();
 	}
+});
+
+test("shell visualization rows align flush left and place effect and status icons on the right", () => {
+	const theme = loadThemeSync("dark");
+	const base: Omit<ShellVizPresentation, "rows" | "running" | "preferences"> = {
+		original: [],
+		output: "",
+		executing: true,
+		watches: [],
+		timeline: { length: 0, cursor: 0, elapsedNs: 0, durationNs: 0 },
+	};
+	const preferences: ShellVizPresentation["preferences"] = {
+		view: "pseudo",
+		layers: { color: true, inline: true, idioms: true, effects: true, unwrap: true },
+		split: false,
+		playing: false,
+		speed: 1,
+		selectedNode: "n-sel",
+		expandedNodes: [],
+	};
+	const presentation: ShellVizPresentation = {
+		...base,
+		running: true,
+		preferences,
+		rows: [
+			{ id: "r1", depth: 0, segments: [{ text: "cat a" }], effects: [] },
+			{
+				id: "r2",
+				depth: 1,
+				active: true,
+				segments: [{ text: "curl https://example.com", active: true }],
+				effects: [{ kind: "network", glyph: "⇅", label: "network", why: "fetches" }],
+				meta: "12ms",
+			},
+			{
+				id: "r3",
+				depth: 0,
+				node: "n-sel",
+				segments: [{ text: "echo ok" }],
+				effects: [],
+			},
+			{
+				id: "r4",
+				depth: 0,
+				state: "fail",
+				role: "stmt",
+				segments: [{ text: "(exit 2)" }],
+				effects: [],
+				meta: "exit 2",
+			},
+		],
+	};
+	const rows = shellVizRows(presentation, theme, 80, false).map(row => Bun.stripANSI(row));
+	expect(rows).toEqual(["cat a", "  curl https://example.com  12ms  ⇅ ▶", "echo ok  ◀", "(exit 2)  exit 2  ×"]);
 });
