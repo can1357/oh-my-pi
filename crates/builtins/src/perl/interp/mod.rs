@@ -1,6 +1,7 @@
 //! Tree-walking Perl execution (perlsyn, perlsub, perlvar and perlrun).
 
 mod calls;
+pub(in crate::perl) mod direct;
 mod eval;
 mod hints;
 mod loading;
@@ -314,6 +315,9 @@ pub(in crate::perl) struct Interp<'h> {
 	tie_suspended: FxHashSet<usize>,
 	stashes: FxHashMap<Rc<str>, Hv>,
 	package_generations: FxHashMap<Rc<str>, u64>,
+	/// Bumped whenever any sub or `@ISA` array is replaced, invalidating `methods`.
+	method_generation: u64,
+	methods: RefCell<object::MethodMemos>,
 	isa_globs: Vec<std::rc::Weak<value::GlobBody>>,
 	code_attr: FxHashMap<usize, (std::rc::Weak<CodeBody>, Vec<PStr>)>,
 	exposed_stashes: FxHashSet<Rc<str>>,
@@ -349,9 +353,6 @@ pub(in crate::perl) struct Interp<'h> {
 	persistent: Rc<RefCell<Persistent>>,
 	frames: Vec<CallFrame>,
 	active_subs: Vec<(Cv, Av, Cx)>,
-	/// A fresh singleton @_ during a callback-free statement prefix only.
-	/// On suspension the remaining argument is installed as an ordinary Av.
-	prefix_arg: Option<calls::PrefixArg>,
 	eval_contexts: Vec<(Cx, bool)>,
 	perl_calls: Vec<usize>,
 	arg_arrays: Vec<Av>,
@@ -368,8 +369,12 @@ pub(in crate::perl) struct Interp<'h> {
 	in_when: usize,
 	hole: Sv,
 	programs: Vec<Rc<Program>>,
+	/// Whether compiled code calls `fork` or opens a pipe to itself, which only another perl can do.
+	pub(in crate::perl) forks: bool,
 	pending: Option<Flow>,
 	depth: u32,
+	/// Lowest stack address at which the direct tier may still run (see [`direct`]).
+	stack_floor: usize,
 	compile_depth: usize,
 	compile_failure: Option<Flow>,
 	compile_interrupted: bool,
@@ -385,7 +390,10 @@ pub(in crate::perl) struct Interp<'h> {
 	/// output is lost.
 	vanished: bool,
 	overloads: FxHashMap<Rc<str>, FxHashMap<Rc<str>, Value>>,
+	/// Live objects whose class has a destructor (`Interp::track_object`).
 	objects: indexmap::IndexMap<usize, Ref, rustc_hash::FxBuildHasher>,
+	/// Classes blessed into that have no destructor.
+	undestroyed: FxHashSet<Rc<str>>,
 	destroying: FxHashSet<usize>,
 	destroy_draining: bool,
 	in_overload: usize,
