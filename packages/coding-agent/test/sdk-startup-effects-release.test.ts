@@ -7,6 +7,8 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
 import { isSharedLspEnabled } from "@oh-my-pi/pi-coding-agent/lsp/client";
 import { cfgLspShared } from "@oh-my-pi/pi-coding-agent/lsp/settings";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
@@ -28,8 +30,8 @@ describe("createAgentSession process-state holds", () => {
 			agentId: "0-Sub",
 		});
 	/** A helper session (e.g. a security scan) on a clone of the host settings. */
-	const startHelper = async (host: Settings) =>
-		kit.start({ settings: await host.cloneForCwd(kit.dir.path()), bindProcessState: false });
+	const startHelper = async (host: Settings, agentId?: string) =>
+		kit.start({ settings: await host.cloneForCwd(kit.dir.path()), bindProcessState: false, agentId });
 
 	afterEach(async () => {
 		await kit.disposeSessions();
@@ -108,6 +110,23 @@ describe("createAgentSession process-state holds", () => {
 		// `listen` coalesces changes per microtask; let the queued one run.
 		await Promise.resolve();
 		expect(isSharedLspEnabled()).toBe(false);
+	});
+
+	it("a disposed helper session releases its own subagents and keeps the host's", async () => {
+		const host = topLevel();
+		await kit.start({ settings: host });
+		const helper = await startHelper(host, "Scan");
+		const registry = AgentRegistry.global();
+		const parents = { Worker: MAIN_AGENT_ID, Reviewer: "Scan", Nested: "Reviewer" };
+		for (const [id, parentId] of Object.entries(parents)) {
+			registry.register({ id, displayName: id, kind: "sub", parentId, session: null, status: "parked" });
+			AgentLifecycleManager.global().adopt(id, { idleTtlMs: 0 });
+		}
+
+		await helper.dispose();
+
+		expect(Object.keys(parents).filter(id => registry.get(id))).toEqual(["Worker"]);
+		expect(AgentLifecycleManager.global().has("Worker")).toBe(true);
 	});
 
 	it("a disposed top-level session hands shared LSP back to the previous holder", async () => {

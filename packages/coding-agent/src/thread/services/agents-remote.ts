@@ -132,6 +132,7 @@ export class RemoteAgentLifecycle
 		park: "call",
 		ensureLive: "call",
 		release: "call",
+		releaseDescendants: "call",
 	})
 	implements AgentLifecycleApi
 {

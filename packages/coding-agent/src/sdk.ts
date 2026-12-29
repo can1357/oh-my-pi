@@ -7171,7 +7171,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						await AgentLifecycleManager.global().dispose();
+						// A helper session ends before its host, whose subagents must stay.
+						const lifecycle = AgentLifecycleManager.global();
+						await (bindsProcessState ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId));
 					}
 					await originalDispose(disposeOptions);
 				} finally {
