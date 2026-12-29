@@ -83,6 +83,7 @@ import {
 	getBundledProviders,
 } from "@oh-my-pi/pi-catalog/models";
 import {
+	antigravityCliAccountScope,
 	antigravityCliModelManagerOptions,
 	isCredentialScopedModelCacheProvider,
 	kiroModelManagerOptions,
@@ -4400,12 +4401,19 @@ export class ModelRegistry {
 				createOptions: apiKey =>
 					antigravityCliModelManagerOptions({
 						apiKey,
+						// Scope the union cache to the full set of signed-in accounts, not
+						// the single key peek resolved for preflight.
+						accountKeys: getOAuthCredentialsForProvider(this.authStorage, "antigravity-cli")
+							.map(credential => antigravityCliAccountScope(credential))
+							.filter((key): key is string => key !== undefined),
 						resolveAccounts: async () => {
 							const accounts = await resolveOAuthDiscoveryAccounts(this.authStorage, "antigravity-cli", apiKey);
 							return (
 								accounts?.map(account => ({
+									// `accessAll` returns the policy-encoded key (`api-key-format "structured"`).
 									apiKey: account.apiKey,
 									accountKey: oauthAccountKey(account),
+									cacheKey: antigravityCliAccountScope(account),
 								})) ?? null
 							);
 						},

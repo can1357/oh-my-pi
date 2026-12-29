@@ -561,11 +561,20 @@ export function kiroModelManagerOptions(config: KiroModelManagerConfig = {}): Mo
 
 export interface AntigravityCliDiscoveryAccount {
 	apiKey: string;
+	/** `oauthAccountKey` tag used in `accountAccess`. */
 	accountKey?: string;
+	/** Email-first stable account scope from `antigravityCliAccountScope` used for cache membership. */
+	cacheKey?: string;
 }
 
 export interface AntigravityCliModelManagerConfig {
 	apiKey?: string;
+	/**
+	 * Stable keys of the account set this manager's cached union belongs to.
+	 * Keys `cacheProviderId` by the whole set, not the preflight key, so removing
+	 * or adding an account misses unions cached for a different account set.
+	 */
+	accountKeys?: readonly string[];
 	resolveAccounts?: () => Promise<readonly AntigravityCliDiscoveryAccount[] | null>;
 	/** Return the advertised ACP `model` option values, or `undefined` when no roster was reported. */
 	listModels?: (apiKey: string, signal?: AbortSignal) => Promise<readonly string[] | undefined>;
@@ -578,12 +587,13 @@ export interface AntigravityCliModelManagerConfig {
  * part of the model name (`gpt-oss-120b-medium`) stay intact. Non-catalog entries
  * such as `gemini-4-carbon-disabled` and orchestrators are ignored. When a model
  * is advertised only through effort-suffixed ids, its thinking ladder is narrowed
- * to those advertised efforts.
+ * to those advertised efforts, and the model is omitted when none of its effort
+ * levels was advertised (chat resolves efforts with the same suffix collapse).
  */
 export function mapAntigravityCliRoster(advertised: readonly string[]): ModelSpec<"antigravity-acp">[] {
 	const bundled = getBundledModels("antigravity-cli").filter(
-		model => model.api === "antigravity-acp",
-	) as Model<"antigravity-acp">[];
+		(model): model is Model<"antigravity-acp"> => model.api === "antigravity-acp",
+	);
 	const bundledChat = bundled.filter(model => modelKind(model) === "chat");
 	const bundledNonChat = bundled.filter(model => modelKind(model) !== "chat");
 	const byId = new Map<string, Model<"antigravity-acp">>(bundledChat.map(model => [model.id, model]));
@@ -612,18 +622,18 @@ export function mapAntigravityCliRoster(advertised: readonly string[]): ModelSpe
 		const efforts = advertisedEfforts.get(model.id);
 		if (!isBare && !efforts) continue;
 		const spec = toModelSpec(model);
-		if (!isBare && efforts && spec.thinking) {
+		if (!isBare) {
+			if (!efforts || !spec.thinking) continue;
 			const narrowed = spec.thinking.efforts.filter(effort => efforts.has(effort));
-			if (narrowed.length > 0) {
-				spec.thinking = {
-					...spec.thinking,
-					efforts: narrowed,
-					defaultLevel:
-						spec.thinking.defaultLevel && narrowed.includes(spec.thinking.defaultLevel)
-							? spec.thinking.defaultLevel
-							: narrowed[0],
-				};
-			}
+			if (narrowed.length === 0) continue;
+			spec.thinking = {
+				...spec.thinking,
+				efforts: narrowed,
+				defaultLevel:
+					spec.thinking.defaultLevel && narrowed.includes(spec.thinking.defaultLevel)
+						? spec.thinking.defaultLevel
+						: narrowed[0],
+			};
 		}
 		specs.push(spec);
 	}
@@ -635,48 +645,67 @@ export function mapAntigravityCliRoster(advertised: readonly string[]): ModelSpe
 }
 
 /**
- * Union per-account Antigravity CLI catalogs, preserving `accountAccess` tags
- * and combining effort ladders when accounts expose different effort variants
- * of the same model.
+ * Union confirmed per-account catalogs while keeping every advertised effort
+ * ladder servable by the accounts tagged on it. Effort availability is per
+ * account, but credential selection and session affinity route per model id and
+ * tag set: merging ladders over `{A, B}` would let B's `high` be requested on A,
+ * which only offers `medium`. Only the intersection of effort ladders is
+ * advertised across every account listing a model; when that intersection is
+ * empty, only the accounts that serve the first account's whole ladder stay
+ * tagged on that row.
  */
 function unionAntigravityCliCatalogs(
 	catalogs: readonly (readonly ModelSpec<"antigravity-acp">[])[],
 ): ModelSpec<"antigravity-acp">[] {
 	const merged = unionAccountCatalogs(catalogs);
 	if (catalogs.length <= 1) return merged;
-	const bundledById = new Map(getBundledModels("antigravity-cli").map(model => [model.id, model]));
-	const effortsById = new Map<string, Set<Effort>>();
-	for (const catalog of catalogs) {
-		for (const model of catalog) {
-			if (!model.thinking?.efforts.length) continue;
-			let efforts = effortsById.get(model.id);
-			if (!efforts) {
-				efforts = new Set();
-				effortsById.set(model.id, efforts);
-			}
-			for (const effort of model.thinking.efforts) efforts.add(effort);
-		}
-	}
 	return merged.map(model => {
-		const efforts = effortsById.get(model.id);
-		if (!model.thinking || !efforts || efforts.size === model.thinking.efforts.length) return model;
-		const bundled = bundledById.get(model.id)?.thinking;
-		const ordered = bundled
-			? [
-					...bundled.efforts.filter(effort => efforts.has(effort)),
-					...[...efforts].filter(effort => !bundled.efforts.includes(effort)),
-				]
-			: [...efforts];
-		const defaultLevel =
-			bundled?.defaultLevel && ordered.includes(bundled.defaultLevel) ? bundled.defaultLevel : ordered[0];
-		return { ...model, thinking: { ...model.thinking, efforts: ordered, defaultLevel } };
+		const thinking = model.thinking;
+		if (modelKind(model) !== "chat" || !thinking?.efforts.length) return model;
+		const entries: { thinking: NonNullable<Model["thinking"]>; accountAccess: Model["accountAccess"] }[] = [];
+		for (const catalog of catalogs) {
+			const entry = catalog.find(candidate => candidate.id === model.id);
+			if (entry?.thinking?.efforts.length) {
+				entries.push({ thinking: entry.thinking, accountAccess: entry.accountAccess });
+			}
+		}
+		if (entries.length <= 1) return model;
+		const common = thinking.efforts.filter(effort => entries.every(entry => entry.thinking.efforts.includes(effort)));
+		if (common.length > 0) {
+			const defaultLevel =
+				thinking.defaultLevel && common.includes(thinking.defaultLevel) ? thinking.defaultLevel : common[0];
+			return { ...model, thinking: { ...thinking, efforts: common, defaultLevel } };
+		}
+		const first = entries[0];
+		const accountAccess: Record<string, NonNullable<Model["accountAccess"]>[string]> = {};
+		for (const entry of entries) {
+			if (entry.accountAccess && first.thinking.efforts.every(effort => entry.thinking.efforts.includes(effort))) {
+				Object.assign(accountAccess, entry.accountAccess);
+			}
+		}
+		return {
+			...model,
+			thinking: { ...first.thinking },
+			...(model.accountAccess ? { accountAccess } : {}),
+		};
 	});
 }
 
+/**
+ * Antigravity CLI discovery manager. When every account reports a roster, the
+ * authoritative union of confirmed rosters is cached under the account-set
+ * scope. Mixed results (some accounts omit the `model` option) are defined as:
+ * confirmed rosters keep their own narrowed ladders and `accountAccess` tags,
+ * while each unknown-roster account contributes the bundled chat fallback rows
+ * tagged only to that unknown-roster account; rows never go to accounts whose
+ * confirmed roster lacks them. When no account reports a roster, returns `null`
+ * so the prior cache or untagged bundled fallback is kept (never cached as
+ * authoritative).
+ */
 export function antigravityCliModelManagerOptions(
 	config: AntigravityCliModelManagerConfig = {},
 ): ModelManagerOptions<"antigravity-acp"> {
-	const { apiKey, resolveAccounts, listModels } = config;
+	const { apiKey, accountKeys, resolveAccounts, listModels } = config;
 	const discover = async (key: string, signal?: AbortSignal) => {
 		if (!listModels) return null;
 		const advertised = await listModels(key, signal);
@@ -684,31 +713,71 @@ export function antigravityCliModelManagerOptions(
 	};
 	return {
 		providerId: "antigravity-cli",
-		cacheProviderId: resolveModelCacheProviderId("antigravity-cli", { apiKey }),
+		cacheProviderId: resolveModelCacheProviderId(
+			"antigravity-cli",
+			accountKeys && accountKeys.length > 0 ? { accountKeys } : { apiKey },
+		),
 		dynamicModelsAuthoritative: true,
 		...(resolveAccounts && listModels
 			? {
 					fetchDynamicModels: async signal => {
 						if (signal?.aborted) return null;
-						const accounts = await resolveAccounts();
-						if (!accounts || accounts.length === 0 || signal?.aborted) return null;
+						const resolved = await resolveAccounts();
+						if (!resolved || resolved.length === 0 || signal?.aborted) return null;
+						// Keep the unioned rows within the account set named by cacheProviderId.
+						const scopedKeys = accountKeys && accountKeys.length > 0 ? new Set(accountKeys) : undefined;
+						const accounts = scopedKeys
+							? resolved.filter(account => account.cacheKey !== undefined && scopedKeys.has(account.cacheKey))
+							: resolved;
+						if (accounts.length === 0) return null;
 						const rosters = await Promise.all(accounts.map(account => discover(account.apiKey, signal)));
+						if (signal?.aborted) return null;
 						const tagAccess = accounts.every(account => account.accountKey !== undefined);
-						const catalogs: ModelSpec<"antigravity-acp">[][] = [];
-						for (const [i, models] of rosters.entries()) {
-							if (!models) return null;
+						const taggedCatalogs: (ModelSpec<"antigravity-acp">[] | null)[] = [];
+						for (let i = 0; i < accounts.length; i++) {
+							const models = rosters[i];
 							const accountKey = accounts[i].accountKey;
-							catalogs.push(
+							if (models === null || !tagAccess || accountKey === undefined) {
+								taggedCatalogs.push(models);
+							} else {
+								taggedCatalogs.push(
+									models.map(model =>
+										modelKind(model) === "chat" ? { ...model, accountAccess: { [accountKey]: {} } } : model,
+									),
+								);
+							}
+						}
+						const confirmed: ModelSpec<"antigravity-acp">[][] = [];
+						for (const models of taggedCatalogs) {
+							if (models !== null) confirmed.push(models);
+						}
+						if (confirmed.length === 0) return null;
+						if (confirmed.length === taggedCatalogs.length) {
+							return unionAntigravityCliCatalogs(confirmed);
+						}
+
+						const confirmedUnion = unionAntigravityCliCatalogs(confirmed);
+						const confirmedIds = new Set(confirmedUnion.map(model => model.id));
+						const fallbackChat = getBundledModels("antigravity-cli")
+							.filter(
+								(model): model is Model<"antigravity-acp"> =>
+									model.api === "antigravity-acp" && modelKind(model) === "chat",
+							)
+							.map(model => toModelSpec(model));
+						const fallbackCatalogs: ModelSpec<"antigravity-acp">[][] = [];
+						for (let i = 0; i < taggedCatalogs.length; i++) {
+							if (taggedCatalogs[i] !== null) continue;
+							const accountKey = accounts[i].accountKey;
+							fallbackCatalogs.push(
 								tagAccess && accountKey !== undefined
-									? models.map(model =>
-											modelKind(model) === "chat"
-												? { ...model, accountAccess: { [accountKey]: {} } }
-												: model,
-										)
-									: models,
+									? fallbackChat.map(model => ({ ...model, accountAccess: { [accountKey]: {} } }))
+									: fallbackChat,
 							);
 						}
-						return unionAntigravityCliCatalogs(catalogs);
+						const fallbackRows = unionAccountCatalogs(fallbackCatalogs).filter(
+							model => modelKind(model) === "chat" && !confirmedIds.has(model.id),
+						);
+						return [...confirmedUnion, ...fallbackRows];
 					},
 				}
 			: apiKey && listModels

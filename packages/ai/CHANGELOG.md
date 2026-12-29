@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Antigravity CLI now rejects unoffered models before sending them to `session/set_config_option` and shares account model roster discovery over ACP ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
+- Antigravity CLI now rejects unoffered models and efforts before sending them to `session/set_config_option` (rotating to an account that offers them) and resolves advertised effort aliases such as `-extra-high` ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.16] - 2026-12-29
 

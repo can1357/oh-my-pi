@@ -4,6 +4,7 @@
  * prompt before releasing its MCP response; the actual late result is sent
  * only in a subsequent prompt. Failed drains kill the process and reseed.
  */
+import { collapseVariantId } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { $which, isRecord, logger, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type {
 	ContentBlock,
@@ -1277,22 +1278,24 @@ function thoughtLevel(options: SessionConfigOption[] | null | undefined): string
  * agy's `model` value for an omp model. Depending on sign-in, agy advertises
  * either bare ids with a separate `thought_level` or only effort-suffixed ids
  * such as `gemini-4-hydrogen-high` (#19638). The bare id is kept when agy offers
- * it; otherwise the requested effort's suffix, then the model's default level's,
- * and when no effort or the model's default level was requested, the first
- * offered effort from the model's ladder. When agy returned a roster that
- * offers none of those values, fail
- * before sending `session/set_config_option`; only an unknown roster falls back
+ * it; otherwise match the requested effort (or the model's default level, then
+ * its ladder, when no effort was requested) against the actual advertised
+ * options using the same suffix collapse discovery uses, so aliases such as
+ * `-extra-high` resolve to their advertised value. When a returned roster offers
+ * none of those levels, fail before sending `session/set_config_option` so
+ * account rotation can try another account; only an unknown roster falls back
  * to the bare id.
  */
 function agyModelValue(model: Model, effort: string | undefined, advertised: string[] | undefined): string {
 	if (!advertised || advertised.includes(model.id)) return model.id;
-	const candidates = [
-		effort,
-		model.thinking?.defaultLevel,
-		...(effort === undefined || effort === model.thinking?.defaultLevel ? (model.thinking?.efforts ?? []) : []),
-	];
-	for (const level of candidates) {
-		if (level && advertised.includes(`${model.id}-${level}`)) return `${model.id}-${level}`;
+	const levels = effort !== undefined ? [effort] : [model.thinking?.defaultLevel, ...(model.thinking?.efforts ?? [])];
+	for (const level of levels) {
+		if (!level) continue;
+		const match = advertised.find(value => {
+			const collapsed = collapseVariantId("antigravity-cli", value);
+			return collapsed.logicalId === model.id && collapsed.effort === level;
+		});
+		if (match !== undefined) return match;
 	}
 	throw new Error(`Unknown model ID: ${model.id}`);
 }

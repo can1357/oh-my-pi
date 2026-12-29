@@ -255,24 +255,19 @@ export async function getOAuthApiKey(
 	const apiKey = getApiKey
 		? getApiKey(creds)
 		: policy?.apiKeyFormat === "structured"
-			? formatStructuredOAuthApiKey(creds)
+			? JSON.stringify({
+					apiEndpoint: creds.apiEndpoint,
+					token: creds.access,
+					enterpriseUrl: creds.enterpriseUrl,
+					projectId: creds.projectId,
+					refreshToken: creds.refresh,
+					expiresAt: creds.expires,
+					email: creds.email,
+					accountId: creds.accountId,
+					tokenBasedBilling: creds.tokenBasedBilling,
+				})
 			: creds.access;
 	return { newCredentials: creds, apiKey };
-}
-
-/** Encode an OAuth credential for providers declaring `api-key-format "structured"`. */
-export function formatStructuredOAuthApiKey(creds: OAuthCredentials): string {
-	return JSON.stringify({
-		apiEndpoint: creds.apiEndpoint,
-		token: creds.access,
-		enterpriseUrl: creds.enterpriseUrl,
-		projectId: creds.projectId,
-		refreshToken: creds.refresh,
-		expiresAt: creds.expires,
-		email: creds.email,
-		accountId: creds.accountId,
-		tokenBasedBilling: creds.tokenBasedBilling,
-	});
 }
 
 /**

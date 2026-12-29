@@ -153,32 +153,45 @@ export async function listAntigravityCliModels(apiKey: string, signal?: AbortSig
 	await writeAgentDefinition(geminiDir, AGY_BRIDGE_AGENT, agentDefinition);
 	signal?.throwIfAborted();
 	const workDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-agy-models-"));
-	const agy = spawnAgyAcp({
-		binary,
-		agent: AGY_BRIDGE_AGENT,
-		geminiDir,
-		cwd: workDir,
-		onUpdate: () => undefined,
-	});
-	const abort = () => agy.close();
-	signal?.addEventListener("abort", abort, { once: true });
+	let agy: AgyAcpProcess | undefined;
 	let conversationId: string | undefined;
+	const { promise: abortPromise, reject: abortReject } = Promise.withResolvers<never>();
+	abortPromise.catch(() => undefined);
+	const abort = () => {
+		agy?.close();
+		abortReject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+	};
 	try {
-		await agy.connection.initialize({
-			protocolVersion: 1,
-			clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-			clientInfo: { name: AGY_BRIDGE_AGENT, title: "Host model discovery", version: "1" },
+		signal?.throwIfAborted();
+		agy = spawnAgyAcp({
+			binary,
+			agent: AGY_BRIDGE_AGENT,
+			geminiDir,
+			cwd: workDir,
+			onUpdate: () => undefined,
 		});
-		const session = await agy.connection.newSession({ cwd: workDir, mcpServers: [] });
+		signal?.addEventListener("abort", abort, { once: true });
+		signal?.throwIfAborted();
+		await Promise.race([
+			agy.connection.initialize({
+				protocolVersion: 1,
+				clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+				clientInfo: { name: AGY_BRIDGE_AGENT, title: "Host model discovery", version: "1" },
+			}),
+			abortPromise,
+		]);
+		signal?.throwIfAborted();
+		const session = await Promise.race([agy.connection.newSession({ cwd: workDir, mcpServers: [] }), abortPromise]);
 		conversationId = session.sessionId;
+		signal?.throwIfAborted();
 		return modelValues(session.configOptions);
 	} catch (error) {
 		signal?.throwIfAborted();
 		throw mapAgyError(error);
 	} finally {
 		signal?.removeEventListener("abort", abort);
-		agy.close();
-		await agy.exited.catch(() => undefined);
+		agy?.close();
+		if (agy) await agy.exited.catch(() => undefined);
 		await Promise.all([
 			fs.rm(workDir, { recursive: true, force: true }),
 			conversationId

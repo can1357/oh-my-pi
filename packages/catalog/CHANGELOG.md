@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Antigravity CLI model discovery now uses each signed-in account's ACP roster as authoritative, maps advertised effort variants back to bundled models, and scopes its cache per account ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
+- Antigravity CLI model discovery now uses each signed-in account's ACP roster as authoritative, maps advertised effort variants back to bundled models, advertises only ladders every tagged account can serve, and scopes its cache to the signed-in account set ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
 - Codex consumers can use `Usage.cacheReadMissing` to distinguish a missing cache-read count from a cache miss ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
 - Custom chat endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` now appear in chat model listings ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
 - Claude on Stencil no longer rejects and resends turns after changes to tools, the system prompt, or earlier messages. It preserves the prompt cache when you change the thinking level or toggle tools mid-conversation, and can display thinking titles or progress updates between tool calls.
