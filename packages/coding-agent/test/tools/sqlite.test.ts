@@ -495,6 +495,22 @@ describe("SQLite tool support", () => {
 		);
 	});
 
+	it("shows each value of a query whose columns share a name, paged or not", async () => {
+		const cells = async (sql: string, page = "") => {
+			const table = await read(`${sqlitePath}?q=${encodeURIComponent(sql)}${page}`);
+			return table
+				.split("\n")[2]!
+				.split("|")
+				.map(cell => cell.trim())
+				.filter(Boolean);
+		};
+		const join = "SELECT a.id, b.id, b.name FROM users a JOIN users b ON b.id = a.id + 1 ORDER BY a.id";
+		expect(await cells(join)).toEqual(["1", "2", "Bob"]);
+		expect(await cells(join, "&limit=1&offset=1")).toEqual(["2", "3", "Carol"]);
+		// SQLite compares column names without case, so it renames this repeat too.
+		expect(await cells("SELECT 1 AS id, 2 AS ID", "&limit=1")).toEqual(["1", "2"]);
+	});
+
 	it("keeps rendered tables within the width budget, falling back to vertical row blocks for many columns (#3107)", () => {
 		const wide = renderTable(["id", "payload"], [{ id: 1, payload: "x".repeat(320) }], pageOpts("wide_rows", 1));
 		for (const line of wide.split("\n")) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(120);

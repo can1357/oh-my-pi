@@ -530,14 +530,15 @@ export function executeReadQuery(
 	if (statement.paramsCount > 0) {
 		throw new ToolError("SQLite raw queries do not support bound parameters");
 	}
-	const columns = [...statement.columnNames];
+	let columns = [...statement.columnNames];
 	// A query that nests as a subquery pages inside SQLite, so skipped rows are
 	// never built; the newline closes a trailing `--` comment. Statements that
-	// cannot nest (PRAGMA, EXPLAIN) fail to prepare, and repeated column names
-	// would come back renamed (`x`, `x:1`); both skip rows while iterating.
+	// cannot nest (PRAGMA, EXPLAIN) fail to prepare and skip rows while iterating.
+	// Row objects keep one value per column name, so a query that repeats a name
+	// also runs nested: SQLite names the repeats apart there (`id`, `id:1`).
 	const limit = page?.limit ?? MAX_RAW_QUERY_ROWS;
 	let rows: SqliteRow[] | undefined;
-	if (page && new Set(columns).size === columns.length) {
+	if (page || new Set(columns).size < columns.length) {
 		let paged: Statement<SqliteRow, [number, number]> | undefined;
 		try {
 			paged = prepareRowQuery<[number, number]>(
@@ -545,7 +546,10 @@ export function executeReadQuery(
 				`SELECT * FROM (\n${sql.replace(/[\s;]+$/, "")}\n) LIMIT ? OFFSET ?`,
 			);
 		} catch {}
-		rows = paged?.all(limit + 1, page.offset);
+		if (paged) {
+			columns = [...paged.columnNames];
+			rows = paged.all(limit + 1, page?.offset ?? 0);
+		}
 	}
 	if (!rows) {
 		rows = [];
