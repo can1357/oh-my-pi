@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The embedded direnv builtin now reads a watch list from direnv releases before 2.32.3, which name the fields `Path`, `Modtime` and `Exists`. An `.envrc` whose `watch_file` ran one of those releases re-executed on every command instead of being reused ([#24972](https://github.com/can1357/oh-my-pi/pull/24972) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
