@@ -4,14 +4,14 @@ const words = (list: string): string[] => list.split(" ");
 const TERN_MODEL_GZ_EXTENSIONS = new Set(words("obj ply wrl vrml x3dv stl gltf glb fbx usd usda usdc 3ds"));
 
 /**
- * File extensions Tern's media viewer shows, mirrored from Tern's `crates/editor/src/kind.rs`
+ * File extensions Tern's media viewer shows, mirrored from Tern's `lib/editor/src/kind.rs`
  * (IMAGE, SVG, MODEL, MODEL_GZ, PLATFORM). A read of such a disk file names it to a native
  * TSP host as a `media` node by path (`ReadToolDetails.mediaPath`); what the model receives is
  * unaffected. Sidecars (`.mtl`, textures) are absent: the model viewer loads them itself,
  * relative to the model's path.
  */
+const TERN_RASTER_EXTENSIONS = new Set(words("png apng jpg jpeg jpe jfif gif webp"));
 const TERN_MEDIA_EXTENSIONS = new Set([
-	...words("png apng jpg jpeg jpe jfif gif webp"), // raster images
 	"svg",
 	...TERN_MODEL_GZ_EXTENSIONS,
 	...words("wrz x3dvz usdz"), // 3D models
@@ -25,10 +25,12 @@ function extensionOf(name: string): string | undefined {
 }
 
 /** Whether Tern's media viewer shows the file at `filePath`, judged by its extension as Tern does. */
-export function ternShowsMedia(filePath: string): boolean {
+export function ternShowsMedia(filePath: string, options?: { excludeRaster?: boolean }): boolean {
 	const name = filePath.slice(Math.max(filePath.lastIndexOf("/"), filePath.lastIndexOf("\\")) + 1).toLowerCase();
 	const ext = extensionOf(name);
-	if (ext !== "gz") return ext !== undefined && TERN_MEDIA_EXTENSIONS.has(ext);
+	if (ext === undefined) return false;
+	if (ext !== "gz")
+		return TERN_MEDIA_EXTENSIONS.has(ext) || (!options?.excludeRaster && TERN_RASTER_EXTENSIONS.has(ext));
 	const inner = extensionOf(name.slice(0, name.lastIndexOf(".")));
 	return inner !== undefined && TERN_MODEL_GZ_EXTENSIONS.has(inner);
 }

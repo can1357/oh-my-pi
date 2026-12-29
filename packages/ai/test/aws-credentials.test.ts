@@ -175,9 +175,29 @@ describe("resolveAwsCredentials", () => {
 		await expect(resolveAwsCredentials(await installProcess(script))).rejects.toThrow(message);
 	});
 
-	test("aborts a long-running helper when the caller's signal fires", async () => {
-		const args = await installProcess("setTimeout(() => {}, 60_000);");
-		await expect(resolveAwsCredentials({ ...args, signal: AbortSignal.timeout(50) })).rejects.toBeDefined();
+	test("stops waiting for a running helper when the caller's signal fires", async () => {
+		const pidFile = path.join(tmp, "helper.pid");
+		const args =
+			await installProcess(`require("node:fs").writeFileSync(${JSON.stringify(pidFile)}, process.pid + "\\n");
+			setTimeout(() => {}, 60_000);`);
+		const caller = new AbortController();
+		const reason = new Error("caller gave up");
+		const outcome = resolveAwsCredentials({ ...args, signal: caller.signal }).catch((error: unknown) => error);
+		let pid = "";
+		while (!pid.endsWith("\n")) {
+			await Bun.sleep(5);
+			pid = await fs.readFile(pidFile, "utf8").catch(() => "");
+		}
+		try {
+			caller.abort(reason);
+			expect(await outcome).toBe(reason);
+		} finally {
+			// The shared resolution outlives its caller by design. Join it, then end its helper, so neither
+			// the process nor the single-flight entry reaches the next test.
+			const shared = resolveAwsCredentials(args).catch(() => undefined);
+			process.kill(Number(pid));
+			await shared;
+		}
 	});
 
 	test.each([true, false])("requires expiration on authenticated ECS credentials (expires=%s)", async expires => {

@@ -215,13 +215,14 @@ function keepBackground(text: string, cut: string, ellipsis: string): string {
  * Give it a prefix known to overflow, growing the probe geometrically for
  * escape-heavy rows and long clusters. A fitting row must still come back whole.
  */
-function truncationInput(text: string, cells: number): string {
+function truncationInput(text: string, cells: number, prepare?: (prefix: string) => string): string {
 	for (let limit = (cells + 2) * 4; limit < text.length; limit *= 2) {
 		let prefix = text.slice(0, limit);
+		if (prepare) prefix = prepare(prefix);
 		if (NARROW_TEXT.test(prefix)) return prefix;
 
 		// Leave tab straddles and DCS passthrough (doubled ESCs) to the native parser.
-		if (prefix.includes("\t") || prefix.includes("\x1bP")) return text;
+		if (prefix.includes("\t") || prefix.includes("\x1bP")) break;
 		let start = 0;
 		for (let i = prefix.indexOf("\x1b"); i !== -1; i = prefix.indexOf("\x1b", start)) {
 			const length = escapeLength(prefix, i);
@@ -246,7 +247,20 @@ function truncationInput(text: string, cells: number): string {
 		}
 		if (nativeVisibleWidth(prefix, TAB_WIDTH) > cells) return prefix;
 	}
-	return text;
+	return prepare ? prepare(text) : text;
+}
+
+function escapeControls(text: string): string {
+	return text.replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+}
+
+/** A one-line preview, escaping newlines and tabs before measuring, without scanning the discarded tail. */
+export function truncateEscaped(text: string, width: number): string {
+	const cells = Math.max(0, Math.trunc(width));
+	const input = truncationInput(text, cells, escapeControls);
+	if (!NARROW_TEXT.test(input)) return truncate(input, cells);
+	if (input.length <= cells) return input;
+	return cells > 0 ? `${input.slice(0, cells - 1)}…` : "";
 }
 
 /**

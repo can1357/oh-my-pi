@@ -11,6 +11,7 @@ import {
 	writeInstalledPluginsRegistry,
 } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import { loadSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
+import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { printRows } from "@oh-my-pi/pi-coding-agent/ui/print-rows";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import * as piUtils from "@oh-my-pi/pi-utils";
@@ -21,14 +22,19 @@ import { tuiSlash } from "../helpers/codingagen-29";
 // (`--no-extensions` in an earlier in-process `runRootCommand` leaves it at explicit-only).
 const ROOTS: EffectiveExtensionRoots = { explicit: [], mode: "merge", configured: [], configuredLevel: "user" };
 
-const harness = (cwd: string, refreshSkillState: () => Promise<void>, extra: object = {}) => {
+const harness = (cwd: string, refreshSkillsAndCommands: () => Promise<void>, extra: object = {}) => {
 	const sessionManager = { getCwd: () => cwd };
 	const settings = Settings.isolated({});
 	return tuiSlash({
-		session: { effectiveExtensionRoots: ROOTS, sessionManager, settings },
+		session: {
+			effectiveExtensionRoots: ROOTS,
+			sessionManager,
+			settings,
+			refreshSkillsAndCommands,
+			reloadSources: AgentSession.prototype.reloadSources,
+		},
 		sessionManager,
 		settings,
-		refreshSkillState,
 		refreshSlashCommandState: async () => {},
 		...extra,
 	});

@@ -394,10 +394,35 @@ describe("resolved compat detection", () => {
 			},
 		],
 		[respSpec(), { promptCacheSessionHeader: undefined }],
-		[chatSpec({ provider: "firepass" }), { wireModelIdMode: "firepass" }],
-		[chatSpec(hosts.fireworks), { wireModelIdMode: "fireworks", dropThinkingWhenReasoningEffort: true }],
+		[
+			chatSpec({ provider: "firepass", id: "kimi-k3-fast", reasoning: true }),
+			{
+				wireModelIdMode: "firepass",
+				supportsPromptCacheKey: true,
+				replayReasoningContent: true,
+				requiresAssistantContentForToolCalls: false,
+				requiresReasoningContentForToolCalls: false,
+			},
+		],
+		[
+			chatSpec(hosts.fireworks),
+			{
+				wireModelIdMode: "fireworks",
+				dropThinkingWhenReasoningEffort: true,
+				supportsPromptCacheKey: true,
+				replayReasoningContent: true,
+			},
+		],
 		// Fireworks "Fast" variants route through the router namespace (like Fire Pass).
-		[chatSpec({ ...hosts.fireworks, id: "kimi-k2.6-fast" }), { wireModelIdMode: "firepass" }],
+		[
+			chatSpec({ ...hosts.fireworks, id: "kimi-k2.6-fast", reasoning: true }),
+			{
+				wireModelIdMode: "firepass",
+				requiresAssistantContentForToolCalls: false,
+				requiresReasoningContentForToolCalls: false,
+				replayReasoningContent: true,
+			},
+		],
 		[chatSpec(hosts.openrouter), { wireModelIdMode: "openrouter", ...thinkingHealer }],
 		// DeepSeek V4.1 Flash is image-text-to-text although its id carries no `vision` token.
 		[visionOn("vllm", "deepseek-v4.1-flash"), { stripImageInput: false }],

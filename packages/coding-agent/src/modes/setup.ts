@@ -91,6 +91,7 @@ export function createSetupHost(ctx: InteractiveModeContext): SetupHost {
 		get composerShape() {
 			return cfgComposerShape.get(ctx.settings);
 		},
+		composerPreviewStatus: ctx.statusLine,
 		get symbolPreset() {
 			return cfgSymbolPreset.get(ctx.settings) as GlyphPreset;
 		},
