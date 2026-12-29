@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- When Spotlight or `shake` fails during automatic compaction, omp now shortens long tool output before it removes images.
+- When Spotlight or `shake` fails during automatic compaction, omp now shortens long tool output before it removes images. ([#24869](https://github.com/can1357/oh-my-pi/pull/24869) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.16] - 2026-12-29
 
