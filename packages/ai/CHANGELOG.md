@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Provider retries no longer treat a non-400 client error as Aliyun's flaky multimodal gateway error because its message matches that error's text ([#24977](https://github.com/can1357/oh-my-pi/pull/24977) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
