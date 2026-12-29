@@ -155,11 +155,14 @@ describe("subagent runtime model resolution", () => {
 							activeModel = model("custom", "coding-router");
 							activeLevel = ThinkingLevel.Max;
 						}
-						await recovery.onAssistantSettledSuccessfully({
-							role: "assistant",
-							content: [{ type: "text", text: "literal model produced this answer" }],
-							stopReason: "stop",
-						} as AssistantMessage);
+						await recovery.onAssistantSettledSuccessfully(
+							{
+								role: "assistant",
+								content: [{ type: "text", text: "literal model produced this answer" }],
+								stopReason: "stop",
+							} as AssistantMessage,
+							recovery.noteReplyEnded(),
+						);
 						// A newly armed model must not steal the settled answer's identity.
 						activeModel = model("custom", "unserved-candidate");
 					});

@@ -723,7 +723,7 @@ import {
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type ReplyEnd, type TextOutputSink, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -6472,6 +6472,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (event.type !== "message_end") throw error;
 			logger.error("Agent event bookkeeping failed", { event: event.type, role: event.message.role, error });
 		}
+		// The reply's end, taken in emission order before anything below awaits: its settle runs only after its
+		// notifications and its write, and a retry attempt that begins meanwhile must not change it
+		// (TurnRecovery.onAssistantSettledSuccessfully). Order 0 reads as older than every attempt.
+		const replyEnd: ReplyEnd =
+			event.type === "message_end" && event.message.role === "assistant"
+				? this.#recovery.noteReplyEnded()
+				: { order: 0 };
 		// Turn-boundary maintenance awaits this commit before draining steering;
 		// extension notifications must not own or delay the persistence work.
 		const messageEndPersistence =
@@ -6581,7 +6588,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = assistantMsg.timestamp;
 					this.#skippedPostTurnSpeculationCompletion = speculativeHandoff;
 				}
-				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
+				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg, replyEnd);
 				// Broker deployments: report this request's burn so the broker can
 				// attribute token usage per install. No-op with a local auth store.
 				this.#modelRegistry.authStorage.usage.observe({
