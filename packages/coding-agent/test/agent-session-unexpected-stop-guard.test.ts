@@ -379,6 +379,34 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(assistantText(session)).not.toContain("unreachable third turn");
 	});
 
+	it.each<[string, MockResponse[], number, number, number]>([
+		[
+			"judges an announcement that follows tool work after a nudge",
+			[textStop(PREMATURE), recordCall("a", "a"), textStop(PREMATURE), textStop("Tests pass.")],
+			2,
+			2,
+			4,
+		],
+		[
+			"stops nudging at the retry cap across tool work",
+			[
+				...["a", "b", "c"].flatMap(id => [textStop(PREMATURE), recordCall(id, id)]),
+				textStop(PREMATURE),
+				textStop("unreachable"),
+			],
+			4,
+			3,
+			7,
+		],
+	])("%s", async (_case, responses, judgeCalls, reminders, modelCalls) => {
+		const judgePrompts = stubJudgeVerdict("YES");
+		const { session, mock } = await run(responses, "smart");
+
+		expect(judgePrompts).toHaveLength(judgeCalls);
+		expect(reminderCount(session)).toBe(reminders);
+		expect(mock.calls).toHaveLength(modelCalls);
+	});
+
 	/** Classifier held until `release`; mirrors the real one by yielding no verdict once its signal aborts. */
 	function slowJudge() {
 		const verdict = Promise.withResolvers<boolean | undefined>();

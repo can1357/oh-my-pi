@@ -7,6 +7,9 @@
 - Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 - Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
+### Fixed
+
+- Smart unexpected-stop detection judges an announcement-only reply again after tool work, instead of ending the turn on it.
 
 ## [19.8.16] - 2026-12-29
 

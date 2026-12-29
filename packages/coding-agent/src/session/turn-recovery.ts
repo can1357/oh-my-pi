@@ -565,6 +565,8 @@ export class TurnRecovery {
 	#usageLimitResetAt = new Map<string, number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
+	/** The latest unexpected stop nudge. A tool result after it marks new work. The next text-only stop is then judged again. */
+	#unexpectedStopNudge: AgentMessage | undefined;
 	#preciseCorrectionCount = 0;
 	#lastPrecisePrediction: string | undefined;
 	#yieldAskCount = 0;
@@ -1585,10 +1587,18 @@ export class TurnRecovery {
 			}
 			// This turn answers a stop nudge, which demands the next tool call or
 			// the final answer. Visible text without a tool call is that final
-			// answer; judging it again only chains no-op "nothing more to add" turns.
+			// answer. Judging it again only chains no-op "nothing more to add"
+			// turns. A tool result after the nudge means the model went back to
+			// work. This stop is new. Judge it, and keep the count so the cap
+			// still ends a run that only announces.
 			if (this.#unexpectedStopRetryCount > 0) {
-				this.#unexpectedStopRetryCount = 0;
-				return false;
+				const latest = this.#host.agent.state.messages.findLast(
+					message => message === this.#unexpectedStopNudge || message.role === "toolResult",
+				);
+				if (latest === this.#unexpectedStopNudge) {
+					this.#unexpectedStopRetryCount = 0;
+					return false;
+				}
 			}
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), this.#unexpectedStopJudgeTimeoutMs);
@@ -1635,12 +1645,13 @@ export class TurnRecovery {
 			return false;
 		}
 
-		this.#host.agent.appendMessage({
+		this.#unexpectedStopNudge = {
 			role: "developer",
 			content: [{ type: "text", text: this.#unexpectedStopRetryReminder() }],
 			attribution: "agent",
 			timestamp: Date.now(),
-		});
+		};
+		this.#host.agent.appendMessage(this.#unexpectedStopNudge);
 		this.#host.scheduleAgentContinue({
 			source: "unexpected-stop-retry",
 			generation: this.#host.promptGeneration(),
