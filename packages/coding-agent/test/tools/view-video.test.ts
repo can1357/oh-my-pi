@@ -93,6 +93,7 @@ describeMedia("view_video", () => {
 	beforeAll(async () => {
 		dir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-view-video-"));
 		const file = (name: string) => path.join(dir, name);
+		// Written as Matroska first: straight to MP4, ffmpeg fills the gaps with copies.
 		await runFfmpeg([
 			"-y",
 			...lavfi("color=black:s=320x240:d=12:r=10,format=gray"),
@@ -102,9 +103,10 @@ describeMedia("view_video", () => {
 			"-c:v",
 			"libx264",
 			"-c:a",
-			"aac",
-			file("held.mp4"),
+			"pcm_s16le",
+			file("held.mkv"),
 		]);
+		await runFfmpeg(["-y", "-i", file("held.mkv"), "-c:v", "copy", "-c:a", "aac", file("held.mp4")]);
 		await runFfmpeg(["-y", ...lavfi("testsrc2=s=160x120:d=4:r=30"), ...h264, file("moving.mkv")]);
 		// Left half black, right half white; sound from 3 s to 6 s of 8 s.
 		await runFfmpeg([

@@ -280,7 +280,7 @@ function planSampling(
 		filters.push(`scale=${info.metadata.width}:${info.metadata.height}:flags=bilinear`);
 	}
 	if (crop) {
-		filters.push(`crop=${w}:${h}:${x}:${y}`);
+		filters.push(`crop=${w}:${h}:${x}:${y}:exact=1`);
 	}
 	if (size && (size.width !== w || size.height !== h)) {
 		filters.push(`scale=${size.width}:${size.height}:flags=lanczos`);
