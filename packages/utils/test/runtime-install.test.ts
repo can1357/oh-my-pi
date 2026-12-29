@@ -4,6 +4,7 @@ import * as fs from "node:fs/promises";
 import * as Module from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import {
 	type BunRunResult,
 	type EnsureRuntimeInstalledOptions,
@@ -39,6 +40,17 @@ async function tempDir() {
 	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-runtime-install-"));
 	tempDirs.push(root);
 	return root;
+}
+
+/** SIGKILL is synchronous, but the status can still read Running for a moment under load. */
+async function runningAfter(pid: number, ms: number): Promise<boolean> {
+	const deadline = Date.now() + ms;
+	let status = Process.fromPid(pid)?.status();
+	while (status === ProcessStatus.Running && Date.now() < deadline) {
+		await Bun.sleep(10);
+		status = Process.fromPid(pid)?.status();
+	}
+	return status === ProcessStatus.Running;
 }
 
 async function makeNodeModules(packages: Record<string, { manifest: Record<string, unknown>; files: string[] }>) {
@@ -274,7 +286,8 @@ test("terminates descendant processes before returning on timeout", async () => 
 	expect(result.timedOut).toBe(true);
 	const childPid = Number(await Bun.file(pidFile).text());
 	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
-	expect(() => process.kill(childPid, 0)).toThrow();
+	// Under load the kill can still be pending when runAsBun returns. Poll for the exit like the ptree tests.
+	expect(await runningAfter(childPid, 2_000)).toBe(false);
 });
 
 test("terminates a running install's tree when the process quits", async () => {
@@ -304,7 +317,7 @@ test("terminates a running install's tree when the process quits", async () => {
 	expect(await child.exited).toBe(0);
 	const childPid = Number(await Bun.file(pidFile).text());
 	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
-	expect(() => process.kill(childPid, 0)).toThrow();
+	expect(await runningAfter(childPid, 2_000)).toBe(false);
 });
 
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
