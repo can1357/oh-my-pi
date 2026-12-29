@@ -54,10 +54,7 @@ import { composerShape, composerShapeIds } from "../../styles/composer/shapes";
 import { listKeyId } from "../../../config/keybindings/matchers";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import type { ShapeTarget } from "@oh-my-pi/snapcompact";
-import type { StatusFacts } from "../../status/facts";
-import { createStatusLine, shapePlacement, type StatusChrome } from "../../status/status-line";
-import type { StatusLineSettings } from "../../../modes/view-model/status-line/types";
-import { ComposerShapePreview, PREVIEW_TITLE } from "../composer-shape-preview";
+import { ComposerShapePreview, type PreviewStatusSource, previewStatusChrome } from "../composer-shape-preview";
 import { SnapcompactSamples, SnapcompactShapePreview } from "../panels/snapcompact-shape-preview";
 
 /** The plugins page id. */
@@ -97,10 +94,7 @@ export interface SettingsContext {
 	/** Provider ids for the in-flight limits editor. */
 	readonly providers: readonly string[];
 	/** The live status line's settings and facts: the composer shape preview draws its own line from them. */
-	readonly composerPreviewStatus?: {
-		readonly settings: Accessor<StatusLineSettings>;
-		readonly facts: Accessor<StatusFacts>;
-	};
+	readonly composerPreviewStatus?: PreviewStatusSource;
 	/** The active model: what the snapcompact shape `auto` resolves to. */
 	readonly model?: ShapeTarget;
 	/** The terminal can display the snapcompact sample page. */
@@ -288,17 +282,7 @@ export function SettingsWindow(props: {
 		return open?.kind === "menu" && open.row === "composer.shape" ? open.option : "band";
 	};
 	const liveStatus = context.composerPreviewStatus;
-	/** The shape preview's status line: the live one placed for the previewed shape, an unnamed session titled as a stand-in. */
-	const shapeStatus: StatusChrome | undefined = liveStatus
-		? createStatusLine({
-				settings: liveStatus.settings,
-				facts: () => {
-					const facts = liveStatus.facts();
-					return facts.sessionName ? facts : { ...facts, sessionName: PREVIEW_TITLE };
-				},
-				placement: () => shapePlacement(composerShape(previewedShape()), false),
-			}).chrome
-		: undefined;
+	const shapeStatus = liveStatus && previewStatusChrome(liveStatus, previewedShape);
 	/** Sample pages of the snapcompact shape preview, rendered once each for this window. */
 	const snapcompactSamples = new SnapcompactSamples();
 	const pluginsPage = signal<SettingsPluginsPage | null>(null);

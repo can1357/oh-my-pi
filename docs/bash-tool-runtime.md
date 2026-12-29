@@ -90,7 +90,7 @@ A hoisted host `cd` target is resolved relative to session cwd and validated via
 - missing path -> `ToolError("Working directory does not exist: ...")`
 - non-directory -> `ToolError("Working directory is not a directory: ...")`
 
-The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` is set, which then becomes the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when they differ.
+The default timeout is 300 seconds. `timeout: 0` disables the deadline unless a positive `tools.maxTimeout` is set, which then becomes the deadline. Other values are clamped to `[1, 3600]` seconds and by a positive `tools.maxTimeout` ceiling; a clamp notice and both requested/resolved values are recorded when a supplied `timeout` differs from the resolved one.
 
 ## 4) Artifact allocation
 
@@ -174,8 +174,8 @@ The `mcp` namespace (`src/o2ctl/mcp.ts`) mounts MCP servers on the session's sha
 
 Session-level bang-command executions pass the session ID captured when execution starts, preserving result ownership across a branch or session transition.
 
-Tool calls use the initiating session’s persistent shell even when a command outlasts its foreground window. Variables, functions and shell options carry across calls. A session key isolates shell state; without one, reuse falls back to shell config/snapshot/env.
-Concurrent commands on one session run on separate shells. A busy session gives the next command a fork of its state before the running command. At completion, changes to variables, functions, aliases, options and traps carry back; if both calls set one name, the last finisher wins. Jobs stay in the shell that created them. A surviving fork job is still waitable and cancellable through its own `proc://` ID.
+Tool calls use the initiating session’s persistent shell even when a command outlasts its foreground window. Variables, functions and shell options carry across calls. The variables omp sets for each call (`CI`, `PAGER`, …) do not: a command may change them for its own rest (`export CI=no; npm test`), and the next call starts from omp's values again. A session key isolates shell state; without one, reuse falls back to shell config/snapshot/env.
+Concurrent commands on one session run on separate shells. A busy session gives the next command a fork of its state before the running command. `jobs` in the fork leaves out the session's background jobs until they end, then shows them with their exit status, marked `(from another session)`. Only the session's own shell can `wait` for one still running; in the fork, `wait` says that it runs in another session, and `kill` signals just the program it runs (a pipeline's last one). At completion, changes to variables, functions, aliases, options and traps carry back; if both calls set one name, the last finisher wins. Jobs stay in the shell that created them, so later calls' `wait`, `jobs` and `%N` miss a surviving fork job, and the result that left it running says so. It is still waitable and cancellable through its own `proc://` ID.
 
 `exit`, errexit (`set -e`), and a stray top-level `return`/`break` end the command, not the native session; `exit` and errexit mark the tool result with `[ended by exit/errexit]`, which names how the call ended without claiming what was left, so the model can tell the abort from a plain exit status. A timeout, cancellation, or failed run quarantines the session and the next call starts a fresh one.
 
@@ -211,7 +211,7 @@ A `python`, `python3` or `python3.N` command does not wait for Python to start: 
 A waiting interpreter serves a command for the same interpreter binary, options and environment; per-command variables (`PI_*`, `OMP_*`, `PWD`, `OLDPWD`) may differ. These start Python the ordinary way instead:
 
 - the first command for an interpreter and environment, and one that arrives while the next interpreter is still starting;
-- CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims);
+- CPython before 3.10 and other implementations (PyPy), and a `python` that is a script (pyenv and asdf shims) or a program that starts another interpreter (mise shims);
 - interactive sessions (`-i`, `PYTHONINSPECT`, a terminal on stdin with no program), `-v`, `-x`, `-X importtime`, long options;
 - a program directory holding a module named like a preloaded one (`json.py`), and an import directory changed since the interpreter started (a `pip install`);
 - `ulimit` limits, and Linux while file-change tracking is on;
@@ -250,6 +250,8 @@ The per-command child environment is then built by `buildNonInteractiveEnv()` (`
 - package-manager/tooling automation flags for non-interactive behavior (npm/pnpm/yarn/pip/cargo/terraform/gh, …),
 - locale pinned to `LANG=C.UTF-8`/`LC_ALL=C.UTF-8` (byte-order collation, `C` numbers and messages, UTF-8 text) over any inherited locale, unless the caller or direnv env sets `LANG` or an `LC_*` variable; macOS ships no `C.UTF-8`, so there `LANG` and every `LC_*` category are `C` except `LC_CTYPE=en_US.UTF-8`, under an empty `LC_ALL`; user `!` commands keep the inherited locale, with the UTF-8 default applied on Windows only when none is set,
 - on Windows, Python UTF-8 stdio defaults (`PYTHONIOENCODING`, `PYTHONUTF8`) are added when neither is inherited or passed.
+
+Without seccomp file tracking (macOS, Windows), the shell adds the hook that reports what a launched Python, Node or Bun changes to `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS` of each program it starts, on top of the program's own values. The shell's variables never show it, and `unset PI_TOUCH_HOOK` launches the rest of the command without it.
 
 ## Streaming and cancellation
 
@@ -337,7 +339,7 @@ Shell loops and bare `sh -c` normally run inside omp’s embedded shell and stop
 
 ### Pipe streams (`proc://<id>/streams`)
 
-`read proc://<id>/streams` lists stdout/stderr (stream 0), captured pipes and redirected files. `read proc://<id>/streams/<n>` reads normalized lines at their absolute offsets. Captured streams retain recent bytes; the source reports lines no longer kept. Redirected streams read the originally opened file. An elapsed `wait` shows the newest complete lines since that reader’s last tail, not a repeatedly sampled log. User-shell and PTY runs are not tapped.
+`read proc://<id>/streams` lists stdout/stderr (stream 0), captured pipes and redirected files. `read proc://<id>/streams/<n>` reads normalized lines at their absolute offsets. Captured streams retain recent bytes; the source reports lines no longer kept. Redirected streams read the originally opened file. An elapsed `wait` shows the newest complete lines since that reader’s last tail, not a repeatedly sampled log. Neither it nor a job's result shows a captured pipe's content; read the stream to see it. User-shell and PTY runs are not tapped.
 
 ### Job widgets
 

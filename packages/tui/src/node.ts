@@ -15,7 +15,7 @@ import { TSP_TEXT_KINDS, type TspCommonProps, type TspKind, type TspProps } from
 import { resolveChildren } from "./children";
 import type { MouseEvent } from "./driver/contract";
 import type { KeyEvent, PasteEvent, UiEvent } from "./events";
-import { type Accessor, computed, getOwner, onCleanup, read, signal, structural } from "./reactive";
+import { type Accessor, computed, getOwner, onCleanup, type Reactive, read, signal, structural } from "./reactive";
 
 /** Every kind a node may be: the TSP vocabulary plus the terminal-only `canvas`. */
 export type UiKind = TspKind | "canvas";
@@ -61,33 +61,33 @@ export interface UiHandlers {
 	onPaste?: (paste: PasteEvent) => boolean;
 }
 
-const HANDLER_NAMES: Readonly<Record<string, true>> = {
-	onToggle: true,
-	onSelect: true,
-	onActivate: true,
-	onRange: true,
-	onAction: true,
-	onChange: true,
-	onEdit: true,
-	onUndo: true,
-	onSend: true,
-	onHold: true,
-	onFocus: true,
-	onEvent: true,
-	onKey: true,
-	onPaste: true,
-};
+function nameSet(names: readonly string[]): Readonly<Record<string, true>> {
+	const out: Record<string, true> = Object.create(null);
+	for (const name of names) out[name] = true;
+	return out;
+}
+
+const HANDLER_NAMES = nameSet([
+	"onToggle",
+	"onSelect",
+	"onActivate",
+	"onRange",
+	"onAction",
+	"onChange",
+	"onEdit",
+	"onUndo",
+	"onSend",
+	"onHold",
+	"onFocus",
+	"onEvent",
+	"onKey",
+	"onPaste",
+]);
 
 /** Props that configure the node rather than its kind. */
-const NODE_FIELDS: Readonly<Record<string, true>> = {
-	children: true,
-	key: true,
-	ref: true,
-	reveal: true,
-	scroll: true,
-};
+const NODE_FIELDS = nameSet(["children", "key", "ref", "reveal", "scroll"]);
 
-const TEXT_KINDS: ReadonlySet<string> = new Set(TSP_TEXT_KINDS);
+const TEXT_KINDS = nameSet(TSP_TEXT_KINDS);
 
 /** Where a revealed node lands in its scroller. */
 export type RevealAt = "start" | "end" | "nearest";
@@ -109,6 +109,14 @@ type Props = Readonly<Record<string, unknown>>;
 const EMPTY_PROPS: Props = Object.freeze({});
 const NO_CHILDREN: readonly UiNode[] = Object.freeze([]);
 
+const returnEmptyProps = (): Props => EMPTY_PROPS;
+const returnNoChildren = (): readonly UiNode[] => NO_CHILDREN;
+const returnUndefined = (): undefined => undefined;
+
+function valueAccessor<T>(value: Reactive<T | undefined>): Accessor<T | undefined> {
+	return value === undefined ? returnUndefined : () => read(value);
+}
+
 let nextNodeId = 1;
 
 function shallowEqual(a: Props, b: Props): boolean {
@@ -121,6 +129,8 @@ function shallowEqual(a: Props, b: Props): boolean {
 	for (const _ in b) count--;
 	return count === 0;
 }
+
+const PROPS_OPTIONS = { equals: shallowEqual } as const;
 
 function joinText(content: unknown): string | undefined {
 	if (content === undefined || content === null || typeof content === "boolean") return undefined;
@@ -189,6 +199,11 @@ export class UiNode<K extends UiKind = UiKind> {
 	readonly key: Accessor<string | undefined>;
 	readonly reveal: Accessor<RevealAt | Reveal | undefined>;
 	readonly scroll: Accessor<ScrollRequest | undefined>;
+	/**
+	 * While focused, this container handles its keys itself: Tern shows no caret in a text field under it. Unset,
+	 * a focused container edits the first field under it, so that field shows the caret. Set before focusing.
+	 */
+	ownsKeys = false;
 	#disposers: (() => void)[] | null = null;
 	#disposed = false;
 
@@ -196,19 +211,11 @@ export class UiNode<K extends UiKind = UiKind> {
 	constructor(kind: K, attributes: Props, key?: unknown, source?: DerivedSource<K>) {
 		this.kind = kind;
 		const handlers: Record<string, unknown> = {};
-		const raw: Record<string, unknown> = {};
-		for (const name in attributes) {
-			if (NODE_FIELDS[name]) continue;
-			if (HANDLER_NAMES[name]) handlers[name] = attributes[name];
-			// JSX reserves `key` (node identity), `ref` (node callback) and `reveal` (the reveal op);
-			// `propKey`/`propRef`/`propReveal` set those wire props.
-			else if (name === "propKey") raw.key = attributes[name];
-			else if (name === "propRef") raw.ref = attributes[name];
-			else if (name === "propReveal") raw.reveal = attributes[name];
-			else raw[name] = attributes[name];
-		}
-		this.handlers = handlers;
 		if (source) {
+			for (const name in attributes) {
+				if (HANDLER_NAMES[name]) handlers[name] = attributes[name];
+			}
+			this.handlers = handlers;
 			this.fieldSelection = source.fieldSelection;
 			this.props = source.props;
 			this.children = source.children;
@@ -218,37 +225,73 @@ export class UiNode<K extends UiKind = UiKind> {
 			if (getOwner()) onCleanup(() => this.dispose());
 			return;
 		}
-		if (kind === "editor" || kind === "input") {
+		const isField = kind === "editor" || kind === "input";
+		const fnProps = kind === "canvas" ? CANVAS_FN_PROPS : undefined;
+		let raw: Record<string, unknown> | undefined;
+		let dynamicProps = isField;
+		for (const name in attributes) {
+			if (NODE_FIELDS[name]) continue;
+			if (HANDLER_NAMES[name]) {
+				handlers[name] = attributes[name];
+				continue;
+			}
+			// JSX reserves `key` (node identity), `ref` (node callback) and `reveal` (the reveal op);
+			// `propKey`/`propRef`/`propReveal` set those wire props.
+			const propName =
+				name === "propKey" ? "key" : name === "propRef" ? "ref" : name === "propReveal" ? "reveal" : name;
+			const value = attributes[name];
+			if (value === undefined && !isField) continue;
+			if (!dynamicProps && typeof value === "function" && !(fnProps && fnProps[propName])) {
+				dynamicProps = true;
+			}
+			(raw ??= {})[propName] = value;
+		}
+		this.handlers = handlers;
+		if (isField) {
+			raw ??= {};
 			const selection = (this.fieldSelection = new FieldSelection(raw));
 			const anchor = raw.anchor;
 			raw.anchor = () => selection.anchor ?? read(anchor);
 		}
-		const textual = TEXT_KINDS.has(kind);
+		const textual = TEXT_KINDS[kind] === true;
 		const content = attributes.children;
 		const keyValue = key ?? attributes.key;
 		const revealValue = attributes.reveal;
 		const scrollValue = attributes.scroll;
-		const fnProps = kind === "canvas" ? CANVAS_FN_PROPS : undefined;
-		this.props = computed(
-			() => {
+		// Primitive children are fixed. Arrays, accessors and custom stringification must stay lazy.
+		if (!dynamicProps && textual && content != null && raw?.text === undefined && raw?.spans === undefined) {
+			dynamicProps = typeof content === "object" || typeof content === "function";
+			if (!dynamicProps && typeof content !== "boolean") (raw ??= {}).text = String(content);
+		}
+		if (!dynamicProps) {
+			if (raw) {
+				const staticProps = raw as Readonly<UiProps<K>>;
+				this.props = () => staticProps;
+			} else {
+				this.props = returnEmptyProps as Accessor<Readonly<UiProps<K>>>;
+			}
+		} else {
+			const dynamicRaw = raw;
+			this.props = computed(() => {
 				let out: Record<string, unknown> | undefined;
-				for (const name in raw) {
-					const value = fnProps?.[name] ? raw[name] : read(raw[name]);
-					if (value === undefined) continue;
-					(out ??= {})[name] = value;
+				if (dynamicRaw) {
+					for (const name in dynamicRaw) {
+						const value = fnProps?.[name] ? dynamicRaw[name] : read(dynamicRaw[name]);
+						if (value === undefined) continue;
+						(out ??= {})[name] = value;
+					}
 				}
 				if (textual && content !== undefined && out?.text === undefined && out?.spans === undefined) {
 					const text = joinText(content);
 					if (text !== undefined) (out ??= {}).text = text;
 				}
 				return (out ?? EMPTY_PROPS) as Readonly<UiProps<K>>;
-			},
-			{ equals: shallowEqual },
-		);
-		this.children = textual || content === undefined ? () => NO_CHILDREN : resolveChildren(content);
-		this.key = () => read(keyValue as string | undefined);
-		this.reveal = () => read(revealValue as RevealAt | Reveal | undefined);
-		this.scroll = () => read(scrollValue as ScrollRequest | undefined);
+			}, PROPS_OPTIONS);
+		}
+		this.children = textual || content === undefined ? returnNoChildren : resolveChildren(content);
+		this.key = valueAccessor(keyValue as Reactive<string | undefined>);
+		this.reveal = valueAccessor(revealValue as Reactive<RevealAt | Reveal | undefined>);
+		this.scroll = valueAccessor(scrollValue as Reactive<ScrollRequest | undefined>);
 		const ref = attributes.ref;
 		if (typeof ref === "function") ref(this);
 		// A node lives as long as the scope that built it (a region rerun or a root dispose retires it).
@@ -296,7 +339,7 @@ export function derivedNode<K extends UiKind>(
 		reveal = node.reveal,
 	}: Partial<Pick<UiNode<K>, "handlers" | "children" | "reveal">> = {},
 ): UiNode<K> {
-	const props = computed(() => map(node.props()), { equals: shallowEqual });
+	const props = computed(() => map(node.props()), PROPS_OPTIONS);
 	return new UiNode(node.kind, handlers as Props, undefined, {
 		props,
 		children,
@@ -308,7 +351,7 @@ export function derivedNode<K extends UiKind>(
 }
 
 /** Canvas props whose function value is the prop itself, not an accessor. */
-const CANVAS_FN_PROPS: Readonly<Record<string, true>> = { paint: true, onMouse: true };
+const CANVAS_FN_PROPS = nameSet(["paint", "onMouse"]);
 
 /** Whether `value` is a {@link UiNode}. */
 export function isUiNode(value: unknown): value is UiNode {

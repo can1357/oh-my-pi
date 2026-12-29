@@ -28,8 +28,9 @@
  *   account-scoped: a stored response belongs to the account that created it.
  *   Strict-tools / reasoning-effort fallbacks, replay warmup and the chaining
  *   circuit breaker are endpoint-scoped and stay.
- * - **OpenAI Completions** — strict-tools and reasoning-effort fallbacks only;
- *   both endpoint-scoped. Nothing to reset.
+ * - **OpenAI Completions** — strict-tools and reasoning-effort fallbacks, and
+ *   `prefixDroppedThinkingBlocks` (blocks a rejected replay made the client
+ *   strip, per routing session); none account-scoped. Nothing to reset.
  * - **Codex** — already sub-keys its WebSocket sessions by account id AND
  *   bearer (`getCodexWebSocketSessionKey`), so a switch naturally lands on a
  *   fresh transport session while the old one stays reachable for teardown.
@@ -40,9 +41,10 @@
  *   very turn that rotated; it stays on its existing session-close path.
  */
 
+import { logger } from "@oh-my-pi/pi-utils";
 import { clearAnthropicFastModeFallback, resetAnthropicAccountState } from "./providers/anthropic-state";
 import { resetOpenAIResponsesAccountScopedState } from "./providers/openai-responses-state";
-import type { ProviderSessionState } from "./types";
+import type { ProviderSessionState, ServerManagedContextQuery } from "./types";
 
 /**
  * Reset the account-dependent lessons in `states`, keeping everything a
@@ -56,4 +58,22 @@ export function resetAccountScopedProviderSessionState(states: Map<string, Provi
 	clearAnthropicFastModeFallback(states);
 	resetAnthropicAccountState(states);
 	resetOpenAIResponsesAccountScopedState(states);
+}
+
+/** Whether a retained provider session authoritatively owns the given model's context. */
+export function providerManagesServerContext(
+	states: ReadonlyMap<string, ProviderSessionState> | undefined,
+	model: ServerManagedContextQuery["model"] | undefined,
+	sessionId: string | undefined,
+): boolean {
+	if (!states?.size || !model || !sessionId) return false;
+	for (const [key, state] of states) {
+		if (!state.managesServerContext) continue;
+		try {
+			if (state.managesServerContext({ model, sessionId }) === true) return true;
+		} catch (error) {
+			logger.warn("Provider server-context probe failed", { key, error: String(error) });
+		}
+	}
+	return false;
 }
