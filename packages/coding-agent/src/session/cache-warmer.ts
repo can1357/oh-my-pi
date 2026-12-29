@@ -1083,8 +1083,12 @@ export class CacheWarmer {
 			// A cancelled refresh surfaces as an aborted result.
 		}
 		if (!partial) return undefined;
-		const usage: Usage = { ...partial.usage };
-		usage.cost = calculateCost(run.model, usage);
+		const usage: Usage = { ...partial.usage, cost: { ...partial.usage.cost } };
+		// Providers price `usage.cost` (including service-tier multipliers and historical rates)
+		// as soon as usage arrives; only fill it in when an aborted partial left cost uncomputed.
+		if (usage.cost.total === 0 && usage.totalTokens > 0) {
+			calculateCost(run.model, usage, partial.timestamp);
+		}
 		return { ...partial, usage, stopReason: "aborted" };
 	}
 

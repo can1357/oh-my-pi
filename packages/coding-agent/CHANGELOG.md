@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Aborted cache-warming refreshes now preserve provider-computed `usage.cost` (including Fast/priority service-tier multipliers) instead of recomputing base rates with `calculateCost`.
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

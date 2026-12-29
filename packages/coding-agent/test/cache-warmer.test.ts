@@ -752,6 +752,7 @@ describe("cache warmer lifecycle", () => {
 		await drain();
 		const usage = h.warmed[0]?.message.usage;
 		expect(usage?.cacheRead).toBe(PROMPT_TOKENS);
+		expect(usage?.cost.total).toBeCloseTo(0.030003, 6);
 		expect(h.refreshes[1]).toEqual(
 			refreshEvent("end", "prewarm", { outcome: "aborted", usage, warmingStopReason: "cache warming disabled" }),
 		);
