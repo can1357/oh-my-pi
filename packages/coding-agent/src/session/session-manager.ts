@@ -1377,7 +1377,7 @@ export class SessionManager {
 	 * `undefined` until first needed, `null` when it could not be created.
 	 */
 	#cold: ColdStore | null | undefined;
-	/** Bumped by {@link close}: ends the {@link #stowColdEntriesLater} passes started before. */
+	/** Bumped when the journal is replaced or closed: ends the {@link #stowColdEntriesLater} passes started before. */
 	#coldPasses = 0;
 
 	/** File reflects all current entries; appends can go incrementally. */
@@ -2836,6 +2836,7 @@ export class SessionManager {
 		this.#entries = [];
 		this.#index.clear();
 		this.#cold = undefined;
+		this.#coldPasses++;
 		this.#fileIsCurrent = false;
 		this.#rewriteRequired = false;
 		this.#loadedMalformedRecords = 0;
@@ -2866,6 +2867,7 @@ export class SessionManager {
 		this.#header = header;
 		this.#entries = entries;
 		this.#cold = undefined;
+		this.#coldPasses++;
 		if (header.id !== this.#sessionId) this.#movedOffSessionIds = [];
 		this.#sessionId = header.id;
 		this.#sessionName = header.title;
@@ -3076,6 +3078,8 @@ export class SessionManager {
 		const clone = new SessionManager(this.#cwd, this.#sessionDir, persist, this.#storage, this.#sessionStorageDirs);
 		clone.#suppressBreadcrumb = true;
 		clone.restoreState(this.captureState());
+		// This manager moves the history they share.
+		clone.#coldPasses++;
 		if (!persist) {
 			clone.#sessionFile = undefined;
 			clone.#expectedDiskSize = null;
@@ -3116,6 +3120,7 @@ export class SessionManager {
 		this.#adoptedArtifactManager = null;
 
 		if (this.#sessionFile) this.#rememberBreadcrumb(this.#cwd, this.#sessionFile);
+		this.#stowColdEntriesLater();
 	}
 
 	/**

@@ -137,16 +137,31 @@ it("still moves old history to disk when the session is relocated right after op
 	}
 });
 
-it("stops moving old history once the session is closed", async () => {
-	using dir = TempDir.createSync("omp-cold-closed-");
+it.each([
+	["closed", (session: SessionManager) => session.close()],
+	["replaced by a new one", (session: SessionManager) => session.newSession()],
+])("stops moving old history once the session is %s", async (_name, leave) => {
+	using dir = TempDir.createSync("omp-cold-left-");
 	try {
 		const { reopened, onDisk } = await reopenedInSteps(dir);
 		while (!onDisk().includes(true)) await setImmediate();
-		await reopened.close();
-		const atClose = onDisk().filter(Boolean).length;
+		await leave(reopened);
+		const atLeave = onDisk().filter(Boolean).length;
 		await Bun.sleep(100);
-		expect(atClose).toBeLessThan(20);
-		expect(onDisk().filter(Boolean).length).toBe(atClose);
+		expect(atLeave).toBeLessThan(20);
+		expect(onDisk().filter(Boolean).length).toBe(atLeave);
+	} finally {
+		vi.restoreAllMocks();
+	}
+});
+
+it("goes on moving old history after a failed switch restores the session", async () => {
+	using dir = TempDir.createSync("omp-cold-restored-");
+	try {
+		const { reopened, oldIds, onDisk } = await reopenedInSteps(dir);
+		reopened.restoreState(reopened.captureState());
+		for (let turn = 0; turn < 500 && onDisk().filter(Boolean).length < 20; turn++) await Bun.sleep(1);
+		expect(onDisk()).toEqual([...oldIds.map(() => true), false]);
 	} finally {
 		vi.restoreAllMocks();
 	}
