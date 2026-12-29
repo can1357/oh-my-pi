@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Streaming assistant replies stay fast in long terminal sessions after earlier turns include links or file references ([#24337](https://github.com/can1357/oh-my-pi/pull/24337) by [@eggpeat](https://github.com/eggpeat)).
+- Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
+- Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
+- Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
+- Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
+- Questions in Tern rise out of the composer like approvals and secret prompts, with the answer count beside Cancel and Submit, instead of a card at the end of the chat.
+
 ### Fixed
 
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
@@ -24,12 +33,6 @@
 
 ### Changed
 
-- Streaming assistant replies stay fast in long terminal sessions after earlier turns include links or file references ([#24337](https://github.com/can1357/oh-my-pi/pull/24337) by [@eggpeat](https://github.com/eggpeat)).
-- Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
-- Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
-- Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
-- Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
-- Questions in Tern rise out of the composer like approvals and secret prompts, with the answer count beside Cancel and Submit, instead of a card at the end of the chat.
 - OpenAI headline-only reasoning summaries appear as one flowing paragraph in the terminal, with the current headline highlighted while the model thinks.
 - Shell activity rows are left-aligned, with timing, annotations, status, and the selection marker on the right. Effect indicators are dimmed while another step runs.
 - Pastes over `paste.autoFileThreshold` (2,000 lines by default) now open a menu with “Attach as local file” selected instead of writing to a `local://` file without confirmation.
