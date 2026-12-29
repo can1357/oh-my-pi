@@ -84,8 +84,6 @@ export interface SessionStorageWriter {
 	 * Indexed backends update the local index immediately and queue remote I/O.
 	 */
 	appendSync?(line: string): void;
-	/** Check ownership before a repair gives up this descriptor and its publish lease. */
-	assertLease?(): void;
 	/** Resolve once all queued appends complete. No fsync. */
 	flush(): Promise<void>;
 	/** Drain synchronously flushable queued work when the backend supports it. No fsync. */
@@ -567,10 +565,6 @@ class FileSessionStorageWriter implements SessionStorageWriter {
 		if (this.#error) throw this.#error;
 	}
 
-	assertLease(): void {
-		this.#lease?.assertHeld();
-	}
-
 	isOpen(): boolean {
 		return !this.#closed;
 	}
@@ -604,7 +598,6 @@ function acquirePublishLease(profile: string, target: string, managed = false): 
 function withPublishLease<T>(profile: string, target: string, operation: () => T): T {
 	const lease = acquirePublishLease(profile, target);
 	try {
-		lease.assertHeld();
 		return operation();
 	} finally {
 		lease.release();
@@ -1069,7 +1062,6 @@ export class FileSessionStorage implements SessionStorage {
 		const profile = this.profile ?? getSessionsDir();
 		const lease = acquirePublishLease(profile, target, options?.managed);
 		try {
-			lease.assertHeld();
 			const writer = new FileSessionStorageWriter(
 				fpath,
 				target,
@@ -1117,7 +1109,6 @@ export class FileSessionStorage implements SessionStorage {
 		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, {
 			share: true,
 			managed: options?.managed,
-			publishKey: `publish:${path.resolve(sessionPublishTarget(sessionPath))}`,
 			session: {
 				id: sessionId,
 				file: path.resolve(sessionPath),
@@ -1133,16 +1124,12 @@ export class FileSessionStorage implements SessionStorage {
 		sessionPath: string,
 		options: { draftCwd: string; draftDirectories: readonly string[] },
 	): void {
-		updateSessionOwner(
-			this.profile ?? getSessionsDir(),
-			{
-				id: sessionId,
-				file: path.resolve(sessionPath),
-				cwd: options.draftCwd,
-				directories: options.draftDirectories,
-			},
-			`publish:${path.resolve(sessionPublishTarget(sessionPath))}`,
-		);
+		updateSessionOwner(this.profile ?? getSessionsDir(), {
+			id: sessionId,
+			file: path.resolve(sessionPath),
+			cwd: options.draftCwd,
+			directories: options.draftDirectories,
+		});
 	}
 
 	/** A session claimed by this realm is not owned elsewhere. */

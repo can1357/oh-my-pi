@@ -1,13 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
 	probeSessionLeases,
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { __resetDirsFromEnvForTests, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { daemonClient } from "../../src/daemon/client";
 import { daemonDir, daemonEndpoint } from "../../src/daemon/paths";
@@ -398,22 +398,25 @@ Bun.listen({
 		next!.release();
 	}, 30_000);
 
-	it("releases a claim whose daemon died without asking it, while writes through it stay fenced", async () => {
-		await using _daemon = await IsolatedDaemon.running();
+	it("keeps writing through a claim whose daemon died, and claims it again from the next daemon", async () => {
+		await using daemon = await IsolatedDaemon.running();
 		const id = Bun.randomUUIDv7();
 		const lease = tryAcquireSessionLease(id);
 		expect(lease).not.toBeNull();
-		process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-		await waitFor(() => {
-			try {
-				lease!.assertHeld();
-				return false;
-			} catch (error) {
-				return error instanceof Error && error.message.includes("connection was lost");
-			}
-		}, "lease connection loss");
-		// The daemon dropped the claim with the connection; a session close must not fail on it (#22618).
-		lease!.release();
+		try {
+			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			const peer = await daemonClient();
+			daemon.track(peer.welcome.daemon.pid);
+			const params = { profile: getSessionsDir(), ids: [id] };
+			await waitFor(
+				async () => (await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", params))[0],
+				"the claim on the next daemon",
+			);
+			lease!.assertHeld();
+		} finally {
+			// A session close must not fail on a claim its daemon lost (#22618).
+			lease!.release();
+		}
 		const next = tryAcquireSessionLease(id);
 		expect(next).not.toBeNull();
 		next!.release();
