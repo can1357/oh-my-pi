@@ -28,9 +28,61 @@ const kFrame = Symbol("shellViz.frame");
 interface CachedFrame {
 	readonly key: string;
 	readonly revision: number | undefined;
+	/** Snapshot matching `revision` and `frame` exactly; set only on exact live polled renders. */
+	readonly trace?: ShellTrace;
+	readonly frame?: ShellVizPresentation;
 	readonly read: Accessor<ShellFrame>;
 }
 type FrameOwner = (ShellTrace | RunTrace) & { [kFrame]?: CachedFrame };
+
+/**
+ * Whether `next` differs from `prev` solely by appended/coalesced journal `Output` records
+ * (and run-clock advancement), with no unit/node state change, no status or root vpid change,
+ * and no eviction from the front of the retained journal.
+ */
+function isOutputOnlyTraceDelta(prev: ShellTrace, next: ShellTrace): boolean {
+	if (
+		next.seq <= prev.seq ||
+		prev.status !== next.status ||
+		prev.rootVpid !== next.rootVpid ||
+		prev.units !== next.units ||
+		prev.script !== next.script ||
+		Boolean(prev.historyTruncated) !== Boolean(next.historyTruncated)
+	) {
+		return false;
+	}
+	const prevHistory = prev.history;
+	const nextHistory = next.history;
+	if (!prevHistory || !nextHistory || nextHistory.length < prevHistory.length) return false;
+	// A revision can advance without a journal entry. Only reuse a frame when the latest
+	// revision itself is accounted for by visible output.
+	if (nextHistory.at(-1)?.seq !== next.seq) return false;
+	// If the journal was already truncated, verify nothing was evicted from its front.
+	if (next.historyTruncated && (prevHistory.length === 0 || nextHistory[0] !== prevHistory[0])) return false;
+	let i = nextHistory.length - 1;
+	while (i >= 0 && nextHistory[i]!.seq > prev.seq) {
+		if (nextHistory[i]!.kind !== "Output") return false;
+		i--;
+	}
+	// Verify the retained prefix meets `prevHistory` at the exact same object; any entries in
+	// `prevHistory` after `i` must have been tail `Output` records that coalesced.
+	if (i >= 0 && (i >= prevHistory.length || nextHistory[i] !== prevHistory[i])) return false;
+	for (let j = i + 1; j < prevHistory.length; j++) {
+		if (prevHistory[j]!.kind !== "Output") return false;
+	}
+	return true;
+}
+
+/** Update live timeline metadata (`cursor === undefined`) to match native `Runtime::reduce`. */
+function withLiveTimeline(frame: ShellVizPresentation, trace: ShellTrace): ShellVizPresentation {
+	const history = trace.history!;
+	const length = history.length;
+	const clock = Math.max(history[length - 1]!.t_ns, trace.t_ns);
+	return {
+		...frame,
+		timeline: { ...frame.timeline, length, cursor: length, elapsedNs: clock, durationNs: clock },
+	};
+}
 
 // A history rebuild can request many cards at once. Leave room for other native work.
 const frameSlots = new Semaphore(2);
@@ -91,17 +143,44 @@ export function presentShellTrace(
 	const cached = owner[kFrame];
 	if (cached?.key === key && cached.revision === revision) return cached.read();
 
+	// In live view (`omitOutput: true`, no replay cursor), a snapshot whose only changes since
+	// the last exact live render are journal `Output` records cannot change rows, watches,
+	// active leaves, or state — only the timeline length/clock.
+	if (
+		live &&
+		polled &&
+		preferences.cursor === undefined &&
+		cached?.key === key &&
+		cached.frame !== undefined &&
+		cached.trace !== undefined &&
+		cached.revision === cached.trace.seq &&
+		revision === trace.seq &&
+		isOutputOnlyTraceDelta(cached.trace, trace)
+	) {
+		const frame = withLiveTimeline(cached.frame, trace);
+		owner[kFrame] = { key, revision, trace, frame, read: () => frame };
+		return frame;
+	}
+
 	// An actively polled RunTrace shares its lock with snapshot(). Do not leave
 	// work holding that lock across ticks; a finished or restored run can render off-thread.
-	let read: Accessor<ShellFrame>;
+	let next: CachedFrame;
 	if (live && polled) {
 		let frame: ShellFrame;
+		let exact = false;
 		try {
 			frame = decodeShellPresentation(live.present(options));
+			// Confirm the live run did not advance during present(): then `frame` is the
+			// exact presentation of `trace` and can serve subsequent output-only deltas.
+			exact = preferences.cursor === undefined && revision === trace.seq && live.version() === revision;
 		} catch (error) {
 			frame = unavailable(error);
 		}
-		read = () => frame;
+		const settled = frame;
+		next =
+			exact && settled
+				? { key, revision, trace, frame: settled, read: () => settled }
+				: { key, revision, read: () => settled };
 	} else {
 		const frame = signal<ShellFrame>(null);
 		const render = async (): Promise<ShellVizPresentation | undefined> => {
@@ -118,11 +197,10 @@ export function presentShellTrace(
 			}
 		};
 		void render().then(frame.set);
-		read = frame;
+		next = { key, revision, read: frame };
 	}
 
-	const next = { key, revision, read };
 	if (cached) owner[kFrame] = next;
 	else Object.defineProperty(owner, kFrame, { value: next, writable: true });
-	return read();
+	return next.read();
 }

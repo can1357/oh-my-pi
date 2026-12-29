@@ -60,6 +60,8 @@ export interface ToolBridgeOptions {
 	onText?: (chunk: string) => void;
 	/** Each file the `sh()` and `write()` helpers change, for the eval card (`details.changes`). */
 	onFileChange?: (change: FileChange) => void;
+	/** Host-only preview channel shared by JS and Python prelude calls. */
+	onMedia?: (path: string) => void;
 	/** Share one directory policy across bridged writes and mid-cell journal reads. */
 	touchLog?: CellTouchLog;
 }
@@ -310,6 +312,7 @@ async function dispatchSessionTool(name: string, args: unknown, options: ToolBri
 						cellTimeoutMs: options.cellTimeoutMs,
 						context: options.session.getToolContext?.(),
 						syncFileChanges: options.touchLog?.sync,
+						onMedia: options.onMedia,
 						print: options.onText,
 					}),
 				),

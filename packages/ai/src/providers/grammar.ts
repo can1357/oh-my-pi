@@ -10,6 +10,7 @@
  * the row, and so does a payload that opened with `*** Begin Patch`: either is
  * returned as written.
  */
+import { isRecord } from "@oh-my-pi/pi-utils";
 import type { CustomToolFormat } from "../types";
 
 /** The rule a format's own `start` becomes once {@link wireGrammarDefinition} wraps it. */
@@ -22,6 +23,25 @@ const OPENS_PATCH = /^\s*\*{3}[ \t]+begin[ \t]+patch[ \t]*\r?(?:\n|$)/i;
 const FENCE_ROW = /^[ \t]*(?:```|~~~)/;
 /** A string or regex literal, which a rule rename must skip, or the `start` rule name. */
 const LARK_START_TOKEN = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/(?:\\.|[^/\\\n])+\/|\bstart\b/g;
+
+/** Schema keyword that holds a string argument to a grammar, on hosts with `supportsArgumentGrammars`. */
+export const ARGUMENT_GRAMMAR_KEY = "x-grammar";
+
+/**
+ * `parameters` with `format` on `input`, the argument that carries a freeform tool's
+ * payload when the tool is sent as a function. Unchanged without a string `input`.
+ */
+export function withArgumentGrammar(
+	parameters: Record<string, unknown>,
+	format: CustomToolFormat,
+): Record<string, unknown> {
+	const { properties } = parameters;
+	if (!isRecord(properties) || !isRecord(properties.input) || properties.input.type !== "string") return parameters;
+	const { syntax } = format;
+	const grammar = { syntax, definition: compactGrammarDefinition(syntax, format.definition) };
+	const input = { ...properties.input, [ARGUMENT_GRAMMAR_KEY]: grammar };
+	return { ...parameters, properties: { ...properties, input } };
+}
 
 export function compactGrammarDefinition(syntax: "lark" | "regex", definition: string): string {
 	if (syntax !== "lark") {
