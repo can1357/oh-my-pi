@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import * as piUtils from "@oh-my-pi/pi-utils";
 import { changedWorktrees, sessionCommits } from "@oh-my-pi/pi-coding-agent/commit/selective/changed-worktrees";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
@@ -427,6 +428,88 @@ describe("sessionCommits", () => {
 			},
 		);
 	}
+
+	it("matches a file that became a folder, but not the files in that folder", async () => {
+		const repo = await repository("repo");
+		const config = path.join(repo, "config");
+		await write("Main", config);
+		await commit(repo, "file");
+		await fs.rm(config);
+		await Bun.write(path.join(config, "theme.ts"), "theirs\n");
+		await commit(repo, "folder");
+		await Bun.write(path.join(config, "theme.ts"), "theirs again\n");
+		await commit(repo, "in the folder");
+
+		expect(await subjects(repo)).toEqual(["folder", "file"]);
+	});
+
+	for (const format of ["files", "reftable"]) {
+		it.skipIf(format === "reftable" && !supportsReftable)(
+			`keeps the readable commits of a shallow clone, with ${format} refs`,
+			async () => {
+				const source = await repository("source");
+				await Bun.write(path.join(source, "a.ts"), "boundary\n");
+				await commit(source, "boundary");
+				const repo = path.join(root, "shallow");
+				const refs = format === "reftable" ? ["--ref-format=reftable"] : [];
+				const identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+				await git(root, ["clone", "-q", "--depth=1", ...refs, ...identity, pathToFileURL(source).href, repo]);
+				const file = path.join(repo, "a.ts");
+				const started = Date.now() - HOUR / 2;
+				await Bun.write(file, "Main\n");
+				journal.recordChange({ agent: "Main", tool: "bash", path: file, started, before: null, after: "Main\n" });
+				await commit(repo, "readable");
+
+				expect(await subjects(repo)).toEqual(["readable"]);
+			},
+		);
+	}
+
+	it.skipIf(!supportsReftable)("reads commits when the written files exceed a command line", async () => {
+		const repo = path.join(root, "repo");
+		await git(root, ["init", "-q", "--ref-format=reftable", repo]);
+		await git(repo, ["config", "user.name", "Test"]);
+		await git(repo, ["config", "user.email", "test@example.com"]);
+		// About 3 MB of paths: Linux allows 2 MB, macOS 1 MB, Windows 32 KB.
+		const gone = path.join(repo, ...Array<string>(3).fill("x".repeat(250)));
+		for (let i = 0; i < 4000; i++) {
+			journal.recordChange({
+				agent: "Main",
+				tool: "write",
+				path: path.join(gone, `${i}.ts`),
+				before: null,
+				after: "",
+			});
+		}
+		await write("Main", path.join(repo, "a.ts"));
+		await commit(repo, "root");
+		await write("Alpha", path.join(repo, "a.ts"));
+		await commit(repo, "second");
+
+		expect(await subjects(repo)).toEqual(["second", "root"]);
+	});
+
+	it("looks through the latest 200 commits, whether they match or not", async () => {
+		const repo = await repository("repo");
+		await write("Main", path.join(repo, "a.ts"));
+		const seconds = Math.floor(Date.now() / 1000);
+		const stream = Array.from({ length: 201 }, (_, index) => {
+			const position = 201 - index;
+			const file = position >= 200 ? "a.ts" : "other.ts";
+			const from = index === 0 ? "from refs/heads/main^0\n" : "";
+			return (
+				`commit refs/heads/main\ncommitter Test <test@example.com> ${seconds} +0000\n` +
+				`data 4\n#${position.toString().padStart(3, "0")}\n${from}` +
+				`M 100644 inline ${file}\ndata 4\n${position.toString().padStart(3, "0")}\n\n`
+			);
+		});
+		const imported = Bun.spawnSync(["git", "-C", repo, "fast-import", "--quiet"], {
+			stdin: Buffer.from(stream.join("")),
+		});
+		expect(imported.exitCode).toBe(0);
+
+		expect(await subjects(repo)).toEqual(["#200"]);
+	});
 
 	it("leaves out merges and merged commits that are older or change other files", async () => {
 		const repo = await repository("repo");

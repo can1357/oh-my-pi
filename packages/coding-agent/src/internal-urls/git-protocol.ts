@@ -31,6 +31,7 @@ import { formatBytes, spillUrl } from "@oh-my-pi/pi-utils";
 import { parsePositiveDecimalInt } from "../tools/gh-common";
 import { decodeUtf8Text } from "../tools/read-format";
 import { saveOutputArtifact } from "../tools/streaming-output";
+import { shallowCommits } from "../utils/git-config";
 import gitDoc from "../prompts/internal-urls/git.md" with { type: "text" };
 import gitReferenceDoc from "../prompts/internal-urls/git-reference.md" with { type: "text" };
 import { contentTypeForPath, formatDirectoryListing } from "./filesystem-resource";
@@ -589,7 +590,7 @@ async function resolveCommit(
 		failure !== undefined &&
 		!signal?.aborted &&
 		details.parents.length > 0 &&
-		(await isShallowBoundary(repo, details.sha));
+		(await shallowCommits(repo)).has(details.sha);
 	if (failure !== undefined && !shallowBoundary) throw failure;
 	const unavailable = "unavailable: shallow clone boundary, parent commit not fetched";
 
@@ -626,18 +627,6 @@ async function resolveCommit(
 		immutable: FULL_SHA_RE.test(rev) && !shallowBoundary,
 		notes,
 	});
-}
-
-/** Whether `sha` is listed in the repository's `shallow` file (a shallow-clone boundary). */
-async function isShallowBoundary(repo: VcsGitRepo, sha: string): Promise<boolean> {
-	let text: string;
-	try {
-		text = await fs.readFile(path.join(repo.info().commonDir, "shallow"), "utf8");
-	} catch (err) {
-		if (err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT") return false;
-		throw err;
-	}
-	return text.split("\n").some(line => line.trim() === sha);
 }
 
 async function resolveDiff(

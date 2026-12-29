@@ -214,13 +214,19 @@ it("does not hold back /git or later questions when another menu replaces the co
 	});
 });
 
-it("leaves a dialog opened while the commits are read as it is", async () => {
+it.each([
+	["two commits", ["one", "two"]],
+	["one commit", ["one"]],
+	["no commits", []],
+	["a failed lookup", undefined],
+] as const)("leaves a dialog opened while the commits are read as it is, with %s", async (_, shas) => {
 	const git = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
-	const reading = Promise.withResolvers<[]>();
+	const reading = Promise.withResolvers<void>();
 	const read = vi.spyOn(changedWorktrees, "sessionCommits").mockImplementation(async () => {
 		await reading.promise;
+		if (!shas) throw new Error("unreadable");
 		const commit = { shortSha: "", authorName: "", date: new Date().toISOString() };
-		return ["one", "two"].map(sha => ({ ...commit, sha, subject: sha }));
+		return shas.map(sha => ({ ...commit, sha, subject: sha }));
 	});
 	const status = vi.spyOn(h.mode, "showStatus");
 	click();
@@ -229,7 +235,7 @@ it("leaves a dialog opened while the commits are read as it is", async () => {
 	await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
 	const answer = h.mode.showHookSelector("Pick", ["one", "two"]);
 	await pickerOpen(true);
-	reading.resolve([]);
+	reading.resolve();
 	await vi.waitFor(() => expect(status).toHaveBeenCalledTimes(1));
 	ui.type("\r");
 	expect(await answer).toBe("one");

@@ -934,7 +934,9 @@ export class SelectorController {
 			outside > 0 ? `${title}\n${formatCount("file", outside)} changed outside any repository` : title,
 			options,
 		);
-		return picked && this.#sessionWork(records, picked.root);
+		const target = picked && (await this.#sessionWork(records, picked.root));
+		// A dialog can open while the commits are read, and the git UI would take the keys from it.
+		return target && !this.#dialogBlocksGit() ? target : undefined;
 	}
 
 	/** What to open in the picked worktree at `root`, asking when the session left more there than one view shows. */
@@ -972,9 +974,8 @@ export class SelectorController {
 		return picked && { cwd: root, revision: picked.revision };
 	}
 
-	/** Ask {@link showGit}'s user for one of `options`; undefined when cancelled, replaced, or a dialog is already open. */
-	async #pickForGit<T extends HookSelectorOption>(title: string, options: readonly T[]): Promise<T | undefined> {
-		// A click can arrive while a dialog is up, which the picker would close or wait behind.
+	/** Whether a dialog has the keyboard, which the git UI or its pickers would take; tells the user if so. */
+	#dialogBlocksGit(): boolean {
 		const { dock, overlays } = this.ctx.shell;
 		const focused = this.ctx.shell.focused();
 		const top = overlays.top()?.node;
@@ -985,8 +986,15 @@ export class SelectorController {
 			(top && focused && (focused === top || within(focused, top)))
 		) {
 			this.ctx.showStatus("Answer or close the open dialog first");
-			return undefined;
+			return true;
 		}
+		return false;
+	}
+
+	/** Ask {@link showGit}'s user for one of `options`; undefined when cancelled, replaced, or a dialog is already open. */
+	async #pickForGit<T extends HookSelectorOption>(title: string, options: readonly T[]): Promise<T | undefined> {
+		// A click can arrive while a dialog is up, which the picker would close or wait behind.
+		if (this.#dialogBlocksGit()) return undefined;
 		const { promise, resolve } = Promise.withResolvers<T | undefined>();
 		this.#showInEditorArea(
 			done => {
