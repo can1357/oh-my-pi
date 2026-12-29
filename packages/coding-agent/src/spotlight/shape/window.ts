@@ -78,6 +78,8 @@ export interface WindowKnobs {
 	/** Absent for unscored or uniform results, whose ordinary selection is final. */
 	passages?: {
 		peaks: readonly number[];
+		/** Search peaks to fit without optional neighbours on the first pass. */
+		singleRows?: readonly number[];
 		named(line: number): boolean;
 		/** Only unstructured results may spend extra space from the preview's savings. */
 		previewChars?: number;
@@ -358,7 +360,8 @@ export function frameLines(
 		.sort((a, b) => scores[b] - scores[a] || a - b);
 	for (const i of order) {
 		if (why[i] !== "b") continue;
-		let unit = passage(k, ...neighborhood(lines, i, k.ctx));
+		const reach = k.passages?.singleRows?.includes(i) ? 0 : k.ctx;
+		let unit = passage(k, ...neighborhood(lines, i, reach));
 		let cost = FRAME_MARKER + hidden(unit);
 		if (used + cost > k.budget) {
 			unit = passage(k, i, i);
