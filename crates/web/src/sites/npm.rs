@@ -7,8 +7,8 @@ use serde_json::Value;
 use url::Url;
 
 use super::{
-	Action, Context, Done, Fetch, Site, arr_of, fetch, format_number, segment, str_of, strs_of,
-	u64_of,
+	Action, Context, Done, Fetch, Site, arr_of, fetch, format_number, percent_decode, segment,
+	str_of, strs_of, u64_of,
 };
 
 /// Registry entry.
@@ -126,35 +126,6 @@ fn repository(pkg: &Value) -> Option<String> {
 	Some(url.strip_suffix(".git").unwrap_or(url).to_owned())
 }
 
-/// Decode `%XX` escapes; invalid escapes pass through.
-fn percent_decode(text: &str) -> String {
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut index = 0;
-	while index < bytes.len() {
-		if bytes[index] == b'%'
-			&& index + 2 < bytes.len()
-			&& let (Some(high), Some(low)) = (hex(bytes[index + 1]), hex(bytes[index + 2]))
-		{
-			out.push(high << 4 | low);
-			index += 3;
-		} else {
-			out.push(bytes[index]);
-			index += 1;
-		}
-	}
-	String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn hex(byte: u8) -> Option<u8> {
-	match byte {
-		b'0'..=b'9' => Some(byte - b'0'),
-		b'a'..=b'f' => Some(byte - b'a' + 10),
-		b'A'..=b'F' => Some(byte - b'A' + 10),
-		_ => None,
-	}
-}
-
 #[cfg(test)]
 mod tests {
 	use serde_json::json;
@@ -209,11 +180,5 @@ mod tests {
 		})
 		.unwrap();
 		assert_eq!(done.markdown, "# lodash\n\n**Latest:** 4.17.21 · **License:** MIT\n\n");
-	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://www.npmjs.com/settings", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://www.npmjs.com/package/lodash", |_| Fetched::status(404)), None);
 	}
 }

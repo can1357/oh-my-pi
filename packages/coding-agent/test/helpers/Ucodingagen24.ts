@@ -22,7 +22,7 @@ const cli = new URL("../../src/cli.ts", import.meta.url).href;
 const mcpFixture = path.join(import.meta.dir, "../fixtures/resources-no-templates-mcp.ts");
 
 export async function withReadProject(run: (project: ReadProject) => Promise<void>): Promise<void> {
-	const temp = TempDir.createSync("@omp-test-read-");
+	const temp = TempDir.createSync("omp-test-read-");
 	try {
 		const home = temp.join();
 		const projectDir = temp.join("project");

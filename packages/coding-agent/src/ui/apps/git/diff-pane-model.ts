@@ -9,7 +9,7 @@
  * {@link DiffPaneModel.measure}).
  */
 import { batch, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
-import { Highlighter, type HighlightedLine } from "@oh-my-pi/pi-tui/text/highlight";
+import { Highlighter, type HighlightedLine, prepareHighlighting } from "@oh-my-pi/pi-tui/text/highlight";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import type { DiffDocument, HunkBlock } from "../../../cli/git-tui/model/diff-pane";
 import type { FileAssetSide, FileStreamUpdate } from "../../../cli/git-tui/model/state";
@@ -18,6 +18,9 @@ import { type DiffRow, displayLine } from "./document";
 
 /** How the pane presents the document. */
 export type ViewMode = "split" | "inline" | "hunk" | "file";
+
+/** Per side and tick, in UTF-16 code units. A native parser line must be fed whole. */
+const HIGHLIGHT_BATCH_CHARS = 2048;
 
 /** Placeholder states shown instead of a document. */
 export type DiffPaneState = "empty" | "loading" | "streaming" | "asset" | "ready";
@@ -297,12 +300,17 @@ export class DiffPaneModel {
 	updateStream(update: FileStreamUpdate): void {
 		const streaming = untrack(this.#streaming);
 		if (!streaming) return;
-		const oldLines = update.oldLines.map(displayLine);
-		const newLines = update.newLines.map(displayLine);
-		streaming.oldLines.splice(update.oldLineOffset, streaming.oldLines.length - update.oldLineOffset, ...oldLines);
-		streaming.newLines.splice(update.newLineOffset, streaming.newLines.length - update.newLineOffset, ...newLines);
-		for (const line of [...oldLines, ...newLines])
-			streaming.maxLineWidth = Math.max(streaming.maxLineWidth, line.length);
+		// A whole file can arrive at once, which is too much for the arguments of one call.
+		const merge = (into: string[], offset: number, lines: readonly string[]): void => {
+			into.length = Math.min(into.length, offset);
+			for (const raw of lines) {
+				const line = displayLine(raw);
+				into.push(line);
+				streaming.maxLineWidth = Math.max(streaming.maxLineWidth, line.length);
+			}
+		};
+		merge(streaming.oldLines, update.oldLineOffset, update.oldLines);
+		merge(streaming.newLines, update.newLineOffset, update.newLines);
 		streaming.stableCommonLines = update.progress.stableCommonLines;
 		batch(() => {
 			this.#streamVersion.update(v => v + 1);
@@ -315,6 +323,9 @@ export class DiffPaneModel {
 		const doc = untrack(this.#doc);
 		if (!doc || signal.aborted) return;
 		const language = languageFromPath(doc.filePath);
+		if (!language) return;
+		await prepareHighlighting();
+		if (signal.aborted || untrack(this.#doc) !== doc) return;
 		const sides = [
 			{ lines: doc.oldDisplayLines, endsNewline: doc.oldEndsNewline },
 			{ lines: doc.newDisplayLines, endsNewline: doc.newEndsNewline },
@@ -325,7 +336,12 @@ export class DiffPaneModel {
 			if (signal.aborted || untrack(this.#doc) !== doc) return;
 			for (const side of sides) {
 				if (side.offset >= side.lines.length) continue;
-				const end = Math.min(side.lines.length, side.offset + BATCH);
+				const limit = Math.min(side.lines.length, side.offset + BATCH);
+				let end = side.offset + 1;
+				let chars = side.lines[side.offset]!.length + 1;
+				while (end < limit && chars + side.lines[end]!.length + 1 <= HIGHLIGHT_BATCH_CHARS) {
+					chars += side.lines[end++]!.length + 1;
+				}
 				const final = end === side.lines.length;
 				const chunk = `${side.lines.slice(side.offset, end).join("\n")}${!final || side.endsNewline ? "\n" : ""}`;
 				const lines = side.highlighter.push(chunk);

@@ -88,9 +88,8 @@ function memoryReply(model: Model<Api>, stopReason: AssistantMessage["stopReason
 
 /** Answers every remote memory call with `reply(candidate)`, reporting it as a billed attempt. */
 function answerRemote(reply: (candidate: Model<Api>) => AssistantMessage) {
-	return spyOn(ai, "completeSimple").mockImplementation(async (candidate, _context, options) => {
+	return spyOn(ai, "completeSimple").mockImplementation(async (candidate, _context) => {
 		const response = reply(candidate);
-		options?.onAttempt?.(response);
 		return response;
 	});
 }
@@ -104,7 +103,7 @@ describe("AgentSession memory backend lifecycle", () => {
 	let tempDir: TempDir;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@memory-backend-lifecycle-");
+		tempDir = TempDir.createSync("memory-backend-lifecycle-");
 		authStorage = createInMemoryAuthStorage();
 		settings = Settings.isolated({
 			"compaction.enabled": false,
@@ -347,10 +346,9 @@ describe("AgentSession memory backend lifecycle", () => {
 		const model = sonnet();
 		const started = Promise.withResolvers<void>();
 		const response = Promise.withResolvers<AssistantMessage>();
-		spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+		spyOn(ai, "completeSimple").mockImplementation(async (_model, _context) => {
 			started.resolve();
 			const message = await response.promise;
-			options?.onAttempt?.(message);
 			return message;
 		});
 		const { current, complete, usage } = await startMemoryCompletion([model]);
@@ -556,9 +554,16 @@ describe("AgentSession memory backend lifecycle", () => {
 					if (rejectWarning) throw new Error("session update rejected");
 				},
 			});
-			// The rejected update fails the command; the move it reports on stands.
-			if (rejectWarning) await expect(moving).rejects.toThrow("session update rejected");
-			else await moving;
+			// The rejected update fails the command; the move it reports on stands. Awaited directly: Bun's
+			// `expect(promise).rejects` waits synchronously, and a worker message arriving meanwhile wedges
+			// delivery from the Mnemopi store worker for the rest of the process.
+			if (rejectWarning) {
+				const rejection = await moving.then(
+					() => undefined,
+					(error: unknown) => error,
+				);
+				expect(rejection).toMatchObject({ message: "session update rejected" });
+			} else await moving;
 
 			expect(placement(current)).toEqual({ cwd: destinationCwd, disposed: false });
 			expect(output[0]).toContain("Mnemopi");

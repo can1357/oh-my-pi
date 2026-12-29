@@ -30,7 +30,7 @@ The roster updates from the session's agent registry and progress events. Its re
 - assigned task or current activity;
 - cost, active time or elapsed span, request count, tool-call count, and tokens.
 
-The header aggregates status and usage across measured agents. Press `t` to switch between the operationally ordered flat roster and a parent/child tree. Press `/` to filter agents by id or display name.
+The header aggregates status and usage across measured agents. Press `t` to switch between the operationally ordered flat roster and a parent/child tree. Press `/` to search by agent id, display name, or task summary. For rows without a task, the filter searches the displayed activity instead.
 
 On a wide terminal, the selected agent's inspector appears beside the roster. On a narrow terminal, press `Tab` to replace the roster with it. The inspector adds:
 
@@ -48,7 +48,7 @@ Metrics depend on the progress or persisted usage data available for that agent.
 | `j` / `k`, `↑` / `↓`, wheel | Select an agent.                                                             |
 | `Enter` or click            | Open the selected agent.                                                     |
 | `t`                         | Toggle flat and parent/child views.                                          |
-| `/`                         | Filter agents by id or display name.                                         |
+| `/`                         | Filter agents by id, display name, or task summary.                          |
 | `1` / `2`                   | Switch between Agents and Activity sections.                                 |
 | `Tab`                       | Toggle the inspector on narrow terminals.                                    |
 | `PageUp` / `PageDown`       | Scroll an open inspector.                                                    |
@@ -77,7 +77,7 @@ For a normal local subagent, `Enter` or click focuses the main TUI on that agent
 3. Change its model or thinking level with `Alt+P`, `/switch`, `Ctrl+P`, `Shift+Tab`, or `/effort`. These switches are session-only and leave the main session alone. `/model` and `Alt+M` open the same session-only picker, because role assignments configure the main session.
 4. Press `Esc` with an empty editor, or double-tap `←`, to return to the main session.
 
-Steering uses the normal prompt path, so the message and response are written to the subagent's persisted session history. While a subagent is focused, `Esc` returns to the main session; it does not interrupt the subagent.
+Steering uses the normal prompt path, so the message and response are written to the subagent's persisted session history. While a subagent is focused, `Esc` returns to the main session; it does not interrupt the subagent. The Stop control stops the subagent's turn, keeps your draft and returns messages still queued for it to the editor. A subagent that still owes a structured result is then asked for it and may go on working; kill it to end it.
 
 Contexts without a local focusable session use the Hub's full-screen transcript viewer instead. This includes collab guests and advisor rows; advisor transcripts are read-only. The viewer incrementally tails the file-backed transcript and provides an input line only when the selected agent can be messaged. Sending there has the same semantics: revive if parked or killed, steer if running, and prompt if idle.
 

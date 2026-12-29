@@ -1,3 +1,4 @@
+import { stringifyJsonLine } from "../json";
 import type { AnyMessage } from "./transport";
 
 /** Bidirectional JSON-RPC message transport. */
@@ -14,7 +15,7 @@ export function ndJsonStream(output: WritableStream<Uint8Array>, input: Readable
 		async write(message) {
 			const writer = output.getWriter();
 			try {
-				await writer.write(encoder.encode(`${JSON.stringify(message)}\n`));
+				await writer.write(encoder.encode(`${stringifyJsonLine(message)}\n`));
 			} finally {
 				writer.releaseLock();
 			}

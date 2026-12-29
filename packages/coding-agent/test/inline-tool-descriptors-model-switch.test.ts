@@ -11,7 +11,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 describe("inline tool descriptors across model switches", () => {
 	const gemini = getBundledModel("google", "gemini-3-pro-preview");
 	const glm = getBundledModel("opencode-go", "glm-5.3-flash");
-	const kit = new LeanSessionKit("@pi-inline-descriptors-switch-", { keys: ["google", "opencode-go"] });
+	const kit = new LeanSessionKit("pi-inline-descriptors-switch-", { keys: ["google", "opencode-go"] });
 	afterAll(() => kit[Symbol.asyncDispose]());
 	const start = (settings: Settings, options: Partial<CreateAgentSessionOptions> = {}) =>
 		kit.start({ settings, model: gemini, toolNames: ["read"], ...options });
@@ -87,5 +87,59 @@ describe("inline tool descriptors across model switches", () => {
 		expect(sent[0]).toEqual([gemini.id, ""]);
 		expect(sent.at(-1)?.[0]).toBe(glm.id);
 		expect(sent.at(-1)?.[1]).not.toBe("");
+	});
+
+	// A prewalk handoff switches models between turns of one run, without a new prompt. The request after the
+	// switch must follow the new model's pruning, or Bedrock rejects the tools for empty descriptions.
+	it("sends required tool descriptions to the model a prewalk handoff lands on mid-run", async () => {
+		const session = await start(Settings.isolated({ inlineToolDescriptors: "auto", "compaction.enabled": false }), {
+			toolNames: ["read", "write"],
+		});
+		const mock = createMockModel();
+		const sent: Array<[string, string | undefined]> = [];
+		session.agent.streamFn = (model, context, options) => {
+			sent.push([model.id, context.tools?.find(tool => tool.name === "read")?.description]);
+			mock.push(
+				model.id === gemini.id
+					? {
+							content: [
+								{ type: "toolCall", id: "w1", name: "write", arguments: { path: "note.txt", content: "x" } },
+							],
+						}
+					: { content: ["Done on the handoff target"] },
+			);
+			return mock.stream(model, context, options);
+		};
+
+		expect(session.armPrewalk(glm)).toBe(true);
+		await session.prompt("Write a note");
+		await session.waitForIdle();
+
+		expect(sent.map(([id, description]) => [id, description === ""])).toEqual([
+			[gemini.id, true],
+			[glm.id, false],
+		]);
+	});
+
+	it.each<[string, Partial<CreateAgentSessionOptions>, boolean]>([
+		["custom systemPromptTemplate omitting toolInventory", { systemPromptTemplate: "Minimal system prompt." }, false],
+		[
+			"custom systemPromptTemplate rendering toolInventory",
+			{ systemPromptTemplate: "Minimal prompt.\n{{toolInventory}}" },
+			true,
+		],
+		["customSystemPrompt (SYSTEM.md)", { customSystemPrompt: "Custom SYSTEM.md prompt." }, false],
+		["systemPrompt callback replacing block 0", { systemPrompt: () => ["Replaced without catalog."] }, false],
+		[
+			"systemPrompt callback editing block 0 while keeping toolInventory",
+			{ systemPrompt: blocks => [blocks[0]!.replace("Workstation", "Host"), ...blocks.slice(1)] },
+			true,
+		],
+	])("gates wire description pruning on rendered inventory for %s", async (_label, extra, expectedPruned) => {
+		const session = await start(Settings.isolated({ inlineToolDescriptors: "auto" }), extra);
+		const view = await providerView(session);
+		expect(view.catalog).toBe(expectedPruned);
+		expect(view.readDescription === "").toBe(expectedPruned);
+		expect(session.agent.pruneToolDescriptions).toBe(expectedPruned);
 	});
 });

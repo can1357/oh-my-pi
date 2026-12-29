@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { zaiUsageProvider } from "@oh-my-pi/pi-ai/usage/zai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { buildUsageReportText } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/usage-report";
 
 describe("/usage with Z.AI credit quotas", () => {
@@ -17,7 +18,12 @@ describe("/usage with Z.AI credit quotas", () => {
 		);
 
 		const text = await buildUsageReportText({
-			session: { model: undefined, getSessionStats: () => ({}), fetchUsageReports: async () => [report!] },
+			session: {
+				model: undefined,
+				settings: Settings.isolated(),
+				getSessionStats: () => ({}),
+				fetchUsageReports: async () => [report!],
+			},
 		} as never);
 
 		expect(text).toContain("42.00% used");

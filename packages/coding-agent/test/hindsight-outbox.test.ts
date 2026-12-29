@@ -6,6 +6,7 @@ import { Settings } from "../src/config/settings";
 import { hindsightBackend } from "../src/hindsight/backend";
 import { HindsightApi } from "../src/hindsight/client";
 import { loadHindsightConfig } from "../src/hindsight/config";
+import { HindsightOperationTracker } from "../src/hindsight/operations";
 import type { OutboxEvent } from "../src/hindsight/outbox";
 import { HindsightSessionState } from "../src/hindsight/state";
 import type { AgentSession, AgentSessionEventListener } from "../src/session/agent-session";
@@ -29,28 +30,40 @@ let accepted: WireItem[];
 let status: number | ((items: WireItem[]) => number);
 let gate: Promise<void> | undefined;
 let onRequest: (() => void) | undefined;
+let operationId: string | undefined;
+let operationStatus: { status: string; error_message?: string } | undefined;
+let operationChecks: string[];
 let server: Bun.Server<undefined>;
 const states: HindsightSessionState[] = [];
 
 beforeEach(() => {
-	temp = TempDir.createSync("@hindsight-outbox-test-");
+	temp = TempDir.createSync("hindsight-outbox-test-");
 	requests = [];
 	accepted = [];
 	status = 202;
 	gate = undefined;
 	onRequest = undefined;
+	operationId = undefined;
+	operationStatus = undefined;
+	operationChecks = [];
 	server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: 0,
 		async fetch(request) {
+			const url = new URL(request.url);
 			if (request.method === "PUT") return Response.json({});
+			if (request.method === "GET" && url.pathname.includes("/operations/")) {
+				const checked = decodeURIComponent(url.pathname.slice(url.pathname.lastIndexOf("/") + 1));
+				operationChecks.push(checked);
+				return Response.json({ operation_id: checked, ...(operationStatus ?? { status: "completed" }) });
+			}
 			const body = (await request.json()) as { items: WireItem[] };
 			requests.push(body.items);
 			onRequest?.();
 			if (gate) await gate;
 			const code = typeof status === "function" ? status(body.items) : status;
 			if (code < 300) accepted.push(...body.items);
-			return Response.json({ operation_id: "op" }, { status: code });
+			return Response.json(operationId ? { operation_id: operationId } : {}, { status: code });
 		},
 	});
 });
@@ -63,7 +76,7 @@ afterEach(async () => {
 	await temp.remove();
 });
 
-function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a") {
+function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a", entries: unknown[] = []) {
 	const settings = Settings.isolated({
 		"memory.backend": "hindsight",
 		"hindsight.apiUrl": server.url.origin,
@@ -76,11 +89,12 @@ function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a
 	});
 	vi.spyOn(settings, "getAgentDir").mockReturnValue(temp.path());
 	const notices: string[] = [];
+	const notified = Promise.withResolvers<void>();
 	let current: HindsightSessionState | undefined;
 	const session = {
 		sessionId,
 		settings,
-		sessionManager: { getCwd: () => "/projects/alpha", getEntries: () => [] },
+		sessionManager: { getCwd: () => "/projects/alpha", getEntries: () => entries },
 		getHindsightSessionState: () => current,
 		setHindsightSessionState: (next: HindsightSessionState | undefined) => {
 			const previous = current;
@@ -88,9 +102,12 @@ function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a
 			if (next) states.push(next);
 			return previous;
 		},
-		emitNotice: (_level: string, message: string) => notices.push(message),
+		emitNotice: (_level: string, message: string) => {
+			notices.push(message);
+			notified.resolve();
+		},
 		subscribe: (_listener: AgentSessionEventListener) => () => {},
-		refreshBaseSystemPrompt: async () => {},
+		proposeHeadRefresh: async () => {},
 	};
 	const config = loadHindsightConfig(settings);
 	const state = new HindsightSessionState({
@@ -108,7 +125,16 @@ function fixture(overrides: Record<string, unknown> = {}, sessionId = "session-a
 	const tool = new MemoryRetainTool(toolSession);
 	const retain = (id: string, ...contents: string[]) =>
 		tool.execute(id, { items: contents.map(content => ({ content })) });
-	return { state, settings, session, notices, tool, retain, drain: () => state.flushRetainQueue() };
+	return {
+		state,
+		settings,
+		session,
+		notices,
+		notified: notified.promise,
+		tool,
+		retain,
+		drain: () => state.flushRetainQueue(),
+	};
 }
 
 const outboxDir = () => path.join(temp.path(), "hindsight-outbox");
@@ -154,6 +180,16 @@ function eventWithContent(pending: OutboxEvent[], content: string): OutboxEvent 
 }
 
 const quarantined = (event: OutboxEvent) => path.join(quarantineDir(), `${event.id}.json`);
+
+/** A session-end transcript snapshot of `documentId`, as `retainSession` persists it. */
+const snapshot = (documentId: string, content: string) => ({
+	sessionId: "session-a",
+	documentId,
+	content,
+	context: "omp",
+	tags: [],
+	timestamp: new Date(),
+});
 
 async function refusals(...contents: string[]) {
 	status = 400;
@@ -210,6 +246,247 @@ describe("Hindsight retain outbox", () => {
 		expect(accepted[0].update_mode).toBe("replace");
 		expect(Date.parse(accepted[0].timestamp)).toBe(Date.parse(original.timestamp));
 		expect(await events()).toEqual([]);
+	});
+
+	it("drains a remaining-turn transcript kept by a shutdown abort from the next session, once", async () => {
+		const entries: unknown[] = [
+			{ type: "message", message: { role: "user", content: "question 1" } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "answer 1" }] } },
+		];
+		// The state starts tracking before the turn lands, then the turn arrives.
+		const tracked: unknown[] = [];
+		const first = fixture({ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1 }, "session-a", tracked);
+		tracked.push(...entries);
+
+		// Stall the direct send at the server, then abort it as the shutdown budget does.
+		const requested = Promise.withResolvers<void>();
+		gate = Promise.withResolvers<void>().promise;
+		onRequest = () => requested.resolve();
+		const cancel = new AbortController();
+		const retaining = first.state.retainRemainingTurns(cancel.signal);
+		await requested.promise;
+		cancel.abort();
+		await retaining;
+		onRequest = undefined;
+		gate = undefined;
+
+		const [persisted] = await events();
+		expect(persisted.documentId).toBe("session-a");
+		expect(persisted.content).toContain("question 1");
+		expect(persisted.content).toContain("answer 1");
+		first.state.dispose();
+
+		// A fresh session with the same transcript adds no turn; startup drains the kept payload.
+		const next = fixture({ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1 }, "session-a", entries);
+		await hindsightBackend.start({
+			session: next.session as unknown as AgentSession,
+			settings: next.settings,
+			modelRegistry: undefined!,
+			agentDir: temp.path(),
+			taskDepth: 0,
+		});
+		const resumed = next.session.getHindsightSessionState()!;
+		await resumed.flushRetainQueue();
+		expect(accepted).toHaveLength(1);
+		expect(accepted[0].document_id).toBe("session-a");
+		expect(accepted[0].content).toContain("question 1");
+		expect(accepted[0].update_mode).toBe("replace");
+		expect(await events()).toEqual([]);
+
+		const sent = requests.length;
+		await resumed.flushRetainQueue();
+		expect(requests).toHaveLength(sent);
+	});
+
+	it("leaves a shutdown snapshot persisted mid-flush to its direct send, not a re-drain", async () => {
+		const host = fixture({ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1 });
+		await host.retain("before-flush", "written before the snapshot");
+
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const flushing = host.state.flushRetainQueue();
+		await requested.promise;
+
+		// The direct send is still in flight, but the durable copy lands after the drain's snapshot.
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "shutdown snapshot"));
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+		await flushing;
+
+		// The in-flight flush does not send it a second time beside the direct send.
+		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot"]);
+		expect((await events()).map(event => event.content)).toEqual(["shutdown snapshot"]);
+
+		// A copy the direct send never acknowledged goes out with the next drain.
+		await host.drain();
+		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot", "shutdown snapshot"]);
+		expect(accepted[1].document_id).toBe("session-a");
+		expect(await events()).toEqual([]);
+	});
+
+	it("drains queued last-turn snapshots for different ranges in publication order", async () => {
+		const host = fixture();
+		await host.state.retainQueue.persistTranscript(snapshot("session-a-1-1", "first range"));
+		await host.state.retainQueue.persistTranscript(snapshot("session-a-1-2", "second range"));
+
+		await host.state.flushRetainQueue();
+		expect(accepted.map(item => item.content)).toEqual(["first range", "second range"]);
+		expect(accepted.map(item => item.document_id)).toEqual(["session-a-1-1", "session-a-1-2"]);
+		expect(await events()).toEqual([]);
+	});
+
+	it("replaces a pending stale snapshot with a newer one for the same document", async () => {
+		const host = fixture();
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "stale snapshot"));
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "newer snapshot"));
+		expect((await events()).map(event => event.content)).toEqual(["newer snapshot"]);
+
+		await host.state.flushRetainQueue();
+		expect(accepted.map(item => item.content)).toEqual(["newer snapshot"]);
+		expect(accepted[0].document_id).toBe("session-a");
+		expect(await events()).toEqual([]);
+	});
+
+	it("keeps a newer snapshot that replaced the one a drain was delivering, for the next drain", async () => {
+		const host = fixture();
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "stale snapshot"));
+
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const flushing = host.state.flushRetainQueue();
+		await requested.promise;
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "newer snapshot"));
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+		await flushing;
+
+		// Acknowledging the stale send must not delete its replacement.
+		expect(accepted.map(item => item.content)).toEqual(["stale snapshot"]);
+		expect((await events()).map(event => event.content)).toEqual(["newer snapshot"]);
+
+		await host.drain();
+		expect(accepted.map(item => item.content)).toEqual(["stale snapshot", "newer snapshot"]);
+		expect(await events()).toEqual([]);
+	});
+
+	it("does not send a snapshot a direct send discarded or a newer one replaced after the drain read it", async () => {
+		const host = fixture();
+		await host.retain("tool", "tool memory");
+		await host.state.retainQueue.persistTranscript(snapshot("discarded", "discarded snapshot"));
+		await host.state.retainQueue.persistTranscript(snapshot("replaced", "stale snapshot"));
+
+		// The tool memory's tag set goes first; the snapshots change while its request is in flight.
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const flushing = host.state.flushRetainQueue();
+		await requested.promise;
+		await host.state.retainQueue.discardDocument("session-a", "discarded");
+		await host.state.retainQueue.persistTranscript(snapshot("replaced", "newer snapshot"));
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+		await flushing;
+
+		expect(accepted.map(item => item.content)).toEqual(["tool memory"]);
+		await host.drain();
+		expect(accepted.map(item => item.content)).toEqual(["tool memory", "newer snapshot"]);
+		expect(await events()).toEqual([]);
+	});
+
+	it("sends a full-session transcript after a drain delivering an older snapshot of it, not before", async () => {
+		const tracked: unknown[] = [];
+		const host = fixture(
+			{ "hindsight.autoRetain": true, "hindsight.retainEveryNTurns": 1, "hindsight.retainMode": "full-session" },
+			"session-a",
+			tracked,
+		);
+		await host.state.retainQueue.persistTranscript(snapshot("session-a", "stale snapshot"));
+		tracked.push(
+			{ type: "message", message: { role: "user", content: "question 1" } },
+			{ type: "message", message: { role: "assistant", content: [{ type: "text", text: "answer 1" }] } },
+		);
+
+		// Stall only the drain's request; the direct send would otherwise be answered at once.
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const flushing = host.drain();
+		await requested.promise;
+		gate = undefined;
+		// Release the drain once the direct send either queues behind it or reaches the server first.
+		const ready = Promise.withResolvers<void>();
+		onRequest = () => ready.resolve();
+		const queue = host.state.retainQueue;
+		const deliverExclusively = queue.deliverExclusively.bind(queue);
+		vi.spyOn(queue, "deliverExclusively").mockImplementation(deliver => {
+			ready.resolve();
+			return deliverExclusively(deliver);
+		});
+		const retaining = host.state.retainRemainingTurns();
+		await ready.promise;
+		onRequest = undefined;
+		stall.resolve();
+		await Promise.all([flushing, retaining]);
+
+		expect(accepted.map(item => item.document_id)).toEqual(["session-a", "session-a"]);
+		expect(accepted[0].content).toBe("stale snapshot");
+		expect(accepted[1].content).toContain("question 1");
+		expect(await events()).toEqual([]);
+	});
+
+	it("makes a concurrent flush wait for the re-drain the in-flight flush starts", async () => {
+		const host = fixture();
+		await host.retain("before-flush", "written before the snapshot");
+
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const owner = host.state.flushRetainQueue();
+		await requested.promise;
+		await host.retain("mid-flush", "written mid-flush");
+		const waiter = host.state.flushRetainQueue();
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+
+		// The waiter resolves only after the owner's re-drain delivered the late event.
+		await waiter;
+		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot", "written mid-flush"]);
+		expect(await events()).toEqual([]);
+		await owner;
+	});
+
+	it("does not re-drain right after a failed drain, for the owner or a waiter", async () => {
+		const host = fixture();
+		await host.retain("before-flush", "written before the snapshot");
+
+		status = 503;
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const owner = host.state.flushRetainQueue();
+		await requested.promise;
+		// Published mid-drain: an immediate re-drain would retry the outage before its backoff.
+		await host.retain("mid-flush", "written mid-flush");
+		const waiter = host.state.flushRetainQueue();
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+		await Promise.all([owner, waiter]);
+
+		expect(requests).toHaveLength(1);
+		expect(await events()).toHaveLength(2);
 	});
 
 	it("deduplicates a retried call, but not a distinct call or a reused call id with new content", async () => {
@@ -287,30 +564,16 @@ describe("Hindsight retain outbox", () => {
 		expect(await events()).toEqual([]);
 	});
 
-	it("queues nothing when a pending event cannot be read to place the call after it", async () => {
-		const { retain, drain } = fixture();
-		await retain("earlier", "earlier");
-		const [earlier] = await eventFiles();
-		const realReadFile = fs.readFile;
-		const failing = vi.spyOn(fs, "readFile").mockImplementation((async (...args: Parameters<typeof fs.readFile>) => {
-			if (String(args[0]) === earlier) throw Object.assign(new Error("simulated read failure"), { code: "EIO" });
-			return realReadFile(...args);
-		}) as typeof fs.readFile);
-
-		await expect(retain("later", "later")).rejects.toThrow(/NOT queued/);
-		expect(await eventFiles()).toEqual([earlier]);
-		failing.mockRestore();
-		await retain("later", "later");
-		await drain();
-		expect(accepted.map(item => item.content)).toEqual(["earlier", "later"]);
-	});
-
 	it("queues nothing when the call's sequence would pass the largest safe integer", async () => {
 		const { retain, drain } = fixture();
 		await retain("near-the-end", "last but one");
 		const [file] = await eventFiles();
 		const event = (await Bun.file(file).json()) as OutboxEvent;
 		await Bun.write(file, JSON.stringify({ ...event, sequence: Number.MAX_SAFE_INTEGER - 1 }));
+		await Bun.write(
+			path.join(path.dirname(file), "sequence"),
+			JSON.stringify({ next: Number.MAX_SAFE_INTEGER, events: [path.basename(file)] }),
+		);
 
 		await expect(retain("crosses", "one", "two")).rejects.toThrow(/NOT queued/);
 		expect(await eventFiles()).toEqual([file]);
@@ -321,6 +584,29 @@ describe("Hindsight retain outbox", () => {
 		await drain();
 		expect(accepted.map(item => item.content)).toEqual(["last but one", "last"]);
 		expect(await events()).toEqual([]);
+	});
+
+	it("numbers a call after events an older, scan-numbering release published beside this one", async () => {
+		const { retain, drain } = fixture();
+		await retain("first", "first");
+		const [file] = await eventFiles();
+		const first = (await Bun.file(file).json()) as OutboxEvent;
+		// That release numbers each call one past the pending events and leaves the sequence record alone.
+		for (const [index, content] of ["older release one", "older release two"].entries()) {
+			const id = `omp-retain-${String(index).repeat(32)}`;
+			const older = { ...first, id, content, sequence: first.sequence! + 1 + index };
+			await Bun.write(path.join(path.dirname(file), `${id}.json`), JSON.stringify(older));
+		}
+		await retain("after", "after");
+		// The last call gets the oldest mtime, so only its sequence can put it after the older release's.
+		for (const pending of await eventFiles()) {
+			if (((await Bun.file(pending).json()) as OutboxEvent).content !== "after") continue;
+			const at = new Date(Date.now() - 3_000);
+			await fs.utimes(pending, at, at);
+		}
+
+		await drain();
+		expect(accepted.map(item => item.content)).toEqual(["first", "older release one", "older release two", "after"]);
 	});
 
 	it("rejects a call that would overflow the outbox without writing any of it", async () => {
@@ -608,6 +894,47 @@ describe("Hindsight retain outbox", () => {
 		await drain();
 		expect(await eventFiles()).toEqual([]);
 		expect(requests).toHaveLength(0);
+	});
+
+	it("records accepted operation ids before deleting the outbox event", async () => {
+		operationId = "11111111-1111-4111-8111-111111111111";
+		const remainingAtRecord: number[] = [];
+		const record = HindsightOperationTracker.prototype.record;
+		vi.spyOn(HindsightOperationTracker.prototype, "record").mockImplementation(async function (
+			this: HindsightOperationTracker,
+			response,
+		) {
+			remainingAtRecord.push((await eventFiles()).length);
+			return record.call(this, response);
+		});
+		const { retain, drain } = fixture();
+
+		await retain("order", "keep the event until its operation is durable");
+		await drain();
+
+		expect(remainingAtRecord).toEqual([1]);
+		expect(await events()).toEqual([]);
+	});
+
+	it("reports an accepted async retain whose Hindsight operation later fails", async () => {
+		vi.useFakeTimers();
+		try {
+			operationId = "11111111-1111-4111-8111-111111111111";
+			operationStatus = { status: "failed", error_message: "extraction failed" };
+			const { retain, drain, notices, notified, state } = fixture();
+			await retain("tracked", "remember this");
+			await drain();
+
+			vi.advanceTimersByTime(1_000);
+			await notified;
+			expect(operationChecks).toEqual([operationId]);
+			expect(notices).toEqual([
+				"Hindsight memory retention failed for operation 11111111-1111-4111-8111-111111111111: extraction failed",
+			]);
+			state.dispose();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 
 	it("fails the tool call before acknowledging when the outbox is unwritable", async () => {

@@ -253,11 +253,6 @@ export class ToolChoiceQueue {
 		this.#pendingInvokers = [];
 	}
 
-	/** True when at least one non-forcing pending preview is registered. */
-	get hasPendingInvoker(): boolean {
-		return this.#pendingInvokers.length > 0;
-	}
-
 	/** The head (most-recently registered) pending invoker's handler, run by `resolve` or `reject`. */
 	peekPendingInvoker(): ((input: unknown) => Promise<unknown> | unknown) | undefined {
 		return this.#pendingInvokers.at(-1)?.onInvoked;

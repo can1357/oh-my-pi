@@ -23,7 +23,7 @@ sys.path.insert(0, str(HERE))
 
 import squad  # noqa: E402
 from final import MODELS, cached  # noqa: E402
-from providers import llm_complete, load_env_key  # noqa: E402
+from providers import is_openai, is_openrouter, llm_complete, load_env_key  # noqa: E402
 from run import CACHE, RESULTS, load_prompt, sha8  # noqa: E402
 
 def main() -> None:
@@ -56,11 +56,14 @@ def main() -> None:
     ap.add_argument("--fresh", action="store_true")
     args = ap.parse_args()
 
-    keys = {
-        "anthropic": load_env_key("ANTHROPIC_API_KEY", args.env),
-        "openai": load_env_key("OPENAI_API_KEY", args.env),
-        "openrouter": load_env_key("OPENROUTER_API_KEY", args.env),
-    }
+    route = (
+        "openrouter"
+        if is_openrouter(args.model)
+        else "openai"
+        if is_openai(args.model)
+        else "anthropic"
+    )
+    keys = {route: load_env_key(f"{route.upper()}_API_KEY", args.env)}
     paras = squad.load_paragraphs(CACHE)
     flow, offsets = squad.build_flow(paras, args.chars)
     questions = squad.sample_chunk_questions(

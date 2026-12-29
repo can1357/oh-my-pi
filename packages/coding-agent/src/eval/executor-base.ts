@@ -12,11 +12,12 @@ import { ToolAbortError } from "../tools/tool-errors";
 import {
 	resolveOutputMaxColumns,
 	resolveOutputSinkArtifactMaxBytes,
-	resolveOutputSinkHeadBytes,
+	resolveOutputSinkWindows,
 } from "../tools/output-meta";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP, isEvalTimeoutControlEvent } from "./bridge-timeout";
 import type { JsStatusEvent } from "./js/shared/types";
 import { registerPyToolBridge } from "./py/tool-bridge";
+import type { CellTouchLog } from "./touch-log";
 import type { EvalDisplayOutput } from "./types";
 import type { FileChange } from "../tools/file-changes";
 
@@ -85,12 +86,11 @@ export interface KernelExecutorBaseOptions {
 	signal?: AbortSignal;
 	onStatus?: (event: JsStatusEvent) => void;
 	emitStatus?: (event: JsStatusEvent) => void;
-	/** Shows the user `out://` replies of the cell's bridged tool calls; absent, those calls are refused. */
-	onReply?: (text: string) => void;
 	/** Each file the cell's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
-	/** Journal the cell's file changes that are otherwise reported only when it ends (its Python's own I/O). */
-	syncFileChanges?: () => Promise<void>;
+	onMedia?: (path: string) => void;
+	/** Host collector shared by this cell's I/O and bridged writes. */
+	touchLog?: CellTouchLog;
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
 	bridgeSessionId?: string;
@@ -197,6 +197,7 @@ export interface GenericKernel<TEnv> {
 		cancelled: boolean;
 		timedOut: boolean;
 		kernelKilled?: boolean;
+		requestWritten?: boolean;
 		stdinRequested?: boolean;
 	}>;
 }
@@ -366,7 +367,7 @@ function createBridgeAbortShield(source: AbortSignal | undefined): BridgeAbortSh
 		}
 		if (event.op !== EVAL_TIMEOUT_RESUME_OP || pauseDepth === 0) return;
 		pauseDepth--;
-		if (shield.abortRequested && !controller.signal.aborted) controller.abort(abortReason);
+		if (pauseDepth === 0 && shield.abortRequested && !controller.signal.aborted) controller.abort(abortReason);
 	};
 	shield.dispose = (): void => {
 		removeAbortListener?.();
@@ -431,7 +432,7 @@ interface ManagedKernelEnvOptions {
 	bridge?: { url: string; token: string };
 	localRoots?: Record<string, string>;
 	/** Shared touch endpoint and scoped route exported to the kernel and its subprocesses. */
-	touchRoute?: { sock: string; id: string };
+	touchLog?: { sock: string; id: string };
 }
 interface ManagedKernelEnvPolicy {
 	sparse?: boolean;
@@ -447,7 +448,7 @@ export function buildManagedKernelEnvPatch(
 	policy?: ManagedKernelEnvPolicy,
 ): KernelEnvPatch {
 	const localRoots = options.localRoots;
-	const route = options.touchRoute;
+	const route = options.touchLog;
 	if (policy?.sparse) {
 		const patch: Record<string, string | undefined> = {};
 		if (options.sessionFile) patch.PI_SESSION_FILE = options.sessionFile;
@@ -569,7 +570,7 @@ export async function executeWithKernelBase<
 	const sink = new OutputSink({
 		onChunk: options?.onChunk,
 		allocateArtifact: options?.allocateArtifact,
-		headBytes: resolveOutputSinkHeadBytes(settings),
+		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 	});
@@ -626,10 +627,10 @@ export async function executeWithKernelBase<
 					cellTimeoutMs: executionTimeoutMs ?? options.idleTimeoutMs ?? 0,
 					shieldedSignal: abortShield.signal,
 					emitStatus,
-					onReply: options.onReply,
 					onText: text => sink.push(text),
 					onFileChange: options.onFileChange,
-					syncFileChanges: options.syncFileChanges,
+					onMedia: options.onMedia,
+					touchLog: options.touchLog,
 					abortRequested: () => {
 						return abortShield.abortRequested;
 					},
@@ -663,7 +664,9 @@ export async function executeWithKernelBase<
 					? undefined
 					: abortShield.abortRequested
 						? "interrupted; kernel killed, state gone"
-						: "kernel died mid-cell; completion uncertain, not replayed";
+						: result.requestWritten === false
+							? "kernel died before cell ran; state gone"
+							: "kernel died mid-cell; completion uncertain, not replayed";
 			return kernelResultFromDump(await sink.dump(annotation), displayOutputs, {
 				exitCode: undefined,
 				cancelled: true,

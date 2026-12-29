@@ -2,13 +2,15 @@
 
 ## [Unreleased]
 
+## [19.4.2] - 2026-12-03
+
 ### Changed
 
-- JSON Schema emission collapses the undescribed literal members of any union, mixed or all-literal, into one `enum` branch (`'a' | 'b' | number` emits `anyOf: [{ enum: ["a", "b"] }, { type: "number" }]`), while a literal with its own description keeps its `const` branch ([#21311](https://github.com/can1357/oh-my-pi/pull/21311) by [@Xytronix](https://github.com/Xytronix))
+- JSON Schema exports group literals without descriptions into a single `enum` in both mixed and all-literal unions. Literals with descriptions retain their own `const` branches ([#21311](https://github.com/can1357/oh-my-pi/pull/21311) by [@Xytronix](https://github.com/Xytronix)).
 
 ### Fixed
 
-- Draft-07 JSON Schema exports preserve property names and default values that contain schema keywords ([#21400](https://github.com/can1357/oh-my-pi/pull/21400) by [@yyydddkkk](https://github.com/yyydddkkk)).
+- Draft-07 JSON Schema exports now preserve property names and default values that contain schema keywords ([#21400](https://github.com/can1357/oh-my-pi/pull/21400) by [@yyydddkkk](https://github.com/yyydddkkk)).
 
 ## [18.17.0] - 2026-11-06
 

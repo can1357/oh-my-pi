@@ -17,8 +17,6 @@ function sessionFor(cwd: string): ToolSession {
 	return toolSession(cwd, {
 		skills: [],
 		settings: Settings.isolated({
-			"async.enabled": false,
-			"bash.autoBackground.enabled": false,
 			"bash.direnv": "off",
 			"bashInterceptor.enabled": false,
 		}),

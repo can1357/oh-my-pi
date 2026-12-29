@@ -165,7 +165,7 @@ describe("embedded addon extraction", () => {
 		// Unhashed files belong to node_modules staging, not to extraction.
 		const staged = path.join(testDir, "pi_natives.win32-x64.node");
 		await Bun.write(staged, "staged");
-		expect(pruneStaleEmbeddedAddons({ targetDir: testDir, keepHash: "aaaa" })).toEqual([
+		expect(pruneStaleEmbeddedAddons({ targetDir: testDir, keepHash: "aaaa", inUse: () => false })).toEqual([
 			path.dirname(embeddedAddonPath(testDir, older)),
 		]);
 		expect(await fs.exists(embeddedAddonPath(testDir, current))).toBe(true);

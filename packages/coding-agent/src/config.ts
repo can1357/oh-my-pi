@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { CONFIG_DIR_NAME, getAgentDir, getProjectDir } from "@oh-my-pi/pi-utils";
+import { CONFIG_DIR_NAME, getAgentDir, getProjectDir, isProjectTrusted } from "@oh-my-pi/pi-utils";
 import { expandTilde } from "./tools/path-utils";
 
 export * from "./config/config-file";
@@ -116,7 +116,7 @@ export function getConfigDirs(subpath: string, options: GetConfigDirsOptions = {
 	}
 
 	// Project-level directory
-	if (project) {
+	if (project && isProjectTrusted()) {
 		const resolvedPath = path.resolve(cwd, CONFIG_DIR_NAME, subpath);
 		if (!existingOnly || fs.existsSync(resolvedPath)) {
 			results.push({ path: resolvedPath, level: "project" });
@@ -160,6 +160,7 @@ export function findConfigFile(subpath: string, options: GetConfigDirsOptions = 
  * Returns it as a single entry, or an empty array when no ancestor has one.
  */
 export function findAllNearestProjectConfigDirs(subpath: string, cwd: string = getProjectDir()): ConfigDirEntry[] {
+	if (!isProjectTrusted()) return [];
 	let currentDir = cwd;
 	while (true) {
 		const candidate = path.join(currentDir, CONFIG_DIR_NAME, subpath);

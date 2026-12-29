@@ -244,7 +244,7 @@ describe("--warn-cost / --max-cost", () => {
 	});
 
 	it("override the configured thresholds for the session", async () => {
-		using tempDir = TempDir.createSync("@omp-cost-gate-");
+		using tempDir = TempDir.createSync("omp-cost-gate-");
 		const authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		const settings = Settings.isolated({
 			"marketplace.autoUpdate": "off",
@@ -302,7 +302,7 @@ describe("cost gate in a running session", () => {
 	}
 
 	function sessionDirectory(): TempDir {
-		const dir = TempDir.createSync("@omp-cost-gate-session-");
+		const dir = TempDir.createSync("omp-cost-gate-session-");
 		tempDirs.push(dir);
 		return dir;
 	}

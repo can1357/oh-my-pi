@@ -6,7 +6,7 @@ import { mockDiscovery, taskSession, testAgent } from "../helpers/Ucodingagen10"
 
 afterEach(() => vi.restoreAllMocks());
 
-const settings = { "async.enabled": false, "task.batch": true, "task.isolation.enabled": false };
+const settings = { "task.batch": true, "task.isolation.enabled": false };
 
 it("uses the first allowed spawn as the schema default", () => {
 	const schema = getTaskSchema({ isolationEnabled: false, batchEnabled: false, defaultAgent: "fact-finder" });

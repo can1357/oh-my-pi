@@ -134,9 +134,10 @@ export function buildClaudeCodeTlsFetchOptions(
 }
 
 /**
- * Warm-up target for a first-party `anthropic` model: the effective official
- * API URL plus the TLS options real requests use (sockets pool per TLS
- * configuration, so a warm-up made with other options is never reused).
+ * Warm-up target for a first-party `anthropic` model: Claude Code's preconnect
+ * probe (`/api/hello`, which answers 200 where the API root answers 404) on the
+ * effective official API host, plus the TLS options real requests use (sockets
+ * pool per TLS configuration, so a warm-up made with other options is never reused).
  * `undefined` when requests resolve elsewhere — `ANTHROPIC_BASE_URL` or
  * Foundry gateways never receive unsolicited probes.
  */
@@ -144,5 +145,8 @@ export function resolveAnthropicPrewarmTarget(model: Model<Api>): { url: string;
 	if (!isAnthropicMessagesModel(model)) return undefined;
 	const baseUrl = resolveAnthropicBaseUrl(model) ?? "https://api.anthropic.com";
 	if (!isOfficialAnthropicApiUrl(baseUrl)) return undefined;
-	return { url: baseUrl, init: { ...buildClaudeCodeTlsFetchOptions(model, baseUrl) } };
+	return {
+		url: new URL("/api/hello", baseUrl).href,
+		init: { ...buildClaudeCodeTlsFetchOptions(model, baseUrl) },
+	};
 }

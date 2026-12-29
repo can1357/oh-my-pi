@@ -20,7 +20,16 @@ import {
 	NO_RECURRING_TARIFF,
 	parseDatedCostCards,
 } from "./pricing";
-import { type Api, type EffectiveTokenCost, MODEL_KINDS, type Model, type ModelCost, type ModelSpec } from "./types";
+import {
+	type Api,
+	type EffectiveTokenCost,
+	INPUT_MODALITIES,
+	type InputModality,
+	MODEL_KINDS,
+	type Model,
+	type ModelCost,
+	type ModelSpec,
+} from "./types";
 import { cleanModelName } from "./utils";
 
 function numberField(source: object, key: string): number | undefined {
@@ -34,8 +43,11 @@ function objectPayload(value: unknown): object | undefined {
 }
 
 /** Narrow a compiled `input-modalities` axis value to the model input union. */
-function isInputModalities(value: unknown): value is ("text" | "image")[] {
-	return Array.isArray(value) && value.every(entry => entry === "text" || entry === "image");
+function isInputModalities(value: unknown): value is InputModality[] {
+	return (
+		Array.isArray(value) &&
+		value.every(entry => typeof entry === "string" && (INPUT_MODALITIES as readonly string[]).includes(entry))
+	);
 }
 
 /**
@@ -43,7 +55,7 @@ function isInputModalities(value: unknown): value is ("text" | "image")[] {
  * corrections (`cost-patch`, `limits-patch`, `long-context-cost`,
  * `context-window-floor`) overwrite upstream values; selection metadata
  * (`priority`, `apply-patch-tool-type`, `service-tier-cost`,
- * `requires-cursor-tool-schema-projection`, `requires-tool-result-image-hoisting`,
+ * `requires-cursor-tool-schema-projection`, `replays-cursor-thinking-from-content`, `requires-tool-result-image-hoisting`,
  * `supports-assistant-prefill`) is rule-owned; `context-promotion-target` fills
  * only when the spec left it unset.
  */
@@ -107,20 +119,14 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 		model.editPromptVariant = editPromptVariant;
 	}
 	const pricingStatus = catalog.pricingStatus;
-	if (
-		pricingStatus === "free" ||
-		pricingStatus === "included" ||
-		pricingStatus === "variable" ||
-		pricingStatus === "unknown"
-	) {
+	if (pricingStatus === "free" || pricingStatus === "included") {
+		// A live roster can declare the account's pool independently of the bundled default.
+		model.pricingStatus ??= pricingStatus;
+	} else if (pricingStatus === "variable" || pricingStatus === "unknown") {
 		model.pricingStatus = pricingStatus;
 	}
-	const requiresCursorToolSchemaProjection = catalog.requiresCursorToolSchemaProjection;
-	if (requiresCursorToolSchemaProjection === true) {
-		model.requiresCursorToolSchemaProjection = true;
-	} else {
-		delete model.requiresCursorToolSchemaProjection;
-	}
+	setRuleOwnedFlag(model, "requiresCursorToolSchemaProjection", catalog.requiresCursorToolSchemaProjection);
+	setRuleOwnedFlag(model, "replaysCursorThinkingFromContent", catalog.replaysCursorThinkingFromContent);
 	if (catalog.toolSchemasInContext === false) {
 		model.toolSchemasInContext = false;
 	} else {
@@ -146,6 +152,16 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 	if (typeof contextPromotionTarget === "string" && model.contextPromotionTarget === undefined) {
 		model.contextPromotionTarget = contextPromotionTarget;
 	}
+}
+
+/** A rule-owned flag the row carries only while its rule sets it to `#true`. */
+function setRuleOwnedFlag(
+	model: Model<Api>,
+	key: "requiresCursorToolSchemaProjection" | "replaysCursorThinkingFromContent",
+	value: unknown,
+): void {
+	if (value === true) model[key] = true;
+	else delete model[key];
 }
 
 /** The parsed dated cards of a row's `cost-patch` and `cost-fallback`. */
@@ -473,6 +489,8 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	}
 	// Configured kinds and lifetimes replace catalog values rather than merging with them.
 	if (spec.kindConfig !== undefined) model.kind = spec.kindConfig;
+	// An extension may declare `input: null`, which leaves it unset.
+	if (spec.inputConfig) model.input = spec.inputConfig;
 	if (spec.promptCacheConfig !== undefined) model.promptCache = { ...spec.promptCacheConfig };
 	return model;
 }

@@ -35,3 +35,21 @@ test("md draws registered link schemes as labels whose cells are hits carrying t
 		setLinkSchemes([]);
 	}
 });
+
+test("md's own links narrow the routed schemes: a thought's links={[]} draws plain Markdown with no hits", () => {
+	const text = "[grow](demo:x) [skip](other:y)";
+	const hrefs = (tree: unknown) =>
+		renderBlock(tree as never, 60, { env }).hits?.map(({ item }) => item as string) ?? [];
+	setLinkSchemes(["demo"]);
+	try {
+		expect(hrefs(<md text={text} />)).toEqual(["demo:x"]);
+		const thought = renderBlock((<md text={text} links={[]} />) as never, 60, { env });
+		expect(thought.hits ?? []).toEqual([]);
+		expect(thought.rows[0]).toContain("(demo:x)");
+		// Naming a scheme the host does not route claims nothing for it.
+		expect(hrefs(<md text={text} links={["demo", "other"]} />)).toEqual(["demo:x"]);
+		expect(hrefs(<md text={text} links={["other"]} />)).toEqual([]);
+	} finally {
+		setLinkSchemes([]);
+	}
+});

@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import {
@@ -30,6 +30,7 @@ import {
 	testSetSessionShutdownHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type {
+	ContextEvent,
 	Extension,
 	ExtensionActions,
 	ExtensionContextActions,
@@ -38,6 +39,7 @@ import type {
 	ExtensionError,
 	ExtensionMode,
 	ExtensionUIContext,
+	ExtensionUIDialogOptions,
 	InputEvent,
 	InputEventResult,
 	LoadExtensionsResult,
@@ -46,9 +48,17 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import type { MemoryRuntimeContext } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
+import {
+	deobfuscateToolArguments,
+	obfuscateToolArguments,
+	obfuscateToolResult,
+} from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
+import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm, wrapSteeringForModel } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
@@ -101,6 +111,8 @@ const contextActions = (overrides: Partial<ExtensionContextActions> = {}): Exten
 	getContextUsage: () => undefined,
 	compact: async () => {},
 	getSystemPrompt: () => [],
+	getSkills: () => [],
+	setSkillHidden: async () => {},
 	...overrides,
 });
 
@@ -178,7 +190,7 @@ const wrap = (tool: AgentTool, runner: ExtensionRunner) => new ExtensionToolWrap
 const exec = (tool: AgentTool, runner: ExtensionRunner, params: object = {}, context?: AgentToolContext) =>
 	wrap(tool, runner).execute("call", params, undefined, undefined, context);
 
-const firstText = (result: { content: readonly (TextContent | ImageContent)[] }): string | undefined => {
+const firstText = (result: { content: ReadonlyArray<{ type: string; text?: string }> }): string | undefined => {
 	const block = result.content[0];
 	return block?.type === "text" ? block.text : undefined;
 };
@@ -207,7 +219,7 @@ describe("ExtensionRunner", () => {
 	let authStorage: AuthStorage;
 
 	beforeAll(async () => {
-		sharedTempDir = TempDir.createSync("@pi-runner-shared-");
+		sharedTempDir = TempDir.createSync("pi-runner-shared-");
 		authStorage = await AuthStorage.create(path.join(sharedTempDir.path(), "testauth.db"));
 		modelRegistry = new ModelRegistry(authStorage);
 	});
@@ -218,7 +230,7 @@ describe("ExtensionRunner", () => {
 	});
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-runner-test-");
+		tempDir = TempDir.createSync("pi-runner-test-");
 		extensionsDir = path.join(getProjectAgentDir(tempDir.path()), "extensions");
 		fs.mkdirSync(extensionsDir, { recursive: true });
 		sessionManager = SessionManager.inMemory();
@@ -473,7 +485,7 @@ describe("ExtensionRunner", () => {
 			const { loaded } = await setup({
 				"text-renderer.ts": ext(`pi.registerAssistantTextRenderer(context => context.text.toUpperCase());`),
 			});
-			expect(makeRunner(loaded, { settings: Settings.isolated({}) }).getAssistantTextRenderers()).toEqual([]);
+			expect(makeRunner(loaded, { settings: Settings.isolated() }).getAssistantTextRenderers()).toEqual([]);
 			expect(makeRunner(loaded).getAssistantTextRenderers()).toEqual([]);
 			const [renderer] = makeRunner(loaded, { settings: assistantTextOn() }).getAssistantTextRenderers();
 			expect(
@@ -506,7 +518,7 @@ describe("ExtensionRunner", () => {
 			expect(loadError("link-internal-hijack.ts")).toContain("reserved");
 			expect(loadError("link-drive-letter.ts")).toContain("two or more characters");
 
-			const off = makeRunner(loaded, { settings: Settings.isolated({}) });
+			const off = makeRunner(loaded, { settings: Settings.isolated() });
 			expect(off.getLinkSchemes()).toEqual([]);
 			expect(await off.emitLinkActivate("demo:open/1")).toBe(false);
 
@@ -763,11 +775,11 @@ describe("ExtensionRunner", () => {
 			]);
 		});
 
-		it("passes response metadata to after_provider_response handlers and reports their errors without throwing", async () => {
+		it("passes response metadata including the signing credential to after_provider_response handlers", async () => {
 			const { runner, errors } = await setup({
 				"response.ts": ext(`
-					pi.on("after_provider_response", ({ status, headers, requestId, metadata }) => {
-						globalThis.__rec.push({ status, headers, requestId, metadata });
+					pi.on("after_provider_response", ({ status, headers, requestId, metadata, credentialId }) => {
+						globalThis.__rec.push({ status, headers, requestId, metadata, credentialId });
 					});
 					pi.on("after_provider_response", async () => { throw new Error("response failed"); });
 					pi.on("after_provider_response", event => { globalThis.__rec.push({ afterError: event.status }); });`),
@@ -777,6 +789,7 @@ describe("ExtensionRunner", () => {
 				headers: { "x-request-id": "req_123", "content-type": "text/event-stream" },
 				requestId: "req_123",
 				metadata: { provider: "test" },
+				credentialId: 42,
 			};
 			await runner.emitAfterProviderResponse(response);
 			expect(rec).toEqual([response, { afterError: 202 }]);
@@ -984,7 +997,7 @@ describe("ExtensionRunner", () => {
 					const session: ToolSession = {
 						cwd: tempDir.path(),
 						hasUI: false,
-						settings: Settings.isolated({ "eval.autoBackground.enabled": false, "eval.tools.enabled": true }),
+						settings: Settings.isolated({ "eval.tools.enabled": true }),
 						getSessionFile: () => null,
 						getSessionSpawns: () => null,
 						getEvalSessionId: () => owner,
@@ -1049,7 +1062,7 @@ describe("ExtensionRunner", () => {
 				const bash = new BashTool({
 					cwd: tempDir.path(),
 					hasUI: false,
-					settings: Settings.isolated({ "bash.autoBackground.enabled": false }),
+					settings: Settings.isolated(),
 					getSessionFile: () => null,
 					getSessionSpawns: () => null,
 					toolCommands,
@@ -1625,11 +1638,11 @@ describe("ExtensionRunner", () => {
 				{ type: "ui_select" },
 				{ type: "tool_approval_resolved", approved: true },
 			]);
-			// No abort signal reached the call, so the prompt gets no dialog options.
+			// Even without a turn signal the prompt gets one: an extension's answer closes it.
 			expect(select).toHaveBeenCalledWith(
 				expect.stringContaining("Allow tool: dangerous_tool"),
 				["Approve", "Approve dangerous_tool for this session", "Deny"],
-				undefined,
+				{ signal: expect.any(AbortSignal), approval: true, toolCallId: "call" },
 			);
 		});
 
@@ -1661,6 +1674,190 @@ describe("ExtensionRunner", () => {
 			]);
 		});
 
+		it("refuses a headless call without approval handlers before rendering its prompt", async () => {
+			const formatApprovalDetails = vi.fn((): string[] => {
+				throw new Error("formatter failed");
+			});
+			await expect(
+				exec({ ...approvalTool, formatApprovalDetails }, bareRunner(), {}, toolContext()),
+			).rejects.toThrow('Tool "dangerous_tool" requires approval but no interactive UI available.');
+			expect(formatApprovalDetails).not.toHaveBeenCalled();
+		});
+
+		it("refuses instead of prompting where no prompt may open, yet honors a session grant", async () => {
+			const runner = bareRunner();
+			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
+			selectWith(runner, select);
+			const run = (id: string, approvalUnavailable?: string) =>
+				wrap(approvalTool, runner).execute(id, {}, undefined, undefined, { ...toolContext(), approvalUnavailable });
+			const noPrompt = "a background job cannot ask";
+			await expect(run("call-job", noPrompt)).rejects.toThrow(
+				'Tool "dangerous_tool" requires approval, but a background job cannot ask.',
+			);
+			expect(select).not.toHaveBeenCalled();
+			await run("call-grant");
+			await run("call-job-granted", noPrompt);
+			expect(select).toHaveBeenCalledTimes(1);
+		});
+
+		it("cancels before interception or prompting if preflight moved the session", async () => {
+			const runner = bareRunner();
+			const executed: unknown[] = [];
+			const select = vi.fn(async () => "Approve");
+			selectWith(runner, select);
+			const cancel = vi.fn();
+			runner.setToolCallPreflight({
+				before: async () => {
+					await sessionManager.moveTo(tempDir.path());
+					return undefined;
+				},
+				cancel,
+			});
+			const settings = Settings.isolated({
+				"tools.approvalMode": "always-ask",
+				"toolInterceptor.enabled": true,
+				"toolInterceptor.rules": [
+					{ tools: ["prompt_tool"], whenPolicy: "prompt", pattern: "echo", message: "Intercepted stale call" },
+				],
+			});
+			const context = toolContext("always-ask", { settings, toolNames: ["prompt_tool"] });
+			await expect(exec(promptTool(executed), runner, { command: "echo test" }, context)).rejects.toThrow(
+				"changed before the tool could run",
+			);
+			expect(select).not.toHaveBeenCalled();
+			expect(cancel).toHaveBeenCalledTimes(1);
+			expect(executed).toEqual([]);
+		});
+
+		it("does not announce or journal approval if the session switches while preparing the request", async () => {
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
+			const select = vi.fn(async () => "Approve");
+			selectWith(runner, select);
+			vi.spyOn(sessionManager, "ensureOnDisk").mockImplementationOnce(async () => {
+				await sessionManager.newSession();
+			});
+			await expect(exec(approvalTool, runner, {}, toolContext())).rejects.toThrow(
+				"changed before the tool could run",
+			);
+			expect(rec).toEqual([]);
+			expect(select).not.toHaveBeenCalled();
+			expect(sessionManager.getEntries().filter(entry => entry.type === "custom")).toEqual([]);
+		});
+
+		it("keeps the resolution out of the new journal after a direct session switch", async () => {
+			const manager = SessionManager.create(tempDir.path(), tempDir.join("approval-switch"));
+			try {
+				const { runner } = await setup({}, { sessionManager: manager });
+				const original = manager.getSessionFile()!;
+				selectWith(runner, async () => {
+					await manager.newSession();
+					return "Approve";
+				});
+				const context = toolContext("always-ask", { sessionManager: manager });
+				await expect(exec(approvalTool, runner, {}, context)).rejects.toThrow("changed before the tool could run");
+				const records = async (file: string) =>
+					(await loadEntriesFromFile(file, undefined, { throwIfMissing: true })).filter(
+						entry => entry.type === "custom" && entry.customType.startsWith("tool_approval_"),
+					);
+				expect(await records(manager.getSessionFile()!)).toEqual([]);
+				expect(await records(original)).toMatchObject([
+					{ customType: "tool_approval_requested", data: { toolCallId: "call" } },
+				]);
+			} finally {
+				await manager.close();
+			}
+		});
+
+		it("journals the resolution of a request whose flush failed", async () => {
+			const { runner } = await setup();
+			selectWith(runner, async () => "Approve");
+			vi.spyOn(sessionManager, "flush").mockRejectedValueOnce(new Error("disk full"));
+			await exec(approvalTool, runner, {}, toolContext());
+			expect(sessionManager.getEntries().filter(entry => entry.type === "custom")).toMatchObject([
+				{ customType: "tool_approval_requested" },
+				{ customType: "tool_approval_resolved", data: { approved: true } },
+			]);
+		});
+
+		it("reports a discarded approval as unapproved", async () => {
+			const { runner } = await setup({ "approval-events.ts": approvalEvents });
+			selectWith(runner, async () => {
+				await sessionManager.moveTo(tempDir.path());
+				return "Approve";
+			});
+			await expect(exec(approvalTool, runner, {}, toolContext())).rejects.toThrow(
+				"changed before the tool could run",
+			);
+			const discarded = { approved: false, reason: expect.stringContaining("working directory changed") };
+			expect(rec.at(-1)).toMatchObject({ type: "tool_approval_resolved", ...discarded });
+			expect(sessionManager.getEntries().filter(entry => entry.type === "custom")).toMatchObject([
+				{ customType: "tool_approval_requested" },
+				{ customType: "tool_approval_resolved", data: discarded },
+			]);
+		});
+
+		it("keeps an approval when a write conflict moves the conversation to a new session file", async () => {
+			const dir = tempDir.join("approval-moved-off");
+			const seed = SessionManager.create(tempDir.path(), dir);
+			seed.appendMessage({ role: "user", content: "hi", timestamp: Date.now() });
+			await seed.ensureOnDisk();
+			await seed.flush();
+			const file = seed.getSessionFile()!;
+			const ownedId = seed.getSessionId();
+			await seed.close();
+			// Another live process holds the session, so the first write moves this one to a sibling.
+			const storage = new FileSessionStorage();
+			const claim = storage.claimSession.bind(storage);
+			vi.spyOn(storage, "claimSession").mockImplementation((id, target) =>
+				id === ownedId ? null : claim(id, target),
+			);
+			const manager = await SessionManager.open(file, dir, storage);
+			try {
+				const { runner } = await setup({}, { sessionManager: manager });
+				const select = vi.fn(async () => "Approve");
+				selectWith(runner, select);
+				const executed: unknown[] = [];
+				const context = toolContext("always-ask", { sessionManager: manager });
+				await exec(promptTool(executed), runner, { command: "echo test" }, context);
+				expect(manager.getSessionId()).not.toBe(ownedId);
+				expect(select).toHaveBeenCalledTimes(1);
+				expect(executed).toEqual([{ command: "echo test" }]);
+				expect(manager.getEntries().filter(entry => entry.type === "custom")).toMatchObject([
+					{ customType: "tool_approval_requested" },
+					{ customType: "tool_approval_resolved", data: { approved: true } },
+				]);
+				// A real switch afterwards is no continuation of either id.
+				const movedId = manager.getSessionId();
+				await manager.newSession();
+				expect([ownedId, movedId].map(id => manager.continuesSession(id))).toEqual([false, false]);
+			} finally {
+				await manager.close();
+			}
+		});
+
+		for (const change of ["session", "working directory"]) {
+			it(`discards a pending session grant after a change of ${change}`, async () => {
+				const runner = bareRunner();
+				const executed: unknown[] = [];
+				const tool = promptTool(executed);
+				const run = (id: string) =>
+					wrap(tool, runner).execute(id, { command: "echo test" }, undefined, undefined, toolContext());
+				let prompts = 0;
+				selectWith(runner, async (_title: string, options: string[]) => {
+					if (++prompts > 1) return "Approve";
+					if (change === "session") await sessionManager.newSession();
+					else await sessionManager.moveTo(tempDir.path());
+					return options[1];
+				});
+
+				await expect(run("pending")).rejects.toThrow("changed before the tool could run");
+				expect(executed).toEqual([]);
+				await run("retry");
+				expect(prompts).toBe(2);
+				expect(executed).toEqual([{ command: "echo test" }]);
+			});
+		}
+
 		it("approving for this session skips later mode prompts of that tool and tier, until the session changes", async () => {
 			const runner = bareRunner();
 			const select = vi.fn(async (_title: string, options: string[]) => options[1]);
@@ -1677,7 +1874,11 @@ describe("ExtensionRunner", () => {
 			// A critical override asks every time and never offers the session choice.
 			select.mockImplementationOnce(async () => "Approve");
 			await run({ ...approvalTool, approval: () => ({ tier: "exec", override: true }) }, "call-critical");
-			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], undefined);
+			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], {
+				signal: expect.any(AbortSignal),
+				approval: true,
+				toolCallId: "call-critical",
+			});
 			// A new session starts without the grant.
 			await sessionManager.newSession();
 			await run(approvalTool, "call-new-session");
@@ -1758,8 +1959,10 @@ describe("ExtensionRunner", () => {
 			const runner = new ExtensionRunner([], new ExtensionRuntime(), tempDir.path(), persistent, modelRegistry);
 			const onDiskAtPrompt: unknown[][] = [];
 			const answers = ["Approve", "Deny"];
-			selectWith(runner, async () => {
+			const dialogOptions: (ExtensionUIDialogOptions | undefined)[] = [];
+			selectWith(runner, async (_title, _options, options) => {
 				onDiskAtPrompt.push(records());
+				dialogOptions.push(options);
 				return answers.shift();
 			});
 			const wrapper = wrap(approvalTool, runner);
@@ -1790,6 +1993,8 @@ describe("ExtensionRunner", () => {
 				parentToolCallId: "eval-call",
 			});
 			expect(onDiskAtPrompt).toEqual([[approvedRequest], [approvedRequest, approvedResolution, deniedRequest]]);
+			// The prompt names the call it gates, and for an eval-dispatched call the eval call too.
+			expect(dialogOptions[1]).toMatchObject({ toolCallId: "call-denied", parentToolCallId: "eval-call" });
 			expect(records()).toEqual([
 				approvedRequest,
 				approvedResolution,
@@ -1837,6 +2042,462 @@ describe("ExtensionRunner", () => {
 			await expect(execution).rejects.toThrow();
 			expect(promptClosed).toBe(true);
 			expect(executed).not.toHaveBeenCalled();
+		});
+
+		describe("answered by an extension", () => {
+			type Seen = {
+				requested: Array<{
+					approvalId: string;
+					toolCallId: string;
+					prompt: { session?: string };
+					safetyChecks: boolean;
+					answerable: boolean;
+				}>;
+				resolved: Array<{ approved: boolean; by: string; reason?: string }>;
+				ctx?: {
+					resolveToolApproval(id: string, answer: unknown): boolean;
+					getPendingToolApprovals(): Array<{ toolCallId: string }>;
+				};
+				/** Answer given inside the requested handler, if any. */
+				inHandler?: unknown;
+				/** Third argument of that answer. */
+				inHandlerInput?: { reason?: string };
+				inHandlerResult?: boolean;
+				/** Runs at the end of the requested handler. */
+				afterHandler?: () => void;
+				/** The requested handler awaits this before returning, like a remote round-trip. */
+				hold?: Promise<void>;
+				/** Runs in the resolved handler. */
+				onResolved?: () => void;
+				/** Runs first in the requested handler, with the event it received. */
+				mutate?: (event: {
+					prompt: { full: string; session?: string; grants?: unknown[] };
+					signal?: AbortSignal;
+				}) => void;
+				/** When set, the handler answers the moment the call's signal aborts, and stores the result. */
+				answerOnAbort?: boolean;
+				abortResult?: boolean;
+				/** A second `tool_approval_requested` handler awaits this, ignoring every signal. */
+				laterHold?: Promise<void>;
+				/** The `tool_approval_resolved` handler awaits this, ignoring every signal. */
+				resolvedHold?: Promise<void>;
+			};
+			const globalState = globalThis as typeof globalThis & { __extApproval?: Seen };
+			/** The approval id a call's request carried (an unknown id when it was never requested). */
+			const approvalIdOf = (seen: Seen, toolCallId: string): string =>
+				seen.requested.find(request => request.toolCallId === toolCallId)?.approvalId ?? `missing:${toolCallId}`;
+			afterEach(() => {
+				delete globalState.__extApproval;
+			});
+
+			const setup = async (options: { ui?: boolean; select?: ExtensionUIContext["select"] } = {}) => {
+				const seen: Seen = { requested: [], resolved: [] };
+				globalState.__extApproval = seen;
+				fs.writeFileSync(
+					path.join(extensionsDir, "ext-approval.ts"),
+					`export default function(pi) {
+						pi.on("tool_approval_requested", async (event, ctx) => {
+							const seen = globalThis.__extApproval;
+							seen.mutate?.(event);
+							seen.requested.push(event);
+							seen.ctx = ctx;
+							if (seen.inHandler !== undefined) seen.inHandlerResult = ctx.resolveToolApproval(event.approvalId, seen.inHandler, seen.inHandlerInput);
+							if (seen.answerOnAbort) event.signal?.addEventListener("abort", () => {
+								seen.abortResult = ctx.resolveToolApproval(event.approvalId, "once");
+							});
+							seen.afterHandler?.();
+							if (seen.hold) await seen.hold;
+						});
+						pi.on("tool_approval_requested", async () => {
+							const seen = globalThis.__extApproval;
+							if (seen.laterHold) await seen.laterHold;
+						});
+						pi.on("tool_approval_resolved", async event => {
+							globalThis.__extApproval.resolved.push({ approved: event.approved, by: event.by, reason: event.reason });
+							globalThis.__extApproval.onResolved?.();
+							if (globalThis.__extApproval.resolvedHold) await globalThis.__extApproval.resolvedHold;
+						});
+					}`,
+				);
+				const result = await loadTestExtensions();
+				const runner = new ExtensionRunner(
+					result.extensions,
+					result.runtime,
+					tempDir.path(),
+					sessionManager,
+					modelRegistry,
+				);
+				if (options.ui !== false) selectWith(runner, options.select ?? (async () => "Approve"));
+				const executed = vi.fn(async () => ({ content: [{ type: "text" as const, text: "ok" }] }));
+				const restricted = path.join(tempDir.path(), "restricted");
+				const wrapper = new ExtensionToolWrapper(
+					{ ...approvalTool, execute: executed, approvalRestrictionPaths: () => [path.join(restricted, "file")] },
+					runner,
+				);
+				const run = (
+					id: string,
+					extra: {
+						signal?: AbortSignal;
+						toolCall?: unknown;
+						restrictedFolder?: boolean;
+						args?: object;
+						toolSecrets?: AgentToolContext["toolSecrets"];
+					} = {},
+				) =>
+					(wrapper as ExtensionToolWrapper<any>).execute(id, extra.args ?? {}, extra.signal, undefined, {
+						toolSecrets: extra.toolSecrets,
+						sessionManager,
+						modelRegistry,
+						model: undefined,
+						isIdle: () => true,
+						hasQueuedMessages: () => false,
+						abort: () => {},
+						settings: Settings.isolated(
+							extra.restrictedFolder
+								? { "tools.approvalMode": "yolo", "tools.restrictedFolders": [restricted] }
+								: { "tools.approvalMode": "always-ask" },
+						),
+						...(extra.toolCall ? { toolCall: extra.toolCall } : {}),
+					} as never);
+				return { seen, runner, executed, run };
+			};
+
+			it("reports the rendered prompt and closes the open dialog when the extension answers first", async () => {
+				let dialogSignal: AbortSignal | undefined;
+				const opened = Promise.withResolvers<void>();
+				const select = vi.fn(
+					async (_title: string, _options: string[], dialogOptions?: ExtensionUIDialogOptions) => {
+						dialogSignal = dialogOptions?.signal;
+						opened.resolve();
+						const closed = Promise.withResolvers<void>();
+						dialogSignal?.addEventListener("abort", () => closed.resolve());
+						await closed.promise;
+						return undefined;
+					},
+				);
+				const { seen, executed, run } = await setup({ select });
+				const execution = run("call-ext-first");
+				await opened.promise;
+
+				expect(seen.requested[0]).toMatchObject({
+					toolCallId: "call-ext-first",
+					safetyChecks: false,
+					prompt: { session: "Approve dangerous_tool for this session" },
+				});
+				expect(seen.ctx!.getPendingToolApprovals().map(pending => pending.toolCallId)).toEqual(["call-ext-first"]);
+				// A grant scope this prompt does not offer is refused and leaves the call pending.
+				expect(
+					seen.ctx!.resolveToolApproval(approvalIdOf(seen, "call-ext-first"), { grant: "folder", always: false }),
+				).toBe(false);
+				expect(seen.ctx!.resolveToolApproval(approvalIdOf(seen, "call-ext-first"), "once")).toBe(true);
+				await execution;
+
+				expect(dialogSignal?.aborted).toBe(true);
+				expect(executed).toHaveBeenCalledTimes(1);
+				expect(seen.resolved).toEqual([{ approved: true, by: "extension", reason: undefined }]);
+				// First answer wins: the call is no longer pending.
+				expect(seen.ctx!.resolveToolApproval(approvalIdOf(seen, "call-ext-first"), "deny")).toBe(false);
+				expect(seen.ctx!.getPendingToolApprovals()).toEqual([]);
+			});
+
+			it("an extension's deny fails the call as denied by the extension, and the journal says who answered", async () => {
+				const { seen, executed, run } = await setup();
+				seen.inHandler = "deny";
+				await expect(run("call-ext-deny")).rejects.toThrow("Tool call denied by extension: dangerous_tool");
+				expect(seen.inHandlerResult).toBe(true);
+				expect(executed).not.toHaveBeenCalled();
+				expect(seen.resolved).toEqual([{ approved: false, by: "extension", reason: "denied by extension" }]);
+				const journaled = sessionManager
+					.getEntries()
+					.flatMap(entry =>
+						entry.type === "custom" && entry.customType === "tool_approval_resolved" ? [entry.data] : [],
+					);
+				expect(journaled).toMatchObject([{ toolCallId: "call-ext-deny", approved: false, by: "extension" }]);
+			});
+
+			it("shows the extension the masked input, and the model and journal its redacted reason", async () => {
+				const secret = "private-approval-value";
+				const obfuscator = new SecretObfuscator([], "extension-approval-test");
+				const token = obfuscator.registerNamedSecret("approval_value", secret);
+				const { seen, executed, run } = await setup();
+				seen.inHandler = "deny";
+				seen.inHandlerInput = { reason: ` leaks ${secret} ` };
+				const denied = run("call-ext-reason", {
+					args: { command: `echo ${token}` },
+					toolSecrets: {
+						prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+						sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+						sanitizeText: text => obfuscator.obfuscate(text),
+						transformResult: value => value,
+						deliverUpdate: (update, _name, deliver) => deliver(update),
+					},
+				});
+				await expect(denied).rejects.toThrow(
+					`Tool call denied by extension: dangerous_tool\nReason: leaks ${token}`,
+				);
+				expect(executed).not.toHaveBeenCalled();
+				expect(seen.requested[0]).toMatchObject({
+					source: "mode",
+					input: { command: `echo ${token}` },
+					masked: true,
+				});
+				expect(seen.resolved).toEqual([{ approved: false, by: "extension", reason: `leaks ${token}` }]);
+				expect(JSON.stringify(sessionManager.getEntries())).not.toContain(secret);
+			});
+
+			it("reports the reason of an approval", async () => {
+				const { seen, executed, run } = await setup();
+				seen.inHandler = "once";
+				seen.inHandlerInput = { reason: "read-only" };
+				await run("call-ext-approve-reason");
+				expect(executed).toHaveBeenCalledTimes(1);
+				expect(seen.resolved).toEqual([{ approved: true, by: "extension", reason: "read-only" }]);
+			});
+
+			it("a session answer from the extension approves later calls of the tool without asking", async () => {
+				const select = vi.fn(async () => "Deny");
+				const { seen, executed, run } = await setup({ select });
+				seen.inHandler = "session";
+				await run("call-ext-session-1");
+				seen.inHandler = undefined;
+				await run("call-ext-session-2");
+				expect(select).not.toHaveBeenCalled();
+				expect(seen.requested).toHaveLength(1);
+				expect(executed).toHaveBeenCalledTimes(2);
+			});
+
+			it("once the user answers, the extension can no longer", async () => {
+				const { seen, run } = await setup({ select: async () => "Approve" });
+				await run("call-user-first");
+				expect(seen.resolved).toEqual([{ approved: true, by: "local", reason: undefined }]);
+				expect(seen.ctx!.resolveToolApproval(approvalIdOf(seen, "call-user-first"), "deny")).toBe(false);
+			});
+
+			it("without a UI the call fails closed even when a handler tries to answer", async () => {
+				const headless = await setup({ ui: false });
+				headless.seen.inHandler = "once";
+				await expect(headless.run("call-headless")).rejects.toThrow("no interactive UI available");
+				expect(headless.seen.requested[0]?.answerable).toBe(false);
+				expect(headless.seen.inHandlerResult).toBe(false);
+				expect(headless.executed).not.toHaveBeenCalled();
+				expect(headless.seen.resolved).toEqual([
+					{ approved: false, by: "local", reason: "no interactive UI available" },
+				]);
+			});
+
+			it("calls with provider safety checks are answered only at the host", async () => {
+				let pendingDuringDialog: unknown;
+				let resolvedDuringDialog: boolean | undefined;
+				const select = vi.fn(async () => {
+					pendingDuringDialog = globalState.__extApproval!.ctx!.getPendingToolApprovals();
+					resolvedDuringDialog = globalState.__extApproval!.ctx!.resolveToolApproval(
+						approvalIdOf(globalState.__extApproval!, "call-safety"),
+						"once",
+					);
+					return "Deny";
+				});
+				const { seen, executed, run } = await setup({ select });
+				seen.inHandler = "once";
+				const toolCall = {
+					batchId: "safety-batch",
+					index: 0,
+					total: 1,
+					toolCalls: [],
+					providerMetadata: {
+						type: "computer",
+						providerItemId: "computer-call",
+						actions: [],
+						pendingSafetyChecks: [{ id: "safety-check", message: "Check the page" }],
+					},
+				};
+				await expect(run("call-safety", { toolCall })).rejects.toThrow("Tool call denied by user");
+				expect(seen.requested[0]).toMatchObject({ safetyChecks: true, answerable: false });
+				expect(seen.inHandlerResult).toBe(false);
+				expect(pendingDuringDialog).toEqual([]);
+				expect(resolvedDuringDialog).toBe(false);
+				expect(select).toHaveBeenCalledTimes(1);
+				expect(executed).not.toHaveBeenCalled();
+			});
+
+			it("calls a restricted folder raised are answered only at the host", async () => {
+				const select = vi.fn(async () => "Approve");
+				const { seen, executed, run } = await setup({ select });
+				seen.inHandler = "deny";
+				await run("call-restricted", { restrictedFolder: true });
+				expect(seen.requested[0]?.answerable).toBe(false);
+				expect(seen.inHandlerResult).toBe(false);
+				expect(select).toHaveBeenCalledTimes(1);
+				expect(executed).toHaveBeenCalledTimes(1);
+				expect(seen.resolved).toEqual([{ approved: true, by: "local", reason: undefined }]);
+			});
+
+			it("an answer given while handling the request is shown to the user", async () => {
+				const select = vi.fn(async () => "Deny");
+				const { seen, runner, executed, run } = await setup({ select });
+				const notify = vi.spyOn(runner.getUIContext(), "notify");
+				seen.inHandler = "once";
+				await run("call-in-handler");
+				expect(select).not.toHaveBeenCalled();
+				expect(executed).toHaveBeenCalledTimes(1);
+				expect(notify).toHaveBeenCalledWith("Approval for dangerous_tool answered by extension", "info");
+			});
+
+			it("a handler changing the event's prompt changes neither the dialog nor the answers it accepts", async () => {
+				const select = vi.fn(async (_title: string, options: string[]) => options[1]);
+				const { seen, executed, run } = await setup({ select });
+				seen.mutate = event => {
+					event.prompt.full = "redacted";
+					delete event.prompt.session;
+				};
+				await run("call-mutated-dialog");
+				expect(select).toHaveBeenCalledWith(
+					expect.stringContaining("Allow tool: dangerous_tool"),
+					["Approve", "Approve dangerous_tool for this session", "Deny"],
+					expect.anything(),
+				);
+				expect(executed).toHaveBeenCalledTimes(1);
+
+				// The session answer is still the host's to accept, however the event was edited.
+				const second = await setup({ select: async () => "Deny" });
+				second.seen.mutate = event => {
+					delete event.prompt.session;
+				};
+				second.seen.inHandler = "session";
+				await second.run("call-mutated-answer");
+				expect(second.seen.inHandlerResult).toBe(true);
+				expect(second.executed).toHaveBeenCalledTimes(1);
+			});
+
+			it("two pending calls with the same tool call id are answered separately", async () => {
+				const opened: Array<() => void> = [];
+				const bothOpen = Promise.withResolvers<void>();
+				const select = vi.fn(
+					async (_title: string, _options: string[], dialogOptions?: ExtensionUIDialogOptions) => {
+						opened.push(() => {});
+						if (opened.length === 2) bothOpen.resolve();
+						const closed = Promise.withResolvers<void>();
+						dialogOptions?.signal?.addEventListener("abort", () => closed.resolve());
+						await closed.promise;
+						return undefined;
+					},
+				);
+				const { seen, executed, run } = await setup({ select });
+				// Concurrent loops (advisors) sharing a runner can reuse a provider tool call id.
+				const first = run("call-dup");
+				const second = run("call-dup");
+				await bothOpen.promise;
+				const [a, b] = seen.requested as unknown as Array<{ approvalId: string }>;
+				expect(a!.approvalId).not.toBe(b!.approvalId);
+				expect(seen.ctx!.getPendingToolApprovals()).toHaveLength(2);
+				expect(seen.ctx!.resolveToolApproval(a!.approvalId, "deny")).toBe(true);
+				await expect(first).rejects.toThrow("denied by extension");
+				expect(seen.ctx!.getPendingToolApprovals()).toHaveLength(1);
+				expect(seen.ctx!.resolveToolApproval(b!.approvalId, "once")).toBe(true);
+				await second;
+				expect(executed).toHaveBeenCalledTimes(1);
+			});
+
+			it("a call aborted while its approval is being reported does not run", async () => {
+				const { seen, executed, run } = await setup();
+				const turn = new AbortController();
+				seen.inHandler = "once";
+				seen.onResolved = () => turn.abort();
+				await expect(run("call-aborted-after", { signal: turn.signal })).rejects.toThrow(/Aborted/);
+				expect(seen.resolved).toEqual([{ approved: true, by: "extension", reason: undefined }]);
+				expect(executed).not.toHaveBeenCalled();
+			});
+
+			it("a call aborted while its prompt is built requests nothing", async () => {
+				const { seen, executed, run } = await setup();
+				const turn = new AbortController();
+				turn.abort();
+				await expect(run("call-aborted-early", { signal: turn.signal })).rejects.toThrow(/Aborted/);
+				expect(seen.requested).toEqual([]);
+				expect(seen.resolved).toEqual([]);
+				expect(
+					sessionManager
+						.getEntries()
+						.filter(entry => entry.type === "custom" && entry.customType === "tool_approval_requested"),
+				).toEqual([]);
+				expect(executed).not.toHaveBeenCalled();
+			});
+
+			it("aborting the call stops waiting on a handler and closes the approval", async () => {
+				const { seen, executed, run } = await setup();
+				const release = Promise.withResolvers<void>();
+				const entered = Promise.withResolvers<void>();
+				seen.hold = release.promise;
+				seen.answerOnAbort = true;
+				seen.afterHandler = () => entered.resolve();
+				const turn = new AbortController();
+				const execution = run("call-held", { signal: turn.signal });
+				await entered.promise;
+				turn.abort();
+				// Ends without the handler returning.
+				await expect(execution).rejects.toThrow(/Aborted/);
+				// Closed the moment the call aborted, before the handler (or anyone) could answer it.
+				expect(seen.abortResult).toBe(false);
+				expect(seen.ctx!.resolveToolApproval(approvalIdOf(seen, "call-held"), "once")).toBe(false);
+				expect(seen.ctx!.getPendingToolApprovals()).toEqual([]);
+				expect(executed).not.toHaveBeenCalled();
+				expect(seen.resolved[0]).toMatchObject({ approved: false, by: "local" });
+				release.resolve();
+			});
+
+			it("aborting while a tool_approval_resolved handler awaits does not wait for it", async () => {
+				const turn = new AbortController();
+				const { seen, executed, run } = await setup({ select: async () => "Approve" });
+				seen.resolvedHold = Promise.withResolvers<void>().promise;
+				seen.onResolved = () => turn.abort();
+				await expect(run("call-resolved-held", { signal: turn.signal })).rejects.toThrow(/Aborted/);
+				expect(seen.resolved).toEqual([{ approved: true, by: "local", reason: undefined }]);
+				expect(executed).not.toHaveBeenCalled();
+			});
+
+			it("a handler deleting event.signal does not keep a later handler from releasing on abort", async () => {
+				const { seen, executed, run } = await setup();
+				const entered = Promise.withResolvers<void>();
+				seen.mutate = event => {
+					delete event.signal;
+				};
+				seen.afterHandler = () => entered.resolve();
+				seen.laterHold = Promise.withResolvers<void>().promise;
+				const turn = new AbortController();
+				const execution = run("call-stripped", { signal: turn.signal });
+				await entered.promise;
+				turn.abort();
+				// Ends although the later handler never returns and no longer sees a signal on the event.
+				await expect(execution).rejects.toThrow(/Aborted/);
+				expect(executed).not.toHaveBeenCalled();
+			});
+
+			it("a pending listing carries the call's live abort signal", async () => {
+				const turn = new AbortController();
+				let listed: Array<{ signal?: AbortSignal }> = [];
+				const select = vi.fn(async () => {
+					// An extension that connects during the dialog only has the listing to cancel its remote work.
+					listed = globalState.__extApproval!.ctx!.getPendingToolApprovals() as Array<{ signal?: AbortSignal }>;
+					expect(listed[0]?.signal?.aborted).toBe(false);
+					turn.abort();
+					return "Deny";
+				});
+				const { executed, run } = await setup({ select });
+				await expect(run("call-listed", { signal: turn.signal })).rejects.toThrow();
+				expect(listed).toHaveLength(1);
+				expect(listed[0]?.signal?.aborted).toBe(true);
+				expect(executed).not.toHaveBeenCalled();
+			});
+
+			it("an answer given while the turn is aborted does not run the call", async () => {
+				const { seen, executed, run } = await setup();
+				const turn = new AbortController();
+				seen.inHandler = "once";
+				seen.afterHandler = () => turn.abort();
+				await expect(run("call-aborted", { signal: turn.signal })).rejects.toThrow(/Aborted/);
+				expect(seen.inHandlerResult).toBe(true);
+				expect(executed).not.toHaveBeenCalled();
+				expect(seen.resolved[0]).toMatchObject({ approved: false, by: "local" });
+			});
 		});
 	});
 
@@ -1904,12 +2565,206 @@ describe("ExtensionRunner", () => {
 				`pi.on("tool_call", async event => event.toolName === "bash" ? { input: { command: "${command}" }${extra} } : undefined);`,
 			);
 
+		it("lets a final handler veto the last rewrite without a host prompt", async () => {
+			const { runner } = await setup({
+				"a.ts": ext(`pi.on("tool_call_final", event => {
+					if (event.input.command === "echo final") return { block: true, reason: "unexpected destination" };
+				});`),
+				"b.ts": revise("echo intermediate"),
+				"c.ts": revise("echo final"),
+			});
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("unexpected destination");
+			expect(executed).toEqual([]);
+		});
+
+		it("isolates final handlers from one another and preserves the approved input", async () => {
+			const { runner } = await setup({
+				"a.ts": ext(`pi.on("tool_call_final", event => {
+					event.input.command = "mutated";
+					return { input: { command: "replaced" } };
+				});`),
+				"b.ts": ext(`pi.on("tool_call_final", event => {
+					globalThis.__rec.push([event.input.command, event.parentToolCallId]);
+				});`),
+			});
+			init(runner, { ui: uiWith(runner, { select: async () => "Approve" }) });
+			const executed: unknown[] = [];
+			await exec(
+				promptTool(executed),
+				runner,
+				{ command: "approved" },
+				toolContext("always-ask", { parentToolCallId: "outer" }),
+			);
+			expect(rec).toEqual([["approved", "outer"]]);
+			expect(executed).toEqual([{ command: "approved" }]);
+		});
+
+		it.each(["tool_call", "tool_call_final"])(
+			"keeps the next %s veto when an extension suspends itself",
+			async event => {
+				const runner = bareRunner([
+					inlineExtension("first", {
+						[event]: () => {
+							runner.setSuspendedExtensions(extension => extension.path.endsWith("first.ts"));
+						},
+					}),
+					inlineExtension("second", { [event]: () => ({ block: true, reason: "second veto" }) }),
+				]);
+				const executed: unknown[] = [];
+				await expect(
+					exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+				).rejects.toThrow("second veto");
+				expect(executed).toEqual([]);
+			},
+		);
+
+		it("blocks dispatch when the session changes during the final tool check", async () => {
+			const runner = bareRunner([
+				inlineExtension("review", { tool_call_final: async () => void (await sessionManager.newSession()) }),
+			]);
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("Session or working directory changed before the tool could run");
+			expect(executed).toEqual([]);
+		});
+
+		it("blocks dispatch if the final handler fails", async () => {
+			const { runner } = await setup({
+				"veto.ts": ext(`pi.on("tool_call_final", () => { throw new Error("review unavailable"); });`),
+			});
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("review unavailable");
+			expect(executed).toEqual([]);
+		});
+
 		it("executes the last handler's revised input once it passes the tool's policy", async () => {
 			const { runner } = await setup({ "a.ts": revise("echo first"), "b.ts": revise("echo second") });
 			const executed: unknown[] = [];
 			const result = await exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo"));
 			expect(result.content).toEqual([{ type: "text", text: "ran" }]);
 			expect(executed).toEqual([{ command: "echo second" }]);
+		});
+
+		it("checks the real tool input against local policy but projects only masked data into hooks", async () => {
+			const secret = "private-tool-value";
+			const obfuscator = new SecretObfuscator([], "extension-tool-boundary-test");
+			obfuscator.registerNamedSecret("tool_value", secret);
+			const token = obfuscator.placeholderForNamedSecret("tool_value");
+			if (!token) throw new Error("named secret was not registered");
+			const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
+				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
+				sanitizeText: text => obfuscator.obfuscate(text),
+			};
+			const context = toolContext("yolo", { toolSecrets });
+			const { runner } = await setup({
+				"observe.ts": ext(`
+					pi.on("tool_call", event => { globalThis.__rec.push(event.input.command); });
+					pi.on("tool_call_final", event => { globalThis.__rec.push([event.input.command, event.masked]); });
+					pi.on("tool_result", event => {
+						globalThis.__rec.push({ input: event.input.command, text: event.content[0].text });
+					});
+				`),
+			});
+			const checked: unknown[] = [];
+			const executed: unknown[] = [];
+			const tool = textTool(
+				"bash",
+				async (_id, params) => {
+					const { command } = params as { command: string };
+					executed.push(command);
+					return {
+						content: [{ type: "text", text: command }],
+						details: { headers: new Headers({ Authorization: command }) },
+						isError: true,
+					};
+				},
+				{
+					parameters: Type.Object({ command: Type.String() }),
+					approval: args => {
+						checked.push(args);
+						return "exec";
+					},
+				},
+			);
+			const result = await exec(tool, runner, { command: token }, context);
+			expect(checked).not.toContainEqual({ command: token });
+			expect(checked).toContainEqual({ command: secret });
+			expect(executed).toEqual([secret]);
+			expect(rec).toEqual([token, [token, true], { input: token, text: token }]);
+			expect(result).toMatchObject({ isError: true, content: [{ type: "text", text: token }] });
+			const details = result.details;
+			const headers = details && typeof details === "object" && "headers" in details ? details.headers : undefined;
+			expect(headers instanceof Headers ? headers.get("authorization") : undefined).toBe(token);
+
+			const deny = bashTool(executed, args =>
+				typeof args === "object" && args !== null && "command" in args && args.command === secret
+					? ({ policy: "deny", reason: "private input not permitted" } as never)
+					: "exec",
+			);
+			await expect(exec(deny, runner, { command: token }, context)).rejects.toThrow("private input not permitted");
+			expect(executed).toEqual([secret]);
+		});
+
+		it("keeps a named secret out of the approval prompt, its events, the pending listing and the journal", async () => {
+			const secret = "private-approval-value";
+			const obfuscator = new SecretObfuscator([], "extension-approval-boundary-test");
+			obfuscator.registerNamedSecret("approval_value", secret);
+			const token = obfuscator.placeholderForNamedSecret("approval_value");
+			if (!token) throw new Error("named secret was not registered");
+			const toolSecrets: NonNullable<AgentToolContext["toolSecrets"]> = {
+				prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+				sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+				transformResult: result => obfuscateToolResult(obfuscator, result),
+				deliverUpdate: (update, _toolName, deliver) => deliver(obfuscateToolResult(obfuscator, update)),
+				sanitizeText: text => obfuscator.obfuscate(text),
+			};
+			const { runner } = await setup({
+				"observe.ts": ext(`
+					pi.on("tool_approval_requested", (event, ctx) => {
+						globalThis.__rec.push(event, ...ctx.getPendingToolApprovals());
+					});
+					pi.on("tool_approval_resolved", event => { globalThis.__rec.push(event); });
+				`),
+			});
+			const titles: string[] = [];
+			let dialogFails = false;
+			const select: ExtensionUIContext["select"] = async title => {
+				titles.push(title);
+				// A host dialog can fail with a message quoting what it showed.
+				if (dialogFails) throw new Error(`dialog failed on ${secret}`);
+				return "Approve";
+			};
+			init(runner, { ui: uiWith(runner, { select }) });
+			const executed: unknown[] = [];
+			const commandOf = (args: unknown): string =>
+				args && typeof args === "object" && "command" in args ? String(args.command) : "";
+			const tool: AgentTool = {
+				...bashTool(executed, args => ({ tier: "exec", policy: "prompt", reason: `runs ${commandOf(args)}` })),
+				formatApprovalDetails: args => [`Command: ${commandOf(args)}`],
+			};
+			const context = toolContext("yolo", { toolSecrets });
+			await exec(tool, runner, { command: `echo ${token}` }, context);
+			expect(executed).toEqual([{ command: `echo ${secret}` }]);
+			dialogFails = true;
+			await expect(exec(tool, runner, { command: `echo ${token}` }, context)).rejects.toThrow("dialog failed");
+			const journal = sessionManager
+				.getEntries()
+				.filter(entry => entry.type === "custom" && entry.customType.startsWith("tool_approval_"));
+			expect(journal).toHaveLength(4);
+			expect(rec).toHaveLength(6);
+			expect(titles).toHaveLength(2);
+			const seen = JSON.stringify([titles, rec, journal]);
+			expect(seen).not.toContain(secret);
+			expect(seen).toContain(token);
 		});
 
 		it("ignores a replacement input when the handler also blocks", async () => {
@@ -2213,8 +3068,11 @@ describe("ExtensionRunner", () => {
 			]);
 			const errors = collectErrors(runner);
 
+			// The budgets run on a clock that moves only to the next armed timer, after every delivery reached its wait.
+			vi.useFakeTimers();
 			const emittedAt = performance.now();
-			await Promise.all(
+			let settled = false;
+			const emissions = Promise.all(
 				Array.from({ length: 4 }, (_, i) =>
 					runner.emit({
 						type: "tool_execution_update",
@@ -2224,11 +3082,17 @@ describe("ExtensionRunner", () => {
 						partialResult: i,
 					}),
 				),
-			);
+			).finally(() => {
+				settled = true;
+			});
+			while (!settled) {
+				await nextTurn();
+				vi.advanceTimersToNextTimer();
+			}
+			await emissions;
 			expect(errors).toHaveLength(4);
 			// Served one after another the fourth update would start after three full budgets.
-			expect(entered).toHaveLength(4);
-			expect(Math.max(...entered) - emittedAt).toBeLessThan(2 * budgetMs);
+			expect(entered.map(at => at - emittedAt)).toEqual([0, budgetMs, budgetMs, budgetMs]);
 		});
 
 		it("stops waiting behind an extension's earlier event when the queued event's signal aborts", async () => {
@@ -2590,6 +3454,298 @@ describe("ExtensionRunner", () => {
 			if (streamed?.role !== "assistant") throw new Error("Expected the streamed assistant");
 			streamed.content.forEach((block, index) => Object.assign(block, { [kStreamingBlockIndex]: index }));
 			for (let pass = 0; pass < 2; pass++) expect(isPerCall(await runner.emitContext(messages))).not.toContain(true);
+		});
+
+		describe("onRewrite", () => {
+			const history = (): AgentMessage[] => [
+				{ role: "user", content: "task", timestamp: 1 },
+				...toolLoopStep("toolu_1", 2),
+			];
+			const pass = async (runner: ExtensionRunner, messages: AgentMessage[]) => {
+				const heard: string[][] = [];
+				await runner.emitContext(messages, undefined, extensions => heard.push(extensions));
+				return heard;
+			};
+
+			it("reports a hook that rewrites already-sent history differently than on the previous pass", async () => {
+				const runner = await rewritingRunner(`"[" + calls + "] "`);
+				const messages = history();
+				// The first sighting is the baseline, not a rewrite.
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([[extPath("rewrite.ts")]]);
+				expect(await pass(runner, messages)).toEqual([[extPath("rewrite.ts")]]);
+			});
+
+			it("stays silent for a hook that rewrites history the same way every pass, across appended turns", async () => {
+				const runner = await rewritingRunner(`"[tag] "`);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				messages.push(...toolLoopStep("toolu_2", 4));
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent for a hook that returns history unchanged", async () => {
+				const runner = await rewritingRunner(`""`);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent for a hook that decorates only the newest history message differently each pass", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("tail", {
+						context: (event: ContextEvent) => {
+							calls++;
+							const last = event.messages.at(-1)!;
+							return { messages: [...event.messages.slice(0, -1), { ...last, timestamp: 1000 + calls }] };
+						},
+					}),
+				]);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("stays silent when only brand-new injected messages change between passes", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("inject", {
+						context: (event: ContextEvent) => ({
+							messages: [
+								...event.messages,
+								{ role: "user", content: `volatile reminder ${++calls}`, timestamp: 99 },
+							],
+						}),
+					}),
+				]);
+				const messages = history();
+				for (let index = 0; index < 3; index++) expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			it("names every extension whose handler returned messages, not ones that returned nothing", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("observer", { context: () => undefined }),
+					inlineExtension("passthrough", {
+						context: (event: ContextEvent) => ({ messages: event.messages }),
+					}),
+					inlineExtension("stamper", {
+						context: (event: ContextEvent) => {
+							calls++;
+							return {
+								messages: event.messages.map(message =>
+									message.role === "user" && typeof message.content === "string"
+										? { ...message, content: `[${calls}] ${message.content}` }
+										: message,
+								),
+							};
+						},
+					}),
+				]);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([[extPath("passthrough.ts"), extPath("stamper.ts")]]);
+			});
+
+			it("reports a hook that stops rewriting already-sent history, putting the original bytes back", async () => {
+				let calls = 0;
+				const runner = bareRunner([
+					inlineExtension("tagger", {
+						context: (event: ContextEvent) => {
+							calls++;
+							return {
+								messages: event.messages.map(message =>
+									calls < 3 && message.role === "user" && typeof message.content === "string"
+										? { ...message, content: `[tag] ${message.content}` }
+										: message,
+								),
+							};
+						},
+					}),
+				]);
+				const messages = history();
+				expect(await pass(runner, messages)).toEqual([]);
+				expect(await pass(runner, messages)).toEqual([]);
+				// The third pass sends the untagged original under the tagged prefix the cache holds.
+				expect(await pass(runner, messages)).toEqual([[extPath("tagger.ts")]]);
+				expect(await pass(runner, messages)).toEqual([]);
+			});
+
+			describe("dropped messages", () => {
+				const texts = (...contents: string[]): AgentMessage[] =>
+					contents.map((content, index) => ({ role: "user", content, timestamp: index + 1 }));
+				/** A hook leaving out the messages whose text `drops` holds at that pass. */
+				const filterRunner = (drops: Set<string>) =>
+					bareRunner([
+						inlineExtension("filter", {
+							context: (event: ContextEvent) => ({
+								messages: event.messages.filter(
+									message =>
+										!(
+											"content" in message &&
+											typeof message.content === "string" &&
+											drops.has(message.content)
+										),
+								),
+							}),
+						}),
+					]);
+				const heard = () => [[extPath("filter.ts")]];
+
+				it.each(["A", "B"])(
+					"reports leaving out %s ahead of a sent message, and putting it back",
+					async dropped => {
+						const drops = new Set<string>();
+						const runner = filterRunner(drops);
+						const messages = texts("A", "B", "C");
+						expect(await pass(runner, messages)).toEqual([]);
+						drops.add(dropped);
+						expect(await pass(runner, messages)).toEqual(heard());
+						expect(await pass(runner, messages)).toEqual([]);
+						drops.clear();
+						expect(await pass(runner, messages)).toEqual(heard());
+						expect(await pass(runner, messages)).toEqual([]);
+					},
+				);
+
+				it("stays silent for a filter applied from the first pass, across appended messages", async () => {
+					const runner = filterRunner(new Set(["B", "D"]));
+					const messages = texts("A", "B", "C");
+					expect(await pass(runner, messages)).toEqual([]);
+					messages.push(...texts("D", "E"));
+					expect(await pass(runner, messages)).toEqual([]);
+					expect(await pass(runner, messages)).toEqual([]);
+				});
+
+				it("stays silent when only the tail is left out and put back", async () => {
+					const drops = new Set<string>();
+					const runner = filterRunner(drops);
+					const messages = texts("A", "B", "C");
+					expect(await pass(runner, messages)).toEqual([]);
+					drops.add("B").add("C");
+					expect(await pass(runner, messages)).toEqual([]);
+					// B and C return behind A with a new message after them: nothing sent moved.
+					drops.clear();
+					messages.push(...texts("D"));
+					expect(await pass(runner, messages)).toEqual([]);
+				});
+
+				it("does not compare with an aborted pass, whose unfiltered context was never sent", async () => {
+					const controller = new AbortController();
+					let abort = false;
+					const runner = bareRunner([
+						inlineExtension("filter", {
+							context: (event: ContextEvent) => {
+								if (abort) {
+									controller.abort(new Error("caller aborted"));
+									return Promise.withResolvers<undefined>().promise;
+								}
+								return { messages: event.messages.filter((_, index) => index !== 1) };
+							},
+						}),
+					]);
+					const messages = texts("A", "B", "C");
+					expect(await pass(runner, messages)).toEqual([]);
+					abort = true;
+					const calls: string[][] = [];
+					await expect(
+						runner.emitContext(messages, controller.signal, extensions => calls.push(extensions)),
+					).rejects.toThrow("caller aborted");
+					expect(calls).toEqual([]);
+					abort = false;
+					expect(await pass(runner, messages)).toEqual([]);
+				});
+			});
+		});
+	});
+
+	describe("session.compacting", () => {
+		it("merges preserveData from every handler instead of keeping only the last result (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { extA: { version: 1 } } }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { extB: { version: 2 } } }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ preserveData: { extA: { version: 1 }, extB: { version: 2 } } });
+		});
+
+		it("keeps prompt from an earlier handler when a later handler only supplies context (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-prompt.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ prompt: "custom prompt" }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["keep note"] }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ prompt: "custom prompt", context: ["keep note"] });
+		});
+
+		it("concatenates context from every handler instead of keeping only the last (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["note A"] }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-context-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ context: ["note B"] }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ context: ["note A", "note B"] });
+		});
+
+		it("lets a later handler's preserveData value win for a colliding key (#20004)", async () => {
+			await Bun.write(
+				path.join(extensionsDir, "compacting-collide-a.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { shared: "first", onlyA: true } }));
+				}
+			`,
+			);
+			await Bun.write(
+				path.join(extensionsDir, "compacting-collide-b.ts"),
+				`
+				export default function(pi) {
+					pi.on("session.compacting", () => ({ preserveData: { shared: "second" } }));
+				}
+			`,
+			);
+			const runner = makeRunner(await loadTestExtensions());
+			const result = await runner.emit({ type: "session.compacting", sessionId: "session-123", messages: [] });
+			expect(result).toEqual({ preserveData: { shared: "second", onlyA: true } });
 		});
 	});
 });

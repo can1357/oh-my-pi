@@ -42,6 +42,7 @@ export function globSearchPath(args: unknown): string | undefined {
 		.split(";")
 		.map(entry => entry.trim())
 		.filter(entry => entry.length > 0);
+	if (patterns.length === 0) return base ?? "";
 	const bases =
 		base
 			?.split(";")

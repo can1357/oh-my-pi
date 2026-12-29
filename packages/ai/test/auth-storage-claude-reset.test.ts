@@ -1,5 +1,10 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import { AuthStorage, type ListResetCreditsOptions, type ResetCreditTarget } from "@oh-my-pi/pi-ai/auth-storage";
+import { afterEach, describe, expect, it, setSystemTime } from "bun:test";
+import {
+	AuthStorage,
+	type ListResetCreditsOptions,
+	type ResetCreditTarget,
+	SqliteAuthCredentialStore,
+} from "@oh-my-pi/pi-ai/auth-storage";
 import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
 import { isRecord } from "@oh-my-pi/pi-ai/utils";
 import { oauthCredential } from "./helpers/uai1";
@@ -26,6 +31,8 @@ interface ResetState {
 	postArrived?: () => void;
 	usageGate?: Promise<void>;
 	usageArrived?: () => void;
+	/** Further Cedar grants listed after the offered one. */
+	extraGrants?: unknown[];
 }
 
 const LOST_RESPONSE = { responseStatus: 502, response: { error: "upstream response lost" } };
@@ -112,6 +119,7 @@ async function fixture(initial?: Partial<ResetState>) {
 											percent_used: { five_hour: 100 },
 											blocking: [],
 										},
+										...(state.extraGrants ?? []),
 									]
 								: [],
 					},
@@ -128,8 +136,15 @@ async function fixture(initial?: Partial<ResetState>) {
 		},
 	});
 	cleanups.push(() => server.stop(true));
+	// A shared store (the auth broker) is told when a provider's usage went stale.
+	const staleUsageNotices: (string | undefined)[] = [];
+	const store = Object.assign(await SqliteAuthCredentialStore.open(":memory:"), {
+		invalidateUsageCache: async (provider?: string) => {
+			staleUsageNotices.push(provider);
+		},
+	});
 	// Only Claude usage: other default providers could reach the network via host API-key env vars.
-	const storage = await AuthStorage.create(":memory:", {
+	const storage = new AuthStorage(store, {
 		usageProviderResolver: provider => (provider === "anthropic" ? claudeUsageProvider : undefined),
 	});
 	cleanups.push(() => storage.close());
@@ -157,6 +172,7 @@ async function fixture(initial?: Partial<ResetState>) {
 		posts,
 		state,
 		usageRequests,
+		staleUsageNotices,
 		target,
 		baseUrlResolver,
 		list: (options?: ListResetCreditsOptions) =>
@@ -251,6 +267,35 @@ describe("Claude saved reset account safety", () => {
 		const outcome = await f.redeem();
 		expect(outcome.code).toBe("offer_changed");
 		expect(f.posts).toEqual([]);
+	});
+
+	it("never spends the offered grant without its id when the account banks grants that clear different limits", async () => {
+		const f = await fixture();
+		const hour = 3_600_000;
+		f.state.extraGrants = [
+			{
+				id: "launch-fable",
+				label: "New model launch: one Fable reset",
+				resets_total: 1,
+				resets_left: 1,
+				starts_at: new Date(Date.now() - hour).toISOString(),
+				ends_at: new Date(Date.now() + 48 * hour).toISOString(),
+				clears: ["five_hour", "seven_day_overage_included"],
+				paused: false,
+				usable_now: false,
+				use_requires_limit: true,
+				percent_used: {},
+				blocking: [],
+			},
+		];
+		const { creditId: _named, ...unnamed } = f.target;
+		const refused = await f.storage.resets.redeem({ target: unnamed, baseUrlResolver: f.baseUrlResolver });
+		expect(refused).toMatchObject({ ok: false, code: "credit_choice_required" });
+		expect(f.posts).toEqual([]);
+
+		const named = await f.storage.resets.redeem({ target: f.target, baseUrlResolver: f.baseUrlResolver });
+		expect(named.ok).toBe(true);
+		expect(f.posts.map(post => post.body.grant_id)).toEqual(["saved-reset"]);
 	});
 
 	it("retains the request ID after an indeterminate response so a multi-use grant cannot double-spend", async () => {
@@ -358,5 +403,51 @@ describe("Claude saved reset account safety", () => {
 
 		f.state.resetProbeFailing = true;
 		expect(await savedResetsByOrg()).toStrictEqual({ "org-a": 2, "org-b": undefined });
+	});
+
+	it("routes to the reset account when the post-reset usage refresh is throttled", async () => {
+		const f = await fixture({ genericUsageEnabled: true });
+		const keyOptions = { baseUrl: f.baseUrlResolver() };
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		expect((await f.redeem()).ok).toBe(true);
+
+		// The usage endpoint throttles the refresh that should observe the reset.
+		f.state.genericUsageEnabled = false;
+		expect(await f.storage.keys.get("anthropic", "after-reset", keyOptions)).toBe("token-org-b");
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
+	});
+
+	it("keeps uncovered limits when a lost reset response is reconciled during a throttled refresh", async () => {
+		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		await f.redeem();
+		f.state.remaining = 1;
+		expect((await f.redeem()).code).toBe("already_redeemed");
+
+		f.state.genericUsageEnabled = false;
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toEqual(["anthropic:7d", "anthropic:7d:fable"]);
+		expect(f.staleUsageNotices).toEqual(["anthropic"]);
+	});
+
+	it("keeps a report fetched after a lost reset response when the spend is reconciled", async () => {
+		const f = await fixture({ ...LOST_RESPONSE, genericUsageEnabled: true });
+		await f.redeem();
+		// This report postdates the lost spend: its exhausted 5h window is real. A real
+		// round trip outlasts the millisecond the claim was stamped in; loopback may not.
+		cleanups.push(() => setSystemTime());
+		setSystemTime(Date.now() + 1);
+		await f.storage.usage.invalidate("anthropic");
+		await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		f.state.remaining = 1;
+		expect((await f.redeem()).code).toBe("already_redeemed");
+
+		f.state.genericUsageEnabled = false;
+		const reports = await f.storage.usage.reports({ baseUrlResolver: f.baseUrlResolver });
+		const resetReport = reports?.find(report => report.metadata?.orgId === "org-b");
+		expect(resetReport?.limits.map(limit => limit.id)).toContain("anthropic:5h");
 	});
 });

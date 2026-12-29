@@ -58,15 +58,6 @@ interface FirecrawlSearchResponse {
 	results?: FirecrawlWebResult[] | null;
 }
 
-/** Resolve Firecrawl API key through the shared auth storage pipeline. */
-export function findApiKey(
-	authStorage: AuthStorage,
-	sessionId?: string,
-	signal?: AbortSignal,
-): Promise<string | undefined> {
-	return authStorage.keys.get("firecrawl", sessionId, { signal });
-}
-
 function buildRequestBody(params: FirecrawlSearchParams): Record<string, unknown> {
 	const body: Record<string, unknown> = {
 		query: params.query,

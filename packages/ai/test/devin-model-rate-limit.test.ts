@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { UsageProvider, UsageReport } from "@oh-my-pi/pi-ai/usage";
@@ -17,6 +17,8 @@ const PER_MODEL_LIMIT =
 const ACCOUNT_LIMIT =
 	"Devin stream error permission_denied: Reached overall message rate limit. Please try again later. Your limit will reset in 13 minutes.";
 const PER_MODEL_ERROR = AIError.markModelScopedLimit(new AIError.ValidationError(PER_MODEL_LIMIT));
+const WEEKLY_QUOTA_SPENT =
+	"Devin stream error failed_precondition: Your weekly usage quota has been exhausted. Visit https://app.devin.ai/settings/usage to purchase on-demand usage or turn on auto-reload.";
 
 /** A Devin usage report whose weekly quota window has `usedFraction` spent and resets in `resetInMs`. */
 function weeklyQuota(usedFraction: number, resetInMs: number): UsageReport {
@@ -36,6 +38,11 @@ function weeklyQuota(usedFraction: number, resetInMs: number): UsageReport {
 	};
 }
 
+/** `report` from a Pro, Max or Teams plan, whose quota windows leave the free SWE models unmetered. */
+function sweFreePlan(report: UsageReport): UsageReport {
+	return { ...report, metadata: { sweFree: true } };
+}
+
 describe("Devin model-specific rate limits", () => {
 	let store: SqliteAuthCredentialStore;
 	let storage: AuthStorage;
@@ -43,6 +50,8 @@ describe("Devin model-specific rate limits", () => {
 	let reports: Record<string, UsageReport>;
 
 	beforeEach(async () => {
+		// A frozen clock makes each block's stored deadline exact to the minute.
+		setSystemTime(new Date("2026-12-02T19:14:43Z"));
 		unexpectedRequests = [];
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			Object.assign(
@@ -80,6 +89,7 @@ describe("Devin model-specific rate limits", () => {
 	});
 
 	afterEach(() => {
+		setSystemTime();
 		vi.restoreAllMocks();
 		storage.close();
 		expect(unexpectedRequests).toEqual([]);
@@ -93,10 +103,10 @@ describe("Devin model-specific rate limits", () => {
 		return row.id;
 	}
 
-	function blocks(access: string): Array<{ blockScope: string; hours: number }> {
+	function blocks(access: string): Array<{ blockScope: string; minutes: number }> {
 		return store.listCredentialBlocks([rowId(access)]).map(block => {
 			expect(block.providerKey).toBe(PROVIDER_KEY);
-			return { blockScope: block.blockScope, hours: Math.round((block.blockedUntilMs - Date.now()) / HOUR_MS) };
+			return { blockScope: block.blockScope, minutes: (block.blockedUntilMs - Date.now()) / 60_000 };
 		});
 	}
 
@@ -117,9 +127,10 @@ describe("Devin model-specific rate limits", () => {
 		const rotation = await rotate("login-a", LIMITED_MODEL, PER_MODEL_ERROR);
 
 		expect(rotation.switched).toBe(true);
-		// The provider's reset is honoured, but under the model's own scope: an
-		// empty-scope row would read as an account-wide block for every model.
-		expect(blocks("login-a")).toEqual([{ blockScope: `model-limit:${LIMITED_MODEL}`, hours: 20 }]);
+		// The provider's reset is honoured, minutes included, but under the
+		// model's own scope: an empty-scope row would read as an account-wide
+		// block for every model.
+		expect(blocks("login-a")).toEqual([{ blockScope: `model-limit:${LIMITED_MODEL}`, minutes: 20 * 60 + 2 }]);
 		expect(blocks("login-b")).toEqual([]);
 
 		expect(await storage.keys.get(PROVIDER, "limited-session", { modelId: LIMITED_MODEL })).toBe("login-b");
@@ -137,6 +148,38 @@ describe("Devin model-specific rate limits", () => {
 		expect(await health(OTHER_MODEL)).toBe("depleted");
 	});
 
+	it("keeps an overall cap account-wide on a plan whose quota leaves the free SWE models unmetered", async () => {
+		reports["login-a"] = sweFreePlan(weeklyQuota(0.01, 120 * HOUR_MS));
+		reports["login-b"] = sweFreePlan(weeklyQuota(0.01, 120 * HOUR_MS));
+		await rotate("login-a", LIMITED_MODEL, new AIError.ValidationError(ACCOUNT_LIMIT));
+		await rotate("login-b", LIMITED_MODEL, new AIError.ValidationError(ACCOUNT_LIMIT));
+
+		expect(blocks("login-a").map(block => block.blockScope)).toEqual([""]);
+		expect(await health(OTHER_MODEL)).toBe("depleted");
+	});
+
+	it("confines a spent quota to the metered models on a plan that leaves the free SWE models unmetered", async () => {
+		reports["login-a"] = sweFreePlan(weeklyQuota(1, 72 * HOUR_MS));
+		reports["login-b"] = sweFreePlan(weeklyQuota(1, 72 * HOUR_MS));
+		await rotate("login-a", LIMITED_MODEL, new AIError.ValidationError(WEEKLY_QUOTA_SPENT));
+		await rotate("login-b", LIMITED_MODEL, new AIError.ValidationError(WEEKLY_QUOTA_SPENT));
+
+		expect(blocks("login-a")).toEqual([{ blockScope: "pool:metered", minutes: 72 * 60 }]);
+		expect(await health(LIMITED_MODEL)).toBe("depleted");
+		expect(await health(OTHER_MODEL)).not.toBe("depleted");
+		expect(await storage.keys.get(PROVIDER, "other-session", { modelId: OTHER_MODEL })).toMatch(/^login-[ab]$/);
+	});
+
+	it("keeps a spent quota account-wide on a plan that meters the free SWE models", async () => {
+		reports["login-a"] = weeklyQuota(1, 72 * HOUR_MS);
+		reports["login-b"] = weeklyQuota(1, 72 * HOUR_MS);
+		await rotate("login-a", LIMITED_MODEL, new AIError.ValidationError(WEEKLY_QUOTA_SPENT));
+		await rotate("login-b", LIMITED_MODEL, new AIError.ValidationError(WEEKLY_QUOTA_SPENT));
+
+		expect(blocks("login-a").map(block => block.blockScope)).toEqual([""]);
+		expect(await health(OTHER_MODEL)).toBe("depleted");
+	});
+
 	it("keeps the stated reset instead of stretching the block to an account usage window", async () => {
 		// The account report would extend an account-wide block to its 72-hour
 		// weekly reset; the refusal names one model, so that window does not apply.
@@ -149,6 +192,6 @@ describe("Devin model-specific rate limits", () => {
 			modelScoped: true,
 		});
 
-		expect(blocks("login-a")).toEqual([{ blockScope: `model-limit:${LIMITED_MODEL}`, hours: 20 }]);
+		expect(blocks("login-a")).toEqual([{ blockScope: `model-limit:${LIMITED_MODEL}`, minutes: 20 * 60 }]);
 	});
 });

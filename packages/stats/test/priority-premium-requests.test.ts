@@ -9,7 +9,7 @@ import { getOverallStats } from "@oh-my-pi/omp-stats/rollup";
 import { getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-priority-");
+installStatsTestIsolation("pi-stats-priority-");
 
 /** A session file headed by a session entry holding `entries`. */
 async function writeSession(name: string, entries: Record<string, unknown>[]): Promise<string> {

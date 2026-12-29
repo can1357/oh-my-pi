@@ -12,6 +12,7 @@
 import {
 	type AuthCredential,
 	type AuthCredentialStore,
+	CredentialRekeyError,
 	isSameOAuthAccount,
 	matchesReplacementCredential,
 	type OAuthCredential,
@@ -200,6 +201,14 @@ async function runKey(value: string | undefined): Promise<void> {
 			store.close();
 		}
 	} catch (error) {
+		if (error instanceof CredentialRekeyError) {
+			process.stderr.write(
+				`${chalk.red(`error: ${error.message}. Run \`omp auth key -\` with the previous key below to restore it.`)}\n`,
+			);
+			process.stdout.write(`${error.previousMasterKey}\n`);
+			process.exitCode = 1;
+			return;
+		}
 		process.stderr.write(`${chalk.red(`error: ${error instanceof Error ? error.message : String(error)}`)}\n`);
 		process.exitCode = 1;
 	}

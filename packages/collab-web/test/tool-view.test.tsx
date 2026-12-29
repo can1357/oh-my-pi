@@ -22,9 +22,65 @@ it("shows only the intent label whether it comes from args or completed executio
 	}
 });
 
+it("counts sloppy edit operations and files without mistaking raw body rows for headers", () => {
+	const input = [
+		"*** Edit File: a.ts",
+		"*** Find",
+		"[not-a-path]",
+		"*** Insert After",
+		"insert ordinary text",
+		"*** Edit File: b.ts",
+		"*** Find",
+		" *** Edit File: not-a-file",
+		"-removed",
+		"*** Replace",
+		"+*** ReplaceN",
+		"*** Find",
+		"old",
+		"*** ReplaceN",
+		"new",
+	].join("\n");
+	const html = render("edit", { args: { input } });
+	expect(html).toContain("a.ts");
+	expect(html).toContain("+1 more");
+	expect(html).toContain("3 ops");
+});
+
+it("summarizes colon edits by decoded file and action, not lookalikes in raw source", () => {
+	const input = [
+		'@@:open "main\\u0020file.ts"',
+		"@@:find",
+		"*** Edit File: ghost.ts",
+		"*** ReplaceN",
+		"\\@@:open escaped.ts",
+		" @@:repn",
+		"@@:rep",
+		"new text",
+		"@@:open b.ts",
+		"@@:find",
+		"name",
+		"@@:repn",
+		"alias",
+		"@@:open b.ts",
+		"@@:find",
+		"line",
+		"@@:before",
+		"*** Insert After",
+		"@@:find",
+		"line two",
+		"@@:after",
+		"\\@@:repn",
+		"*** End Patch",
+	].join("\n");
+	const html = render("edit", { args: { input } });
+	expect(html).toContain('class="tv-path">main file.ts</span>');
+	expect(html).toContain("+1 more");
+	expect(html).toContain("4 ops");
+});
+
 const image = { data: "aW1hZ2U=", mimeType: "image/png" };
 const art = {
-	tool: "generate_image",
+	tool: "generate_media",
 	mode: "execute",
 	exitCode: 0,
 	args: { subject: "alpine lake" },
@@ -36,7 +92,7 @@ it("renders execute records as separate bash child cards, but prints a help reco
 	const resolve = { tool: "resolve", mode: "execute", exitCode: 0, inner: { ...proposal, action: "apply" } };
 	const help = { tool: "propose", mode: "help", exitCode: 0 };
 	const html = render("bash", { result: result({ toolCommands: [art, resolve, help] }) });
-	for (const name of ["bash", "generate_image", "resolve"]) expect(html).toContain(`class="tv-name">${name}<`);
+	for (const name of ["bash", "generate_media", "resolve"]) expect(html).toContain(`class="tv-name">${name}<`);
 	expect(html).toContain("alpine lake");
 	expect(html).toContain("tv-badge--ok");
 	expect(html).toContain("propose --help");
@@ -50,15 +106,18 @@ it("ignores stray command records on non-bash cards", () => {
 	});
 	expect(html).toContain('class="tv-name">write<');
 	expect(html).toContain("src/out.ts");
-	expect(html).not.toContain("generate_image");
+	expect(html).not.toContain("generate_media");
 	expect(html).not.toContain("alpine lake");
 	expect(html).not.toContain("data:image/png;base64");
 });
 
-it("renders a generate_image record's inline image and a propose record's plan path", () => {
-	const artHtml = render(art.tool, { args: art.args, result: result(art.inner) });
-	expect(artHtml).toContain("alpine lake");
-	expect(artHtml).toContain('src="data:image/png;base64,aW1hZ2U="');
+it("renders image records, a saved generate_image one included, and a propose record's plan path", () => {
+	for (const tool of [art.tool, "generate_image"]) {
+		const artHtml = render(tool, { args: art.args, result: result(art.inner) });
+		expect(artHtml).toContain("alpine lake");
+		expect(artHtml).toContain('src="data:image/png;base64,aW1hZ2U="');
+	}
+	expect(render(art.tool, { args: { op: "run", model: "fal/veo" } })).toContain("fal/veo");
 
 	const plan = { planFilePath: "local://ship-it-plan.md", title: "ship it", planExists: true };
 	const planHtml = render("propose", { result: result(plan) });

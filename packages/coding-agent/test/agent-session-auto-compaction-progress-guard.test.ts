@@ -487,12 +487,15 @@ describe("AgentSession auto-compaction progress guard", () => {
 				seedPriorTurns();
 			}
 			if (window) {
-				session.agent.setModel({ ...session.agent.state.model, contextWindow: window, maxTokens: 1024 });
+				session.agent.setModel({ ...session.agent.requireModel(), contextWindow: window, maxTokens: 1024 });
 				cfgContextPromotionEnabled.set(session.settings, false);
 			}
 			if (reserve) cfgCompactionReserveTokens.set(session.settings, reserve);
 			const { resume } = spyLoop();
 			residual(tokens, window);
+			// The retry-fit check reads the same total from the breakdown.
+			const breakdown = session.getContextBreakdown()!;
+			vi.spyOn(session, "getContextBreakdown").mockReturnValue({ ...breakdown, usedTokens: tokens });
 			const notices = collectNotices();
 			const starts = countCompactionStarts();
 
@@ -695,7 +698,7 @@ describe("AgentSession auto-compaction progress guard", () => {
 		// An empty zero-token `length` turn with no handoff document re-entered
 		// shake-retry ~once/second and persisted hundreds of empty turns.
 		await session.dispose();
-		const tempDir = TempDir.createSync("@pi-incomplete-recovery-cap-");
+		const tempDir = TempDir.createSync("pi-incomplete-recovery-cap-");
 		tempDirs.push(tempDir);
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		sessionManager = SessionManager.create(tempDir.path(), sessionDir);

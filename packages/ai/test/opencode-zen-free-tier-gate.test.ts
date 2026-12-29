@@ -78,7 +78,7 @@ describe("OpenCode Zen free-tier client gate (#12306)", () => {
 		expect(authorizations).toHaveLength(1);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorStatus).toBe(403);
-		expect(result.errorMessage).toContain("OpenCode Zen only serves its free models to the OpenCode app");
+		expect(result.errorMessage).toContain("OpenCode Console only serves its free models to the OpenCode app");
 		expect(result.errorMessage).toContain("/model");
 		// The provider's own wording stays visible beneath omp's explanation.
 		expect(result.errorMessage).toContain("free tier can only be used from within OpenCode");

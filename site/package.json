@@ -1,0 +1,43 @@
+{
+	"name": "omp",
+	"private": true,
+	"version": "0.0.0",
+	"type": "module",
+	"scripts": {
+		"dev": "vite",
+		"build": "tsc --noEmit && vite build && vite build --ssr src/entry-server.tsx --outDir dist-server && bun scripts/prerender.ts",
+		"check": "tsc --noEmit",
+		"lint": "oxlint src vite.config.ts && oxfmt --check src vite.config.ts",
+		"fix": "oxlint --fix src vite.config.ts && oxfmt src vite.config.ts",
+		"format": "oxfmt src vite.config.ts",
+		"preview": "vite preview",
+		"deploy": "bun scripts/deploy.ts",
+		"deploy:pages": "bun run build && wrangler pages deploy --branch main"
+	},
+	"dependencies": {
+		"@solidjs/router": "^0.16.1",
+		"@stencil-hq/ui": "file:./vendor/stencil-ui",
+		"solid-js": "^1.9.21",
+		"solid-mdx": "0.0.7"
+	},
+	"devDependencies": {
+		"@mdx-js/rollup": "3.1.1",
+		"@shikijs/rehype": "^4.4.3",
+		"@types/hast": "^3.0.4",
+		"@types/mdast": "^4.0.4",
+		"@types/node": "^24.12.2",
+		"oxfmt": "0.67.0",
+		"oxlint": "1.82.0",
+		"rehype-slug": "^6.0.0",
+		"remark-frontmatter": "^5.0.0",
+		"remark-gfm": "^4.0.1",
+		"remark-mdx-frontmatter": "^5.2.0",
+		"shiki": "^4.4.3",
+		"typescript": "~6.0.2",
+		"unified": "^11.0.5",
+		"unist-util-visit": "^5.0.0",
+		"vite": "^8.4.6",
+		"vite-plugin-solid": "^2.11.17",
+		"wrangler": "^4.98.0"
+	}
+}

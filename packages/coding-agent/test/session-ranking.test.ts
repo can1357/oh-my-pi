@@ -46,7 +46,7 @@ describe("slotted session headers", () => {
 	});
 
 	it("cleans history rows for archived slotted sessions by reading the header after the title slot", async () => {
-		using tempDir = TempDir.createSync("@test-slotted-archive-");
+		using tempDir = TempDir.createSync("test-slotted-archive-");
 		const root = tempDir.path();
 		await Bun.write(
 			path.join(root, "archive", "sessions", "project", "legacy-name.jsonl.gz"),

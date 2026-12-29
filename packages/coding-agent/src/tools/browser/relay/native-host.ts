@@ -30,6 +30,12 @@ const CHUNK_CHARS = 256 * 1024;
 const STDERR_TAIL_BYTES = 8 * 1024;
 /** Grace between SIGTERM and SIGKILL when the extension disconnects. */
 const KILL_GRACE_MS = 3_000;
+/** How long the extension may stay silent before the host assumes it died and stops the rpc child. The extension pings
+ * every minute; Chrome drops the port when a service worker dies, but a survived port (worker
+ * killed without a clean disconnect) would otherwise leave an orphaned `omp --mode rpc` running forever. */
+const HEARTBEAT_TIMEOUT_MS = 5 * 60_000;
+/** How often the watchdog rechecks the extension's last heartbeat. */
+const WATCHDOG_TICK_MS = 30_000;
 /** Request id of the host's own protocol negotiation; its response is not forwarded. */
 const NEGOTIATE_ID = "omp-native-host:negotiate";
 const frameDecoder = new TextDecoder();
@@ -56,6 +62,8 @@ export interface NativeHostIo {
 	spawn(cwd: string, relayUrl: string, resume: string | undefined): RpcChild;
 	/** Port a link port serves (or joins) the relay on. */
 	relayPort: number;
+	/** Watchdog timeout override for tests; defaults to {@link HEARTBEAT_TIMEOUT_MS}. Set 0 to disable the watchdog. */
+	heartbeatTimeoutMs?: number;
 	/** Diagnostics; never stdout. */
 	log(message: string): void;
 }
@@ -189,6 +197,8 @@ function isToNativeHost(value: unknown): value is NativeRequest {
 		case "rpc":
 		case "relay":
 			return typeof value.line === "string";
+		case "ping":
+			return true;
 		default:
 			return false;
 	}
@@ -316,9 +326,32 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 		send({ t: "exit", code, stderr: stderrTail });
 	});
 
+	// Heartbeat watchdog: the extension pings this port; a service worker killed without a clean disconnect leaves the
+	// port (and thus stdin) open, and without this the child would outlive its session forever. The first ping arms
+	// it, so a worker from before pings existed keeps its session. Silence counts ticks, not wall time: after a
+	// suspend the tick and the worker's overdue ping fire in either order, and one tick of slack lets the ping win.
+	const heartbeatTimeoutMs = io.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
+	const watchdogTickMs = Math.min(WATCHDOG_TICK_MS, heartbeatTimeoutMs);
+	const silentTickLimit = Math.ceil(heartbeatTimeoutMs / watchdogTickMs);
+	let pinging = false;
+	let silentTicks = 0;
+	const watchdog =
+		heartbeatTimeoutMs > 0
+			? setInterval(() => {
+					if (exited || !pinging || ++silentTicks <= silentTickLimit) return;
+					io.log(`extension silent for ${Math.round(heartbeatTimeoutMs / 1000)}s; stopping the rpc child`);
+					child.kill("SIGTERM");
+					setTimeout(() => {
+						if (!exited) child.kill("SIGKILL");
+					}, KILL_GRACE_MS);
+				}, watchdogTickMs)
+			: undefined;
+
 	const inbound = (async () => {
 		for (let message = await next(); message !== null; message = await next()) {
-			if (exited) continue;
+			silentTicks = 0;
+			if (message.t === "ping") pinging = true;
+			if (exited || message.t === "ping") continue;
 			if (message.t === "relay") relay.bridge.extMessage(socket, message.line);
 			else if (message.t !== "rpc") io.log("ignoring a second open");
 			else {
@@ -334,6 +367,7 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 	await Promise.race([exit, inbound]);
 	relay.bridge.extClosed(socket);
 	relay.stop();
+	if (watchdog) clearInterval(watchdog);
 	if (exited) {
 		await exit;
 		await reader.cancel().catch(() => {});

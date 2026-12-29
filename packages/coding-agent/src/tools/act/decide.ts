@@ -2,10 +2,9 @@
  * Judge decisions behind the act helpers (`tab.act`/`tab.expect` in browser use, `win.act`/`win.expect` in computer
  * use): which element carries out an intent, and whether a screen satisfies a condition.
  *
- * The planning model says what to do in words; the session's judge (TypeSafe Jev when credentialed) answers in a
- * few hundred milliseconds, so one Eval cell chains steps that would otherwise each cost a model round-trip:
- * tedious navigation through a chain of links, menus or settings panes. {@link pickTarget} acts only on a confident
- * pick the intent tells apart from look-alikes; otherwise it throws with the leading candidates and their refs.
+ * One Eval cell can chain known steps without a planning-model round trip per step. The session's judge picks the
+ * target; the caller spends separate time delivering input. {@link pickTarget} requires a confident pick the intent
+ * tells apart from look-alikes; otherwise it throws with the leading candidates and their refs.
  *
  * The helpers are gated like `find` ({@link isActEnabled}): `act.enabled: auto` turns them on only while the judge
  * role resolves to a working native judge.

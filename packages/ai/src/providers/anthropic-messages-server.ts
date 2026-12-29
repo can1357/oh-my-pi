@@ -328,7 +328,11 @@ function walkSystemMessage(message: AnthropicMessage, timestamp: number): Develo
 		for (const block of message.content) {
 			if (block.type === "text") {
 				if (block.text.length > 0) text.push({ type: "text", text: block.text });
-			} else if (block.type === "tool_addition" || block.type === "tool_removal") {
+			} else if (
+				(block.type === "tool_addition" || block.type === "tool_removal") &&
+				// The schema admits no inline definitions: only an Anthropic upstream could honor one.
+				block.tool.type === "tool_reference"
+			) {
 				toolChanges.push({ type: block.type, name: block.tool.name });
 			}
 		}
@@ -510,16 +514,8 @@ function emptyUsage(): AssistantMessage["usage"] {
 // ---------------------------------------------------------------------------
 
 function newMessageId(): string {
-	const hex = (globalThis.crypto?.randomUUID?.() ?? randomFallback()).replace(/-/g, "").slice(0, 24);
+	const hex = crypto.randomUUID().replace(/-/g, "").slice(0, 24);
 	return `msg_${hex}`;
-}
-
-function randomFallback(): string {
-	// Sufficient for tests / environments without crypto.randomUUID
-	const buf = new Uint8Array(16);
-	for (let i = 0; i < 16; i++) buf[i] = Math.floor(Math.random() * 256);
-	const hex = Array.from(buf, b => b.toString(16).padStart(2, "0")).join("");
-	return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
 /**
@@ -627,7 +623,9 @@ function encodeContentBlocks(message: AssistantMessage): Record<string, unknown>
 }
 
 function encodeUsage(message: AssistantMessage): Record<string, unknown> {
+	const tier = message.provider === "stencil" ? message.serviceTier : undefined;
 	return {
+		...(tier === "priority" || tier === "default" ? { speed: tier === "priority" ? "fast" : "standard" } : {}),
 		input_tokens: message.usage.input,
 		output_tokens: message.usage.output,
 		cache_read_input_tokens: message.usage.cacheRead,

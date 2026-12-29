@@ -1,10 +1,9 @@
-import { type FetchImpl, getEnvApiKey } from "@oh-my-pi/pi-ai";
+import { getEnvApiKey } from "@oh-my-pi/pi-ai";
 import type { AgentStorageApi } from "../session/agent-storage";
-import { findCredential, withHardTimeout } from "./search/providers/utils";
+import { findCredential } from "./search/providers/utils";
 
 const PARALLEL_API_URL = "https://api.parallel.ai";
-export const PARALLEL_SEARCH_URL = `${PARALLEL_API_URL}/v1beta/search`;
-export const PARALLEL_BETA_HEADER = "search-extract-2025-10-10";
+export const PARALLEL_SEARCH_URL = `${PARALLEL_API_URL}/v1/search`;
 
 export interface ParallelUsageItem {
 	name?: string;
@@ -24,13 +23,6 @@ export interface ParallelSearchResult {
 	sources: ParallelSearchSource[];
 	warnings: string[];
 	usage: ParallelUsageItem[];
-}
-
-export interface ParallelSearchOptions {
-	mode?: "fast" | "research";
-	maxCharsPerResult?: number;
-	signal?: AbortSignal;
-	fetch?: FetchImpl;
 }
 
 export class ParallelApiError extends Error {
@@ -122,20 +114,6 @@ export async function parseParallelJsonResponse(response: Response, operation: "
 	}
 }
 
-function getAuthHeaders(apiKey: string): {
-	Accept: string;
-	"Content-Type": string;
-	"x-api-key": string;
-	"parallel-beta": string;
-} {
-	return {
-		Accept: "application/json",
-		"Content-Type": "application/json",
-		"x-api-key": apiKey,
-		"parallel-beta": PARALLEL_BETA_HEADER,
-	};
-}
-
 function parseWarnings(payload: unknown): string[] {
 	if (!Array.isArray(payload)) return [];
 
@@ -207,39 +185,4 @@ export function parseParallelSearchPayload(
 
 export function findParallelApiKey(storage: AgentStorageApi | null | undefined): Promise<string | null> {
 	return findCredential(storage, getEnvApiKey("parallel"), "parallel");
-}
-
-export async function searchWithParallel(
-	objective: string,
-	queries: string[],
-	options: ParallelSearchOptions,
-	storage: AgentStorageApi | null | undefined,
-): Promise<ParallelSearchResult> {
-	const apiKey = await findParallelApiKey(storage);
-	if (!apiKey) {
-		throw new ParallelApiError(
-			"Parallel credentials not found. Set PARALLEL_API_KEY or login with 'omp /login parallel'.",
-		);
-	}
-
-	const fetchImpl = options.fetch ?? fetch;
-	const response = await fetchImpl(PARALLEL_SEARCH_URL, {
-		method: "POST",
-		headers: getAuthHeaders(apiKey),
-		body: JSON.stringify({
-			objective,
-			search_queries: queries,
-			mode: options.mode === "research" ? "one-shot" : "fast",
-			excerpts: {
-				max_chars_per_result: options.maxCharsPerResult ?? 10_000,
-			},
-		}),
-		signal: withHardTimeout(options.signal),
-	});
-	if (!response.ok) {
-		throw parseParallelErrorResponse(response.status, await response.text());
-	}
-
-	const payload = await parseParallelJsonResponse(response, "search");
-	return parseParallelSearchPayload(payload);
 }

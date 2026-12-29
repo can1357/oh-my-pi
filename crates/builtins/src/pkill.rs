@@ -3,7 +3,7 @@
 use clap::Parser;
 
 use crate::{
-	host::{ProcContext, Process},
+	host::{LossyString, ProcContext, Process},
 	proc_match,
 };
 
@@ -12,7 +12,7 @@ use crate::{
 #[command(disable_help_flag = true, disable_version_flag = true)]
 pub(crate) struct PkillCommand {
 	/// Arguments interpreted by the shared process-matching engine.
-	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true)]
+	#[arg(num_args = 0.., trailing_var_arg = true, allow_hyphen_values = true, value_parser = LossyString)]
 	argv: Vec<String>,
 }
 
@@ -27,6 +27,8 @@ impl Process for PkillCommand {
 #[cfg(test)]
 mod tests {
 	use super::PkillCommand;
+	#[cfg(unix)]
+	use crate::host::sleeper;
 	use crate::host::run_proc;
 
 	const NO_MATCH: &str = "^__pi_pkill_test_no_such_process_6f239a1d__$";
@@ -153,43 +155,6 @@ mod tests {
 		let argv: Vec<&str> = ["pkill", "-CONT"].into_iter().chain(args.iter().copied()).collect();
 		let (code, _, stderr) = run_proc::<PkillCommand>(&argv, None).await;
 		(code, stderr)
-	}
-
-	#[cfg(unix)]
-	fn sleeper(seconds: &str) -> std::process::Child {
-		let child = std::process::Command::new("sleep").arg(seconds).spawn().expect("spawn sleep");
-		#[cfg(target_os = "linux")]
-		let child = with_its_command_line(child, seconds);
-		child
-	}
-
-	/// `child` once its `/proc/<pid>/cmdline` is `sleep <seconds>`: `spawn`
-	/// returns while the child's exec is still under way; for a moment
-	/// `/proc/<pid>/cmdline` shows this process's own command line, then
-	/// nothing, until the kernel sets the child's, and until then `-f` cannot
-	/// match its command line `sleep <seconds>`. Fails the test, the child
-	/// killed and reaped, when it shows no such command line within 10 s.
-	#[cfg(target_os = "linux")]
-	fn with_its_command_line(mut child: std::process::Child, seconds: &str) -> std::process::Child {
-		let pid = child.id();
-		let path = format!("/proc/{pid}/cmdline");
-		let expected = format!("sleep\0{seconds}\0");
-		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-		loop {
-			let read = std::fs::read(&path);
-			if read.as_ref().is_ok_and(|bytes| bytes.as_slice() == expected.as_bytes()) {
-				return child;
-			}
-			if std::time::Instant::now() >= deadline {
-				let shown = read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-				let killed = child.kill();
-				let reaped = child.wait();
-				panic!(
-					"sleep pid {pid} shows no command line {expected:?} within 10 s; last read: {shown:?}; killed: {killed:?}; reaped: {reaped:?}"
-				);
-			}
-			std::thread::sleep(std::time::Duration::from_millis(1));
-		}
 	}
 
 	#[cfg(unix)]

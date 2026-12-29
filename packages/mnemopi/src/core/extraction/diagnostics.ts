@@ -184,10 +184,6 @@ export function getDiagnostics(): ExtractionDiagnostics {
 	return singleton;
 }
 
-export function getExtractionStats(): ExtractionStatsSnapshot {
-	return getDiagnostics().snapshot();
-}
-
 export function resetExtractionStats(): void {
 	getDiagnostics().reset();
 }

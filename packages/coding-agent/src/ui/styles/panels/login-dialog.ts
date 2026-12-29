@@ -1,4 +1,9 @@
-/** The sign-in flow: a titled box with the link, instructions, prompts, answers and progress. */
+/**
+ * The sign-in flow: a titled box with the instructions, prompts, answers and
+ * progress, and the sign-in link under it. The link rows span the full width
+ * with nothing before or after them, so a terminal selection of the link
+ * copies only the URL.
+ */
 import { type Block, defineRolePainter, EMPTY_BLOCK } from "@oh-my-pi/pi-tui/term/paint";
 import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -9,18 +14,25 @@ const link = (url: string, text: string) => `\x1b]8;;${url}\x07${text}\x1b]8;;\x
 
 defineRolePainter("col", "omp.login", (node, cx): Block => {
 	const theme = cx.theme;
-	if (cx.width < 6) return EMPTY_BLOCK;
+	if (cx.width < 6 || cx.height === 0) return EMPTY_BLOCK;
 	const inner = cx.width - 4;
 	const term = termOf<{ title: string; pieces: readonly LoginPiece[]; caret: boolean }>(node);
 	const content: string[] = [];
+	const links: string[] = [];
+	let sectionStart = 0;
+	let promptStart = 0;
+	let fieldEnd = 0;
 	for (const piece of term.pieces ?? []) {
 		switch (piece.kind) {
 			case "spacer":
 				content.push("");
+				sectionStart = content.length;
 				break;
 			case "url":
-				for (const row of wrap((cx.hyperlinks ? piece.label : undefined) ?? piece.url, inner)) {
-					content.push(theme.fg("accent", link(piece.url, row)));
+				// Always the URL itself, never a label: a terminal selection copies it
+				// and the block keeps one size under a height cap (#22259).
+				for (const row of wrap(piece.url, cx.width)) {
+					links.push(theme.fg("accent", link(piece.url, row)));
 				}
 				break;
 			case "text": {
@@ -37,11 +49,29 @@ defineRolePainter("col", "omp.login", (node, cx): Block => {
 				const text = piece.field.secret ? "•".repeat([...raw].length) : raw;
 				const cursor = piece.field.cursor();
 				content.push(term.caret ? `> ${inputLine(text, cursor, inner - 2, "").trimEnd()}` : `> ${text}`);
+				promptStart = sectionStart;
+				fieldEnd = content.length;
 				const error = piece.field.error();
 				if (error) content.push(...wrap(theme.fg("error", error), inner));
 				break;
 			}
 		}
 	}
-	return { rows: boxRows(theme, term.title ?? "", content, cx.width) };
+	let visible = content;
+	let borders = 2;
+	const max = cx.height;
+	if (max !== undefined && content.length + borders + links.length > max) {
+		// Keep the prompt through its input ahead of progress and links. Never display a partial URL.
+		const required = fieldEnd ? fieldEnd - promptStart : Math.min(1, content.length);
+		borders = Math.min(borders, Math.max(0, max - required));
+		if (required + borders + links.length > max) links.length = 0;
+		const room = max - borders - links.length;
+		const end = fieldEnd ? Math.max(fieldEnd, Math.min(content.length, promptStart + room)) : content.length;
+		visible = content.slice(Math.max(0, end - room), end);
+	}
+	const rows = boxRows(theme, term.title ?? "", visible, cx.width);
+	if (borders < 2) rows.shift();
+	if (borders === 0) rows.pop();
+	rows.push(...links);
+	return { rows };
 });

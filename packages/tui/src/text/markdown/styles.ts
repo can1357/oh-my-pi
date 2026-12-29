@@ -5,12 +5,14 @@
  * headers from the theme's terminal palette.
  */
 import type { Theme } from "../../theme/contract";
+import type { RichTone } from "./directives";
 
 /** Palette slots of the colorful look. */
 const MAGENTA = 5;
 const YELLOW = 3;
 const BLUE = 4;
 const GREEN = 2;
+const CYAN = 6;
 /** Colorful heading hue per depth (H1, H2, H3 and deeper). */
 const HEADING_SLOTS = [MAGENTA, YELLOW, BLUE] as const;
 
@@ -24,6 +26,22 @@ export interface MarkdownStyles {
 	strike(text: string): string;
 	underline(text: string): string;
 	bold(text: string): string;
+	/** Italic attribute alone (emphasis may also take a hue). */
+	italic(text: string): string;
+	/** Faint attribute (SGR 2). */
+	faint(text: string): string;
+	/** A rich block's tone: theme status colors, violet and teal from the theme's terminal palette. */
+	tone(tone: RichTone, text: string): string;
+	/** A badge in `tone`: the tone's color as its background. */
+	pill(tone: RichTone, text: string): string;
+	/** A tab label's chip. */
+	chip(text: string): string;
+	/** Secondary text and rich-block chrome (connectors, separators, box borders). */
+	dim(text: string): string;
+	/** A stat tile's label. */
+	muted(text: string): string;
+	/** A diff fence's file header line. */
+	diffHeader(text: string): string;
 	tableHeader(text: string): string;
 	link(text: string): string;
 	linkUrl(text: string): string;
@@ -45,11 +63,31 @@ export function markdownStyles(theme: Theme, colorful: boolean): MarkdownStyles 
 		(color: string) =>
 		(text: string): string =>
 			theme.fg(color, text);
+	const tone = (name: RichTone, text: string): string => {
+		switch (name) {
+			case "violet":
+				return theme.palette(MAGENTA, text);
+			case "teal":
+				return theme.palette(CYAN, text);
+			case "neutral":
+				return text;
+			default:
+				return theme.fg(name, text);
+		}
+	};
 	const base = {
 		theme,
 		strike: (text: string) => theme.style("strike", text),
 		underline: (text: string) => theme.style("underline", text),
 		bold,
+		italic,
+		faint: (text: string) => theme.style("faint", text),
+		tone,
+		pill: (name: RichTone, text: string) => theme.style("inverse", tone(name, text)),
+		chip: (text: string) => theme.style("strong inverse", theme.fg("accent", text)),
+		dim: fg("dim"),
+		muted: fg("muted"),
+		diffHeader: (text: string) => theme.fg("dim", bold(text)),
 		link: fg("mdLink"),
 		linkUrl: fg("mdLinkUrl"),
 		extensionLink: fg("mdExtensionLink"),

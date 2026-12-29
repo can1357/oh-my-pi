@@ -19,7 +19,6 @@ import {
 	assertArchiveMemberSizeField,
 	assertEntryCount,
 	assertIndexSize,
-	DEFAULT_ARCHIVE_LIMITS,
 } from "./limits";
 import {
 	assertArchivePathBytes,
@@ -28,7 +27,7 @@ import {
 	normalizeArchiveEntryPath,
 	normalizeArchiveLookupPath,
 } from "./paths";
-import { type ByteSource, memoryByteSource } from "./source";
+import { type ByteSource } from "./source";
 import type { ArchiveIndexEntry, FormatReader, FormatReadOptions, MemberSource } from "./types";
 
 const LOCAL_HEADER_SIGNATURE = 0x04034b50;
@@ -589,24 +588,6 @@ export function sniffZip(bytes: Uint8Array): boolean {
 	return (
 		signature === LOCAL_HEADER_SIGNATURE || signature === EOCD_SIGNATURE || signature === DATA_DESCRIPTOR_SIGNATURE
 	);
-}
-
-/** Materialize every regular ZIP member into a path-to-bytes map for document converters. */
-export async function readZipEager(
-	bytes: Uint8Array,
-	limits: ArchiveLimits = DEFAULT_ARCHIVE_LIMITS,
-): Promise<Map<string, Uint8Array>> {
-	try {
-		const entries = await readZip(memoryByteSource(bytes), { limits });
-		const files = new Map<string, Uint8Array>();
-		for (const entry of entries) {
-			if (entry.isDirectory || entry.storage?.type !== "member") continue;
-			files.set(entry.path, await entry.storage.source.read(entry.size, entry.path));
-		}
-		return files;
-	} catch (error) {
-		throw archiveError(error, "Failed to eagerly read ZIP archive");
-	}
 }
 
 /** Encode deterministic stored/deflated ZIP bytes, emitting ZIP64 end records when the entry count requires them. */

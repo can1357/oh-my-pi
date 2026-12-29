@@ -34,6 +34,8 @@ export interface ModeHarnessOptions {
 	/** Hand the mode a fresh `EventBus` (exposed as `eventBus`). */
 	eventBus?: boolean;
 	setToolUIContext?: (uiContext: ExtensionUIContext, hasUI: boolean) => void;
+	/** Overrides passed to `Settings.init({ inMemory: true, cwd: dir, overrides })`. */
+	settingsOverrides?: Record<string, unknown>;
 	/** Run after global settings init, before the session is built. */
 	setup?: (env: { dir: string; authStorage: AuthStorage }) => void | Promise<void>;
 }
@@ -54,9 +56,9 @@ export interface ModeHarness {
 export async function createModeHarness(options: ModeHarnessOptions = {}): Promise<ModeHarness> {
 	initTheme();
 	resetSettingsForTest();
-	const tempDir = TempDir.createSync("@pi-mode-harness-");
+	const tempDir = TempDir.createSync("pi-mode-harness-");
 	const dir = tempDir.path();
-	await Settings.init({ inMemory: true, cwd: dir });
+	await Settings.init({ inMemory: true, cwd: dir, overrides: options.settingsOverrides });
 	const authStorage = await AuthStorage.create(path.join(dir, "auth.db"));
 	await options.setup?.({ dir, authStorage });
 	const modelRegistry = new ModelRegistry(authStorage);
@@ -96,6 +98,8 @@ export async function createModeHarness(options: ModeHarnessOptions = {}): Promi
 		mode,
 		term,
 		async dispose() {
+			// The terminal hand-back waits on a real timer; a test's fake clock would never release it.
+			vi.useRealTimers();
 			mode.stop();
 			await mode.shell.stop();
 			term.dispose();

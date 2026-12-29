@@ -125,9 +125,14 @@ The writer (`FrameWriter`):
 4. Parks the hardware cursor inside the synchronized-output frame.
 
 History and viewport have different update rules. History is an ordered
-append stream; viewport rows are replaceable. A replay is one write: the clear
-(for `rebuild`/display resets) fused with the replayed ledger and the viewport.
-No block-at-a-time replay frames are observable.
+append stream; viewport rows are replaceable. A replay that fits one fill
+chunk is one write: the clear (for `rebuild`/display resets) fused with the
+replayed ledger and the viewport. A longer one is a fill: the first write
+draws the screen it ends with (the newest history above the viewport), then
+the older history goes into scrollback oldest first, one drain-paced chunk per
+synchronized update, each followed by the same screen, so the screen never
+changes while scrollback grows. Scrollback is partial until the fill ends; a
+resize drops the fill and replays again.
 
 Without synchronized output (Terminal.app ignores DEC 2026) the terminal may
 present any prefix of a frame's write, so those frames never repaint through
@@ -155,9 +160,13 @@ The writer is fail-stop: a sink write that throws stops it for good (no later
 write, no acknowledgement of the batch that failed) and rethrows. The process
 driver also stops on a failing or stalled stdout.
 
-On a POSIX TTY the process sink queues writes and hands them to the OS as
-asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks input
-handling; while more than 64 KiB wait, the driver holds frames and repaints once
+On a TTY (a Windows console included) the process sink queues writes and hands
+them to the OS as asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks input
+handling. A write that cannot take the rest of the queue ends between escape
+sequences (past a line end or a string terminator, or before a CSI; ConPTY
+pieces follow the same rule), and TSP messages go out in chunks that fit one
+write, so another process writing to the terminal lands between sequences, never
+inside one. While more than 64 KiB wait, the driver holds frames and repaints once
 the queue drains. A crash or hard exit cannot await the queue: a running
 session drops the stale frame backlog (a short tail still goes out), closes
 whatever the cut left open without moving the cursor, and tears down afresh; a
@@ -184,7 +193,10 @@ popup) draw over the transcript instead of taking room from it: the room for
 Once the viewport has reached the bottom of the screen it keeps its height
 there: when live content shrinks, blank rows between the live main rows and the
 dock keep the dock at the bottom. Those rows are not live rows: retirement and
-allocation never count them. The dock stays on the bottom row when the backend
+allocation never count them. A surface whose `holdDock` reads false (the coding
+agent's, while no work runs) keeps no padding, replays included: the dock rises
+under the content, the viewport keeps its top, and the vacated rows go blank
+below the dock. Otherwise the dock stays on the bottom row when the backend
 replays history because previously emitted rows changed or retired blocks were
 replaced. A caller rebuilding the same transcript can request the same behavior
 with `replayHistory({ preserveDock: true })`, as the coding agent does during
@@ -280,8 +292,9 @@ a loss).
 The raw default is `preserve`; the coding agent sets `rebuild`. A replay keeps
 the commit frontier and acknowledges only after the write returned.
 
-In-place resize (Warp by default outside multiplexers/ConPTY, or forced with
-`PI_TUI_RESIZE_IN_PLACE=1`) skips resize replay and repaints once the drag
+In-place resize (by default: Warp outside multiplexers/ConPTY, Herdr panes,
+and Herdr desktop terminals outside multiplexers and native Windows ConPTY; or
+forced with `PI_TUI_RESIZE_IN_PLACE=1`) skips resize replay and repaints once the drag
 settles. `PI_TUI_RESIZE_IN_PLACE=0` forces the borrowed-buffer path.
 See [runtime resize details](./tui-runtime-internals.md#resize).
 
@@ -350,7 +363,8 @@ native TSP surfaces keep their own image transport.
 ### Native rendering (Tern Surface Protocol)
 
 `ProcessTerminal` also sends the TSP `hello` query (APC `tsp`) behind a `tsp`
-DA1 sentinel owner. `PI_TUI_NATIVE=0` disables it; multiplexers, devenv's
+DA1 sentinel owner. `PI_TUI_NATIVE=0` or Tern's `TERN_TSP=0` (which outranks
+`PI_TUI_NATIVE=1`) disables it; multiplexers, devenv's
 reloading shell (`DEVENV_RELOAD_FILE`: its terminal layer forwards DA1 but drops
 APC) and Bun tests skip it by default, while `PI_TUI_NATIVE=1` forces the probe
 (tmux still needs `@tern-tsp`). With `TERM_PROGRAM=tern` only a multiplexer's
@@ -468,6 +482,19 @@ the graceful transcript flush recreates eligible images on the normal screen.
 Never retransmit full base64 image data on every frame. Kitty Unicode
 placeholders remain capability-gated and can be overridden with the existing
 image environment settings.
+
+A Kitty transmit carries either the PNG as chunked base64 (`t=d`) or the
+canonical path of a file holding it (`t=f`, one command of a few hundred
+bytes). File transfer needs two things: the host installed blob files
+(`setBlobFiles` in `@oh-my-pi/pi-tui/native/blobs`; the coding agent backs
+them with its content-addressed blob store, converted non-PNG images
+included), and the terminal answered OK to a startup `a=q` query naming a
+1×1 PNG from them, fenced by DA1 alongside the cursor probe (after Ghostty's
+startup graphics hold). The query is never sent over SSH, inside a terminal
+multiplexer, without Kitty graphics, or with `PI_NO_KITTY_FILES=1`. An
+image's rows stay reserved until its file is found or written; an upload
+whose file went missing, changed size, or whose path exceeds one command
+sends the data instead.
 
 ## 7. Core invariants
 

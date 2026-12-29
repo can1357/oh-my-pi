@@ -45,6 +45,7 @@ it.each([
 	['{"url": https://example.com/x?y=1}', { url: "https://example.com/x?y=1" }],
 	[String.raw`{"p": C:\Users\x}`, { p: String.raw`C:\Users\x` }],
 	['{"msg": it\'s fine, "b": 1}', { msg: "it's fine", b: 1 }],
+	['{"data":{"status":"done"}}} ]\n', { data: { status: "done" } }],
 ] as const)("recovers final JSON from %j", (input, expected) => expect(parseJsonWithRepair(input)).toEqual(expected));
 
 it.each([
@@ -52,6 +53,7 @@ it.each([
 	'{"a": NaN}',
 	'{"a": Infinity}',
 	'{"a":1} then prose',
+	'{"a":1}} {"b":2}',
 	'{"a": packages/foo',
 	'{"a": foo "b": 1}',
 	"{a: foo b: 1}",

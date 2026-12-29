@@ -9,9 +9,14 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { logger, postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
 import { createSessionDefaults } from "./helpers/session-defaults";
+import { restoreEnvValue } from "./helpers/settings-test-state";
 import { headlessArgs } from "./helpers/Ucodingagen29";
 
+const originalNoPty = Bun.env.PI_NO_PTY;
+
 afterEach(() => {
+	// ACP startup sets it process-wide, which would skip PTY tests in later files.
+	restoreEnvValue("PI_NO_PTY", originalNoPty);
 	clearOmpExtensionCliRoots();
 	logger.endTiming();
 });
@@ -23,7 +28,7 @@ function spanRecorded(): boolean {
 
 describe("startup timing after a headless runner starts", () => {
 	it("stops recording before print mode runs the prompt", async () => {
-		await using dir = await TempDir.create("@pi-headless-timing-");
+		await using dir = await TempDir.create("pi-headless-timing-");
 		const authStorage = await AuthStorage.create(":memory:");
 		const manager = SessionManager.create(dir.path(), `${dir.path()}/sessions`);
 		let recordedDuringPrompt: boolean | undefined;
@@ -38,7 +43,7 @@ describe("startup timing after a headless runner starts", () => {
 			getAllToolNames: () => [],
 			validateRetryFallbackChains: () => {},
 			disableStopTimeTodoReminders: () => {},
-			setTextOutputCommitted: () => {},
+			setTextOutput: () => {},
 			prompt: async () => {
 				recordedDuringPrompt = spanRecorded();
 			},
@@ -64,7 +69,7 @@ describe("startup timing after a headless runner starts", () => {
 	}, 15_000);
 
 	it("stops recording before the ACP server runs", async () => {
-		await using dir = await TempDir.create("@pi-headless-timing-");
+		await using dir = await TempDir.create("pi-headless-timing-");
 		const authStorage = await AuthStorage.create(":memory:");
 		let recordedWhileServing: boolean | undefined;
 		// The ACP server never returns; the stub stops it with a sentinel once it has observed.

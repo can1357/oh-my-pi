@@ -3,7 +3,7 @@ import { loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensio
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 it("remaps plugin imports to the same bundled module instance (#973)", async () => {
-	await using dir = await TempDir.create("@pi-scope-aliases-");
+	await using dir = await TempDir.create("pi-scope-aliases-");
 	const plugin = dir.join("alias-probe-plugin");
 	const entry = dir.join("alias-probe-plugin/dist/extension.ts");
 	await Bun.write(

@@ -6,7 +6,7 @@
  * Tests tagged ES-nn encode a finding of the conformance review: the
  * counterexample it found, which the backend must keep handling.
  */
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { For, type Signal, signal } from "@oh-my-pi/pi-tui";
 import type { FramePlan, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { anchoredRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
@@ -61,6 +61,7 @@ afterEach(() => {
 		backend.stop();
 		surface.dispose();
 	}
+	vi.useRealTimers();
 });
 
 interface SetupOptions {
@@ -498,6 +499,7 @@ describe("replay (§3.6, Lemma 4.11, RS)", () => {
 	// What `Host.suspend()` does (host.ts) around an external editor: the display is reset while the
 	// backend is stopped and listens to nothing, so the cleared history was never replayed.
 	it("ES-13 replays history after a suspend", async () => {
+		vi.useFakeTimers();
 		const driver = new VtDriver({ rows: 6 });
 		const { surface, backend } = mount(
 			driver,
@@ -516,7 +518,7 @@ describe("replay (§3.6, Lemma 4.11, RS)", () => {
 		driver.vt.writer.start({ row: driver.vt.term.cursor.y, col: driver.vt.term.cursor.x });
 		driver.resetDisplay();
 		backend.start();
-		await Bun.sleep(60);
+		vi.runAllTimers();
 		expect(retired()).toEqual(lines("a", 8));
 	});
 
@@ -568,7 +570,8 @@ describe("progress (§4.8: weak fairness of RetireSuccess and AppendStable)", ()
 	// A frame that carries a replay computes no retirement, and nothing scheduled a frame after
 	// its acknowledgement: finalized rows above the viewport stayed out of history until some
 	// unrelated event painted again.
-	it("ES-06 retires a finalized block under row pressure after a replay was written", async () => {
+	it("ES-06 retires a finalized block under row pressure after a replay was written", () => {
+		vi.useFakeTimers();
 		const { driver, surface, backend } = setup(() => [
 			<rows key="a" lines={lines("a", 5)} />,
 			<rows key="b" lines={lines("b", 5)} />,
@@ -580,11 +583,12 @@ describe("progress (§4.8: weak fairness of RetireSuccess and AppendStable)", ()
 		// A settled resize under `rebuild`: fewer rows, history replayed.
 		driver.rows = 3;
 		driver.replay();
-		await Bun.sleep(120);
+		vi.runAllTimers();
 		expect(driver.transcript).toEqual([...lines("a", 5), ...lines("b", 5)]);
 	});
 
-	it("ES-06 retires what became eligible while a batch waited for its acknowledgement", async () => {
+	it("ES-06 retires what became eligible while a batch waited for its acknowledgement", () => {
+		vi.useFakeTimers();
 		const { driver, surface, backend } = setup(() =>
 			["a", "b", "c"].map(key => <rows key={key} lines={lines(key, 5)} />),
 		);
@@ -596,7 +600,7 @@ describe("progress (§4.8: weak fairness of RetireSuccess and AppendStable)", ()
 		backend.renderNow();
 		driver.ack = true;
 		backend.renderNow();
-		await Bun.sleep(120);
+		vi.runAllTimers();
 		expect(driver.transcript).toEqual([...lines("a", 5), ...lines("b", 5), ...lines("c", 5)]);
 	});
 });
@@ -883,4 +887,39 @@ describe("re-review", () => {
 			await driver.stop();
 		},
 	);
+});
+
+describe("prompt marks on replay", () => {
+	it("drops the marks of a replay still waiting to be written once the prompt stops marking", () => {
+		const zones = signal(true);
+		const key = {};
+		defineRolePainter("rows", "test.prompt-mark", node => {
+			const rows = (node.props() as { lines: readonly string[] }).lines;
+			return zones()
+				? { rows, historyMark: { key, row: 0, before: "\x1b]133;A\x07", after: "\x1b]133;B\x07" } }
+				: { rows };
+		});
+		const { driver, surface, backend } = setup(() => [
+			<rows key="prompt" role="test.prompt-mark" lines={["prompt"]} />,
+			<rows key="reply" lines={lines("r", 8)} />,
+		]);
+		for (const node of surface.main()) settle(node);
+		backend.renderNow();
+		expect(driver.history[0]).toBe("prompt");
+
+		// The replay is offered with the prompt marked again, but the terminal does not take it yet.
+		driver.ack = false;
+		driver.replay();
+		backend.renderNow();
+		const offered = driver.frames.findLast(frame => frame.history?.kind === "replay");
+		expect(offered?.history?.marks).toHaveLength(1);
+
+		zones.set(false);
+		driver.ack = true;
+		backend.renderNow();
+		const written = driver.frames.findLast(frame => frame.history?.kind === "replay");
+		expect(written).not.toBe(offered);
+		expect(written?.history?.marks).toBeUndefined();
+		expect(driver.history[0]).toBe("prompt");
+	});
 });

@@ -9,18 +9,30 @@ import { effect, register } from "../config/registry";
 // Providers
 // ────────────────────────────────────────────────────────────────────────
 
-// Secret handling
+export const SECRETS_MODES = ["auto", "on", "off"] as const;
+export type SecretsMode = (typeof SECRETS_MODES)[number];
+
+export function isSecretsScannerEnabled(mode: SecretsMode): boolean {
+	return mode === "on";
+}
+
+export function isSecretsPasteEnabled(mode: SecretsMode): boolean {
+	return mode !== "off";
+}
+
 export const cfgSecretsEnabled = register({
 	id: "secrets.enabled",
-	type: "boolean",
-	default: false,
+	type: "enum",
+	values: SECRETS_MODES,
+	default: "auto",
 	ui: {
 		tab: "providers",
 		group: "Privacy",
 		label: "Hide Secrets",
-		description: "Obfuscate configured secrets and redact credential-shaped tokens before sending to AI providers",
+		description:
+			"auto: obfuscate pasted and @s: secrets; on: also scan env vars, secrets.yml, and built-in credential patterns; off: disabled",
 	},
 });
 // Process-wide fallback for requests outside a session; a session's own requests redact per its
 // settings (`withCredentialRedaction` in `sdk.ts`), whichever instance holds the effects.
-effect(cfgSecretsEnabled, configureCredentialRedaction);
+effect(cfgSecretsEnabled, mode => configureCredentialRedaction(isSecretsScannerEnabled(mode)));

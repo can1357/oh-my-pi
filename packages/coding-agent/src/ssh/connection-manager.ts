@@ -444,14 +444,6 @@ async function loadHostInfoFromDisk(host: SSHConnectionTarget): Promise<SSHHostI
 	}
 }
 
-async function loadHostInfoFromDiskByName(hostName: string): Promise<SSHHostInfo | undefined> {
-	try {
-		return parseHostInfo(JSON.parse(await fs.promises.readFile(getHostInfoPath(hostName), "utf-8"))) ?? undefined;
-	} catch (err) {
-		return hostInfoLoadFailed(hostName, err);
-	}
-}
-
 async function persistHostInfo(host: SSHConnectionTarget, info: SSHHostInfo): Promise<void> {
 	try {
 		const path = getHostInfoPath(host.name);
@@ -648,12 +640,6 @@ async function probeHostInfo(host: SSHConnectionTarget): Promise<SSHHostInfo> {
 	return info;
 }
 
-export async function getHostInfo(hostName: string): Promise<SSHHostInfo | undefined> {
-	const cached = hostInfoCache.get(hostName);
-	if (cached) return cached;
-	return loadHostInfoFromDiskByName(hostName);
-}
-
 export async function ensureHostInfo(host: SSHConnectionTarget): Promise<SSHHostInfo> {
 	const cached = hostInfoCache.get(host.name);
 	if (cached) {
@@ -795,10 +781,11 @@ export async function invalidateHostMetadata(hostNames: Iterable<string>): Promi
 async function closeConnectionInternal(host: SSHConnectionTarget): Promise<void> {
 	const owner = await resolveControlPathOwner(host);
 	// Configured sockets may have been replaced by a user's master since the
-	// last check. Never exit a socket that omp doesn't own.
+	// last check. Never stop a socket that omp doesn't own.
 	if (owner !== "omp") return;
 	const target = buildSshTarget(host.username, host.host);
-	await runSshSync(["-O", "exit", ...buildCommonArgs(host, owner), target]);
+	// Other omp processes may still have active channels on this master
+	await runSshSync(["-O", "stop", ...buildCommonArgs(host, owner), target]);
 }
 
 export async function closeConnection(hostName: string): Promise<void> {

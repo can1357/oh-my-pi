@@ -12,7 +12,7 @@ describe("expandAtImports", () => {
 	let tmp: TempDir;
 
 	beforeEach(async () => {
-		tmp = TempDir.createSync("@omp-at-import-");
+		tmp = TempDir.createSync("omp-at-import-");
 		await writeFiles(tmp.path(), {
 			"AGENTS.md": "ALWAYS use uppercase letters.",
 			"rules/no-push.md": "NEVER push.",

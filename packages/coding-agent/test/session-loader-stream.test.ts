@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, it, spyOn } from "bun:test";
+import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -52,8 +52,7 @@ async function visit(content: string, options?: sessionLoader.VisitEntriesFromFi
 const multibyte = "✓ checkmark, 🚀 emoji, こんにちは unicode ✓ ".repeat(20);
 function multibyteJournal(): string {
 	const lines = [HEADER_LINE];
-	for (let i = 1; lines.join("\n").length < 128 * 1024; i++)
-		lines.push(msg(`m${i}`, i === 1 ? "s1" : `m${i - 1}`, multibyte));
+	for (let i = 1; i <= 3_000; i++) lines.push(msg(`m${i}`, i === 1 ? "s1" : `m${i - 1}`, multibyte));
 	return lines.join("\n");
 }
 
@@ -82,7 +81,7 @@ describe("loadEntriesFromFileStream (Bun.JSONL parity)", () => {
 		],
 		[
 			"an unfinished malformed record across chunks before a valid trailing record",
-			`${HEADER_LINE}\n{${" ".repeat(128 * 1024)}\n${msg("tail", "s1", "x".repeat(128 * 1024))}\n`,
+			`${HEADER_LINE}\n{${" ".repeat(2 * 1024 * 1024)}\n${msg("tail", "s1", "x".repeat(128 * 1024))}\n`,
 			["s1", "tail"],
 			1,
 		],
@@ -145,7 +144,7 @@ describe("visitEntriesFromFileStream", () => {
 			slot("Visitor"),
 			HEADER_LINE,
 			msg("m1", "s1", "first"),
-			`{ not json ${"x".repeat(256 * 1024)}`,
+			`{ not json ${"x".repeat(2 * 1024 * 1024)}`,
 			msg("m2", "m1", "second"),
 		].join("\n");
 		const { visited, malformed, titleSlot } = await visit(content);
@@ -153,6 +152,16 @@ describe("visitEntriesFromFileStream", () => {
 		expect(ids(visited)).toEqual(["s1", "m1", "m2"]);
 		expect(visited[0]).toMatchObject({ title: "Visitor", titleSource: "user" });
 		expect(malformed).toBe(1);
+	});
+
+	it("leaves records appended while visiting for the next load", async () => {
+		const file = writeTemp(`${HEADER_LINE}\n${msg("m1", "s1", "first")}\n`);
+		const visited: FileEntry[] = [];
+		await sessionLoader.visitEntriesFromFileStream(file, entry => {
+			visited.push(entry);
+			if (entry.id === "m1") fs.appendFileSync(file, `${msg("m2", "m1", "appended")}\n`);
+		});
+		expect(ids(visited)).toEqual(["s1", "m1"]);
 	});
 
 	it("bounds visitor scans by physical records, including malformed lines", async () => {
@@ -193,36 +202,22 @@ describe("visitEntriesFromFileStream", () => {
 		await expect(run).rejects.toBe(failure);
 	});
 
-	it("stops after the first chunk of a delimiter-free file when the record cap is zero", async () => {
+	it("stops after the first read of a delimiter-free file when the record cap is zero", async () => {
 		// The delimiter-free fast path skips the parser, so the cap must be enforced before buffering.
 		const content = `{"type":"session","version":3,"id":"s1","timestamp":"${ISO}","cwd":"/tmp","pad":"${"z".repeat(4 * 1024 * 1024)}"}`;
-		const file = writeTemp(content);
+		let reads = 0;
 		let bytesRead = 0;
-		let firstChunkBytes = 0;
-		const realBunFile = Bun.file.bind(Bun);
-		const bunFileSpy = spyOn(Bun, "file").mockImplementation((arg: unknown, opts?: BlobPropertyBag) => {
-			const handle = realBunFile(arg as string, opts);
-			const realStream = handle.stream.bind(handle);
-			// Strictly pull-driven, so the count reflects what the loader asked for and not read-ahead.
-			handle.stream = () =>
-				(async function* () {
-					for await (const chunk of realStream() as AsyncIterable<Uint8Array>) {
-						if (firstChunkBytes === 0) firstChunkBytes = chunk.byteLength;
-						bytesRead += chunk.byteLength;
-						yield chunk;
-					}
-				})() as unknown as ReadableStream<Uint8Array<ArrayBuffer>>;
-			return handle;
+		const visited: FileEntry[] = [];
+		await sessionLoader.visitEntriesFromFileStream(writeTemp(content), entry => void visited.push(entry), {
+			maxRecords: 0,
+			onBytesConsumed: bytes => {
+				reads++;
+				bytesRead += bytes;
+			},
 		});
-		try {
-			const visited: FileEntry[] = [];
-			await sessionLoader.visitEntriesFromFileStream(file, entry => void visited.push(entry), { maxRecords: 0 });
-			expect(visited).toEqual([]);
-			expect(firstChunkBytes).toBeLessThan(Buffer.byteLength(content));
-			expect(bytesRead).toBe(firstChunkBytes);
-		} finally {
-			bunFileSpy.mockRestore();
-		}
+		expect(visited).toEqual([]);
+		expect(reads).toBe(1);
+		expect(bytesRead).toBeLessThan(Buffer.byteLength(content));
 	});
 });
 

@@ -5,7 +5,7 @@
  *
  * When `undefined`, tools fall back to local IO. When populated (currently
  * only by `AcpAgent`), tools route requests through the client so it can
- * surface unsaved buffer state, render terminals in the IDE, or gate
+ * surface unsaved buffer state, show live command output in the IDE, or gate
  * destructive operations behind user permission prompts.
  */
 
@@ -14,16 +14,14 @@ export interface ClientBridgeCapabilities {
 	readTextFile?: boolean;
 	/** Client implements `fs/write_text_file`. */
 	writeTextFile?: boolean;
-	/** Client implements the `terminal/*` family. */
-	terminal?: boolean;
 	/** Client implements `session/request_permission`. */
 	requestPermission?: boolean;
 }
 
 export interface ClientBridgePermissionToolCall {
 	toolCallId: string;
-	toolName: string;
-	title: string;
+	toolName?: string;
+	title?: string;
 	kind?: string;
 	status?: "pending" | "in_progress" | "completed" | "failed";
 	rawInput?: unknown;
@@ -43,49 +41,40 @@ export type ClientBridgePermissionOutcome =
 	| { outcome: "cancelled" }
 	| { outcome: "selected"; optionId: string; kind?: ClientBridgePermissionOptionKind };
 
-export interface ClientBridgeTerminalExitStatus {
-	exitCode?: number | null;
-	signal?: string | null;
-}
-
-export interface ClientBridgeTerminalOutput {
-	output: string;
-	truncated: boolean;
-	exitStatus?: ClientBridgeTerminalExitStatus | null;
-}
-
-export interface ClientBridgeTerminalHandle {
-	terminalId: string;
-	waitForExit(): Promise<ClientBridgeTerminalExitStatus>;
-	currentOutput(): Promise<ClientBridgeTerminalOutput>;
-	kill(): Promise<void>;
-	release(): Promise<void>;
-}
-
-export interface ClientBridgeCreateTerminalParams {
-	command: string;
-	args?: string[];
-	env?: Array<{ name: string; value: string }>;
-	cwd?: string;
-	outputByteLimit?: number;
-}
-
 export interface ClientBridge {
 	readonly capabilities: ClientBridgeCapabilities;
 	/** ACP v1 clients cannot show server-initiated turns as busy after prompt response. */
 	readonly deferAgentInitiatedTurns?: boolean;
+	/** Whether this tool call start was delivered to the ACP client in the current turn. */
+	isToolCallPublished?(
+		toolCallId: string,
+		toolName: string,
+		customWireName?: string,
+		emittedName?: string,
+	): boolean | Promise<boolean>;
+	/** Finish a permission-only tool call without exposing tool output. */
+	finishPermissionToolCall?(toolCallId: string, status: "completed" | "failed"): Promise<void>;
+	/**
+	 * Whether the client's file calls reach the files omp sees. An editor that started omp on another
+	 * machine (`ssh host omp acp`) serves its own disk, where the same path names a different file.
+	 * Absent: they do.
+	 */
+	sharesFilesystem?(): Promise<boolean>;
 	readTextFile?(params: { path: string; line?: number; limit?: number }): Promise<string>;
 	writeTextFile?(params: { path: string; content: string }): Promise<void>;
-	createTerminal?(params: ClientBridgeCreateTerminalParams): Promise<ClientBridgeTerminalHandle>;
+	/**
+	 * Writer for a tool call's raw output, shown live by the client. `undefined` when it cannot.
+	 * The command itself always runs in omp: a client's own terminal lacks the embedded shell.
+	 */
+	openToolOutput?(toolCallId: string): ((chunk: string) => void) | undefined;
 	requestPermission?(
 		toolCall: ClientBridgePermissionToolCall,
 		options: ClientBridgePermissionOption[],
-		signal?: AbortSignal,
 		/**
-		 * Aborts when a user steer is queued onto the live turn while this
-		 * elicit is open. The implementation should cancel its pending client
-		 * dialog and resolve cancelled instead of waiting behind the steer.
+		 * Aborts on a hard turn abort or when a user steer supersedes the dialog: the
+		 * implementation cancels the pending client dialog and resolves cancelled. An
+		 * already-aborted signal resolves cancelled without opening a dialog.
 		 */
-		steeringSignal?: AbortSignal,
+		signal?: AbortSignal,
 	): Promise<ClientBridgePermissionOutcome>;
 }

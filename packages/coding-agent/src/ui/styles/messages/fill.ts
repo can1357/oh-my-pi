@@ -76,6 +76,12 @@ export function withResolvedColor(theme: Theme, key: string): Theme {
 	return created;
 }
 
+/** Shared terminal pill ink for atom projections in the transcript and pending queue. */
+export function chipInk(theme: Theme, text: string, color: string, pill?: boolean): string {
+	if (color.startsWith("#")) return hexFg(color, `\x1b[1m${text}\x1b[22m`);
+	return pill ? theme.bg("customMessageBg", theme.style(color, text)) : theme.style(color, text);
+}
+
 /** Foreground `#rrggbb`, ending with a foreground reset. */
 export function hexFg(hex: string, text: string): string {
 	const value = Number.parseInt(hex.slice(1), 16);

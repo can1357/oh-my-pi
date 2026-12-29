@@ -52,8 +52,11 @@ afterEach(async () => {
 	await disposeTestSessions();
 });
 
-/** Session whose only prune candidate is a big useless result inside the cache-warm window. */
-function setup() {
+/**
+ * Session whose only prune candidate is a big useless result inside the cache-warm window.
+ * `seed` appends more history behind it before the session starts.
+ */
+function setup(options: { seed?: (sessionManager: SessionManager) => void } = {}) {
 	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
 	[
 		user(FIRST_PROMPT),
@@ -61,6 +64,7 @@ function setup() {
 		toolResult(BIG_CALL_ID, "grep", BIG_TEXT, true),
 		say("Nothing relevant found; moving on."),
 	].forEach(message => sessionManager.appendMessage(message));
+	options.seed?.(sessionManager);
 	const advisorModel = createMockModel({ provider: "anthropic", handler: { content: [ADVISOR_REPLY] } });
 	const { session } = createTestSession({
 		sessionManager,
@@ -101,19 +105,49 @@ function runtimeOver(snapshotMessages: () => AgentMessage[], prompt = async (_in
 }
 
 describe("AgentSession per-turn prune persistence", () => {
-	it("persists the pruned rewrite so a from-disk rebuild matches the live context", async () => {
+	it("persists the prune as a branch-local delta without overwriting the transcript or sibling branches", async () => {
 		const { session, sessionManager } = setup();
+		const prePruneLeafId = sessionManager.getLeafId()!;
+		const rewrite = vi.spyOn(sessionManager, "rewriteEntries");
 		await commitTurn(session);
+		expect(rewrite).not.toHaveBeenCalled();
 		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
+		expect(resultText(sessionManager.buildSessionContext({ transcript: true }).messages)).toBe(BIG_TEXT);
 
 		await sessionManager.flush();
 		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
 		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+		expect(resultText(reloaded.buildSessionContext({ transcript: true }).messages)).toBe(BIG_TEXT);
+
+		// Rewinding to before the prune delta restores the original tool result on the new branch.
+		reloaded.branch(prePruneLeafId);
+		expect(resultText(reloaded.buildSessionContext().messages)).toBe(BIG_TEXT);
 	});
 
-	it("settles the run and restores the result when persisting the prune fails", async () => {
+	it("prunes a result behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {
+		const { session } = setup({
+			seed: sessionManager => {
+				const keptId = sessionManager.appendMessage(user("After the grep."));
+				const compactionItem = { type: "compaction", encrypted_content: "opaque-native-state" };
+				sessionManager.appendCompaction("Remote compaction placeholder", "Remote compaction", keptId, 10_000, {
+					method: "remote",
+					preserveData: {
+						openaiRemoteCompaction: { provider: "openai", replacementHistory: [compactionItem], compactionItem },
+					},
+				});
+			},
+		});
+		// Claude reads the raw history behind the compaction it cannot replay.
+		expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
+
+		await commitTurn(session);
+
+		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
+	});
+
+	it("settles the run and keeps the result intact when persisting the prune delta fails", async () => {
 		const { session, sessionManager } = setup();
-		const rewrite = vi.spyOn(sessionManager, "rewriteEntries").mockRejectedValueOnce(new Error("rewrite failed"));
+		const append = vi.spyOn(sessionManager, "appendShakeDelta").mockRejectedValueOnce(new Error("append failed"));
 		const settles: string[] = [];
 		const notices: string[] = [];
 		session.subscribeRunState(state => settles.push(state));
@@ -124,13 +158,16 @@ describe("AgentSession per-turn prune persistence", () => {
 		await commitTurn(session);
 
 		// The run reports idle and publishes one agent_end, so the UI stops its working indicator.
-		expect(rewrite).toHaveBeenCalledTimes(1);
+		expect(append).toHaveBeenCalledTimes(1);
 		expect(settles).toEqual(["running", "idle", "agent_end"]);
-		expect(notices.some(message => message.includes("rewrite failed"))).toBe(true);
-		// The blanked result was restored: live context matches durable history.
+		expect(notices.some(message => message.includes("append failed"))).toBe(true);
+		// The original result was never mutated: live context matches durable history.
 		expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
 		const entry = sessionManager.getBranch().find(e => e.type === "message" && e.message.role === "toolResult");
-		expect(entry).toMatchObject({ message: { content: [{ type: "text", text: BIG_TEXT }], prunedAt: undefined } });
+		expect(entry).toMatchObject({ message: { content: [{ type: "text", text: BIG_TEXT }] } });
+		expect(
+			entry?.type === "message" && entry.message.role === "toolResult" ? entry.message.prunedAt : null,
+		).toBeUndefined();
 	});
 
 	/** Advisor enabled; `reviewedTurn` runs a real primary turn (advisor delta + prune pass). */

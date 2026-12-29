@@ -6,9 +6,10 @@
 import * as path from "node:path";
 import { formatMCPProgress, MCP_TOOL_NAME_PREFIX, type MCPToolDetails } from "../tools/details/mcp";
 import type { MCPProgress } from "../tools/mcp-progress";
+import { nameParts, sanitizeMCPToolNamePart } from "./tool-names";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
-import { normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
+import { isJsonSchemaValueValid, normalizeSchemaForMCP } from "@oh-my-pi/pi-ai/utils/schema";
 import { isRecord, logger, untilAborted } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type { CustomTool, CustomToolContext, CustomToolResult } from "../extensibility/custom-tools/types";
@@ -16,6 +17,7 @@ import { extractUriScheme } from "../internal-urls/parse";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { formatApprovalArguments } from "../tools/approval";
 import { ToolAbortError, throwIfAborted } from "../tools/tool-errors";
+import { MCP_MEDIA_DIR } from "../session/artifacts-dir-entries";
 import { schemaDeclaresIntentField } from "../utils/tool-schema";
 import { callTool } from "./client";
 import { elicitHandler } from "./elicitation";
@@ -116,12 +118,33 @@ function normalizeToolArgs(value: unknown): MCPToolArgs {
 	return value as MCPToolArgs;
 }
 
-function isUnusedOptionalPlaceholder(value: unknown): boolean {
-	return (
-		value === undefined ||
-		value === "" ||
-		(typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 0)
-	);
+/**
+ * Whether the property's schema accepts `""` as an intentional value rather
+ * than a harness placeholder. Only a schema that pins `""` (an `enum`, a
+ * `const`, or a non-empty `pattern`) can make it data; an unconstrained string
+ * cannot tell a placeholder from an intentional clear, so `""` stays a dropped
+ * placeholder there (#3302). The pinning schema must then validate `""` as a
+ * whole (#23182): an `enum` without `""`, a `pattern` rejecting it, a
+ * `minLength`, or a non-string type all reject it, and a broken server-supplied
+ * pattern fails validation instead of throwing out of argument preparation.
+ */
+function schemaAcceptsEmptyString(propertySchema: unknown, inputSchema: MCPToolDefinition["inputSchema"]): boolean {
+	if (!isRecord(propertySchema)) return false;
+	const pinned =
+		Array.isArray(propertySchema.enum) ||
+		propertySchema.const === "" ||
+		(typeof propertySchema.pattern === "string" && propertySchema.pattern !== "");
+	return pinned && isJsonSchemaValueValid(propertySchema, "", inputSchema);
+}
+
+function isUnusedOptionalPlaceholder(
+	value: unknown,
+	propertySchema: unknown,
+	inputSchema: MCPToolDefinition["inputSchema"],
+): boolean {
+	if (value === undefined) return true;
+	if (value === "") return !schemaAcceptsEmptyString(propertySchema, inputSchema);
+	return typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).length === 0;
 }
 
 function omitUnusedOptionalArgs(args: MCPToolArgs, inputSchema: MCPToolDefinition["inputSchema"]): MCPToolArgs {
@@ -131,7 +154,11 @@ function omitUnusedOptionalArgs(args: MCPToolArgs, inputSchema: MCPToolDefinitio
 	let cleaned: MCPToolArgs | undefined;
 	const required = new Set(inputSchema.required ?? []);
 	for (const [key, value] of Object.entries(args)) {
-		if (required.has(key) || !Object.hasOwn(properties, key) || !isUnusedOptionalPlaceholder(value)) {
+		if (
+			required.has(key) ||
+			!Object.hasOwn(properties, key) ||
+			!isUnusedOptionalPlaceholder(value, properties[key], inputSchema)
+		) {
 			continue;
 		}
 		cleaned ??= { ...args };
@@ -247,7 +274,7 @@ async function saveMediaBlob(
 		: subtype && /^[a-z0-9]{1,8}$/i.test(subtype)
 			? `.${subtype}`
 			: "";
-	const file = path.join(dir, "mcp", `${Bun.hash(data).toString(36)}${ext}`);
+	const file = path.join(dir, MCP_MEDIA_DIR, `${Bun.hash(data).toString(36)}${ext}`);
 	try {
 		await Bun.write(file, Buffer.from(data, "base64"));
 	} catch (error) {
@@ -611,24 +638,6 @@ async function reconnectWithAbort(
 }
 
 /**
- * Create a unique tool name for an MCP tool.
- *
- * Prefixes with server name to avoid conflicts. If the tool name already
- * starts with the server name (e.g., server "puppeteer" with tool
- * "puppeteer_screenshot"), strips the redundant prefix to produce
- * "mcp__puppeteer_screenshot" instead of "mcp__puppeteer_puppeteer_screenshot".
- */
-function sanitizeMCPToolNamePart(value: string, fallback: string, keepDigits: boolean): string {
-	const sanitized = value
-		.toLowerCase()
-		.replace(keepDigits ? /[^a-z0-9_]+/g : /[^a-z_]+/g, "_")
-		.replace(/_+/g, "_")
-		.replace(/^_+|_+$/g, "");
-
-	return sanitized.length > 0 ? sanitized : fallback;
-}
-
-/**
  * Shared mint pipeline. `keepDigits` selects the sanitizer variant: the
  * current mint keeps `0-9`, the legacy variant strips them exactly as the
  * pre-fix `sanitizeMCPToolNamePart` did. Both halves route through this one
@@ -638,23 +647,6 @@ function sanitizeMCPToolNamePart(value: string, fallback: string, keepDigits: bo
 function mintMCPToolName(serverName: string, toolName: string, keepDigits: boolean): string {
 	const parts = nameParts(serverName, toolName, keepDigits);
 	return capMCPToolNameLength(`mcp__${parts.server}_${parts.tool}`);
-}
-
-function nameParts(serverName: string, toolName: string, keepDigits: boolean): { server: string; tool: string } {
-	const server = sanitizeMCPToolNamePart(serverName, "server", keepDigits);
-	const tool = sanitizeMCPToolNamePart(toolName, "tool", keepDigits);
-	// Strip redundant server name prefix from tool name if present
-	const prefix = `${server}_`;
-	return { server, tool: tool.startsWith(prefix) ? tool.slice(prefix.length) : tool };
-}
-
-/**
- * Sanitized server and tool halves of {@link createMCPToolName}, before the
- * length cap: `mcp__<server>_<tool>`. Eval namespaces (`mcp/eval-namespaces.ts`)
- * present them as `<server>.<tool>(…)`.
- */
-export function mcpToolNameParts(serverName: string, toolName: string): { server: string; tool: string } {
-	return nameParts(serverName, toolName, true);
 }
 
 /**
@@ -694,6 +686,14 @@ function capMCPToolNameLength(name: string): string {
 	return `${name.slice(0, keep)}_${hash}`;
 }
 
+/**
+ * Create a unique tool name for an MCP tool.
+ *
+ * Prefixes with server name to avoid conflicts. If the tool name already
+ * starts with the server name (e.g., server "puppeteer" with tool
+ * "puppeteer_screenshot"), strips the redundant prefix to produce
+ * "mcp__puppeteer_screenshot" instead of "mcp__puppeteer_puppeteer_screenshot".
+ */
 export function createMCPToolName(serverName: string, toolName: string): string {
 	return mintMCPToolName(serverName, toolName, true);
 }

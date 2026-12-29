@@ -19,7 +19,7 @@ use crate::cancel::CancelToken;
 mod platform {
 	use std::{
 		collections::HashSet,
-		fs,
+		fs, io,
 		os::fd::{AsFd, AsRawFd, OwnedFd},
 		path::PathBuf,
 		sync::Arc,
@@ -60,34 +60,55 @@ mod platform {
 			// a worker thread appears under that thread's `tid`, not the tgid.
 			// Walk every task subdir and union the lists, then re-validate
 			// parentage.
-			let task_dir = format!("/proc/{}/task", self.pid);
-			let Ok(entries) = fs::read_dir(&task_dir) else {
-				return Vec::new();
-			};
-
 			let mut seen: HashSet<i32> = HashSet::new();
 			let mut out = Vec::new();
 			let mut children_file_available = false;
-			for entry in entries.flatten() {
-				let name = entry.file_name();
-				let Some(tid_str) = name.to_str() else {
-					continue;
-				};
-				if tid_str.parse::<i32>().is_err() {
-					continue;
-				}
-				let children_path = format!("/proc/{}/task/{}/children", self.pid, tid_str);
-				let Ok(content) = fs::read_to_string(&children_path) else {
-					continue;
-				};
-				// The file is readable -> this kernel has CONFIG_PROC_CHILDREN.
-				children_file_available = true;
-				for part in content.split_whitespace() {
-					let Ok(child_pid) = part.parse::<i32>() else {
-						continue;
-					};
-					self.push_validated_child(child_pid, &mut seen, &mut out);
-				}
+			// The thread list was gone while this process runs on, or a thread
+			// left between the list and the read of its children, which the
+			// kernel then gave to another thread, maybe one already read
+			// ([`Self::gone_while_running`]): the children are found by their
+			// parent instead.
+			let mut by_parent = false;
+			match list_threads(self.pid) {
+				Ok(entries) => {
+					for entry in entries {
+						let entry = match entry {
+							Ok(entry) => entry,
+							Err(error) if self.gone_while_running(&error) => {
+								by_parent = true;
+								break;
+							},
+							Err(_) => continue,
+						};
+						let name = entry.file_name();
+						let Some(tid_str) = name.to_str() else {
+							continue;
+						};
+						if tid_str.parse::<i32>().is_err() {
+							continue;
+						}
+						match read_children(self.pid, tid_str) {
+							Ok(content) => {
+								// The file is readable -> this kernel has
+								// CONFIG_PROC_CHILDREN.
+								children_file_available = true;
+								for part in content.split_whitespace() {
+									let Ok(child_pid) = part.parse::<i32>() else {
+										continue;
+									};
+									self.push_validated_child(child_pid, &mut seen, &mut out);
+								}
+							},
+							// Once the scan is due, no later thread needs the check.
+							Err(error) if !by_parent && self.gone_while_running(&error) => {
+								by_parent = true;
+							},
+							Err(_) => {},
+						}
+					}
+				},
+				Err(error) if self.gone_while_running(&error) => by_parent = true,
+				Err(_) => return out,
 			}
 
 			// Some Kata / microVM guest kernels are built without
@@ -96,9 +117,10 @@ mod platform {
 			// signaling (cancellation cleanup) into a no-op inside such
 			// containers. Fall back to scanning `/proc` and grouping
 			// by parent pid, the same primitive the macOS path uses. Only taken
-			// when no `children` file was readable, so kernels that support it
-			// keep the cheap per-task fast path.
-			if !children_file_available {
+			// when no `children` file was readable, or a thread list or file
+			// was gone, so kernels that support it keep the cheap per-task
+			// fast path.
+			if !children_file_available || by_parent {
 				for child_pid in sys::pids() {
 					self.push_validated_child(child_pid, &mut seen, &mut out);
 				}
@@ -106,10 +128,24 @@ mod platform {
 			out
 		}
 
+		/// Whether `error`, a failure to list this process's threads or to
+		/// read a thread's children, says only that the list or the thread is
+		/// gone while this process runs on, pinned by its start time. gVisor
+		/// answers `ENOENT` for the thread list from the moment the leader
+		/// thread (the one whose id is the pid) exits, while the process runs
+		/// on until its last thread exits (`fsimpl/proc/subtasks.go`); Linux,
+		/// only once the process is reaped, when its pidfd reads as exited. A
+		/// thread that exits between the list and the read of its `children`
+		/// file leaves its children to another thread of this process.
+		fn gone_while_running(&self, error: &io::Error) -> bool {
+			matches!(error.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) && self.live_identity()
+		}
+
 		/// Validate a candidate child pid — dedup, still running, and currently
 		/// parented to `self` — then push it onto `out`. Shared by the
 		/// `/proc/<pid>/task/<tid>/children` fast path and the `/proc`-scan
-		/// fallback for kernels without `CONFIG_PROC_CHILDREN`.
+		/// fallback (kernels without `CONFIG_PROC_CHILDREN`, or a thread list
+		/// or file gone from `/proc`).
 		fn push_validated_child(&self, child_pid: i32, seen: &mut HashSet<i32>, out: &mut Vec<Self>) {
 			if child_pid == self.pid || !seen.insert(child_pid) {
 				return;
@@ -245,6 +281,48 @@ mod platform {
 
 	fn executable_path(pid: i32) -> Option<PathBuf> {
 		fs::read_link(format!("/proc/{pid}/exe")).ok()
+	}
+
+	#[cfg(test)]
+	thread_local! {
+		/// Listing the threads of the paired pid on this thread fails with
+		/// the paired `errno` while the process is still there, as gVisor
+		/// answers `ENOENT` once the process's leader thread has exited,
+		/// which Linux does only once the process is reaped.
+		pub static FAIL_THREAD_LISTS: std::cell::RefCell<Vec<(i32, i32)>> =
+			const { std::cell::RefCell::new(Vec::new()) };
+
+		/// Reading the children of the paired thread id on this thread fails
+		/// with the paired `errno`, as when that thread exits between the
+		/// thread list and the read.
+		pub static FAIL_CHILDREN_READS: std::cell::RefCell<Vec<(i32, i32)>> =
+			const { std::cell::RefCell::new(Vec::new()) };
+	}
+
+	/// `Err` with the `errno` a test hook pairs with `id` in `fails`.
+	#[cfg(test)]
+	fn failed(
+		fails: &'static std::thread::LocalKey<std::cell::RefCell<Vec<(i32, i32)>>>,
+		id: i32,
+	) -> io::Result<()> {
+		fails.with_borrow(|fails| match fails.iter().find(|&&(at, _)| at == id) {
+			Some(&(_, errno)) => Err(io::Error::from_raw_os_error(errno)),
+			None => Ok(()),
+		})
+	}
+
+	/// The entries of `/proc/<pid>/task`.
+	fn list_threads(pid: i32) -> io::Result<fs::ReadDir> {
+		#[cfg(test)]
+		failed(&FAIL_THREAD_LISTS, pid)?;
+		fs::read_dir(format!("/proc/{pid}/task"))
+	}
+
+	/// `/proc/<pid>/task/<tid>/children`.
+	fn read_children(pid: i32, tid: &str) -> io::Result<String> {
+		#[cfg(test)]
+		failed(&FAIL_CHILDREN_READS, tid.parse().unwrap_or(0))?;
+		fs::read_to_string(format!("/proc/{pid}/task/{tid}/children"))
 	}
 
 	/// Find processes whose `/proc/{pid}/exe` symlink resolves to exactly
@@ -789,28 +867,9 @@ impl Process {
 		self.inner.status()
 	}
 
-	/// Gracefully terminate this process and its descendants.
-	///
-	/// Sends `TERM_SIGNAL` to the optional process group, every live descendant,
-	/// and the root, then optionally waits up to `graceful_ms` for the tree to
-	/// exit before escalating to `KILL_SIGNAL`. Pass `graceful_ms < 0` to skip
-	/// the wait entirely (the polite signal is still emitted). Returns `true`
-	/// when the tree has exited by the end of the hard wave's wait window.
-	pub async fn terminate_tree(
-		&self,
-		group: bool,
-		graceful_ms: i32,
-		timeout_ms: u32,
-		ct: CancelToken,
-	) -> Result<bool> {
-		self
-			.terminate_tree_impl(group, graceful_ms, timeout_ms, ct)
-			.await
-	}
-
 	/// Wait until this process exits, optionally bounded by `timeout`.
 	pub async fn wait_for_exit(&self, timeout: Option<Duration>, ct: CancelToken) -> Result<bool> {
-		wait_for_exit(self, &[], timeout, ct).await
+		wait_for_exit(self, &[], false, timeout, ct).await
 	}
 }
 
@@ -888,9 +947,22 @@ impl Process {
 			.collect()
 	}
 
-	async fn terminate_tree_impl(
+	/// Gracefully terminate this process and its descendants.
+	///
+	/// Sends `TERM_SIGNAL` to the optional process group, every live descendant,
+	/// and the root, then optionally waits up to `graceful_ms` for the tree to
+	/// exit before escalating to `KILL_SIGNAL`. Pass `graceful_ms < 0` to skip
+	/// the wait entirely (the polite signal is still emitted). Returns `true`
+	/// when the tree has exited by the end of the hard wave's wait window.
+	///
+	/// With `root_forwards_term` (Unix) the root owns the polite stop: it alone
+	/// gets `TERM_SIGNAL`, signals what it runs, and exits once that is gone. A
+	/// second `TERM` from here would cut a cleanup handler short. The wait and
+	/// the hard wave still cover the whole tree.
+	pub async fn terminate_tree(
 		&self,
 		group: bool,
+		root_forwards_term: bool,
 		graceful_ms: i32,
 		timeout_ms: u32,
 		ct: CancelToken,
@@ -899,7 +971,11 @@ impl Process {
 			return Ok(true);
 		}
 
+		// Elsewhere TERM ends the root at once, before it could forward it.
+		let forwarded = root_forwards_term && cfg!(unix);
 		let process_group = if group { self.group_id() } else { None };
+		// A cleanup handler can leave a helper behind in the group.
+		let await_group = forwarded && process_group == Some(self.pid());
 		let protected = host_protected_pids();
 
 		// Capture descendants before any signal. A group SIGTERM can end the root
@@ -909,11 +985,13 @@ impl Process {
 
 		// Polite wave: SIGTERM the group, every captured descendant, then the
 		// root.
-		if let Some(pgid) = process_group {
-			let _ = kill_process_group(pgid, TERM_SIGNAL);
-		}
-		for child in &descendants {
-			let _ = child.inner.kill(TERM_SIGNAL);
+		if !forwarded {
+			if let Some(pgid) = process_group {
+				let _ = kill_process_group(pgid, TERM_SIGNAL);
+			}
+			for child in &descendants {
+				let _ = child.inner.kill(TERM_SIGNAL);
+			}
 		}
 		if !protected.contains(&self.pid()) {
 			let _ = self.inner.kill(TERM_SIGNAL);
@@ -923,14 +1001,8 @@ impl Process {
 		// (we still emit the polite signal so cleanup handlers can run before
 		// KILL).
 		if graceful_ms >= 0 {
-			let exited = wait_for_exit(
-				self,
-				&descendants,
-				Some(Duration::from_millis(graceful_ms as u64)),
-				ct.clone(),
-			)
-			.await?;
-			if exited {
+			let grace = Duration::from_millis(graceful_ms as u64);
+			if wait_for_exit(self, &descendants, await_group, Some(grace), ct.clone()).await? {
 				return Ok(true);
 			}
 		}
@@ -939,7 +1011,10 @@ impl Process {
 		// session that ignored SIGTERM is outside the group and, once the root
 		// exits, no longer under it. Add anything spawned or re-parented to the
 		// root since.
-		if let Some(pgid) = process_group {
+		#[cfg(unix)]
+		if await_group && self.status() != ProcessStatus::Running {
+			crate::sys::proc::signal_each(&self.group_members(), KILL_SIGNAL);
+		} else if let Some(pgid) = process_group {
 			let _ = kill_process_group(pgid, KILL_SIGNAL);
 		}
 		for fresh in self.signalable_descendants(&protected) {
@@ -957,8 +1032,37 @@ impl Process {
 			let _ = self.inner.kill(KILL_SIGNAL);
 		}
 
-		wait_for_exit(self, &descendants, Some(Duration::from_millis(u64::from(timeout_ms))), ct)
-			.await
+		let limit = Duration::from_millis(u64::from(timeout_ms));
+		wait_for_exit(self, &descendants, await_group, Some(limit), ct).await
+	}
+
+	/// Whether the group this process led still has live members.
+	#[cfg(unix)]
+	fn group_outlives(&self) -> bool {
+		!self.group_members().is_empty()
+	}
+
+	#[cfg(not(unix))]
+	#[allow(clippy::unused_self, clippy::missing_const_for_fn, reason = "matches the Unix method")]
+	fn group_outlives(&self) -> bool {
+		false
+	}
+
+	/// The live members of the group this process leads or led: a group can
+	/// outlive its leader. A live leader after this process exited means the
+	/// group id was reused.
+	#[cfg(unix)]
+	fn group_members(&self) -> Vec<crate::sys::proc::ProcInfo> {
+		let pgid = self.pid();
+		if !kill_process_group(pgid, 0) {
+			return Vec::new();
+		}
+		let mut members = crate::sys::proc::group_members(pgid).unwrap_or_default();
+		members.retain(|p| p.state != crate::sys::proc::ProcState::Zombie);
+		if members.iter().any(|p| p.pid == pgid) && self.status() != ProcessStatus::Running {
+			members.clear();
+		}
+		members
 	}
 }
 
@@ -1006,52 +1110,45 @@ fn pid_in_protected_subtree(
 	false
 }
 
+/// Waits until `root`, every one of `descendants` and, with `group`, every
+/// member of the group `root` leads are gone; `Ok(false)` when `timeout`
+/// elapsed first.
 async fn wait_for_exit(
 	root: &Process,
 	descendants: &[Process],
+	group: bool,
 	timeout: Option<Duration>,
 	ct: CancelToken,
 ) -> Result<bool> {
 	ct.heartbeat()?;
-	if root.status() != ProcessStatus::Running
-		&& descendants
-			.iter()
-			.all(|process| process.status() != ProcessStatus::Running)
+	let started = tokio::time::Instant::now();
+	// The root is awaited through the OS exit notification. Polling woke every
+	// waiter 20 times a second, and IPC workers wait on their parent for their
+	// whole life. Only what outlives it is polled: a group's membership changes.
+	if root.status() == ProcessStatus::Running
+		&& let Some(exited) = wait_for_root_exit(root, timeout, &ct).await
+		&& !exited?
 	{
-		return Ok(true);
+		return Ok(false);
 	}
 
-	// A lone process is awaited through the OS exit notification. Polling woke
-	// every waiter 20 times a second, and IPC workers wait on their parent for
-	// their whole life. Trees still poll: their membership changes.
-	if descendants.is_empty()
-		&& let Some(result) = wait_for_root_exit(root, timeout, &ct).await
-	{
-		return result;
-	}
-
+	let running = |p: &Process| p.status() == ProcessStatus::Running;
 	let poll_interval = Duration::from_millis(50);
-	let mut elapsed = Duration::ZERO;
-	while timeout.is_none_or(|limit| elapsed < limit) {
-		let sleep_for =
-			timeout.map_or(poll_interval, |limit| limit.saturating_sub(elapsed).min(poll_interval));
+	loop {
+		let left =
+			running(root) || descendants.iter().any(running) || (group && root.group_outlives());
+		if !left {
+			return Ok(true);
+		}
+		// Account for the process-table walks as well as the sleeps.
+		let sleep_for = timeout
+			.map_or(poll_interval, |limit| limit.saturating_sub(started.elapsed()).min(poll_interval));
 		if sleep_for.is_zero() {
-			break;
+			return Ok(false);
 		}
 		ct.heartbeat()?;
 		tokio::time::sleep(sleep_for).await;
-		elapsed += sleep_for;
-
-		if root.status() != ProcessStatus::Running
-			&& descendants
-				.iter()
-				.all(|process| process.status() != ProcessStatus::Running)
-		{
-			return Ok(true);
-		}
 	}
-
-	Ok(false)
 }
 
 /// Waits for `root` to exit through the platform's exit notification:
@@ -1084,14 +1181,18 @@ async fn wait_for_root_exit(
 #[allow(clippy::missing_const_for_fn, reason = "Dispatches to platform-specific implementation")]
 #[must_use]
 pub fn kill_process_group(pgid: i32, signal: i32) -> bool {
-	// Defense in depth: refuse to deliver a signal to the harness's own
-	// process group. Doing so terminates the harness along with the targets.
-	// Callers only ever hold pgids of processes they spawned (never the
-	// harness pgid); this catches any future caller that gets that wrong.
-	if pgid <= 0 || is_self_process_group(pgid) {
+	if is_protected_pgid(pgid) {
 		return false;
 	}
 	platform_kill_process_group(pgid, signal)
+}
+
+/// Whether signalling `pgid` would hit the harness or, for 1 (`kill(-1)`),
+/// every permitted process. A predicate of its own so tests can check the guard
+/// without sending a signal.
+#[allow(clippy::missing_const_for_fn, reason = "Dispatches to platform-specific implementation")]
+fn is_protected_pgid(pgid: i32) -> bool {
+	pgid <= 1 || is_self_process_group(pgid)
 }
 
 #[cfg(unix)]
@@ -1397,22 +1498,18 @@ mod tests {
 	/// `kill_process_group` is the last line of defense: even if a future
 	/// caller manages to feed the harness's own pgid into the signal path,
 	/// this wrapper must refuse to deliver the signal.
+	/// Checked through the predicate: a regressed guard must not signal the test
+	/// run.
 	#[cfg(unix)]
 	#[test]
-	fn kill_process_group_refuses_self_pgroup() {
+	fn protected_pgid_boundary_rejects_own_and_broadcast_groups() {
 		// SAFETY: `getpgid(0)` queries the calling process and does not touch
 		// caller-owned memory.
 		let self_pgid = unsafe { libc::getpgid(0) };
 		assert!(self_pgid > 0, "getpgid(0) failed");
-		assert!(
-			!kill_process_group(self_pgid, TERM_SIGNAL),
-			"kill_process_group must refuse the harness pgid; otherwise the test process would have \
-			 been SIGTERMed",
-		);
-		assert!(
-			!kill_process_group(0, TERM_SIGNAL),
-			"kill_process_group must reject non-positive pgids",
-		);
+		for pgid in [-1, 0, 1, self_pgid] {
+			assert!(is_protected_pgid(pgid), "pgid {pgid} must be refused");
+		}
 	}
 
 	/// Regression test for the macOS `proc_listchildpids` brokenness: on
@@ -1531,5 +1628,174 @@ mod tests {
 			.expect("wait result");
 		assert!(exited, "exit resolves the wait");
 		let _ = child.wait();
+	}
+
+	/// A service's cleanup can start a helper after the descendant snapshot.
+	/// The group still needs the hard signal if the service exits first.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn service_stop_reaps_a_helper_started_by_the_term_handler() {
+		use std::{
+			io::{BufRead, BufReader},
+			os::unix::process::CommandExt,
+			process::{Command, Stdio},
+		};
+
+		let mut child = Command::new("/bin/sh")
+			.args([
+				"-c",
+				"trap 'sleep 30 >/dev/null & echo $!; exit 0' TERM; echo ready; read -r input",
+			])
+			.process_group(0)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+		assert_eq!(lines.next().unwrap().unwrap(), "ready");
+		let leader = Process::from_pid(i32::try_from(child.id()).unwrap()).unwrap();
+		let stopped = leader
+			.terminate_tree(true, true, 300, 2_000, CancelToken::default())
+			.await
+			.unwrap();
+		let helper = lines.next().unwrap().unwrap().parse().unwrap();
+		let survivor = Process::from_pid(helper).filter(|p| p.group_id() == Some(leader.pid()));
+		if let Some(p) = &survivor {
+			let _ = p.signal(KILL_SIGNAL);
+		}
+		let _ = child.wait();
+		assert!(stopped && survivor.is_none(), "helper {helper} outlived the stop");
+	}
+
+	/// Starts `sh`, which runs a `sleep 30` and waits for it, then `exec`s a
+	/// second `sleep 30`, so that its exit status says whether a signal
+	/// reached the `sh` itself, not only its sleep. Returns the `sh` and the
+	/// first sleep's pid.
+	#[cfg(target_os = "linux")]
+	fn sh_with_a_sleep() -> (std::process::Child, i32) {
+		use std::io::BufRead as _;
+
+		let mut root = std::process::Command::new("sh")
+			.args(["-c", "sleep 30 & echo $!; wait; exec sleep 30"])
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut line = String::new();
+		std::io::BufReader::new(root.stdout.take().unwrap())
+			.read_line(&mut line)
+			.unwrap();
+		(root, line.trim().parse().unwrap())
+	}
+
+	/// gVisor answers a listing of `/proc/<pid>/task` with `ENOENT` from the
+	/// moment the process's leader thread exits, while the process, and so
+	/// its pidfd, runs on until its last thread exits
+	/// (`fsimpl/proc/subtasks.go`, `kernel/pidfd.go`). The walk found none
+	/// of the process's children then, so a kill left them running. Here
+	/// the root's thread list gives that answer while the root runs: the
+	/// walk finds the root's child by its parent, so `kill_tree` kills both.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_thread_list_gone_from_proc_finds_the_children_by_their_parent() {
+		let (mut root, sleep_pid) = sh_with_a_sleep();
+		let root_pid = i32::try_from(root.id()).unwrap();
+		let pinned = Process::from_pid(root_pid).expect("pin the root");
+		let sleep = Process::from_pid(sleep_pid).expect("pin the sleep");
+		platform::FAIL_THREAD_LISTS.set(vec![(root_pid, libc::ENOENT)]);
+		let killed = pinned.kill_tree(Some(KILL_SIGNAL));
+		platform::FAIL_THREAD_LISTS.take();
+		if killed != 2 {
+			let _ = sleep.signal(KILL_SIGNAL);
+		}
+		let status = root.wait().unwrap();
+		assert_eq!(killed, 2, "the root and its sleep");
+		let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+		assert_eq!(signal, Some(KILL_SIGNAL), "the root was killed");
+		while sleep.status() == ProcessStatus::Running {
+			std::thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	/// The variable that lets [`a_thread_that_forked_a_sleep`] run.
+	#[cfg(target_os = "linux")]
+	const FORKING_THREAD: &str = "PI_SHELL_TEST_FORKING_THREAD";
+
+	/// A child is listed in the `children` file of the thread that forked
+	/// it. When that thread exits between the thread list and the read of
+	/// its file, the kernel gives its children to another thread of the
+	/// process, whose file the walk may have read already: the walk then
+	/// missed the child. Here the root is a test process whose second
+	/// thread forked a `sleep`, and the read of that thread's file fails as
+	/// when the thread has exited. The walk finds the sleep by its parent,
+	/// so `kill_tree` kills both.
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn a_thread_that_left_before_its_children_were_read_loses_no_child() {
+		use std::io::BufRead as _;
+
+		let mut root = std::process::Command::new(std::env::current_exe().unwrap())
+			.args([
+				"--exact",
+				"proctree::tests::a_thread_that_forked_a_sleep",
+				"--ignored",
+				"--nocapture",
+				"--test-threads=1",
+			])
+			.env(FORKING_THREAD, "1")
+			.stdout(std::process::Stdio::piped())
+			.spawn()
+			.unwrap();
+		// The harness writes `test <name> ... ` before the test runs, so the
+		// helper's words follow it on the same line.
+		let forked = std::io::BufReader::new(root.stdout.take().unwrap())
+			.lines()
+			.map(Result::unwrap)
+			.find_map(|line| {
+				let (tid, sleep) = line.split_once("FORKED ")?.1.split_once(' ')?;
+				Some((tid.parse::<i32>().unwrap(), sleep.parse::<i32>().unwrap()))
+			});
+		let (tid, sleep_pid) = forked.expect("the root's thread forked a sleep");
+		let root_pid = i32::try_from(root.id()).unwrap();
+		let pinned = Process::from_pid(root_pid).expect("pin the root");
+		let sleep = Process::from_pid(sleep_pid).expect("pin the sleep");
+		platform::FAIL_CHILDREN_READS.set(vec![(tid, libc::ENOENT)]);
+		let killed = pinned.kill_tree(Some(KILL_SIGNAL));
+		platform::FAIL_CHILDREN_READS.take();
+		if killed != 2 {
+			let _ = sleep.signal(KILL_SIGNAL);
+		}
+		let status = root.wait().unwrap();
+		assert_eq!(killed, 2, "the root and its sleep");
+		let signal = std::os::unix::process::ExitStatusExt::signal(&status);
+		assert_eq!(signal, Some(KILL_SIGNAL), "the root was killed");
+		while sleep.status() == ProcessStatus::Running {
+			std::thread::sleep(Duration::from_millis(10));
+		}
+	}
+
+	/// Run in a child process by
+	/// [`a_thread_that_left_before_its_children_were_read_loses_no_child`]:
+	/// a second thread forks a `sleep 30`, prints its own thread id and the
+	/// sleep's pid, and waits for the sleep; the first thread waits a
+	/// minute, unless the process is killed first.
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "spawned by a_thread_that_left_before_its_children_were_read_loses_no_child"]
+	fn a_thread_that_forked_a_sleep() {
+		if std::env::var_os(FORKING_THREAD).is_none() {
+			return;
+		}
+		std::thread::spawn(|| {
+			let mut sleep = std::process::Command::new("sleep")
+				.arg("30")
+				.stdout(std::process::Stdio::null())
+				.spawn()
+				.unwrap();
+			// SAFETY: gettid takes no arguments.
+			let tid = unsafe { libc::gettid() };
+			println!("FORKED {tid} {}", sleep.id());
+			let _ = sleep.wait();
+		});
+		std::thread::sleep(Duration::from_secs(60));
 	}
 }

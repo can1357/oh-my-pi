@@ -38,6 +38,7 @@ describe("AgentSession idle compaction async-job deferral", () => {
 			sessionManager,
 			settings: {
 				"compaction.methodOrder": ["soft"],
+				"compaction.idleMethodOrder": ["soft"],
 				"compaction.enabled": true,
 				"compaction.autoContinue": true,
 				"compaction.keepRecentTokens": 1,

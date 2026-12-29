@@ -1,10 +1,10 @@
 /** Runtime resolution shared by the backends' `runtime.ts`: the memo, and the search for a usable interpreter. */
-import { Settings } from "../config/settings";
+import type { Settings } from "../config/settings";
 import {
 	enumeratePythonRuntimes,
-	filterEnv,
 	type PythonRuntime,
 	resolveExplicitPythonRuntime,
+	settingsPythonEnv,
 } from "../eval/py/runtime";
 import type { DisasmBackendId, DisasmUnavailableError, WorkerRuntime } from "./backend";
 
@@ -33,17 +33,18 @@ export function memoizeWorkerRuntime(
 
 /**
  * First interpreter `probe` accepts: the configured `python` alone, otherwise every interpreter
- * found for `cwd`, each with the shell environment. `probe` returns the worker runtime for a
- * usable interpreter and undefined to try the next; it throws when no other interpreter can
+ * found for `cwd`, each with the shell environment the calling session's `settings` allow. `probe`
+ * returns the worker runtime for a usable interpreter and undefined to try the next; it throws when no other interpreter can
  * succeed either. With none accepted, throws `unavailable` of the interpreters tried.
  */
 export async function findWorkerRuntime(
 	python: string | undefined,
 	cwd: string,
+	settings: Settings,
 	probe: (candidate: PythonRuntime) => Promise<WorkerRuntime | undefined>,
 	unavailable: (tried: string) => DisasmUnavailableError,
 ): Promise<WorkerRuntime> {
-	const baseEnv = filterEnv((await Settings.init()).getShellConfig().env);
+	const baseEnv = settingsPythonEnv(settings);
 	const candidates = python
 		? [resolveExplicitPythonRuntime(python, cwd, baseEnv)]
 		: enumeratePythonRuntimes(cwd, baseEnv);

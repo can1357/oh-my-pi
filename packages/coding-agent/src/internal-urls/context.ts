@@ -51,10 +51,12 @@ export function sessionResolveContext(
 ): ResolveContext {
 	return {
 		cwd: session.cwd,
+		activeRepoRoot: session.getActiveRepoRoot?.(),
 		settings: session.settings,
 		signal: options.signal,
 		elicit: options.elicit,
 		sessionFile: session.getSessionFile() ?? undefined,
+		sessionStorage: session.sessionManager?.getStorage?.(),
 		experimentalContextManagement: cfgCompactionExperimentalContextManagement.get(session.settings) === true,
 		getSessionBranch: () => getExperimentalContextSession(session).getBranch(),
 		sessionId: owningSessionId(session),

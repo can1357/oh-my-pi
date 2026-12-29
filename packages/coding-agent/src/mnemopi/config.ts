@@ -12,6 +12,7 @@ import {
 	cfgMnemopiBank,
 	cfgMnemopiDbPath,
 	cfgMnemopiDebug,
+	cfgMnemopiDenseMinCosine,
 	cfgMnemopiEmbeddingApiKey,
 	cfgMnemopiEmbeddingApiUrl,
 	cfgMnemopiEmbeddingInputType,
@@ -118,6 +119,8 @@ export function loadMnemopiConfig(settings: Settings, agentDir: string): Mnemopi
 				// A blank prefix is unset; a set one keeps its whitespace (`query: `).
 				queryPrefix: cfgMnemopiEmbeddingQueryPrefix.get(settings) || undefined,
 				inputType: cfgMnemopiEmbeddingInputType.get(settings),
+				// Pass through as-is: mnemopi ignores a non-positive floor and falls back to the env or model default.
+				denseMinCosine: cfgMnemopiDenseMinCosine.get(settings),
 			},
 			llm:
 				llmMode === "remote"
@@ -263,9 +266,24 @@ export function extendRecallWithLegacyBanks(
 }
 
 function bankOnlyHasCwd(dbPath: string, cwd: string): boolean {
-	let db: Database | undefined;
 	try {
-		db = new Database(dbPath, { readonly: true });
+		try {
+			return probeBankCwd(dbPath, cwd, true);
+		} catch (error) {
+			if (!(error instanceof Error) || !("code" in error) || error.code !== "SQLITE_CANTOPEN") throw error;
+			// Recreate missing WAL sidecars without ignoring concurrent WAL rows or
+			// creating a database that has disappeared since directory enumeration.
+			return probeBankCwd(dbPath, cwd, false);
+		}
+	} catch (error) {
+		logger.debug("Mnemopi: legacy bank probe failed", { dbPath, error: String(error) });
+		return false;
+	}
+}
+
+function probeBankCwd(dbPath: string, cwd: string, readonly: boolean): boolean {
+	const db = new Database(dbPath, readonly ? { readonly: true } : { readwrite: true, create: false });
+	try {
 		// "Safe" = no row with a different/missing cwd AND at least one matching row. Both probes stop at
 		// the first hit, and CASE skips the matching probe once an unsafe row disqualifies the bank.
 		using statement = db.prepare<{ safe: number }, [string]>(`
@@ -276,15 +294,8 @@ function bankOnlyHasCwd(dbPath: string, cwd: string): boolean {
 		`);
 		const row = statement.get(cwd);
 		return row?.safe === 1;
-	} catch (error) {
-		logger.debug("Mnemopi: legacy bank probe failed", { dbPath, error: String(error) });
-		return false;
 	} finally {
-		try {
-			db?.close();
-		} catch {
-			// nothing to do — read-only handle.
-		}
+		db.close();
 	}
 }
 

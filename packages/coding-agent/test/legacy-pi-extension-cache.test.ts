@@ -15,7 +15,7 @@ afterEach(async () => {
 
 /** A temp dir with an `<root>/cache/omp` cache layout; returns both paths and the parse-cache db path. */
 async function cacheFixture() {
-	const tempDir = TempDir.createSync("@legacy-pi-extension-cache-");
+	const tempDir = TempDir.createSync("legacy-pi-extension-cache-");
 	tempDirs.push(tempDir);
 	const cacheRoot = path.join(tempDir.path(), "cache");
 	const cachePath = path.join(cacheRoot, "omp", "cache", "legacy-pi-extension-cache.db");

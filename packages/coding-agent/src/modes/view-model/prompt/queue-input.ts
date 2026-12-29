@@ -1,3 +1,5 @@
+import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
+
 const QUEUE_PREFIXES: readonly string[] = ["->", "=>"];
 
 /** A list item's indent, marker and punctuation (`  2.`, `b)`). */
@@ -160,23 +162,84 @@ function parseEnumeratedList(text: string): EnumeratedList | undefined {
 	return { source, lines, items };
 }
 
-/** Whether text currently forms a sequential queue list, including an unfinished trailing item. */
-export function isQueuedMessageList(text: string): boolean {
-	return parseEnumeratedList(text) !== undefined;
-}
-
 /** Split a sequential numeric, Roman-numeral, or alphabetic list into queue entries. */
 export function splitQueuedMessages(text: string): string[] {
-	const list = parseEnumeratedList(text);
-	if (!list) {
-		const source = text.trim();
-		return source ? [source] : [];
-	}
+	const source = text.trim();
+	return splitRanges(source).map(({ from, to }) => source.slice(from, to));
+}
 
-	const messages = list.items.map((item, index) => {
-		const nextLine = list.items[index + 1]?.line ?? list.lines.length;
-		return [item.content, ...list.lines.slice(item.line + 1, nextLine)].join("\n").trim();
+function splitRanges(source: string): QueueRange[] {
+	if (!source) return [];
+	const list = parseEnumeratedList(source);
+	if (!list) return [{ from: 0, to: source.length }];
+	const ranges = list.items.map((item, index) => {
+		const from = item.offset + list.lines[item.line]!.length - item.content.length;
+		const end = list.items[index + 1]?.offset ?? source.length;
+		const body = source.slice(from, end);
+		return { from: from + body.length - body.trimStart().length, to: from + body.trimEnd().length };
 	});
-	while (messages.at(-1) === "") messages.pop();
-	return messages.length > 0 && messages.every(Boolean) ? messages : [list.source];
+	while (ranges.length > 0 && ranges.at(-1)!.from >= ranges.at(-1)!.to) ranges.pop();
+	return ranges.length > 0 && ranges.every(range => range.from < range.to) ? ranges : [{ from: 0, to: source.length }];
+}
+
+/** Remove a command prefix from its leading text, without interpreting atoms as characters. */
+export function stripDraftPrefix(
+	rich: readonly RichTextPart[] | undefined,
+	length: number,
+): readonly RichTextPart[] | undefined {
+	if (!rich?.length || length === 0) return rich;
+	const [first, ...rest] = rich;
+	if (typeof first !== "string") return undefined;
+	const source = first.trimStart();
+	return length <= source.length ? flattenRichText([source.slice(length).trimStart(), ...rest]) : undefined;
+}
+
+/** Split a queue list using only text boundaries; each atom occupies one indivisible position. */
+export function splitQueuedRichText(rich: RichText): readonly (readonly RichTextPart[])[] {
+	const parts = flattenRichText(rich);
+	const projected = parts.map(part => (typeof part === "string" ? part : part.type === "md" ? part.data : "\uFFFC"));
+	const raw = projected.join("");
+	const source = raw.trim();
+	const leading = raw.length - raw.trimStart().length;
+	let index = 0;
+	let position = 0;
+	return splitRanges(source).map(({ from, to }) => {
+		from += leading;
+		to += leading;
+		const segment: RichTextPart[] = [];
+		while (index < parts.length && position < to) {
+			const part = parts[index]!;
+			const spelling = projected[index]!;
+			const end = position + spelling.length;
+			if (end > from) {
+				const start = Math.max(0, from - position);
+				const stop = Math.min(spelling.length, to - position);
+				if (typeof part === "string") segment.push(spelling.slice(start, stop));
+				else if (part.type === "md") segment.push({ type: "md", data: spelling.slice(start, stop) });
+				else segment.push(part);
+			}
+			if (end > to) break;
+			position = end;
+			index++;
+		}
+		return segment;
+	});
+}
+
+/** Serialize only the queue controls; the queued documents remain structured. */
+export function formatQueuedRichText(messages: readonly RichText[]): RichText {
+	if (messages.length === 1) return ["=> ", messages[0]!];
+	return [
+		"=>",
+		...messages.flatMap((message, index) => [
+			`\n${index + 1}. `,
+			...flattenRichText(message).map(part =>
+				typeof part === "string"
+					? part.replaceAll("\n", "\n   ")
+					: part.type === "md"
+						? { ...part, data: part.data.replaceAll("\n", "\n   ") }
+						: part,
+			),
+		]),
+	];
 }

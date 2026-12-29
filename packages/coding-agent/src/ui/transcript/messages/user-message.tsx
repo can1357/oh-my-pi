@@ -1,7 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The user's turn: a head-less user-toned card holding the prompt as
- * Markdown under its attached images.
+ * Markdown under its attached images (the terminal draws the images under
+ * the bubble, where it draws images at all; `terminal.showImages` hides them).
  *
  * - Composer tokens stay chips (`📷 #1`, `⬢ model`, `✦ skill`): `md` marks
  *   natively, composer colors in the terminal.
@@ -16,20 +17,30 @@
  * Terminal look: `omp.user` (`src/ui/styles/messages/user.ts`).
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { For, type JSXNode, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
+import { For, type JSXNode, nativeSupports, type Reactive, read, Show } from "@oh-my-pi/pi-tui";
 import { formatBytes } from "@oh-my-pi/pi-utils";
-import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { type GlowingKeyword, magicKeywordLetters } from "../../composer/magic-keywords";
+import type { RichTextAtom, RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
+import {
+	expandUnwrappedPastes,
+	type RichTextTermChip,
+	richTextToMarkdownView,
+	richTextToPlainCopy,
+} from "../../../atoms";
+import { buildAtomHovercard } from "../atom-hovercard";
+import { magicKeywordRanges } from "../../../session/magic-keywords";
+import type { GlowingKeyword } from "../../composer/magic-keywords";
 import type { FleetView } from "../../fleet/types";
 import { cardExpansion } from "../expansion";
-import { chipMarks, chipText, termChips } from "./chips";
+import { attachmentLinks } from "../image-links";
 import { ImageNode, type ImagePart } from "./image";
 import { turnHoldEntries } from "./turn-actions";
 
 /** A sent prompt as its bubble's controls act on it (Copy copies its images too). */
 export interface SentPrompt {
+	/** Safe, human-readable clipboard fallback. */
 	readonly text: string;
-	/** Its attachments, positional against its `[Image #N]` markers. */
+	readonly richText: readonly RichTextPart[];
+	/** Its attachments, positional against its image and video atoms. */
 	readonly images: readonly ImageContent[];
 	/** When it was sent (ms). */
 	readonly timestamp: number;
@@ -37,19 +48,24 @@ export interface SentPrompt {
 
 /** What a user bubble shows. */
 export interface UserMessageModel {
-	readonly text: string;
-	/** Attached images in chip order (`#1` first); only `image/*` ones show as thumbnails. */
+	readonly richText: readonly RichTextPart[];
+	/**
+	 * Attached images in chip order (`#1` first); only `image/*` ones show as thumbnails, and a video's
+	 * contact sheet gives way to a player where the host shows `media`.
+	 */
 	readonly images?: readonly ImagePart[];
 	/** Files of the attachments by chip number − 1 (chips and thumbnails open them). */
 	readonly imageLinks?: readonly (string | undefined)[];
 	/** Whether thumbnails link to their files (the host's link policy). */
 	readonly linkImages?: Reactive<boolean>;
+	/** Whether attached images show as pictures (`terminal.showImages`); shown when absent. */
+	readonly showImages?: Reactive<boolean>;
+	/** Files of attached recordings in chip order; a host that shows `media` plays them in the bubble. */
+	readonly audioFiles?: readonly (string | undefined)[];
 	/** Agent-attributed input: muted, flat prose, no controls. */
 	readonly synthetic?: boolean;
 	/** Delivered into the response that was streaming. */
 	readonly liveSteered?: boolean;
-	/** SKILL.md path of a skill chip, by skill name. */
-	readonly skillPath?: (name: string) => string | undefined;
 	/** Magic keywords that glow in the prompt (the enabled ones); none when absent. */
 	readonly magicKeywords?: Reactive<readonly GlowingKeyword[]>;
 	/** When the message was sent (ms). */
@@ -144,57 +160,105 @@ export function syntheticSummary(text: string): string {
  * while expanded.
  */
 export function SyntheticMessage(props: {
-	text: string;
+	richText: readonly RichTextPart[];
 	imageLinks?: readonly (string | undefined)[];
 	expanded: Reactive<boolean>;
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
 	const { expanded, toggle } = cardExpansion(props.expanded, props.onToggle);
-	const display = chipText(props.text, { imageLinks: props.imageLinks });
-	const term = {
-		synthetic: true,
-		display: display.text,
-		chips: termChips(display.chips),
-	};
+	const richText = attachmentLinks(props.richText, props.imageLinks);
 	return (
 		<card
 			role="omp.user.synthetic"
 			tone="muted"
-			head={[{ t: syntheticSummary(props.text), s: "dim" }]}
+			head={[{ t: syntheticSummary(richTextToPlainCopy(richText)), s: "dim" }]}
 			collapsible
 			collapsed={() => !expanded()}
 			onToggle={toggle}
 		>
-			<Show when={expanded}>{() => <md text={props.text} term={term} />}</Show>
+			<Show when={expanded}>
+				{() => {
+					const display = richTextToMarkdownView(richText);
+					return (
+						<md text={display.text} marks={display.marks} term={{ synthetic: true, chips: display.termChips }} />
+					);
+				}}
+			</Show>
 		</card>
 	);
+}
+
+/**
+ * A prompt's native marks: `chipMarks` plus an accent shimmer mark on each glowing keyword in its
+ * prose (a coinciding atom label isn't a keyword); undefined when there are none. Shared by the user
+ * bubble and the skill card's draft.
+ */
+export function keywordMarks(
+	display: { readonly text: string; readonly termChips: readonly RichTextTermChip[] },
+	chipMarks: readonly TspSpan[],
+	keywords: readonly GlowingKeyword[],
+): readonly TspSpan[] | undefined {
+	if (keywords.length === 0) return chipMarks.length ? chipMarks : undefined;
+	let spans: TspSpan[] | undefined;
+	const words = keywords.map(keyword => keyword.word);
+	for (const { from, to, word } of magicKeywordRanges(display.text, words)) {
+		if (!display.termChips.some(chip => from < chip.to && to > chip.from)) {
+			(spans ??= [...chipMarks]).push({ t: word, from, to, s: "accent", fx: "shimmer" });
+		}
+	}
+	if (!spans) return chipMarks.length ? chipMarks : undefined;
+	return spans.sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
 }
 
 /** A user prompt bubble. */
 export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 	const { model } = props;
 	const synthetic = model.synthetic === true;
-	const display = chipText(model.text, {
-		imageLinks: model.imageLinks,
-		skillPath: model.skillPath,
-	});
+	const richText = expandUnwrappedPastes(attachmentLinks(model.richText, model.imageLinks));
 	const fleet = model.fleet;
-	const chipSpans = (): TspSpan[] => (synthetic ? [] : chipMarks(display.chips, fleet && (id => fleet.status(id))));
-	const chips = termChips(display.chips);
+	const fleetStatus =
+		fleet && richText.some(part => typeof part === "object" && part.type === "mention" && part.agent)
+			? (id: string) => fleet.status(id)
+			: undefined;
+	const hovercard = (atom: RichTextAtom) =>
+		buildAtomHovercard(atom, {
+			image:
+				atom.type === "image" || atom.type === "video"
+					? model.images?.[atom.n - 1]
+						? {
+								type: "image",
+								data: model.images[atom.n - 1]!.data,
+								mimeType: model.images[atom.n - 1]!.mimeType,
+							}
+						: undefined
+					: undefined,
+			sourcePath:
+				atom.type === "image" || atom.type === "video" ? (atom.link ?? model.imageLinks?.[atom.n - 1]) : undefined,
+		});
+	const display = richTextToMarkdownView(richText, { hovercard });
 	const keywords = (): readonly GlowingKeyword[] => (synthetic ? [] : (read(model.magicKeywords) ?? []));
-	// Natively a glowing keyword is the accent with the shimmer effect; the terminal sweeps its gradient.
-	const marks = (): TspSpan[] | undefined => {
-		const words = keywords().filter(keyword => magicKeywordLetters(display.text, [keyword]).length > 0);
-		const spans = [
-			...chipSpans(),
-			...words.map((keyword): TspSpan => ({ t: keyword.word, s: "accent", fx: "shimmer" })),
-		];
-		return spans.length > 0 ? spans : undefined;
-	};
+	const marks = (): readonly TspSpan[] | undefined =>
+		keywordMarks(
+			display,
+			fleetStatus ? richTextToMarkdownView(richText, { fleetStatus, hovercard }).marks : display.marks,
+			keywords(),
+		);
 	const actions = (): boolean => !synthetic && read(model.actions) === true;
-	const thumbs = synthetic
+	const media = !synthetic && nativeSupports("media");
+	// A video the host can play takes its contact sheet's place: the file its chip was attached from.
+	const videoFiles = new Map<number, string>();
+	if (media) {
+		for (const part of model.richText) {
+			if (typeof part !== "string" && part.type === "video" && part.link) videoFiles.set(part.n, part.link);
+		}
+	}
+	const pictures = synthetic
 		? []
-		: (model.images ?? []).flatMap((image, i) => (image.mimeType.startsWith("image/") ? [{ image, i }] : []));
+		: (model.images ?? []).flatMap((image, i) => {
+				const video = videoFiles.get(i + 1);
+				return video || image.mimeType.startsWith("image/") ? [{ image, i, video }] : [];
+			});
+	const players = media ? (model.audioFiles ?? []).flatMap((path, i) => (path ? [{ path, i }] : [])) : [];
 	const badges = (): { text: string; steered: boolean }[] => {
 		const out: { text: string; steered: boolean }[] = [];
 		if (model.liveSteered) out.push({ text: "steered", steered: true });
@@ -233,20 +297,37 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 			<Show when={actions}>
 				<UserTools model={model} />
 			</Show>
-			{thumbs.length > 0 && (
-				<row gap="sm" wrap align="start" role="omp.user.images">
-					{thumbs.map(({ image, i }) => (
-						<ImageNode
-							image={image}
-							nodeKey={`#${i + 1}`}
-							alt={`#${i + 1}`}
-							title={`#${i + 1}`}
-							path={() => (read(model.linkImages) === true ? model.imageLinks?.[i] : undefined)}
-						/>
+			{pictures.length > 0 && (
+				<Show when={() => read(model.showImages) !== false}>
+					<row gap="sm" wrap align="start" role="omp.user.images">
+						{pictures.map(({ image, i, video }) =>
+							video ? (
+								<media key={`vid#${i + 1}`} role="omp.user.video" path={video} />
+							) : (
+								<ImageNode
+									image={image}
+									nodeKey={`#${i + 1}`}
+									alt={`#${i + 1}`}
+									title={`#${i + 1}`}
+									path={() => (read(model.linkImages) === true ? model.imageLinks?.[i] : undefined)}
+								/>
+							),
+						)}
+					</row>
+				</Show>
+			)}
+			{players.length > 0 && (
+				<row gap="sm" wrap align="start" role="omp.user.audios">
+					{players.map(({ path, i }) => (
+						<media key={`aud#${i + 1}`} role="omp.user.audio" path={path} />
 					))}
 				</row>
 			)}
-			<md text={display.text} marks={marks} term={() => ({ chips, synthetic, keywords: keywords() })} />
+			<md
+				text={display.text}
+				marks={marks}
+				term={() => ({ chips: display.termChips, synthetic, keywords: keywords() })}
+			/>
 			<Show when={() => badges().length > 0}>
 				<row key="badges" gap="xs" justify="end" role="omp.user.badges">
 					<For each={badges}>

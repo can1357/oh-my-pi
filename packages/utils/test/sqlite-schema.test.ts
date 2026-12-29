@@ -8,7 +8,7 @@ const apply = (db: Database) => () => db.run(SCHEMA);
 
 /** Runs `fn` with a connection to a fresh store (a WAL store holding SCHEMA unless `empty`). */
 async function withStore(fn: (db: Database, dbPath: string) => void, empty = false): Promise<void> {
-	await using dir = await TempDir.create("@omp-sqlite-schema-");
+	await using dir = await TempDir.create("omp-sqlite-schema-");
 	const dbPath = dir.join("store.db");
 	if (!empty) {
 		using seed = new Database(dbPath);

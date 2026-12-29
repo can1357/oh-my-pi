@@ -181,6 +181,26 @@ describe("finalizeErrorMessage", () => {
 
 		expect(message).toBe("500 boom\nupstream exploded");
 	});
+
+	it.each([
+		[
+			"when param is null",
+			{ message: "Access denied", type: "permission_error", param: null, code: "invalid_api_key" },
+			"type=permission_error code=invalid_api_key",
+		],
+		["when only code is present", { message: "Rate limit", code: "1308" }, "code=1308"],
+		["when only param is present", { message: "Bad parameter", param: "tools" }, "param=tools"],
+	])("labels each present suffix field by name %s", async (_name, error, suffix) => {
+		const payload = { error };
+		const captured: CapturedHttpErrorResponse = {
+			status: 400,
+			bodyText: JSON.stringify(payload),
+			bodyJson: payload,
+		};
+		const message = await finalizeErrorMessage(new Error(`400 ${error.message}`), undefined, captured);
+
+		expect(message).toBe(`400 ${error.message} (${suffix})`);
+	});
 });
 
 describe("pruneHttpRequestDumps", () => {
@@ -195,7 +215,7 @@ describe("pruneHttpRequestDumps", () => {
 	}
 
 	it("deletes dumps past the age limit and the oldest dumps beyond the size cap", async () => {
-		await using temp = await TempDir.create("@omp-http-dumps-");
+		await using temp = await TempDir.create("omp-http-dumps-");
 		const dir = temp.path();
 		await writeDump(dir, "newest.json", 400, 1_000);
 		await writeDump(dir, "recent.json", 400, DAY_MS);
@@ -209,7 +229,7 @@ describe("pruneHttpRequestDumps", () => {
 	});
 
 	it("never deletes the dump it was asked to keep, even past the caps", async () => {
-		await using temp = await TempDir.create("@omp-http-dumps-keep-");
+		await using temp = await TempDir.create("omp-http-dumps-keep-");
 		const dir = temp.path();
 		await writeDump(dir, "just-written.json", 2_000, 0);
 		await writeDump(dir, "previous.json", 10, DAY_MS);

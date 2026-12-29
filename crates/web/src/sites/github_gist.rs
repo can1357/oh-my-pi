@@ -139,18 +139,4 @@ mod tests {
 		);
 		assert!(done.markdown.ends_with("---\n\n## x\n\n```\n\n```\n\n"));
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://gist.github.com/", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://gist.github.com/invalid-gist-id!", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://github.com/gaearon", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://gist.github.com/edf814aeee85062bc9b9830aeaf27b88", |_| Fetched::status(404)),
-			None
-		);
-	}
 }

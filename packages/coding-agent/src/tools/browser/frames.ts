@@ -1,5 +1,8 @@
-import { untilAborted } from "@oh-my-pi/pi-utils";
+import { sanitizeText, untilAborted } from "@oh-my-pi/pi-utils";
 import type { ElementHandle, ElementScreenshotOptions, Frame, Page } from "puppeteer-core";
+import { redactUrlForLog } from "../../utils/redact-url";
+import { PREVIEW_LIMITS, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { truncateToWidth } from "../../utils/text-width";
 import { markHandled } from "../run-scope";
 import { ToolError, throwIfAborted } from "../tool-errors";
 import {
@@ -18,7 +21,9 @@ import {
 	withLiveElement,
 } from "./interactions";
 import { readPageViewport } from "./launch";
+import { urlMatcher } from "./network";
 import { clickOpTimeout } from "./op-timeouts";
+import { readBody } from "./navigation";
 import { emitScreenshot, type ScreenshotRun, whileDrawing } from "./screenshot";
 import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
 import {
@@ -90,12 +95,14 @@ export interface FrameApiHooks {
 	normalizeSelector(selector: string): string;
 	/** Resolve an explicit wait timeout against the active cell budget. */
 	waitMs(timeout?: number): number;
+	/** How long a read may still wait for the frame's `<body>`, from what is left of the cell. */
+	bodyWaitMs(): number;
 	/** Run a named, abort-aware operation. */
 	op: FrameOperation;
 	/** Run an input action like {@link op}, so the tab's next look waits for its effects. */
 	act: FrameOperation;
 	captureScreenshot(frame: Frame, selector: string | undefined, signal: AbortSignal): Promise<string>;
-	/** Show the caller `text` (a fill's warning) at once. */
+	/** Show the caller `text` (a fill's warning, or that the page formatted its value) at once. */
 	notice(text: string): void;
 }
 
@@ -153,22 +160,81 @@ export async function listFrames(page: Page, signal?: AbortSignal): Promise<Brow
 	return result;
 }
 
-/** Resolve a frame by owning-element selector, frame name, or exact frame URL. */
+/** The refusal of a `tab.frame(query)` that matched no frame, listing the page's child frames. */
+export function noFrameError(query: string, children: readonly Pick<BrowserFrameInfo, "name" | "url">[]): ToolError {
+	const quoted = JSON.stringify(query);
+	if (children.length === 0) return new ToolError(`tab.frame(${quoted}) found no frame: the page has no child frames`);
+	return new ToolError(
+		`tab.frame(${quoted}) matched no <iframe> selector, frame name, or part of a frame URL; the page's child frames:\n${frameList(children)}`,
+	);
+}
+
+/**
+ * The child frame `tab.frame(query)` names once no `<iframe>` selector or exact name or URL matched it: the one
+ * whose URL contains `query` or matches its `*` glob, as `tab.waitForUrl()` reads it. Several matches, or none,
+ * throw a {@link ToolError} listing the frames it could have meant.
+ */
+export function pickFrame<T extends Pick<BrowserFrameInfo, "name" | "url">>(children: readonly T[], query: string): T {
+	const matches = typeof query === "string" && query.trim() ? urlMatcher(query) : undefined;
+	const found = matches ? children.filter(frame => matches(frame.url)) : [];
+	if (found.length === 1) return found[0]!;
+	if (found.length > 1) {
+		throw new ToolError(
+			`tab.frame(${JSON.stringify(query)}) matches ${found.length} frame URLs; pass more of the URL, the frame name, or its <iframe> selector:\n${frameList(found)}`,
+		);
+	}
+	throw noFrameError(query, children);
+}
+
+/** Frames as a refusal lists them: each URL without credentials, query or fragment, which can carry tokens. */
+function frameList(frames: readonly Pick<BrowserFrameInfo, "name" | "url">[]): string {
+	let shortened = frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS;
+	const lines = frames.slice(0, PREVIEW_LIMITS.COLLAPSED_ITEMS).map(frame => {
+		const redacted = redactUrlForLog(frame.url, "omit");
+		// A decoded path, or a URL too malformed to parse, holds whatever the page wrote: drop controls and cap its
+		// code units, since zero-width characters take no display width.
+		const location = redacted.startsWith("file:") ? shortenPath(filePathOf(redacted)) : redacted;
+		const label = sanitizeText(location.slice(0, TRUNCATE_LENGTHS.LINE)).replace(/[\t\n]/g, " ");
+		// A page sets the name: cap its code units first, since zero-width characters take no display width.
+		const quotedName = frame.name ? JSON.stringify(frame.name.slice(0, TRUNCATE_LENGTHS.SHORT)) : "";
+		const name = truncateToWidth(quotedName, TRUNCATE_LENGTHS.SHORT);
+		const row = `- ${name ? `name ${name}, ` : ""}${label}`;
+		const shown = truncateToWidth(row, TRUNCATE_LENGTHS.LINE);
+		if (label !== frame.url || name !== quotedName || frame.name.length > TRUNCATE_LENGTHS.SHORT || shown !== row) {
+			shortened = true;
+		}
+		return shown;
+	});
+	if (frames.length > PREVIEW_LIMITS.COLLAPSED_ITEMS)
+		lines.push(`- and ${frames.length - PREVIEW_LIMITS.COLLAPSED_ITEMS} more`);
+	if (shortened) lines.push("tab.frames() lists every frame with its full name and URL.");
+	return lines.join("\n");
+}
+
+/** The path a `file:` URL names, or the URL itself when it names none here (a remote host on POSIX). */
+function filePathOf(url: string): string {
+	try {
+		return Bun.fileURLToPath(url);
+	} catch {
+		return url;
+	}
+}
+
+/** Resolve a frame by owning-element selector, exact frame name or URL, else as {@link pickFrame} reads a URL. */
 export async function resolveFrame(
 	page: Page,
 	selectorOrNameOrUrl: string,
 	normalizeSelector: (selector: string) => string,
 	signal?: AbortSignal,
 ): Promise<Frame> {
-	const quoted = JSON.stringify(selectorOrNameOrUrl);
 	let element: ElementHandle | null = null;
 	try {
 		const selector = normalizeSelector(selectorOrNameOrUrl);
 		element = await untilAborted(signal, () => page.$(selector));
 		if (element) {
 			const frame = await untilAborted(signal, () => element!.contentFrame());
-			if (!frame) throw new ToolError(`tab.frame(${quoted}) matched an element without a frame`);
-			return frame;
+			// The document root can match a URL fragment like "html", but it owns no child frame.
+			if (frame && frame !== page.mainFrame()) return frame;
 		}
 	} catch (error) {
 		throwIfAborted(signal);
@@ -177,11 +243,16 @@ export async function resolveFrame(
 	} finally {
 		await element?.dispose().catch(() => undefined);
 	}
-	const frame = page
-		.frames()
-		.find(candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl);
-	if (!frame) throw new ToolError(`tab.frame(${quoted}) found no matching frame`);
-	return frame;
+	const frames = page.frames();
+	const exact = frames.find(
+		candidate => candidate.name() === selectorOrNameOrUrl || candidate.url() === selectorOrNameOrUrl,
+	);
+	if (exact) return exact;
+	const mainFrame = page.mainFrame();
+	const children = frames
+		.filter(frame => frame !== mainFrame)
+		.map(frame => ({ frame, name: frame.name(), url: frame.url() }));
+	return pickFrame(children, selectorOrNameOrUrl).frame;
 }
 
 /** `frame.ariaSnapshot({ diff: true })` baselines, per frame for the frame's lifetime. */
@@ -207,6 +278,22 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			signal => untilAborted(signal, () => frame.$eval(hooks.normalizeSelector(selector), read, ...args)),
 			matchOptions(selector),
 		);
+	/**
+	 * {@link evalFirst} for the frame's content: a read of its `<body>` waits while the document may still get one. That
+	 * wait takes no {@link matchOptions}, whose fast-fail and timeout hint count matches in the top document.
+	 */
+	const evalContent = (label: string, selector: string, read: (element: Element) => string) =>
+		selector !== "body"
+			? evalFirst(label, selector, read)
+			: hooks.op(label, hooks.quickOpMs, async signal => {
+					const wait = { label, signal, remainingMs: hooks.bodyWaitMs };
+					const content = await readBody(frame, wait, async () => {
+						const body = await first(selector, signal);
+						return body && (await withHandle(body, found => untilAborted(signal, () => found.evaluate(read))));
+					});
+					// A document that ended without one gets `$eval`'s own refusal, as any selector without a match.
+					return content ?? (await untilAborted(signal, () => frame.$eval(selector, read)));
+				});
 	/** An input action on the handle `resolve` finds for `selector`, disposed afterwards. */
 	const actOn = <T>(
 		label: string,
@@ -265,10 +352,13 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 			},
 			{
 				selector,
+				// As the tab's wait: `hidden` and an explicit timeout keep only the parse check.
 				zeroMatchAfterMs:
-					options?.timeout === undefined && !options?.hidden && options?.state !== "detached"
-						? hooks.zeroMatchAfterMs
-						: undefined,
+					options?.state === "detached"
+						? undefined
+						: options?.timeout === undefined && !options?.hidden
+							? hooks.zeroMatchAfterMs
+							: Number.POSITIVE_INFINITY,
 			},
 		);
 	};
@@ -301,7 +391,7 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 				selector,
 				signal => actionHandle(label, selector, signal),
 				async (handle, signal) => {
-					const warning = await fillViaHandle(handle, value, label, signal);
+					const warning = await fillViaHandle(handle, value, label, signal, hooks.notice);
 					if (warning) hooks.notice(warning);
 					return warning;
 				},
@@ -318,7 +408,7 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 					return handle;
 				},
 				async (handle, signal) => {
-					const warning = await typeIntoElement(handle, text, label, signal);
+					const warning = await typeIntoElement(handle, text, label, signal, undefined, hooks.notice);
 					if (warning) hooks.notice(warning);
 					return warning;
 				},
@@ -339,11 +429,11 @@ export function createFrameApi(frame: Frame, hooks: FrameApiHooks): BrowserFrame
 		},
 		// Without a selector, the frame's `<body>`; any value passed, `null` included, is still checked as a selector.
 		text: (selector = "body") =>
-			evalFirst(call("text", selector), selector, element => {
+			evalContent(call("text", selector), selector, element => {
 				const rendered = "innerText" in element ? element.innerText : undefined;
 				return (typeof rendered === "string" ? rendered : (element.textContent ?? "")).trim();
 			}),
-		html: (selector = "body") => evalFirst(call("html", selector), selector, element => element.innerHTML),
+		html: (selector = "body") => evalContent(call("html", selector), selector, element => element.innerHTML),
 		value: selector =>
 			evalFirst(call("value", selector), selector, element => (element as unknown as { value: string }).value),
 		attr: (selector, name) =>

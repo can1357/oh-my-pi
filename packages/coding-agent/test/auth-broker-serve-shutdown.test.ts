@@ -35,7 +35,7 @@ async function storedRefreshToken(dbPath: string): Promise<string | undefined> {
 it.skipIf(process.platform === "win32")(
 	"saves a token the provider rotated after SIGTERM before exiting",
 	async () => {
-		using tempDir = TempDir.createSync("@omp-auth-broker-shutdown-");
+		using tempDir = TempDir.createSync("omp-auth-broker-shutdown-");
 		const home = tempDir.join("home");
 		fs.mkdirSync(home);
 		const dbPath = path.join(home, ".omp", "agent", "agent.db");

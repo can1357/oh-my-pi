@@ -2,7 +2,9 @@
  * Read-only views over the user's local history backing the `archive` eval prelude: recent projects, sessions with
  * idle recaps, prompt history, and session search. Records carry every declared key (absent values are `null`) so
  * Python callers can index them directly. A `cwd` of `undefined` spans every project. Tool calls, text matches, and
- * transcript records live in `activity.ts`.
+ * transcript records live in `activity.ts`. The recaps view given a `recapJournal` reads that history.db instead: the
+ * journal of a session rooted in an agent dir of its own. The other views list sessions under the process agent dir,
+ * so they read its journal.
  */
 import * as path from "node:path";
 import { previewLine, shortenPath, TRUNCATE_LENGTHS } from "../utils/render-utils";
@@ -294,8 +296,10 @@ export function archivePrompts(query: string | undefined, scope: ArchiveScope): 
 }
 
 /** Journaled idle recaps in scope, newest first. */
-export function archiveRecaps(scope: ArchiveScope): ArchiveView<ArchiveRecap[]> {
-	const records = listSessionRecaps({ cwd: scope.cwd, window: scope.window, limit: scope.limit }).map(toArchiveRecap);
+export function archiveRecaps(scope: ArchiveScope, recapJournal?: string): ArchiveView<ArchiveRecap[]> {
+	const records = listSessionRecaps({ cwd: scope.cwd, window: scope.window, limit: scope.limit }, recapJournal).map(
+		toArchiveRecap,
+	);
 	const label = scopeLabel(scope);
 	const text = listing(records, `No recaps ${label}.`, `Recaps ${label}, newest first:`, recap => {
 		const facts = [ago(recap.at)];

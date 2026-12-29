@@ -44,7 +44,7 @@ export class LeanSessionKit {
 	readonly modelRegistry: ModelRegistry;
 	readonly sessions: AgentSession[] = [];
 
-	constructor(prefix = "@pi-sdk-lean-", { keys = [], registry }: LeanKitOptions = {}) {
+	constructor(prefix = "pi-sdk-lean-", { keys = [], registry }: LeanKitOptions = {}) {
 		this.dir = TempDir.createSync(prefix);
 		this.authStorage = createInMemoryAuthStorage();
 		for (const provider of keys) this.authStorage.keys.setRuntime(provider, "test-key");

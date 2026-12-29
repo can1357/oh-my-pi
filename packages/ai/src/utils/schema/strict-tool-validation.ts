@@ -8,10 +8,12 @@
  * schema instead of its `items`). One such tool 400s the entire turn, so
  * callers quarantine just the offending tool. See issue #2652.
  *
- * xAI additionally rejects a leftover *root* `anyOf`/`oneOf` whose branches
- * are not objects ("tool parameter root must be an object type"). That class
- * is opt-in via {@link FindStrictToolSchemaViolationOptions.rejectRootObjectUnion}
- * so OpenAI/Azure/Codex keep valid object-root unions.
+ * xAI additionally rejects a leftover *root* `anyOf`/`oneOf` when the root is
+ * object-typed (any branch shape, including all-object discriminated unions) or
+ * when a properties-only root carries a typeless/non-object branch ("tool
+ * parameter root must be an object type"). That class is opt-in via
+ * {@link FindStrictToolSchemaViolationOptions.rejectRootObjectUnion} so
+ * OpenAI/Azure/Codex keep valid object-root unions.
  */
 
 export interface FindStrictToolSchemaViolationOptions {
@@ -106,16 +108,22 @@ export function findStrictToolSchemaViolation(
 	}
 
 	// xAI rejects the whole request when the *root* schema is typed as object
-	// (or has properties) AND still carries an anyOf/oneOf with a typeless or
-	// non-object branch. Nested unions and pure root unions are not this error.
+	// (or has properties) AND still carries an anyOf/oneOf. An object-typed root
+	// with any union is this error, even when every branch is itself an object
+	// (MCP `z.discriminatedUnion` tools); a properties-only root needs a
+	// typeless or non-object branch. Nested unions and pure root unions are not.
+	// Deliberate tradeoff: the caller quarantines the tool, and dropping one
+	// tool beats a 400 on every turn.
 	if (
 		options?.rejectRootObjectUnion &&
 		path === "#" &&
 		(types.includes("object") || (node.properties !== undefined && typeof node.properties === "object"))
 	) {
+		const rootIsObject = types.includes("object");
 		for (const key of ["anyOf", "oneOf"] as const) {
 			const arr = node[key];
 			if (!Array.isArray(arr) || arr.length === 0) continue;
+			if (rootIsObject) return `${path}/${key}`;
 			const hasNonObjectBranch = arr.some(branch => {
 				if (typeof branch !== "object" || branch === null || Array.isArray(branch)) return true;
 				const branchTypes = declaredTypes(branch as JsonRecord);

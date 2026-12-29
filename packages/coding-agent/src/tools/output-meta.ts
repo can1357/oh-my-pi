@@ -11,12 +11,21 @@ import type {
 	AgentToolResult,
 	AgentToolUpdateCallback,
 } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { isRecord, logger } from "@oh-my-pi/pi-utils";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
+import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
+import type { EditStore } from "@oh-my-pi/pi-natives";
+import { countNewlines, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import { type OutputRows, recordOutputRows } from "../edit/store";
 
-import { type OutputSummary, type TruncationResult, truncateMiddle, truncateTail } from "./streaming-output";
+import {
+	type OutputSinkOptions,
+	type OutputSummary,
+	type TruncationResult,
+	truncateMiddle,
+	truncateTail,
+} from "./streaming-output";
 import { formatOutputNotice, type MinimizedMeta, type OutputMeta, type TruncationMeta } from "./output-meta-format";
 import { renderError } from "./tool-errors";
 import {
@@ -67,13 +76,6 @@ export interface TruncationSummaryOptions {
 	direction: "head" | "tail" | "middle";
 	startLine?: number;
 	totalFileLines?: number;
-}
-
-export interface TruncationTextOptions {
-	direction: "head" | "tail" | "middle";
-	totalLines?: number;
-	totalBytes?: number;
-	maxBytes?: number;
 }
 
 /**
@@ -276,51 +278,6 @@ export class OutputMetaBuilder {
 		return this;
 	}
 
-	/** Add truncation info from truncated output text. No-op if truncation not detected. */
-	truncationFromText(text: string, options: TruncationTextOptions): this {
-		const outputLines = text.length > 0 ? text.split("\n").length : 0;
-		const outputBytes = Buffer.byteLength(text, "utf-8");
-		const totalLines = options.totalLines ?? outputLines;
-		const totalBytes = options.totalBytes ?? outputBytes;
-
-		const truncated = totalLines > outputLines || totalBytes > outputBytes || false;
-		if (!truncated) return this;
-
-		const truncatedBy: "lines" | "bytes" =
-			options.maxBytes && outputBytes >= options.maxBytes
-				? "bytes"
-				: totalBytes > outputBytes
-					? "bytes"
-					: totalLines > outputLines
-						? "lines"
-						: "bytes";
-
-		let shownStart: number;
-		let shownEnd: number;
-
-		if (options.direction === "tail") {
-			shownStart = totalLines - outputLines + 1;
-			shownEnd = totalLines;
-		} else {
-			shownStart = 1;
-			shownEnd = outputLines;
-		}
-
-		this.#meta.truncation = {
-			direction: options.direction,
-			truncatedBy,
-			totalLines,
-			totalBytes,
-			outputLines,
-			outputBytes,
-			maxBytes: options.maxBytes,
-			shownRange: { start: shownStart, end: shownEnd },
-			nextOffset: options.direction === "head" ? shownEnd + 1 : undefined,
-		};
-
-		return this;
-	}
-
 	/** Add match limit notice. No-op if reached <= 0. */
 	matchLimit(reached: number, suggestion = reached * 2): this {
 		if (reached <= 0) return this;
@@ -472,10 +429,7 @@ export function outputMeta(): OutputMetaBuilder {
 /**
  * Append output notice to tool result content if meta is present.
  */
-function appendOutputNotice(
-	content: (TextContent | ImageContent)[],
-	meta: OutputMeta | undefined,
-): (TextContent | ImageContent)[] {
+function appendOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
 	const notice = formatOutputNotice(meta);
 	if (!notice) return content;
 
@@ -494,6 +448,48 @@ function appendOutputNotice(
 
 const kUnwrappedExecute = Symbol("OutputMeta.UnwrappedExecute");
 
+/** Rows of a wrapped tool's result, held until the wrapper knows which of them the agent gets. */
+const kPendingRows = Symbol("OutputMeta.PendingRows");
+type ResultWithRows = AgentToolResult & { [kPendingRows]?: { store: EditStore; files: readonly OutputRows[] } };
+
+/**
+ * Count the rows `tool` returns as seen by the edit guard, once the wrapper has spilled and shaped the result: a row
+ * either one hides or shortens stays unseen. Nothing cuts an unwrapped tool's result.
+ */
+export function creditOutputRows(
+	tool: object,
+	result: ResultWithRows,
+	store: EditStore,
+	files: readonly OutputRows[],
+): void {
+	if (kUnwrappedExecute in tool) result[kPendingRows] = { store, files };
+	else recordOutputRows(store, files);
+}
+
+/**
+ * Which lines of `own` Spotlight's cut of it, `shown`, still holds whole. The cut leaves a marker for every gap, so a
+ * run of equal lines grown from one that `own` holds once is the same run, unless it touches another of `own`'s lines:
+ * that one is a rewritten line that came to equal a hidden one.
+ */
+function linesKeptByShaping(own: readonly string[], shown: readonly string[]): boolean[] {
+	const index = new Map<string, number>();
+	for (const [i, line] of own.entries()) index.set(line, index.has(line) ? -1 : i);
+	const kept = own.map(() => false);
+	for (const [j, line] of shown.entries()) {
+		const i = index.get(line) ?? -1;
+		if (i < 0 || kept[i]) continue;
+		let up = 0;
+		while (up < i && up < j && own[i - up - 1] === shown[j - up - 1]) up++;
+		let down = 0;
+		while (i + down + 1 < own.length && own[i + down + 1] === shown[j + down + 1]) down++;
+		const above = shown[j - up - 1];
+		const below = shown[j + down + 1];
+		if ((above && index.has(above)) || (below && index.has(below))) continue;
+		kept.fill(true, i - up, i + down + 1);
+	}
+	return kept;
+}
+
 // =============================================================================
 // Centralized artifact spill for large tool results
 // =============================================================================
@@ -510,12 +506,17 @@ function getSpillConfig(s: Settings | undefined) {
 }
 
 /**
- * Resolve the OutputSink `headBytes` budget from session settings.
- * Exposed so streaming executors (bash/python/ssh/eval) can opt into
- * middle elision with the same per-user configuration.
+ * Resolve the OutputSink inline windows from session settings: the spill
+ * threshold and the head/tail windows kept once output exceeds it. Streaming
+ * executors (bash/python/ssh/eval) spread these into their sink so their
+ * inline result honors the same `tools.artifact*` settings as
+ * {@link spillLargeResultToArtifact}, which skips their self-spilled results.
  */
-export function resolveOutputSinkHeadBytes(s: Settings | undefined): number {
-	return getSpillConfig(s).headBytes;
+export function resolveOutputSinkWindows(
+	s: Settings | undefined,
+): Pick<OutputSinkOptions, "spillThreshold" | "headBytes" | "tailBytes" | "tailLines"> {
+	const { threshold, headBytes, tailBytes, tailLines } = getSpillConfig(s);
+	return { spillThreshold: threshold, headBytes, tailBytes, tailLines };
 }
 
 /**
@@ -570,12 +571,14 @@ export function resolveOutputSinkArtifactMaxBytes(s: Settings | undefined): numb
  * as a session artifact and replace the content with a head+tail (middle
  * elision) view plus an artifact reference. When `tools.artifactHeadBytes`
  * is 0, falls back to tail-only truncation. Skips when the tool already
- * saved its own artifact (e.g. bash/python via OutputSink).
+ * saved its own artifact (e.g. bash/python via OutputSink). A cut reports to
+ * `onCut` which lines of the full text it left whole.
  */
 async function spillLargeResultToArtifact(
 	result: AgentToolResult,
 	toolName: string,
 	context: AgentToolContext | undefined,
+	onCut?: (kept: boolean[]) => void,
 ): Promise<AgentToolResult> {
 	const sessionManager = context?.sessionManager;
 	if (!sessionManager) return result;
@@ -610,7 +613,9 @@ async function spillLargeResultToArtifact(
 		for (const part of textParts) totalBytes += Buffer.byteLength(part, "utf-8");
 		if (totalBytes <= threshold) return result;
 	}
-	const fullText = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	const joined = textParts.length === 1 ? textParts[0] : textParts.join("\n");
+	// This join can reconstruct a multiline secret split across content blocks.
+	const fullText = context?.toolSecrets?.sanitizeText(joined) ?? joined;
 
 	// Save the full output as an artifact so the elided bytes stay recoverable.
 	// In a persistent session this hits `Bun.write`, which can throw (disk full,
@@ -647,8 +652,8 @@ async function spillLargeResultToArtifact(
 				maxLines: tailLines,
 			});
 
-	// Replace text blocks with single truncated block, keep images
-	const newContent: (TextContent | ImageContent)[] = [];
+	// Replace text blocks with single truncated block, keep non-text media blocks
+	const newContent: UserContentBlock[] = [];
 	for (const block of result.content) {
 		if (block.type !== "text") {
 			newContent.push(block);
@@ -659,6 +664,19 @@ async function spillLargeResultToArtifact(
 	// Build truncation meta
 	const outputLines = truncated.outputLines ?? truncated.totalLines;
 	const outputBytes = truncated.outputBytes ?? truncated.totalBytes;
+	if (onCut) {
+		const headOnly = useMiddle && tailLines > 0 && tailBytes <= 0;
+		const maxHead = truncated.headLines ?? (headOnly ? outputLines : 0);
+		const maxTail = truncated.tailLines ?? (headOnly ? 0 : outputLines);
+		const own = fullText.split("\n");
+		const cut = truncated.content.split("\n");
+		// A byte window can shorten the line on either side of the gap.
+		let head = 0;
+		while (head < maxHead && own[head] === cut[head]) head++;
+		let tail = 0;
+		while (tail < maxTail && own.at(-1 - tail) === cut.at(-1 - tail)) tail++;
+		onCut(own.map((_, i) => i < head || i >= own.length - tail));
+	}
 	let truncationMeta: TruncationMeta;
 	if (truncated.truncatedBy === "middle") {
 		const elidedLines = truncated.elidedLines ?? Math.max(0, truncated.totalLines - outputLines);
@@ -757,7 +775,8 @@ export async function postProcessToolResult(
 	toolName: string,
 	context?: AgentToolContext,
 ): Promise<AgentToolResult> {
-	const processed = await spillLargeResultToArtifact(result, toolName, context);
+	const safe = context?.toolSecrets?.transformResult(result, toolName) ?? result;
+	const processed = await spillLargeResultToArtifact(safe, toolName, context);
 	const meta: OutputMeta | undefined = processed.details?.meta;
 	return meta ? { ...processed, content: appendOutputNotice(processed.content, meta) } : processed;
 }
@@ -774,14 +793,23 @@ async function wrappedExecute(
 
 	let own: AgentToolResult;
 	let result: AgentToolResult;
+	let raw: ResultWithRows;
+	let rows: ResultWithRows[typeof kPendingRows];
+	let kept: boolean[] | undefined;
 	try {
-		own = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		raw = await originalExecute.call(this, toolCallId, params, signal, onUpdate, context);
+		rows = raw[kPendingRows];
+		delete raw[kPendingRows];
+		own = context?.toolSecrets?.transformResult(raw, this.name) ?? raw;
 		// A program parses the result: elision markers and notices would corrupt its payload, so it
 		// gets the tool's own result with truncation left structured in `details.meta`.
-		if (context?.programmatic) return own;
+		if (context?.programmatic) {
+			if (rows) recordOutputRows(rows.store, rows.files);
+			return own;
+		}
 
 		// Spill large results to artifact, truncate to tail
-		result = await spillLargeResultToArtifact(own, this.name, context);
+		result = await spillLargeResultToArtifact(own, this.name, context, rows && (lines => (kept = lines)));
 
 		// Append notices from meta
 		const meta: OutputMeta | undefined = result.details?.meta;
@@ -798,14 +826,26 @@ async function wrappedExecute(
 	// The Spotlight experiment shapes what the agent's own calls return; calls a tool or script makes stay whole.
 	const shape = context?.spotlightShape;
 	if (shape && isAgentCall(this, toolCallId, context)) {
+		const plain = result;
 		result = await shape({
 			tool: this.name,
 			toolCallId,
-			args: params,
+			args: context.toolSecrets?.sanitizeArguments(params, this.name) ?? params,
 			own,
 			result,
 			signal,
 		});
+		if (rows && result.content !== plain.content) {
+			kept = linesKeptByShaping(
+				joinTextContent(own.content).split("\n"),
+				joinTextContent(result.content).split("\n"),
+			);
+		}
+	}
+	if (rows) {
+		// Redacting a multi-line secret moves the lines below it: none can then be placed.
+		if (kept && kept.length !== countNewlines(joinTextContent(raw.content)) + 1) kept = [];
+		recordOutputRows(rows.store, rows.files, kept);
 	}
 	return result;
 }
@@ -815,7 +855,11 @@ async function wrappedExecute(
  * dispatched under another tool's call (a tool command inside `bash`) or outside the loop (eval's tool bridge, an
  * advisor) are not.
  */
-function isAgentCall(tool: AgentTool, toolCallId: string, context: AgentToolContext): boolean {
+export function isAgentCall(
+	tool: Pick<AgentTool, "name" | "customWireName">,
+	toolCallId: string,
+	context: AgentToolContext,
+): boolean {
 	const calls = context.toolCall?.toolCalls;
 	if (!calls) return false;
 	for (const call of calls) {

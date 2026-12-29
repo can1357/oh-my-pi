@@ -5,14 +5,16 @@ import {
 	buildTerminalTitleWithState,
 	disposeTerminalTitleState,
 	initTerminalTitleState,
+	osc7Url,
 	popTerminalTitle,
 	setExtensionTerminalTitle,
 	setSessionTerminalTitle,
 	setTerminalSessionSource,
-	setTerminalTitle,
+	setTerminalTitlePrefix,
 	setTerminalTitleSpinnerInterval,
 	setTerminalTitleSpinnerStyle,
 	setTerminalTitleState,
+	setTerminalTitleStateShownByTerminal,
 	type TerminalTitleSpinnerStyle,
 	type TerminalTitleState,
 } from "@oh-my-pi/pi-coding-agent/utils/title-generator";
@@ -136,6 +138,8 @@ describe("disposeTerminalTitleState", () => {
 		initTerminalTitleState();
 		setTerminalTitleSpinnerStyle("braille");
 		setTerminalTitleSpinnerInterval(DEFAULT_SPINNER_INTERVAL_MS);
+		setTerminalTitlePrefix("");
+		setTerminalTitleStateShownByTerminal(false);
 		setSessionTerminalTitle("my-project");
 		setTerminalTitleState("idle");
 		reset();
@@ -174,22 +178,6 @@ describe("disposeTerminalTitleState", () => {
 			release();
 			expect(ticked(DEFAULT_SPINNER_INTERVAL_MS)).toHaveLength(1);
 		}
-	});
-
-	it("latches: a direct setTerminalTitle after dispose cannot write the shell's tab", () => {
-		// `setTerminalTitle` is exported and writes straight out, bypassing the composed state; a
-		// delayed caller after teardown would land in the tab `popTerminalTitle()` restored.
-		const writesFor = (title: string) => {
-			reset();
-			setTerminalTitle(title);
-			return titles();
-		};
-		expect(writesFor("live write").length).toBeGreaterThan(0);
-		disposeTerminalTitleState();
-		expect(writesFor("after teardown")).toEqual([]);
-		// The latch releases only on the explicit ownership path.
-		initTerminalTitleState();
-		expect(writesFor("owned again").length).toBeGreaterThan(0);
 	});
 
 	it.each([
@@ -265,6 +253,21 @@ describe("disposeTerminalTitleState", () => {
 		expect(titles()).toHaveLength(2);
 	});
 
+	it("leaves the run state to a terminal that shows it, and takes it back when the terminal stops", () => {
+		setTerminalTitleState("working");
+		setTerminalTitleStateShownByTerminal(true);
+		expect(titles().at(-1)).toBe("π: my-project");
+		// No spinner frames rewrite the tab's label, and a wait on the user adds no `!`.
+		expect(ticked(4000)).toEqual([]);
+		setTerminalTitleState("attention");
+		expect(titles()).toEqual([]);
+
+		setTerminalTitleStateShownByTerminal(false);
+		expect(titles()).toEqual(["π ! my-project"]);
+		setTerminalTitleState("working");
+		expect(ticked(400).length).toBeGreaterThan(0);
+	});
+
 	it("pins a static ':' working separator and schedules no timer at interval 0", () => {
 		setTerminalTitleSpinnerInterval(0);
 		reset();
@@ -275,6 +278,23 @@ describe("disposeTerminalTitleState", () => {
 		// Other states are unaffected by the static spinner.
 		setTerminalTitleState("idle");
 		expect(titles()).toEqual(["π > my-project"]);
+	});
+
+	it("puts the title prefix before the live title but not before an extension's title", () => {
+		setTerminalTitlePrefix(" 🔵 ");
+		expect(titles()).toEqual(["🔵 π > my-project"]);
+		reset();
+		setTerminalTitleState("working");
+		const ticks = ticked(DEFAULT_SPINNER_INTERVAL_MS * 2);
+		expect(ticks.length).toBeGreaterThan(0);
+		for (const title of ticks) expect(title).toMatch(/^🔵 π \S my-project$/);
+		reset();
+		setExtensionTerminalTitle("owned");
+		expect(titles()).toEqual(["owned"]);
+		reset();
+		setSessionTerminalTitle("next");
+		setTerminalTitlePrefix("");
+		expect(titles().at(-1)).toMatch(/^π \S next$/);
 	});
 
 	it("clears the title before popping the saved one on shutdown", () => {
@@ -353,6 +373,14 @@ describe("reporting the session to Tern", () => {
 			`file://${os.hostname()}/work/my%20project`,
 			`file://${os.hostname()}/work/other`,
 		]);
+	});
+
+	it("keeps a Windows share's server in the path, not the host", () => {
+		const host = os.hostname();
+		expect(osc7Url(String.raw`\\127.0.0.1\ovnfs\wt-example`, { windows: true })).toBe(
+			`file://${host}//127.0.0.1/ovnfs/wt-example`,
+		);
+		expect(osc7Url(String.raw`C:\Users\me\My Repo`, { windows: true })).toBe(`file://${host}/C:/Users/me/My%20Repo`);
 	});
 
 	it("reports nothing to other terminals", () => {

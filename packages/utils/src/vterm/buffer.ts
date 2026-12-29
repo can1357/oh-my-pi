@@ -44,11 +44,6 @@ export function defaultAttributes(): CellAttributes {
 /** Frozen default rendition shared by every unstyled cell. */
 export const DEFAULT_CELL_ATTRIBUTES: Readonly<CellAttributes> = Object.freeze(defaultAttributes());
 
-/** Creates an empty cell with the supplied rendition. */
-export function blankCell(attrs: CellAttributes = defaultAttributes()): CellData {
-	return { chars: "", width: 1, attrs: { ...attrs } };
-}
-
 const sharedBlankCells = new WeakMap<Readonly<CellAttributes>, CellData>();
 
 /**

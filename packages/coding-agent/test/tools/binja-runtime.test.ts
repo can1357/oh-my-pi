@@ -4,7 +4,7 @@ import * as path from "node:path";
 import { buildBinjaEnv, probeBinjaRuntime, resolveBinjaRuntime } from "@oh-my-pi/pi-coding-agent/binja/runtime";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { toolSession } from "../helpers/tcodingagen12";
+import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 const PYTHON_DIR = path.join("opt", "binaryninja", "python");
 
@@ -24,7 +24,7 @@ it("buildBinjaEnv disables plugins, prepends the API dir, copies BN_USER_DIRECTO
 
 // The shims are `#!/bin/sh` scripts standing in for a Python interpreter.
 describe.skipIf(process.platform === "win32")("Binary Ninja interpreter probe", () => {
-	const dir = TempDir.createSync("@binja-runtime-");
+	const dir = TempDir.createSync("binja-runtime-");
 	const install = dir.join("install");
 	const shims = {
 		ok: "exit 0",

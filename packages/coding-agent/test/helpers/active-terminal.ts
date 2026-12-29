@@ -44,7 +44,9 @@ export async function startActiveTerminal(): Promise<ActiveTerminalHarness> {
 
 	let term: ProcessDriverTest;
 	try {
-		term = await startProcessDriver();
+		// In-memory routing tests have no desktop. The driver's Darwin default
+		// would subscribe to real AppKit appearance changes during startup.
+		term = await startProcessDriver({ platform: "linux" });
 	} catch (err) {
 		restoreStdout();
 		throw err;

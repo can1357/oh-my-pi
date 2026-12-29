@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { withOAuthAccess } from "@oh-my-pi/pi-ai/auth-retry";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
@@ -76,6 +77,34 @@ describe("AuthStorage OAuth account selection", () => {
 		expect(restored.oauth.accounts(PROVIDER, "session-pin").find(account => account.active)?.credentialId).toBe(
 			target.credentialId,
 		);
+	});
+
+	test("reuses a pinned login with a null refresh token until expiry, then falls back on a dead grant", async () => {
+		const storage = fixture.auth;
+		await seed(storage, ["a", "b"]);
+		const [fallback, pinned] = storage.oauth.accounts(PROVIDER);
+		// A stored row can contain JSON null even though the typed login API requires a string.
+		using db = new Database(fixture.dbPath);
+		db.run("UPDATE auth_credentials SET data = json_set(data, '$.refresh', NULL) WHERE id = ?", [
+			pinned.credentialId,
+		]);
+		await storage.credentials.reload();
+		expect(storage.sessions.pin(PROVIDER, "session", pinned.credentialId)).toBe(true);
+
+		const refresh = vi.spyOn(oauthUtils, "refreshOAuthToken").mockRejectedValue(new Error("invalid_grant"));
+		expect(await storage.keys.getWithCredential(PROVIDER, "session")).toMatchObject({
+			apiKey: "access-b",
+			credentialId: pinned.credentialId,
+		});
+		expect(refresh).not.toHaveBeenCalled();
+
+		db.run("UPDATE auth_credentials SET data = json_set(data, '$.expires', 1) WHERE id = ?", [pinned.credentialId]);
+		await storage.credentials.reload();
+		expect(await storage.keys.getWithCredential(PROVIDER, "session")).toMatchObject({
+			apiKey: "access-a",
+			credentialId: fallback.credentialId,
+		});
+		expect(storage.oauth.accounts(PROVIDER).map(account => account.credentialId)).toEqual([fallback.credentialId]);
 	});
 
 	test("inherited session affinity keeps usage rotation on the selected account", async () => {

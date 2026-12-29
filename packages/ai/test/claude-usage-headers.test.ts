@@ -33,24 +33,8 @@ describe("claude usage request headers", () => {
 		const headers = new Headers(inits[urls.indexOf(CANONICAL_USAGE_URL)]?.headers);
 		expect(headers.get("authorization")).toBe("Bearer oat-test");
 		expect(headers.get("user-agent")).toBe(`claude-cli/${getClaudeCodeVersion()} (external, cli)`);
-		expect(
-			headers
-				.get("anthropic-beta")
-				?.split(",")
-				.map(token => token.trim()),
-		).toEqual(
-			expect.arrayContaining([
-				"claude-code-20250219",
-				"oauth-2025-04-20",
-				"interleaved-thinking-2025-05-14",
-				"redact-thinking-2026-02-12",
-				"context-management-2025-06-27",
-				"prompt-caching-scope-2026-01-05",
-				"advanced-tool-use-2025-11-20",
-				"effort-2025-11-24",
-				"extended-cache-ttl-2025-04-11",
-			]),
-		);
+		// Claude Code 2.1.336 sends the usage route the OAuth beta alone.
+		expect(headers.get("anthropic-beta")).toBe("oauth-2025-04-20");
 	});
 
 	it("does not invent reset timestamps when Claude omits them", async () => {

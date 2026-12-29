@@ -72,14 +72,15 @@ interface StreamLimits {
 }
 
 /**
- * Gemini Interactions turns may run up to Google's 3600 s deadline, and a
- * signature-only thought step can be the only event for minutes (Google's SSE
- * keep-alive comments are not events), so both watchdogs default to that
- * deadline. Env and caller overrides still win.
+ * Gemini Interactions: a signature-only thought step can be the only event for
+ * minutes, but a stream Google answered and then held open on keep-alive
+ * comments alone (which are not events) has gone on for Google's whole 3600 s
+ * deadline. Both watchdogs fail a stream silent for 5 minutes as a retryable
+ * stall. Env and caller overrides still win.
  */
 const GOOGLE_INTERACTIONS_STREAM_LIMITS: StreamLimits = {
-	defaultFirstEventTimeoutMs: 3_600_000,
-	defaultIdleTimeoutMs: 3_600_000,
+	defaultFirstEventTimeoutMs: 300_000,
+	defaultIdleTimeoutMs: 300_000,
 };
 
 const PROVIDER_HANDLED_STREAM_TIMEOUTS: StreamLimits = {
@@ -99,6 +100,12 @@ function forwardStream<TApi extends Api>(
 	limits?: StreamLimits,
 ): void {
 	(async () => {
+		// A caller-declared stall fails the request like an idle timeout: abort the
+		// provider locally and stop awaiting it (the iterator races `requestSignal`).
+		const stallSignal = options.stallSignal;
+		const onStall = () => abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_IDLE_TIMEOUT_ERROR));
+		if (stallSignal?.aborted) onStall();
+		else stallSignal?.addEventListener("abort", onStall, { once: true });
 		try {
 			const providerHandlesStreamTimeouts = limits?.providerHandlesStreamTimeouts === true;
 			// Per-model catalog compat can widen the fallback watchdog for hosts
@@ -136,7 +143,7 @@ function forwardStream<TApi extends Api>(
 				onIdle: () => abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_IDLE_TIMEOUT_ERROR)),
 				onFirstItemTimeout: () =>
 					abortTracker.abortLocally(new AIError.StreamTimeoutError(STREAM_FIRST_EVENT_TIMEOUT_ERROR)),
-				abortSignal: options.signal,
+				abortSignal: abortTracker.requestSignal,
 				// The synthetic `start` event is yielded immediately by every provider before
 				// the upstream model has emitted any tokens. Treating it as the first "real"
 				// item would flip the watchdog from `firstItemTimeoutMs` to the much shorter
@@ -156,9 +163,11 @@ function forwardStream<TApi extends Api>(
 			}
 		} catch (error) {
 			const stopReason = abortTracker.wasCallerAbort() ? "aborted" : "error";
-			const message = createProviderStreamError(model, error, stopReason);
+			const message = createProviderStreamError(model, error, stopReason, options.signal);
 			target.push({ type: "error", reason: stopReason, error: message });
 			target.end(message);
+		} finally {
+			stallSignal?.removeEventListener("abort", onStall);
 		}
 	})();
 }
@@ -167,7 +176,14 @@ function createProviderStreamError<TApi extends Api>(
 	model: Model<TApi>,
 	error: unknown,
 	stopReason: Extract<AssistantMessage["stopReason"], "aborted" | "error"> = "error",
+	callerSignal?: AbortSignal,
 ): AssistantMessage {
+	const abortReason = stopReason === "aborted" ? AIError.callerAbortReason(callerSignal) : undefined;
+	let errorId: number | undefined;
+	if (stopReason === "error") errorId = AIError.classify(error, model.api) || undefined;
+	else
+		errorId =
+			AIError.classify(callerSignal?.reason) || (abortReason ? undefined : AIError.create(AIError.Flag.Abort));
 	return {
 		role: "assistant",
 		content: [],
@@ -183,9 +199,13 @@ function createProviderStreamError<TApi extends Api>(
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason,
-		errorId: stopReason === "error" ? AIError.classify(error, model.api) || undefined : undefined,
+		errorId,
 		errorMessage:
-			stopReason === "aborted" ? "Request was aborted" : error instanceof Error ? error.message : String(error),
+			stopReason === "aborted"
+				? (abortReason ?? "Request was aborted")
+				: error instanceof Error
+					? error.message
+					: String(error),
 		timestamp: Date.now(),
 	};
 }

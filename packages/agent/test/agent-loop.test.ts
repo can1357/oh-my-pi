@@ -371,152 +371,66 @@ describe("agentLoop with AgentMessage", () => {
 		expect(messages.at(-1)?.role).toBe("assistant");
 	});
 
-	// DeepSeek dropping the DSML envelope openers: the healer cannot recover a
-	// call, so the turn ends as plain text with no tool call.
-	const strayDsml =
-		'bash\n<｜DSML｜parameter name="command" string="true">moon check --target native</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>';
-	// DSML leak recovery applies only to DSML-speaking (DeepSeek-class) models.
-	const deepseek = (responses: MockResponseSource, id = "deepseek-v4-flash") => createMockModel({ id, responses });
-
-	it("tells the model its tool call failed when a turn ends with leaked DSML markup", async () => {
-		let retryContext: Message[] = [];
-		const { messages, mock } = await runLoop({
-			mock: deepseek([
-				{ content: [`Checking the build.\n${strayDsml}`] },
-				context => {
-					retryContext = context.messages;
-					return { content: ["All done."] };
+	it.each<{ name: string; setup: () => LoopSetup; continuesTurn: boolean }>([
+		{
+			name: "a completed tool batch",
+			setup: () => ({ tools: [echoTool()], responses: [{ content: [call("echo", { value: "x" })] }, DONE] }),
+			continuesTurn: false,
+		},
+		{
+			name: "a pause_turn re-sample",
+			setup: () => ({ responses: [{ content: ["Scanning first."], stopDetails: { type: "pause_turn" } }, DONE] }),
+			continuesTurn: true,
+		},
+		{
+			name: "a pause_turn reply whose tool call ran",
+			setup: () => ({
+				tools: [echoTool()],
+				responses: [
+					{ content: [call("echo", { value: "x" })], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+					DONE,
+				],
+			}),
+			continuesTurn: true,
+		},
+		{
+			name: "the rest of a tool call cut at the output limit",
+			setup: () => ({
+				tools: [echoTool()],
+				responses: [{ content: [call("echo", { value: "x" })], stopReason: "length" }, DONE],
+			}),
+			continuesTurn: true,
+		},
+		{
+			name: "the forced call of a soft tool requirement",
+			setup: () => {
+				const executed: string[] = [];
+				const reminder = createUserMessage("resolve the pending preview");
+				return {
+					tools: [echoTool(executed)],
+					responses: [{ content: [call("other")] }, { content: [call("echo", { value: "x" })] }, DONE],
+					getToolChoice: () =>
+						executed.length === 0
+							? { soft: true as const, id: "preview-1", toolName: "echo", reminder: [reminder] }
+							: undefined,
+				};
+			},
+			continuesTurn: true,
+		},
+	])(
+		"tells the turn-end hook whether the next request continues the turn after $name",
+		async ({ setup, continuesTurn }) => {
+			const ends: Array<{ willContinue: boolean | undefined; continuesTurn: boolean | undefined }> = [];
+			await runLoop({
+				...setup(),
+				onTurnEnd: (_messages, _signal, context) => {
+					ends.push({ willContinue: context?.willContinue, continuesTurn: context?.continuesTurn });
 				},
-			]),
-			convertToLlm: messages => messages.filter(m => m.role !== "custom") as Message[],
-		});
+			});
 
-		expect(mock.calls).toHaveLength(2);
-		expect(messages.map(m => m.role)).toEqual(["user", "assistant", "developer", "assistant"]);
-		expect(retryContext.map(m => m.role)).toEqual(["user", "assistant", "developer"]);
-		// The broken call (tool-name line included) never reaches history.
-		expect((messages[1] as AssistantMessage).content).toEqual([{ type: "text", text: "Checking the build." }]);
-		expect(JSON.stringify(retryContext[1])).not.toContain("DSML");
-		const nudgeText = JSON.stringify(retryContext.at(-1));
-		expect(nudgeText).toContain("Tool call failed");
-		// The correction teaches the complete envelope the model must emit.
-		expect(nudgeText).toContain('<｜DSML｜invoke name=\\"TOOL_NAME\\">');
-	});
-
-	it("removes doubled-pipe residue from committed thinking and text before retrying", async () => {
-		const { messages } = await runLoop({
-			mock: deepseek([
-				{
-					content: [
-						{ type: "thinking", thinking: "Plan.</｜｜DSML｜｜parameter>" },
-						{ type: "thinking", thinking: "Signed.</｜｜DSML｜｜parameter>", thinkingSignature: "signed" },
-						"Checking the build.</｜｜DSML｜｜invoke>",
-					],
-				},
-				DONE,
-			]),
-		});
-
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			{ type: "thinking", thinking: "Plan.", duration: expect.any(Number) },
-			{ type: "text", text: "Checking the build." },
-		]);
-		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "developer", "assistant"]);
-	});
-
-	it("removes doubled-pipe wrapper residue alongside an executed tool call", async () => {
-		const executed: string[] = [];
-		const { messages } = await runLoop({
-			tools: [echoTool(executed)],
-			mock: deepseek([
-				{
-					content: [
-						{
-							type: "thinking",
-							thinking: "Ready.</｜｜DSML｜｜parameter>",
-							thinkingSignature: "reasoning_content",
-						},
-						call("echo", { value: "build passed" }),
-						"Reported.</｜｜DSML｜｜ calls>",
-					],
-				},
-				DONE,
-			]),
-		});
-
-		expect(executed).toEqual(["build passed"]);
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			expect.objectContaining({ type: "toolCall", name: "echo" }),
-			{ type: "text", text: "Reported." },
-		]);
-		expect(messages.some(message => message.role === "developer")).toBe(false);
-	});
-
-	it("cuts leaked DSML off structured tool-call arguments before they run", async () => {
-		const executed: string[] = [];
-		// Verbatim shape from a DeepSeek-on-OpenRouter session: the closer (with a
-		// stray space) and the next parameter's opener landed inside the JSON value.
-		const leaked = "rg -n 'metadata' src/dict.rs</｜DSML｜ parameter>|<parameter name=";
-		const quoted = "rg -n '</｜DSML｜parameter>' src";
-		const { messages } = await runLoop({
-			tools: [echoTool(executed)],
-			mock: deepseek([{ content: [call("echo", { value: leaked }), call("echo", { value: quoted })] }, DONE]),
-		});
-
-		// Deliberately quoted DSML (a grep pattern) is an argument, not a leak.
-		expect(executed).toEqual(["rg -n 'metadata' src/dict.rs", quoted]);
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			expect.objectContaining({ type: "toolCall", arguments: { value: "rg -n 'metadata' src/dict.rs" } }),
-			expect.objectContaining({ type: "toolCall", arguments: { value: quoted } }),
-		]);
-		expect(messages.some(message => message.role === "developer")).toBe(false);
-	});
-
-	it.each([
-		["prose that follows a removed DSML call", `Checking the build.\n${strayDsml}\nThe build passed.`],
-		[
-			"a leaked call whose closers never arrived, ending it at the next blank line",
-			'Checking the build.\nbash\n<｜DSML｜parameter name="command" string="true">moon check --target native\n\nThe build passed.',
-		],
-	])("keeps %s", async (_label, leak) => {
-		const { messages, mock } = await runLoop({ mock: deepseek([{ content: [leak] }, DONE]) });
-
-		expect((messages[1] as AssistantMessage).content).toEqual([
-			{ type: "text", text: "Checking the build.\n\nThe build passed." },
-		]);
-		expect(mock.calls).toHaveLength(2);
-	});
-
-	it("stops nudging after repeated DSML leaks", async () => {
-		function* leakForever(): Generator<MockResponse> {
-			while (true) yield { content: [strayDsml] };
-		}
-		const { messages, mock } = await runLoop({ mock: deepseek(leakForever()) });
-
-		// Initial sample + MAX_DSML_LEAK_NUDGES (2) corrections, then the loop yields.
-		expect(mock.calls).toHaveLength(3);
-		expect(messages.at(-1)?.role).toBe("assistant");
-		// Even the turn past the nudge cap is committed without the markup.
-		expect(JSON.stringify(messages)).not.toContain("moon check");
-	});
-
-	it.each([
-		[
-			"DSML quoted in a code fence",
-			"deepseek-v4-flash",
-			`The envelope looks like:\n\`\`\`text\n${strayDsml}\n\`\`\``,
-		],
-		[
-			"DSML in a non-DeepSeek model's prose",
-			"claude-sonnet-4-6",
-			'The literal token <｜DSML｜parameter name="x"> is part of the specification.',
-		],
-	])("leaves %s untouched", async (_label, id, prose) => {
-		const { messages, mock } = await runLoop({ mock: deepseek([{ content: [prose] }], id) });
-
-		expect(mock.calls).toHaveLength(1);
-		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: prose }]);
-	});
+			expect(ends[0]).toEqual({ willContinue: true, continuesTurn });
+		},
+	);
 
 	it("retries when harmony leakage reaches the committed assistant message (openai-codex)", async () => {
 		// Mitigation only engages for openai-codex.
@@ -1518,6 +1432,35 @@ describe("agentLoop with AgentMessage", () => {
 			expect(steer.delivered).toBe(true);
 		});
 
+		it("raises the cooperative signal for a peer IRC in wait mode so running work steps aside", async () => {
+			let running = false;
+			let steeringSignal: AbortSignal | undefined;
+			const irc = asideOnce("hasIrcInterrupts", () => running);
+			const work = tool({
+				name: "work",
+				async execute() {
+					running = true;
+					const stepped = await abortedWithin(steeringSignal, 60_000);
+					return { content: [{ type: "text", text: stepped ? "backgrounded" : "finished" }] };
+				},
+			});
+			const { events, mock } = await runLoop({
+				tools: [work],
+				responses: [{ content: [call("work", {}, "tool-1")] }, DONE],
+				interruptMode: "wait",
+				...irc,
+				getToolContext: toolCall => {
+					steeringSignal = toolCall?.steeringSignal;
+					return { toolCall } as AgentToolContext;
+				},
+			});
+
+			const end = eventsOf(events, "tool_execution_end").find(e => e.toolName === "work");
+			expect(end?.isError).toBe(false);
+			expect(toolResultText(end!.result)).toBe("backgrounded");
+			expect(mock.calls[1].context.messages.map(textOf)).toContain("interrupt");
+		});
+
 		it("keeps a completed error result instead of clobbering it into skipped when a steer aborts the signal (#4752)", async () => {
 			// The tool finishes after the steer aborted its signal with a genuine error result; that
 			// output must survive instead of the "Skipped" placeholder discarding the work.
@@ -1966,6 +1909,88 @@ describe("agentLoop with AgentMessage", () => {
 				}),
 			).rejects.toThrow("later aside failed");
 			expect(discarded?.message).toBe("later aside failed");
+		});
+
+		it("discards stop-boundary asides when the follow-up drain throws", async () => {
+			let committed = false;
+			let discarded: Error | undefined;
+			const aside = hookedAside("completion", {
+				commit: () => (committed = true),
+				discard: error => (discarded = error),
+			});
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async boundary => {
+						if (delivered || boundary !== "stop") return [];
+						delivered = true;
+						return [() => aside];
+					},
+					getFollowUpMessages: async () => {
+						throw new Error("follow-up preparation aborted");
+					},
+				}),
+			).rejects.toThrow("follow-up preparation aborted");
+			expect(delivered).toBe(true);
+			expect(committed).toBe(false);
+			expect(discarded).toBeInstanceOf(Error);
+		});
+
+		it("discards stop-boundary asides and rethrows the original value when the follow-up rejection cannot be stringified", async () => {
+			let committed = false;
+			let discarded: Error | undefined;
+			const aside = hookedAside("completion", {
+				commit: () => (committed = true),
+				discard: error => (discarded = error),
+			});
+			const thrown = {
+				toString(): string {
+					throw new Error("unstringifiable");
+				},
+			};
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async boundary => {
+						if (delivered || boundary !== "stop") return [];
+						delivered = true;
+						return [() => aside];
+					},
+					getFollowUpMessages: async () => {
+						throw thrown;
+					},
+				}),
+			).rejects.toBe(thrown);
+			expect(committed).toBe(false);
+			expect(discarded).toBeInstanceOf(Error);
+		});
+
+		it("discards resolved asides and rethrows the original value when an aside thunk throws an unstringifiable value", async () => {
+			let discarded: Error | undefined;
+			const aside = hookedAside("completion", { discard: error => (discarded = error) });
+			const thrown: object = Object.create(null);
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async () => {
+						if (delivered) return [];
+						delivered = true;
+						return [
+							() => aside,
+							() => {
+								throw thrown;
+							},
+						];
+					},
+				}),
+			).rejects.toBe(thrown);
+			expect(discarded).toBeInstanceOf(Error);
 		});
 
 		it("evaluates aside thunks at injection and skips ones that return null", async () => {
@@ -3012,6 +3037,74 @@ describe("agentLoop passive additionalContext", () => {
 		expect(eventsOf(events, "tool_execution_end")[0].isError).toBe(true);
 	});
 
+	it("expands tool args only for execute and sanitizes output before observers", async () => {
+		const token = "@@keyed@@";
+		const secret = "local-execution-value";
+		const redact = (text: string) => text.replaceAll(secret, token);
+		const observed: unknown[] = [];
+		const detached: AgentEvent[] = [];
+		let emitLateUpdate: (() => void) | undefined;
+		const { events, messages, mock } = await runLoop({
+			tools: [
+				echoTool([], {
+					async execute(_id, { value }, _signal, onUpdate, context) {
+						expect(value).toBe(secret);
+						onUpdate?.({ content: [{ type: "text", text: `partial ${value}` }], details: { value } });
+						emitLateUpdate = () =>
+							onUpdate?.({ content: [{ type: "text", text: `detached ${value}` }], details: { value } });
+						context?.addAdditionalContext?.(`tool context ${value}`);
+						return { content: [{ type: "text", text: `result ${value}` }], details: { value } };
+					},
+				}),
+			],
+			responses: [{ content: [call("echo", { value: `routed:${token}` }, "tool-1")] }, DONE],
+			getToolContext: contextSink,
+			convertToLlm: developerConverter,
+			transformToolCallArguments: args => ({ ...args, value: String(args.value).replace(/^routed:/, "") }),
+			onDetachedToolUpdate: event => {
+				detached.push(event);
+			},
+			prepareToolExecutionArguments: args => ({ ...args, value: String(args.value).replaceAll(token, secret) }),
+			transformToolResult: result => ({
+				...result,
+				content: result.content.map(block =>
+					block.type === "text" ? { ...block, text: redact(block.text) } : block,
+				),
+				details:
+					typeof result.details === "object" && result.details !== null && "value" in result.details
+						? { value: redact(String(result.details.value)) }
+						: result.details,
+			}),
+			sanitizeToolText: redact,
+			afterToolCall: async ({ args, result }) => {
+				observed.push({ args, result });
+				return { content: [{ type: "text", text: `hook ${secret}` }], additionalContext: `hook context ${secret}` };
+			},
+		});
+
+		expect(observed).toEqual([
+			{
+				args: { value: token },
+				result: expect.objectContaining({
+					details: { value: token },
+					content: [{ type: "text", text: `result ${token}` }],
+				}),
+			},
+		]);
+		expect(eventsOf(events, "tool_execution_start")[0].args).toEqual({ value: token });
+		const [update] = eventsOf(events, "tool_execution_update");
+		expect(update.args).toEqual({ value: token });
+		expect(update.partialResult.details).toEqual({ value: token });
+		expect(toolResultText(update.partialResult)).toBe(`partial ${token}`);
+		expect(toolResultText(toolResults(messages)[0])).toBe(`hook ${token}`);
+		expect(developerTexts(mock)).toEqual([`tool context ${token}\n\nhook context ${token}`]);
+		emitLateUpdate?.();
+		const [late] = eventsOf(detached, "tool_execution_update");
+		expect(late.args).toEqual({ value: token });
+		expect(toolResultText(late.partialResult)).toBe(`detached ${token}`);
+		expect(JSON.stringify({ events, messages, detached })).not.toContain(secret);
+	});
+
 	it("afterToolCall overrides content and isError on the emitted tool result", async () => {
 		const seen: Array<{ args: unknown; isError: boolean }> = [];
 		const { events, messages } = await runLoop({
@@ -3197,6 +3290,272 @@ describe("agentLoop passive additionalContext", () => {
 		expect(textOf(result)).toMatch(/split|chunk/i);
 	});
 
+	const cut = (id: string): MockResponse => ({
+		content: [call("write", { value: "cut" }, id)],
+		stopReason: "length",
+	});
+
+	it("ends the run on a length turn after three cut-call resamples in a row", async () => {
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [cut("cut-1"), cut("cut-2"), cut("cut-3"), cut("cut-4"), cut("cut-5"), DONE],
+		});
+
+		// The first cut and three resamples, each call paired with its `length` result; the run then
+		// ends on the fourth cut turn for the caller's length recovery.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(4);
+		expect(toolResults(messages).map(result => result.toolCallId)).toEqual(["cut-1", "cut-2", "cut-3", "cut-4"]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	it("does not restart the cut-call resample count on text in a cut reply", async () => {
+		const cutWithText = (id: string): MockResponse => ({
+			content: ["Writing the file now.", call("write", { value: "cut" }, id)],
+			stopReason: "length",
+		});
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cutWithText("cut-1"),
+				cutWithText("cut-2"),
+				cutWithText("cut-3"),
+				cutWithText("cut-4"),
+				cutWithText("cut-5"),
+				DONE,
+			],
+		});
+
+		// Text before a call the output limit cut is no progress: the run still ends on the fourth cut.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(4);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	it("restarts the cut-call resample count after a text reply and a follow-up", async () => {
+		const queuedFollowUps: AgentMessage[] = [createUserMessage("follow-up task")];
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				cut("cut-2"),
+				cut("cut-3"),
+				{ content: ["first task done"] },
+				cut("cut-4"),
+				cut("cut-5"),
+				cut("cut-6"),
+				cut("cut-7"),
+				DONE,
+			],
+			getFollowUpMessages: async () => queuedFollowUps.splice(0),
+		});
+
+		// The text reply ends the first run of cuts, so the follow-up task gets its own three
+		// resamples: three cuts, the text, then four cuts before the run ends.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(8);
+		expect(toolResults(messages).map(result => result.toolCallId)).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+			"cut-5",
+			"cut-6",
+			"cut-7",
+		]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+
+	it("restarts the cut-call resample count for new input after the cap ends a run of cuts", async () => {
+		const queuedFollowUps: AgentMessage[] = [createUserMessage("follow-up task")];
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				cut("cut-2"),
+				cut("cut-3"),
+				cut("cut-4"),
+				cut("cut-5"),
+				cut("cut-6"),
+				cut("cut-7"),
+				cut("cut-8"),
+				DONE,
+			],
+			getFollowUpMessages: async () => queuedFollowUps.splice(0),
+		});
+
+		// The cap ends the first task on its fourth cut; the follow-up task taken in the same run
+		// gets its own three resamples before the cap ends it too.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(8);
+		expect(toolResults(messages).map(result => result.toolCallId)).toEqual([
+			"cut-1",
+			"cut-2",
+			"cut-3",
+			"cut-4",
+			"cut-5",
+			"cut-6",
+			"cut-7",
+			"cut-8",
+		]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-8" });
+	});
+
+	it("does not restart the cut-call resample count on a pause with no visible text", async () => {
+		const silentPause: MockResponse = { content: [], stopReason: "stop", stopDetails: { type: "pause_turn" } };
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				silentPause,
+				cut("cut-2"),
+				silentPause,
+				cut("cut-3"),
+				silentPause,
+				cut("cut-4"),
+				silentPause,
+				cut("cut-5"),
+				silentPause,
+				cut("cut-6"),
+				DONE,
+			],
+		});
+
+		// A silent pause is no progress, so the cuts around it still count in a row: the run ends
+		// on the fourth cut, after three pauses.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(7);
+		expect(toolResults(messages).map(result => result.toolCallId)).toEqual(["cut-1", "cut-2", "cut-3", "cut-4"]);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	it("restarts the cut-call resample count on a pause with visible text", async () => {
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				cut("cut-2"),
+				cut("cut-3"),
+				{ content: ["Still reading the files."], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+				cut("cut-4"),
+				cut("cut-5"),
+				cut("cut-6"),
+				cut("cut-7"),
+				DONE,
+			],
+		});
+
+		// Visible text is progress the person sees, so the cuts after it get their own three
+		// resamples: three cuts, the pause, then four cuts.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+
+	it("restarts the cut-call resample count after a tool call runs", async () => {
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				cut("cut-2"),
+				cut("cut-3"),
+				{ content: [call("write", { value: "real" }, "real-1")] },
+				cut("cut-4"),
+				cut("cut-5"),
+				cut("cut-6"),
+				cut("cut-7"),
+				DONE,
+			],
+		});
+
+		// The call that runs is progress, so the cuts after it get their own three resamples.
+		expect(executed).toEqual(["real"]);
+		expect(mock.calls).toHaveLength(8);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+
+	it("does not restart the cut-call resample count on a call the hook blocks", async () => {
+		const blocked = (id: string): MockResponse => ({ content: [call("write", { value: "real" }, id)] });
+		const executed: string[] = [];
+		const { mock, messages } = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [
+				cut("cut-1"),
+				blocked("blocked-1"),
+				cut("cut-2"),
+				blocked("blocked-2"),
+				cut("cut-3"),
+				blocked("blocked-3"),
+				cut("cut-4"),
+				blocked("blocked-4"),
+				cut("cut-5"),
+				blocked("blocked-5"),
+				cut("cut-6"),
+				DONE,
+			],
+			beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+		});
+
+		// A blocked call never runs, so it is no progress: the run ends on the fourth cut.
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(7);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	const blockedCall = (id: string, text?: string): MockResponse => ({
+		content: [...(text ? [text] : []), call("write", { value: "real" }, id)],
+	});
+	/** Runs `responses`, then a final answer, with every tool call blocked by `beforeToolCall`. */
+	const runBlocked = async (responses: MockResponse[]) => {
+		const executed: string[] = [];
+		const run = await runLoop({
+			tools: [echoTool(executed, { name: "write" })],
+			responses: [...responses, DONE],
+			beforeToolCall: async () => ({ block: true, reason: "policy: blocked" }),
+		});
+		expect(executed).toEqual([]);
+		return run;
+	};
+	const pairs = (count: number, pair: (n: number) => MockResponse[]): MockResponse[] =>
+		Array.from({ length: count }, (_, i) => pair(i + 1)).flat();
+
+	it("ends cuts that alternate with visible text and a blocked call", async () => {
+		const { mock, messages } = await runBlocked(
+			pairs(12, n => [cut(`cut-${n}`), blockedCall(`blocked-${n}`, "Writing it now.")]),
+		);
+
+		// Text beside a call that never starts is no progress: the run ends on the fourth cut.
+		expect(mock.calls).toHaveLength(7);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-4" });
+	});
+
+	it("restarts the cut-call resample count on a pause with only an image", async () => {
+		const scriptedCut = (n: number) =>
+			createAssistantMessage([call("write", { value: "cut" }, `cut-${n}`)], "length");
+		const imagePause: AssistantMessage = {
+			...createAssistantMessage([{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" }]),
+			stopDetails: { type: "pause_turn" },
+		};
+		const replies = [scriptedCut(1), scriptedCut(2), scriptedCut(3), imagePause];
+		replies.push(scriptedCut(4), scriptedCut(5), scriptedCut(6), scriptedCut(7));
+		const streamFn = scriptedStream(...replies.map(completed));
+		const executed: string[] = [];
+		const { messages } = await runLoop({ tools: [echoTool(executed, { name: "write" })], streamFn });
+
+		// An image is visible output, so the cuts after it get their own three resamples: three cuts,
+		// the pause, then four cuts.
+		expect(executed).toEqual([]);
+		expect(streamFn.calls).toBe(8);
+		expect(messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "cut-7" });
+	});
+
 	it("fills whitespace-only error tool results so Anthropic does not 400", async () => {
 		const { events } = await runLoop({
 			tools: [
@@ -3256,8 +3615,8 @@ describe("agentLoop passive additionalContext", () => {
 			expect(queuedFollowUps).toHaveLength(1);
 		});
 
-		/** Provider that only observes the abort signal the loop hands it; `reply` optionally answers later. */
-		function signalProbe(reply?: Promise<unknown>) {
+		/** Provider that only observes the abort signal the loop hands it; `reply` starts with the request and answers it. */
+		function signalProbe(reply?: () => Promise<unknown>) {
 			const probe = {
 				reason: undefined as unknown,
 				aborted: false,
@@ -3267,7 +3626,7 @@ describe("agentLoop passive additionalContext", () => {
 						probe.reason = options.signal?.reason;
 					});
 					const stream = new AssistantMessageEventStream();
-					void reply?.then(() =>
+					void reply?.().then(() =>
 						stream.push({
 							type: "done",
 							reason: "stop",
@@ -3295,9 +3654,9 @@ describe("agentLoop passive additionalContext", () => {
 		});
 
 		it("does not abort the turn when the deadline lies beyond the 32-bit timer range", async () => {
-			// `--max-time 600h`: a single setTimeout this long overflows and fires in ~1 ms. The real
-			// delay gives an overflowed platform timer the chance to fire first.
-			const probe = signalProbe(Bun.sleep(50));
+			// `--max-time 600h`: a single setTimeout this long overflows and fires in ~1 ms. The reply's
+			// timer is armed after the deadline's and is due later, so an overflowed one always fires first.
+			const probe = signalProbe(() => Bun.sleep(50));
 			const messages = await startLoop({
 				deadline: Date.now() + 600 * 60 * 60 * 1000,
 				streamFn: probe.streamFn,
@@ -3594,6 +3953,40 @@ describe("speculative tool execution", () => {
 			expect(calls).toEqual(expected);
 		},
 	);
+
+	it("does not pass private execution arguments to speculative reconciliation", async () => {
+		const seen: string[] = [];
+		const streamed = tool({
+			name: "streamed",
+			parameters: valueArgs,
+			speculation: {
+				stream: {
+					open: () => ({
+						...noopSession,
+						matchesFinalArgs(args) {
+							seen.push(`reconcile:${String(args.value)}`);
+							return true;
+						},
+					}),
+				},
+			},
+			async execute(_id, args) {
+				seen.push(`execute:${args.value}`);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+		await runLoop({
+			tools: [streamed],
+			streamFn: scriptedStream(streamedCall("stream-1", "keyed")),
+			speculativeToolExecution: { enabled: true },
+			prepareToolExecutionArguments: args => {
+				seen.push(`prepare:${String(args.value)}`);
+				return { ...args, value: "private" };
+			},
+		});
+
+		expect(seen).toEqual(["reconcile:keyed", "prepare:keyed", "execute:private"]);
+	});
 
 	it("reconciles streamed calls when the provider iterator ends without a final event", async () => {
 		const discarded: string[] = [];

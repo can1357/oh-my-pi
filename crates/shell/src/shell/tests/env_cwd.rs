@@ -20,7 +20,14 @@ fn session_with(vars: HashMap<String, String>, cwd: &std::path::Path) -> ShellSe
 		output_decoding: None,
 	})
 	.expect("start session");
-	ShellSessionCore { session, slot, filesystem: Fs::native(), cwd, errexit: false }
+	ShellSessionCore {
+		session,
+		slot,
+		filesystem: Fs::native(),
+		cwd,
+		errexit: false,
+		jobs: Vec::new(),
+	}
 }
 
 /// The shell starts in, and a run's requested working directory moves it
@@ -431,4 +438,32 @@ async fn run_cwd_moves_the_shell_and_rejects_missing_directories() {
 		.await
 		.expect_err("a missing cwd fails the run");
 	assert!(err.to_string().contains("Failed to set cwd"), "{err}");
+}
+
+/// Paths resolve as Git for Windows' bash resolves them (#18937): a lookup of
+/// `name` finds `name.exe` (JDK launchers check `[ -x "$JAVA_HOME/bin/java" ]`
+/// with only `java.exe` present), while a write names the exact file; and
+/// Git's `/usr/bin` is reachable, so `/usr/bin/env` runs.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn lookups_find_exe_files_and_git_root_paths() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	std::fs::copy(r"C:\Windows\System32\whoami.exe", dir.path().join("tool.exe")).expect("tool.exe");
+	let d = dir.path().to_string_lossy().replace('\\', "/");
+	let (result, output) = execute_captured(format!(
+		"test -x '{d}/tool' && echo exec; [ -f '{d}/tool' ] && echo file; '{d}/tool' >/dev/null && \
+		 echo ran; echo w > '{d}/tool'; ls '{d}'"
+	))
+	.await;
+	assert_eq!(result.exit_code, Some(0), "{output}");
+	let lines: Vec<&str> = output.lines().map(str::trim_end).collect();
+	assert_eq!(lines, ["exec", "file", "ran", "tool", "tool.exe"], "{output}");
+
+	if omp_vfs::msys::git_roots().is_empty() {
+		return;
+	}
+	let (result, output) =
+		execute_captured("[ -x /usr/bin/env ] && /usr/bin/env echo via-env".into()).await;
+	assert_eq!(result.exit_code, Some(0), "{output}");
+	assert_eq!(output.trim_end(), "via-env");
 }

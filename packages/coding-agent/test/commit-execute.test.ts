@@ -11,7 +11,7 @@ afterEach(() => vi.restoreAllMocks());
 
 describe("abortOnGitFailure (issue #7834)", () => {
 	it("surfaces a refusing hook's message and aborts with a sentinel instead of the raw error", async () => {
-		await using temp = await TempDir.create("@omp-commit-hook-");
+		await using temp = await TempDir.create("omp-commit-hook-");
 		const dir = temp.path();
 		await initGitWithCommit(dir);
 		// Native discovery reads user config too; explicitly enable this fixture's hooks.
@@ -52,7 +52,7 @@ describe("abortOnGitFailure (issue #7834)", () => {
 
 describe("pushOrAbort (issue #7834)", () => {
 	it("pushes existing commits when the working tree is clean", async () => {
-		await using temp = await TempDir.create("@omp-push-clean-");
+		await using temp = await TempDir.create("omp-push-clean-");
 		const root = temp.path();
 		const bare = path.join(root, "remote.git");
 		await runGit(root, "init", "-q", "--bare", bare);
@@ -77,7 +77,7 @@ describe("pushOrAbort (issue #7834)", () => {
 	});
 
 	it("aborts with a sentinel when the branch has no upstream", async () => {
-		await using temp = await TempDir.create("@omp-push-noupstream-");
+		await using temp = await TempDir.create("omp-push-noupstream-");
 		const dir = temp.path();
 		await initGitWithCommit(dir);
 

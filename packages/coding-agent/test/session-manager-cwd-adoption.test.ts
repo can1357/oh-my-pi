@@ -9,7 +9,7 @@ const ENV_KEYS = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
 const originalEnv = ENV_KEYS.map(key => [key, process.env[key]] as const);
 
 function makeTempDir(): string {
-	const dir = TempDir.createSync("@pi-cwd-adoption-");
+	const dir = TempDir.createSync("pi-cwd-adoption-");
 	tempDirs.push(dir);
 	return dir.path();
 }

@@ -8,12 +8,18 @@ import {
 	IndexedSessionStorage,
 	type SessionStorageBackend,
 } from "@oh-my-pi/pi-coding-agent/session/indexed-session-storage";
+import { RedisSessionStorage } from "@oh-my-pi/pi-coding-agent/session/redis-session-storage";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, type SessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { SqlSessionStorage, type SqlSessionStorageClient } from "@oh-my-pi/pi-coding-agent/session/sql-session-storage";
 import { isEnoent } from "@oh-my-pi/pi-utils";
+import { SQL } from "bun";
+import { createFakeRedis } from "../helpers/session-dirs-2";
 
 const sessionId = "purge-order-session";
 const marker = "delete-me-marker";
 let tempDir: string;
+const sqlClients: SQL[] = [];
 
 function column(dbPath: string, sql: string): unknown[] {
 	const db = new Database(dbPath);
@@ -81,9 +87,30 @@ function failOnceRemoveBackend(sessionPath: string, initial: string): SessionSto
 	};
 }
 
+/** Real SQLite-backed store whose DELETE rejects when `failDeletePath.current` matches the bound path. */
+async function createFailingSqlStorage(failDeletePath: { current: string | undefined }) {
+	const raw = new SQL("sqlite::memory:");
+	sqlClients.push(raw);
+	const client: SqlSessionStorageClient = {
+		options: raw.options,
+		unsafe(query, values) {
+			const target = failDeletePath.current;
+			if (target !== undefined && query.startsWith("DELETE") && values?.[0] === target) {
+				return Promise.reject(new Error(`sql delete failed for ${target}`));
+			}
+			return raw.unsafe(query, values);
+		},
+		transaction(callback) {
+			return raw.transaction(tx => callback(tx));
+		},
+	};
+	return { raw, storage: await SqlSessionStorage.create({ client }) };
+}
+
 describe("deleteSessionWithArtifacts purge order", () => {
 	afterEach(async () => {
 		vi.restoreAllMocks();
+		await Promise.all(sqlClients.splice(0).map(client => client.end()));
 		if (tempDir) await fsp.rm(tempDir, { recursive: true, force: true });
 	});
 
@@ -132,5 +159,92 @@ describe("deleteSessionWithArtifacts purge order", () => {
 		expect(fs.existsSync(artifactsDir)).toBe(true);
 		// The id cannot be read from a missing transcript, so history stays.
 		expect(stores()).toEqual({ history: [marker, "other prompt"], stats: [keepPath] });
+	});
+
+	it("purges history and stats when SQL removal deletes the transcript and then fails on an artifact", async () => {
+		const { sessionPath, keepPath, dbs, content, stores } = await setup();
+		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");
+		const failDeletePath: { current: string | undefined } = { current: undefined };
+		const { raw, storage } = await createFailingSqlStorage(failDeletePath);
+		await storage.writeText(sessionPath, content);
+		await storage.writeText(artifactPath, "artifact");
+
+		failDeletePath.current = artifactPath;
+		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("sql delete failed");
+		expect(await raw.unsafe("SELECT path FROM omp_session_files ORDER BY path")).toEqual([{ path: artifactPath }]);
+		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
+
+		// Clearing the fault lets a retry finish removing the remaining artifact; rows stay purged.
+		failDeletePath.current = undefined;
+		await storage.deleteSessionWithArtifacts(sessionPath, dbs);
+		expect(await raw.unsafe("SELECT path FROM omp_session_files ORDER BY path")).toEqual([]);
+		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
+	});
+
+	it("keeps history, stats and a live session when SQL removal fails before deleting the transcript row", async () => {
+		const { sessionPath, keepPath, dbs, content, stores } = await setup();
+		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");
+		const failDeletePath: { current: string | undefined } = { current: undefined };
+		const { storage } = await createFailingSqlStorage(failDeletePath);
+		await storage.writeText(sessionPath, content);
+		await storage.writeText(artifactPath, "artifact");
+
+		failDeletePath.current = sessionPath;
+		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("sql delete failed");
+		expect(stores()).toEqual({ history: [marker, "other prompt"], stats: [sessionPath, keepPath] });
+
+		const reopened = await SessionManager.open(sessionPath, tempDir, storage, {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		try {
+			expect(reopened.getSessionId()).toBe(sessionId);
+			expect(await storage.readText(sessionPath)).toContain(marker);
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("purges history and stats when Redis removal deletes file keys and then fails on metadata", async () => {
+		const { sessionPath, keepPath, dbs, content, stores } = await setup();
+		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");
+		const redis = createFakeRedis();
+		const storage = await RedisSessionStorage.create({ client: redis });
+		await storage.writeText(sessionPath, content);
+		await storage.writeText(artifactPath, "artifact");
+
+		redis.failNext("hdel", new Error("redis hdel failed"));
+		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("redis hdel failed");
+		expect(redis.strings.size).toBe(0);
+		expect([...redis.hashes.values()].some(hash => hash.has(sessionPath))).toBe(true);
+		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
+
+		await storage.deleteSessionWithArtifacts(sessionPath, dbs);
+		expect([...redis.hashes.values()].every(hash => hash.size === 0)).toBe(true);
+		expect(stores()).toEqual({ history: ["other prompt"], stats: [keepPath] });
+	});
+
+	it("keeps history, stats and a live session when Redis removal fails before deleting file keys", async () => {
+		const { sessionPath, keepPath, dbs, content, stores } = await setup();
+		const artifactPath = path.join(sessionPath.slice(0, -".jsonl".length), "artifact.txt");
+		const redis = createFakeRedis();
+		const storage = await RedisSessionStorage.create({ client: redis });
+		await storage.writeText(sessionPath, content);
+		await storage.writeText(artifactPath, "artifact");
+
+		redis.failNext("del", new Error("redis del failed"));
+		await expect(storage.deleteSessionWithArtifacts(sessionPath, dbs)).rejects.toThrow("redis del failed");
+		expect(stores()).toEqual({ history: [marker, "other prompt"], stats: [sessionPath, keepPath] });
+
+		const reopened = await SessionManager.open(sessionPath, tempDir, storage, {
+			suppressBreadcrumb: true,
+			throwIfMissing: true,
+		});
+		try {
+			expect(reopened.getSessionId()).toBe(sessionId);
+			expect(await storage.readText(sessionPath)).toContain(marker);
+		} finally {
+			await reopened.close();
+		}
 	});
 });

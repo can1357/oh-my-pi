@@ -58,15 +58,6 @@ function getErrorMessage(value: unknown): string | null {
 	return null;
 }
 
-/** Find Tavily API key through AuthStorage's unified refresh pipeline. */
-export async function findApiKey(
-	authStorage: AuthStorage,
-	sessionId: string | undefined,
-	signal: AbortSignal | undefined,
-): Promise<string | null> {
-	return (await authStorage.keys.get("tavily", sessionId, { signal })) ?? null;
-}
-
 /** Exported for testing. Builds the Tavily request body from unified params. */
 export function buildRequestBody(params: TavilySearchParams): Record<string, unknown> {
 	const numResults = clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);

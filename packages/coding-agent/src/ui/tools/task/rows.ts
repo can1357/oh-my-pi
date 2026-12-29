@@ -9,11 +9,9 @@
  * sends them as spans (identity colours are terminal-only). Widths are
  * cells; `Infinity` leaves rows whole.
  */
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
-import { formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
+import { flattenLine, formatDuration, formatNumber, pluralize, sanitizeText } from "@oh-my-pi/pi-utils";
 import { toolIntentLabel, type TspSpan, type TspText } from "@oh-my-pi/pi-wire";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
-import { stripGeneratedOutputNotice, stripTrailingNotice } from "../../../tools/output-meta-format";
 import type {
 	AgentProgress,
 	FindingDetails,
@@ -31,6 +29,7 @@ import {
 	shortenToolArgumentPaths,
 } from "../../../utils/render-utils";
 import { feedModel, feedModelBadge } from "../agent-common";
+import { formatArgValue } from "../args";
 import {
 	COLLAPSED_AGENT_LIMIT,
 	MAX_NESTED_DEPTH,
@@ -41,6 +40,7 @@ import {
 	resultOutcome,
 	type ReviewVerdict,
 	reviewVerdict,
+	standingYields,
 	type RunTally,
 	taskFirstLine,
 	yieldLabels,
@@ -115,22 +115,6 @@ export function truncLine(line: Line, width: number, ellipsis = "…"): Line {
 	}
 	if (ellipsis) out.push(seg(ellipsis));
 	return out;
-}
-
-/** Spans of rows joined by newlines; agent colours dropped, equal styles merged. */
-export function linesToSpans(lines: readonly Line[]): TspSpan[] {
-	const spans: { t: string; s?: string }[] = [];
-	const push = (t: string, s: string | undefined): void => {
-		if (!t) return;
-		const last = spans.at(-1);
-		if (last && last.s === s) last.t += t;
-		else spans.push(s ? { s, t } : { t });
-	};
-	lines.forEach((line, index) => {
-		if (index > 0) push("\n", undefined);
-		for (const part of line) push(part.t, part.s);
-	});
-	return spans;
 }
 
 /** A text's lines as rows (a subprocess view's output). */
@@ -370,13 +354,7 @@ function jsonTreeLines(cx: RowContext, value: unknown): { lines: Line[]; truncat
 
 /** A scalar for a one-line summary. */
 function inlineScalar(value: unknown, max: number): string {
-	if (value === null) return "null";
-	if (value === undefined) return "undefined";
-	if (typeof value === "string")
-		return `"${truncate(sanitizeText(value).replace(/\n/g, "\\n").replace(/\t/g, "\\t"), max)}"`;
-	if (Array.isArray(value)) return `[${value.length} items]`;
-	if (typeof value === "object") return `{${Object.keys(value).length} keys}`;
-	return String(value);
+	return formatArgValue(typeof value === "string" ? sanitizeText(value) : value, max);
 }
 
 /** `Output: a=1, b=[2 items]`: a JSON output on one row. */
@@ -550,7 +528,7 @@ function findingRows(cx: RowContext, findings: readonly FindingDetails[], cp: Li
 
 /** `yield[label]: preview` rows of a structured agent's typed yields (the last three while collapsed). */
 function typedYieldRows(cx: RowContext, value: unknown, cp: Line): Line[] {
-	const typed = yieldRecords(value)
+	const typed = standingYields(yieldRecords(value))
 		.map(item => ({ item, labels: yieldLabels(item.type) }))
 		.filter(entry => entry.labels.length > 0);
 	const shown = cx.expanded ? typed.length : 3;
@@ -758,17 +736,9 @@ export function toolCallDetail(
 	return intent ? shortenEmbeddedPaths(toolIntentLabel(intent)) : shortenToolArgumentPaths(args ?? "", argsKey);
 }
 
-/** The agent's recent output, newest last, without runner notices. */
+/** The agent's recent output, oldest first; notice-like assistant lines are kept. */
 function recentOutputText(recent: readonly string[]): string {
-	let text = sanitizeText([...recent].reverse().join("\n")).trimEnd();
-	for (;;) {
-		const next = stripTrailingNotice(
-			stripGeneratedOutputNotice(text),
-			line => /^\[took \d+(?:\.\d+)?s\]$/u.test(line) || /^\[exit code -?\d+\]$/u.test(line),
-		);
-		if (next === text) return text;
-		text = next;
-	}
+	return sanitizeText([...recent].reverse().join("\n")).trimEnd();
 }
 
 /** A live (or finished, not yet settled) agent: its status row, stage, current tool, retry and extracted data. */
@@ -787,7 +757,7 @@ export function progressRows(
 	const frozen = live && cx.frozen;
 	const description = progress.description ? replaceTabs(sanitizeText(progress.description)).trim() : undefined;
 	let statusBadge: Seg[] = [];
-	if (progress.retryState && running) statusBadge = [seg(" "), seg(bracket(cx, "retrying"), "warning")];
+	if (progress.retryState && running && !frozen) statusBadge = [seg(" "), seg(bracket(cx, "retrying"), "warning")];
 	else if (progress.retryFailure && (status === "failed" || status === "aborted"))
 		statusBadge = [seg(" "), seg(bracket(cx, "rate-limited"), "error")];
 	else if (status === "failed" || status === "aborted") statusBadge = [seg(" "), seg(bracket(cx, status), "error")];
@@ -826,6 +796,7 @@ export function progressRows(
 	lines.push(...routeLine(progress.resolvedModelRoute, cp, maxWidth));
 	lines.push(...taskSection(progress.assignment ?? progress.task, cp, cx.expanded));
 	const hook = seg(cx.glyph("tree.hook"));
+	// A frozen card keeps its agent's last activity; only the ticking elapsed clock stops.
 	if (running) {
 		if (progress.stage)
 			lines.push(truncLine([...cp, seg(replaceTabs(sanitizeText(progress.stage)), "muted")], maxWidth, ""));
@@ -837,7 +808,7 @@ export function progressRows(
 				progress.currentToolArgsKey,
 			);
 			if (detail) line.push(seg(": "), seg(previewLine(sanitizeText(detail), 40), "dim"));
-			if (progress.currentToolStartMs) {
+			if (progress.currentToolStartMs && !frozen) {
 				const elapsed = cx.nowMs - progress.currentToolStartMs;
 				if (elapsed > 5000) line.push(seg(cx.glyph("sep.dot")), seg(formatDuration(elapsed), "warning"));
 			}
@@ -850,7 +821,7 @@ export function progressRows(
 			lines.push(line);
 		}
 	}
-	if (progress.retryState && running) {
+	if (progress.retryState && running && !frozen) {
 		const retry = progress.retryState;
 		const remaining = Math.max(0, retry.startedAtMs + retry.delayMs - cx.nowMs);
 		const wait = remaining > 0 ? `in ${formatDuration(remaining)}` : "now";

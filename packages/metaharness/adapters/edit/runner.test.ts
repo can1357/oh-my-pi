@@ -150,8 +150,8 @@ describe("buildBenchmarkResult", () => {
 
 describe("writeConversationDump", () => {
 	it("writes benchmark conversations as session dumps and copies artifacts", async () => {
-		const sourceRoot = await TempDir.create("@typescript-edit-benchmark-source-");
-		const dumpRoot = await TempDir.create("@typescript-edit-benchmark-dump-");
+		const sourceRoot = await TempDir.create("typescript-edit-benchmark-source-");
+		const dumpRoot = await TempDir.create("typescript-edit-benchmark-dump-");
 		tempDirs.push(sourceRoot, dumpRoot);
 		const workDir = sourceRoot.join("worktree");
 		const sessionDir = sourceRoot.join("sessions");

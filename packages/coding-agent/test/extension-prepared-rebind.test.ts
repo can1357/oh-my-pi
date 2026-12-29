@@ -37,7 +37,7 @@ function warpEventSessionIds(writes: readonly unknown[][]): unknown[] {
 
 describe("prepared extension rebinding", () => {
 	it("binds a fresh session extension without evaluating the module again", async () => {
-		await using dir = await TempDir.create("@omp-prepared-extension-");
+		await using dir = await TempDir.create("omp-prepared-extension-");
 		const directory = dir.path();
 		const parentDirectory = path.join(directory, "parent");
 		const childDirectory = path.join(directory, "child");
@@ -68,8 +68,11 @@ describe("prepared extension rebinding", () => {
 			const bindings = Reflect.get(globalThis, bindingsKey) as ExtensionAPI[];
 			expect(bindings).toHaveLength(2);
 			expect(bindings[0]).not.toBe(bindings[1]);
-			expect(bindings[0]?.events).toBe(parentEventBus);
-			expect(bindings[1]?.events).toBe(childEventBus);
+			const received: unknown[] = [];
+			bindings[0]!.events.on("probe", data => void received.push(data));
+			parentEventBus.emit("probe", "parent");
+			childEventBus.emit("probe", "child");
+			expect(received).toEqual(["parent"]);
 			// Print cwd via Bun, not `pwd`: on Windows Git-for-Windows' pwd.exe reports MSYS paths (`/tmp/...`).
 			const printCwd = ["-e", "process.stdout.write(process.cwd())"];
 			const [parentPwd, childPwd] = await Promise.all([
@@ -85,7 +88,7 @@ describe("prepared extension rebinding", () => {
 	});
 
 	it("rebinds SDK inline factories in in-process children but keeps the Warp bridge on the top-level session", async () => {
-		await using dir = await TempDir.create("@omp-prepared-inline-");
+		await using dir = await TempDir.create("omp-prepared-inline-");
 		const directory = dir.path();
 		const authStorage = await AuthStorage.create(":memory:");
 		authStorages.push(authStorage);
@@ -138,8 +141,11 @@ describe("prepared extension rebinding", () => {
 
 				// The SDK factory ran again, against the child's own ExtensionAPI.
 				expect(bindings).toHaveLength(2);
-				expect(bindings[0]?.events).toBe(parentEventBus);
-				expect(bindings[1]?.events).toBe(childEventBus);
+				const received: unknown[] = [];
+				bindings[1]!.events.on("probe", data => void received.push(data));
+				parentEventBus.emit("probe", "parent");
+				childEventBus.emit("probe", "child");
+				expect(received).toEqual(["child"]);
 				// Only the top-level session announced itself to Warp; the child never did.
 				expect(warpEventSessionIds(write.mock.calls)).toEqual([parent.sessionManager.getSessionId()]);
 			} finally {

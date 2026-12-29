@@ -84,6 +84,7 @@ export class RemoteAgentRegistry
 		reserveLaunch: "callSync",
 		releaseLaunch: "callSync",
 		setHistory: "callSync",
+		adoptProjectPaths: "callSync",
 		setStatus: "callSync",
 		markResultAccepted: "callSync",
 		staleAcceptedRuns: "callSync",
@@ -150,6 +151,10 @@ export class RemoteAgentLifecycle
 		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);
 	}
 
+	releaseOwned(_ownerKey: string): Promise<void> {
+		return Promise.reject(new Error("Top-level sessions, which own agents, end on the main thread"));
+	}
+
 	dispose(_deadlineAt?: number): Promise<void> {
 		return Promise.reject(new Error("The agent lifecycle is torn down by the main thread"));
 	}
@@ -167,5 +172,8 @@ export class RemoteIrcBus
 		park: "callSync",
 		unreadCount: "callSync",
 		recordReply: "notify",
+		attachReceiver: "callSync",
+		hasReceiver: "callSync",
+		handToReceiver: "call",
 	})
 	implements IrcBusApi {}

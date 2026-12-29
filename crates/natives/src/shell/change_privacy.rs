@@ -206,12 +206,19 @@ fn root_aliases(roots: Vec<String>) -> Vec<PathBuf> {
 		let Ok(path) = std::path::absolute(path) else {
 			continue;
 		};
-		result.push(canonical_host_path(&path).unwrap_or_else(|_| change_path(&path)));
+		// If the leaf is missing, the first aliases visit already records
+		// change_path(&path), including its nearest existing parent.
+		if let Ok(real) = canonical_host_path(&path) {
+			result.push(real);
+		}
 		aliases(path, |p| {
-			result.push(p.to_owned());
 			// A dangling link can still name a private destination. Resolve
 			// the target's existing parents (and normalize verbatim drives).
-			result.push(change_path(p));
+			let real = change_path(p);
+			if real != p {
+				result.push(p.to_owned());
+			}
+			result.push(real);
 			true
 		});
 	}

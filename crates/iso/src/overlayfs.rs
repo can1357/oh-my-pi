@@ -70,6 +70,85 @@ impl IsolationBackend for OverlayfsBackend {
 	}
 }
 
+/// Whether `point` is listed as a mount point in a Linux
+/// `/proc/self/mountinfo` `table` (`ID PARENT DEV ROOT POINT ...`).
+///
+/// Matches the whole POINT field after decoding its `\NNN` octal escapes
+/// (space, tab, newline and backslash are escaped by the kernel), so a mount
+/// at `/a/m/sub` or `/a/m x` never reads as `/a/m` being mounted.
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(dead_code, reason = "read from Linux mountinfo only; tested everywhere")
+)]
+fn mountinfo_lists_mountpoint(table: &[u8], point: &[u8]) -> bool {
+	table.split(|&b| b == b'\n').any(|line| {
+		line
+			.split(|&b| b == b' ')
+			.nth(4)
+			.is_some_and(|field| unescape_mountinfo(field) == point)
+	})
+}
+
+/// Decodes the `\NNN` octal escapes of a `mountinfo` field.
+#[cfg_attr(
+	not(target_os = "linux"),
+	allow(dead_code, reason = "read from Linux mountinfo only; tested everywhere")
+)]
+fn unescape_mountinfo(field: &[u8]) -> Vec<u8> {
+	let mut out = Vec::with_capacity(field.len());
+	let mut i = 0;
+	while i < field.len() {
+		if field[i] == b'\\'
+			&& let Some(digits) = field.get(i + 1..i + 4)
+			&& digits.iter().all(|b| (b'0'..=b'7').contains(b))
+		{
+			out.push(
+				digits
+					.iter()
+					.fold(0u8, |acc, b| acc.wrapping_mul(8).wrapping_add(b - b'0')),
+			);
+			i += 4;
+		} else {
+			out.push(field[i]);
+			i += 1;
+		}
+	}
+	out
+}
+
+#[cfg(test)]
+mod mountinfo_tests {
+	use super::mountinfo_lists_mountpoint;
+
+	const TABLE: &[u8] = b"22 1 0:21 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n\
+		61 22 0:52 / /home/u/.omp/wt/t1/m/sub rw,nosuid - fuse.fuse-overlayfs fuse-overlayfs rw\n\
+		62 22 0:53 / /home/u/.omp/wt/t\\0402/m rw,nosuid - fuse.fuse-overlayfs fuse-overlayfs rw\n\
+		63 22 0:54 / /home/u/back\\134slash rw - tmpfs tmpfs rw\n";
+
+	#[test]
+	fn matches_exact_mountpoint_only() {
+		assert!(mountinfo_lists_mountpoint(TABLE, b"/"));
+		assert!(mountinfo_lists_mountpoint(TABLE, b"/home/u/.omp/wt/t1/m/sub"));
+		// A nested mount under `merged` does not make `merged` itself a mount
+		// point, nor does a longer sibling path.
+		assert!(!mountinfo_lists_mountpoint(TABLE, b"/home/u/.omp/wt/t1/m"));
+		assert!(!mountinfo_lists_mountpoint(TABLE, b"/home/u/.omp/wt/t1/m/su"));
+		assert!(!mountinfo_lists_mountpoint(TABLE, b"/home/u/.omp/wt/t1/m/sub/x"));
+	}
+
+	#[test]
+	fn decodes_octal_escapes() {
+		assert!(mountinfo_lists_mountpoint(TABLE, b"/home/u/.omp/wt/t 2/m"));
+		assert!(!mountinfo_lists_mountpoint(TABLE, b"/home/u/.omp/wt/t\\0402/m"));
+		assert!(mountinfo_lists_mountpoint(TABLE, b"/home/u/back\\slash"));
+	}
+
+	#[test]
+	fn empty_table_lists_nothing() {
+		assert!(!mountinfo_lists_mountpoint(b"", b"/"));
+	}
+}
+
 #[cfg(target_os = "linux")]
 mod imp {
 	use std::{
@@ -168,15 +247,19 @@ mod imp {
 
 	pub fn stop(merged: &Path) -> IsoResult<()> {
 		let merged = std::path::absolute(merged).unwrap_or_else(|_| merged.to_path_buf());
-		let result = {
-			let flavor = ACTIVE_MOUNTS.lock().remove(&merged);
+		let flavor = ACTIVE_MOUNTS.lock().remove(&merged);
+		// Skip unmounting when nothing is mounted: unprivileged `umount2` is
+		// `EPERM` before the kernel checks for a mount, and fusermount rejects a
+		// path it has no entry for, so a mount that is already gone (reboot,
+		// reaped daemon) would otherwise fail teardown forever.
+		if is_mounted(&merged) {
 			match flavor {
 				Some(MountFlavor::Fuse) => fuse_umount(&merged),
 				Some(MountFlavor::Kernel) | None => {
-					// `None` covers callers that skipped `start` (probe-style flow)
-					// or processes that re-attached after a crash; try a kernel
-					// umount first, fall back to fusermount so we don't silently
-					// leak a mount.
+					// `None` covers callers that skipped `start` (probe-style
+					// flow) or processes that re-attached after a crash; try a
+					// kernel umount first, fall back to fusermount so we don't
+					// silently leak a mount.
 					kernel_umount(&merged).or_else(|err| {
 						if err.is_unavailable() {
 							fuse_umount(&merged)
@@ -185,15 +268,36 @@ mod imp {
 						}
 					})
 				},
-			}
-		};
-		result?;
+			}?;
+		}
 
 		if let Some(base) = merged.parent() {
 			remove_dir_if_exists(&base.join("upper"), "overlay upper")?;
 			remove_dir_if_exists(&base.join("work"), "overlay work")?;
 		}
 		remove_dir_if_exists(&merged, "overlay merged")
+	}
+
+	/// Whether `merged` is currently a mount point in this mount namespace.
+	///
+	/// Compared against the kernel's canonical mount point path, resolving
+	/// symlinks in the parent only so a dead FUSE mount at `merged` itself
+	/// (`ENOTCONN` on stat) is never touched. Anything that cannot be
+	/// established reads as mounted, so removal never recurses into a live
+	/// mount.
+	fn is_mounted(merged: &Path) -> bool {
+		let (Some(parent), Some(name)) = (merged.parent(), merged.file_name()) else {
+			return true;
+		};
+		let point = match fs::canonicalize(parent) {
+			Ok(parent) => parent.join(name),
+			// No parent means nothing can be mounted beneath it.
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return false,
+			Err(_) => return true,
+		};
+		fs::read("/proc/self/mountinfo").map_or(true, |table| {
+			super::mountinfo_lists_mountpoint(&table, point.as_os_str().as_bytes())
+		})
 	}
 
 	fn kernel_mount(merged: &Path, opts: &str) -> IsoResult<()> {
@@ -363,6 +467,27 @@ mod imp {
 			fs::write(&path, script).expect("write shim");
 			fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod shim");
 			path.to_str().expect("utf-8 temp path").to_owned()
+		}
+
+		/// A retained workspace whose mount is already gone (reboot) is torn down
+		/// by a fresh process with no `ACTIVE_MOUNTS` entry; unprivileged users
+		/// get `EPERM` from `umount2` and fusermount has no entry, so teardown
+		/// must skip unmounting instead of failing forever.
+		#[test]
+		fn stop_removes_unmounted_workspace() {
+			let root = std::env::temp_dir().join(format!("pi-iso-stale-{}", std::process::id()));
+			let _ = fs::remove_dir_all(&root);
+			let merged = root.join("m");
+			for dir in [&merged, &root.join("upper"), &root.join("work")] {
+				fs::create_dir_all(dir).expect("create overlay dir");
+			}
+			fs::write(merged.join("file"), "x").expect("write file");
+
+			stop(&merged).expect("stale workspace tears down");
+			assert!(!merged.exists());
+			assert!(!root.join("upper").exists());
+			assert!(!root.join("work").exists());
+			let _ = fs::remove_dir_all(&root);
 		}
 
 		/// A transiently busy mount (plain `-u` fails, `-z` succeeds) must be

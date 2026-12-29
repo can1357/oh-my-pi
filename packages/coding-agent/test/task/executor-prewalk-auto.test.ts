@@ -20,7 +20,7 @@ import {
 
 const MOCK_API_SOURCE = "test/executor-prewalk-auto";
 const ASSIGNMENT = "trace the sync engine, then fix the stale cursor";
-const workspace = useMockWorkspace("@omp-prewalk-auto-spawn-", MOCK_API_SOURCE, { headless: true });
+const workspace = useMockWorkspace("omp-prewalk-auto-spawn-", MOCK_API_SOURCE, { headless: true });
 
 type Route = "prewalk" | "primary" | "direct";
 
@@ -86,7 +86,6 @@ async function spawn(routeOnly = false): Promise<{ exitCode: number; requests: s
 			modelRegistry,
 			settings: quietWorkerSettings({
 				"task.agentPrewalkAuto": { task: `${targetSelector}:${routeOnly ? "medium" : "high"}` },
-				"async.enabled": false,
 				modelRoles: { default: sourceSelector, judge: "typesafe/jev-1.14.0" },
 			}),
 			enableLsp: false,

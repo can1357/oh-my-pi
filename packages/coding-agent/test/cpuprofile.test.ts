@@ -96,6 +96,29 @@ describe("renderCpuProfile", () => {
 	});
 });
 
+// Regression: JSC names RegExp frames by their source, and the secrets redaction pattern embeds secret values.
+describe("RegExp frames", () => {
+	const secret = "sk_live_0123456789abcdef";
+	const profile = JSON.stringify({
+		nodes: [
+			{ id: 1, callFrame: frame("(root)"), children: [2] },
+			{ id: 2, callFrame: frame("redact", "file:///work/app/src/secrets.ts", 4), children: [3] },
+			{ id: 3, callFrame: frame(`/${secret}|ghp_[A-Za-z0-9]+/g`, ""), children: [] },
+		],
+		startTime: 0,
+		endTime: 10_000,
+		samples: Array<number>(10).fill(3),
+		timeDeltas: Array<number>(10).fill(1_000),
+	});
+
+	it("render as (regexp) under their caller, never by source", () => {
+		const rendered = renderCpuProfile(profile)!;
+		expect(rendered).toContain("(regexp)");
+		expect(rendered).not.toContain(secret);
+		expect(cpuProfileToFolded(profile)).toBe("redact (…/app/src/secrets.ts:5);(regexp) 10000\n");
+	});
+});
+
 describe("cpuProfileToFolded", () => {
 	it("emits one root-to-leaf stack per sampled node, in self µs, without (root) or idle", () => {
 		const main = "main (…/app/src/index.ts:10)";

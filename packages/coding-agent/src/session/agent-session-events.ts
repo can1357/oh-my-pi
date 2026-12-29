@@ -6,7 +6,7 @@ import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
-import type { TodoItem } from "../tools/details/todo";
+import type { TodoItem, TodoPhase } from "../tools/details/todo";
 import type { CustomMessage } from "./messages";
 import type { CacheWarmingRefreshEnd, CacheWarmingRefreshStart } from "./cache-warmer";
 
@@ -44,11 +44,11 @@ export type AgentSessionEvent =
 	| {
 			type: "auto_compaction_start";
 			reason: "threshold" | "overflow" | "idle" | "incomplete";
-			action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+			action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 	  }
 	| {
 			type: "auto_compaction_end";
-			action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+			action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
@@ -97,9 +97,17 @@ export type AgentSessionEvent =
 	| { type: "config_warnings_changed" }
 	| { type: "advisor_cost_changed" }
 	| { type: "advisor_yielded" }
+	// The primary loop is parked at a turn boundary until the listed advisors
+	// catch up on their review (`advisor.syncBacklog`); the matching end follows
+	// on catch-up, timeout, abort, failure or disposal. Unnamed (default)
+	// advisors are not listed.
+	| { type: "advisor_catchup_start"; advisors: string[] }
+	| { type: "advisor_catchup_end" }
 	| { type: "ttsr_triggered"; rules: Rule[] }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }
+	// The list was committed outside the native `todo` tool result path (eval cell, Cursor todo sync, `/todo`, RPC `set_todos`); live only, never persisted.
+	| { type: "todo_updated"; phases: TodoPhase[] }
 	| { type: "irc_message"; message: CustomMessage }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| {
@@ -126,9 +134,9 @@ export type AgentSessionEvent =
  * stops; see {@link AgentSession.wakeSources}.
  */
 export interface WakeSources {
-	/** Owned background jobs whose result will be delivered into the run. */
+	/** Owned background jobs whose result will be delivered into the run; never a `/tan`, which starts no turn. */
 	readonly jobs: readonly string[];
-	/** Child agents whose run is still open; a message from one wakes the run. */
+	/** Child agents whose run is still open, a `/tan`'s clone aside; a message from one wakes the run. */
 	readonly agents: readonly string[];
 	/** Job results, launch completions or peer messages already queued for a wake turn. */
 	readonly queued: boolean;

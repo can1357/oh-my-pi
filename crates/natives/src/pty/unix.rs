@@ -42,6 +42,7 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 	// reserved before the fork.
 	unsafe {
 		command.pre_exec(move || {
+			omp_builtins::oom::raise_self();
 			for signal in 1..SIGNALS {
 				libc::signal(signal, libc::SIG_DFL);
 			}

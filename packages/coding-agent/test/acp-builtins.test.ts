@@ -8,10 +8,12 @@ import { PluginManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins";
 import { MarketplaceManager } from "@oh-my-pi/pi-coding-agent/extensibility/plugins/marketplace";
 import * as mcpConfigWriter from "@oh-my-pi/pi-coding-agent/mcp/config-writer";
 import { cfgMemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/settings";
+import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import type { AgentSession, AsyncJobSnapshotItem, SessionStats } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand as run } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
+import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import * as sshConfigWriter from "@oh-my-pi/pi-coding-agent/ssh/config-writer";
 import { cfgOvnfsPath, cfgWorktreeCleanSource } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { cfgBrowserEnabled, cfgBrowserHeadless } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
@@ -61,6 +63,7 @@ function createRuntime() {
 		isStreaming: false,
 		sessionFile: undefined as string | undefined,
 		sessionId: "fake-session-id",
+		sessionName: undefined as string | undefined,
 		titleGenerationSignal: new AbortController().signal,
 		// A typed title passes through uncarded; a bare /rename has nothing to generate from.
 		renameTitle: async (title?: string) => title || null,
@@ -134,7 +137,7 @@ function createRuntime() {
 				output.push(text);
 			},
 			refreshCommands: () => {},
-			reloadPlugins: async () => {},
+			reloadPlugins: (async () => {}) as SlashCommandRuntime["reloadPlugins"],
 			notifyTitleChanged: undefined as (() => Promise<void> | void) | undefined,
 			notifyConfigChanged: undefined as (() => Promise<void> | void) | undefined,
 		},
@@ -144,6 +147,7 @@ function createRuntime() {
 interface Fake {
 	session: {
 		isStreaming: boolean;
+		sessionName: string | undefined;
 		model: FakeModel | undefined;
 		_todoPhases: TodoPhase[];
 		exportToHtml(): Promise<string>;
@@ -185,10 +189,23 @@ const emptySnapshot = () => ({
 });
 
 /** Commands whose observable effect is their result and the text they print. */
-const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | RegExp>; setup?: (t: Fake) => void }> = [
+const outputCases: Array<{
+	cmd: string;
+	failed?: boolean;
+	out: Array<string | RegExp>;
+	/** Substrings the output must not contain. */
+	absent?: string[];
+	setup?: (t: Fake) => void;
+}> = [
 	{
 		cmd: "/session info",
 		out: ["Session: fake-session-id", "Fast tier: off", "Slow mode: off", "Computer use: disabled"],
+		absent: ["Title:"],
+	},
+	{
+		cmd: "/session info",
+		out: ["Session: fake-session-id\nTitle: Release notes\nCWD: /tmp/project"],
+		setup: t => (t.session.sessionName = "Release notes"),
 	},
 	{ cmd: "/jobs", out: ["background jobs"] },
 	{ cmd: "/jobs", out: ["background jobs"], setup: t => (t.runtime.session.getAsyncJobSnapshot = emptySnapshot) },
@@ -242,7 +259,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 		out: ["Memory stats is not available for the local backend."],
 		setup: t => cfgMemoryBackend.set(t.runtime.settings, "local"),
 	},
-	{ cmd: "/compact", out: ["Compaction complete."] },
+	{ cmd: "/compact", out: ["Compacted."] },
 	{
 		// Print mode maps the `failed` marker to a nonzero exit.
 		cmd: "/compact",
@@ -265,6 +282,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 	{ cmd: "/marketplace help", out: ["Marketplace commands", "install"] },
 	{ cmd: "/marketplace install", failed: true, out: ["TUI-only"] },
 	{ cmd: "/marketplace uninstall", failed: true, out: ["TUI-only"] },
+	{ cmd: "/loop 3 x", failed: true, out: ["Loop mode is not available in this mode."] },
 ];
 
 describe("ACP builtin slash commands", () => {
@@ -272,11 +290,12 @@ describe("ACP builtin slash commands", () => {
 		initTheme();
 	});
 
-	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, setup }) => {
+	it.each(outputCases)("$cmd prints $out", async ({ cmd, failed, out, absent = [], setup }) => {
 		const t = createRuntime();
 		setup?.(t);
 		expect(await run(cmd, t.runtime)).toEqual(failed ? FAILED : CONSUMED);
 		for (const text of out) expect(t.output[0]).toMatch(text);
+		for (const text of absent) expect(t.output[0]).not.toContain(text);
 	});
 
 	// Unknown, legacy, and TUI-only commands fall through to the model.
@@ -288,8 +307,6 @@ describe("ACP builtin slash commands", () => {
 		"/resume",
 		"/tree",
 		"/branch",
-		"/plan",
-		"/loop",
 		"/hotkeys",
 		"/extensions",
 		"/agents",
@@ -304,20 +321,66 @@ describe("ACP builtin slash commands", () => {
 		expect(output).toEqual([]);
 	});
 
-	it("reports that /reload-plugins leaves extension hooks and tools for a restart", async () => {
+	it("reloads without folding on /reload keep", async () => {
 		const { output, runtime } = createRuntime();
 		let reloads = 0;
 		runtime.reloadPlugins = async () => {
 			reloads++;
 		};
-		expect(await run("/reload-plugins", runtime)).toEqual(CONSUMED);
+		const kept: (boolean | undefined)[] = [];
+		Object.assign(runtime.session, {
+			agentKind: "main",
+			headChangeHeld: true,
+			reloadAll: async (reload: () => Promise<void>, keepCache?: boolean) => {
+				await reload();
+				kept.push(keepCache);
+				return { head: "unchanged", errors: [] };
+			},
+		});
+		expect(await run("/reload keep", runtime)).toEqual(CONSUMED);
 		expect(reloads).toBe(1);
-		expect(output).toEqual([
-			"Reloaded plugin skills and slash commands. Extension hooks and tools are unchanged; restart omp to apply their changes.",
-		]);
+		expect(kept).toEqual([true]);
+		expect(output).toEqual(["Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now."]);
 	});
 
-	it("toggles extended context with explicit controls and reports state", async () => {
+	it("returns at once from a /reload during a reply and reports it when it ran", async () => {
+		const { output, runtime } = createRuntime();
+		const yielded = Promise.withResolvers<void>();
+		const reported = Promise.withResolvers<void>();
+		const emit = runtime.output;
+		runtime.output = async (text, ...rest) => {
+			await emit(text, ...rest);
+			if (output.length === 2) reported.resolve();
+		};
+		Object.assign(runtime.session, {
+			reloadWouldWait: true,
+			reloadAll: async () => {
+				await yielded.promise;
+				return { head: "unchanged", errors: [{ path: "/ext/broken.ts", error: "no" }] };
+			},
+		});
+		expect(await run("/reload", runtime)).toEqual(CONSUMED);
+		expect(output).toEqual(["Reload queued; it runs once the agent yields."]);
+		yielded.resolve();
+		await reported.promise;
+		expect(output[1]).toContain("/ext/broken.ts");
+	});
+
+	it("restarts extensions on /reload, folds them in and reports the cache break", async () => {
+		const { output, runtime } = createRuntime();
+		const reload = spyOn(runtime, "reloadPlugins");
+		Object.assign(runtime.session, {
+			reloadAll: async (reloadState: () => Promise<void>) => {
+				await reloadState();
+				return { head: "folded", errors: [] };
+			},
+		});
+		expect(await run("/reload", runtime)).toEqual(CONSUMED);
+		expect(reload.mock.calls).toEqual([[true]]);
+		expect(output).toEqual(["Reloaded. The next request rewrites the cached prompt (one cache break)."]);
+	});
+
+	it("toggles extended context for the session without changing the saved setting", async () => {
 		const { output, runtime } = createRuntime();
 		const states: boolean[] = [];
 		for (const cmd of ["/extended-context off", "/extended-context on", "/extended-context"]) {
@@ -326,10 +389,11 @@ describe("ACP builtin slash commands", () => {
 		}
 		await run("/extended-context status", runtime);
 		expect(states).toEqual([false, true, false]);
+		expect(runtime.settings.globalValue(cfgExtendedContext)).toBeUndefined();
 		expect(output).toEqual([
-			"Extended context disabled.",
-			"Extended context enabled.",
-			"Extended context disabled.",
+			"Extended context disabled for this session.",
+			"Extended context enabled for this session.",
+			"Extended context disabled for this session.",
 			"Extended context is off.",
 		]);
 	});
@@ -347,7 +411,7 @@ describe("ACP builtin slash commands", () => {
 		session.getSessionStats = () => ({ aiu: { nano: 1_250_000_000, unknownCalls: 1 } });
 
 		expect(await run("/usage", runtime)).toEqual(CONSUMED);
-		expect(output[0]).toContain("Openai Codex");
+		expect(output[0]).toContain("OpenAI Codex");
 		expect(output[0]).toContain("5 hours (prolite)");
 		expect(output[0]).toContain("user@example.com: 0.24 unknown used (76.0% left)");
 		expect(output[0]).toContain("resets in");
@@ -677,7 +741,7 @@ describe("ACP builtin slash commands", () => {
 
 describe("session lifecycle commands", () => {
 	it("/session delete moves the live session and keeps the next turn resumable", async () => {
-		using tempDir = TempDir.createSync("@pi-acp-session-delete-");
+		using tempDir = TempDir.createSync("pi-acp-session-delete-");
 		const manager = SessionManager.create(tempDir.path(), tempDir.path());
 		try {
 			manager.appendMessage({ role: "user", content: "first turn", timestamp: 1 });
@@ -748,6 +812,22 @@ describe("/todo", () => {
 		]);
 		expect(fakeSessionManager._customEntries.map(entry => entry.customType)).toEqual(["user_todo_edit"]);
 	});
+	it.each([
+		{ verb: "done", status: "completed" },
+		{ verb: "drop", status: "abandoned" },
+	])("bare /todo $verb marks every task $status", async ({ verb, status }) => {
+		const { output, session, runtime } = createRuntime();
+		session._todoPhases = [
+			{ name: "Release", tasks: [{ content: "Ship it", status: "pending" }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status: "in_progress" }] },
+		];
+		expect(await run(`/todo ${verb}`, runtime)).toEqual(CONSUMED);
+		expect(output[0]).toBe(`Marked all tasks ${status}.`);
+		expect(session._todoPhases).toEqual([
+			{ name: "Release", tasks: [{ content: "Ship it", status }] },
+			{ name: "Docs", tasks: [{ content: "Write the notes", status }] },
+		]);
+	});
 
 	it.each([
 		["the default file under the session cwd", (dir: string) => ({ arg: "", target: path.join(dir, "TODO.md") })],
@@ -756,7 +836,7 @@ describe("/todo", () => {
 			(dir: string) => ({ arg: ` "${path.join(dir, "a b.md")}"`, target: path.join(dir, "a b.md") }),
 		],
 	])("export and import round-trip through %s", async (_name, resolve) => {
-		using tmp = TempDir.createSync("@pi-todo-io-");
+		using tmp = TempDir.createSync("pi-todo-io-");
 		const { arg, target } = resolve(tmp.path());
 		const exporter = createRuntime();
 		exporter.fakeSessionManager._cwd = tmp.path();
@@ -775,7 +855,7 @@ describe("/todo", () => {
 	});
 
 	it("import reports parse errors without committing", async () => {
-		using tmp = TempDir.createSync("@pi-todo-import-invalid-");
+		using tmp = TempDir.createSync("pi-todo-import-invalid-");
 		await Bun.write(tmp.join("TODO.md"), "# Imported\nnot a todo\n");
 		const { output, session, fakeSessionManager, runtime } = createRuntime();
 		fakeSessionManager._cwd = tmp.path();
@@ -805,10 +885,10 @@ describe("/todo", () => {
 describe("/move", () => {
 	// The fake has no switchSession: switching to an empty target session instead of moving would throw.
 	it("relocates the current session after flushing settings, instead of switching to an empty target session", async () => {
-		using target = TempDir.createSync("@omp-move-target-");
+		using target = TempDir.createSync("omp-move-target-");
 		const targetDir = target.path();
 		const originalProjectDir = process.cwd();
-		const { output, runtime, fakeSessionManager } = createRuntime();
+		const { output, runtime, fakeSessionManager, session } = createRuntime();
 		const flush = spyOn(runtime.settings, "flush").mockResolvedValue(undefined);
 		const reloadForCwd = spyOn(runtime.settings, "reloadForCwd");
 		let configNotified = 0;
@@ -820,6 +900,8 @@ describe("/move", () => {
 			expect(reloadForCwd).toHaveBeenCalledWith(targetDir);
 			expect(configNotified).toBe(1);
 			expect(output[0]).toContain(`Moved to ${targetDir}.`);
+			// Nothing happened in the session yet: the model needs no notice.
+			expect(session._sentMessages).toEqual([]);
 			// Bash tools and discovery must run in the new project.
 			expect(getProjectDir()).toBe(path.resolve(targetDir));
 		} finally {
@@ -828,7 +910,7 @@ describe("/move", () => {
 	});
 
 	it("interrupts a running turn instead of refusing, and records the move for the model", async () => {
-		using target = TempDir.createSync("@omp-acp-move-streaming-");
+		using target = TempDir.createSync("omp-acp-move-streaming-");
 		const targetDir = target.path();
 		const originalProjectDir = process.cwd();
 		const { runtime, fakeSessionManager, session, output } = createRuntime();
@@ -864,7 +946,7 @@ describe("/move", () => {
 	});
 
 	it("aborts when pending settings flush fails", async () => {
-		using target = TempDir.createSync("@omp-acp-move-");
+		using target = TempDir.createSync("omp-acp-move-");
 		const { output, fakeSessionManager, runtime } = createRuntime();
 		spyOn(runtime.settings, "flush").mockRejectedValue(new Error("disk full"));
 
@@ -874,7 +956,7 @@ describe("/move", () => {
 	});
 
 	it("disposes the session when headless workspace rollback cannot recover", async () => {
-		using target = TempDir.createSync("@omp-acp-move-fatal-");
+		using target = TempDir.createSync("omp-acp-move-fatal-");
 		const originalProjectDir = getProjectDir();
 		const { output, runtime, session } = createRuntime();
 		const dispose = spyOn(session, "dispose");
@@ -894,7 +976,7 @@ describe("/wt", () => {
 	async function withRepo(
 		fn: (repo: { root: string; repoDir: string; git: (...args: string[]) => Promise<string> }) => Promise<void>,
 	) {
-		await using tmp = await TempDir.create("@omp-wt-");
+		await using tmp = await TempDir.create("omp-wt-");
 		const root = tmp.path();
 		const repoDir = path.join(root, "repo");
 		const originalProjectDir = process.cwd();
@@ -932,7 +1014,7 @@ describe("/wt", () => {
 	}
 
 	it("refuses outside a git checkout", async () => {
-		using plain = TempDir.createSync("@omp-wt-plain-");
+		using plain = TempDir.createSync("omp-wt-plain-");
 		const { output, runtime, fakeSessionManager } = wtRuntime(plain.path());
 		expect(await run("/wt feature", runtime)).toEqual(FAILED);
 		expect(output[0]).toContain("Not inside a git repository");
@@ -1157,4 +1239,91 @@ describe("settings, MCP, SSH, plugins, and context commands", () => {
 		expect(output[0]).toContain("tokens");
 		expect(output[0].split("\n").length).toBeGreaterThan(1);
 	});
+});
+
+describe("/plan in text-mode hosts", () => {
+	/** A host runtime whose plan mode records every switch the command asks for. */
+	function planRuntime(
+		options: {
+			goal?: boolean;
+			restrict?: boolean;
+			planYolo?: boolean;
+			disabled?: boolean;
+			noPlanMode?: boolean;
+			planning?: boolean;
+		} = {},
+	) {
+		const { runtime: base, session, output } = createRuntime();
+		if (options.disabled) cfgPlanEnabled.set(base.settings, false);
+		const switches: boolean[] = [];
+		let planning = options.planning === true;
+		Object.assign(session, {
+			restrictToolNames: options.restrict === true,
+			planYoloConfigured: options.planYolo === true,
+			getGoalModeState: () => (options.goal ? { enabled: true } : undefined),
+			getPlanModeState: () => (planning ? { enabled: true, planFilePath: "local://PLAN.md" } : undefined),
+		});
+		const runtime: SlashCommandRuntime = {
+			...base,
+			setPlanMode: options.noPlanMode
+				? undefined
+				: async enabled => {
+						switches.push(enabled);
+						planning = enabled;
+					},
+		};
+		return { runtime, output, switches };
+	}
+
+	it("switches once for repeated on and off requests", async () => {
+		const { runtime, switches } = planRuntime();
+		for (const command of ["/plan on", "/plan on", "/plan off", "/plan off"]) {
+			expect(await run(command, runtime)).toEqual(CONSUMED);
+		}
+		expect(switches).toEqual([true, false]);
+	});
+
+	it("toggles on a bare /plan and plans a task given as arguments", async () => {
+		const { runtime, switches } = planRuntime();
+		expect(await run("/plan", runtime)).toEqual(CONSUMED);
+		expect(await run("/plan", runtime)).toEqual(CONSUMED);
+		expect(await run("/plan add login", runtime)).toEqual({ prompt: "add login" });
+		expect(switches).toEqual([true, false, true]);
+	});
+
+	it.each([
+		["plan.enabled is off", { disabled: true }, "plan.enabled"],
+		["a goal is active", { goal: true }, "goal"],
+		["tools are restricted", { restrict: true }, "--no-tools"],
+		["the session runs --plan-yolo", { planYolo: true }, "--plan-yolo"],
+	])("refuses to enter when %s", async (_case, options, reason) => {
+		const { runtime, output, switches } = planRuntime(options);
+		expect(await run("/plan on", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain(reason);
+		expect(switches).toEqual([]);
+	});
+
+	it("leaves --plan-yolo's plan mode to its own approval", async () => {
+		const { runtime, output, switches } = planRuntime({ planYolo: true, planning: true });
+		expect(await run("/plan off", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain("--plan-yolo");
+		expect(switches).toEqual([]);
+	});
+
+	it("reports plan mode as unavailable where the host has none", async () => {
+		const { runtime, output } = planRuntime({ noPlanMode: true });
+		expect(await run("/plan on", runtime)).toEqual(FAILED);
+		expect(output[0]).toContain("not available");
+	});
+});
+
+describe("/goal in text-mode hosts", () => {
+	it.each(["/goal ship it", "/guided-goal ship it"])(
+		"reports %s as unavailable where the host has no goal controller",
+		async text => {
+			const { runtime, output } = createRuntime();
+			expect(await run(text, runtime)).toEqual(FAILED);
+			expect(output[0]).toContain("not available");
+		},
+	);
 });

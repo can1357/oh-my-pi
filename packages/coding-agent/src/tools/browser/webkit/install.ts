@@ -28,6 +28,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { extractArchive } from "@oh-my-pi/pi-utils/ar";
 import { BROWSER_ARCHIVE_LIMITS } from "@oh-my-pi/pi-utils/browsers";
+import { STENCIL_RELEASE_KEYS } from "../../../cli/build-manifest";
 import {
 	BUILD_DOWNLOAD_TIMEOUT_MS,
 	type BuildAnswer,
@@ -52,10 +53,14 @@ const UPDATE_CHECK_TIMEOUT_MS = 5_000;
 /** The file in an engine directory naming its version: the release omp installed, or `dev` for a local build. */
 export const ENGINE_VERSION_FILE = "VERSION";
 
-/** ABKit's builds: `abkit-<version>-darwin-arm64.tar.gz`, `abkit-<version>-windows-x64.zip`, each holding the engine as `abkit/`. */
+/**
+ * ABKit's builds: `abkit-<version>-darwin-arm64.tar.gz`, `abkit-<version>-windows-x64.zip`, each holding the engine as
+ * `abkit/`. Only builds whose manifest ABKit's release workflow signed with the Stencil release key are installed.
+ */
 export const ABKIT_BUILD: BuildProduct = {
 	id: "abkit",
 	fileName: (host, version) => `abkit-${version}-${host.asset}.${host.windows ? "zip" : "tar.gz"}`,
+	trustedKeys: STENCIL_RELEASE_KEYS,
 };
 
 /** The engine directory inside an unpacked ABKit archive. */
@@ -204,7 +209,8 @@ async function installLocked(engineDir: string, options: InstallWebKitEngineOpti
 		);
 	} catch (error) {
 		if (installed === null) throw error;
-		// Offline, most likely: no newer build is known, so the installed one is current enough.
+		// Offline, or the newest build's manifest does not verify: no trusted newer build is known, so the installed one
+		// is current enough. Nothing unverified was downloaded.
 		logger.debug("Could not check for a newer WebKit engine; running the installed one", {
 			engineDir,
 			error: errorMessage(error),

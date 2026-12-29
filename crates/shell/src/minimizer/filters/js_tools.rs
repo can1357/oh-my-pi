@@ -5,7 +5,10 @@
 
 use std::fmt::NumBuffer;
 
-use crate::minimizer::{MinimizerCtx, MinimizerOutput, primitives};
+use crate::{
+	ascii::starts_with_ignore_case,
+	minimizer::{MinimizerCtx, MinimizerOutput, primitives},
+};
 
 const SUPPORTED_TOOLS: &[&str] = &["next", "prettier", "prisma"];
 const NPX_ROUTABLE_TOOLS: &[&str] = &["tsc", "eslint", "prisma", "prettier", "next"];
@@ -118,31 +121,34 @@ fn filter_next(input: &str, exit_code: i32) -> String {
 }
 
 fn is_next_noise(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
 	line.starts_with('▲')
 		|| line.starts_with('-')
-		|| line.starts_with('✓') && !lower.contains("error") && !lower.contains("warning")
+		|| line.starts_with('✓')
+			&& !primitives::with_ascii_lowercase(line, |lower| {
+				lower.contains("error") || lower.contains("warning")
+			})
 		|| line.starts_with('○') && line.contains("Static")
 		|| line.starts_with('●') && (line.contains("SSG") || line.contains("Dynamic"))
 		|| line.starts_with('ƒ') && line.contains("Dynamic")
-		|| lower.starts_with("creating an optimized")
-		|| lower.starts_with("compiling")
-		|| lower.starts_with("collecting page data")
-		|| lower.starts_with("generating static pages")
-		|| lower.starts_with("finalizing page optimization")
-		|| lower.starts_with("collecting build traces")
-		|| lower.starts_with("linting and checking")
+		|| starts_with_ignore_case(line, "creating an optimized")
+		|| starts_with_ignore_case(line, "compiling")
+		|| starts_with_ignore_case(line, "collecting page data")
+		|| starts_with_ignore_case(line, "generating static pages")
+		|| starts_with_ignore_case(line, "finalizing page optimization")
+		|| starts_with_ignore_case(line, "collecting build traces")
+		|| starts_with_ignore_case(line, "linting and checking")
 		|| is_spinner_frame(line)
 }
 
 fn is_next_summary(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("compiled successfully")
-		|| lower.contains("built in ")
-		|| lower.contains("compiled in ")
-		|| lower.contains("failed to compile")
-		|| lower.starts_with("error:")
-		|| lower.starts_with("warning:")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("compiled successfully")
+			|| lower.contains("built in ")
+			|| lower.contains("compiled in ")
+			|| lower.contains("failed to compile")
+			|| lower.starts_with("error:")
+			|| lower.starts_with("warning:")
+	})
 }
 
 fn is_next_route_header(line: &str) -> bool {
@@ -173,13 +179,14 @@ fn filter_prettier(input: &str, exit_code: i32) -> String {
 	let mut saw_check = false;
 	let mut saw_write = false;
 	let mut all_matched = false;
+	let mut lower_buf = String::new();
 
 	for line in input.lines() {
 		let trimmed = line.trim();
 		if trimmed.is_empty() {
 			continue;
 		}
-		let lower = trimmed.to_ascii_lowercase();
+		let lower = primitives::lower_into(&mut lower_buf, trimmed);
 		if lower.contains("checking formatting") {
 			saw_check = true;
 			continue;
@@ -192,25 +199,25 @@ fn filter_prettier(input: &str, exit_code: i32) -> String {
 			continue;
 		}
 		if lower.contains("[error]") || lower.starts_with("error") {
-			errors.push(trimmed.to_string());
+			errors.push(trimmed);
 			continue;
 		}
 		if lower.contains("[warn]") {
 			let cleaned = trimmed.trim_start_matches("[warn]").trim();
 			if looks_like_file(cleaned) {
-				files.push(cleaned.to_string());
+				files.push(cleaned);
 			}
 			continue;
 		}
 		if looks_like_prettier_write_line(trimmed) {
 			saw_write = true;
 			if let Some(file) = trimmed.split_whitespace().next() {
-				files.push(file.to_string());
+				files.push(file);
 			}
 			continue;
 		}
 		if looks_like_file(trimmed) {
-			files.push(trimmed.to_string());
+			files.push(trimmed);
 		}
 	}
 
@@ -254,9 +261,10 @@ fn filter_prettier(input: &str, exit_code: i32) -> String {
 }
 
 fn looks_like_prettier_write_line(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
 	line.split_whitespace().next().is_some_and(looks_like_file)
-		&& (lower.contains("ms") || lower.contains("unchanged") || lower.contains("written"))
+		&& primitives::with_ascii_lowercase(line, |lower| {
+			lower.contains("ms") || lower.contains("unchanged") || lower.contains("written")
+		})
 }
 
 fn looks_like_file(line: &str) -> bool {
@@ -324,48 +332,51 @@ fn filter_prisma(input: &str, exit_code: i32) -> String {
 }
 
 fn is_prisma_noise(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	line
-		.chars()
-		.any(|ch| matches!(ch, '█' | '▀' | '▄' | '┌' | '└' | '│' | '┐' | '┘'))
-		|| lower.starts_with("prisma schema loaded from")
-		|| lower.starts_with("datasource ")
-		|| lower.starts_with("generator ")
-		|| lower.starts_with("start by importing")
-		|| lower.starts_with("import { prismaclient")
-		|| lower.starts_with("tips:")
-		|| lower.starts_with("run prisma")
-		|| lower.starts_with("running generate")
-		|| lower.contains("learn more about prisma")
+	primitives::with_ascii_lowercase(line, |lower| {
+		line
+			.chars()
+			.any(|ch| matches!(ch, '█' | '▀' | '▄' | '┌' | '└' | '│' | '┐' | '┘'))
+			|| lower.starts_with("prisma schema loaded from")
+			|| lower.starts_with("datasource ")
+			|| lower.starts_with("generator ")
+			|| lower.starts_with("start by importing")
+			|| lower.starts_with("import { prismaclient")
+			|| lower.starts_with("tips:")
+			|| lower.starts_with("run prisma")
+			|| lower.starts_with("running generate")
+			|| lower.contains("learn more about prisma")
+	})
 }
 
 fn should_keep_prisma_line(line: &str, exit_code: i32) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("generated prisma client")
-		|| lower.contains("generated ") && lower.contains("@prisma/client")
-		|| lower.contains("migrations")
-		|| lower.contains("migration")
-		|| lower.contains("database is now in sync")
-		|| lower.contains("database schema is up to date")
-		|| lower.contains("your database is now in sync")
-		|| lower.contains("no pending migrations")
-		|| lower.contains("already in sync")
-		|| lower.contains("drift detected")
-		|| lower.contains("failed")
-		|| lower.contains("error")
-		|| lower.contains("warning")
-		|| lower.starts_with("applying migration")
-		|| lower.starts_with("applied migration")
-		|| lower.starts_with("the following migration")
-		|| lower.starts_with("all migrations")
-		|| lower.starts_with("pending migrations")
-		|| lower.starts_with("schema pushed")
-		|| exit_code != 0 && !is_spinner_frame(line)
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("generated prisma client")
+			|| lower.contains("generated ") && lower.contains("@prisma/client")
+			|| lower.contains("migrations")
+			|| lower.contains("migration")
+			|| lower.contains("database is now in sync")
+			|| lower.contains("database schema is up to date")
+			|| lower.contains("your database is now in sync")
+			|| lower.contains("no pending migrations")
+			|| lower.contains("already in sync")
+			|| lower.contains("drift detected")
+			|| lower.contains("failed")
+			|| lower.contains("error")
+			|| lower.contains("warning")
+			|| lower.starts_with("applying migration")
+			|| lower.starts_with("applied migration")
+			|| lower.starts_with("the following migration")
+			|| lower.starts_with("all migrations")
+			|| lower.starts_with("pending migrations")
+			|| lower.starts_with("schema pushed")
+			|| exit_code != 0 && !is_spinner_frame(line)
+	})
 }
 
 fn is_prisma_schema_change_header(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("the following changes") || lower.contains("changes to your database")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("the following changes") || lower.contains("changes to your database")
+	})
 }
 
 fn is_prisma_change_line(line: &str) -> bool {
@@ -382,11 +393,12 @@ fn is_prisma_change_line(line: &str) -> bool {
 }
 
 fn is_error_or_warning(line: &str) -> bool {
-	let lower = line.to_ascii_lowercase();
-	lower.contains("error")
-		|| lower.contains("failed")
-		|| lower.contains("warning")
-		|| lower.contains("warn ")
+	primitives::with_ascii_lowercase(line, |lower| {
+		lower.contains("error")
+			|| lower.contains("failed")
+			|| lower.contains("warning")
+			|| lower.contains("warn ")
+	})
 }
 
 fn is_spinner_frame(line: &str) -> bool {
@@ -395,9 +407,9 @@ fn is_spinner_frame(line: &str) -> bool {
 		.all(|ch| matches!(ch, '⠋' | '⠙' | '⠹' | '⠸' | '⠼' | '⠴' | '⠦' | '⠧' | '⠇' | '⠏' | ' '))
 }
 
-fn push_file_list(out: &mut String, files: &[String], limit: usize) {
+fn push_file_list(out: &mut String, files: &[impl AsRef<str>], limit: usize) {
 	for file in files.iter().take(limit) {
-		primitives::push_line(out, file.trim_end());
+		primitives::push_line(out, file.as_ref().trim_end());
 	}
 	if files.len() > limit {
 		out.push_str("[…");

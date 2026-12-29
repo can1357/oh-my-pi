@@ -1,27 +1,15 @@
 import { describe, expect, it } from "bun:test";
 
 import { QueryCache } from "@oh-my-pi/pi-mnemopi/core/query-cache";
-import { expandQuery, getSynonyms, normalizeQuery } from "@oh-my-pi/pi-mnemopi/core/synonyms";
+import { getSynonyms } from "@oh-my-pi/pi-mnemopi/core/synonyms";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { closing } from "./helpers/Umnemopi2";
+import { owned as closing } from "./helpers/Umnemopi1";
 
 function cache(options: ConstructorParameters<typeof QueryCache>[0] = {}) {
 	return closing(new QueryCache<string>(options));
 }
 
 describe("synonym expansion", () => {
-	it("expands canonical groups for query terms", () => {
-		const result = expandQuery("what is the db password");
-		expect(result).toContain("(database|db|datastore|data_store)");
-		expect(result).toContain("(password|pass|pwd|passwd|credential|secret|token)");
-	});
-
-	it("normalizes by removing stop words and mapping synonyms to canonical words", () => {
-		const result = normalizeQuery("what is the database password");
-		expect(result.split(" ")).toEqual(["database", "password"]);
-		expect(normalizeQuery("db password")).toBe(normalizeQuery("database password"));
-	});
-
 	it("returns synonym groups or the normalized unknown word", () => {
 		expect(getSynonyms("db")).toContain("database");
 		expect(getSynonyms("Xyzzy_Unknown_Word")).toEqual(["xyzzy_unknown_word"]);

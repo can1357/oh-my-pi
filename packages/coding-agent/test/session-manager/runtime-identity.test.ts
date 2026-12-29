@@ -25,7 +25,7 @@ afterEach(() => {
 
 describe("session runtime identity", () => {
 	it("writes source build identity without an uncommitted-diff stamp", async () => {
-		using tempDir = TempDir.createSync("@pi-runtime-identity-source-");
+		using tempDir = TempDir.createSync("pi-runtime-identity-source-");
 		const session = SessionManager.create(tempDir.path(), tempDir.path());
 		appendTurn(session);
 		await session.ensureOnDisk();
@@ -38,7 +38,7 @@ describe("session runtime identity", () => {
 	});
 
 	it("credits each entry to the build that wrote it across a resume by a different build", async () => {
-		using tempDir = TempDir.createSync("@pi-runtime-identity-");
+		using tempDir = TempDir.createSync("pi-runtime-identity-");
 		runAs(BUILD_A);
 		const original = SessionManager.create(tempDir.path(), tempDir.path());
 		appendTurn(original);

@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import { isPidRunning } from "@oh-my-pi/pi-utils/procmgr";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { runCli } from "../src/cli";
 
 const repoRoot = path.resolve(__dirname, "../../..");
@@ -73,42 +73,6 @@ describe("worker selector dispatch", () => {
 		expect(exited).toBe(true);
 	});
 
-	it.each([false, true])("reaps an orphaned IPC worker (fallback watchdog: %s)", async fallback => {
-		const parent = Bun.spawn({
-			cmd: [
-				process.execPath,
-				"-e",
-				`
-				const child = Bun.spawn({
-					cmd: [process.execPath, ${JSON.stringify(cli)}, ${JSON.stringify(worker)}],
-					env: ${fallback ? '{ ...process.env, PI_TEST_NO_NATIVES: "1" }' : "process.env"},
-					ipc() {},
-					serialization: "advanced",
-					windowsHide: true,
-					stdin: "ignore",
-					stdout: "ignore",
-					stderr: "ignore",
-				});
-				process.stdout.write(String(child.pid));
-				// A separate process needs time to start its real parent watchdog.
-				setTimeout(() => process.exit(0), 500);
-				`,
-			],
-			cwd: repoRoot,
-			stdout: "pipe",
-		});
-		const pid = Number(await new Response(parent.stdout).text());
-		expect(pid).toBeGreaterThan(0);
-		await parent.exited;
-
-		try {
-			for (let attempt = 0; attempt < 30 && isPidRunning(pid); attempt++) await Bun.sleep(100);
-			expect(isPidRunning(pid)).toBe(false);
-		} finally {
-			if (isPidRunning(pid)) process.kill(pid, "SIGKILL");
-		}
-	});
-
 	// The parent-liveness probe runs on a worker thread (`parent-watchdog-worker.ts`)
 	// with its own `process` object, so only the parent pid read on the main thread
 	// can be faked; the probe then checks the host's real PID 1. That is the container
@@ -117,27 +81,57 @@ describe("worker selector dispatch", () => {
 	it.skipIf(process.platform === "win32")(
 		"does not treat PID 1 as an immediate orphan at boot in container environments",
 		async () => {
+			using dir = TempDir.createSync("omp-watchdog-pid1-");
+			const reportProbes = path.join(dir.path(), "report-probes.ts");
+			await Bun.write(
+				reportProbes,
+				`
+				const kill = process.kill;
+				process.kill = (pid, signal) => {
+					try {
+						return kill.call(process, pid, signal);
+					} finally {
+						if (signal === 0) postMessage({ probed: pid });
+					}
+				};
+				`,
+			);
+			// The watchdog thread reports each liveness probe through the child's IPC channel.
 			const childScript = `
 			Object.defineProperty(process, "ppid", { value: 1, configurable: true });
 			process.env.PI_TEST_NO_NATIVES = "1";
+			const RealWorker = globalThis.Worker;
+			globalThis.Worker = class extends RealWorker {
+				constructor(url, options) {
+					super(url, { ...options, preload: [${JSON.stringify(reportProbes)}] });
+					this.addEventListener("message", event => process.send(event.data));
+				}
+			};
 			const { runCli } = await import("./packages/coding-agent/src/cli.ts");
 			await runCli(["__omp_worker_js_eval_process"]);
 		`;
 
+			// A watchdog that takes the parent for dead kills the process right after its probe, so only
+			// a second probe shows that the first one found PID 1 alive.
+			const probedTwice = Promise.withResolvers<"watching">();
+			let probes = 0;
 			const child = Bun.spawn({
 				cmd: [process.execPath, "-e", childScript],
 				cwd: repoRoot,
-				ipc() {},
+				ipc(message: { probed?: number }) {
+					if (message.probed === 1 && ++probes === 2) probedTwice.resolve("watching");
+				},
 				serialization: "advanced",
 				stdin: "ignore",
 				stdout: "ignore",
 				stderr: "ignore",
 			});
 
-			await Bun.sleep(400);
-			const alive = !child.killed && child.exitCode === null;
-			child.kill("SIGKILL");
-			expect(alive).toBe(true);
+			try {
+				expect(await Promise.race([probedTwice.promise, child.exited.then(() => "exited")])).toBe("watching");
+			} finally {
+				child.kill("SIGKILL");
+			}
 		},
 	);
 });

@@ -53,7 +53,7 @@ describe("auth broker OAuth refresh backoff", () => {
 			},
 			getApiKey: credentials => credentials.access,
 		});
-		temp = await TempDir.create("@auth-broker-refresh-backoff-");
+		temp = await TempDir.create("auth-broker-refresh-backoff-");
 		store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
 		await store.saveOAuth(PROVIDER, {
 			access: "access-0",

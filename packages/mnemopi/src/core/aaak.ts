@@ -68,18 +68,6 @@ export const STRUCTURAL_REPLACEMENTS: readonly (readonly [pattern: string, repla
 	[" from ", "<-"],
 ];
 
-function reverseMap<const T extends Readonly<Record<string, string>>>(source: T): Record<T[keyof T], keyof T & string> {
-	const reversed = Object.create(null) as Record<T[keyof T], keyof T & string>;
-	for (const rawKey in source) {
-		const key = rawKey as keyof T & string;
-		const value = source[key];
-		reversed[value] = key;
-	}
-	return reversed;
-}
-
-export const REV_CATEGORY = reverseMap(CATEGORY_MAP);
-
 /**
  * Literal pattern for `phrase` that never matches inside a longer word: an edge that is a
  * word character must sit on a word boundary, so `complete` leaves `incomplete` and
@@ -94,7 +82,6 @@ function wholeWordPattern(phrase: string): RegExp {
 const PHRASE_PATTERNS = Object.entries(PHRASE_MAP)
 	.sort(([left], [right]) => right.length - left.length)
 	.map(([phrase, shorthand]) => [wholeWordPattern(phrase), shorthand] as const);
-export const REV_PHRASE = reverseMap(PHRASE_MAP);
 
 const STATUS_SHORTHANDS = [
 	[wholeWordPattern("working correctly"), "OK"],

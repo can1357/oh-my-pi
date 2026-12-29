@@ -10,7 +10,7 @@ const api = {} as ExtensionAPI;
 const makeJj = (dir: string) => fs.mkdir(path.join(dir, ".jj", "repo", "store"), { recursive: true });
 
 it.each([false, true])("rejects a pure jj workspace (inside an outer git repo: %s)", async nested => {
-	await using root = await TempDir.create("@omp-ar-jj-");
+	await using root = await TempDir.create("omp-ar-jj-");
 	const dir = nested ? root.join("inner") : root.path();
 	if (nested) await initGitWithCommit(root.path());
 	await makeJj(dir);
@@ -27,7 +27,7 @@ it.each([
 	["git with a slug ending in a truncated separator", `${"a".repeat(47)} /tail`, "a".repeat(47)],
 	["git with no usable slug", "!!!", "session"],
 ] as const)("creates a branch for %s", async (layout, goal, slug) => {
-	await using root = await TempDir.create("@omp-ar-git-");
+	await using root = await TempDir.create("omp-ar-git-");
 	let dir = root.path();
 	if (layout === "colocated git+jj") await makeJj(dir);
 	if (layout === "nested git under jj") {
@@ -46,7 +46,7 @@ it.each([
 });
 
 it("warns without failing or selecting a branch outside any repository", async () => {
-	await using dir = await TempDir.create("@omp-ar-empty-");
+	await using dir = await TempDir.create("omp-ar-empty-");
 	expect(await ensureAutoresearchBranch(api, dir.path(), "demo")).toMatchObject({
 		ok: true,
 		branchName: null,

@@ -175,7 +175,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-auto-compaction-queue-");
+		tempDir = TempDir.createSync("pi-auto-compaction-queue-");
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("mock", "test-key");
@@ -255,6 +255,7 @@ describe("AgentSession auto-compaction queue resume", () => {
 			sessionManager,
 			settings: Settings.isolated({
 				"compaction.autoContinue": false,
+				"compaction.idleMethodOrder": ["soft"],
 				"todo.reminders": true,
 				"todo.remindersMax": 3,
 			}),

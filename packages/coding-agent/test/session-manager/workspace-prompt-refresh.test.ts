@@ -13,9 +13,9 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 registerMockApi();
 
 // sessionManager state updates immediately (so `/dirs` reflects it), but the system prompt's
-// <workspace-roots> block only changes on the next refreshBaseSystemPrompt / settings watch rebuild.
+// <workspace-roots> block only changes on the next proposeHeadRefresh / settings watch rebuild.
 it("lists /add-dir and live workspace.additionalDirectories roots in the system prompt", async () => {
-	using dir = TempDir.createSync("@ws-prompt-");
+	using dir = TempDir.createSync("ws-prompt-");
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 	try {
 		auth.keys.setRuntime("mock", "test-key");
@@ -56,7 +56,7 @@ it("lists /add-dir and live workspace.additionalDirectories roots in the system 
 		};
 		try {
 			await sessionManager.addWorkspaceDirectory(addedDir);
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 			expect(sessionManager.getAdditionalDirectories()).toEqual([cliDir, addedDir]);
 			const added = await lastSystemPrompt();
 			expect(added).toContain("<workspace-roots>");

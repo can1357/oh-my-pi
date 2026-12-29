@@ -20,7 +20,7 @@ function options(settings: Settings, ...argv: string[]) {
 }
 
 beforeAll(async () => {
-	tempDir = await TempDir.create("@cli-explicit-extension-isolation-");
+	tempDir = await TempDir.create("cli-explicit-extension-isolation-");
 	authStorage = createInMemoryAuthStorage();
 	modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 });

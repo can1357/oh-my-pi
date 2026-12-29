@@ -23,6 +23,28 @@ export function compileModelPatterns<V, T>(
 	return entries.sort((a, b) => b.patternLower.length - a.patternLower.length);
 }
 
+/** Provider and id of a model, the fields a model glob reads. */
+export interface ModelGlobTarget {
+	readonly provider: string;
+	readonly id: string;
+}
+
+/**
+ * Compiles a model glob (`enabledModels` semantics) into a predicate. Matching is case-insensitive
+ * against both `provider/id` and the bare id. A glob `*` stops at `/`, so `provider/*` alone would
+ * miss slashful ids such as `openrouter/openai/gpt-4o`: it also takes every model of that provider.
+ * The glob still runs, so `openai/*` keeps matching bare ids like OpenRouter's `openai/gpt-4o`.
+ */
+export function compileModelGlob(pattern: string): (model: ModelGlobTarget) => boolean {
+	const lowered = pattern.toLowerCase();
+	const provider = /^([a-z0-9][a-z0-9._-]*)\/\*$/.exec(lowered)?.[1];
+	const glob = new Bun.Glob(lowered);
+	return model =>
+		(provider !== undefined && model.provider.toLowerCase() === provider) ||
+		glob.match(`${model.provider}/${model.id}`.toLowerCase()) ||
+		glob.match(model.id.toLowerCase());
+}
+
 /** Value of the longest compiled pattern occurring in `model` (case-insensitive). */
 export function matchModelPattern<T>(
 	entries: readonly ModelPatternEntry<T>[],

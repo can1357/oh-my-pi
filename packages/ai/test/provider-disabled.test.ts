@@ -41,6 +41,20 @@ describe("a provider disabled in its auth rules", () => {
 		expect(await fixture.auth.keys.get(PROVIDER)).toBe("sk-stored");
 	});
 
+	test("a scheduled pause reaches an already loaded pool once its instant passes", async () => {
+		let inEffect = false;
+		vi.spyOn(compatAuth, "providerDisabledReason").mockImplementation(provider =>
+			inEffect && provider === PROVIDER ? REASON : undefined,
+		);
+		vi.spyOn(compatAuth, "scheduledDisablesInEffect").mockImplementation(() => (inEffect ? 1 : 0));
+		await fixture.auth.credentials.reload();
+		expect(await fixture.auth.keys.get(PROVIDER)).toBe("sk-stored");
+
+		inEffect = true;
+		expect(await fixture.auth.keys.get(PROVIDER)).toBeUndefined();
+		expect(fixture.auth.credentials.list(PROVIDER)).toEqual([]);
+	});
+
 	test("refuses a request even when the caller passes a key, naming the reason", async () => {
 		disable();
 		const model = getBundledModel(PROVIDER, "claude-haiku-4-5");

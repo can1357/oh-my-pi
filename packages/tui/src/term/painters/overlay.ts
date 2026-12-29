@@ -11,7 +11,7 @@ import { styledText } from "./layout";
 
 definePainter("overlay", (node, cx): Block => {
 	const width = cx.width;
-	if (width < 4) return EMPTY_BLOCK;
+	if (width < 4 || cx.height === 0) return EMPTY_BLOCK;
 	const theme = cx.theme;
 	const props = node.props() as TspOverlayProps;
 	const box = theme.symbols.box;

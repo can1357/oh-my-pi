@@ -13,7 +13,7 @@ import {
 	type Model,
 	retryTransientCompletion,
 } from "@oh-my-pi/pi-ai";
-import { StreamMarkupHealing } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
+import { MarkupHealingScanner } from "@oh-my-pi/pi-ai/utils/stream-markup-healing";
 import { SPINNER_FRAMES } from "../modes/view-model/theme/symbols";
 import { $env, isTerminalHeadless, isWsl, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -37,6 +37,22 @@ import { formatTitleUserMessage } from "../tiny/message-preproc";
 
 const TITLE_SYSTEM_PROMPT = prompt.render(titleSystemPrompt);
 const TITLE_MARKER_INSTRUCTION = prompt.render(titleMarkerInstruction);
+
+/** The example replies (`<title>…</title>`) the default title prompt shows, lowercased. */
+const TITLE_SYSTEM_EXAMPLE_TITLES = new Set(
+	Array.from(TITLE_SYSTEM_PROMPT.matchAll(/<title>([^<\n]+)<\/title>/gi), ([, title]) => title.trim().toLowerCase()),
+);
+
+/**
+ * Whether `title` repeats an example from the default title prompt. Small title
+ * models copy the example closest to their input (a long replan `<chat>` copied
+ * the multi-step example into every session), so such a reply names nothing and
+ * is discarded. Custom prompts are exempt: short-name prompts such as `/tan`'s
+ * show examples that are often the right answer.
+ */
+function copiesPromptExample(title: string, customSystemPrompt: string | undefined): boolean {
+	return customSystemPrompt === undefined && TITLE_SYSTEM_EXAMPLE_TITLES.has(title.trim().toLowerCase());
+}
 
 // Plain π, not the nerd-font `icon.omp` glyph: window/tab titles render in the
 // OS UI font, which has no nerd-font PUA coverage.
@@ -335,6 +351,15 @@ export async function generateSessionTitle(
 			formatTitleUserMessage(firstMessage),
 			{ titleSessionId: sessionId, model: firstModel.id },
 		);
+		if (copiesPromptExample(localTitle, titleSystemPrompt)) {
+			logger.debug("title-generator: local tiny model copied a prompt example; skipping", {
+				titleSessionId: sessionId,
+				model: firstModel.id,
+				title: localTitle,
+				reason: "copied-example",
+			});
+			return null;
+		}
 		return localTitle;
 	} catch (err) {
 		logger.warn("title-generator: local tiny model errored; skipping (no online fallback)", {
@@ -442,6 +467,7 @@ async function generateTitleOnlineWithModels(
 							temperature: 0,
 							metadata,
 							signal,
+							oneOff: true,
 						},
 					);
 					// Every attempt that reached the provider was billed, failures included,
@@ -472,12 +498,15 @@ async function generateTitleOnlineWithModels(
 			}
 
 			const extractedTitle = extractGeneratedTitle(response.content);
-			const title = normalizeGeneratedTitle(extractedTitle, firstMessage);
+			const normalized = normalizeGeneratedTitle(extractedTitle, firstMessage);
+			const copiedExample = normalized !== null && copiesPromptExample(normalized, titleSystemPrompt);
+			const title = copiedExample ? null : normalized;
 
 			if (!title) {
 				logger.debug("title-generator: no title returned", {
 					...modelContext,
-					reason: extractedTitle === null ? "model-returned-none" : "invalid-title",
+					reason:
+						extractedTitle === null ? "model-returned-none" : copiedExample ? "copied-example" : "invalid-title",
 					usage: response.usage,
 					stopReason: response.stopReason,
 				});
@@ -591,8 +620,12 @@ function stripLeadingLeakedThinkingMarkup(text: string): string {
 }
 
 function stripLeakedThinkingMarkup(text: string): string {
-	const healer = new StreamMarkupHealing({ pattern: "thinking" });
-	return healer.feed(text) + healer.flushPending();
+	const healer = new MarkupHealingScanner();
+	let visible = "";
+	for (const event of [...healer.feed(text), ...healer.flush()]) {
+		if (event.type === "text") visible += event.text;
+	}
+	return visible;
 }
 
 /**
@@ -641,21 +674,10 @@ function getFallbackTerminalTitle(cwd: string | undefined): string | undefined {
 }
 
 /**
- * Set the terminal title through the native Win32 API or OSC 0.
- *
- * Repeating the same sanitized title is a no-op on every platform, unless
- * another process replaced the Windows console title in between.
- */
-export function setTerminalTitle(title: string): void {
-	writeTerminalTitle(title);
-}
-
-/**
- * The sink every title write funnels through — and it is exported via
- * {@link setTerminalTitle}, so the teardown latch belongs HERE, not only on
- * the composed-state path: a direct importer firing from a delayed callback
- * after `disposeTerminalTitleState()` would otherwise write straight into the
- * parent shell's tab whose title teardown just restored.
+ * The sink every title write funnels through, so the teardown latch lives
+ * here: a write firing from a delayed callback after
+ * `disposeTerminalTitleState()` would otherwise land in the parent shell's tab
+ * whose title teardown just restored.
  *
  * When `recomposeStaticOnFailure` is set (only the composed working title
  * passes it), a native-path failure on Windows re-composes the title with the
@@ -685,15 +707,18 @@ function writeTerminalTitle(title: string, recomposeStaticOnFailure = false): vo
 			if (recomposeStaticOnFailure) {
 				const latched =
 					terminalTitleRuntime.extensionOverride ??
-					buildTerminalTitleWithState(
-						terminalTitleRuntime.label,
-						terminalTitleRuntime.state,
-						terminalTitleRuntime.frame,
-						terminalTitleRuntime.enabled,
-						process.platform,
-						terminalTitleRuntime.style,
-						$env as NodeJS.ProcessEnv,
-						true,
+					prefixTerminalTitle(
+						terminalTitleRuntime.prefix,
+						buildTerminalTitleWithState(
+							terminalTitleRuntime.label,
+							terminalTitleRuntime.state,
+							terminalTitleRuntime.frame,
+							titleShowsState(),
+							process.platform,
+							terminalTitleRuntime.style,
+							$env as NodeJS.ProcessEnv,
+							true,
+						),
 					);
 				if (latched === lastTerminalTitle) return;
 				writeTerminalSequence(`\x1b]0;${latched}\x07`);
@@ -724,8 +749,7 @@ export function setSessionTerminalTitle(sessionName: string | undefined, cwd?: s
 	// explicit terminal-ownership path, releases the latch.
 	const hadOverride = terminalTitleRuntime.extensionOverride !== undefined;
 	terminalTitleRuntime.extensionOverride = undefined;
-	if (hadOverride && terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled)
-		startTerminalTitleSpinner();
+	if (hadOverride && terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
 	terminalTitleRuntime.sessionName = sanitizeTerminalTitlePart(sessionName);
 	terminalTitleRuntime.label = terminalTitleRuntime.sessionName ?? getFallbackTerminalTitle(cwd);
 	emitTerminalTitle();
@@ -771,10 +795,22 @@ export function setTerminalSessionSource(source: TerminalSessionSource | undefin
 }
 
 /**
+ * The OSC 7 URL for working directory `cwd`: `file://<this host>/<path>`, the
+ * authority naming the machine omp runs on, as a shell reports it. A UNC share
+ * keeps its server in the path (`//server/share/x`), which Tern reads back as
+ * `\\server\share\x`; `pathToFileURL` alone moves it into the authority.
+ */
+export function osc7Url(cwd: string, options?: url.PathToFileUrlOptions): string {
+	const fileUrl = url.pathToFileURL(cwd, options);
+	const server = fileUrl.host ? `//${fileUrl.host}` : "";
+	return `file://${os.hostname()}${server}${fileUrl.pathname}`;
+}
+
+/**
  * Tell Tern (`TERM_PROGRAM=tern`, nowhere else) what changed about the session:
  * the file as an OSC 1337 user variable holding its absolute path in base64 (no
  * file removes the variable), preceded by {@link TERN_RESTORE_VAR}, and the working
- * directory as OSC 7 (`file://host/path`), as a shell reports it at each prompt.
+ * directory as OSC 7 ({@link osc7Url}), as a shell reports it at each prompt.
  */
 export function reportTernSession(): void {
 	// OSC 7577 works in any supporting terminal (Tern, Rex, ...), gated by OSC7577_TOKEN.
@@ -791,7 +827,7 @@ export function reportTernSession(): void {
 	// Without a session the shell takes the directory back at its next prompt.
 	const cwd = sessionSource ? path.resolve(sessionSource.cwd()) : undefined;
 	if (cwd && cwd !== reportedCwd) {
-		writeTerminalSequence(`\x1b]7;file://${os.hostname()}${url.pathToFileURL(cwd).pathname}\x07`);
+		writeTerminalSequence(`\x1b]7;${osc7Url(cwd)}\x07`);
 	}
 	reportedCwd = cwd;
 }
@@ -821,7 +857,7 @@ export function setExtensionTerminalTitle(title: string): void {
 	// so the stored override is the value that will actually render.
 	terminalTitleRuntime.extensionOverride = sanitizeTerminalTitlePart(title);
 	if (terminalTitleRuntime.extensionOverride !== undefined) stopTerminalTitleSpinner();
-	else if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled) startTerminalTitleSpinner();
+	else if (terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
 	emitTerminalTitle();
 }
 
@@ -868,8 +904,13 @@ const terminalTitleRuntime: {
 	unwatchNative: (() => void) | undefined;
 	state: TerminalTitleState;
 	frame: number;
+	/** `tui.titleState`. */
 	enabled: boolean;
+	/** Set by {@link setTerminalTitleStateShownByTerminal}. */
+	stateShownByTerminal: boolean;
 	style: TerminalTitleSpinnerStyle;
+	/** The `tui.titlePrefix` marker put before the composed title; empty for none. */
+	prefix: string;
 	/** Spinner period in ms; `SPINNER_INTERVAL_STATIC` (0) pins the working separator to `:`. */
 	intervalMs: number;
 	timer: NodeJS.Timeout | undefined;
@@ -908,7 +949,9 @@ const terminalTitleRuntime: {
 	state: "idle",
 	frame: 0,
 	enabled: true,
+	stateShownByTerminal: false,
 	style: "centered",
+	prefix: "",
 	intervalMs: DEFAULT_TITLE_SPINNER_INTERVAL_MS,
 	timer: undefined,
 	extensionOverride: undefined,
@@ -918,6 +961,11 @@ const terminalTitleRuntime: {
 	initialWindowsConsoleTitle: undefined,
 	nativeTitleRestored: false,
 };
+
+/** Whether the title's separator shows the run state: `tui.titleState` on, and the terminal not showing it instead. */
+function titleShowsState(): boolean {
+	return terminalTitleRuntime.enabled && !terminalTitleRuntime.stateShownByTerminal;
+}
 
 /**
  * Compose the terminal title from the `π` brand, a state-carrying separator, and
@@ -966,6 +1014,14 @@ export function buildNativeTerminalTitle(sessionName: string | undefined, pullRe
 	return pullRequest === undefined ? name : `${name} · #${pullRequest}`;
 }
 
+/**
+ * Put the `tui.titlePrefix` marker (e.g. a per-profile emoji) before a composed
+ * title, space-separated: `🔵 π > label`. An empty prefix leaves the title as is.
+ */
+export function prefixTerminalTitle(prefix: string, title: string): string {
+	return prefix ? `${prefix} ${title}` : title;
+}
+
 function emitTerminalTitle(): void {
 	// The teardown latch lives at the sink (`writeTerminalTitle`), so every path
 	// here is covered without a second check.
@@ -974,19 +1030,22 @@ function emitTerminalTitle(): void {
 	const native = untrack(nativeRendering) && !terminalTitleRuntime.handoff;
 	const next =
 		terminalTitleRuntime.extensionOverride ??
-		(native
-			? buildNativeTerminalTitle(terminalTitleRuntime.sessionName, terminalTitleRuntime.pullRequest)
-			: buildTerminalTitleWithState(
-					terminalTitleRuntime.label,
-					terminalTitleRuntime.state,
-					terminalTitleRuntime.frame,
-					terminalTitleRuntime.enabled,
-					process.platform,
-					terminalTitleRuntime.style,
-					$env as NodeJS.ProcessEnv,
-					(process.platform === "win32" && terminalTitleRuntime.nativeTitleFailed) ||
-						terminalTitleRuntime.intervalMs === SPINNER_INTERVAL_STATIC,
-				));
+		prefixTerminalTitle(
+			terminalTitleRuntime.prefix,
+			native
+				? buildNativeTerminalTitle(terminalTitleRuntime.sessionName, terminalTitleRuntime.pullRequest)
+				: buildTerminalTitleWithState(
+						terminalTitleRuntime.label,
+						terminalTitleRuntime.state,
+						terminalTitleRuntime.frame,
+						titleShowsState(),
+						process.platform,
+						terminalTitleRuntime.style,
+						$env as NodeJS.ProcessEnv,
+						(process.platform === "win32" && terminalTitleRuntime.nativeTitleFailed) ||
+							terminalTitleRuntime.intervalMs === SPINNER_INTERVAL_STATIC,
+					),
+		);
 	// The composed working title is the only write that can fail into an
 	// animated OSC frame: on native failure it re-pins static (`:`), while a
 	// direct `setTerminalTitle` preserves its caller's title verbatim.
@@ -994,7 +1053,7 @@ function emitTerminalTitle(): void {
 		!native &&
 		terminalTitleRuntime.extensionOverride === undefined &&
 		terminalTitleRuntime.state === "working" &&
-		terminalTitleRuntime.enabled &&
+		titleShowsState() &&
 		terminalTitleRuntime.intervalMs !== SPINNER_INTERVAL_STATIC &&
 		!isStaticTitleHost();
 	writeTerminalTitle(next, recomposeStaticOnFailure);
@@ -1034,7 +1093,7 @@ function startTerminalTitleSpinner(): void {
  */
 export function setTerminalTitleState(state: TerminalTitleState): void {
 	terminalTitleRuntime.state = state;
-	if (state === "working" && terminalTitleRuntime.enabled) startTerminalTitleSpinner();
+	if (state === "working" && titleShowsState()) startTerminalTitleSpinner();
 	else stopTerminalTitleSpinner();
 	emitTerminalTitle();
 }
@@ -1053,8 +1112,37 @@ export function setTerminalTitleHandoff(on: boolean): void {
 /** Enable/disable the run-state separator (driven by the `tui.titleState` setting). */
 export function setTerminalTitleStateEnabled(enabled: boolean): void {
 	terminalTitleRuntime.enabled = enabled;
-	if (enabled && terminalTitleRuntime.state === "working") startTerminalTitleSpinner();
+	syncTitleSeparator();
+}
+
+/**
+ * The terminal confirmed it shows the run state itself (an OSC 7501 receiver
+ * holding omp's record), or stopped doing so. While it does, the title drops
+ * the run-state separator and its spinner, as with `tui.titleState` off: the
+ * state would show twice, and every spinner frame rewrites the tab's label.
+ */
+export function setTerminalTitleStateShownByTerminal(shown: boolean): void {
+	if (terminalTitleRuntime.stateShownByTerminal === shown) return;
+	terminalTitleRuntime.stateShownByTerminal = shown;
+	syncTitleSeparator();
+}
+
+function syncTitleSeparator(): void {
+	if (terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
 	else stopTerminalTitleSpinner();
+	emitTerminalTitle();
+}
+
+/**
+ * Set the marker put before omp's composed title (driven by `tui.titlePrefix`).
+ * Surrounding whitespace is dropped; an extension's `setTitle()` override stays
+ * verbatim.
+ */
+export function setTerminalTitlePrefix(prefix: string): void {
+	// Control characters (BEL, ESC) could end the OSC title early and inject sequences on the raw fallback path.
+	const next = sanitizeTerminalTitlePart(prefix) ?? "";
+	if (next === terminalTitleRuntime.prefix) return;
+	terminalTitleRuntime.prefix = next;
 	emitTerminalTitle();
 }
 
@@ -1072,7 +1160,7 @@ export function setTerminalTitleSpinnerStyle(style: string | undefined): void {
 	if (next === terminalTitleRuntime.style) return;
 	terminalTitleRuntime.style = next;
 	terminalTitleRuntime.frame = 0;
-	if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled) {
+	if (terminalTitleRuntime.state === "working" && titleShowsState()) {
 		stopTerminalTitleSpinner();
 		startTerminalTitleSpinner();
 	}
@@ -1089,7 +1177,7 @@ export function setTerminalTitleSpinnerInterval(intervalMs: number): void {
 	if (intervalMs === terminalTitleRuntime.intervalMs) return;
 	terminalTitleRuntime.intervalMs = intervalMs;
 	terminalTitleRuntime.frame = 0;
-	if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled) {
+	if (terminalTitleRuntime.state === "working" && titleShowsState()) {
 		stopTerminalTitleSpinner();
 		startTerminalTitleSpinner();
 	}
@@ -1126,7 +1214,7 @@ export function initTerminalTitleState(): void {
 	// session last emitted: the dedupe cache must not swallow the first write.
 	// Releasing the latch alone would leave a stopped timer behind a `working`
 	// state — a frozen spinner frame. Mirror the enable path and re-arm.
-	if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled) startTerminalTitleSpinner();
+	if (terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
 	// A TSP terminal takes the plain native title while it renders; the
 	// classic `π > label` (and its spinner) comes back when it stops.
 	terminalTitleRuntime.unwatchNative ??= createRoot(dispose => {
@@ -1137,8 +1225,7 @@ export function initTerminalTitleState(): void {
 			previous = native;
 			untrack(() => {
 				if (native) stopTerminalTitleSpinner();
-				else if (terminalTitleRuntime.state === "working" && terminalTitleRuntime.enabled)
-					startTerminalTitleSpinner();
+				else if (terminalTitleRuntime.state === "working" && titleShowsState()) startTerminalTitleSpinner();
 				emitTerminalTitle();
 			});
 		});

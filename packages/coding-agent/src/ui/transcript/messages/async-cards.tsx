@@ -28,12 +28,14 @@ import { formatCount, formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import { type TspSpan, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { PersistedSnapshot } from "../../../daemon/daemon-types";
 import type { AsyncNotifyDetails } from "../../../session/transcript/messages";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { formatArtifactErrorNotice, type OutputMeta } from "../../../tools/output-meta-format";
 import { PREVIEW_LIMITS, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import { FleetReceipt, receiptLine } from "../../fleet/thread";
 import type { Receipt } from "../../fleet/types";
 import { type IrcMessage, IrcMessageCard } from "../../tools/irc";
 import { formatMinimized } from "../../tools/run";
+import { notifySourceLabel } from "../../tools/wait";
 import { type FramedMessage, type FrameRenderer, MessageFrame } from "./frame";
 import { Notice, StatusBlock, type StatusRow } from "./notices";
 import { ToolActivity } from "./panel";
@@ -53,7 +55,7 @@ export function statusFacts(values: readonly (string | undefined)[]): TspSpan[] 
 /** Status rows hidden with tool activity. */
 function ActivityRows(props: { rows: readonly StatusRow[]; visible: Reactive<boolean> }): JSXNode {
 	return (
-		<ToolActivity visible={props.visible}>
+		<ToolActivity visible={props.visible} chatPart="note">
 			<StatusBlock rows={props.rows} />
 		</ToolActivity>
 	);
@@ -193,7 +195,7 @@ function AsyncResultBlock(props: {
 	const note = deliveryNote(details, indent);
 	const empty = jobs.length === 0 && note === undefined;
 	return (
-		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())}>
+		<ToolActivity visible={() => read(props.visible) && !(empty && nativeRendering())} chatPart="note">
 			<col role="omp.status-block" term={{ rows: asyncResultRows(details, indent) }}>
 				{jobs.map(job => [
 					<FleetReceipt details={jobReceipt(job)} />,
@@ -325,7 +327,7 @@ export function asyncNotifyRows(details: AsyncNotifyDetails | undefined): Status
 		},
 	});
 	for (const report of details?.reports ?? []) {
-		const label = report.type === "service" ? "Supervised process output" : "Background job output";
+		const label = notifySourceLabel(report);
 		const total = report.lines.length + report.omitted;
 		const tally = formatCount("line", total);
 		rows.push({
@@ -422,6 +424,7 @@ export function IrcMessageBlock(props: {
 	};
 	expanded: Reactive<boolean>;
 	visible: Reactive<boolean>;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
 	const { customType, details, timestamp } = props.message;
 	const card = ircMessage(customType, details as IrcMessageDetails | undefined, timestamp) ?? {
@@ -429,8 +432,8 @@ export function IrcMessageBlock(props: {
 		timestamp,
 	};
 	return (
-		<ToolActivity visible={props.visible}>
-			<IrcMessageCard message={card} expanded={() => read(props.expanded)} />
+		<ToolActivity visible={props.visible} chatPart="note">
+			<IrcMessageCard message={card} expanded={() => read(props.expanded)} obfuscator={props.obfuscator} />
 		</ToolActivity>
 	);
 }
@@ -440,6 +443,7 @@ export function ParentIrcMessage(props: {
 	parentIrc: { readonly from: string; readonly body: string };
 	timestamp: number;
 	expanded: Reactive<boolean>;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 }): JSXNode {
 	const card: IrcMessage = {
 		kind: "incoming",
@@ -447,5 +451,5 @@ export function ParentIrcMessage(props: {
 		body: props.parentIrc.body,
 		timestamp: props.timestamp,
 	};
-	return <IrcMessageCard message={card} expanded={() => read(props.expanded)} />;
+	return <IrcMessageCard message={card} expanded={() => read(props.expanded)} obfuscator={props.obfuscator} />;
 }

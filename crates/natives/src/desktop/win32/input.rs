@@ -11,7 +11,7 @@ use windows_sys::Win32::{
 use super::{
 	super::{
 		backend::{DeliveryMode, ElementInput, Modifiers, MouseButton, PointerEvent},
-		control,
+		control, cursor,
 		error::{CoreResult, DesktopError},
 		keys::{KeyDirection, KeyName, hold_keys as with_held_keys},
 		types::Target,
@@ -108,13 +108,16 @@ fn with_global_modifiers(
 	with_global_keys(&keys[..count], operation)
 }
 
-fn scroll_steps(delta: f64) -> i32 {
-	if delta.abs() < f64::EPSILON {
-		0
-	} else {
-		let magnitude = ((delta.abs() + 50.0) / 100.0).floor().max(1.0);
-		delta.signum() as i32 * magnitude.min(f64::from(i32::MAX)) as i32
-	}
+const WHEEL_DELTA: i32 = 120;
+/// Largest `background_wheel` notch count; `wheel_amount` reuses it as the UIA
+/// step cap.
+pub(super) const MAX_BACKGROUND_WHEEL_STEPS: u32 = (i16::MAX as i32 / WHEEL_DELTA) as u32;
+
+/// Both background routes accept only wheel steps that fit one posted message.
+pub(super) fn background_wheel(steps: i32) -> CoreResult<i16> {
+	let wheel = steps.saturating_mul(WHEEL_DELTA);
+	i16::try_from(wheel)
+		.map_err(|_| DesktopError::input_failed(format!("scroll delta {wheel} exceeds Win32 range")))
 }
 
 fn global_pointer(event: PointerEvent) -> CoreResult<()> {
@@ -145,10 +148,14 @@ fn global_pointer(event: PointerEvent) -> CoreResult<()> {
 			with_global_keys(&keys, || {
 				foreground::move_pointer(start_x, start_y)?;
 				control::check()?;
+				let mut held = cursor::Pressed::default();
 				let movement = global_button(button, true).and_then(|()| {
+					held = cursor::begin_drag((start_x, start_y));
 					path.iter().skip(1).try_for_each(|&(x, y)| {
 						control::wait(Duration::from_millis(16))?;
-						foreground::move_pointer(x, y)
+						foreground::move_pointer(x, y)?;
+						held.dragged((x, y));
+						Ok(())
 					})
 				});
 				let release = control::cleanup(|| global_button(button, false));
@@ -168,11 +175,16 @@ fn global_key_chord(keys: &[KeyName]) -> CoreResult<()> {
 	with_global_keys(keys, || Ok(()))
 }
 
+pub(super) use background::gesture_route;
+
 mod background {
 	use std::{ffi::c_void, time::Duration};
 
 	use windows_sys::Win32::{
-		Foundation::{ERROR_ACCESS_DENIED, GetLastError, HWND, LPARAM, POINT, WPARAM},
+		Foundation::{
+			ERROR_ACCESS_DENIED, ERROR_INVALID_WINDOW_HANDLE, GetLastError, HWND, LPARAM, POINT,
+			WPARAM,
+		},
 		UI::{
 			Input::KeyboardAndMouse::{
 				IsWindowEnabled, MAPVK_VK_TO_VSC, MapVirtualKeyExW, VK_BACK, VK_CAPITAL, VK_CONTROL,
@@ -186,7 +198,7 @@ mod background {
 				CS_DBLCLKS, GCL_STYLE, GetClassLongW, IsChild, IsWindow, PostMessageW,
 				SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
 				WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-				WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDBLCLK,
+				WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_RBUTTONDBLCLK,
 				WM_RBUTTONDOWN, WM_RBUTTONUP,
 			},
 		},
@@ -195,21 +207,23 @@ mod background {
 
 	use super::{
 		CoreResult, DesktopError, KeyDirection, KeyName, Modifiers, MouseButton, PointerEvent,
-		control, with_held_keys,
+		control, cursor, with_held_keys,
 	};
 	use crate::desktop::win32::{
 		ax::Win32Ax,
 		delivery::{
-			EventKind, TargetTraits, TextUnit, is_chromium_class, non_client_drag_region,
-			posts_double_click, text_input_unsupported, text_units, would_be_silently_dropped,
+			EventKind, TargetTraits, TextUnit, is_chromium_class, is_wpf_class,
+			non_client_drag_region, posts_double_click, text_input_unsupported, text_units,
+			would_be_silently_dropped,
 		},
-		window,
+		value_write, window,
 	};
+
+	include!("../gesture/windows.rs");
 
 	const MK_LBUTTON: usize = 0x0001;
 	const MK_RBUTTON: usize = 0x0002;
 	const MK_MBUTTON: usize = 0x0010;
-	const WHEEL_DELTA: i32 = 120;
 
 	/// Time between a posted button press and its release.
 	const CLICK_HOLD: Duration = Duration::from_millis(35);
@@ -290,19 +304,26 @@ mod background {
 
 	fn post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> CoreResult<()> {
 		control::check()?;
+		try_post(hwnd, message, wparam, lparam).map_err(post_failed)
+	}
+
+	/// Posts a message, or returns the Win32 error that refused it.
+	fn try_post(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Result<(), u32> {
 		// SAFETY: Win32 copies these scalar message parameters into the validated
 		// target's queue and retains no borrowed memory.
 		if unsafe { PostMessageW(hwnd, message, wparam, lparam) } != 0 {
-			Ok(())
+			return Ok(());
+		}
+		// SAFETY: GetLastError has no preconditions and is read immediately.
+		Err(unsafe { GetLastError() })
+	}
+
+	fn post_failed(error: u32) -> DesktopError {
+		let message = format!("PostMessageW failed with Win32 error {error}");
+		if error == ERROR_ACCESS_DENIED {
+			DesktopError::permission_denied(message)
 		} else {
-			// SAFETY: GetLastError has no preconditions and is read immediately.
-			let error = unsafe { GetLastError() };
-			let message = format!("PostMessageW failed with Win32 error {error}");
-			Err(if error == ERROR_ACCESS_DENIED {
-				DesktopError::permission_denied(message)
-			} else {
-				DesktopError::input_failed(message)
-			})
+			DesktopError::input_failed(message)
 		}
 	}
 
@@ -367,22 +388,29 @@ mod background {
 		}
 	}
 
-	fn wheel_wparam(delta: i32) -> CoreResult<WPARAM> {
-		let delta = i16::try_from(delta).map_err(|_| {
-			DesktopError::input_failed(format!("scroll delta {delta} exceeds Win32 range"))
-		})?;
-		Ok(usize::from(u16::from_ne_bytes(delta.to_ne_bytes())) << 16)
+	const fn wheel_wparam(delta: i16) -> WPARAM {
+		(u16::from_ne_bytes(delta.to_ne_bytes()) as usize) << 16
 	}
 
 	/// Posts pointer input to the deepest child window under the point.
 	///
 	/// Toolkits that drop posted clicks still get a single unmodified left
 	/// click when UI Automation can invoke the control under the point, except
-	/// Chromium, whose Invoke reports success without acting.
+	/// Chromium, whose Invoke reports success without acting. While a WPF
+	/// window without a Chromium descendant holds the foreground, its scrolls
+	/// go to the UI Automation scroll container under the point; any other
+	/// WPF scroll is refused, as `main` refuses WPF pointer input.
 	pub(super) fn pointer(ax: &mut Win32Ax, id: &str, event: PointerEvent) -> CoreResult<()> {
 		control::check()?;
 		let root = hwnd(id)?;
 		ensure_integrity(id, root)?;
+		// A scroll with no wheel steps sends nothing, so no route can refuse it.
+		if let PointerEvent::Scroll { dx, dy, .. } = event
+			&& crate::desktop::backend::wheel_notches(dx) == 0
+			&& crate::desktop::backend::wheel_notches(dy) == 0
+		{
+			return Ok(());
+		}
 		let kind = match event {
 			PointerEvent::Click { .. } | PointerEvent::Hold { .. } => EventKind::MouseClick,
 			PointerEvent::Move { .. } => EventKind::MouseMove,
@@ -390,7 +418,10 @@ mod background {
 			PointerEvent::Scroll { .. } => EventKind::MouseScroll,
 		};
 		let class = window::class_name(root);
-		if let Some(reason) = drop_reason(root, &class, kind) {
+		let wpf_scroll = kind == EventKind::MouseScroll
+			&& is_wpf_class(&class)
+			&& !window::has_chromium_descendant(root);
+		if !wpf_scroll && let Some(reason) = drop_reason(root, &class, kind) {
 			if let PointerEvent::Click { x, y, button: MouseButton::Left, count: 1, modifiers } = event
 				&& modifiers == Modifiers::default()
 				&& !is_chromium_class(&class)
@@ -484,6 +515,7 @@ mod background {
 				with_keys(target, &keys, || {
 					post(target, WM_MOUSEMOVE, 0, start)?;
 					post(target, down, button_flag, start)?;
+					let held = cursor::begin_drag((x, y));
 					let mut end = start;
 					let movement = (|| {
 						control::wait(CLICK_HOLD)?;
@@ -496,6 +528,7 @@ mod background {
 								control::check()?;
 								let next = client_point(target, x, y)?;
 								post(target, WM_MOUSEMOVE, button_flag, next)?;
+								held.dragged((x, y));
 								end = next;
 								control::sent_gap_wait(DRAG_STEP, index == last)
 							})
@@ -505,22 +538,37 @@ mod background {
 				})
 			},
 			PointerEvent::Scroll { x, y, dx, dy } => {
+				let horizontal_steps = crate::desktop::backend::wheel_notches(dx);
+				let vertical_steps = crate::desktop::backend::wheel_notches(dy);
 				let point = screen_point(x, y);
 				// Wheel messages carry screen coordinates; unhandled wheel input
 				// bubbles from the child up its parent chain.
 				let (target, _) = child_under(root, point)?;
+				if wpf_scroll && (target == root || is_wpf_class(&window::class_name(target))) {
+					let (horizontal, vertical) = (horizontal_steps, vertical_steps);
+					if ax.scroll_at_point(root, point, horizontal, vertical)? {
+						return Ok(());
+					}
+					return Err(refusal(
+						id,
+						&class,
+						kind,
+						"WPF ignores posted wheels, and UI Automation scrolls it only through a scroll \
+						 container under the point while the window is in front",
+					));
+				}
 				ensure_delivery(id, target, kind)?;
 				let point = window::logical_screen_point(target, point).ok_or_else(|| {
 					DesktopError::input_failed("cannot map wheel coordinates to the target's DPI")
 				})?;
 				let location = packed_point(point.x, point.y)?;
-				let horizontal = super::scroll_steps(dx).saturating_mul(WHEEL_DELTA);
-				let vertical = super::scroll_steps(dy).saturating_mul(-WHEEL_DELTA);
+				let horizontal = super::background_wheel(horizontal_steps)?;
+				let vertical = super::background_wheel(vertical_steps)?;
 				if horizontal != 0 {
-					post(target, WM_MOUSEHWHEEL, wheel_wparam(horizontal)?, location)?;
+					post(target, WM_MOUSEHWHEEL, wheel_wparam(horizontal), location)?;
 				}
 				if vertical != 0 {
-					post(target, WM_MOUSEWHEEL, wheel_wparam(vertical)?, location)?;
+					post(target, WM_MOUSEWHEEL, wheel_wparam(-vertical), location)?;
 				}
 				Ok(())
 			},
@@ -575,26 +623,28 @@ mod background {
 			KeyName::F22 => (VK_F22, 0),
 			KeyName::F23 => (VK_F23, 0),
 			KeyName::F24 => (VK_F24, 0),
-			KeyName::Char(character) => {
-				let mut units = [0; char::MAX_LEN_UTF16];
-				let encoded = character.encode_utf16(&mut units);
-				if encoded.len() != 1 {
-					return Err(DesktopError::input_failed(format!(
-						"{character:?} has no Win32 virtual key"
-					)));
-				}
-				// SAFETY: VkKeyScanExW is a scalar lookup on this layout.
-				let mapped = unsafe { VkKeyScanExW(units[0], layout) };
-				if mapped == -1 {
-					return Err(DesktopError::input_failed(format!(
-						"{character:?} is absent from the receiving keyboard layout"
-					)));
-				}
-				let bytes = mapped.to_ne_bytes();
-				(u16::from(bytes[0]), bytes[1])
-			},
+			KeyName::Char(character) => layout_key(character, layout)?,
 		};
 		Ok(value)
+	}
+
+	/// The virtual key `layout` types `character` with, and the modifiers it
+	/// needs (`VkKeyScanExW`'s high byte).
+	pub(super) fn layout_key(character: char, layout: super::HKL) -> CoreResult<(u16, u8)> {
+		let mut units = [0; char::MAX_LEN_UTF16];
+		let encoded = character.encode_utf16(&mut units);
+		if encoded.len() != 1 {
+			return Err(DesktopError::input_failed(format!("{character:?} has no Win32 virtual key")));
+		}
+		// SAFETY: VkKeyScanExW is a scalar lookup on this layout.
+		let mapped = unsafe { VkKeyScanExW(units[0], layout) };
+		if mapped == -1 {
+			return Err(DesktopError::input_failed(format!(
+				"{character:?} is absent from the receiving keyboard layout"
+			)));
+		}
+		let bytes = mapped.to_ne_bytes();
+		Ok((u16::from(bytes[0]), bytes[1]))
 	}
 
 	/// Keys whose hardware scan code carries the `E0` extended prefix.
@@ -658,6 +708,22 @@ mod background {
 		/// ([`ensure_unmodified`]), so Alt is never down and no transition is a
 		/// `WM_SYSKEY*` message.
 		fn transition(&self, vk: u16, down: bool) -> CoreResult<()> {
+			let (message, lparam) = self.message(vk, down);
+			post(self.hwnd, message, usize::from(vk), lparam)
+		}
+
+		/// Releases a key [`KEY_GAP`] after its press. A window gone so soon was
+		/// most likely closed by the press, as Return does a dialog, and none is
+		/// left holding the key.
+		fn release_tap(&self, vk: u16) -> CoreResult<()> {
+			let (message, lparam) = self.message(vk, false);
+			match try_post(self.hwnd, message, usize::from(vk), lparam) {
+				Err(ERROR_INVALID_WINDOW_HANDLE) => Ok(()),
+				posted => posted.map_err(post_failed),
+			}
+		}
+
+		fn message(&self, vk: u16, down: bool) -> (u32, LPARAM) {
 			// SAFETY: MapVirtualKeyExW is a pure scalar lookup in the receiving
 			// layout.
 			let scan = unsafe { MapVirtualKeyExW(u32::from(vk), MAPVK_VK_TO_VSC, self.layout) } & 0xff;
@@ -668,12 +734,7 @@ mod background {
 			if !down {
 				bits |= (1 << 30) | (1 << 31);
 			}
-			post(
-				self.hwnd,
-				if down { WM_KEYDOWN } else { WM_KEYUP },
-				usize::from(vk),
-				i32::from_ne_bytes(bits.to_ne_bytes()) as isize,
-			)
+			(if down { WM_KEYDOWN } else { WM_KEYUP }, i32::from_ne_bytes(bits.to_ne_bytes()) as isize)
 		}
 
 		fn emit(&mut self, key: KeyName, direction: KeyDirection) -> CoreResult<()> {
@@ -683,14 +744,23 @@ mod background {
 			}
 		}
 
+		/// [`Self::emit`] for a key released [`KEY_GAP`] after its press.
+		fn tap(&mut self, key: KeyName, direction: KeyDirection) -> CoreResult<()> {
+			match direction {
+				KeyDirection::Press => self.key(key, true),
+				KeyDirection::Release => self.release_tap(virtual_key(key, self.layout)?.0),
+			}
+		}
+
 		fn key(&self, key: KeyName, down: bool) -> CoreResult<()> {
 			self.transition(virtual_key(key, self.layout)?.0, down)
 		}
 	}
 
 	/// Refuses background input holding a modifier before anything is posted:
-	/// see [`super::super::keyboard::posted_keys_dropped`]. Every key was
-	/// already resolved.
+	/// see [`super::super::keyboard::posted_keys_dropped`]. Runs before the keys
+	/// are resolved, so a shortcut whose letter the layout lacks still reaches
+	/// takeover.
 	fn ensure_unmodified(
 		hwnd: HWND,
 		layout: super::HKL,
@@ -717,9 +787,6 @@ mod background {
 		operation: impl FnOnce() -> CoreResult<()>,
 	) -> CoreResult<()> {
 		let mut emitter = KeyEmitter { hwnd, layout: super::keyboard_layout(Some(hwnd)) };
-		for &key in keys {
-			virtual_key(key, emitter.layout)?;
-		}
 		if !keys.is_empty() {
 			let class = window::class_name(hwnd);
 			let kind = if keys.len() > 1 || keys.iter().any(|key| key.is_modifier()) {
@@ -737,6 +804,9 @@ mod background {
 			}
 		}
 		ensure_unmodified(hwnd, emitter.layout, keys.iter().copied())?;
+		for &key in keys {
+			virtual_key(key, emitter.layout)?;
+		}
 		with_held_keys(
 			&mut emitter,
 			keys.iter().copied(),
@@ -753,7 +823,7 @@ mod background {
 	/// windows, when given). A shortcut fires on its last press, so the gap
 	/// before the releases settles: a cancel then stops the next call.
 	pub(super) fn key_chord(id: &str, keys: &[KeyName], element: Option<HWND>) -> CoreResult<()> {
-		with_window_keys(id, keys, element, || {
+		with_window_keys(id, keys, element, KeyEmitter::tap, || {
 			control::settle(KEY_GAP);
 			Ok(())
 		})
@@ -767,13 +837,14 @@ mod background {
 		duration: Duration,
 		element: Option<HWND>,
 	) -> CoreResult<()> {
-		with_window_keys(id, keys, element, || control::wait(duration))
+		with_window_keys(id, keys, element, KeyEmitter::emit, || control::wait(duration))
 	}
 
 	fn with_window_keys(
 		id: &str,
 		keys: &[KeyName],
 		element: Option<HWND>,
+		emit_transition: fn(&mut KeyEmitter, KeyName, KeyDirection) -> CoreResult<()>,
 		held: impl FnOnce() -> CoreResult<()>,
 	) -> CoreResult<()> {
 		control::check()?;
@@ -784,14 +855,14 @@ mod background {
 			EventKind::Keystroke
 		};
 		let mut emitter = KeyEmitter::to(id, root, element, kind)?;
+		ensure_unmodified(emitter.hwnd, emitter.layout, keys.iter().copied())?;
 		for &key in keys {
 			virtual_key(key, emitter.layout)?;
 		}
-		ensure_unmodified(emitter.hwnd, emitter.layout, keys.iter().copied())?;
 		with_held_keys(
 			&mut emitter,
 			keys.iter().copied(),
-			KeyEmitter::emit,
+			emit_transition,
 			|_| held(),
 			super::completed,
 		)
@@ -800,7 +871,9 @@ mod background {
 	/// Types `text` into window `id`: into `element`, one of its control
 	/// windows, when given, else into its focused control. Once the last
 	/// unit is out the waits after it settle: a cancel then stops the next
-	/// call, not this one.
+	/// call, not this one. When the text may still be unread by then
+	/// ([`maybe_unread`]), the call succeeds with the reason recorded by
+	/// [`control::report_text_unconfirmed`].
 	pub(super) fn type_text(id: &str, text: &str, element: Option<HWND>) -> CoreResult<()> {
 		control::check()?;
 		let root = hwnd(id)?;
@@ -818,8 +891,7 @@ mod background {
 					TextUnit::Enter => {
 						emitter.transition(VK_RETURN, true)?;
 						let result = control::sent_gap_wait(KEY_GAP, sent);
-						let release = control::cleanup(|| emitter.transition(VK_RETURN, false));
-						super::completed(result, release)?;
+						super::completed(result, emitter.release_tap(VK_RETURN))?;
 						control::sent_gap_wait(KEY_GAP + ENTER_SETTLE, sent)?;
 					},
 					TextUnit::Char(character) => {
@@ -832,18 +904,52 @@ mod background {
 				}
 			}
 		}
+		if !text.is_empty()
+			&& let Some(reason) = maybe_unread(id, emitter.hwnd)
+		{
+			control::report_text_unconfirmed(reason);
+		}
 		Ok(())
+	}
+
+	/// Why text just posted to `hwnd` of window `id` may still be unread, or
+	/// `None` once its thread answered an empty message. A thread reading
+	/// messages answers at once, ahead of the text; one Windows reports as hung
+	/// is not waited for. Near the run's deadline there is no time to ask, which
+	/// says nothing about the window. An answer shows only that the thread
+	/// handles sent messages: one blocked in a wait that pumps them (.NET's
+	/// `Thread.Join`) answers with the text still queued. A window found gone is
+	/// not reported.
+	fn maybe_unread(id: &str, hwnd: HWND) -> Option<String> {
+		// A cancelled run does not wait for the answer either.
+		let wait_ms = control::check().map_or(0, |()| value_write::operation_wait_ms());
+		let reason = if wait_ms == 0 {
+			format!("the run was about to end, so omp did not check that window {id} read it")
+		} else if matches!(
+			value_write::send_message_within(hwnd, WM_NULL, 0, 0, false, wait_ms),
+			Err(value_write::Unanswered::NoAnswer)
+		) {
+			format!("window {id} has not answered since")
+		} else {
+			return None;
+		};
+		Some(format!(
+			"{reason}; some or all of the text may still be queued and may arrive later, so check \
+			 the window before typing it again"
+		))
 	}
 
 	#[cfg(test)]
 	mod tests {
+		use std::{sync::mpsc, time::Instant};
+
 		use windows_sys::Win32::{
 			Graphics::Gdi::ClientToScreen,
 			UI::{
 				HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
 				WindowsAndMessaging::{
-					BS_OWNERDRAW, BS_PUSHBUTTON, DestroyWindow, SW_SHOWNOACTIVATE, ShowWindow,
-					WS_VISIBLE,
+					BS_OWNERDRAW, BS_PUSHBUTTON, DefWindowProcW, DestroyWindow, GWLP_WNDPROC, GetParent,
+					SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, WS_VISIBLE,
 				},
 			},
 		};
@@ -865,6 +971,84 @@ mod background {
 				count:     1,
 				modifiers: Modifiers::default(),
 			}
+		}
+
+		/// A field whose window closes when it reads a Return, as a dialog's
+		/// does.
+		unsafe extern "system" fn closing_field(
+			hwnd: HWND,
+			message: u32,
+			wparam: WPARAM,
+			lparam: LPARAM,
+		) -> isize {
+			// SAFETY: this fixture owns both windows; the arguments are the
+			// procedure's own.
+			unsafe {
+				if message == WM_KEYDOWN && wparam == usize::from(VK_RETURN) {
+					DestroyWindow(GetParent(hwnd));
+					return 0;
+				}
+				DefWindowProcW(hwnd, message, wparam, lparam)
+			}
+		}
+
+		#[test]
+		fn a_return_that_closes_its_window_succeeds_unless_more_was_to_follow() {
+			let fixture = ButtonThread::new();
+			let into_dialog = |input: fn(&str, Option<HWND>) -> CoreResult<()>| {
+				let (parent, field) = fixture.run(|| {
+					let parent = button_parent();
+					let field = button(parent, "STATIC", 0);
+					// SAFETY: this thread owns the field.
+					unsafe {
+						SetWindowLongPtrW(field, GWLP_WNDPROC, closing_field as *const () as isize)
+					};
+					(parent as usize, field as usize)
+				});
+				input(&parent.to_string(), Some(field as HWND))
+			};
+			into_dialog(|id, field| type_text(id, "name\n", field)).unwrap();
+			into_dialog(|id, field| key_chord(id, &[KeyName::Enter], field)).unwrap();
+			into_dialog(|id, field| type_text(id, "name\nmore", field)).unwrap_err();
+			into_dialog(|id, field| {
+				hold_keys(id, &[KeyName::Enter], Duration::from_millis(200), field)
+			})
+			.unwrap_err();
+		}
+
+		#[test]
+		fn typed_text_is_unconfirmed_unless_its_window_answered() {
+			let fixture = ButtonThread::new();
+			let (parent, field) = fixture.run(|| {
+				let parent = button_parent();
+				(parent as usize, button(parent, "STATIC", 0) as usize)
+			});
+			let type_with = |time_left: Duration| {
+				let source = control::CancellationSource::default();
+				source.set_deadline(Some(Instant::now() + control::DEADLINE_MARGIN + time_left));
+				control::with_token_for_test(&source.token(), || {
+					type_text(&parent.to_string(), "hi", Some(field as HWND)).unwrap();
+				});
+				control::take_text_unconfirmed()
+			};
+			assert_eq!(type_with(Duration::from_secs(60)), None);
+			// The window is fine, but there is no time left to ask it.
+			let unasked = type_with(Duration::ZERO).expect("nothing saw the text read");
+			assert!(unasked.contains("the run was about to end"), "{unasked}");
+			std::thread::scope(|scope| {
+				let (stalled, stall) = mpsc::channel();
+				let (_wake, asleep) = mpsc::channel::<()>();
+				let fixture = &fixture;
+				scope.spawn(move || {
+					fixture.run(move || {
+						stalled.send(()).unwrap();
+						let _ = asleep.recv();
+					});
+				});
+				stall.recv().unwrap();
+				let unanswered = type_with(Duration::from_secs(1)).expect("the thread is stalled");
+				assert!(unanswered.contains("has not answered"), "{unanswered}");
+			});
 		}
 
 		#[test]
@@ -925,6 +1109,7 @@ mod background {
 
 mod foreground {
 	use std::{
+		cell::Cell,
 		ptr::null_mut,
 		time::{Duration, Instant},
 	};
@@ -953,10 +1138,12 @@ mod foreground {
 
 	use super::{
 		CoreResult, DesktopError, KeyName, Modifiers, MouseButton, PointerEvent, background, control,
+		cursor,
 	};
 	use crate::desktop::{
 		types::DesktopFocusReturn,
 		win32::{
+			activity,
 			delivery::{TextUnit, text_units},
 			window,
 		},
@@ -981,12 +1168,66 @@ mod foreground {
 	/// is handed back.
 	const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
+	/// What a send compares the session's newest input not OMP's
+	/// ([`activity::last_input`]) against.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum UserBaseline {
+		/// No takeover is sending on this thread.
+		Outside,
+		/// The running takeover began sending when that input was this.
+		Since(Option<Duration>),
+	}
+
+	thread_local! {
+		static USER_BASELINE: Cell<UserBaseline> = const { Cell::new(UserBaseline::Outside) };
+	}
+
+	/// Keeps a takeover's user-input baseline current on this thread until
+	/// dropped, restoring the one it replaced.
+	struct UserWatch(UserBaseline);
+
+	impl UserWatch {
+		fn enter(baseline: Option<Duration>) -> Self {
+			Self(USER_BASELINE.replace(UserBaseline::Since(baseline)))
+		}
+	}
+
+	impl Drop for UserWatch {
+		fn drop(&mut self) {
+			USER_BASELINE.set(self.0);
+		}
+	}
+
+	/// Before each takeover send: refuses once the session has had input that
+	/// was not OMP's (a key, click or pointer move) since the takeover began
+	/// sending, so the user taking over the keyboard or pointer stops it at
+	/// once; releases of what was already pressed still go out. Outside a
+	/// takeover it reads nothing.
+	fn uninterrupted(
+		baseline: UserBaseline,
+		last_input: impl FnOnce() -> CoreResult<Option<Duration>>,
+	) -> CoreResult<()> {
+		match baseline {
+			UserBaseline::Since(baseline) if last_input()? != baseline => {
+				Err(DesktopError::user_intervened(
+					"the user pressed a key, clicked or moved the pointer during this takeover; input \
+					 sent before that may already have landed, nothing more was sent and held keys and \
+					 buttons were released; observe the window again before acting",
+				))
+			},
+			_ => Ok(()),
+		}
+	}
+
 	/// Activates the target for foreground input and hands the foreground back
 	/// to the user's window once the target has consumed it.
 	struct ForegroundGuard {
 		previous: HWND,
 		target:   HWND,
 		settle:   Duration,
+		/// The user's newest input and the target application's windows when the
+		/// takeover began sending.
+		began:    Option<(Option<Duration>, window::AppWindows)>,
 		armed:    bool,
 	}
 
@@ -995,6 +1236,10 @@ mod foreground {
 			control::check()?;
 			let target = background::hwnd(id)?;
 			background::ensure_integrity(id, target)?;
+			// Finding an element's window can take a while after the lease's
+			// admission check: the session must still be quiet as it comes
+			// forward.
+			activity::activating()?;
 			// SAFETY: GetForegroundWindow has no preconditions.
 			let previous = unsafe { GetForegroundWindow() };
 			if previous.is_null() {
@@ -1002,20 +1247,21 @@ mod foreground {
 					"cannot save the current foreground window; no input was sent",
 				));
 			}
-			let mut guard = Self { previous, target, settle, armed: true };
-			if previous != target {
-				let activation = (|| {
+			let mut guard = Self { previous, target, settle, began: None, armed: true };
+			let activation = activity::activated(|| {
+				if previous != target {
 					let _ = window::activate(target)?;
 					if !window::wait_for_foreground(target, ACTIVATION_TIMEOUT)? {
 						return Err(DesktopError::input_failed(format!(
 							"Windows refused to activate the exact target window {id}; no input was sent"
 						)));
 					}
-					control::wait(Duration::from_millis(20))
-				})();
-				if let Err(error) = activation {
-					return super::completed(Err(error), guard.restore()).map(|()| guard);
+					control::wait(Duration::from_millis(20))?;
 				}
+				Ok(())
+			});
+			if let Err(error) = activation {
+				return super::completed(Err(error), guard.restore()).map(|()| guard);
 			}
 			Ok(guard)
 		}
@@ -1023,13 +1269,42 @@ mod foreground {
 		fn run(mut self, operation: impl FnOnce(HWND) -> CoreResult<()>) -> CoreResult<()> {
 			let result = control::check()
 				.and_then(|()| ensure_foreground(self.target))
-				.and_then(|()| operation(self.target));
+				.and_then(|()| {
+					let baseline = activity::last_input()?;
+					self.began = window::AppWindows::of(self.target).map(|app| (baseline, app));
+					let _watch = UserWatch::enter(baseline);
+					operation(self.target)
+				});
 			// Preserve the target's consumption window after any delivery, even
 			// a partial one; a cancel during it leaves sent input reported sent.
 			control::settle(self.settle);
-			let restored = self.restore();
+			let mut restored = self.restore();
 			self.report(restored.is_ok());
+			if result.is_ok()
+				&& let Err(error) = &mut restored
+			{
+				error.message.insert_str(0, "the input was sent, but ");
+			}
 			super::completed(result, restored)
+		}
+
+		/// Whether the input, not the user, moved the foreground to `front`: the
+		/// target's process opened that window since the takeover began sending,
+		/// or the input closed the target the user already had in front. The
+		/// user's input since then rules it out, but Windows dates input in
+		/// ticks, so the user's within a tick of OMP's reads as OMP's: its
+		/// absence never clears a window that was there before. A window the
+		/// user opens in the target within such a tick, or asked for before the
+		/// takeover, still reads as the input's, and so does another Store
+		/// app's: their frames share one process.
+		fn moved_by_input(&self, front: HWND) -> bool {
+			let Some((baseline, app)) = &self.began else {
+				return false;
+			};
+			// SAFETY: IsWindow validates the previously observed handle.
+			let closed = self.previous == self.target && unsafe { IsWindow(self.target) } == 0;
+			(closed || app.opened_since(front))
+				&& activity::last_input().is_ok_and(|newest| newest == *baseline)
 		}
 
 		/// Records for the host where the takeover left the foreground, read
@@ -1064,10 +1339,15 @@ mod foreground {
 				// SAFETY: GetAncestor validates the observed handle, including
 				// null.
 				let owner = unsafe { GetAncestor(current, GA_ROOTOWNER) };
-				if current != self.target && owner != self.target {
+				if current != self.target && owner != self.target && !self.moved_by_input(current) {
 					return Err(DesktopError::input_failed(
 						"foreground changed during takeover; left the newly active window untouched",
 					));
+				}
+				// The user was already in the target, so there is no other window
+				// to hand back; the one in front now, its dialog included, stays.
+				if self.previous == self.target {
+					return Ok(());
 				}
 				// SAFETY: IsWindow validates the previously observed handle.
 				if unsafe { IsWindow(self.previous) } == 0 {
@@ -1138,6 +1418,7 @@ mod foreground {
 	/// newly opened sibling/modal windows never become silent input targets.
 	fn send_to(target: HWND, events: &[INPUT]) -> CoreResult<()> {
 		control::check()?;
+		uninterrupted(USER_BASELINE.get(), activity::last_input)?;
 		ensure_foreground(target)?;
 		send(events)
 	}
@@ -1159,10 +1440,12 @@ mod foreground {
 		if events.is_empty() {
 			return Ok(());
 		}
+		let sending = activity::sending();
 		// SAFETY: `events` is an initialized INPUT slice copied synchronously by
 		// Win32.
 		let sent =
 			unsafe { SendInput(events.len() as u32, events.as_ptr(), size_of::<INPUT>() as i32) };
+		sending.sent(sent != 0);
 		if sent as usize == events.len() {
 			Ok(())
 		} else {
@@ -1173,8 +1456,11 @@ mod foreground {
 			let cleanup = control::cleanup(|| {
 				let mut cleanup = Ok(());
 				for release in releases.iter().rev() {
+					let sending = activity::sending();
 					// SAFETY: release is one initialized INPUT copied synchronously.
-					if unsafe { SendInput(1, release, size_of::<INPUT>() as i32) } != 1 {
+					let released = unsafe { SendInput(1, release, size_of::<INPUT>() as i32) } == 1;
+					sending.sent(released);
+					if !released {
 						cleanup =
 							Err(DesktopError::input_failed("SendInput could not release inserted input"));
 					}
@@ -1296,8 +1582,8 @@ mod foreground {
 	/// The horizontal then vertical wheel packets for `dx`/`dy` (one notch per
 	/// 100 units, rounded half up; positive `dy` scrolls down).
 	fn wheel_events(dx: f64, dy: f64) -> impl Iterator<Item = INPUT> {
-		let horizontal = super::scroll_steps(dx).saturating_mul(120);
-		let vertical = super::scroll_steps(dy).saturating_mul(-120);
+		let horizontal = crate::desktop::backend::wheel_notches(dx).saturating_mul(120);
+		let vertical = crate::desktop::backend::wheel_notches(dy).saturating_mul(-120);
 		[(MOUSEEVENTF_HWHEEL, horizontal), (MOUSEEVENTF_WHEEL, vertical)]
 			.into_iter()
 			.filter(|&(_, data)| data != 0)
@@ -1404,9 +1690,12 @@ mod foreground {
 				let (down, up) = button_flags(button);
 				with_keys(Some(target), &keys, || {
 					send_to(target, &[start, mouse_event(down, 0)])?;
+					let held = cursor::begin_drag((x, y));
 					let movement = path.iter().skip(1).try_for_each(|&(x, y)| {
 						control::wait(DRAG_STEP)?;
-						send_to(target, &[move_event(x, y)?])
+						send_to(target, &[move_event(x, y)?])?;
+						held.dragged((x, y));
+						Ok(())
 					});
 					// Releases must still reach the system input state when
 					// focus changed or the operation was cancelled during a drag.
@@ -1563,9 +1852,19 @@ mod foreground {
 		let receiver = window::focused_descendant(receiver).unwrap_or(receiver);
 		let layout = super::keyboard_layout(Some(receiver));
 		let mut virtual_keys = Vec::with_capacity(keys.len().saturating_mul(2));
+		let shortcut = keys
+			.iter()
+			.any(|key| matches!(key, KeyName::Ctrl | KeyName::Alt | KeyName::Meta));
 		for &key in keys {
 			control::check()?;
-			let (vk, implicit) = background::virtual_key(key, layout)?;
+			let (vk, implicit) = match key {
+				KeyName::Char(character) if shortcut => {
+					super::super::keyboard::shortcut_key(character, |character| {
+						background::layout_key(character, layout)
+					})?
+				},
+				_ => background::virtual_key(key, layout)?,
+			};
 			if implicit & 1 != 0 {
 				virtual_keys.push(background::virtual_key(KeyName::Shift, layout)?.0);
 			}
@@ -1688,9 +1987,11 @@ mod foreground {
 		let marker = [key_event(DRAIN_KEY, false, layout), key_event(DRAIN_KEY, true, layout)];
 		// The text is out, so the marker goes even after a cancel that came
 		// since; the wait below ends on it.
+		let sending = activity::sending();
 		// SAFETY: `marker` is an initialized INPUT slice copied synchronously.
 		let sent =
 			unsafe { SendInput(marker.len() as u32, marker.as_ptr(), size_of::<INPUT>() as i32) };
+		sending.sent(sent != 0);
 		let deadline = Instant::now() + DRAIN_TIMEOUT;
 		let unread = if sent as usize == marker.len() {
 			loop {
@@ -1754,6 +2055,44 @@ mod foreground {
 	#[cfg(test)]
 	mod tests {
 		use super::*;
+		use crate::desktop::error::ErrorCode;
+
+		#[test]
+		fn user_input_during_a_takeover_stops_its_next_send() {
+			let at = |ms| Some(Duration::from_millis(ms));
+			// Outside a takeover nothing is read, so nothing can refuse.
+			assert!(uninterrupted(UserBaseline::Outside, || unreachable!()).is_ok());
+			// Only OMP's own input since the takeover began: keep sending.
+			assert!(uninterrupted(UserBaseline::Since(at(5)), || Ok(at(5))).is_ok());
+			assert!(uninterrupted(UserBaseline::Since(None), || Ok(None)).is_ok());
+			// The user's key, click or pointer move since then stops it.
+			assert_eq!(
+				uninterrupted(UserBaseline::Since(at(5)), || Ok(at(9)))
+					.unwrap_err()
+					.code,
+				ErrorCode::UserIntervened
+			);
+			assert_eq!(
+				uninterrupted(UserBaseline::Since(None), || Ok(at(1)))
+					.unwrap_err()
+					.code,
+				ErrorCode::UserIntervened
+			);
+		}
+
+		#[test]
+		fn a_nested_takeover_watch_restores_the_outer_baseline() {
+			let outer = Some(Duration::from_millis(3));
+			{
+				let _outer = UserWatch::enter(outer);
+				{
+					let _inner = UserWatch::enter(None);
+					assert_eq!(USER_BASELINE.get(), UserBaseline::Since(None));
+				}
+				assert_eq!(USER_BASELINE.get(), UserBaseline::Since(outer));
+			}
+			assert_eq!(USER_BASELINE.get(), UserBaseline::Outside);
+		}
 
 		#[test]
 		fn foreground_loss_skips_activation_capable_callback() {
@@ -1767,7 +2106,8 @@ mod foreground {
 			let target = unsafe { GetDesktopWindow() };
 			assert_ne!(previous, target);
 			let called = Cell::new(false);
-			let guard = ForegroundGuard { previous, target, settle: Duration::ZERO, armed: true };
+			let guard =
+				ForegroundGuard { previous, target, settle: Duration::ZERO, began: None, armed: true };
 			let result = guard.run(|_| {
 				called.set(true);
 				Ok(())
@@ -1963,4 +2303,23 @@ pub(super) fn raise_window(id: &str) -> CoreResult<()> {
 	window::wait_for_foreground(hwnd, Duration::from_millis(500))?.ok_or_else(|| {
 		DesktopError::input_failed(format!("Windows refused to raise window {id} (foreground lock)"))
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn background_scroll_keeps_the_posted_wheel_range() {
+		for (delta, expected) in
+			[(0.0, Some(0)), (27_300.0, Some(32_760)), (27_400.0, None), (f64::MAX, None)]
+		{
+			assert_eq!(
+				background_wheel(crate::desktop::backend::wheel_notches(delta))
+					.map_err(|error| error.code),
+				expected.ok_or(super::super::super::error::ErrorCode::InputFailed),
+				"{delta}"
+			);
+		}
+	}
 }

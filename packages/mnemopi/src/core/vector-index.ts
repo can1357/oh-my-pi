@@ -12,48 +12,6 @@ export interface ExactVectorIndex<TId> {
 	readonly count: number;
 }
 
-export interface VectorIndexRow<TId> {
-	id: TId;
-	vector: readonly number[] | null | undefined;
-}
-
-export function buildExactVectorIndex<TId>(rows: readonly VectorIndexRow<TId>[]): ExactVectorIndex<TId> {
-	const valid: Array<{ id: TId; vector: readonly number[]; norm: number }> = [];
-	let dimensions = 0;
-	for (const row of rows) {
-		const vector = row.vector;
-		if (!vector || vector.length === 0) continue;
-		let normSq = 0;
-		for (let i = 0; i < vector.length; i += 1) {
-			const value = vector[i] ?? 0;
-			if (!Number.isFinite(value)) {
-				normSq = 0;
-				break;
-			}
-			normSq += value * value;
-		}
-		if (normSq <= 0) continue;
-		valid.push({ id: row.id, vector, norm: Math.sqrt(normSq) });
-		if (vector.length > dimensions) dimensions = vector.length;
-	}
-
-	// Float32Array keeps a compact contiguous matrix that matches the shape we'd
-	// feed into future ANN/quantized backends. Exact cosine ranking remains sound
-	// here because we store normalized vectors and only compare normalized dots.
-	const matrix = new Float32Array(valid.length * dimensions);
-	const ids: TId[] = [];
-	for (let row = 0; row < valid.length; row += 1) {
-		const item = valid[row];
-		ids.push(item.id);
-		const offset = row * dimensions;
-		for (let col = 0; col < item.vector.length; col += 1) {
-			matrix[offset + col] = (item.vector[col] ?? 0) / item.norm;
-		}
-	}
-
-	return { ids, matrix, dimensions, count: ids.length };
-}
-
 export function searchExactVectorIndex<TId>(
 	index: ExactVectorIndex<TId>,
 	query: readonly number[],

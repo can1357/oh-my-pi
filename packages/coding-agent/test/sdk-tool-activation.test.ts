@@ -7,6 +7,7 @@ import type { AgentToolResult, StreamFn } from "@oh-my-pi/pi-agent-core";
 import type { Model, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
@@ -29,7 +30,8 @@ import {
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
+import { cfgFindEnabled, cfgSecurityEnabled, cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { resetYieldTurnState } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { logger, removeSyncWithRetries, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
@@ -123,6 +125,13 @@ const runnerOf = (session: AgentSession) => {
 	return runner;
 };
 const emitStart = (session: AgentSession) => runnerOf(session).emit({ type: "session_start" });
+/** Lets setting listeners (microtask-queued, some chained) finish their registry mutations. */
+const settleSettingListeners = async (session: AgentSession) => {
+	for (let round = 0; round < 3; round++) {
+		await Promise.resolve();
+		await session.runToolRegistryMutation(async () => undefined);
+	}
+};
 const initExtensions = (session: AgentSession) =>
 	initializeExtensions(session, { reportSendError: vi.fn(), reportRuntimeError: vi.fn() });
 
@@ -213,7 +222,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 	const stallFirstPresentation = (session: AgentSession, afterApply?: (toolNames: string[]) => void): void => {
 		const original = session.setActiveToolPresentation.bind(session);
 		vi.spyOn(session, "setActiveToolPresentation")
-			.mockImplementationOnce((_toolNames, _mounted, _force, signal) =>
+			.mockImplementationOnce((_toolNames, _mounted, signal) =>
 				untilAborted(signal, Promise.withResolvers<void>().promise),
 			)
 			.mockImplementation(async (...args) => {
@@ -306,6 +315,33 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		);
 	});
 
+	it.each(["static", "session_start"])("serves read help through a %s extension override", async timing => {
+		const register = timing === "static" ? staticExt : lateExt;
+		const wrapper = register({
+			...def("read"),
+			parameters: type({ path: "string" }),
+			async execute(_id, _params, _signal, _onUpdate, ctx) {
+				if (!ctx.invokeTool) throw new Error("Missing native read");
+				return ctx.invokeTool({ path: "help://read/urls" });
+			},
+		});
+		const session = await open({
+			extensions: [wrapper],
+			settings: Settings.isolated({ "bashInterceptor.enabled": false }),
+		});
+		await initExtensions(session);
+		// Neither lookup should require a prior call to the native reader.
+		const grep = session.getToolByName("grep")!;
+		const bash = session.getToolByName("bash")!;
+		const matches = await grep.execute("grep-help", { pattern: "git://", path: "help://read/urls" });
+		expect(toolResultText(matches)).toContain("git://status");
+		const cat = await bash.execute("bash-help", { command: "cat help://read/urls" });
+		expect(toolResultText(cat)).toContain("git://status");
+		// Only the wrapper maps this path to the native topic.
+		const result = await session.getToolByName("read")!.execute("read-help", { path: "url-reference" });
+		expect(toolResultText(result)).toContain("git://status");
+	});
+
 	it("leaves tool commands off when a registered bash has no native tool behind it (#18339)", async () => {
 		const session = await open({
 			toolNames: ["read", "grep", "glob"],
@@ -325,7 +361,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const toggle = async (enabled: boolean) => {
 			cfgExternalThinking.set(settings, enabled);
 			await Promise.resolve();
-			await session.refreshBaseSystemPrompt();
+			await session.proposeHeadRefresh();
 		};
 		await toggle(true);
 		expect(session.getActiveToolNames()).toContain("think");
@@ -350,6 +386,25 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			await session.setModel(model);
 			expect(session.getActiveToolNames().includes("think")).toBe(exposed);
 			expect(promptText(session).includes(thinkPrompt)).toBe(exposed);
+		}
+	});
+
+	// Codex and Claude rejected or never saw the tool; listing it anyway sent the model hunting for it.
+	it("activates video_read only while the model can call it natively", async () => {
+		grantAuth("anthropic", "openai", "openai-codex");
+		const session = await open({ model: getBundledModel("anthropic", "claude-opus-5-5") });
+		const listed = () => promptText(session).includes("video_read");
+		expect(session.getActiveToolNames()).not.toContain("video_read");
+		expect(listed()).toBe(false);
+		for (const [model, active] of [
+			[getBundledModel("openai", "gpt-6.3-astra"), true],
+			[getBundledModel("openai-codex", "gpt-6.3-astra"), false],
+			[getBundledModel("openai", "gpt-6.3-astra"), true],
+			[getBundledModel("anthropic", "claude-opus-5-5"), false],
+		] as const) {
+			await session.setModel(model);
+			expect(session.getActiveToolNames().includes("video_read")).toBe(active);
+			expect(listed()).toBe(active);
 		}
 	});
 
@@ -606,6 +661,17 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(session.getToolByName(rpcHostTool.name)?.label).toBe(rpcHostTool.label);
 	});
 
+	it("rejects RPC host tools in the reserved mcp__ namespace instead of losing them on MCP refresh", async () => {
+		const session = await open();
+		await session.refreshRpcHostTools([def("demo__ping")]);
+		await expect(session.refreshRpcHostTools([def("mcp__demo_ping"), def("demo__ping")])).rejects.toThrow(
+			'RPC host tool "mcp__demo_ping" uses the "mcp__" prefix, which is reserved for MCP tools',
+		);
+		await session.refreshMCPTools([]);
+		expect(session.getToolByName("mcp__demo_ping")).toBeUndefined();
+		expect(session.getEnabledToolNames()).toContain("demo__ping");
+	});
+
 	it("serializes late extension activation with MCP refreshes", async () => {
 		const mcpTool = mcpDef("mcp__serialized_refresh_lookup", "serialized", "refresh_lookup");
 		const session = await open({ extensions: [lateExt(def("serialized_lifecycle_tool"))] });
@@ -801,29 +867,26 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const session = await open({
 			extensions: [
 				pi => {
-					for (const name of ["stalled_registration_tool", "recovered_registration_tool"]) {
-						pi.on("session_start", async () => {
-							await Promise.resolve();
-							pi.registerTool(def(name, { loadMode: "essential" }));
-						});
-					}
+					const names = ["stalled_registration_tool", "recovered_registration_tool"];
+					// Register synchronously so the stalled tool is always inside the 10ms handler's scope.
+					pi.on("session_start", () => {
+						const name = names.shift();
+						if (name) pi.registerTool(def(name, { loadMode: "essential" }));
+					});
 				},
 			],
 		});
 		stallFirstPresentation(session);
 		const errors: string[] = [];
-		cleanups.push(
-			runnerOf(session).onError(error => {
-				errors.push(error.error);
-				// The 10ms budget only reaps the stalled first handler; handlers run sequentially and
-				// read the budget per handler, so restoring it keeps load from timing out the recovery.
-				testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
-			}),
-		);
+		cleanups.push(runnerOf(session).onError(error => errors.push(error.error)));
+		// The runner reads the budget once per emission, so only the stalled emission runs under 10ms;
+		// the recovering registration is a later emission under the default budget.
 		testSetExtensionHandlerTimeoutMs(10);
 		await emitStart(session);
+		testSetExtensionHandlerTimeoutMs(EXTENSION_HANDLER_TIMEOUT_MS);
+		await emitStart(session);
 
-		expect(errors).toContain("handler timed out after 10ms");
+		expect(errors.filter(error => error.includes("timed out"))).toEqual(["handler timed out after 10ms"]);
 		expect(session.getToolByName("stalled_registration_tool")).toBeUndefined();
 		expect(session.getEnabledToolNames()).toContain("recovered_registration_tool");
 	});
@@ -967,7 +1030,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const keptWithinRun = await yieldTool.execute("run1-finalize", { type: "result" });
 		expect(keptWithinRun.content).toEqual([{ type: "text", text: "Result submitted." }]);
 		resetYieldTurnState(yieldTool);
-		await expect(yieldTool.execute("run2-empty", { type: "result" })).rejects.toThrow(/none were submitted/);
+		await expect(yieldTool.execute("run2-empty", { type: "result" })).rejects.toThrow(/and there are none/);
 	});
 
 	it("normalizes legacy builtin toolNames before selecting the active SDK tools", async () => {
@@ -1050,20 +1113,34 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		]);
 	});
 
-	it("registers the xAI TTS tool only when enabled, as a mounted command", async () => {
-		const disabled = await open();
-		expect(disabled.getAllToolNames()).not.toContain("tts");
-		const enabled = await open({ settings: Settings.isolated({ "speechgen.enabled": true }) });
-		expect(mountedNames(enabled)).toContain("tts");
-		expect(enabled.getActiveToolNames()).not.toContain("tts");
+	it("adds todo for a prewalk's plan nudge while todo.enabled is off, and /new drops it", async () => {
+		grantAuth("openai");
+		const session = await open({ settings: Settings.isolated({ "todo.enabled": false }) });
+		expect(session.getAllToolNames()).not.toContain("todo");
+		const mock = createMockModel({
+			responses: [{ content: ["looked around"] }, { content: ["planned"] }, { content: ["continuing"] }],
+		});
+		const requestTools: string[][] = [];
+		session.agent.streamFn = (model, context, options) => {
+			requestTools.push((context.tools ?? []).map(tool => tool.name));
+			return mock.stream(model, context, options);
+		};
+		expect(session.armPrewalk(getBundledModel("openai", "gpt-5"))).toBe(true);
+
+		await session.prompt("trace the sync engine, then fix the stale cursor");
+
+		// The task's own request goes out as configured; the plan nudge's request offers the todo list it asks for.
+		expect(requestTools).toHaveLength(3);
+		expect(requestTools[0]).not.toContain("todo");
+		expect(requestTools[1]).toContain("todo");
+		expect(await session.newSession()).toBe(true);
+		expect(session.getAllToolNames()).not.toContain("todo");
 	});
 
 	it("keeps restricted host tool lists isolated from configured custom capabilities", async () => {
 		const configuredSettings = () =>
 			Settings.isolated({
 				modelRoles: { image: "openai/gpt-image-1" },
-				"generate_image.enabled": true,
-				"speechgen.enabled": true,
 				"memory.backend": "hindsight",
 				"autolearn.enabled": true,
 			});
@@ -1090,22 +1167,13 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			settings: configuredSettings(),
 			extensions: [toolActivationExtension],
 			customTools: [sdkCustomTool],
-			toolNames: ["read", "generate_image"],
+			toolNames: ["read"],
 			requireYieldTool: true,
 			restrictToolNames: false,
 		});
 		// Without bash, ambient custom and extension capabilities present top-level.
 		expect(normal.getActiveToolNames()).toEqual(
-			expect.arrayContaining([
-				"read",
-				"yield",
-				"generate_image",
-				"learn",
-				"manage_skill",
-				"tts",
-				"default_active_tool",
-				"sdk_custom_tool",
-			]),
+			expect.arrayContaining(["read", "yield", "learn", "manage_skill", "default_active_tool", "sdk_custom_tool"]),
 		);
 		expect(normal.getActiveToolNames()).not.toContain("write");
 		expect(normal.getToolCommandEntries()).toEqual([]);
@@ -1324,5 +1392,104 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const { write, target } = await advisorWriteTool("allow", ["read"]);
 		expect((await write()).isError).toBeUndefined();
 		expect(fs.readFileSync(target, "utf8")).toBe("written\n");
+	});
+
+	it("skips system prompt rebuild when task.maxRecursionDepth changes without affecting this depth", async () => {
+		const settings = Settings.isolated({ "tools.commands": false });
+		cfgTaskMaxRecursionDepth.override(settings, 1);
+		let promptBuilds = 0;
+		const session = await open({
+			settings,
+			systemPrompt: blocks => {
+				promptBuilds++;
+				return blocks;
+			},
+		});
+		expect(session.getActiveToolNames()).toContain("task");
+		const buildsAfterStart = promptBuilds;
+		const promptAfterStart = session.systemPrompt;
+
+		// At taskDepth 0, raising maxRecursionDepth from 1 to 2 changes no tools or descriptions.
+		cfgTaskMaxRecursionDepth.override(settings, 2);
+		await session.reconcileBuiltinTools();
+		expect(promptBuilds).toBe(buildsAfterStart);
+		expect(session.systemPrompt).toBe(promptAfterStart);
+		expect(session.getActiveToolNames()).toContain("task");
+
+		// Lowering to 0 disables `task` at depth 0, which must remove it and rebuild the prompt.
+		cfgTaskMaxRecursionDepth.override(settings, 0);
+		await session.reconcileBuiltinTools();
+		expect(promptBuilds).toBeGreaterThan(buildsAfterStart);
+		expect(session.getActiveToolNames()).not.toContain("task");
+	});
+
+	it("applies security:// prompt guidance on a security.enabled change whether security_scan is selected or excluded", async () => {
+		const excludedSettings = Settings.isolated({ "tools.commands": false });
+		cfgSecurityEnabled.override(excludedSettings, false);
+		let failExcludedBuilds = false;
+		const excluded = await open({
+			settings: excludedSettings,
+			toolNames: ["read"],
+			systemPrompt: blocks => {
+				if (failExcludedBuilds) throw new Error("transient prompt callback failure");
+				return blocks;
+			},
+		});
+		expect(promptText(excluded)).not.toContain("security://");
+
+		// A failed rebuild must not commit the new security.enabled surface, so retrying succeeds.
+		failExcludedBuilds = true;
+		cfgSecurityEnabled.override(excludedSettings, true);
+		await expect(excluded.reconcileBuiltinTools()).rejects.toThrow("transient prompt callback failure");
+		expect(promptText(excluded)).not.toContain("security://");
+
+		failExcludedBuilds = false;
+		await excluded.reconcileBuiltinTools();
+		await settleSettingListeners(excluded);
+		expect(promptText(excluded)).toContain("security://");
+
+		const selectedSettings = Settings.isolated({ "tools.commands": false });
+		cfgSecurityEnabled.override(selectedSettings, false);
+		const selected = await open({ settings: selectedSettings });
+		expect(selected.getActiveToolNames()).not.toContain("security_scan");
+		expect(promptText(selected)).not.toContain("security://");
+
+		// The setting's own listeners apply it: no explicit reconcile.
+		cfgSecurityEnabled.override(selectedSettings, true);
+		await settleSettingListeners(selected);
+		expect(selected.getActiveToolNames()).toContain("security_scan");
+		expect(promptText(selected)).toContain("security://");
+	});
+
+	it("rebuilds auto-learn prompt guidance when autolearn.enabled disables inactive built-in tools", async () => {
+		const settings = Settings.isolated({ "tools.commands": false, "autolearn.enabled": true });
+		const session = await open({ settings });
+		await session.setActiveToolsByName(["read"]);
+		expect(promptText(session)).toContain("manage_skill");
+
+		cfgAutolearnEnabled.override(settings, false);
+		await session.reconcileBuiltinTools();
+		// The guidance itself is a prompt input: it reaches the head through the settings-wide refresh proposal.
+		await settleSettingListeners(session);
+		expect(session.hasBuiltInTool("manage_skill")).toBe(false);
+		expect(session.hasBuiltInTool("learn")).toBe(false);
+		expect(promptText(session)).not.toContain("manage_skill");
+	});
+
+	it("rebuilds inline grep/glob find hints when find.enabled removes find", async () => {
+		const settings = Settings.isolated({
+			"tools.commands": true,
+			"tools.commandDocs": "builtins",
+			inlineToolDescriptors: "on",
+			"find.enabled": "on",
+		});
+		const session = await open({ settings });
+		expect(session.getAllToolNames()).toContain("find");
+		expect(promptText(session)).toContain("Behavior search → `find`.");
+
+		cfgFindEnabled.override(settings, "off");
+		await session.reconcileBuiltinTools();
+		expect(session.getAllToolNames()).not.toContain("find");
+		expect(promptText(session)).not.toContain("Behavior search → `find`.");
 	});
 });

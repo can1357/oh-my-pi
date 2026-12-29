@@ -2,7 +2,7 @@ import { $env } from "@oh-my-pi/pi-utils";
 import type { ResponseInput, ResponseInputItem } from "./providers/openai-responses-wire";
 import { isMalformedToolCallName, redactSensitiveCredentials } from "./providers/transform-messages";
 export { normalizeToolCallId } from "./providers/transform-messages";
-import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload } from "./types";
+import type { CacheRetention, OpenAIResponsesHistoryPayload, ProviderPayload, StreamOptions } from "./types";
 import { invalidToolCallArguments } from "./utils/tool-call-arguments";
 
 type OpenAIResponsesReplayItem = ResponseInput[number];
@@ -33,6 +33,24 @@ export function normalizeSystemPrompts(systemPrompt: readonly string[] | string 
 	return prompts
 		.map(prompt => redactSensitiveCredentials(prompt.toWellFormed()))
 		.filter(prompt => prompt.trim().length > 0);
+}
+
+/** Leading tags of system prompt segments that vary by session or directory. */
+const VOLATILE_SYSTEM_PROMPT_MARKERS = ["<memories>", "<project-context>"];
+
+/**
+ * Index of the system prompt segment a prompt-cache head breakpoint closes: the
+ * last one before the first segment that varies by session or directory
+ * (`<memories>`, `<project-context>`), so sessions anywhere share the cached
+ * tools and static prompt. The last segment when the first one already varies
+ * or none does; -1 without segments. Anthropic and OpenAI anchor their head here.
+ */
+export function systemPromptCacheAnchor(segments: readonly (string | { readonly text: string })[]): number {
+	const firstVolatile = segments.findIndex(segment => {
+		const text = typeof segment === "string" ? segment : segment.text;
+		return VOLATILE_SYSTEM_PROMPT_MARKERS.some(marker => text.startsWith(marker));
+	});
+	return firstVolatile <= 0 ? segments.length - 1 : firstVolatile - 1;
 }
 
 type ResponsesToolItemIdPrefix = "fc" | "ctc";
@@ -220,6 +238,8 @@ function isOpenAIResponsesClientInputBoundary(item: Record<string, unknown>): bo
 		case "function_call_output":
 		case "custom_tool_call_output":
 		case "computer_call_output":
+		case "video_metadata_call_output":
+		case "video_read_call_output":
 		case "local_shell_call_output":
 		case "shell_call_output":
 		case "apply_patch_call_output":
@@ -531,6 +551,8 @@ function isResponsesToolResultItem(type: unknown): boolean {
 		type === "function_call_output" ||
 		type === "custom_tool_call_output" ||
 		type === "computer_call_output" ||
+		type === "video_metadata_call_output" ||
+		type === "video_read_call_output" ||
 		type === "local_shell_call_output" ||
 		type === "shell_call_output" ||
 		type === "apply_patch_call_output"
@@ -666,11 +688,19 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 	if (item.type === "reasoning") {
 		return sanitizeOpenAIResponsesReasoningItemForReplay(item, preserveReasoningItemIds);
 	}
-	const sanitizedItem = stripOpenAIResponsesInternalMetadataForReplay(
-		item,
-		item.type === "computer_call" && typeof item.id === "string" ? "copy" : "drop-id",
-	);
+	const preserveItemId =
+		(item.type === "computer_call" || item.type === "video_metadata_call" || item.type === "video_read_call") &&
+		typeof item.id === "string";
+	const sanitizedItem = stripOpenAIResponsesInternalMetadataForReplay(item, preserveItemId ? "copy" : "drop-id");
 	if (item.type === "function_call") sanitizedItem.arguments = replayFunctionCallArguments(item);
+	// Responses may omit `execution` on a client `video_read_call`, while replay requires it.
+	if (
+		(item.type === "video_read_call" || item.type === "video_metadata_call") &&
+		sanitizedItem.execution !== "client" &&
+		sanitizedItem.execution !== "server"
+	) {
+		sanitizedItem.execution = typeof sanitizedItem.file_id === "string" ? "server" : "client";
+	}
 
 	return clampReplayItemImageDetail(
 		sanitizedItem,
@@ -813,4 +843,16 @@ export function resolveCacheRetention(
 	const env = $env.PI_CACHE_RETENTION;
 	if (env === "long" || env === "short" || env === "none") return env;
 	return fallback;
+}
+
+/**
+ * Session whose prompt cache a fork or side request routes to. With caching
+ * disabled the request keeps its own route.
+ */
+export function resolveCacheAffinitySessionId(
+	options: Pick<StreamOptions, "cacheAffinitySessionId" | "parentSessionId" | "cacheRetention"> | undefined,
+): string | undefined {
+	const route = options?.cacheAffinitySessionId ?? options?.parentSessionId;
+	if (!route || resolveCacheRetention(options?.cacheRetention) === "none") return undefined;
+	return route;
 }

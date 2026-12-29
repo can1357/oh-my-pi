@@ -38,11 +38,15 @@ interface RunArgFold<T> {
 	leaf(value: unknown): T;
 }
 
-/** Markers nest inside options (`requests({filter: /x/})`), so containers fold member by member. */
-function foldRunArg<T>(value: unknown, fold: RunArgFold<T>, seen: Set<object>): T {
-	if (value === undefined) return fold.undefined;
-	const isObject = isPlainObject(value);
-	if (isObject) {
+/**
+ * Markers nest inside options (`requests({filter: /x/})`), so containers fold member by member.
+ * `{__omp_lit: object}` is a plain object the prelude found already shaped like a marker (page
+ * data can be): its members fold as data, and the object itself is never read as a marker.
+ */
+function foldRunArg<T>(input: unknown, fold: RunArgFold<T>, seen: Set<object>): T {
+	if (input === undefined) return fold.undefined;
+	let value = input;
+	if (isPlainObject(value)) {
 		const keys = Reflect.ownKeys(value);
 		if (keys.length === 1 && keys[0] === "__omp_fn" && typeof value.__omp_fn === "string")
 			return fold.fn(value.__omp_fn);
@@ -55,8 +59,9 @@ function foldRunArg<T>(value: unknown, fold: RunArgFold<T>, seen: Set<object>): 
 			)
 				return fold.re(re.source, re.flags ?? "");
 		}
+		if (keys.length === 1 && keys[0] === "__omp_lit" && isPlainObject(value.__omp_lit)) value = value.__omp_lit;
 	}
-	if (!isObject && !Array.isArray(value)) return fold.leaf(value);
+	if (!isPlainObject(value) && !Array.isArray(value)) return fold.leaf(value);
 	if (seen.has(value)) throw new ToolError(NON_SERIALIZABLE_RUN_ARGUMENT);
 	seen.add(value);
 	try {

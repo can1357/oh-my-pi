@@ -9,8 +9,11 @@ import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
 import { isSettingsInitialized, Settings } from "../../../src/config/settings";
 import type {
 	ExtensionAskDialogQuestion,
+	ExtensionComposerVimState,
 	ExtensionOverlayHandle,
 	ExtensionUIContext,
+	ExtensionUISearchPage,
+	ExtensionUISearchSource,
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
@@ -30,13 +33,14 @@ import { attachTerminal, createInteractiveModeContext } from "../../helpers/inte
 beforeAll(() => initTheme());
 afterEach(() => vi.restoreAllMocks());
 
-function makeHarness() {
+function makeHarness(settings?: Settings) {
 	let uiContext: ExtensionUIContext | undefined;
 	// A real agent-core queue: approvals track and reorder its steering messages.
 	const agent = new Agent();
 	const steeringChips = () =>
 		agent.peekSteeringQueue().map(message => (message.role === "user" ? String(message.content) : ""));
 	const ctx: InteractiveModeContext = createInteractiveModeContext({
+		...(settings ? { settings } : {}),
 		session: {
 			agent,
 			setUsageFallbackConfirmer: vi.fn(),
@@ -258,32 +262,31 @@ describe("ExtensionUiController image paste into prompts", () => {
 			readMacFileUrls: async () => [],
 			isTerminalLocal: () => true,
 		});
+		const read = vi.fn(() => input.handleImagePaste());
 		Object.assign(h.ctx, {
-			handleImagePaste: () => input.handleImagePaste(),
+			handleImagePaste: read,
 			handleImagePathPaste: (path: string) => input.handleImagePathPaste(path),
 		});
-		return h;
+		return {
+			...h,
+			async pasteImage() {
+				h.term.paste("");
+				expect(await read.mock.results.at(-1)?.value).toBe(true);
+			},
+		};
 	}
 
-	/** Opens the dialog's note prompt and pastes the clipboard image into it. */
-	async function pasteImage(h: {
-		ctx: InteractiveModeContext;
-		press(key: string): void;
-		term: { paste(text: string): void };
-		screen(): string;
-	}) {
+	/** Open an option note, then wait for the real clipboard operation to finish. */
+	async function pasteIntoNote(h: { press(key: string): void; pasteImage(): Promise<void> }) {
 		h.press("n");
 		await flushMicrotasks();
-		expect(h.ctx.promptPasteTarget).toBeDefined();
-		h.term.paste("");
-		for (let i = 0; i < 200 && !h.screen().includes("[Image #1"); i++) await Bun.sleep(5);
-		expect(h.screen()).toContain("[Image #1");
+		await h.pasteImage();
 	}
 
 	it("attaches a pasted image to an ask note", async () => {
 		const h = imageHarness();
 		const pending = h.controller.showAskDialog(confirmQuestion, { acceptImages: true });
-		await pasteImage(h);
+		await pasteIntoNote(h);
 		h.term.type(" see");
 		h.press("enter");
 		await flushMicrotasks();
@@ -298,13 +301,28 @@ describe("ExtensionUiController image paste into prompts", () => {
 	it("attaches a pasted image to a form option's note", async () => {
 		const h = imageHarness();
 		const pending = h.controller.showFormDialog(formHtml, { acceptImages: true });
-		await pasteImage(h);
+		await pasteIntoNote(h);
 		h.press("enter");
 		expect(h.ctx.promptPasteTarget).toBeUndefined();
 		h.press("tab", "enter");
 		const result = await pending;
 		expect(result?.notes?.[0]?.text).toMatch(/^\[Image #1[^\]]*\]$/);
 		expect(result?.notes?.[0]?.images).toHaveLength(1);
+	});
+
+	it("attaches a pasted image to a form free-text answer", async () => {
+		const h = imageHarness();
+		const pending = h.controller.showFormDialog(`<form><label>Notes <input name="notes"></label></form>`, {
+			acceptImages: true,
+		});
+		await flushMicrotasks();
+		expect(h.ctx.promptPasteTarget).toBeDefined();
+		await h.pasteImage();
+		h.term.type(" backup");
+		h.press("enter");
+		const result = await pending;
+		expect(result?.data.notes).toMatch(/^\[Image #1[^\]]*\] backup$/);
+		expect(result?.images?.get("notes")).toHaveLength(1);
 	});
 });
 
@@ -370,6 +388,53 @@ describe("ExtensionUiController editor UI", () => {
 		expect(seen).toEqual(["x", "y"]);
 	});
 
+	it("reports the composer's Vim mode, pending command and Visual selection to extensions (#20861)", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		expect(ui.composer!.vimState()).toEqual({ mode: null, pending: "", selectedLines: 0 });
+		const seen: ExtensionComposerVimState[] = [];
+		const remove = ui.composer!.onVimChange(state => seen.push(state));
+		expect(seen).toEqual([]);
+		h.composer.setVim(true);
+		h.composer.setText("one\ntwo");
+		h.term.press("escape");
+		expect(ui.composer!.vimState().mode).toBe("normal");
+		h.term.type("2");
+		expect(ui.composer!.vimState().pending).toBe("2");
+		h.term.press("escape");
+		h.term.type("gg");
+		h.term.type("V");
+		h.term.type("j");
+		expect(ui.composer!.vimState()).toEqual({ mode: "visual-line", pending: "", selectedLines: 2 });
+		expect(seen.at(-1)).toEqual({ mode: "visual-line", pending: "", selectedLines: 2 });
+		expect(seen.some(state => state.pending === "2")).toBe(true);
+		h.composer.setVim(false);
+		expect(seen.at(-1)).toEqual({ mode: null, pending: "", selectedLines: 0 });
+		const count = seen.length;
+		remove();
+		h.composer.setVim(true);
+		expect(seen).toHaveLength(count);
+	});
+
+	it("keeps keys working when a Vim listener throws, and drops listeners on session teardown (#20861)", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		let calls = 0;
+		ui.composer!.onVimChange(() => {
+			calls += 1;
+			throw new Error("listener bug");
+		});
+		h.composer.setVim(true);
+		h.composer.setText("one");
+		h.term.press("escape");
+		expect(ui.composer!.vimState().mode).toBe("normal");
+		expect(calls).toBeGreaterThan(0);
+		const seen = calls;
+		h.controller.clearExtensionTerminalInputListeners();
+		h.composer.setVim(false);
+		expect(calls).toBe(seen);
+	});
+
 	it("shows line and view widgets above and below the composer", async () => {
 		const h = makeHarness();
 		const ui = await h.init();
@@ -382,6 +447,27 @@ describe("ExtensionUiController editor UI", () => {
 		ui.setWidget("lines", undefined);
 		expect(h.ctx.hud.widgets.above()).toEqual([]);
 		expect(h.screen()).not.toContain("first widget line");
+	});
+
+	it("reports a widget content that is not a factory instead of crashing the session", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setWidget("bad", { render: () => ["nope"] } as never);
+		expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining('widget "bad" failed to render'));
+		expect(h.ctx.hud.widgets.above().map(entry => entry.key)).not.toContain("bad");
+		h.screen();
+	});
+
+	it("reports a throwing widget factory once instead of crashing the session", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		ui.setWidget("bad", () => {
+			throw new Error("boom");
+		});
+		h.screen();
+		h.screen();
+		expect(h.ctx.showWarning).toHaveBeenCalledTimes(1);
+		expect(h.ctx.showWarning).toHaveBeenCalledWith(expect.stringContaining('widget "bad" failed to render: boom'));
 	});
 
 	it("hands raw terminal input to extension listeners, which can consume it", async () => {
@@ -456,6 +542,28 @@ describe("ExtensionUiController custom view", () => {
 		handle.close();
 		expect(handle.closed).toBe(true);
 		expect(h.ctx.shell.overlays.open()).toBe(false);
+	});
+
+	it("keeps Esc in a fullscreen extension until it closes, then gives the keys to the waiting form", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const view = ui.custom<void>(
+			(_ui, _theme, _kb, done) => ({
+				render: () => ["Reader"],
+				handleInput: data => {
+					if (data === "\x1b") done();
+				},
+			}),
+			{ overlay: true, fullscreen: true },
+		);
+		await flushMicrotasks();
+		const form = h.controller.showFormDialog(formHtml);
+		h.term.press("escape", { text: "\x1b" });
+		expect(h.ctx.shell.overlays.open()).toBe(false);
+		await view;
+		h.press("down", "space", "tab", "enter");
+		expect(await form).toEqual({ data: { db: "postgres" } });
+		expect(h.composerFocused()).toBe(true);
 	});
 
 	it("captures wheel input for a fullscreen canvas and restores terminal mouse reporting on close", async () => {
@@ -547,8 +655,8 @@ describe("ExtensionUiController tool approval", () => {
 	});
 
 	/** A harness steering on submit with one approval shown and its arming delay elapsed. */
-	function approving(extra: object = {}) {
-		const h = makeHarness();
+	function approving(extra: object = {}, settings?: Settings) {
+		const h = makeHarness(settings);
 		h.steerOnSubmit();
 		const pending = h.controller.showCollabAwareApproval({ ...prompt, ...extra });
 		now = 2_000;
@@ -563,6 +671,63 @@ describe("ExtensionUiController tool approval", () => {
 		expect(await pending).toBe("session");
 		expect(h.approvalSlot()).toBe(false);
 		expect(h.composerFocused()).toBe(true);
+	});
+
+	it.each([
+		["terminal", "default"],
+		["drawn", "strict"],
+	] as const)("keeps the %s caret on the draft with %s approval keys", async (caret, keys) => {
+		const { h, pending } = approving({}, Settings.isolated({ "tools.approvalKeys": keys }));
+		try {
+			h.composer.setCaret(caret);
+			h.term.type("ab");
+			const row = h.term.screen().findIndex(line => line.includes("ab"));
+			const start = h.term.screen()[row]!.indexOf("ab");
+			expect(h.term.cursor()).toEqual(caret === "terminal" ? { row, col: start + 2 } : null);
+			expect(h.term.screen()[row]!.includes("ab▏")).toBe(caret === "drawn");
+			h.press("left");
+			expect(h.term.cursor()).toEqual(caret === "terminal" ? { row, col: start + 1 } : null);
+			expect(h.term.rows()[row]!.includes("\x1b[7mb\x1b[27m")).toBe(caret === "drawn");
+			h.term.type("x");
+			h.press("enter");
+			if (keys === "strict") {
+				expect(h.steering()).toEqual([]);
+				expect(h.composer.text()).toBe("axb");
+				expect(h.term.cursor()).toBeNull();
+				expect(h.term.rows()[row]).toContain("ax\x1b[7mb\x1b[27m");
+				h.press("ctrl+q");
+				expect(await pending).toBe("once");
+			} else {
+				expect(await pending).toBe("deny");
+				expect(h.steering()).toEqual(["axb"]);
+			}
+		} finally {
+			h.term.dispose();
+		}
+	});
+
+	it("hides the approval draft caret when focus leaves, and restores it when an overlay closes", async () => {
+		const { h, pending } = approving();
+		try {
+			h.term.type("draft");
+			const cursor = h.term.cursor();
+			expect(cursor).not.toBeNull();
+			const overlay = h.ctx.shell.overlays.show(() => new UiNode("text", { text: "Nested view" }));
+			h.term.render();
+			expect(h.term.cursor()).toBeNull();
+			overlay.close();
+			h.term.render();
+			expect(h.term.cursor()).toEqual(cursor);
+			h.press("escape");
+			expect(await pending).toBe("deny");
+			// Closing hands focus back to the composer, whose own caret stays at the draft's end.
+			expect(h.composerFocused()).toBe(true);
+			h.term.render();
+			const row = h.term.screen().findIndex(line => line.includes("draft"));
+			expect(h.term.cursor()).toEqual({ row, col: h.term.screen()[row]!.indexOf("draft") + 5 });
+		} finally {
+			h.term.dispose();
+		}
 	});
 
 	it("steers with bracketed paste on Enter instead of approving the armed default", async () => {
@@ -843,6 +1008,21 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		expect(writes.slice(1)).toEqual([report("state=working:app=omp")]);
 	});
 
+	it("reports nothing for a dialog the user opened, and resumes the record after one that blocks", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const confirm = ui.confirm("Approve deployment?", "terraform apply");
+		const menu = h.controller.showHookSelector("Pasted 239 lines", ["Paste inline"], undefined, { kind: "user" });
+		expect(writes).toEqual([blocked("permission", "Approve deployment? terraform apply")]);
+		h.press("enter");
+		expect(await confirm).toBe(true);
+		// The queued paste menu shows next, and the run is back to working, not waiting on the user.
+		expect(writes.slice(1)).toEqual([report("state=working:app=omp")]);
+		h.press("escape");
+		expect(await menu).toBeUndefined();
+		expect(writes).toHaveLength(2);
+	});
+
 	it("reports a selector that asks for a permission (a cfg:// change) as blocked on permission", async () => {
 		const h = makeHarness();
 		await h.init();
@@ -855,5 +1035,83 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		expect(writes).toEqual([blocked("permission", "Your agent wants to change tui.theme")]);
 		h.press("escape");
 		expect(await answer).toBeUndefined();
+	});
+});
+
+describe("ExtensionUiController search selector", () => {
+	it("lists the source's results for the typed query as returned, drops a superseded one, and pages on demand", async () => {
+		const h = makeHarness();
+		const calls: {
+			query: string;
+			cursor: string | undefined;
+			signal: AbortSignal;
+			resolve(page: ExtensionUISearchPage<number>): void;
+		}[] = [];
+		const source: ExtensionUISearchSource<number> = {
+			noun: "changes",
+			minQueryLength: 2,
+			debounceMs: 0,
+			search: (query, cursor, signal) => {
+				const { promise, resolve } = Promise.withResolvers<ExtensionUISearchPage<number>>();
+				calls.push({ query, cursor, signal, resolve });
+				return promise;
+			},
+		};
+		const picked = h.controller.showSearchSelector("Open changes", source);
+		calls[0]!.resolve({ items: [{ label: "Alpha", value: 1 }] });
+		await flushMicrotasks();
+		expect(h.screen()).toContain("Alpha");
+
+		// One character is below the minimum and sends nothing; each longer edit supersedes the last.
+		h.term.type("abc");
+		expect(calls.map(call => call.query)).toEqual(["", "ab", "abc"]);
+		expect(calls[1]!.signal.aborted).toBe(true);
+		expect(h.screen()).toContain("Searching changes…");
+		calls[1]!.resolve({ items: [{ label: "Stale", value: 9 }] });
+		// The source decides what matches: its results show even though they do not contain the text.
+		calls[2]!.resolve({ items: [{ label: "Zeta", value: 2 }], next: "2" });
+		await flushMicrotasks();
+		const results = h.screen();
+		expect(results).toContain("Zeta");
+		expect(results).toContain("Load more…");
+		expect(results).not.toContain("Stale");
+		expect(results).not.toContain("Alpha");
+
+		h.press("down", "enter");
+		expect(calls[3]).toMatchObject({ query: "abc", cursor: "2" });
+		calls[3]!.resolve({ items: [{ label: "Omega", value: 3 }] });
+		await flushMicrotasks();
+		const paged = h.screen();
+		expect(paged).toContain("Zeta");
+		expect(paged).toContain("Omega");
+		expect(paged).not.toContain("Load more…");
+
+		h.press("enter");
+		expect(await picked).toBe(3);
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("shows a failed search in the list and retries it on the next edit", async () => {
+		const h = makeHarness();
+		let fail = true;
+		const source: ExtensionUISearchSource<string> = {
+			debounceMs: 0,
+			search: async query => {
+				if (query && fail) throw new Error("gh: rate\nlimited");
+				return { items: [{ label: query ? `hit ${query}` : "first", value: query }] };
+			},
+		};
+		const picked = h.controller.showSearchSelector("Search", source);
+		await flushMicrotasks();
+		h.term.type("x");
+		await flushMicrotasks();
+		expect(h.screen()).toContain("gh: rate limited");
+		fail = false;
+		h.press("backspace");
+		h.term.type("x");
+		await flushMicrotasks();
+		expect(h.screen()).toContain("hit x");
+		h.press("enter");
+		expect(await picked).toBe("x");
 	});
 });

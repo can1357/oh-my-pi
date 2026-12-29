@@ -1,3 +1,4 @@
+// oxlint-disable no-template-curly-in-string -- literal `${…}` is template/shell text the grammar must not read as math
 import { describe, expect, test } from "bun:test";
 import { Marked, type Token } from "../src/marked";
 import {
@@ -5,6 +6,7 @@ import {
 	mathBlockAt,
 	mathBlockCloserIndex,
 	mathBlockMayCloseAt,
+	mathCloserEnd,
 	mathOpenerAt,
 	mathSpanAt,
 	mathSpanInContext,
@@ -30,6 +32,8 @@ describe("math span grammar", () => {
 		expect(mathSpanAt("$x $", 0)).toBeUndefined(); // closer preceded by a space
 		expect(mathSpanAt("$ x$", 0)).toBeUndefined(); // opener followed by a space
 		expect(mathSpanAt("$x\ny$", 0)).toBeUndefined(); // spans a newline
+		expect(mathSpanAt("${a}-${b} costs $x$", 0)).toBeUndefined(); // closer opening `${b}`: template, not `{a}-`
+		expect(mathSpanAt("${}^{14}$C", 0)?.body).toBe("{}^{14}"); // `${` still opens
 		expect(mathSpanAt("$cost = \\$20$", 0)).toEqual({
 			opener: "$",
 			display: false,
@@ -43,6 +47,16 @@ describe("math span grammar", () => {
 		expect(mathSpanAt("\\(unfinished", 0)).toBeUndefined();
 		expect(mathSpanAt("\\[unfinished", 0)).toBeUndefined();
 		expect(mathSpanAt("$$ $$", 0)).toBeUndefined();
+		// Words side by side are prose about the delimiter: math mode would run them together.
+		const about = "only with $$ ig, and unlike streaming, only on $$ closure";
+		expect(mathSpanAt(about, about.indexOf("$$"))).toBeUndefined();
+		expect(mathSpanAt("so $it is$ ok", 3)).toBeUndefined();
+		expect(mathSpanAt(String.raw`$$ \text{so on} $$`, 0)?.body).toBe(String.raw` \text{so on} `);
+		expect(mathSpanAt("$x and y$", 0)?.body).toBe("x and y");
+		expect(mathSpanAt("$$ab + cd$$", 0)?.body).toBe("ab + cd");
+		// The pair has still closed, so a stream does not wait on it.
+		expect(mathCloserEnd(about, about.indexOf("$$"))).toBe(about.lastIndexOf("$$") + 2);
+		expect(mathCloserEnd("$$ so on", 0)).toBeUndefined();
 		// `\(…\)` and `\[…\]` are unambiguous, so an empty body is still math.
 		expect(mathSpanAt("\\(\\)", 0)?.end).toBe(4);
 	});
@@ -194,6 +208,7 @@ describe("math spans for a marked inline tokenizer", () => {
 			"$a$1 b$ c",
 			"$a\\$ x$ b",
 			"$a\\$\u00a0$ b",
+			"${a}-${b} $1 ${c}$x ${}^{2}$y",
 		];
 		for (const source of sources) {
 			const context = { source };

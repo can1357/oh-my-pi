@@ -1,14 +1,41 @@
-//! Private executable/request storage shared by macOS desktop helper processes.
+//! Private executables and communication with macOS desktop helper processes.
 
 use std::{
 	ffi::{CString, OsStr},
 	fs::{self, OpenOptions},
-	io::Write,
-	os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
+	io::{self, Write},
+	os::{
+		fd::AsRawFd,
+		unix::{ffi::OsStrExt, fs::OpenOptionsExt, net::UnixStream},
+	},
 	path::PathBuf,
+	time::Duration,
 };
 
 use super::error::{CoreResult, DesktopError};
+
+/// Bound writes to a stalled helper. A write after it exits must fail, not
+/// raise SIGPIPE in the host.
+pub(super) fn socket_pair(timeout: Duration) -> io::Result<(UnixStream, UnixStream)> {
+	let (socket, theirs) = UnixStream::pair()?;
+	let enabled: libc::c_int = 1;
+	// SAFETY: `socket` owns a live descriptor; the option value outlives the
+	// call.
+	if unsafe {
+		libc::setsockopt(
+			socket.as_raw_fd(),
+			libc::SOL_SOCKET,
+			libc::SO_NOSIGPIPE,
+			std::ptr::from_ref(&enabled).cast(),
+			size_of::<libc::c_int>() as libc::socklen_t,
+		)
+	} != 0
+	{
+		return Err(io::Error::last_os_error());
+	}
+	socket.set_write_timeout(Some(timeout))?;
+	Ok((socket, theirs))
+}
 
 /// Owns a private helper directory and removes it after its process is reaped.
 pub(crate) struct HelperDirectory(PathBuf);

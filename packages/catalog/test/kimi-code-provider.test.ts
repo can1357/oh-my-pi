@@ -45,7 +45,7 @@ async function discover(models: readonly Record<string, unknown>[]) {
 
 describe("Kimi Code provider catalog", () => {
 	it("keeps the live roster authoritative offline and scopes the cache to the credential", async () => {
-		await using temp = await TempDir.create("@kimi-code-credential-cache-");
+		await using temp = await TempDir.create("kimi-code-credential-cache-");
 		const cacheDbPath = temp.join("models.db");
 		const a = host([{ ...LIVE_K3, id: "k3.1-pro" }], "plan-a");
 		const b = host([{ ...LIVE_K3, id: "kimi-for-coding" }], "plan-b");
@@ -63,7 +63,7 @@ describe("Kimi Code provider catalog", () => {
 	});
 
 	it("keeps mainland and global endpoints and caches separate for the same key", async () => {
-		await using temp = await TempDir.create("@kimi-code-regional-cache-");
+		await using temp = await TempDir.create("kimi-code-regional-cache-");
 		const cacheDbPath = temp.join("models.db");
 		for (const [provider, id, baseUrl] of [
 			["kimi-code", "mainland-probe", "https://api.kimi.com/coding/v1"],
@@ -175,7 +175,7 @@ describe("Kimi Code provider catalog", () => {
 	});
 
 	it("bills K3 and K3.1 Pro cache writes from the cold offline and failed-discovery catalogs", async () => {
-		await using temp = await TempDir.create("@kimi-code-cache-write-");
+		await using temp = await TempDir.create("kimi-code-cache-write-");
 		for (const strategy of ["offline", "online"] as const) {
 			const { models } = await resolveProviderModels(
 				{

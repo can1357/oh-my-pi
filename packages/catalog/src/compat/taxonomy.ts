@@ -155,7 +155,11 @@ function extractRevision(cls: CompiledClass, bare: string): string | undefined {
 		if (tail === undefined) continue;
 		const digit = tail.search(/[0-9]/);
 		if (digit === -1) return undefined;
-		const revision = parseRevisionPrefix(tail.slice(digit));
+		let value = tail.slice(digit);
+		// `gpt-52-codex` and `claude-opus-45` drop the dot: two lone digits are major and minor.
+		// A real two-digit major (`gpt-10`) would misread as 1.0: revisit the prefix before one ships.
+		if (rule.collapsed && /^[0-9]{2}(?![0-9a-z.])/.test(value)) value = `${value[0]}.${value.slice(1)}`;
+		const revision = parseRevisionPrefix(value);
 		return revision ? formatRevision(revision) : undefined;
 	}
 	return undefined;
@@ -506,6 +510,25 @@ export function billingVariantPlain(wireModel: string): string | undefined {
 }
 
 /**
+ * Strips a declared frontier-fold trailing marker (`:tee`, `-tee`, `-maas`)
+ * from a wire identifier, returning the id of the model it serves, so the
+ * frontier chart plots that route as the model. The route is separately
+ * priced, so a reference found by stripping it lends no cost. Reference-only
+ * markers outside that set (`-search`) name a distinct model and stay on their
+ * own point.
+ */
+export function frontierMarkerPlain(wireModel: string): string | undefined {
+	const lower = wireModel.toLowerCase();
+	for (const marker of rules.taxonomy.discovery.frontierTrailingMarkers) {
+		const split = wireModel.length - marker.length - 1;
+		if (split <= 0 || !lower.endsWith(marker)) continue;
+		const separator = wireModel[split];
+		if (separator === "-" || separator === ":") return wireModel.slice(0, split);
+	}
+	return undefined;
+}
+
+/**
  * Returns the plain wire identifier when `wireModel` is a declared
  * provider-scoped routing variant (`gpt-5.6-luna-wm` → `gpt-5.6-luna`).
  */
@@ -518,47 +541,6 @@ export function routingVariantPlain(provider: string, wireModel: string): string
 		if (wireModel.slice(split).toLowerCase() === rule.suffix) return wireModel.slice(0, split);
 	}
 	return undefined;
-}
-
-/** Whether `provider`'s discovery recovers canonical intrinsic parameters. */
-export function recoversCanonicalParams(provider: string): boolean {
-	const lower = provider.toLowerCase();
-	return rules.taxonomy.discovery.canonicalRecovery.includes(lower);
-}
-
-/** The full responses-route hint group containing `provider`, when declared. */
-export function responsesHintGroup(provider: string): readonly string[] | undefined {
-	const lower = provider.toLowerCase();
-	return rules.taxonomy.discovery.responsesHintGroups.find(group => group.includes(lower));
-}
-
-/** Exact model ids authored onto a provider's responses route. */
-export function responsesRouteModels(provider: string): readonly string[] | undefined {
-	return rules.taxonomy.discovery.responsesRouteModels[provider.toLowerCase()];
-}
-
-/** Whether `provider` declares dynamic effort-sibling families. */
-export function supportsDynamicEffortSiblings(provider: string): boolean {
-	const lower = provider.toLowerCase();
-	return rules.taxonomy.collapse.effortFamilies.some(family => family.provider === lower && family.logical.length > 0);
-}
-
-/** The reviewed effort-family seeds declared for `provider`. */
-export function effortFamiliesFor(provider: string): readonly { logical: string; aliases: readonly string[] }[] {
-	const lower = provider.toLowerCase();
-	return rules.taxonomy.collapse.effortFamilies.filter(family => family.provider === lower);
-}
-
-/** The standard-lane id when `model` ends in a declared effort lane for `provider`. */
-export function stripEffortLane(provider: string, model: string): string {
-	const lowerProvider = provider.toLowerCase();
-	for (const lane of rules.taxonomy.collapse.lanes) {
-		if (!lane.providers.includes(lowerProvider)) continue;
-		const split = model.length - lane.suffix.length;
-		if (split < 0) continue;
-		if (model.slice(split).toLowerCase() === lane.suffix) return model.slice(0, split);
-	}
-	return model;
 }
 
 /** The declared collapse suffix vocabulary (read-only view for collapse logic). */

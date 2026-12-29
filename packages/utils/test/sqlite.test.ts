@@ -69,7 +69,7 @@ const readValues = (db: Database, table: string) => {
 
 describe("corruption recovery", () => {
 	test("failed asynchronous initialization releases and rolls back its write transaction", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-init-");
+		await using dir = await TempDir.create("omp-sqlite-init-");
 		const dbPath = dir.join("store.db");
 		await expect(
 			openSqliteDatabase(dbPath, async db => {
@@ -88,7 +88,7 @@ describe("corruption recovery", () => {
 	});
 
 	test("is opt-in: the default preserves the active evidence and reports corruption", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-default-corrupt-");
+		await using dir = await TempDir.create("omp-sqlite-default-corrupt-");
 		const dbPath = dir.join("store.db");
 		const damaged = Buffer.from("not a sqlite database".repeat(64));
 		await fs.promises.writeFile(dbPath, damaged);
@@ -102,7 +102,7 @@ describe("corruption recovery", () => {
 	});
 
 	test("never rotates a non-corruption SQLite failure", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-error-");
+		await using dir = await TempDir.create("omp-sqlite-error-");
 		const dbPath = dir.join("store.db");
 		const failure = await failureOf(() =>
 			openSqliteDatabaseSync(dbPath, db => db.run("INSERT INTO missing_table VALUES (1)"), {
@@ -115,7 +115,7 @@ describe("corruption recovery", () => {
 	});
 
 	test("synchronous recovery preserves malformed schema pages privately and yields a persistent database", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-sync-corrupt-");
+		await using dir = await TempDir.create("omp-sqlite-sync-corrupt-");
 		const dbPath = dir.join("store.db");
 		const damaged = await corruptSchemaPages(dbPath);
 		openSqliteDatabaseSync(
@@ -133,7 +133,7 @@ describe("corruption recovery", () => {
 	});
 
 	test("preserves sidecars present at corruption detection under one private backup name", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-sidecars-");
+		await using dir = await TempDir.create("omp-sqlite-sidecars-");
 		const dbPath = dir.join("store.db");
 		const contents = new Map<string, Buffer<ArrayBuffer>>([
 			["", Buffer.from("not a database")],
@@ -168,7 +168,7 @@ describe("corruption recovery", () => {
 	});
 
 	test("concurrent failed openers adopt one replacement without discarding each other's writes", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-concurrent-");
+		await using dir = await TempDir.create("omp-sqlite-concurrent-");
 		const dbPath = dir.join("store.db");
 		const damaged = await corruptSchemaPages(dbPath);
 		const ready = Promise.withResolvers<void>();
@@ -193,7 +193,7 @@ describe("corruption recovery", () => {
 	});
 
 	test("a second corruption failure surfaces without rotating the first backup again", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-repeat-corrupt-");
+		await using dir = await TempDir.create("omp-sqlite-repeat-corrupt-");
 		const dbPath = dir.join("store.db");
 		const damaged = await corruptSchemaPages(dbPath);
 		await expect(
@@ -207,7 +207,7 @@ describe("corruption recovery", () => {
 	});
 
 	test("still fires when a multi-statement script hides the corruption behind a later error", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-hidden-corrupt-");
+		await using dir = await TempDir.create("omp-sqlite-hidden-corrupt-");
 		const dbPath = dir.join("store.db");
 		const damaged = await corruptFreelist(dbPath);
 		const db = await openSqliteDatabase(
@@ -228,7 +228,7 @@ describe("corruption recovery", () => {
 	});
 
 	test("a non-corruption init failure on a store that fails quick_check is preserved as corruption", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-init-fails-on-corrupt-");
+		await using dir = await TempDir.create("omp-sqlite-init-fails-on-corrupt-");
 		const dbPath = dir.join("store.db");
 		const damaged = await corruptFreelist(dbPath);
 		const initFailure = new Error("init failed");
@@ -333,7 +333,7 @@ describe("readSalvageableRows", () => {
 		// Longer than the damaged-region cap: survivable only when the run counts as one region.
 		["a run of adjacent damaged leaves charged as one region", 24_000, () => range(100, 1_149)],
 	])("keeps every readable row around %s", async (_label, count, pick) => {
-		await using dir = await TempDir.create("@omp-sqlite-salvage-");
+		await using dir = await TempDir.create("omp-sqlite-salvage-");
 		const dbPath = dir.join("store.db");
 		const pageSize = seedEntries(dbPath, count);
 		const leaves = listLeaves(dbPath, pageSize);
@@ -348,7 +348,7 @@ describe("readSalvageableRows", () => {
 	});
 
 	test("recovers unbounded instead of imaging an oversized store", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-salvage-oversize-");
+		await using dir = await TempDir.create("omp-sqlite-salvage-oversize-");
 		const dbPath = dir.join("store.db");
 		const pageSize = seedEntries(dbPath, 200);
 		const leaves = listLeaves(dbPath, pageSize);
@@ -395,7 +395,7 @@ describe("readSalvageableRows", () => {
 		["a multi-leaf table", 40, 20],
 		["a single-leaf root", 8, 3],
 	])("keeps rows around one row with a broken overflow chain in %s", async (_label, count, broken) => {
-		await using dir = await TempDir.create("@omp-sqlite-salvage-overflow-");
+		await using dir = await TempDir.create("omp-sqlite-salvage-overflow-");
 		const dbPath = dir.join("store.db");
 		const pageSize = seedEntries(dbPath, count, id => (id === broken ? "y".repeat(9000) : defaultValue(id)));
 		// The first overflow page is the lowest page carrying a long `y` run that is not a table leaf or interior
@@ -419,7 +419,7 @@ describe("readSalvageableRows", () => {
 	});
 
 	test("falls back when interior separator keys are damaged", async () => {
-		await using dir = await TempDir.create("@omp-sqlite-salvage-interior-");
+		await using dir = await TempDir.create("omp-sqlite-salvage-interior-");
 		const dbPath = dir.join("store.db");
 		const pageSize = seedEntries(dbPath, 200);
 		const leaves = listLeaves(dbPath, pageSize);
@@ -456,7 +456,7 @@ describe("readSalvageableRows", () => {
 		["duplicated", false],
 		["redirected to a foreign leaf", true],
 	])("falls back when an interior child link is %s", async (_label, foreign) => {
-		await using dir = await TempDir.create("@omp-sqlite-salvage-cross-link-");
+		await using dir = await TempDir.create("omp-sqlite-salvage-cross-link-");
 		const dbPath = dir.join("store.db");
 		const pageSize = seedEntries(
 			dbPath,

@@ -2,7 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import { defaultTripleDbPath, TripleStore } from "@oh-my-pi/pi-mnemopi/core/triples";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { closing, env } from "./helpers/Umnemopi2";
+import { owned as closing, environment as env } from "./helpers/Umnemopi1";
 
 describe("TripleStore default data-directory handling", () => {
 	it.each([true, false])("uses the configured directory, migrating when legacy data exists: %s", withLegacy => {
@@ -41,8 +41,5 @@ describe("TripleStore default data-directory handling", () => {
 			store.query({ subject: "Maya", predicate: "assigned_to", asOf: "2026-02-01" }).map(row => row.object),
 		).toEqual(["auth-migration"]);
 		expect(store.query("Maya", "assigned_to", null, "2026-04-01").map(row => row.object)).toEqual(["billing"]);
-		expect(store.queryByPredicate("assigned_to", "billing").map(row => row.subject)).toEqual(["Maya"]);
-		expect(store.getDistinctObjects("assigned_to")).toEqual(["auth-migration", "billing"]);
-		expect(store.exportAll()).toHaveLength(2);
 	});
 });

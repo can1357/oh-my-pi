@@ -1,8 +1,7 @@
 /**
  * Contract: while an ask waits above the composer and sending the draft would skip it, the
- * composer says so natively: a `skips ask` chip leads the input and Send reads Skip & send
- * (`omp.composer.skip`). Tern styles both as a warning; without them the user skips the
- * questions with a plain-looking Send.
+ * composer says so natively: Send reads Skip & send (`omp.composer.skip`). Tern styles it as a
+ * warning; without it the user skips the questions with a plain-looking Send.
  */
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -46,7 +45,7 @@ describe("composer under a waiting ask", () => {
 	}
 	const shows = (role: string) => composerRoles().has(role);
 
-	it("reads Skip & send behind a `skips ask` chip only while the draft would skip the ask", async () => {
+	it("reads Skip & send only while the draft would skip the ask", async () => {
 		const abort = new AbortController();
 		const form = h.mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
 		if (!form) throw new Error("the interactive mode offers no form dialog");
@@ -58,11 +57,10 @@ describe("composer under a waiting ask", () => {
 		const skipping = composerRoles();
 		expect(skipping.get("omp.composer.skip")?.p).toMatchObject({ text: "Skip & send", actions: { click: "submit" } });
 		expect(skipping.has("omp.composer.send")).toBe(false);
-		expect(skipping.get("omp.composer.mode")?.c?.[0]?.p).toMatchObject({ spans: [{ t: "skips ask" }] });
 
 		// A command is not a message to the agent: it skips nothing.
 		h.mode.composer.setText("/model");
-		expect([shows("omp.composer.skip"), shows("omp.composer.mode")]).toEqual([false, false]);
+		expect(shows("omp.composer.skip")).toBe(false);
 
 		// The ask gone, a draft is a plain message again.
 		h.mode.composer.setText("ship it");
@@ -122,5 +120,63 @@ describe("composer under a waiting ask", () => {
 		await h.term.settle();
 		expect(settled).toBe(true);
 		expect(await result).toBeUndefined();
+	});
+});
+
+describe("settings over a waiting prompt in inline mode", () => {
+	const h = useModeHarness({
+		session: () => ({ settings: Settings.isolated({ "startup.quiet": true, "tui.screen": "inline" }) }),
+	});
+
+	beforeEach(async () => {
+		await h.mode.init({ suppressWelcomeIntro: true });
+		h.term.paste("/settings");
+		h.term.press("enter");
+		await h.term.waitFor(screen => !h.term.engine.isMainScreen && screen.some(row => row.includes("Settings")));
+	});
+
+	it("closes settings on the first Esc and returns to the answerable form", async () => {
+		const abort = new AbortController();
+		const form = h.mode.getToolUIContext()?.formDialog?.(FORM, { signal: abort.signal });
+		if (!form) throw new Error("the interactive mode offers no form dialog");
+		try {
+			await h.mode.shell.nextFrame();
+			h.term.press("escape");
+			await h.term.settle();
+			expect({
+				mainScreen: h.term.engine.isMainScreen,
+				settingsVisible: h.term.screen().some(row => row.includes("Settings")),
+				formVisible: h.term.screen().some(row => row.includes("SQLite")),
+				focus: h.mode.shell.focused()?.props().role,
+			}).toEqual({ mainScreen: true, settingsVisible: false, formVisible: true, focus: "omp.ask.card" });
+
+			h.term.press("tab");
+			h.term.press("enter");
+			await h.term.waitFor(screen => !screen.some(row => row.includes("SQLite")));
+			expect(await form).toEqual({ data: { db: "sqlite" } });
+		} finally {
+			abort.abort();
+			await form;
+		}
+	});
+
+	it("returns the keys to a selector that replaced the composer behind settings", async () => {
+		const abort = new AbortController();
+		const choice = h.mode.getToolUIContext()?.select("Choose a database", ["SQLite", "Postgres"], {
+			signal: abort.signal,
+		});
+		if (!choice) throw new Error("the interactive mode offers no selector");
+		try {
+			await h.mode.shell.nextFrame();
+			h.term.press("escape");
+			await h.term.waitFor(screen => h.term.engine.isMainScreen && screen.some(row => row.includes("Postgres")));
+			h.term.press("down");
+			h.term.press("enter");
+			await h.term.waitFor(screen => !screen.some(row => row.includes("Postgres")));
+			expect(await choice).toBe("Postgres");
+		} finally {
+			abort.abort();
+			await choice;
+		}
 	});
 });

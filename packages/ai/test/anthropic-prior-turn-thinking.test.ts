@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect";
 import { type AnthropicConversionOptions, convertAnthropicMessages } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { AssistantMessage, Message, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
@@ -77,6 +76,28 @@ function toolTurnBlocks(
 const ofType = (blocks: WireBlock[], type: string) => blocks.filter(b => b.type === type);
 const toolUseId = (blocks: WireBlock[]) => ofType(blocks, "tool_use")[0]?.id;
 
+function toolResultTexts(
+	messages: Message[],
+	target: Model<"anthropic-messages">,
+	opts: AnthropicConversionOptions = {},
+): string[] {
+	const wire = convertAnthropicMessages(messages, target, false, opts);
+	const texts: string[] = [];
+	for (const message of wire) {
+		if (message.role !== "user" || !Array.isArray(message.content)) continue;
+		for (const block of message.content as Array<{ type?: string; content?: unknown }>) {
+			if (block.type !== "tool_result") continue;
+			if (typeof block.content === "string") texts.push(block.content);
+			else if (Array.isArray(block.content)) {
+				for (const part of block.content as Array<{ type?: string; text?: string }>) {
+					if (part.type === "text" && typeof part.text === "string") texts.push(part.text);
+				}
+			}
+		}
+	}
+	return texts;
+}
+
 describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 	it.each(["reasoning-model-v1", "reasoning-model-v2"])(
 		"keeps prior 3p thinking, signature and redacted siblings natively (source %s)",
@@ -94,17 +115,32 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		},
 	);
 
-	it("demotes foreign thinking and drops redacted_thinking when the target is official Anthropic", () => {
+	it("omits foreign thinking from assistant and tool result blocks for official Anthropic", () => {
 		const target = official();
-		const blocks = toolTurnBlocks(
-			target,
-			[thinking("visible reasoning", "sig_custom"), redacted("foreign-encrypted-blob")],
-			{ model: "reasoning-model-v1" },
-			{ provider: "anthropic", model: target.id },
-		);
-		expect(ofType(blocks, "text")[0]?.text).toBe(renderDemotedThinking(target.id, "visible reasoning"));
+		const structured = "- `src/core.ts:12`: `parseHeader()` rejects zero-length frames";
+		const messages: Message[] = [
+			user("go"),
+			assistant(
+				[
+					thinking(structured, "sig_custom"),
+					redacted("foreign-encrypted-blob"),
+					{ type: "toolCall", id: "toolu_prior", name: "read", arguments: {} },
+				],
+				{ model: "reasoning-model-v1" },
+			),
+			toolResult,
+			assistant([thinking("latest", "sig_latest"), text("summary")], {
+				stopReason: "stop",
+				provider: "anthropic",
+				model: target.id,
+			}),
+			user("next"),
+		];
+		const blocks = assistantBlocks(messages, target);
+		expect(ofType(blocks, "text")).toEqual([]);
 		expect(ofType(blocks, "thinking")).toEqual([]);
 		expect(ofType(blocks, "redacted_thinking")).toEqual([]);
+		expect(toolResultTexts(messages, target).join("\n")).not.toContain(structured);
 	});
 
 	it.each(["claude-opus-4-8", "claude-sonnet-4-6", "claude-haiku-4-5", "claude-fable-5", "claude-mythos-5"])(
@@ -150,44 +186,55 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 		const target = official("claude-fable-5-1");
 		const TARGET_CREDENTIAL = 3;
 		const OTHER_CREDENTIAL = 7;
-		const conversation = (turn: AssistantMessage): Message[] => [user("Plan the migration"), turn, user("Continue")];
+		const CODEX_SPEC = "- `src/migrate.ts:14`: `runMigration()` is idempotent";
+		const KIMI_SPEC = "- `src/schema.ts:88`: `version = 4` drops legacy index";
+		const readCall: Block = { type: "toolCall", id: "toolu_prior", name: "read", arguments: {} };
+		const toolConversation = (turn: AssistantMessage): Message[] => [
+			user("Plan the migration"),
+			turn,
+			toolResult,
+			user("Continue"),
+		];
 		const codexTurn = assistant(
-			[thinking("codex private plan", '{"encrypted_content":"blob"}'), text("Codex answer")],
+			[thinking(CODEX_SPEC, '{"encrypted_content":"blob"}'), text("Codex answer"), readCall],
 			{
 				api: "openai-codex-responses",
 				provider: "openai-codex",
 				model: "gpt-5.5",
-				stopReason: "stop",
+				stopReason: "toolUse",
 				credentialId: OTHER_CREDENTIAL,
 			},
 		);
 		const kimiTurn = (overrides: Partial<AssistantMessage>) =>
-			assistant([thinking("kimi private plan", "kimi-signature"), redacted("kimi-redacted"), text("Kimi answer")], {
+			assistant([thinking(KIMI_SPEC, "kimi-signature"), redacted("kimi-redacted"), text("Kimi answer"), readCall], {
 				provider: "kimi-code",
 				model: "k3",
-				stopReason: "stop",
+				stopReason: "toolUse",
 				...overrides,
 			});
 		const otherTurn = (reasoning: string, answer: string, overrides: Partial<AssistantMessage>) =>
-			assistant([thinking(reasoning, "sig_other"), text(answer)], {
-				stopReason: "stop",
+			assistant([thinking(reasoning, "sig_other"), text(answer), readCall], {
+				stopReason: "toolUse",
 				credentialId: OTHER_CREDENTIAL,
 				...overrides,
 			});
-		const blocksFor = (messages: Message[], opts: AnthropicConversionOptions = {}) =>
-			assistantBlocks(messages, target, { credentialId: TARGET_CREDENTIAL, ...opts });
-		const demoted = (reasoning: string, answer: string) => [
-			{ type: "text", text: renderDemotedThinking(target.id, reasoning) },
-			{ type: "text", text: answer },
-		];
+		const resultFor = (messages: Message[], opts: AnthropicConversionOptions = {}) =>
+			toolResultTexts(messages, target, { credentialId: TARGET_CREDENTIAL, ...opts }).join("\n");
 
-		it("replays another provider's reasoning under another credential or before a compaction as demoted text", () => {
-			expect(blocksFor(conversation(codexTurn))).toEqual(demoted("codex private plan", "Codex answer"));
-			expect(blocksFor(conversation(kimiTurn({ credentialId: OTHER_CREDENTIAL })))).toEqual(
-				demoted("kimi private plan", "Kimi answer"),
-			);
-			const compacted = [user("Compacted session summary", 100), kimiTurn({ timestamp: 50 }), user("Continue")];
-			expect(blocksFor(compacted)).toEqual(demoted("kimi private plan", "Kimi answer"));
+		it("omits another provider's reasoning across credential and compaction boundaries", () => {
+			expect(resultFor(toolConversation(codexTurn))).not.toContain(CODEX_SPEC);
+			expect(resultFor(toolConversation(kimiTurn({ credentialId: OTHER_CREDENTIAL })))).not.toContain(KIMI_SPEC);
+			const compacted = [
+				user("Compacted session summary", 100),
+				kimiTurn({ timestamp: 50 }),
+				toolResult,
+				user("Continue"),
+			];
+			expect(resultFor(compacted)).not.toContain(KIMI_SPEC);
+			// Assistant blocks carry only the visible answer and tool_use, never raw reasoning.
+			expect(
+				ofType(assistantBlocks(toolConversation(codexTurn), target, { credentialId: TARGET_CREDENTIAL }), "text"),
+			).toEqual([{ type: "text", text: "Codex answer" }]);
 		});
 
 		it("keeps a non-Claude model's reasoning from before a compaction on the same gateway", () => {
@@ -195,7 +242,16 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 			expect(gatewayTarget.thinking?.prefixBinding).toBe(true);
 			const messages: Message[] = [
 				user("Compacted session summary", 100),
-				kimiTurn({ api: "openai-completions", provider: "openrouter", model: "moonshotai/kimi-k3", timestamp: 50 }),
+				assistant(
+					[thinking("kimi private plan", "kimi-signature"), redacted("kimi-redacted"), text("Kimi answer")],
+					{
+						api: "openai-completions",
+						provider: "openrouter",
+						model: "moonshotai/kimi-k3",
+						stopReason: "stop",
+						timestamp: 50,
+					},
+				),
 				user("Continue"),
 			];
 			expect(assistantBlocks(messages, gatewayTarget)).toEqual([
@@ -218,17 +274,11 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 			// An opaque proxy id may serve Claude, so only a known non-Claude class keeps its reasoning.
 			["a model the catalog cannot classify", { provider: "team-proxy", model: "house-default" }],
 		] as const)("drops the reasoning of %s under another credential", (_, source) => {
-			expect(blocksFor(conversation(otherTurn("private plan", "Answer", source)))).toEqual([
+			const msgs = toolConversation(otherTurn(CODEX_SPEC, "Answer", source));
+			expect(ofType(assistantBlocks(msgs, target, { credentialId: TARGET_CREDENTIAL }), "text")).toEqual([
 				{ type: "text", text: "Answer" },
 			]);
-		});
-
-		it("leaves the restored reasoning out under omitDemotedReasoning", () => {
-			const opts = { omitDemotedReasoning: true };
-			expect(blocksFor(conversation(codexTurn), opts)).toEqual([{ type: "text", text: "Codex answer" }]);
-			expect(blocksFor(conversation(kimiTurn({ credentialId: OTHER_CREDENTIAL })), opts)).toEqual([
-				{ type: "text", text: "Kimi answer" },
-			]);
+			expect(resultFor(msgs)).not.toContain(CODEX_SPEC);
 		});
 	});
 
@@ -302,15 +352,25 @@ describe("Anthropic prior-turn thinking preservation (#2257, #2265)", () => {
 				"https://us-central1-aiplatform.googleapis.com/v1/projects/p/locations/us-central1/publishers/anthropic/models/claude-opus-4-8@20260215:streamRawPredict",
 		},
 	])("strips stale cross-model signatures on $provider (#4297)", ({ provider, id, source, baseUrl }) => {
-		const blocks = toolTurnBlocks(
-			makeModel({ provider, id, baseUrl }),
-			[thinking("prior reasoning", "sig_prior")],
-			{ provider, model: source },
-			{ provider, model: id },
-		);
+		const target = makeModel({ provider, id, baseUrl });
+		const note = "- `src/gateway.ts:42`: `retryBudget = 3`";
+		const messages: Message[] = [
+			user("go"),
+			assistant(
+				[thinking(note, "sig_prior"), { type: "toolCall", id: "toolu_prior", name: "read", arguments: {} }],
+				{
+					provider,
+					model: source,
+				},
+			),
+			toolResult,
+			assistant([thinking("latest", "sig_latest"), text("summary")], { stopReason: "stop", provider, model: id }),
+			user("next"),
+		];
+		const blocks = assistantBlocks(messages, target);
 		expect(ofType(blocks, "thinking")).toEqual([]);
-		expect(ofType(blocks, "text")[0]?.text).toContain("prior reasoning");
 		expect(JSON.stringify(blocks)).not.toContain("sig_prior");
+		expect(toolResultTexts(messages, target).join("\n")).not.toContain(note);
 	});
 });
 
@@ -322,20 +382,28 @@ describe("Latest-turn foreign thinking signatures (model switch mid tool-loop)",
 	const KIMI_SIG = "kimi-issued-foreign-signature";
 
 	it.each(["toolUse", "stop"] as const)(
-		"demotes a foreign-signed latest tool-use turn for official Anthropic (stopReason %s)",
+		"strips foreign signatures and reasoning on the latest tool-use turn (stopReason %s)",
 		stopReason => {
-			const blocks = toolTurnBlocks(fable, [thinking("kimi reasoning", KIMI_SIG), text("visible nit")], {
-				provider: "kimi-code",
-				model: "k3",
-				stopReason,
-			});
+			const note = "- `src/loop.ts:7`: `maxTurns = 8`";
+			const messages: Message[] = [
+				user("go"),
+				assistant(
+					[
+						thinking(note, KIMI_SIG),
+						text("visible nit"),
+						{ type: "toolCall", id: "toolu_prior", name: "read", arguments: {} },
+					],
+					{ provider: "kimi-code", model: "k3", stopReason },
+				),
+				toolResult,
+				user("next"),
+			];
+			const blocks = assistantBlocks(messages, fable);
 			expect(ofType(blocks, "thinking")).toEqual([]);
 			expect(JSON.stringify(blocks)).not.toContain(KIMI_SIG);
-			expect(ofType(blocks, "text").map(b => b.text)).toEqual([
-				renderDemotedThinking(fable.id, "kimi reasoning"),
-				"visible nit",
-			]);
+			expect(ofType(blocks, "text").map(b => b.text)).toEqual(["visible nit"]);
 			expect(toolUseId(blocks)).toBe("toolu_prior");
+			expect(toolResultTexts(messages, fable).join("\n")).not.toContain(note);
 		},
 	);
 

@@ -1,6 +1,5 @@
-import { asRecord, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { sanitizeDisplayField, sanitizeDisplayText } from "./display-text";
-import { type Extension } from "./types";
 
 export interface LiveToolRecord {
 	name: string;
@@ -79,27 +78,5 @@ export function commandPreview(content: string | undefined): CommandPreview {
 		body: sanitizeDisplayText(body),
 		argumentHint: sanitizeDisplayField(display.argumentHint),
 		usesArguments: /\$ARGUMENTS\b/.test(body),
-	};
-}
-
-function stringField(raw: Record<string, unknown>, key: string): string | undefined {
-	const value = raw[key];
-	return typeof value === "string" && value.length > 0 ? sanitizeDisplayField(value) : undefined;
-}
-
-export function commandInspectorData(ext: Extension): {
-	description?: string;
-	body: string;
-	argumentHint?: string;
-	usesArguments: boolean;
-	runtimeDetail?: string;
-} {
-	const raw = asRecord(ext.raw) ?? {};
-	const preview = commandPreview(typeof raw.content === "string" ? raw.content : undefined);
-	return {
-		...preview,
-		description: stringField(raw, "description") ?? preview.description ?? sanitizeDisplayField(ext.description),
-		argumentHint: stringField(raw, "argumentHint") ?? stringField(raw, "argument-hint") ?? preview.argumentHint,
-		runtimeDetail: ext.trigger ?? `/${sanitizeDisplayText(ext.name)}`,
 	};
 }

@@ -6,7 +6,7 @@ import { BankManager, bankDbPath, ValueError } from "@oh-my-pi/pi-mnemopi/core/b
 
 describe("BankManager", () => {
 	it("creates, lists, renames, stats, and deletes isolated bank directories", () => {
-		using temp = TempDir.createSync("@mnemopi-banks-");
+		using temp = TempDir.createSync("mnemopi-banks-");
 		const root = temp.path();
 
 		const manager = new BankManager(root);
@@ -26,7 +26,7 @@ describe("BankManager", () => {
 	});
 
 	it("validates names and protects default deletion", () => {
-		using temp = TempDir.createSync("@mnemopi-banks-");
+		using temp = TempDir.createSync("mnemopi-banks-");
 		const root = temp.path();
 
 		const manager = new BankManager(root);

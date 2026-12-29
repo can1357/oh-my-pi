@@ -46,7 +46,7 @@ function printReport(cmd: FindCommandArgs, rel: string, result: CascadeResult, e
 	console.log("");
 	if (coverage === "unavailable") {
 		console.log(
-			`${chalk.red("find unavailable")} ${chalk.dim(`for "${cmd.query}" in ${rel}: all ${stats.requests} judge requests failed, nothing was judged; use grep`)}`,
+			`${chalk.red("find unavailable")} ${chalk.dim(`for "${cmd.query}" in ${rel}: ${stats.failed} of ${stats.requests} judge requests failed${stats.expired > 0 ? `, ${stats.expired} ran out of time` : ""}, nothing was judged; use grep`)}`,
 		);
 	} else if (hits.length === 0) {
 		console.log(
@@ -77,7 +77,11 @@ function printReport(cmd: FindCommandArgs, rel: string, result: CascadeResult, e
 		}
 	}
 	if (coverage === "partial") {
-		console.log(chalk.yellow(`partial: ${stats.failed} of ${stats.requests} judge requests failed`));
+		console.log(
+			chalk.yellow(
+				`partial: ${stats.failed} of ${stats.requests} judge requests failed${stats.expired > 0 ? `, ${stats.expired} ran out of time` : ""}`,
+			),
+		);
 	}
 	console.log("");
 	console.log(

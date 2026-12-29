@@ -81,6 +81,91 @@ export function requiredLiteral(regex: RegExp): string | undefined {
 	return literal.length >= MIN_REQUIRED_LITERAL ? literal : undefined;
 }
 
+/** Code point ranges JavaScript's `\s` matches. */
+const WHITESPACE_RANGES: readonly (readonly [number, number])[] = [
+	[0x09, 0x0d],
+	[0x20, 0x20],
+	[0xa0, 0xa0],
+	[0x1680, 0x1680],
+	[0x2000, 0x200a],
+	[0x2028, 0x2029],
+	[0x202f, 0x202f],
+	[0x205f, 0x205f],
+	[0x3000, 0x3000],
+	[0xfeff, 0xfeff],
+];
+
+/** Whether any code point in `lo..hi` is whitespace. */
+function rangeHasWhitespace(lo: number, hi: number): boolean {
+	return WHITESPACE_RANGES.some(([start, end]) => lo <= end && start <= hi);
+}
+
+/** Escapes that never match whitespace: non-space classes, assertions, backreferences and NUL. */
+const NON_SPACE_ESCAPES = new Set("SwdbBk0123456789");
+
+/**
+ * What the escape at `at` (a backslash) matches: the literal code point of an
+ * identity escape, or `space` when it can match whitespace (`\s`, `\W`, `\n`,
+ * and the `\x`/`\u`/`\c`/`\p` forms, which are not decoded).
+ */
+function escapeAtom(source: string, at: number): { code?: number; space: boolean } {
+	const char = source[at + 1] ?? "";
+	if (NON_SPACE_ESCAPES.has(char)) return { space: false };
+	if (/[A-Za-z]/.test(char)) return { space: true };
+	const code = char.codePointAt(0) ?? 0;
+	return { code, space: rangeHasWhitespace(code, code) };
+}
+
+/** The escape or code point at `at`, and the index just past it. */
+function atomAt(source: string, at: number): { code?: number; space: boolean; next: number } {
+	if (source[at] === "\\") return { ...escapeAtom(source, at), next: at + 2 };
+	const code = source.codePointAt(at)!;
+	return { code, space: rangeHasWhitespace(code, code), next: at + (code > 0xffff ? 2 : 1) };
+}
+
+/**
+ * Whether a match of `regex`, or what one of its lookaheads reads, can include
+ * whitespace. Lookbehinds are skipped: they read text before the match, which a
+ * stream has already settled. Conservative: negated classes, `.`, `\W` and
+ * undecoded escapes count, as does every `v`-flag pattern.
+ *
+ * Example: `sk-[A-Za-z0-9]{20,}` → false; `password:\s*\S+` → true.
+ */
+export function regexMayMatchWhitespace(regex: RegExp): boolean {
+	if (regex.unicodeSets) return true;
+	const source = regex.source;
+	let at = 0;
+	while (at < source.length) {
+		if (/^\(\?<[=!]/.test(source.slice(at, at + 4))) {
+			at = groupEnd(source, at);
+			continue;
+		}
+		if (source[at] === ".") return true;
+		if (source[at] !== "[") {
+			const atom = atomAt(source, at);
+			if (atom.space) return true;
+			at = atom.next;
+			continue;
+		}
+		if (source[at + 1] === "^") return true;
+		at++;
+		while (at < source.length && source[at] !== "]") {
+			const lo = atomAt(source, at);
+			at = lo.next;
+			if (source[at] !== "-" || at + 1 >= source.length || source[at + 1] === "]") {
+				if (lo.space) return true;
+				continue;
+			}
+			const hi = atomAt(source, at + 1);
+			at = hi.next;
+			if (lo.space || hi.space) return true;
+			if (lo.code !== undefined && hi.code !== undefined && rangeHasWhitespace(lo.code, hi.code)) return true;
+		}
+		at++;
+	}
+	return false;
+}
+
 /** Index just past the group opened at `start`, skipping escapes and classes. */
 function groupEnd(source: string, start: number): number {
 	let depth = 0;

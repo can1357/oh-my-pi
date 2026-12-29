@@ -2,7 +2,9 @@
 /**
  * Shell calls (`bash`, and shell-like tools built with {@link shellPresenter}):
  * one run box with the command line (`cd <dir> && NAME="…" command`), the
- * output's tail and a foot with the state and run time.
+ * output's tail and a foot with the state and run time. A `bash` run whose job
+ * writes a pipe or redirected file the jobs sheet would follow shows that
+ * stream's tail under its name instead of its own output (`BashRenderContext.followed`).
  *
  * Terminal look: `bash` (`src/ui/styles/tools/bash.ts`), fed by {@link BashTerm}.
  */
@@ -13,11 +15,22 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import type { OutputMeta } from "../../tools/output-meta-format";
 import { stripOutputNotice, stripTrailingNotice } from "../../tools/output-meta-format";
-import { type BashAccess, formatExitCodeNotice, formatWallTimeNotice } from "../../tools/details/bash";
+import {
+	type BashAccess,
+	formatChangesOmitted,
+	formatToolCommandsOmitted,
+	formatExitCodeNotice,
+	formatWallTimeNotice,
+} from "../../tools/details/bash";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
-import { type ToolCommandDispatch, ToolCommandNode, type ToolCommandResolver } from "./tool-command";
+import {
+	type ToolCommandDispatch,
+	type ToolCommandMounted,
+	ToolCommandNode,
+	type ToolCommandResolver,
+} from "./tool-command";
 import {
 	displayWorkdir,
 	formatMinimized,
@@ -28,7 +41,9 @@ import {
 	RunInput,
 	RUN_INPUT_PREVIEW_LINES,
 	RunOutput,
+	RunSource,
 	type RunState,
+	runSourceLabel,
 	shellLineText,
 	stripRawOutputNotice,
 } from "./run";
@@ -46,10 +61,14 @@ export interface BashDetails {
 	readonly cwd?: string;
 	readonly cdSeparator?: ";";
 	readonly toolCommands?: readonly ToolCommandDispatch[];
+	/** Tool commands the run made before `toolCommands`, left out of a card update. */
+	readonly toolCommandsOmitted?: number;
 	/** What the run did through the shell's filesystem. */
 	readonly access?: BashAccess;
 	/** Files the run changed, as `edit` (existed before) and `write` (created) dispatches. */
 	readonly changes?: readonly ToolCommandDispatch[];
+	/** Changed files past the `changes` caps, without a card. */
+	readonly changesOmitted?: number;
 	readonly service?: {
 		readonly name: string;
 		readonly state: string;
@@ -58,6 +77,8 @@ export interface BashDetails {
 		readonly pid?: number;
 	};
 	readonly async?: { readonly state: "running" | "completed" | "failed" | "cancelled"; readonly jobId: string };
+	/** The job a live run is while the call still waits on it (`async` names it once backgrounded). */
+	readonly job?: string;
 }
 
 /** The transcript's shell viewport context (`state.renderContext`). */
@@ -70,6 +91,10 @@ export interface BashRenderContext {
 	readonly timeout?: number;
 	/** Host lookup of mounted tools behind the run's tool commands. */
 	readonly resolveToolCommandMounted?: ToolCommandResolver;
+	/** True when the card is sealed or settled historical replay; false when parked live. */
+	readonly frozen?: boolean;
+	/** The pipe or redirected file the jobs sheet follows instead of the run's own output. */
+	readonly followed?: { readonly source: string; readonly output: string };
 }
 
 /** Characters that make a command line more than one simple command (outside single quotes). */
@@ -133,6 +158,8 @@ export interface BashTerm {
 	readonly previewLines?: number;
 	/** The whole call was one tool command, whose card stands for the output. */
 	readonly sole?: boolean;
+	/** The pipe or redirected file the output section shows instead of the run's own output (its label). */
+	readonly source?: string;
 }
 
 /** How a shell-like tool's args map to a command line. */
@@ -262,9 +289,12 @@ function runState(
 	isError: boolean,
 	isPartial: boolean,
 	cancelled: boolean,
+	frozen: boolean,
 ): RunState {
 	if (cancelled) return "cancelled";
-	if (details?.async?.state === "running") return "background";
+	if (details?.async?.state === "running" && (!frozen || (!isError && details.exitCode === undefined))) {
+		return "background";
+	}
 	if (isPartial) return "running";
 	if (details?.timedOut === true) return "timed-out";
 	if (isError || (details?.exitCode !== undefined && details.exitCode !== 0)) return "failed";
@@ -308,6 +338,10 @@ function footerStats(
 ): BashStat[] {
 	const stats: BashStat[] = [];
 	if (details?.access) stats.push({ text: details.access });
+	const earlier = details?.toolCommandsOmitted;
+	if (earlier) stats.push({ text: formatToolCommandsOmitted(earlier) });
+	const omitted = changesOmitted(details);
+	if (omitted) stats.push({ text: omitted });
 	if (details?.async?.state === "running") stats.push({ icon: "icon.job", text: details.async.jobId });
 	const service = details?.service;
 	if (service) {
@@ -352,9 +386,9 @@ function footerStats(
 }
 
 /** The run box's quiet foot facts. */
-function footFacts(details: BashDetails | undefined, artifactId: string | undefined): string[] {
+function footFacts(details: BashDetails | undefined, artifactId: string | undefined, live: boolean): string[] {
 	const facts: string[] = [];
-	if (details?.async?.state === "running") facts.push(`Job ${details.async.jobId}`);
+	if (live && details?.async?.state === "running") facts.push(`Job ${details.async.jobId}`);
 	const service = details?.service;
 	if (service) {
 		facts.push(`Service ${service.name}`, service.state);
@@ -363,7 +397,17 @@ function footFacts(details: BashDetails | undefined, artifactId: string | undefi
 	}
 	if (artifactId) facts.push(`Artifact ${artifactId}`);
 	if (details?.meta?.minimized) facts.push(`Minimized ${formatMinimized(details.meta.minimized)}`);
+	const earlier = details?.toolCommandsOmitted;
+	if (earlier) facts.push(formatToolCommandsOmitted(earlier));
+	const omitted = changesOmitted(details);
+	if (omitted) facts.push(omitted);
 	return facts;
+}
+
+/** `+N more files changed` when the run changed files it lists no card for. */
+function changesOmitted(details: BashDetails | undefined): string | undefined {
+	const count = details?.changesOmitted;
+	return typeof count === "number" && count > 0 ? formatChangesOmitted(count) : undefined;
 }
 
 function shellHead(
@@ -455,11 +499,12 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 		inline: true,
 		call(args, state): ToolView {
 			const cmd = line(args);
+			const intent = callIntent(args);
 			const started = state.executionStarted;
 			const shell = state.renderContext as ShellContext | undefined;
 			const presentation = shell?.shellPresentation;
 			return {
-				head: shellHead(config.title(args), cmd.text, callIntent(args), undefined, false),
+				head: shellHead(config.title(args), cmd.text, intent, undefined, false),
 				body: (
 					<RunBox nodeKey="run">
 						{presentation ? (
@@ -481,7 +526,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					look: "bash",
 					prefix: cmd.prefix,
 					header: config.header,
-					...(callIntent(args) ? { intent: callIntent(args) } : {}),
+					...(intent ? { intent } : {}),
 				} satisfies BashTerm,
 			};
 		},
@@ -489,10 +534,12 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const details = result.details;
 			const context = state.renderContext as BashRenderContext | undefined;
 			const isError = result.isError === true;
-			const isPartial = state.isPartial;
+			const live = state.isPartial && !state.cancelled;
 			const raw = context?.output ?? resultText(result);
 			const stripped = stripNotices(raw, details);
-			const output = stripped.text.trimEnd();
+			const followed = context?.followed;
+			const source = followed && runSourceLabel(followed.source);
+			const output = (followed?.output ?? stripped.text).trimEnd();
 			const expanded = context?.expanded ?? state.expanded;
 			const showingFull = expanded && context?.isFullOutput === true;
 			const cmd = line(args);
@@ -504,29 +551,45 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const ranIn = shell?.shellRanIn;
 			const scriptCwd = ranIn?.cwd ?? config.cwd?.(args);
 			const prefix = ranIn ? line(args, ranIn).prefix : cmd.prefix;
-			const runStateValue = runState(details, isError, isPartial, state.cancelled === true);
-			const elapsedMs = isPartial
+			const frozen =
+				state.cancelled === true || context?.frozen === true || (context?.frozen !== false && !state.isPartial);
+			const runStateValue = runState(details, isError, live, state.cancelled === true, frozen);
+			const elapsedMs = live
 				? state.elapsedMs
 				: runStateValue === "background"
 					? undefined
 					: (details?.wallTimeMs ?? state.elapsedMs);
 			const meta = details?.meta;
 			const dispatches = details?.toolCommands ?? [];
+			// Keys count from the run's first call, so a row keeps its node as older ones drop out.
+			const firstDispatch = details?.toolCommandsOmitted ?? 0;
 			const only = dispatches.length === 1 ? dispatches[0] : undefined;
 			const sole = only?.mode === "execute" && isSoleInvocation(config.command(args), only.tool);
-			const commandNodes = dispatches.map((dispatch, index) => {
-				const running = isPartial && index === dispatches.length - 1;
-				const nested: ToolViewState = {
-					expanded,
-					isPartial: running,
-					argsComplete: true,
-					executionStarted: true,
-					...(state.cancelled ? { cancelled: true } : {}),
+			const rawResolveMounted = context?.resolveToolCommandMounted;
+			let resolveMounted: ToolCommandResolver | undefined = rawResolveMounted;
+			if (rawResolveMounted && dispatches.length > 1) {
+				const resolved = new Map<string, ToolCommandMounted | undefined>();
+				resolveMounted = name => {
+					if (resolved.has(name)) return resolved.get(name);
+					const mounted = rawResolveMounted(name);
+					resolved.set(name, mounted);
+					return mounted;
 				};
+			}
+			const settledNested: ToolViewState = {
+				expanded,
+				isPartial: false,
+				argsComplete: true,
+				executionStarted: true,
+				...(state.cancelled ? { cancelled: true } : {}),
+			};
+			const commandNodes = dispatches.map((dispatch, index) => {
+				const running = live && index === dispatches.length - 1;
+				const nested = running ? { ...settledNested, isPartial: true } : settledNested;
 				return (
 					<ToolCommandNode
-						nodeKey={`tool-command-${index}`}
-						input={{ dispatch, ...(sole ? { output } : {}), resolveMounted: context?.resolveToolCommandMounted }}
+						nodeKey={`tool-command-${firstDispatch + index}`}
+						input={{ dispatch, ...(sole ? { output } : {}), resolveMounted }}
 						state={nested}
 					/>
 				);
@@ -544,6 +607,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 						<RunInput source={cmd.text} role="omp.tool.bash.command" lang="bash" wrap />
 					)}
 					{commandNodes}
+					{source !== undefined && <RunSource label={source} role="omp.tool.bash.source" />}
 					{!sole && output.trim().length > 0 && (
 						<RunOutput output={output} role="omp.tool.bash.output" previewLines={previewLines} />
 					)}
@@ -551,7 +615,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 						state={runStateValue}
 						exitCode={details?.exitCode}
 						elapsedMs={elapsedMs}
-						facts={footFacts(details, stripped.artifactId)}
+						facts={footFacts(details, stripped.artifactId, live)}
 						meta={meta ? { ...meta, truncation: showingFull ? undefined : meta.truncation } : undefined}
 					/>
 				</RunBox>
@@ -560,8 +624,9 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const warning = outputNotices(
 				meta ? { ...meta, truncation: showingFull ? undefined : meta.truncation } : undefined,
 			).join(". ");
+			const intent = callIntent(args);
 			return {
-				head: shellHead(config.title(args), cmd.text, callIntent(args), details, !isPartial),
+				head: shellHead(config.title(args), cmd.text, intent, details, !live),
 				body,
 				...(details?.access ? { access: details.access } : {}),
 				...(runStateValue === "timed-out" ? { tone: "warning" as const } : {}),
@@ -571,14 +636,23 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					look: "bash",
 					prefix,
 					header: config.header,
-					...(callIntent(args) ? { intent: callIntent(args) } : {}),
+					...(intent ? { intent } : {}),
 					result: true,
-					outcome: isPartial ? "running" : isError ? (timedOut ? "warning" : "error") : "success",
+					outcome: live
+						? "running"
+						: state.cancelled
+							? "warning"
+							: isError
+								? timedOut
+									? "warning"
+									: "error"
+								: "success",
 					stats: footerStats(details, context?.timeout, stripped.artifactId, isError),
-					liveClock: isPartial && details?.wallTimeMs === undefined,
+					liveClock: live && details?.wallTimeMs === undefined,
 					...(warning ? { warning } : {}),
 					previewLines,
 					...(sole ? { sole } : {}),
+					...(source !== undefined ? { source } : {}),
 				} satisfies BashTerm,
 			};
 		},

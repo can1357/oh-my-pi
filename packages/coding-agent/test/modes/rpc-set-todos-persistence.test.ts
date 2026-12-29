@@ -5,7 +5,7 @@ import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 it("restores RPC todo edits and explicit clears after reloading the session", async () => {
-	using dir = TempDir.createSync("@omp-rpc-todos-");
+	using dir = TempDir.createSync("omp-rpc-todos-");
 	const directory = dir.path();
 	const client = new RpcClient({
 		command: [process.execPath, path.join(import.meta.dir, "..", "fixtures", "fork-rpc-agent.ts"), directory],

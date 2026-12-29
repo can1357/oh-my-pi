@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { currentBuildHost, type Fetch } from "@oh-my-pi/pi-coding-agent/cli/build-service";
+import { buildServiceUrl, currentBuildHost, type Fetch } from "@oh-my-pi/pi-coding-agent/cli/build-service";
 import {
 	ABKIT_BUILD,
 	ENGINE_VERSION_FILE,
@@ -9,18 +9,28 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/browser/webkit/install";
 import { TempDir, tryAcquireFileLock } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
+import {
+	type SignedManifestOptions,
+	signedManifestRoutes,
+	TEST_RELEASE_KEY,
+	UNTRUSTED_KEY,
+} from "../cli/build-manifest-fixture";
 
 const DOWNLOAD = "https://r2.test/abkit.tar.gz";
 /** The newest stable ABKit build the fake build service answers. */
 const LATEST = "0.2.0";
 
 let temp: TempDir;
+const releaseKeys = ABKIT_BUILD.trustedKeys;
 
 beforeEach(async () => {
-	temp = await TempDir.create("@omp-webkit-install-");
+	temp = await TempDir.create("omp-webkit-install-");
+	// The fake build service signs its manifests with the test release key.
+	ABKIT_BUILD.trustedKeys = [TEST_RELEASE_KEY];
 });
 
 afterEach(async () => {
+	ABKIT_BUILD.trustedKeys = releaseKeys;
 	await temp.remove();
 });
 
@@ -54,9 +64,29 @@ async function archive(files: Record<string, string>): Promise<Uint8Array> {
 	return new Uint8Array(await Bun.file(out).arrayBuffer());
 }
 
-/** The build service, whose newest stable ABKit is {@link LATEST}, and its download as `bytes`; `requests` records every URL asked for. */
-async function buildService(bytes: Uint8Array, requests: string[]): Promise<Fetch> {
+/**
+ * The build service, whose newest stable ABKit is {@link LATEST} with its signed manifest (signed per `signing`), and its
+ * download as `bytes`; `requests` records every URL asked for.
+ */
+async function buildService(
+	bytes: Uint8Array,
+	requests: string[],
+	signing: SignedManifestOptions = {},
+): Promise<Fetch> {
 	const host = await currentBuildHost();
+	const sha256 = Bun.SHA256.hash(bytes, "hex");
+	const name = ABKIT_BUILD.fileName(host, LATEST);
+	const signed = signedManifestRoutes(
+		buildServiceUrl(),
+		{
+			product: "abkit",
+			version: LATEST,
+			channel: "stable",
+			source: `stencil-hq/abkit@${"a".repeat(40)}`,
+			files: [{ name, target: host.target, size: bytes.byteLength, sha256 }],
+		},
+		signing,
+	);
 	return async input => {
 		const url = String(input);
 		requests.push(url);
@@ -65,14 +95,12 @@ async function buildService(bytes: Uint8Array, requests: string[]): Promise<Fetc
 		if (latest && asked.searchParams.get("channel") === "stable") {
 			return Response.json({
 				build: { version: LATEST },
-				file: {
-					name: ABKIT_BUILD.fileName(host, LATEST),
-					size: bytes.byteLength,
-					sha256: Bun.SHA256.hash(bytes, "hex"),
-				},
+				file: { name, size: bytes.byteLength, sha256 },
 				download: DOWNLOAD,
 			});
 		}
+		const manifestFile = signed.get(url);
+		if (manifestFile) return new Response(manifestFile);
 		if (url === DOWNLOAD) return new Response(bytes);
 		return new Response(null, { status: 404 });
 	};
@@ -114,11 +142,12 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 		expect(await fs.readlink(engineDir)).toBe(path.join(`${engineDir}-versions`, LATEST));
 		expect(await fs.readdir(`${engineDir}-versions`)).toEqual([LATEST]);
 		expect(await leftovers(engineDir)).toEqual([]);
-		expect(requests).toHaveLength(2);
+		expect(requests.at(-1)).toBe(DOWNLOAD);
 
 		// Checked once per process: the next open asks the build service nothing.
+		const asked = requests.length;
 		expect(await installWebKitEngine(engineDir, { fetchImpl })).toBe(host);
-		expect(requests).toHaveLength(2);
+		expect(requests).toHaveLength(asked);
 	});
 
 	it("replaces an engine older than the newest build or naming none, and keeps a current, newer or local one", async () => {
@@ -137,11 +166,11 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 		};
 
 		// Engines installed before omp recorded a version, and older releases, are updated.
-		expect(await installed(undefined)).toEqual({ engine: "new engine", requests: 2 });
-		expect(await installed("0.1.9")).toEqual({ engine: "new engine", requests: 2 });
+		expect(await installed(undefined)).toEqual({ engine: "new engine", requests: 4 });
+		expect(await installed("0.1.9")).toEqual({ engine: "new engine", requests: 4 });
 		// The newest build and a newer one (another omp's or Tern's) stay after the check; a local build asks nothing.
-		expect(await installed(LATEST)).toEqual({ engine: "old engine", requests: 1 });
-		expect(await installed("999.0.0")).toEqual({ engine: "old engine", requests: 1 });
+		expect(await installed(LATEST)).toEqual({ engine: "old engine", requests: 3 });
+		expect(await installed("999.0.0")).toEqual({ engine: "old engine", requests: 3 });
 		expect(await installed("dev")).toEqual({ engine: "old engine", requests: 0 });
 	});
 
@@ -198,9 +227,27 @@ describe.skipIf(process.platform === "win32")("omp's WebKit engine install", () 
 		});
 
 		// It learned a newer build is out, and downloaded nothing.
-		expect(requests).toHaveLength(1);
 		expect(requests).not.toContain(DOWNLOAD);
 		expect(await Bun.file(path.join(engineDir, ENGINE_VERSION_FILE)).text()).toBe("0.0.9\n");
+	});
+
+	it("keeps an installed engine and refuses a fresh install when the newest build's manifest does not verify", async () => {
+		const bytes = await archive({ "abkit/ABHost": "#!/bin/sh\n", "abkit/lib/libengine.so": "new engine" });
+		const requests: string[] = [];
+		const fetchImpl = await buildService(bytes, requests, { key: UNTRUSTED_KEY });
+
+		const engineDir = path.join(temp.path(), "installed", "abkit");
+		await fs.symlink(await versionFolder(engineDir, "0.1.9"), engineDir);
+		expect(await installWebKitEngine(engineDir, { fetchImpl })).toBe(path.join(engineDir, "ABHost"));
+		expect(await fs.readlink(engineDir)).toBe(path.join(`${engineDir}-versions`, "0.1.9"));
+		expect(await fs.readdir(`${engineDir}-versions`)).toEqual(["0.1.9"]);
+
+		const freshDir = path.join(temp.path(), "fresh", "abkit");
+		await expect(installWebKitEngine(freshDir, { fetchImpl })).rejects.toThrow(`Refusing abkit ${LATEST}`);
+		expect(await Bun.file(path.join(freshDir, ENGINE_VERSION_FILE)).exists()).toBe(false);
+
+		// Neither open downloaded the unverified build.
+		expect(requests).not.toContain(DOWNLOAD);
 	});
 
 	it("leaves an outdated engine another app manages to that app", async () => {

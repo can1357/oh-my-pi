@@ -16,7 +16,7 @@ import {
 	syncContent,
 	WARMUP_TIMEOUT_MS,
 } from "./client";
-import { getServersForFile, type LspConfig, loadConfig } from "./config";
+import { getConfig, getServersForFile, type LspConfig, type LspSourcePolicy } from "./config";
 import type { LspClient, ServerConfig } from "./types";
 
 /**
@@ -56,9 +56,10 @@ export interface LspWarmupOptions {
 
 export function discoverStartupLspServers(
 	cwd: string,
+	sourcePolicy: LspSourcePolicy,
 	status: LspStartupServerInfo["status"] = "connecting",
 ): LspStartupServerInfo[] {
-	const config = loadConfig(cwd);
+	const config = getConfig(cwd, sourcePolicy);
 	return getLspServers(config).map(([name, serverConfig]) => ({
 		name,
 		status,
@@ -74,8 +75,12 @@ export function discoverStartupLspServers(
  * @param options - Optional callbacks for progress reporting
  * @returns Status of each server that was started
  */
-export async function warmupLspServers(cwd: string, options?: LspWarmupOptions): Promise<LspWarmupResult> {
-	const config = loadConfig(cwd);
+export async function warmupLspServers(
+	cwd: string,
+	sourcePolicy: LspSourcePolicy,
+	options?: LspWarmupOptions,
+): Promise<LspWarmupResult> {
+	const config = getConfig(cwd, sourcePolicy);
 	const servers: LspWarmupResult["servers"] = [];
 	const lspServers = getLspServers(config);
 

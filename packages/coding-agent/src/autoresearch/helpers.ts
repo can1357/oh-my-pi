@@ -19,10 +19,10 @@ function indexOfPattern(re: RegExp, text: string, from: number): number {
 }
 
 /**
- * Streaming equivalent of {@link parseMetricLines} + {@link parseAsiLines}: feed output
- * chunks with {@link append}, then {@link finish}. Only the unfinished trailing line (or a
- * prefix line still awaiting its `name=value` continuation) is buffered, so memory stays
- * O(line) instead of O(output) while yielding the same results as parsing the full text.
+ * Streaming parser for experiment output's metric and ASI lines: feed output chunks with
+ * {@link append}, then {@link finish}. Only the unfinished trailing line (or a prefix line
+ * still awaiting its `name=value` continuation) is buffered, so memory stays O(line)
+ * instead of O(output).
  */
 export class ExperimentOutputScanner {
 	#carry = "";
@@ -83,37 +83,6 @@ export class ExperimentOutputScanner {
 	}
 }
 
-export function parseMetricLines(output: string): Map<string, number> {
-	const metrics = new Map<string, number>();
-	const regex = new RegExp(METRIC_LINE_PATTERN, "gm");
-	let match = regex.exec(output);
-	while (match !== null) {
-		const name = match[1];
-		if (!DENIED_KEY_NAMES.has(name)) {
-			const value = Number(match[2]);
-			if (Number.isFinite(value)) {
-				metrics.set(name, value);
-			}
-		}
-		match = regex.exec(output);
-	}
-	return metrics;
-}
-
-export function parseAsiLines(output: string): ASIData | null {
-	const asi: ASIData = {};
-	const regex = new RegExp(ASI_LINE_PATTERN, "gm");
-	let match = regex.exec(output);
-	while (match !== null) {
-		const key = match[1];
-		if (!DENIED_KEY_NAMES.has(key)) {
-			asi[key] = parseAsiValue(match[2]);
-		}
-		match = regex.exec(output);
-	}
-	return Object.keys(asi).length > 0 ? asi : null;
-}
-
 function parseAsiValue(raw: string): ASIValue {
 	const value = raw.trim();
 	if (value === "true") return true;
@@ -140,18 +109,6 @@ export function mergeAsi(base: ASIData | null, override: ASIData | undefined): A
 		...base,
 		...override,
 	};
-}
-
-export function killTree(pid: number, signal: NodeJS.Signals | number = "SIGTERM"): void {
-	try {
-		process.kill(-pid, signal);
-	} catch {
-		try {
-			process.kill(pid, signal);
-		} catch {
-			// Process already exited.
-		}
-	}
 }
 
 export function inferMetricUnitFromName(name: string): string {

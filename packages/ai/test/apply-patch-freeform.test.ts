@@ -23,12 +23,12 @@ import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 const GRAMMAR = [
 	"// top-level comment",
 	"",
-	'start: "*** Begin Patch" LF  // trailing comment',
+	'start: "*** Begin Patch" LF "*** End Patch" LF?  // trailing comment',
 	"PATH: /https?:\\/\\/[^\\n]+/",
 	'LITERAL: "//"',
 	"",
 ].join("\n");
-const COMPACT_GRAMMAR = 'start: "*** Begin Patch" LF\nPATH: /https?:\\/\\/[^\\n]+/\nLITERAL: "//"';
+const COMPACT_GRAMMAR = 'start: "*** Begin Patch" LF "*** End Patch" LF?\nPATH: /https?:\\/\\/[^\\n]+/\nLITERAL: "//"';
 const PATCH = "*** Begin Patch\n*** End Patch\n";
 
 const makeModel = (spec: Partial<ModelSpec<"openai-responses">> = {}) =>
@@ -193,7 +193,7 @@ test("requests with custom tools leave parallel tool calls unset (openai and cod
 });
 
 describe("Responses stream tool-call receive", () => {
-	async function runStream(events: readonly unknown[]) {
+	async function runStream(events: readonly unknown[], tools?: readonly Tool[]) {
 		const output = assistantMessage([], {
 			api: "openai-responses",
 			provider: "openai",
@@ -209,6 +209,7 @@ describe("Responses stream tool-call receive", () => {
 			output,
 			{ push: (e: AssistantMessageEvent) => emitted.push(e), end: () => {} } as never,
 			makeModel(),
+			{ tools },
 		);
 		const end = emitted.find(e => e.type === "toolcall_end");
 		return { block: output.content[0], endCall: end?.type === "toolcall_end" ? end.toolCall : undefined };
@@ -265,6 +266,47 @@ describe("Responses stream tool-call receive", () => {
 		const expected = { name: "apply_patch", customWireName: "apply_patch", arguments: { input: PATCH } };
 		expect(block).toMatchObject(expected);
 		expect(endCall).toMatchObject(expected);
+	});
+
+	test.each([
+		["drops the closer its wire grammar admitted", "sloppy_edit", "@@:open a.ts\n*** End Patch\n", "@@:open a.ts\n"],
+		["keeps the closer its format owns", "apply_patch", PATCH, PATCH],
+	])("reads a custom call through its format: %s", async (_, name, sent, read) => {
+		const sloppyTool: Tool = {
+			name: "sloppy_edit",
+			description: "edit files",
+			parameters: type({ input: "string" }),
+			customFormat: { syntax: "lark", definition: "start: ROW+\nROW: /[^\\n]*\\n/" },
+		};
+		const item = { type: "custom_tool_call", id: "ctc_1", call_id: "call_1", name };
+		const { block, endCall } = await runStream(
+			[
+				{ type: "response.output_item.added", item: { ...item, input: "" } },
+				{ type: "response.custom_tool_call_input.delta", delta: sent },
+				{ type: "response.output_item.done", item: { ...item, input: sent } },
+			],
+			[sloppyTool, editTool],
+		);
+		expect(block).toMatchObject({ arguments: { input: read } });
+		expect(endCall).toMatchObject({ arguments: { input: read } });
+	});
+
+	test.each([
+		["deltas", [{ type: "response.custom_tool_call_input.delta", delta: "@@:open a.ts\n*** End Patch\n" }]],
+		["the done input", [{ type: "response.custom_tool_call_input.done", input: "@@:open a.ts\n*** End Patch\n" }]],
+	])("keeps the closer out of the streamed preview from %s", async (_, events) => {
+		const sloppyTool: Tool = {
+			name: "sloppy_edit",
+			description: "edit files",
+			parameters: type({ input: "string" }),
+			customFormat: { syntax: "lark", definition: "start: ROW+\nROW: /[^\\n]*\\n/" },
+		};
+		const item = { type: "custom_tool_call", id: "ctc_1", call_id: "call_1", name: "sloppy_edit" };
+		const { block } = await runStream(
+			[{ type: "response.output_item.added", item: { ...item, input: "" } }, ...events],
+			[sloppyTool],
+		);
+		expect(block).toMatchObject({ arguments: { input: "@@:open a.ts\n" } });
 	});
 
 	test("synthesizes a non-empty item id when the custom output item id is absent", async () => {

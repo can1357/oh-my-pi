@@ -7,7 +7,12 @@ import rules from "./rules.json";
 import type { CompiledAuthProvider } from "./types";
 
 const providers = rules.auth.providers as readonly CompiledAuthProvider[];
-const byId: Record<string, CompiledAuthProvider> = Object.fromEntries(providers.map(p => [p.id, p]));
+const byId: Partial<Record<string, CompiledAuthProvider>> = Object.create(null);
+for (const provider of providers) byId[provider.id] = provider;
+/** Instants at which a scheduled `disabled … from=` takes effect, ascending. */
+const scheduledDisables = providers
+	.flatMap(p => (p.disabled !== undefined && p.disabledFrom !== undefined ? [p.disabledFrom] : []))
+	.sort((a, b) => a - b);
 
 /** Every compiled auth provider in `/login` display order. */
 export function authProviders(): readonly CompiledAuthProvider[] {
@@ -19,9 +24,40 @@ export function authPolicyFor(provider: string): CompiledAuthProvider | undefine
 	return byId[provider];
 }
 
-/** Why `provider` is turned off (`disabled "<reason>"`): it offers no login and no credential reaches it. */
-export function providerDisabledReason(provider: string): string | undefined {
-	return byId[provider]?.disabled;
+/**
+ * The `/login` id that mints a credential stored under `provider` with these
+ * granted scopes (space-separated): a `store-as` sibling whose login requests
+ * exactly them, else `provider` itself.
+ */
+export function loginIdForScope(provider: string, scope: string | undefined): string {
+	if (scope === undefined) return provider;
+	const granted = new Set(scope.split(" "));
+	const sibling = providers.find(
+		({ storeAs, login }) =>
+			storeAs === provider &&
+			login?.kind === "oauth-code" &&
+			login.scopes.length === granted.size &&
+			login.scopes.every(requested => granted.has(requested)),
+	);
+	return sibling?.id ?? provider;
+}
+
+/**
+ * Why `provider` is turned off (`disabled "<reason>"`): it offers no login and no credential reaches it.
+ * A `from=` instant still ahead of `now` leaves it on.
+ */
+export function providerDisabledReason(provider: string, now?: number): string | undefined {
+	const entry = byId[provider];
+	if (entry?.disabled === undefined) return undefined;
+	if (entry.disabledFrom !== undefined && entry.disabledFrom > (now ?? Date.now())) return undefined;
+	return entry.disabled;
+}
+
+/** How many scheduled disables (`disabled … from=`) are in effect at `now`; grows as each instant passes. */
+export function scheduledDisablesInEffect(now = Date.now()): number {
+	let count = 0;
+	while (count < scheduledDisables.length && scheduledDisables[count] <= now) count++;
+	return count;
 }
 
 /** When login pickers start offering `provider` (`listed-from "<instant>"`, Unix ms), if declared. */
@@ -39,9 +75,10 @@ export function providerLoginWarning(provider: string): string | undefined {
 	return byId[provider]?.loginWarning;
 }
 
-/** What surfaces call `provider` once an account is linked (`connected-name "<text>"`), if declared. */
-export function providerConnectedName(provider: string): string | undefined {
-	return byId[provider]?.connectedName;
+/** The provider's display label outside sign-in prompts: `connected-name`, `name`, then its exact id. */
+export function providerDisplayName(provider: string): string {
+	const entry = byId[provider];
+	return entry?.connectedName ?? entry?.name ?? provider;
 }
 
 /** The provider whose brand logo `provider` shows (`logo "<id>"`), if it borrows one. */
@@ -77,44 +114,4 @@ export function providerRequiredScope(provider: string): string | undefined {
 export function providerAccessOff(provider: string, scope: string | undefined): boolean {
 	const required = providerRequiredScope(provider);
 	return required !== undefined && scope !== undefined && !scope.split(" ").includes(required);
-}
-
-/** Every hook name referenced anywhere in the auth stratum, for registry completeness checks. */
-export function authHookNames(): Record<string, string[]> {
-	const names: Record<string, string[]> = {};
-	const add = (kind: string, name: string | undefined) => {
-		if (!name) return;
-		(names[kind] ??= []).push(name);
-	};
-	for (const p of providers) {
-		if (p.env && "hook" in p.env) add("env", p.env.hook);
-		const login = p.login;
-		if (login?.kind === "custom") add("login", login.hook);
-		if (login?.kind === "api-key" && login.validate?.kind === "models-endpoint") {
-			add("headers", login.validate.headersHook);
-		}
-		if (login?.kind === "oauth-code") {
-			add("after-exchange", login.afterExchange);
-			add("value", login.clientId?.hook);
-			add("value", login.authorizeUrl.hook);
-			add("value", login.token.url.hook);
-		}
-		if (login?.kind === "device-code") {
-			add("after-exchange", login.afterExchange);
-			add("headers", login.headersHook);
-			add("value", login.clientId.hook);
-			add("value", login.baseUrl?.hook);
-			add("value", login.device.url.hook);
-			add("value", login.token.url.hook);
-		}
-		add("sign-out", p.signOut?.hook);
-		const refresh = p.refresh;
-		if (refresh?.kind === "hook") add("refresh", refresh.hook);
-		if (refresh?.kind === "request") {
-			add("after-exchange", refresh.afterRefresh);
-			add("headers", refresh.headersHook);
-			add("value", refresh.token.url.hook);
-		}
-	}
-	return names;
 }

@@ -354,7 +354,7 @@ async fn a_command_run_in_another_directory_gets_it_as_pwd() {
 /// `#!`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_inherited_pwd_stays_only_where_it_names_the_working_directory() {
-	use std::os::unix::fs::{PermissionsExt as _, symlink};
+	use std::os::unix::fs::symlink;
 
 	let dir = tempfile::tempdir().unwrap();
 	let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -363,10 +363,9 @@ async fn an_inherited_pwd_stays_only_where_it_names_the_working_directory() {
 	}
 	symlink("real", root.join("d/link")).unwrap();
 	symlink("r/sub", root.join("s/l")).unwrap();
-	std::fs::write(root.join("d/nosb"), "echo \"$PWD\"\n").unwrap();
+	crate::testkit::program::write(&root.join("d/nosb"), "echo \"$PWD\"\n", 0o755);
 	std::fs::write(root.join("d/rc"), "echo rc-in-d\n").unwrap();
 	std::fs::write(root.join("s/rc"), "echo rc-in-s\n").unwrap();
-	std::fs::set_permissions(root.join("d/nosb"), std::fs::Permissions::from_mode(0o755)).unwrap();
 	let d = root.join("d").display().to_string();
 	let top = root.join("s").display().to_string();
 	let gone = root.join("dd/x").display().to_string();

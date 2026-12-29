@@ -54,7 +54,7 @@ async function historyFor(dir: string, id: string, records: string[]) {
 
 describe("persisted agent model attribution", () => {
 	it("reports the model that produced output, not a fallback that never served", async () => {
-		using tempDir = TempDir.createSync("@omp-attribution-incident-");
+		using tempDir = TempDir.createSync("omp-attribution-incident-");
 		// The incident: sonnet does the work, a chain candidate errors instantly.
 		const { history } = await historyFor(tempDir.path(), "BuildThing", [
 			assistant("a1", "si", SONNET, "toolUse", [{ type: "toolCall", id: "t1", name: "read" }]),
@@ -106,7 +106,7 @@ describe("persisted agent model attribution", () => {
 			route: "@vercel-gw",
 		},
 	])("credits the fallback only when it served: $name", async ({ stop, content, served = false, route = "" }) => {
-		using tempDir = TempDir.createSync("@omp-attribution-fallback-");
+		using tempDir = TempDir.createSync("omp-attribution-fallback-");
 		const { history } = await historyFor(tempDir.path(), "Worker", [
 			assistant("a1", "si", SONNET, "stop", text("sonnet did the work")),
 			assistant("e1", "a1", SONNET, "error", []),
@@ -119,7 +119,7 @@ describe("persisted agent model attribution", () => {
 	});
 
 	it("summarizes a transcript carrying malformed content blocks", async () => {
-		using tempDir = TempDir.createSync("@omp-attribution-malformed-");
+		using tempDir = TempDir.createSync("omp-attribution-malformed-");
 		// A null block or one missing `text` must not blank the whole row.
 		const { history } = await historyFor(tempDir.path(), "Legacy", [
 			assistant("a1", "si", SONNET, "stop", [null, { type: "text" }]),
@@ -131,7 +131,7 @@ describe("persisted agent model attribution", () => {
 	});
 
 	it("reports occupied context tokens, not summed continuation billing, in restored metrics", async () => {
-		using tempDir = TempDir.createSync("@omp-attribution-context-");
+		using tempDir = TempDir.createSync("omp-attribution-context-");
 		// A segmented Gemini response sums `totalTokens` (275) across continuations; `contextTokens` is the window.
 		const usage = { input: 120, output: 155, cacheRead: 0, cacheWrite: 0, totalTokens: 275, contextTokens: 165 };
 		const { history } = await historyFor(tempDir.path(), "Segmented", [
@@ -142,7 +142,7 @@ describe("persisted agent model attribution", () => {
 	});
 
 	it("labels the row with the newest role a transition assigned, skipping fallback and temporary picks", async () => {
-		using tempDir = TempDir.createSync("@omp-attribution-role-");
+		using tempDir = TempDir.createSync("omp-attribution-role-");
 		const { history } = await historyFor(tempDir.path(), "Rerolled", [
 			assistant("a1", "si", SONNET, "stop", text("first role")),
 			modelChange("m2", "a1", "openai-codex/gpt-5.6-sol", "slow", false),
@@ -155,7 +155,7 @@ describe("persisted agent model attribution", () => {
 	});
 
 	it("keeps same-transcript direct cost monotonic when a delayed scan commits after park", async () => {
-		using tempDir = TempDir.createSync("@omp-stale-cost-");
+		using tempDir = TempDir.createSync("omp-stale-cost-");
 		const transcriptFile = path.join(tempDir.path(), "main", "BuildThing.jsonl");
 		const { registry, history: staleScan } = await historyFor(tempDir.path(), "BuildThing", [
 			assistant("a1", "si", SONNET, "stop", text("completed"), 0.6),
@@ -202,7 +202,7 @@ describe("persisted agent model attribution", () => {
 	])(
 		"scopes cold metrics to an off-branch usage record's active leaf ($activeLeafId)",
 		async ({ activeLeafId, metrics }) => {
-			using tempDir = TempDir.createSync("@omp-active-leaf-history-");
+			using tempDir = TempDir.createSync("omp-active-leaf-history-");
 			const { history } = await historyFor(tempDir.path(), "Branching", [
 				assistant("old-owner", "si", SONNET, "stop", text("older branch"), 0.2),
 				modelChange("m2", "si", "openai-codex/gpt-5.6-sol", "task", false),
@@ -225,7 +225,7 @@ describe("persisted agent model attribution", () => {
 	);
 
 	it("reads a transcript again only after it changed", async () => {
-		using tempDir = TempDir.createSync("@omp-history-rescan-");
+		using tempDir = TempDir.createSync("omp-history-rescan-");
 		const rootFile = path.join(tempDir.path(), "main.jsonl");
 		const { registry } = await historyFor(tempDir.path(), "Worker", [
 			assistant("a1", "si", SONNET, "stop", text("done"), 0.5),

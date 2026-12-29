@@ -10,7 +10,7 @@ import type { AgentType, MessageStats } from "@oh-my-pi/omp-stats/types";
 import { getConfigRootDir, getSessionsDir, getStatsDbPath } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-agent-type-");
+installStatsTestIsolation("pi-stats-agent-type-");
 
 function makeMessage(entryId: string, agentType: AgentType, [input, output, cacheRead]: number[]): MessageStats {
 	return {

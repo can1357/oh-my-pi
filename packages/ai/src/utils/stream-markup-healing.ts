@@ -1,245 +1,164 @@
 /**
- * Streaming-safe filters for leaked chat-template tool-call and thinking markup.
+ * The one scanner for chat-template markup a model leaked into visible text.
  *
- * Hosted models sometimes leak raw template markup into visible `content` instead
- * of returning structured events. Tool-call healing delegates to the same
- * dialect scanners used by owned in-band tool calling; this file keeps the
- * provider-facing compatibility wrapper and model/provider gating.
+ * Hosted models sometimes write tool calls and reasoning as text instead of
+ * returning structured events. {@link MarkupHealingScanner} recovers both: the
+ * model family's tool-call grammar (the dialect scanners owned in-band tool
+ * calling uses) runs first, and the text it leaves is healed for reasoning
+ * idioms. `wrapLeakedThinkingStream` is its only streaming host.
  */
 
+import { buildStringArgsResolver } from "../dialect/coercion";
 import { createInbandScanner } from "../dialect/factory";
 import { QwenXmlInbandScanner } from "../dialect/qwen-xml";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type { InbandScanEvent, InbandScanner } from "../dialect/types";
-import type { Model } from "../types";
-
-const KIMI_SECTION_END = "<|tool_calls_section_end|>";
-const DSML_TOOL_CALLS_CLOSE_FULLWIDTH = "</｜DSML｜tool_calls>";
-const DSML_TOOL_CALLS_CLOSE_ASCII = "</|DSML|tool_calls>";
-
-export interface HealedToolCall {
-	readonly id: string;
-	readonly name: string;
-	readonly arguments: string;
-}
+import type { Api, Context, Model, StreamOptions, ToolCall } from "../types";
+import { invalidToolCallArguments } from "./tool-call-arguments";
 
 export type StreamMarkupHealingPattern = "kimi" | "dsml" | "qwen" | "thinking";
 
 /**
- * Scanner for `pattern`'s leaked tool-call grammar (Kimi section tokens, DeepSeek
- * DSML envelope, Qwen XML); `undefined` for `thinking`, which heals reasoning
- * only. Shared by {@link StreamMarkupHealing} and `wrapLeakedThinkingStream`.
+ * Told to the model for each call it wrote as text that did not run. It must not press a model that
+ * was quoting into making the call: repeating it knowingly is what tells an intended call apart.
  */
-export function createToolCallHealingScanner(pattern: StreamMarkupHealingPattern): InbandScanner | undefined {
-	switch (pattern) {
-		case "kimi":
-			return createInbandScanner("kimi");
-		case "dsml":
-			return createInbandScanner("xml", { xmlTagset: "dsml" });
-		case "qwen":
-			return new QwenXmlInbandScanner();
-		case "thinking":
-			return undefined;
+const TEXT_TOOL_CALL_REFUSED =
+	"Nothing ran: this tool call was written as text, not made through the tool-calling interface. If you were quoting or producing text, carry on without calling anything. Only if you meant to use the tool yourself, call it again.";
+
+/** {@link TEXT_TOOL_CALL_REFUSED} for a call without the intent its tool asks for: the likely mark of copied text. */
+const TEXT_TOOL_CALL_WITHOUT_INTENT =
+	"Nothing ran: this tool call was written as text and lacks the intent argument its tool asks for. If you were quoting or producing text, carry on without calling anything. Only if you meant to use the tool yourself, call it again with every argument it asks for.";
+
+/** Why a call written as text did not run: text calls are off, or it lacks the intent its tool asks for. */
+export type TextToolCallRefusal = "off" | "no-intent";
+
+/** Arguments of the failed call that reports `written`, a call found in text, as not run. */
+export function refusedTextToolCallArguments(
+	written: string,
+	refusal: TextToolCallRefusal = "off",
+): ToolCall["arguments"] {
+	return invalidToolCallArguments(
+		written,
+		refusal === "no-intent" ? TEXT_TOOL_CALL_WITHOUT_INTENT : TEXT_TOOL_CALL_REFUSED,
+	);
+}
+
+/** Why `call`, written as text, was refused; undefined for any other call. */
+export function textToolCallRefusal(call: ToolCall): TextToolCallRefusal | undefined {
+	const error = call.arguments.__parseError;
+	if (error === TEXT_TOOL_CALL_REFUSED) return "off";
+	return error === TEXT_TOOL_CALL_WITHOUT_INTENT ? "no-intent" : undefined;
+}
+
+/** Whether `call` is one the model wrote as text that was reported as failed instead of run. */
+export function isRefusedTextToolCall(call: ToolCall): boolean {
+	return textToolCallRefusal(call) !== undefined;
+}
+
+export interface MarkupHealingOptions {
+	/** Tool-call grammar healed ahead of reasoning (Kimi section tokens, DeepSeek DSML, Qwen XML); `thinking` adds none. */
+	readonly toolCallPattern?: StreamMarkupHealingPattern;
+	/** The request, whose tools type healed arguments. */
+	readonly context?: Pick<Context, "tools">;
+	/** A bare reasoning close ends reasoning the chat template opened (see {@link ThinkingInbandScanner}). */
+	readonly impliedOpen?: boolean;
+	/** Heal leaked reasoning too (default). Off for an official endpoint, which never leaks it. */
+	readonly reasoning?: boolean;
+	/** Whether a call found in the text runs (default); otherwise it is held for {@link MarkupHealingScanner.refused}. */
+	readonly callsRun?: boolean;
+	/** `StreamOptions.textCallLacksIntent`: a call it flags is held even while others run. */
+	readonly textCallLacksIntent?: StreamOptions["textCallLacksIntent"];
+}
+
+export class MarkupHealingScanner implements InbandScanner {
+	readonly #toolCalls: InbandScanner | undefined;
+	readonly #thinking: ThinkingInbandScanner | undefined;
+	readonly #callsRun: boolean;
+	readonly #lacksIntent: MarkupHealingOptions["textCallLacksIntent"];
+	readonly #refused: { name: string; arguments: ToolCall["arguments"] }[] = [];
+
+	constructor(options: MarkupHealingOptions = {}) {
+		const { toolCallPattern, context } = options;
+		this.#callsRun = options.callsRun !== false;
+		this.#lacksIntent = options.textCallLacksIntent;
+		const parseThinking = options.reasoning !== false;
+		if (toolCallPattern === "kimi") this.#toolCalls = createInbandScanner("kimi", { parseThinking });
+		else if (toolCallPattern === "dsml") {
+			this.#toolCalls = createInbandScanner("xml", { xmlTagset: "dsml", parseThinking });
+		} else if (toolCallPattern === "qwen") {
+			this.#toolCalls = new QwenXmlInbandScanner(buildStringArgsResolver(context?.tools));
+		}
+		if (parseThinking) this.#thinking = new ThinkingInbandScanner({ impliedOpen: options.impliedOpen });
+	}
+
+	feed(text: string): InbandScanEvent[] {
+		if (this.#toolCalls) return this.#healThinking(this.#toolCalls.feed(text));
+		return this.#thinking ? this.#thinking.feed(text) : [{ type: "text", text }];
+	}
+
+	/** Release held-back fragments. An unfinished call is dropped; unterminated reasoning ends. */
+	flush(): InbandScanEvent[] {
+		const events = this.#toolCalls ? this.#healThinking(this.#toolCalls.flush()) : [];
+		if (this.#thinking) events.push(...this.#thinking.flush());
+		return events;
+	}
+
+	/**
+	 * The calls written as text that did not run, each as a failed call telling
+	 * the model so; asked once, at the end of the turn. While text calls are
+	 * off, none when the turn made a real call: the model leaked its template
+	 * beside it.
+	 */
+	refused(turnMadeCall: boolean): { name: string; arguments: ToolCall["arguments"] }[] {
+		return turnMadeCall && !this.#callsRun ? [] : this.#refused.splice(0);
+	}
+
+	/** Heal the tool grammar's text for reasoning, in stream order; its other events pass through. */
+	#healThinking(events: readonly InbandScanEvent[]): InbandScanEvent[] {
+		const out: InbandScanEvent[] = [];
+		for (const event of events) {
+			if (event.type === "text" && this.#thinking) out.push(...this.#thinking.feed(event.text));
+			else if (event.type === "toolEnd") {
+				const lacksIntent = this.#lacksIntent?.(event.name, event.arguments) === true;
+				if (this.#callsRun && !lacksIntent) out.push(event);
+				else {
+					const written = JSON.stringify(event.arguments);
+					this.#refused.push({
+						name: event.name,
+						arguments: refusedTextToolCallArguments(written, lacksIntent ? "no-intent" : "off"),
+					});
+				}
+			} else out.push(event);
+		}
+		return out;
 	}
 }
-
-export interface StreamMarkupHealingOptions {
-	readonly pattern: StreamMarkupHealingPattern;
-}
-
-export type StreamMarkupHealingEvent =
-	| { readonly type: "text"; readonly text: string }
-	| { readonly type: "thinking"; readonly thinking: string }
-	| { readonly type: "toolCall"; readonly call: HealedToolCall };
 
 /**
- * State machine that consumes streamed visible text and emits cleaned text,
- * thinking deltas, and reconstructed tool calls.
- *
- * A {@link ThinkingInbandScanner} always heals leaked reasoning idioms
- * (`<think>`, `<thinking>`, ` ```thinking `, Gemma/Harmony channels, …) out of
- * the visible channel. For Kimi / DeepSeek-DSML the provider tool-call grammar
- * runs first and its cleaned text is piped through that thinking healer, so a
- * model can leak tool-call markup and reasoning in the same stream.
- *
- * Feed only one stream channel (usually `delta.content` / `message.content`).
- * Mixing reasoning and visible text into the same instance can corrupt held-back
- * partial tag buffers.
+ * The call grammar the catalog gives `model` (`stream-markup-healing-pattern`),
+ * and whether a call found in its text runs: only when the request turns text
+ * tool calls on (`StreamOptions.textToolCalls`). Off, the reply is scanned all
+ * the same and the call is refused.
  */
-export class StreamMarkupHealing {
-	readonly #pattern: StreamMarkupHealingPattern;
-	/** Provider tool-call grammar (Kimi tokens / DSML envelope); absent for plain text streams. */
-	readonly #toolScanner: InbandScanner | undefined;
-	/** Always-on healer for leaked reasoning idioms in the visible text channel. */
-	readonly #thinkingScanner = new ThinkingInbandScanner();
-	#sectionTerminated = false;
-	readonly #completed: HealedToolCall[] = [];
+export function replyCallGrammar(
+	model: Model<Api>,
+	textToolCalls: boolean | undefined,
+): { pattern: Exclude<StreamMarkupHealingPattern, "thinking">; runs: boolean } | undefined {
+	const compat = model.compat;
+	const pattern = compat && "streamMarkupHealingPattern" in compat ? compat.streamMarkupHealingPattern : undefined;
+	if (pattern === undefined || pattern === "thinking") return undefined;
+	return { pattern, runs: textToolCalls === true };
+}
 
-	constructor(options: StreamMarkupHealingOptions) {
-		this.#pattern = options.pattern;
-		this.#toolScanner = createToolCallHealingScanner(options.pattern);
-	}
-
-	get pattern(): StreamMarkupHealingPattern {
-		return this.#pattern;
-	}
-
-	/**
-	 * Feed a chunk and return visible text only. Reconstructed tool calls are
-	 * stored for {@link drainCompleted}; thinking blocks are intentionally not
-	 * returned by this compatibility helper. Use {@link feedEvents} when the caller
-	 * needs ordered text/thinking/tool-call events.
-	 */
-	feed(text: string): string {
-		let clean = "";
-		for (const event of this.feedEvents(text)) {
-			if (event.type === "text") {
-				clean += event.text;
-			} else if (event.type === "toolCall") {
-				this.#completed.push(event.call);
-			}
-		}
-		return clean;
-	}
-
-	/** Feed a chunk and return cleaned text/thinking/tool-call events in stream order. */
-	feedEvents(text: string): StreamMarkupHealingEvent[] {
-		if (text.length === 0) return [];
-		this.#markSectionClosed(text);
-		if (!this.#toolScanner) return this.#convertScannerEvents(this.#thinkingScanner.feed(text));
-		return this.#convertScannerEvents(this.#healThinking(this.#toolScanner.feed(text)));
-	}
-
-	/**
-	 * Feed a chunk and return cleaned events, excluding synthesized tool calls.
-	 * Used when the upstream chunk also carries structured `tool_calls`, keeping
-	 * that structured payload as the single source of truth while preserving
-	 * adjacent text and thinking events.
-	 */
-	feedEventsWithoutCalls(text: string): StreamMarkupHealingEvent[] {
-		const events = this.feedEvents(text);
-		let out: StreamMarkupHealingEvent[] | undefined;
-		for (let i = 0; i < events.length; i++) {
-			const event = events[i]!;
-			if (event.type === "toolCall") {
-				out ??= events.slice(0, i);
-			} else if (out) {
-				out.push(event);
-			}
-		}
-		return out ?? events;
-	}
-
-	/** Drain accumulated tool calls from calls to {@link feed}. */
-	drainCompleted(): HealedToolCall[] {
-		if (this.#completed.length === 0) return [];
-		return this.#completed.splice(0, this.#completed.length);
-	}
-
-	/**
-	 * Flush held-back stream-end fragments as ordered events. Partial tool calls
-	 * are dropped by the delegated scanners; a DSML wrapper without an invoke
-	 * remains visible for agent-layer leak recovery. Unterminated thinking blocks
-	 * are emitted as thinking.
-	 */
-	flushEvents(): StreamMarkupHealingEvent[] {
-		const tail = this.#toolScanner ? this.#healThinking(this.#toolScanner.flush()) : [];
-		tail.push(...this.#thinkingScanner.flush());
-		return this.#convertScannerEvents(tail);
-	}
-
-	/** Flush held-back text only. Reconstructed calls are retained for {@link drainCompleted}. */
-	flushPending(): string {
-		let clean = "";
-		for (const event of this.flushEvents()) {
-			if (event.type === "text") {
-				clean += event.text;
-			} else if (event.type === "toolCall") {
-				this.#completed.push(event.call);
-			}
-		}
-		return clean;
-	}
-
-	/** True once any configured tool-call section/envelope has fully closed. */
-	get sectionClosed(): boolean {
-		return this.#sectionTerminated;
-	}
-
-	#markSectionClosed(text: string): void {
-		if (this.#sectionTerminated || !this.#toolScanner) return;
-		if (this.#pattern === "kimi") {
-			this.#sectionTerminated = text.includes(KIMI_SECTION_END);
-			return;
-		}
-		if (this.#pattern === "qwen") {
-			this.#sectionTerminated = text.includes("</tool_calls>");
-			return;
-		}
-		this.#sectionTerminated =
-			text.includes(DSML_TOOL_CALLS_CLOSE_FULLWIDTH) || text.includes(DSML_TOOL_CALLS_CLOSE_ASCII);
-	}
-
-	/**
-	 * Re-scan the tool scanner's visible text through the always-on thinking
-	 * healer: `text` events are healed for leaked reasoning idioms, while the tool
-	 * scanner's own thinking / tool-call events pass through in stream order.
-	 */
-	#healThinking(toolEvents: readonly InbandScanEvent[]): InbandScanEvent[] {
-		const out: InbandScanEvent[] = [];
-		for (const event of toolEvents) {
-			if (event.type === "text") out.push(...this.#thinkingScanner.feed(event.text));
-			else out.push(event);
-		}
-		return out;
-	}
-
-	#convertScannerEvents(events: readonly InbandScanEvent[]): StreamMarkupHealingEvent[] {
-		const out: StreamMarkupHealingEvent[] = [];
-		for (const event of events) {
-			switch (event.type) {
-				case "text":
-					out.push({ type: "text", text: event.text });
-					break;
-				case "thinkingDelta":
-					if (event.delta.length > 0) out.push({ type: "thinking", thinking: event.delta });
-					break;
-				case "toolEnd":
-					out.push({
-						type: "toolCall",
-						call: {
-							id: generateHealedToolCallId(),
-							name: event.name,
-							arguments: JSON.stringify(event.arguments),
-						},
-					});
-					break;
-				case "thinkingStart":
-				case "thinkingEnd":
-				case "impliedThinkingEnd": // never emitted: the thinking scanner runs without `impliedOpen`
-				case "toolStart":
-				case "toolArgDelta":
-					break;
-			}
-		}
-		return out;
-	}
+/**
+ * Whether text `model` writes may become a call: it has a call grammar, or no
+ * tool calling at all (an in-band dialect), and the request allows it.
+ */
+export function writesToolCallsAsText(model: Model<Api>, textToolCalls: boolean | undefined): boolean {
+	return textToolCalls === true && (model.supportsTools === false || replyCallGrammar(model, true) !== undefined);
 }
 
 /** Id for a tool call healed out of leaked text; shaped like the OpenAI-compatible ids hosts assign. */
 export function generateHealedToolCallId(): string {
 	return `call_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
-}
-
-/**
- * Pick the leaked-markup healer for an OpenAI-compatible / Ollama visible-text
- * stream. Kimi chat-template tokens and DeepSeek DSML envelopes need their
- * dedicated tool-call grammars; every other model uses `"thinking"`. All three
- * patterns run the generic {@link ThinkingInbandScanner}, so leaked reasoning
- * idioms (e.g. a Gemini ` ```thinking ` fence on OpenRouter) are always healed.
- */
-export function getStreamMarkupHealingPattern(model: Model<"ollama-chat">): StreamMarkupHealingPattern {
-	if (model.identity.class === "kimi") return "kimi";
-	if (model.identity.class === "deepseek") return "dsml";
-	return "thinking";
 }

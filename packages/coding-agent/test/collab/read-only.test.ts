@@ -122,7 +122,7 @@ describe("collab read-only links", () => {
 	});
 
 	it.each(["advisor", "sub"] as const)("gates %s transcripts requested by a view-link guest", async kind => {
-		await using dir = await TempDir.create("@pi-collab-transcript-");
+		await using dir = await TempDir.create("pi-collab-transcript-");
 		const id = `transcript-${kind}-${crypto.randomUUID()}`;
 		const text = `${JSON.stringify({ type: "message", content: id })}\n`;
 		const file = dir.join("session.jsonl");
@@ -138,7 +138,13 @@ describe("collab read-only links", () => {
 			expect(reply.text).not.toContain(id);
 			expect(reply).toMatchObject({ reqId: 1, text: "", newSize: 0, error: "no transcript available" });
 		} else {
-			expect(reply).toEqual({ t: "transcript", reqId: 1, text, newSize: Buffer.byteLength(text) });
+			expect(reply).toEqual({
+				t: "transcript",
+				reqId: 1,
+				text,
+				newSize: Buffer.byteLength(text),
+				file: expect.any(Object),
+			});
 		}
 	});
 

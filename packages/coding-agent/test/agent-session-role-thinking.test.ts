@@ -4,18 +4,21 @@ import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import { Effort, type Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import * as autoThinkingClassifier from "@oh-my-pi/pi-coding-agent/auto-thinking/classifier";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { thinkingLevelWord } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/segments";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgDefaultThinkingLevel } from "@oh-my-pi/pi-coding-agent/session/settings";
-import { AUTO_THINKING, resolveProvisionalAutoLevel } from "@oh-my-pi/pi-coding-agent/thinking/levels";
+import {
+	AUTO_THINKING,
+	newSessionThinkingLevel,
+	resolveProvisionalAutoLevel,
+} from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 
@@ -28,14 +31,15 @@ describe("AgentSession role model thinking behavior", () => {
 	let sessionSettings: Settings;
 
 	beforeAll(async () => {
-		fixtureDir = TempDir.createSync("@pi-role-thinking-fixture-");
+		fixtureDir = TempDir.createSync("pi-role-thinking-fixture-");
 		authStorage = await AuthStorage.create(path.join(fixtureDir.path(), "testauth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("openai", "test-key");
+		authStorage.keys.setRuntime("openai-codex", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(fixtureDir.path(), "models.yml"));
 	});
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@pi-role-thinking-");
+		tempDir = TempDir.createSync("pi-role-thinking-");
 	});
 	afterEach(async () => {
 		vi.restoreAllMocks();
@@ -258,7 +262,7 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(model.thinking?.unverified).toBe(true);
 		expect(session.thinkingLevel).toBe(Effort.High);
 		expect(session.agent.state.thinkingLevel).toBe(Effort.High);
-		expect(session.getAvailableEffortSelectors()).toEqual(["off", AUTO_THINKING, ...THINKING_EFFORTS]);
+		expect(session.getAvailableEffortSelectors()).toEqual(["off", AUTO_THINKING, ...STANDARD_EFFORTS]);
 
 		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined);
 		classifier().mockResolvedValue(Effort.Medium);
@@ -299,6 +303,29 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(session.cycleThinkingLevel()).toBe(Effort.Max);
 		expect(session.thinkingLevel).toBe(Effort.Max);
 		expect(session.cycleThinkingLevel()).toBe("off");
+	});
+
+	it("keeps an explicit persistent selection in settings and the transcript, not across unsupported models", async () => {
+		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
+		createSession({ model: astra });
+		session.setThinkingLevel(Effort.Max);
+		expect(session.cycleThinkingLevel()).toBe(Effort.Persistent);
+		expect(session.agent.state.thinkingLevel).toBe(Effort.Persistent);
+		expect(session.agent.state.disableReasoning).toBe(false);
+		expect(session.cycleThinkingLevel()).toBe("off");
+		session.setThinkingLevel(Effort.Persistent, true);
+		expect(thinkingEntries().at(-1)).toMatchObject({
+			configured: Effort.Persistent,
+			thinkingLevel: Effort.Persistent,
+		});
+		const configured = cfgDefaultThinkingLevel.get(sessionSettings);
+		expect(newSessionThinkingLevel(astra, undefined, configured)).toBe(Effort.Persistent);
+
+		const target = sonnet46();
+		await session.setModel(target);
+		expect(session.getAvailableEffortSelectors()).not.toContain(Effort.Persistent);
+		expect(session.agent.state.thinkingLevel).toBe(target.thinking?.defaultLevel);
+		expect(session.agent.state.disableReasoning).toBe(false);
 	});
 
 	it("keeps auto configured while applying the classifier result as the effective level", async () => {
@@ -444,7 +471,6 @@ describe("AgentSession role model thinking behavior", () => {
 		const mock = createMockModel({ provider: "anthropic", handler: async () => ({ content: ["ack"] }) });
 		createSession({ model, auto: true, streamFn: mock.stream });
 		const classifierSpy = classifier().mockResolvedValue(Effort.Low);
-		expect(thinkingLevelWord(session)).toBe(AUTO_THINKING);
 
 		// An IRC wake runs the agent without a user turn; the composer must show the level it runs at.
 		await session.sendCustomMessage(
@@ -456,17 +482,17 @@ describe("AgentSession role model thinking behavior", () => {
 		const provisional = resolveProvisionalAutoLevel(model);
 		expect(classifierSpy).not.toHaveBeenCalled();
 		expect(session.agent.state.thinkingLevel).toBe(provisional);
-		expect(thinkingLevelWord(session)).toBe(provisional);
 		expect(session.configuredThinkingLevel()).toBe(AUTO_THINKING);
 	});
 
 	it.each([
 		// sonnet-4-5 has no max tier, so the ultrathink jump clamps to xhigh.
-		["claude-sonnet-4-5", Effort.XHigh],
-		["claude-opus-4-7", Effort.Max],
-	])("maps ultrathink prompts on %s to %s", async (modelId, expected) => {
+		["anthropic", "claude-sonnet-4-5", Effort.XHigh],
+		["anthropic", "claude-opus-4-7", Effort.Max],
+		["openai-codex", "gpt-6.3-astra", Effort.Max],
+	] as const)("maps ultrathink prompts on %s/%s to %s", async (provider, modelId, expected) => {
 		const classifierSpy = classifier().mockResolvedValue(Effort.Low);
-		autoSession(anthropic(modelId));
+		autoSession(getBundledModel(provider, modelId)!);
 		await session.prompt("ultrathink through the unsafe refactor");
 
 		expect(classifierSpy).not.toHaveBeenCalled();

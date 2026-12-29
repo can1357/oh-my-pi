@@ -59,8 +59,8 @@ export const KNOWN_HOSTS = {
 	fireworks: { urlMarkers: ["fireworks.ai"] },
 	groq: { providers: ["groq"], urlMarkers: ["api.groq.com"] },
 	minimax: {
-		providers: ["minimax", "minimax-code", "minimax-code-cn"],
-		urlMarkers: ["api.minimax.io", "api.minimaxi.com"],
+		providers: ["minimax", "minimax-cn", "minimax-code", "minimax-code-cn"],
+		urlMarkers: ["api.minimax.io", "api.minimaxi.com", "api.minimax.cn"],
 	},
 	qwenPortal: { providers: ["qwen-portal"], urlMarkers: ["portal.qwen.ai"] },
 	/** NVIDIA NIM (`integrate.api.nvidia.com`). Qwen NIM endpoints take `chat_template_kwargs.enable_thinking`, never top-level `enable_thinking`. */
@@ -276,14 +276,6 @@ export function isBedrockRouteUrl(baseUrl: string | undefined, route: "openai" |
 /** Amazon Bedrock's OpenAI-compatible routes; see {@link isBedrockRouteUrl}. */
 export function isBedrockOpenAIUrl(baseUrl: string | undefined): boolean {
 	return isBedrockRouteUrl(baseUrl, "openai");
-}
-
-/** Alibaba DashScope consumer `compatible-mode` endpoint (rejects multimodal arrays for some text-only SKUs). */
-export function isDashscopeCompatibleModeUrl(baseUrl: string): boolean {
-	const normalized = baseUrl.toLowerCase();
-	return (
-		normalized.includes("dashscope") && normalized.includes("aliyuncs.com") && normalized.includes("/compatible-mode")
-	);
 }
 
 /**

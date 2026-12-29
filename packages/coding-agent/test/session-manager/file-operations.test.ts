@@ -132,6 +132,7 @@ describe("SessionManager with an isolated agent dir", () => {
 				JSON.stringify({ type: "message", timestamp: "2025-01-01T00:00:02Z", message: makeAssistantMessage() }),
 			);
 			const session = await SessionManager.open(file, tempDir);
+			cleanup.push(() => session.close());
 			const [first, second] = session.getEntries();
 			expect(first.parentId).toBeNull();
 			expect(second.parentId).toBe(first.id);
@@ -146,6 +147,7 @@ describe("SessionManager with an isolated agent dir", () => {
 		it.each(["rewriteEntries", "ensureOnDisk"] as const)("%s forces the deferred legacy rewrite", async method => {
 			const { file, mtime } = writeLegacy();
 			const session = await SessionManager.open(file, tempDir);
+			cleanup.push(() => session.close());
 			await session[method]();
 			const entries = await expectRewritten(file, mtime, 2);
 			expect(entries[1]).toMatchObject({ type: "message", parentId: null });

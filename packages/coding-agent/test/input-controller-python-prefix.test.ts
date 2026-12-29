@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { createInputContext } from "./helpers/tcodingagen16";
+import { createInputContext, submitDraft } from "./helpers/tcodingagen16";
 
 async function submit(text: string) {
 	const onInput = vi.fn();
@@ -8,7 +8,7 @@ async function submit(text: string) {
 	const t = createInputContext({ ctx: { onInputCallback: onInput, handlePythonCommand, handleBashCommand: vi.fn() } });
 	const controller = new InputController(t.ctx);
 	controller.setupEditorSubmitHandler();
-	t.editor.onSubmit?.(text);
+	submitDraft(t.editor, text);
 	await controller.waitForSubmissionDispatches();
 	return { ...t, onInput, handlePythonCommand };
 }
@@ -21,7 +21,13 @@ describe("InputController Python prompt prefix", () => {
 		"submits %j (shell-variable prose, a pasted shell transcript, bare `?`) as a normal prompt",
 		async text => {
 			const t = await submit(text);
-			const submission = { text, images: undefined, imageLinks: undefined, streamingBehavior: "steer" };
+			const submission = {
+				text,
+				richText: [text],
+				images: undefined,
+				imageLinks: undefined,
+				streamingBehavior: "steer",
+			};
 			expect(t.fn.startPendingSubmission).toHaveBeenCalledWith(submission, { clearEditor: false });
 			expect(t.onInput.mock.calls).toEqual([[expect.objectContaining(submission)]]);
 			expect(t.handlePythonCommand).not.toHaveBeenCalled();

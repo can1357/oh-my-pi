@@ -3,26 +3,8 @@
 //! messages and the `GLOB_DOTS` wrapper. Expected output comes from
 //! `/bin/zsh -f -c` 5.9.
 
-use crate::{
-	bash::{ModeId, Script, ShellInit},
-	testkit::{FakeHost, Fault, Rig, fault::skeleton_init},
-};
-
-/// Run `src` as `zsh -c src` on `host`: stdout, stderr, status.
-fn zsh_on(host: FakeHost, src: &str) -> (String, String, i32) {
-	let init = ShellInit { mode: ModeId::Zsh, argv0: "zsh".into(), ..skeleton_init(&[]) };
-	let mut rig = Rig::new(host, init);
-	let status = rig.run(Script::command(src.as_bytes().to_vec()), Fault::None);
-	(
-		String::from_utf8_lossy(&rig.host.stdout.bytes()).into_owned(),
-		String::from_utf8_lossy(&rig.host.stderr.bytes()).into_owned(),
-		status,
-	)
-}
-
-fn zsh(src: &str) -> (String, String, i32) {
-	zsh_on(FakeHost::new(), src)
-}
+use super::{zsh, zsh_on};
+use crate::testkit::FakeHost;
 
 const SETUP: &str = "The example module has now been set up.\n";
 

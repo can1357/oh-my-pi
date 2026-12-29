@@ -14,7 +14,7 @@ import { commitFiles, git, initRepo } from "../helpers/tcodingagen38";
 const binary = Bun.env.PI_TEST_OVNFS;
 
 describe.skipIf(!binary)("ovnfs daemon change tracking", () => {
-	const sandbox = evalToolSandbox("ovt");
+	const sandbox = evalToolSandbox("ovt", { trackFileChanges: true });
 
 	it("journals sh() apply and preselects only the direct pull's edits in a mid-cell draft", async () => {
 		if (!binary) throw new Error("PI_TEST_OVNFS is required");
