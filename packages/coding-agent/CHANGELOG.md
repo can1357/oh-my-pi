@@ -8,6 +8,10 @@
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 - Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
 
+### Fixed
+
+- Fixed image paste on Linux sometimes reporting “Clipboard is empty” when pasting a screenshot ([#24917](https://github.com/can1357/oh-my-pi/issues/24917)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

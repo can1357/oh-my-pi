@@ -4,9 +4,16 @@
 
 use napi::{JsString, bindgen_prelude::*};
 use napi_derive::napi;
+#[cfg(target_os = "linux")]
+use parking_lot::Mutex;
 use stencil_clipboard::PictureAs;
 
 use crate::{js, task};
+
+// The Linux backend rejects a second active request instead of queueing it.
+// Wait on the native workers so smart paste can still start both reads at once.
+#[cfg(target_os = "linux")]
+static CLIPBOARD_READ: Mutex<()> = Mutex::new(());
 
 /// Encoded clipboard picture and the MIME type of its bytes.
 #[napi(object)]
@@ -40,6 +47,8 @@ pub fn copy_to_clipboard(text: JsString) -> Result<()> {
 #[napi]
 pub fn read_text_from_clipboard() -> task::Promise<Option<String>> {
 	task::blocking("clipboard.read_text", (), move |_| {
+		#[cfg(target_os = "linux")]
+		let _read = CLIPBOARD_READ.lock();
 		stencil_clipboard::text()
 			.map_err(|error| Error::from_reason(format!("Failed to read clipboard text: {error}")))
 	})
@@ -70,6 +79,8 @@ pub fn read_image_from_clipboard(
 		PictureAs::Png
 	};
 	task::blocking("clipboard.read_image", (), move |_| {
+		#[cfg(target_os = "linux")]
+		let _read = CLIPBOARD_READ.lock();
 		let image = stencil_clipboard::image(representation)
 			.map_err(|error| Error::from_reason(format!("Failed to read clipboard image: {error}")))?;
 		Ok(image.map(|(kind, bytes)| ClipboardImage {

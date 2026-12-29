@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed overlapping native clipboard image and text reads timing out on Linux ([#24917](https://github.com/can1357/oh-my-pi/issues/24917)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
