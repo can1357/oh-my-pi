@@ -4,7 +4,7 @@
  * one run box with the command line (`cd <dir> && NAME="…" command`), the
  * output's tail and a foot with the state and run time. A `bash` run whose job
  * writes a pipe or redirected file the jobs sheet would follow shows that
- * stream's tail under its name instead of its own output (`BashRenderContext.fleet`).
+ * stream's tail under its name instead of its own output (`BashRenderContext.followed`).
  *
  * Terminal look: `bash` (`src/ui/styles/tools/bash.ts`), fed by {@link BashTerm}.
  */
@@ -22,7 +22,6 @@ import {
 	formatExitCodeNotice,
 	formatWallTimeNotice,
 } from "../../tools/details/bash";
-import type { FleetView } from "../fleet/types";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
@@ -94,8 +93,8 @@ export interface BashRenderContext {
 	readonly resolveToolCommandMounted?: ToolCommandResolver;
 	/** True when the card is sealed or settled historical replay; false when parked live. */
 	readonly frozen?: boolean;
-	/** The session's fleet: the run's job, whose pipe or redirected file can stand in for its own output. */
-	readonly fleet?: FleetView;
+	/** The pipe or redirected file the jobs sheet follows instead of the run's own output. */
+	readonly followed?: { readonly source: string; readonly output: string };
 }
 
 /** Characters that make a command line more than one simple command (outside single quotes). */
@@ -538,11 +537,8 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const live = state.isPartial && !state.cancelled;
 			const raw = context?.output ?? resultText(result);
 			const stripped = stripNotices(raw, details);
-			// The job's pipe or redirected file, when the jobs sheet would follow it over the run's own output.
-			const jobId = details?.async?.jobId ?? details?.job;
-			const run = jobId === undefined ? undefined : context?.fleet?.job(jobId);
-			const followed =
-				run?.source === undefined ? undefined : { label: runSourceLabel(run.source), output: run.output };
+			const followed = context?.followed;
+			const source = followed && runSourceLabel(followed.source);
 			const output = (followed?.output ?? stripped.text).trimEnd();
 			const expanded = context?.expanded ?? state.expanded;
 			const showingFull = expanded && context?.isFullOutput === true;
@@ -611,7 +607,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 						<RunInput source={cmd.text} role="omp.tool.bash.command" lang="bash" wrap />
 					)}
 					{commandNodes}
-					{followed && <RunSource label={followed.label} role="omp.tool.bash.source" />}
+					{source !== undefined && <RunSource label={source} role="omp.tool.bash.source" />}
 					{!sole && output.trim().length > 0 && (
 						<RunOutput output={output} role="omp.tool.bash.output" previewLines={previewLines} />
 					)}
@@ -656,7 +652,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					...(warning ? { warning } : {}),
 					previewLines,
 					...(sole ? { sole } : {}),
-					...(followed ? { source: followed.label } : {}),
+					...(source !== undefined ? { source } : {}),
 				} satisfies BashTerm,
 			};
 		},
