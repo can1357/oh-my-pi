@@ -49,10 +49,11 @@ function isEc2Host(): boolean {
  * availability pass asks both Bedrock providers several times (each session
  * start and each model request runs several passes), and on a slow filesystem
  * a stat of a missing file blocks the event loop for milliseconds. So while
- * the paths stay the same, the files are stat-ed again once this much time has
- * passed since the last stat began, or before an environment change makes the
- * profile be read again: a profile that `aws configure` or `aws sso login`
- * writes is seen by checks made this long or longer after the write.
+ * both paths are absolute and stay the same, the files are stat-ed again once
+ * this much time has passed since the last stat began, or before an
+ * environment change makes the profile be read again: a profile that
+ * `aws configure` or `aws sso login` writes is seen by checks made this long
+ * or longer after the write.
  */
 const AWS_SHARED_FILE_CHECK_INTERVAL_MS = 2_000;
 
@@ -75,19 +76,6 @@ function awsFileStamp(filePath: string): string {
 	}
 }
 
-/**
- * The current directory, or undefined once it is removed: `process.cwd()`
- * throws then, while a relative path such as `../credentials` can still name a
- * file.
- */
-function currentDirectory(): string | undefined {
-	try {
-		return process.cwd();
-	} catch {
-		return undefined;
-	}
-}
-
 function statAwsSharedFiles(paths: string, credentialsPath: string, configPath: string): string {
 	// Taken before the stats, so a slow stat does not move the next one later.
 	const checkedAt = performance.now();
@@ -102,17 +90,12 @@ function statAwsSharedFiles(paths: string, credentialsPath: string, configPath: 
  * while every environment input and both files' stamps are unchanged: an
  * environment change is seen on the next call, a file edit from
  * `aws configure` / `aws sso login` by checks made
- * {@link AWS_SHARED_FILE_CHECK_INTERVAL_MS} or more after it.
+ * {@link AWS_SHARED_FILE_CHECK_INTERVAL_MS} or more after it, or by the next
+ * check while either path is relative.
  */
 function hasCachedAwsProfile(): boolean {
 	const { credentialsPath, configPath } = awsSharedFilePaths();
-	// The paths stay as given, as the profile reader opens them: the filesystem
-	// resolves a `..` after a symlink. A relative path names a file under the
-	// current directory, which can change, so the directory is part of the key;
-	// with no directory to name, the stamps are never reused.
-	const relative = !path.isAbsolute(credentialsPath) || !path.isAbsolute(configPath);
-	const directory = relative ? currentDirectory() : "";
-	const paths = [credentialsPath, configPath, directory ?? ""].join("\u0000");
+	const paths = `${credentialsPath}\u0000${configPath}`;
 	const inputs = [
 		$env.AWS_PROFILE,
 		$env.AWS_SDK_LOAD_CONFIG,
@@ -123,8 +106,11 @@ function hasCachedAwsProfile(): boolean {
 		paths,
 	].join("\u0000");
 	const cached = awsFileStamps;
+	// A relative override is resolved against the current directory, which can
+	// change, so no stamps are reused while either path is relative.
 	const reuse =
-		directory !== undefined &&
+		path.isAbsolute(credentialsPath) &&
+		path.isAbsolute(configPath) &&
 		cached !== undefined &&
 		cached.paths === paths &&
 		performance.now() - cached.checkedAt < AWS_SHARED_FILE_CHECK_INTERVAL_MS;

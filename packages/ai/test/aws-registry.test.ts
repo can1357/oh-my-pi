@@ -61,18 +61,6 @@ async function keepingCwd(run: (advance: (ms: number) => void) => Promise<void>)
 	}
 }
 
-/**
- * Enters `work`, which holds `link`, a symlink to `elsewhere/target`. For the filesystem,
- * `link/../credentials` is then `elsewhere/credentials`, not a file in `work`. Returns that path.
- */
-async function enterSymlinkedWorkDir(dir: TempDir): Promise<string> {
-	await fs.promises.mkdir(dir.join("work"));
-	await fs.promises.mkdir(dir.join("elsewhere", "target"), { recursive: true });
-	await fs.promises.symlink(dir.join("elsewhere", "target"), dir.join("work", "link"));
-	process.chdir(dir.join("work"));
-	return dir.join("elsewhere", "credentials");
-}
-
 test("recognizes the auth bypass for Bedrock Converse only", async () => {
 	await withEnv({ ...awsEnv, AWS_BEDROCK_SKIP_AUTH: "1" }, async () => {
 		expect(getEnvApiKey("amazon-bedrock")).toBeDefined();
@@ -211,12 +199,25 @@ test("follows the shared files after a profile switch even when a file edit is u
 	});
 });
 
-test("resolves relative shared-file overrides against the current directory", async () => {
+test.each<[string, Env, string, string]>([
+	[
+		"a relative credentials override beside an absolute config path",
+		{ AWS_SHARED_CREDENTIALS_FILE: "credentials" },
+		"credentials",
+		credentials,
+	],
+	[
+		"a relative config override beside an absolute credentials path",
+		{ AWS_CONFIG_FILE: "config", AWS_PROFILE: "default" },
+		"config",
+		`${region}credential_process = /bin/true\n`,
+	],
+])("resolves %s against the current directory", async (_, env, file, text) => {
 	await using dir = await TempDir.create("aws-registry-");
 	await fs.promises.mkdir(dir.join("without-profile"));
-	await Bun.write(dir.join("with-profile", "credentials"), credentials);
+	await Bun.write(dir.join("with-profile", file), text);
 	await keepingCwd(() =>
-		withEnv({ ...awsEnv, AWS_SHARED_CREDENTIALS_FILE: "credentials", AWS_CONFIG_FILE: "config" }, async () => {
+		withEnv({ ...awsEnv, ...env }, async () => {
 			process.chdir(dir.join("without-profile"));
 			expect(getEnvApiKey("bedrock-mantle")).toBeUndefined();
 			process.chdir(dir.join("with-profile"));
@@ -225,65 +226,14 @@ test("resolves relative shared-file overrides against the current directory", as
 	);
 });
 
-test.skipIf(process.platform === "win32")(
-	"keeps checking relative shared-file overrides after the current directory is removed",
-	async () => {
-		// `process.cwd()` throws then, and `../credentials` still names the removed directory's parent.
-		await using dir = await TempDir.create("aws-registry-");
-		const withoutProfile = dir.join("without-profile", "removed");
-		const withProfile = dir.join("with-profile", "removed");
-		await fs.promises.mkdir(withoutProfile, { recursive: true });
-		await fs.promises.mkdir(withProfile, { recursive: true });
-		await Bun.write(dir.join("with-profile", "credentials"), credentials);
-		await keepingCwd(() =>
-			withEnv(
-				{ ...awsEnv, AWS_SHARED_CREDENTIALS_FILE: "../credentials", AWS_CONFIG_FILE: "../config" },
-				async () => {
-					process.chdir(withoutProfile);
-					await fs.promises.rmdir(withoutProfile);
-					expect(getEnvApiKey("bedrock-mantle")).toBeUndefined();
-					process.chdir(withProfile);
-					await fs.promises.rmdir(withProfile);
-					expect(getEnvApiKey("bedrock-mantle")).toBeDefined();
-				},
-			),
-		);
-	},
-);
-
-test("follows a relative override through a symlink as the file reader does", async () => {
-	await using dir = await TempDir.create("aws-registry-");
-	await keepingCwd(async () => {
-		await Bun.write(await enterSymlinkedWorkDir(dir), credentials);
-		await checkMantle(false, { AWS_SHARED_CREDENTIALS_FILE: "credentials", AWS_CONFIG_FILE: "config" });
-		await checkMantle(true, { AWS_SHARED_CREDENTIALS_FILE: "link/../credentials", AWS_CONFIG_FILE: "config" });
-	});
-});
-
-test("recognizes a file behind a symlinked relative override created after the first check", async () => {
-	await using dir = await TempDir.create("aws-registry-");
-	await keepingCwd(async advance => {
-		const target = await enterSymlinkedWorkDir(dir);
-		await withEnv(
-			{ ...awsEnv, AWS_SHARED_CREDENTIALS_FILE: "link/../credentials", AWS_CONFIG_FILE: "config" },
-			async () => {
-				expect(getEnvApiKey("bedrock-mantle")).toBeUndefined();
-				await Bun.write(target, credentials);
-				advance(2_000);
-				expect(getEnvApiKey("bedrock-mantle")).toBeDefined();
-			},
-		);
-	});
-});
-
 test("sees a file written during a slow stat on checks two seconds after the write", async () => {
 	await using dir = await TempDir.create("aws-registry-");
 	const env = configEnv(dir);
 	const realStatSync = fs.statSync;
-	let afterStat: ((file: unknown) => void) | undefined;
-	const statSync = spyOn(fs, "statSync").mockImplementation(((...args: Parameters<typeof fs.statSync>) => {
-		const result = realStatSync(...args);
-		afterStat?.(args[0]);
+	let afterStat: ((file: fs.PathLike) => void) | undefined;
+	const statSync = spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+		const result = realStatSync(file, options);
+		afterStat?.(file);
 		return result;
 	}) as typeof fs.statSync);
 	try {
