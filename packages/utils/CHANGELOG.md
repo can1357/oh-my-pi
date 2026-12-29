@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed `ssh://` host listings rejecting read selectors such as `ssh://:raw` or `ssh://:1-10` ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Fixed `ssh://` host listings rejecting read selectors such as `ssh://:raw` or `ssh://:1-10` ([#24969](https://github.com/can1357/oh-my-pi/pull/24969) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.16] - 2026-12-29
 
