@@ -39,7 +39,6 @@ import * as jsContext from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { SubagentWorkerPool } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
 import { revivePersistedPlaced } from "@oh-my-pi/pi-coding-agent/thread/executor-routing";
-import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import {
 	findRetryFallbackCandidates,
 	getRetryFallbackChains,
