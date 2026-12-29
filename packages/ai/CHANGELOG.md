@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Google Gemini and Vertex no longer send a whole turn again when resuming a segmented answer fails with its retries spent, or with a server wait longer than the retry cap ([#24974](https://github.com/can1357/oh-my-pi/pull/24974) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
