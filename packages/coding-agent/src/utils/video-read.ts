@@ -193,17 +193,6 @@ export interface VideoReadExecutionOptions {
 	readonly remainingInlineBytes?: number;
 }
 
-const SHOWINFO_PTS_TIME_RE = /pts_time:(-?\d+(?:\.\d+)?)/g;
-
-function parseShowinfoTimestamps(stderr: string): number[] {
-	const timestamps: number[] = [];
-	for (const match of stderr.matchAll(SHOWINFO_PTS_TIME_RE)) {
-		const value = Number.parseFloat(match[1]!);
-		if (Number.isFinite(value)) timestamps.push(value);
-	}
-	return timestamps;
-}
-
 async function extractVideoReadFrames(
 	absolutePath: string,
 	info: ProbedVideoReadInfo,
@@ -244,9 +233,9 @@ async function extractVideoReadFrames(
 		throw new SafeVideoReadError("Choose positive frame dimensions.");
 	}
 
-	const duration = end - start;
-	const estimatedFrames = Math.ceil(duration * options.fps);
-	if (estimatedFrames > MAX_VIDEO_FRAMES) {
+	// One frame at `start`, `start + 1 / fps` and on, before `end`; the slack absorbs float error in the product.
+	const frameCount = Math.max(1, Math.ceil((end - start) * options.fps - 1e-6));
+	if (frameCount > MAX_VIDEO_FRAMES) {
 		throw new SafeVideoReadError("The read exceeds 16,384 frames. Try a shorter interval or lower frame rate.");
 	}
 
@@ -257,52 +246,61 @@ async function extractVideoReadFrames(
 		throw new SafeVideoReadError("Video reading is unavailable because ffmpeg is not installed on the host.");
 	}
 
-	const filters: string[] = [];
+	const filters = [
+		// Containers round times to their own tick (a millisecond in Matroska), which can put a frame just after its
+		// step: 1 ms of slack keeps it there.
+		"settb=AVTB",
+		"setpts=PTS-1000",
+		// The last picture stays on screen until the video ends, though nothing is stored after it.
+		"tpad=stop=-1:stop_mode=clone",
+		// `round=up` shows the frame on screen at each step; rounding to the nearest shows one before it appears.
+		`fps=${options.fps}:start_time=${start.toFixed(6)}:round=up`,
+	];
 	if (Math.abs(info.sarRatio - 1) > 1e-4) {
 		filters.push(`scale=${info.metadata.width}:${info.metadata.height}:flags=bilinear`);
 	}
 	if (crop) {
-		filters.push(`crop=${w}:${h}:${x}:${y}`);
+		filters.push(`crop=${w}:${h}:${x}:${y}:exact=1`);
 	}
 	if (size && (size.width !== w || size.height !== h)) {
 		filters.push(`scale=${size.width}:${size.height}:flags=lanczos`);
 	}
-	filters.push(`fps=${options.fps}:start_time=0:round=near`);
-	filters.push("showinfo");
 
 	const tmp = TempDir.createSync("@pi-video-read-frames-");
 	try {
 		const outPattern = path.join(tmp.path(), "frame_%06d.jpg");
-		const fastSeek = start > 2 ? start - 1.5 : 0;
-		const postSeek = start - fastSeek;
+		// A recording that holds still stores no frame until it changes, so the frame on screen at `start` can lie well
+		// before it: decoding starts at the keyframe, and the `fps` filter drops what is replaced before `start`. The
+		// second before `start` matters in files whose frames before a keyframe need it (open GOP, usual in HEVC):
+		// seeking right to them lands on that keyframe and loses them.
+		const seek = start > 1 ? ["-ss", (start - 1).toFixed(6)] : [];
 		const args = [
 			ffmpeg,
 			"-hide_banner",
 			"-nostdin",
 			"-loglevel",
-			"info",
-			...(fastSeek > 0 ? ["-ss", fastSeek.toFixed(6)] : []),
+			"error",
+			"-copyts",
+			"-start_at_zero",
+			"-noaccurate_seek",
+			...seek,
 			"-i",
 			absolutePath,
-			...(postSeek > 0 ? ["-ss", postSeek.toFixed(6)] : []),
-			"-t",
-			duration.toFixed(6),
 			"-an",
 			"-sn",
 			"-dn",
 			"-vf",
 			filters.join(","),
 			"-frames:v",
-			String(MAX_VIDEO_FRAMES + 1),
+			String(frameCount),
 			"-q:v",
 			"5",
 			outPattern,
 		];
 		const child = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
-		let stderr: string;
 		let exitCode: number;
 		try {
-			[, stderr, exitCode] = await waitForMediaProcess(child, signal);
+			[, , exitCode] = await waitForMediaProcess(child, signal);
 		} catch {
 			if (signal?.aborted) throw new SafeVideoReadError("The video read was cancelled.");
 			throw new SafeVideoReadError("The decoder could not read this interval.");
@@ -317,24 +315,13 @@ async function extractVideoReadFrames(
 		if (files.length === 0) {
 			throw new SafeVideoReadError("No frame falls inside this interval. Try a wider interval.");
 		}
-		if (files.length > MAX_VIDEO_FRAMES) {
-			throw new SafeVideoReadError("The read exceeds 16,384 frames. Try a shorter interval or lower frame rate.");
-		}
 
-		const ptsOffsets = parseShowinfoTimestamps(stderr);
 		const frames: Array<{ timestamp_seconds: number; image_url: string }> = [];
 		let bytesUsed = 0;
-		let lastTimestamp = Number.NEGATIVE_INFINITY;
 		const step = 1 / options.fps;
 
 		for (let i = 0; i < files.length; i++) {
-			const candidateOffset = ptsOffsets.length === files.length ? ptsOffsets[i]! : i * step;
-			let timestamp = start + Math.max(0, candidateOffset);
-			if (timestamp >= end) break;
-			if (timestamp <= lastTimestamp) {
-				timestamp = lastTimestamp + 1e-6;
-				if (timestamp >= end) break;
-			}
+			const timestamp = start + i * step;
 			const jpeg = Buffer.from(await Bun.file(path.join(tmp.path(), files[i]!)).arrayBuffer());
 			if (jpeg.byteLength === 0) continue;
 			if (jpeg.byteLength > MAX_VIDEO_JPEG_BYTES) {
@@ -346,7 +333,6 @@ async function extractVideoReadFrames(
 				throw new SafeVideoReadError(TOO_LARGE_DIAGNOSTIC);
 			}
 			frames.push({ timestamp_seconds: Number(timestamp.toFixed(6)), image_url: url });
-			lastTimestamp = timestamp;
 		}
 		if (frames.length === 0) {
 			throw new SafeVideoReadError("No frame falls inside this interval. Try a wider interval.");

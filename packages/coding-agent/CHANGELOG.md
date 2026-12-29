@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When GPT-6.3 Astra looks at part of a video on the OpenAI API, each frame is now the picture on screen at that time. It could be one from slightly later, or missing when the picture held still
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
