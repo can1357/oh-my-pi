@@ -96,7 +96,7 @@ export function usageMetrics(props: RequestUsage): UsageMetric[] {
  * A caption made display-safe: control sequences and line breaks stripped, cut to
  * {@link STEP_CAPTION_MAX_WIDTH} cells. `undefined` when nothing is left to show.
  */
-function stepCaption(summary: string | undefined): string | undefined {
+export function stepCaption(summary: string | undefined): string | undefined {
 	if (!summary) return undefined;
 	return truncate(sanitizeStatusText(summary), STEP_CAPTION_MAX_WIDTH) || undefined;
 }
@@ -110,7 +110,7 @@ function stepSummarySpans(caption: string): TspSpan[] {
 }
 
 /** The metrics line (`omp.usage.turn`) alone. */
-function MetricsRow(props: UsageRowProps): JSXNode {
+export function MetricsRow(props: UsageRowProps): JSXNode {
 	const rate = throughput(props);
 	const metrics = usageMetrics(props);
 	const shared = sharedMetrics(props).map(({ label, value }) => (label ? `${label} ${value}` : value));
