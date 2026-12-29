@@ -26,7 +26,12 @@ import type { FleetView } from "../fleet/types";
 import { resultText } from "./default";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { registerToolPresenter } from "./registry";
-import { type ToolCommandDispatch, ToolCommandNode, type ToolCommandResolver } from "./tool-command";
+import {
+	type ToolCommandDispatch,
+	type ToolCommandMounted,
+	ToolCommandNode,
+	type ToolCommandResolver,
+} from "./tool-command";
 import {
 	displayWorkdir,
 	formatMinimized,
@@ -495,11 +500,12 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 		inline: true,
 		call(args, state): ToolView {
 			const cmd = line(args);
+			const intent = callIntent(args);
 			const started = state.executionStarted;
 			const shell = state.renderContext as ShellContext | undefined;
 			const presentation = shell?.shellPresentation;
 			return {
-				head: shellHead(config.title(args), cmd.text, callIntent(args), undefined, false),
+				head: shellHead(config.title(args), cmd.text, intent, undefined, false),
 				body: (
 					<RunBox nodeKey="run">
 						{presentation ? (
@@ -521,7 +527,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					look: "bash",
 					prefix: cmd.prefix,
 					header: config.header,
-					...(callIntent(args) ? { intent: callIntent(args) } : {}),
+					...(intent ? { intent } : {}),
 				} satisfies BashTerm,
 			};
 		},
@@ -563,19 +569,31 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const firstDispatch = details?.toolCommandsOmitted ?? 0;
 			const only = dispatches.length === 1 ? dispatches[0] : undefined;
 			const sole = only?.mode === "execute" && isSoleInvocation(config.command(args), only.tool);
+			const rawResolveMounted = context?.resolveToolCommandMounted;
+			let resolveMounted: ToolCommandResolver | undefined = rawResolveMounted;
+			if (rawResolveMounted && dispatches.length > 1) {
+				const resolved = new Map<string, ToolCommandMounted | undefined>();
+				resolveMounted = name => {
+					if (resolved.has(name)) return resolved.get(name);
+					const mounted = rawResolveMounted(name);
+					resolved.set(name, mounted);
+					return mounted;
+				};
+			}
+			const settledNested: ToolViewState = {
+				expanded,
+				isPartial: false,
+				argsComplete: true,
+				executionStarted: true,
+				...(state.cancelled ? { cancelled: true } : {}),
+			};
 			const commandNodes = dispatches.map((dispatch, index) => {
 				const running = live && index === dispatches.length - 1;
-				const nested: ToolViewState = {
-					expanded,
-					isPartial: running,
-					argsComplete: true,
-					executionStarted: true,
-					...(state.cancelled ? { cancelled: true } : {}),
-				};
+				const nested = running ? { ...settledNested, isPartial: true } : settledNested;
 				return (
 					<ToolCommandNode
 						nodeKey={`tool-command-${firstDispatch + index}`}
-						input={{ dispatch, ...(sole ? { output } : {}), resolveMounted: context?.resolveToolCommandMounted }}
+						input={{ dispatch, ...(sole ? { output } : {}), resolveMounted }}
 						state={nested}
 					/>
 				);
@@ -610,8 +628,9 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 			const warning = outputNotices(
 				meta ? { ...meta, truncation: showingFull ? undefined : meta.truncation } : undefined,
 			).join(". ");
+			const intent = callIntent(args);
 			return {
-				head: shellHead(config.title(args), cmd.text, callIntent(args), details, !live),
+				head: shellHead(config.title(args), cmd.text, intent, details, !live),
 				body,
 				...(details?.access ? { access: details.access } : {}),
 				...(runStateValue === "timed-out" ? { tone: "warning" as const } : {}),
@@ -621,7 +640,7 @@ export function shellPresenter<TArgs>(config: ShellConfig<TArgs>): ToolPresenter
 					look: "bash",
 					prefix,
 					header: config.header,
-					...(callIntent(args) ? { intent: callIntent(args) } : {}),
+					...(intent ? { intent } : {}),
 					result: true,
 					outcome: live
 						? "running"
