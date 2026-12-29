@@ -42,11 +42,11 @@ import { xaiModelChain } from "../web/search/providers/xai";
 import { parseXUrl } from "../web/x";
 import { cfgBrowserEnabled } from "./browser/settings";
 import { applyListLimit } from "./list-limit";
-import { parseTailCount } from "./path-utils";
+import { parseTailCount, type ResolvedExternalSearchUrl } from "./path-utils";
 import { parseLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
 import { executeJsonQuery } from "./read-json";
-import type { ParsedSelector } from "./read-selector";
+import { isRawSelector, type ParsedSelector } from "./read-selector";
 import { listTables, looksLikeSqlite, renderTableList } from "./sqlite-reader";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
@@ -128,7 +128,12 @@ export interface FetchedMedia {
 	extension: string;
 }
 
-type FetchRenderResult = RenderResult & { image?: FetchImagePayload; media?: FetchedMedia };
+type FetchRenderResult = RenderResult & {
+	image?: FetchImagePayload;
+	media?: FetchedMedia;
+	/** jq filter whose output `content` is. */
+	jsonFilter?: string;
+};
 
 /** The request identity every rendered result carries. */
 type ResultBase = Pick<RenderResult, "url" | "finalUrl" | "fetchedAt" | "notes">;
@@ -568,6 +573,8 @@ export interface ReadUrlEntry {
 	media?: FetchedMedia;
 	output: string;
 	content: string;
+	/** jq filter whose output `content` is. */
+	jsonFilter?: string;
 }
 
 async function persistReadUrlArtifact(
@@ -625,6 +632,7 @@ export async function fetchReadUrl(
 		media: result.media,
 		output,
 		content: result.content,
+		jsonFilter: result.jsonFilter,
 	};
 }
 
@@ -664,7 +672,13 @@ async function renderUrlJsonQuery(url: string, ctx: RenderContext): Promise<Fetc
 	await Bun.write(scratch, result.content);
 	try {
 		const content = await executeJsonQuery(scratch, { query, raw: false, compact: false }, ctx.signal);
-		return { ...result, url, content, notes: [...result.notes, `Applied jq filter ${query} to ${parsed.href}`] };
+		return {
+			...result,
+			url,
+			content,
+			jsonFilter: query,
+			notes: [...result.notes, `Applied jq filter ${query} to ${parsed.href}`],
+		};
 	} finally {
 		await fs.rm(scratch, { force: true });
 	}
@@ -710,29 +724,37 @@ async function renderUrlArchiveMember(url: string, ctx: RenderContext): Promise<
 	return result(base, octet, "archive", buildBinaryNotice(url, octet, file.size));
 }
 
-/** Materialize rendered URL body text to a local file for tools that require filesystem paths. */
-export async function materializeReadUrlToFile(
+/**
+ * Save the rendered text of an external URL entry of a search to a local file; undefined when the entry is no
+ * readable URL.
+ */
+export async function materializeSearchUrl(
 	session: ToolSession,
-	params: { path: string; raw?: boolean },
+	rawPath: string,
 	signal?: AbortSignal,
-): Promise<{ path: string; details: ReadUrlToolDetails }> {
+): Promise<ResolvedExternalSearchUrl | undefined> {
+	const target = parseReadUrlTarget(rawPath);
+	if (!target) return undefined;
 	if (!cfgFetchEnabled.get(session.settings)) throw new ToolError("URL reads are disabled by settings.");
-	const { content, details } = await fetchReadUrl(session, params, signal);
+	const { path: url } = target;
+	const raw = isRawSelector(target.sel);
+	const name = redactUrlForLog(/^https?:\/\//i.test(url) ? url : `https://${url}`, "omit") + (raw ? ":raw" : "");
+	const { content, details, jsonFilter = "" } = await fetchReadUrl(session, { path: url, raw }, signal);
 	// A failed fetch is not an empty document: searching it would report a false miss.
 	if (isFailedReadUrlMethod(details.method)) {
-		const target = redactUrlForLog(details.url, "omit") + (params.raw ? ":raw" : "");
-		const reason = details.notes.join("; ").replace(/https?:\/\/[^\s]+/gi, url => redactUrlForLog(url, "omit"));
-		throw new ToolError(`Cannot search ${target}: ${reason || "the fetch failed"}`);
+		const reason = details.notes.join("; ").replace(/https?:\/\/[^\s]+/gi, match => redactUrlForLog(match, "omit"));
+		throw new ToolError(`Cannot search ${name}: ${reason || "the fetch failed"}`);
 	}
 	// Without a session file there is no artifacts dir; a per-process temp dir still gives grep a file.
 	const root = session.getArtifactsDir?.();
 	const dir = root ? path.join(root, URL_SEARCH_DIR) : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
 	await fs.mkdir(dir, { recursive: true });
-	const hash = Bun.hash(`${params.raw ? "raw" : "rendered"}:${details.finalUrl}`).toString(36);
+	// One file per URL the fetch ended at and jq filter over it.
+	const hash = Bun.hash(`${raw ? "raw" : "rendered"}:${jsonFilter}:${details.finalUrl}`).toString(36);
 	const ext = getExtensionHint(details.finalUrl);
-	const contentPath = path.join(dir, `${hash}${/^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt"}`);
-	await Bun.write(contentPath, content);
-	return { path: contentPath, details };
+	const sourcePath = path.resolve(dir, `${hash}${/^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt"}`);
+	await Bun.write(sourcePath, content);
+	return { sourcePath, name };
 }
 
 /** Whether a render method means the fetch produced no document (HTTP or transport failure, bot wall). */

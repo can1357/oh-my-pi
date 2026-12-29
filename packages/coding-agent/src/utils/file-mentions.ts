@@ -271,11 +271,12 @@ export async function generateFileMentionMessages(
 
 			if (isAudioPath(absolutePath)) {
 				try {
-					const kept = await options?.keepMediaFile?.(absolutePath, "audio");
 					const prepared = await prepareAudioContent(absolutePath, {
 						signal: options?.signal,
-						sourcePath: kept?.url ?? absolutePath,
 					});
+					// Only now: a refused recording must not leave a copy behind.
+					const kept = await options?.keepMediaFile?.(absolutePath, "audio");
+					const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 					const details = formatAudioDetails(
 						resolvedPath,
 						prepared.meta,
@@ -285,7 +286,7 @@ export async function generateFileMentionMessages(
 					files.push({
 						path: resolvedPath,
 						content: details,
-						audio: prepared.audio,
+						audio,
 					});
 				} catch (error) {
 					const reason = error instanceof AudioError ? error.message : "audio attachment failed";
@@ -304,12 +305,12 @@ export async function generateFileMentionMessages(
 				try {
 					const meta = await probeVideo(absolutePath, options?.signal);
 					if (!meta.videoCodec && meta.audioCodec) {
-						const kept = await options?.keepMediaFile?.(absolutePath, "audio");
 						const prepared = await prepareAudioContent(absolutePath, {
 							signal: options?.signal,
-							sourcePath: kept?.url ?? absolutePath,
 							mimeType: audioMimeForPath(absolutePath),
 						});
+						const kept = await options?.keepMediaFile?.(absolutePath, "audio");
+						const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 						const details = formatAudioDetails(
 							resolvedPath,
 							prepared.meta,
@@ -319,7 +320,7 @@ export async function generateFileMentionMessages(
 						files.push({
 							path: resolvedPath,
 							content: details,
-							audio: prepared.audio,
+							audio,
 						});
 						continue;
 					}

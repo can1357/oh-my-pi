@@ -2228,12 +2228,21 @@ export interface ChromiumProcess {
  */
 export declare function chromiumProcesses(executable: string, binaryName: string): Array<ChromiumProcess>
 
-/** Clipboard image payload encoded as PNG bytes. */
+/** Encoded clipboard picture and the MIME type of its bytes. */
 export interface ClipboardImage {
-  /** PNG-encoded image bytes. */
+  /** Encoded picture data. */
   data: Uint8Array
-  /** MIME type for the encoded image payload. */
+  /** Image MIME type, PNG unless the caller requests the original encoding. */
   mimeType: string
+}
+
+/** Controls whether clipboard reads can return the copied encoding. */
+export interface ClipboardImageOptions {
+  /**
+   * Keep a supported original image, including animations, instead of
+   * flattening to PNG.
+   */
+  preserveEncoding: boolean
 }
 
 /**
@@ -2268,13 +2277,11 @@ export interface ContextLine {
 }
 
 /**
- * Copy plain text to the system clipboard.
- *
- * # Parameters
- * - `text`: UTF-8 text to place on the clipboard.
+ * Copy plain text synchronously so writes stay in invocation order.
  *
  * # Errors
- * Returns an error if clipboard access fails.
+ * Returns a native error when the clipboard is unavailable or rejects the
+ * write.
  */
 export declare function copyToClipboard(text: string): void
 
@@ -2739,9 +2746,11 @@ export interface DesktopSessionOptions {
 /** What a typing call did. */
 export interface DesktopTypeResult {
   /**
-   * Why the text was sent but the target was not seen reading it before
-   * focus went back; absent when it was, or the backend does not wait for
-   * it (only Windows takeover typing does).
+   * Why the text was sent but the target may not have read it: Windows
+   * takeover typing did not see it read before focus went back, or the
+   * target of Windows background typing did not answer, or could not be
+   * asked before the run ended. Absent otherwise, and on backends that
+   * check neither.
    */
   unconfirmed?: string
   /**
@@ -3186,7 +3195,7 @@ export interface EnclosingBoundaryOptions {
  * (not resampled when it already has them), then partial alpha is composited
  * against `background_rgb` (packed `0xRRGGBB`). Fully transparent pixels
  * remain transparent. Encoding uses whole 6-pixel bands: a partial last band
- * is dropped, see [`band_rows`]. Prefer
+ * is dropped unless the entire image is shorter than one band. Prefer
  * [`encode_sixel_async`] unless the caller cannot wait: the decode, resize
  * and dither block the JS thread.
  *
@@ -5148,24 +5157,18 @@ export interface ReaderStep {
 }
 
 /**
- * Read an image from the system clipboard.
- *
- * Returns `Ok(None)` when no image data is available.
- *
- * # Errors
- * Returns an error if clipboard access fails or image encoding fails.
+ * Read a clipboard picture as PNG by default. A missing picture resolves
+ * empty; a failed transfer or undecodable bitmap rejects the promise.
  */
-export declare function readImageFromClipboard(): Promise<ClipboardImage | undefined | null>
+export declare function readImageFromClipboard(options?: ClipboardImageOptions | undefined | null): Promise<ClipboardImage | undefined | null>
 
 /**
- * Read plain text from the system clipboard.
- *
- * Returns `Ok(None)` when the clipboard holds no text, so callers can tell
- * "empty" from "unreadable" without spawning a shell bridge.
- *
- * # Errors
- * Returns an error if clipboard access fails.
+ * Read POSIX paths from macOS file-URL pasteboard items, in selection order.
+ * Other systems have no Finder selection.
  */
+export declare function readMacFileUrlsFromClipboard(): Promise<Array<string>>
+
+/** Read plain text off the JS thread. No text is distinct from a failed read. */
 export declare function readTextFromClipboard(): Promise<string | undefined | null>
 
 /** waitpid for a direct child (also one inherited across execReplace). */

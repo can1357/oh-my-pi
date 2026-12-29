@@ -48,6 +48,8 @@ export interface AstGrepDetails {
 	readonly meta?: OutputMeta;
 	/** The display text (`│` gutters, `*` match marks). */
 	readonly displayContent?: string;
+	/** Files web page headers resolved to when the search ran. */
+	readonly displayTargets?: Readonly<Record<string, string>>;
 	readonly searchPath?: string;
 	readonly cwd?: string;
 }
