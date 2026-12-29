@@ -11,6 +11,7 @@ import type { RenderInitialMessagesOptions } from "@oh-my-pi/pi-coding-agent/mod
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import * as mux from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
+import { COLLECT_DEADLINE_MS, collected } from "../../helpers/gc";
 import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 
 beforeEach(async () => {
@@ -272,3 +273,26 @@ it("draws everything in one go inside a multiplexer", async () => {
 	await session.open({ newestFirst: true });
 	expect(session.text()).toBe(expected);
 });
+
+it(
+	"releases the replayed history when the transcript is cleared before it landed",
+	async () => {
+		const session = harness(longRun(120));
+		const { viewSession } = session.ctx;
+		const build = viewSession.buildTranscriptSessionContext.bind(viewSession);
+		const contexts: WeakRef<object>[] = [];
+		viewSession.buildTranscriptSessionContext = options => {
+			const context = build(options);
+			contexts.push(new WeakRef(context));
+			return context;
+		};
+		await session.open({ newestFirst: true });
+		const { transcript } = session.ctx.shell;
+		expect(transcript.olderPending).toBe(true);
+		transcript.clear();
+		await yields();
+		expect(contexts.length).toBeGreaterThan(0);
+		for (const context of contexts) expect(await collected(context, COLLECT_DEADLINE_MS)).toBe(true);
+	},
+	2 * COLLECT_DEADLINE_MS + 5_000,
+);

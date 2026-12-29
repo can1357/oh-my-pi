@@ -475,6 +475,7 @@ export class Transcript {
 		const older = this.#older;
 		if (!older) return;
 		this.#older = undefined;
+		this.#finishOlder = undefined;
 		if (older.length === 0) return;
 		batch(() => {
 			this.#swap(older.take(), "keep");
@@ -486,6 +487,7 @@ export class Transcript {
 	dropOlder(): void {
 		const older = this.#older;
 		this.#older = undefined;
+		this.#finishOlder = undefined;
 		older?.clear();
 	}
 
