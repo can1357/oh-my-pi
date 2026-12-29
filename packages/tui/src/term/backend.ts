@@ -519,8 +519,9 @@ export class TermBackend {
 	#lastFrame = 0;
 	/** Main nodes whose rows are in terminal history: always a prefix of `main` (the commit frontier). */
 	#committed = new Set<UiNode>();
-	/** The `main` list the frontier was last checked against. */
+	/** The checked list and its first live index, valid until the driver acknowledges history. */
 	#frontierChecked: readonly UiNode[] | undefined;
+	#frontierStart = 0;
 	#pending: PendingBatch | undefined;
 	/**
 	 * Keys of marks written to terminal history, so a repaint never writes them twice. A replay
@@ -987,15 +988,19 @@ export class TermBackend {
 	 * Committed blocks are a prefix of `main`. A block inserted above committed ones (or a reorder)
 	 * breaks that: those become live again and history is replayed, so each is written once, in order.
 	 */
-	#checkFrontier(main: readonly UiNode[], start: number): void {
-		if (main === this.#frontierChecked) return;
+	#checkFrontier(main: readonly UiNode[]): number {
+		if (main === this.#frontierChecked) return this.#frontierStart;
+		let start = 0;
+		while (start < main.length && this.#committed.has(main[start]!)) start++;
 		this.#frontierChecked = main;
+		this.#frontierStart = start;
 		let stray = false;
 		for (let i = start; i < main.length; i++) if (this.#committed.delete(main[i]!)) stray = true;
 		// History holds them in the order they were committed (the set's order).
 		let i = 0;
 		for (const node of this.#committed) if (main[i++] !== node) stray = true;
 		if (stray) this.#requestReplay();
+		return start;
 	}
 
 	/**
@@ -1188,9 +1193,7 @@ export class TermBackend {
 
 		// The committed prefix of main stays in history; the rest is live.
 		const main = this.#surface.main();
-		let start = 0;
-		while (start < main.length && this.#committed.has(main[start]!)) start++;
-		this.#checkFrontier(main, start);
+		const start = this.#checkFrontier(main);
 		const separator = this.#options.separator ?? (() => 1);
 		// Whether a resize replays history at its new width (else blocks leave history whole: see below).
 		const rowWise = this.#driver.replaysOnResize?.() ?? true;
@@ -1806,13 +1809,18 @@ export class TermBackend {
 			// A focus-in can arrive over a page or during a live screen-mode switch.
 			this.#pointerFocused = event.focused;
 			if (!event.focused && this.#window) this.clearHover();
-		} else if (
-			event.type === "mouse" &&
-			this.#window &&
-			(!this.#pointerFocused || this.#options.screen?.() !== "fullscreen")
-		)
-			return;
+		} else if (event.type === "mouse" && this.#window && !this.#acceptsMouse(event.mouse)) return;
 		if (!this.#searchInput(event) && !(intercept && this.#options.intercept?.(event))) this.#onInput(event);
+	}
+
+	/**
+	 * Fullscreen takes pointer input only while focused, except the wheel: terminals and multiplexers
+	 * (e.g. Herdr) deliver it to the pane under the pointer regardless of keyboard focus, and it
+	 * carries no gesture state a lost release could strand.
+	 */
+	#acceptsMouse(mouse: MouseEvent): boolean {
+		if (this.#options.screen?.() !== "fullscreen") return false;
+		return this.#pointerFocused || (mouse.action === "press" && mouse.button.startsWith("wheel-"));
 	}
 
 	#onInput(event: InputEvent): void {
@@ -1869,7 +1877,8 @@ export class TermBackend {
 					viewportRow >= rect.top && viewportRow < rect.bottom && mouse.col >= rect.left && mouse.col < rect.right,
 			);
 		const firstHit = cover ? cover.firstHit : 0;
-		this.#trackHover(viewportRow, mouse.col, firstHit);
+		// Unfocused, only wheel reports reach here and no motion follows, so a hover they set would stick.
+		if (this.#pointerFocused || !this.#window) this.#trackHover(viewportRow, mouse.col, firstHit);
 		for (let i = this.#hits.length - 1; i >= firstHit; i--) {
 			const { hit, top, left } = this.#hits[i]!;
 			const row = viewportRow - top - hit.row;

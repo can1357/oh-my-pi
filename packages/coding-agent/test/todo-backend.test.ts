@@ -23,6 +23,7 @@ import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/
 import { initializeExtensions } from "@oh-my-pi/pi-coding-agent/modes/runtime-init";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTodoBackend } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { TodoTool, USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
@@ -53,6 +54,7 @@ async function openSettings(session: AgentSession, settings: Settings) {
 		statusLine: createInteractiveModeContext().statusLine,
 		shell: {
 			focus: () => {},
+			native: () => false,
 			overlays: {
 				show: (factory: () => unknown) => {
 					createRoot(factory);
@@ -217,6 +219,18 @@ describe("todo backend", () => {
 		expect(session.sessionManager.getSessionId()).not.toBe(firstId);
 	});
 
+	it("reports a list committed outside the todo tool as a live todo_updated event", async () => {
+		const { session } = await open([]);
+		const events: AgentSessionEvent[] = [];
+		session.subscribe(event => {
+			if (event.type === "todo_updated") events.push(event);
+		});
+
+		session.commitTodoPhases(list("a"));
+
+		expect(events).toEqual([{ type: "todo_updated", phases: list("a") }]);
+	});
+
 	it("is not called while todo.backend is native, in a subagent session, or under another id", async () => {
 		const backend = tracker();
 		const other = tracker("other");
@@ -364,12 +378,12 @@ describe("todo backend", () => {
 	});
 
 	it.each([
-		["gets the current list at once", undefined],
-		["gets nothing while a runtime layer keeps another one selected", "kept"],
-	])("a backend the user picks in Settings %s", async (_label, runtime) => {
+		["", undefined],
+		[", replacing one a session override selected", "kept"],
+	])("a backend the user picks in Settings gets the current list at once%s", async (_label, runtime) => {
 		const picked = tracker();
 		const kept = tracker("kept");
-		// The panel writes the process's global layer; a runtime layer above it wins.
+		// The panel writes the process's global layer and drops a session override above it.
 		const settings = await Settings.init({
 			inMemory: true,
 			overrides: runtime ? { "todo.backend": runtime } : undefined,
@@ -381,7 +395,8 @@ describe("todo backend", () => {
 		pick(cfgTodoBackend.id, "tracker");
 		await settled(session);
 
-		expect([tasksOf(picked), tasksOf(kept)]).toEqual(runtime ? [[], [["before"]]] : [[["before"]], []]);
+		expect(tasksOf(picked)).toEqual([["before"]]);
+		expect(tasksOf(kept)).toEqual(runtime ? [["before"]] : []);
 	});
 
 	it.each(["forked", "moved to another file"])("a session %s sends the list again under its new id", async how => {
@@ -625,6 +640,18 @@ describe("todo backend", () => {
 			if (!tool) throw new Error("todo tool is not active");
 			return tool.execute("call", params, signal, undefined, context);
 		};
+		/** The todo tool without the wrappers the registered one sits behind. */
+		const bareTodo = (session: AgentSession): TodoTool =>
+			new TodoTool({
+				cwd: dir.path(),
+				hasUI: false,
+				getSessionFile: () => null,
+				getSessionSpawns: () => "*",
+				settings: session.settings,
+				getTodoPhases: () => session.getTodoPhases(),
+				setTodoPhases: phases => session.setTodoPhases(phases),
+				applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
+			});
 
 		it("an accepted change commits, and the backend then gets one replace of the committed list, even an unchanged one", async () => {
 			const backend = tracker("tracker", true);
@@ -752,16 +779,7 @@ describe("todo backend", () => {
 			] as const) {
 				const { session } = await open([...extensions], backend);
 				// The registered tool sits behind wrappers that defer its first step.
-				const result = new TodoTool({
-					cwd: dir.path(),
-					hasUI: false,
-					getSessionFile: () => null,
-					getSessionSpawns: () => "*",
-					settings: session.settings,
-					getTodoPhases: () => session.getTodoPhases(),
-					setTodoPhases: phases => session.setTodoPhases(phases),
-					applyTodoChange: (change, commit, signal) => session.applyTodoChange(change, commit, signal),
-				}).execute("call", { op: "init", items: ["a"] });
+				const result = bareTodo(session).execute("call", { op: "init", items: ["a"] });
 				expect(contents(session)).toEqual(["a"]);
 				await result;
 			}
@@ -949,7 +967,9 @@ describe("todo backend", () => {
 			const { session } = await open([backend.extension], "tracker");
 			const abort = new AbortController();
 			abort.abort();
-			const result = await call(session, { op: "init", items: ["a"] }, abort.signal);
+			// The registered tool's wrapper rejects an already-aborted call before the tool runs (see
+			// agent-session-acp-permission.test.ts); the tool itself must still leave the backend alone.
+			const result = await bareTodo(session).execute("call", { op: "init", items: ["a"] }, abort.signal);
 			await session.dispose();
 
 			expect(textOf(result)).toContain("aborted");

@@ -1,13 +1,28 @@
 import { describe, expect, it } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import { type Context, type Model, type SimpleStreamOptions, streamSimple } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type Context,
+	type Model,
+	type SimpleStreamOptions,
+	streamSimple,
+} from "@oh-my-pi/pi-ai";
+import { AuthGatewayTunnel, AuthGatewayTunnelSocket } from "@oh-my-pi/pi-ai/auth-gateway";
+import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
+import { TUNNEL_MIN_BUN_VERSION, TUNNEL_SUBPROTOCOL } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { bindEffects } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { cfgProvidersMuseCodeStoreResponses } from "@oh-my-pi/pi-coding-agent/session/settings";
+import {
+	cfgProvidersKimiApiFormat,
+	cfgProvidersMuseCodeStoreResponses,
+	cfgThinkingBudgetsLow,
+} from "@oh-my-pi/pi-coding-agent/session/settings";
 import {
 	createSettingsAwareStreamFn,
 	resolveWebsocketPreference,
@@ -96,6 +111,35 @@ function replayedReasoningContext(producer: Model): Context {
 }
 
 describe("createSettingsAwareStreamFn", () => {
+	it("sends configured thinking budgets and Kimi format when the caller omits them", () => {
+		// Advisor reviews use this wrapper. Schema defaults must not ride along: an
+		// unset effort stays absent so the model keeps its own budget (Gemini 2.5 Pro
+		// high is 32,768 in the catalog, 16,384 in the settings default).
+		const settings = Settings.isolated({});
+		const { fn, calls } = captureBase();
+		const wrapped = createSettingsAwareStreamFn(settings, fn);
+
+		wrapped(stubModel, stubContext, { apiKey: "k" });
+		expect(calls[0]?.options?.thinkingBudgets).toBeUndefined();
+		expect(calls[0]?.options?.kimiApiFormat).toBeUndefined();
+
+		cfgThinkingBudgetsLow.set(settings, 777);
+		cfgProvidersKimiApiFormat.set(settings, "openai");
+		wrapped(stubModel, stubContext, undefined);
+		expect(calls[1]?.options?.thinkingBudgets).toEqual({ low: 777 });
+		expect(calls[1]?.options?.kimiApiFormat).toBe("openai");
+
+		// A caller-supplied value replaces the setting, including a zeroed cache-warm budget.
+		wrapped(stubModel, stubContext, { thinkingBudgets: { high: 0 }, kimiApiFormat: "anthropic" });
+		expect(calls[2]?.options?.thinkingBudgets).toEqual({ high: 0 });
+		expect(calls[2]?.options?.kimiApiFormat).toBe("anthropic");
+
+		cfgProvidersKimiApiFormat.set(settings, "auto");
+		wrapped(stubModel, stubContext, { thinkingBudgets: undefined });
+		expect(calls[3]?.options?.thinkingBudgets).toEqual({ low: 777 });
+		expect(calls[3]?.options?.kimiApiFormat).toBeUndefined();
+	});
+
 	it("keeps the WebSocket setting exclusive to Codex", () => {
 		for (const setting of ["auto", "on", "off"] as const) {
 			const settings = Settings.isolated({ "providers.openaiWebsockets": setting });
@@ -200,6 +244,54 @@ describe("createSettingsAwareStreamFn", () => {
 		expect(promptTokens + (fitted ?? Number.POSITIVE_INFINITY)).toBeLessThanOrEqual(1_000_000);
 		// A prompt that leaves room keeps the transport's own default.
 		expect(calls[1]?.options?.maxTokens).toBeUndefined();
+	});
+
+	it("reserves Bedrock Astra framing room and lets an opaque near-window 400 trigger compaction", async () => {
+		const model = getBundledModel("amazon-bedrock", "us.openai.gpt-6.3-astra");
+		const previous: AssistantMessage = {
+			role: "assistant",
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			content: [{ type: "text", text: "Done." }],
+			timestamp: 1,
+			stopReason: "stop",
+			usage: {
+				input: 931_829,
+				output: 1_206,
+				totalTokens: 933_035,
+				cacheRead: 0,
+				cacheWrite: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+		};
+		const realPromptTokens = 937_700;
+		const context: Context = {
+			messages: [
+				{ role: "user", content: "previous turn", timestamp: 0 },
+				previous,
+				{ role: "user", content: "x".repeat(4_500 * 4), timestamp: 2 },
+			],
+		};
+		const wrapped = createSettingsAwareStreamFn(Settings.isolated());
+		const stream = await wrapped(model, context, {
+			apiKey: "test-token",
+			fetch: async (_url, init) => {
+				const body = await new Response(init?.body).json();
+				const config = isRecord(body) ? body.inferenceConfig : undefined;
+				if (!isRecord(config) || typeof config.maxTokens !== "number") {
+					throw new Error("Missing inferenceConfig.maxTokens on the Bedrock request");
+				}
+				expect(realPromptTokens + config.maxTokens).toBeLessThan(1_048_576);
+				return Response.json(
+					{ message: "The model returned the following errors: The provided request is not valid" },
+					{ status: 400 },
+				);
+			},
+		});
+		const result = await stream.result();
+		expect(result.errorStatus).toBe(400);
+		expect(isContextOverflow(result, model.contextWindow ?? undefined)).toBe(true);
 	});
 
 	it("fits the output cap at the called model's prices, not an earlier model's", () => {
@@ -456,5 +548,106 @@ describe("createSettingsAwareStreamFn", () => {
 				release();
 			}
 		});
+	});
+});
+
+// `tunnelFetch` stays on HTTP on Bun older than TUNNEL_MIN_BUN_VERSION (package engines still permit 1.4.4).
+describe.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0)("providers.deltaTunnel", () => {
+	const chatReply = [
+		{ id: "c1", choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }] },
+		{ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },
+	]
+		.map(chunk => `data: ${JSON.stringify(chunk)}\n\n`)
+		.concat("data: [DONE]\n\n")
+		.join("");
+
+	/** A Stencil Cloud stand-in: chat completions over HTTP and, unless `tunnel` is false, through `/v1/tunnel`. */
+	function startCloud({ tunnel: serveTunnel = true } = {}) {
+		const seen = { http: 0, tunneled: 0, upgradeBearers: [] as (string | null)[] };
+		const reply = () => new Response(chatReply, { headers: { "content-type": "text/event-stream" } });
+		const tunnel = new AuthGatewayTunnel(async () => {
+			seen.tunneled++;
+			return reply();
+		}, ["/v1/chat/completions"]);
+		const server = Bun.serve<AuthGatewayTunnelSocket>({
+			port: 0,
+			hostname: "127.0.0.1",
+			websocket: tunnel.websocket,
+			fetch: (req, bunServer) => {
+				const url = new URL(req.url);
+				if (url.pathname !== "/v1/tunnel") {
+					seen.http++;
+					return reply();
+				}
+				seen.upgradeBearers.push(req.headers.get("authorization"));
+				if (!serveTunnel) return new Response("404 page not found", { status: 404 });
+				const data = new AuthGatewayTunnelSocket({
+					peer: "test",
+					origin: url.origin,
+					headers: {},
+					admit: () => ({ release: () => {} }),
+				});
+				return bunServer.upgrade(req, { data, headers: { "Sec-WebSocket-Protocol": TUNNEL_SUBPROTOCOL } })
+					? undefined
+					: new Response("upgrade failed", { status: 400 });
+			},
+		});
+		return {
+			seen,
+			origin: `http://127.0.0.1:${server.port}`,
+			stop: () => {
+				tunnel.close();
+				return server.stop(true);
+			},
+		};
+	}
+
+	function chatModel(origin: string) {
+		return buildModel({
+			id: "vendor/chat-test",
+			name: "chat-test",
+			provider: "stencil",
+			api: "openai-completions",
+			baseUrl: `${origin}/v1`,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1024,
+		});
+	}
+
+	async function turn(settings: Settings, origin: string, sessionId: string) {
+		const context: Context = { messages: [{ role: "user", content: "hi", timestamp: 0 }] };
+		const stream = await createSettingsAwareStreamFn(settings)(chatModel(origin), context, {
+			apiKey: "sk-omp-test",
+			sessionId,
+		});
+		return (await stream.result()).content;
+	}
+
+	it("tunnels omp pass turns by default and keeps them on HTTP with the setting off", async () => {
+		const cloud = startCloud();
+		try {
+			expect(await turn(Settings.isolated({ "providers.deltaTunnel": false }), cloud.origin, "off")).toEqual([
+				{ type: "text", text: "ok" },
+			]);
+			expect(cloud.seen).toEqual({ http: 1, tunneled: 0, upgradeBearers: [] });
+
+			expect(await turn(Settings.isolated(), cloud.origin, "on")).toEqual([{ type: "text", text: "ok" }]);
+			expect(cloud.seen).toEqual({ http: 1, tunneled: 1, upgradeBearers: ["Bearer sk-omp-test"] });
+		} finally {
+			await cloud.stop();
+		}
+	});
+
+	it("falls back to HTTP when the server refuses the tunnel", async () => {
+		const cloud = startCloud({ tunnel: false });
+		try {
+			expect(await turn(Settings.isolated(), cloud.origin, "refused")).toEqual([{ type: "text", text: "ok" }]);
+			expect(cloud.seen).toEqual({ http: 1, tunneled: 0, upgradeBearers: ["Bearer sk-omp-test"] });
+		} finally {
+			await cloud.stop();
+		}
 	});
 });

@@ -132,7 +132,11 @@ pub(super) fn word_style<'s>(word: Word<'_>, value: Option<&str>, fallback: &'s 
 		return "cmd";
 	}
 	let Some(value) = value else {
-		return if contains_parameter(word.parts()) { "var" } else { fallback };
+		return if contains_parameter(word.parts()) {
+			"var"
+		} else {
+			fallback
+		};
 	};
 	if value.starts_with('-') {
 		"flag"

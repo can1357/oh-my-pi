@@ -169,7 +169,8 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 	return prototype === Object.prototype || prototype === null;
 }
 
-function transformValue(value: unknown, transform: GlyphTextTransform): unknown {
+/** `value` with every string in it (keys included) mapped by `transform`; `value` itself when nothing changed. */
+export function transformValue(value: unknown, transform: GlyphTextTransform): unknown {
 	if (typeof value === "string") return transform(value);
 	if (Array.isArray(value)) {
 		const input: readonly unknown[] = value;

@@ -11,6 +11,7 @@ pub(crate) mod type_ahead;
 use std::{
 	collections::VecDeque,
 	ffi::c_void,
+	fmt,
 	hash::{DefaultHasher, Hash, Hasher},
 	mem,
 	ops::Range,
@@ -25,7 +26,7 @@ use objc2_application_services::{
 };
 use objc2_core_foundation::{
 	CFArray, CFBoolean, CFDate, CFIndex, CFNull, CFNumber, CFNumberType, CFRange, CFRetained,
-	CFString, CFTimeZone, CFType, CFURL, CGPoint, CGSize, Type,
+	CFString, CFTimeZone, CFType, CFURL, CGPoint, CGRect, CGSize, Type,
 };
 use objc2_foundation::ns_string;
 pub(super) use selection::select_dragged;
@@ -1194,6 +1195,7 @@ impl AxBackend for MacAx {
 				DesktopError::window_not_found(format!(
 					"AX element's window {wid} is not an available window of process {pid}"
 				))
+				.name_missing_window(&wid.to_string())
 			})
 	}
 
@@ -1257,8 +1259,16 @@ impl AxBackend for MacAx {
 		let children = walk_children(&mut props, values.get(CHILDREN), max_children, |name| {
 			copy_attribute_result(element, name)
 		});
-		props.actions = copy_strings_from_action_names(element).unwrap_or_default();
 		Ok((props, children))
+	}
+
+	fn read_actions(&mut self, h: &AxHandle, props: &mut AxProps) -> CoreResult<()> {
+		let element = mac_handle(h)?;
+		set_timeout(element)?;
+		props.actions = recover_actions(copy_action_names(element), || {
+			copy_attribute_result(element, NODE_ATTRIBUTES[ROLE])
+		})?;
+		Ok(())
 	}
 
 	fn children(&mut self, h: &AxHandle) -> CoreResult<Vec<AxHandle>> {
@@ -1288,6 +1298,10 @@ impl AxBackend for MacAx {
 		release_guard::scope(Presses::Process, || {
 			perform_choosing(mac_handle(h)?, action, Some(path))
 		})
+	}
+
+	fn drops_press(&mut self, h: &AxHandle) -> bool {
+		mac_handle(h).is_ok_and(enablement::drops_press)
 	}
 
 	fn set_value(&mut self, h: &AxHandle, value: &str) -> CoreResult<()> {
@@ -1340,13 +1354,14 @@ impl AxBackend for MacAx {
 			if replace_native_text(element, pid, started_in_background, value)? {
 				return Ok(());
 			}
+			let before = value_before_write(copy_attribute_result(element, "AXValue"));
 			// The probes above can block; a run cancelled meanwhile, or an app
 			// the user used meanwhile ([`control::intervention::check_press`]),
 			// gets nothing written.
 			control::check()?;
 			control::intervention::check_press()?;
 			set_string_value(element, "AXValue", value)?;
-			verify_text_value(element, value, value)?;
+			verify_text_value(element, before.as_deref(), value, value)?;
 			confirm_read_as("the text", Some(value), |holds| read_as(element, holds))
 		})
 	}
@@ -1356,6 +1371,7 @@ impl AxBackend for MacAx {
 		// The guard reads the user's front app before the element is read.
 		skylight::with_background_guard(element_pid(element)?, || {
 			require_element_read_as(element)?;
+			control::check()?;
 			control::intervention::check_press()?;
 			set_focused(element)
 		})
@@ -1861,7 +1877,9 @@ fn perform_choosing(
 /// reads its `AXEnabled`, `None` when it reports none) is refused before
 /// anything is sent: a disabled `AppKit` button still lists `AXPress` and
 /// answers it with success while its action never runs. Other actions, such as
-/// a scroll into view or a raise, still act on a disabled element.
+/// a scroll into view or a raise, still act on a disabled element. A run
+/// cancelled during the reads before, which a slow app can hold for its whole
+/// AX timeout, performs nothing.
 fn choose_action(
 	actions: &[String],
 	action: &str,
@@ -1877,6 +1895,7 @@ fn choose_action(
 			 enabled, or do what enables it first",
 		));
 	}
+	control::check()?;
 	perform(native)
 }
 
@@ -2023,7 +2042,7 @@ pub(super) fn scroll_clipped_for_click(
 	let Some(bounds) = placement::Placement::bounds(&app, &node) else {
 		return Ok(false);
 	};
-	if placement::pointer_place(&app, &node, bounds)? != placement::Place::Clipped {
+	if !placement::needs_scroll(&app, &node, bounds)? {
 		return Ok(false);
 	}
 	if refuse_menu && open_menu::may_open("AXPress", || open_menu::role_of(element)) {
@@ -2285,8 +2304,50 @@ fn set_string_value(element: &AXUIElement, name: &str, text: &str) -> CoreResult
 	)
 }
 
-fn verify_text_value(element: &AXUIElement, sent: &str, expected: &str) -> CoreResult<()> {
-	text_readback(sent, expected, copy_string(element, "AXValue").as_deref(), is_secure(element))
+/// A field's value as read right before a write: a field that answers it has
+/// none is empty, while a failed read says nothing.
+fn value_before_write(read: Result<Option<CFRetained<CFType>>, AXError>) -> Option<String> {
+	match read {
+		Ok(Some(value)) => Some(value.downcast::<CFString>().ok()?.to_string()),
+		Ok(None) | Err(AXError::NoValue) => Some(String::new()),
+		Err(_) => None,
+	}
+}
+
+fn verify_text_value(
+	element: &AXUIElement,
+	before: Option<&str>,
+	sent: &str,
+	expected: &str,
+) -> CoreResult<()> {
+	let actual = copy_string(element, "AXValue");
+	let subrole = read_subrole(element);
+	if shows_secure_mask(&subrole, before, actual.as_deref(), expected) {
+		return Ok(());
+	}
+	text_readback(sent, expected, actual.as_deref(), secure_subrole(subrole))
+}
+
+/// Whether `actual`, read back from a field that answered `subrole`, masks
+/// `expected`: a secure text field reads back one mask character per UTF-16
+/// unit, and `AppKit`'s is U+F79A, which [`text_readback`] does not list. A
+/// field that read the same `before` the write, or was not read, may have
+/// ignored it, and an unreadable subrole proves nothing.
+fn shows_secure_mask(
+	subrole: &Result<Subrole, AXError>,
+	before: Option<&str>,
+	actual: Option<&str>,
+	expected: &str,
+) -> bool {
+	matches!(subrole, Ok(Subrole::Named(name)) if name == "AXSecureTextField")
+		&& before.is_some_and(|before| Some(before) != actual)
+		&& actual.is_some_and(|actual| {
+			let mut shown = actual.chars();
+			shown
+				.next()
+				.is_some_and(|mask| shown.all(|char| char == mask))
+				&& actual.chars().count() == expected.encode_utf16().count()
+		})
 }
 
 /// Every pre-action fingerprint probe must preserve the front-app boundary,
@@ -2439,14 +2500,16 @@ pub(super) fn row_at(row: &AXUIElement, pid: libc::pid_t, x: f64, y: f64) -> boo
 }
 
 fn is_secure(element: &AXUIElement) -> bool {
-	secure_subrole(copy_attribute_result(element, "AXSubrole").map(|value| {
-		match value {
-			None => Subrole::Absent,
-			Some(value) => value
-				.downcast::<CFString>()
-				.map_or(Subrole::Malformed, |value| Subrole::Named(value.to_string())),
-		}
-	}))
+	secure_subrole(read_subrole(element))
+}
+
+fn read_subrole(element: &AXUIElement) -> Result<Subrole, AXError> {
+	copy_attribute_result(element, "AXSubrole").map(|value| match value {
+		None => Subrole::Absent,
+		Some(value) => value
+			.downcast::<CFString>()
+			.map_or(Subrole::Malformed, |value| Subrole::Named(value.to_string())),
+	})
 }
 
 /// What an element answered for `AXSubrole`.
@@ -2497,7 +2560,9 @@ fn set_date_value(element: &AXUIElement, text: &str, current: f64) -> CoreResult
 		.ok_or_else(|| DesktopError::ax_failed("creating the CFDate to write failed"))?;
 	let attribute = CFString::from_str("AXValue");
 	skylight::with_background_guard(element_pid(element)?, || {
-		// The probes before can block; an app the user used meanwhile is theirs.
+		// The probes before can block; a run cancelled meanwhile writes nothing,
+		// and an app the user used meanwhile is theirs.
+		control::check()?;
 		control::intervention::check_press()?;
 		// SAFETY: The element, attribute and date remain retained for the setter.
 		let error = unsafe { element.set_attribute_value(&attribute, &value) };
@@ -2947,9 +3012,10 @@ fn insert_selected_text(
 	};
 	behind_user()?;
 	skylight::with_background_guard(pid, || {
+		control::check()?;
 		control::intervention::check_press()?;
 		set_string_value(element, "AXSelectedText", text)?;
-		verify_text_value(element, text, &expected)?;
+		verify_text_value(element, Some(&before), text, &expected)?;
 		confirm_read_as("the text", Some(&expected), |holds| read_as(element, holds))
 	})?;
 	Ok(true)
@@ -3139,7 +3205,7 @@ impl TextField for LiveField<'_> {
 
 	fn insert(&self, text: &str) -> CoreResult<()> {
 		set_string_value(self.element, "AXSelectedText", text)?;
-		verify_text_value(self.element, text, text)?;
+		verify_text_value(self.element, None, text, text)?;
 		confirm_read_as("the text", Some(text), |holds| read_as(self.element, holds))
 	}
 }
@@ -3207,7 +3273,7 @@ fn scroll_before_press<'a>(
 }
 
 /// Sends `native`, after `scroll` when given. A failed scroll leaves the
-/// action to report its own outcome; a run cancelled during the scroll sends
+/// action to report its own outcome. A run cancelled before either sends
 /// nothing more, and nothing is sent once the user has pressed a key or
 /// clicked in the app since the call was admitted
 /// ([`control::intervention::check_press`]).
@@ -3216,6 +3282,7 @@ fn press_into_view(
 	scroll: Option<&str>,
 	mut send: impl FnMut(&str) -> AXError,
 ) -> CoreResult<()> {
+	control::check()?;
 	control::intervention::check_press()?;
 	if let Some(scroll) = scroll {
 		let _ = send(scroll);
@@ -3236,22 +3303,32 @@ fn send_action(element: &AXUIElement, action: &str) -> AXError {
 	unsafe { element.perform_action(&name) }
 }
 
-/// `CannotComplete` from `AXPerformAction` means messaging failed or the app
-/// did not reply in time, e.g. while the action runs a modal dialog. The
-/// request was made, so its outcome is unknown rather than failed.
-/// `AttributeUnsupported` names no attribute an action reads; Preview answers
-/// it after following a PDF link's `AXPressAction` and Finder after carrying
-/// out an icon's `AXOpen`, so it is no proof of failure either.
+/// What an app's reply to an action says about it. Success is taken as is.
+/// `CannotComplete` is no reply at all, e.g. while the action runs a modal
+/// dialog. Any other error can be the last accessibility error or exception
+/// raised while the action ran, which `AppKit` replies with whether or not the
+/// action took effect: Contacts answers `Failure` after checking a card's
+/// Company box, and Finder `AttributeUnsupported` after an icon's `AXOpen`.
+/// `InvalidUIElement`, `APIDisabled` and `NotImplemented` normally mean the
+/// request reached no handler, so they stay failures.
 fn element_action_result(action: &str, error: AXError) -> CoreResult<()> {
-	if matches!(error, AXError::CannotComplete | AXError::AttributeUnsupported) {
-		return Err(DesktopError::ax_unconfirmed(format!(
-			"AX action '{action}' was requested, but its outcome could not be confirmed: the app did \
-			 not reply in time, messaging failed or the app answered with an unrelated error \
-			 ({error:?}), for example because the action opened a modal dialog. It may already have \
-			 taken effect: observe the window before retrying"
-		)));
-	}
-	ax_result(error, format!("AX action '{action}' failed"))
+	let cause = match error {
+		AXError::Success
+		| AXError::InvalidUIElement
+		| AXError::APIDisabled
+		| AXError::NotImplemented => {
+			return ax_result(error, format!("AX action '{action}' failed"));
+		},
+		AXError::CannotComplete => {
+			"the app did not reply in time or messaging failed, for example because the action opened \
+			 a modal dialog"
+		},
+		_ => "the app answered with an error, which it can do even after carrying the action out",
+	};
+	Err(DesktopError::ax_unconfirmed(format!(
+		"AX action '{action}' was requested, but its outcome could not be confirmed: {cause} \
+		 ({error:?}). It may already have taken effect: observe the window before retrying"
+	)))
 }
 
 fn ensure_trusted() -> CoreResult<()> {
@@ -3586,14 +3663,38 @@ fn copy_attribute_names(element: &AXUIElement) -> CoreResult<Vec<CFRetained<CFTy
 	Ok(array.iter().collect())
 }
 
+/// The actions a walk read, none when the element would not say. After a
+/// timeout, `role` tells a slow element from an app that stopped answering,
+/// which every element left would wait out.
+fn recover_actions(
+	actions: Result<Vec<String>, AXError>,
+	role: impl FnOnce() -> Result<Option<CFRetained<CFType>>, AXError>,
+) -> CoreResult<Vec<String>> {
+	if matches!(actions, Err(AXError::CannotComplete)) {
+		control::check()?;
+		if matches!(role(), Err(AXError::CannotComplete)) {
+			return Err(DesktopError::timeout(
+				"the application did not answer the accessibility action read or the AXRole probe",
+			));
+		}
+	}
+	Ok(actions.unwrap_or_default())
+}
+
 fn copy_strings_from_action_names(element: &AXUIElement) -> CoreResult<Vec<String>> {
+	copy_action_names(element).map_err(|error| ax_error(error, "reading AX action names failed"))
+}
+
+fn copy_action_names(element: &AXUIElement) -> Result<Vec<String>, AXError> {
 	let mut output: *const CFArray = ptr::null();
 	let slot = NonNull::from(&mut output);
 	// SAFETY: `slot` is writable and receives a create-rule retained CFArray on
 	// success.
-	ax_result(unsafe { element.copy_action_names(slot) }, "reading AX action names failed")?;
-	let pointer = NonNull::new(output.cast_mut())
-		.ok_or_else(|| DesktopError::ax_failed("AX action names returned a null array"))?;
+	let error = unsafe { element.copy_action_names(slot) };
+	if error != AXError::Success {
+		return Err(error);
+	}
+	let pointer = NonNull::new(output.cast_mut()).ok_or(AXError::Failure)?;
 	// SAFETY: The successful copy call returned this array at +1 retain count.
 	let array: CFRetained<CFArray> = unsafe { CFRetained::from_raw(pointer) };
 	// SAFETY: AXUIElementCopyActionNames returns a CFArray of CFString CFTypes.
@@ -3689,11 +3790,9 @@ fn supported_action<'a>(available: &'a [String], action: &str) -> Option<&'a Str
 /// Renders an AX attribute value as stable, agent-readable text for
 /// [`AxProps::value`] and `attributes()`.
 ///
-/// Numbers print as numbers (checkbox/radio state, slider position), a date
-/// as the local ISO-8601 time the control shows and `setValue` takes back, and
-/// an element reference (a radio group's selected button) prints as that
-/// element's title or description, so snapshots never carry CF debug text
-/// whose pointer addresses change between otherwise identical reads.
+/// Numbers print as numbers, dates as the local ISO-8601 time that `setValue`
+/// takes back, and element references as titles or descriptions. Boxed
+/// `AXValue` ranges, geometry and error codes are JSON objects encoded as text.
 fn stringify_value(value: &CFType) -> String {
 	if let Some(string) = value.downcast_ref::<CFString>() {
 		return string.to_string();
@@ -3723,7 +3822,73 @@ fn stringify_value(value: &CFType) -> String {
 	if let Some(url) = value.downcast_ref::<CFURL>() {
 		return url.string().to_string();
 	}
+	if let Some(value) = value.downcast_ref::<AXValue>() {
+		return stringify_ax_value(value).unwrap_or_else(|| "<unreadable AXValue>".to_string());
+	}
 	format!("{value:?}")
+}
+
+fn stringify_ax_value(value: &AXValue) -> Option<String> {
+	// SAFETY: Reading the type of a live AXValue has no preconditions.
+	let kind = unsafe { value.r#type() };
+	match kind {
+		AXValueType::CFRange => {
+			let mut range = CFRange { location: 0, length: 0 };
+			// SAFETY: The output points to a live CFRange matching `kind`.
+			unsafe { value.value(kind, NonNull::from(&mut range).cast()) }
+				.then(|| format!(r#"{{"location":{},"length":{}}}"#, range.location, range.length))
+		},
+		AXValueType::CGPoint => {
+			let mut point = CGPoint::ZERO;
+			// SAFETY: The output points to a live CGPoint matching `kind`.
+			unsafe { value.value(kind, NonNull::from(&mut point).cast()) }.then(|| {
+				format!(r#"{{"x":{},"y":{}}}"#, json_coordinate(point.x), json_coordinate(point.y))
+			})
+		},
+		AXValueType::CGSize => {
+			let mut size = CGSize::ZERO;
+			// SAFETY: The output points to a live CGSize matching `kind`.
+			unsafe { value.value(kind, NonNull::from(&mut size).cast()) }.then(|| {
+				format!(
+					r#"{{"width":{},"height":{}}}"#,
+					json_coordinate(size.width),
+					json_coordinate(size.height)
+				)
+			})
+		},
+		AXValueType::CGRect => {
+			let mut rect = CGRect::ZERO;
+			// SAFETY: The output points to a live CGRect matching `kind`.
+			unsafe { value.value(kind, NonNull::from(&mut rect).cast()) }.then(|| {
+				format!(
+					r#"{{"x":{},"y":{},"width":{},"height":{}}}"#,
+					json_coordinate(rect.origin.x),
+					json_coordinate(rect.origin.y),
+					json_coordinate(rect.size.width),
+					json_coordinate(rect.size.height)
+				)
+			})
+		},
+		AXValueType::AXError => {
+			let mut error = AXError::Failure;
+			// SAFETY: The output points to a live AXError matching `kind`.
+			unsafe { value.value(kind, NonNull::from(&mut error).cast()) }
+				.then(|| format!(r#"{{"error":{}}}"#, error.0))
+		},
+		_ => None,
+	}
+}
+
+/// JSON has no non-finite numbers. Use float debug formatting for finite
+/// coordinates to keep scientific notation for large and small magnitudes.
+fn json_coordinate(number: f64) -> impl fmt::Display {
+	fmt::from_fn(move |f| {
+		if number.is_finite() {
+			fmt::Debug::fmt(&number, f)
+		} else {
+			f.write_str("null")
+		}
+	})
 }
 
 /// Formats a `CFNumber` at its stored precision: `Float32` values read back
@@ -3775,8 +3940,10 @@ mod tests {
 
 	use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 	use objc2_core_foundation::{
-		CFArray, CFNumber, CFRetained, CFString, CFType, CFURL, Type, kCFNull,
+		CFArray, CFNumber, CFRange, CFRetained, CFString, CFType, CFURL, CGPoint, CGRect, CGSize,
+		Type, kCFNull,
 	};
+	use serde_json::{Value, json};
 
 	use super::{
 		AX_TIMEOUT_SECONDS, AttachedCandidate, AxWindowRecord, CHILDREN, DESCRIPTION, ENABLED,
@@ -3785,9 +3952,9 @@ mod tests {
 		WindowContent, ax_result, content_owner, create_system_wide, element_action_result,
 		focused_window, is_outside_windows, may_borrow_focus, menu_window, not_settable,
 		number_reached, number_readback, parse_number, perform_choosing, replace_utf16_selection,
-		replace_whole_value, required_string, secure_subrole, select_attached,
+		replace_whole_value, required_string, secure_subrole, select_attached, shows_secure_mask,
 		standard_window_subrole, stringify_number, stringify_value, takes_inserted_text,
-		target_window, value_kind, window_records_of, write_number,
+		target_window, value_before_write, value_kind, window_records_of, write_number,
 	};
 	use crate::desktop::error::{CoreResult, DesktopError, ErrorCode};
 
@@ -3907,6 +4074,26 @@ mod tests {
 			},
 		);
 		assert_eq!(result.err().map(|error| error.code), Some(ErrorCode::Timeout));
+	}
+
+	#[test]
+	fn only_an_app_that_stopped_answering_fails_an_action_read() {
+		use crate::desktop::control::{CancellationSource, with_token_for_test};
+		let silent =
+			|| super::recover_actions(Err(AXError::CannotComplete), || Err(AXError::CannotComplete));
+		assert_eq!(silent().unwrap_err().code, ErrorCode::Timeout);
+		assert!(
+			super::recover_actions(Err(AXError::CannotComplete), || Ok(None))
+				.unwrap()
+				.is_empty()
+		);
+		let refused =
+			super::recover_actions(Err(AXError::Failure), || unreachable!("the app answered"));
+		assert!(refused.unwrap().is_empty());
+		let source = CancellationSource::default();
+		let token = source.token();
+		source.cancel();
+		assert_eq!(with_token_for_test(&token, silent).unwrap_err().code, ErrorCode::Cancelled);
 	}
 
 	fn table_props() -> super::AxProps {
@@ -4375,23 +4562,24 @@ mod tests {
 	}
 
 	#[test]
-	fn cannot_complete_reports_the_action_as_unconfirmed_not_failed() {
-		let unconfirmed = element_action_result("AXPress", AXError::CannotComplete).unwrap_err();
-		assert_eq!(unconfirmed.code, ErrorCode::AxUnconfirmed);
-		assert!(unconfirmed.message.contains("could not be confirmed"), "{}", unconfirmed.message);
-		assert!(unconfirmed.message.contains("before retrying"), "{}", unconfirmed.message);
-		let code = |error| element_action_result("AXPress", error).unwrap_err().code;
-		assert_eq!(code(AXError::InvalidUIElement), ErrorCode::StaleRef);
-		assert_eq!(code(AXError::ActionUnsupported), ErrorCode::AxFailed);
-		assert!(element_action_result("AXPress", AXError::Success).is_ok());
-	}
-
-	#[test]
-	fn an_unrelated_attribute_error_from_an_action_is_unconfirmed() {
-		let error =
-			element_action_result("AXPressAction", AXError::AttributeUnsupported).unwrap_err();
-		assert_eq!(error.code, ErrorCode::AxUnconfirmed);
-		assert!(error.message.contains("observe the window"), "{}", error.message);
+	fn an_error_that_can_follow_a_performed_action_is_unconfirmed() {
+		let code = |error| {
+			element_action_result("AXPress", error)
+				.err()
+				.map(|error| error.code)
+		};
+		assert_eq!(code(AXError::Success), None);
+		assert_eq!(code(AXError::InvalidUIElement), Some(ErrorCode::StaleRef));
+		assert_eq!(code(AXError::APIDisabled), Some(ErrorCode::AxFailed));
+		assert_eq!(code(AXError::NotImplemented), Some(ErrorCode::AxFailed));
+		for error in [
+			AXError::CannotComplete,
+			AXError::Failure,
+			AXError::AttributeUnsupported,
+			AXError::ActionUnsupported,
+		] {
+			assert_eq!(code(error), Some(ErrorCode::AxUnconfirmed), "{error:?}");
+		}
 	}
 
 	#[test]
@@ -5114,6 +5302,53 @@ mod tests {
 	}
 
 	#[test]
+	fn boxed_ax_attributes_render_as_json() {
+		let mut range = CFRange { location: 2, length: 34 };
+		let mut point = CGPoint::new(-12.5, 0.25);
+		let mut size = CGSize::new(4.5, 21.25);
+		let mut rect = CGRect::new(CGPoint::new(-1.5, 2.25), CGSize::new(8.5, 9.75));
+		let mut non_finite = CGPoint::new(f64::INFINITY, f64::NAN);
+		let mut error = AXError::NoValue;
+		let cases = [
+			(
+				AXValueType::CFRange,
+				NonNull::from(&mut range).cast(),
+				json!({ "location": 2, "length": 34 }),
+			),
+			(AXValueType::CGPoint, NonNull::from(&mut point).cast(), json!({ "x": -12.5, "y": 0.25 })),
+			(
+				AXValueType::CGSize,
+				NonNull::from(&mut size).cast(),
+				json!({ "width": 4.5, "height": 21.25 }),
+			),
+			(
+				AXValueType::CGRect,
+				NonNull::from(&mut rect).cast(),
+				json!({ "x": -1.5, "y": 2.25, "width": 8.5, "height": 9.75 }),
+			),
+			(
+				AXValueType::CGPoint,
+				NonNull::from(&mut non_finite).cast(),
+				json!({ "x": null, "y": null }),
+			),
+			(
+				AXValueType::AXError,
+				NonNull::from(&mut error).cast(),
+				json!({ "error": AXError::NoValue.0 }),
+			),
+		];
+		for (kind, payload, expected) in cases {
+			// SAFETY: Each row's pointer targets a live value matching its kind.
+			let value = unsafe { AXValue::new(kind, payload) }.unwrap();
+			let rendered = stringify_value(&value);
+			let decoded = serde_json::from_str::<Value>(&rendered).unwrap_or_else(|error| {
+				panic!("{kind:?} rendered as invalid JSON {rendered:?}: {error}")
+			});
+			assert_eq!(decoded, expected, "{kind:?}");
+		}
+	}
+
+	#[test]
 	fn a_url_value_reads_as_its_text_on_every_read() {
 		let url =
 			|| CFURL::from_string(None, &CFString::from_str("https://example.com/a"), None).unwrap();
@@ -5198,6 +5433,32 @@ mod tests {
 		assert!(!secure_subrole(Err(AXError::NoValue)));
 		assert!(!secure_subrole(Err(AXError::AttributeUnsupported)));
 		assert!(secure_subrole(Err(AXError::CannotComplete)));
+	}
+
+	#[test]
+	fn a_secure_text_field_s_own_mask_confirms_the_write() {
+		use super::Subrole;
+
+		// AppKit's secure text fields read back one U+F79A per UTF-16 unit.
+		let appkit = |count: usize| "\u{F79A}".repeat(count);
+		let secure = Ok(Subrole::Named("AXSecureTextField".to_owned()));
+		assert!(shows_secure_mask(&secure, Some(""), Some(&appkit(8)), "fakepw12"));
+		assert!(shows_secure_mask(&secure, Some(""), Some(&appkit(11)), "pässwörd-🔑"));
+		assert!(!shows_secure_mask(&secure, Some(""), Some(&appkit(7)), "fakepw12"));
+		assert!(!shows_secure_mask(&secure, Some(""), Some("otherpw1"), "fakepw12"));
+		// A mask that was or may have been there already does not show the write
+		// landed.
+		for before in [Some(appkit(8)), value_before_write(Err(AXError::CannotComplete))] {
+			assert!(!shows_secure_mask(&secure, before.as_deref(), Some(&appkit(8)), "fakepw12"));
+		}
+		// An empty field may answer that it has no value.
+		let empty = value_before_write(Err(AXError::NoValue));
+		assert!(shows_secure_mask(&secure, empty.as_deref(), Some(&appkit(8)), "fakepw12"));
+		// An unreadable subrole still hides the read-back but confirms nothing,
+		// and a plain field has to read back the text itself.
+		for subrole in [Err(AXError::CannotComplete), Ok(Subrole::Malformed), Ok(Subrole::Absent)] {
+			assert!(!shows_secure_mask(&subrole, Some(""), Some("000"), "123"));
+		}
 	}
 
 	#[test]
@@ -5587,6 +5848,40 @@ mod tests {
 			run(&lower, AXError::Success, true),
 			(Err(ErrorCode::Cancelled), sent(&["axscrolltovisible"]))
 		);
+	}
+
+	#[test]
+	fn a_run_cancelled_before_the_send_sends_no_action() {
+		use super::{SCROLL_TO_VISIBLE, choose_action, press_into_view};
+		use crate::desktop::control;
+
+		// Cancelled while the reads that chose the action blocked on a slow app.
+		let source = control::CancellationSource::default();
+		let token = source.token();
+		source.cancel();
+		control::with_token_for_test(&token, || {
+			let mut sent = Vec::new();
+			let pressed = press_into_view("AXPress", Some(SCROLL_TO_VISIBLE), |action| {
+				sent.push(action.to_owned());
+				AXError::Success
+			});
+			assert_eq!(pressed.unwrap_err().code, ErrorCode::Cancelled);
+			let mut raise = || {
+				choose_action(
+					&["AXRaise".to_owned()],
+					"AXRaise",
+					|| None,
+					|native| {
+						sent.push(native.clone());
+						Ok(())
+					},
+				)
+			};
+			assert_eq!(raise().unwrap_err().code, ErrorCode::Cancelled);
+			// Takeover puts back the window it covered from inside cleanup.
+			assert!(control::cleanup(raise).is_ok());
+			assert_eq!(sent, ["AXRaise"]);
+		});
 	}
 
 	#[test]

@@ -4,6 +4,7 @@
  * or nothing while it has nothing to show.
  */
 import { pathToFileURL } from "node:url";
+import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { nativeRendering } from "@oh-my-pi/pi-tui";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -12,6 +13,7 @@ import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { StatusLineSegmentId } from "../../config/status-line-schema";
 import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets";
+import { promptCacheLook } from "../../modes/view-model/status-line/prompt-cache";
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
@@ -130,8 +132,8 @@ function thinkingPieces(facts: StatusFacts, s: string): [] | [IconPiece, ...Text
 }
 
 /**
- * `id` and `full` show the selector instead of the display name; `showProvider` prefixes the provider;
- * `maxLength` cuts the end with `…`.
+ * `id` and `full` keep the model and provider IDs; name mode uses friendly names.
+ * `showProvider` adds the prefix, and `maxLength` cuts the end with `…`.
  */
 function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model"] = {}): string {
 	const model = facts.model;
@@ -141,7 +143,11 @@ function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model
 	let label = name;
 	if (options.display === "id") label = id;
 	else if (options.display === "full") label = name !== id ? `${id} (${name})` : id;
-	if (options.showProvider && model?.provider) label = `${model.provider}/${label}`;
+	if (options.showProvider && model?.provider) {
+		const provider =
+			options.display === "id" || options.display === "full" ? model.provider : providerDisplayName(model.provider);
+		label = `${provider}/${label}`;
+	}
 	// Ids and providers can come from custom configs; keep the bar on one row.
 	label = sanitizeStatusText(label);
 	return options.maxLength !== undefined ? truncateToWidth(label, options.maxLength) : label;
@@ -596,7 +602,11 @@ function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
 	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
 	const limited = quota?.limitedAccounts;
-	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
+	const paid = quota?.paidCredits;
+	if (
+		!quota ||
+		(!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets && !paid)
+	) {
 		return null;
 	}
 	const groups: TspSpan[][] = [];
@@ -628,6 +638,7 @@ function usageSeg(input: SegInput): SegView | null {
 		if (limited.resetMinutes !== undefined) spans.push(span(` (${resetSpan(limited.resetMinutes, "m")})`, "muted"));
 		groups.push(spans);
 	}
+	if (paid) groups.push([span(sanitizeStatusText(paid.balance), "warning")]);
 	if (resets) {
 		let text = `✦ ${resets.bankedCount}`;
 		if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;
@@ -854,18 +865,17 @@ export function segmentView(
 		case "cache": {
 			const cache = facts.promptCache;
 			if (!cache) return null;
-			const warm = cache.state === "warm";
+			const look = promptCacheLook(cache);
+			const warning = look === "uncached" ? "warning" : undefined;
+			const icon = look === "uncached" ? "cacheCold" : "cacheWarm";
+			// An unverified entry draws the cached glyph with a question mark: nothing confirms a read.
+			const unverified = look === "unverified";
 			return view(
 				input,
-				[
-					span(
-						warm ? glyph(input, "icon.cacheWarm") : glyph(input, "icon.cacheCold"),
-						warm ? undefined : "warning",
-					),
-				],
-				[{ icon: warm ? "cacheWarm" : "cacheCold", s: warm ? "dim" : "warning", space: "none" }],
+				[span(`${glyph(input, `icon.${icon}`)}${unverified ? "?" : ""}`, warning)],
+				[{ icon, s: warning ?? "dim", space: "none" }, ...(unverified ? [{ t: "?", s: "dim" }] : [])],
 				undefined,
-				warm ? undefined : "warning",
+				warning,
 			);
 		}
 		case "session_name": {

@@ -5,9 +5,10 @@
  * request was abnormal.
  *
  * - Live ({@link RequestLine}), at the tail of the pending reply: a spinner
- *   and the request's phase, from {@link LINE_DELAY_MS} after the request went
- *   out while the reply shows nothing, or whenever no data arrived for
- *   the same delay. The phase is waiting for a response, a provider
+ *   and the request's phase, from a delay (`display.requestStatusDelaySeconds`,
+ *   {@link DEFAULT_DELAY_MS} unset) after the request went out while the
+ *   reply shows nothing, or once no data arrived for that delay (and at
+ *   least {@link SILENT_MS}). The phase is waiting for a response, a provider
  *   retry counting down, waiting for the first event, receiving events, or no
  *   data (with the last keepalive ping). Expanded (natively a click; the
  *   transcript-wide expand everywhere) it adds the endpoint, request id,
@@ -33,8 +34,10 @@ import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { type RequestTrace, SILENCE_RECORD_MS } from "../../../session/request-trace";
 import { MessageDivider } from "./markers";
 
-/** Wait before showing the connection line, measured from request start or the last data frame. */
-const LINE_DELAY_MS = 20_000;
+/** Wait (ms) before showing the connection line, from request start or the last data frame, when the host sets none. */
+const DEFAULT_DELAY_MS = 60_000;
+/** Silence (ms) from which a request reads as silent rather than receiving. */
+const SILENT_MS = 20_000;
 /** Silence (ms) from which the line warns. */
 const SILENCE_WARN_MS = 30_000;
 /** First-token wait (ms) a settled reply's note reports. */
@@ -78,7 +81,7 @@ function requestPhase(trace: RequestTrace, now: number): RequestPhase {
 			: { kind: "sent", sinceMs: now - trace.attemptStartedAt, attempt: trace.retries.length + 1 };
 	}
 	const silenceMs = now - lastFrame;
-	if (silenceMs < LINE_DELAY_MS) return { kind: "receiving" };
+	if (silenceMs < SILENT_MS) return { kind: "receiving" };
 	const ping = trace.lastPingAt;
 	return { kind: "silent", silenceMs, pingAgoMs: ping !== undefined && ping > lastFrame ? now - ping : undefined };
 }
@@ -230,6 +233,8 @@ export function RequestLine(props: {
 	readonly expanded: Accessor<boolean>;
 	/** A host handles the line's actions. */
 	readonly actions: Accessor<boolean>;
+	/** Wait (ms) before the line shows; undefined: {@link DEFAULT_DELAY_MS}. */
+	readonly delayMs: Accessor<number | undefined>;
 }): JSXNode {
 	const tick = signal(0);
 	effect(() => {
@@ -254,9 +259,11 @@ export function RequestLine(props: {
 		if (!trace || trace.endedAt !== undefined || props.finalized()) return undefined;
 		const now = Date.now();
 		const phase = requestPhase(trace, now);
-		const due = now - trace.startedAt >= LINE_DELAY_MS;
-		const quiet = !props.content() || phase.kind !== "receiving";
-		if (!(due && quiet)) return undefined;
+		const delay = props.delayMs() ?? DEFAULT_DELAY_MS;
+		if (now - trace.startedAt < delay) return undefined;
+		// A reply showing content keeps the line hidden until its request stalls: retrying, restarting, or silent for the delay.
+		const stalled = phase.kind === "silent" ? phase.silenceMs >= delay : phase.kind !== "receiving";
+		if (props.content() && !stalled) return undefined;
 		return {
 			head: headRow(trace, phase),
 			details: detailRows(trace, now),

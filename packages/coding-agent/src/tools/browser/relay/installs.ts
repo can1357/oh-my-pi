@@ -19,7 +19,8 @@ import {
 } from "./extension-files";
 import { discoverRelayEndpoints } from "./discovery";
 import { embeddedRelayExtensionBuild } from "./embedded-extension";
-import { refreshRelayNativeHost } from "./native-host-manifest";
+import { isSourceCheckout } from "../../../cli/managed-install";
+import { refreshRelayNativeHost, relayLauncherHeldByAnother } from "./native-host-manifest";
 import { isOlderOmpVersion, type PanelInstall, RELAY_RECHECK_PATH } from "./protocol";
 
 /** Managed extension directory and the last asset version omp wrote there. */
@@ -36,7 +37,10 @@ export interface RelayInstallRegistry {
 	lastSynced?: string;
 }
 
-/** Outcome for one directory during a sync, including directories left intact. */
+/**
+ * Outcome for one directory during a sync, including directories left intact. A browser's native host manifest that
+ * could not be updated is a `failed` entry of its own, with the manifest's path as `dir`.
+ */
 export type RelayInstallSyncResult = { dir: string } & (
 	| { status: "written" | "up to date"; ompVersion: string }
 	| { status: "missing" }
@@ -261,6 +265,11 @@ export async function syncRelayInstalls(options: RelayInstallSyncOptions = {}): 
 	const { registryFile, defaultDir } = resolveLocations(options);
 	const initial = await readRelayInstallRegistry(registryFile);
 	if (initial.installs.length === 0 && !(await Bun.file(path.join(defaultDir, "manifest.json")).exists())) return [];
+	// A source checkout is often temporary: merely starting omp from one must not point Chrome at it, or
+	// removing the checkout breaks the relay. `omp browser-relay install` or `sync` still hands it over.
+	if (mode === "startup" && isSourceCheckout() && (await relayLauncherHeldByAnother(path.dirname(registryFile)))) {
+		return [];
+	}
 	// Loaded at most once per sync, on the first folder written, and released when the sync returns.
 	let bundle: Promise<RelayExtensionBundle> | undefined;
 	const load = (): Promise<RelayExtensionBundle> => (bundle ??= loadRelayExtension());
@@ -277,13 +286,18 @@ export async function syncRelayInstalls(options: RelayInstallSyncOptions = {}): 
 		}
 		if (mode !== "relay") {
 			try {
-				await refreshRelayNativeHost(
+				const failures = await refreshRelayNativeHost(
 					registry.installs.map(row => extensionIdForPath(row.dir)),
 					{ dir: path.dirname(registryFile) },
 				);
+				// A browser location the user cannot write does not heal between startups: it is reported once per
+				// omp build, not retried on each start. `omp browser-relay sync` always retries it.
 				if (registry.lastSynced !== stamp && !results.some(result => result.status === "failed")) {
 					registry.lastSynced = stamp;
 					changed = true;
+				}
+				for (const { manifest, error } of failures) {
+					results.push({ dir: manifest, status: "failed", error: errorMessage(error) });
 				}
 			} catch (error) {
 				logger.warn("browser relay native host refresh failed", { error: String(error) });

@@ -25,7 +25,7 @@ import {
 	normalizeConnectedCdpUrl,
 	releaseBrowser,
 } from "./registry";
-import { browserConnection, chromiumNeedsDownload, ensureChromiumExecutable } from "./launch";
+import { browserConnection, chromiumAvailability, ensureChromiumExecutable } from "./launch";
 import { type EmulationViewport, viewportSchema } from "./viewport";
 import { sameAddress } from "./navigation";
 import { resolveInitScriptSources } from "./open-options";
@@ -346,6 +346,7 @@ export async function invokeBrowser(
 					parsed.threshold === undefined ? {} : { threshold: parsed.threshold },
 					timeoutMs,
 					context.signal,
+					context.print && (text => context.print?.(`${text}\n`)),
 				);
 				details.value = verdict.pass;
 				return toolResult(details).text(describeExpectVerdict(parsed.condition, verdict)).done();
@@ -592,7 +593,7 @@ async function installWebKitForOpen(
 		const kind = selectBrowserKind(params, session);
 		if (kind.kind !== "headless" || params.app === "chromium") return undefined;
 		if (!kind.headless && !VIEWER_PLATFORMS.includes(process.platform)) return undefined;
-		if (!(await chromiumNeedsDownload())) return undefined;
+		if ((await chromiumAvailability()) === "installed") return undefined;
 	}
 	try {
 		await untilAborted(signal, () => installWebKitEngine(engineDir));

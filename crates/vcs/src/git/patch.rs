@@ -11,6 +11,7 @@
 use std::{
 	collections::{BTreeMap, BTreeSet},
 	fs,
+	ops::Bound,
 	path::{Component, Path, PathBuf},
 };
 
@@ -119,6 +120,7 @@ impl GitRepo {
 			let lock = lock_index(&repo, options.index_path.as_deref())?;
 			let mut state = index_map_at(&repo, options.index_path.as_deref())?;
 			apply_patches_to_map(&repo, &mut state, &patches, options)?;
+			reject_file_directory_conflicts(&state, &patches, options.reverse)?;
 			return write_index_map_at(&repo, &state, options.index_path.as_deref(), lock);
 		}
 		let mut filter = apply_filter(&repo, &patches, options.reverse)?;
@@ -142,7 +144,14 @@ impl GitRepo {
 			let mut filter = apply_filter(&repo, &patches, options.reverse)?;
 			patch_worktree_map(self, &repo, &mut filter, &patches, options.reverse)?
 		};
-		match apply_patches_to_map(&repo, &mut state, &patches, options) {
+		let applied = apply_patches_to_map(&repo, &mut state, &patches, options).and_then(|()| {
+			if options.cached {
+				reject_file_directory_conflicts(&state, &patches, options.reverse)
+			} else {
+				Ok(())
+			}
+		});
+		match applied {
 			Ok(()) => Ok(true),
 			Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => Ok(false),
 			Err(err) => Err(err),
@@ -1257,6 +1266,44 @@ fn apply_patches_to_map(
 	Ok(())
 }
 
+/// Refuse an index in which a path the patches wrote is both a file and a
+/// directory, as `git apply --cached` does: a tree written from it would hold
+/// duplicate entries that `git fsck` and remotes reject (issue #23214). Runs
+/// once all patches are applied, so a deletion later in the patch set may
+/// clear the way for an earlier addition.
+fn reject_file_directory_conflicts(
+	state: &BTreeMap<String, FileEntry>,
+	patches: &[FilePatch],
+	reverse: bool,
+) -> Result<()> {
+	for patch in patches {
+		let Some(path) = patch_sides(patch, reverse).1 else {
+			continue;
+		};
+		if !state.contains_key(path) {
+			continue;
+		}
+		let conflict = path
+			.match_indices('/')
+			.map(|(at, _)| &path[..at])
+			.find(|dir| state.contains_key(*dir))
+			.or_else(|| {
+				let prefix = format!("{path}/");
+				state
+					.range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+					.next()
+					.is_some_and(|(child, _)| child.starts_with(&prefix))
+					.then_some(path)
+			});
+		if let Some(conflict) = conflict {
+			return Err(Error::PatchFailed {
+				message: format!("'{conflict}' appears as both a file and as a directory"),
+			});
+		}
+	}
+	Ok(())
+}
+
 fn gitlink_id(patch: &FilePatch, kind: u8) -> Result<gix::ObjectId> {
 	let id = patch
 		.hunks
@@ -2301,16 +2348,58 @@ fn write_worktree_entry(
 	entry: &FileEntry,
 ) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	let absolute = repo.root().join(path);
-	if let Some(parent) = absolute.parent() {
-		fs::create_dir_all(parent)?;
-	}
 	let bytes = blob_bytes(gix_repo, entry.id)?;
-	if entry.mode == Mode::SYMLINK {
-		let _ = fs::remove_file(&absolute);
+	write_worktree_blob(repo.root(), filter, path, entry.mode, bytes)
+}
+
+/// Write blob `bytes` of `mode` at repo-relative `path` under `root`. A symlink
+/// at the leaf or any parent is replaced rather than followed, so the write
+/// stays inside the worktree; symlink targets bypass the smudge filters.
+pub(super) fn write_worktree_blob(
+	root: &Path,
+	filter: &mut WorktreeFilter<'_>,
+	path: &str,
+	mode: Mode,
+	bytes: Vec<u8>,
+) -> Result<()> {
+	let mut absolute = root.to_path_buf();
+	let mut components = Path::new(path).components().peekable();
+	while let Some(component) = components.next() {
+		absolute.push(component);
+		let exists = match fs::symlink_metadata(&absolute) {
+			Ok(metadata) if metadata.file_type().is_symlink() => {
+				// Windows directory symlinks are removed as directories.
+				#[cfg(windows)]
+				let is_dir_link =
+					std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type());
+				#[cfg(not(windows))]
+				let is_dir_link = false;
+				if is_dir_link {
+					fs::remove_dir(&absolute)?;
+				} else {
+					fs::remove_file(&absolute)?;
+				}
+				false
+			},
+			Ok(_) => true,
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+			Err(err) => return Err(err.into()),
+		};
+		if !exists && components.peek().is_some() {
+			fs::create_dir(&absolute)?;
+		}
+	}
+	if mode == Mode::SYMLINK {
 		#[cfg(unix)]
 		{
 			use std::os::unix::{ffi::OsStrExt, fs::symlink};
+			// A regular file at the leaf (a file -> symlink typechange) would make
+			// symlink() fail.
+			match fs::remove_file(&absolute) {
+				Ok(()) => {},
+				Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
+				Err(err) => return Err(err.into()),
+			}
 			symlink(std::ffi::OsStr::from_bytes(&bytes), &absolute)?;
 		}
 		#[cfg(not(unix))]
@@ -2321,7 +2410,7 @@ fn write_worktree_entry(
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt;
-		let permissions = fs::Permissions::from_mode(if entry.mode == Mode::FILE_EXECUTABLE {
+		let permissions = fs::Permissions::from_mode(if mode == Mode::FILE_EXECUTABLE {
 			0o755
 		} else {
 			0o644
@@ -2336,7 +2425,9 @@ fn write_worktree_entry(
 /// removed, a checked-out submodule stays.
 fn remove_worktree_path(repo: &GitRepo, path: &str) -> Result<()> {
 	validate_repo_path(path).map_err(ApplyFailure::into_error)?;
-	let absolute = repo.root().join(path);
+	let Some(absolute) = worktree_leaf(repo.root(), path)? else {
+		return Ok(());
+	};
 	if fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
 		if fs::remove_dir(&absolute).is_err() {
 			return Ok(());
@@ -2359,6 +2450,26 @@ fn remove_worktree_path(repo: &GitRepo, path: &str) -> Result<()> {
 		}
 	}
 	Ok(())
+}
+
+/// `root.join(path)` when every parent of `path` is a real directory; `None`
+/// when one is missing or not a directory (e.g. a symlink), so nothing inside
+/// the worktree exists there to remove.
+pub(super) fn worktree_leaf(root: &Path, path: &str) -> Result<Option<PathBuf>> {
+	let absolute = root.join(path);
+	let mut parent = root.to_path_buf();
+	let mut components = Path::new(path).components();
+	components.next_back();
+	for component in components {
+		parent.push(component);
+		match fs::symlink_metadata(&parent) {
+			Ok(metadata) if metadata.is_dir() => {},
+			Ok(_) => return Ok(None),
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+			Err(err) => return Err(err.into()),
+		}
+	}
+	Ok(Some(absolute))
 }
 
 fn validate_repo_path(path: &str) -> std::result::Result<(), ApplyFailure> {
@@ -3104,6 +3215,48 @@ mod tests {
 			.expect("write ours mixed tree");
 		let oracle_tree = git_with_index(temp.path(), &oracle_index, &["write-tree"]);
 		assert_eq!(ours_tree, oracle_tree.trim());
+	}
+
+	#[test]
+	fn patch_cached_refuses_a_path_that_is_both_file_and_directory() {
+		let temp = init(&[("a/X/f", b"hi\n")]);
+		let repository = repo(temp.path());
+		let cached = ApplyOptions { cached: true, ..Default::default() };
+		let link = "diff --git a/a/X b/a/X\nnew file mode 120000\n--- /dev/null\n+++ b/a/X\n@@ -0,0 \
+		            +1 @@\n+target\n\\ No newline at end of file\n";
+		let delete = "diff --git a/a/X/f b/a/X/f\ndeleted file mode 100644\n--- a/a/X/f\n+++ \
+		              /dev/null\n@@ -1 +0,0 @@\n-hi\n";
+
+		// The link alone would leave `a/X` beside `a/X/f`: git refuses that
+		// index.
+		assert!(
+			!repository
+				.can_apply_patch(link, &cached)
+				.expect("check link")
+		);
+		let err = repository
+			.apply_patch(link, &cached)
+			.expect_err("link over a tracked directory");
+		assert!(
+			err.to_string()
+				.contains("'a/X' appears as both a file and as a directory"),
+			"{err}"
+		);
+		assert_eq!(git(temp.path(), &["ls-files", "-s"]).lines().count(), 1);
+
+		// With the directory's file deleted later in the same patch set, it
+		// applies.
+		let both = format!("{link}{delete}");
+		repository
+			.apply_patch(&both, &cached)
+			.expect("link replacing the directory");
+		let staged = git(temp.path(), &["ls-files", "-s"]);
+		assert!(
+			staged.starts_with("120000 ")
+				&& staged.ends_with("\ta/X\n")
+				&& staged.lines().count() == 1,
+			"{staged}"
+		);
 	}
 
 	#[test]

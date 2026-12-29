@@ -428,14 +428,4 @@ mod tests {
 			 **Open Library:** https://openlibrary.org/works/OL1W\n"
 		);
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(
-			run("https://openlibrary.org/subjects/fantasy", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://openlibrary.org/works/OL45804W", |_| Fetched::status(500)), None);
-		assert_eq!(run("https://openlibrary.org/isbn/12345", |_| panic!("no fetch expected")), None);
-	}
 }

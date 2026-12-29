@@ -135,6 +135,17 @@ _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"}
 _decode_slow_mode_scope = cast("Decoder[SlowModeScope]", literal(_SLOW_MODE_SCOPE_VALUES))
 
 
+AdvisorStatus: TypeAlias = Literal["running", "paused", "quota_exhausted", "error", "no_model"]
+"""`paused`: turned off in the advisor roster (`enabled: false`). The process-wide `/pause` gate is not an advisor status."""
+_ADVISOR_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "paused", "quota_exhausted", "error", "no_model"})
+_decode_advisor_status = cast("Decoder[AdvisorStatus]", literal(_ADVISOR_STATUS_VALUES))
+
+
+ContextCategory: TypeAlias = Literal["system-prompt", "instruction-files", "skills", "built-in-tools", "custom-tools", "user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"]
+_CONTEXT_CATEGORY_VALUES: Final[frozenset[str]] = frozenset({"system-prompt", "instruction-files", "skills", "built-in-tools", "custom-tools", "user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"})
+_decode_context_category = cast("Decoder[ContextCategory]", literal(_CONTEXT_CATEGORY_VALUES))
+
+
 BtwStatus: TypeAlias = Literal["running", "complete", "cancelled", "error", "interrupted"]
 """Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran."""
 _BTW_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "complete", "cancelled", "error", "interrupted"})
@@ -295,6 +306,8 @@ class Usage(TypedDict):
     aiu: NotRequired[JsonObject]
     aiuMissing: NotRequired[bool]
     """The model reports AI credits and this call's billing frame never arrived."""
+    cacheReadMissing: NotRequired[bool]
+    """The provider omitted the cache-read count. Zero is not an observed miss."""
     tokensMissing: NotRequired[bool]
     """The provider reported no token counts: they and `cost` are unknown, not zero."""
 
@@ -599,6 +612,15 @@ class ContextUsage:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class CompactionBoundaries:
+    """Automatic compaction positions, in percent (0-100) of the context window."""
+    threshold_percent: float
+    """Where automatic compaction runs."""
+    speculation_percent: float | None
+    """Where omp starts preparing the summary in the background; null when it prepares none."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class QueuedMessagesState:
     """Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it."""
     steering: tuple[str, ...]
@@ -645,6 +667,37 @@ class GoalResult:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class LoopIterationsLimit:
+    """A loop bounded by a count of automatic iterations."""
+    kind: Literal["iterations"] = "iterations"
+    initial: int
+    remaining: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LoopDurationLimit:
+    """A loop bounded by time; `deadlineMs` is epoch milliseconds."""
+    kind: Literal["duration"] = "duration"
+    duration_ms: int
+    deadline_ms: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LoopCondition:
+    """`--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds."""
+    command: str
+    until: bool
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LoopState:
+    """Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt."""
+    state: Literal["waiting", "running", "paused"]
+    limit: LoopLimit | None = None
+    condition: LoopCondition | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class UsageLimitLowPriority:
     """Requests are served on the provider's low-priority (slow) lane."""
     stage: Literal["low_priority"] = "low_priority"
@@ -662,6 +715,29 @@ class UsageLimitWrapUp:
     """Whether paid extra usage serves requests once the allowance is spent."""
     resets_at_sec: float | None = None
     """Epoch seconds when the limit that was hit resets, if reported."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorModel:
+    """The model an advisor runs on, by provider and id only; transport fields such as headers are never sent."""
+    provider: str
+    id: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorInfo:
+    """One configured advisor: its name, runtime status, and resolved model."""
+    name: str
+    status: AdvisorStatus
+    model: AdvisorModel | None = None
+    """The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ModelPresetsState:
+    """Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own."""
+    names: tuple[str, ...]
+    active: str | None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -685,6 +761,16 @@ class SessionState:
     auto_compaction_enabled: bool = False
     fast_mode_enabled: bool = False
     fast_mode_active: bool = False
+    plan_mode_enabled: bool = False
+    """Plan mode is on; `/plan on` and `/plan off` switch it."""
+    fast_mode_supported: bool | None = None
+    """Turning Fast on for the active model changes its requests, otherwise `set_fast_mode` refuses to enable it. An Anthropic-compatible host supports it when its resolved compat marks it first-party (`firstPartyProvider`); a model whose compat forces Fast (`fastMode`) sends it on every request, so it reports no support. Turning Fast off does not depend on it: `fastModeEnabled` can stay true on a model without support. Absent from hosts that predate it, where support is unknown."""
+    extended_context_enabled: bool = False
+    """Larger context windows are on (`/extended-context`)."""
+    computer_active: bool = False
+    """Computer use is loaded in this session (`/computer`)."""
+    dictation_available: bool = False
+    """`dictation_start` can start: speech-to-text is on (`stt.enabled`) and, in offline mode, a `modelRoles.dictation` model matches the session provider."""
     slow_mode_supported: bool = False
     """`/slow` applies to the active model."""
     slow_mode_enabled: bool = False
@@ -693,6 +779,10 @@ class SessionState:
     """Where the active model's `/slow` lives; absent when unsupported."""
     usage_limit: UsageLimitState | None = None
     """Usage-limit stage of the active model's account; absent outside wrap-up and low priority."""
+    advisor_enabled: bool = False
+    """The advisor setting is on for this session, even when no advisor model resolved."""
+    advisors: tuple[AdvisorInfo, ...] = ()
+    """Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false."""
     tokens_per_second: float | None = None
     message_count: int = 0
     queued_message_count: int = 0
@@ -706,8 +796,14 @@ class SessionState:
     """System prompt sections, for session dumps."""
     dump_tools: tuple[ToolDescriptor, ...] = ()
     context_usage: ContextUsage | None = None
+    model_presets: ModelPresetsState = field(default_factory=lambda: parse_model_presets_state({"names": [], "active": None}, "modelPresets"))
+    """Saved model presets and the active one; `active` is `null` when none."""
+    compaction_boundaries: CompactionBoundaries | None = None
+    """Where automatic compaction runs; null when no automatic compaction would run or the window is unknown."""
     goal: GoalModeState | None = None
     """Current goal mode; null when the session has no goal."""
+    loop: LoopState | None = None
+    """Loop mode; null when off. `/loop` switches it."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -966,6 +1062,28 @@ class SessionStats:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ContextCategoryUsage:
+    id: ContextCategory
+    label: str
+    tokens: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextCategoryBreakdown:
+    """Context usage by the categories of the `/context` panel."""
+    context_window: int
+    used_tokens: int
+    auto_compact_buffer_tokens: int
+    """Tokens kept free above the configured compaction threshold."""
+    free_tokens: int
+    """What is left of the window after the used tokens and the buffer."""
+    categories: tuple[ContextCategoryUsage, ...]
+    """Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`."""
+    threshold_tokens: int | None = None
+    """The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class MessagesPage:
     messages: tuple[AgentMessage, ...]
     total_messages: int
@@ -1023,6 +1141,8 @@ class SubagentSnapshot:
     session_file: str | None = None
     progress: JsonObject | None = None
     """Raw `AgentProgress` record."""
+    compaction_boundaries: CompactionBoundaries | None = None
+    """Latest positions from the subagent's progress frames; absent until its session reports."""
     parent_tool_call_id: str | None = None
 
 
@@ -1366,6 +1486,13 @@ class TodoAutoClearEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class TodoUpdatedEvent:
+    """The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."""
+    type: Literal["todo_updated"] = "todo_updated"
+    phases: tuple[TodoPhase, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class IrcMessageEvent:
     type: Literal["irc_message"] = "irc_message"
     message: CustomMessage
@@ -1490,6 +1617,8 @@ class SubagentProgressPayload:
     """Raw `AgentProgress` record."""
     parent_tool_call_id: str | None = None
     assignment: str | None = None
+    compaction_boundaries: CompactionBoundaries | None = None
+    """Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports."""
     session_file: str | None = None
     detached: bool | None = None
 
@@ -1569,6 +1698,14 @@ class DictationTranscriptEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class DictationLevelsEvent:
+    """Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends."""
+    type: Literal["dictation_levels"] = "dictation_levels"
+    capture_id: str
+    level: float
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class DictationEndEvent:
     """Exactly one terminal frame per capture; text is the accumulated result."""
     type: Literal["dictation_end"] = "dictation_end"
@@ -1599,6 +1736,13 @@ class CommandOutputEvent:
     """Output of a builtin slash command."""
     type: Literal["command_output"] = "command_output"
     text: str
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class LoopUpdatedEvent:
+    """Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`)."""
+    type: Literal["loop_updated"] = "loop_updated"
+    loop: LoopState | None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1662,6 +1806,12 @@ class SelectUiRequest:
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
     approval: bool | None = None
     """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
+    tool_call_id: str | None = None
+    """On a tool approval: the id of the tool call it gates."""
+    parent_tool_call_id: str | None = None
+    """On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."""
+    plan_file_path: str | None = None
+    """Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."""
     timeout: int | None = None
 
 
@@ -1799,6 +1949,12 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
     approval: bool | None = None
     """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
+    tool_call_id: str | None = None
+    """On a tool approval: the id of the tool call it gates."""
+    parent_tool_call_id: str | None = None
+    """On a tool approval of a call dispatched from an eval cell or `bash` tool command: the id of that enclosing call."""
+    plan_file_path: str | None = None
+    """Absolute path of the plan a plan approval asks about; hosts can open it for review. Omitted otherwise."""
     timeout: int | None = None
     message: str | None = None
     placeholder: str | None = None
@@ -1865,8 +2021,8 @@ class ClearContextResult:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class LiveConnectResult:
-    voice: str
     sdp_answer: str
+    voice: str | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1895,15 +2051,19 @@ AssistantMessageEvent: TypeAlias = AssistantStartEvent | AssistantTextStartEvent
 """Streaming update for one assistant message, discriminated by `type`."""
 
 
+LoopLimit: TypeAlias = LoopIterationsLimit | LoopDurationLimit
+"""A loop's budget, discriminated by `kind`: iterations left, or a deadline."""
+
+
 UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | TodoUpdatedEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
-RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
+RpcNotification: TypeAlias = ReadyEvent | PromptResultEvent | SessionSettledEvent | ExtensionError | ExtensionUiRequest | AvailableCommandsUpdateEvent | SubagentLifecycleEvent | SubagentProgressEvent | SubagentEvent | LivePhaseEvent | LiveLevelsEvent | LiveTranscriptEvent | LiveEndEvent | DictationStateEvent | DictationTranscriptEvent | DictationLevelsEvent | DictationEndEvent | BtwDeltaEvent | BtwRecordEvent | CommandOutputEvent | SessionInfoUpdateEvent | ConfigUpdateEvent | LoopUpdatedEvent | RpcFrameErrorEvent | RpcAgentEvent | UnknownNotification
 """Unsolicited outbound frame (everything except responses and host tool/URI requests), discriminated by `type`."""
 
 
@@ -2151,6 +2311,14 @@ def parse_context_usage(value: object, path: str = "ContextUsage") -> ContextUsa
     )
 
 
+def parse_compaction_boundaries(value: object, path: str = "CompactionBoundaries") -> CompactionBoundaries:
+    payload = expect_object(value, path)
+    return CompactionBoundaries(
+        threshold_percent=required(payload, "thresholdPercent", decode_float, path),
+        speculation_percent=required(payload, "speculationPercent", nullable(decode_float), path),
+    )
+
+
 def parse_queued_messages_state(value: object, path: str = "QueuedMessagesState") -> QueuedMessagesState:
     payload = expect_object(value, path)
     return QueuedMessagesState(
@@ -2202,6 +2370,41 @@ def parse_goal_result(value: object, path: str = "GoalResult") -> GoalResult:
     )
 
 
+def parse_loop_iterations_limit(value: object, path: str = "LoopIterationsLimit") -> LoopIterationsLimit:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["iterations"]]', literal(frozenset({"iterations"}))), path)
+    return LoopIterationsLimit(
+        initial=required(payload, "initial", decode_int, path),
+        remaining=required(payload, "remaining", decode_int, path),
+    )
+
+
+def parse_loop_duration_limit(value: object, path: str = "LoopDurationLimit") -> LoopDurationLimit:
+    payload = expect_object(value, path)
+    required(payload, "kind", cast('Decoder[Literal["duration"]]', literal(frozenset({"duration"}))), path)
+    return LoopDurationLimit(
+        duration_ms=required(payload, "durationMs", decode_int, path),
+        deadline_ms=required(payload, "deadlineMs", decode_int, path),
+    )
+
+
+def parse_loop_condition(value: object, path: str = "LoopCondition") -> LoopCondition:
+    payload = expect_object(value, path)
+    return LoopCondition(
+        command=required(payload, "command", decode_str, path),
+        until=required(payload, "until", decode_bool, path),
+    )
+
+
+def parse_loop_state(value: object, path: str = "LoopState") -> LoopState:
+    payload = expect_object(value, path)
+    return LoopState(
+        state=required(payload, "state", cast('Decoder[Literal["waiting", "running", "paused"]]', literal(frozenset({"waiting", "running", "paused"}))), path),
+        limit=optional(payload, "limit", parse_loop_limit, path),
+        condition=optional(payload, "condition", parse_loop_condition, path),
+    )
+
+
 def parse_usage_limit_low_priority(value: object, path: str = "UsageLimitLowPriority") -> UsageLimitLowPriority:
     payload = expect_object(value, path)
     required(payload, "stage", cast('Decoder[Literal["low_priority"]]', literal(frozenset({"low_priority"}))), path)
@@ -2217,6 +2420,31 @@ def parse_usage_limit_wrap_up(value: object, path: str = "UsageLimitWrapUp") -> 
     return UsageLimitWrapUp(
         extra_usage=required(payload, "extraUsage", decode_bool, path),
         resets_at_sec=optional(payload, "resetsAtSec", decode_float, path),
+    )
+
+
+def parse_advisor_model(value: object, path: str = "AdvisorModel") -> AdvisorModel:
+    payload = expect_object(value, path)
+    return AdvisorModel(
+        provider=required(payload, "provider", decode_str, path),
+        id=required(payload, "id", decode_str, path),
+    )
+
+
+def parse_advisor_info(value: object, path: str = "AdvisorInfo") -> AdvisorInfo:
+    payload = expect_object(value, path)
+    return AdvisorInfo(
+        name=required(payload, "name", decode_str, path),
+        status=required(payload, "status", _decode_advisor_status, path),
+        model=optional(payload, "model", parse_advisor_model, path),
+    )
+
+
+def parse_model_presets_state(value: object, path: str = "ModelPresetsState") -> ModelPresetsState:
+    payload = expect_object(value, path)
+    return ModelPresetsState(
+        names=required(payload, "names", array(decode_str), path),
+        active=required(payload, "active", nullable(decode_str), path),
     )
 
 
@@ -2239,10 +2467,17 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         auto_compaction_enabled=defaulted(payload, "autoCompactionEnabled", decode_bool, path, False),
         fast_mode_enabled=defaulted(payload, "fastModeEnabled", decode_bool, path, False),
         fast_mode_active=defaulted(payload, "fastModeActive", decode_bool, path, False),
+        plan_mode_enabled=defaulted(payload, "planModeEnabled", decode_bool, path, False),
+        fast_mode_supported=optional(payload, "fastModeSupported", decode_bool, path),
+        extended_context_enabled=defaulted(payload, "extendedContextEnabled", decode_bool, path, False),
+        computer_active=defaulted(payload, "computerActive", decode_bool, path, False),
+        dictation_available=defaulted(payload, "dictationAvailable", decode_bool, path, False),
         slow_mode_supported=defaulted(payload, "slowModeSupported", decode_bool, path, False),
         slow_mode_enabled=defaulted(payload, "slowModeEnabled", decode_bool, path, False),
         slow_mode_scope=optional(payload, "slowModeScope", _decode_slow_mode_scope, path),
         usage_limit=optional(payload, "usageLimit", parse_usage_limit_state, path),
+        advisor_enabled=defaulted(payload, "advisorEnabled", decode_bool, path, False),
+        advisors=defaulted(payload, "advisors", array(parse_advisor_info), path, ()),
         tokens_per_second=defaulted(payload, "tokensPerSecond", nullable(decode_float), path, None),
         message_count=defaulted(payload, "messageCount", decode_int, path, 0),
         queued_message_count=defaulted(payload, "queuedMessageCount", decode_int, path, 0),
@@ -2253,7 +2488,10 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         system_prompt=defaulted(payload, "systemPrompt", scalar_or_array(decode_str), path, ()),
         dump_tools=defaulted(payload, "dumpTools", array(parse_tool_descriptor), path, ()),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
+        model_presets=defaulted(payload, "modelPresets", parse_model_presets_state, path, parse_model_presets_state({"names": [], "active": None}, path)),
+        compaction_boundaries=defaulted(payload, "compactionBoundaries", nullable(parse_compaction_boundaries), path, None),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
+        loop=defaulted(payload, "loop", nullable(parse_loop_state), path, None),
     )
 
 
@@ -2519,6 +2757,27 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
     )
 
 
+def parse_context_category_usage(value: object, path: str = "ContextCategoryUsage") -> ContextCategoryUsage:
+    payload = expect_object(value, path)
+    return ContextCategoryUsage(
+        id=required(payload, "id", _decode_context_category, path),
+        label=required(payload, "label", decode_str, path),
+        tokens=required(payload, "tokens", decode_int, path),
+    )
+
+
+def parse_context_category_breakdown(value: object, path: str = "ContextCategoryBreakdown") -> ContextCategoryBreakdown:
+    payload = expect_object(value, path)
+    return ContextCategoryBreakdown(
+        context_window=required(payload, "contextWindow", decode_int, path),
+        used_tokens=required(payload, "usedTokens", decode_int, path),
+        auto_compact_buffer_tokens=required(payload, "autoCompactBufferTokens", decode_int, path),
+        free_tokens=required(payload, "freeTokens", decode_int, path),
+        categories=required(payload, "categories", array(parse_context_category_usage), path),
+        threshold_tokens=optional(payload, "thresholdTokens", decode_int, path),
+    )
+
+
 def parse_messages_page(value: object, path: str = "MessagesPage") -> MessagesPage:
     payload = expect_object(value, path)
     return MessagesPage(
@@ -2586,6 +2845,7 @@ def parse_subagent_snapshot(value: object, path: str = "SubagentSnapshot") -> Su
         assignment=optional(payload, "assignment", decode_str, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         progress=optional(payload, "progress", decode_json_object, path),
+        compaction_boundaries=optional(payload, "compactionBoundaries", nullable(parse_compaction_boundaries), path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
     )
 
@@ -2970,6 +3230,14 @@ def parse_todo_auto_clear_event(value: object, path: str = "TodoAutoClearEvent")
     )
 
 
+def parse_todo_updated_event(value: object, path: str = "TodoUpdatedEvent") -> TodoUpdatedEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["todo_updated"]]', literal(frozenset({"todo_updated"}))), path)
+    return TodoUpdatedEvent(
+        phases=required(payload, "phases", array(parse_todo_phase), path),
+    )
+
+
 def parse_irc_message_event(value: object, path: str = "IrcMessageEvent") -> IrcMessageEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["irc_message"]]', literal(frozenset({"irc_message"}))), path)
@@ -3103,6 +3371,7 @@ def parse_subagent_progress_payload(value: object, path: str = "SubagentProgress
         progress=required(payload, "progress", decode_json_object, path),
         parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
         assignment=optional(payload, "assignment", decode_str, path),
+        compaction_boundaries=optional(payload, "compactionBoundaries", nullable(parse_compaction_boundaries), path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         detached=optional(payload, "detached", decode_bool, path),
     )
@@ -3194,6 +3463,15 @@ def parse_dictation_transcript_event(value: object, path: str = "DictationTransc
     )
 
 
+def parse_dictation_levels_event(value: object, path: str = "DictationLevelsEvent") -> DictationLevelsEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["dictation_levels"]]', literal(frozenset({"dictation_levels"}))), path)
+    return DictationLevelsEvent(
+        capture_id=required(payload, "captureId", decode_str, path),
+        level=required(payload, "level", decode_float, path),
+    )
+
+
 def parse_dictation_end_event(value: object, path: str = "DictationEndEvent") -> DictationEndEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["dictation_end"]]', literal(frozenset({"dictation_end"}))), path)
@@ -3227,6 +3505,14 @@ def parse_command_output_event(value: object, path: str = "CommandOutputEvent") 
     required(payload, "type", cast('Decoder[Literal["command_output"]]', literal(frozenset({"command_output"}))), path)
     return CommandOutputEvent(
         text=required(payload, "text", decode_str, path),
+    )
+
+
+def parse_loop_updated_event(value: object, path: str = "LoopUpdatedEvent") -> LoopUpdatedEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["loop_updated"]]', literal(frozenset({"loop_updated"}))), path)
+    return LoopUpdatedEvent(
+        loop=required(payload, "loop", nullable(parse_loop_state), path),
     )
 
 
@@ -3292,6 +3578,9 @@ def parse_select_ui_request(value: object, path: str = "SelectUiRequest") -> Sel
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
         approval=optional(payload, "approval", decode_bool, path),
+        tool_call_id=optional(payload, "toolCallId", decode_str, path),
+        parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
+        plan_file_path=optional(payload, "planFilePath", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
     )
 
@@ -3445,6 +3734,9 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
         approval=optional(payload, "approval", decode_bool, path),
+        tool_call_id=optional(payload, "toolCallId", decode_str, path),
+        parent_tool_call_id=optional(payload, "parentToolCallId", decode_str, path),
+        plan_file_path=optional(payload, "planFilePath", decode_str, path),
         timeout=optional(payload, "timeout", decode_int, path),
         message=optional(payload, "message", decode_str, path),
         placeholder=optional(payload, "placeholder", decode_str, path),
@@ -3523,8 +3815,8 @@ def parse_clear_context_result(value: object, path: str = "ClearContextResult") 
 def parse_live_connect_result(value: object, path: str = "LiveConnectResult") -> LiveConnectResult:
     payload = expect_object(value, path)
     return LiveConnectResult(
-        voice=required(payload, "voice", decode_str, path),
         sdp_answer=required(payload, "sdpAnswer", decode_str, path),
+        voice=optional(payload, "voice", decode_str, path),
     )
 
 
@@ -3544,6 +3836,10 @@ def parse_logout_result(value: object, path: str = "LogoutResult") -> LogoutResu
     )
 
 
+def parse_loop_limit(value: object, path: str = "LoopLimit") -> LoopLimit:
+    return dispatch("kind", _LOOP_LIMIT_CASES)(value, path)
+
+
 def parse_usage_limit_state(value: object, path: str = "UsageLimitState") -> UsageLimitState:
     return dispatch("stage", _USAGE_LIMIT_STATE_CASES)(value, path)
 
@@ -3559,6 +3855,12 @@ def parse_notification(value: object, path: str = "notification") -> RpcNotifica
     if not isinstance(tag, str) or tag not in _RPC_NOTIFICATION_CASES:
         return UnknownNotification(decode_json_object(payload, path))
     return _RPC_NOTIFICATION_CASES[tag](payload, tag)
+
+
+_LOOP_LIMIT_CASES: Final[dict[str, Decoder[LoopLimit]]] = {
+        "iterations": parse_loop_iterations_limit,
+        "duration": parse_loop_duration_limit,
+}
 
 
 _USAGE_LIMIT_STATE_CASES: Final[dict[str, Decoder[UsageLimitState]]] = {
@@ -3598,6 +3900,7 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "ttsr_triggered": parse_ttsr_triggered_event,
         "todo_reminder": parse_todo_reminder_event,
         "todo_auto_clear": parse_todo_auto_clear_event,
+        "todo_updated": parse_todo_updated_event,
         "irc_message": parse_irc_message_event,
         "notice": parse_notice_event,
         "thinking_level_changed": parse_thinking_level_changed_event,
@@ -3622,12 +3925,14 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "live_end": parse_live_end_event,
         "dictation_state": parse_dictation_state_event,
         "dictation_transcript": parse_dictation_transcript_event,
+        "dictation_levels": parse_dictation_levels_event,
         "dictation_end": parse_dictation_end_event,
         "btw_delta": parse_btw_delta_event,
         "btw_record": parse_btw_record_event,
         "command_output": parse_command_output_event,
         "session_info_update": parse_session_info_update_event,
         "config_update": parse_config_update_event,
+        "loop_updated": parse_loop_updated_event,
         "rpc_frame_error": parse_rpc_frame_error_event,
         "agent_start": parse_rpc_agent_event,
         "agent_end": parse_rpc_agent_event,
@@ -3659,6 +3964,7 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "ttsr_triggered": parse_rpc_agent_event,
         "todo_reminder": parse_rpc_agent_event,
         "todo_auto_clear": parse_rpc_agent_event,
+        "todo_updated": parse_rpc_agent_event,
         "irc_message": parse_rpc_agent_event,
         "notice": parse_rpc_agent_event,
         "thinking_level_changed": parse_rpc_agent_event,
@@ -3846,7 +4152,7 @@ class WireClient:
         self._command("steer_subagent", params)
 
     def live_start(self, *, voice: str | None = None, instructions: str | None = None) -> str:
-        """Start a live voice session bound to this session; returns the voice in use."""
+        """Start a live voice session bound to this session; returns the voice requested, absent when the account's selected voice is used."""
         params: dict[str, object] = {}
         if voice is not None:
             params["voice"] = voice
@@ -4001,6 +4307,11 @@ class WireClient:
         params: dict[str, object] = {}
         return parse_session_stats(self._command("get_session_stats", params), "get_session_stats")
 
+    def get_context_breakdown(self) -> ContextCategoryBreakdown:
+        """What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown."""
+        params: dict[str, object] = {}
+        return parse_context_category_breakdown(self._command("get_context_breakdown", params), "get_context_breakdown")
+
     def get_session_lease(self, session_ids: Sequence[str]) -> GetSessionLeaseResult:
         """Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed."""
         params: dict[str, object] = {}
@@ -4079,11 +4390,13 @@ class WireClient:
         params["name"] = name
         self._command("set_session_name", params)
 
-    def handoff(self, custom_instructions: str | None = None) -> HandoffResult | None:
-        """Hand the conversation off to a fresh session; null when no handoff was produced."""
+    def handoff(self, *, custom_instructions: str | None = None, local: bool | None = None) -> HandoffResult | None:
+        """Hand the conversation off to a fresh session, or with `local` save a model-free brief and keep the session; null when no handoff was produced."""
         params: dict[str, object] = {}
         if custom_instructions is not None:
             params["customInstructions"] = custom_instructions
+        if local is not None:
+            params["local"] = local
         data = self._command("handoff", params)
         return None if data is None else parse_handoff_result(data, "handoff")
 
@@ -4218,6 +4531,10 @@ class WireClient:
         """Subscribe to `dictation_transcript`: Full accumulated draft preview; replaces the previous preview for this capture."""
         return self._listen("dictation_transcript", listener)
 
+    def on_dictation_levels(self, listener: Callable[[DictationLevelsEvent], None]) -> Callable[[], None]:
+        """Subscribe to `dictation_levels`: Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends."""
+        return self._listen("dictation_levels", listener)
+
     def on_dictation_end(self, listener: Callable[[DictationEndEvent], None]) -> Callable[[], None]:
         """Subscribe to `dictation_end`: Exactly one terminal frame per capture; text is the accumulated result."""
         return self._listen("dictation_end", listener)
@@ -4241,6 +4558,10 @@ class WireClient:
     def on_config_update(self, listener: Callable[[ConfigUpdateEvent], None]) -> Callable[[], None]:
         """Subscribe to `config_update`: A builtin slash command changed the model configuration."""
         return self._listen("config_update", listener)
+
+    def on_loop_updated(self, listener: Callable[[LoopUpdatedEvent], None]) -> Callable[[], None]:
+        """Subscribe to `loop_updated`: Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`)."""
+        return self._listen("loop_updated", listener)
 
     def on_rpc_frame_error(self, listener: Callable[[RpcFrameErrorEvent], None]) -> Callable[[], None]:
         """Subscribe to `rpc_frame_error`: An event could not fit within the transport limits and was dropped."""
@@ -4366,6 +4687,10 @@ class WireClient:
         """Subscribe to `todo_auto_clear` frames."""
         return self._listen("todo_auto_clear", listener)
 
+    def on_todo_updated(self, listener: Callable[[TodoUpdatedEvent], None]) -> Callable[[], None]:
+        """Subscribe to `todo_updated`: The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."""
+        return self._listen("todo_updated", listener)
+
     def on_irc_message(self, listener: Callable[[IrcMessageEvent], None]) -> Callable[[], None]:
         """Subscribe to `irc_message` frames."""
         return self._listen("irc_message", listener)
@@ -4393,6 +4718,9 @@ __all__ = [
     "AdvisorCatchupEndEvent",
     "AdvisorCatchupStartEvent",
     "AdvisorCostChangedEvent",
+    "AdvisorInfo",
+    "AdvisorModel",
+    "AdvisorStatus",
     "AdvisorYieldedEvent",
     "AgentEndEvent",
     "AgentMessage",
@@ -4449,16 +4777,21 @@ __all__ = [
     "CancellationResult",
     "ClearContextResult",
     "CommandOutputEvent",
+    "CompactionBoundaries",
     "CompactionResult",
     "CompactionSummaryMessage",
     "ConfigUpdateEvent",
     "ConfigWarningsChangedEvent",
     "ConfiguredThinkingLevel",
     "ConfirmUiRequest",
+    "ContextCategory",
+    "ContextCategoryBreakdown",
+    "ContextCategoryUsage",
     "ContextUsage",
     "CustomMessage",
     "DeveloperMessage",
     "DictationEndEvent",
+    "DictationLevelsEvent",
     "DictationStateEvent",
     "DictationTranscriptEvent",
     "EditorUiRequest",
@@ -4499,6 +4832,12 @@ __all__ = [
     "LogoutAccountConnection",
     "LogoutAccountLink",
     "LogoutResult",
+    "LoopCondition",
+    "LoopDurationLimit",
+    "LoopIterationsLimit",
+    "LoopLimit",
+    "LoopState",
+    "LoopUpdatedEvent",
     "ManualCompactionEndEvent",
     "ManualCompactionStartEvent",
     "MessageContent",
@@ -4514,6 +4853,7 @@ __all__ = [
     "ModelPickerResult",
     "ModelPickerRole",
     "ModelPickerRow",
+    "ModelPresetsState",
     "NavigateTreeResult",
     "NegotiateProtocolResult",
     "NoticeEvent",
@@ -4585,6 +4925,7 @@ __all__ = [
     "TodoPhase",
     "TodoReminderEvent",
     "TodoStatus",
+    "TodoUpdatedEvent",
     "TokenUsage",
     "ToolCall",
     "ToolDescriptor",
@@ -4610,6 +4951,8 @@ __all__ = [
     "parse_advisor_catchup_end_event",
     "parse_advisor_catchup_start_event",
     "parse_advisor_cost_changed_event",
+    "parse_advisor_info",
+    "parse_advisor_model",
     "parse_advisor_yielded_event",
     "parse_agent_end_event",
     "parse_agent_message",
@@ -4657,15 +5000,19 @@ __all__ = [
     "parse_cancellation_result",
     "parse_clear_context_result",
     "parse_command_output_event",
+    "parse_compaction_boundaries",
     "parse_compaction_result",
     "parse_compaction_summary_message",
     "parse_config_update_event",
     "parse_config_warnings_changed_event",
     "parse_confirm_ui_request",
+    "parse_context_category_breakdown",
+    "parse_context_category_usage",
     "parse_context_usage",
     "parse_custom_message",
     "parse_developer_message",
     "parse_dictation_end_event",
+    "parse_dictation_levels_event",
     "parse_dictation_state_event",
     "parse_dictation_transcript_event",
     "parse_editor_ui_request",
@@ -4699,6 +5046,12 @@ __all__ = [
     "parse_logout_account_connection",
     "parse_logout_account_link",
     "parse_logout_result",
+    "parse_loop_condition",
+    "parse_loop_duration_limit",
+    "parse_loop_iterations_limit",
+    "parse_loop_limit",
+    "parse_loop_state",
+    "parse_loop_updated_event",
     "parse_manual_compaction_end_event",
     "parse_manual_compaction_start_event",
     "parse_message_end_event",
@@ -4712,6 +5065,7 @@ __all__ = [
     "parse_model_picker_result",
     "parse_model_picker_role",
     "parse_model_picker_row",
+    "parse_model_presets_state",
     "parse_navigate_tree_result",
     "parse_negotiate_protocol_result",
     "parse_notice_event",
@@ -4770,6 +5124,7 @@ __all__ = [
     "parse_todo_item",
     "parse_todo_phase",
     "parse_todo_reminder_event",
+    "parse_todo_updated_event",
     "parse_token_usage",
     "parse_tool_call",
     "parse_tool_descriptor",

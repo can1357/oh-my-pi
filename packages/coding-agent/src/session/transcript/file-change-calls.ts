@@ -1,7 +1,7 @@
 /**
  * The files a bash run or eval cell changed outside the edit tools (`sed -i`, a redirection, the Python
- * it ran), as transcripts draw them after the call: one file as the settled card of the edit or write
- * call that would have made the change; several as one `changes` card listing them all
+ * it ran), as transcripts draw them after the call: individual edit or write cards for ordinary changes;
+ * one expandable `changes` card for large batches
  * (`ui/tools/changes.tsx`). The call's result lists them in `details.changes`
  * (`tools/file-changes.ts`); a call that returned while its background job ran has them in the job's
  * last frame instead, which the session records (`JOB_RESULT_CUSTOM_TYPE`). Nothing reaches the model.
@@ -11,6 +11,9 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 
 /** Tools whose results list the files they changed. */
 const REPORTERS: Readonly<Record<string, true>> = { bash: true, eval: true };
+
+/** Keep individual diffs visible until one call has this many file previews. */
+const BATCH_MIN_FILES = 10;
 
 /** One changed file as `details.changes` lists it: the edit or write call that would have made the change. */
 export interface FileChangeDispatch {
@@ -39,7 +42,7 @@ export interface FileChangeCall {
 
 /**
  * The cards for the files the settled `toolName` call `toolCallId` changed, from its result's `details`:
- * one file's edit or write card, or one `changes` card for several; none for other tools.
+ * edits and writes in order, or one `changes` card for a batch; none for other tools.
  */
 export function fileChangeCalls(toolCallId: string, toolName: string, details: unknown): FileChangeCall[] {
 	if (REPORTERS[toolName] !== true || !isRecord(details) || !Array.isArray(details.changes)) return [];
@@ -48,17 +51,13 @@ export function fileChangeCalls(toolCallId: string, toolName: string, details: u
 		if (!isRecord(change) || (change.tool !== "edit" && change.tool !== "write") || !isRecord(change.args)) return;
 		changes.push({ index, dispatch: { tool: change.tool, args: change.args, inner: change.inner } });
 	});
-	if (changes.length === 0) return [];
-	if (changes.length === 1) {
-		const { index, dispatch } = changes[0]!;
-		return [
-			{
-				id: `${toolCallId}:change:${index}`,
-				name: dispatch.tool,
-				args: dispatch.args,
-				result: { content: [], details: dispatch.inner, isError: false },
-			},
-		];
+	if (changes.length < BATCH_MIN_FILES) {
+		return changes.map(({ index, dispatch }) => ({
+			id: `${toolCallId}:change:${index}`,
+			name: dispatch.tool,
+			args: dispatch.args,
+			result: { content: [], details: dispatch.inner, isError: false },
+		}));
 	}
 	const dispatches = changes.map(change => change.dispatch);
 	const dir = commonDirectory(dispatches.flatMap(changedPaths));

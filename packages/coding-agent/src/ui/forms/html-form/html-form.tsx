@@ -6,7 +6,7 @@
  * terminal draws the card from the model (`../../styles/forms/html-form.ts`).
  */
 import { computed, effect, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
-import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { flattenLine } from "@oh-my-pi/pi-utils";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { richTextToSpans } from "../../../atoms";
@@ -134,7 +134,7 @@ export function Block(props: {
 				</col>
 			);
 		case "pre":
-			return <code key={key} motionKey={key} role="omp.ask.pre" text={block.text.replaceAll("\t", "   ")} />;
+			return <code key={key} motionKey={key} role="omp.ask.pre" text={block.text.replaceAll("\t", "   ")} wrap />;
 		case "mermaid":
 			return <md key={key} motionKey={key} role="omp.ask.figure" text={fenced("mermaid", block.source)} />;
 		case "table": {
@@ -475,6 +475,7 @@ function Group(
 function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: number }): JSXNode {
 	const model = props.model;
 	const active = model.active();
+	const progress = model.progress();
 	// Enter on the Submit row presses its picked button: Submit, one of the form's actions, or Cancel.
 	const pressed = active === "submit" ? model.pressed() : undefined;
 	const enterSubmits = (active === "submit" && !pressed) || model.sole;
@@ -494,6 +495,7 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 	};
 	return (
 		<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
+			{progress ? <text role="omp.ask.card.progress" spans={[{ s: "muted", t: progress }]} /> : null}
 			{props.remaining !== undefined ? (
 				<text
 					role="omp.ask.summary"
@@ -549,7 +551,6 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 			role="omp.ask.card"
 			gap="md"
 			transition="layout"
-			reveal="start"
 			term={look}
 			onKey={key => {
 				restart();
@@ -564,13 +565,6 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 				model.action(act, event.key);
 			}}
 		>
-			<row key="head" motionKey="head" role="omp.ask.card.head" align="baseline" gap="sm" justify="between">
-				<text role="omp.ask.card.tag" spans={[{ s: "accent", t: "ask" }]} />
-				{() => {
-					const progress = model.progress();
-					return progress ? <text role="omp.ask.card.progress" spans={[{ s: "muted", t: progress }]} /> : null;
-				}}
-			</row>
 			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (props.skipNotice?.() ? "drop" : undefined)}>
 				{() => {
 					const parts = { model, media: props.media?.(), pictureRows: pictureRows() };

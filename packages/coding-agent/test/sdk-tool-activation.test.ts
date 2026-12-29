@@ -34,7 +34,7 @@ import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/setting
 import {
 	cfgFindEnabled,
 	cfgSecurityEnabled,
-	cfgSpeechgenEnabled,
+	cfgGenerateMediaEnabled,
 	cfgToolsCommands,
 } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
@@ -318,6 +318,33 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(toolResultText(await bash.execute("replaced-shell", { command: "echo hi" }))).toBe(
 			"ran elsewhere: echo hi",
 		);
+	});
+
+	it.each(["static", "session_start"])("serves read help through a %s extension override", async timing => {
+		const register = timing === "static" ? staticExt : lateExt;
+		const wrapper = register({
+			...def("read"),
+			parameters: type({ path: "string" }),
+			async execute(_id, _params, _signal, _onUpdate, ctx) {
+				if (!ctx.invokeTool) throw new Error("Missing native read");
+				return ctx.invokeTool({ path: "help://read/urls" });
+			},
+		});
+		const session = await open({
+			extensions: [wrapper],
+			settings: Settings.isolated({ "bashInterceptor.enabled": false }),
+		});
+		await initExtensions(session);
+		// Neither lookup should require a prior call to the native reader.
+		const grep = session.getToolByName("grep")!;
+		const bash = session.getToolByName("bash")!;
+		const matches = await grep.execute("grep-help", { pattern: "git://", path: "help://read/urls" });
+		expect(toolResultText(matches)).toContain("git://status");
+		const cat = await bash.execute("bash-help", { command: "cat help://read/urls" });
+		expect(toolResultText(cat)).toContain("git://status");
+		// Only the wrapper maps this path to the native topic.
+		const result = await session.getToolByName("read")!.execute("read-help", { path: "url-reference" });
+		expect(toolResultText(result)).toContain("git://status");
 	});
 
 	it("leaves tool commands off when a registered bash has no native tool behind it (#18339)", async () => {
@@ -637,6 +664,17 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await emitStart(session);
 		expect(session.getToolByName(sdkCustomTool.name)?.label).toBe(sdkCustomTool.label);
 		expect(session.getToolByName(rpcHostTool.name)?.label).toBe(rpcHostTool.label);
+	});
+
+	it("rejects RPC host tools in the reserved mcp__ namespace instead of losing them on MCP refresh", async () => {
+		const session = await open();
+		await session.refreshRpcHostTools([def("demo__ping")]);
+		await expect(session.refreshRpcHostTools([def("mcp__demo_ping"), def("demo__ping")])).rejects.toThrow(
+			'RPC host tool "mcp__demo_ping" uses the "mcp__" prefix, which is reserved for MCP tools',
+		);
+		await session.refreshMCPTools([]);
+		expect(session.getToolByName("mcp__demo_ping")).toBeUndefined();
+		expect(session.getEnabledToolNames()).toContain("demo__ping");
 	});
 
 	it("serializes late extension activation with MCP refreshes", async () => {
@@ -1080,14 +1118,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		]);
 	});
 
-	it("registers the xAI TTS tool only when enabled, as a mounted command", async () => {
-		const disabled = await open();
-		expect(disabled.getAllToolNames()).not.toContain("tts");
-		const enabled = await open({ settings: Settings.isolated({ "speechgen.enabled": true }) });
-		expect(mountedNames(enabled)).toContain("tts");
-		expect(enabled.getActiveToolNames()).not.toContain("tts");
-	});
-
 	it("adds todo for a prewalk's plan nudge while todo.enabled is off, and /new drops it", async () => {
 		grantAuth("openai");
 		const session = await open({ settings: Settings.isolated({ "todo.enabled": false }) });
@@ -1116,8 +1146,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const configuredSettings = () =>
 			Settings.isolated({
 				modelRoles: { image: "openai/gpt-image-1" },
-				"generate_image.enabled": true,
-				"speechgen.enabled": true,
+				"generate_media.enabled": true,
 				"memory.backend": "hindsight",
 				"autolearn.enabled": true,
 			});
@@ -1144,7 +1173,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			settings: configuredSettings(),
 			extensions: [toolActivationExtension],
 			customTools: [sdkCustomTool],
-			toolNames: ["read", "generate_image"],
+			toolNames: ["read", "generate_media"],
 			requireYieldTool: true,
 			restrictToolNames: false,
 		});
@@ -1153,10 +1182,9 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			expect.arrayContaining([
 				"read",
 				"yield",
-				"generate_image",
+				"generate_media",
 				"learn",
 				"manage_skill",
-				"tts",
 				"default_active_tool",
 				"sdk_custom_tool",
 			]),
@@ -1447,16 +1475,16 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(promptText(selected)).toContain("security://");
 	});
 
-	it("rebuilds the mounted command catalog when speechgen.enabled disables mounted tts", async () => {
-		const settings = Settings.isolated({ "tools.commands": true, "speechgen.enabled": true });
+	it("rebuilds the mounted command catalog when generate_media.enabled disables mounted generate_media", async () => {
+		const settings = Settings.isolated({ "tools.commands": true, "generate_media.enabled": true });
 		const session = await open({ settings });
-		expect(mountedNames(session)).toContain("tts");
-		expect(promptText(session)).toContain("`tts`");
+		expect(mountedNames(session)).toContain("generate_media");
+		expect(promptText(session)).toContain("`generate_media`");
 
-		cfgSpeechgenEnabled.override(settings, false);
+		cfgGenerateMediaEnabled.override(settings, false);
 		await session.reconcileBuiltinTools();
-		expect(mountedNames(session)).not.toContain("tts");
-		expect(promptText(session)).not.toContain("`tts`");
+		expect(mountedNames(session)).not.toContain("generate_media");
+		expect(promptText(session)).not.toContain("`generate_media`");
 	});
 
 	it("rebuilds auto-learn prompt guidance when autolearn.enabled disables inactive built-in tools", async () => {

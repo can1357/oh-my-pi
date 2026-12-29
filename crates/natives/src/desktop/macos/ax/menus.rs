@@ -30,26 +30,100 @@ const MAX_MENU_CHILDREN: usize = 4096;
 const MENU_SETTLE_TIMEOUT: Duration = Duration::from_millis(1500);
 const MENU_SETTLE_POLL: Duration = Duration::from_millis(100);
 
-pub(crate) fn items(window: &DesktopWindow, path: &[String]) -> CoreResult<Vec<DesktopMenuItem>> {
+/// Lists the requested level, optionally reading exposed submenus in the same
+/// window context.
+pub(crate) fn items(
+	window: &DesktopWindow,
+	path: &[String],
+	tree_limit: Option<usize>,
+) -> CoreResult<Vec<DesktopMenuItem>> {
 	validate_path(path, true)?;
 	with_window_menu(window, MenuAccess::Read, |app, pid, _, activated| {
 		let (menu, actual_path) = resolve_menu(app, path, pid, activated)?;
-		let read = || children(&menu, &actual_path, pid).map(|(_, items)| items);
-		let first = read()?;
-		if !may_be_stale(activated, &first) {
-			return Ok(first);
+		// Levels may expose stale state after activation, but they share one
+		// deadline; a submenu read does not activate the application again.
+		let deadline = Instant::now() + MENU_SETTLE_TIMEOUT;
+		let read = |node: &CFRetained<AXUIElement>, path: &[String]| {
+			let probe = || children(node, path, pid);
+			let first = probe()?;
+			if !may_be_stale(activated, &first.1) {
+				return Ok(first);
+			}
+			settle(
+				first,
+				deadline.saturating_duration_since(Instant::now()),
+				probe,
+				|first, now| enabled_changed(&first.1, &now.1),
+				|| control::wait(MENU_SETTLE_POLL),
+			)
+		};
+		let level = read(&menu, &actual_path)?;
+		match tree_limit {
+			Some(limit) if !actual_path.is_empty() => menu_tree(level, limit, read),
+			_ => Ok(level.1),
 		}
-		// The listing still shows the inactive state until the app revalidates.
-		let enabled =
-			|items: &[DesktopMenuItem]| items.iter().map(|item| item.enabled).collect::<Vec<_>>();
-		settle(
-			first,
-			MENU_SETTLE_TIMEOUT,
-			read,
-			|first, now| enabled(first) != enabled(now),
-			|| control::wait(MENU_SETTLE_POLL),
-		)
 	})
+}
+
+fn enabled_changed(first: &[DesktopMenuItem], now: &[DesktopMenuItem]) -> bool {
+	first
+		.iter()
+		.map(|item| item.enabled)
+		.ne(now.iter().map(|item| item.enabled))
+}
+
+/// Reads exposed submenu `AXMenu` children directly; no submenu press, path
+/// re-resolution, or background activation is needed.
+fn menu_tree<N>(
+	level: MenuLevel<MenuNode<N>>,
+	limit: usize,
+	mut read: impl FnMut(&N, &[String]) -> CoreResult<MenuLevel<MenuNode<N>>>,
+) -> CoreResult<Vec<DesktopMenuItem>> {
+	let mut remaining = limit.saturating_sub(level.1.len());
+	if remaining == 0 {
+		return Ok(level.1);
+	}
+	let mut items = Vec::with_capacity(level.1.len());
+	append_submenus(level, &mut remaining, &mut items, &mut read)?;
+	Ok(items)
+}
+
+fn append_submenus<N>(
+	(nodes, level): MenuLevel<MenuNode<N>>,
+	remaining: &mut usize,
+	items: &mut Vec<DesktopMenuItem>,
+	read: &mut impl FnMut(&N, &[String]) -> CoreResult<MenuLevel<MenuNode<N>>>,
+) -> CoreResult<()> {
+	for (node, item) in nodes.into_iter().zip(level) {
+		let item = items.push_mut(item);
+		if *remaining == 0 || !item.enabled {
+			continue;
+		}
+		let Some(submenu) = node.submenu else {
+			continue;
+		};
+		// Paths in a listing must obey the same limits as an explicit menu read.
+		match validate_path(&item.path, false).and_then(|()| read(&submenu, &item.path)) {
+			Ok(children) if children.1.len() <= *remaining => {
+				*remaining -= children.1.len();
+				append_submenus(children, remaining, items, read)?;
+			},
+			Ok(_) => {},
+			Err(error)
+				if matches!(
+					error.code,
+					ErrorCode::AxFailed
+						| ErrorCode::StaleRef
+						| ErrorCode::BackgroundUnavailable
+						| ErrorCode::InvalidTarget
+				) =>
+			{
+				*remaining = 0;
+			},
+			Err(error) => return Err(error),
+		}
+	}
+	Ok(())
 }
 
 /// Whether a menu listing read right after this call activated the
@@ -69,11 +143,13 @@ pub(crate) fn select(window: &DesktopWindow, path: &[String]) -> CoreResult<()> 
 			match_level(read()?, &path[path.len() - 1], activated, MENU_SETTLE_TIMEOUT, read, || {
 				control::wait(MENU_SETTLE_POLL)
 			})?;
-		let element = &elements[index];
+		let element = &elements[index].element;
 		let reread = || {
-			describe(element, &actual_path, pid)?.ok_or_else(|| {
-				DesktopError::ax_failed("menu command lost its title; nothing was dispatched")
-			})
+			describe(element, &actual_path, pid)?
+				.map(|(item, _)| item)
+				.ok_or_else(|| {
+					DesktopError::ax_failed("menu command lost its title; nothing was dispatched")
+				})
 		};
 		// A disabled command may be stale rather than unavailable, as TextEdit's
 		// File > Save right after background typing was.
@@ -142,33 +218,23 @@ fn settle<T>(
 	Ok(last.unwrap_or(first))
 }
 
+type MenuLevel<N> = (Vec<N>, Vec<DesktopMenuItem>);
+
 /// A miss after activation must not advertise the application's old disabled
 /// state. Successful matches keep their existing command revalidation path.
 fn match_level<T>(
-	first: (Vec<T>, Vec<DesktopMenuItem>),
+	first: MenuLevel<T>,
 	label: &str,
 	activated: bool,
 	timeout: Duration,
-	read: impl FnMut() -> CoreResult<(Vec<T>, Vec<DesktopMenuItem>)>,
+	read: impl FnMut() -> CoreResult<MenuLevel<T>>,
 	wait: impl FnMut() -> CoreResult<()>,
 ) -> CoreResult<(Vec<T>, Vec<DesktopMenuItem>, usize)> {
 	if let Ok(index) = match_index(&first.1, label) {
 		return Ok((first.0, first.1, index));
 	}
 	let (elements, items) = if may_be_stale(activated, &first.1) {
-		settle(
-			first,
-			timeout,
-			read,
-			|first, now| {
-				first
-					.1
-					.iter()
-					.map(|item| item.enabled)
-					.ne(now.1.iter().map(|item| item.enabled))
-			},
-			wait,
-		)?
+		settle(first, timeout, read, |first, now| enabled_changed(&first.1, &now.1), wait)?
 	} else {
 		first
 	};
@@ -335,12 +401,12 @@ fn resolve_menu(
 	for label in path {
 		control::check()?;
 		let read = || children(&menu, &actual_path, pid);
-		let (elements, items, index) =
+		let (mut elements, items, index) =
 			match_level(read()?, label, activated, MENU_SETTLE_TIMEOUT, read, || {
 				control::wait(MENU_SETTLE_POLL)
 			})?;
 		require_enabled(&items[index])?;
-		menu = submenu(&elements[index])?.ok_or_else(|| {
+		menu = elements.swap_remove(index).submenu.ok_or_else(|| {
 			DesktopError::ax_failed(format!(
 				"menu item '{}' does not expose a submenu",
 				items[index].title
@@ -351,11 +417,16 @@ fn resolve_menu(
 	Ok((menu, actual_path))
 }
 
+struct MenuNode<N> {
+	element: N,
+	submenu: Option<N>,
+}
+
 fn children(
 	menu: &AXUIElement,
 	path: &[String],
 	pid: libc::pid_t,
-) -> CoreResult<(Vec<CFRetained<AXUIElement>>, Vec<DesktopMenuItem>)> {
+) -> CoreResult<MenuLevel<MenuNode<CFRetained<AXUIElement>>>> {
 	control::check()?;
 	if element_pid(menu)? != pid {
 		return Err(DesktopError::ax_failed("menu belongs to a different application"));
@@ -366,9 +437,9 @@ fn children(
 	for child in children {
 		control::check()?;
 		if matches!(copy_required_string(&child, "AXRole")?.as_str(), "AXMenuItem" | "AXMenuBarItem")
-			&& let Some(item) = describe(&child, path, pid)?
+			&& let Some((item, submenu)) = describe(&child, path, pid)?
 		{
-			elements.push(child);
+			elements.push(MenuNode { element: child, submenu });
 			items.push(item);
 		}
 	}
@@ -433,7 +504,7 @@ fn describe(
 	element: &AXUIElement,
 	parent: &[String],
 	pid: libc::pid_t,
-) -> CoreResult<Option<DesktopMenuItem>> {
+) -> CoreResult<Option<(DesktopMenuItem, Option<CFRetained<AXUIElement>>)>> {
 	if element_pid(element)? != pid {
 		return Err(DesktopError::ax_failed("menu item belongs to a different application"));
 	}
@@ -443,14 +514,16 @@ fn describe(
 	}
 	let mut path = parent.to_vec();
 	path.push(title.clone());
-	Ok(Some(DesktopMenuItem {
+	let submenu = submenu(element)?;
+	let item = DesktopMenuItem {
 		title,
 		path,
 		enabled: copy_bool(element, "AXEnabled").unwrap_or(false),
 		checked: copy_string(element, "AXMenuItemMarkChar").is_some_and(|mark| !mark.is_empty()),
-		has_submenu: submenu(element)?.is_some(),
+		has_submenu: submenu.is_some(),
 		shortcut: shortcut(element),
-	}))
+	};
+	Ok(Some((item, submenu)))
 }
 
 /// A menu item's `AXTitle`, empty when the item has none: AX reports a missing
@@ -640,6 +713,74 @@ mod tests {
 		assert!(ready_to_dispatch(&holds).is_ok());
 		listener.record_for_test(7, Instant::now());
 		assert_eq!(ready_to_dispatch(&holds).unwrap_err().code, ErrorCode::UserIntervened);
+	}
+
+	fn level<'a>(
+		path: &[String],
+		rows: &'a [(&'a str, bool, bool)],
+	) -> MenuLevel<MenuNode<&'a str>> {
+		rows
+			.iter()
+			.map(|&(title, enabled, has_submenu)| {
+				let mut path = path.to_vec();
+				path.push(title.into());
+				(MenuNode { element: title, submenu: has_submenu.then_some(title) }, DesktopMenuItem {
+					title: title.into(),
+					path,
+					enabled,
+					checked: false,
+					has_submenu,
+					shortcut: None,
+				})
+			})
+			.unzip()
+	}
+
+	#[test]
+	fn an_unreadable_submenu_keeps_discovered_paths_and_all_the_named_menus_own_items() {
+		let root = level(&["Edit".into()], &[
+			("Disabled", false, true),
+			("Insert", true, true),
+			("Services", true, true),
+			("Later", true, true),
+		]);
+		let listed = menu_tree(root, 150, |node, path| match *node {
+			"Insert" => Ok(level(path, &[("Local", true, false)])),
+			"Services" => Err(DesktopError::ax_failed("AXChildren unreadable")),
+			_ => panic!("read of unexpected submenu {node}"),
+		})
+		.unwrap();
+		let paths: Vec<_> = listed.iter().map(|item| item.path.join("/")).collect();
+		assert_eq!(paths, [
+			"Edit/Disabled",
+			"Edit/Insert",
+			"Edit/Insert/Local",
+			"Edit/Services",
+			"Edit/Later"
+		],);
+		assert!(listed[3].has_submenu);
+	}
+
+	#[test]
+	fn an_oversized_submenu_does_not_spend_the_budget_of_later_siblings() {
+		let root = || level(&["Edit".into()], &[("Oversized", true, true), ("Fits", true, true)]);
+		let listed = menu_tree(root(), 3, |node, path| match *node {
+			"Oversized" => Ok(level(path, &[("First", true, false), ("Second", true, false)])),
+			"Fits" => Ok(level(path, &[("One", true, false)])),
+			_ => panic!("read of unexpected submenu {node}"),
+		})
+		.unwrap();
+		let paths: Vec<_> = listed.iter().map(|item| item.path.join("/")).collect();
+		assert_eq!(paths, ["Edit/Oversized", "Edit/Fits", "Edit/Fits/One"]);
+		assert!(listed[0].has_submenu);
+
+		let exceeds_limit =
+			menu_tree(root(), 1, |_, _| panic!("the named menu already exceeds the limit")).unwrap();
+		let paths: Vec<_> = exceeds_limit
+			.iter()
+			.map(|item| item.path.join("/"))
+			.collect();
+		assert_eq!(paths, ["Edit/Oversized", "Edit/Fits"]);
 	}
 
 	#[test]

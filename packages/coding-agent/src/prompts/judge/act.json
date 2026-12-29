@@ -6,7 +6,7 @@
 		}
 	},
 	"holds": {
-		"instructions": "Does the screen — what `page` names and the attached screenshot of it — satisfy `condition`?"
+		"instructions": "Does the screen — what `page` names and the attached screenshot of it — satisfy `condition`? For numbers, dates, and times, match equivalent values across locale formats (e.g. `2.469` matches `2469` when the dot groups thousands). Use screen context to interpret the format and reflect unresolved ambiguity in your confidence. Honor exact text or formatting when `condition` asks for it."
 	},
 	"where": {
 		"instructions": "The element in the attached screenshot that carries out `intent`."

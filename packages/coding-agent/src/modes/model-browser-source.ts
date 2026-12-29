@@ -60,7 +60,8 @@ export function createModelBrowserSource(
 		},
 		get modelRoleStorage() {
 			// A session on a preset keeps role edits to itself (no persisted scope to pick).
-			return sessionModelPresetInEffect(settings) ? "session" : cfgModelRoleStorage.get(settings);
+			const storage = cfgModelRoleStorage.get(settings);
+			return storage === "session" || sessionModelPresetInEffect(settings) ? "session" : storage;
 		},
 		get cycleOrder() {
 			return cfgCycleOrder.get(settings);

@@ -33,12 +33,12 @@ import {
 	type RoutingHintRequest,
 } from "../extensibility/skill-descriptions";
 import namespaceDocs from "../prompts/tools/mcp-namespace.md" with { type: "text" };
+import namespaceGroupDocs from "../prompts/tools/mcp-namespace-group.md" with { type: "text" };
 import namespaceHint from "../prompts/tools/mcp-namespace-hint.md" with { type: "text" };
-// @ts-expect-error Bun imports this JavaScript source as text instead of evaluating its module shape.
 import namespaceJavascript from "./eval-namespace.js" with { type: "text" };
 import namespacePython from "./eval-namespace.py" with { type: "text" };
 import type { MCPManagerApi } from "./manager";
-import { mcpToolNameParts } from "./tool-bridge";
+import { buildMCPServerTrees, type MCPTreeMember, mcpToolRoute, PYTHON_KEYWORDS } from "./namespaces";
 
 /** Eval bridge op a namespace method calls with an {@link MCPNamespaceCall}. */
 export const EVAL_MCP_BRIDGE_NAME = "__mcp__";
@@ -48,12 +48,6 @@ const MAX_LISTED_RESOURCES = 100;
 
 /** Resource catalog the docs list; the live MCP manager, which changes as discovery settles. */
 export type MCPResourceSource = Pick<MCPManagerApi, "getServerResources" | "ensureServerResources">;
-
-const PYTHON_KEYWORDS = new Set(
-	"and as assert async await break class continue def del elif else except finally for from global if import in is lambda nonlocal not or pass raise return try while with yield".split(
-		" ",
-	),
-);
 
 /**
  * Lowercase identifiers a namespace global must not take: either language's
@@ -86,18 +80,9 @@ const RESERVED_NAMESPACES = new Set([
 	..."archive browser commit computer dsm ratchet".split(" "),
 ]);
 
-/** Original MCP route of a registry entry; `undefined` for tools that did not come from an MCP server. */
-function mcpRoute(tool: object | undefined): { server: string; tool: string } | undefined {
-	if (!tool || !("mcpServerName" in tool) || !("mcpToolName" in tool)) return undefined;
-	const { mcpServerName, mcpToolName } = tool;
-	return typeof mcpServerName === "string" && typeof mcpToolName === "string"
-		? { server: mcpServerName, tool: mcpToolName }
-		: undefined;
-}
-
 /** Whether a registry entry presents as an eval namespace method under `mcp.evalNamespaces`. */
 export function isEvalNamespaceTool(tool: object | undefined): boolean {
-	return mcpRoute(tool) !== undefined;
+	return mcpToolRoute(tool) !== undefined;
 }
 
 /** `<namespace>.<name>(args)` runs registry tool `tool`. */
@@ -111,7 +96,15 @@ export interface MCPNamespace {
 	readonly name: string;
 	/** Original server names, sorted; several when distinct names sanitize alike. */
 	readonly servers: readonly string[];
-	/** Sorted by name. */
+	/** Root methods, sorted by name. */
+	readonly methods: readonly MCPNamespaceMethod[];
+	/** Prefix groups (`<namespace>.<group>.<method>`), sorted by name; empty when flat. */
+	readonly groups: readonly MCPNamespaceGroup[];
+}
+
+/** `<namespace>.<name>`: a prefix group of methods, sorted by name. */
+export interface MCPNamespaceGroup {
+	readonly name: string;
 	readonly methods: readonly MCPNamespaceMethod[];
 }
 
@@ -127,37 +120,15 @@ function methodName(tool: string): string {
  * starts with a digit, or is in `taken` (other preludes' globals) gains an
  * `_mcp` suffix (`fetch` → `fetch_mcp`), numbered until unique. Tools without
  * an MCP route are ignored; a method name two tools share keeps the first by
- * registry name.
+ * registry name. Servers with more than `groupAbove` tools split into prefix groups.
  */
-export function groupMCPNamespaces(tools: readonly AgentTool[], taken: ReadonlySet<string>): MCPNamespace[] {
-	const groups = new Map<string, { servers: Set<string>; methods: Map<string, AgentTool> }>();
-	for (const tool of [...tools].sort((left, right) =>
-		left.name < right.name ? -1 : left.name > right.name ? 1 : 0,
-	)) {
-		const route = mcpRoute(tool);
-		if (!route) continue;
-		const parts = mcpToolNameParts(route.server, route.tool);
-		let group = groups.get(parts.server);
-		if (!group) {
-			group = { servers: new Set(), methods: new Map() };
-			groups.set(parts.server, group);
-		}
-		group.servers.add(route.server);
-		const method = methodName(parts.tool);
-		const existing = group.methods.get(method);
-		if (existing) {
-			logger.warn("MCP eval namespace method collision; keeping the first tool", {
-				namespace: parts.server,
-				method,
-				kept: existing.name,
-				ignored: tool.name,
-			});
-			continue;
-		}
-		group.methods.set(method, tool);
-	}
-
-	const bases = [...groups.keys()].sort();
+export function groupMCPNamespaces(
+	tools: readonly AgentTool[],
+	options: { taken: ReadonlySet<string>; groupAbove: number },
+): MCPNamespace[] {
+	const { taken } = options;
+	const trees = new Map(buildMCPServerTrees(tools, { groupAbove: options.groupAbove }).map(tree => [tree.base, tree]));
+	const bases = [...trees.keys()].sort();
 	const free = new Set(bases.filter(base => !/^\d/.test(base) && !RESERVED_NAMESPACES.has(base) && !taken.has(base)));
 	const assigned = new Set([...free, ...taken]);
 	return bases.map(base => {
@@ -168,24 +139,57 @@ export function groupMCPNamespaces(tools: readonly AgentTool[], taken: ReadonlyS
 			for (let suffix = 2; assigned.has(name) || RESERVED_NAMESPACES.has(name); suffix++) name = `${stem}${suffix}`;
 			assigned.add(name);
 		}
-		const group = groups.get(base)!;
+		const tree = trees.get(base)!;
 		return {
 			name,
-			servers: [...group.servers].sort(),
-			methods: [...group.methods]
-				.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-				.map(([method, tool]) => ({ name: method, tool })),
+			servers: [...tree.servers],
+			methods: escapeMethods(tree.members, `${name}`),
+			groups: tree.groups.map(group => ({
+				name: group.name,
+				methods: escapeMethods(group.members, `${name}.${group.name}`),
+			})),
 		};
 	});
+}
+
+/** Members as methods named by {@link methodName}, sorted; a name escaping makes collide keeps the first. */
+function escapeMethods(members: readonly MCPTreeMember<AgentTool>[], scope: string): MCPNamespaceMethod[] {
+	const methods = new Map<string, AgentTool>();
+	for (const member of members) {
+		const method = methodName(member.name);
+		const existing = methods.get(method);
+		if (existing) {
+			logger.warn("MCP eval namespace method collision; keeping the first tool", {
+				namespace: scope,
+				method,
+				kept: existing.name,
+				ignored: member.tool.name,
+			});
+			continue;
+		}
+		methods.set(method, member.tool);
+	}
+	return [...methods]
+		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+		.map(([method, tool]) => ({ name: method, tool }));
+}
+
+function sameMethods(left: readonly MCPNamespaceMethod[], right: readonly MCPNamespaceMethod[]): boolean {
+	return (
+		left.length === right.length &&
+		left.every((method, index) => method.name === right[index].name && method.tool === right[index].tool)
+	);
 }
 
 function sameNamespace(left: MCPNamespace, right: MCPNamespace): boolean {
 	return (
 		left.servers.length === right.servers.length &&
 		left.servers.every((server, index) => server === right.servers[index]) &&
-		left.methods.length === right.methods.length &&
-		left.methods.every(
-			(method, index) => method.name === right.methods[index].name && method.tool === right.methods[index].tool,
+		sameMethods(left.methods, right.methods) &&
+		left.groups.length === right.groups.length &&
+		left.groups.every(
+			(group, index) =>
+				group.name === right.groups[index].name && sameMethods(group.methods, right.groups[index].methods),
 		)
 	);
 }
@@ -194,7 +198,12 @@ function hintRequest(namespace: MCPNamespace): RoutingHintRequest {
 	const request = prompt.render(namespaceHint, {
 		name: namespace.name,
 		servers: namespace.servers,
-		methods: namespace.methods.map(method => ({
+		methods: [
+			...namespace.methods.map(method => ({ name: method.name, tool: method.tool })),
+			...namespace.groups.flatMap(group =>
+				group.methods.map(method => ({ name: `${group.name}.${method.name}`, tool: method.tool })),
+			),
+		].map(method => ({
 			name: method.name,
 			description: previewSkillDescription(method.tool.description ?? ""),
 		})),
@@ -214,24 +223,36 @@ function namespacePrelude(
 	summary: string,
 	resources: (() => MCPResourceSource | undefined) | undefined,
 ): EvalPreludeDefinition {
-	const methods = Object.fromEntries(namespace.methods.map(method => [method.name, method.tool.name]));
+	const toMap = (methods: readonly MCPNamespaceMethod[]) =>
+		Object.fromEntries(methods.map(method => [method.name, method.tool.name]));
+	const methods = toMap(namespace.methods);
+	const groups = Object.fromEntries(namespace.groups.map(group => [group.name, toMap(group.methods)]));
 	// Load the resource catalogs now, so the docs list them by the time they are read.
 	for (const server of namespace.servers) {
 		resources?.()
 			?.ensureServerResources(server)
 			.catch(error => logger.debug("MCP namespace resources unavailable", { server, error: String(error) }));
 	}
-	let methodDocs: Array<{ name: string; tool: string; description: string; schema: string }> | undefined;
-	return {
+	// Schemas are printed once, on the first read: large servers are costly to print.
+	const schemas = new Map<AgentTool, MethodDoc>();
+	const methodDocs = (methods: readonly MCPNamespaceMethod[]): MethodDoc[] =>
+		methods.map(method => {
+			let doc = schemas.get(method.tool);
+			if (!doc) {
+				doc = {
+					name: method.name,
+					tool: method.tool.name,
+					description: (method.tool.description ?? "").trim(),
+					schema: jsonSchemaToTypeScript(toolWireSchema(method.tool)),
+				};
+				schemas.set(method.tool, doc);
+			}
+			return doc;
+		});
+	let topics: Record<string, string> | undefined;
+	const definition: EvalPreludeDefinition = {
 		name: namespace.name,
 		get documentation() {
-			// Schemas are printed once, on the first read: large servers are costly to print.
-			methodDocs ??= namespace.methods.map(method => ({
-				name: method.name,
-				tool: method.tool.name,
-				description: (method.tool.description ?? "").trim(),
-				schema: jsonSchemaToTypeScript(toolWireSchema(method.tool)),
-			}));
 			// Resources are read live: a server's list changes without its tools changing.
 			const source = resources?.();
 			const listed = namespace.servers.flatMap(server => {
@@ -254,17 +275,50 @@ function namespacePrelude(
 			return prompt.render(namespaceDocs, {
 				name: namespace.name,
 				servers: namespace.servers,
-				methods: methodDocs,
+				methods: methodDocs(namespace.methods),
+				groups:
+					namespace.groups.length > 0
+						? namespace.groups.map(group => ({
+								name: group.name,
+								methods: group.methods.map(method => method.name),
+							}))
+						: undefined,
 				resources: listed.slice(0, MAX_LISTED_RESOURCES),
 				omittedResources: Math.max(0, listed.length - MAX_LISTED_RESOURCES),
 			});
 		},
 		summary,
-		javascript: `${namespaceJavascript.trim()}(${JSON.stringify({ name: namespace.name, methods })});\n`,
+		javascript: `${namespaceJavascript.trim()}(${JSON.stringify({ name: namespace.name, methods, groups })});\n`,
 		// Names and methods are `[a-z0-9_]` identifiers and registry keys, so the JSON is a valid Python literal.
-		python: `${namespacePython.trim()}\n\n${namespace.name} = _omp_mcp_namespace(${JSON.stringify(namespace.name)}, ${JSON.stringify(methods)})\ndel _omp_mcp_namespace\n`,
+		python: `${namespacePython.trim()}\n\n${namespace.name} = _omp_mcp_namespace(${JSON.stringify(namespace.name)}, ${JSON.stringify(methods)}, ${JSON.stringify(groups)})\ndel _omp_mcp_namespace\n`,
 		exports: [namespace.name],
 	};
+	if (namespace.groups.length > 0) {
+		Object.defineProperty(definition, "topics", {
+			enumerable: true,
+			get() {
+				topics ??= Object.fromEntries(
+					namespace.groups.map(group => [
+						group.name,
+						prompt.render(namespaceGroupDocs, {
+							name: namespace.name,
+							group: group.name,
+							methods: methodDocs(group.methods),
+						}),
+					]),
+				);
+				return topics;
+			},
+		});
+	}
+	return definition;
+}
+
+interface MethodDoc {
+	name: string;
+	tool: string;
+	description: string;
+	schema: string;
 }
 
 /**
@@ -286,14 +340,18 @@ export class MCPEvalNamespaceCatalog {
 
 	/**
 	 * Eval preludes for the namespaces of `tools` (eval-bound MCP registry
-	 * entries); `taken` holds globals other preludes export.
+	 * entries); `taken` holds globals other preludes export; servers with more
+	 * than `groupAbove` tools split into prefix groups.
 	 */
-	preludes(tools: readonly AgentTool[], taken: ReadonlySet<string>): EvalPreludeDefinition[] {
+	preludes(
+		tools: readonly AgentTool[],
+		options: { taken: ReadonlySet<string>; groupAbove: number },
+	): EvalPreludeDefinition[] {
 		if (tools.length === 0) {
 			this.#built.clear();
 			return [];
 		}
-		const namespaces = groupMCPNamespaces(tools, taken);
+		const namespaces = groupMCPNamespaces(tools, options);
 		const stale = namespaces.filter(namespace => {
 			const built = this.#built.get(namespace.name);
 			return !built || !sameNamespace(built.namespace, namespace);

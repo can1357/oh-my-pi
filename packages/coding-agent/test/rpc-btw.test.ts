@@ -23,12 +23,12 @@ describe("RPC /btw", () => {
 		directory = undefined;
 	});
 
-	async function start() {
+	async function start(env: Record<string, string> = {}) {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-btw-"));
 		const rpc = new RpcClient({
 			command,
 			cwd: directory,
-			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
+			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1", ...env },
 		});
 		client = rpc;
 		const deltas: string[] = [];
@@ -113,7 +113,7 @@ describe("RPC /btw", () => {
 	}, 30_000);
 
 	test("an inject turn drafts a steering prompt that its completed frame carries parsed", async () => {
-		const { rpc, injects, settled } = await start();
+		const { rpc, injects, settled } = await start({ BTW_INJECT_SETTING: "0" });
 		const asked = await rpc.btw("what should I tell it?", undefined, true);
 		expect(await settled(asked.id)).toMatchObject({
 			status: "complete",
@@ -122,12 +122,21 @@ describe("RPC /btw", () => {
 		// Started frame has none; the completed frame carries the block as the TUI sends it.
 		expect(injects).toEqual([undefined, "Fix the build first."]);
 
-		// The flag is per turn: a follow-up without it neither asks for nor reports a block.
-		await rpc.btw("and then?", asked.id);
+		// The flag is per turn: with btw.inject off, a follow-up without it neither asks for nor reports a block.
+		await rpc.btw("and then tell it?", asked.id);
 		expect((await settled(asked.id)).followUps).toMatchObject([
-			{ question: "and then?", status: "complete", answer: "Answer with 2 context messages." },
+			{ question: "and then tell it?", status: "complete", answer: "Answer with 2 context messages." },
 		]);
 		expect(injects.slice(2)).toEqual([undefined, undefined]);
+	}, 30_000);
+
+	test("an omitted inject follows the btw.inject setting (default on); an explicit false overrides it", async () => {
+		const { rpc, settled, injects } = await start();
+		const first = await rpc.btw("what should I tell it?");
+		await settled(first.id);
+		const second = await rpc.btw("tell it explicitly not?", undefined, false);
+		await settled(second.id);
+		expect(injects).toEqual([undefined, "Fix the build first.", undefined, undefined]);
 	}, 30_000);
 
 	test("one side question runs at a time and can be cancelled", async () => {

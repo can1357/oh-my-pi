@@ -277,15 +277,18 @@ pub fn create_empty_notebook() -> Value {
 /// Apply editable text to a validated notebook while preserving document and
 /// reused-cell fields and their insertion order.
 pub fn apply_notebook_editable_text(
-	notebook: &Value,
+	notebook: Value,
 	text: &str,
 	display: &str,
 ) -> Result<Value, NotebookError> {
-	let object = validate_notebook(notebook, display)?;
-	let original_cells = object
-		.get("cells")
-		.and_then(Value::as_array)
-		.expect("validated cells");
+	validate_notebook(&notebook, display)?;
+	let Value::Object(mut object) = notebook else {
+		unreachable!("validated notebook object");
+	};
+	let mut original_cells = match object.get_mut("cells") {
+		Some(Value::Array(cells)) => std::mem::take(cells),
+		_ => unreachable!("validated cells"),
+	};
 	let parsed_cells = parse_notebook_editable_text(text, display)?;
 	let needs_cell_ids = object.get("nbformat").and_then(Value::as_u64) == Some(4)
 		&& object
@@ -300,9 +303,11 @@ pub fn apply_notebook_editable_text(
 		let original = parsed
 			.cell_index
 			.filter(|index| *index < original_cells.len() && used_original_cells.insert(*index))
-			.map(|index| &original_cells[index]);
+			.map(|index| std::mem::take(&mut original_cells[index]));
 		if let Some(original) = original {
-			let mut cell = original.as_object().expect("validated cell").clone();
+			let Value::Object(mut cell) = original else {
+				unreachable!("validated cell");
+			};
 			cell.insert("cell_type".into(), Value::String(parsed.cell_type.as_str().into()));
 			cell.insert(
 				"source".into(),
@@ -328,9 +333,12 @@ pub fn apply_notebook_editable_text(
 		} else {
 			let mut cell = create_notebook_cell(parsed.cell_type, &parsed.source);
 			if needs_cell_ids {
+				// Reused cells have moved to `next_cells` (and no fresh cell has
+				// one yet), so both together hold every original id.
 				let used_cell_ids = used_cell_ids.get_or_insert_with(|| {
 					original_cells
 						.iter()
+						.chain(&next_cells)
 						.filter_map(|cell| Uuid::try_parse(cell.get("id")?.as_str()?).ok())
 						.collect::<HashSet<_>>()
 				});
@@ -348,9 +356,8 @@ pub fn apply_notebook_editable_text(
 		}
 	}
 
-	let mut next_notebook = object.clone();
-	next_notebook.insert("cells".into(), Value::Array(next_cells));
-	Ok(Value::Object(next_notebook))
+	object.insert("cells".into(), Value::Array(next_cells));
+	Ok(Value::Object(object))
 }
 
 /// Apply edited text back onto the original notebook JSON (`None` = the
@@ -369,7 +376,7 @@ pub fn serialize_edited_notebook_text(
 		},
 		None => create_empty_notebook(),
 	};
-	let next_notebook = apply_notebook_editable_text(&notebook, text, display)?;
+	let next_notebook = apply_notebook_editable_text(notebook, text, display)?;
 	Ok(stringify_indent1(&next_notebook))
 }
 
@@ -628,7 +635,7 @@ mod tests {
 		let mut original: Value = serde_json::from_str(MIXED_FIXTURE).unwrap();
 		original["cells"][0]["id"] = Value::from("omp-0");
 		let text = "# %% [code] cell:0\na\n# %% [raw] cell:0\nb\n# %% [markdown]\nc";
-		let next = apply_notebook_editable_text(&original, text, "mixed.ipynb").unwrap();
+		let next = apply_notebook_editable_text(original, text, "mixed.ipynb").unwrap();
 		assert_eq!(next["cells"][0]["execution_count"], 7);
 		let cells = next["cells"].as_array().unwrap();
 		assert_eq!(cell_id(&cells[0]), "omp-0");

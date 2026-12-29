@@ -92,8 +92,12 @@ const DISCOVERY_ONLY_PROVIDERS = new Set(["ollama", "vllm", "lm-studio", "litell
  */
 const CREDENTIAL_SCOPED_PROVIDERS = new Set([
 	"arkanecloud",
+	"neuralwatt",
 	"devin",
+	"fireworks-nexus",
 	"sambanova",
+	"subq",
+	"stencil",
 	"otari",
 	"modal",
 	"refuseless",
@@ -813,6 +817,7 @@ export function buildGeneratedModel(model: ModelSpec<Api>): Model<Api> {
 	delete spec.promptCache;
 	delete spec.promptCacheConfig;
 	delete spec.kindConfig;
+	delete spec.inputConfig;
 	delete spec.accountAccess;
 	return buildModel(spec);
 }

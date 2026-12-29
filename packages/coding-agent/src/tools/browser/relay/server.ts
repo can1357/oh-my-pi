@@ -99,7 +99,7 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 	const server = Bun.serve({
 		hostname: "127.0.0.1",
 		port: opts.port,
-		fetch(req, srv): Response | undefined {
+		async fetch(req, srv): Promise<Response | undefined> {
 			const fallback = `127.0.0.1:${opts.port}`;
 			const rawHost = req.headers.get("host")?.trim();
 			const host = rawHost && isWsAuthority(rawHost) ? rawHost : fallback;
@@ -113,11 +113,16 @@ export function startRelayServer(opts: RelayServerOptions): RelayServer {
 			if (path === "/cdp" || (path === "/ext" && !opts.chatOnly)) {
 				const ext = path === "/ext";
 				// Browsers set Origin on websocket upgrades; native CDP clients don't. `/cdp` rejects any Origin so a web
-				// page can't drive the relay; `/ext` accepts only extensions.
-				if (origin && (!ext || !origin.startsWith("chrome-extension://")))
+				// page can't drive the relay; `/ext` accepts only omp's own registered installs, the ids the native
+				// messaging host admits, so no other extension in the browser can take control.
+				const extensionId = origin?.match(EXTENSION_ORIGIN)?.[1];
+				if (
+					origin &&
+					(!ext || !extensionId || !(await registeredRelayExtensionIds(registry)).includes(extensionId))
+				)
 					return new Response("Forbidden", { status: 403 });
 				const data: SocketData = ext
-					? { role: "ext", extensionId: origin?.match(EXTENSION_ORIGIN)?.[1] }
+					? { role: "ext", extensionId }
 					: { role: "cdp", claim: url.searchParams.get("claim") ?? undefined };
 				if (srv.upgrade(req, { data })) return undefined;
 				return new Response("websocket upgrade required", { status: 426 });

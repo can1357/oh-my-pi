@@ -109,28 +109,20 @@ type RefreshTarget<T extends OAuthCredential> =
 	| { settled: StoredOAuthRefreshResult<T> }
 	| { row: StoredAuthCredential; current: T };
 
-type OrganizationScope = Pick<
-	OAuthCredentials,
-	"orgId" | "region" | "inferenceRegion" | "activeOrganizationId" | "orgName"
->;
+type OrganizationScope = Pick<OAuthCredentials, "orgId" | "region" | "orgName">;
 
 /**
  * Organization-scoped identity after a refresh: refreshed values win; stored
- * org/residency/inference scope carries over only while the organization is
- * unchanged. The WorkOS selection always falls back to the stored one.
+ * org/residency scope carries over only while the organization is unchanged.
  */
 export function mergeRefreshedOrganizationScope(
 	current: OrganizationScope,
 	refreshed: OrganizationScope,
 ): OrganizationScope {
-	const sameOrg =
-		(refreshed.orgId === undefined || refreshed.orgId === current.orgId) &&
-		(refreshed.activeOrganizationId === undefined || refreshed.activeOrganizationId === current.activeOrganizationId);
+	const sameOrg = refreshed.orgId === undefined || refreshed.orgId === current.orgId;
 	return {
 		orgId: refreshed.orgId ?? (sameOrg ? current.orgId : undefined),
 		region: refreshed.region ?? (sameOrg ? current.region : undefined),
-		inferenceRegion: refreshed.inferenceRegion ?? (sameOrg ? current.inferenceRegion : undefined),
-		activeOrganizationId: refreshed.activeOrganizationId ?? current.activeOrganizationId,
 		orgName: refreshed.orgName ?? (sameOrg ? current.orgName : undefined),
 	};
 }
@@ -807,10 +799,14 @@ export class OAuthRefresher {
 						handedBack,
 					});
 					// A transient failure, so the caller's failure policy applies to it.
+					// Flagged explicitly: a bare `token-refresh` error reads as a missing key.
 					return {
-						failure: new AIError.OAuthError(
-							`OAuth refresh for ${provider} waits for a stalled refresher that may still save its token`,
-							{ kind: "token-refresh", provider },
+						failure: AIError.attach(
+							new AIError.OAuthError(
+								`OAuth refresh for ${provider} waits for a stalled refresher that may still save its token`,
+								{ kind: "token-refresh", provider },
+							),
+							AIError.create(AIError.Flag.Transient),
 						),
 					};
 				}

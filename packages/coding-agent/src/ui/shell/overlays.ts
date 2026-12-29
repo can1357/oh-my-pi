@@ -4,8 +4,21 @@
  * Opening an overlay moves keyboard focus into it (unless it opts out);
  * closing it gives focus back to whatever held it before, if that node is
  * still mounted, else to the shell's default focus (the composer).
+ *
+ * A layer that hides what it covers (a modal sheet, a terminal fullscreen
+ * screen) holds focus requests for nodes beneath it: the latest becomes its
+ * return target, so a prompt that asks for the keys meanwhile gets them when
+ * the layer closes instead of taking them from the layer unseen.
  */
-import { type Accessor, createRoot, type JSXNode, structuralEffect, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	createRoot,
+	isModalOverlay,
+	type JSXNode,
+	structuralEffect,
+	type UiNode,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import type { MouseTracking } from "@oh-my-pi/pi-tui/driver/io";
 import { mountNode, type ViewEntry, ViewList } from "./views";
 
@@ -17,7 +30,10 @@ export interface OverlayOptions {
 	 * of the tree, hands focus to the new pick; focus that moved elsewhere stays there.
 	 */
 	readonly focus?: boolean | ((root: UiNode) => UiNode);
-	/** Defer terminal focus requests from views this fullscreen overlay hides until it closes. */
+	/**
+	 * Hold focus requests for the views this layer hides until it closes (a terminal fullscreen screen); a
+	 * modal `overlay` holds them without it.
+	 */
 	readonly blockUnderlyingFocus?: boolean;
 	/**
 	 * Mouse reporting while this screen is on top; omitted overlays inherit the underlying setting.
@@ -72,16 +88,20 @@ export class Overlays {
 		this.#focus = focus;
 	}
 
-	/** Move focus, or remember the request under the first overlay covering the target. */
-	focusTerminal(node: UiNode | null): void {
-		const entries = this.#list.peek();
-		const first = entries.findIndex(entry => entry.blockUnderlyingFocus);
-		let cover: OverlayEntry | undefined;
-		for (let i = entries.length - 1; first >= 0 && i >= first; i--) {
-			const entry = entries[i]!;
-			if (node && (node === entry.node || within(node, entry.node))) break;
-			if (entry.blockUnderlyingFocus) cover = entry;
-		}
+	/** Move focus to `node`, or make it the return target of the lowest layer above it that holds focus requests. */
+	focus(node: UiNode | null): void {
+		const cover = untrack(() => {
+			const entries = this.#list.peek();
+			const holds = entries.map(entry => entry.blockUnderlyingFocus || isModalOverlay(entry.node));
+			const first = holds.indexOf(true);
+			let found: OverlayEntry | undefined;
+			for (let i = entries.length - 1; first >= 0 && i >= first; i--) {
+				const entry = entries[i]!;
+				if (node && (node === entry.node || within(node, entry.node))) break;
+				if (holds[i]) found = entry;
+			}
+			return found;
+		});
 		if (cover) cover.previous = node;
 		else this.#focus.focus(node);
 	}

@@ -3,6 +3,7 @@
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
+import { validateAgentSpotlightOverrides } from "../config/agent-spotlight";
 import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
 import {
 	type AgentCompactionThresholdOverride,
@@ -21,6 +22,7 @@ const EMPTY_EFFORT_RECORD: Record<string, string> = {};
 const EMPTY_AGENT_SERVICE_TIER_OVERRIDES: Record<string, ServiceTierInheritSettingValue> = {};
 const EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES: Record<string, AgentCompactionThresholdOverride> = {};
 const EMPTY_AGENT_CACHE_RETENTION_OVERRIDES: Record<string, CacheRetentionSettingValue> = {};
+const EMPTY_AGENT_SPOTLIGHT_OVERRIDES: Record<string, boolean> = {};
 const EMPTY_AGENT_ACCOUNT_POOLS: Record<string, OAuthAccountPools> = {};
 const EMPTY_AGENT_SOFT_REQUEST_BUDGET: Record<string, number | null> = {};
 
@@ -72,7 +74,7 @@ export const cfgIsolationBackend = register({
 			{
 				value: "block-clone",
 				label: "Block clone",
-				description: "Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (NTFS/ReFS)",
+				description: "Windows FSCTL_DUPLICATE_EXTENTS_TO_FILE (ReFS / Dev Drive)",
 			},
 			{
 				value: "rcopy",
@@ -720,8 +722,21 @@ export const cfgTaskMaxEffort = register({
 		group: "Subagents",
 		label: "Maximum Per-Spawn Effort",
 		description:
-			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint or a per-call model. An explicit `:level` is clamped to the highest supported effort at or below this ceiling, and an omitted `:level` inherits the agent's thinking level capped at this value; cold revival re-applies the cap. Unset, `:inherit` and `:off` keep their existing meaning. A per-call model must support an effort at or below this ceiling; even `max` excludes persistent mode.",
+			"Maximum reasoning effort allowed for the task tool's per-spawn effort hint or a per-call model. An explicit `:level` is mapped through the model's effort aliases and clamped to the highest supported effort at or below this ceiling, and an omitted `:level` inherits the agent's thinking level capped at this value; cold revival re-applies the cap. Unset, `:inherit` and `:off` keep their existing meaning. A per-call model must support an effort at or below this ceiling; even `max` excludes persistent mode.",
 		options: STANDARD_EFFORTS.map(getThinkingLevelMetadata),
+	},
+});
+
+export const cfgTaskCapEffortAtParent = register({
+	id: "task.capEffortAtParent",
+	type: "boolean",
+	default: true,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Cap Subagent Effort at Parent",
+		description:
+			"Keep subagents from thinking harder than the session that spawned them: the parent's thinking level caps the child's own level, `effort` hints and later agent-originated effort changes, also after a revive, and a parent thinking `off` spawns its subagents with thinking off. Disable to let each subagent think at its own configured level. Explicit user effort changes (including a `^model:level` tag) are never capped and survive a revive.",
 	},
 });
 
@@ -792,6 +807,27 @@ export const cfgTaskAgentCacheRetentionOverrides = register({
 	type: "record",
 	default: EMPTY_AGENT_CACHE_RETENTION_OVERRIDES,
 	validate: validateAgentCacheRetentionOverrides,
+});
+
+export const cfgTaskAgentSpotlightOverrides = register({
+	id: "task.agentSpotlightOverrides",
+	protocolDefault: ["rpc", "acp"],
+	type: "record",
+	default: EMPTY_AGENT_SPOTLIGHT_OVERRIDES,
+	validate: validateAgentSpotlightOverrides,
+});
+
+export const cfgTaskPromptCacheFanout = register({
+	id: "task.promptCacheFanout",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Share Subagent Prompt Cache Head",
+		description:
+			"Subagents started together on OpenAI GPT-5.6+ let the first one write their shared system prompt to the prompt cache; the others wait for its first output, then read it",
+	},
 });
 
 export const cfgTaskAgentAccountPools = register({

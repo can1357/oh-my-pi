@@ -281,6 +281,23 @@ export function scanPrefix(root: RegexNode, classes: CharClasses, flags: Flags):
 /** Lower bound on the match start, or -1 if a mandatory consuming fragment is absent. */
 export type RequiredProbe = (text: string, from: number) => number;
 
+/**
+ * A scanner-less search can still skip up to a mandatory literal. Only use
+ * singleton alphabet sets: Unicode lowering can turn a source atom into
+ * multiple UTF-16 units or classes that a native prefix would misinterpret.
+ */
+export function compileLiteralProbe(root: RegexNode, classes: CharClasses): RequiredProbe | undefined {
+	const items: RegexNode[] = [];
+	flatten(root, items);
+	const needle = literalNeedle(items, classes);
+	if (!needle) return undefined;
+	const { text: literal, low, high } = needle;
+	return (text, from) => {
+		const hit = text.indexOf(literal, from + low);
+		return hit < 0 ? -1 : Math.max(from, hit - high);
+	};
+}
+
 const MIN_RUN_PROBE_SEARCH = 128;
 
 function escapeAscii(unit: number): string {

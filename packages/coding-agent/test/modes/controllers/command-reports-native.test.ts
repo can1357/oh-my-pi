@@ -41,6 +41,8 @@ describe("command reports in Tern", () => {
 					keybindings: KeybindingsManager.inMemory(),
 					commandReportRows: () => undefined,
 					session,
+					viewSession: session,
+					commandSession: () => session,
 					showWarning: () => {},
 				} as unknown as InteractiveModeContext);
 			},

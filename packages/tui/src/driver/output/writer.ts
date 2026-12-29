@@ -35,7 +35,7 @@ import { widthEpoch } from "../../text/width";
 import type { FramePlan, HistoryBatch } from "../contract";
 import { dropCutImages, RESERVED_ROW } from "../images/anchor";
 import { kittyReferences } from "../images/kitty";
-import { alternatePlacement, rasterDamage } from "../images/viewport";
+import { type PlacedBand, placeBand, rasterDamage } from "../images/viewport";
 import type { ScreenSwitch } from "../io";
 import {
 	ALT_ENTER,
@@ -178,6 +178,9 @@ function schedule(callback: () => void, ms: number): () => void {
 
 /** A row that never equals a real one: screen content whose text is unknown. */
 const UNKNOWN_ROW = "\u0000?";
+/** Kitty placement ids: the alternate screen's are by screen row, the main screen's are never reused. */
+const FIRST_ALT_PLACEMENT = 0x100_0000;
+const FIRST_MAIN_PLACEMENT = 0x200_0000;
 
 /**
  * Cursor movement within one frame, in rows relative to an origin. Rows
@@ -259,6 +262,8 @@ interface Fill {
 	readonly above: FillRow[];
 	/** The viewport (normalized, at most a screen) and its cursor, as last presented. */
 	viewport: string[];
+	/** `viewport` as drawn (see `#placeBands`). */
+	drawn: readonly string[];
 	cursor: FramePlan["cursor"];
 	/** The screen as drawn, top to bottom. */
 	screen: string[];
@@ -295,6 +300,10 @@ export class FrameWriter {
 	#topHi = 0;
 	/** Rows below the viewport top known to exist (when the top is unknown). */
 	#extent = 1;
+	/** The direct Kitty bands of `#shown`, by row. */
+	#bands: (PlacedBand | undefined)[] = [];
+	#nextPlacement = FIRST_MAIN_PLACEMENT;
+
 	/** Cursor visibility the terminal holds; undefined after a buffer switch. */
 	#visible: boolean | undefined = undefined;
 
@@ -304,6 +313,9 @@ export class FrameWriter {
 	#fullscreen = false;
 	/** Rows on the alternate screen, null to repaint all. */
 	#altShown: string[] | null = null;
+	/** Visible cursor position on the alternate screen (row -1 when hidden). */
+	#altCursorRow = -1;
+	#altCursorCol = 0;
 	/** Deletes for direct Kitty bands on alt. Resizing invalidates row diffs but need not discard placements. */
 	#altPlacements?: Set<string>;
 	#altAnchors = false;
@@ -594,6 +606,7 @@ export class FrameWriter {
 		if (rows > 0) {
 			this.#pushed.push(...this.#shown.slice(0, rows));
 			this.#shown = this.#shown.slice(rows);
+			this.#bands = this.#bands.slice(rows);
 			if (this.#shownGraphics) this.#shownGraphics = this.#shown.some(hasGraphics);
 			this.#cursorRow -= rows;
 			// The anchor's cursor report confirms the model: a terminal that pushed fewer rows (or dropped
@@ -774,11 +787,22 @@ export class FrameWriter {
 		readonly cursor: FramePlan["cursor"];
 	} {
 		this.#clipped = Math.max(0, frame.viewport.length - this.#rows);
-		const { rows, widths } = this.#normalizeViewport(frame.viewport, this.#columns, this.#clipped);
-		let cursor = frame.cursor;
+		let raw = frame.viewport;
+		let start = this.#clipped;
 		if (this.#clipped > 0) {
-			cursor = cursor && cursor.row >= this.#clipped ? { row: cursor.row - this.#clipped, col: cursor.col } : null;
+			// A tall dock can push even the first image rows out of the viewport; drop cut anchors before normalizing.
+			const cut = frame.viewport.slice(this.#clipped);
+			dropCutImages(cut, 0);
+			raw = cut;
+			start = 0;
 		}
+		const { rows, widths } = this.#normalizeViewport(raw, this.#columns, start);
+		const cursor =
+			this.#clipped > 0
+				? frame.cursor && frame.cursor.row >= this.#clipped
+					? { row: frame.cursor.row - this.#clipped, col: frame.cursor.col }
+					: null
+				: frame.cursor;
 		return { rows, widths, cursor };
 	}
 
@@ -904,10 +928,11 @@ export class FrameWriter {
 				}
 			}
 		}
+		const placed = this.#placeBands(stream);
 		const pen = shift
 			? this.#shifted(stream, past.length, viewport.length, streamWidths)
-			: this.#rewritten(stream, streamWidths, streamOsc66);
-		body += pen.out;
+			: this.#rewritten(stream, placed.rows, streamWidths, streamOsc66);
+		body += placed.retired + pen.out;
 		const written = pen.out !== "" || past.length > 0;
 
 		// Anchor below the new history (the cursor's row exists even for an empty viewport).
@@ -916,6 +941,7 @@ export class FrameWriter {
 		this.#topLo = Math.min(this.#topLo + h, height - Math.max(1, n));
 		this.#topHi = Math.min(this.#topHi + h, height - Math.max(1, n));
 		this.#shown = viewport;
+		this.#bands = h > 0 ? placed.bands.slice(h) : placed.bands;
 		pen.row -= h;
 		pen.limit = this.#topKnown() ? this.#existing() : pen.limit - h;
 
@@ -937,14 +963,45 @@ export class FrameWriter {
 		return offered?.id;
 	}
 
-	/** Write the changed rows of `stream` from the viewport top down (history first). */
-	#rewritten(stream: readonly string[], widths: readonly (number | undefined)[], osc66: boolean): Pen {
+	/**
+	 * Put the direct Kitty bands among `rows` (from the viewport top down) under ids of their own, except
+	 * where the shown row stays. `rows` is then what to draw; `retired` removes the shown bands it lacks,
+	 * which overwriting their text leaves. Bands already in scrollback keep theirs.
+	 */
+	#placeBands(rows: readonly string[]): {
+		rows: readonly string[];
+		bands: (PlacedBand | undefined)[];
+		retired: string;
+	} {
+		const bands: (PlacedBand | undefined)[] = [];
+		let drawn: string[] | undefined;
+		for (let k = 0; k < rows.length; k++) {
+			const row = rows[k]!;
+			const kept = row === this.#shown[k] ? this.#bands[k] : undefined;
+			const band = kept ?? placeBand(row, this.#nextPlacement);
+			if (!band) continue;
+			if (!kept) this.#nextPlacement++;
+			bands[k] = band;
+			(drawn ??= [...rows])[k] = band.row;
+		}
+		let retired = "";
+		for (const band of this.#bands) if (band && !bands.includes(band)) retired += band.deletion;
+		return { rows: drawn ?? rows, bands, retired };
+	}
+
+	/** Write the changed rows of `stream`, drawn as `drawn`, from the viewport top down (history first). */
+	#rewritten(
+		stream: readonly string[],
+		drawn: readonly string[],
+		widths: readonly (number | undefined)[],
+		osc66: boolean,
+	): Pen {
 		const pen = new Pen(this.#cursorRow, this.#existing());
 		const shown = this.#shown;
 		for (let k = 0; k < stream.length; k++) {
 			if (k < shown.length && k < pen.limit && shown[k] === stream[k]) continue;
 			pen.goto(k);
-			pen.out += drawRow(stream[k]!, this.#columns, osc66 ? coveredCells(stream, k) : 0, widths[k]);
+			pen.out += drawRow(drawn[k]!, this.#columns, osc66 ? coveredCells(stream, k) : 0, widths[k]);
 		}
 		if (shown.length > stream.length) {
 			pen.goto(stream.length);
@@ -1048,10 +1105,12 @@ export class FrameWriter {
 			above: [],
 			// History under an empty viewport ends with the row the cursor parks on.
 			viewport: empty ? [""] : viewport,
+			drawn: [],
 			cursor: empty ? null : cursor,
 			screen: [],
 			scheduled: false,
 		};
+		const retired = this.#placeFill(fill);
 		this.#layoutFill(fill, fill.viewport.length, []);
 		const screen = this.#fillScreen(fill, false);
 		const pen = new Pen(this.#cursorRow, this.#existing());
@@ -1061,7 +1120,7 @@ export class FrameWriter {
 		fill.screen = screen;
 		this.#fill = fill;
 		this.#inlineWritten = true;
-		this.#writeFill(fill, pen.out + rows.join("\r\n"), lead, screen);
+		this.#writeFill(fill, retired + pen.out + rows.join("\r\n"), lead, screen);
 		this.#written = history.id;
 		this.#scheduleFill(fill);
 		return history.id;
@@ -1073,10 +1132,10 @@ export class FrameWriter {
 		const empty = rows.length === 0;
 		fill.viewport = empty ? [""] : rows;
 		fill.cursor = empty ? null : cursor;
+		let body = this.#placeFill(fill);
 		this.#layoutFill(fill, fill.viewport.length, history ? this.#fillRows(history) : []);
 		const screen = this.#fillScreen(fill, false);
 		const osc66 = screen.some(row => row.includes("\x1b]66;"));
-		let body = "";
 		for (let row = 0; row < screen.length; row++) {
 			if (screen[row] === fill.screen[row]) continue;
 			body += `${position(row, 0)}${drawRow(screen[row]!, this.#columns, osc66 ? coveredCells(screen, row) : 0)}`;
@@ -1087,6 +1146,14 @@ export class FrameWriter {
 		if (history) this.#written = history.id;
 		this.#scheduleFill(fill);
 		return frame.history?.id;
+	}
+
+	/** Place the bands of the fill's new viewport; returns what removes the shown ones it lacks. */
+	#placeFill(fill: Fill): string {
+		const placed = this.#placeBands(fill.viewport);
+		fill.drawn = placed.rows;
+		this.#bands = placed.bands;
+		return placed.retired;
 	}
 
 	/** Keep the newest history that fits above a viewport of `n` rows on screen; older rows wait in the queue. */
@@ -1105,7 +1172,7 @@ export class FrameWriter {
 	 */
 	#fillScreen(fill: Fill, final: boolean): string[] {
 		const screen = fill.above.map(row => (final ? row.marked : row.plain));
-		for (const row of fill.viewport) screen.push(row);
+		for (const row of fill.drawn) screen.push(row);
 		if (!final) dropCutImages(screen, 0);
 		return screen;
 	}
@@ -1113,7 +1180,10 @@ export class FrameWriter {
 	/** `history`'s rows normalized at the current width, its marks kept apart for the write that commits each row. */
 	#fillRows(history: HistoryBatch): FillRow[] {
 		const rows: FillRow[] = history.rows.map(row => {
-			const plain = normalizeRow(row, this.#columns);
+			const text = normalizeRow(row, this.#columns);
+			const band = placeBand(text, this.#nextPlacement);
+			if (band) this.#nextPlacement++;
+			const plain = band?.row ?? text;
 			return { plain, marked: plain };
 		});
 		for (const { row, before, after } of history.marks ?? []) {
@@ -1287,7 +1357,7 @@ export class FrameWriter {
 			if (!entry) entry = normalizeRowMeta(raw, width);
 			nextNorm.set(raw, entry);
 			anchors ||= entry.text.includes("\x1b7\x1b[");
-			const placement = alternatePlacement(entry.text, row);
+			const placement = placeBand(entry.text, FIRST_ALT_PLACEMENT + row);
 			next.push(placement?.row ?? entry.text);
 			nextWidths.push(placement ? undefined : entry.width);
 			altGraphics ||= entry.graphics || Boolean(placement);
@@ -1342,7 +1412,18 @@ export class FrameWriter {
 		}
 		this.#altShown = next;
 		const show = cursor !== null && cursor.row >= 0 && cursor.row < height;
-		const park = show ? position(cursor.row, Math.min(cursor.col, width - 1)) : body ? position(height - 1, 0) : "";
+		let park = "";
+		if (show) {
+			const col = Math.min(cursor.col, width - 1);
+			if (body || lead || cursor.row !== this.#altCursorRow || col !== this.#altCursorCol) {
+				park = position(cursor.row, col);
+			}
+			this.#altCursorRow = cursor.row;
+			this.#altCursorCol = col;
+		} else {
+			if (body) park = position(height - 1, 0);
+			this.#altCursorRow = -1;
+		}
 		this.#write(body, park, show, lead, next);
 	}
 
@@ -1354,6 +1435,8 @@ export class FrameWriter {
 	#paintBorrowed(frame: FramePlan, prefix = ""): void {
 		const height = this.#rows;
 		const tail = frame.viewport.slice(-height);
+		// The borrowed screen has neither a clipped prefix nor the normal screen's history.
+		dropCutImages(tail, 0);
 		const cut = frame.viewport.length - tail.length;
 		const top = Math.min(this.#resize?.top ?? height, height - tail.length);
 		const rows = [...Array.from({ length: top }, () => ""), ...tail];

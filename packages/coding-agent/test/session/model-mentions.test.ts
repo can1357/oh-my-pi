@@ -43,6 +43,18 @@ function model(provider: string, id: string, name: string, efforts?: readonly Ef
 	return buildModel({ ...BASE, provider, id, name, reasoning: !!efforts, thinking });
 }
 
+const aliased = buildModel({
+	...BASE,
+	provider: "e",
+	id: "s",
+	name: "Aliased",
+	reasoning: true,
+	thinking: {
+		mode: "effort",
+		efforts: [Effort.Low, Effort.High, Effort.Max],
+		effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.Max },
+	},
+});
 const models = [
 	model("a", "x", "X One"),
 	model("b", "y", "Y"),
@@ -50,6 +62,7 @@ const models = [
 	model("d", "r", "R One", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]),
 	model("d", "r:max", "R Max"),
 	model("openai", "g", "G", [Effort.Low, Effort.High]),
+	aliased,
 ];
 let auth: AuthStorage;
 let registry: ModelRegistry;
@@ -117,6 +130,14 @@ function projectMentions(registry: ModelMentionRegistry, text: string): string {
 		}),
 	);
 }
+
+test("canonicalizes an effort alias to its served max tier", () => {
+	expect(mentions.resolve("e/s:xhigh")).toMatchObject({
+		selector: "e/s:max",
+		name: "Aliased · max",
+		thinkingLevel: Effort.Max,
+	});
+});
 
 describe("model mentions", () => {
 	// Inherited parent agents stay available and reserve their pseudonyms (m1), so the new mention is m2.
@@ -192,12 +213,73 @@ describe("model mentions", () => {
 			`ask ${tag("m1", "X One")}, then ${tag("m2", "Y")}. ignore ^nope/z`,
 		);
 		expect(projectMentions(mentions, "^a/x")).toBe(tag("m1", "X One"));
+		expect(projectMentions(mentions, "(use ^b/y) [^a/x]")).toBe(`(use ${tag("m2", "Y")}) [^a/x]`);
 		expect(session.getBranch()).toHaveLength(2);
 		expect(mentions.sessionAgents()[1].model).toEqual(["b/y"]);
 		expect(mentions.sessionAgents()[0].systemPrompt).toBe(getBundledAgent("task")!.systemPrompt);
 		const selectorOf = (agent: string) => mentions.mentions.find(mention => mention.agent === agent)?.selector;
 		expect(expandModelMentionTags(`${tag("m2", "Y")} ${tag("m9", "Unknown")}`, selectorOf)).toBe(
 			`^b/y ${tag("m9", "Unknown")}`,
+		);
+	});
+
+	// File commands and templates split arguments on blanks and strip quotes, which used to mangle
+	// tag-serialized chips; a custom command receives the raw text.
+	test.each<[string, Partial<AgentSessionConfig>]>([
+		[
+			"custom command",
+			{
+				customCommands: [
+					{
+						path: "review.ts",
+						resolvedPath: "/review.ts",
+						source: "project",
+						command: { name: "review", description: "Review", execute: (_args, _ctx, raw) => `Review (${raw})` },
+					},
+				],
+			},
+		],
+		[
+			"slash-command file",
+			{ slashCommands: [{ name: "review", description: "Review", content: "Review ($ARGUMENTS)", source: "test" }] },
+		],
+		[
+			"prompt template",
+			{
+				promptTemplates: [
+					{
+						name: "review",
+						description: "Review",
+						content: "Review ($ARGUMENTS)",
+						source: "test",
+					},
+				],
+			},
+		],
+	])("a %s expansion keeps the chosen atoms instead of re-resolving its text", async (_kind, config) => {
+		// `^a/x,` re-resolved as text would pick the exact id `a/x,`; the chip names `a/x`.
+		vi.spyOn(registry, "getAvailable").mockReturnValue([...models, model("a", "x,", "Comma")]);
+		const { agent, agentSession } = createSession(["Done"], config);
+		const paste = { type: "paste", n: 1, wrapped: true, content: "log  line\twith 'q' x" } as const;
+		const richText = [
+			"/review ",
+			{ type: "model", selector: "a/x", name: "X One" },
+			", ",
+			{ type: "model", selector: "d/r:high", name: "R One · high" },
+			" ",
+			{ type: "model", selector: "b/y", name: "Y", agent: "m7" },
+			" ",
+			paste,
+		] as const;
+		await agentSession.prompt(richTextToLlmText(richText), { richText });
+		expect(agentSession.modelMentions.map(mention => mention.selector)).toEqual(["a/x", "d/r:high", "b/y"]);
+		const user = agent.state.messages.find(message => message.role === "user");
+		const sentPaste =
+			user?.role === "user" && user.richText?.find(part => typeof part !== "string" && part.type === "paste");
+		expect(sentPaste && richTextToLlmText(sentPaste.content)).toBe(paste.content);
+		const turn = JSON.stringify(convertToLlm(agent.state.messages));
+		expect(turn).toContain(
+			JSON.stringify(`Review (${tag("m1", "X One")}, ${tag("m2", "R One · high")} ${tag("m3", "Y")} `).slice(1, -1),
 		);
 	});
 

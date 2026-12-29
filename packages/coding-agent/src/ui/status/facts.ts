@@ -28,7 +28,7 @@ export interface StatusModel {
 	readonly id: string;
 	/** Display name (`Claude Opus`); the id stands in when absent. */
 	readonly name?: string;
-	/** Provider id, shown before the model under `segmentOptions.model.showProvider`. */
+	/** Canonical provider ID; the renderer formats it according to the display mode. */
 	readonly provider?: string;
 	/** The model accepts a thinking level. */
 	readonly thinking: boolean;
@@ -103,6 +103,8 @@ export interface StatusQuota {
 		readonly unavailableReason?: string;
 		readonly expiring?: { readonly tier: "soon" | "imminent"; readonly count: number };
 	};
+	/** Purchased credit balance, present while credits pay for the active account's requests. */
+	readonly paidCredits?: { readonly balance: string };
 }
 
 /** Advisor roster summary (the eye after the model name). */

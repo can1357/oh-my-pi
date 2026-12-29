@@ -10,10 +10,12 @@
  * attached session onto the one upstream, serves cacheable results from the
  * store all units share, and starts the upstream only when a request needs it.
  *
- * Sharing follows the protocol era, never a flag:
+ * Sharing follows the protocol era and transport:
  * - A modern server is stateless by specification, so one process (or one
  *   origin) serves every session and is stopped whenever it sits unused.
- * - A handshake-era server holds a session in its process, so each MCP
+ * - A handshake-era stdio server is shared by the sessions attached to it and
+ *   stops with its last lease.
+ * - A handshake-era remote server holds a session in its origin, so each MCP
  *   manager gets its own unit ({@link mcpUnitKey}), started on its first real
  *   request and stopped when that manager lets go.
  *
@@ -160,11 +162,12 @@ export function mcpPublicIdentity(spec: McpServerSpec): string {
 
 /**
  * Unit key of the upstream `instance` reaches. Every session shares the one
- * modern unit; a handshake-era unit belongs to a single MCP manager.
+ * modern unit and the one handshake-era stdio unit; a handshake-era remote
+ * unit belongs to a single MCP manager.
  */
 export function mcpUnitKey(spec: McpServerSpec, era: McpEra, instance: string): string {
 	const identity = mcpIdentity(spec);
-	return era === "modern" ? identity : `${identity}#${instance}`;
+	return era === "modern" || spec.transport === "stdio" ? identity : `${identity}#${instance}`;
 }
 
 /**
@@ -364,7 +367,7 @@ export interface McpAttachRequest {
 	era: McpEra;
 	/** Configured server name, for the board label. */
 	name: string;
-	/** Owner of a handshake-era unit: one id per MCP manager, the same on every re-attach. */
+	/** Owner of a handshake-era remote unit: one id per MCP manager, the same on every re-attach. */
 	instance: string;
 	/** Linger of an unleased modern unit, in milliseconds. */
 	idleMs: number;

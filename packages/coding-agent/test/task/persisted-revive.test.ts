@@ -43,6 +43,7 @@ import {
 import type { SessionEntryBase, SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
+import { spotlightAllowed } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
@@ -532,7 +533,7 @@ describe("persisted subagent revival", () => {
 		const created = stubCreate();
 		await revivePersisted();
 
-		expect(created.options).toMatchObject({ enableLsp: true, mcpManager: hostileMcp });
+		expect(created.options).toMatchObject({ enableLsp: true, enableMCP: true, mcpManager: hostileMcp });
 		expect(created.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__server_read"]);
 		expect([created.options?.restrictToolNames, created.options?.customTools]).toEqual([undefined, undefined]);
 	});
@@ -546,6 +547,7 @@ describe("persisted subagent revival", () => {
 		);
 		const scoped = stubCreate();
 		await revivePersisted({ mcpServers: ["alpha"] });
+		expect(scoped.options).toMatchObject({ enableMCP: true, mcpServers: ["alpha"] });
 		expect(scoped.options?.mcpTools?.map(tool => tool.name)).toEqual(["mcp__alpha_read"]);
 	});
 
@@ -1022,6 +1024,18 @@ describe("persisted subagent revival", () => {
 		expect(resolveThresholdTokens(200_000, revivedCompaction)).toBe(144_000);
 		expect(shouldCompact(130_000, 200_000, revivedCompaction)).toBe(false);
 		expect(shouldCompact(144_001, 200_000, revivedCompaction)).toBe(true);
+	});
+
+	it("follows its agent's current Spotlight entry, as a resumed session follows the experiment switch", async () => {
+		const settings = Settings.isolated({
+			"spotlight.experiment.enabled": true,
+			"task.agentSpotlightOverrides": { reviewer: false },
+		});
+		const created = stubCreate();
+		await revivePersisted({ agent: "reviewer" }, { settings });
+		expect(spotlightAllowed(revivedSettings(created))).toBe(false);
+		await revivePersisted({ agent: "worker" }, { settings });
+		expect(spotlightAllowed(revivedSettings(created))).toBe(true);
 	});
 
 	it("caps a revived subagent's cache warming at streaming, like a fresh spawn, so it never warms once settled", async () => {

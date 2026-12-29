@@ -2,6 +2,7 @@
 export * from "./agent";
 // Loop functions
 export * from "./agent-loop";
+export * from "./message-context";
 // Committed tool head requests send
 export * from "./wire-tools";
 // Compaction

@@ -9,10 +9,10 @@ import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { holdBlockedStatus } from "../utils/run-status";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
-import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkHeadBytes } from "./output-meta";
+import { resolveOutputMaxColumns, resolveOutputSinkArtifactMaxBytes, resolveOutputSinkWindows } from "./output-meta";
 import { createRoot, effect, nativeRendering, untrack } from "@oh-my-pi/pi-tui";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
-import { type ConsoleLine, minimizedConsoles } from "../ui/dock/jobs";
+import { type ConsoleLine, minimizedConsoles } from "./minimized-consoles";
 import { CONSOLE_SHEET, PtyConsole, PtyConsoleModel } from "../ui/overlays/panels/pty-console";
 import { consoleStateLabel } from "../ui/styles/panels/pty-console";
 import { sheetView } from "../ui/overlays/sheet";
@@ -119,7 +119,7 @@ export async function runInteractiveBashPty(
 	const sink = new OutputSink({
 		allocateArtifact: options.allocateArtifact,
 		sanitizeOutput: options.sanitizeOutput,
-		headBytes: resolveOutputSinkHeadBytes(settings),
+		...resolveOutputSinkWindows(settings),
 		artifactMaxBytes: resolveOutputSinkArtifactMaxBytes(settings),
 		maxColumns: resolveOutputMaxColumns(settings),
 	});

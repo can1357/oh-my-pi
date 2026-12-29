@@ -4,7 +4,7 @@
 //! lives in `omp_voice::audio`; these classes adapt its mono `f32` contract to
 //! TypeScript callbacks and `Float32Array` buffers.
 
-use std::sync::{Arc, LazyLock, mpsc};
+use std::sync::Arc;
 
 use napi::{
 	Env, Error,
@@ -12,7 +12,12 @@ use napi::{
 	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode, UnknownReturnValue},
 };
 use napi_derive::napi;
-use omp_voice::audio::{CaptureStream, PlaybackState, PlaybackStream};
+use omp_voice::{
+	audio::{
+		CaptureOpened, CaptureOptions, CaptureStream, PlaybackState, PlaybackStream, open_capture,
+	},
+	device,
+};
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -25,61 +30,58 @@ type CaptureCallback = ThreadsafeFunction<Float32Array, UnknownReturnValue>;
 /// an open releases it while the OS still holds the device start.
 type CallbackSlot = Arc<Mutex<Option<CaptureCallback>>>;
 
-type OpenResult = std::result::Result<CaptureStream, String>;
-
-struct OpenRequest {
-	sample_rate: u32,
-	callback:    CallbackSlot,
-	cancelled:   CancellationToken,
-	done:        oneshot::Sender<OpenResult>,
+/// One host audio endpoint.
+#[napi(object)]
+pub struct AudioDevice {
+	/// Backend-stable id to open the device by: the `CoreAudio` UID on macOS,
+	/// the WASAPI endpoint id on Windows, `pulse:<name>` or `alsa:<name>` on
+	/// Linux.
+	pub id:         String,
+	/// Human-readable name.
+	pub name:       String,
+	/// Whether this is the system default for its direction.
+	pub is_default: bool,
 }
 
-/// One thread opens every microphone in turn. The OS can hold a capture start
-/// indefinitely (macOS does while a microphone permission prompt is
-/// unanswered); such an open holds this thread alone, and later opens queue
-/// behind it instead of each stranding a thread of their own.
-static OPENER: LazyLock<std::result::Result<mpsc::Sender<OpenRequest>, String>> =
-	LazyLock::new(|| {
-		let (requests, queue) = mpsc::channel::<OpenRequest>();
-		std::thread::Builder::new()
-			.name("pi-audio-open".into())
-			.stack_size(256 * 1024)
-			.spawn(move || {
-				for request in queue {
-					open_requested(request);
-				}
-			})
-			.map(|_| requests)
-			.map_err(|error| format!("Failed to start the microphone opener: {error}"))
-	});
-
-fn open_requested(request: OpenRequest) {
-	let OpenRequest { sample_rate, callback, cancelled, done } = request;
-	if cancelled.is_cancelled() {
-		return;
-	}
-	let started = CaptureStream::start(sample_rate, move |samples| {
-		if let Some(on_audio) = callback.lock().as_ref() {
-			on_audio
-				.call(Ok(Float32Array::new(samples.to_vec())), ThreadsafeFunctionCallMode::NonBlocking);
-		}
-	});
-	match started {
-		Ok(mut stream) if cancelled.is_cancelled() => {
-			let _ = stream.stop();
-		},
-		started => {
-			// The caller stopped waiting: release the microphone it no longer
-			// wants.
-			if let Err(Ok(mut stream)) = done.send(started) {
-				let _ = stream.stop();
-			}
-		},
+impl From<device::AudioDevice> for AudioDevice {
+	fn from(device: device::AudioDevice) -> Self {
+		Self { id: device.id, name: device.name, is_default: device.is_default }
 	}
 }
 
-/// Default-microphone capture converted to mono `f32` at the requested sample
-/// rate.
+/// The host's microphones and speakers.
+#[napi(object)]
+pub struct AudioDevices {
+	/// Capture devices, the system default marked.
+	pub inputs:  Vec<AudioDevice>,
+	/// Playback devices, the system default marked.
+	pub outputs: Vec<AudioDevice>,
+}
+
+/// List the host's microphones and speakers. Ids open devices through
+/// `AudioCapture.open`'s `deviceId` and `LiveWebRtcPeer`'s `outputDeviceId`.
+#[napi]
+pub fn list_audio_devices() -> Result<AudioDevices> {
+	let list = |devices: omp_voice::VoiceResult<Vec<device::AudioDevice>>| {
+		devices
+			.map(|devices| devices.into_iter().map(AudioDevice::from).collect())
+			.map_err(Error::from_reason)
+	};
+	Ok(AudioDevices {
+		inputs:  list(device::list_inputs())?,
+		outputs: list(device::list_outputs())?,
+	})
+}
+
+/// Options for `AudioCapture.open`.
+#[napi(object)]
+pub struct AudioCaptureOptions {
+	/// Microphone id from `listAudioDevices().inputs`; unset captures from the
+	/// system default. An unknown id fails the open with an error naming it.
+	pub device_id: Option<String>,
+}
+
+/// Microphone capture converted to mono `f32` at the requested sample rate.
 #[napi]
 pub struct AudioCapture {
 	stream: Mutex<Option<CaptureStream>>,
@@ -87,8 +89,9 @@ pub struct AudioCapture {
 
 #[napi]
 impl AudioCapture {
-	/// Start opening the default microphone, which delivers low-latency mono
-	/// PCM chunks to `onAudio` once open.
+	/// Start opening a microphone (`options.deviceId`, else the system
+	/// default), which delivers low-latency mono PCM chunks to `onAudio` once
+	/// open.
 	///
 	/// The device opens off the JS thread, one open at a time: the OS can hold
 	/// a capture start indefinitely (macOS does while a microphone permission
@@ -99,21 +102,29 @@ impl AudioCapture {
 		sample_rate: u32,
 		#[napi(ts_arg_type = "(error: Error | null, samples: Float32Array) => void")]
 		on_audio: CaptureCallback,
+		options: Option<AudioCaptureOptions>,
 	) -> Result<AudioCaptureOpening> {
-		let opener = OPENER
-			.as_ref()
-			.map_err(|error| Error::from_reason(error.clone()))?;
+		let options = CaptureOptions { device: options.and_then(|options| options.device_id) };
 		let callback = Arc::new(Mutex::new(Some(on_audio)));
 		let cancelled = CancellationToken::new();
-		let (done, opened) = oneshot::channel();
-		opener
-			.send(OpenRequest {
-				sample_rate,
-				callback: Arc::clone(&callback),
-				cancelled: cancelled.clone(),
-				done,
-			})
-			.map_err(|_| Error::from_reason("The microphone opener has stopped"))?;
+		let opened = open_capture(sample_rate, options, {
+			let callback = Arc::clone(&callback);
+			let cancelled = cancelled.clone();
+			move || {
+				if cancelled.is_cancelled() {
+					return None;
+				}
+				let on_audio = move |samples: &[f32]| {
+					if let Some(on_audio) = callback.lock().as_ref() {
+						on_audio.call(
+							Ok(Float32Array::new(samples.to_vec())),
+							ThreadsafeFunctionCallMode::NonBlocking,
+						);
+					}
+				};
+				Some((on_audio, ()))
+			}
+		});
 		Ok(AudioCaptureOpening { callback, cancelled, opened: Mutex::new(Some(opened)) })
 	}
 
@@ -133,7 +144,7 @@ impl AudioCapture {
 pub struct AudioCaptureOpening {
 	callback:  CallbackSlot,
 	cancelled: CancellationToken,
-	opened:    Mutex<Option<oneshot::Receiver<OpenResult>>>,
+	opened:    Mutex<Option<oneshot::Receiver<CaptureOpened<()>>>>,
 }
 
 #[napi]
@@ -160,7 +171,7 @@ impl AudioCaptureOpening {
 					() = cancelled.cancelled() => Ok(None),
 					result = opened => result
 						.map_err(|_| Error::from_reason("The microphone opener stopped before opening the microphone"))?
-						.map(Some)
+						.map(|(stream, ())| Some(stream))
 						.map_err(Error::from_reason),
 				}
 			},

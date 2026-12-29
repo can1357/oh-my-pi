@@ -30,9 +30,11 @@ import { sanitizeText } from "@oh-my-pi/pi-utils";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { MAIN_AGENT_ID } from "../registry/agent-hub-types";
 import type { TanResultDetails } from "../session/transcript/messages";
+import { asyncJobId } from "../session/transcript/tool-execution";
 import type { ObservableSession } from "../task/session-observer-registry";
 import { isTaskToolDetails } from "../task/task-details";
 import { shellStep } from "../tools/shell-commands";
+import { liveSource, nativeShellStreams, OWN_OUTPUT, outputSources } from "../tools/shell-steps";
 import type { Addressee } from "../ui/composer/address";
 import { isActive, type TrayAgentItem, type TrayItem, type TrayJob, trayDoingText } from "../ui/dock/tray";
 import { jobThreadButtons, receiptLine, receiptText } from "../ui/fleet/thread";
@@ -52,6 +54,8 @@ import { splitNonProse } from "./view-model/prompt/markdown-prose";
 
 /** Output lines an unfolded agent shows. */
 const THREAD_OUT_LINES = 4;
+/** How often a console following a running job's pipe or redirected file reads it again. */
+const STREAMS_POLL_MS = 500;
 
 /** A fleet item as last seen. */
 interface Known {
@@ -96,6 +100,8 @@ export interface FleetThreadsHost<Block> {
 	act(act: string, ref: string): void;
 	/** Whether agent `id` is a `/tan` tangent: its runs end in cards of their own, not receipts. */
 	isTangent(id: string): boolean;
+	/** Whether agent `id` runs outside this session: its turn cannot be stopped without ending it. */
+	runsElsewhere(id: string): boolean;
 	now(): number;
 }
 
@@ -124,14 +130,6 @@ function envelope(text: string, tags: readonly string[]): string[] {
 		if (body?.trim()) return body.split("\n");
 	}
 	return [];
-}
-
-/** The background job a tool card's result started, if any (`details.async.jobId`). */
-function cardJobId(details: unknown): string | undefined {
-	if (typeof details !== "object" || details === null || !("async" in details)) return undefined;
-	const async = details.async;
-	if (typeof async !== "object" || async === null || !("jobId" in async)) return undefined;
-	return typeof async.jobId === "string" ? async.jobId : undefined;
 }
 
 /** Matches in transcript order, even when an older card's result arrives after a newer one's. */
@@ -270,6 +268,14 @@ export class FleetThreads<Block> implements FleetView {
 	readonly #tick = signal(0);
 	/** Bumped on every job manager change: {@link FleetThreads.job} reads live jobs. */
 	readonly #jobsTick = signal(0);
+	/**
+	 * Bumped every {@link STREAMS_POLL_MS} while {@link FleetThreads.job} reads a running job's pipes
+	 * and redirected files: their writes raise no job event.
+	 */
+	readonly #streamsTick = signal(0);
+	#streamsPoll: NodeJS.Timeout | undefined;
+	/** {@link FleetThreads.job} read a running job's streams since the last poll: the poll goes on. */
+	#streamsRead = false;
 	/** Every agent the tray showed and every job its feed followed, as last seen. */
 	readonly #known: Signal<ReadonlyMap<string, Known>>;
 	/**
@@ -329,6 +335,8 @@ export class FleetThreads<Block> implements FleetView {
 	}
 
 	dispose(): void {
+		clearInterval(this.#streamsPoll);
+		this.#streamsPoll = undefined;
 		for (const dispose of this.#disposers.splice(0)) dispose();
 		this.#cardScope.dispose();
 	}
@@ -356,7 +364,7 @@ export class FleetThreads<Block> implements FleetView {
 			reveal,
 			tail: detail.tail,
 			out,
-			live: status !== undefined && isActive(status),
+			stoppable: status !== undefined && isActive(status) && !this.#host.runsElsewhere(id),
 		};
 	}
 
@@ -373,15 +381,45 @@ export class FleetThreads<Block> implements FleetView {
 		const job = this.#host.jobs()?.getJob(id);
 		if (!job) return undefined;
 		const output =
-			job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText);
+			(job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText)) ?? "";
 		const exitCode = job.latestDetails?.exitCode;
 		return {
 			status: job.status,
 			step: shellStep(job.process?.trace?.()),
-			output: output ?? "",
+			...this.#followed(job, output),
 			...(typeof exitCode === "number" ? { exitCode } : {}),
 			durationMs: Math.max(0, (job.endTime ?? this.#host.now()) - job.startTime),
 		};
+	}
+
+	/**
+	 * What job `job`'s console shows: its own `output`, unless it writes a pipe or redirected file the
+	 * jobs sheet would follow instead ({@link liveSource}); a binary stream leaves the own output.
+	 */
+	#followed(job: AsyncJob, output: string): Pick<JobRun, "output" | "source"> {
+		const process = job.process;
+		if (!process?.streams) return { output };
+		const open = job.status === "running";
+		if (open) this.#pollStreams();
+		const own = { text: output, modified: process.outputModified?.(), open };
+		const source = liveSource(outputSources(own, nativeShellStreams(process.streams)), this.#host.now());
+		const tail = source.id === OWN_OUTPUT ? undefined : source.tail();
+		return tail === undefined ? { output } : { output: tail, source: source.label };
+	}
+
+	/** Read the streams again on the next poll; the poll stops once a poll passes without a read. */
+	#pollStreams(): void {
+		this.#streamsTick();
+		this.#streamsRead = true;
+		this.#streamsPoll ??= setInterval(() => {
+			if (this.#streamsRead) {
+				this.#streamsRead = false;
+				this.#streamsTick.update(n => n + 1);
+				return;
+			}
+			clearInterval(this.#streamsPoll);
+			this.#streamsPoll = undefined;
+		}, STREAMS_POLL_MS);
 	}
 
 	/**
@@ -534,7 +572,7 @@ export class FleetThreads<Block> implements FleetView {
 		// A partial or final result can add, replace or retract the agents/job this same card lists.
 		effect(() => {
 			const details = result()?.details;
-			const job = cardJobId(details);
+			const job = asyncJobId(details);
 			let changed = false;
 			if (job !== previousJob) {
 				if (previousJob !== undefined) this.#jobCards.remove(previousJob, index);

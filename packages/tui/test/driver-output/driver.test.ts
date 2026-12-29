@@ -382,6 +382,57 @@ describe("createTerminalDriver terminal quirks", () => {
 		}
 	});
 
+	it("declares a terminal stalled when deferOutput holds output below the 64 MiB threshold without progress", async () => {
+		vi.useFakeTimers();
+		try {
+			const pending = 2 * 1024 * 1024;
+			const { driver } = await setup({}, { pending: () => pending, onDrain: () => {} });
+
+			const reasons: string[] = [];
+			driver.onDisconnect(reason => reasons.push(reason));
+			expect(driver.deferOutput?.(() => {})).toBe(true);
+			vi.advanceTimersByTime(59_000);
+			expect(reasons).toEqual([]);
+			vi.advanceTimersByTime(2_000);
+			expect(reasons).toEqual(["output stalled"]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("keeps waiting while a deferred terminal makes progress and resumes on drain", async () => {
+		vi.useFakeTimers();
+		try {
+			let pending = 2 * 1024 * 1024;
+			let drain: (() => void) | undefined;
+			const { driver } = await setup(
+				{},
+				{
+					pending: () => pending,
+					onDrain: cb => {
+						drain = cb;
+					},
+				},
+			);
+
+			const reasons: string[] = [];
+			let resumed = 0;
+			driver.onDisconnect(reason => reasons.push(reason));
+			expect(driver.deferOutput?.(() => resumed++)).toBe(true);
+			vi.advanceTimersByTime(40_000);
+			pending -= 256 * 1024;
+			vi.advanceTimersByTime(40_000);
+			expect(reasons).toEqual([]);
+			pending = 0;
+			drain?.();
+			expect(resumed).toBe(1);
+			vi.advanceTimersByTime(120_000);
+			expect(reasons).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("delivers a stop's queued teardown when restoreNow interrupts it, without leaving a screen it never entered", async () => {
 		/** A terminal that has not read anything yet: writes wait until `syncWrites` flushes or drops them. */
 		const busySink = () => {

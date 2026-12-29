@@ -4,7 +4,7 @@ How the coding agent assembles its system prompt and what users can control with
 
 Primary implementation:
 
-- `packages/coding-agent/src/main.ts` (`applyResolvedSystemPromptInputs`)
+- `packages/coding-agent/src/main.ts` (CLI flags → `CreateAgentSessionOptions.promptFiles`)
 - `packages/coding-agent/src/sdk.ts` (`CreateAgentSessionOptions`, prompt construction)
 - `packages/coding-agent/src/system-prompt.ts` (`discoverSystemPromptOverride`, `buildSystemPrompt`, `BuildSystemPromptOptions`)
 - `packages/coding-agent/src/prompts/system/system-prompt.md` (default instruction template)
@@ -27,6 +27,7 @@ On Anthropic, the system cache breakpoint lands on the last block before the fir
 | `SYSTEM.md`                             | Discovered config file | Existing plain-text custom route. Used only when no explicit override is supplied.                                                 |
 | `--append-system-prompt <text-or-file>` | CLI                    | Adds plain text to the rendered prompt. Highest append precedence.                                                                 |
 | `APPEND_SYSTEM.md`                      | Discovered config file | Existing plain-text append route; used when the append flag is absent.                                                             |
+| `model-instructions/*.md`               | Discovered config dir  | Per-model plain text placed at a named section of the prompt. See [Per-model instructions](#per-model-instructions).               |
 | `systemPromptTemplates`                 | `config.yml` setting   | Per-model template file. Used only when no custom prompt above applies. See [Per-model templates](#per-model-templates). |
 
 **CLI precedence:** An explicit `--system-prompt` or `--system-prompt-template` flag wins over discovered `SYSTEM_TEMPLATE.md` and `SYSTEM.md`; an explicit `--append-system-prompt` wins over discovered `APPEND_SYSTEM.md`. The two custom-prompt flags are mutually exclusive, and supplying both fails clearly. An explicitly supplied empty `--system-prompt` literal still counts as explicit and suppresses custom-prompt discovery.
@@ -39,7 +40,11 @@ Without an explicit custom source, discovery is project-first, then user-level. 
 
 The native user path follows the active profile: with `omp --profile work`, `~/.omp/agent` becomes `~/.omp/profiles/work/agent`. `PI_CONFIG_DIR` changes the native config-directory name. Both capability discovery (`SYSTEM.md`, `SYSTEM_TEMPLATE.md`) and the shared config-base lookup (`APPEND_SYSTEM.md`, `TITLE_SYSTEM.md`, which searches only `<cwd>/.omp/` and the agent directory) resolve the native user base through `getAgentDir()`, so in the default profile `PI_CODING_AGENT_DIR` relocates all four; named profiles ignore it. An explicit CLI flag or programmatic API option still wins over every discovered file. See [Configuration usage](./config-usage.md) for the shared config-directory contract.
 
-`--system-prompt-template <path>` is a strict file path: a missing, unreadable, empty, or malformed template is an error, never a literal prompt. An empty discovered `SYSTEM_TEMPLATE.md` is skipped (the discovered literal, if any, already won discovery). Malformed templates discovered directly by `buildSystemPrompt()` warn and render the bundled prompt. CLI discovery forwards the loaded source as an explicit SDK template, so a malformed discovered template fails CLI startup. A same-scope literal always wins discovery, so a malformed template beside a literal is never rendered. Discovered templates are read once through capability discovery; later runtime rebuilds re-render that in-memory source.
+`--system-prompt-template <path>` is a strict file path: a missing, unreadable, empty, or malformed template is an error, never a literal prompt. An empty discovered `SYSTEM_TEMPLATE.md` is skipped (the discovered literal, if any, already won discovery). A malformed discovered template warns and renders the bundled prompt. A same-scope literal always wins discovery, so a malformed template beside a literal is never rendered.
+
+### Applying edits mid-session
+
+Prompt rebuilds read the files named by `--system-prompt`, `--system-prompt-template`, and `--append-system-prompt` (resolved to absolute paths at launch), `APPEND_SYSTEM.md`, `PERSONALITY.md`, and `systemPromptTemplates` files from disk; discovered `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, `model-instructions/*.md`, context files, rules, and skills come through a discovery cache. A rebuild can happen at any time (model switch, tool change), so an edit may land before you ask for it. A named file that becomes unreadable or empty mid-session keeps its last loaded text. Run `/reload` to apply edits now: it reloads plugins, task agents, custom commands and (in the interactive TUI) MCP servers, drops the discovery cache, re-renders the prompt, and, when the result differs from what the model last received, sends it with the next request (one prompt-cache break). When nothing changed it reports so and leaves the cache intact. `TITLE_SYSTEM.md` is read once at launch.
 
 ### Text or file resolution
 
@@ -99,7 +104,7 @@ Which automatic inputs reach each kind of session. An input applies only when it
 
 `SYSTEM_TEMPLATE.md` and `--system-prompt-template <path>` select raw template source from a file. Programmatic callers can instead pass raw source through `CreateAgentSessionOptions.systemPromptTemplate` or `buildSystemPrompt({ systemPromptTemplate })`; those programmatic options are the template itself, not a path. Each route is rendered instead of the bundled `system-prompt.md` with the same live data as that bundled template.
 
-Generated blocks that are outside block 0 remain normal: the `<project-context>` footer (including generated context, active nested-repository context, and append material), computer safety, and provider tool schemas are retained. Data-driven sections that normally live inside the bundled template are not appended by magic. `skills`, `rules`, `alwaysApplyRules`, `toolInventory`, `internalUrls` (one rendered line per internal URL scheme available in the session), `internalUrlReference` (the sub-path, query and limit grammar those lines leave out, one line per scheme; the bundled template inlines it only when `read` is absent, since `read help://read/urls` serves it on demand), `mountedCommands`, `toolCommandDocs`, and `hasDynamicToolCommands` are available to the template, but each is emitted only if the template references it. In particular, omitting `{{toolInventory}}` or `{{toolCommandDocs}}` omits that in-block catalog. The bundled template's `# Tool Commands` section is gated on `{{#if mountedCommands.length}}`: it says each listed tool is also a command in `{{toolRefs.bash}}` with `--help` usage derived from its schema, then inserts `{{toolCommandDocs}}` for the catalog and inlined usage. A mounted tool's `{{toolRefs.<tool>}}` is its bare name, which is also the command to run; `hasDynamicToolCommands` is true when any mounted command carries a dynamic summary. A mount notice renders `tool-command-mount-notice.md`, and mounted MCP guidance renders `mcp-tool-command-guidance.md`. Mount-notice dedupe follows the rendered output: the rebuild claims the catalog names only when its rendered block 0 actually contains the `toolCommandDocs` text, so a template that references `{{toolCommandDocs}}` keeps dedupe while one that omits the section stays honest. The plain custom prompt route (`SYSTEM.md` / `--system-prompt`) never claims it.
+Generated blocks that are outside block 0 remain normal: the `<project-context>` footer (including generated context, active nested-repository context, and append material), computer safety, and provider tool schemas are retained. Data-driven sections that normally live inside the bundled template are not appended by magic. `skills`, `rules`, `alwaysApplyRules`, `toolInventory`, `internalUrls` (one rendered line per internal URL scheme available in the session), `internalUrlReference` (the sub-path, query and limit grammar those lines leave out, one line per scheme; the bundled template inlines it only when `read` is absent, since `read help://read/urls` serves it on demand), `mountedCommands`, `toolCommandDocs`, and `hasDynamicToolCommands` are available to the template, but each is emitted only if the template references it. In particular, omitting `{{toolInventory}}` or `{{toolCommandDocs}}` omits that in-block catalog. The bundled template's `# Tool Commands` section is gated on `{% if mountedCommands %}`: it says each listed tool is also a command in `{{toolRefs.bash}}` with `--help` usage derived from its schema, then inserts `{{toolCommandDocs}}` for the catalog and inlined usage. A mounted tool's `{{toolRefs.<tool>}}` is its bare name, which is also the command to run; `hasDynamicToolCommands` is true when any mounted command carries a dynamic summary. A mount notice renders `tool-command-mount-notice.md`, and mounted MCP guidance renders `mcp-tool-command-guidance.md`. Mount-notice dedupe follows the rendered output: the rebuild claims the catalog names only when its rendered block 0 actually contains the `toolCommandDocs` text, so a template that references `{{toolCommandDocs}}` keeps dedupe while one that omits the section stays honest. The plain custom prompt route (`SYSTEM.md` / `--system-prompt`) never claims it.
 
 The generated project/footer route already renders `contextFiles` and `appendPrompt` once. A template SHOULD NOT render those fields in block 0 unless it intentionally wants duplicate copies.
 
@@ -115,7 +120,7 @@ The language uses a Jinja-style subset plus three extensions: loop separators, n
  
 Values inserted into a template are data, not a second template pass: template-looking text inside `toolCommandDocs`, context files, tool descriptions, or other values is not recursively rendered.
 
-Treat both sides of this boundary as prompt input. Protect template files like other system-level configuration, and review workspace, extension, MCP, and mounted tool command descriptions before treating them as trusted policy; a dynamic command summary is third-party text. The CLI reads a template file once at launch. Programmatic raw source is already in memory. Later runtime prompt rebuilds re-render that in-memory source with current live data and settings, but do not re-read a changed file; restart OMP after editing the file.
+Treat both sides of this boundary as prompt input. Protect template files like other system-level configuration, and review workspace, extension, MCP, and mounted tool command descriptions before treating them as trusted policy; a dynamic command summary is third-party text. The CLI re-reads template files on every prompt rebuild; run `/reload` after editing one. Programmatic raw source (`systemPromptTemplate`) is already in memory: rebuilds re-render it with current live data and settings.
 
 ## Plain-text and template contracts
 
@@ -223,7 +228,7 @@ systemPromptTemplates:
 
 #### Start from the bundled template
 
-Base every per-model template on the bundled default instruction template. Reference copy: [`system-prompt.md` on GitHub](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/prompts/system/system-prompt.md) (in a checkout: [`packages/coding-agent/src/prompts/system/system-prompt.md`](../packages/coding-agent/src/prompts/system/system-prompt.md)); use the file from the tag matching your installed version. Copy that file, then adapt its prose for the target model. It carries the tool policy, delegation, and workflow guidance a template written from scratch would lose, plus the sections only the template inserts (`{{toolInventory}}`, `{{skills}}`, `{{rules}}`, `{{alwaysApplyRules}}`, `{{internalUrls}}`, `{{toolCommandDocs}}`, `{{#if subagent}}`); a template that omits one renders without that section. Follow [Migrate the bundled prompt](#migrate-the-bundled-prompt), and diff your copy against the shipped file after each OMP update.
+Base every per-model template on the bundled default instruction template. Reference copy: [`system-prompt.md` on GitHub](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/prompts/system/system-prompt.md) (in a checkout: [`packages/coding-agent/src/prompts/system/system-prompt.md`](../packages/coding-agent/src/prompts/system/system-prompt.md)); use the file from the tag matching your installed version. Copy that file, then adapt its prose for the target model. It carries the tool policy, delegation, and workflow guidance a template written from scratch would lose, plus the sections only the template inserts (`{{toolInventory}}`, `{{skills}}`, `{{rules}}`, `{{alwaysApplyRules}}`, `{{internalUrls}}`, `{{toolCommandDocs}}`, `{% if subagent %}`); a template that omits one renders without that section. Follow [Migrate the bundled prompt](#migrate-the-bundled-prompt), and diff your copy against the shipped file after each OMP update.
 
 #### Matching
 
@@ -234,10 +239,69 @@ Base every per-model template on the bundled default instruction template. Refer
 
 #### Runtime behavior
 
-- Templates also apply to subagent sessions; keep the `{{#if subagent}}` branches from the bundled template.
+- Templates also apply to subagent sessions; keep the `{% if subagent %}` branches from the bundled template.
 - The prompt re-renders when the selected template changes: on `/model` and role switches, retry-fallback hops, and mid-session edits to `systemPromptTemplates`.
 - Explicit and discovered prompts (`--system-prompt`, `--system-prompt-template`, `SYSTEM.md`, `SYSTEM_TEMPLATE.md`) take precedence; the per-model file is not read while one of them applies.
 - The file is read like a discovered `SYSTEM_TEMPLATE.md`: a missing, empty, or malformed file logs a warning and falls back to the bundled prompt.
+
+### Per-model instructions
+
+Each Markdown file in a `model-instructions/` folder adds its body to the prompt while a matching model is active, at a chosen place, without copying the whole prompt into a [per-model template](#per-model-templates). The folders are `~/.omp/agent/model-instructions/` (user) and `<cwd>/.omp/model-instructions/` (project); nothing is added until a file exists.
+
+`~/.omp/agent/model-instructions/deepseek-flash.md`:
+
+```markdown
+---
+models: "**/deepseek-*-flash"
+at: general
+---
+Issue every independent tool call in one message.
+```
+
+`~/.omp/agent/model-instructions/qwen.md`:
+
+```markdown
+---
+models: ["qwen/*", "openrouter/qwen/*"]
+exclude: "**/*coder*"
+at: critical
+---
+Keep replies under ten lines.
+```
+
+#### Matching
+
+- `models` (required) and `exclude` take a glob or a list of globs; quote globs that start with `*`, which YAML otherwise reads as an alias. They match like `enabledModels`: case-insensitive, against both `provider/model-id` and the bare model id. `*` stops at `/`, so `**/deepseek-*` also matches routed ids such as `openrouter/deepseek/deepseek-v4.1-flash`; `provider/*` matches every model of that provider.
+- A file applies when any `models` glob matches and no `exclude` glob does. Every matching file applies: user files first, then project files, each by file name. A project file shadows the user file of the same name.
+
+#### Placement
+
+`at` names the section the text is added to the end of. Default: `append`.
+
+| Anchor | End of |
+| --- | --- |
+| `engineering` | Engineering |
+| `skills_rules` | Skills & Rules |
+| `tools` | Tool inventory and tool commands |
+| `general` | Tool Policy › General |
+| `tool_io` | Tool I/O |
+| `specialized_tools` | Specialized Tools |
+| `exploration` | Exploration |
+| `delegation` | Delegation |
+| `before_editing` | Workflow › Before Editing |
+| `verify` | Workflow › Verify (Hand-off for subagents) |
+| `cleanup` | Workflow › Cleanup |
+| `delivery` | Delivery |
+| `critical` | The closing `<critical>` list |
+| `append` | The project block, after the `APPEND_SYSTEM.md` / `--append-system-prompt` text |
+
+When a section is not rendered (for example Delegation without the `task` tool), its text follows the preceding section. A custom template (`SYSTEM_TEMPLATE.md`, `systemPromptTemplates`) can declare the same anchors with `{% slot <name> %}`. Text for an anchor the active prompt lacks, including every anchor under a plain `SYSTEM.md`, goes to `append`.
+
+#### Runtime behavior
+
+- A file with an unknown frontmatter key, an unknown anchor, missing or malformed globs, or an empty body is skipped with a warning in the log naming the file and every problem.
+- The body is trimmed and inserted as its own paragraph, without template interpretation. Text at a section anchor is part of the first system block, so it changes that block's cache prefix for the matching model only.
+- The instructions follow the model you chose: `/model` and role switches add or remove them, and task subagents get the files matching their own model. A retry-fallback hop keeps the primary model's instructions, so the fallback request reuses the prompt instead of breaking its cache. Files come through the discovery cache like rules; see [Applying edits mid-session](#applying-edits-mid-session).
 
 ### Replace the personality block
 
@@ -283,6 +347,7 @@ The CLI flags and files do **not** set `systemPrompt`: they select the plain/tem
 | Goal                                                                       | Use                                                                                                                    |
 | -------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
 | Add instructions while keeping the complete default prompt                 | `APPEND_SYSTEM.md` or `--append-system-prompt`                                                                         |
+| Add instructions for specific models at a chosen section                   | `model-instructions/*.md` files                                                                                        |
 | Replace the default instruction block with plain text                      | `SYSTEM.md` or `--system-prompt`                                                                                       |
 | Replace the default instruction block with a template                      | `SYSTEM_TEMPLATE.md` or `--system-prompt-template <path>`                                                              |
 | Replace the default instruction block for specific models                  | `systemPromptTemplates` setting, starting from a copy of [`system-prompt.md`](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/prompts/system/system-prompt.md) |

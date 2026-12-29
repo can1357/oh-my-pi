@@ -1,6 +1,9 @@
 import { describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { jsx } from "@oh-my-pi/pi-tui";
-import { useModeHarness } from "./helpers/ucodingagen28";
+import { getAgentDir, getMCPConfigPath, getProjectDir, setAgentDir, setProjectDir } from "@oh-my-pi/pi-utils";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 const ROWS = 32;
 
@@ -9,7 +12,7 @@ const rowOf = (screen: string[], text: string) => screen.findIndex(row => row.tr
 const shows = (screen: string[], text: string) => screen.some(row => row.includes(text));
 
 describe("text-mode command reports on a real terminal core", () => {
-	const h = useModeHarness("pi-command-report-", ROWS);
+	const h = useModeHarness({ terminal: { columns: 120, rows: ROWS }, settingsOverrides: { "git.enabled": false } });
 
 	async function mountTranscript(rows: number): Promise<string> {
 		await h.mode.init({ suppressWelcomeIntro: true });
@@ -93,6 +96,35 @@ describe("text-mode command reports on a real terminal core", () => {
 		h.term.press("escape");
 		await h.term.waitFor(screen => !shows(screen, "SSH Host Management"));
 		expect(h.term.screen()).toEqual(before);
+	});
+
+	it("lists a server force-enabled by the user allowlist as active", async () => {
+		const projectDir = h.dir;
+		const originalProjectDir = getProjectDir();
+		const originalAgentDir = getAgentDir();
+		const agentDir = path.join(projectDir, "agent");
+		setProjectDir(projectDir);
+		setAgentDir(agentDir);
+		try {
+			await fs.mkdir(agentDir, { recursive: true });
+			await Bun.write(
+				getMCPConfigPath("project", projectDir),
+				JSON.stringify({
+					mcpServers: {
+						github: { type: "http", url: "https://example.test/mcp", enabled: false },
+					},
+				}),
+			);
+			await Bun.write(getMCPConfigPath("user", projectDir), JSON.stringify({ enabledServers: ["github"] }));
+			await mountTranscript(40);
+			await runCommand("/mcp list", "MCP Servers");
+			const screen = h.term.screen().join("\n");
+			expect(screen).toContain("github");
+			expect(screen).not.toContain("inactive");
+		} finally {
+			setProjectDir(originalProjectDir);
+			setAgentDir(originalAgentDir);
+		}
 	});
 
 	it.each([

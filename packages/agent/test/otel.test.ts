@@ -10,11 +10,13 @@ import {
 	type CostEstimatorContext,
 	classifyGatewayResponseCacheStatus,
 	detectGatewayFromHeaders,
+	finishExecuteToolSpan,
 	type GatewayResponseCacheStatus,
 	GenAIAttr,
 	GenAIOperation,
 	OpenAIAttr,
 	OmpGenAIAttr,
+	SemconvAttr,
 	recordHandoff,
 	recordManualChatTelemetry,
 	resolveTelemetry,
@@ -80,6 +82,7 @@ const toolTurns = (name: string): MockResponse[] => [
 ];
 
 interface RunOptions {
+	signal?: AbortSignal;
 	model?: MockModelOptions;
 	systemPrompt?: string[];
 	tools?: AgentTool[];
@@ -93,7 +96,7 @@ async function run(responses: MockResponse[], config: Partial<AgentLoopConfig> =
 		[createUserMessage("hi")],
 		{ systemPrompt: options.systemPrompt ?? [], messages: [], tools: options.tools ?? [] },
 		{ model: mock.model, convertToLlm, telemetry: {}, ...config },
-		undefined,
+		options.signal,
 		options.stream?.(mock) ?? mock.stream,
 	);
 	for await (const _ of loop);
@@ -179,6 +182,25 @@ describe("agent-loop OTEL instrumentation", () => {
 			[GenAIAttr.UsageReasoningOutputTokens]: 11,
 		});
 		expect(chat?.attributes[GenAIAttr.RequestChoiceCount]).toBeUndefined();
+	});
+
+	it("stamps the configured user on every span", async () => {
+		const { chat } = await run(toolTurns("echo"), { telemetry: { userId: "u-1" } }, { tools: [tool("echo")] });
+		const others = ["invoke_agent", "execute_tool echo"].map(name => spansByName(name)[0]!);
+		for (const span of [chat!, ...others]) expect(span.attributes[SemconvAttr.UserId], span.name).toBe("u-1");
+	});
+
+	it("keeps one session.id across a trace while each loop keeps its own conversation", async () => {
+		const telemetry = { sessionId: "root-session" };
+		await run(toolTurns("echo"), { sessionId: "child-conv", telemetry }, { tools: [tool("echo")] });
+		for (const span of exporter.getFinishedSpans()) {
+			expect(span.attributes[SemconvAttr.SessionId], span.name).toBe("root-session");
+		}
+		expect(spansByName("invoke_agent")[0]!.attributes[GenAIAttr.ConversationId]).toBe("child-conv");
+
+		exporter.reset();
+		await run([{ content: ["ok"] }], { sessionId: "solo-conv", telemetry: {} });
+		expect(spansByName("invoke_agent")[0]!.attributes[SemconvAttr.SessionId]).toBe("solo-conv");
 	});
 
 	it("normalizes provider and service-tier attributes to OTEL keys", async () => {
@@ -291,6 +313,50 @@ describe("agent-loop OTEL instrumentation", () => {
 		});
 	});
 
+	it.each(["none", "summary", "full"] as const)(
+		"includes returned tool error text in span status only with full capture (capture: %s)",
+		async captureMessageContent => {
+			const text = "private tool output";
+			const fail = tool("fail", async () => ({ content: [{ type: "text", text }], details: {}, isError: true }));
+			await run(toolTurns("fail"), { telemetry: { captureMessageContent } }, { tools: [fail] });
+
+			const span = findSpan("execute_tool fail");
+			expect(span?.status).toEqual({
+				code: SpanStatusCode.ERROR,
+				message: captureMessageContent === "full" ? text : "tool_error",
+			});
+		},
+	);
+
+	it("keeps a direct SDK caller's error message out of status without full capture", () => {
+		const telemetry = resolveTelemetry({ captureMessageContent: false }, undefined);
+		const span = trace.getTracer("sdk").startSpan("sdk tool");
+		finishExecuteToolSpan(telemetry, span, {
+			isError: true,
+			errorMessage: "private result",
+			toolCallId: "call-1",
+			toolName: "read",
+		});
+		expect(findSpan("sdk tool")?.status).toEqual({ code: SpanStatusCode.ERROR, message: "tool_error" });
+	});
+
+	it("keeps an abort reason out of the tool span status when capture is off", async () => {
+		const controller = new AbortController();
+		await run(
+			toolTurns("echo"),
+			{
+				telemetry: {
+					captureMessageContent: false,
+					onSpanStart: ctx => {
+						if (ctx.kind === "execute_tool") controller.abort("private cancellation reason");
+					},
+				},
+			},
+			{ tools: [tool("echo")], signal: controller.signal },
+		);
+		expect(findSpan("execute_tool echo")?.status).toEqual({ code: SpanStatusCode.ERROR, message: "tool_aborted" });
+	});
+
 	it("records ERROR status + exception when a tool throws", async () => {
 		const fail = tool("fail", async () => {
 			throw new Error("boom");
@@ -376,6 +442,35 @@ describe("agent-loop OTEL instrumentation", () => {
 		});
 		// Providers that surface no headers leave the event's headers unset.
 		expect(events[0]?.headers).toBeUndefined();
+	});
+
+	it("labels Stencil cost and usage by the served tier, not the requested maximum", async () => {
+		const { events, onChatUsage } = collectUsage();
+		const priced: CostEstimatorContext["serviceTier"][] = [];
+		for (const served of ["priority", "default", undefined] as const) {
+			await run(
+				[{ content: ["ok"] }],
+				{
+					serviceTier: "ultrafast",
+					telemetry: {
+						onChatUsage,
+						costEstimator: input => {
+							priced.push(input.serviceTier);
+							return { usd: 0 };
+						},
+					},
+				},
+				{
+					model: { id: "openai/gpt-6.2-sol", provider: "stencil" },
+					stream: relay(event => {
+						if (event.type === "done") event.message.serviceTier = served;
+						return event;
+					}),
+				},
+			);
+		}
+		expect(priced).toEqual(["priority", "default", undefined]);
+		expect(events.map(event => event.serviceTier)).toEqual(priced);
 	});
 
 	it("gives costEstimator the request's computed cost and the requested model's registry ids", async () => {

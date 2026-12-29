@@ -6,7 +6,7 @@ use bstr::BString;
 use serde::{Deserialize, Serialize};
 
 use super::state::Scope;
-pub use crate::bash::store::{Job, JobState};
+pub use crate::bash::store::{Job, JobOrigin, JobState};
 use crate::bash::{
 	Image,
 	event::{OriginChain, ResolvedKind, WaitKey},
@@ -485,7 +485,7 @@ impl JobTable {
 			control,
 			notified: false,
 			nohup: false,
-			inherited: false,
+			origin: JobOrigin::Own,
 			wd,
 			os_pid: None,
 		});
@@ -614,11 +614,7 @@ impl JobTable {
 		let mut found = JobLookup::None;
 		for job in self.list.iter().rev() {
 			let hit = if substring {
-				name.is_empty()
-					|| job
-						.text
-						.windows(name.len())
-						.any(|w| w.eq_ignore_ascii_case(name))
+				crate::ascii::contains_ignore_case(&job.text, name)
 			} else {
 				job.text.starts_with(name)
 			};

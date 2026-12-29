@@ -425,6 +425,7 @@ function parseDiscovery(node: KdlNodeView): CompiledDiscovery {
 		canonicalFamilyTokens: [],
 		wrapperPrefixes: [],
 		syntheticPrefixes: [],
+		displayTokens: [],
 	};
 	const grouped = new Set<string>();
 	for (const child of node.children) {
@@ -529,6 +530,15 @@ function parseDiscovery(node: KdlNodeView): CompiledDiscovery {
 					discovery.syntheticPrefixes.push(prefix);
 				}
 				break;
+			case "display-token":
+				for (const token of args) {
+					const lower = token.toLowerCase();
+					if (!/^[a-z]+$/.test(lower) || discovery.displayTokens.some(seen => seen.toLowerCase() === lower)) {
+						malformed(child);
+					}
+					discovery.displayTokens.push(token);
+				}
+				break;
 			default:
 				unexpected(child, "discovery");
 		}
@@ -612,6 +622,7 @@ export function compileTaxonomy(sources: readonly { file: string; text: string }
 			canonicalFamilyTokens: [],
 			wrapperPrefixes: [],
 			syntheticPrefixes: [],
+			displayTokens: [],
 		},
 	};
 }

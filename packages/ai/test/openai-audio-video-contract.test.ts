@@ -5,6 +5,7 @@ import {
 	convertCodexResponsesMessages,
 	convertOpenAICodexResponsesTools,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { convertMessages } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type { ResponseInput, ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import { buildResponsesInput, processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -22,6 +23,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { sanitizeOpenAIResponsesHistoryItemsForReplay } from "@oh-my-pi/pi-ai/utils";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
 function buildTestModel<TApi extends "openai-responses" | "openai-codex-responses">(
 	api: TApi,
@@ -120,6 +122,83 @@ describe("GPT-6.3 Astra catalog policy", () => {
 		expect(astraCodex.compat.supportsVideoRead).toBeUndefined();
 		expect(prevResponses.input).toEqual(["text", "image"]);
 		expect(prevResponses.compat.supportsVideoRead).toBeUndefined();
+	});
+});
+
+describe("Stencil Cloud audio requests", () => {
+	const astra = getBundledModel<"openai-responses">("stencil", "openai/gpt-6.3-astra");
+	const sol = getBundledModel<"openai-responses">("stencil", "openai/gpt-6.2-sol");
+	const mp3: AudioContent = { type: "audio", mimeType: "audio/mpeg", data: "//uQZA==" };
+	const asChatModel = (model: Model<"openai-responses">) =>
+		buildModel<"openai-completions">({
+			...model,
+			api: "openai-completions",
+			compat: undefined,
+			remoteCompaction: undefined,
+		});
+
+	function audioHistory(model: Model): Context {
+		return {
+			messages: [
+				{
+					role: "user",
+					content: [{ type: "text", text: "Compare this with clip.mp3" }, SAMPLE_AUDIO],
+					timestamp: 0,
+				},
+				makeAssistant([{ type: "toolCall", id: "call_mp3", name: "read", arguments: { path: "clip.mp3" } }], model),
+				{
+					role: "toolResult",
+					toolCallId: "call_mp3",
+					toolName: "read",
+					content: [mp3],
+					isError: false,
+					timestamp: 2,
+				},
+			],
+			tools: [readTool],
+		};
+	}
+
+	test("Chat Completions sends WAV in the prompt and MP3 tool audio after the tool message", () => {
+		const chat = asChatModel(astra);
+		const wire = convertMessages(chat, audioHistory(chat), chat.compat);
+		expect(wire.map(message => message.role)).toEqual(["user", "assistant", "tool", "user"]);
+		expect(wire[0]).toMatchObject({
+			content: expect.arrayContaining([
+				{ type: "input_audio", input_audio: { data: SAMPLE_AUDIO.data, format: "wav" } },
+			]),
+		});
+		expect(wire[3]).toMatchObject({
+			content: expect.arrayContaining([{ type: "input_audio", input_audio: { data: mp3.data, format: "mp3" } }]),
+		});
+
+		const textChat = asChatModel(sol);
+		const unsupported = convertMessages(textChat, audioHistory(textChat), textChat.compat);
+		expect(unsupported.map(message => message.role)).toEqual(["user", "assistant", "tool"]);
+		expect(unsupported[0]).toMatchObject({
+			content: expect.arrayContaining([{ type: "text", text: NON_AUDIO_PLACEHOLDER }]),
+		});
+		expect(unsupported[2]).toMatchObject({ content: NON_AUDIO_PLACEHOLDER });
+	});
+
+	test("Responses sends inline audio URLs in user content, not Chat Completions parts", () => {
+		const { params } = buildParams(astra, audioHistory(astra), undefined, undefined);
+		const input = params.input as ResponseInput;
+		expect(input[0]).toMatchObject({
+			role: "user",
+			content: expect.arrayContaining([
+				{ type: "input_audio", audio_url: `data:audio/wav;base64,${SAMPLE_AUDIO.data}` },
+			]),
+		});
+		expect(input.at(-2)).toMatchObject({ type: "function_call_output" });
+		expect(input.at(-1)).toMatchObject({
+			role: "user",
+			content: expect.arrayContaining([{ type: "input_audio", audio_url: `data:audio/mpeg;base64,${mp3.data}` }]),
+		});
+
+		const { params: unsupported } = buildParams(sol, audioHistory(sol), undefined, undefined);
+		expect(JSON.stringify(unsupported.input)).not.toContain('"type":"input_audio"');
+		expect(JSON.stringify(unsupported.input)).toContain(NON_AUDIO_PLACEHOLDER);
 	});
 });
 

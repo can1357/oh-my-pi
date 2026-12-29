@@ -26,7 +26,7 @@ import {
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
 } from "../auth-storage";
-import { usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
+import { usageCreditFundingSchema, usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -76,8 +76,6 @@ export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"orgId?": "string",
 	"orgName?": "string",
 	"region?": "string",
-	"inferenceRegion?": "'global' | 'eu' | 'us'",
-	"activeOrganizationId?": "string",
 	"authorizedAt?": "number",
 	"refreshExpires?": "number",
 	"scope?": "string",
@@ -104,8 +102,6 @@ export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = ty
 	"orgId?": "string",
 	"orgName?": "string",
 	"region?": "string",
-	"inferenceRegion?": "'global' | 'eu' | 'us'",
-	"activeOrganizationId?": "string",
 	"authorizedAt?": "number",
 	"refreshExpires?": "number",
 	"scope?": "string",
@@ -289,11 +285,23 @@ const usageResetCreditsSchema = type({
 	}).array(),
 });
 
+const usageCreditsSchema = type({
+	balance: "string | null",
+	unit: "'credits'",
+	"hasCredits?": "boolean",
+	"unlimited?": "boolean",
+	"overageLimitReached?": "boolean",
+	"spendCapReached?": "boolean",
+	"includedUsageAllowed?": "boolean",
+	funding: readEnumOrUnknown(usageCreditFundingSchema),
+});
+
 const arkUsageReportSchema = type({
 	provider: "string",
 	fetchedAt: "number",
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
+	"credits?": usageCreditsSchema,
 	"notes?": "string[]",
 	"metadata?": { "[string]": "unknown" },
 	"raw?": "unknown",

@@ -8,6 +8,7 @@ import type {
 	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
+import { isExcludedFromContext } from "../message-context";
 import type { AgentMessage } from "../types";
 import type { SessionEntry } from "./entries";
 import type { IdleCompactionInfo } from "./idle";
@@ -249,6 +250,7 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 					content,
 					attribution: message.attribution,
 					timestamp: message.timestamp,
+					...(message.shakeRewriteAt !== undefined && { shakeRewriteAt: message.shakeRewriteAt }),
 				};
 			}
 			case "branchSummary":
@@ -333,7 +335,14 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
  */
 export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {
-		return entry.message;
+		if (
+			entry.message.role === "assistant" &&
+			entry.message.stopReason === "error" &&
+			entry.message.errorRequiresCompaction === true
+		) {
+			return undefined;
+		}
+		return isExcludedFromContext(entry.message) ? undefined : entry.message;
 	}
 	if (entry.type === "custom_message" && !entry.excludeFromContext) {
 		return createCustomMessage(

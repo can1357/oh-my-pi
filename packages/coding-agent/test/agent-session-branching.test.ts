@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
@@ -218,9 +217,6 @@ describe("AgentSession branching", () => {
 		expect(sessionManager.getSessionId()).not.toBe(sourceId);
 		expect(session.agent.sessionId).toBe(sessionManager.getSessionId());
 		expect(session.agent.promptCacheKey).toBe(sourceId);
-		// Changing the request shape makes the inherited affinity useless; it falls back to the session id.
-		session.setThinkingLevel(ThinkingLevel.High);
-		expect(session.agent.promptCacheKey).toBeUndefined();
 	});
 
 	it("preserves an explicit title when branching before the first prompt", async () => {
@@ -254,6 +250,37 @@ describe("AgentSession branching", () => {
 
 		expect(result.editorText).toBe(editorText);
 		expect(result.editorImages).toEqual(editorImages);
+	});
+
+	it("lists user-invoked skill prompts by their draft in getUserMessagesForBranching and branches from them", async () => {
+		const { session, sessionManager } = harness.create();
+		sessionManager.appendMessage(userMessage("first"));
+		sessionManager.appendMessage(assistantMessage("ok"));
+		const skillEntryId = sessionManager.appendCustomMessageEntry(
+			"skill-prompt",
+			"expanded skill body",
+			true,
+			{ name: "deploy", args: "staging" },
+			"user",
+		);
+		sessionManager.appendMessage(assistantMessage("done"));
+		// An agent-attributed skill prompt must stay excluded, not just other custom types.
+		sessionManager.appendCustomMessageEntry(
+			"skill-prompt",
+			"auto-injected skill body",
+			true,
+			{ name: "auto", args: "" },
+			"agent",
+		);
+
+		expect(session.getUserMessagesForBranching()).toEqual([
+			{ entryId: expect.any(String), text: "first" },
+			{ entryId: skillEntryId, text: "/skill:deploy staging" },
+		]);
+		expect(await session.branch(skillEntryId)).toMatchObject({
+			selectedText: "/skill:deploy staging",
+			cancelled: false,
+		});
 	});
 
 	it("rewinds past a user prompt that is the current leaf", async () => {

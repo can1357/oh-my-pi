@@ -322,7 +322,7 @@
 					"expect": {
 						"editCount": 2,
 						"warnings": [
-							"line 3: body row `+CUT 1266.=1277` is itself a valid hunk header, so it was inserted into the file as literal text rather than executed. Ops are never `+`-prefixed — drop the `+` to run it, and re-issue if this line landed in the file by mistake."
+							"line 3: body row `+CUT 1266.=1277` is itself a valid hunk header, so it was inserted into the file as literal text rather than executed. Ops are never `+`-prefixed; if you meant to write an operation, write your own rather than one copied from file or page text."
 						]
 					}
 				}

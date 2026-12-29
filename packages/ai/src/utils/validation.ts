@@ -15,6 +15,7 @@ import { type Type, type } from "@oh-my-pi/omptype";
 import { parseLocalRefPointer } from "@oh-my-pi/omptype";
 import { isRecord, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
+import { customToolInput } from "../providers/grammar";
 import type { Tool, ToolCall } from "../types";
 import { upgradeJsonSchemaTo202012 } from "./schema/draft";
 import {
@@ -825,7 +826,7 @@ function normalizeOptionalNullsForSchema(
 	let nextValue = value as Record<string, unknown>;
 
 	for (const [key, propertySchema] of Object.entries(properties)) {
-		if (!(key in nextValue)) continue;
+		if (!Object.hasOwn(nextValue, key)) continue;
 		const currentValue = nextValue[key];
 		const isNullish =
 			currentValue === null ||
@@ -2032,6 +2033,19 @@ export function validateToolArguments(
 	// placeholders for "no value" even when validation would otherwise pass.
 	let normalizedArgs: unknown = originalArgs;
 	let changed = false;
+
+	// A custom-format payload sent as a JSON function call never passed the
+	// Responses providers, which read custom calls through their format already.
+	if (tool.customFormat && toolCall.customWireName === undefined && isRecord(originalArgs)) {
+		const { input } = originalArgs;
+		if (typeof input === "string") {
+			const read = customToolInput(tool.customFormat, input);
+			if (read !== input) {
+				normalizedArgs = { ...originalArgs, input: read };
+				changed = true;
+			}
+		}
+	}
 
 	// Unwrap accidentally double-JSON-encoded object keys before any schema
 	// pass. LLMs sometimes emit `{ "\"op\"": "done" }`, so the property name

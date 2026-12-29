@@ -53,14 +53,14 @@ describe("context-file prompt refresh", () => {
 		}
 	});
 
-	it("applies on /refresh a context file edited on disk with no event", async () => {
+	it("applies on /reload a context file edited on disk with no event", async () => {
 		await Bun.write(kit.dir.join("AGENTS.md"), INITIAL_CONTEXT);
 		const session = await start();
 		expect(prompt(session)).toContain(INITIAL_CONTEXT);
 
 		await Bun.write(kit.dir.join("AGENTS.md"), UPDATED_CONTEXT);
 
-		expect(await session.foldHead()).toBe(true);
+		expect(await session.foldHead()).toBe("folded");
 		expect(prompt(session)).toContain(UPDATED_CONTEXT);
 		expect(prompt(session)).not.toContain(INITIAL_CONTEXT);
 	});

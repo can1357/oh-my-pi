@@ -77,6 +77,17 @@ const openAiModel = makeModel({
 	contextWindow: 400_000,
 });
 
+/** A Stencil Cloud Claude row as discovery maps it when Cloud lists the `compaction` capability. */
+const makeStencilModel = (spec: Partial<ModelSpec<ai.Api>> = {}) =>
+	makeModel({
+		id: "anthropic/claude-opus-5-5",
+		name: "Claude Opus 5.5",
+		provider: "stencil",
+		baseUrl: "https://cloud.stencil.so",
+		remoteCompaction: { api: "anthropic-messages", enabled: true },
+		...spec,
+	});
+
 /** An extension's custom api that serves Claude over Anthropic Messages behind a gateway. */
 const makeGatewayModel = (
 	remoteCompaction: ModelSpec<ai.Api>["remoteCompaction"] = { api: "anthropic-messages", enabled: true },
@@ -198,6 +209,10 @@ describe("shouldUseAnthropicNativeCompaction", () => {
 			makeBedrockModel({ id: "anthropic.claude-sonnet-4-6", remoteCompaction: { enabled: true } }),
 			false,
 		],
+		["a Stencil Cloud row listing compaction", makeStencilModel(), true],
+		["a Stencil Cloud row without it", makeStencilModel({ remoteCompaction: { enabled: false } }), false],
+		// The capability declares Cloud's endpoint; the model line must still support the beta.
+		["a Stencil Cloud Sonnet 4.5 row", makeStencilModel({ id: "anthropic/claude-sonnet-4-5" }), false],
 		["a custom api declaring Anthropic compaction", makeGatewayModel(), true],
 		[
 			"a custom api declaring another compaction api",
@@ -728,25 +743,26 @@ describe("compact() Anthropic native lane", () => {
 				{ topLevel: "high", tail: "high" },
 				Effort.Low,
 				"high",
-				ai.ANTHROPIC_THINKING.high,
+				13_107 + ai.ANTHROPIC_THINKING.high,
 			],
 			// The request runs at the API's per-model default, unknown here, so it gets the
-			// largest effort's allowance: never less than the wire uses.
+			// largest effort's allowance: never less than the wire uses. Claude 5.6 needs
+			// at least 64,000 tokens there, or it can cut the summary off.
 			[
 				"API default in force, low selected",
 				{ topLevel: null, tail: null },
 				Effort.Low,
 				undefined,
-				ai.ANTHROPIC_THINKING.max,
+				32_000 + ai.ANTHROPIC_THINKING.max,
 			],
 			[
 				"high in force, thinking turned off",
 				{ topLevel: "high", tail: "high" },
 				undefined,
 				"high",
-				ai.ANTHROPIC_THINKING.high,
+				13_107 + ai.ANTHROPIC_THINKING.high,
 			],
-		])("%s", async (_name, recorded, requested, effort, allowance) => {
+		])("%s", async (_name, recorded, requested, effort, maxTokens) => {
 			const bodies: Array<{ max_tokens?: number; output_config?: { effort?: string } }> = [];
 			const fetch = async (_input: string | URL | Request, init?: RequestInit) => {
 				bodies.push(JSON.parse(String(init?.body)));
@@ -782,7 +798,7 @@ describe("compact() Anthropic native lane", () => {
 			).rejects.toThrow("captured");
 			expect(bodies).toHaveLength(1);
 			expect(bodies[0]?.output_config?.effort).toBe(effort);
-			expect(bodies[0]?.max_tokens).toBe(13_107 + allowance);
+			expect(bodies[0]?.max_tokens).toBe(maxTokens);
 		});
 	});
 });

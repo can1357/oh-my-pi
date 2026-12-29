@@ -30,7 +30,6 @@ const BUILTIN_API_IDS = [
 	"kiro-api",
 	"ollama-chat",
 	"cursor-agent",
-	"factory-droid-agent",
 	"gitlab-duo-agent",
 	"devin-agent",
 	"antigravity-acp",

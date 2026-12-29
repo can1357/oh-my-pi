@@ -9,8 +9,10 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai/types";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { withEnv } from "../../ai/test/helpers";
 import { encodeBedrockFrame as encodeBedrockTestFrame } from "../../ai/test/helpers/bedrock-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -37,6 +39,16 @@ interface WireCapture {
 	terminalMetadataSent: boolean;
 }
 
+async function readWireRequest(input: string | URL | Request, init?: RequestInit) {
+	const request =
+		input instanceof Request
+			? new Request(input, init)
+			: new Request(input instanceof URL ? input.href : input, init);
+	const payload: unknown = await request.json();
+	if (!isRecord(payload)) throw new Error("Expected provider request payload object");
+	return { request, payload };
+}
+
 /** Records the request and resolves `terminalGate` once it is aborted. */
 async function captureRequest(
 	capture: WireCapture,
@@ -44,14 +56,9 @@ async function captureRequest(
 	input: string | URL | Request,
 	init?: RequestInit,
 ): Promise<void> {
-	const request =
-		input instanceof Request
-			? new Request(input, init)
-			: new Request(input instanceof URL ? input.href : input, init);
+	const { request, payload } = await readWireRequest(input, init);
 	capture.url = request.url;
 	capture.signal = request.signal;
-	const payload: unknown = await request.clone().json();
-	if (!isRecord(payload)) throw new Error("Expected provider request payload object");
 	capture.payload = payload;
 	const onAbort = () => {
 		capture.aborted = true;
@@ -246,6 +253,101 @@ afterEach(async () => {
 });
 
 describe("cache warmer provider replay behavior", () => {
+	for (const api of ["anthropic-messages", "openai-responses", "azure-openai-responses"] as const) {
+		test(`${api} replays at the wire minimum without changing the prompt or effort`, async () => {
+			const provider = `replay-test-${api}`;
+			setRuntimeProviderRule(provider, { "prompt-cache-refresh": "replay" });
+			try {
+				const messages = api === "anthropic-messages";
+				const model = makeModel({
+					api,
+					provider,
+					baseUrl: "https://example.invalid/v1",
+					id: messages ? "claude-sonnet-4-6" : "gpt-5.4",
+					reasoning: true,
+					thinking: { mode: messages ? "anthropic-adaptive" : "effort", efforts: [Effort.High] },
+				});
+				const bodies: Record<string, unknown>[] = [];
+				const options: SimpleStreamOptions = {
+					apiKey: "test-key",
+					reasoning: Effort.High,
+					maxTokens: 4096,
+					fetch: async (input, init) => {
+						bodies.push((await readWireRequest(input, init)).payload);
+						if (bodies.length === 1 || messages) return new Response("{}", { status: 400 });
+						const usage = {
+							input_tokens: PROMPT_TOKENS,
+							input_tokens_details: { cached_tokens: PROMPT_TOKENS },
+							output_tokens: 0,
+						};
+						const event = { type: "response.completed", response: { status: "completed", output: [], usage } };
+						return new Response(`data: ${JSON.stringify(event)}\n\n`, {
+							headers: { "content-type": "text/event-stream" },
+						});
+					},
+				};
+				await streamSimple(model, CONTEXT, options).result();
+				const h = startWarmer(model, streamSimple, options);
+				await advanceWarmTimer();
+				const refresh = await h.refreshEnded;
+				expect(bodies).toHaveLength(2);
+				const [turn, replay] = bodies;
+				if (messages) {
+					expect(turn?.max_tokens).toBeGreaterThan(4096);
+					expect(replay).toMatchObject({
+						max_tokens: 1,
+						thinking: { type: "adaptive" },
+						output_config: { effort: "high" },
+						messages: turn?.messages,
+					});
+				} else {
+					expect(refresh.outcome).toBe("hit");
+					expect(h.warmed[0]?.usage).toMatchObject({ cacheRead: PROMPT_TOKENS, output: 0 });
+					expect(turn?.max_output_tokens).toBe(4096);
+					expect(replay).toMatchObject({
+						max_output_tokens: 16,
+						reasoning: { effort: "high" },
+						input: turn?.input,
+					});
+				}
+			} finally {
+				setRuntimeProviderRule(provider, undefined);
+			}
+		});
+	}
+
+	for (const responses of [true, false]) {
+		test(`OpenRouter uses the ${responses ? "Responses" : "Chat Completions"} replay cap`, async () => {
+			const provider = "replay-test-openrouter";
+			setRuntimeProviderRule(provider, { "prompt-cache-refresh": "replay" });
+			try {
+				await withEnv({ PI_OPENROUTER_RESPONSES: responses ? "1" : "0" }, async () => {
+					const model = makeModel({
+						api: "openrouter",
+						provider,
+						baseUrl: "https://openrouter.ai/api/v1",
+						id: "openai/gpt-5.4",
+						reasoning: false,
+					});
+					let body: Record<string, unknown> = {};
+					const h = startWarmer(model, streamSimple, {
+						apiKey: "test-key",
+						fetch: async (input, init) => {
+							body = (await readWireRequest(input, init)).payload;
+							return new Response("{}", { status: 400 });
+						},
+					});
+					await advanceWarmTimer();
+					await h.refreshEnded;
+					if (responses) expect(body.max_output_tokens).toBe(16);
+					else expect(body.max_completion_tokens ?? body.max_tokens).toBe(1);
+				});
+			} finally {
+				setRuntimeProviderRule(provider, undefined);
+			}
+		});
+	}
+
 	test("Converse waits for terminal cache usage with a one-token adaptive request and unchanged prefix/effort", async () => {
 		const h = createConverseHarness(makeUsage(PROMPT_TOKENS, 0));
 		await advanceWarmTimer();
