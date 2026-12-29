@@ -11,6 +11,7 @@
 
 - Fuzzy search in large lists like the model picker is faster as you type, with the same result order ([#24820](https://github.com/can1357/oh-my-pi/pull/24820) by [@wraithen0](https://github.com/wraithen0)).
 - Typing and rendering stay smoother while a bash command with a busy loop or a lot of output runs: its live view is prepared off the UI thread.
+- Resuming a long session in a plain terminal shows its latest messages much sooner; earlier history fills in above them right after ([#24931](https://github.com/can1357/oh-my-pi/pull/24931) by [@materemias](https://github.com/materemias))
 
 ### Fixed
 
@@ -126,13 +127,6 @@
 - Tern shows questions above the composer, like approval and secret prompts, with the answer count beside Cancel and Submit.
 - Gemini 4 models on Stencil now support up to 128k output tokens, including thinking, up from 64k.
 - The `perl` builtin runs loops, array access, subroutine calls, and method calls several times faster.
-- Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
-- Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
-- Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
-- Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
-- Questions in Tern rise out of the composer like approvals and secret prompts, with the answer count beside Cancel and Submit, instead of a card at the end of the chat.
-- Gemini 4 models on Stencil can now write replies of up to 128k tokens, thinking included, instead of stopping at 64k.
-- Resuming a long session in a plain terminal shows its latest messages much sooner; earlier history fills in above them right after
 
 ### Fixed
 
