@@ -46,7 +46,6 @@ import {
 	type ForgeTarget,
 	forgeNameEnd,
 	forgeNames,
-	lacksRemotes,
 	renderDiffFamilyResource,
 	resolveCwd,
 	splitInternalUrlSegments,
@@ -299,28 +298,37 @@ function forgeTarget(parsed: ParsedPrUrl): ForgeTarget {
 	return parsed.kind === "list" ? {} : parsed;
 }
 
-function openedNames(url: InternalUrl, scheme: Scheme): string[] {
-	const parsed = parseUrl(url, scheme);
-	return forgeNames(scheme, repoSpellings(parsed.repo), forgeTarget(parsed));
+/**
+ * The names of what `parsed` shows in `repos`. A single item has them in both schemes: GitHub numbers issues and PRs in
+ * one sequence, and `issue://<N>` opens PR N too.
+ */
+function namesIn(scheme: Scheme, repos: readonly string[], parsed: ParsedPrUrl): string[] {
+	const names = forgeNames(scheme, repos, forgeTarget(parsed));
+	if (parsed.kind !== "single") return names;
+	return [...names, ...forgeNames(scheme === "issue" ? "pr" : "issue", repos, forgeTarget(parsed))];
 }
 
-/** The names with the default repository spelled out, or left out when the URL names that one. */
+function openedNames(url: InternalUrl, scheme: Scheme): string[] {
+	const parsed = parseUrl(url, scheme);
+	return namesIn(scheme, repoSpellings(parsed.repo), parsed);
+}
+
+/** The names with the default repository spelled out, or left out when the URL names that one or it is not known. */
 async function otherNames(
 	url: InternalUrl,
 	scheme: Scheme,
 	context: ResolveContext | undefined,
 ): Promise<string[] | undefined> {
 	const parsed = parseUrl(url, scheme);
-	const cwd = resolveCwd(context);
-	let repo: string;
+	let repo: string | undefined;
 	try {
-		repo = await resolveDefaultRepoMemoized(cwd, context?.signal);
-	} catch (error) {
-		// Without a default repository a URL that names none opens nothing.
-		return (await lacksRemotes(cwd, error, context?.signal)) ? [] : undefined;
+		repo = await resolveDefaultRepoMemoized(resolveCwd(context), context?.signal);
+	} catch {
+		// No proof that a URL without a repository opens nothing: `issue://<N>` then opens the one `GH_REPO` names.
+		if (!parsed.repo) return undefined;
 	}
-	if (parsed.repo && !githubRepoSlugEquals(parsed.repo, repo)) return [];
-	return forgeNames(scheme, repoSpellings(parsed.repo ? undefined : repo), forgeTarget(parsed));
+	if (parsed.repo && repo && !githubRepoSlugEquals(parsed.repo, repo)) return [];
+	return namesIn(scheme, repoSpellings(parsed.repo ? undefined : repo), parsed);
 }
 
 async function resolveListRepo(

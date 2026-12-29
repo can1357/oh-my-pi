@@ -3,13 +3,10 @@
  * resolution, URL-segment splitting, and diff-family rendering (`…/diff`,
  * `…/diff/all`, `…/diff/<i>`).
  */
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { errorMessage } from "@oh-my-pi/pi-utils";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { PrDiffFile, PrDiffPayload } from "../tools/gh-pr-diff";
 import type { ViewLookupResult } from "../tools/gh-view";
 import { formatFreshnessNote } from "../tools/github-cache";
-import { UNKNOWN_REMOTES } from "../utils/forge-cli";
 import type { InternalResource, InternalUrl, ResolveContext } from "./types";
 
 /**
@@ -25,18 +22,6 @@ export function resolveCwd(context: ResolveContext | undefined, explicitTarget?:
 		if (cwd) return cwd;
 	}
 	return process.cwd();
-}
-
-/**
- * Whether the lookup of the default repository of `cwd` that failed with `error` can never succeed: `cwd` is in no git
- * repository, or in one without a remote on that forge.
- */
-export async function lacksRemotes(cwd: string, error: unknown, signal?: AbortSignal): Promise<boolean> {
-	// `gh` and `glab` say so for remotes that are all on hosts they do not know.
-	if (errorMessage(error).includes(UNKNOWN_REMOTES)) return true;
-	// `gh` and `glab` also work in a bare repository.
-	const repository = vcs.git(cwd, { gitDirs: true });
-	return !repository || (await repository.remoteList(signal)).length === 0;
 }
 
 /**

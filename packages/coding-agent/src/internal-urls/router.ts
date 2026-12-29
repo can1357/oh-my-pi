@@ -442,7 +442,7 @@ export class InternalUrlRouter {
 
 	/**
 	 * The lookups of further names of the files the URLs among `inputs` open ({@link ProtocolHandler.otherNames}), one
-	 * per file and none started yet.
+	 * per file and scheme of its names, and none started yet.
 	 */
 	nameLookups(inputs: readonly string[], context: ResolveContext): NameLookup[] {
 		const lookups: NameLookup[] = [];
@@ -459,11 +459,15 @@ export class InternalUrlRouter {
 			const { handler, scheme, url: named } = registered;
 			try {
 				const url = parseInternalUrl(this.split(named).path);
-				const [name = named] = handler.openedNames?.(url, context) ?? [];
+				const names = handler.openedNames?.(url, context) ?? [];
+				const [name = named] = names;
 				if (seen.has(name)) continue;
 				seen.add(name);
 				const end = handler.otherNamesEnd?.(url);
-				lookups.push({ prefix: `${scheme}://`, end, load: async () => handler.otherNames?.(url, context) });
+				let found: Promise<string[] | undefined> | undefined;
+				const load = () => (found ??= (async () => handler.otherNames?.(url, context))());
+				const prefixes = new Set([scheme, ...names.map(other => other.split("://", 1)[0])]);
+				for (const prefix of prefixes) lookups.push({ prefix: `${prefix}://`, end, load });
 			} catch {
 				// The tool refuses the URL with this error: no file is opened.
 			}

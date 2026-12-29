@@ -31,7 +31,6 @@ import {
 	type ForgeTarget,
 	forgeNameEnd,
 	forgeNames,
-	lacksRemotes,
 	renderDiffFamilyResource,
 	resolveCwd,
 	splitInternalUrlSegments,
@@ -296,19 +295,18 @@ export class MrProtocolHandler implements ProtocolHandler {
 		return forgeNames("mr", names, forgeTarget(parsed));
 	}
 
-	/** The names with the default project spelled out, or left out when the URL names that one. */
+	/** The names with the default project spelled out, or left out when the URL names that one or it is not known. */
 	async otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[] | undefined> {
 		const parsed = parseMrUrl(url);
-		const cwd = resolveCwd(context);
-		let project: string;
+		let project: string | undefined;
 		try {
-			project = await resolveDefaultGitlabProjectMemoized(cwd, context?.signal);
-		} catch (error) {
-			// Without a default project a URL that names none opens nothing.
-			return (await lacksRemotes(cwd, error, context?.signal)) ? [] : undefined;
+			project = await resolveDefaultGitlabProjectMemoized(resolveCwd(context), context?.signal);
+		} catch {
+			// The read asks again and may find the project.
+			if (!parsed.project) return undefined;
 		}
-		if (parsed.project && canonicalProject(parsed.project) !== canonicalProject(project)) return [];
-		return forgeNames("mr", [parsed.project ? "" : project], forgeTarget(parsed));
+		if (parsed.project && project && canonicalProject(parsed.project) !== canonicalProject(project)) return [];
+		return forgeNames("mr", [parsed.project ? "" : (project ?? "")], forgeTarget(parsed));
 	}
 
 	otherNamesEnd(url: InternalUrl): string | undefined {

@@ -1,12 +1,6 @@
 import { $which, isRecord } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tools/tool-errors";
-import {
-	FORGE_NON_INTERACTIVE_ENV,
-	type ForgeCliResult,
-	type ForgeCliSpec,
-	runForgeCli,
-	UNKNOWN_REMOTES,
-} from "./forge-cli";
+import { FORGE_NON_INTERACTIVE_ENV, type ForgeCliResult, type ForgeCliSpec, runForgeCli } from "./forge-cli";
 
 /** Options shaping `gh` failure messages and output handling. */
 export interface GhCommandOptions {
@@ -35,8 +29,6 @@ const GH_SPEC: ForgeCliSpec = {
 
 function formatGhFailure(args: readonly string[], stdout: string, stderr: string, options?: GhCommandOptions): string {
 	const message = (stderr || stdout).trim();
-	// This error names `gh auth login` too, but as the way to add a host.
-	if (message.includes(UNKNOWN_REMOTES)) return message;
 	if (message.includes("gh auth login") || message.includes("not logged into any GitHub hosts")) {
 		return "GitHub CLI is not authenticated. Run `gh auth login`.";
 	}

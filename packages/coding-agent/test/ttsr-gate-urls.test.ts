@@ -235,6 +235,8 @@ describe("a gate on the file an internal URL opens", () => {
 				"issue://WWW.GitHub.com/acme/widget/7",
 				"issue://7",
 				"issue://07",
+				"pr://acme/widget/7",
+				"pr://7?comments=0",
 			],
 			other: [
 				"issue://acme/widget/8",
@@ -245,6 +247,8 @@ describe("a gate on the file an internal URL opens", () => {
 				"issue://acme.ghe.com/acme/widget/7",
 				"issue://notgithub.com/acme/widget/7",
 				"issue://garage.github.com/acme/widget/7",
+				"pr://acme/other/7",
+				"pr://acme/widget/7/diff",
 			],
 		},
 		"issue enterprise": {
@@ -272,18 +276,29 @@ describe("a gate on the file an internal URL opens", () => {
 		},
 		"pr host": {
 			globs: ["pr://acme/widget/7", "pr://7"],
-			same: ["pr://acme/widget/7", "pr://www.github.com/acme/widget/7?comments=0"],
-			other: ["pr://ghe.example.com/acme/widget/7"],
+			same: [
+				"pr://acme/widget/7",
+				"pr://www.github.com/acme/widget/7?comments=0",
+				"issue://acme/widget/7",
+				"issue://7",
+			],
+			other: ["pr://ghe.example.com/acme/widget/7", "issue://ghe.example.com/acme/widget/7", "issue://8"],
 		},
 		"pr list": {
 			globs: ["pr://acme/widget"],
 			same: ["pr://acme/widget", "pr://www.github.com/acme/widget?state=all"],
-			other: ["pr://ghe.example.com/acme/widget"],
+			other: ["pr://ghe.example.com/acme/widget", "issue://acme/widget"],
 		},
 		pr: {
 			globs: ["pr://acme/widget/7/diff/2", "pr://7/diff/2"],
 			same: ["pr://acme/widget/7/diff/2", "pr://Acme/widget/7/diff/02", "pr://7/diff/2?at=5"],
-			other: ["pr://acme/widget/7", "pr://7/diff", "pr://7/diff/all", "pr://acme/other/7/diff/2"],
+			other: [
+				"pr://acme/widget/7",
+				"pr://7/diff",
+				"pr://7/diff/all",
+				"pr://acme/other/7/diff/2",
+				"issue://acme/widget/7",
+			],
 		},
 		mr: {
 			globs: ["mr://gitlab.com/acme/widget/7", "mr://7"],
@@ -481,42 +496,38 @@ describe("a gate on the file an internal URL opens", () => {
 		expect((await gate({ globs: ["ssh://root%40host/etc/a.ts"] }, call)).refusal).toBeDefined();
 	});
 
-	it("[gate-105] lets a forge URL pass only when the checkout has no default repository", async () => {
+	it("[gate-105] keeps a rule that a forge URL could name while the default repository is not known", async () => {
 		vi.spyOn(github, "text").mockRejectedValue(new Error("HTTP 502"));
 		vi.spyOn(gitlab, "json").mockRejectedValue(new Error("HTTP 502"));
-		const refusals = async () => {
-			const refused: string[] = [];
-			for (const [path, glob] of [
-				["issue://7", "issue://acme/widget/7"],
-				["issue://acme/widget/7", "issue://7"],
-				["pr://acme/widget/7", "pr://7"],
-				["mr://7", "mr://gitlab.com/acme/widget/7"],
-				["mr://gitlab.com/acme/widget/7", "mr://7"],
-			]) {
-				if ((await gate({ globs: [glob] }, { args: { path } })).refusal !== undefined) refused.push(path);
+		const wrong = async (place: string) => {
+			const found: string[] = [];
+			for (const [path, glob, held] of [
+				["issue://7", "issue://acme/widget/7", true],
+				["issue://acme/widget/7", "issue://7", true],
+				["pr://acme/widget/7", "pr://7", true],
+				["mr://7", "mr://gitlab.com/acme/widget/7", true],
+				["mr://gitlab.com/acme/widget/7", "mr://7", true],
+				// A URL with a repository opens that one, whatever the default is.
+				["issue://acme/other/7", "issue://acme/widget/7", false],
+				["pr://acme/other/7", "pr://acme/widget/7", false],
+				["mr://gitlab.com/acme/other/7", "mr://gitlab.com/acme/widget/7", false],
+			] as const) {
+				const refused = (await gate({ globs: [glob] }, { args: { path } })).refusal !== undefined;
+				if (refused !== held) found.push(`${place}: ${path} under ${glob}`);
 			}
-			return refused;
+			return found;
 		};
-		expect(await refusals()).toEqual([]);
+		// `issue://7` opens an issue of the `GH_REPO` repository even outside a git repository or without a remote.
+		expect(await wrong("no repository")).toEqual([]);
 		await $`git init -q ${cwd}`.quiet();
-		expect(await refusals()).toEqual([]);
-		// With a remote there is a default repository to find, so a failed lookup proves nothing.
+		expect(await wrong("no remote")).toEqual([]);
 		await $`git -C ${cwd} remote add origin https://example.com/acme/widget.git`.quiet();
-		expect(await refusals()).toEqual([
-			"issue://7",
-			"issue://acme/widget/7",
-			"pr://acme/widget/7",
-			"mr://7",
-			"mr://gitlab.com/acme/widget/7",
-		]);
+		expect(await wrong("unknown host")).toEqual([]);
 	});
 
 	it("[gate-106] lets a forge URL pass a gate no name of it can match when the lookup fails", async () => {
-		const failure = (stderr: string) => ({ exitCode: 1, stdout: "", stderr });
-		const text = vi.spyOn(github, "text").mockRejectedValue(new Error("HTTP 502"));
-		const json = vi.spyOn(gitlab, "json").mockRejectedValue(new Error("HTTP 502"));
-		await $`git init -q ${cwd}`.quiet();
-		await $`git -C ${cwd} remote add origin https://example.com/acme/widget.git`.quiet();
+		vi.spyOn(github, "text").mockRejectedValue(new Error("HTTP 502"));
+		vi.spyOn(gitlab, "json").mockRejectedValue(new Error("HTTP 502"));
 		const urls = ["issue://acme/widget/7", "issue://7", "pr://7/diff/2", "mr://7", "mr://gitlab.com/acme/widget/7"];
 		const covered = async (glob: string) => {
 			const passed = urls.map(async path => (await gate({ globs: [glob] }, { args: { path } })).covered && path);
@@ -525,22 +536,8 @@ describe("a gate on the file an internal URL opens", () => {
 		for (const glob of ["*.ts", "**/*.ts", "src/**", "**/{a,b}.ts"]) expect(await covered(glob)).toEqual([]);
 		// Globs that a name of the URL can match are still kept.
 		expect(await covered("**/7")).toEqual(urls.filter(url => !url.includes("diff")));
-		expect(await covered("pr://**")).toEqual(["pr://7/diff/2"]);
-		// With no remote on that forge there is no default repository to find, now or later.
-		text.mockRestore();
-		json.mockRestore();
-		vi.spyOn(github, "run").mockResolvedValue(
-			failure(
-				"none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`",
-			),
-		);
-		vi.spyOn(gitlab, "run").mockResolvedValue(
-			failure(
-				"   ERROR  \n\n  `repository` is required when not running in a Git repository.  \n  none of the git remotes configured for this repository point to a known GitLab host. Please use `glab auth login` to\n  authenticate and configure a new host for glab.  \n\n  Configured remotes: example.com.",
-			),
-		);
-		expect(await covered("issue://acme/other/7")).toEqual([]);
-		expect(await covered("mr://gitlab.com/acme/other/7")).toEqual([]);
+		expect(await covered("pr://**")).toEqual(["issue://acme/widget/7", "issue://7", "pr://7/diff/2"]);
+		expect(await covered("pr://acme/other/7")).toEqual(["issue://7"]);
 	});
 
 	it("[gate-103] names an agent by its registered id in any case", async () => {
