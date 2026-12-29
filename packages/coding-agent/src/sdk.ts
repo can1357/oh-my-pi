@@ -160,6 +160,7 @@ import {
 	loadExtensions,
 	type PreparedExtension,
 	type RegisteredTool,
+	type ToolCallGuard,
 	type ToolDefinition,
 	wrapRegisteredTools,
 } from "./extensibility/extensions";
@@ -4527,6 +4528,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					redactOutput ? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)) : text,
 			};
 		};
+		// Read through the runner, which holds the session's guard once the session installs it.
+		const sessionToolGuard: ToolCallGuard = { check: (...call) => extensionRunner.runToolGuard(...call) };
 		const getSessionContext = () => ({
 			sessionManager,
 			modelRegistry,
@@ -4542,6 +4545,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolSecrets: toolSecretBoundary(),
 			spotlightShape,
 			approvalBroker: extensionRunner.approvalBroker,
+			toolGuard: sessionToolGuard,
 		});
 		const toolContextStore = new ToolContextStore(getSessionContext, trackUserWait);
 		toolSession.getToolContext = () => toolContextStore.getContext();

@@ -66,6 +66,7 @@ import {
 	resolveToCwd,
 	splitPathAndSelPreferringLiteral,
 } from "./tools/path-utils";
+import { pinCallContext } from "./tools/context";
 import { SNAPSHOT_MAX_BYTES } from "./tools/read";
 import { cfgToolInterceptorEnabled, cfgToolInterceptorRules, guardedCwdOf, toolGuardEnabled } from "./tools/settings";
 import { checkToolInterception, formatInterceptionDenyReason } from "./tools/tool-interceptor";
@@ -595,22 +596,6 @@ async function refuseByToolGuard(
 	);
 }
 
-/**
- * Pins the session and working directory a native frame starts in. The returned check throws once either changed: what
- * policy and the tool guard allowed in one never runs in another, as in `ExtensionToolWrapper`.
- */
-function pinFrameContext(options: CursorExecBridgeOptions): () => void {
-	const sessions = options.getToolContext?.()?.sessionManager;
-	const sessionId = sessions?.getSessionId();
-	const cwd = options.getCwd?.() ?? options.cwd;
-	return () => {
-		const sameSession = sessionId === undefined || sessions?.continuesSession(sessionId);
-		if (!sameSession || cwd !== (options.getCwd?.() ?? options.cwd)) {
-			throw new Error("Session or working directory changed before the tool could run");
-		}
-	};
-}
-
 async function executeDelete(
 	options: CursorExecBridgeOptions,
 	pathArg: string,
@@ -628,7 +613,10 @@ async function executeDelete(
 	// `allowDirectFileMutation` answers "was a mutating tool granted", which is a
 	// different question from "does the user's policy allow this call" — without
 	// this, a configured `deny` or an `always-ask` session still lost the file.
-	const checkContext = pinFrameContext(options);
+	const checkContext = pinCallContext(
+		options.getToolContext?.()?.sessionManager,
+		() => options.getCwd?.() ?? options.cwd,
+	);
 	const refusal =
 		(await refuseByWritePolicy(options, toolName, pathArg, signal)) ??
 		(await refuseByToolGuard(
@@ -1212,7 +1200,10 @@ export class CursorExecHandlers implements ICursorExecHandlers {
 		},
 		frame?: CursorExecFrameContext,
 	): Promise<CursorMcpResourceContent | null> {
-		const checkContext = pinFrameContext(this.options);
+		const checkContext = pinCallContext(
+			this.options.getToolContext?.()?.sessionManager,
+			() => this.options.getCwd?.() ?? this.options.cwd,
+		);
 		if (downloadPath) {
 			if (!allowsDirectFileMutation(this.options)) {
 				throw new Error('Tool "write" not available: this session cannot download resources to disk.');

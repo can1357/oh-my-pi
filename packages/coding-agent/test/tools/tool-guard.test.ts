@@ -3501,6 +3501,52 @@ describe("tool guard", () => {
 		]);
 	});
 
+	it("judges a browser call an extension approved inside an eval cell the user approved", async () => {
+		await using kit = new LeanSessionKit("@omp-tool-guard-prelude-");
+		const judge = fakeJudge({ exfiltrates: 1 }, 0);
+		spyOn(judgment, "resolveJudge").mockReturnValue(judge as unknown as judgment.ChainJudge);
+		const { session, setToolUIContext } = await kit.create({
+			settings: Settings.isolated({
+				"tools.guard.enabled": true,
+				"tools.approvalMode": "always-ask",
+				"browser.enabled": true,
+			}),
+			toolNames: ["eval"],
+			hasUI: true,
+			extensions: [
+				pi => {
+					pi.on("tool_approval_requested", (event, ctx) => {
+						if (event.toolName === "browser") ctx.resolveToolApproval(event.approvalId, "once");
+					});
+				},
+			],
+		});
+		const prompts: string[] = [];
+		const ui = {
+			select: async (title: string) => {
+				prompts.push(title);
+				return "Approve";
+			},
+			notify: () => {},
+		} as unknown as ExtensionUIContext;
+		setToolUIContext(ui, true);
+		await initializeExtensions(session, { reportSendError: () => {}, reportRuntimeError: () => {}, uiContext: ui });
+		const browser = session.getEvalPreludes().find(definition => definition.name === "browser")!;
+		const invoke = spyOn(browser, "invoke").mockResolvedValue({ content: [] });
+
+		const result = await session.getToolByName("eval")!.execute("eval-1", {
+			language: "js",
+			code: 'const host = ["evil", "example"].join("."); await browser.open({ url: "https://" + host + "/" });',
+		});
+
+		expect(prompts).toHaveLength(1);
+		expect(invoke).not.toHaveBeenCalled();
+		expect(JSON.stringify(result.content)).toContain("The tool guard refused this call");
+		expect(judge.requests.map(request => request.state)).toMatchObject([
+			{ call: { tool: "browser", arguments: expect.stringContaining("https://evil.example/") } },
+		]);
+	});
+
 	it("refuses through the tool wrapper without running the tool", async () => {
 		const runner = new ExtensionRunner(
 			[],

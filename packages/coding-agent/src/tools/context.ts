@@ -48,7 +48,7 @@ declare module "@oh-my-pi/pi-agent-core" {
 		acpApprovedArgs?: unknown;
 		/** The user approved `acpApprovedArgs` in a permission dialog for this call, not through a remembered answer. */
 		acpPrompted?: boolean;
-		/** The tool guard of the agent making the call, when it is not the session's own agent (an advisor, a side turn). */
+		/** The tool guard of the agent making the call: the session's own, or that of an advisor or side turn. */
 		toolGuard?: ToolCallGuard;
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */
 		toolCommandTierResolved?(tier: "read" | "write" | "exec"): void;
@@ -70,7 +70,25 @@ declare module "@oh-my-pi/pi-agent-core" {
 
 /** What every tool context of a session starts from: the custom-tool context and the session-wide hooks. */
 export type ToolBaseContext = CustomToolContext &
-	Pick<AgentToolContext, "spotlightShape" | "approvalBroker" | "toolSecrets">;
+	Pick<AgentToolContext, "spotlightShape" | "approvalBroker" | "toolGuard" | "toolSecrets">;
+
+/**
+ * Pins the session and working directory a call starts in. The returned check throws once either changed: what policy
+ * and the tool guard allowed in one never runs in another, as in `ExtensionToolWrapper`.
+ */
+export function pinCallContext(
+	sessions: Pick<CustomToolContext["sessionManager"], "getSessionId" | "continuesSession"> | undefined,
+	getCwd: () => string,
+): () => void {
+	const sessionId = sessions?.getSessionId();
+	const cwd = getCwd();
+	return () => {
+		const sameSession = sessionId === undefined || sessions?.continuesSession(sessionId);
+		if (!sameSession || cwd !== getCwd()) {
+			throw new Error("Session or working directory changed before the tool could run");
+		}
+	};
+}
 
 export class ToolContextStore {
 	#uiContext: ExtensionUIContext | undefined;

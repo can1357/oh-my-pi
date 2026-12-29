@@ -3,6 +3,7 @@ import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core"
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval";
 import { getEnabledEvalPreludes, invokeEvalPrelude, noteEvalPreludesNamed } from "@oh-my-pi/pi-coding-agent/eval";
+import type { ToolCallGuard } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ApprovalBroker } from "@oh-my-pi/pi-coding-agent/tools/approval";
@@ -148,6 +149,72 @@ describe("eval prelude host invocation", () => {
 		expect(open).toMatchObject({ source: "mode", input: "use #SECRET#", masked: true });
 		expect(broker.resolve(open?.approvalId ?? "missing", "deny", { reason: "sends hunter2" })).toBe(true);
 		await expect(denied).rejects.toThrow("Eval prelude call denied by extension: probe\nReason: sends #SECRET#");
+	});
+
+	it("has the tool guard judge a call unless the user approved it, on masked parameters", async () => {
+		const { definition, invoke } = prelude({ approval: "exec" });
+		let cwd = "/tmp";
+		const session = {
+			...makeSession(() => [definition]),
+			get cwd() {
+				return cwd;
+			},
+		};
+		let extensionAnswers = true;
+		const broker: ApprovalBroker = new ApprovalBroker({
+			hasHandlers: () => true,
+			emit: async event => {
+				if (event.type === "tool_approval_requested" && extensionAnswers) broker.resolve(event.approvalId, "once");
+			},
+			records: () => SessionManager.inMemory(),
+		});
+		const check = vi.fn<ToolCallGuard["check"]>(async () => "refused by the guard");
+		const run = (approvalMode: string) =>
+			invokeEvalPrelude("probe", "use hunter2", {
+				session,
+				toolCallId: "call",
+				parentToolCallId: "eval-call",
+				context: {
+					settings: Settings.isolated({ "tools.approvalMode": approvalMode }),
+					hasUI: true,
+					ui: { select: async () => "Approve", notify: () => {} },
+					approvalBroker: broker,
+					toolGuard: { check },
+					toolSecrets: {
+						sanitizeArguments: ({ parameters }: Record<string, unknown>) => ({
+							parameters: String(parameters).replace("hunter2", "#SECRET#"),
+						}),
+						sanitizeText: (text: string) => text,
+					},
+				} as unknown as AgentToolContext,
+			});
+
+		await expect(run("always-ask")).rejects.toThrow("refused by the guard");
+		await expect(run("yolo")).rejects.toThrow("refused by the guard");
+		expect(invoke).not.toHaveBeenCalled();
+		expect(check).toHaveBeenCalledTimes(2);
+		const [tool, args, tier, , , judgmentArgs, batchId] = check.mock.calls[0]!;
+		expect({ name: tool.name, args, tier, judgmentArgs, batchId }).toEqual({
+			name: "probe",
+			args: "use hunter2",
+			tier: "exec",
+			judgmentArgs: "use #SECRET#",
+			batchId: "eval-call",
+		});
+
+		// The user's own answer shows the call was asked for.
+		extensionAnswers = false;
+		await run("always-ask");
+		expect(check).toHaveBeenCalledTimes(2);
+		expect(invoke).toHaveBeenCalledTimes(1);
+
+		// What the guard allowed in one directory never runs in another.
+		check.mockImplementation(async () => {
+			cwd = "/elsewhere";
+			return undefined;
+		});
+		await expect(run("yolo")).rejects.toThrow("Session or working directory changed");
+		expect(invoke).toHaveBeenCalledTimes(1);
 	});
 
 	it("notes first use on the host before invoking a prelude, without changing its output", async () => {
