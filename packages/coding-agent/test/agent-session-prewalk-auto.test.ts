@@ -975,6 +975,43 @@ describe("AgentSession auto-prewalk", () => {
 				},
 			);
 
+			it.each([
+				["planned on it at another effort", "escalate", ":high", "anthropic/claude-sonnet-4-6"],
+				["was planned there and handed back to its lowest effort", "escalate", ":high", ":low"],
+				["was handed to it at another effort", "on", undefined, ":high"],
+				["was handed to it by hand, then restarted", "off", undefined, ":high"],
+			] as const)(
+				"said on a model before and after a task that %s keeps auto picked there",
+				async (_case, auto, from, into) => {
+					stubJudge([DIRECT, PREWALK, DIRECT]);
+					vi.spyOn(autoThinkingClassifier, "classifyDifficulty").mockResolvedValue(Effort.Medium);
+					const model = modelOrThrow("claude-sonnet-5-5");
+					const selector = `anthropic/${model.id}`;
+					const f = createFixture([done("one"), ...cycle(), done("three")], { auto, primary: model });
+					if (from) cfgPrewalkFrom.set(f.settings, `${selector}${from}`);
+					cfgPrewalkAutoTarget.set(f.settings, into.startsWith(":") ? `${selector}${into}` : into);
+					f.settings.setModelRole("default", `anthropic/${opus.id}`);
+					f.settings.setModelRole("smol", `${selector}:auto`);
+					f.session.pickThinkingLevel(AUTO_THINKING);
+					await f.session.setModelTemporary(opus);
+					f.session.pickThinkingLevel(Effort.High);
+					await f.session.cycleRoleModels(["default", "smol"]);
+					expect([f.session.model?.id, f.session.configuredThinkingLevel()]).toEqual([model.id, AUTO_THINKING]);
+
+					await f.session.prompt("chillax, wrap it up");
+					if (auto === "off") expect(f.session.armPrewalk(model, Effort.High)).toBe(true);
+					await f.session.prompt(TASK);
+					expect(f.efforts).toContain(Effort.High);
+					if (auto === "off") await f.session.restartPrewalk(model, undefined, model, Effort.High);
+					await f.session.prompt("chillax, and stop there");
+					expect([f.requested.at(-1), f.session.configuredThinkingLevel()]).toEqual([model.id, Effort.Low]);
+
+					await f.session.setModelTemporary(opus);
+					await f.session.setModelTemporary(model);
+					expect(f.session.configuredThinkingLevel()).toBe(AUTO_THINKING);
+				},
+			);
+
 			it("steered in after an automatic handoff leaves the next task starting where this one did", async () => {
 				stubJudge([PREWALK, DIRECT]);
 				const target = modelOrThrow("claude-sonnet-5-5");

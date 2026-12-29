@@ -102,6 +102,10 @@ export interface PrewalkCoordinatorHost extends PlanToolHost {
 		level: ConfiguredThinkingLevel | undefined,
 		requested: ConfiguredThinkingLevel | undefined,
 	): void;
+	/** Whether what an earlier `chillax` decided for the active model still holds. */
+	loweredHeld(): boolean;
+	/** The session is back at a level that was {@link loweredHeld}: it holds again. */
+	resumeLowered(): void;
 	/** A new task starts, or the user named a level: `chillax` no longer caps what runs. */
 	endChillax(): void;
 	resolveDefaultPrewalk(): Prewalk | undefined;
@@ -146,6 +150,8 @@ interface PrewalkHandoff {
 	auto: boolean;
 	/** Where the return goes: the handoff's source, or where the task started before `escalate` moved it. */
 	restoreTo: Prewalk;
+	/** Whether what `chillax` decided for the model of `restoreTo` held there, so it does again after the return. */
+	loweredHeld: boolean;
 	/** Set once `escalate` moved this task to its planner: the task and decision, kept for a retried preparation. */
 	escalation?: { task: AgentMessage; decision: AutoPrewalkDecision };
 }
@@ -346,6 +352,7 @@ export class PrewalkCoordinator {
 			// the original selector, including auto or an explicitly inherited effort.
 			if (restored) {
 				this.#host.restoreThinkingLevel(thinkingLevel, requestedThinkingLevel);
+				if (handoff.loweredHeld) this.#host.resumeLowered();
 				// A return to an earlier handoff's target leaves the effort asked for before that handoff to a restart.
 				if (requestedThinkingLevel === this.#requestBeforeHandoff) this.#requestBeforeHandoff = undefined;
 			}
@@ -454,6 +461,7 @@ export class PrewalkCoordinator {
 			thinkingLevel: this.#host.selectedThinkingLevel() ?? ThinkingLevel.Inherit,
 			requestedThinkingLevel: this.#host.requestedThinkingLevel(),
 		};
+		const loweredHeld = this.#host.loweredHeld();
 		const epoch = this.#selectionEpoch;
 		const prepared = this.#host.prepareAutoPrewalkPlanner(planner.target);
 		const decision = await this.#judge(request, signal, cfgPrewalkEscalateTimeoutMs.get(this.#host.settings));
@@ -484,6 +492,7 @@ export class PrewalkCoordinator {
 				targetThinkingLevel: this.#host.selectedThinkingLevel(),
 				auto: true,
 				restoreTo,
+				loweredHeld,
 				escalation: { task, decision },
 			};
 		}
@@ -670,6 +679,7 @@ export class PrewalkCoordinator {
 		const source = this.#host.model();
 		const sourceThinkingLevel = this.#host.selectedThinkingLevel();
 		const requestedThinkingLevel = this.#host.requestedThinkingLevel();
+		const loweredHeld = this.#host.loweredHeld();
 		const auto = this.#autoArm === prewalk;
 		// The handoff of a task `escalate` moved to its planner keeps that move's receipt, so the next task returns to
 		// where the task started.
@@ -725,6 +735,7 @@ export class PrewalkCoordinator {
 					thinkingLevel: sourceThinkingLevel,
 					requestedThinkingLevel,
 				},
+				loweredHeld: escalated?.loweredHeld ?? loweredHeld,
 				escalation: escalated?.escalation,
 			};
 		}

@@ -3036,6 +3036,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			requestedThinkingLevel: () => this.requestedThinkingLevel(),
 			restoreThinkingLevel: (level, requested) =>
 				this.#models.restoreThinkingLevel(level, requested, this.#models.userThinkingLevel),
+			loweredHeld: () => this.#models.loweredHeld,
+			resumeLowered: () => this.#models.resumeLowered(),
 			endChillax: () => this.#models.endChillax(),
 			resolveDefaultPrewalk: () => this.#resolveDefaultPrewalk(),
 			resolveAutoPrewalkTarget: selector => this.#resolveAutoPrewalkTarget(selector),
@@ -3077,7 +3079,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					"automatic",
 					isCurrent,
 				),
-			setThinkingLevel: (level, requested) => this.#models.setThinkingLevelWithinCeiling(level, requested),
+			setThinkingLevel: (level, requested) =>
+				this.#models.setThinkingLevelWithinCeiling(level, requested, { automatic: true }),
 			setActiveToolsByName: names => this.setActiveToolsByName(names),
 			// Like a gating setting change, best-effort; an exact host-provided tool list stays as built.
 			reconcileBuiltinTools: async () => {

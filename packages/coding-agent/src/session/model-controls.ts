@@ -577,6 +577,27 @@ export class ModelControls {
 		this.#setSessionEffort(key, lowered.own);
 	}
 
+	/** Whether the active model still counts as running at what an earlier `chillax` left, for {@link resumeLowered}. */
+	get loweredHeld(): boolean {
+		const model = this.#model;
+		return model !== undefined && this.#loweredEfforts.get(formatModelStringWithRouting(model))?.held === true;
+	}
+
+	/** An automatic move returned the active model to a level that was {@link loweredHeld} before it. */
+	resumeLowered(): void {
+		const key = this.#model && formatModelStringWithRouting(this.#model);
+		const lowered = key && this.#loweredEfforts.get(key);
+		if (lowered) this.#loweredEfforts = new Map(this.#loweredEfforts).set(key, { ...lowered, held: true });
+	}
+
+	/**
+	 * {@link #releaseLowered} for a retry fallback or an automatic move to `level`, which the session returns from. Only
+	 * the lowest level ends the hold: at any other the next `chillax` decides anew by itself, and a return still holds.
+	 */
+	#releaseLoweredAtFloor(level: ConfiguredThinkingLevel | undefined): void {
+		if (this.#model && level === minimumSupportedEffort(this.#model)) this.#releaseLowered();
+	}
+
 	/** Something other than a pick or a return sets the active model's level: the next `chillax` decides anew. */
 	#releaseLowered(): void {
 		const key = this.#model && formatModelStringWithRouting(this.#model);
@@ -846,8 +867,9 @@ export class ModelControls {
 			if (thinkingLevel !== undefined) {
 				// Another agent or an automatic move is no pick, and neither is a level with a request of its own: that
 				// one comes from a captured selection or a role.
-				if (selection !== "explicit") this.setThinkingLevelWithinCeiling(thinkingLevel, requested);
-				else if (requested !== undefined) {
+				if (selection !== "explicit") {
+					this.setThinkingLevelWithinCeiling(thinkingLevel, requested, { automatic: selection === "automatic" });
+				} else if (requested !== undefined) {
 					if (options?.fromRole) this.#releaseLowered();
 					this.setThinkingLevel(thinkingLevel, false, requested);
 				} else if (options?.fromRole) this.applyEntryThinkingLevel(thinkingLevel);
@@ -1154,17 +1176,21 @@ export class ModelControls {
 	/**
 	 * {@link setThinkingLevel} for an automatic or agent-originated change (prewalk, `agent://` writes): held to the
 	 * session's effort ceiling and never a pick. Without a `requested` the level is the agent's own, so later switches
-	 * start within the ceiling too; persistent effort ends on a model without it.
+	 * start within the ceiling too; persistent effort ends on a model without it. `automatic`: the session moves itself.
 	 */
 	setThinkingLevelWithinCeiling(
 		level: ConfiguredThinkingLevel | undefined,
 		requested?: ConfiguredThinkingLevel,
+		{ automatic = false }: { automatic?: boolean } = {},
 	): void {
-		if (requested === undefined) this.#releaseLowered();
 		const model = this.#model;
 		const ceiling = this.thinkingLevelCeilingFor(model);
 		const own = automaticThinkingLevel(model, level);
 		const capped = resolveThinkingLevelForModelWithinCeiling(model, level, ceiling);
+		if (requested === undefined) {
+			if (automatic) this.#releaseLoweredAtFloor(capped);
+			else this.#releaseLowered();
+		}
 		const recorded = this.#setLevel(
 			capped,
 			requested ?? (own === AUTO_THINKING ? own : clampThinkingLevelToCeiling(undefined, own, ceiling)),
@@ -1188,8 +1214,7 @@ export class ModelControls {
 		requested: ConfiguredThinkingLevel | undefined,
 		{ entryNamed = false }: { entryNamed?: boolean } = {},
 	): void {
-		// At any other level the next `chillax` decides anew by itself, and a return to the lowered one still holds.
-		if (entryNamed && this.#model && level === minimumSupportedEffort(this.#model)) this.#releaseLowered();
+		if (entryNamed) this.#releaseLoweredAtFloor(level);
 		this.#setLevel(this.#withinUserCeiling(level), requested);
 	}
 
