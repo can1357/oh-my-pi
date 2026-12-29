@@ -494,6 +494,23 @@ describe("selective commit flow", () => {
 		expect(await repo.git("status", "--short")).toBe("");
 	});
 
+	posixOnly("does not replay an append when the hook's final content is already staged", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "notes.txt": "one\n" });
+		await repo.edit({ "notes.txt": "one\ntwo\n" });
+		const formatted = "one\nTWO\n";
+		await Bun.write(repo.at("notes.txt"), formatted);
+		await repo.git("add", "notes.txt");
+		await Bun.write(repo.at("notes.txt"), "one\ntwo\n");
+		await installHook(repo.root, "pre-commit", ["printf 'one\\nTWO\\n' > notes.txt", "git add notes.txt"]);
+
+		const outcome = await repo.commit(await repo.draft(), "docs: added two");
+
+		expect(await repo.git("show", "HEAD:notes.txt")).toBe(formatted);
+		expect(await repo.git("show", ":notes.txt")).toBe(formatted);
+		expect(outcome.indexNotes).toEqual([]);
+	});
+
 	it("deletes a git mv's old path that a symlink to the new location now covers (#23214)", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "a/skills/X/SKILL.md": "hi\n" });

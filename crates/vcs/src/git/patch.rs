@@ -46,6 +46,13 @@ impl FileEntry {
 	const fn new(id: gix::ObjectId, mode: Mode) -> Self {
 		Self { id, mode, intent_to_add: false }
 	}
+
+	fn matches_tree(&self, tree: &gix::Tree<'_>, path: &str) -> Result<bool> {
+		Ok(tree
+			.lookup_entry_by_path(path)
+			.map_err(|err| Error::backend("git commit read tree", err))?
+			.is_some_and(|entry| *self == Self::new(entry.object_id(), entry.mode().into())))
+	}
 }
 
 #[derive(Clone, Debug)]
@@ -202,15 +209,14 @@ impl GitRepo {
 			if paths.iter().flatten().any(|path| kept.contains(path)) {
 				continue;
 			}
-			// The file may be staged as committed already. Applying the patch does
-			// not tell: lines added at its end also apply above themselves.
+			// A file staged as the hook will leave it needs neither patch: an
+			// append can apply again above the formatted lines. A match only
+			// with the selection still needs the hook patch.
 			if patch.old_path == patch.new_path
 				&& let Some(path) = patch.new_path.as_deref()
 				&& let Some(staged) = state.get(path)
-				&& let Some(entry) = result
-					.lookup_entry_by_path(path)
-					.map_err(|err| Error::backend("git commit read tree", err))?
-				&& *staged == FileEntry::new(entry.object_id(), entry.mode().into())
+				&& (staged.matches_tree(&tree, path)?
+					|| (result.id != tree.id && staged.matches_tree(result, path)?))
 			{
 				continue;
 			}
