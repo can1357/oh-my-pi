@@ -154,6 +154,7 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		model: () => current,
 		contextFitsModel: () => options.contextFits !== false,
 		textOutput: () => options.textOutput ?? "committed",
+		compactForTargetModel: async () => false,
 		thinkingLevel: () => undefined,
 		configuredThinkingLevel: () => undefined,
 		setThinkingLevel: () => {},

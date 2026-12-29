@@ -52,6 +52,11 @@ export interface CompactionMethodDef {
 	 *   query) instead of firing speculatively on abandoned sessions.
 	 */
 	readonly requiresWarmPrefix: boolean;
+	/**
+	 * Whether the active model itself must serve this method, so it cannot run once that model has failed.
+	 * Methods that run locally or pick their own model (`soft` walks a candidate list) declare `false`.
+	 */
+	readonly runsOnActiveModel: boolean;
 	/** Event action name used in `auto_compaction_start` / `auto_compaction_end`. */
 	readonly autoAction: AutoCompactionAction;
 	/** Engine strategy mapped onto `EngineCompactionSettings.strategy`. */

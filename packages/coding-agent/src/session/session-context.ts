@@ -1,4 +1,4 @@
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
 import {
 	customMessageEntryMessage,
 	isUserRequestEntry,
@@ -242,6 +242,11 @@ export interface BuildSessionContextOptions {
 	 * latest compacted tail.
 	 */
 	transcript?: boolean;
+	/**
+	 * Keep failed assistant turns whose tool calls ran, with their results. Set while compacting ahead of a
+	 * retry that still sends such a turn: dropping it would let the next model repeat the work.
+	 */
+	keepRanFailedTurns?: boolean;
 	/** In transcript mode, return public display copies for inspection instead of provider-private reasoning. */
 	diagnosticTranscript?: boolean;
 	/** In transcript mode, elide entries replaced by the latest compaction. */
@@ -1085,6 +1090,17 @@ export function buildBranchContext(
 			const droppedToolCallIds = new Set<string>();
 			for (const block of message.content) {
 				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
+			}
+			if (
+				options?.keepRanFailedTurns &&
+				messages.some(
+					candidate =>
+						candidate.role === "toolResult" &&
+						droppedToolCallIds.has(candidate.toolCallId) &&
+						!isSyntheticToolResultMessage(candidate),
+				)
+			) {
+				continue;
 			}
 			messages.splice(i, 1);
 			if (droppedToolCallIds.size > 0) {

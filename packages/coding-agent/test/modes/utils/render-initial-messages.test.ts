@@ -239,6 +239,7 @@ describe("UiHelpers.renderInitialMessages", () => {
 				onResponse: undefined,
 				onSseEvent: undefined,
 				obfuscator: () => undefined,
+				keepRanFailedTurns: () => false,
 				runToolCallIds: () => new Set(),
 			});
 			const roles: AgentMessage["role"][] = ["user", "custom", "assistant", "toolResult", "assistant"];
