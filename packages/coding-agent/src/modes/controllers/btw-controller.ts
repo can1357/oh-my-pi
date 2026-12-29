@@ -234,6 +234,11 @@ function recordThrough(record: BtwHistoryRecord, count: number): BtwHistoryRecor
 	return count > 1 ? { ...first, followUps: followUps.slice(0, count - 1) } : first;
 }
 
+/** Whether `record` lacks turns that `other`, a record of the same topic, already has. */
+function isBehind(record: BtwHistoryRecord, other: BtwHistoryRecord): boolean {
+	return (record.followUps?.length ?? 0) < (other.followUps?.length ?? 0);
+}
+
 /** Whether two records of a topic end in the same turn, in the same state. */
 function sameLatestTurn(a: BtwHistoryRecord, b: BtwHistoryRecord): boolean {
 	if (getBtwTurnKey(a) !== getBtwTurnKey(b)) return false;
@@ -351,10 +356,12 @@ export class BtwController {
 		return this.#activeBtwRequest !== undefined && isRunning(this.#activeBtwRequest.record);
 	}
 
+	/** The request holding the topic's newest turn: `/btw` and aside requests may both have asked on one topic. */
 	#requestFor(recordId: string): BtwRequest | undefined {
-		if (this.#activeBtwRequest?.record.id === recordId) return this.#activeBtwRequest;
-		if (this.#activeSpanRequest?.record.id === recordId) return this.#activeSpanRequest;
-		return undefined;
+		const btw = this.#activeBtwRequest?.record.id === recordId ? this.#activeBtwRequest : undefined;
+		const span = this.#activeSpanRequest?.record.id === recordId ? this.#activeSpanRequest : undefined;
+		if (btw && span) return isBehind(btw.record, span.record) ? span : btw;
+		return btw ?? span;
 	}
 
 	/** Whether /btw owns Escape: an open plain-terminal `/btw` sheet, or a focused card in Tern. */
@@ -1851,20 +1858,17 @@ export class BtwController {
 	}
 
 	/**
-	 * `store`'s topics, each as of its latest turn: a request is ahead of the store while it answers, also of one
-	 * reopened since, which reads the turn as interrupted. `/btw` and the span can each have asked a turn of one topic.
+	 * The store's topics, with what active requests have streamed since their last save. A settled request
+	 * stays active, so one the topic has moved past since must not bring its older record back.
 	 */
 	#historyRecords(store: BtwHistoryStore): readonly BtwHistoryRecord[] {
 		const records = store.getRecords();
-		const btw = this.#activeBtwRequest?.record;
-		const span = this.#activeSpanRequest?.record;
-		if (!btw && !span) return records;
+		if (!this.#activeBtwRequest && !this.#activeSpanRequest) return records;
 		return records.map(record => {
-			let latest = record;
-			for (const asked of [btw, span]) {
-				if (asked?.id === record.id && getBtwTurns(asked).length >= getBtwTurns(latest).length) latest = asked;
-			}
-			return latest;
+			const request = this.#requestFor(record.id);
+			// Reopening the same topic can replace its store while the answer is still streaming.
+			if (!request || isBehind(request.record, record)) return record;
+			return request.store === store || isRunning(request.record) ? request.record : record;
 		});
 	}
 
