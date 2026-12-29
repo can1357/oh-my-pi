@@ -1,12 +1,7 @@
-import {
-   type CastSink,
-   Section,
-   TernLive,
-   type TernLiveState,
-} from '@stencil-hq/ui';
-import { createEffect, createSignal, For, onCleanup, onMount, Show, untrack } from 'solid-js';
-import { type ChannelId, CHANNELS, channelNumber, openingOf } from './channels.data';
-import { createSession, type Session, type SessionRecording } from './casts/session';
+import { preloadFilm, Section, TernReplay, type TernReplayState, theme } from '@stencil-hq/ui';
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from 'solid-js';
+import { TURNS } from './casts/turns.gen';
+import { CHANNELS, channelNumber, filmOf } from './channels.data';
 import './transmissions.css';
 
 /** How long a channel must stay current, in ms, before its turn starts: passing over the list plays nothing. */
@@ -18,15 +13,14 @@ const LEAD = 0.5;
 /** A longer gap between frames than this, in ms, is a tab that slept: the session resumes where it stood. */
 const LONGEST_FRAME = 100;
 
-
-/** Widest page, in px, that gets the narrow stills. */
+/** Widest page, in px, that gets the narrow films. */
 const NARROW = '(max-width: 640px)';
 
 /**
  * One omp session over the page's sky, and the eight channels it runs
  * through. The terminal waits with `omp` typed at the shell prompt. The first
- * channel submits it; from then on every channel is another turn in that same running
- * session, in whatever order they come, and nothing ever starts over.
+ * channel submits it; every other is the next turn in that same session, a film that
+ * starts where the channel before it left the terminal.
  *
  * Scrolling past the section steps through the channels in order; where the
  * terminal can fill the viewport it is pinned for that stretch. Hovering,
@@ -35,64 +29,55 @@ const NARROW = '(max-width: 640px)';
  */
 export function Transmissions() {
    const [current, setCurrent] = createSignal<number>();
+   /** The channel whose turn is on the terminal: the current one, once it has stayed so a moment. */
+   const [played, setPlayed] = createSignal<number>();
+   /** How far into that turn the terminal is, in ms. */
+   const [elapsed, setElapsed] = createSignal(0);
    const [reached, setReached] = createSignal(false);
-   const [pane, setPane] = createSignal<TernLiveState>('poster');
-   const [sink, setSink] = createSignal<CastSink>();
-   const [recording, setRecording] = createSignal<SessionRecording<ChannelId>>();
+   const [near, setNear] = createSignal(false);
+   const [narrow, setNarrow] = createSignal(false);
+   const [pane, setPane] = createSignal<TernReplayState>('poster');
    const entries: HTMLButtonElement[] = [];
    let track: HTMLDivElement | undefined;
    let pin: HTMLDivElement | undefined;
-   let session: Session<ChannelId> | undefined;
-   /** The channel whose turn was last added to the session. */
-   let played: number | undefined;
    let dwell: number | undefined;
-   let frame: number | undefined;
 
-   const [narrow, setNarrow] = createSignal(false);
+   const channelAt = (index: number | undefined) =>
+      index === undefined ? undefined : CHANNELS[index];
+   const grid = () => (narrow() ? 'narrow' : 'wide');
+   const film = createMemo(() => filmOf(channelAt(played()), grid()));
+   const turn = () => TURNS[channelAt(played())?.id ?? 'pending'];
 
-   /** Runs the session until its last frame is on screen. */
-   const run = () => {
-      if (frame !== undefined) return;
+   // Runs the turn, once its film is on screen, until its last frame is.
+   createEffect(() => {
+      const { from, until } = turn();
+      if (pane() !== 'playing') return;
       let last = performance.now();
       const tick = (now: number) => {
-         const more = session?.advance(Math.min(Math.max(now - last, 0), LONGEST_FRAME)) ?? false;
+         const step = Math.min(Math.max(now - last, 0), LONGEST_FRAME);
          last = now;
-         frame = more ? requestAnimationFrame(tick) : undefined;
+         if (setElapsed(at => at + step) < until - from) frame = requestAnimationFrame(tick);
       };
-      frame = requestAnimationFrame(tick);
-   };
-   /** Adds the current channel's turn to the session. */
+      let frame = requestAnimationFrame(tick);
+      onCleanup(() => cancelAnimationFrame(frame));
+   });
+   // The channel most likely to come next is at hand before it is asked for.
+   createEffect(() => {
+      const next = CHANNELS[(played() ?? -1) + 1];
+      if (!near() || !next || (pane() !== 'playing' && played() !== undefined)) return;
+      const { track: frames, atlas } = filmOf(next, grid());
+      preloadFilm(frames, atlas[theme()]);
+   });
    const play = () => {
-      const index = current();
-      const entry = index === undefined ? undefined : CHANNELS[index];
-      if (!session || !entry || index === played) return;
-      played = index;
-      session.play(entry.id);
-      run();
+      if (current() === played()) return;
+      setElapsed(0);
+      setPlayed(current());
    };
    const select = (index: number, wait: number) => {
       window.clearTimeout(dwell);
       setCurrent(index);
       dwell = window.setTimeout(play, wait);
    };
-
-   // A pane that was released far from the viewport comes back at the shell prompt: the session is
-   // brought to where it stood, at once.
-   createEffect(() => {
-      const mounted = sink();
-      const recorded = recording();
-      if (!mounted || !recorded) {
-         session = undefined;
-         return;
-      }
-      session = createSession(recorded, mounted);
-      const before = played === undefined ? undefined : CHANNELS[played];
-      if (before) {
-         session.play(before.id);
-         session.finish();
-      }
-      untrack(play);
-   });
 
    /**
     * The stretch of scrolling that steps through the channels, in px of `scrollY`: the one the
@@ -147,9 +132,7 @@ export function Transmissions() {
             if (!seen) return;
             if (seen.intersectionRatio >= 0.6) setReached(true);
             else if (!seen.isIntersecting) setReached(false);
-            if (seen.isIntersecting && !recording()) {
-               import('./casts/session.gen').then(module => setRecording(module.SESSION));
-            }
+            if (seen.isIntersecting) setNear(true);
          },
          { threshold: [0, 0.6] }
       );
@@ -159,16 +142,8 @@ export function Transmissions() {
          window.removeEventListener('scroll', onScroll);
          width.removeEventListener('change', onWidth);
          window.clearTimeout(dwell);
-         if (frame !== undefined) cancelAnimationFrame(frame);
       });
    });
-
-   const channel = () => {
-      const index = current();
-      return index === undefined ? undefined : CHANNELS[index];
-   };
-   /** The pane never moves here (no WebGPU, reduced motion, Save-Data): a channel is its last frame. */
-   const still = () => (pane() === 'poster' || pane() === 'unsupported' ? channel()?.id : undefined);
 
    return (
       <Section id="transmissions" title="Transmissions">
@@ -187,14 +162,7 @@ export function Transmissions() {
                <div class="oh-tx-terminal">
                   <div class="oh-tx-ground" />
                   <div class="oh-tx-pane">
-                     <TernLive
-                        scenario={openingOf(narrow() ? 'narrow' : 'wide', still() ?? 'pending')}
-                        label={channel()?.description}
-                        mode="scroll"
-                        progress={0}
-                        onState={setPane}
-                        onSink={setSink}
-                     />
+                     <TernReplay at={turn().from + elapsed()} film={film()} onState={setPane} />
                   </div>
                   <Show when={current() === undefined}>
                      <button
