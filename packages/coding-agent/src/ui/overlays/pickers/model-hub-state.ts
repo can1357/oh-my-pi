@@ -110,6 +110,8 @@ export type StripState =
 			returnToRoles: boolean;
 			/** The thinking level already committed. */
 			initialThinkingLevel?: ConfiguredThinkingLevel;
+			/** The second step of "+ New fallback…" uses model/provider key chips only. */
+			fallbackKey?: true;
 	  }
 	| {
 			kind: "name";
@@ -280,6 +282,8 @@ export class ModelHubState {
 	#catalogRefreshing = false;
 	/** Stops following landings; set while the opening freshness check runs. */
 	#stopFollowing: (() => void) | undefined;
+	/** Stops following model-preference changes while the hub is open. */
+	#stopPreferences: (() => void) | undefined;
 
 	constructor(
 		source: ModelHubSource,
@@ -311,6 +315,11 @@ export class ModelHubState {
 		this.#setActiveEntry(
 			initial && this.#entries.some(entry => entry.providerId === initial) ? `provider:${initial}` : "all",
 		);
+		// Role or preset changes (a config reload, another process, or a hub write) can change role
+		// assignments while the sheet is open; rebuild the view instead of acting on stale roles.
+		this.#stopPreferences = source.onPreferencesChange?.(() => {
+			if (!this.#disposed) this.refreshAfterExternalMutation();
+		});
 
 		// An explicit --models scope does not depend on catalog freshness.
 		if (this.#scopedModels.length === 0) {
@@ -339,6 +348,8 @@ export class ModelHubState {
 	dispose(): void {
 		this.#disposed = true;
 		this.#stopFollowing?.();
+		this.#stopPreferences?.();
+		this.#stopPreferences = undefined;
 		for (const timer of this.#scheduledRefreshes.values()) clearTimeout(timer);
 		this.#scheduledRefreshes.clear();
 		this.#refreshingProviders.clear();
@@ -748,7 +759,28 @@ export class ModelHubState {
 			}
 		}
 		this.#applyScope();
+		this.#refreshOpenRoleStrip();
 		this.#bump();
+	}
+
+	/** Recompute an open model-to-role strip after roles or their storage mode changed underneath it. */
+	#refreshOpenRoleStrip(): void {
+		const strip = this.#strip;
+		if (!strip || strip.kind !== "role" || strip.fallbackKey) return;
+		const selected = strip.chips[strip.index];
+		const chips = this.#roleStripChips(strip.item);
+		if (chips.length === 0) {
+			this.#strip = null;
+			return;
+		}
+		const match = selected
+			? chips.findIndex(chip =>
+					selected.role !== undefined || chip.role !== undefined
+						? chip.role === selected.role && chip.scope === selected.scope
+						: chip.action === selected.action && chip.label === selected.label,
+				)
+			: -1;
+		this.#strip = { ...strip, chips, index: match >= 0 ? match : Math.min(strip.index, chips.length - 1) };
 	}
 
 	#buildSidebar(allModels: ReadonlyArray<Model>, availableItems: ReadonlyArray<ModelBrowserItem>): void {
@@ -1203,8 +1235,8 @@ export class ModelHubState {
 		this.#sync();
 	}
 
-	/** The roles `item` can fill (in each storage scope), then its fallback chains. */
-	#openRoleStrip(item: ModelBrowserItem): void {
+	/** The chips of the model-to-role strip for `item`, ordered by visible role and storage scope. */
+	#roleStripChips(item: ModelBrowserItem): StripChip[] {
 		const chips: StripChip[] = [];
 		const storage = this.source.modelRoleStorage;
 		const scopes: readonly (ModelRoleSelectionScope | undefined)[] =
@@ -1243,7 +1275,18 @@ export class ModelHubState {
 		}
 		// `retry-fallback` appends to the default chain: only models `default` accepts.
 		if (this.source.getRoleInfo("default").accepts(item.model)) chips.push({ label: "fallback", action: "fallback" });
-		this.#strip = { kind: "role", item, chips, index: 0, returnToRoles: false };
+		return chips;
+	}
+
+	/** The roles `item` can fill (in each storage scope), then its fallback chains. */
+	#openRoleStrip(item: ModelBrowserItem): void {
+		this.#strip = {
+			kind: "role",
+			item,
+			chips: this.#roleStripChips(item),
+			index: 0,
+			returnToRoles: false,
+		};
 	}
 
 	#openThinkingStrip(
@@ -1462,6 +1505,7 @@ export class ModelHubState {
 			],
 			index: 0,
 			returnToRoles: false,
+			fallbackKey: true,
 		};
 	}
 

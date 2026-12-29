@@ -18,6 +18,7 @@ import type {
 	TspPickerProps,
 	TspPickerScope,
 	TspSpan,
+	TspText,
 } from "@oh-my-pi/pi-wire";
 import {
 	MODEL_PICKER_COLUMNS,
@@ -295,12 +296,11 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 	let label: TspSpan[];
 	if (strip.kind === "role") {
 		// The second step of "New fallback chain…" reuses the role strip with key chips only.
-		label = strip.chips.every(chip => chip.label.startsWith("for "))
+		label = strip.fallbackKey
 			? [{ s: "muted", t: "New fallback chain" }]
 			: [
-					{ s: "muted", t: "Assign " },
+					{ s: "muted", t: "Roles for " },
 					{ s: "mono", t: strip.item.id },
-					{ s: "muted", t: " to" },
 				];
 	} else {
 		const info = hub.source.getRoleInfo(strip.role ?? "");
@@ -316,19 +316,26 @@ function pickerStrip(hub: ModelHubState, strip: StripState): NonNullable<TspPick
 		label,
 		items: strip.chips.map((chip, index) => {
 			const assigned = chip.role ? hub.roles[chip.role] : undefined;
+			const unassign = chip.action === "unassign";
 			const level =
 				chip.action === "thinking"
 					? chip.thinkingLevel
-					: chip.action === "unassign" && assigned && !assigned.autoSelected
+					: unassign && assigned && !assigned.autoSelected
 						? assigned.thinkingLevel
 						: undefined;
 			const dot = level !== undefined ? thinkingDotToken(level) : undefined;
+			const label: TspText = unassign
+				? [
+						{ s: hub.source.getRoleInfo(chip.role ?? "").color ?? "muted", t: chip.label },
+						{ s: "dim", t: " · clear" },
+					]
+				: chip.label;
 			const on =
-				chip.action === "unassign" ||
+				unassign ||
 				(strip.kind === "thinking" &&
 					chip.thinkingLevel !== undefined &&
 					chip.thinkingLevel === strip.initialThinkingLevel);
-			return { id: String(index), label: chip.label, ...(on ? { on: true } : {}), ...(dot ? { dot } : {}) };
+			return { id: String(index), label, ...(on ? { on: true } : {}), ...(dot ? { dot } : {}) };
 		}),
 		selected: String(strip.index),
 	};

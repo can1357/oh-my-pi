@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In Tern, the model picker names its temporary scope in the heading, role strips mark already-assigned roles as `<role> · clear`, and an open model hub refreshes roles when config reloads ([#24860](https://github.com/can1357/oh-my-pi/pull/24860) by [@ChrisTague1](https://github.com/ChrisTague1)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

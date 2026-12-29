@@ -6,12 +6,13 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgNoJudge } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
 import { cfgCycleOrder, cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelHubCallbacks } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-hub";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { TspPickerProps } from "@oh-my-pi/pi-wire";
+import type { TspPickerProps, TspText } from "@oh-my-pi/pi-wire";
 import { nativeShell } from "./helpers/native-shell";
 import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
@@ -274,6 +275,101 @@ describe("ModelHub", () => {
 		ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: leave.id });
 		expect(cfgCycleOrder.get(settings)).toEqual(before.filter(role => role !== "slow"));
 		expect(shown().actions!.some(action => action.label === "Add to cycle")).toBe(true);
+	});
+
+	describe("native Tern props", () => {
+		/** A native shell with the /models hub open over `models`. */
+		async function openNativeHub(models: Model[], settings: Settings) {
+			const ui = await nativeShell();
+			const model = models[0]!;
+			const ctx = {
+				shell: ui.shell,
+				session: {
+					model,
+					modelRegistry: makeRegistry(() => models),
+					scopedModels: models.map(model => ({ model })),
+					effectiveServiceTier: () => undefined,
+					refreshScopedModels: async () => {},
+				},
+				settings,
+				showStatus: () => {},
+				showError: (message: string) => {
+					throw new Error(message);
+				},
+			} as unknown as InteractiveModeContext;
+			new SelectorController(ctx).showModelSelector();
+			return ui;
+		}
+
+		const labelText = (label: TspText): string =>
+			typeof label === "string" ? label : label.map(span => span.t).join("");
+
+		test("the role strip marks an already-assigned role as a clear action", async () => {
+			const settings = Settings.isolated({ modelRoles: { default: "test/model-a" } });
+			await using ui = await openNativeHub([MODEL_A], settings);
+			const picker = ui.node("picker");
+			ui.send({ ev: "activate", sf: ui.sf, id: picker.id, item: "test/model-a" });
+			const strip = (ui.node("picker").p as TspPickerProps).strip!;
+			expect(strip.label).toEqual([
+				{ s: "muted", t: "Roles for " },
+				{ s: "mono", t: "model-a" },
+			]);
+			const defaultChip = strip.items.find(item => labelText(item.label).includes("default"))!;
+			expect(defaultChip.on).toBe(true);
+			expect(labelText(defaultChip.label)).toBe("default · clear");
+			const smolChip = strip.items.find(item => labelText(item.label).includes("smol"))!;
+			expect(smolChip.on).toBeUndefined();
+			expect(labelText(smolChip.label)).toBe("smol");
+		});
+
+		test("role chips follow preference changes while the hub stays open", async () => {
+			const settings = Settings.isolated({ modelRoles: { smol: "test/model-a" } });
+			await using ui = await openNativeHub([MODEL_A], settings);
+			const defaultChip = () =>
+				((ui.node("picker").p as TspPickerProps).items ?? [])
+					.find(item => item.id === "test/model-a")
+					?.chips?.find(chip => chip.text === "default");
+			expect(defaultChip()?.on).not.toBe(true);
+			settings.setModelRole("default", "test/model-a:max");
+			await Promise.resolve();
+			expect(defaultChip()).toMatchObject({ on: true });
+			expect(defaultChip()?.auto).toBeUndefined();
+		});
+
+		test("an open role strip rebuilds after an external role change", async () => {
+			const settings = Settings.isolated({ modelRoles: { default: "test/model-a" } });
+			await using ui = await openNativeHub([MODEL_A, MODEL_B], settings);
+			const picker = ui.node("picker");
+			ui.send({ ev: "activate", sf: ui.sf, id: picker.id, item: "test/model-a" });
+			const defaultChip = () =>
+				((ui.node("picker").p as TspPickerProps).strip?.items ?? []).find(item =>
+					labelText(item.label).includes("default"),
+				)!;
+			expect(defaultChip().on).toBe(true);
+			expect(labelText(defaultChip().label)).toBe("default · clear");
+			settings.setModelRole("default", "test/model-b");
+			await Promise.resolve();
+			expect(defaultChip().on).toBeUndefined();
+			expect(labelText(defaultChip().label)).toBe("default");
+		});
+
+		test("preference changes follow the parent settings and ignore unrelated settings", async () => {
+			const parent = Settings.isolated();
+			const child = parent.overlay();
+			const source = createModelBrowserSource(child);
+			let changes = 0;
+			const stop = source.onPreferencesChange?.(() => {
+				changes++;
+			});
+			expect(stop).toBeDefined();
+			parent.setModelRole("default", "test/model-a");
+			await Promise.resolve();
+			expect(changes).toBe(1);
+			cfgNoJudge.override(parent, true);
+			await Promise.resolve();
+			expect(changes).toBe(1);
+			stop?.();
+		});
 	});
 
 	describe("frontier chart in the native preview", () => {
@@ -718,6 +814,18 @@ describe("ModelHub", () => {
 	});
 
 	describe("assignment strips", () => {
+		test("an open role strip rebuilds its actions when roles change externally", async () => {
+			const settings = Settings.isolated({ modelRoles: { default: "test/model-a" } });
+			const { hub, onAssign, onUnassign } = createHub([MODEL_A, MODEL_B], { scoped: true, settings });
+			press(hub, ENTER, ENTER); // model-a's role strip
+			expect(footer(hub)).toContain("default");
+			settings.setModelRole("default", "test/model-b");
+			await Promise.resolve();
+			press(hub, ENTER); // still on default: now assigns model-a instead of clearing model-b
+			expect(onUnassign).not.toHaveBeenCalled();
+			expect(assignment(onAssign)).toMatchObject({ model: MODEL_A, role: "default" });
+		});
+
 		test("Enter opens the role strip; assigning fires onAssign and opens the thinking strip", () => {
 			const { hub, onAssign } = createHub([GPT_55], { scoped: true });
 			press(hub, ENTER, ENTER); // sidebar → model list → strip

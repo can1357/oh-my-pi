@@ -2,16 +2,44 @@ import { type Model, resolveModelServiceTier, type ServiceTier, shouldSendServic
 import { findActiveModelPreset, getModelPresetNames, sessionModelPresetInEffect } from "../config/model-presets";
 import { resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
+import { combine } from "../config/registry";
 import type { Settings } from "../config/settings";
 import { describeModelCompactionPoint } from "../session/model-compaction-threshold";
 import {
 	cfgCycleOrder,
 	cfgDisabledProviders,
+	cfgModelPresets,
 	cfgModelProviderOrder,
+	cfgModelRoles,
 	cfgModelRoleStorage,
+	cfgModelTags,
 } from "../config/model-settings";
+import {
+	cfgCompaction,
+	cfgCompactionModelThresholds,
+	cfgCompactionModelThresholdsEnabled,
+	cfgExtendedContext,
+} from "../session/context-settings";
 import { cfgDefaultThinkingLevel, cfgRetryFallbackChains, cfgTiers } from "../session/settings";
 import type { ModelHubSource } from "./view-model/overlays/model-hub";
+
+/** The preferences the model hub and model browser read; unrelated settings do not rebuild the hub. */
+const cfgModelHubPreferences = combine({
+	modelRoles: cfgModelRoles,
+	modelRoleStorage: cfgModelRoleStorage,
+	cycleOrder: cfgCycleOrder,
+	modelTags: cfgModelTags,
+	modelPresets: cfgModelPresets,
+	retryFallbackChains: cfgRetryFallbackChains,
+	disabledProviders: cfgDisabledProviders,
+	modelProviderOrder: cfgModelProviderOrder,
+	defaultThinkingLevel: cfgDefaultThinkingLevel,
+	tiers: cfgTiers,
+	compaction: cfgCompaction,
+	compactionModelThresholds: cfgCompactionModelThresholds,
+	compactionModelThresholdsEnabled: cfgCompactionModelThresholdsEnabled,
+	extendedContext: cfgExtendedContext,
+});
 
 /**
  * Supply live model-overlay preferences and runtime resolution from the host.
@@ -70,6 +98,7 @@ export function createModelBrowserSource(
 		getProjectModelRole: role => settings.getProjectModelRole(role),
 		getGlobalModelRole: role => settings.getGlobalModelRole(role),
 		getModelRoleSource: role => settings.getModelRoleSource(role),
+		onPreferencesChange: listener => cfgModelHubPreferences.listen(settings, () => listener()),
 		getRoleInfo: role => getRoleInfo(role, settings),
 		defaultRoleChain: role => rolePriorityDefaults(role),
 		resolveRoleValue: (value, models, roleLookup) => resolveModelRoleValue(value, models, { settings, roleLookup }),

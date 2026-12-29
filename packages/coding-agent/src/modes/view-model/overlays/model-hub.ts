@@ -12,6 +12,8 @@ export interface ModelHubSource extends ModelBrowserSource {
 	getProjectModelRole(role: string): string | undefined;
 	getGlobalModelRole(role: string): string | undefined;
 	getModelRoleSource(role: string): "global" | "project" | "default";
+	/** Follow changes to the model preferences the hub shows (roles, storage, order, chains, presets, …). */
+	onPreferencesChange?(listener: () => void): () => void;
 	/** Saved model presets (in switch order) and the one the current role setup matches; absent hosts have none. */
 	getModelPresets?(): { names: readonly string[]; active: string | undefined };
 }

@@ -5,9 +5,11 @@
  * task-mode key flips it to picking the model Task subagents use; a query
  * starting with `@` lists the ctrl+p quick roles instead.
  *
- * A `picker` sheet rising from the composer: the search leads the list,
- * providers form a logo rail (Tab / ⇧Tab step through them, the active one
- * again goes back to all), the Recent block heads the list. Keys are the
+ * A `picker` sheet rising from the composer: the header carries the mode's
+ * hint (Tern's narrow md title names the temporary scope; the full status is
+ * its subtitle where shown), providers form a logo rail
+ * (Tab / ⇧Tab step through them, the active one again goes back to all), the
+ * Recent block heads the list. Keys are the
  * program's: ↑/↓ and paging move, ←/→ step the slider, Enter picks, Esc
  * clears the query then closes. The catalog is read at once and refreshed
  * in the background when stale, each provider's models showing as they land;
@@ -544,6 +546,23 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const current = (): string | undefined =>
 		mode() === "role" ? currentQuickRole : mode() === "task" ? options.taskSelector : options.currentSelector;
 
+	/** The sheet's heading: the terminal look's frame title and Tern's native picker base title. */
+	const heading = computed(() =>
+		mode() === "task"
+			? "Switch Task Model"
+			: options.agentTargets === 1
+				? "Switch Agent Model"
+				: options.agentTargets
+					? "Switch Agent Models"
+					: "Switch Model",
+	);
+
+	/** Tern's narrow md head truncates long titles and hides subtitles beside its search. */
+	const nativeTitle = computed(() => {
+		if (options.agentTargets) return heading();
+		return mode() === "task" ? "Session task model" : "Session-only model";
+	});
+
 	// One computation per change: `pickerItems` tracks which rows went out whole.
 	const rows = computed(() => {
 		const query = browser.query;
@@ -584,29 +603,25 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const standIn = (): string | undefined =>
 		options.preferred && mode() === "session" ? describePreferredModel(options.preferred, Date.now()) : undefined;
 
-	const term = (): ModelPickerLookTerm => {
+	/** The head's status line, shared by the terminal look and Tern's native picker. */
+	const status = (): { text: string; tone: "error" | "warning" | "muted" } => {
 		const error = pickError() ?? configError();
+		if (error) return { text: error, tone: "error" };
+		if (taskMode()) return { text: TASK_HINT, tone: "error" };
+		if (roleMode()) return { text: QUICK_ROLE_HINT, tone: "muted" };
 		const note = standIn();
+		return note ? { text: note, tone: "warning" } : { text: STATUS_HINT, tone: "muted" };
+	};
+
+	const term = (): ModelPickerLookTerm => {
 		const shown = slider();
 		const theme = currentTheme();
 		return {
 			look: "omp.model-picker",
 			browser,
-			heading: taskMode()
-				? "Switch Task Model"
-				: options.agentTargets === 1
-					? "Switch Agent Model"
-					: options.agentTargets
-						? "Switch Agent Models"
-						: "Switch Model",
+			heading: heading(),
 			...(taskMode() ? { tone: "error" } : {}),
-			status: error
-				? { text: error, tone: "error" }
-				: taskMode()
-					? { text: TASK_HINT, tone: "error" }
-					: roleMode()
-						? { text: QUICK_ROLE_HINT, tone: "muted" }
-						: { text: note ?? STATUS_HINT, tone: note ? "warning" : "muted" },
+			status: status(),
 			...(shown
 				? {
 						thinking: shown.disabled
@@ -624,7 +639,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			noun={() => (mode() === "role" ? "roles" : "models")}
 			size="md"
 			anchor="composer"
-			search="list"
+			search="head"
 			density="snug"
 			layout="rows"
 			preview={() => (roleMode() ? "none" : "aside")}
@@ -646,12 +661,10 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			current={() => rows().current}
 			total={() => rows().total}
 			level={level}
-			title={() => (pickError() || configError() || standIn() ? "Switch model" : undefined)}
+			title={nativeTitle}
 			subtitle={() => {
-				const error = pickError() ?? configError();
-				if (error) return [{ s: "error", t: error }];
-				const note = standIn();
-				return note ? [{ s: "warning", t: note }] : undefined;
+				const { text, tone } = status();
+				return [{ s: tone, t: text }];
 			}}
 			empty={() => (mode() === "role" ? `No quick roles in the ${cycleKey} cycle` : "No models available")}
 			actions={() =>
