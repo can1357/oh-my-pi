@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The shared headless browser can idle out again after an open that replaces a tab fails to close the old one ([#24031](https://github.com/can1357/oh-my-pi/issues/24031), [#24104](https://github.com/can1357/oh-my-pi/pull/24104) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
@@ -29,16 +33,6 @@
 
 ### Fixed
 
-- The shared headless browser can idle out again after an open that replaces a tab fails to close the old one ([#24031](https://github.com/can1357/oh-my-pi/issues/24031), [#24104](https://github.com/can1357/oh-my-pi/pull/24104) by [@JamieJ5926](https://github.com/JamieJ5926)).
-- `/review pr://<N>` now reviews that PR in the checkout's repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
-- In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
-- An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
-- Automatic compaction that cannot get context under your compaction limit no longer repeats Spotlight, `@smol` or summary requests at every step: omp reports the failure, finishes the turn, and tries them again at the end of each turn. `shake` still trims as it goes.
-- Automatic `smolscan` that would free too little now lets the next compaction method try first, and temporary Spotlight or `@smol` failures are retried once.
-- Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
-- In Chromium, links that don’t open a page, such as downloads and `mailto:` links, no longer delay the next browser call while the current page is loading. Click and `tab.check()` timeouts for hidden checkboxes and radio buttons now suggest a label selector when one uniquely identifies the label ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz), [#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz)).
-- On macOS and Windows, a `PYTHONPATH`, `NODE_OPTIONS` or `BUN_OPTIONS` that you export in a bash call or set before starting omp is no longer replaced ([#24844](https://github.com/can1357/oh-my-pi/pull/24844) by [@alphastorm](https://github.com/alphastorm)).
-- The Codex cache indicator, its tooltip, and `/session` now show actual cache usage for the last reply rather than predicting a hit on the next request ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
 - Provider-discovered models stay available in `/model` and `^` mentions during sign-in token rotation or account switches, until a fresh model list is fetched.
 - The `perl` builtin now preserves regex match variables after matching `if` and `unless` conditions and restores them after postfix `for` loops. It also fixes `Getopt::Long` array and hash options passed via scalar references and supports `Exporter` tag helpers used by modules such as `Text::Balanced`.
 - The `perl` builtin uses system Perl for programs that call `fork` or load `threads` or `B`. If system Perl cannot be used, `fork` raises an error instead of returning `undef`.
