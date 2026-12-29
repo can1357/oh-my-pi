@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In Tern, a running named Bash service that ends with the session now shows as a job line, so the idle tab stays awake instead of going to sleep and stopping it ([#24973](https://github.com/can1357/oh-my-pi/issues/24973)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

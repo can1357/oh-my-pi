@@ -13,6 +13,7 @@ import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocom
 import type { KeyId } from "../config/keybindings/key-id";
 import type { ModelSpeed } from "../config/service-tier";
 
+import { leasedServices } from "../launch/leased-services";
 import type { AsyncJob, AsyncJobManagerApi } from "../async/job-manager";
 import { stopAgentRun } from "../async/job-control";
 import { IrcBus } from "../irc/bus";
@@ -498,6 +499,7 @@ import {
 	deferredMaxRows,
 	jobLines,
 	sameJobLines,
+	serviceLines,
 	subagentEntries,
 	Tape,
 	TODO_COMPACT_ROWS,
@@ -1042,7 +1044,11 @@ export class InteractiveMode implements InteractiveModeContext {
 			})),
 		);
 	}
-	/** Feed the job lines: the main session's live background jobs that run no agent (an agent's job is its card's). */
+	/**
+	 * Feed the job lines: the main session's live background jobs that run no agent (an agent's job is
+	 * its card's) and, on a native host, the services that would end with omp. Tern puts a tab without
+	 * these rows to sleep, which ends omp and so those services.
+	 */
 	#syncJobLines(running: readonly AsyncJobSnapshotItem[]): void {
 		const manager = this.session.asyncJobManager;
 		const jobs: AsyncJob[] = [];
@@ -1050,11 +1056,14 @@ export class InteractiveMode implements InteractiveModeContext {
 			const job = entry.agentId === undefined ? manager?.getJob(entry.id) : undefined;
 			if (job && !job.foreground) jobs.push(job);
 		}
-		const lines = jobLines(jobs, job => manager?.widgets?.view(job));
+		const lines = [
+			...jobLines(jobs, job => manager?.widgets?.view(job)),
+			...(this.shell.native() ? serviceLines(leasedServices.running()) : []),
+		];
 		if (!sameJobLines(this.hud.jobs.lines.peek(), lines)) this.hud.jobs.lines.set(lines);
 	}
 	#jobLinesSyncTimer?: NodeJS.Timeout;
-	/** A job printed, started or ended: redraw the job lines once the burst is over. */
+	/** A job printed, or a job or leased service started or ended: redraw the job lines once the burst is over. */
 	#scheduleJobLinesSync(): void {
 		if (this.#jobLinesSyncTimer) return;
 		this.#jobLinesSyncTimer = setTimeout(() => {
@@ -2356,6 +2365,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		// A Tern that predates the job lines (or has such a window attached) leaves `jobs` out of its features.
 		this.#effect(() => {
 			this.hud.jobs.hosted.set(!this.shell.native() || this.shell.host?.feature("jobs") === true);
+			// Only a native host lists the leased services.
+			this.#scheduleJobLinesSync();
 		});
 		// Tern reads and shows this session's checkout itself: nothing to read here while it does.
 		this.#effect(() => {
@@ -2756,6 +2767,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#eventController.subscribeToAgent();
 
 		this.#syncJobWidgetsListener();
+		this.#eventBusUnsubscribers.push(leasedServices.follow(() => this.#scheduleJobLinesSync()));
 		this.#eventBusUnsubscribers.push(() => {
 			this.#jobWidgetsListener?.unsubscribe();
 			this.#jobWidgetsListener = undefined;
