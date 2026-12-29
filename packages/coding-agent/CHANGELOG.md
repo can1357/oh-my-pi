@@ -9,6 +9,7 @@
 - The `perl` builtin runs programs that call `fork`, or that `use threads` or `use B`, on the system `perl`; where it cannot, `fork` dies instead of returning undef
 - `Getopt::Long` in the `perl` builtin collects `name=s@` and `name=s%` options into an array or hash when the destination is a scalar reference
 - `Exporter::export_tags` and `export_ok_tags` work in the `perl` builtin, so `use Text::Balanced qw(...)` loads
+- Fixed Ctrl+V and Alt+V on Windows failing with “Image not found” or “Clipboard is empty” after a Win+Shift+S screenshot ([#24970](https://github.com/can1357/oh-my-pi/issues/24970))
 
 ### Breaking Changes
 
