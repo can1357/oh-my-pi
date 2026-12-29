@@ -8,7 +8,7 @@
  * args (`term.args`, set by the tool block) when expanded.
  */
 import type { TspTone } from "@oh-my-pi/pi-wire";
-import { argsSummaryChars, visibleArgKeys } from "./args";
+import { argsSummaryChars } from "./args";
 import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 
 /** Character budget of the head's args summary. */
@@ -25,7 +25,7 @@ function defaultHead(args: unknown, state: ToolViewState): ToolView["head"] {
 	const label = state.renderContext?.label;
 	const record =
 		args !== null && typeof args === "object" && !Array.isArray(args) ? (args as Record<string, unknown>) : undefined;
-	const summary = record && visibleArgKeys(record).length > 0 ? argsSummaryChars(record, SUMMARY_CHARS) : undefined;
+	const summary = record ? argsSummaryChars(record, SUMMARY_CHARS) : undefined;
 	return {
 		...(typeof label === "string" ? { title: label } : {}),
 		...(summary ? { target: summary } : {}),
@@ -43,18 +43,25 @@ export function resultText(result: ToolResult): string {
 	return out;
 }
 
+/** A generic card's result chrome (`head`, `tone`, `term`) without reading content or allocating `body`. */
+export function defaultResultChrome(result: ToolResult, state: ToolViewState, args?: unknown): ToolView {
+	const details = (result.details ?? undefined) as DefaultDetails | undefined;
+	const skipped = details?.skipped === true || details?.source === "interrupt_skipped";
+	const tone: TspTone | undefined = skipped ? "info" : result.isError ? "error" : undefined;
+	return {
+		head: defaultHead(args, state),
+		...(tone ? { tone } : {}),
+		term: { look: "default" },
+	};
+}
+
 export const defaultPresenter: ToolPresenter = {
 	call: (args, state) => ({ head: defaultHead(args, state), term: { look: "default" } }),
 	result: (result, state, args) => {
-		const details = (result.details ?? undefined) as DefaultDetails | undefined;
-		const skipped = details?.skipped === true || details?.source === "interrupt_skipped";
-		const tone: TspTone | undefined = skipped ? "info" : result.isError ? "error" : undefined;
 		const output = resultText(result).trimEnd();
 		return {
-			head: defaultHead(args, state),
-			...(tone ? { tone } : {}),
+			...defaultResultChrome(result, state, args),
 			body: output ? <ansi text={output} /> : <text spans={[{ t: "(no output)", s: "muted" }]} wrap="word" />,
-			term: { look: "default" },
 		};
 	},
 };
