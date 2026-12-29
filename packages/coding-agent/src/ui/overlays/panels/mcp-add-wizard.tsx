@@ -6,7 +6,7 @@
  * (Cancel) run. The terminal draws the step in a box (role look
  * `omp.mcpAddWizard`); see {@link MCPAddWizardModel}.
  */
-import { computed, type JSXNode, type UiNode, untrack } from "@oh-my-pi/pi-tui";
+import { computed, type JSXNode, onCleanup, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import { keyGlyph } from "../../styles/panels/common";
 import { findNode } from "../../node-tree";
@@ -70,6 +70,7 @@ function StatusRow(props: { readonly status: WizardStatus }): JSXNode {
 export function MCPAddWizard(props: { readonly model: MCPAddWizardModel }): JSXNode {
 	const model = props.model;
 	const rev = model.rev;
+	onCleanup(() => model.dispose());
 	/** The mounted step's identity: the sheet rebuilds when it changes. */
 	const shape = computed(() => {
 		rev();

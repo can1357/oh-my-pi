@@ -17,6 +17,7 @@ import { RELAY_RESTART_PATH } from "@oh-my-pi/pi-coding-agent/tools/browser/rela
 import * as dirs from "@oh-my-pi/pi-utils/dirs";
 import type { FromNativeHost, ToNativeHost } from "../../../browser-relay/extension/messages";
 import { discoverRelayEndpoints } from "../../src/tools/browser/relay/discovery";
+import { extensionIdForPath } from "../../src/tools/browser/relay/extension-files";
 import * as wslNetworking from "../../src/tools/browser/relay/wsl-networking";
 
 /**
@@ -80,7 +81,7 @@ interface Harness {
 	spawnedIn: string[];
 }
 
-async function startHost(relayPort = 0): Promise<Harness> {
+async function startHost(relayPort = 0, heartbeatTimeoutMs?: number): Promise<Harness> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-native-host-"));
 	cleanups.push(() => fs.rm(dir, { recursive: true, force: true }));
 	const script = path.join(dir, "fake-rpc.ts");
@@ -115,6 +116,7 @@ async function startHost(relayPort = 0): Promise<Harness> {
 			return spawnRpcChild([process.execPath, script], cwd, relayUrl);
 		},
 		relayPort,
+		...(heartbeatTimeoutMs === undefined ? {} : { heartbeatTimeoutMs }),
 		log: () => {},
 	};
 	const done = serveNativeHost(io);
@@ -212,6 +214,32 @@ describe("native host", () => {
 		expect(host.received.some(message => message.t === "exit")).toBe(false);
 	}, 20_000);
 
+	it("keeps the child alive while the extension pings, and stops it when the pings stop", async () => {
+		const host = await startHost(0, 700);
+		startChat(host);
+		await host.waitFor("ready");
+		// Heartbeats keep the watchdog quiet.
+		for (let i = 0; i < 3; i++) {
+			await new Promise(resolve => setTimeout(resolve, 400));
+			host.send({ t: "ping" });
+		}
+		// Once they stop, the watchdog kills the child without any port disconnect, and the host reports the exit.
+		await host.done;
+		expect(host.received.some(message => message.t === "exit")).toBe(true);
+	}, 20_000);
+
+	it("keeps the child of a worker that never pings", async () => {
+		// Extension workers from before the heartbeat send no pings; the watchdog must not end their sessions.
+		const host = await startHost(0, 200);
+		startChat(host);
+		await host.waitFor("ready");
+		// Real time, like the ping test above: the watchdog races a spawned child's real I/O. Five timeouts' worth.
+		await Bun.sleep(1_000);
+		expect(host.received.some(message => message.t === "exit")).toBe(false);
+		host.disconnect();
+		await host.done;
+	}, 20_000);
+
 	it("refuses a missing directory without spawning", async () => {
 		const host = await startHost();
 		const missing = path.join(os.tmpdir(), `omp-missing-${Date.now()}`);
@@ -281,6 +309,24 @@ async function discoveryFixture(mode?: "mirrored" | "nat" | "wsl1" | "unknown") 
 	return (record: string) => path.join(dir, "endpoints", record);
 }
 
+/** Register `count` omp installs in a throwaway registry, the only extensions a relay admits; returns their ids. */
+async function registeredExtensionIds(count: number): Promise<string[]> {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-relay-installs-"));
+	const registryFile = path.join(dir, "installs.json");
+	const installs = Array.from({ length: count }, (_, i) => ({
+		dir: path.join(dir, `extension-${i}`),
+		ompVersion: null,
+		writtenAt: 1,
+	}));
+	await Bun.write(registryFile, JSON.stringify({ installs }));
+	const registry = spyOn(dirs, "getBrowserRelayInstallRegistryFile").mockReturnValue(registryFile);
+	cleanups.push(async () => {
+		registry.mockRestore();
+		await fs.rm(dir, { recursive: true, force: true });
+	});
+	return installs.map(row => extensionIdForPath(row.dir));
+}
+
 test("local discovery ignores malformed records and returns live endpoints newest first", async () => {
 	const record = await discoveryFixture();
 	expect(await discoverRelayEndpoints()).toEqual([]);
@@ -330,13 +376,15 @@ test("terminal relay publishes its assigned port and retires it when Chrome disc
 
 describe("native host relay link", () => {
 	it("serves the relay for the first browser, forwards the next one's, and hands over when the first leaves", async () => {
+		// The follower reaches the leader's relay over its `/ext` socket, which admits only registered installs.
+		const [firstId, secondId] = await registeredExtensionIds(2);
 		const port = await findFreeCdpPort();
 		const cdpUrl = relayURL(port);
-		const first = await linkedHost(port, "first");
+		const first = await linkedHost(port, "first", firstId);
 		expect(await waitForRelayExtension(cdpUrl)).toBe("ready");
 		const leader = await relayInstance(port);
 
-		const second = await linkedHost(port, "second", "b".repeat(32));
+		const second = await linkedHost(port, "second", secondId);
 		// The follower's calls reach the leader's bridge and its answers come back over the follower's port.
 		second.send({ t: "relay", line: JSON.stringify({ t: "call", id: 7, call: { op: "collabHosts" } }) });
 		await second.waitFor(

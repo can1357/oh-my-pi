@@ -30,7 +30,7 @@ describe("parseArgs — --cwd flag", () => {
 	});
 
 	it.each([false, true])("applies cwd and normalizes before session lookup (relative: %s)", async relative => {
-		const launch = TempDir.createSync("@omp-cwd-");
+		const launch = TempDir.createSync("omp-cwd-");
 		try {
 			const target = launch.join("repo");
 			fs.mkdirSync(target);
@@ -49,7 +49,7 @@ describe("parseArgs — --cwd flag", () => {
 	it.each([undefined, "EACCES"])(
 		"keeps the old cwd on failure and adds a hint only for permission errors (%s)",
 		async code => {
-			const launch = TempDir.createSync("@omp-cwd-denied-");
+			const launch = TempDir.createSync("omp-cwd-denied-");
 			const target = launch.join("blocked");
 			utils.setProjectDir(launch.path());
 			const chdir = vi.spyOn(process, "chdir").mockImplementation(() => {

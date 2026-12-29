@@ -44,6 +44,19 @@ export function daemonHandoverPath(): string {
 	return path.join(daemonDir(), "handover.json");
 }
 
+/**
+ * Shared claim on launching the daemon (`launch.ts`): its mtime dates the
+ * launch, its content names the launched daemon, which removes it once started.
+ */
+export function daemonLaunchClaimPath(): string {
+	return path.join(daemonDir(), "launch.claim");
+}
+
+/** Last failed daemon start, read by clients to back off spawning (`start-failure.ts`). */
+export function daemonStartFailurePath(): string {
+	return path.join(daemonDir(), "start-failure.json");
+}
+
 /** Output logs of one unit. */
 export function unitLogDir(id: string): string {
 	return path.join(daemonDir(), "units", id);

@@ -177,22 +177,35 @@ pub fn spawn_raw(env: &Env, options: SpawnRawOptions) -> Result<RawChild> {
 
 // --- spawnBreakaway -------------------------------------------------------
 
-/// Start a detached Windows process outside this process's job objects.
+/// Start a detached process that does not belong to this process's tree.
 ///
-/// Like Bun's `detached` spawn, the child gets no console (`DETACHED_PROCESS`),
-/// its own process group, and null stdio. Unlike it, the child also leaves
-/// every job this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a
-/// terminal host that terminates its job on close does not take the child
-/// down. A job that forbids breakaway makes `CreateProcessW` fail with
-/// `ERROR_ACCESS_DENIED`; the child is then started inside the job.
+/// Like Bun's `detached` spawn, the child gets its own session or process
+/// group and null stdio. Unlike it, the child also leaves this process's
+/// tree, so a host that tears down everything it spawned does not take the
+/// child down with this process:
+/// - Unix: a double fork. The intermediate child `setsid()`s, forks the real
+///   child and exits, so the child is reparented to init (or the nearest
+///   subreaper) instead of keeping this process as its PPID, which PPID-walking
+///   tree killers follow regardless of sessions.
+/// - Windows: no console (`DETACHED_PROCESS`), and the child leaves every job
+///   this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a terminal host
+///   that terminates its job on close does not take it down. A job that forbids
+///   breakaway makes `CreateProcessW` fail with `ERROR_ACCESS_DENIED`; the
+///   child is then started inside the job.
 ///
 /// Returns the child's pid.
 ///
 /// # Errors
-/// The spawn error, as a JS error whose `code` is errno-style; `ENOSYS` off
-/// Windows.
+/// The spawn error, as a JS error whose `code` is errno-style.
 #[napi]
 pub fn spawn_breakaway(env: &Env, options: SpawnRawOptions) -> Result<u32> {
+	let spawn_error = |error: io::Error| {
+		coded_error(
+			env,
+			&errno_code(&error),
+			format!("spawnBreakaway {}: {error}", options.application),
+		)
+	};
 	#[cfg(windows)]
 	{
 		use std::os::windows::process::CommandExt;
@@ -216,20 +229,58 @@ pub fn spawn_breakaway(env: &Env, options: SpawnRawOptions) -> Result<u32> {
 			Err(error) if error.kind() == io::ErrorKind::PermissionDenied => spawn(detached),
 			spawned => spawned,
 		}
-		.map_err(|error| {
-			coded_error(
-				env,
-				&errno_code(&error),
-				format!("spawnBreakaway {}: {error}", options.application),
-			)
-		})?;
+		.map_err(spawn_error)?;
 		// Dropping `child` only closes its handles; the process runs on.
 		Ok(child.id())
 	}
-	#[cfg(not(windows))]
+	#[cfg(unix)]
 	{
-		let _ = options;
-		Err(coded_error(env, "ENOSYS", "spawnBreakaway is Windows-only"))
+		use std::{
+			io::Read,
+			os::{fd::AsRawFd, unix::process::CommandExt},
+		};
+		// CLOEXEC: the intermediate child writes the grandchild's pid here before
+		// it exits; the grandchild drops its copy at exec.
+		let (mut reader, writer) = io::pipe().map_err(spawn_error)?;
+		let pid_fd = writer.as_raw_fd();
+		let mut command = Command::new(&options.application);
+		command
+			.args(&options.args)
+			.env_clear()
+			.envs(&options.env)
+			.current_dir(&options.cwd)
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null());
+		// SAFETY: runs in the forked child before exec and calls only
+		// async-signal-safe functions (`setsid`, `fork`, `write`, `_exit`). The
+		// grandchild returns into std's exec path, which reports an exec failure
+		// through std's own CLOEXEC pipe; `spawn` returns only once that pipe
+		// closes, i.e. after the grandchild exec'd.
+		unsafe {
+			command.pre_exec(move || {
+				if libc::setsid() == -1 {
+					return Err(io::Error::last_os_error());
+				}
+				match libc::fork() {
+					-1 => Err(io::Error::last_os_error()),
+					0 => Ok(()),
+					pid => {
+						let bytes = pid.to_ne_bytes();
+						libc::write(pid_fd, bytes.as_ptr().cast(), bytes.len());
+						libc::_exit(0)
+					},
+				}
+			});
+		}
+		let mut intermediate = command.spawn().map_err(spawn_error)?;
+		drop(writer);
+		// The intermediate exits right after its fork; reap it so it leaves no
+		// zombie.
+		intermediate.wait().map_err(spawn_error)?;
+		let mut pid = [0; size_of::<libc::pid_t>()];
+		reader.read_exact(&mut pid).map_err(spawn_error)?;
+		Ok(libc::pid_t::from_ne_bytes(pid).cast_unsigned())
 	}
 }
 

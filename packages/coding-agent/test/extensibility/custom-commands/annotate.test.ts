@@ -46,7 +46,7 @@ import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 
 const ENTER = "\r";
 const UP = "\x1b[A";
-const RIGHT = "\x1b[C";
+const TAB = "\t";
 const CTRL_E = "\x05";
 
 /** Raw input of the keys these tests press, as key ids. */
@@ -344,7 +344,7 @@ describe("/annotate contracts", () => {
 		});
 		spyOn(vcs, "repo").mockReturnValue({} as VcsRepo);
 		const repoSpy = spyOn(gh, "resolveDefaultRepoMemoized").mockResolvedValue("acme/project");
-		spyOn(github, "json").mockResolvedValue([{ number: 42, title: "Fix login", author: { login: "octocat" } }]);
+		spyOn(github, "json").mockResolvedValue([{ number: 42, title: "Fix login", user: { login: "octocat" } }]);
 		const target = createResolvedReviewTarget("pr", "PR acme/project#42", SAMPLE_DIFF, "PR has no diff");
 		const resolvePrReviewTarget = vi.fn(
 			async (_cwd: string, _ctx: CustomCommandContext, _ref: ReviewPrRef) => target,
@@ -465,7 +465,7 @@ describe("/annotate contracts", () => {
 		const assistant = entry();
 		const { ctx, pasted, pickedSelections } = createContext({
 			branch: [userEntry("u", "go"), assistant],
-			customKeys: [RIGHT, ENTER],
+			customKeys: [TAB, ENTER],
 		});
 		const generateTextReviewContextSummary = noSummary();
 		const result = await runAnnotateCommand(API, "session", ctx, {
@@ -549,7 +549,7 @@ describe("/annotate contracts", () => {
 		expect(pasted()).toContain("multiline note");
 	});
 
-	it("reads a relative path with spaces through the central resolver, retaining CRLF and trailing newline", async () => {
+	it("pastes a relative path with spaces as path:line references instead of the file's text (#22158)", async () => {
 		await withTempDir(async directory => {
 			const relativePath = "nested folder/exact source file.txt";
 			const fileText = `first line\r\nsecond line\r\n${"x".repeat(1200)}\r\n`;
@@ -557,12 +557,18 @@ describe("/annotate contracts", () => {
 			await writeFile(join(directory, relativePath), fileText, "utf8");
 			const { ctx, pasted, notify } = createContext({
 				cwd: directory,
-				customResult: { action: "paste", annotations: [{ scope: "text", note: "file note" }] },
+				customResult: {
+					action: "paste",
+					annotations: [
+						{ scope: "line", line: 2, quote: "second line", note: "line note" },
+						{ scope: "text", note: "file note" },
+					],
+				},
 			});
 			const command = new AnnotateCommand({ ...API, cwd: directory } as unknown as CustomCommandAPI);
 			expect(await command.execute(relativePath.split(/\s+/), ctx, relativePath)).toBeUndefined();
 			expect(notify).not.toHaveBeenCalled();
-			expect(countOccurrences(pasted(), fileText)).toBe(1);
+			expect(pasted().trim()).toBe(`${relativePath}:2 — line note\n${relativePath} — file note`);
 		});
 	});
 
@@ -591,7 +597,7 @@ describe("/annotate contracts", () => {
 	});
 
 	it.each(["file", "prompt"] as const)(
-		"keeps a long %s selected from the source menu verbatim without requesting a model summary",
+		"feeds back a long %s selected from the source menu without requesting a model summary",
 		async kind => {
 			await withTempDir(async directory => {
 				const relativePath = "source with spaces.txt";
@@ -615,7 +621,13 @@ describe("/annotate contracts", () => {
 				);
 				expect(result).toBeUndefined();
 				expect(generateTextReviewContextSummary).not.toHaveBeenCalled();
-				expect(pasted()).toContain(text);
+				// A file is referenced by path; a typed prompt exists nowhere else, so it is pasted whole.
+				if (kind === "file") {
+					expect(pasted()).toContain(`${relativePath} — menu file note`);
+					expect(pasted()).not.toContain("preserve this line");
+				} else {
+					expect(pasted()).toContain(text);
+				}
 			});
 		},
 	);

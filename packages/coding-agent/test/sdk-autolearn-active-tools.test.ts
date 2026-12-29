@@ -6,7 +6,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 // An explicit `toolNames` whitelist would drop force-included tools from the active set, so the SDK must
 // re-activate them (mirroring the `yield` invariant), or guidance points at a tool the model cannot call.
 describe("createAgentSession force-included tool activation", () => {
-	const kit = new LeanSessionKit("@pi-autolearn-active-");
+	const kit = new LeanSessionKit("pi-autolearn-active-");
 	afterAll(() => kit[Symbol.asyncDispose]());
 
 	it.each<{

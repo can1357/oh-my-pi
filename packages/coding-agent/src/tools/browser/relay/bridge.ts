@@ -21,7 +21,6 @@
  * - real child session ids (OOPIFs, workers) — created by Chrome under the
  *   shared root session and passed through verbatim
  */
-import { createHash } from "node:crypto";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { type CollabHostSnapshot, listCollabHosts, resolveCollabHostLink } from "../../../collab/registry";
@@ -30,10 +29,12 @@ import { redactUrlForLog } from "../../../utils/redact-url";
 import { DOWNLOAD_ARM_GRACE_MS, DownloadAttributor, type DownloadOwner } from "./download-attribution";
 import { readRelayInstalls } from "./installs";
 import { listPanelPastSessions } from "./panel-sessions";
+import cursorPalettes from "../../cursor-palettes.generated.json" with { type: "json" };
 import type {
 	ExtToRelayMessage,
 	HiddenFrame,
 	OverlayAction,
+	OverlayAppearance,
 	OverlayInput,
 	PanelCall,
 	PanelCollabHost,
@@ -44,9 +45,11 @@ import type {
 	RelayRpcRequest,
 	RelayToExtMessage,
 	TabSnapshot,
+	TabWideSwitch,
 } from "./protocol";
 import {
 	CANCELLED_RELEASE_POINT,
+	DEBUGGER_ALREADY_ATTACHED,
 	DISCARDED_TABS_PROTOCOL_VERSION,
 	DOWNLOADS_PROTOCOL_VERSION,
 	EXTENSION_RELOAD_PROTOCOL_VERSION,
@@ -54,7 +57,10 @@ import {
 	isHiddenFrame,
 	isOlderOmpVersion,
 	isOmpVersion,
+	isTabWideSwitch,
+	MAIN_OVERLAY_APPEARANCE,
 	OVERLAY_PROTOCOL_VERSION,
+	TAB_WIDE_SWITCHES,
 } from "./protocol";
 
 /** Transport-agnostic websocket surface the bridge writes to. */
@@ -80,17 +86,6 @@ interface CdpCommand {
  * - `disabled`: explicitly ran `Runtime.disable`; silenced until it re-enables.
  */
 type RuntimeState = "default" | "enabled" | "disabled";
-
-/**
- * CDP `{ enabled }` switches Chrome keeps per debugger session. Every relay session of a tab shares one attachment,
- * which outlives them, so the bridge keeps a switch on while any session asks for it and turns it off once none does.
- */
-const TAB_WIDE_SWITCHES = ["Page.setInterceptFileChooserDialog", "Emulation.setFocusEmulationEnabled"] as const;
-type TabWideSwitch = (typeof TAB_WIDE_SWITCHES)[number];
-
-function isTabWideSwitch(method: string): method is TabWideSwitch {
-	return (TAB_WIDE_SWITCHES as readonly string[]).includes(method);
-}
 
 interface SessionRef {
 	kind: "tab" | "page";
@@ -129,6 +124,10 @@ class CdpConnection {
 	/** Real child session id → the session it was announced on; its events and detach go there. */
 	readonly childParents = new Map<string, string>();
 	readonly explicitChildren = new Set<string>();
+	/** The same tab can receive input from several chat bridges, each numbering connections from 1. */
+	readonly cursorDriver = crypto.randomUUID();
+	/** How the overlay draws this connection's input (`OMP.setCursorAppearance`); unset draws Main's light arrow. */
+	cursor?: { appearance: OverlayAppearance; slot?: number };
 
 	constructor(
 		readonly id: number,
@@ -226,7 +225,7 @@ interface ExtInstance {
  */
 function instanceCode(instanceId: string, browserSession: string): string {
 	const identity = browserSession ? `${instanceId}/${browserSession}` : instanceId;
-	return createHash("sha256").update(identity).digest("base64url").slice(0, 8);
+	return Bun.SHA256.hash(identity, "base64url").slice(0, 8);
 }
 
 function tabKeyOf(extCode: string, tabId: number): string {
@@ -455,9 +454,13 @@ function isOverlayButton(value: unknown): value is OverlayButton {
 
 /**
  * What the overlay draws for a root-session CDP input command, or null for one it draws nothing for: a mouse event of
- * another type, one at {@link CANCELLED_RELEASE_POINT}, or any other method. Key events and inserted text are typing.
+ * another type, off-page movement, or any other method. Off-page releases cancel a hold without moving the tip.
  */
-function overlayInputOf(method: string, params: Record<string, unknown> | undefined): OverlayInput | null {
+function overlayInputOf(
+	method: string,
+	params: Record<string, unknown> | undefined,
+	driver: string,
+): OverlayInput | null {
 	if (method === "Input.dispatchKeyEvent" || method === "Input.insertText") return { kind: "key" };
 	if (method !== "Input.dispatchMouseEvent") return null;
 	const type = params?.type;
@@ -465,18 +468,40 @@ function overlayInputOf(method: string, params: Record<string, unknown> | undefi
 	const x = params?.x;
 	const y = params?.y;
 	if (!kind || typeof x !== "number" || typeof y !== "number") return null;
-	if (x === CANCELLED_RELEASE_POINT && y === CANCELLED_RELEASE_POINT) return null;
+	if (x === CANCELLED_RELEASE_POINT && y === CANCELLED_RELEASE_POINT) {
+		return kind === "release" ? { kind: "cancel", driver } : null;
+	}
+	if (kind === "move" && typeof params?.buttons === "number") return { kind, x, y, buttons: params.buttons };
 	if (kind !== "press") return { kind, x, y };
 	const button = isOverlayButton(params?.button) ? params.button : "none";
 	const clickCount = typeof params?.clickCount === "number" ? params.clickCount : 1;
 	return { kind, x, y, button, clickCount };
 }
 
+/** The appearance an `OMP.setCursorAppearance` names, or undefined (Main's light arrow) for none or a malformed one. */
+function overlayAppearanceOf(value: unknown): OverlayAppearance | undefined {
+	if (!isRecord(value) || typeof value.dark !== "boolean") return undefined;
+	const { dark, palette } = value;
+	if (typeof palette !== "number" || !Number.isInteger(palette) || palette < 0 || palette >= cursorPalettes.length) {
+		return undefined;
+	}
+	return { dark, palette };
+}
+
 /** How long after a tab's document response says PDF Chrome may still turn it into a download by itself. */
 const PDF_DOWNLOAD_GRACE_MS = 1_500;
-/** How long, and how many, download events wait for the next worker of a tab no worker drives. */
-const HELD_TAB_EVENT_MS = 5 * 60_000;
-const HELD_TAB_EVENTS = 50;
+
+/** A PDF a tab's document response named, until omp saves or drops it (`#tabPdfs`). */
+interface TabPdf {
+	url: string;
+	shown: boolean;
+	graced: boolean;
+	/** The tab reported a load since the response; a finished one at another URL means the PDF never showed. */
+	loading: boolean;
+}
+/** How long, and how many, download events wait for the next worker to arm a tab no armed worker drives. */
+const HELD_DOWNLOAD_MS = 5 * 60_000;
+const HELD_DOWNLOADS = 50;
 
 /** Why the relay cannot track a browser's downloads. */
 const DOWNLOADS_OUTDATED =
@@ -589,12 +614,15 @@ export class RelayBridge {
 	readonly #namingInstances = new Set<string>();
 	/** When the last connection driving each tab went away: its downloads stay its own a while (a worker swap). */
 	readonly #tabsLetGo = new Map<string, number>();
-	/** Download events for tabs no connection drives right now, for the next worker that arms the tab. */
-	readonly #heldTabEvents = new Map<string, Array<{ method: string; params: Record<string, unknown>; at: number }>>();
+	/** `OMP.download` events no armed worker took, by tab, for the next worker that arms it. */
+	readonly #heldDownloads = new Map<string, Array<{ itemKey: string; event: Record<string, unknown>; at: number }>>();
 	/** HTTP methods of root-session document requests, by request id, until their response. */
 	readonly #documentRequests = new Map<string, string>();
-	/** The PDF each tab's document response just named, and whether the tab went to it (not a frame of it). */
-	readonly #tabPdfs = new Map<string, { url: string; shown: boolean }>();
+	/**
+	 * The PDF each tab's document response named and omp has yet to save: whether the tab went to it (not a frame of
+	 * it), and whether Chrome's grace to download it by itself is over.
+	 */
+	readonly #tabPdfs = new Map<string, TabPdf>();
 	#log: (message: string, data?: Record<string, unknown>) => void;
 	/** Tab-group appearance for driven tabs; null disables grouping. */
 	#group: { title: string; color: string } | null;
@@ -1285,6 +1313,7 @@ export class RelayBridge {
 			if (tab) this.#syncTabGrouping(tab);
 			// The last claim on the tab went: nobody drives it, so nothing draws on it.
 			if (tab && !this.#claimed(tab.tabKey)) this.#unmountOverlay(tab);
+			else if (tab?.overlayMounted) this.#cancelOverlayInput(tab, conn.cursorDriver);
 		}
 		conn.claims.clear();
 		for (const tab of this.#tabs.values()) this.#endScreencasts(tab, key => key.startsWith(`${conn.id} `));
@@ -1596,9 +1625,18 @@ export class RelayBridge {
 			await this.#handleBrowserCommand(conn, msg, tab);
 			return true;
 		}
+		// Sent raw, Chrome activates the tab's window, which on macOS takes the front from the user's app.
+		// Selecting the tab in its window is all omp needs of it (a front tab, e.g. for a folder upload).
+		if (msg.method === "Page.bringToFront") {
+			await this.#rpc({ op: "activateTab", tabId: tab.tabId }, inst);
+			this.#reply(conn, msg, {});
+			return true;
+		}
 		if (this.#readFrontApp && canOpenWindow(msg.method, msg.params)) {
 			tab.frontAtInput = Date.now() < this.#keepingFrontUntil ? null : this.#readFrontAtInput(this.#readFrontApp);
 		}
+		// The appearance as the input was sent: a later run of the client must not recolor it once Chrome acknowledges.
+		const cursor = conn.cursor;
 		try {
 			const result = await this.#sendAroundOverlay(conn, msg, tab, inst, realSessionId);
 			const response = (result as Record<string, unknown> | undefined) ?? {};
@@ -1612,15 +1650,22 @@ export class RelayBridge {
 			// Chrome acknowledged the input, so the overlay may draw it; only the client driving the tab moves omp's
 			// pointer, never one that merely holds a session on it (the registry connection, another tool).
 			if (realSessionId === undefined && tab.overlayMounted && conn.claims.has(tabKey)) {
-				const input = overlayInputOf(msg.method, msg.params);
-				if (input)
+				const input = overlayInputOf(msg.method, msg.params, conn.cursorDriver);
+				if (input?.kind === "cancel") this.#cancelOverlayInput(tab, input.driver);
+				else if (input) {
 					inst.socket?.send(
 						JSON.stringify({
 							t: "input",
 							tabId: tab.tabId,
-							input,
+							input: {
+								...input,
+								driver: conn.cursorDriver,
+								slot: cursor?.slot,
+								appearance: cursor?.appearance ?? MAIN_OVERLAY_APPEARANCE,
+							},
 						} satisfies RelayToExtMessage),
 					);
+				}
 			}
 			return true;
 		} catch (err) {
@@ -1744,6 +1789,12 @@ export class RelayBridge {
 		tab.overlayMounted = true;
 		void this.#overlayRpc(tab, "mount");
 		if (tab.overlayCaptures > 0 || tab.screencasts.size > 0) tab.overlayHidden = this.#overlayRpc(tab, "hide");
+	}
+
+	#cancelOverlayInput(tab: TabState, driver: string): void {
+		this.#instances
+			.get(tab.instanceId)
+			?.socket?.send(JSON.stringify({ t: "cancelInput", tabId: tab.tabId, driver } satisfies RelayToExtMessage));
 	}
 
 	/** Take the page overlay out of a tab nobody drives any more, or whose debugger attachment Chrome ended. */
@@ -1994,10 +2045,10 @@ export class RelayBridge {
 				if (conn.autoAttach && created && !(await this.#ensureAttached(created)) && created.refusal) {
 					const refusal = created.refusal;
 					await this.#closeTab(createdKey, created.tabId, inst).catch(() => undefined);
-					// Chrome's text for a tab another debugger client holds: for one it just created, a client that takes
-					// every new tab.
-					const reason = /Another debugger is already attached/i.test(refusal)
-						? `${refusal.replace(/\.+$/, "")}. Something in this Chrome attaches a debugger to every new tab: an extension using chrome.debugger, a second copy of the omp extension included. Turn it off at chrome://extensions, or, when the user's session is not needed, open the tab in omp's own browser with app: "own"`
+					// Chrome's text for a tab the omp extension already debugs: another omp session's relay attached it
+					// first, through an extension build that predates sharing the attachment between relay links.
+					const reason = DEBUGGER_ALREADY_ATTACHED.test(refusal)
+						? `${refusal.replace(/\.+$/, "")}. The omp extension already debugs this tab for another omp session (a side panel chat or scheduled run), and the build Chrome runs predates sharing a tab between sessions. Reload the omp extension at chrome://extensions once those sessions are idle, or, when the user's session is not needed, open the tab in omp's own browser with app: "own"`
 						: refusal;
 					this.#replyError(conn, msg, `Chrome refused to attach to the new tab: ${reason}`);
 					return;
@@ -2118,6 +2169,20 @@ export class RelayBridge {
 			case "OMP.allowDownloads":
 				await this.#allowDownloads(conn, msg);
 				return;
+			// Relay-private, from the omp tab worker as a run starts: how the overlay draws the input this connection
+			// sends from now on. Set before anything yields, so input the worker sends after it is drawn that way.
+			case "OMP.setCursorAppearance": {
+				const appearance = overlayAppearanceOf(msg.params?.appearance);
+				const slot = msg.params?.slot;
+				conn.cursor = appearance
+					? {
+							appearance,
+							slot: typeof slot === "number" && Number.isSafeInteger(slot) && slot >= 0 ? slot : undefined,
+						}
+					: undefined;
+				this.#reply(conn, msg, {});
+				return;
+			}
 			case "Browser.setDownloadBehavior":
 				this.#reply(conn, msg, {});
 				return;
@@ -2317,6 +2382,9 @@ export class RelayBridge {
 				}
 			}
 		}
+		// The workers Chrome detached stop expecting the tab's downloads: a download that ends while they wind down
+		// waits for the worker that re-adopts the tab, whose arming takes it (#deliverDownload).
+		for (const conn of this.#conns.values()) this.#downloadOwners.arm(tabKey, conn.id, false, []);
 		// Failures of commands that were in flight are released behind the event (#forwardToTab).
 		tab.chromeDetach.resolve();
 		tab.chromeDetach = Promise.withResolvers<void>();
@@ -2328,6 +2396,7 @@ export class RelayBridge {
 		const tab = this.#tabs.get(tabKey);
 		if (!tab) return;
 		this.#downloadOwners.tabClosed(tabKey);
+		this.#tabPdfs.delete(tabKey);
 		if (this.#downloadNames.delete(tabKey)) void this.#syncDownloadNaming(tab.instanceId);
 		// The overlay went with the tab: a capture still in flight must not try to show it.
 		tab.overlayMounted = false;
@@ -2341,7 +2410,15 @@ export class RelayBridge {
 		if (!inst) return;
 		const key = tabKeyOf(inst.code, snap.tabId);
 		const pdf = this.#tabPdfs.get(key);
-		if (pdf && pdf.url === snap.url) pdf.shown = true;
+		if (pdf && pdf.url === snap.url) {
+			pdf.shown = true;
+			this.#saveShownPdf(key, pdf);
+		} else if (pdf && !pdf.shown) {
+			// With the debugger detached for the viewer, a finished load elsewhere may be the only sign the PDF's
+			// navigation was cancelled or replaced; a stale entry would save a later visit to the same URL.
+			if (snap.status === "loading") pdf.loading = true;
+			else if (snap.status === "complete" && pdf.loading) this.#tabPdfs.delete(key);
+		}
 		this.#downloadOwners.tabChanged(
 			key,
 			snap.url,
@@ -2911,11 +2988,13 @@ export class RelayBridge {
 			? params.frames.filter((frame): frame is string => typeof frame === "string")
 			: [];
 		this.#downloadOwners.arm(tab.tabKey, conn.id, armed, frames);
-		// A worker arming the tab listens: what came while no worker drove it is its now.
-		const held = this.#heldTabEvents.get(tab.tabKey);
+		// A worker arming the tab listens: what no armed worker took is its now. A disarm (a worker winding down,
+		// perhaps one Chrome detached) takes nothing.
+		const held = armed ? this.#heldDownloads.get(tab.tabKey) : undefined;
 		if (held) {
-			this.#heldTabEvents.delete(tab.tabKey);
-			for (const event of held) this.#emit(conn, event.method, event.params);
+			this.#heldDownloads.delete(tab.tabKey);
+			const now = Date.now();
+			for (const { event, at } of held) if (now - at < HELD_DOWNLOAD_MS) this.#emit(conn, "OMP.download", event);
 		}
 		const filename = wait && typeof params.filename === "string" && params.filename ? params.filename : undefined;
 		const named = filename === undefined ? this.#downloadNames.delete(tab.tabKey) : true;
@@ -3015,9 +3094,15 @@ export class RelayBridge {
 	/**
 	 * Follow root-session document responses: a GET of a PDF the tab then shows is in Chrome's viewer, which omp
 	 * cannot drive (Chrome detaches the debugger), so Chrome downloads it for the tab with the user's session, unless
-	 * it downloaded it by itself.
+	 * it downloaded it by itself. The viewer may commit after the grace (a loaded machine); the PDF waits for it until
+	 * the tab commits another document instead.
 	 */
 	#watchPdfNavigation(tab: TabState, method: string, params: Record<string, unknown> | undefined): void {
+		if (method === "Page.frameNavigated" && isRecord(params?.frame) && !isChildFrame(params.frame)) {
+			const pdf = this.#tabPdfs.get(tab.tabKey);
+			if (pdf && !pdf.shown && params.frame.url !== pdf.url) this.#tabPdfs.delete(tab.tabKey);
+			return;
+		}
 		if (params?.type !== "Document" || typeof params.requestId !== "string") return;
 		if (method === "Network.requestWillBeSent") {
 			const request = params.request;
@@ -3038,20 +3123,29 @@ export class RelayBridge {
 		if (requestMethod !== "GET" || !this.#tabDriven(tab.tabKey)) return;
 		const url = response.url;
 		const tabKey = tab.tabKey;
-		const pdf = { url, shown: tab.url === url };
+		const pdf: TabPdf = { url, shown: tab.url === url, graced: false, loading: false };
 		this.#tabPdfs.set(tabKey, pdf);
 		setTimeout(() => {
-			if (this.#tabPdfs.get(tabKey) === pdf) this.#tabPdfs.delete(tabKey);
-			const shown = this.#tabs.get(tabKey);
-			// A frame's PDF is no PDF the tab shows, and one Chrome downloaded by itself is saved already.
-			if (!shown || !pdf.shown || this.#downloadOwners.downloaded(tabKey, url)) return;
-			const inst = this.#instances.get(shown.instanceId);
-			if (!inst?.socket || inst.info?.downloadsProtocol !== DOWNLOADS_PROTOCOL_VERSION) return;
-			this.#log("downloading the PDF a tab shows", { tabKey, url: redactUrlForLog(url) });
-			void this.#rpc({ op: "download", tabId: shown.tabId, url }, inst).catch(err => {
-				this.#log("PDF download failed", { tabKey, error: err instanceof Error ? err.message : String(err) });
-			});
+			pdf.graced = true;
+			this.#saveShownPdf(tabKey, pdf);
 		}, PDF_DOWNLOAD_GRACE_MS).unref?.();
+	}
+
+	/**
+	 * Have Chrome download `pdf` for the tab once the tab shows it and the grace is over, unless Chrome downloaded it by
+	 * itself. A frame's PDF is no PDF the tab shows: it waits until the tab commits another document.
+	 */
+	#saveShownPdf(tabKey: string, pdf: TabPdf): void {
+		if (!pdf.shown || !pdf.graced) return;
+		if (this.#tabPdfs.get(tabKey) === pdf) this.#tabPdfs.delete(tabKey);
+		const shown = this.#tabs.get(tabKey);
+		if (!shown || this.#downloadOwners.downloaded(tabKey, pdf.url)) return;
+		const inst = this.#instances.get(shown.instanceId);
+		if (!inst?.socket || inst.info?.downloadsProtocol !== DOWNLOADS_PROTOCOL_VERSION) return;
+		this.#log("downloading the PDF a tab shows", { tabKey, url: redactUrlForLog(pdf.url) });
+		void this.#rpc({ op: "download", tabId: shown.tabId, url: pdf.url }, inst).catch(err => {
+			this.#log("PDF download failed", { tabKey, error: err instanceof Error ? err.message : String(err) });
+		});
 	}
 
 	/** Connections that drive `tabKey`: they claimed it, or hold a page session on it. */
@@ -3082,8 +3176,28 @@ export class RelayBridge {
 				});
 			}
 		}
-		if (item.state !== "in_progress") this.#downloadOwners.finished(itemKey);
-		if (owner.kind === "tab") this.#emitToTab(owner.tabKey, "OMP.download", { download: item });
+		// A change that tells the tab nothing new (a completed download's late size or end time) goes nowhere.
+		const news = this.#downloadOwners.changed(itemKey, item.state);
+		if (owner.kind === "tab" && news) this.#deliverDownload(owner.tabKey, itemKey, item);
+	}
+
+	/**
+	 * Send a change of the tab's download `itemKey` to every worker driving the tab. One that armed it (a wait or a
+	 * run in flight) takes it. Without one, the change also waits for the next worker to arm the tab: Chrome detached
+	 * the last one (for its PDF viewer), or none expects a download right now. Only the latest change of each download
+	 * waits: where it stands now, not a running state that would read as Chrome resuming it.
+	 */
+	#deliverDownload(tabKey: string, itemKey: string, item: RelayDownloadItem): void {
+		const event = { targetId: pageTargetIdFromKey(tabKey), download: item };
+		const drivers = this.#tabDrivers(tabKey);
+		for (const conn of drivers) this.#emit(conn, "OMP.download", event);
+		if (drivers.some(conn => this.#downloadOwners.holds(tabKey, conn.id))) return;
+		const now = Date.now();
+		const held = (this.#heldDownloads.get(tabKey) ?? []).filter(
+			entry => entry.itemKey !== itemKey && now - entry.at < HELD_DOWNLOAD_MS,
+		);
+		held.push({ itemKey, event, at: now });
+		this.#heldDownloads.set(tabKey, held.slice(-HELD_DOWNLOADS));
 	}
 
 	/** Answer Chrome's filename choice for new download `id`, held while its browser names downloads. */
@@ -3105,14 +3219,7 @@ export class RelayBridge {
 	 */
 	#emitToTab(tabKey: string, method: string, params: Record<string, unknown>): void {
 		const event = { targetId: pageTargetIdFromKey(tabKey), ...params };
-		const drivers = this.#tabDrivers(tabKey);
-		for (const conn of drivers) this.#emit(conn, method, event);
-		if (drivers.length > 0 || method !== "OMP.download") return;
-		// Between workers (Chrome detached the tab for its PDF viewer): the next one that arms the tab gets it.
-		const now = Date.now();
-		const held = (this.#heldTabEvents.get(tabKey) ?? []).filter(entry => now - entry.at < HELD_TAB_EVENT_MS);
-		held.push({ method, params: event, at: now });
-		this.#heldTabEvents.set(tabKey, held.slice(-HELD_TAB_EVENTS));
+		for (const conn of this.#tabDrivers(tabKey)) this.#emit(conn, method, event);
 	}
 
 	#rpc(

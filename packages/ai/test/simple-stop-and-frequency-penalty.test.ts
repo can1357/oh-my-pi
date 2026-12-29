@@ -14,7 +14,7 @@ import {
 	captureFetch,
 	completionsChunks,
 	responsesChunks,
-} from "./helpers/factory-droid";
+} from "./helpers/sse-capture";
 import { testModel, userMessage } from "./helpers/uai7";
 
 withOfficialAnthropicEndpoint();

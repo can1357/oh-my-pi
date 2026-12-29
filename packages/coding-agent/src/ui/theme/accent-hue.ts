@@ -1,6 +1,7 @@
 /**
- * The theme accent re-applied at another hue: the session accent and the agent identity palette both pick a hue
- * clear of the theme's own hues, then carry the accent's lightness and chroma to it.
+ * The theme accent re-applied at another hue: the session accent, the agent identity palette and the figure
+ * series colors pick a hue clear of the theme's own hues (or of colors already taken), then carry the accent's
+ * lightness and chroma to it.
  */
 import { hexToOklch, hueDistance, oklchCusp, oklchToHex, relativeLuminance } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";

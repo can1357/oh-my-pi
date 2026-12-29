@@ -15,7 +15,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
 interface SessionStub {
 	session: AgentSession;
@@ -195,6 +195,62 @@ describe("AgentLifecycleManager", () => {
 		expect(main.disposeCalls() + untimed.disposeCalls()).toBe(0);
 	});
 
+	describe("idle-agent cap", () => {
+		/** Registers an idle sub with a live stub session and adopts it under `maxIdleAgents`. */
+		function adoptIdle(id: string, maxIdleAgents: number, session = makeSessionStub().session) {
+			registerIdleSub(id, session);
+			lifecycle.adopt(id, { idleTtlMs: 0, maxIdleAgents, revive: async () => makeSessionStub().session });
+			return session;
+		}
+		const isLive = (id: string) => registry.get(id)?.status === "idle" && registry.get(id)?.session != null;
+
+		it("parks the longest-idle agents beyond the cap and keeps them revivable", async () => {
+			adoptIdle("Cap-A", 2);
+			adoptIdle("Cap-B", 2);
+			adoptIdle("Cap-C", 2);
+			await flushAsync();
+			expect(registry.get("Cap-A")).toMatchObject({ status: "parked", session: null });
+			expect(["Cap-B", "Cap-C"].every(isLive)).toBe(true);
+
+			// B finishes another turn, so C is now the longest idle.
+			registry.setStatus("Cap-B", "running");
+			registry.setStatus("Cap-B", "idle");
+			adoptIdle("Cap-D", 2);
+			await flushAsync();
+			expect(registry.get("Cap-C")?.status).toBe("parked");
+			expect(["Cap-B", "Cap-D"].every(isLive)).toBe(true);
+
+			// Reviving A makes it the newest idle agent; B is parked in its place.
+			await lifecycle.ensureLive("Cap-A");
+			await flushAsync();
+			expect(registry.get("Cap-B")?.status).toBe("parked");
+			expect(["Cap-A", "Cap-D"].every(isLive)).toBe(true);
+		});
+
+		it("neither counts nor parks running agents or sessions owing IRC turns", async () => {
+			const busy = adoptIdle("Cap-Busy", 1);
+			registry.setStatus("Cap-Busy", "running");
+			adoptIdle("Cap-Old", 1);
+			const owed = makeSessionStub().session;
+			Object.assign(owed, { ircWakesPending: true });
+			adoptIdle("Cap-Owed", 1, owed);
+			await flushAsync();
+			expect(registry.get("Cap-Busy")).toMatchObject({ status: "running", session: busy });
+			expect(["Cap-Old", "Cap-Owed"].every(isLive)).toBe(true);
+
+			registry.setStatus("Cap-Busy", "idle");
+			await flushAsync();
+			expect(registry.get("Cap-Old")?.status).toBe("parked");
+			expect(["Cap-Busy", "Cap-Owed"].every(isLive)).toBe(true);
+		});
+
+		it("a cap <= 0 never parks", async () => {
+			for (const id of ["Uncapped-A", "Uncapped-B", "Uncapped-C"]) adoptIdle(id, 0);
+			await flushAsync();
+			expect(["Uncapped-A", "Uncapped-B", "Uncapped-C"].every(isLive)).toBe(true);
+		});
+	});
+
 	it("ensureLive revives a parked agent once through its reviver, coalescing concurrent calls, and flips it to idle", async () => {
 		const gate = Promise.withResolvers<void>();
 		const revived = makeSessionStub();
@@ -215,6 +271,71 @@ describe("AgentLifecycleManager", () => {
 			session: revived.session,
 			sessionFile: "/tmp/3-Sub.jsonl",
 		});
+	});
+
+	describe("releaseOwned", () => {
+		const spawn = (id: string, ownerKey: string) => {
+			const stub = makeSessionStub();
+			const ref = sub(id, { ownerKey, session: stub.session, sessionFile: null, status: "idle" });
+			lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+			return { ...stub, ref };
+		};
+
+		it("releases one owner's agents, killed and reopened ones included", async () => {
+			const host = spawn("Host", "host-key");
+			const helper = spawn("Helper", "helper-key");
+			const killed = spawn("Killed", "helper-key");
+			await lifecycle.release("Killed", killed.ref, { tombstone: true });
+			const reopened = spawn("Reopened", "helper-key");
+			await lifecycle.release("Reopened", reopened.ref, { tombstone: true });
+			lifecycle.adopt("Reopened", { idleTtlMs: 0 }, registry.reopen("Reopened", reopened.ref));
+
+			await lifecycle.releaseOwned("helper-key");
+
+			expect([host, helper].map(agent => agent.disposeCalls())).toEqual([0, 1]);
+			expect(registry.list()).toEqual([host.ref]);
+		});
+
+		it("releases an agent that finishes after its owner ended, with the resources it held", async () => {
+			await lifecycle.releaseOwned("helper-key");
+			const stub = makeSessionStub();
+			const late = sub("Late", { ownerKey: "helper-key", session: stub.session, status: "idle" });
+			const released = Promise.withResolvers<void>();
+			lifecycle.adopt("Late", { idleTtlMs: 0, onRelease: async () => released.resolve() }, late);
+			const host = spawn("Host", "host-key");
+
+			await released.promise;
+			await flushAsync();
+
+			expect(stub.disposeCalls()).toBe(1);
+			expect(registry.list()).toEqual([host.ref]);
+		});
+
+		it("ends a running agent's turn as a process exit", async () => {
+			const reasons: unknown[] = [];
+			const session = {
+				dispose: async (options?: { reason?: unknown }) => void reasons.push(options?.reason),
+			} as unknown as AgentSession;
+			const ref = sub("Woken", { ownerKey: "helper-key", session, status: "running" });
+			lifecycle.adopt("Woken", { idleTtlMs: 0 }, ref);
+
+			await lifecycle.releaseOwned("helper-key");
+
+			expect(reasons).toEqual([postmortem.Reason.EXIT]);
+		});
+	});
+
+	it("dispose releases a replaced agent's resources and leaves the agent that took its id alone", async () => {
+		const onRelease = vi.fn(async () => {});
+		lifecycle.adopt("Reused", { idleTtlMs: 0, onRelease }, sub("Reused"));
+		const replacement = makeSessionStub();
+		const ref = sub("Reused", { session: replacement.session, status: "running" });
+
+		await lifecycle.dispose();
+
+		expect(onRelease).toHaveBeenCalledTimes(1);
+		expect(replacement.disposeCalls()).toBe(0);
+		expect(registry.get("Reused")).toBe(ref);
 	});
 
 	it("reclaimDeadCorpse frees a parked, session-less, unadopted id and refuses live/adopted refs (#8490)", async () => {
@@ -492,7 +613,7 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("does not revive the next owner of an id that took over while a killed agent was reopening", async () => {
-		using tempDir = TempDir.createSync("@omp-lifecycle-reopen-replaced-");
+		using tempDir = TempDir.createSync("omp-lifecycle-reopen-replaced-");
 		const id = "ReplacedWhileReopening";
 		const sessionFile = path.join(tempDir.path(), `${id}.jsonl`);
 		await Bun.write(sessionFile, "");
@@ -532,7 +653,7 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("a same-turn kill rejects the caller that cancelled the park, but a later call can revive", async () => {
-		using tempDir = TempDir.createSync("@omp-lifecycle-kill-cancelled-park-");
+		using tempDir = TempDir.createSync("omp-lifecycle-kill-cancelled-park-");
 		const id = "KillCancelledPark";
 		const original = gatedSessionStub();
 		const ref = registerIdleSub(id, original.session, path.join(tempDir.path(), `${id}.jsonl`));
@@ -699,7 +820,7 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("tombstone release keeps a killed ref as terminal `aborted` so a persisted-subagent rescan cannot resurrect it", async () => {
-		using tempDir = TempDir.createSync("@omp-lifecycle-tombstone-");
+		using tempDir = TempDir.createSync("omp-lifecycle-tombstone-");
 		const rootSessionFile = path.join(tempDir.path(), "main.jsonl");
 		const workerId = "Killed-Sub";
 		const workerSessionFile = path.join(tempDir.path(), "main", `${workerId}.jsonl`);
@@ -735,7 +856,7 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	it("ensureLive revives a killed agent from its transcript as a fresh generation", async () => {
-		using tempDir = TempDir.createSync("@omp-lifecycle-reopen-");
+		using tempDir = TempDir.createSync("omp-lifecycle-reopen-");
 		const rootSessionFile = path.join(tempDir.path(), "main.jsonl");
 		const workerId = "Reopen-Sub";
 		const workerSessionFile = path.join(tempDir.path(), "main", `${workerId}.jsonl`);
@@ -791,7 +912,7 @@ describe("AgentLifecycleManager", () => {
 	it.each([undefined, { refused: "it ran isolated" }])(
 		"a killed transcript no reviver can rebuild stays killed (%j)",
 		async refusal => {
-			using tempDir = TempDir.createSync("@omp-lifecycle-reopen-refused-");
+			using tempDir = TempDir.createSync("omp-lifecycle-reopen-refused-");
 			const sessionFile = path.join(tempDir.path(), "Refused-Sub.jsonl");
 			await Bun.write(sessionFile, "");
 			const killed = sub("Refused-Sub", { session: makeSessionStub().session, sessionFile, status: "running" });
@@ -806,7 +927,7 @@ describe("AgentLifecycleManager", () => {
 	);
 
 	it("tombstone release survives the dispose-path unregister racing the sidecar write (#10531)", async () => {
-		using tempDir = TempDir.createSync("@omp-lifecycle-tombstone-race-");
+		using tempDir = TempDir.createSync("omp-lifecycle-tombstone-race-");
 		const workerId = "Raced-Sub";
 		const workerSessionFile = path.join(tempDir.path(), `${workerId}.jsonl`);
 		await Bun.write(workerSessionFile, "");

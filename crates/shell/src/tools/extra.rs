@@ -210,7 +210,7 @@ impl Extra {
 						(id, label)
 					});
 					let label = own.map_or(self.child.label, |(_, label)| label);
-					let lineage = Lineage { label, detached: false };
+					let lineage = Lineage { label, detached: false, unit: None };
 					let builtin = matches!(program, Program::Builtin);
 					let (script, lone_program) = script(*command, &program, &running.env_names);
 					// A held job passes to the subshell of a command that is one
@@ -342,14 +342,12 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 				// an exported outer one, so every name in the call's
 				// environment is masked too ([`Script::unexport_env`]).
 				for name in env_names {
-					if let Ok(name) = std::str::from_utf8(name)
-						&& is_name(name)
-					{
-						unexport_env.push(BString::from(name));
+					if is_name(name) {
+						unexport_env.push(name.clone());
 						source.extend_from_slice(b"unset -v ");
-						source.extend_from_slice(name.as_bytes());
+						source.extend_from_slice(name);
 						source.extend_from_slice(b" 2>/dev/null || export -n ");
-						source.extend_from_slice(name.as_bytes());
+						source.extend_from_slice(name);
 						source.extend_from_slice(b" 2>/dev/null; ");
 					}
 				}
@@ -369,28 +367,29 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 					  done <<< \"$(declare -F)\"; unset -v __pi_fn; ",
 				);
 			},
-			EnvChange::Remove(name) if is_name(name) => {
+			EnvChange::Remove(name) if is_name(name.as_encoded_bytes()) => {
 				plain = false;
-				unexport_env.push(BString::from(name.as_bytes()));
+				unexport_env.push(os_bytes(name));
 				source.extend_from_slice(b"unset -v ");
-				source.extend_from_slice(name.as_bytes());
+				source.extend_from_slice(name.as_encoded_bytes());
 				source.extend_from_slice(b" 2>/dev/null || export -n ");
-				source.extend_from_slice(name.as_bytes());
+				source.extend_from_slice(name.as_encoded_bytes());
 				source.extend_from_slice(b" 2>/dev/null; ");
 			},
-			EnvChange::Set(name, value) if plain && is_name(name) => {
-				sets.push((BString::from(name.as_bytes()), BString::from(value.as_bytes())));
+			EnvChange::Set(name, value) if plain && is_name(name.as_encoded_bytes()) => {
+				sets.push((os_bytes(name), os_bytes(value)));
 			},
-			EnvChange::Set(name, value) if is_name(name) => {
+			EnvChange::Set(name, value) if is_name(name.as_encoded_bytes()) => {
 				source.extend_from_slice(b"export ");
-				source.extend_from_slice(name.as_bytes());
+				source.extend_from_slice(name.as_encoded_bytes());
 				source.push(b'=');
-				quote(&mut source, value.as_bytes());
+				quote(&mut source, value.as_encoded_bytes());
 				source.extend_from_slice(b"; ");
 			},
-			EnvChange::Remove(name) => foreign_env.push((Some(BString::from(name.as_bytes())), None)),
-			EnvChange::Set(name, value) => foreign_env
-				.push((Some(BString::from(name.as_bytes())), Some(BString::from(value.as_bytes())))),
+			EnvChange::Remove(name) => foreign_env.push((Some(os_bytes(name)), None)),
+			EnvChange::Set(name, value) => {
+				foreign_env.push((Some(os_bytes(name)), Some(os_bytes(value))));
+			},
 		}
 	}
 	let mut args: Vec<BString> = command.args().iter().map(|arg| os_bytes(arg)).collect();
@@ -456,8 +455,8 @@ fn os_bytes(s: &OsStr) -> BString {
 }
 
 /// A shell variable name.
-fn is_name(name: &str) -> bool {
-	let mut bytes = name.bytes();
+fn is_name(name: &[u8]) -> bool {
+	let mut bytes = name.iter().copied();
 	bytes
 		.next()
 		.is_some_and(|c| c.is_ascii_alphabetic() || c == b'_')
@@ -586,13 +585,13 @@ impl Lookup {
 		let path = command
 			.env_changes()
 			.iter()
-			.fold(self.path.as_deref(), |path, change| match change {
+			.fold(self.path.as_ref().map(OsStr::new), |path, change| match change {
 				EnvChange::Clear => None,
 				EnvChange::Remove(var) if var == "PATH" => None,
-				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_str()),
+				EnvChange::Set(var, value) if var == "PATH" => Some(value.as_os_str()),
 				_ => path,
 			})
-			.unwrap_or(DEFAULT_PATH);
+			.unwrap_or_else(|| OsStr::new(DEFAULT_PATH));
 		if builtin == Some(Builtin::Shell) {
 			// A builtin of the shell stands in for a program of its name, and
 			// runs unless `PATH` holds only files that cannot be executed under
@@ -605,7 +604,7 @@ impl Lookup {
 			};
 		}
 		let mut denied = false;
-		for dir in std::env::split_paths(OsStr::new(path)) {
+		for dir in std::env::split_paths(path) {
 			match executable(cwd.join(dir).join(name), cwd) {
 				Some(Candidate::Runs(file)) => return Ok(Program::Path(file)),
 				Some(Candidate::Denied) => denied = true,
@@ -703,9 +702,9 @@ fn runs(meta: &std::fs::Metadata) -> bool {
 /// where one entry has an executable file, or none has the name, and on
 /// systems without execute bits.
 #[cfg(unix)]
-fn only_unexecutable(path: &str, cwd: &std::path::Path, name: &OsStr) -> bool {
+fn only_unexecutable(path: &OsStr, cwd: &std::path::Path, name: &OsStr) -> bool {
 	let mut denied = false;
-	for dir in std::env::split_paths(OsStr::new(path)) {
+	for dir in std::env::split_paths(path) {
 		match std::fs::metadata(cwd.join(dir).join(name)) {
 			Ok(meta) if runs(&meta) => return false,
 			Ok(_) => denied = true,
@@ -717,7 +716,7 @@ fn only_unexecutable(path: &str, cwd: &std::path::Path, name: &OsStr) -> bool {
 }
 
 #[cfg(not(unix))]
-const fn only_unexecutable(_path: &str, _cwd: &std::path::Path, _name: &OsStr) -> bool {
+const fn only_unexecutable(_path: &OsStr, _cwd: &std::path::Path, _name: &OsStr) -> bool {
 	false
 }
 
@@ -808,11 +807,11 @@ mod tests {
 
 	#[test]
 	fn only_shell_names_are_variables() {
-		assert!(is_name("PATH"));
-		assert!(is_name("_x1"));
-		assert!(!is_name("1x"));
-		assert!(!is_name("a-b"));
-		assert!(!is_name(""));
+		assert!(is_name(b"PATH"));
+		assert!(is_name(b"_x1"));
+		assert!(!is_name(b"1x"));
+		assert!(!is_name(b"a-b"));
+		assert!(!is_name(b""));
 	}
 
 	/// The lookup refuses a command as `execve` refuses it, before it runs: a

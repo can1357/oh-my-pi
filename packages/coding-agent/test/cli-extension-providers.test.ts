@@ -7,7 +7,7 @@ import { loadCliExtensionProviders } from "@oh-my-pi/pi-coding-agent/sdk";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 test("loadCliExtensionProviders makes one-shot CLI selectors resolve registered providers", async () => {
-	await using tmp = await TempDir.create("@cli-ext-providers-");
+	await using tmp = await TempDir.create("cli-ext-providers-");
 	const extPath = tmp.join("ext.ts");
 	await Bun.write(
 		extPath,

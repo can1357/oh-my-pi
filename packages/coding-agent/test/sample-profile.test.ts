@@ -133,7 +133,7 @@ testProfileReads({
 });
 
 it("spills an oversized summary to an artifact instead of a :N continuation into the file", async () => {
-	using tmp = TempDir.createSync("@omp-sample-profile-");
+	using tmp = TempDir.createSync("omp-sample-profile-");
 	const tmpDir = tmp.path();
 	const threads = Array.from({ length: 200 }, (_, t) => [
 		`    100 Thread_${t}: worker-${t}`,

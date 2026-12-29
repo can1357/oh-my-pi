@@ -30,9 +30,11 @@ import {
 } from "./model-mention";
 
 import {
+	extractSecretMentionPrefix,
 	type MentionCategoryId,
 	type MentionItem,
 	type ModelsMentionHost,
+	type SecretsMentionHost,
 	UnifiedMentionEngine,
 	type UnifiedMentionSnapshot,
 } from "./mentions";
@@ -100,6 +102,8 @@ interface PromptActionAutocompleteOptions {
 	modelMentions?: ModelMentionCandidateSource;
 	/** Host powering the unified `@` / `^` / `#<N>` mention palette's models source. */
 	mentionModels?: ModelsMentionHost;
+	/** Metadata-only host for the `@s:` mention scope. */
+	secrets?: SecretsMentionHost;
 	/** Recently accessed workspace files to boost in unified `@` mention results. */
 	recentFiles?: () => readonly string[];
 	/** Pre-configured unified mention engine (overrides default construction). */
@@ -172,6 +176,7 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 		emojiAutocomplete: () => boolean = () => true,
 		mentionOptions?: {
 			mentionModels?: ModelsMentionHost;
+			secrets?: SecretsMentionHost;
 			recentFiles?: () => readonly string[];
 			unifiedMentions?: UnifiedMentionEngine;
 		},
@@ -184,11 +189,12 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 		this.#actions = actions;
 		this.#unifiedMentions =
 			mentionOptions?.unifiedMentions ??
-			(mentionOptions?.mentionModels
+			(mentionOptions?.mentionModels || mentionOptions?.secrets
 				? new UnifiedMentionEngine({
 						getBasePath: () => this.#internalUrlCaller().cwd ?? basePath,
 						getCurrentSessionId: () => this.#internalUrlCaller().sessionId,
 						models: mentionOptions.mentionModels,
+						secrets: mentionOptions.secrets,
 						recentFiles: mentionOptions.recentFiles,
 					})
 				: undefined);
@@ -196,6 +202,10 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 
 	warmMentions(): void {
 		this.#unifiedMentions?.warm();
+	}
+
+	invalidateSecrets(): void {
+		this.#unifiedMentions?.invalidateSecrets();
 	}
 
 	trySyncMentionCompletion(
@@ -276,6 +286,8 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 				return snapshot.items.length > 0 ? { items: [...snapshot.items], prefix: snapshot.prefix } : null;
 			}
 		}
+		// If unified completion is absent or not applicable, never fall back to Files for `@s:`.
+		if (extractSecretMentionPrefix(textBeforeCursor)) return null;
 		if (!this.#outranksModelMention(lines, cursorLine, textBeforeCursor)) {
 			const modelMention = await this.#modelMentionSuggestions(textBeforeCursor, signal, onPartial);
 			if (modelMention) return modelMention;
@@ -412,6 +424,9 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 	}
 
 	getForceFileSuggestions(lines: string[], line: number, col: number, signal?: AbortSignal) {
+		if (extractSecretMentionPrefix((lines[line] ?? "").slice(0, col))) {
+			return this.getSuggestions(lines, line, col, signal);
+		}
 		return this.#baseProvider.getForceFileSuggestions(lines, line, col, signal);
 	}
 
@@ -421,6 +436,9 @@ export class PromptActionAutocompleteProvider implements AutocompleteProvider {
 
 	getInlineHint(lines: string[], cursorLine: number, cursorCol: number): string | null {
 		return this.#baseProvider.getInlineHint?.(lines, cursorLine, cursorCol) ?? null;
+	}
+	trySyncMidPromptSlashCompletion(lines: string[], cursorLine: number, cursorCol: number) {
+		return this.#baseProvider.trySyncMidPromptSlashCompletion(lines, cursorLine, cursorCol);
 	}
 	trySyncSlashCompletion(textBeforeCursor: string): { items: AutocompleteItem[]; prefix: string } | null {
 		return this.#baseProvider.trySyncSlashCompletion?.(textBeforeCursor) ?? null;
@@ -521,9 +539,10 @@ export function createPromptActionAutocompleteProvider(
 		options.internalUrlCaller,
 		options.modelMentions,
 		options.emojiAutocomplete,
-		options.mentionModels || options.unifiedMentions || options.recentFiles
+		options.mentionModels || options.unifiedMentions || options.recentFiles || options.secrets
 			? {
 					mentionModels: options.mentionModels,
+					secrets: options.secrets,
 					recentFiles: options.recentFiles,
 					unifiedMentions: options.unifiedMentions,
 				}

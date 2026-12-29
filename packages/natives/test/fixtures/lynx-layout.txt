@@ -22,6 +22,6 @@ next
 
 <b>literal &amp; text</b>
 
-   [MATH: x<sup>2</sup> & y :MATH]
+   [MATH: x² & y :MATH]
    Done.
    [Size] ___ units

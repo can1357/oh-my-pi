@@ -23,6 +23,7 @@ import { GreedyRuns, REPLAY_LIMIT } from "./greedy";
 import { assertionOf, type CharClasses, holds, MAX_NODES } from "./nfa";
 import { capturesWithin, nullable, type ParsedPattern, type RegexNode } from "./parse";
 import { BAIL, compileScanner, NONE, type Scanner } from "./scanner";
+import { compileLiteralProbe, type RequiredProbe } from "./scanner-prefix";
 import { stepCodePoint, type StringAtom } from "./string-atom";
 
 const CHAR = 0;
@@ -280,7 +281,7 @@ function compileProgram(
 	const inDegree = new Uint32Array(size);
 	inDegree[entry]!++;
 	for (let pc = 0; pc < size; pc++) for (const successor of successors(pc)) inDegree[successor]!++;
-	// A run is memoized too: one that failed at the next position rules out this one's longer lengths.
+	// A failed unbounded run rules out the same endpoints from overlapping starts.
 	const memo = Uint8Array.from(inDegree, (degree, pc) => (degree >= 2 || op[pc] === RUN ? 1 : 0));
 	const y = Int32Array.from(builder.y);
 	const follow = Array.from(op, (kind, pc): Uint8Array | undefined => {
@@ -349,6 +350,8 @@ export class Backtracker {
 	readonly #multiline: boolean;
 	/** Compiled on first use; null when the pattern has no scanner. */
 	#scanner: Scanner | null | undefined;
+	/** The literal-only part of the scanner when the full scanner cannot be generated. */
+	#literalProbe: RequiredProbe | null | undefined;
 	/** Where the scanner's match starts, or the start it left undecided. */
 	readonly #scanOut = new Int32Array(1);
 	readonly #classes: CharClasses;
@@ -364,7 +367,7 @@ export class Backtracker {
 	 * A STRING_RETRY also stores its bound before those fields. Each run owns the entries above its base.
 	 */
 	readonly #choices: number[] = [];
-	/** (memo key, bit) of the memoized configurations on the current search path: not known to fail yet. */
+	/** Pending failures (memo key, bit), or (key, complement of packed first..last bits) for a run. */
 	readonly #path: number[] = [];
 	#text: string | undefined;
 	#pageCount = 1;
@@ -429,7 +432,13 @@ export class Backtracker {
 			from = start;
 		}
 		const scan = this.#scan();
-		if (!scan) return from;
+		if (!scan) {
+			if (this.#literalProbe === undefined) {
+				this.#literalProbe = compileLiteralProbe(this.#pattern.root, this.#classes) ?? null;
+			}
+			const start = this.#literalProbe?.(text, from) ?? from;
+			return start < 0 ? null : start;
+		}
 		const end = scan(text, from, text.length, this.#registers, this.#scanOut);
 		if (end === NONE) return null;
 		if (end === BAIL) return this.#scanOut[0]!;
@@ -579,24 +588,49 @@ export class Backtracker {
 					case RUN: {
 						const members = sets[x[pc]!]!;
 						const most = z[pc]!;
-						const limit = most < 0 || length - position < most ? length : position + most;
+						let lowest = position + y[pc]!;
+						let limit = most < 0 || length - position < most ? length : position + most;
+						// Backtracking visits starts in descending order, not necessarily
+						// adjacent ones (e.g. (?:aa)+[a-z]+). A failed unbounded run at
+						// p has tried all reachable endpoints >= p + min. Check *while*
+						// scanning so each earlier start only reads up to that frontier.
+						let context = -1;
+						if (most < 0 && limit > lowest && failed.size) {
+							context = reads[pc] === 0 ? 0 : this.#contextOf(reads[pc]!, 0);
+						}
+						let page: Uint8Array | undefined;
 						let end = position;
 						while (end < limit) {
+							if (context >= 0) {
+								const bit = (end + 1) & PAGE_MASK;
+								if (end === position || bit === 0) {
+									page = failed.get((context * this.#pageCount + ((end + 1) >>> PAGE_SHIFT)) * size + pc);
+								}
+								if (page && page[bit >> 3]! & (1 << (bit & 7))) {
+									limit = Math.min(limit, end + y[pc]!);
+									if (limit === end) break;
+									context = -1;
+								}
+							}
 							const unit = text.charCodeAt(end);
 							if (!members[blocks[(blockIndex[unit >>> 8]! << 8) | (unit & 255)]!]) break;
 							end++;
 						}
-						let lowest = position + y[pc]!;
 						if (end < lowest) break fail;
-						// An unbounded run that failed one position on tried every longer length of this one.
-						if (most < 0 && end > lowest) {
-							const context = reads[pc] === 0 ? 0 : this.#contextOf(reads[pc]!, 0);
-							const page =
-								context < 0
-									? undefined
-									: failed.get((context * this.#pageCount + ((position + 1) >>> PAGE_SHIFT)) * size + pc);
-							const bit = (position + 1) & PAGE_MASK;
-							if (page !== undefined && page[bit >> 3]! & (1 << (bit & 7))) end = lowest;
+						// Unanchored search visits starts in ascending order. Every suffix
+						// of this run can only try endpoints we are about to try ourselves.
+						// Keep the range speculative until *all* retries fail; only merge
+						// starts with identical (empty) iteration and capture context.
+						if (most < 0 && end > lowest && mask === 0 && reads[pc] === 0) {
+							const last = end - y[pc]!;
+							// Replace this instruction's single pending bit with one interval per page.
+							path.length -= 2;
+							for (let at = position; at <= last;) {
+								const stop = Math.min(last, at | PAGE_MASK);
+								const range = ((at & PAGE_MASK) << PAGE_SHIFT) | (stop & PAGE_MASK);
+								path.push((at >>> PAGE_SHIFT) * size + pc, ~range);
+								at = stop + 1;
+							}
 						}
 						if (lowest === position) {
 							// Taking nothing keeps the iteration mask, so it is its own, last choice.
@@ -731,8 +765,15 @@ export class Backtracker {
 				failed.set(key, page);
 			}
 			const bit = path[index + 1]!;
-			page[bit >> 3]! |= 1 << (bit & 7);
-			this.#recorded++;
+			if (bit >= 0) {
+				page[bit >> 3]! |= 1 << (bit & 7);
+				this.#recorded++;
+			} else {
+				const first = ~bit >>> PAGE_SHIFT;
+				const last = ~bit & PAGE_MASK;
+				for (let i = first; i <= last; i++) page[i >> 3]! |= 1 << (i & 7);
+				this.#recorded += last - first + 1;
+			}
 		}
 		if (path.length > length) path.length = length;
 	}

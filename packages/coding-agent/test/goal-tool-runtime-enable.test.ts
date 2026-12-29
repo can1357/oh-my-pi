@@ -8,7 +8,7 @@ import { beginSettingsTest, restoreSettingsTestState } from "./helpers/settings-
 it.each([[true], [false]])("enables the goal tool at startup or after launch (#9444; startup: %s)", async atStartup => {
 	const state = beginSettingsTest();
 	try {
-		await using kit = new LeanSessionKit("@omp-goal-", { keys: ["anthropic"] });
+		await using kit = new LeanSessionKit("omp-goal-", { keys: ["anthropic"] });
 		const settings = await Settings.init({ inMemory: true, cwd: kit.dir.path() });
 		cfgGoalEnabled.set(settings, atStartup);
 		const session = await kit.start({ settings, model: getBundledModel("anthropic", "claude-sonnet-4-5") });

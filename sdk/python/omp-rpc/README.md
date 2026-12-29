@@ -320,8 +320,9 @@ be parsed).
 - `get_logout_accounts(provider_id)` lists a provider's stored credentials, active
   first; `logout(provider_id, credential_id)` removes one and returns a
   `LogoutResult` whose `remaining_source` names auth that still applies.
-- `handoff(custom_instructions=None)` returns a `HandoffResult`, or `None` when
-  no handoff was produced.
+- `handoff(*, custom_instructions=None, local=None)` returns a `HandoffResult`,
+  or `None` when no handoff was produced; `local=True` saves the model-free
+  `/handoff --local` brief and leaves the session unchanged.
 - `predict_word(text, cursor)` returns ghost text for a host-rendered composer
   (`cursor` is a UTF-16 offset) or `None`; report shown suggestions with
   `predict_word_feedback(text, cursor, suggestion, accepted=...)`. It waits up to
@@ -469,6 +470,12 @@ The `ask` tool sends one `form` request carrying the model's HTML form (`request
 ```python
 if request.method == "form":
     client.send_ui_data(request.id, {"store": "sqlite", "ttl_days": 30})
+```
+
+A `<booldeck>` form answers each card by its `name` with `True` (yes) or `False` (no); leave skipped cards out:
+
+```python
+client.send_ui_data(request.id, {"n_plus_one": True, "stale_badge": False})
 ```
 
 For non-interactive scripts, you can install a default headless policy instead of

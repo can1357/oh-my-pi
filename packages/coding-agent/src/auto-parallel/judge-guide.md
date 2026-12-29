@@ -1,0 +1,3 @@
+`request` is a user's request to a coding agent, split into numbered items.
+
+Two items are coupled when one worker must do them together or in sequence: they change the same file, function, command, or component (items the request places in one file or component are coupled even when the changes differ); one needs the other's result, design, decision, or new API; one renames or reshapes something the other touches; or one only refines, constrains, or explains the other. Items are independent when separate workers could do them at the same time in one checkout without either waiting for or overwriting the other.

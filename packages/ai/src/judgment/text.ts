@@ -21,6 +21,7 @@ import textJudgeStateTemplate from "./text-judge-state.md" with { type: "text" }
 import textJudgeTemplate from "./text-judge.md" with { type: "text" };
 import {
 	type Answer,
+	idMap,
 	type Judge,
 	type JudgeOptions,
 	type JudgmentRequest,
@@ -305,7 +306,7 @@ export class TextJudge implements Judge {
 			try {
 				const replies =
 					ids.length === 1 ? new Map([[ids[0], completion.text]]) : splitAnswerLines(completion.text, ids);
-				const answers: Record<string, Answer> = {};
+				const answers: Record<string, Answer> = idMap();
 				for (const id of ids) {
 					const reply = replies.get(id);
 					if (reply === undefined) {

@@ -61,7 +61,7 @@ test.each([
 		true,
 	],
 ] as const)("checks credential availability with %s", async (_name, shared, config, profile, expected) => {
-	await using dir = await TempDir.create("@aws-registry-");
+	await using dir = await TempDir.create("aws-registry-");
 	const env = configEnv(dir);
 	if (shared) await Bun.write(env.AWS_SHARED_CREDENTIALS_FILE, shared);
 	if (config) await Bun.write(env.AWS_CONFIG_FILE, config);
@@ -69,7 +69,7 @@ test.each([
 });
 
 test("loads an implicit default config profile only when AWS_SDK_LOAD_CONFIG is enabled", async () => {
-	await using dir = await TempDir.create("@aws-registry-");
+	await using dir = await TempDir.create("aws-registry-");
 	const env = configEnv(dir);
 	await Bun.write(env.AWS_CONFIG_FILE, "[default]\ncredential_process = /bin/credential-helper\n");
 	await checkMantle(false, env);
@@ -82,7 +82,7 @@ test.each<[string, Env | undefined]>([
 	["Ec2InstanceMetadata", { AWS_EC2_METADATA_DISABLED: "false" }],
 	["Unknown", undefined],
 ])("gates the %s role credential source by readiness", async (source, ready) => {
-	await using dir = await TempDir.create("@aws-registry-");
+	await using dir = await TempDir.create("aws-registry-");
 	const env = { ...configEnv(dir), AWS_PROFILE: "default" };
 	await Bun.write(env.AWS_CONFIG_FILE, `${role}credential_source = ${source}\n`);
 	await checkMantle(false, env);
@@ -90,7 +90,7 @@ test.each<[string, Env | undefined]>([
 });
 
 test("sees shared config edits on the next availability check", async () => {
-	await using dir = await TempDir.create("@aws-registry-");
+	await using dir = await TempDir.create("aws-registry-");
 	const env = configEnv(dir);
 	await Bun.write(env.AWS_CONFIG_FILE, region);
 	await withEnv({ ...awsEnv, ...env, AWS_PROFILE: "default" }, async () => {
@@ -103,7 +103,7 @@ test("sees shared config edits on the next availability check", async () => {
 });
 
 test("treats shared files under a regular-file ~/.aws as absent", async () => {
-	await using dir = await TempDir.create("@aws-registry-");
+	await using dir = await TempDir.create("aws-registry-");
 	const awsFile = dir.join(".aws");
 	const localCredentials = dir.join("credentials");
 	await Promise.all([Bun.write(awsFile, "not a directory\n"), Bun.write(localCredentials, credentials)]);

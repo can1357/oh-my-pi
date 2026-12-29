@@ -15,8 +15,6 @@ import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { resultText } from "../helpers/Ucodingagen5";
 
 const BASE_SETTINGS = {
-	"async.enabled": false,
-	"bash.autoBackground.enabled": false,
 	"bashInterceptor.enabled": false,
 	"bash.patterns": [{ match: "rm -rf *", approval: "deny" }],
 } as const;

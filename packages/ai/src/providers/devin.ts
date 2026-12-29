@@ -1,5 +1,5 @@
 import { promisify } from "node:util";
-import { gunzipSync, gzip } from "node:zlib";
+import { gzip } from "node:zlib";
 
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import {
@@ -32,6 +32,7 @@ import { calculateUsageCost } from "@oh-my-pi/pi-catalog/models";
 import { DEVIN_DEFAULT_BASE_URL, devinCliMetadata } from "@oh-my-pi/pi-catalog/wire/devin";
 import { decodeDevinUnaryMessage } from "@oh-my-pi/pi-catalog/wire/devin-proto";
 import { isRecord, logger, parseStreamingJsonThrottled, sanitizeText } from "@oh-my-pi/pi-utils";
+import { asUnsharedBytes } from "@oh-my-pi/pi-utils/bytes";
 import * as AIError from "../error";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 
@@ -92,6 +93,7 @@ const DEVIN_AUTH_PATH = "/exa.auth_pb.AuthService/GetUserJwt";
 
 /** Off the event loop: a synchronous gzip stalls the TUI on a multi-MB transcript. */
 const gzipAsync = promisify(gzip);
+const trailerDecoder = new TextDecoder();
 
 /**
  * Cascade forwards replayed tool-call ids to the backend serving the chat model;
@@ -355,8 +357,9 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 
 				for (const { flags: flag, payload } of frameDecoder.decode(value)) {
 					if (flag & CONNECT_END_STREAM_FLAG) {
-						const trailerBytes = flag & CONNECT_COMPRESSED_FLAG ? gunzipSync(payload) : payload;
-						const trailerError = readConnectTrailerError(trailerBytes.toString("utf8").trim());
+						const trailerBytes =
+							flag & CONNECT_COMPRESSED_FLAG ? Bun.gunzipSync(asUnsharedBytes(payload)) : payload;
+						const trailerError = readConnectTrailerError(trailerDecoder.decode(trailerBytes).trim());
 						if (trailerError) {
 							// #4218: these rejections carry no HTTP error body, so the raw
 							// trailer is the only server-side evidence. Log it with the
@@ -422,7 +425,7 @@ export const streamDevin: StreamFunction<"devin-agent"> = (
 						continue;
 					}
 
-					const raw = flag & CONNECT_COMPRESSED_FLAG ? gunzipSync(payload) : payload;
+					const raw = flag & CONNECT_COMPRESSED_FLAG ? Bun.gunzipSync(asUnsharedBytes(payload)) : payload;
 					const msg = fromBinary(GetChatMessageResponseSchema, raw);
 					if (msg.messageId && !output.responseId) output.responseId = msg.messageId;
 					// The router reports the concrete model it landed on; it can differ

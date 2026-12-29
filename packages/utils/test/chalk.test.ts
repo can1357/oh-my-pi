@@ -33,6 +33,8 @@ describe("chalk", () => {
 	test("downsamples a hex style created at a higher level after the level drops", () => {
 		const chalk = new Chalk({ level: 3 });
 		expect(chalk.hex("#ff0000")("x")).toBe(`${ESC}38;2;255;0;0mx${ESC}39m`);
+		chalk.level = 2;
+		expect(chalk.hex("ff8800")("x")).toBe(`${ESC}38;5;208mx${ESC}39m`);
 		chalk.level = 1;
 		expect(chalk.hex("#ff0000")("x")).toBe(`${ESC}91mx${ESC}39m`);
 	});

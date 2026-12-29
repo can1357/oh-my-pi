@@ -18,6 +18,7 @@ it.each([
 	[["--thinking=off"], ThinkingLevel.Off],
 	[["--thinking", "auto"], AUTO_THINKING],
 	[["--thinking", "max"], ThinkingLevel.Max],
+	[["--thinking", "persistent"], ThinkingLevel.Persistent],
 ])("accepts %j as a reasoning selector", (argv, thinking) => expect(parseArgs(argv).thinking).toBe(thinking));
 
 it.each(["bogus", "inherit"])("reports %s as a CLI usage error", value => {

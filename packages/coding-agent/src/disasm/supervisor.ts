@@ -239,7 +239,7 @@ export class DisasmWorker {
 		const log = fs.openSync(files.logPath, "a");
 		let alias: TempDir | undefined;
 		try {
-			alias = backend.projectAlias ? await TempDir.create(`@omp-${backend.id}-project-`) : undefined;
+			alias = backend.projectAlias ? await TempDir.create(`omp-${backend.id}-project-`) : undefined;
 			if (alias) {
 				await fs.promises.symlink(
 					loc.dir,

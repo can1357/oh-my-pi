@@ -310,7 +310,7 @@ describe("executePython reports a failure nobody cancelled as a failure", () => 
 		],
 		["silently", "exit 23", 23, undefined],
 	])("a kernel whose process exits during startup %s reports its exit code", async (_, script, code, stderr) => {
-		using tempDir = TempDir.createSync("@python-kernel-dies-at-start-");
+		using tempDir = TempDir.createSync("python-kernel-dies-at-start-");
 		const interpreter = path.join(tempDir.path(), "python");
 		await Bun.write(interpreter, `#!/bin/sh\n${script}\n`);
 		await fs.chmod(interpreter, 0o755);

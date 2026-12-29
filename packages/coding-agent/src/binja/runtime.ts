@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { DisasmUnavailableError, type WorkerRuntime } from "../disasm/backend";
 import { findWorkerRuntime, memoizeWorkerRuntime } from "../disasm/python-runtime";
+import { envPassthroughKey } from "../eval/py/runtime";
 import type { ToolSession } from "../tools";
 import { binjaPythonDir, cfgBinjaInstall } from "./install";
 import { cfgBinjaPython } from "./settings";
@@ -34,10 +35,11 @@ export function resolveBinjaRuntime(session: ToolSession): Promise<WorkerRuntime
 	}
 	const python = cfgBinjaPython.get(session.settings)?.trim() || undefined;
 	const pythonDir = binjaPythonDir(installDir);
-	return memoizeWorkerRuntime("binja", [python, installDir, session.cwd], () =>
+	return memoizeWorkerRuntime("binja", [python, installDir, session.cwd, envPassthroughKey(session.settings)], () =>
 		findWorkerRuntime(
 			python,
 			session.cwd,
+			session.settings,
 			async candidate => {
 				const runtime: WorkerRuntime = {
 					pythonPath: candidate.pythonPath,

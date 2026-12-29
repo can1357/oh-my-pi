@@ -26,7 +26,7 @@ describe("/slow", () => {
 	});
 
 	function createSession(provider: string, api: Api, settings = Settings.isolated()): AgentSession {
-		const tempDir = TempDir.createSync("@slow-command-");
+		const tempDir = TempDir.createSync("slow-command-");
 		const authStorage = createInMemoryAuthStorage();
 		cleanups.push(() => {
 			authStorage.close();

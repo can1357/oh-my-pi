@@ -15,7 +15,7 @@ describe("PluginManager.doctor version drift", () => {
 	let pluginsNodeModules: string;
 
 	beforeEach(async () => {
-		tmp = piUtils.TempDir.createSync("@omp-plugin-drift-");
+		tmp = piUtils.TempDir.createSync("omp-plugin-drift-");
 		tmpRoot = tmp.path();
 		pluginsDir = path.join(tmpRoot, "plugins");
 		pluginsNodeModules = path.join(pluginsDir, "node_modules");

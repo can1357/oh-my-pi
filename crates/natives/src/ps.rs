@@ -21,15 +21,19 @@ use crate::{js::into_string, task};
 #[napi(object)]
 pub struct ProcessTerminateOptions<'env> {
 	/// Also signal the process group when supported by the platform.
-	pub group:       Option<bool>,
+	pub group:              Option<bool>,
+	/// On Unix, send TERM to this process alone: it forwards the signal and
+	/// exits once what it runs is gone. A hard kill still reaches the group and
+	/// all descendants.
+	pub root_forwards_term: Option<bool>,
 	/// Milliseconds to wait after polite termination before hard-killing.
 	/// Omit to use the default grace period. Pass a negative value to skip the
 	/// graceful phase and hard-kill immediately.
-	pub graceful_ms: Option<i32>,
+	pub graceful_ms:        Option<i32>,
 	/// Milliseconds to wait after hard-kill for the process tree to exit.
-	pub timeout_ms:  Option<u32>,
+	pub timeout_ms:         Option<u32>,
 	/// Abort signal for cancelling termination while waiting.
-	pub signal:      Option<Unknown<'env>>,
+	pub signal:             Option<Unknown<'env>>,
 }
 
 /// Options for waiting on a process exit.
@@ -150,13 +154,14 @@ impl Process {
 	) -> Result<PromiseRaw<'env, bool>> {
 		let options = options.unwrap_or_default();
 		let group = options.group.unwrap_or(false);
+		let root_forwards_term = options.root_forwards_term.unwrap_or(false);
 		let graceful_ms = options.graceful_ms.unwrap_or(1000);
 		let timeout_ms = options.timeout_ms.unwrap_or(5000);
 		let ct = task::CancelToken::new(None, options.signal);
 		let process = self.inner.clone();
 		task::future(env, "process.terminate", async move {
 			process
-				.terminate_tree(group, graceful_ms, timeout_ms, ct.into_core())
+				.terminate_tree(group, root_forwards_term, graceful_ms, timeout_ms, ct.into_core())
 				.await
 				.map_err(|err| napi::Error::from_reason(err.to_string()))
 		})
@@ -336,15 +341,6 @@ pub struct ProcessOutputFiles {
 	pub stderr: Option<String>,
 }
 
-/// Options for [`kill_process_family`].
-#[derive(Default)]
-#[napi(object)]
-pub struct KillProcessFamilyOptions {
-	/// Leave members ignoring SIGHUP (`nohup`) and everything descended from
-	/// them alive.
-	pub spare_hangup_ignoring: Option<bool>,
-}
-
 /// Live processes (never the caller) whose environment sets `name` to a
 /// value starting with `prefix`, each with that value.
 ///
@@ -377,29 +373,17 @@ pub fn process_output_files(pid: i32) -> ProcessOutputFiles {
 /// signalled.
 ///
 /// One process-table snapshot, the ppid walk plus every group/session a
-/// member leads, then SIGCONT the stopped ones. With `spareHangupIgnoring`,
-/// members ignoring SIGHUP and everything descended (ppid chain) from them
-/// are left alone. Windows kills each pid's tree.
+/// member leads, then SIGCONT the stopped ones. Windows kills each pid's tree.
 #[napi]
-pub fn kill_process_family(
-	pids: Vec<i32>,
-	options: Option<KillProcessFamilyOptions>,
-) -> Result<u32> {
-	let spare = options
-		.unwrap_or_default()
-		.spare_hangup_ignoring
-		.unwrap_or(false);
-	scan::kill_family(&pids, spare).map_err(|err| napi::Error::from_reason(err.to_string()))
+pub fn kill_process_family(pids: Vec<i32>) -> Result<u32> {
+	scan::kill_family(&pids).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
 /// Environment-tagged process scans and family kills over the shell's
 /// process table.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod scan {
-	use std::{
-		collections::{HashMap, HashSet},
-		io,
-	};
+	use std::io;
 
 	use omp_builtins::proc_sys;
 	use omp_shell::sys::proc::{self, ProcInfo, ProcState};
@@ -464,48 +448,15 @@ mod scan {
 			.ok()
 	}
 
-	pub fn kill_family(pids: &[i32], spare_hangup_ignoring: bool) -> io::Result<u32> {
+	pub fn kill_family(pids: &[i32]) -> io::Result<u32> {
 		let table = proc::list()?;
 		let roots: Vec<ProcInfo> = table
 			.iter()
 			.filter(|p| pids.contains(&p.pid))
 			.cloned()
 			.collect();
-		let mut members = proc::family(&table, &roots);
-		if spare_hangup_ignoring {
-			let spared = hangup_spared(&members);
-			members.retain(|p| !spared.contains(&p.pid));
-		}
+		let members = proc::family(&table, &roots);
 		Ok(u32::try_from(proc::signal_each(&members, libc::SIGKILL)).unwrap_or(u32::MAX))
-	}
-
-	/// Pids of `members` that ignore SIGHUP or descend from a member that
-	/// does, following parent links through `members`.
-	fn hangup_spared(members: &[ProcInfo]) -> HashSet<i32> {
-		let parent: HashMap<i32, i32> = members.iter().map(|p| (p.pid, p.ppid)).collect();
-		let ignoring: HashSet<i32> = members
-			.iter()
-			.filter(|p| proc_sys::ignores_hangup(p.pid) == Some(true))
-			.map(|p| p.pid)
-			.collect();
-		members
-			.iter()
-			.map(|p| p.pid)
-			.filter(|&pid| {
-				let mut current = pid;
-				// Bounded: a ppid cycle (pid reuse mid-snapshot) cannot spin.
-				for _ in 0..=members.len() {
-					if ignoring.contains(&current) {
-						return true;
-					}
-					let Some(&ppid) = parent.get(&current) else {
-						return false;
-					};
-					current = ppid;
-				}
-				false
-			})
-			.collect()
 	}
 }
 
@@ -527,12 +478,17 @@ mod scan {
 		Ok(Vec::new())
 	}
 
-	pub const fn output_file(_pid: i32, _fd: i32) -> Option<String> {
+	#[allow(
+		clippy::missing_const_for_fn,
+		reason = "the Unix version reads /proc; const here would make the #[napi] caller const off \
+		          Unix only"
+	)]
+	pub fn output_file(_pid: i32, _fd: i32) -> Option<String> {
 		None
 	}
 
 	#[allow(clippy::unnecessary_wraps, reason = "matches the Unix kill, which can fail")]
-	pub fn kill_family(pids: &[i32], _spare_hangup_ignoring: bool) -> io::Result<u32> {
+	pub fn kill_family(pids: &[i32]) -> io::Result<u32> {
 		Ok(pids
 			.iter()
 			.filter_map(|&pid| core_process::Process::from_pid(pid))
@@ -553,8 +509,8 @@ mod tests {
 	use omp_shell::sys::proc::{self, ProcState};
 
 	use super::{
-		KillProcessFamilyOptions, TaggedProcess, kill_process_family, list_processes_with_env_prefix,
-		process_info, process_output_files,
+		TaggedProcess, kill_process_family, list_processes_with_env_prefix, process_info,
+		process_output_files,
 	};
 
 	const TAG: &str = "OMP_PS_TEST_TAG";
@@ -777,9 +733,7 @@ mod tests {
 	}
 
 	#[test]
-	fn family_kill_spares_hangup_ignoring_members_and_their_descendants() {
-		// `child` restores SIGHUP's default: spared only as a descendant of
-		// the nohup'd `parent`.
+	fn family_kill_includes_hangup_ignoring_members_and_their_descendants() {
 		let mut tagged = Tagged::new();
 		let root = tagged.shell(
 			r#""$BIN" "$TEST" plain --exact --ignored &
@@ -787,27 +741,16 @@ mod tests {
 wait"#,
 		);
 		let found = tagged.wait_for(&["child", "parent", "plain"]);
-		let (spared_child, spared_parent, plain) = (
+		let (child, parent, plain) = (
 			by_role(&found, "child").unwrap(),
 			by_role(&found, "parent").unwrap(),
 			by_role(&found, "plain").unwrap(),
 		);
-		assert!(
-			spared_parent.ignores_hangup && !spared_child.ignores_hangup && !plain.ignores_hangup
-		);
-		assert_eq!(spared_child.ppid, spared_parent.pid);
-		assert_eq!((spared_parent.ppid, plain.ppid), (root, root));
-		let (spared_child, spared_parent, plain) = (spared_child.pid, spared_parent.pid, plain.pid);
-		let options = KillProcessFamilyOptions { spare_hangup_ignoring: Some(true) };
-		assert_eq!(
-			kill_process_family(vec![root], Some(options)).unwrap(),
-			2,
-			"the shell and `plain`"
-		);
-		assert!(gone(plain), "plain background child killed");
-		assert!(!gone_now(spared_parent) && !gone_now(spared_child), "nohup'd subtree spared");
-		assert_eq!(kill_process_family(vec![spared_parent], None).unwrap(), 2);
-		assert!(gone(spared_parent) && gone(spared_child));
+		assert!(parent.ignores_hangup && !child.ignores_hangup && !plain.ignores_hangup);
+		assert_eq!(child.ppid, parent.pid);
+		assert_eq!((parent.ppid, plain.ppid), (root, root));
+		assert_eq!(kill_process_family(vec![root]).unwrap(), 4);
+		assert!(gone(plain.pid) && gone(parent.pid) && gone(child.pid));
 	}
 
 	#[test]

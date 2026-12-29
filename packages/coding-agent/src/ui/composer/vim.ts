@@ -78,6 +78,8 @@ export type VimCommand =
 
 /** What an Insert/Replace session typed, relative to where it started; `.` replays it. */
 export interface VimInsertRecord {
+	/** Structured insert payload, when the field contains atoms. */
+	clipboard?: import("./atom-doc").ComposerClipboard;
 	/** Graphemes removed before the session's start cursor (Backspace past the insert point). */
 	deleteBefore: number;
 	/** Graphemes removed after it (forward delete). */
@@ -777,8 +779,8 @@ export class VimState {
 	#lastVisual: { mode: "visual" | "visual-line"; anchor: VimPosition; cursor: VimPosition } | null = null;
 
 	/** Text the last Insert session typed; the editor reads it to apply an `insertRepeat`. */
-	get lastInsertText(): string {
-		return this.#lastChange?.insert?.text ?? "";
+	get lastInsert(): VimInsertRecord | null {
+		return this.#lastChange?.insert ?? null;
 	}
 
 	/** An arrow key split the Insert session; like Vim, the count no longer repeats it. */

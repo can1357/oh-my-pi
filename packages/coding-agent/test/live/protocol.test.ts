@@ -1,9 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import {
+	buildControlResult,
 	buildDelegationContextAppend,
 	buildLiveSessionPayload,
+	buildResponseSpeak,
 	buildSessionClose,
 	buildSessionContextAppend,
+	buildSessionStateUpdate,
 	CONTEXT_CHUNK_BYTES,
 	chunkLiveContext,
 	parseLiveServerEvent,
@@ -37,6 +40,27 @@ describe("Frameless Bidi server events", () => {
 		});
 	});
 
+	test.each(["session.usage.updated", "session.closed"])("validates %s billable seconds", type => {
+		const usage = { seconds: 12, active_seconds: 12, paused_seconds: 0 };
+		expect(parseLiveServerEvent({ type, usage, context_window: { usage_ratio: 0.3 } })).toEqual({ type, usage });
+		expect(parseLiveServerEvent({ type, usage: { seconds: 0, paused_seconds: 0 } })).toEqual({
+			type,
+			usage: { seconds: 0, paused_seconds: 0 },
+		});
+		for (const invalid of [
+			undefined,
+			{},
+			{ seconds: "12" },
+			{ seconds: -1 },
+			{ seconds: 1.5 },
+			{ seconds: Infinity },
+			{ seconds: 1, active_seconds: null },
+			{ seconds: 1, paused_seconds: 0.5 },
+		]) {
+			expect(parseLiveServerEvent({ type, usage: invalid })).toBeNull();
+		}
+	});
+
 	test("classifies unsupported events and rejects malformed known events", () => {
 		expect(parseLiveServerEvent({ type: "rate_limits.updated", remaining: 3 })).toEqual({
 			type: "unknown",
@@ -46,14 +70,50 @@ describe("Frameless Bidi server events", () => {
 		expect(parseLiveServerEvent({ type: "turn.done", turn: { role: "tool", transcript: "no" } })).toBeNull();
 		expect(parseLiveServerEvent("not json")).toBeNull();
 	});
+
+	test("parses Thinker control actions and rejects malformed payloads", () => {
+		expect(
+			parseLiveServerEvent({ type: "control.requested", call_id: "c1", action: "abort", reason: "user said stop" }),
+		).toEqual({
+			type: "control.requested",
+			call_id: "c1",
+			control: { action: "abort", reason: "user said stop" },
+		});
+		expect(
+			parseLiveServerEvent({ type: "control.requested", call_id: "c2", action: "steer", text: "use sqlite" }),
+		).toEqual({
+			type: "control.requested",
+			call_id: "c2",
+			control: { action: "steer", text: "use sqlite" },
+		});
+		expect(parseLiveServerEvent({ type: "control.requested", call_id: "c3", action: "status" })).toEqual({
+			type: "control.requested",
+			call_id: "c3",
+			control: { action: "status" },
+		});
+		expect(
+			parseLiveServerEvent({ type: "control.requested", call_id: "c4", action: "steer", text: "  " }),
+		).toBeNull();
+		expect(
+			parseLiveServerEvent({
+				type: "turn.interrupted",
+				heard_text: "It is Canberra.",
+				full_text: "It is Canberra. More.",
+			}),
+		).toEqual({
+			type: "turn.interrupted",
+			heard_text: "It is Canberra.",
+			full_text: "It is Canberra. More.",
+		});
+	});
 });
 
 describe("Frameless Bidi client payloads", () => {
 	test("builds the exact live call session JSON", () => {
-		const payload = buildLiveSessionPayload("Be concise.", "marin");
+		const payload = buildLiveSessionPayload("Be concise.", { voice: "glimmer" });
 
 		expect(JSON.stringify(payload)).toBe(
-			'{"model":"gpt-live-1.1-codex","instructions":"Be concise.","audio":{"output":{"voice":"marin"}},"delegation":{"type":"client"}}',
+			'{"model":"gpt-live-1.1-codex","instructions":"Be concise.","audio":{"output":{"voice":"glimmer"}},"delegation":{"type":"client"}}',
 		);
 	});
 
@@ -77,6 +137,20 @@ describe("Frameless Bidi client payloads", () => {
 			content: [{ type: "input_text", text: "Still investigating." }],
 		});
 		expect(buildSessionClose()).toEqual({ type: "session.close" });
+		expect(buildSessionStateUpdate("agent: running")).toEqual({
+			type: "session.state.update",
+			state: "agent: running",
+		});
+		expect(buildControlResult("c1", "Aborted.")).toEqual({
+			type: "control.result",
+			call_id: "c1",
+			output: "Aborted.",
+		});
+		expect(buildResponseSpeak("Done.", "d1")).toEqual({
+			type: "response.speak",
+			text: "Done.",
+			delegation_item_id: "d1",
+		});
 	});
 });
 

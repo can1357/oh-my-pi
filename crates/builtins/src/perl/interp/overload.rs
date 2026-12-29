@@ -75,12 +75,9 @@ impl Interp<'_> {
 		let numeric = self.hints().features.bitwise && numeric_bitwise(op);
 		if nomethod || numeric { args.push(new_sv(if nomethod { Value::str(op) } else { Value::Undef })); }
 		if numeric { args.push(new_sv(Value::Int(1))); }
-		let result = if let Value::Ref(Ref::Code(cv)) = handler {
-			args.insert(0, inv);
-			self.call_sub(&cv, args, cx)
-		} else {
-			self.invoke_method(inv, &handler.to_pstr().to_string_lossy(), args, cx)
-		};
+		args.insert(0, inv);
+		let result = if let Value::Ref(Ref::Code(cv)) = handler { self.call_sub(&cv, args, cx) }
+			else { self.invoke_method(&handler.to_pstr().to_string_lossy(), args, cx) };
 		self.in_overload -= 1;
 		result
 	}
@@ -90,7 +87,9 @@ impl Interp<'_> {
 	}
 
 	fn missing_overload(&mut self, op: &str, a: Option<&str>, b: Option<Option<&str>>) -> Flow {
-		let kind = |pkg: Option<&str>| pkg.map_or_else(|| " has no overloaded magic".to_owned(), |pkg| format!(" in overloaded package {pkg}"));
+		let kind = |pkg: Option<&str>| -> std::borrow::Cow<'static, str> {
+			pkg.map_or_else(|| " has no overloaded magic".into(), |pkg| format!(" in overloaded package {pkg}").into())
+		};
 		let message = if let Some(b) = b {
 			format!("Operation \"{op}\": no method found,\n\tleft argument{},\n\tright argument{}", kind(a), kind(b))
 		} else { format!("Operation \"{op}\": no method found, argument{}", kind(a)) };

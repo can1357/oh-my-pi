@@ -11,7 +11,7 @@ use std::{
 
 use bstr::{BString, ByteSlice};
 
-use super::{Child, Out, ToolConfig, Turn};
+use super::{Child, Out, Placement, ToolConfig, Turn};
 use crate::{
 	bash::{CallOutcome, EnvView, ShellApi, ToolCall},
 	git::{
@@ -80,9 +80,14 @@ impl Git {
 								if let Some(git) = git_path(&self.call) {
 									let argv = std::iter::once(git).chain(args).collect();
 									let redirect = if to_stderr { " >&2" } else { "" };
-									self
-										.child
-										.start(api, turn, &self.call, argv, false, redirect);
+									self.child.start(
+										api,
+										turn,
+										&self.call,
+										argv,
+										Placement::Attached,
+										redirect,
+									);
 									Stage::Running
 								} else {
 									self.out.push(2, "git: command not found\n");

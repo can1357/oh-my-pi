@@ -67,7 +67,7 @@ impl<'h> Interp<'h> {
 			symbols: FxHashMap::default(), symbol_generation: 0, core_global: Cell::new(None), names: RefCell::default(), special_globs: RefCell::default(), magic_cells: FxHashMap::default(), stashes: FxHashMap::default(), handles: Vec::new(), selected: selected.clone(), last_read: None,
 			startup_host: HostSpecials::default(), global_sites: Vec::new(), tie_suspended: FxHashSet::default(),
 			exposed_stashes: FxHashSet::default(), tied_handles: FxHashMap::default(),
-			package_generations: FxHashMap::default(), isa_globs: Vec::new(), code_attr: FxHashMap::default(),
+			package_generations: FxHashMap::default(), method_generation: 0, methods: Default::default(), undestroyed: FxHashSet::default(), isa_globs: Vec::new(), code_attr: FxHashMap::default(),
 			line_seen: Cell::new(0), autoflush_seen: Cell::new(false),
 			argv: ArgvState { inplace: inplace.as_deref().map(InPlace::new), ext: inplace, ..ArgvState::default() },
 			start, alarm: None, alarm_interval: None, warn_switch: warn, phase: "BOOT",
@@ -76,10 +76,10 @@ impl<'h> Interp<'h> {
 			use_hints: FxHashMap::default(), captures: FxHashMap::default(), imported_symbols: FxHashSet::default(),
 			package: Rc::from("main"), loc, scopes: Scopes { slots: vec![Scope::default()], depth: 1 }, scope_base: 0,
 			lexicals: Default::default(), topics: Vec::new(), persistent: Rc::default(),
-			frames: Vec::new(), active_subs: Vec::new(), prefix_arg: None, eval_contexts: Vec::new(), sub_depth: Default::default(),
+			frames: Vec::new(), active_subs: Vec::new(), eval_contexts: Vec::new(), sub_depth: Default::default(),
 			perl_calls: Vec::new(), arg_arrays: Vec::new(),
 			tail_args: None, eval_serial: 0, in_given: 0, die_misc_warnings: false, given_value: None, given_cx: Cx::Void, in_when: 0,
-			hole: new_sv(Value::Undef), programs: Vec::new(), pending: None, depth: 0, compile_depth: 0, compile_failure: None, compile_interrupted: false, compile_status: 255,
+			hole: new_sv(Value::Undef), programs: Vec::new(), forks: false, pending: None, depth: 0, stack_floor: super::direct::stack_floor(), compile_depth: 0, compile_failure: None, compile_interrupted: false, compile_status: 255,
 			in_die: false, in_warn: false, in_sigpipe: false, vanished: false, overloads: FxHashMap::default(), in_overload: 0, in_constant: false,
 			objects: Default::default(), destroying: Default::default(), destroy_draining: false,
 			loading: FxHashSet::default(), unitchecks: Vec::new(), checks: Vec::new(), inits: Vec::new(), ends: Vec::new(), exit_hooks: Vec::new(),
@@ -248,7 +248,8 @@ impl<'h> Interp<'h> {
 			"main::ENV" => if let Some(g) = self.startup_host.env.take().and_then(|w| w.upgrade()) {
 				let hash = g.hash.borrow();
 				let mut entries = hash.entries_mut();
-				entries.extend(self.host.env().map(|(k, v)| (HKey::from_pstr(PStr::from_str(k)), new_sv(Value::str(v)))));
+				// Bytes, like every other string from the host.
+				entries.extend(self.host.env().map(|(k, v)| (HKey::from_pstr(PStr::from_native(k)), new_sv(Value::native(v)))));
 			},
 			"main::^UTF8LOCALE" => if let Some(g) = self.startup_host.locale.take().and_then(|w| w.upgrade()) {
 				g.scalar.borrow().set(Value::Int(i64::from(utf8_locale(self.host))));
@@ -356,11 +357,12 @@ impl<'h> Interp<'h> {
 
 	/// Store a native errno in `$!` and `$^E`.
 	pub fn set_errno_code(&mut self, code: i32) {
-		let s = if code == 0 { String::new() } else {
-			let text = std::io::Error::from_raw_os_error(code).to_string();
-			text.split_once(" (os error ").map_or(text.as_str(), |(text, _)| text).to_owned()
+		let text;
+		let s = if code == 0 { "" } else {
+			text = std::io::Error::from_raw_os_error(code).to_string();
+			text.split_once(" (os error ").map_or(text.as_str(), |(text, _)| text)
 		};
-		let value = Value::Dual(Rc::new(Dual { num: Num::Int(i64::from(code)), str: PStr::from_str(&s) }));
+		let value = Value::Dual(Rc::new(Dual { num: Num::Int(i64::from(code)), str: PStr::from_str(s) }));
 		self.sv("main::!").replace(value.clone());
 		self.sv("main::^E").replace(value);
 		modules::update_errno(self, code);
@@ -581,12 +583,13 @@ impl<'h> Interp<'h> {
 			if let Ok(handle) = io.try_borrow() {
 				let n = handle.line_no();
 				if n != 0 {
-					let name: Rc<str> = if self.argv.current.as_ref().is_some_and(|argv| Rc::ptr_eq(argv, io)) { Rc::from("ARGV") } else {
-						func::sys::display_name(self, io).unwrap_or_else(|| {
+					let argv = self.argv.current.as_ref().is_some_and(|argv| Rc::ptr_eq(argv, io));
+					let found = if argv { None } else {
+						func::sys::display_name(self, io).or_else(|| {
 							self.symbols.values().find_map(|g| g.io.try_borrow().ok().filter(|p| p.as_ref().is_some_and(|p| Rc::ptr_eq(io, p))).map(|_| g.name.clone()))
-								.unwrap_or_else(|| Rc::from(""))
 						})
 					};
+					let name = if argv { "ARGV" } else { found.as_deref().unwrap_or("") };
 					// perlvar: "chunk" unless $/ is the default newline.
 					let unit = if matches!(self.input_sep(), RecordSep::Text(sep) if sep.bytes == b"\n") { "line" } else { "chunk" };
 					message.push(&PStr::from_str(&format!(", <{name}> {unit} {n}")));

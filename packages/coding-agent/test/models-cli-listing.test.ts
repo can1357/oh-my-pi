@@ -115,7 +115,7 @@ describe("omp models image support column", () => {
 			.find(line => line.includes(spec.id))
 			?.split("│")
 			.map(cell => cell.trim());
-		expect(cells?.filter(Boolean).at(-1)).toBe(images);
+		expect(cells?.filter(Boolean).at(-2)).toBe(images);
 	});
 });
 
@@ -136,7 +136,7 @@ describe("omp models extension loading", () => {
 		`await Bun.write(${JSON.stringify(tmp.join(marker))}, "loaded");\nexport default function () {}\n`;
 
 	beforeAll(async () => {
-		tmp = await TempDir.create("@models-listing-");
+		tmp = await TempDir.create("models-listing-");
 		const compat = {
 			extraBody: { token: "private-default" },
 			whenThinking: { extraBody: { options: { token: "private-thinking" } } },

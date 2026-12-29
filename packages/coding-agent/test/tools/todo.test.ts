@@ -225,6 +225,16 @@ describe("TodoTool operations", () => {
 		expect(statuses(start)).toEqual(before);
 	});
 
+	it("answers a numeric index miss with the label format and a capped list of open tasks", async () => {
+		const { run } = await init({ A: ["a1", "a2", "a3", "a4", "a5", "a6", "a7"] });
+		await run({ op: "done", task: "a1" });
+		const miss = await run({ op: "done", task: "1" });
+		expect(miss.isError).toBe(true);
+		expect(text(miss)).toContain(
+			'Task "1" not found; Tasks are referenced by their exact text, not by index or ID (task-1). Open tasks: "a2", "a3", "a4", "a5", "a6" (+1 more; use view)',
+		);
+	});
+
 	it("appends to the active phase unless an explicit phase overrides it", async () => {
 		const { session, run } = await init({ A: ["a1", "a2"], B: ["b1"] });
 		const first = await run({ op: "append", items: ["a3"] });
@@ -244,6 +254,17 @@ describe("TodoTool operations", () => {
 		await run({ op: "append", phase: "A", items: ["a4"] });
 		expect(layout(session.getTodoPhases?.())).toEqual([
 			["A", ["a1", "a2", "a3", "a4"]],
+			["B", ["b1", "b2"]],
+		]);
+	});
+
+	it("treats an empty phase on append like an omitted one", async () => {
+		const { run } = await init({ A: ["a1"], B: ["b1"] });
+		await run({ op: "start", task: "b1" });
+		const result = await run({ op: "append", phase: "", items: ["b2"] });
+		expect(result.isError).toBeUndefined();
+		expect(layout(result.details?.phases)).toEqual([
+			["A", ["a1"]],
 			["B", ["b1", "b2"]],
 		]);
 	});
@@ -343,6 +364,8 @@ describe("TodoTool lenient argument shapes", () => {
 	const stale: TodoPhase[] = [{ name: "Old", tasks: [pending("Stale")] }];
 	it.each<[Record<string, unknown>, TodoPhase[], "init" | "append", (string | string[])[][]]>([
 		[{ op: "init", items: ["A", "B"] }, [], "init", [["Tasks", ["A", "B"]]]],
+		// A model JSON-encoded the whole operation into `op` instead of sending its fields.
+		[{ op: '{"op":"append","phase":"Work","items":["Second"]}' }, work, "append", [["Work", ["First", "Second"]]]],
 		[{ op: "init", phase: "Cleanup", items: ["A"] }, [], "init", [["Cleanup", ["A"]]]],
 		// #17346: an empty placeholder list falls back to flat items; a non-empty one wins over them.
 		[{ op: "init", list: [], items: ["A"] }, stale, "init", [["Tasks", ["A"]]]],
@@ -350,6 +373,8 @@ describe("TodoTool lenient argument shapes", () => {
 		// Missing op: inferred for unambiguous shapes.
 		[{ list: [{ phase: "Fixes", items: ["A"] }] }, [], "init", [["Fixes", ["A"]]]],
 		[{ phase: "Work", items: ["Second"] }, work, "append", [["Work", ["First", "Second"]]]],
+		// An empty list is a filled-in unused param.
+		[{ op: "append", phase: "Work", items: ["Second"], list: [] }, work, "append", [["Work", ["First", "Second"]]]],
 		[{ items: ["Only"] }, [], "init", [["Tasks", ["Only"]]]],
 	])("accepts %j", async (args, initial, op, expected) => {
 		const result = await setup(initial).run(args);
@@ -374,6 +399,12 @@ describe("TodoTool lenient argument shapes", () => {
 		[{ task: "Something" }, ["Invalid todo arguments", "op"]],
 		[{ items: ["Second"] }, []], // ambiguous with existing todos: replace or append
 		[{ op: "append", phase: "Work", items: [] }, ["Missing items for append operation"]],
+		[{ op: "append", items: ['{"phase":"Verify","items":["A"]}'] }, ["append wants items"]],
+		// Applying `items` alone would silently drop the tasks in `list`.
+		[
+			{ op: "append", items: ["B"], list: [{ phase: "Verify", items: ["A"] }] },
+			["list is only for init", "append wants items"],
+		],
 	] as const)("errors on %j without changing state", async (args, messages) => {
 		const { session, run } = setup(work);
 		const result = await run(args);

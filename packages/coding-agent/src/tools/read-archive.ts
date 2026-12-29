@@ -82,6 +82,7 @@ export async function readArchive(
 	readPdfPage: (options: PdfPageReadOptions) => Promise<AgentToolResult<ReadToolDetails>>,
 	readImage: (options: ArchiveImageReadOptions) => Promise<AgentToolResult<ReadToolDetails>>,
 	signal?: AbortSignal,
+	programmatic?: boolean,
 ): Promise<AgentToolResult<ReadToolDetails>> {
 	throwIfAborted(signal);
 	const { absolutePath, suffixResolution } = resolvedArchivePath;
@@ -182,6 +183,7 @@ export async function readArchive(
 			details: resultDetails,
 			sourcePath,
 			entityLabel,
+			programmatic,
 			immutable: true,
 		});
 		const firstText = result.content.find((part): part is TextContent => part.type === "text");
@@ -194,7 +196,7 @@ export async function readArchive(
 		const pdfDetails: ReadToolDetails = { ...details, resolvedPath: memberPath, fileSize: entry.size };
 		if (pdfImageRead) {
 			const { page } = pdfImageRead;
-			return loadScratchMember("@omp-read-archive-pdf-", "member.pdf", pdfDetails, async absolutePdfPath => {
+			return loadScratchMember("omp-read-archive-pdf-", "member.pdf", pdfDetails, async absolutePdfPath => {
 				throwIfAborted(signal);
 				return readPdfPage({ readPath, absolutePdfPath, page, pdfFileSize: entry.size, suffixResolution, signal });
 			});
@@ -218,7 +220,7 @@ export async function readArchive(
 		if (imageMetadata?.mimeType) {
 			const { mimeType } = imageMetadata;
 			const imageDetails = { ...details, resolvedPath: memberPath };
-			return loadScratchMember("@omp-read-archive-image-", "member", imageDetails, imagePath =>
+			return loadScratchMember("omp-read-archive-image-", "member", imageDetails, imagePath =>
 				readImage({ readPath, absolutePath: imagePath, mimeType, imageMetadata, fileSize: entry.size, signal }),
 			);
 		}
@@ -227,7 +229,7 @@ export async function readArchive(
 	}
 	if (jsonSelector) {
 		const target = { absolutePath: memberPath, content: text, selector: jsonSelector, suffixResolution };
-		return readJson(session, target, lineSelector, signal);
+		return readJson(session, target, lineSelector, signal, programmatic);
 	}
 	return readInMemory(text, details, absolutePath, "archive entry");
 }

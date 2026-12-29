@@ -2,7 +2,7 @@ import { afterEach, beforeEach } from "bun:test";
 import type { Database } from "bun:sqlite";
 import type { CliContext } from "@oh-my-pi/pi-mnemopi/cli";
 import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam/schema";
-import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
+import type { BeamConfig, BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { VeracityConsolidator } from "@oh-my-pi/pi-mnemopi/core/veracity-consolidation";
 import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -29,7 +29,11 @@ function set(key: string, value: string | undefined): void {
 	else process.env[key] = value;
 }
 
-export function beamState(sessionId: string, db: Database = openDatabase(":memory:")): BeamMemoryState {
+export function beamState(
+	sessionId: string,
+	db: Database = openDatabase(":memory:"),
+	config: Partial<BeamConfig> = {},
+): BeamMemoryState {
 	initBeam(db);
 	return {
 		db,
@@ -55,12 +59,13 @@ export function beamState(sessionId: string, db: Database = openDatabase(":memor
 			useCloud: false,
 			localLlmEnabled: false,
 			maxEpisodeChars: 100_000,
+			...config,
 		},
 	};
 }
 
 export function withDb<T>(fn: (path: string, cons: VeracityConsolidator) => T): T {
-	using root = TempDir.createSync("@mnemopi-veracity-");
+	using root = TempDir.createSync("mnemopi-veracity-");
 	const path = root.join("facts.db");
 	const cons = new VeracityConsolidator(path);
 	using _connection = cons.conn;
@@ -101,7 +106,7 @@ export function isolatedDataDir(overrides: Record<string, string | undefined> = 
 	let root: TempDir;
 	let settings: Disposable;
 	beforeEach(() => {
-		root = TempDir.createSync("@mnemopi-cli-");
+		root = TempDir.createSync("mnemopi-cli-");
 		settings = environment({ MNEMOPI_NO_EMBEDDINGS: "1", MNEMOPI_DATA_DIR: root.path(), ...overrides });
 	});
 	afterEach(() => {

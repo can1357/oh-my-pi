@@ -73,7 +73,9 @@ export async function generateNixBunDeps(generator: NixBunDepsGenerator = resolv
 			repoRoot,
 		);
 	} else {
-		await $`bunx ${generator.package} -l bun.lock -c ../ -o nix/bun.nix`.cwd(repoRoot);
+		// `bun x`, not `bunx`: on Windows `bunx.exe` installs the package by re-running itself as `bunx add …`,
+		// which it reads as another `bunx` call and never finishes.
+		await $`bun x ${generator.package} -l bun.lock -c ../ -o nix/bun.nix`.cwd(repoRoot);
 	}
 
 	const outputPath = path.join(repoRoot, "nix/bun.nix");

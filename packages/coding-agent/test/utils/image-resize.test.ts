@@ -1,9 +1,9 @@
 import { beforeAll, describe, expect, it } from "bun:test";
-import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
 import {
 	fitImage,
 	formatDimensionNote,
 	readImageHeaderDimensions,
+	readRgba,
 	resizeImage,
 } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
@@ -85,7 +85,7 @@ describe("resizeImage defaults", () => {
 		pixels.set([0, 0, 255, 255], 0);
 
 		const result = await resizeImage(encodeRawPng(pixels, 320, 8, 4));
-		const decoded = decodePng(await new Bun.Image(result.buffer).png().bytes());
+		const decoded = (await readRgba(new Bun.Image(result.buffer)))!;
 		expect([decoded.width, decoded.height]).toEqual([1568, 200]);
 		expect([...decoded.pixels.subarray(800 * 4, 801 * 4)]).toEqual([0, 0, 255, 255]);
 		const center = (100 * decoded.width + 800) * 4;
@@ -254,7 +254,7 @@ describe("fitImage", () => {
 
 		const { image, content } = await fitImage({ type: "image", data: strip, mimeType: "image/png" }, JEV);
 
-		const { width, height, pixels: out } = decodePng(Buffer.from(image.data, "base64"));
+		const { width, height, pixels: out } = (await readRgba(new Bun.Image(Buffer.from(image.data, "base64"))))!;
 		expect([width, height]).toEqual([1568, 280]);
 		const pixel = (x: number, y: number) => [...out.subarray((y * width + x) * 4, (y * width + x) * 4 + 4)];
 		expect(pixel(784, 0)).toEqual([0, 0, 255, 255]);
@@ -331,7 +331,7 @@ describe("resizeImage translucency", () => {
 				expect(result.wasResized).toBe(true);
 				expect(result.mimeType).not.toBe("image/jpeg");
 				if (excludeWebP) expect(result.mimeType).toBe("image/png");
-				const { width, height, pixels } = decodePng(await new Bun.Image(result.buffer).png().bytes());
+				const { width, height, pixels } = (await readRgba(new Bun.Image(result.buffer)))!;
 				expect([width, height]).toEqual([result.width, result.height]);
 				expect(pixels[3]).toBe(0);
 				expect(pixels[((height >> 1) * width + (width >> 1)) * 4 + 3]).toBe(255);

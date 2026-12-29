@@ -12,6 +12,7 @@ import { createSecurityEvidenceId, type SecurityEvidence, type SecurityValidatio
 import type { SecurityOperationSnapshot } from "../security/coordinator";
 import type { SecurityTargetRequest } from "../security/preflight";
 import { SecurityStore } from "../security/store";
+import { spawnRootSessionId } from "../task/root-session";
 import type { ToolSession } from "./index";
 import { cfgSecurityEnabled } from "./settings";
 import { ToolError } from "./tool-errors";
@@ -121,6 +122,7 @@ export class SecurityScanTool implements AgentTool<typeof securityScanSchema, Se
 			modelRegistry,
 			activeModel: this.session.getActiveModel?.(),
 			sessionId: this.session.getSessionId?.() ?? undefined,
+			rootSessionId: spawnRootSessionId(this.session),
 			agentId: this.session.getAgentId?.() ?? undefined,
 			asyncJobManager: this.session.asyncJobManager,
 		});

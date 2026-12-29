@@ -278,6 +278,24 @@ describe("collab registry", () => {
 		expect((await listCollabHosts({ dir })).map(host => [host.sessionId, host.busy])).toEqual([["older-host", null]]);
 	});
 
+	it("keeps a legacy host's unclassified input distinct from no input", async () => {
+		const dir = await tempDir();
+		await publish(dir, makeFixture({ inputRequired: true }));
+		const [host] = await listCollabHosts({ dir });
+		expect(host?.inputRequired).toBe(true);
+		expect(host).not.toHaveProperty("inputKind");
+	});
+
+	it("lists a host waiting on an unrecognized input kind without exposing the kind", async () => {
+		const dir = await tempDir();
+		// @ts-expect-error A newer host can publish a kind this client does not know.
+		const f = makeFixture({ inputRequired: true, inputKind: "elicitation" });
+		await publish(dir, f);
+		const [host] = await listCollabHosts({ dir });
+		expect(host).toMatchObject({ instanceId: f.snapshot.instanceId, inputRequired: true });
+		expect(host).not.toHaveProperty("inputKind");
+	});
+
 	it("keeps both URLs and room secrets off disk even after resolving links", async () => {
 		const dir = await tempDir();
 		const f = makeFixture();

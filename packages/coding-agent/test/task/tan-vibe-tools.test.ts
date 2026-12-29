@@ -28,7 +28,7 @@ afterEach(() => {
 });
 
 it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe calls fail", async () => {
-	using dir = TempDir.createSync("@omp-tan-vibe-tools-");
+	using dir = TempDir.createSync("omp-tan-vibe-tools-");
 	const auth = await AuthStorage.create(dir.join("auth.db"));
 	auth.keys.setRuntime("muse-code", "test-key");
 	const sessions: AgentSession[] = [];
@@ -49,7 +49,6 @@ it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe call
 		),
 	);
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,
@@ -109,6 +108,7 @@ it("sends a vibe-mode parent's tool schemas from its /tan clone, whose vibe call
 				throw new Error(message);
 			},
 			showWarning: () => {},
+			dispatchTangent: () => ({ start: () => {}, [Symbol.dispose]: () => {} }),
 			showStatus: () => {},
 		} as unknown as InteractiveModeContext;
 		await new TanCommandController(context).start("Check the deploy host");

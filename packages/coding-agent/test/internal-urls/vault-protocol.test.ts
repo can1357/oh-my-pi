@@ -96,7 +96,7 @@ describe("VaultProtocolHandler", () => {
 	});
 
 	it("rejects traversal and symlink escapes for reads and write targets", async () => {
-		using tmp = TempDir.createSync("@vault-protocol-");
+		using tmp = TempDir.createSync("vault-protocol-");
 		const tempDir = tmp.path();
 		const root = path.join(tempDir, "vault");
 		await fs.mkdir(root, { recursive: true });
@@ -135,7 +135,7 @@ describe("VaultProtocolHandler", () => {
 	});
 
 	it("refuses write targets that address a directory", async () => {
-		using tmp = TempDir.createSync("@vault-protocol-");
+		using tmp = TempDir.createSync("vault-protocol-");
 		const tempDir = tmp.path();
 		const root = path.join(tempDir, "vault");
 		await fs.mkdir(path.join(root, "Folder"), { recursive: true });
@@ -154,7 +154,7 @@ describe("VaultProtocolHandler", () => {
 	});
 
 	it("reads markdown files from the cached vault root without spawning obsidian", async () => {
-		using tmp = TempDir.createSync("@vault-protocol-");
+		using tmp = TempDir.createSync("vault-protocol-");
 		const tempDir = tmp.path();
 		const root = path.join(tempDir, "vault");
 		const note = path.join(root, "Folder", "note.md");
@@ -177,7 +177,7 @@ describe("VaultProtocolHandler", () => {
 	});
 
 	it("resolves active-vault filesystem paths from obsidian vault info output", async () => {
-		using tmp = TempDir.createSync("@vault-protocol-");
+		using tmp = TempDir.createSync("vault-protocol-");
 		const tempDir = tmp.path();
 		const root = path.join(tempDir, "active-vault");
 		await fs.mkdir(root, { recursive: true });
@@ -199,7 +199,7 @@ describe("VaultProtocolHandler", () => {
 	});
 
 	it("targets a named vault by prepending vault= before the vault info subcommand", async () => {
-		using tmp = TempDir.createSync("@vault-protocol-");
+		using tmp = TempDir.createSync("vault-protocol-");
 		const tempDir = tmp.path();
 		const root = path.join(tempDir, "work-vault");
 		await fs.mkdir(root, { recursive: true });
@@ -218,7 +218,7 @@ describe("VaultProtocolHandler", () => {
 		expect(spawnSpy.mock.calls[0][1]).toEqual(["vault=Work", "vault", "info"]);
 	});
 	it("locates create targets and existing files from the cached vault root", async () => {
-		using tmp = TempDir.createSync("@vault-protocol-");
+		using tmp = TempDir.createSync("vault-protocol-");
 		const tempDir = tmp.path();
 		const root = path.join(tempDir, "vault");
 		await fs.mkdir(root, { recursive: true });
@@ -242,7 +242,7 @@ describe("VaultProtocolHandler", () => {
 	});
 
 	it("lists folder entries as Markdown links with or without a trailing slash", async () => {
-		using tmp = TempDir.createSync("@vault-protocol-");
+		using tmp = TempDir.createSync("vault-protocol-");
 		const root = tmp.join("vault");
 		await Bun.write(path.join(root, "Folder", "note.md"), "note");
 		await fs.mkdir(path.join(root, "Folder", "Sub"), { recursive: true });
@@ -371,7 +371,7 @@ describe("VaultProtocolHandler", () => {
 	});
 
 	it("marks plain vault file resources editable through the router", async () => {
-		using tmp = TempDir.createSync("@vault-protocol-");
+		using tmp = TempDir.createSync("vault-protocol-");
 		const tempDir = tmp.path();
 		const root = path.join(tempDir, "vault");
 		await fs.mkdir(root, { recursive: true });
@@ -418,7 +418,7 @@ describe("VaultProtocolHandler", () => {
 		// On Windows hosts whose TEMP/profile is an 8.3 short-name alias, a vault
 		// root can have two absolute-path spellings; the read and the edit/write
 		// target must agree on one.
-		using tmp = TempDir.createSync("@vault-protocol-");
+		using tmp = TempDir.createSync("vault-protocol-");
 		const tempDir = tmp.path();
 		const root = path.join(tempDir, "vault");
 		const note = path.join(root, "Folder", "note.md");

@@ -50,7 +50,7 @@ describe("write tool shebang chmod", () => {
 			vi.spyOn(lspConfig, "loadConfig").mockReturnValue({ servers: {}, idleTimeoutMs: undefined });
 			vi.spyOn(lspConfig, "getServersForFile").mockReturnValue([]);
 		}
-		await using dir = await TempDir.create("@omp-write-shebang-");
+		await using dir = await TempDir.create("omp-write-shebang-");
 		const file = dir.join("run.sh");
 		const result = await write(file, dir.path(), script, lsp);
 		if (process.platform === "win32") {
@@ -64,7 +64,7 @@ describe("write tool shebang chmod", () => {
 	});
 
 	it("does not chmod a plain file", async () => {
-		await using dir = await TempDir.create("@omp-write-shebang-");
+		await using dir = await TempDir.create("omp-write-shebang-");
 		const file = dir.join("data.txt");
 		expect((await write(file, dir.path(), "plain text\n")).madeExecutable).toBeUndefined();
 		expect((await fs.stat(file)).mode & 0o111).toBe(0);
@@ -75,7 +75,7 @@ describe("write tool shebang chmod", () => {
 		["Rust inner attribute", "lib.rs", "#![allow(dead_code)]\nfn main() {}\n", 0o644],
 		["already executable script", "run.sh", script, 0o755],
 	] as const)("keeps the existing mode for a %s without a chmod notice", async (_name, basename, content, mode) => {
-		await using dir = await TempDir.create("@omp-write-shebang-");
+		await using dir = await TempDir.create("omp-write-shebang-");
 		const file = dir.join(basename);
 		await Bun.write(file, "old\n");
 		await fs.chmod(file, mode);

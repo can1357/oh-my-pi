@@ -58,7 +58,7 @@ describe("disabled credential tombstones", () => {
 	}
 
 	beforeEach(async () => {
-		temp = await TempDir.create("@auth-disabled-creds-");
+		temp = await TempDir.create("auth-disabled-creds-");
 		store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
 		storage = new AuthStorage(store);
 		await storage.credentials.reload();

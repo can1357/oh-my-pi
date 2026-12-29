@@ -92,9 +92,25 @@ fn whole_file_lock(
 }
 
 impl PlatformFileLock {
+	/// Unlocks, then closes. A child that another thread forks while the lock
+	/// is held shares its open file description until the child execs, so
+	/// closing this descriptor alone would leave the lock held until then;
+	/// the unlock frees it at once. A failed unlock leaves it to the close.
 	#[allow(clippy::unnecessary_wraps, reason = "uniform cross-platform interface")]
 	pub fn release(&mut self) -> io::Result<()> {
-		drop(self.file.take());
+		if let Some(file) = self.file.take() {
+			let _ = unlock(&file);
+		}
 		Ok(())
 	}
+}
+
+#[cfg(target_os = "linux")]
+fn unlock(file: &File) -> io::Result<()> {
+	whole_file_lock(file, libc::F_OFD_SETLK, libc::F_UNLCK as libc::c_short).map(drop)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn unlock(file: &File) -> io::Result<()> {
+	file.unlock()
 }

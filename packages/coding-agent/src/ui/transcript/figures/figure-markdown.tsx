@@ -56,6 +56,16 @@ function attributeValue(value: string): string {
 	return value.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
+/**
+ * A streaming reply without the embed tag still being written on its last line: Tern shows the
+ * embed once the tag closes, not its source letter by letter.
+ */
+export function holdPartialEmbed(text: string): string {
+	const start = text.lastIndexOf("\n") + 1;
+	const line = text.slice(start);
+	return EMBED_LINE.test(line) && !parseEmbed(line.trim()) ? text.slice(0, start) : text;
+}
+
 function closedFence(raw: string): boolean {
 	const opener = /^ {0,3}(`{3,}|~{3,})/.exec(raw)?.[1];
 	const closer = /\n {0,3}(`{3,}|~{3,})[ \t]*\n?$/.exec(raw)?.[1];

@@ -11,9 +11,9 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspScrollBy } from "@oh-my-pi/pi-wire";
 import {
 	formatRawSseIsoTime,
-	type RawSseDebugBuffer,
 	type RawSseDebugRecord,
 	type RawSseDebugSnapshot,
+	type RawSseSource,
 	rawSseRecordLines,
 } from "../../../debug/raw-sse-buffer";
 import { formatKeyHint } from "../../keys/hints";
@@ -56,7 +56,7 @@ export interface RawSseStatus {
 }
 
 export interface RawSseViewerOptions {
-	readonly buffer: RawSseDebugBuffer;
+	readonly buffer: RawSseSource;
 	/** Screen rows the terminal frame fills. */
 	readonly terminalRows: number | Accessor<number>;
 	copyToClipboard(text: string): void;

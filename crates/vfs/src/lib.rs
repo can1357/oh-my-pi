@@ -39,6 +39,7 @@ mod error;
 mod file;
 mod fs;
 mod metadata;
+pub mod msys;
 mod native;
 mod options;
 mod path;
@@ -47,6 +48,7 @@ mod provider;
 mod runtime;
 mod types;
 
+pub mod testing;
 #[cfg(test)]
 mod tests;
 

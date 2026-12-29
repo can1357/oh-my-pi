@@ -11,8 +11,8 @@ describe("ssh-config discovery", () => {
 	let cwd: TempDir;
 
 	beforeEach(() => {
-		home = TempDir.createSync("@omp-ssh-config-home-");
-		cwd = TempDir.createSync("@omp-ssh-config-cwd-");
+		home = TempDir.createSync("omp-ssh-config-home-");
+		cwd = TempDir.createSync("omp-ssh-config-cwd-");
 		vi.spyOn(os, "homedir").mockReturnValue(home.path());
 	});
 

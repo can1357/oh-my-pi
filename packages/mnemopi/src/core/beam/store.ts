@@ -305,6 +305,23 @@ function addTemporalAnnotations(beam: BeamMemoryState, memoryId: string, timesta
 	}
 }
 
+/** Budget of the link cleanup slice each write runs; see {@link compactGraphLinks}. */
+const WRITE_LINK_COMPACTION_MS = 20;
+
+/**
+ * Runs a slice of the one-time cleanup that caps links written before ingest limited them (#22061). Bounded by
+ * `budgetMs` so a write never stalls on it; a store whose cleanup finished pays one key lookup.
+ */
+export function compactGraphLinks(beam: BeamMemoryState, budgetMs: number): void {
+	if (!(beam.episodicGraph instanceof EpisodicGraph)) return;
+	try {
+		beam.episodicGraph.compactLinks(budgetMs);
+	} catch (error) {
+		// Maintenance only: a busy store resumes from its cursor on a later write.
+		logger.debug("Mnemopi: link compaction slice failed", { error: String(error) });
+	}
+}
+
 function proactiveLinkingAllowed(beam: BeamMemoryState): boolean {
 	const override = process.env.MNEMOPI_PROACTIVE_LINKING;
 	return override === undefined ? beam.config.proactiveLinking === true : override === "1";
@@ -469,14 +486,6 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 	const active = currentEmbeddingModel().trim();
 	if (active === "") return;
 
-	// Re-embed in bounded batches so a corpus-wide rebuild never issues one giant
-	// embedding request; each batch is its own tracked background task.
-	const rebuild = (items: readonly EmbedItem[]): void => {
-		for (let offset = 0; offset < items.length; offset += EMBED_REBUILD_BATCH) {
-			scheduleEmbedding(beam, items.slice(offset, offset + EMBED_REBUILD_BATCH));
-		}
-	};
-
 	// Stop at the first row whose stamped model differs from the active one
 	// (NULL/unstamped counts as a mismatch via `IS NOT`).
 	const mismatch = beam.db.query("SELECT 1 FROM memory_embeddings WHERE model IS NOT ? LIMIT 1").get(active);
@@ -604,7 +613,7 @@ export function reconcileEmbeddingModel(beam: BeamMemoryState): void {
 			: unembedded.filter(row => refusals.get(row.memoryId) !== embeddedTextDigest(row.content));
 	if (missing.length === 0) return;
 	logger.info("mnemopi: resuming interrupted embedding rebuild", { to: active, count: missing.length });
-	rebuild(missing);
+	scheduleEmbedding(beam, missing, { commitBatchSize: EMBED_REBUILD_BATCH });
 }
 
 /**
@@ -732,6 +741,7 @@ export function remember(beam: BeamMemoryState, content: string, options: StoreR
 		Boolean(options.extractEntities ?? options.extract_entities),
 	);
 	trimWorkingMemory(beam);
+	compactGraphLinks(beam, WRITE_LINK_COMPACTION_MS);
 	emitEvent(beam, "MEMORY_ADDED", {
 		memoryId,
 		content,
@@ -818,6 +828,7 @@ export function rememberBatch(
 			scheduleFactExtraction(beam, id, item.content);
 		}
 	});
+	compactGraphLinks(beam, WRITE_LINK_COMPACTION_MS);
 	return ids;
 }
 

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
@@ -22,6 +23,7 @@ import {
 	resetRegisteredArtifactDirsForTests,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/registry-helpers";
 import * as planHandoff from "@oh-my-pi/pi-coding-agent/plan-mode/plan-handoff";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import * as sdkModule from "@oh-my-pi/pi-coding-agent/sdk";
@@ -69,6 +71,8 @@ interface SessionOptions {
 	outputSchema?: unknown;
 	outputSchemaMode?: "strict";
 	sessionAgents?: readonly AgentDefinition[];
+	/** The parent's effective thinking level, which caps its subagents. */
+	thinkingLevel?: ThinkingLevel;
 }
 
 function session(options: SessionOptions = {}): ToolSession {
@@ -89,6 +93,7 @@ function session(options: SessionOptions = {}): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
 		getSessionAgents: () => options.sessionAgents ?? [],
+		getThinkingLevel: () => options.thinkingLevel,
 		getPlanModeState: () => (options.planMode ? { enabled: true } : undefined),
 	} as unknown as ToolSession;
 }
@@ -202,6 +207,7 @@ describe("structured subagent policy", () => {
 	const config = (settings: Config): PolicyCase => ({ session: { config: settings } });
 	const tier = (overrides: Config) => config({ "task.agentServiceTierOverrides": overrides });
 	const threshold = (overrides: Config) => config({ "task.agentCompactionThresholdOverrides": overrides });
+	const retention = (overrides: Config) => config({ "task.agentCacheRetentionOverrides": overrides });
 	const ROLES = { request: GPT, override: GPT, definition: GPT };
 	/** The agent selects `model` (default `@definition`); every role alias resolves to GPT. */
 	const roles = (call: Request, settings: Config = {}, model = "@definition"): PolicyCase => ({
@@ -236,6 +242,8 @@ describe("structured subagent policy", () => {
 		["an exact threshold", threshold({ worker: "80%", task: 90000 }), { compactionThresholdOverride: PERCENT_80 }],
 		["no threshold for another case", threshold({ Worker: "80%" }), { compactionThresholdOverride: undefined }],
 		["no threshold from the task key", threshold({ task: 90000 }), { compactionThresholdOverride: undefined }],
+		["an exact cache retention", retention({ worker: "short", task: "none" }), { cacheRetentionOverride: "short" }],
+		["no cache retention for another case", retention({ Worker: "short" }), { cacheRetentionOverride: undefined }],
 		["role: request alias first", roles({ model: "@request" }, override("@override")), { modelRole: "request" }],
 		["role: override alias next", roles({}, override("@override")), { modelRole: "override" }],
 		["no role: concrete override", roles({}, override(GPT)), { modelRole: undefined }],
@@ -383,14 +391,41 @@ describe("structured subagent policy", () => {
 });
 
 describe("structured subagent dispatch", () => {
-	it("forwards parent-authorized model agents and drops the effort hint of a level-tagged one", async () => {
+	it("forwards parent-authorized model agents and exempts a level-tagged one from effort hints and the parent's effort", async () => {
 		mockDiscovery();
 		const inheritedAgent: AgentDefinition = { ...AGENT, name: "m1", model: ["b/y:high"], thinkingLevel: Effort.High };
+		const levelless: AgentDefinition = { ...AGENT, name: "m2", model: ["b/y"], thinkingLevel: "auto" };
+		const parent = session({ sessionAgents: [inheritedAgent, levelless], thinkingLevel: ThinkingLevel.Low });
 		const dispatched = captureDispatch();
-		await settle({ session: session({ sessionAgents: [inheritedAgent] }), agent: "m1", effort: "hi" });
+		await settle({ session: parent, agent: "m1", effort: "hi" });
+		await settle({ session: parent, agent: "m2" });
 
-		expect(dispatched[0]).toMatchObject({ inheritedSessionAgents: [inheritedAgent], thinkingLevel: Effort.High });
+		expect(dispatched[0]).toMatchObject({
+			inheritedSessionAgents: [inheritedAgent, levelless],
+			thinkingLevel: Effort.High,
+		});
 		expect(dispatched[0]?.effort).toBeUndefined();
+		expect(dispatched[0]?.parentThinkingLevel).toBeUndefined();
+		// A tag without a level picks only the model: the parent's effort still caps it.
+		expect(dispatched[1]?.parentThinkingLevel).toBe(ThinkingLevel.Low);
+	});
+
+	it("pins a tagged agent to its model until an operator override or a spawn hook replaces it", async () => {
+		mockDiscovery();
+		const tagged: AgentDefinition = { ...AGENT, name: "m1", model: ["b/y"] };
+		const dispatched = captureDispatch();
+		const spawnTagged = (config: Config = {}, reroute?: string) => {
+			const parent = session({ sessionAgents: [tagged], config });
+			if (reroute) parent.emitBeforeSubagentSpawn = async () => ({ model: reroute });
+			return settle({ session: parent, agent: "m1" });
+		};
+
+		await spawnTagged();
+		await spawnTagged({ "task.agentModelOverrides": { m1: GPT } });
+		await spawnTagged({}, GPT);
+		await settle();
+
+		expect(dispatched.map(options => options.pinnedModel)).toEqual([true, false, false, false]);
 	});
 
 	it("holds the parent on an inline child until it settles, but not on a detached one", async () => {
@@ -597,7 +632,8 @@ describe("structured subagent dispatch", () => {
 		// The spy's call log holds each run's whole options; keep only `kept`.
 		vi.restoreAllMocks();
 
-		expect(await liveAfterGc(spawners)).toBe(0);
+		// A leak pins every spawner; the conservative stack scan may pin the last one dropped (see liveAfterGc).
+		expect(await liveAfterGc(spawners)).toBeLessThanOrEqual(1);
 		expect(kept).toHaveLength(3);
 		for (const options of kept) {
 			expect(options.extensionRoots?.()).toBe(roots);
@@ -656,6 +692,47 @@ describe("structured subagent artifacts and results", () => {
 		if (!patch.exitCode) expect(settled.result.structuredOutput?.data).toEqual({ ok: true });
 	});
 
+	it("keeps a parked agent's transcript in a temporary lease until its lifecycle releases it", async () => {
+		// `--no-session` runs lease a temp dir that also holds the child's transcript. The async job's
+		// cleanup used to delete it once the result was delivered, so a message to the parked agent
+		// failed to revive it (ENOENT on `<id>.jsonl`).
+		AgentRegistry.resetGlobalForTests();
+		AgentLifecycleManager.resetGlobalForTests();
+		try {
+			mockDiscovery();
+			let transcript = "";
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				// What the executor does for a kept-alive child: transcript in the lease, then lifecycle adoption.
+				transcript = path.join(options.artifactsDir!, `${options.id}.jsonl`);
+				await Bun.write(transcript, "{}\n");
+				const ref = AgentRegistry.global().register({
+					id: options.id,
+					displayName: "worker",
+					kind: "sub",
+					session: null,
+					sessionFile: transcript,
+					status: "parked",
+				});
+				AgentLifecycleManager.global().adopt(options.id, { idleTtlMs: 0, onRelease: options.onRelease }, ref);
+				return { ...result(), id: options.id };
+			});
+			const retained: Array<() => Promise<void>> = [];
+
+			const settled = await settle({ detached: true, onArtifactsRetained: cleanup => retained.push(cleanup) });
+			expect(retained).toHaveLength(1);
+			await retained[0]!();
+
+			expect(await Bun.file(transcript).exists()).toBe(true);
+			expect(artifactsDirsFromRegistry()).toContain(settled.artifactsDir);
+			expect(await AgentLifecycleManager.global().release(settled.result.id)).toBe(true);
+			await expect(fs.stat(settled.artifactsDir)).rejects.toThrow();
+			expect(artifactsDirsFromRegistry()).toEqual([]);
+		} finally {
+			await AgentLifecycleManager.global().dispose();
+			AgentRegistry.resetGlobalForTests();
+		}
+	});
+
 	it("reports a run that failed before yielding as unavailable, not schema-invalid", async () => {
 		// Production 2026-09-21: a stream that died mid-prose was delivered as "schema invalid" with its
 		// half-streamed text as payload. Nothing was validated: status is "unavailable", the error is the
@@ -705,7 +782,7 @@ describe("structured subagent artifacts and results", () => {
 	});
 
 	it("persists nested patch text in the recovery hint, or names why it could not", async () => {
-		using dir = TempDir.createSync("@omp-structured-subagent-");
+		using dir = TempDir.createSync("omp-structured-subagent-");
 		const nestedPatches = [{ relativePath: "sub/nested", patch: "diff --git a/file b/file\n" }];
 		const completed = {
 			...result(),
@@ -912,13 +989,13 @@ describe("session upstream routing inheritance", () => {
 		const ROUTED = "openrouter/z-ai/glm-4.7@cerebras";
 		const routedModel = parseModelPattern(ROUTED, [getBundledModel("openrouter", "z-ai/glm-4.7")!]).model;
 
-		using dir = TempDir.createSync("@omp-subagent-upstream-");
+		using dir = TempDir.createSync("omp-subagent-upstream-");
 		const authStorage = await AuthStorage.create(dir.join("auth.db"));
 		authStorage.keys.setRuntime("openrouter", "test-key");
 		const { session: parentSession } = await sdkModule.createAgentSession({
 			cwd: dir.path(),
 			authStorage,
-			settings: Settings.isolated({ "task.isolation.enabled": false, "async.enabled": false }),
+			settings: Settings.isolated({ "task.isolation.enabled": false }),
 			sessionManager: SessionManager.inMemory(dir.path()),
 			model: routedModel,
 			enableMCP: false,
@@ -934,6 +1011,12 @@ describe("session upstream routing inheritance", () => {
 				tasks: [{ name: "Worker", solutionSpace: "single", steps: ["do work"] }],
 			});
 			expect(taskResult.isError).toBeFalsy();
+			const manager = parentSession.asyncJobManager;
+			const job = manager?.getJob("Worker");
+			if (!manager || !job) throw new Error("Worker was not scheduled");
+			manager.acknowledgeDeliveries([job.id]);
+			await job.promise;
+			expect(job.status, job.errorText).toBe("completed");
 			expect(dispatched).toHaveLength(1);
 			expect(dispatched[0]).toMatchObject({ modelOverride: [ROUTED], parentActiveModelPattern: ROUTED });
 		} finally {

@@ -69,6 +69,10 @@ button { margin: 80px; width: 180px; height: 60px; }
 			);
 			expect(first).toMatchObject({ changed: true, revision: 1 });
 			expect(staticCapture).toEqual({ changed: false, revision: 1, pixelChangeRatio: 0 });
+			const unchangedJpeg = browserValue<ChangeResult>(
+				await tab.call("screenshot", { format: "jpeg", threshold: 0, silent: true }),
+			);
+			expect(unchangedJpeg).toEqual(staticCapture);
 			const baselinePath = browserValue<string>(await tab.call("screenshot", { format: "png", silent: true }));
 
 			await tab.call("evaluate", "document.querySelector('#change').style.background = '#e62929'");
@@ -102,9 +106,17 @@ button { margin: 80px; width: 180px; height: 60px; }
 			expect(suppressed.pixelChangeRatio).toBeGreaterThan(0);
 			expect(suppressed.pixelChangeRatio).toBeLessThan(0.1);
 
-			const jpegPath = browserValue<string>(
-				await tab.call("screenshot", { format: "jpeg", quality: 75, silent: true }),
+			// Scrolling can invalidate the selector without detaching the element being captured.
+			await tab.call(
+				"evaluate",
+				`const target = document.querySelector("#change");
+target.style.top = "3000px";
+addEventListener("scroll", () => { target.className = "seen"; }, { once: true });`,
 			);
+			const jpegPath = browserValue<string>(
+				await tab.call("screenshot", { selector: "#change:not(.seen)", format: "jpeg", quality: 75, silent: true }),
+			);
+			expect(browserValue(await tab.call("evaluate", `document.querySelector("#change").className`))).toBe("seen");
 			expect(jpegPath.endsWith(".jpg")).toBe(true);
 			const jpeg = await fs.readFile(jpegPath);
 			expect([...jpeg.subarray(0, 2)]).toEqual([0xff, 0xd8]);
@@ -116,6 +128,33 @@ button { margin: 80px; width: 180px; height: 60px; }
 			await tab.close();
 		}
 	}, 30_000);
+
+	for (const options of [
+		{ format: "jpeg", ifChanged: true },
+		{ format: "webp", threshold: 0 },
+	] as const) {
+		test(`keeps the same element for ${options.format} change detection when scrolling changes the selector`, async () => {
+			const tab = browserHarness().tab(`scroll-${crypto.randomUUID()}`);
+			await tab.open(
+				htmlUrl(`<!doctype html><div id="change" style="margin-top:3000px;width:80px;height:60px;background:red"></div>
+<script>addEventListener("scroll", () => document.querySelector("#change").className = "seen", { once: true })</script>`),
+			);
+			try {
+				const result = browserValue<{ changed: boolean; path: string }>(
+					await tab.call("screenshot", { ...options, selector: "#change:not(.seen)", silent: true }),
+				);
+				expect(result.changed).toBe(true);
+				expect(browserValue(await tab.call("evaluate", `document.querySelector("#change").className`))).toBe(
+					"seen",
+				);
+				const bytes = await fs.readFile(result.path);
+				if (options.format === "jpeg") expect([...bytes.subarray(0, 2)]).toEqual([0xff, 0xd8]);
+				else expect(bytes.toString("ascii", 8, 12)).toBe("WEBP");
+			} finally {
+				await tab.close();
+			}
+		}, 30_000);
+	}
 
 	/** A page whose 40px button at (`left`, `top`) titles the document "hit"; a click anywhere else titles it "miss x,y". */
 	function targetPage(left: number, top: number): string {
@@ -202,7 +241,7 @@ body { margin: 0; }
 	test("a 1920x1080 screenshot passes through an Eval cell at full size, with no second resize", async () => {
 		await withoutBackendOverrides(async () => {
 			const session = browserSession(
-				{ "async.enabled": false },
+				{},
 				{
 					getSessionSpawns: () => null,
 					getEvalSessionId: () => "browser-screenshot-eval",

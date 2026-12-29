@@ -7,7 +7,9 @@
 import { afterEach, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
-import { loadMnemopi, loadMnemopiCore, MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { Database } from "bun:sqlite";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
+import { MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -83,11 +85,11 @@ function openState(dir: TempDir, overrides: Record<string, unknown>, automaticRe
 }
 
 it("recalls by keyword instead of waiting on an embedder busy with a resumed rebuild", async () => {
-	const dir = TempDir.createSync("@mnemopi-first-turn-deadline-");
+	const dir = TempDir.createSync("mnemopi-first-turn-deadline-");
 	cleanups.push(() => dir.remove());
 	// A bank whose memories have no vectors: opening it with embeddings on resumes the rebuild.
 	const writer = openState(dir, { "mnemopi.noEmbeddings": true });
-	writer.memory.remember(MEMORY);
+	await writer.memory.remember(MEMORY);
 	await writer.dispose({ consolidate: false });
 
 	const embedder = heldEmbedder();
@@ -108,6 +110,7 @@ it("recalls by keyword instead of waiting on an embedder busy with a resumed reb
 
 	embedder.release();
 	await state.memory.flushExtractions();
-	const vectors = state.memory.beam.db.query("SELECT COUNT(*) AS n FROM memory_embeddings").get() as { n: number };
+	using db = new Database(state.memory.dbPath!);
+	const vectors = db.query("SELECT COUNT(*) AS n FROM memory_embeddings").get() as { n: number };
 	expect(vectors.n).toBe(1);
 });

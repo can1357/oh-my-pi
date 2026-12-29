@@ -8,7 +8,7 @@ type Files = Record<string, string>;
 
 /** Writes both trees, verifies, and returns the result plus the actual tree's contents afterwards. */
 async function verify(expected: Files, actual: Files) {
-	await using tempDir = await TempDir.create("@reach-benchmark-verify-");
+	await using tempDir = await TempDir.create("reach-benchmark-verify-");
 	const write = async (dir: string, files: Files) => {
 		await fs.mkdir(dir, { recursive: true });
 		for (const name in files) await Bun.write(path.join(dir, name), files[name]);

@@ -158,7 +158,7 @@ describe("AgentSession.switchSession", () => {
 					hasHandlers: () => false,
 					emit: async (event: { type: string }) => {
 						if (event.type !== "session_switch") return;
-						await session.refreshBaseSystemPrompt();
+						await session.proposeHeadRefresh();
 						expect(instructionTexts()).toEqual(["target rules"]);
 						throw new Error("target hook failed");
 					},

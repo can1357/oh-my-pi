@@ -2115,12 +2115,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 					out.push(esc);
 				},
 				b'd' | b't' | b'T' | b'@' | b'A' | b'D' => {
-					let fmt: Vec<u8> = match esc {
-						b'd' => b"%a %b %d".to_vec(),
-						b't' => b"%H:%M:%S".to_vec(),
-						b'T' => b"%I:%M:%S".to_vec(),
-						b'@' => b"%I:%M %p".to_vec(),
-						b'A' => b"%H:%M".to_vec(),
+					let fmt: &[u8] = match esc {
+						b'd' => b"%a %b %d",
+						b't' => b"%H:%M:%S",
+						b'T' => b"%I:%M:%S",
+						b'@' => b"%I:%M %p",
+						b'A' => b"%H:%M",
 						_ => {
 							// `\D{format}`; an empty one is the locale's time.
 							let start = i + 1;
@@ -2128,12 +2128,12 @@ impl<'e, 'c> Expander<'e, 'c> {
 								.iter()
 								.position(|&c| c == b'}')
 								.map_or(text.len(), |p| start + p);
-							let f = text[start..end].to_vec();
+							let f = &text[start..end];
 							i = (end + 1).min(text.len());
-							if f.is_empty() { b"%X".to_vec() } else { f }
+							if f.is_empty() { b"%X" } else { f }
 						},
 					};
-					let shown = self.prompt_time(&fmt)?;
+					let shown = self.prompt_time(fmt)?;
 					lit(&mut out, &shown);
 				},
 				b'#' => {
@@ -2142,10 +2142,10 @@ impl<'e, 'c> Expander<'e, 'c> {
 						self.vp,
 						crate::bash::store::Key::Misc(crate::bash::store::MiscKey::BashCommandNumber),
 					)? {
-						Some(crate::bash::store::Record::Misc(v)) => v.clone(),
-						_ => BString::from("1"),
+						Some(crate::bash::store::Record::Misc(v)) => v.as_slice(),
+						_ => b"1",
 					};
-					lit(&mut out, &n);
+					lit(&mut out, n);
 				},
 				b'l' => {
 					// The base name of standard input's terminal, `tty`
@@ -2159,11 +2159,11 @@ impl<'e, 'c> Expander<'e, 'c> {
 							None
 						}
 					});
-					let shown = match &name {
-						Some(n) => BString::from(n.rsplit(|&c| c == b'/').next().unwrap_or_default()),
-						None => BString::from("tty"),
+					let shown: &[u8] = match &name {
+						Some(n) => n.rsplit(|&c| c == b'/').next().unwrap_or_default(),
+						None => b"tty",
 					};
-					lit(&mut out, &shown);
+					lit(&mut out, shown);
 				},
 				_ => {
 					out.push(b'\\');
@@ -2187,8 +2187,10 @@ impl<'e, 'c> Expander<'e, 'c> {
 					.contains(crate::bash::event::EventKind::UnitCompiled),
 			)
 			.map_err(|err| Stop::Fail(Diag::Syntax { msg: err.msg }))?;
-		let word = unit.words.last().cloned().unwrap_or_default();
-		self.scalar(&unit, &word)
+		match unit.words.last() {
+			Some(word) => self.scalar(&unit, word),
+			None => self.scalar(&unit, &Word::default()),
+		}
 	}
 
 	/// The current local time in strftime `fmt` (`TZ` as exported), for

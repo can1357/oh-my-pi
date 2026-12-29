@@ -1,4 +1,5 @@
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { OMP_RICHTEXT_MIME } from "../atoms/clipboard";
 
 const OSC5522_PREFIX = "\x1b]5522;";
 const OSC_TERMINATOR_ST = "\x1b\\";
@@ -11,7 +12,7 @@ const HTML_MIME_TYPE = "text/html";
 /** Kitty's "give me the list of available MIME types" sentinel — see `TARGETS_MIME` in `kitty/clipboard.py`. */
 const MIME_LISTING_TARGET = ".";
 
-type PasteReadKind = "image" | "text" | "html";
+type PasteReadKind = "image" | "text" | "html" | "richText";
 
 export interface Osc5522Packet {
 	metadata: Map<string, string>;
@@ -49,6 +50,9 @@ export interface EnhancedPasteHandlers {
 	acceptsHtml(): boolean;
 	/** A rich paste: the clipboard's HTML, styled text with its images (see `html-paste.ts`). */
 	pasteHtml(html: string): void | Promise<void>;
+	/** Structured clipboard fallback when HTML is not available. */
+	pasteRichText?(json: string): void | Promise<void>;
+	acceptsRichText?(): boolean;
 	showStatus(message: string): void;
 	/**
 	 * Paste from the system clipboard when the terminal's regular clipboard listing offers no
@@ -90,11 +94,17 @@ export function parseOsc5522Packet(data: string): Osc5522Packet | undefined {
 	return { metadata: parseMetadata(metadataRaw), payload };
 }
 
-/** The type to read: an image by preference, then HTML where `html` is taken, then plain text. */
+/** Preserve a structured document before considering any standalone bitmap it also offers. */
 function choosePasteMime(
 	mimes: readonly string[],
 	html: boolean,
+	richText: boolean,
 ): { kind: PasteReadKind; mimeType: string } | undefined {
+	if (richText && mimes.includes(OMP_RICHTEXT_MIME)) {
+		return html && mimes.includes(HTML_MIME_TYPE)
+			? { kind: "html", mimeType: HTML_MIME_TYPE }
+			: { kind: "richText", mimeType: OMP_RICHTEXT_MIME };
+	}
 	for (const mimeType of IMAGE_MIME_PRIORITY) {
 		if (mimes.includes(mimeType)) return { kind: "image", mimeType };
 	}
@@ -225,11 +235,19 @@ export class EnhancedPasteController {
 			await this.#handlers.pasteHtml(bytes.toString("utf8"));
 			return;
 		}
+		if (state.kind === "richText") {
+			await this.#handlers.pasteRichText?.(bytes.toString("utf8"));
+			return;
+		}
 		state.image?.resolve({ type: "image", data: bytes.toString("base64"), mimeType: state.mimeType });
 	}
 
 	#finishListing(state: PasteListingState): void {
-		const selected = choosePasteMime(state.mimes, this.#handlers.acceptsHtml());
+		const selected = choosePasteMime(
+			state.mimes,
+			this.#handlers.acceptsHtml(),
+			this.#handlers.acceptsRichText?.() ?? false,
+		);
 		if (!selected) {
 			this.#state = undefined;
 			// Native readers use the regular clipboard, not the terminal's primary selection.

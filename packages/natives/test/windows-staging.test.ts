@@ -10,6 +10,7 @@ import * as path from "node:path";
 import {
 	cleanupStaleNativeVersions,
 	initLoaderContext,
+	nativeCacheHolders,
 	prepareNativeVersionDir,
 	resolveLoaderCandidates,
 	shouldStageNodeModulesAddon,
@@ -98,11 +99,68 @@ describe("windows native addon staging", () => {
 		await fs.utimes(path.join(nativesDir, freshVersion), new Date(0), new Date(0));
 		prepareNativeVersionDir(path.join(nativesDir, freshVersion));
 
-		const removed = cleanupStaleNativeVersions({ nativesDir, currentVersion: packageJson.version });
+		const removed = cleanupStaleNativeVersions({
+			nativesDir,
+			currentVersion: packageJson.version,
+			inUse: () => false,
+		});
 
 		expect(removed.map(filePath => path.basename(filePath))).toEqual([staleVersion]);
 		expect((await fs.readdir(nativesDir)).sort()).toEqual(
 			["README.txt", freshVersion, packageJson.version, futureVersion, "not-a-version"].sort(),
 		);
+	});
+
+	it("keeps an in-use older release and skips probing it again within the grace period", async () => {
+		const nativesDir = tempDir("omp-natives-cache-");
+		const versionDir = path.join(nativesDir, "19.4.1");
+		await fs.mkdir(versionDir);
+		await fs.utimes(versionDir, 0, 0);
+		const input = { nativesDir, currentVersion: "19.4.2" };
+
+		expect(cleanupStaleNativeVersions({ ...input, inUse: () => true })).toEqual([]);
+		const probed: string[] = [];
+		const idle = (dir: string) => {
+			probed.push(dir);
+			return false;
+		};
+		expect(cleanupStaleNativeVersions({ ...input, inUse: idle })).toEqual([]);
+		expect(probed).toEqual([]);
+
+		await fs.utimes(versionDir, 0, 0);
+		expect(cleanupStaleNativeVersions({ ...input, inUse: idle })).toEqual([versionDir]);
+		expect(probed).toEqual([versionDir]);
+	});
+
+	it.skipIf(process.platform === "win32")("reports the process mapping a cache file until it exits", async () => {
+		const versionDir = path.join(tempDir("omp-natives-cache-"), "19.4.1");
+		const addon = path.join(versionDir, "embedded-a", `pi_natives.${process.platform}-${process.arch}.node`);
+		await Bun.write(addon, "native addon");
+		const holder = Bun.spawn(
+			[
+				process.execPath,
+				"--eval",
+				`import { openSync } from "node:fs";
+				const file = process.argv[1];
+				const mapping = Bun.mmap(file, { shared: false });
+				// Darwin's lsof can see open descriptors even for a non-image mmap.
+				if (process.platform === "darwin") openSync(file);
+				console.log("mapped:", mapping[0]);
+				await Bun.stdin.text();
+				console.log(mapping[0]);`,
+				addon,
+			],
+			{ stdin: "pipe", stdout: "pipe" },
+		);
+		const output = holder.stdout.getReader();
+		try {
+			expect(new TextDecoder().decode((await output.read()).value)).toContain("mapped: 110");
+			expect(nativeCacheHolders(versionDir).holders).toContain(holder.pid);
+		} finally {
+			holder.kill();
+			await holder.exited;
+			output.releaseLock();
+		}
+		expect(nativeCacheHolders(versionDir).holders).not.toContain(holder.pid);
 	});
 });

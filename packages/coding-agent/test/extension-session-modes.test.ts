@@ -89,7 +89,11 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 	}
 
 	/** A real TUI over a loaded extension that records `mode_changed` and keeps a context. */
-	async function tui(extra?: ExtensionFactory, settings?: Record<string, unknown>) {
+	async function tui(
+		extra?: ExtensionFactory,
+		settings?: Record<string, unknown>,
+		beforeInit?: (session: AgentSession) => void,
+	) {
 		const events: ModeChangedEvent[] = [];
 		let ctx: ExtensionContext | undefined;
 		const { session, provider } = await createSession(pi => {
@@ -112,6 +116,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			createModeTerminal().frame,
 		);
 		cleanups.push(() => mode.stop());
+		beforeInit?.(session);
 		await mode.init();
 		const modes = ctx?.sessionModes;
 		if (!modes) throw new Error("TUI context must expose sessionModes");
@@ -190,6 +195,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(changed(await modes.set({ mode: "vibe", action: "enter" }))).toBe(true);
 		expect(changed(await modes.set({ mode: "vibe", action: "enter" }))).toBe(false);
 		expect(refusal(await modes.set({ mode: "plan", action: "enter" }))).toBe("conflict");
+		expect(refusal(await modes.set({ mode: "precise", action: "enter" }))).toBe("conflict");
 		expect(refusal(await modes.set({ mode: "goal", action: "enter", objective: "ship" }))).toBe("conflict");
 		expect(events).toHaveLength(1);
 		expect(changed(await modes.set({ mode: "vibe", action: "exit" }))).toBe(true);
@@ -197,6 +203,63 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(session.getEnabledToolNames()).toEqual(tools);
 		expect(changed(await modes.set({ mode: "vibe", action: "exit" }))).toBe(false);
 		expect(events).toHaveLength(2);
+	});
+
+	it("toggles precise mode exclusively against plan, vibe, and goal, and restores on session resume", async () => {
+		const seen: Array<[string, string]> = [];
+		const exited = Promise.withResolvers<void>();
+		const { session, modes } = await tui(pi => {
+			pi.on("mode_changed", event => {
+				seen.push([event.previous.precise.status, event.state.precise.status]);
+				if (event.previous.precise.status === "active" && event.state.precise.status === "inactive") {
+					exited.resolve();
+				}
+			});
+		});
+
+		expect(changed(await modes.set({ mode: "precise", action: "enter" }))).toBe(true);
+		expect(session.getPreciseModeState()).toEqual({ enabled: true });
+		expect(changed(await modes.set({ mode: "precise", action: "enter" }))).toBe(false);
+		expect(refusal(await modes.set({ mode: "plan", action: "enter" }))).toBe("conflict");
+		expect(refusal(await modes.set({ mode: "vibe", action: "enter" }))).toBe("conflict");
+		expect(refusal(await modes.set({ mode: "goal", action: "enter", objective: "ship" }))).toBe("conflict");
+
+		expect(changed(await modes.set({ mode: "precise", action: "exit" }))).toBe(true);
+		expect(session.getPreciseModeState()).toBeUndefined();
+		expect(changed(await modes.set({ mode: "precise", action: "exit" }))).toBe(false);
+		await exited.promise;
+		expect(seen).toEqual([
+			["inactive", "active"],
+			["active", "inactive"],
+		]);
+
+		// Session with journaled precise mode restores it at InteractiveMode.init()
+		const restored = await tui(undefined, undefined, s => {
+			s.sessionManager.appendModeChange("precise");
+		});
+		expect(restored.modes.getState().precise).toEqual({ status: "active" });
+		expect(restored.session.getPreciseModeState()).toEqual({ enabled: true });
+	});
+
+	it.each(["vibe", "precise", "goal"] as const)("unblocks /%s after a single /plan exit", async target => {
+		const { mode, modes } = await tui();
+		// Use the slash path so the test covers both the mode transition and the slash command's guard.
+		const enter = () =>
+			target === "vibe"
+				? mode.handleVibeModeCommand()
+				: target === "precise"
+					? mode.handlePreciseModeCommand()
+					: mode.handleGoalModeCommand("set Ship the release");
+
+		await mode.handlePlanModeCommand();
+		await enter();
+		expect(modes.getState()[target].status).toBe("inactive");
+
+		await mode.handlePlanModeCommand();
+		await enter();
+
+		expect(modes.getState().plan.status).toBe("inactive");
+		expect(modes.getState()[target].status).toBe("active");
 	});
 
 	it("refuses a transition during a turn without touching it, then applies once idle", async () => {
@@ -267,6 +330,30 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			["active", true],
 			["paused", false],
 		]);
+	});
+
+	it("lets a mode_changed handler act on modes restored at startup", async () => {
+		const settled = Promise.withResolvers<string>();
+		await tui(
+			pi => {
+				pi.on("mode_changed", async (event, ctx) => {
+					if (event.state.plan.status !== "active") return;
+					const result = await ctx.sessionModes!.set({ mode: "plan", action: "exit" });
+					settled.resolve(result.ok ? "ok" : result.code);
+				});
+			},
+			undefined,
+			session => session.sessionManager.appendModeChange("plan"),
+		);
+		expect(await settled.promise).toBe("ok");
+	});
+
+	it("hides the main session's controls from contexts serving an advisor", async () => {
+		const { session } = await tui();
+		const runner = session.extensionRunner!;
+		const advisor = { kind: "sub" as const, id: "advisor", name: "advisor", depth: 0 };
+		expect(runner.createContext(undefined, undefined, advisor).sessionModes).toBeUndefined();
+		expect(runner.createContext().sessionModes).toBeDefined();
 	});
 
 	it("refuses transitions from session_start until saved modes are restored", async () => {
@@ -365,6 +452,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 		expect(modes.getState()).toEqual({
 			plan: { status: "inactive" },
 			vibe: { status: "inactive" },
+			precise: { status: "inactive" },
 			goal: { status: "inactive" },
 			loop: { status: "inactive" },
 		});

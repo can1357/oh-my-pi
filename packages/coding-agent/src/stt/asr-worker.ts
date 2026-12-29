@@ -621,13 +621,18 @@ function startStreamingSession(
 			if (!session.cancelled) transport.send(message);
 		},
 	};
+	const model = Promise.resolve().then(() => loadModel(request.modelKey, sessionTransport, request.id));
+	// Windows binds every later `onnxruntime.dll` import to the first one loaded. Whisper's
+	// onnxruntime-node binding fails on Sherpa's older copy, while Sherpa runs on Whisper's,
+	// so a Whisper session loads its model before the Sherpa VAD.
+	const runtimeLoaded = spec.engine === "transformers" ? model : Promise.resolve();
 	const session: StreamingSession = {
 		id: request.id,
 		spec,
 		language: request.language,
-		model: Promise.resolve().then(() => loadModel(request.modelKey, sessionTransport, request.id)),
+		model,
 		endpointer: needsEndpointer(spec)
-			? Promise.resolve().then(() => createEndpointer(request.modelKey, sessionTransport, request.id))
+			? runtimeLoaded.then(() => createEndpointer(request.modelKey, sessionTransport, request.id))
 			: undefined,
 		audioQueue: [],
 		lastPartial: "",

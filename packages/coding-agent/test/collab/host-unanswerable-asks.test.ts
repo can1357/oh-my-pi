@@ -24,14 +24,32 @@ async function stalledHost() {
 	return { host, seen, guest, writeToken, hostWs: probe.hostSocket() };
 }
 
+/**
+ * Make the queue refuse the `nth` `ui-request` handed to it, or every one. The host
+ * sends asks pre-encoded, and anything over the replication cap never reaches the
+ * queue, so a refusal is forced here rather than provoked by size.
+ */
+function refuseUiRequests(nth?: number): void {
+	const real = CollabSocket.prototype.send;
+	let uiRequests = 0;
+	const spy = spyOn(CollabSocket.prototype, "send").mockImplementation(function (this: CollabSocket, frame, peer) {
+		const t = typeof frame === "string" ? JSON.parse(frame).t : frame.t;
+		if (t === "ui-request" && (++uiRequests === nth || nth === undefined)) return false;
+		return real.call(this, frame, peer);
+	});
+	onCleanup(() => spy.mockRestore());
+}
+
 it("settles a guest ask the queue refused instead of awaiting an answer", async () => {
-	const { host } = await stalledHost();
-	expect(host.participants.filter(p => p.role === "guest" && !p.readOnly)).toHaveLength(1);
-	// An ask larger than the whole send budget cannot be admitted behind work that
-	// is already queued, so no guest will ever see it.
-	const pending = host.requestGuestUi({ kind: "select", title: "y".repeat(17 * 1024 * 1024), options: ["Yes"] });
-	const settled = await Promise.race([pending!, Bun.sleep(2_000).then(() => "never settled" as const)]);
-	expect(settled).toEqual({ kind: "unavailable" });
+	installInMemoryRelay();
+	const { ctx, seen } = hostFixture(makeSnapshot());
+	const { host, join } = await startHost(ctx);
+	join("answerer", true);
+	await waitFor(() => seen.notices.some(notice => notice.includes("answerer joined")), "answerer never joined");
+	refuseUiRequests();
+	const pending = host.requestGuestUi({ kind: "select", title: "pick one", options: [{ label: "yes" }] });
+	if (!pending) throw new Error("host did not offer the ask");
+	expect(await pending).toEqual({ kind: "unavailable" });
 }, 30_000);
 
 it("re-poses a shed guest's asks when it rejoins instead of settling them", async () => {
@@ -73,13 +91,7 @@ it("ignores an answer from a writer the ask was never delivered to", async () =>
 
 	// The queue refuses the outsider's copy: peers are served in join order, so
 	// the second `ui-request` addressed is the outsider's.
-	const real = CollabSocket.prototype.send;
-	let uiRequests = 0;
-	const spy = spyOn(CollabSocket.prototype, "send").mockImplementation(function (this: CollabSocket, frame, peer) {
-		if (typeof frame === "object" && frame.t === "ui-request" && ++uiRequests === 2) return false;
-		return real.call(this, frame, peer);
-	});
-	onCleanup(() => spy.mockRestore());
+	refuseUiRequests(2);
 
 	const ask = host.requestGuestUi({ kind: "select", title: "pick one", options: [{ label: "a" }, { label: "b" }] });
 	if (!ask) throw new Error("host did not offer the ask");

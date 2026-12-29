@@ -21,9 +21,13 @@ export function isVideoPath(filePath: string): boolean {
 /** A contact-sheet image tagged with the original local video path. */
 export type VideoPreviewImage = SourceTaggedImage;
 
-/** Create a model-ready contact-sheet image tagged with its original video path. */
-export function createVideoPreviewImage(preview: ImageContent, sourcePath: string): VideoPreviewImage {
-	return tagImageAttachmentSource(preview, sourcePath, "video");
+/** Create a model-ready contact-sheet image tagged with its original video path and optional durable copy. */
+export function createVideoPreviewImage(
+	preview: ImageContent,
+	sourcePath: string,
+	extra?: { readonly keptPath?: string; readonly videoId?: string },
+): VideoPreviewImage {
+	return tagImageAttachmentSource(preview, sourcePath, "video", extra);
 }
 
 /**

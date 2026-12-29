@@ -14,9 +14,17 @@
  * classifier and are separately bounded by the caller's policy.
  */
 import * as AIError from "../error";
-import type { AssistantMessage, AssistantMessageEvent, Context, DiscardedAttemptReason } from "../types";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	DiscardedAttemptReason,
+	Model,
+	StreamOptions,
+} from "../types";
 import { AssistantMessageEventStream } from "./event-stream";
-import { waitForRetry } from "./retry-wait";
+import { notifyProviderRetry, waitForRetry } from "./retry-wait";
 
 export const MAX_EMPTY_COMPLETION_RETRIES = 2;
 export const EMPTY_COMPLETION_BASE_DELAY_MS = 500;
@@ -59,6 +67,7 @@ function isMeaningfulCompletionEvent(event: AssistantMessageEvent): boolean {
 
 export interface StreamRetryOptions {
 	signal?: AbortSignal;
+	onProviderRetry?: StreamOptions["onProviderRetry"];
 	providerRetryWait?: (delayMs: number, signal?: AbortSignal) => Promise<void>;
 	acceptEmptyResponse?: boolean;
 	onDiscardedAttempt?: (message: AssistantMessage, reason: DiscardedAttemptReason) => void;
@@ -85,11 +94,13 @@ export interface ReplaySafeStreamRetryPolicy {
 
 class FinalizedProviderStreamError extends Error {
 	readonly status?: number;
+	readonly errorId?: number;
 
-	constructor(message: string, status: number | undefined) {
+	constructor(message: string, status: number | undefined, errorId?: number) {
 		super(message);
 		this.name = "FinalizedProviderStreamError";
 		this.status = status;
+		this.errorId = errorId;
 	}
 }
 
@@ -98,7 +109,7 @@ class FinalizedProviderStreamError extends Error {
  * replay-safe. Buffered pre-output events from discarded attempts never reach
  * consumers.
  */
-export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
+export function withReplaySafeStreamRetry<M extends Model<Api>, O extends StreamRetryOptions>(
 	model: M,
 	context: Context,
 	options: O | undefined,
@@ -168,7 +179,11 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 				providerErrorRetries < (policy.maxProviderErrorRetries ?? 0) &&
 				!transportExhaustedMessages.has(failedMessage) &&
 				AIError.isProviderRetryableError(
-					new FinalizedProviderStreamError(failedMessage.errorMessage, failedMessage.errorStatus),
+					new FinalizedProviderStreamError(
+						failedMessage.errorMessage,
+						failedMessage.errorStatus,
+						failedMessage.errorId,
+					),
 				);
 
 			let delayMs: number | undefined;
@@ -181,6 +196,24 @@ export function withReplaySafeStreamRetry<M, O extends StreamRetryOptions>(
 			}
 
 			if (delayMs !== undefined && !signal?.aborted) {
+				notifyProviderRetry(
+					options,
+					model,
+					retryEmpty
+						? {
+								attempt: emptyRetries,
+								maxAttempts: MAX_EMPTY_COMPLETION_RETRIES + 1,
+								reason: "empty completion",
+								delayMs,
+							}
+						: {
+								attempt: providerErrorRetries,
+								maxAttempts: (policy.maxProviderErrorRetries ?? 0) + 1,
+								status: failedMessage?.errorStatus,
+								reason: failedMessage?.errorMessage,
+								delayMs,
+							},
+				);
 				try {
 					await waitForRetry(options?.providerRetryWait, delayMs, signal);
 				} catch (waitError) {

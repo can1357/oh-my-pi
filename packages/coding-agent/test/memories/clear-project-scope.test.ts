@@ -26,7 +26,7 @@ describe("memory clear project scope", () => {
 	let agentDir: string;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@test-memory-clear-scope-");
+		tempDir = TempDir.createSync("test-memory-clear-scope-");
 		agentDir = tempDir.join("agent");
 		await fs.mkdir(agentDir, { recursive: true });
 	});

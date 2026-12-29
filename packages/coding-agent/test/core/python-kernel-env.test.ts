@@ -28,6 +28,20 @@ describe("Python gateway environment filtering", () => {
 		expect(filtered.ANTHROPIC_API_KEY).toBeUndefined();
 		expect(filtered.UNSAFE_TOKEN).toBeUndefined();
 	});
+
+	it("keeps configured passthrough names and prefixes, but never denylisted keys or everything via a blank prefix", () => {
+		const filtered = filterEnv(
+			{
+				ST_AGENT: "agent/example/seat",
+				ATRIUM_PANE_ID: "7",
+				ATRIUM_WORKSPACE_ID: "ws",
+				OPENAI_API_KEY: "secret",
+				UNSAFE_TOKEN: "x",
+			},
+			{ names: [" ST_AGENT ", "OPENAI_API_KEY"], prefixes: ["ATRIUM_", "OPENAI_", "", "  "] },
+		);
+		expect(filtered).toEqual({ ST_AGENT: "agent/example/seat", ATRIUM_PANE_ID: "7", ATRIUM_WORKSPACE_ID: "ws" });
+	});
 });
 
 describe("enumeratePythonRuntimes", () => {
@@ -84,6 +98,16 @@ describe("enumeratePythonRuntimes", () => {
 			systemPy,
 			path.join(shimDir, "python"),
 		]);
+	});
+
+	it.skipIf(process.platform !== "win32")("tries WindowsApps aliases after every other interpreter on PATH", () => {
+		const storePy = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe";
+		const storePyExe = "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe";
+		const realPy = "C:\\Python313\\python.exe";
+		stubDiscovery({ python: [storePyExe, realPy], python3: [storePy] });
+
+		// The alias may be the Store's installer stub or a Store-installed Python, so it stays as a last resort.
+		expect(enumeratePythonRuntimes("C:\\work", {}).map(r => r.pythonPath)).toEqual([realPy, storePy, storePyExe]);
 	});
 
 	it("throws from resolvePythonRuntime when no interpreter can be found", () => {

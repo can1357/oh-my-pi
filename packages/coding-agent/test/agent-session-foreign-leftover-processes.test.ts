@@ -1,6 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Subprocess } from "bun";
 import { useSessionHarness } from "./helpers/agent-session-9";
@@ -17,8 +19,8 @@ function alive(pid: number): boolean {
 }
 
 /**
- * `omp render` opens a copy of a live session: same session id, another omp process. Its
- * teardown must leave the live process's bash leftovers alone.
+ * Even with interactive cleanup enabled, a second omp opening the same session id
+ * must leave a live owner's processes alone. When the owner dies, its leftovers are reclaimable.
  */
 describe.skipIf(process.platform === "win32")("AgentSession leftovers of another omp process", () => {
 	const h = useSessionHarness({});
@@ -53,8 +55,6 @@ const tool = new BashTool({
 	getSessionFile: () => null,
 	getSessionId: () => ${JSON.stringify(sessionId)},
 	settings: Settings.isolated({
-		"async.enabled": false,
-		"bash.autoBackground.enabled": false,
 		"bashInterceptor.enabled": false,
 	}),
 	getClientBridge: () => undefined,
@@ -79,11 +79,30 @@ await Bun.sleep(300_000);
 		if (process.platform === "linux") {
 			expect(fs.readFileSync(`/proc/${leftoverPid}/environ`, "utf8")).toContain(`OMP_BASH_SESSION=${sessionId}`);
 		}
-		/** Dispose an in-process session sharing the leftover's session id (reaping on by default). */
-		const disposeSession = () =>
-			h
-				.create({ sessionManager, settings: { "compaction.enabled": false, "todo.enabled": false } })
-				.session.dispose();
+		/** Resume interactively with the same session id and no registered services. */
+		const disposeSession = async () => {
+			const settings = Settings.isolated({ "compaction.enabled": false, "todo.enabled": false });
+			const listing = vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([]);
+			try {
+				await h
+					.create({
+						sessionManager,
+						settings,
+						evalToolSession: {
+							cwd: dir,
+							hasUI: false,
+							backgroundLifecycle: "interactive",
+							settings,
+							getSessionId: () => sessionId,
+							getSessionFile: () => null,
+							getSessionSpawns: () => "*",
+						},
+					})
+					.session.dispose();
+			} finally {
+				listing.mockRestore();
+			}
+		};
 		return { pid: leftoverPid, disposeSession };
 	}
 

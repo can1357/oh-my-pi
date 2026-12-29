@@ -106,7 +106,7 @@ describe("GrepTool internal URL resolution", () => {
 			hasUI: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
-			settings: Settings.isolated({ "grep.contextBefore": 0, "grep.contextAfter": 0 }),
+			settings: Settings.isolated({ "edit.mode": "hashline", "grep.contextBefore": 0, "grep.contextAfter": 0 }),
 			...overrides,
 		};
 	}
@@ -120,6 +120,20 @@ describe("GrepTool internal URL resolution", () => {
 		const result = await new GrepTool(session).execute("grep", { pattern, path: target });
 		return { text: getResultText(result), details: result.details };
 	}
+
+	it("says when an invalid regex was searched as literal text, with or without matches", async () => {
+		const pattern = "Nothing selected|++attempt";
+		const notice = "[Invalid regex (repetition operator missing expression); searched as literal text]";
+		await Bun.write(path.join(tmpDir, "notes.txt"), "Nothing selected\n");
+		const none = await grep(pattern, "notes.txt");
+		expect(none.details?.matchCount).toBe(0);
+		expect(none.text).toContain(notice);
+
+		registerVirtualDocs({ "one.md": `one ${pattern}\n`, "two.md": `two ${pattern}\n` });
+		const some = await grep(pattern, "virtual://one.md;virtual://two.md");
+		expect(some.details?.matchCount).toBe(2);
+		expect(some.text.split(notice)).toHaveLength(2);
+	});
 
 	async function glob(target: string, session = createSession()) {
 		const result = await new GlobTool(session).execute("glob", { path: target });

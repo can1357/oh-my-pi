@@ -29,7 +29,12 @@ import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
 import { createFileRecorder, formatResultPath, resultSnapshotPath } from "./file-recorder";
 import { formatGroupedFiles } from "./grouped-file-output";
 
-import { relativeSearchResultPath, resolveTargetResultPath, resolveToolSearchScope } from "./path-utils";
+import {
+	expandDelimitedPathEntries,
+	relativeSearchResultPath,
+	resolveTargetResultPath,
+	resolveToolSearchScope,
+} from "./path-utils";
 import { capParseErrors, formatCodeFrameLine, formatParseErrors } from "../utils/render-utils";
 import { formatCount } from "@oh-my-pi/pi-utils";
 import { PREVIEW_PENDING_NOTICE, queueResolveHandler } from "./resolve";
@@ -169,6 +174,8 @@ type AstEditSchemaInfer = typeof astEditSchema.infer;
 
 export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolDetails> {
 	readonly name = "ast_edit";
+	/** Always a write for later calls of its batch, whatever its approval tier (a `local://` path needs none) (#22180). */
+	readonly effect = "write";
 	/** Strictest write decision ({@link strictestApproval}) over every path; "write" when none is given. */
 	readonly approval = (args: unknown): ToolApprovalDecision => {
 		const paths = isRecord(args) ? args.paths : undefined;
@@ -289,7 +296,7 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 			const tier = resolveToolTier(this, params);
 			const urlFilesystem = new InternalUrlFilesystem({ context: resolveContext, tier });
 			const scope = await resolveToolSearchScope({
-				rawPaths: params.paths,
+				rawPaths: await expandDelimitedPathEntries(params.paths, this.session.cwd),
 				cwd: this.session.cwd,
 				internalUrlAction: "rewrite",
 				filesystem: urlFilesystem,

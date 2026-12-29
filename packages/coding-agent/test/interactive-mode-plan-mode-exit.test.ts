@@ -1,6 +1,6 @@
 /**
- * Exiting plan mode mid-stream aborts the in-flight turn (#9699), and `/plan` cycles
- * plan → plan_paused → none so mode-gated commands such as `/goal` unblock.
+ * Exiting plan mode mid-stream aborts the in-flight turn (#9699).
+ * `/plan` turns plan mode fully off without approving the draft.
  */
 import { describe, expect, it, vi } from "bun:test";
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
@@ -58,29 +58,22 @@ describe("InteractiveMode plan mode exit", () => {
 		expect(abortReason).toBe(USER_INTERRUPT_LABEL);
 	});
 
-	it("cycles plan → paused → none, and a later /plan starts fresh rather than re-entering", async () => {
-		const states: unknown[] = [];
-		for (let i = 0; i < 3; i++) {
-			await h.mode.handlePlanModeCommand();
-			states.push([
-				h.mode.planModeEnabled,
-				h.mode.planModePaused,
-				h.session.sessionManager.buildSessionContext().mode,
-			]);
-		}
-		expect(states).toEqual([
-			[true, false, "plan"],
-			[false, true, "plan_paused"],
-			[false, false, "none"],
-		]);
+	it("exits in one toggle and starts a fresh plan on the next toggle", async () => {
+		const { mode, session } = h;
+		const { sessionManager } = session;
+		await mode.handlePlanModeCommand();
+		expect(sessionManager.buildSessionContext().mode).toBe("plan");
 
-		await h.mode.handlePlanModeCommand();
-		expect(h.mode.planModeEnabled).toBe(true);
-		// A fresh /plan after a full exit reads as a first entry, not a resume.
-		expect(h.session.getPlanModeState()?.reentry).toBe(false);
+		await mode.handlePlanModeCommand();
+		expect(sessionManager.buildSessionContext().mode).toBe("none");
+		expect(session.getPlanModeState()).toBeUndefined();
+
+		await mode.handlePlanModeCommand();
+		expect(sessionManager.buildSessionContext().mode).toBe("plan");
+		expect(session.getPlanModeState()?.reentry).toBe(false);
 	});
 
-	it("allows /plan to pause an active plan mode after plan.enabled is disabled", async () => {
+	it("allows /plan to exit an active plan mode after plan.enabled is disabled", async () => {
 		await h.mode.handlePlanModeCommand();
 		cfgPlanEnabled.set(h.session.settings, false);
 		vi.spyOn(h.mode, "showHookConfirm").mockResolvedValue(true);
@@ -88,6 +81,6 @@ describe("InteractiveMode plan mode exit", () => {
 		await h.mode.handlePlanModeCommand();
 
 		expect(h.mode.planModeEnabled).toBe(false);
-		expect(h.mode.planModePaused).toBe(true);
+		expect(h.session.sessionManager.buildSessionContext().mode).toBe("none");
 	});
 });

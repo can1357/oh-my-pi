@@ -51,6 +51,11 @@ export interface ProcSpec {
 	ready?: DaemonReadySpec;
 	/** Regex; the daemon reports each matching output line to the owner while the unit runs. */
 	notify?: string;
+	/**
+	 * The process shows a desktop window the user works in (headed Chromium). On Windows the daemon then never starts
+	 * it hidden: `windowsHide` would put `SW_HIDE` in its startup info, which Windows applies to its first window.
+	 */
+	window?: boolean;
 }
 
 /** Serializable unit state: one row of the board. */

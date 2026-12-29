@@ -148,11 +148,15 @@ async fn a_closed_descriptor_stays_closed_in_an_external_command() {
 /// failing write to descriptor 2 inside such a script ends the command with
 /// the status its shell gives a failed `dup` (2 in dash) instead of the
 /// status it gives a failed `write` (1).
+///
+/// A child `sh` writes `sc`, not the shell under test, for the reason
+/// `crate::testkit::program` gives.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_closed_descriptor_stays_closed_in_a_script_the_kernel_refused() {
 	check(&[Row {
-		script: "printf '%s\\n' \"/bin/sh -c 'exec 9>&2'\" 'if [ $? -ne 0 ]; then echo fd2-closed; \
-		         else echo fd2-open; fi' > sc; chmod +x sc; ./sc 2>&- > out",
+		script: "/bin/sh -c 'printf \"%s\\n\" \"$@\" > sc' sh \"/bin/sh -c 'exec 9>&2'\" 'if [ $? \
+		         -ne 0 ]; then echo fd2-closed; else echo fd2-open; fi'; chmod +x sc; ./sc 2>&- > \
+		         out",
 		fifos:  &[],
 		output: "",
 		status: 0,

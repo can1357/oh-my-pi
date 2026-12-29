@@ -24,7 +24,7 @@ import { getLogsDir, localDay } from "./dirs";
 import { RotatingFileSink } from "./logger/rotating-file";
 import { isPidAlive } from "./pid";
 import { sanitizeText } from "./sanitize-text";
-import { setStderrRedirectTarget } from "./stderr-guard";
+import { setTerminalOutputRedirectTarget } from "./terminal-output-guard";
 import { drainModuleLoadEvents, type ModuleLoadEvent, stopModuleLoadTiming, timingModeIncludes } from "./timing-buffer";
 import { isRecord } from "./type-guards";
 /** Severity names accepted by the centralized logger. */
@@ -455,8 +455,8 @@ function makeFileTransport(dir?: string): RotatingFileSink {
 		maxBytes: 10 * 1024 * 1024,
 		maxFiles: 5,
 		batch: { intervalMs: FILE_FLUSH_INTERVAL_MS, maxBytes: FILE_FLUSH_BYTES },
-		// Keep the stderr guard's fd 2 on the file this sink is writing.
-		onRotate: setStderrRedirectTarget,
+		// Keep the terminal output guard's redirected fds on the file this sink is writing.
+		onRotate: setTerminalOutputRedirectTarget,
 	});
 }
 

@@ -165,7 +165,7 @@ describe("AgentSession snapcompact no-reduction guard on a resumed session that 
 		frameCount: number,
 		{ withoutSource = false, thresholdTokens }: { withoutSource?: boolean; thresholdTokens?: number } = {},
 	): Promise<AgentSession> {
-		tempDir = TempDir.createSync("@pi-snapcompact-resumed-archive-");
+		tempDir = TempDir.createSync("pi-snapcompact-resumed-archive-");
 		setAgentDir(path.join(tempDir.path(), "agent"));
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		const writer = SessionManager.create(tempDir.path(), sessionDir);

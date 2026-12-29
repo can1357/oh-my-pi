@@ -5,7 +5,7 @@ import { loadBundledAgents } from "@oh-my-pi/pi-coding-agent/task/agents";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { repairDoubleEncodedJsonString, repairTaskParams } from "@oh-my-pi/pi-coding-agent/task/repair-args";
 import { parseFindingDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { toolSession } from "../helpers/tcodingagen12";
+import { headlessToolSession as toolSession } from "../helpers/ucodingagen7";
 
 const ENC = "one\\ntwo\\nthree";
 const DEC = "one\ntwo\nthree";
@@ -72,7 +72,7 @@ describe("task review findings and agents", () => {
 		};
 		discoverSpy.mockResolvedValueOnce({ agents: [task], projectAgentsDir: null });
 		discoverSpy.mockResolvedValue({ agents: [], projectAgentsDir: null });
-		const tool = await TaskTool.create(toolSession({ settings: Settings.isolated({ "async.enabled": true }) }));
+		const tool = await TaskTool.create(toolSession({ settings: Settings.isolated() }));
 
 		const result = await tool.execute("tool-1", { agent: "task", name: "One", task: "Do the thing." });
 		const text = result.content.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");

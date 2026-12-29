@@ -31,7 +31,7 @@ async function nativeSymlink(target: string, link: string): Promise<void> {
 }
 
 beforeEach(async () => {
-	tmp = TempDir.createSync("@url-fs-");
+	tmp = TempDir.createSync("url-fs-");
 	tempDir = await fs.realpath(tmp.path());
 	localOptions = { getArtifactsDir: () => tempDir, getSessionId: () => "session" };
 	localRoot = resolveLocalRoot(localOptions);

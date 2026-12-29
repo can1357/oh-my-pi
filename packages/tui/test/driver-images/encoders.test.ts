@@ -1,6 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import * as path from "node:path";
-import { Glob } from "bun";
 import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { fitImage } from "@oh-my-pi/pi-tui/driver/images/fit";
 import { itermImage } from "@oh-my-pi/pi-tui/driver/images/iterm";
@@ -15,12 +13,12 @@ import {
 	kittyPlaceholderRows,
 	kittyPlaceholdersFit,
 	kittyPlaceholdersSupported,
+	kittyQueryFile,
+	kittyTransmitFile,
 	kittyTransmit,
-	kittyTransmitAndDisplay,
 	kittyVirtualPlace,
 } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { sixelBackground } from "@oh-my-pi/pi-tui/driver/images/sixel";
-import { CORPUS_DIR, hasCorpus } from "@oh-my-pi/pi-tui/testing/corpus";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 
 const tmux = (payload: string) => `\x1bPtmux;${payload.replaceAll("\x1b", "\x1b\x1b")}\x1b\\`;
@@ -38,6 +36,21 @@ describe("kitty commands", () => {
 			["q=2,m=1", 4096],
 			["q=2,m=0", 10],
 		]);
+	});
+
+	it("transmits a file by its base64 utf-8 path in one unchunked command, or not when the path is too long", () => {
+		const encoded = Buffer.from("/tmp/é.png").toString("base64");
+		expect(kittyTransmitFile("/tmp/é.png", 42)).toBe(`\x1b_Ga=t,f=100,t=f,q=2,i=42;${encoded}\x1b\\`);
+		expect(kittyTransmitFile("/tmp/é.png", 42, "tmux")).toBe(tmux(`\x1b_Ga=t,f=100,t=f,q=2,i=42;${encoded}\x1b\\`));
+		// 3072 bytes encode to exactly one 4096-byte payload; one more does not fit.
+		expect(kittyTransmitFile(`/${"a".repeat(3071)}`, 1)).not.toBeNull();
+		expect(kittyTransmitFile(`/${"a".repeat(3072)}`, 1)).toBeNull();
+	});
+
+	it("queries whether a file loads, unquiet so the terminal answers", () => {
+		const encoded = Buffer.from("/tmp/p.png").toString("base64");
+		expect(kittyQueryFile("/tmp/p.png", 1)).toBe(`\x1b_Ga=q,t=f,f=100,i=1;${encoded}\x1b\\`);
+		expect(kittyQueryFile(`/${"a".repeat(3072)}`, 1)).toBeNull();
 	});
 
 	it("places by id with a stable placement id, an optional source band, and no cursor movement", () => {
@@ -184,6 +197,31 @@ describe("fitImage", () => {
 	it("scales small images up to the caps", () => {
 		expect(fitImage(1, 1, { maxColumns: 4, maxRows: 4 }, cell)).toMatchObject({ columns: 4, rows: 4 });
 	});
+
+	it("keeps the aspect ratio when the width shrinks to whole columns", () => {
+		// 47.5px wide at 5 rows: 4 whole columns, so the height shrinks with the width.
+		const box = fitImage(95, 200, { maxColumns: 80, maxRows: 5 }, { w: 10, h: 20 });
+		expect(box).toEqual({ columns: 4, rows: 5, widthPx: 40, heightPx: 84 });
+		expect(box.widthPx / box.heightPx).toBeCloseTo(95 / 200, 2);
+	});
+
+	it("lays out in the displayed cell and sizes the raster in the protocol cell", () => {
+		// Displayed 16x20 cells, rasters in 10x20 cells the terminal stretches to 16x20.
+		const layout = { w: 16, h: 20 };
+		const raster = { w: 10, h: 20 };
+		// A square: 10 columns of 16px by 8 rows of 20px, encoded 100x160 (shown 160x160).
+		expect(fitImage(160, 160, {}, layout, raster)).toEqual({ columns: 10, rows: 8, widthPx: 100, heightPx: 160 });
+		expect(fitImage(100, 100, { maxColumns: 10, maxRows: 8 }, layout, raster)).toEqual({
+			columns: 10,
+			rows: 8,
+			widthPx: 100,
+			heightPx: 160,
+		});
+		// Row-limited, the width is not whole columns: 6 columns (96 shown px), 96 shown px tall.
+		const box = fitImage(100, 100, { maxColumns: 20, maxRows: 5 }, layout, raster);
+		expect(box).toEqual({ columns: 6, rows: 5, widthPx: 60, heightPx: 96 });
+		expect((box.widthPx * layout.w) / raster.w / box.heightPx).toBeCloseTo(1, 5);
+	});
 });
 
 describe("anchored sequences", () => {
@@ -201,36 +239,5 @@ describe("anchored sequences", () => {
 		expect(sixelBackground({ background: { r: 0x20, g: 0x20, b: 0x40 }, dark: true })).toBe(0x202040);
 		expect(sixelBackground({ background: null, dark: true })).toBe(0);
 		expect(sixelBackground({ background: null, dark: false })).toBe(0xffffff);
-	});
-});
-
-describe.skipIf(!hasCorpus())("corpus: id-less kitty images", () => {
-	const corpus = CORPUS_DIR;
-	const IMAGE_ROW = /^(?:\x1b7\x1b\[(\d+)A)?\x1b_Ga=T,f=100,q=2,C=1,c=(\d+),r=(\d+)/;
-
-	it("reproduces every transmit-and-display image the corpus captured", async () => {
-		let checked = 0;
-		for await (const file of new Glob("**/*.json").scan(corpus)) {
-			const capture = (await Bun.file(path.join(corpus, file)).json()) as {
-				stages?: { rows?: Record<string, string[]> }[];
-			};
-			for (const stage of capture.stages ?? []) {
-				const byWidth = stage.rows ?? {};
-				for (const width in byWidth) {
-					const rows = byWidth[width]!;
-					rows.forEach((row, index) => {
-						const match = row.match(IMAGE_ROW);
-						if (!match) return;
-						const columns = Number(match[2]);
-						const height = Number(match[3]);
-						const data = [...row.matchAll(/\x1b_G[^;]*;([^\x1b]*)\x1b\\/g)].map(m => m[1]).join("");
-						const expected = rows.slice(index - height + 1, index + 1);
-						expect(anchoredRows(kittyTransmitAndDisplay(data, columns, height), height)).toEqual(expected);
-						checked++;
-					});
-				}
-			}
-		}
-		expect(checked).toBeGreaterThan(0);
 	});
 });

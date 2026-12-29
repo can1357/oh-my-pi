@@ -11,7 +11,7 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 // An id the startup catalog lacks may still come from an extension or account discovery, so
 // `--provider p --model id` defers like `--model p/id` instead of exiting before either has run.
 describe("--provider with a model the startup catalog lacks", () => {
-	const tempDir = TempDir.createSync("@pi-cli-provider-deferral-");
+	const tempDir = TempDir.createSync("pi-cli-provider-deferral-");
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
@@ -48,8 +48,52 @@ describe("--provider with a model the startup catalog lacks", () => {
 	});
 });
 
+// Whether a colon belongs to the id (`auto:eea`, a gateway's region rule) or starts a thinking
+// suffix (`id:high`), an extension may still register the model, so both defer.
+describe("--model with a colon in a model id the startup catalog lacks", () => {
+	const tempDir = TempDir.createSync("pi-cli-colon-deferral-");
+	const authStorage = createInMemoryAuthStorage();
+	const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
+	afterAll(() => {
+		authStorage.close();
+		tempDir.removeSync();
+	});
+	afterEach(() => vi.restoreAllMocks());
+
+	function build(args: string[]) {
+		vi.spyOn(process, "exit").mockImplementation((code?: number | string | null) => {
+			throw new Error(`buildSessionOptions exited with ${code}`);
+		});
+		vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+		return buildSessionOptions(parseArgs(args), [], SessionManager.inMemory(), modelRegistry, Settings.isolated());
+	}
+
+	test("defers an extension provider's id with a colon", async () => {
+		const options = await build(["--model", "ext-gateway/auto:eea"]);
+		expect(options.modelPattern).toBe("ext-gateway/auto:eea");
+	});
+
+	test("defers a --provider id with a colon", async () => {
+		const hasProvider = modelRegistry.hasProvider.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "hasProvider").mockImplementation(id => id === "proxy" || hasProvider(id));
+		const options = await build(["--provider", "proxy", "--model", "auto:eea"]);
+		expect(options.modelPattern).toBe("proxy/auto:eea");
+	});
+
+	test("defers a --provider id with a thinking suffix", async () => {
+		const hasProvider = modelRegistry.hasProvider.bind(modelRegistry);
+		vi.spyOn(modelRegistry, "hasProvider").mockImplementation(id => id === "proxy" || hasProvider(id));
+		const options = await build(["--provider", "proxy", "--model", "some-model:high"]);
+		expect(options.modelPattern).toBe("proxy/some-model:high");
+	});
+
+	test("still fails at once on an unknown --provider", async () => {
+		await expect(build(["--provider", "nope", "--model", "some-model:high"])).rejects.toThrow("exited with 1");
+	});
+});
+
 test("print-mode suggestions for a provider-qualified miss never list other providers' models", async () => {
-	using home = TempDir.createSync("@pi-cli-qualified-hint-");
+	using home = TempDir.createSync("pi-cli-qualified-hint-");
 	const proc = spawnPrintCli(home.path(), ["--provider", "anthropic", "--model", "gpt-4o", "hi"], {
 		ANTHROPIC_API_KEY: "test-key",
 		OPENAI_API_KEY: "test-key",
@@ -61,7 +105,7 @@ test("print-mode suggestions for a provider-qualified miss never list other prov
 }, 60_000);
 
 test("print mode warns on stderr naming a stale configured default and its replacement", async () => {
-	using home = TempDir.createSync("@pi-cli-stale-default-");
+	using home = TempDir.createSync("pi-cli-stale-default-");
 	await Bun.write(
 		home.join(".omp", "agent", "config.yml"),
 		"modelRoles:\n  default: anthropic/claude-sonnet-9-9\nretry:\n  enabled: false\n",

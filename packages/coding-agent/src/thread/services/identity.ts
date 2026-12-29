@@ -107,6 +107,7 @@ interface RefSnapshot {
 	readonly activity: AgentRef["activity"];
 	readonly history: AgentRef["history"];
 	readonly lifecycle: AgentRef["lifecycle"];
+	readonly runsElsewhere: AgentRef["runsElsewhere"];
 }
 
 /** Worker → main: which ref generation the worker means. */
@@ -162,6 +163,7 @@ const mainRefCodec: RpcCodec<AgentRef> = {
 			activity: ref.activity,
 			history: ref.history,
 			lifecycle: ref.lifecycle,
+			runsElsewhere: ref.runsElsewhere,
 		}) satisfies RefSnapshot,
 	decode: data => {
 		if (!isRefIdentity(data)) throw new Error("Malformed agent ref identity");
@@ -194,6 +196,7 @@ function refresh(ref: AgentRef, snapshot: RefSnapshot): AgentRef {
 	ref.activity = snapshot.activity;
 	ref.history = snapshot.history;
 	ref.lifecycle = snapshot.lifecycle;
+	if (snapshot.runsElsewhere) ref.runsElsewhere = true;
 	return ref;
 }
 

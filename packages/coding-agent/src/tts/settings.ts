@@ -33,7 +33,8 @@ export const cfgTtsLocalSpeed = register({
 		tab: "providers",
 		group: "Services",
 		label: "Local TTS Speed",
-		description: "Speaking rate of the local TTS backend (tts tool, omp say). 1 = normal; clamped to 0.8–1.3",
+		description:
+			"Speaking rate of the local TTS backend (media.speech.speak, omp say). 1 = normal; clamped to 0.8–1.3",
 		options: TTS_SPEED_OPTIONS,
 	},
 });
@@ -59,7 +60,7 @@ export const cfgSpeechCloud = register({
 		group: "Services",
 		label: "Cloud Speech Vocalization",
 		description:
-			"Vocalize through the configured cloud speech models (openai-speech/xai-tts) in modelRoles.speech and its fallbacks, sending each spoken segment to that endpoint. Off keeps vocalization on local Phonon",
+			"Vocalize through the configured cloud speech models (openai-speech/xai-tts/xiaomi-tts) in modelRoles.speech and its fallbacks, sending each spoken segment to that endpoint. Off keeps vocalization on local Phonon",
 	},
 });
 

@@ -668,7 +668,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			);
 		}
 
-		let answered: { data: HtmlFormData; notes?: OptionNote[]; timedOut?: boolean } | undefined;
+		let answered: ExtensionFormDialogResult | undefined;
 		try {
 			if (extensionUi.formDialog) {
 				const formDialog = extensionUi.formDialog.bind(extensionUi);
@@ -699,22 +699,46 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		}
 
 		const notes = answered.notes?.length ? answered.notes : undefined;
-		// Each note numbers its markers from 1; shift them so `[Image #N]` indexes all result images.
+		// Each note and each free-text answer numbers its markers from 1; shift them so `[Image #N]`
+		// indexes every result image, in the order the images ride along in `content`.
 		const answerImages: ImageContent[] = [];
 		const resultNotes: OptionNote[] = [];
 		for (const { images, ...note } of notes ?? []) {
 			resultNotes.push({ ...note, text: shiftImageMarkers(note.text, answerImages.length, images?.length ?? 0) });
 			if (images) answerImages.push(...images);
 		}
+		const data: HtmlFormData = { ...answered.data };
+		for (const [name, images] of answered.images ?? []) {
+			const offset = answerImages.length;
+			answerImages.push(...images);
+			const value = data[name];
+			if (value === undefined) continue;
+			// A checkbox group's Other answer is one entry of the array; shift every string the markers could sit in.
+			data[name] = Array.isArray(value)
+				? value.map(entry => (typeof entry === "string" ? shiftImageMarkers(entry, offset, images.length) : entry))
+				: typeof value === "string"
+					? shiftImageMarkers(value, offset, images.length)
+					: value;
+		}
 		const details: AskToolDetails = {
-			answers: formAnswers(form, answered.data),
+			answers: formAnswers(form, data),
 			...(notes ? { notes: resultNotes } : {}),
 			...(answered.timedOut ? { timedOut: true } : {}),
 		};
 		const text = prompt.render(askResultTemplate, {
 			timedOut: answered.timedOut,
-			json: JSON.stringify(answered.data, null, 2),
-			notes: notes && resultNotes.map(note => ({ ...note, text: note.text.replace(/\s+/g, " ").trim() })),
+			json: JSON.stringify(data, null, 2),
+			// A note keeps its line breaks, its later lines indented under its list item.
+			notes:
+				notes &&
+				resultNotes.map(note => ({
+					...note,
+					text: note.text
+						.replace(/\r\n?/g, "\n")
+						.replace(/[^\S\n]+/g, " ")
+						.trim()
+						.replace(/ *\n\s*/g, "\n  "),
+				})),
 		});
 		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
 		return { content: [{ type: "text", text }, ...imageBlocks], details };

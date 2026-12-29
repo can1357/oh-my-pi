@@ -33,12 +33,13 @@ import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
 import vibeTurnResultTemplate from "../prompts/tools/vibe-turn-result.md" with { type: "text" };
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { SessionManager, SessionPersistenceIndeterminateError } from "../session/session-manager";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
 import { getBundledAgent } from "../task/agents";
+import { isCompletionProbeEnabled } from "../task/completion-probe";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../task/executor";
-import { generateTaskName, sanitizeAgentId } from "../task/name-generator";
 import { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
 import { type AgentDefinition } from "../task/types";
@@ -102,7 +103,10 @@ export interface VibeParentSession {
 	getSessionFile: () => string | null;
 	sessionManager?: ToolSession["sessionManager"] &
 		Partial<
-			Pick<SessionManager, "appendModeChange" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState">
+			Pick<
+				SessionManager,
+				"appendModeChange" | "appendEntriesAtomically" | "recoverPersistenceFromCurrentState" | "getStorage"
+			>
 		>;
 	asyncJobManager?: AsyncJobManagerApi;
 	settings: ToolSession["settings"];
@@ -135,6 +139,10 @@ interface VibeTurn {
 	toolCount: number;
 	/** The run returned but the worker still streams a continuation; `vibe_send` queues instead of steering. */
 	settling?: boolean;
+	/** Latest completion self-estimate (0–100) of this turn; see `AgentProgress.completionPercent`. */
+	completionPercent?: number;
+	/** Stage line from the same probe reply as {@link completionPercent}. */
+	stage?: string;
 }
 
 interface VibeRecord {
@@ -144,6 +152,7 @@ interface VibeRecord {
 	parentSessionId: string;
 	parentSessionFile: string | null;
 	childSessionFile?: string;
+	sessionStorage?: SessionStorage;
 	agent: AgentDefinition;
 	modelOverride?: string | string[];
 	/** Pre-expansion role alias behind {@link modelOverride}, when the worker agent named one. */
@@ -561,6 +570,8 @@ export class VibeSessionRegistry {
 			queued: record.queue.length,
 			turnStartedAt: record.turn?.startedAt,
 			turnMessage: record.turn ? firstLine(record.turn.message, 80) : undefined,
+			completionPercent: record.turn?.completionPercent,
+			stage: record.turn?.stage ? firstLine(record.turn.stage, 80) : undefined,
 			currentTool: record.live?.currentTool,
 			currentToolArgs: record.live?.currentToolArgs ? firstLine(record.live.currentToolArgs, 60) : undefined,
 			lastIntent: record.live?.lastIntent ? firstLine(record.live.lastIntent, 80) : undefined,
@@ -591,6 +602,7 @@ export class VibeSessionRegistry {
 	async #resolvePersistedChild(
 		parentSessionFile: string,
 		spawn: VibeSpawnLifecycleEvent,
+		sessionStorage: SessionStorage | undefined,
 		options?: { requireAgentMatch?: boolean },
 	): Promise<string | undefined> {
 		if (options?.requireAgentMatch !== false && spawn.agent !== VIBE_CLI_AGENT[spawn.cli]) return undefined;
@@ -602,7 +614,7 @@ export class VibeSessionRegistry {
 			return undefined;
 		}
 		try {
-			const persisted = await SessionManager.peekSessionInit(childSessionFile);
+			const persisted = await SessionManager.peekSessionInit(childSessionFile, sessionStorage);
 			return persisted?.init ? childSessionFile : undefined;
 		} catch {
 			return undefined;
@@ -651,6 +663,7 @@ export class VibeSessionRegistry {
 		id: string,
 		ownerId: string,
 		childSessionFile: string,
+		sessionStorage: SessionStorage | undefined,
 		expected?: AgentRef | null,
 		teardownDeadline?: number,
 	): Promise<void> {
@@ -659,7 +672,10 @@ export class VibeSessionRegistry {
 		if (expected !== undefined && existing !== undefined && existing !== expected) return;
 		if (
 			existing &&
-			(existing.kind !== "sub" || existing.parentId !== ownerId || existing.sessionFile !== childSessionFile)
+			(existing.kind !== "sub" ||
+				existing.parentId !== ownerId ||
+				existing.sessionFile !== childSessionFile ||
+				agentTranscriptStorage(existing) !== sessionStorage)
 		) {
 			return;
 		}
@@ -682,6 +698,7 @@ export class VibeSessionRegistry {
 			parentId: ownerId,
 			session: null,
 			sessionFile: childSessionFile,
+			sessionStorage,
 			status: "aborted",
 		});
 	}
@@ -691,6 +708,7 @@ export class VibeSessionRegistry {
 		const sessionFile = session.getSessionFile();
 		const sessionManager = session.sessionManager;
 		if (!sessionFile || !sessionManager) return 0;
+		const sessionStorage = customSessionStorage(sessionManager.getStorage?.());
 		const scope = this.ownerScope(session);
 		const allSpawns = new Map<string, VibeSpawnLifecycleEvent>();
 		const terminalIntents = new Map<string, VibeTombstoneReason>();
@@ -739,9 +757,11 @@ export class VibeSessionRegistry {
 		for (const id of terminalIntents.keys()) {
 			const spawn = allSpawns.get(id);
 			if (!spawn) continue;
-			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, { requireAgentMatch: false });
+			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, sessionStorage, {
+				requireAgentMatch: false,
+			});
 			if (!childSessionFile) continue;
-			await this.#markTerminalRef(id, scope.ownerId, childSessionFile);
+			await this.#markTerminalRef(id, scope.ownerId, childSessionFile, sessionStorage);
 			this.#records.delete(scopeKey(scope, id));
 		}
 
@@ -749,7 +769,7 @@ export class VibeSessionRegistry {
 		for (const candidate of candidates.values()) {
 			const { spawn } = candidate;
 			if (candidate.tombstoneReason || terminalIntents.has(spawn.id) || candidate.turnCount < 1) continue;
-			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn);
+			const childSessionFile = await this.#resolvePersistedChild(sessionFile, spawn, sessionStorage);
 			if (!childSessionFile) continue;
 			const key = scopeKey(scope, spawn.id);
 			if (this.#records.has(key)) continue;
@@ -758,6 +778,7 @@ export class VibeSessionRegistry {
 				existing?.kind === "sub" &&
 				existing.parentId === scope.ownerId &&
 				existing.sessionFile === childSessionFile &&
+				agentTranscriptStorage(existing) === sessionStorage &&
 				(existing.status === "idle" || existing.status === "parked");
 			const blockedByCollision = Boolean(existing && !existingIsResumable);
 			const { agent, modelOverride, modelRole } = this.#resolveWorker(session, spawn.cli);
@@ -769,6 +790,7 @@ export class VibeSessionRegistry {
 					parentId: scope.ownerId,
 					session: null,
 					sessionFile: childSessionFile,
+					sessionStorage,
 					status: "parked",
 				});
 			}
@@ -779,6 +801,7 @@ export class VibeSessionRegistry {
 				parentSessionId: scope.parentSessionId,
 				parentSessionFile: scope.parentSessionFile,
 				childSessionFile,
+				sessionStorage,
 				agent,
 				modelOverride,
 				modelRole,
@@ -819,13 +842,14 @@ export class VibeSessionRegistry {
 		const { agent, modelOverride, modelRole } = this.#resolveWorker(session, args.cli);
 		if (!session.agentOutputManager) {
 			session.agentOutputManager = new AgentOutputManager(session.getArtifactsDir ?? (() => null), {
+				sessionStorage: session.sessionManager?.getStorage?.(),
 				settings: session.settings,
 			});
 		}
 		const reservedIds = this.#persistedIds(session, scope);
 		for (const ref of AgentRegistry.global().list()) reservedIds.add(ref.id);
 		await session.agentOutputManager.reserve(reservedIds);
-		const id = await session.agentOutputManager.allocate(sanitizeAgentId(args.name) || generateTaskName());
+		const id = await session.agentOutputManager.allocate(args.name);
 		const parentSessionFile = scope.parentSessionFile;
 		const childSessionName = `${id}.jsonl`;
 		const childSessionFile = parentSessionFile
@@ -839,6 +863,7 @@ export class VibeSessionRegistry {
 			parentSessionId: scope.parentSessionId,
 			parentSessionFile,
 			childSessionFile,
+			sessionStorage: childSessionFile ? customSessionStorage(session.sessionManager?.getStorage?.()) : undefined,
 			agent,
 			modelOverride,
 			modelRole,
@@ -1279,9 +1304,16 @@ export class VibeSessionRegistry {
 	): Promise<void> {
 		if (!record.childSessionFile) return;
 		try {
-			const persisted = await SessionManager.peekSessionInit(record.childSessionFile);
+			const persisted = await SessionManager.peekSessionInit(record.childSessionFile, record.sessionStorage);
 			if (persisted?.init) {
-				await this.#markTerminalRef(record.id, record.ownerId, record.childSessionFile, expected, teardownDeadline);
+				await this.#markTerminalRef(
+					record.id,
+					record.ownerId,
+					record.childSessionFile,
+					record.sessionStorage,
+					expected,
+					teardownDeadline,
+				);
 			}
 		} catch (error) {
 			logger.warn("vibe: failed to retain terminal worker transcript", {
@@ -1339,6 +1371,7 @@ export class VibeSessionRegistry {
 			parentActiveModelPattern: session.getActiveModelString?.(),
 			thinkingLevel: record.agent.thinkingLevel,
 			sessionFile,
+			sessionStorage: record.sessionStorage,
 			persistArtifacts: Boolean(sessionFile),
 			artifactsDir,
 			enableLsp: session.enableLsp ?? true,
@@ -1350,9 +1383,12 @@ export class VibeSessionRegistry {
 			modelRegistry: session.modelRegistry,
 			settings: session.settings,
 			asyncJobManager: session.asyncJobManager,
+			backgroundLifecycle: session.backgroundLifecycle,
+			timedPromotion: session.timedPromotion,
 			inheritedSessionAgents: session.getSessionAgents?.(),
 			mcpManager: session.mcpManager ?? MCPManager.instance(),
 			mcpToolScope: session.mcpToolScope,
+			mcpServers: session.mcpServers,
 			contextFiles: session.contextFiles,
 			noContextFiles: session.noContextFiles,
 			skills: [...(session.skills ?? [])],
@@ -1369,6 +1405,7 @@ export class VibeSessionRegistry {
 			parentTelemetry: session.getTelemetry?.(),
 			parentAgentId: session.getAgentId?.() ?? MAIN_AGENT_ID,
 			rootSessionId: spawnRootSessionId(session),
+			ownerKey: session.getOwnerKey?.(),
 			parentPromptCacheKey: session.getPromptCacheKey?.(),
 			parentServiceTier: session.getServiceTierByFamily ? (session.getServiceTierByFamily() ?? null) : undefined,
 			oauthAccountPools: Object.hasOwn(agentAccountPools, record.agent.name)
@@ -1394,27 +1431,31 @@ export class VibeSessionRegistry {
 			trace: [],
 			toolCount: 0,
 		};
-		const onProgress = (progress: AgentProgress): void => {
-			mergeTrace(turn, progress);
-			record.resolvedModel = progress.resolvedModel ?? record.resolvedModel;
-			// recentOutput is newest-first; keep the latest lines oldest-first for display.
-			record.live = {
-				currentTool: progress.currentTool,
-				currentToolArgs: progress.currentToolArgs,
-				lastIntent: progress.lastIntent,
-				outputTail: progress.recentOutput.slice(0, 3).reverse(),
-			};
-			const gist =
-				progress.lastIntent ??
-				(progress.currentTool ? `${progress.currentTool} ${progress.currentToolArgs ?? ""}` : undefined);
-			if (gist) record.lastActivity = firstLine(gist);
-			record.lastActivityAt = Date.now();
-		};
 
 		const jobId = manager.register(
 			"task",
 			`vibe ${record.cli} ${record.id}: ${firstLine(message, 60)}`,
-			async ({ jobId: ownJobId, signal }) => {
+			async ({ jobId: ownJobId, signal, reportProgress }) => {
+				const onProgress = (progress: AgentProgress): void => {
+					mergeTrace(turn, progress);
+					turn.completionPercent = progress.completionPercent;
+					turn.stage = progress.stage;
+					record.resolvedModel = progress.resolvedModel ?? record.resolvedModel;
+					// recentOutput is newest-first; keep the latest lines oldest-first for display.
+					record.live = {
+						currentTool: progress.currentTool,
+						currentToolArgs: progress.currentToolArgs,
+						lastIntent: progress.lastIntent,
+						outputTail: progress.recentOutput.slice(0, 3).reverse(),
+					};
+					const gist =
+						progress.lastIntent ??
+						(progress.currentTool ? `${progress.currentTool} ${progress.currentToolArgs ?? ""}` : undefined);
+					if (gist) record.lastActivity = firstLine(gist);
+					record.lastActivityAt = Date.now();
+					// Job snapshots (`wait`, the jobs dock, extensions) read the estimate from the job's progress record.
+					void reportProgress(gist ? firstLine(gist) : firstLine(message), { progress: [progress] });
+				};
 				record.state = "running";
 				record.turnCount = turnIndex;
 				record.lastActivityAt = Date.now();
@@ -1443,6 +1484,7 @@ export class VibeSessionRegistry {
 								eventBus: session.eventBus,
 								subagentEventBus: session.subagentEventBus,
 								artifactsDir: session.getSessionFile()?.slice(0, -6),
+								completionProbe: isCompletionProbeEnabled(session.settings, session.taskDepth ?? 0),
 							});
 					return await this.#settleTurn(session, manager, record, turn, ownJobId, turnIndex, result, signal);
 				} catch (error) {

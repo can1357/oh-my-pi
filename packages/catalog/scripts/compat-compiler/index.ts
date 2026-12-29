@@ -10,7 +10,7 @@ import type { CompiledCompatRules } from "../../src/compat/types";
 import { compileAuth } from "./compile-auth";
 import { compileBehavior } from "./compile-behavior";
 import { compileCascade } from "./compile-cascade";
-import { compileProviders } from "./compile-providers";
+import { compileEndpointTypes, compileProviders } from "./compile-providers";
 import { compileTaxonomy } from "./compile-taxonomy";
 import { CompatCompileError } from "./kdl-reader";
 
@@ -57,6 +57,7 @@ export async function compileCompatRules(rulesDir: string): Promise<CompiledComp
 		behavior: compileBehavior(behaviorSource),
 		auth: compileAuth(auth),
 		providers: compileProviders(providers),
+		...compileEndpointTypes(providers),
 	} satisfies Omit<CompiledCompatRules, "hash" | "priceChanges">;
 
 	// Catalog providers resolve credentials, env keys, and login through their auth policy.

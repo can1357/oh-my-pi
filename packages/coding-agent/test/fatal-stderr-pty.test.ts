@@ -16,7 +16,7 @@ function terminalLines(terminal: VirtualTerminal): (string | undefined)[] {
 
 describe.skipIf(process.platform === "win32")("fatal stderr terminal handoff", () => {
 	it("closes the native surface and consumes its outstanding ack before reporting a fatal rejection", async () => {
-		using homeDir = TempDir.createSync("@omp-fatal-tern-");
+		using homeDir = TempDir.createSync("omp-fatal-tern-");
 		const home = homeDir.path();
 		const closed = Promise.withResolvers<void>();
 		let output = "";

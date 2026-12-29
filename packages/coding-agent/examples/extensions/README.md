@@ -58,6 +58,12 @@ cp permission-gate.ts ~/.omp/agent/extensions/
 | `pirate.ts`            | Appends to the system prompt when pirate mode is enabled                   |
 | `custom-compaction.ts` | Custom compaction that summarizes entire conversation                      |
 
+### Providers & Credentials
+
+| Extension                  | Description                                                                                          |
+| -------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `cliproxy-credentials.ts`  | Lends a CLIProxyAPI server's Claude/Codex logins to the `anthropic`/`openai-codex` pools; never refreshes them |
+
 ### External Dependencies
 
 | Extension         | Description                                                               |

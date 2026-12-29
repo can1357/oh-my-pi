@@ -1,0 +1,1 @@
+Note: macOS secure input still on{% if secureInputApp %} (held by `{{secureInputApp}}`){% endif %}: the user's Escape does not stop takeover input and their typing does not raise `UserIntervened`; input is still delivered.

@@ -24,6 +24,7 @@ import {
 	cfgTuiCodexResetFireworks,
 } from "./settings";
 import { cfgGoalStatusInFooter } from "../goals/settings";
+import { usageRefreshIntervalMs } from "../config/model-settings";
 
 /**
  * Session capabilities the host consults beyond the display subset. Every
@@ -56,8 +57,10 @@ export const statusLineHost: StatusLineHost<StatusLineHostSession> = {
 	goalStatusInFooter: session => cfgGoalStatusInFooter.get(session.settings ?? settings),
 	activeAccount: (session, provider) =>
 		sessionActiveAccount(session.modelRegistry?.authStorage, provider, session.sessionId),
+	usageRefreshIntervalMs: () => usageRefreshIntervalMs(settings),
 	canFetchUsageReports: session => typeof session.fetchUsageReports === "function",
-	fetchUsageReports: (session, signal) => session.fetchUsageReports?.(signal) ?? Promise.resolve(null),
+	fetchUsageReports: (session, signal, background) =>
+		session.fetchUsageReports?.(signal, background) ?? Promise.resolve(null),
 	resolveActiveRepo: cwd => (cfgGitChildRepoDiscovery.get(settings) ? resolveActiveRepoContextSync(cwd) : null),
 	lookupPullRequest: cwd =>
 		github.run(cwd, ["pr", "view", "--json", "number,url"], AbortSignal.timeout(GH_COMMAND_TIMEOUT_MS)),

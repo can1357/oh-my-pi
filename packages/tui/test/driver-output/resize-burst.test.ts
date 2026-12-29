@@ -230,7 +230,7 @@ describe("resize quirks", () => {
 			images: {
 				takeSequences: screen => {
 					calls.push(`take:${screen}`);
-					return `\x1b_Gimg-${screen}\x1b\\`;
+					return { uploads: `\x1b_Gimg-${screen}\x1b\\`, commands: "" };
 				},
 				enteredAlternate: () => calls.push("enter"),
 				cleared: () => calls.push("cleared"),

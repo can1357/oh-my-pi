@@ -245,7 +245,7 @@ export async function readEnabledServers(filePath: string): Promise<string[]> {
  * The list overrides a discovered server's `enabled: false` flag and a
  * built-in transform's drop, but does NOT override the `disabledServers` denylist.
  */
-export async function setServerForceEnabled(filePath: string, name: string, force: boolean): Promise<void> {
+async function setServerForceEnabled(filePath: string, name: string, force: boolean): Promise<void> {
 	// Serialize the read-modify-write (see addMCPServer).
 	await withConfigLock(filePath, async () => {
 		const config = await readMCPConfigFile(filePath);
@@ -317,6 +317,8 @@ export async function setMcpServerEnabled(options: SetMcpServerEnabledOptions): 
 		const config = await readMCPConfigFile(filePath);
 		const server = config.mcpServers?.[name];
 		if (server === undefined) continue;
+		// The entry's `enabled: true` does not outrank its `platforms`; the user allowlist below does.
+		if (enabled && Array.isArray(server.platforms) && !server.platforms.includes(process.platform)) break;
 
 		await updateMCPServer(filePath, name, { ...server, enabled });
 		updatedInConfig = true;

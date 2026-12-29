@@ -14,6 +14,7 @@ import {
 	cfgHindsightBankId,
 	cfgHindsightBankIdPrefix,
 	cfgHindsightBankMission,
+	cfgHindsightConversationTags,
 	cfgHindsightDebug,
 	cfgHindsightGlobalScope,
 	cfgHindsightMentalModelAutoSeed,
@@ -58,6 +59,7 @@ export interface HindsightConfig {
 	retainEveryNTurns: number;
 	retainOverlapTurns: number;
 	retainContext: string;
+	conversationTags: string[];
 
 	recallBudget: "low" | "mid" | "high";
 	recallMaxTokens: number;
@@ -93,6 +95,12 @@ const DEFAULT_PREAMBLE =
  * through the setting definitions (`hindsight/settings.ts`); invalid values fall back to defaults.
  */
 export function loadHindsightConfig(settings: Settings): HindsightConfig {
+	const conversationTags: string[] = [];
+	for (const tag of cfgHindsightConversationTags.get(settings)) {
+		if (typeof tag !== "string") continue;
+		const trimmed = tag.trim();
+		if (trimmed) conversationTags.push(trimmed);
+	}
 	const config: HindsightConfig = {
 		hindsightApiUrl: cfgHindsightApiUrl.get(settings),
 		hindsightApiToken: cfgHindsightApiToken.get(settings) ?? null,
@@ -111,6 +119,7 @@ export function loadHindsightConfig(settings: Settings): HindsightConfig {
 		retainEveryNTurns: cfgHindsightRetainEveryNTurns.get(settings),
 		retainOverlapTurns: cfgHindsightRetainOverlapTurns.get(settings),
 		retainContext: cfgHindsightRetainContext.get(settings),
+		conversationTags,
 
 		recallBudget: cfgHindsightRecallBudget.get(settings),
 		recallMaxTokens: cfgHindsightRecallMaxTokens.get(settings),

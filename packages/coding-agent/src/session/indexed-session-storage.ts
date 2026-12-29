@@ -402,15 +402,16 @@ export class IndexedSessionStorage implements SessionStorage {
 
 	async deleteSessionWithArtifacts(
 		sessionPath: string,
-		options?: { historyDbPath?: string; statsDbPath?: string },
+		options?: { historyDbPath?: string; statsDbPath?: string; recapJournalPath?: string },
 	): Promise<void> {
 		await this.#awaitPath(sessionPath);
 		const sessionEntry = this.#index.get(sessionPath);
 		if (!sessionEntry) throw enoent(sessionPath);
-		// Capture the transcript before removal. History/stats are purged only
-		// after the backend remove succeeds, so a failed delete does not drop
-		// rows for a session that is still listed. An unreadable transcript
-		// still deletes; its id cannot be resolved.
+		// Capture the transcript before removal. History/stats are purged once
+		// the transcript is gone (on a successful remove, or after a partial
+		// remove that already dropped the transcript), so a remove that failed
+		// before touching it does not drop rows for a live session. An
+		// unreadable transcript still deletes; its id cannot be resolved.
 		let content: string | undefined;
 		try {
 			content = await this.readText(sessionPath);
@@ -435,12 +436,23 @@ export class IndexedSessionStorage implements SessionStorage {
 			this.#pushFrame(path, { mtimeMs: sessionEntry.mtimeMs, previous: entry, removal: true });
 		}
 
+		let removeError: Error | undefined;
 		try {
 			await this.#enqueuePaths(paths, () => this.#backend.remove(paths), { trackDrain: false });
 			for (const [path] of previous) this.#dropFrame(path, sessionEntry.mtimeMs);
 		} catch (err) {
 			for (const [path] of previous) this.#failFrame(path, sessionEntry.mtimeMs);
-			throw toError(err);
+			removeError = toError(err);
+			// A backend that removes the transcript before artifacts or metadata
+			// (SQL deletes one path at a time; Redis deletes file keys before
+			// metadata) can fail with the transcript already gone. A later retry
+			// cannot read its id back, so purge with the captured content once the
+			// backend confirms the transcript is gone.
+			let transcriptGone = false;
+			try {
+				transcriptGone = (await this.#backend.readFull(sessionPath)) === null;
+			} catch {}
+			if (!transcriptGone) throw removeError;
 		}
 
 		// Best-effort: a busy dashboard store never fails the delete itself.
@@ -449,8 +461,10 @@ export class IndexedSessionStorage implements SessionStorage {
 				content,
 				historyDbPath: options?.historyDbPath,
 				statsDbPath: options?.statsDbPath,
+				recapJournalPath: options?.recapJournalPath,
 			});
 		} catch {}
+		if (removeError) throw removeError;
 	}
 
 	openWriter(path: string, options?: { flags?: "a" | "w"; onError?: (err: Error) => void }): SessionStorageWriter {

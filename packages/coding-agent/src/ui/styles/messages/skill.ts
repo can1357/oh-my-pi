@@ -2,10 +2,11 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
-import type { TermChip } from "../../transcript/messages/chips";
+import type { RichTextTermChip } from "../../../atoms";
 import { fillRow, termOf } from "./fill";
 import { fileLink } from "../tools/file-common";
-import { bubbleMarkdown } from "./user";
+import { bubbleMarkdown, glowKeywords } from "./user";
+import type { GlowingKeyword } from "../../composer/magic-keywords";
 
 interface SkillTerm {
 	label: string;
@@ -14,9 +15,12 @@ interface SkillTerm {
 	lines?: string;
 	leading: boolean;
 	draft: string;
-	chips: readonly TermChip[];
+	chips: readonly RichTextTermChip[];
 	prompt: string;
+	promptChips?: readonly RichTextTermChip[];
 	expanded: boolean;
+	/** Magic keywords that glow in the draft. */
+	keywords?: readonly GlowingKeyword[];
 }
 
 const BG = "userMessageBg";
@@ -35,10 +39,15 @@ function paintSkill(node: UiNode, cx: PaintContext): Block {
 	);
 	const header = term.lines ? `${pill}  ${theme.fg("muted", term.lines)}` : pill;
 	const content: string[] = [...wrap(header, inner)];
+	const paintProse = term.draft ? glowKeywords(cx, term.draft, term.keywords ?? [], term.chips ?? []) : undefined;
 	if (term.leading && term.draft)
-		content.push("", ...bubbleMarkdown(theme, term.draft, inner, { chips: term.chips, hyperlinks: cx.hyperlinks }));
+		content.push(
+			"",
+			...bubbleMarkdown(theme, term.draft, inner, { chips: term.chips, paintProse, hyperlinks: cx.hyperlinks }),
+		);
 	if (term.expanded && term.prompt) {
-		content.push("", theme.fg("muted", "prompt"), "", ...bubbleMarkdown(theme, term.prompt, inner, {}));
+		const rows = bubbleMarkdown(theme, term.prompt, inner, { chips: term.promptChips, hyperlinks: cx.hyperlinks });
+		content.push("", theme.fg("muted", "prompt"), "", ...rows);
 	}
 	const rail = theme.bg(BG, theme.fg("customMessageLabel", theme.symbols.symbol("skill.rail")));
 	const callout = ["", ...content, ""].map(row => rail + fillRow(theme, BG, row === "" ? "" : ` ${row}`, boxWidth));
@@ -46,6 +55,7 @@ function paintSkill(node: UiNode, cx: PaintContext): Block {
 	const bubble = term.draft
 		? bubbleMarkdown(theme, term.draft, width, {
 				chips: term.chips,
+				paintProse,
 				padding: 1,
 				hyperlinks: cx.hyperlinks,
 			}).map(row => fillRow(theme, BG, row, width))

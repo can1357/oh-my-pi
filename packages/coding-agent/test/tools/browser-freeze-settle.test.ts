@@ -289,16 +289,21 @@ describe("browser settle — lifecycle freeze via CDP", () => {
 			const first = await acquireTab("settle-book", browser, {
 				timeoutMs: 1_000,
 				ownerSessionId: "session-A",
+				ownerAgentKey: "key-A",
 				persist: true,
 			});
 			expect(first.tab.persist).toBe(true);
 			expect(first.tab.frozen).toBe(false);
 			expect(first.tab.lastActivityAt).toBeGreaterThanOrEqual(before);
-			// Backdate, then reuse under a different session without persist: the
+			// Backdate, then reuse from a subagent without persist: the
 			// creator's opt-out and ownership survive, the clock refreshes.
 			first.tab.lastActivityAt -= 60_000;
 			const stale = first.tab.lastActivityAt;
-			const second = await acquireTab("settle-book", browser, { timeoutMs: 1_000, ownerSessionId: "session-B" });
+			const second = await acquireTab("settle-book", browser, {
+				timeoutMs: 1_000,
+				ownerSessionId: "session-B",
+				ancestorAgentKeys: ["key-A"],
+			});
 			expect(second.tab).toBe(first.tab);
 			expect(second.created).toBe(false);
 			expect(second.tab.ownerSessionId).toBe("session-A");
@@ -309,7 +314,14 @@ describe("browser settle — lifecycle freeze via CDP", () => {
 		async function cmux(name: string) {
 			mockCmuxSocket();
 			const browser = await acquireBrowser(makeKind(name), { cwd: "/tmp" });
-			return { browser, ...(await acquireTab(name, browser, { timeoutMs: 1_000, ownerSessionId: "session-A" })) };
+			return {
+				browser,
+				...(await acquireTab(name, browser, {
+					timeoutMs: 1_000,
+					ownerSessionId: "session-A",
+					ownerAgentKey: "key-A",
+				})),
+			};
 		}
 
 		it("neither freezes nor idle-closes an old non-headless tab", async () => {
@@ -386,8 +398,9 @@ describe("browser settle — lifecycle freeze via CDP", () => {
 
 		it("honors persist only on reuse by the owning session", async () => {
 			const { tab, browser } = await cmux("settle-rp");
+			// Session B is a subagent of the tab's creator.
 			const reuse = (ownerSessionId: string, persist?: boolean) =>
-				acquireTab(tab.name, browser, { timeoutMs: 1_000, ownerSessionId, persist });
+				acquireTab(tab.name, browser, { timeoutMs: 1_000, ownerSessionId, persist, ancestorAgentKeys: ["key-A"] });
 			expect((await reuse("session-B", true)).tab.persist).toBe(false);
 			expect((await reuse("session-A", true)).tab).toBe(tab);
 			expect(tab.persist).toBe(true);

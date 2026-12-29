@@ -161,8 +161,14 @@ export interface PaintContext {
  */
 export interface PaintImages {
 	rows(source: ImageSource, request: ImageRequest): ImageRows;
-	/** The terminal's cell size in pixels (what an image's natural size in cells is measured by). */
+	/**
+	 * The cell images are laid out in, in pixels: the terminal's cell as it
+	 * displays images (what an image's natural size in cells and a figure's
+	 * rasterization are measured by).
+	 */
 	cell(): CellSize;
+	/** The image protocol's cell in pixels (what SIXEL rasters are encoded, cut and measured in). */
+	rasterCell(): CellSize;
 	/** Whether an image's pixels are still being prepared (reactive): settled blocks stay out of history meanwhile. */
 	pending?(): boolean;
 }

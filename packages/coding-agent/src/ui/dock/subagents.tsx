@@ -22,7 +22,7 @@ import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { ObservableSession } from "../../task/session-observer-registry";
-import { formatTaskId, isWaitingOnOwnWork, labelEchoesHandle } from "../../task/task-details";
+import { isWaitingOnOwnWork, labelEchoesHandle } from "../../task/task-details";
 import { HomeTextMemo, shortenEmbeddedPaths, shortenToolArgumentPaths } from "../../utils/render-utils";
 import "../styles/dock";
 
@@ -43,8 +43,6 @@ export interface SubagentCall {
 export interface SubagentEntry {
 	/** Registry id (the click target). */
 	readonly id: string;
-	/** `Anna>Bob` for nested ids. */
-	readonly displayId: string;
 	/** Agent type; a badge unless it is the generic `task`. */
 	readonly agent?: string;
 	/** The spawn description, when it says more than the id. */
@@ -162,7 +160,6 @@ export function subagentEntries(sessions: readonly ObservableSession[], modelBad
 		const call = previewCall(session);
 		out.push({
 			id: session.id,
-			displayId: formatTaskId(session.id),
 			...(agent ? { agent } : {}),
 			...(distinct ? { description: distinct } : {}),
 			...(preview ? { preview } : {}),

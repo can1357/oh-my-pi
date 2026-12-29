@@ -4,7 +4,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import "./setup";
 import { configureRecallFeatures } from "@oh-my-pi/pi-mnemopi/config";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
-import type { EpisodicGraph, RelatedMemory } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
+import { type EpisodicGraph, MAX_LINKS_PER_TYPE, type RelatedMemory } from "@oh-my-pi/pi-mnemopi/core/episodic-graph";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { transaction } from "../src/db";
 
@@ -204,7 +204,7 @@ describe("proactive memory linking", () => {
 	// frame, so the frame count separates one commit from one-per-edge.
 	it("links a new memory against an on-disk bank in a single commit", () => {
 		process.env.MNEMOPI_PROACTIVE_LINKING = "1";
-		const dir = TempDir.createSync("@mnemopi-proactive-commit-");
+		const dir = TempDir.createSync("mnemopi-proactive-commit-");
 		const beam = new BeamMemory({ sessionId: "proactive-commit", dbPath: dir.join("bank.db") });
 		try {
 			const seeded = 60;
@@ -223,9 +223,14 @@ describe("proactive memory linking", () => {
 			const linked = beam.db
 				.query("SELECT COUNT(*) AS count FROM graph_edges WHERE source = ? AND edge_type = 'related_to'")
 				.get(id) as { count: number };
-			expect(linked.count).toBe(seeded);
+			expect(linked.count).toBe(MAX_LINKS_PER_TYPE);
+			const written = beam.db.query("SELECT COUNT(*) AS count FROM graph_edges WHERE source = ?").get(id) as {
+				count: number;
+			};
+			// An edge write touches the table and its three indexes, so a commit per edge appends at least
+			// four frames per edge; the whole remember, linking included, stays well under that.
 			const wal = beam.db.query("PRAGMA wal_checkpoint(PASSIVE)").get() as { log: number };
-			expect(wal.log).toBeLessThan(seeded);
+			expect(wal.log).toBeLessThan(4 * written.count);
 		} finally {
 			beam.close();
 			dir.removeSync();

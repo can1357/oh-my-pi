@@ -49,14 +49,14 @@ function recordCreation(
 }
 
 it("ignores host MCP even when base options opt in (#1234)", async () => {
-	using dir = TempDir.createSync("@pi-acp-mcp-isolation-");
+	using dir = TempDir.createSync("pi-acp-mcp-isolation-");
 	const createSession = recordCreation();
 	await factory(dir, { baseOptions: { enableMCP: true }, createSession })(dir.path());
 	expect(createSession.mock.calls[0]?.[0].enableMCP).toBe(false);
 });
 
 it("rejects missing tools and disposes the completed session", async () => {
-	using dir = TempDir.createSync("@pi-acp-tool-allowlist-");
+	using dir = TempDir.createSync("pi-acp-tool-allowlist-");
 	const dispose = mock(async () => {});
 	const createSession = recordCreation({ getAllToolNames: () => ["read"], dispose });
 	const open = factory(dir, {
@@ -69,7 +69,7 @@ it("rejects missing tools and disposes the completed session", async () => {
 });
 
 it.each([false, true])("loads only trusted extensions before creating the session (throws=%s)", async throws => {
-	using dir = TempDir.createSync("@pi-acp-trusted-extension-");
+	using dir = TempDir.createSync("pi-acp-trusted-extension-");
 	const trusted = dir.join("trusted.ts");
 	const fired = dir.join("event-fired");
 	const ambient = dir.join("ambient-loaded");
@@ -100,7 +100,7 @@ it.each([false, true])("loads only trusted extensions before creating the sessio
 });
 
 it("re-resolves the title policy in the session cwd (PR #3736)", async () => {
-	using dir = TempDir.createSync("@pi-acp-title-prompt-");
+	using dir = TempDir.createSync("pi-acp-title-prompt-");
 	const project = dir.join("project");
 	await Bun.write(`${project}/.omp/TITLE_SYSTEM.md`, "Project-specific title policy.");
 	const createSession = recordCreation();
@@ -110,7 +110,7 @@ it("re-resolves the title policy in the session cwd (PR #3736)", async () => {
 
 describe("createAcpSessionFactory scope rebuild after discovery", () => {
 	it("does not write the scope of a session disposed while discovery is pending", async () => {
-		using tempDir = TempDir.createSync("@pi-acp-scope-disposal-");
+		using tempDir = TempDir.createSync("pi-acp-scope-disposal-");
 		const scopeModel = (id: string): Model<Api> =>
 			buildModel({
 				id,

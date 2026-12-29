@@ -545,8 +545,8 @@ describe("BTW follow-up lifecycle", () => {
 		await h.root("Topic", "Answer");
 		const panel = await h.history();
 		panel.press("f");
-		// An unreadable path comes back as a paste, as the interactive mode's image sink does.
-		h.handleImagePathPaste.mockImplementation(async path => panel.paste(path));
+		// An unreadable path comes back as typed text, as the interactive mode's image sink does.
+		h.handleImagePathPaste.mockImplementation(async path => h.ctx.promptPasteTarget!.insertText(path));
 		panel.paste("/tmp/btw-shot.png");
 		await drain();
 		expect(h.handleImagePathPaste.mock.calls).toEqual([["/tmp/btw-shot.png"]]);
@@ -897,5 +897,37 @@ describe("BTW follow-up composer", () => {
 		h.panel.press("c");
 		expect(h.onCopy).toHaveBeenCalledWith(h.record);
 		expect(h.onCancel).not.toHaveBeenCalled();
+	});
+});
+
+describe("BTW follow-up push-to-talk where Tern reports holds", () => {
+	it("lists the keys while a follow-up is open, takes back the space a held Space typed, then starts and stops", () => {
+		const events: string[] = [];
+		const model = new BtwHistoryModel({
+			records: [topicRecord("hold-root", "Original question", "Original answer", 1)],
+			onClose: () => {},
+			onCopy: () => {},
+			onCancel: () => {},
+			canFollowUp: () => true,
+			onFollowUp: async () => true,
+			terminalRows: () => 30,
+			spaceHold: () => ({
+				enabled: () => true,
+				hosted: () => true,
+				onStart: () => events.push("start"),
+				onEnd: () => events.push("end"),
+			}),
+		});
+		expect(model.holdKeys()).toBeUndefined();
+		model.openFollowUp("hold-root");
+		expect(model.holdKeys()).toEqual(["space"]);
+		model.paste("Why");
+		model.key(keyEvent("space"));
+		expect(model.composer?.draft.text).toBe("Why ");
+		model.hold("space", true);
+		expect(model.composer?.draft.text).toBe("Why");
+		model.hold("space", false);
+		expect(events).toEqual(["start", "end"]);
+		model.dispose();
 	});
 });

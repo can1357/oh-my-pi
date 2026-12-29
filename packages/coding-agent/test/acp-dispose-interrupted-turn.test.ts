@@ -36,7 +36,7 @@ describe("AcpAgent.dispose under a running turn", () => {
 	let modelRegistry: ModelRegistry;
 
 	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-acp-dispose-");
+		tempDir = TempDir.createSync("pi-acp-dispose-");
 		authStorage = await AuthStorage.create(":memory:");
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));

@@ -1,7 +1,10 @@
+import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as workerThreads from "node:worker_threads";
+import * as zlib from "node:zlib";
 import packageJson from "../package.json" with { type: "json" };
 import { embeddedAddon } from "./embedded-addon.js";
 import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionStamp } from "./version-sentinel.js";
@@ -198,7 +201,9 @@ function parseReleaseVersion(version) {
 
 function isOlderReleaseVersion(candidate, current) {
 	const candidateParts = parseReleaseVersion(candidate);
-	const currentParts = parseReleaseVersion(current);
+	// A prerelease (`19.4.11-canary.1`) counts as its release here: every release below
+	// 19.4.11 is older, 19.4.11 itself and anything above stays.
+	const currentParts = parseReleaseVersion(current.replace(/-[0-9A-Za-z.-]+$/, ""));
 	if (!candidateParts || !currentParts) return false;
 	for (let index = 0; index < candidateParts.length; index++) {
 		if (candidateParts[index] !== currentParts[index]) {
@@ -229,14 +234,88 @@ export function prepareNativeVersionDir(versionedDir) {
 }
 
 /**
- * Remove version-pinned native cache directories older than the loaded package.
- * Best-effort by design: permission errors and concurrent processes must not
- * abort startup after the native addon has already loaded successfully.
+ * Processes holding a file under `dir` mapped (Linux) or open (macOS), and
+ * whether the probe could inspect every process. Windows refuses to unlink a
+ * loaded DLL, so nothing there needs a probe.
  *
- * @param {{ nativesDir: string; currentVersion: string }} input
+ * @param {string} dir
+ * @returns {{ holders: number[]; complete: boolean }}
+ */
+export function nativeCacheHolders(dir) {
+	const holders = [];
+	if (process.platform === "darwin") {
+		// lsof walks every process's descriptors: about 1 s per 1,000 processes.
+		// `-b` would skip the stat calls `+D` needs to match the tree.
+		const result = childProcess.spawnSync("/usr/sbin/lsof", ["-nP", "-Fp", "+D", dir], { timeout: 5_000 });
+		for (const line of (result.stdout?.toString() ?? "").split("\n")) {
+			if (line.startsWith("p")) holders.push(Number(line.slice(1)));
+		}
+		// lsof exits 1 with no output when no process holds a file in the tree.
+		// Failed, killed, or warning probes are incomplete.
+		const complete =
+			!result.error &&
+			(result.stderr?.length ?? 0) === 0 &&
+			(result.status === 0 || (result.status === 1 && holders.length === 0));
+		return { holders, complete };
+	}
+	if (process.platform === "linux") {
+		// dlopen closes its descriptor, but the file remains in the process's
+		// memory map until it exits. /proc escapes newline in mapped paths.
+		const prefix = `${fs.realpathSync(dir)}/`.replaceAll("\n", "\\012");
+		for (const pid of fs.readdirSync("/proc")) {
+			if (!/^\d+$/.test(pid)) continue;
+			const procDir = `/proc/${pid}`;
+			try {
+				if (fs.readFileSync(`${procDir}/maps`, "utf8").includes(prefix)) holders.push(Number(pid));
+			} catch (err) {
+				// Exited, or unreadable: another user's process, PID 1 and system
+				// daemons, and same-uid processes holding capabilities we lack
+				// (`systemd --user`) all refuse an unprivileged reader. Counting
+				// those as holders would disable cleanup on every host, so a cache
+				// is reclaimed under sessions this process cannot inspect.
+				if (err.code === "ENOENT" || err.code === "ESRCH" || err.code === "EACCES" || err.code === "EPERM")
+					continue;
+				throw err;
+			}
+		}
+	}
+	return { holders, complete: true };
+}
+
+// Check the kernel rather than a loader-written lease: already running releases
+// do not know about the new cleanup policy. An incomplete probe must not
+// authorize deletion.
+function nativeCacheInUse(dir) {
+	const { holders, complete } = nativeCacheHolders(dir);
+	return holders.length > 0 || !complete;
+}
+
+function removeIdleNativeCache(dir, inUseProbe) {
+	const stat = fs.lstatSync(dir);
+	if (!stat.isDirectory() || Date.now() - stat.mtimeMs < NATIVE_CACHE_CLEANUP_GRACE_MS) return false;
+	const inUse = inUseProbe(dir);
+	// Startup may have touched or recreated the directory during the probe.
+	const after = fs.lstatSync(dir);
+	if (!after.isDirectory() || after.ino !== stat.ino || after.dev !== stat.dev || after.mtimeMs !== stat.mtimeMs)
+		return false;
+	if (inUse) {
+		// Avoid repeating the process scan on each launch while a session holds it.
+		const now = new Date();
+		fs.utimesSync(dir, now, now);
+		return false;
+	}
+	fs.rmSync(dir, { recursive: true, force: true });
+	return true;
+}
+
+/**
+ * Remove idle older release caches; a fresh or in-use directory is kept.
+ * Filesystem and process-probe failures cannot abort startup.
+ *
+ * @param {{ nativesDir: string; currentVersion: string; inUse?: (dir: string) => boolean }} input
  * @returns {string[]}
  */
-export function cleanupStaleNativeVersions({ nativesDir, currentVersion }) {
+export function cleanupStaleNativeVersions({ nativesDir, currentVersion, inUse = nativeCacheInUse }) {
 	const removed = [];
 	let entries;
 	try {
@@ -249,10 +328,7 @@ export function cleanupStaleNativeVersions({ nativesDir, currentVersion }) {
 		if (!entry.isDirectory() || !isOlderReleaseVersion(entry.name, currentVersion)) continue;
 		const targetPath = path.join(nativesDir, entry.name);
 		try {
-			const stat = fs.statSync(targetPath);
-			if (Date.now() - stat.mtimeMs < NATIVE_CACHE_CLEANUP_GRACE_MS) continue;
-			fs.rmSync(targetPath, { recursive: true, force: true });
-			removed.push(targetPath);
+			if (removeIdleNativeCache(targetPath, inUse)) removed.push(targetPath);
 		} catch {
 			// Stale caches are opportunistic cleanup only.
 		}
@@ -295,10 +371,47 @@ function isEmbeddedAddonFileCurrent(targetPath, file) {
 	}
 }
 
+/**
+ * macOS attaches `com.apple.quarantine` to every file a quarantine-enabled
+ * process writes, including `omp` when Chrome spawns it as the extension's
+ * native messaging host, and Gatekeeper then judges the addon at `dlopen()`
+ * (issue #22863). The bytes come from this signed executable, not a download,
+ * so the attribute is dropped before the file is published. Best-effort: the
+ * addon's own Developer ID signature still covers a failure.
+ */
+function clearQuarantine(filePath) {
+	if (process.platform !== "darwin") return;
+	try {
+		childProcess.spawnSync("/usr/bin/xattr", ["-d", "com.apple.quarantine", filePath], {
+			stdio: "ignore",
+			timeout: 5_000,
+		});
+	} catch {
+		// Best-effort: the addon's own Developer ID signature covers a failure.
+	}
+}
+
+/**
+ * Decompress an embedded addon's zstd frame with whichever runtime exposes zstd:
+ * Bun's native helper, or Node's `node:zlib` implementation where available.
+ * @param {Uint8Array} data
+ * @returns {Uint8Array}
+ */
+function zstdDecompressSync(data) {
+	const bunDecompress = globalThis.Bun?.zstdDecompressSync;
+	if (typeof bunDecompress === "function") return bunDecompress(data);
+	if (typeof zlib.zstdDecompressSync === "function") return zlib.zstdDecompressSync(data);
+	throw new Error(
+		"Embedded pi_natives addon extraction requires zstd decompression support " +
+			"(Bun's zstdDecompressSync or Node.js >= 22.15 node:zlib.zstdDecompressSync).",
+	);
+}
+
 function writeEmbeddedAddonFile(targetPath, content) {
 	const tempPath = `${targetPath}.tmp.${process.pid}.${Date.now()}`;
 	try {
 		fs.writeFileSync(tempPath, content, { mode: 0o755 });
+		clearQuarantine(tempPath);
 		fs.renameSync(tempPath, targetPath);
 	} catch (err) {
 		try {
@@ -337,7 +450,7 @@ export function extractEmbeddedAddon({ file, targetDir }) {
 	}
 	if (isEmbeddedAddonFileCurrent(targetPath, file)) return null;
 	if (prepareError) throw prepareError;
-	const content = Bun.zstdDecompressSync(fs.readFileSync(file.zstdPath));
+	const content = zstdDecompressSync(fs.readFileSync(file.zstdPath));
 	if (content.length !== file.size) {
 		throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
 	}
@@ -353,13 +466,10 @@ export function extractEmbeddedAddon({ file, targetDir }) {
 }
 
 /**
- * Best-effort removal of `embedded-<hash>` directories left by other builds of
- * this version. A directory refreshed within `NATIVE_CACHE_CLEANUP_GRACE_MS`
- * belongs to a build that is starting (or started) concurrently and is kept;
- * a directory still loaded by a running process (Windows locks it) is skipped.
- * Both are retried on a later start.
+ * Best-effort removal of idle `embedded-<hash>` directories left by other
+ * builds of this version. Fresh or in-use directories are kept for a later start.
  */
-export function pruneStaleEmbeddedAddons({ targetDir, keepHash }) {
+export function pruneStaleEmbeddedAddons({ targetDir, keepHash, inUse = nativeCacheInUse }) {
 	const keep = `${EMBEDDED_ADDON_DIR_PREFIX}${keepHash}`;
 	const removed = [];
 	let entries;
@@ -372,11 +482,9 @@ export function pruneStaleEmbeddedAddons({ targetDir, keepHash }) {
 		if (!entry.isDirectory() || !entry.name.startsWith(EMBEDDED_ADDON_DIR_PREFIX) || entry.name === keep) continue;
 		const dir = path.join(targetDir, entry.name);
 		try {
-			if (Date.now() - fs.statSync(dir).mtimeMs < NATIVE_CACHE_CLEANUP_GRACE_MS) continue;
-			fs.rmSync(dir, { recursive: true, force: true });
-			removed.push(dir);
+			if (removeIdleNativeCache(dir, inUse)) removed.push(dir);
 		} catch {
-			// In use by another process; retried on a later start.
+			// Cache cleanup must not prevent startup.
 		}
 	}
 	return removed;
@@ -824,11 +932,49 @@ export function openNativeAddon(candidate) {
 	return addonModule.exports;
 }
 
+const WASM_FILENAME = "pi_natives.wasm32-wasip1.wasm";
+
+/**
+ * Load the prebuilt WebAssembly addon synchronously when the caller forces the
+ * WASI target and the artifact sits beside this loader.
+ * @param {{ packageVersion: string }} ctx
+ * @param {string[]} errors
+ * @returns {Record<string, unknown> | null}
+ */
+function maybeLoadWasm(ctx, errors) {
+	const forced = process.env.PI_NATIVES_WASM === "1" || process.env.NAPI_RS_FORCE_WASI === "true";
+	if (!forced) return null;
+	const wasmPath = path.join(import.meta.dir, WASM_FILENAME);
+	if (!fs.existsSync(wasmPath)) return null;
+	try {
+		startupMarker(`native:wasm:${WASM_FILENAME}`);
+		// Resolve lazily with a non-literal filename so Bun client bundles and
+		// compiled `omp` binaries package zero bytes of wasm.js / @emnapi/*.
+		const wasmLoaderPath = path.join(import.meta.dir, ["wasm", "js"].join("."));
+		const { initWasmSync } = createRequire(import.meta.url)(wasmLoaderPath);
+		const bindings = initWasmSync(fs.readFileSync(wasmPath));
+		loadedAddon = {
+			path: "wasm32-wasip1",
+			version: bindingsReleaseVersion(bindings),
+			packageVersion: ctx.packageVersion,
+			stale: false,
+		};
+		startupMarker("native:loadNative:done");
+		return bindings;
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		errors.push(`${wasmPath}: ${message}`);
+		return null;
+	}
+}
+
 export function loadNative() {
 	startupMarker("native:loadNative:start");
 	const ctx = initLoaderContext();
 
 	const errors = [];
+	const wasmBindings = maybeLoadWasm(ctx, errors);
+	if (wasmBindings) return wasmBindings;
 	const embeddedFile = matchingEmbeddedAddonFile(ctx);
 	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, embeddedFile, errors);
 	const stagedCandidate = embeddedCandidate ? null : maybeStageNodeModulesAddon(ctx, errors);
@@ -848,12 +994,13 @@ export function loadNative() {
 			installNativeTokioRuntime(bindings);
 			configureGrammarDir(bindings, ctx.nativesDir);
 			loadedAddon = describeLoadedAddon(bindings, candidate, ctx);
-			cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
 			// Only the launched binary prunes: after a rebuild, a worker of a
 			// still-running session re-enters the older build's loader, whose
-			// "other builds" include the binary now on disk.
-			if (embeddedFile && Bun.isMainThread) {
-				pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
+			// "other builds" include the binary now on disk. Workers would also
+			// repeat the in-use probes (an `lsof` spawn per stale version on macOS).
+			if (workerThreads.isMainThread) {
+				cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
+				if (embeddedFile) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
 			}
 			startupMarker("native:loadNative:done");
 			return bindings;

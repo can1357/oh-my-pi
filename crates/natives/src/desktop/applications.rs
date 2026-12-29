@@ -60,18 +60,22 @@ pub struct ApplicationOpenOptions {
 #[napi(object)]
 #[derive(Clone, Debug)]
 pub struct OpenedApplication {
-	pub id:      String,
-	pub name:    String,
-	pub path:    String,
-	pub running: bool,
-	pub pid:     Option<u32>,
-	pub window:  Option<DesktopWindow>,
+	pub id:          String,
+	pub name:        String,
+	pub path:        String,
+	pub running:     bool,
+	pub pid:         Option<u32>,
+	pub window:      Option<DesktopWindow>,
+	/// On macOS, the application that was in front when an open without
+	/// `activate` or `reveal` started, when the opened application is in
+	/// front instead once the open returns; absent otherwise.
+	pub in_front_of: Option<Application>,
 }
 
 impl OpenedApplication {
 	pub(crate) fn new(application: Application, window: Option<DesktopWindow>) -> Self {
 		let Application { id, name, path, running, pid } = application;
-		Self { id, name, path, running, pid, window }
+		Self { id, name, path, running, pid, window, in_front_of: None }
 	}
 }
 
@@ -122,27 +126,56 @@ fn resolve_by<'a>(
 		.iter()
 		.filter(|app| app.id == input || app.path == input);
 	if let Some(first) = exact.next() {
-		return unique(first, exact.next(), input).map(Some);
+		return unique(first, exact, input).map(Some);
 	}
 	let folded = input.to_lowercase();
-	let mut names = apps.iter().filter(|app| app.name.to_lowercase() == folded);
-	let Some(first) = names.next() else {
+	let mut named: Vec<&Application> = apps
+		.iter()
+		.filter(|app| app.name.to_lowercase() == folded)
+		.collect();
+	// Only when no name matches as given does one that differs by invisible
+	// direction marks alone.
+	if named.is_empty() {
+		let unmarked = unmarked_lowercase(input);
+		named = apps
+			.iter()
+			.filter(|app| unmarked_lowercase(&app.name) == unmarked)
+			.collect();
+	}
+	let Some((&first, rest)) = named.split_first() else {
 		return Ok(None);
 	};
-	let Some(second) = names.next() else {
+	if rest.is_empty() {
 		return Ok(Some(first));
-	};
-	// Bundle flags are read only once a name ties, and only for its matches.
-	let mut regular = [first, second]
-		.into_iter()
-		.chain(names)
-		.filter(|app| !is_helper(app));
-	match (regular.next(), regular.next()) {
-		(Some(only), None) => Ok(Some(only)),
-		// The error names two apps the caller could mean, never a helper.
-		(Some(one), Some(other)) => unique(one, Some(other), input).map(Some),
-		(None, _) => unique(first, Some(second), input).map(Some),
 	}
+	// Bundle flags are read only once a name ties, and only for its matches.
+	let mut regular = named.iter().copied().filter(|app| !is_helper(app));
+	match regular.next() {
+		// The error names two apps the caller could mean, never a helper.
+		Some(one) => unique(one, regular, input).map(Some),
+		None => unique(first, rest.iter().copied(), input).map(Some),
+	}
+}
+
+/// `name` without the invisible direction marks and byte order mark some
+/// bundles put in their display names (one chat app's starts with U+200E, a
+/// left-to-right mark), which no one types, then lowercased.
+fn unmarked_lowercase(name: &str) -> String {
+	name
+		.chars()
+		.filter(|char| {
+			!matches!(
+				char,
+				'\u{061C}'
+					| '\u{200E}'
+					| '\u{200F}'
+					| '\u{202A}'..='\u{202E}'
+					| '\u{2066}'..='\u{2069}'
+					| '\u{FEFF}'
+			)
+		})
+		.collect::<String>()
+		.to_lowercase()
 }
 
 /// Whether `app` is a helper rather than an application a user opens: an
@@ -159,19 +192,54 @@ const fn is_helper(_: &Application) -> bool {
 	false
 }
 
+/// The app `input` names among `first` and the other matches, `rest`.
 fn unique<'a>(
 	first: &'a Application,
-	second: Option<&Application>,
+	mut rest: impl Iterator<Item = &'a Application>,
 	input: &str,
 ) -> CoreResult<&'a Application> {
-	if let Some(second) = second {
-		return Err(DesktopError::invalid_target(format!(
+	let Some(second) = rest.next() else {
+		return Ok(first);
+	};
+	running_copy(first, second, rest).ok_or_else(|| {
+		DesktopError::invalid_target(format!(
 			"application {input:?} is ambiguous; use an exact native path (matches include {:?} and \
 			 {:?})",
 			first.path, second.path,
-		)));
+		))
+	})
+}
+
+/// The only running match when all of them are copies of one app, which share
+/// its ID: an updater can run the app from a folder of its own while the
+/// installed copy stays idle. A copy that is not an `.app` cannot be launched,
+/// so it is never chosen.
+#[cfg(target_os = "macos")]
+fn running_copy<'a>(
+	first: &'a Application,
+	second: &'a Application,
+	rest: impl Iterator<Item = &'a Application>,
+) -> Option<&'a Application> {
+	if first.id != second.id {
+		return None;
 	}
-	Ok(first)
+	let mut running = None;
+	for app in [first, second].into_iter().chain(rest) {
+		if app.id != first.id || (app.running && running.replace(app).is_some()) {
+			return None;
+		}
+	}
+	running.filter(|app| is_app_bundle(Path::new(&app.path)))
+}
+
+/// Other platforms list each ID once.
+#[cfg(not(target_os = "macos"))]
+fn running_copy<'a>(
+	_: &'a Application,
+	_: &'a Application,
+	_: impl Iterator<Item = &'a Application>,
+) -> Option<&'a Application> {
+	None
 }
 
 /// `app`, read from an explicit path, with the running state of the listed
@@ -266,7 +334,9 @@ pub(crate) fn open(input: &str, options: ApplicationOpenOptions) -> CoreResult<O
 		let app = application(&apps, input)?;
 		let activate = options.activate.unwrap_or(false);
 		#[cfg(target_os = "macos")]
-		return platform::open(app, activate);
+		return platform::noting_front(!activate, platform::front_application, || {
+			platform::open(app, activate)
+		});
 		#[cfg(not(target_os = "macos"))]
 		return platform::open(app, activate)
 			.map(|application| OpenedApplication::new(application, None));
@@ -321,12 +391,10 @@ fn open_document(
 			.as_deref()
 			.map(|app| application(apps, app))
 			.transpose()?;
-		platform::open_document(
-			input,
-			app,
-			options.reveal.unwrap_or(false),
-			options.activate.unwrap_or(false),
-		)
+		let (reveal, activate) = (options.reveal.unwrap_or(false), options.activate.unwrap_or(false));
+		platform::noting_front(!reveal && !activate, platform::front_application, || {
+			platform::open_document(input, app, reveal, activate)
+		})
 	}
 	#[cfg(not(target_os = "macos"))]
 	{
@@ -364,11 +432,59 @@ mod tests {
 	}
 
 	#[test]
+	fn names_match_without_their_invisible_direction_marks() {
+		// WhatsApp's display name starts with a left-to-right mark.
+		let apps = [
+			app("net.whatsapp.WhatsApp", "\u{200E}WhatsApp", "/W.app"),
+			app("greek", "\u{200F}ΟΣ", "/G.app"),
+			app("joined", "Ed\u{200D}it", "/J.app"),
+		];
+		for (input, path) in [
+			("WhatsApp", "/W.app"),
+			("\u{FEFF}whatsapp\u{202C}", "/W.app"),
+			// A final sigma lowercases as the whole name does.
+			("ος", "/G.app"),
+		] {
+			assert_eq!(resolve(&apps, input).unwrap().unwrap().path, path, "{input:?}");
+		}
+		// A zero-width joiner is part of a name's spelling.
+		assert!(resolve(&apps, "Edit").unwrap().is_none());
+		// A name that matches as given wins over one that differs by marks.
+		let apps = [app("plain", "Editor", "/A.app"), app("marked", "\u{200E}Editor", "/B.app")];
+		assert_eq!(resolve(&apps, "editor").unwrap().unwrap().path, "/A.app");
+		assert_eq!(resolve(&apps, "\u{200E}Editor").unwrap().unwrap().path, "/B.app");
+		// Two names that match only once marks are removed still need a path.
+		assert!(resolve(&apps, "\u{200F}Editor").is_err());
+	}
+
+	#[test]
 	fn duplicate_names_and_bundle_id_copies_require_path() {
 		let apps = [app("same", "Editor", "/A.app"), app("same", "editor", "/B.app")];
 		assert!(resolve(&apps, "EDITOR").is_err());
 		assert!(resolve(&apps, "same").is_err());
 		assert_eq!(resolve(&apps, "/B.app").unwrap().unwrap().path, "/B.app");
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn the_only_running_copy_of_an_app_is_the_one_named() {
+		// Which bundle is a helper is decided here, not by what is installed.
+		let resolve = |apps: &[Application], input: &str| {
+			resolve_by(apps, input, |_| false).map(|app| app.unwrap().path.clone())
+		};
+		let running = |app: Application| Application { running: true, ..app };
+		let installed = app("chat", "Chat", "/Installed/Chat.app");
+		let updated = running(app("chat", "Chat", "/Support/Chat.app"));
+		let apps = [installed.clone(), updated.clone()];
+		for input in ["Chat", "chat"] {
+			assert_eq!(resolve(&apps, input).unwrap(), "/Support/Chat.app");
+		}
+		// A copy `open` could not launch, both copies running, or another app of
+		// that name, even listed last, still need a path.
+		let engine = running(app("chat", "Chat", "/Support/Chat.AppBundle/Chat"));
+		assert!(resolve(&[installed.clone(), engine], "chat").is_err());
+		assert!(resolve(&[running(installed.clone()), updated.clone()], "Chat").is_err());
+		assert!(resolve(&[installed, updated, app("other", "Chat", "/Other.app")], "Chat").is_err());
 	}
 
 	#[test]

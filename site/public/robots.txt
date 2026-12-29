@@ -1,0 +1,5 @@
+User-agent: *
+Allow: /
+Crawl-delay: 0
+
+Sitemap: https://omp.sh/sitemap.xml

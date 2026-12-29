@@ -78,6 +78,7 @@ describe("component escape bindings", () => {
 			getDiscoverableProviders: () => [],
 			getProviderDiscoveryState: () => undefined,
 			refreshIfStale: async () => false,
+			onCatalogLanded: () => () => {},
 			refreshProvider: async () => {},
 			authStorage: { keys: { source: () => undefined } },
 		} as unknown as ModelRegistry;

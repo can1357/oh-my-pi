@@ -5,6 +5,6 @@ auth "minimax-code-cn" {
 		auth-url "https://platform.minimaxi.com/subscribe/token-plan"
 		instructions "Subscribe to Token Plan and copy your API key"
 		prompt "Paste your MiniMax Token Plan API key" placeholder="sk-..."
-		validate "anthropic-messages" base-url="https://api.minimaxi.com/anthropic" model="MiniMax-M3"
+		validate "anthropic-messages" base-url="https://api.minimaxi.com/anthropic" model="MiniMax-M3.1-Flash"
 	}
 }

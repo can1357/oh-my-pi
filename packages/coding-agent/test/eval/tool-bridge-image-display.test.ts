@@ -21,3 +21,17 @@ describe("bridged tool image display", () => {
 		expect(displays).toEqual(displayed);
 	});
 });
+
+describe("functions.<name> in JS cells", () => {
+	const rt = sharedJsRuntime("tool-bridge-functions-alias-test");
+
+	it("runs the same host tool call as tool.<name>", async () => {
+		const calls: [string, unknown][] = [];
+		const { hooks } = collectHooks(async (name, args) => {
+			calls.push([name, args]);
+			return "contents";
+		});
+		expect(await rt().run("await functions.read({ path: 'a.ts' })", undefined, hooks)).toBe("contents");
+		expect(calls).toEqual([["read", { path: "a.ts" }]]);
+	});
+});

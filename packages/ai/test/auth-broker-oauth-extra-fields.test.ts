@@ -17,7 +17,7 @@ const EXTRA_FIELDS = {
 } as const;
 
 test("broker upload, snapshot, and upload response all preserve MCP OAuth extension fields", async () => {
-	await using temp = await TempDir.create("@auth-broker-extra-fields-");
+	await using temp = await TempDir.create("auth-broker-extra-fields-");
 	const serverStore = await SqliteAuthCredentialStore.open(temp.join("broker.db"));
 	const serverStorage = new AuthStorage(serverStore);
 	await serverStorage.credentials.reload();

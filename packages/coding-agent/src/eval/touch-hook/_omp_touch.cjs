@@ -87,11 +87,28 @@ function install(getRoute) {
 	wrap(fs, "createWriteStream", args => (writes(streamFlags(args[1])) ? first(args) : []));
 	if (typeof Bun !== "undefined") {
 		wrap(Bun, "write", args => [bunPath(args[0])]);
-		const file = Object.getPrototypeOf(Bun.file("."));
-		for (const name of ["write", "writer", "delete", "unlink"]) wrap(file, name, (_args, self) => [bunPath(self)]);
+		wrapBunFiles();
 	}
 	// Node: ESM importers of `node:fs` see the wrappers too. Bun's namespaces stay snapshots.
 	require("node:module").syncBuiltinESMExports?.();
+}
+
+/**
+ * Log writes made through `Bun.file()` objects. Their shared prototype takes the wrappers, except in an
+ * ahead-of-time compiled executable, where built-in prototypes are read-only: there every file
+ * `Bun.file` returns gets a prototype holding the wrappers between it and the built-in one.
+ */
+function wrapBunFiles() {
+	const base = Object.getPrototypeOf(Bun.file("."));
+	const layer = Object.create(base);
+	const methods = ["write", "writer", "delete", "unlink"].filter(name => typeof base[name] === "function");
+	for (const name of methods) wrap(layer, name, (_args, self) => [bunPath(self)]);
+	if (methods.every(name => Reflect.set(base, name, layer[name]))) return;
+	const open = Bun.file;
+	Bun.file = function file(...args) {
+		const opened = Reflect.apply(open, this, args);
+		return Object.getPrototypeOf(opened) === base ? Object.setPrototypeOf(opened, layer) : opened;
+	};
 }
 
 /** `namespace` (the module `specifier` named) as code should see it: for `node:fs`, with the wrappers. */
@@ -249,6 +266,9 @@ function candidateParent(file, directoryOp) {
 }
 // The worker owns a reusable connection while the writing thread waits on the shared ACK state.
 let relay;
+// Until the frame is on the channel: starting the relay worker and connecting, which a loaded machine slows.
+const SEND_TIMEOUT_MS = 10_000;
+// From the frame on the channel to its ACK. The broker answers within its own receipt timeout (1.5s).
 const ACK_TIMEOUT_MS = 2000;
 const MAX_PATH_BYTES = 65536;
 
@@ -348,12 +368,29 @@ function report(sock, id, file) {
 	const { worker, ack } = client;
 	Atomics.store(ack, 0, -1);
 	worker.postMessage(frame, [frame.buffer]);
-	if (Atomics.wait(ack, 0, -1, ACK_TIMEOUT_MS) === "timed-out") {
+	// The worker moves -1 to -2 once the frame is written, then to the ACK. Only the host's answer is
+	// held to the ACK budget: a cold relay must not cost a cell its tracking (a failed report ends the route).
+	if (!waitPast(ack, -1, SEND_TIMEOUT_MS) || !waitPast(ack, -2, ACK_TIMEOUT_MS)) {
 		// A late ACK must not satisfy the next route's request.
 		stopRelay(client);
 		return 2;
 	}
 	return Atomics.load(ack, 0);
+}
+
+/**
+ * Wait until `word[0]` is no longer `state`; false once `timeoutMs` passes first. The worker stores an ACK before it
+ * notifies, so that notify can land after this thread has seen the ACK and started the next report: "ok" alone does
+ * not mean the word changed. Taken as an answer, the report would pass on its frame's ACK to the next frame.
+ */
+function waitPast(word, state, timeoutMs) {
+	const deadline = performance.now() + timeoutMs;
+	for (;;) {
+		if (Atomics.load(word, 0) !== state) return true;
+		const left = deadline - performance.now();
+		if (left <= 0) return false;
+		Atomics.wait(word, 0, state, left);
+	}
 }
 
 // POSIX keys map each filesystem byte to one character. `/`, `.` and `..` still work

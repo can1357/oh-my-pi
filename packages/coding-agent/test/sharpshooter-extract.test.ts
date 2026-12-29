@@ -135,7 +135,7 @@ describe("maybeStartSharpshooterExtraction", () => {
 	});
 
 	it.each([false, true])("only stores queued deltas with verbatim evidence (tool response: %s)", async toolCall => {
-		using temp = TempDir.createSync("@sharpshooter-extract-");
+		using temp = TempDir.createSync("sharpshooter-extract-");
 		const cwd = temp.join("project");
 		const agentDir = temp.join("agent");
 		const deps = extractionDependencies(cwd, "Keep the cyan status indicator and never replace it with magenta.");

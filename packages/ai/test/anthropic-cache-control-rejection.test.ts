@@ -14,6 +14,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import { isCacheControlUnsupported } from "@oh-my-pi/pi-ai/error";
+import { resetAccountScopedProviderSessionState } from "@oh-my-pi/pi-ai/provider-session-state";
 import {
 	buildAnthropicClientOptions,
 	clearAnthropicFastModeFallback,
@@ -23,6 +24,7 @@ import {
 import { AnthropicMessagesClient, type AnthropicMessagesClientLike } from "@oh-my-pi/pi-ai/providers/anthropic-client";
 import type { CacheControlEphemeral, MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { AssistantMessage, Context, FetchImpl, Model, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { withOfficialAnthropicEndpoint } from "./helpers";
 
@@ -98,11 +100,9 @@ const newStates = () => new Map<string, ProviderSessionState>();
 /** Records each request's body and beta header, then answers via `respond`. */
 function capturingFetch(capture: Capture, respond: (body: MessageCreateParams) => Response): FetchImpl {
 	return async (input, init) => {
-		const raw = init?.body;
-		const text = raw instanceof Uint8Array ? new TextDecoder().decode(raw) : String(raw ?? "{}");
-		const body = JSON.parse(text) as MessageCreateParams;
-		capture.bodies.push(body);
 		const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+		const body = JSON.parse(requestBodyText(init) ?? "{}") as MessageCreateParams;
+		capture.bodies.push(body);
 		capture.betaHeaders.push(headers.get("anthropic-beta") ?? "");
 		return respond(body);
 	};
@@ -598,6 +598,38 @@ describe("Anthropic fast-mode re-arm through an opaque injected client", () => {
 		expect(countBreakpoints(capture.bodies[3])).toBe(0);
 		expect(capture.bodies).toHaveLength(5);
 	});
+});
+
+it("withholds the betas a 400 names as unexpected until the credential rotates", async () => {
+	const refused = ["tool-provenance-2026-10-26", "cache-diagnosis-2026-04-07"];
+	const capture = newCapture();
+	const states = newStates();
+	const fetch = capturingFetch(capture, () => {
+		const sent = capture.betaHeaders.at(-1)!.split(",");
+		if (!refused.some(beta => sent.includes(beta))) return successResponse();
+		const named = [...refused, "oauth-2025-04-20"].filter(beta => sent.includes(beta));
+		return reject400(
+			`Unexpected value(s) ${named.map(beta => `\`${beta}\``).join(", ")} for the \`anthropic-beta\` header. Please consult our documentation at platform.claude.com/docs or try again without the header.`,
+		);
+	});
+	const send = () =>
+		turn({ apiKey: "sk-ant-oat01-test", isOAuth: true, sessionId: "sess", providerSessionState: states, fetch });
+
+	expect((await send()).stopReason).toBe("stop");
+	expect(capture.bodies).toHaveLength(2);
+	expect(capture.bodies[0].diagnostics).toBeDefined();
+	expect(capture.bodies[1].diagnostics).toBeUndefined();
+	for (const beta of refused) expect(capture.betaHeaders[1]).not.toContain(beta);
+	expect(capture.betaHeaders[1]).toContain("oauth-2025-04-20");
+
+	await send();
+	expect(capture.bodies).toHaveLength(3);
+	for (const beta of refused) expect(capture.betaHeaders[2]).not.toContain(beta);
+
+	resetAccountScopedProviderSessionState(states);
+	await send();
+	expect(capture.bodies).toHaveLength(5);
+	expect(capture.betaHeaders[3]).toContain("tool-provenance-2026-10-26");
 });
 
 describe("isCacheControlUnsupported", () => {

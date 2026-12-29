@@ -30,6 +30,10 @@ use crate::bash::{
 /// safepoint. Progress stays in `ScratchIo::input`.
 const READS_PER_TURN: u32 = 16 * 1024;
 
+/// The longest here-document or here-string bash 5.2 on Linux hands `read`
+/// through a pipe; a longer one goes through a temporary file, a regular file.
+const DOCUMENT_PIPE_MAX: usize = 64 * 1024;
+
 /// Give the turn back with `key`: the engine waker fires first, so the op
 /// is runnable again at once (`Shell::runnable`).
 fn yield_turn<T>(tcx: &Context<'_>, key: T) -> T {
@@ -389,7 +393,10 @@ pub fn perform(
 		},
 		Probe::Input { fd, delim, lines, nchars, timeout_ns, squeeze_nul, span_parts, .. } => {
 			let handle = input_handle(k, vp, *fd);
-			let seekable = handle.kind() == Some(FileKind::Regular);
+			let file = handle.kind() == Some(FileKind::Regular);
+			// What a host reads ahead for an external is taken byte by byte
+			// too: giving some back moves the external's input as well.
+			let seekable = file && !handle.is_read_ahead();
 			// A Windows console in line mode ends a line with `\r\n`; a Unix
 			// terminal maps the `\r` to `\n` itself (ICRNL). Pipes and files
 			// keep their `\r`, as zsh does.
@@ -423,7 +430,16 @@ pub fn perform(
 				Live::ReadTimer(armed) => Some(armed.0),
 				_ => None,
 			};
-			let (at, check_first) = match (*timeout_ns, kept) {
+			// `-t` has no effect when reading from regular files (bash's
+			// `read`): such a read runs to its delimiter or end of file. A
+			// here-document or here-string is a regular file only here; bash
+			// passes a short one through a pipe, which keeps the timeout.
+			let regular = file
+				&& handle
+					.document_len()
+					.is_none_or(|len| len > DOCUMENT_PIPE_MAX);
+			let timeout_ns = if regular { None } else { *timeout_ns };
+			let (at, check_first) = match (timeout_ns, kept) {
 				(None, _) => (None, false),
 				(Some(_), Some(at)) => (Some(at), true),
 				(Some(t), None) => {

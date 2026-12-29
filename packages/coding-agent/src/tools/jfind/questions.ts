@@ -7,7 +7,9 @@
  * are deterministic.
  */
 import { type JsonValue, judgeQuestions, type NoulQuestion, renderQuestion } from "@oh-my-pi/pi-ai";
+import { countTokens, Encoding } from "@oh-my-pi/pi-natives";
 import { prompt } from "@oh-my-pi/pi-utils";
+import { MAX_SPOTLIGHT_BODY_BYTES } from "@oh-my-pi/pi-wire";
 import questionFile from "../../prompts/judge/find.json" with { type: "json" };
 import spotlightProbe from "../../prompts/tools/find-spotlight-probe.md" with { type: "text" };
 import spotlightTask from "../../prompts/tools/find-spotlight-task.md" with { type: "text" };
@@ -76,11 +78,10 @@ function sorted<T extends JsonValue>(record: Record<string, T>): Record<string, 
 /** One noul per file over a shared tree-rendered listing of the batch. */
 export function nameBatch(project: string, query: string, entries: readonly FileEntry[]): Request {
 	const questions: Record<string, NoulQuestion> = {};
-	entries.forEach((entry, i) => {
+	for (let i = 0; i < entries.length; i++) {
 		const key = entryKey(i);
-		const name = entry.rel.slice(entry.rel.lastIndexOf("/") + 1);
-		questions[key] = renderQuestion(QUESTIONS.name, { key, name, query });
-	});
+		questions[key] = renderQuestion(QUESTIONS.name, { key });
+	}
 	return {
 		state: {
 			criteria: { file: FILE_CRITERIA, folder: FOLDER_CRITERIA },
@@ -96,6 +97,71 @@ export function nameBatch(project: string, query: string, entries: readonly File
 
 /** Question id of the single Spotlight question in {@link spotlightNames}. */
 export const SPOTLIGHT_FILES = "files";
+
+/** Per-question rendered context, including the state, chat template and probe. */
+const SPOTLIGHT_CONTEXT_TOKENS = 1_048_576;
+/** Room for the system/tool template and, on the wire, the model and protocol wrappers. */
+const FRAME_HEADROOM = 4096;
+
+/**
+ * Fast byte-bound check: true when every entry in `entries` fits inside one Spotlight
+ * filename ranking without loading the tokenizer or waiting for lexical ranking.
+ */
+export function spotlightFitsAll(request: SpotlightRequest, entries: readonly FileEntry[]): boolean {
+	const frameBytes = Buffer.byteLength(JSON.stringify(request));
+	let safeBytes = SPOTLIGHT_CONTEXT_TOKENS - FRAME_HEADROOM - frameBytes;
+	for (let i = 0; i < entries.length; i++) {
+		safeBytes -= Buffer.byteLength(entries[i]!.rel) + 1;
+		if (safeBytes < 0) return false;
+	}
+	return true;
+}
+
+/**
+ * Largest lexical prefix that fits one filename ranking. For normal trees a byte per token is
+ * already safe (even 6x JSON escaping stays under 32 MiB), so don't load the tokenizer.
+ * For larger listings count Whiskers' Qwen3 tokens, allowing one newline between paths.
+ */
+export function spotlightNameCount(
+	request: SpotlightRequest,
+	ranked: readonly { node: number }[],
+	entries: readonly FileEntry[],
+): number {
+	const frameBytes = Buffer.byteLength(JSON.stringify(request));
+	let safeBytes = SPOTLIGHT_CONTEXT_TOKENS - FRAME_HEADROOM - frameBytes;
+	for (let i = 0; i < ranked.length; i++) {
+		safeBytes -= Buffer.byteLength(entries[ranked[i]!.node]!.rel) + 1;
+		if (safeBytes < 0) break;
+	}
+	if (safeBytes >= 0) return ranked.length;
+
+	const encoding = Encoding.Qwen3;
+	const stateTokens = countTokens(
+		[request.state.task!, request.state.intent!, request.source, request.questions[SPOTLIGHT_FILES]!],
+		encoding,
+	);
+	let tokens = SPOTLIGHT_CONTEXT_TOKENS - FRAME_HEADROOM - stateTokens;
+	let bytes = MAX_SPOTLIGHT_BODY_BYTES - FRAME_HEADROOM - frameBytes;
+	// Batch the native counts, stopping at the first full budget without encoding the rest of the tree.
+	for (let start = 0; start < ranked.length; start += 256) {
+		const paths: string[] = [];
+		const end = Math.min(ranked.length, start + 256);
+		for (let i = start; i < end; i++) paths.push(entries[ranked[i]!.node]!.rel);
+		const pathTokens = countTokens(paths, encoding) + paths.length;
+		const pathBytes = Buffer.byteLength(JSON.stringify(paths)) - 1; // JSON strings and their separators
+		if (pathTokens > tokens || pathBytes > bytes) {
+			for (let i = 0; i < paths.length; i++) {
+				tokens -= countTokens(paths[i]!, encoding) + 1;
+				bytes -= Buffer.byteLength(JSON.stringify(paths[i]!)) + 1;
+				if (tokens < 0 || bytes < 0) return start + i;
+			}
+		} else {
+			tokens -= pathTokens;
+			bytes -= pathBytes;
+		}
+	}
+	return ranked.length;
+}
 
 /**
  * Spotlight's filename ranking: the candidate paths as a `git ls-files`
@@ -146,10 +212,45 @@ export function passageBatch(query: string, rel: string, passages: readonly Pass
 	passages.forEach((passage, k) => {
 		const key = passageKey(k);
 		entries[key] = plainContent(passage);
-		questions[key] = renderQuestion(QUESTIONS.passage, { key, query });
+		questions[key] = renderQuestion(QUESTIONS.passage, { key });
 	});
 	return {
 		state: { criteria: PASSAGE_CRITERIA, file: rel, passages: entries, search: query },
+		questions,
+	};
+}
+
+/**
+ * Verification of complete passages from one or more files packed into one request.
+ * Single-file batches emit the compact {@link passageBatch} shape; mixed-file batches
+ * key passages by a deterministic file table so small files share a single judge round trip.
+ */
+export function multiPassageBatch(query: string, items: readonly { rel: string; passage: Passage }[]): Request {
+	const firstRel = items[0]!.rel;
+	if (items.every(item => item.rel === firstRel)) {
+		return passageBatch(
+			query,
+			firstRel,
+			items.map(item => item.passage),
+		);
+	}
+	const files: Record<string, string> = {};
+	const relToKey = new Map<string, string>();
+	const passages: Record<string, [string, string]> = {};
+	const questions: Record<string, NoulQuestion> = {};
+	items.forEach(({ rel, passage }, k) => {
+		let fileKey = relToKey.get(rel);
+		if (!fileKey) {
+			fileKey = `f${relToKey.size}`;
+			relToKey.set(rel, fileKey);
+			files[fileKey] = rel;
+		}
+		const key = passageKey(k);
+		passages[key] = [fileKey, plainContent(passage)];
+		questions[key] = renderQuestion(QUESTIONS.passage, { key });
+	});
+	return {
+		state: { criteria: PASSAGE_CRITERIA, files: sorted(files), passages, search: query },
 		questions,
 	};
 }

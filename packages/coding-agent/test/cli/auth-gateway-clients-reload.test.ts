@@ -5,7 +5,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 
 describe("auth-gateway serve --clients reload", () => {
 	it("applies edits, refuses every client while the file is invalid, and recovers once it is fixed", async () => {
-		using dir = TempDir.createSync("@omp-gateway-clients-");
+		using dir = TempDir.createSync("omp-gateway-clients-");
 		const file = dir.join("clients.json");
 		const original = JSON.stringify({ ci: { tokenSha256: hashAuthGatewayToken("ci-token") } });
 		await Bun.write(file, original);

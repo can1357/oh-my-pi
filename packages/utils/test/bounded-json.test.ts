@@ -22,21 +22,32 @@ describe("bounded body reads", () => {
 		expect(whole?.truncated).toBe(false);
 	});
 
-	it("rejects oversized JSON, cancelling the body when Content-Length already exceeds the cap", async () => {
-		const streamed = await readBoundedJson(chunked(['{"a":', '"bcdef"}']), 5).catch(caught => caught);
-		expect((streamed as BoundedJsonReadError).kind).toBe("size");
-
+	it.each(["streamed", "declared"])("reports %s JSON overflow without waiting for cancellation", async overflow => {
+		const cancellation = Promise.withResolvers<void>();
 		let cancelled = false;
 		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				if (overflow === "streamed") controller.enqueue(new TextEncoder().encode("0 "));
+			},
 			cancel() {
 				cancelled = true;
+				return cancellation.promise;
 			},
 		});
-		const response = new Response(body, { headers: { "content-length": "1000" } });
-		const error = await readBoundedJson(response, 5).catch(caught => caught);
-		expect(error).toBeInstanceOf(BoundedJsonReadError);
-		expect((error as BoundedJsonReadError).kind).toBe("size");
-		expect(cancelled).toBe(true);
+		const headers = overflow === "declared" ? { "content-length": "2" } : undefined;
+		const result = readBoundedJson(new Response(body, { headers }), 1).catch((error: unknown) => error);
+		const nextTurn = Promise.withResolvers<"pending">();
+		setImmediate(() => nextTurn.resolve("pending"));
+		try {
+			const error = await Promise.race([result, nextTurn.promise]);
+			expect(error).toBeInstanceOf(BoundedJsonReadError);
+			expect((error as BoundedJsonReadError).kind).toBe("size");
+			expect(cancelled).toBe(true);
+			expect(body.locked).toBe(false);
+		} finally {
+			cancellation.resolve();
+			await result;
+		}
 	});
 
 	it("stops waiting on a stalled body once the signal aborts", async () => {
@@ -44,5 +55,46 @@ describe("bounded body reads", () => {
 		const read = readBoundedBody(chunked(["partial"], { close: false }), 64, { signal: controller.signal });
 		controller.abort(new Error("deadline"));
 		await expect(read).rejects.toThrow("deadline");
+	});
+
+	it("rejects immediately and cancels a stalled body when the signal is already aborted", async () => {
+		const cancellation = Promise.withResolvers<void>();
+		let cancelled = false;
+		let pulled = false;
+		const body = new ReadableStream<Uint8Array>({
+			pull() {
+				pulled = true;
+			},
+			cancel() {
+				cancelled = true;
+				return cancellation.promise;
+			},
+		});
+		const reason = new Error("deadline");
+		const controller = new AbortController();
+		controller.abort(reason);
+
+		const read = readBoundedBody(new Response(body), 64, { signal: controller.signal }).catch(
+			(error: unknown) => error,
+		);
+		const nextTurn = Promise.withResolvers<"pending">();
+		setImmediate(() => nextTurn.resolve("pending"));
+		try {
+			const result = await Promise.race([read, nextTurn.promise]);
+			expect(result).toBe(reason);
+			expect(cancelled).toBe(true);
+			expect(pulled).toBe(false);
+			expect(body.locked).toBe(false);
+		} finally {
+			cancellation.resolve();
+		}
+	});
+
+	it("rejects immediately when the signal is already aborted even if the response has no body", async () => {
+		const reason = new Error("deadline");
+		const controller = new AbortController();
+		controller.abort(reason);
+
+		await expect(readBoundedBody(new Response(null), 64, { signal: controller.signal })).rejects.toBe(reason);
 	});
 });

@@ -254,6 +254,12 @@ function expiry(node: KdlNodeView): CompiledCredentialExpiry {
 			if (fallback !== undefined) result.fallbackMs = fallback;
 			return result;
 		}
+		case "timestamp": {
+			if (propString(node, "from") !== undefined || propInt(node, "fallback-ms") !== undefined) malformed(node);
+			const path = propString(node, "path");
+			if (!path) malformed(node);
+			return { mode, path, skewMs };
+		}
 		case "never":
 			if (node.props.length > 0) malformed(node);
 			return { mode };
@@ -364,6 +370,7 @@ function validation(node: KdlNodeView): CompiledAuthValidation {
 		case "models-endpoint": {
 			leaf(node, [
 				"url",
+				"model",
 				"base-url-env",
 				"base-url-path",
 				"base-url-append",
@@ -373,6 +380,12 @@ function validation(node: KdlNodeView): CompiledAuthValidation {
 				"trust-forbidden",
 			]);
 			const result: CompiledAuthValidation = { kind, ...common, url: requiredProp(node, "url") };
+			const model = propString(node, "model");
+			if (model !== undefined) {
+				// A roster miss is reported as 403; trusting 403s would accept a key the roster does not entitle.
+				if (result.trustForbidden) malformed(node);
+				result.model = model;
+			}
 			const baseUrlEnv = propString(node, "base-url-env");
 			if (baseUrlEnv !== undefined) result.baseUrlEnv = baseUrlEnv;
 			const baseUrlPath = propString(node, "base-url-path");
@@ -388,6 +401,14 @@ function validation(node: KdlNodeView): CompiledAuthValidation {
 			if (propString(node, "headers-hook") !== undefined) result.headersHook = hookName(node, "headers-hook");
 			return result;
 		}
+		case "systemone":
+			leaf(node, ["url", "model", "label", "optional", "trust-forbidden"]);
+			return {
+				kind,
+				...common,
+				url: requiredProp(node, "url"),
+				model: requiredProp(node, "model"),
+			};
 		default:
 			return malformed(node);
 	}
@@ -443,6 +464,7 @@ function callback(node: KdlNodeView): CompiledCallback {
 		"redirect-uri",
 		"redirect-uri-env",
 		"port-fallback",
+		"fallback-port",
 		"manual-only",
 		"native-scheme",
 	]);
@@ -462,6 +484,8 @@ function callback(node: KdlNodeView): CompiledCallback {
 		if (!portEnv) malformed(node);
 		result.portEnv = portEnv;
 	}
+	const fallbackPort = propInt(node, "fallback-port");
+	if (fallbackPort !== undefined) result.fallbackPort = fallbackPort;
 	const redirectUri = propString(node, "redirect-uri");
 	const redirectUriEnv = propString(node, "redirect-uri-env");
 	if (redirectUri !== undefined || redirectUriEnv !== undefined) {
@@ -762,9 +786,18 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "org-scoped-identity":
 				result.orgScopedIdentity = singleBool(child);
 				break;
+			case "grant-ttl-ms":
+				result.grantTtlMs = singleInt(child);
+				break;
 			case "login-subscription":
 				result.loginSubscription = singleBool(child);
 				break;
+			case "max-in-flight": {
+				const value = singleInt(child);
+				if (value < 1) malformed(child);
+				result.maxInFlight = value;
+				break;
+			}
 			case "oauth-token-env":
 				result.oauthTokenEnv = stringList(child);
 				break;
@@ -784,11 +817,18 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 				result.listedFrom = instant;
 				break;
 			}
-			case "disabled":
-				leaf(child, []);
+			case "disabled": {
+				leaf(child, ["from"]);
 				result.disabled = singleString(child);
 				if (!result.disabled.trim()) malformed(child);
+				const from = propString(child, "from");
+				if (from !== undefined) {
+					const instant = utcInstant(from);
+					if (instant === undefined) malformed(child);
+					result.disabledFrom = instant;
+				}
 				break;
+			}
 			case "login-warning":
 				leaf(child, []);
 				result.loginWarning = singleString(child);

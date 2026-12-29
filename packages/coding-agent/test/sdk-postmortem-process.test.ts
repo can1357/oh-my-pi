@@ -41,7 +41,7 @@ describe("createAgentSession dispose releases postmortem registrations", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it("does not accumulate registrations across create/dispose cycles of MCP-owning sessions", async () => {
-		await using kit = new LeanSessionKit("@pi-sdk-dispose-postmortem-");
+		await using kit = new LeanSessionKit("pi-sdk-dispose-postmortem-");
 		// Registration id → live (uncancelled) count. Process-singleton cleanups (ssh, python kernels) register once
 		// and stay; per-session ones must not.
 		const live = new Map<string, number>();

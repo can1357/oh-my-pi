@@ -53,6 +53,8 @@ async function launchFailure(promise: Promise<unknown>): Promise<Error> {
 const TMUX = { TMUX: "/tmp/tmux.sock,1,0", TMUX_PANE: "%2" };
 const CMUX = { CMUX_WORKSPACE_ID: "workspace:1", CMUX_SURFACE_ID: "surface:1" };
 const HERDR = { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1" };
+const HERDR_DESKTOP = { HC_TERMINAL_ID: "t3", HC_TERMINAL_SOCKET: "/tmp/hc.sock" };
+const herdrLabels = (labels: Record<string, string>) => JSON.stringify({ address: "t3", labels });
 const ZELLIJ = { ZELLIJ: "0" };
 const LEAF = "12345678-1234-1234-1234-123456789abc";
 const ORCA = { ORCA_PANE_KEY: `tab-11:${LEAF}`, ORCA_WORKTREE_ID: "worktree-1" };
@@ -160,6 +162,10 @@ describe("terminal launch dispatcher", () => {
 		["does not accept a target", ZELLIJ, { ...zellij, placement: "window", target: "8" }],
 		["floating panes do not support a split direction", ZELLIJ, { ...zellij, floating: true, direction: "right" }],
 		["not supported on Windows", HERDR, herdr, "win32"],
+		["Herdr desktop terminal", {}, herdr],
+		["direction, focus, and tab labels", HERDR_DESKTOP, { ...herdr, direction: "down" }],
+		["direction, focus, and tab labels", HERDR_DESKTOP, { ...herdr, placement: "window", label: "agent" }],
+		["this machine's terminals and spaces only", HERDR_DESKTOP, { ...herdr, target: "vps/t7" }],
 		['requires shellGrammar: "posix"', CMUX, { ...tmux, multiplexer: "cmux" }],
 		['requires shellGrammar: "posix"', CMUX, { ...tmux, multiplexer: "cmux", placement: "window" }],
 		["terminal control bytes", CMUX, { ...cmux, cwd: "/repo\u0003" }],
@@ -441,15 +447,17 @@ describe("terminal launch dispatcher", () => {
 		}
 	});
 
-	it.skipIf(!posixHost)("creates a Herdr tab and removes its launch script when pane run fails", async () => {
+	it.skipIf(!posixHost)("closes a new Herdr tab and removes its launch script when pane run fails", async () => {
 		const { calls, launch } = harness({ HERDR_ENV: "1", HERDR_WORKSPACE_ID: "w1" }, [
 			'{"result":{"tab":{"tab_id":"w1:t2"},"root_pane":{"pane_id":"w1:p3"}}}',
 			{ stdout: "", exitCode: 1 },
+			"",
 		]);
 		const request = { ...herdr, placement: "window", target: "w1", label: "agent", focus: true } as const;
 		await expect(launch(request)).rejects.toThrow("pane run failed");
 		expect(calls[0]!.argv).toEqual(words("herdr tab create --workspace w1 --cwd /repo --label agent --focus"));
 		expect(calls[1]!.argv.slice(0, 4)).toEqual(words("herdr pane run w1:p3"));
+		expect(calls[2]!.argv).toEqual(words("herdr pane close w1:p3"));
 		await expect(fs.stat(path.dirname(calls[1]!.argv[4]!.slice("/bin/sh ".length)))).rejects.toThrow("ENOENT");
 	});
 
@@ -464,6 +472,59 @@ describe("terminal launch dispatcher", () => {
 		} finally {
 			await fs.rm(tempRoot, { recursive: true, force: true });
 		}
+	});
+
+	// The launch script lives under the real temp dir, whose Windows path is not a shell-neutral word.
+	it.skipIf(!posixHost)(
+		"joins this terminal's Herdr desktop tab and types the launch line into its shell",
+		async () => {
+			const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "herdr-core-argv-"));
+			try {
+				const recorder = path.join(tempRoot, "recorder.js");
+				await Bun.write(recorder, 'process.stdout.write(JSON.stringify(process.argv.slice(2)) + "\\n");\n');
+				const args = ["Ω 雪", "", "it's 'quoted'", "$(printf injected) * $HOME", "line\nbreak"];
+				const { calls, launch } = harness(HERDR_DESKTOP, [
+					herdrLabels({ "herdr.space": "s1", "herdr.tab": "tab2", other: "x" }),
+					'{"address":"t9","state":"running"}',
+					"{}",
+				]);
+				const result = await launch({ ...herdr, command: [process.execPath, recorder, ...args] });
+
+				expect(result).toEqual({ multiplexer: "herdr", placement: "pane", id: "t9" });
+				expect(calls).toHaveLength(3);
+				expect(calls[0]!.argv).toEqual(words("hc get --json -- t3"));
+				expect(calls[1]!.argv).toEqual(
+					words("hc run --bg --json --no-parent --cwd /repo --label herdr.space=s1 --label herdr.tab=tab2"),
+				);
+				const typed = calls[2]!.argv[5]!;
+				expect(calls[2]!.argv).toEqual([...words("hc send --json -- t9"), typed]);
+				expect(typed).toMatch(/^\/bin\/sh \/[A-Za-z0-9_./-]+$/);
+				const executed = await sh(typed, tempRoot);
+				expect(executed.exitCode).toBe(0);
+				expect(JSON.parse(executed.stdout)).toEqual(args);
+			} finally {
+				await fs.rm(tempRoot, { recursive: true, force: true });
+			}
+		},
+	);
+
+	it.skipIf(!posixHost)("opens a Herdr desktop tab in a target space and cleans up when send fails", async () => {
+		const { calls, launch } = harness(HERDR_DESKTOP, ['{"address":"t9"}', { stdout: "", exitCode: 1 }, "{}"]);
+		await expect(launch({ ...herdr, placement: "window", target: "s7" })).rejects.toThrow("hc send failed");
+		// An explicit space needs no label lookup, and a tab carries no herdr.tab label.
+		expect(calls[0]!.argv).toEqual(words("hc run --bg --json --no-parent --cwd /repo --label herdr.space=s7"));
+		await expect(fs.stat(path.dirname(calls[1]!.argv[5]!.slice("/bin/sh ".length)))).rejects.toThrow("ENOENT");
+		// Ending the new shell closes its tab in the app.
+		expect(calls[2]!.argv).toEqual(words("hc kill --json -- t9"));
+	});
+
+	it.each([
+		["pane", { "herdr.space": "s1" }, "terminal shown in a Herdr tab"],
+		["window", {}, "space ID or a terminal shown in one"],
+	] as const)("starts nothing when this terminal is not shown in Herdr (%s)", async (placement, labels, error) => {
+		const { calls, launch } = harness(HERDR_DESKTOP, [herdrLabels(labels)]);
+		await expect(launch({ ...herdr, placement })).rejects.toThrow(error);
+		expect(calls.map(call => call.argv.slice(0, 2))).toEqual([["hc", "get"]]);
 	});
 
 	it("resolves an Orca pane by worktree-scoped pane identity and preserves shell argument boundaries", async () => {

@@ -15,6 +15,7 @@ const TOOL_DECLARATION_KEYS = Object.keys({
 	customWireName: true,
 	native: true,
 	examples: true,
+	editPayload: true,
 } satisfies Record<keyof Tool, true>) as (keyof Tool)[];
 
 /**

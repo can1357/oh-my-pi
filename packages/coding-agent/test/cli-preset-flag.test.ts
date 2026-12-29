@@ -8,7 +8,7 @@ import { runBun } from "./helpers/Ucodingagen30";
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 
 async function launch(args: string[]): Promise<{ exitCode: number; stderr: string }> {
-	using dir = TempDir.createSync("@omp-preset-flag-");
+	using dir = TempDir.createSync("omp-preset-flag-");
 	return runBun([cliEntry, "--no-session", ...args], dir.path());
 }
 

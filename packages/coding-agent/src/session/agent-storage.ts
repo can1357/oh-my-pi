@@ -164,7 +164,41 @@ export type UsageKind = (typeof USAGE_KINDS)[number];
 const USAGE_KINDS = ["command", "hint"] as const;
 
 /** Prepared statements for one `<kind>_usage` table. */
-type UsageStatements = { upsert: Statement; list: Statement };
+type UsageStatements = { record: (name: string, nowSec: number) => void; list: Statement };
+
+/**
+ * Persisted `<kind>_usage` row. `frecency` is the decayed use count as of `frecency_at`;
+ * `count - frecency_count` uses came from pre-v7 writers, which never update frecency.
+ */
+type UsageRow = { count: number; last_used_at: number; frecency: number; frecency_at: number; frecency_count: number };
+
+/** One counter key's usage. */
+export interface UsageStat {
+	/** Total uses. */
+	count: number;
+	/** Decayed use count as of {@link UsageStat.frecencyAt}; see {@link decayFrecency}. */
+	frecency: number;
+	/** Epoch seconds `frecency` is valid at. */
+	frecencyAt: number;
+}
+
+/** A use counts half as much per half-life of age. */
+const FRECENCY_HALF_LIFE_SEC = 7 * 24 * 60 * 60;
+
+/**
+ * Decays a frecency score from `fromSec` to `toSec`. A `toSec` before `fromSec` (a clock
+ * set back) decays nothing, so a score never exceeds its use count whatever the clock does.
+ */
+export function decayFrecency(score: number, fromSec: number, toSec: number): number {
+	return toSec > fromSec ? score * 2 ** ((fromSec - toSec) / FRECENCY_HALF_LIFE_SEC) : score;
+}
+
+/** Decayed use count of `row` at `nowSec`, dating uses pre-v7 writers recorded at the row's last use. */
+function rowFrecency(row: UsageRow, nowSec: number): number {
+	const uncounted = row.count - row.frecency_count;
+	const legacy = uncounted > 0 ? decayFrecency(uncounted, row.last_used_at, nowSec) : 0;
+	return decayFrecency(row.frecency, row.frecency_at, nowSec) + legacy;
+}
 
 type AgentConnection = {
 	db: Database;
@@ -183,7 +217,7 @@ type AgentConnection = {
 };
 
 /** Current agent.db schema version; bump when schema changes require migration. */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 8;
 const SQLITE_NOW_EPOCH = "CAST(strftime('%s','now') AS INTEGER)";
 
 /** Singleton instances per database path */
@@ -314,8 +348,8 @@ ON CONFLICT(model_key) DO UPDATE SET
 					"SELECT model_key, samples, output_tokens, gen_ms, ttft_samples, ttft_ms FROM model_perf WHERE model_key IS NOT NULL",
 				),
 				usage: {
-					command: this.#prepareUsageStatements(prepare, "command"),
-					hint: this.#prepareUsageStatements(prepare, "hint"),
+					command: this.#prepareUsageStatements(db, prepare, "command"),
+					hint: this.#prepareUsageStatements(db, prepare, "hint"),
 				},
 				releaseRegistration: registerSqliteQuarantineRelease(this.#dbPath, () => this.#detach(false)),
 			};
@@ -330,14 +364,23 @@ ON CONFLICT(model_key) DO UPDATE SET
 		}
 	};
 
-	#prepareUsageStatements(prepare: (sql: string) => Statement, kind: UsageKind): UsageStatements {
+	#prepareUsageStatements(db: Database, prepare: (sql: string) => Statement, kind: UsageKind): UsageStatements {
 		const table = `${kind}_usage`;
+		const columns = "count, last_used_at, frecency, frecency_at, frecency_count";
+		const select = prepare(`SELECT ${columns} FROM ${table} WHERE name = ?`);
+		const upsert = prepare(
+			`INSERT INTO ${table} (name, count, last_used_at, frecency, frecency_at, frecency_count) VALUES (?1, 1, ?2, ?3, ?2, 1)
+ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = excluded.last_used_at, frecency = excluded.frecency, frecency_at = excluded.frecency_at, frecency_count = ${table}.count + 1`,
+		);
+		// Read-decay-write in one immediate transaction: concurrent windows never lose a use,
+		// and uses from pre-v7 writers are folded in before `last_used_at` moves past them.
+		const record = db.transaction((name: string, nowSec: number) => {
+			const row = select.get(name) as UsageRow | null;
+			upsert.run(name, nowSec, (row ? rowFrecency(row, nowSec) : 0) + 1);
+		});
 		return {
-			upsert: prepare(
-				`INSERT INTO ${table} (name, count, last_used_at) VALUES (?, 1, ${SQLITE_NOW_EPOCH})
-ON CONFLICT(name) DO UPDATE SET count = ${table}.count + 1, last_used_at = ${SQLITE_NOW_EPOCH}`,
-			),
-			list: prepare(`SELECT name, count FROM ${table}`),
+			record: (name, nowSec) => record.immediate(name, nowSec),
+			list: prepare(`SELECT name, ${columns} FROM ${table}`),
 		};
 	}
 
@@ -489,6 +532,55 @@ CREATE TABLE settings (
 			using clearBackfillStmt = db.prepare("DELETE FROM meta WHERE key = ?");
 			clearBackfillStmt.run(MODEL_PERF_BACKFILL_KEY);
 		}
+		if (fromVersion < 7) {
+			this.#migrateUsageFrecency(db);
+		} else if (fromVersion < 8) {
+			this.#repairUsageFrecencyColumns(db);
+		}
+	}
+
+	/**
+	 * v7 → v8: earlier v7 builds added `frecency` as a sum of absolute exponentials and grew the
+	 * column set in steps, so a v7 table can miss `frecency_at`, `frecency_count`, or both.
+	 * Whatever is missing is added and the rows reseeded like a v6 upgrade; a table that already
+	 * has the decayed score keeps it.
+	 */
+	#repairUsageFrecencyColumns(db: Database): void {
+		const columns = [
+			["frecency", "REAL NOT NULL DEFAULT 0"],
+			["frecency_at", "INTEGER NOT NULL DEFAULT 0"],
+			["frecency_count", "INTEGER NOT NULL DEFAULT 0"],
+		] as const;
+		const repair = db.transaction(() => {
+			for (const kind of USAGE_KINDS) {
+				const table = `${kind}_usage`;
+				using infoStmt = db.prepare(`PRAGMA table_info(${table})`);
+				const present = new Set((infoStmt.all() as { name: string }[]).map(column => column.name));
+				const missing = columns.filter(([name]) => !present.has(name));
+				if (missing.length === 0) continue;
+				for (const [name, ddl] of missing) db.run(`ALTER TABLE ${table} ADD COLUMN ${name} ${ddl}`);
+				db.run(`UPDATE ${table} SET frecency = count, frecency_at = last_used_at, frecency_count = count`);
+			}
+		});
+		repair();
+	}
+
+	/**
+	 * v6 → v7: add frecency to the usage tables, seeding each row as if every use happened
+	 * at its last use. Uses a still-running v6 window records afterwards stay outside
+	 * `frecency_count` and are folded in later; see {@link rowFrecency}.
+	 */
+	#migrateUsageFrecency(db: Database): void {
+		const migrate = db.transaction(() => {
+			for (const kind of USAGE_KINDS) {
+				const table = `${kind}_usage`;
+				db.run(`ALTER TABLE ${table} ADD COLUMN frecency REAL NOT NULL DEFAULT 0`);
+				db.run(`ALTER TABLE ${table} ADD COLUMN frecency_at INTEGER NOT NULL DEFAULT 0`);
+				db.run(`ALTER TABLE ${table} ADD COLUMN frecency_count INTEGER NOT NULL DEFAULT 0`);
+				db.run(`UPDATE ${table} SET frecency = count, frecency_at = last_used_at, frecency_count = count`);
+			}
+		});
+		migrate();
 	}
 
 	#migrateSchemaV4ToV5(db: Database): void {
@@ -681,13 +773,13 @@ FROM model_usage_legacy
 		}
 	}
 	/**
-	 * Records one use of `name`, bumping its count and last-used timestamp.
+	 * Records one use of `name`, bumping its count, frecency, and last-used timestamp.
 	 * Failures are logged, never thrown: usage counts are advisory.
 	 * @param name - Counter key, e.g. a canonical command name ("model", "skill:review") or hint id
 	 */
 	recordUsage(kind: UsageKind, name: string): void {
 		try {
-			this.#connection.usage[kind].upsert.run(name);
+			this.#connection.usage[kind].record(name, Math.floor(Date.now() / 1000));
 		} catch (error) {
 			logger.warn("AgentStorage failed to record usage", { kind, name, error: String(error) });
 		}
@@ -713,18 +805,21 @@ FROM model_usage_legacy
 	}
 
 	/**
-	 * Gets usage counts of one kind; empty when the read fails.
-	 * @returns Counter key → use count
+	 * Gets usage stats of one kind; empty when the read fails.
+	 * @returns Counter key → use count and frecency
 	 */
-	listUsage(kind: UsageKind): Record<string, number> {
+	listUsage(kind: UsageKind): Map<string, UsageStat> {
 		try {
-			const rows = this.#connection.usage[kind].list.all() as Array<{ name: string; count: number }>;
-			const counts: Record<string, number> = {};
-			for (const row of rows) counts[row.name] = row.count;
-			return counts;
+			const rows = this.#connection.usage[kind].list.all() as Array<{ name: string } & UsageRow>;
+			const nowSec = Math.floor(Date.now() / 1000);
+			const stats = new Map<string, UsageStat>();
+			for (const row of rows) {
+				stats.set(row.name, { count: row.count, frecency: rowFrecency(row, nowSec), frecencyAt: nowSec });
+			}
+			return stats;
 		} catch (error) {
 			logger.warn("AgentStorage failed to list usage", { kind, error: String(error) });
-			return {};
+			return new Map();
 		}
 	}
 

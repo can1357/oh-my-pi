@@ -634,6 +634,8 @@ describe("cursor rich discovery review regressions", () => {
 			// Not on the card: left unpriced rather than borrowing another provider's card.
 			"kimi-k2.5": ZERO_COST,
 		});
+		// Cursor rows default to unknown pricing; a reviewed rate card makes the row fixed-priced.
+		expect(getModelPricingStatus(buildModel(specs.get("composer-2.5")!))).toBe("fixed");
 		expect(getModelPricingStatus(buildModel(specs.get("kimi-k2.5")!))).toBe("unknown");
 		const argonSwitch = Date.parse("2026-12-01T08:00:00Z");
 		for (const [id, multiplier] of [

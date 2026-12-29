@@ -5,11 +5,13 @@
  *
  * The selected turn's side preview holds its whole text and each inner block
  * (fenced code, quotes, links, commands, tool output) as sections the current
- * action can pick. Select/activate highlights a turn with blocks; use Blocks
- * to browse them or Copy/Select/Enter to accept the whole turn. A turn without
- * blocks activates immediately. When descended, ↑/↓ move between blocks, ← or
- * ⎋ back; ⏎ picks the focused block; `o` opens a link block. Long sessions
- * replay only their tail until ↑ walks past it (or `a`).
+ * action can pick. ↑/↓ step the turns, ←/→ jump between user turns and `f`
+ * opens the word filter, as in `/rewind` (`./turn-filter`). Select/activate
+ * highlights a turn with blocks; use Blocks (⇥) to browse them or
+ * Copy/Select/Enter to accept the whole turn. A turn without blocks activates
+ * immediately. When descended, ↑/↓ move between blocks, ⇥, ← or ⎋ back;
+ * ⏎ picks the focused block; `o` opens a link block. Long sessions replay
+ * only their tail until a step walks past it (or `a`, or a filter query).
  *
  * The terminal fills the screen with the branch drawn by the transcript's own
  * blocks (`./transcript-turns`; ^O expands them), the outlined turn boxed, or
@@ -24,7 +26,7 @@ import { cancelKbd } from "../../keys/hints";
 import { previewLine, TRUNCATE_LENGTHS } from "../../../utils/render-utils";
 import type { CopyBlock, CopyPickSource } from "../../../modes/view-model/overlays/copy-selector";
 import { commandFromToolCall } from "../../../modes/view-model/overlays/copy-targets";
-import { isReplyWrite, toolResultReplies } from "../../../session/transcript/reply-write";
+import type { JobResultData } from "../../../session/transcript/tool-execution";
 import {
 	isUserRequestEntry,
 	recentTranscriptEntries,
@@ -36,7 +38,9 @@ import {
 import "../../styles/pickers/copy";
 import type { CopyLookTerm } from "../../styles/pickers/copy";
 import { closeAction, pickerAction } from "./select-sheet";
+import type { LineState } from "../settings/line-edit";
 import { TurnViews } from "./transcript-turns";
+import { filterPatterns, handleTurnFilterKey, restOnMatch, stepShown, type TurnFilterHandlers } from "./turn-filter";
 import {
 	appToolsExpandKeys,
 	matchesAnyKey,
@@ -46,6 +50,8 @@ import {
 
 export interface CopySelectorProps {
 	readonly entries: readonly TranscriptEntryLike[];
+	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
+	readonly jobResults?: ReadonlyMap<string, JobResultData>;
 	/** Replaces the "Copy" heading when the picker serves another purpose. */
 	readonly title?: string;
 	/** The pick verb (default "copy"). */
@@ -79,18 +85,20 @@ interface MarkdownToken {
 	codeBlockStyle?: string;
 	tokens?: MarkdownToken[];
 	items?: MarkdownToken[];
+	/** A rich block's (`directive`) title. */
+	titleTokens?: MarkdownToken[];
 }
 
 /**
  * The turns of `entries`, tool results folded into their call's turn. An assistant message with
  * neither prose nor tool calls (e.g. a cancelled reply, or one with only thinking) has nothing to
- * copy, so it is not a target.
+ * copy, and a hidden message (context omp adds for the model) never showed, so neither is a target.
  */
 function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 	const targets: Target[] = [];
 	for (const entry of entries) {
 		const message = transcriptEntryMessage(entry);
-		if (!message) continue;
+		if (!message || (message.role === "custom" && !message.display)) continue;
 		const previous = targets.at(-1);
 		if (message.role === "toolResult" && previous) {
 			targets[targets.length - 1] = { ...previous, entries: [...previous.entries, entry] };
@@ -110,64 +118,13 @@ function targetsOf(entries: readonly TranscriptEntryLike[]): Target[] {
 const firstLine = (source: string): string =>
 	(source.split("\n").find(part => part.trim().length > 0) ?? "").replace(/\s+/g, " ").trim();
 
-/** One prose piece of a turn: message text, or an `out://` reply the transcript draws as prose of its own. */
-interface ProsePiece {
-	readonly text: string;
-	/** A reply starts its own paragraph rather than continuing the text. */
-	readonly reply: boolean;
-}
-
-/** Text a `write` call sends to the user as a reply (`out://`), else undefined. */
-function replyWriteText(name: string, args: unknown): string | undefined {
-	if (isReplyWrite(name, args) !== true || typeof args !== "object" || args === null) return undefined;
-	const text = (args as { content?: unknown }).content;
-	return typeof text === "string" && text.trim() ? text : undefined;
-}
-
-/** An assistant message's text blocks and reply writes, in document order. */
-function assistantProse(entry: TranscriptEntryLike): ProsePiece[] {
-	const message = transcriptEntryMessage(entry);
-	if (message?.role !== "assistant") return [];
-	const pieces: ProsePiece[] = [];
-	for (const part of message.content) {
-		if (part.type === "text") pieces.push({ text: (part as { text: string }).text, reply: false });
-		else if (part.type === "toolCall") {
-			const reply = replyWriteText(part.name, part.arguments);
-			if (reply !== undefined) pieces.push({ text: reply, reply: true });
-		}
-	}
-	return pieces;
-}
-
-/** Text blocks concatenate verbatim; a reply forms its own paragraph. */
-function joinProse(pieces: readonly ProsePiece[]): string {
-	let text = "";
-	let afterReply = false;
-	for (const piece of pieces) {
-		if (!piece.text) continue;
-		if ((piece.reply || afterReply) && text !== "" && !text.endsWith("\n")) text += "\n\n";
-		text += piece.text;
-		afterReply = piece.reply;
-	}
-	return text.trim();
-}
-
+/** An assistant message's text blocks, concatenated in document order. */
 function assistantText(entry: TranscriptEntryLike): string {
-	return joinProse(assistantProse(entry));
-}
-
-/**
- * The prose a turn shows, in transcript order: its assistant text and `out://` replies, then
- * the replies its tool results carry (`bash > out://`, an eval cell's bridged write).
- */
-function turnProse(target: Target): string {
-	const pieces = assistantProse(target.entries[0]!);
-	for (const entry of target.entries) {
-		const message = transcriptEntryMessage(entry);
-		if (message?.role !== "toolResult") continue;
-		for (const reply of toolResultReplies(message.details)) pieces.push({ text: reply, reply: true });
-	}
-	return joinProse(pieces);
+	const message = transcriptEntryMessage(entry);
+	if (message?.role !== "assistant") return "";
+	let text = "";
+	for (const part of message.content) if (part.type === "text") text += (part as { text: string }).text;
+	return text.trim();
 }
 
 function toolResultText(entry: TranscriptEntryLike): string {
@@ -211,7 +168,11 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 			}
 			if (token.type === "list") walk(token.items, top);
 			else if (token.type === "list_item") walk(token.tokens, top);
-			else walk(token.tokens, false);
+			else if (token.type === "directive") {
+				// A rich block's code is the reply's own, as in a list item; its title holds only inline text.
+				walk(token.titleTokens, false);
+				walk(token.tokens, top);
+			} else walk(token.tokens, false);
 		}
 	};
 	walk(lexMarkdown(text) as unknown as MarkdownToken[], true);
@@ -221,8 +182,6 @@ function markdownBlocks(text: string, entry: TranscriptEntryLike): CopyBlock[] {
 /** Inner blocks of a turn: markdown code/quotes/links, commands and tool output. */
 export function collectBlocks(target: Target): CopyBlock[] {
 	const blocks: CopyBlock[] = [];
-	/** Reply writes: their text came from the calls, their results hold a placeholder. */
-	const replyCalls = new Set<string>();
 	for (const entry of target.entries) {
 		const message = transcriptEntryMessage(entry);
 		if (!message) continue;
@@ -231,10 +190,6 @@ export function collectBlocks(target: Target): CopyBlock[] {
 			blocks.push(...markdownBlocks(assistantText(entry), entry));
 			for (const part of message.content) {
 				if (part.type !== "toolCall") continue;
-				if (isReplyWrite(part.name, part.arguments) === true) {
-					replyCalls.add(part.id);
-					continue;
-				}
 				const command = commandFromToolCall(part);
 				if (command)
 					blocks.push({
@@ -246,8 +201,6 @@ export function collectBlocks(target: Target): CopyBlock[] {
 					});
 			}
 		} else if (message.role === "toolResult") {
-			if (message.isError !== true && replyCalls.has(message.toolCallId)) continue;
-			for (const reply of toolResultReplies(message.details)) blocks.push(...markdownBlocks(reply, entry));
 			const text = toolResultText(entry);
 			if (text) blocks.push({ label: `${message.toolName} result`, content: text, entry });
 		} else if (message.role === "bashExecution") {
@@ -269,14 +222,12 @@ export function targetCopy(target: Target, blocks: readonly CopyBlock[]): { cont
 		case "user":
 			return { content: textContent(message.content as never, "\n"), label: "user message" };
 		case "assistant": {
-			const text = turnProse(target);
+			const text = assistantText(target.entries[0]!);
 			if (text) return { content: text, label: "assistant message" };
 			break;
 		}
 		case "toolResult": {
-			const content = [...toolResultReplies(message.details), toolResultText(entry)]
-				.filter(part => part.trim())
-				.join("\n\n");
+			const content = toolResultText(entry);
 			if (content) return { content, label: `${message.toolName} result` };
 			break;
 		}
@@ -306,11 +257,15 @@ export function targetCopy(target: Target, blocks: readonly CopyBlock[]): { cont
 	return { content: blocks.map(block => block.content).join("\n\n"), label: "turn content" };
 }
 
-/** Everything a turn (`entries`: its entry and folded tool results) says, lowercased: its text, commands and tool output. */
+/** Everything a turn says, lowercased: its text, commands and tool output (`blocks`: its inner blocks). */
+function targetSearchText(target: Target, blocks: readonly CopyBlock[]): string {
+	return [targetCopy(target, blocks).content, ...blocks.map(block => block.content)].join("\n").toLowerCase();
+}
+
+/** {@link targetSearchText} of the turn made of `entries`: its entry and folded tool results. */
 export function turnSearchText(entries: readonly TranscriptEntryLike[]): string {
 	const target: Target = { turnId: entries[0]?.id ?? "", isUserTurn: false, entries };
-	const blocks = collectBlocks(target);
-	return [targetCopy(target, blocks).content, ...blocks.map(block => block.content)].join("\n").toLowerCase();
+	return targetSearchText(target, collectBlocks(target));
 }
 
 function entryTime(entry: TranscriptEntryLike): string {
@@ -442,7 +397,7 @@ export function turnPreview(target: Target, content: string): JSXNode {
 	switch (message?.role) {
 		case "assistant":
 			// A pure tool turn previews its joined commands and results, not prose.
-			return turnProse(target) ? <md text={content} /> : <code text={content} wrap={true} />;
+			return assistantText(target.entries[0]!) ? <md text={content} /> : <code text={content} wrap={true} />;
 		case "user":
 		case "custom":
 		case "hookMessage":
@@ -468,14 +423,36 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		if (!blocks) blockCache.set(target.turnId, (blocks = collectBlocks(target)));
 		return blocks;
 	};
-	const target = (): Target | undefined => targets()[selected()];
-	const views = new TurnViews();
+	const filter = signal<LineState | undefined>(undefined);
+	/**
+	 * The turn outlined when typing began, until a step or click moves on: each edit rests from it, so a
+	 * half-typed word matching some old turn does not drag the outline there.
+	 */
+	let typedFrom: string | undefined;
+	const searchTexts = new Map<string, string>();
+	const searchTextOf = (t: Target): string => {
+		let text = searchTexts.get(t.turnId);
+		if (text === undefined) searchTexts.set(t.turnId, (text = targetSearchText(t, blocksOf(t))));
+		return text;
+	};
+	/** The turns the filter shows; every one without a query. */
+	const matches = computed((): readonly number[] => {
+		const patterns = filterPatterns(filter()?.text ?? "");
+		const shown: number[] = [];
+		targets().forEach((t, index) => {
+			if (patterns.every(pattern => pattern.test(searchTextOf(t)))) shown.push(index);
+		});
+		return shown;
+	});
+	/** The outlined turn; none while the filter matches nothing. */
+	const target = (): Target | undefined => (matches().includes(selected()) ? targets()[selected()] : undefined);
+	const views = new TurnViews(props.jobResults);
 	const messagesOf = (t: Target): AgentMessage[] => t.entries.flatMap(entry => transcriptEntryMessage(entry) ?? []);
 	const action = props.actionLabel ?? "copy";
 
 	const loadEarlier = (): void => {
 		if (!truncated()) return;
-		const keep = target()?.turnId;
+		const keep = targets()[selected()]?.turnId;
 		batch(() => {
 			truncated.set(false);
 			const restored = keep ? targets().findIndex(t => t.turnId === keep) : -1;
@@ -519,7 +496,19 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 	};
 	const escape = (): void => {
 		if (blockAt() !== undefined) blockAt.set(undefined);
+		else if (filter()) filter.set(undefined);
 		else props.onCancel();
+	};
+	/** Step to the nearest shown turn; above the replayed tail, load the rest first. */
+	const stepTurn = (delta: -1 | 1, userTurnsOnly: boolean): void => {
+		const all = targets();
+		const next = stepShown(matches(), selected(), delta, index => !userTurnsOnly || all[index]!.isUserTurn);
+		typedFrom = undefined;
+		if (next !== undefined) selected.set(next);
+		else if (delta < 0 && truncated()) {
+			loadEarlier();
+			stepTurn(delta, userTurnsOnly);
+		}
 	};
 	const move = (delta: -1 | 1): void => {
 		const at = blockAt();
@@ -529,16 +518,45 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 			if (next >= 0 && next < blocksOf(current).length) blockAt.set(next);
 			return;
 		}
-		const next = selected() + delta;
-		if (next >= 0 && next < targets().length) selected.set(next);
-		else if (delta < 0 && truncated()) {
-			loadEarlier();
-			move(delta);
-		}
+		stepTurn(delta, false);
+	};
+	const openFilter = (): void => {
+		typedFrom = undefined;
+		filter.set({ text: "", cursor: 0 });
+	};
+	const filterKeys: TurnFilterHandlers = {
+		close: () => filter.set(undefined),
+		accept: pick,
+		toggleExpanded: () => views.toggleExpanded(),
+		step: stepTurn,
+		edit: line => {
+			typedFrom ??= targets()[selected()]?.turnId;
+			// A query searches the whole session, not just the replayed tail.
+			if (line.text.trim()) loadEarlier();
+			batch(() => {
+				const changed = line.text !== filter()?.text;
+				filter.set(line);
+				if (!changed) return;
+				const from = targets().findIndex(t => t.turnId === typedFrom);
+				selected.set(restOnMatch(matches(), from < 0 ? selected() : from));
+			});
+		},
 	};
 
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;
+		const id = selectKeyId(key);
+		// Tab bound to cancel or expand keeps that meaning.
+		if (id === "tab" && !matchesSelectCancel(key) && !matchesAnyKey(key, appToolsExpandKeys())) {
+			if (blockAt() === undefined) descend();
+			else blockAt.set(undefined);
+			return true;
+		}
+		const line = filter();
+		if (line && blockAt() === undefined) {
+			handleTurnFilterKey(line, key, filterKeys);
+			return true;
+		}
 		if (matchesSelectCancel(key)) {
 			escape();
 			return true;
@@ -547,7 +565,7 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 			views.toggleExpanded();
 			return true;
 		}
-		switch (selectKeyId(key)) {
+		switch (id) {
 			case "up":
 				move(-1);
 				return true;
@@ -555,10 +573,14 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 				move(1);
 				return true;
 			case "right":
-				descend();
+				if (blockAt() === undefined) stepTurn(1, true);
 				return true;
 			case "left":
 				if (blockAt() !== undefined) blockAt.set(undefined);
+				else stepTurn(-1, true);
+				return true;
+			case "f":
+				if (blockAt() === undefined) openFilter();
 				return true;
 			case "a":
 			case "shift+a":
@@ -593,6 +615,7 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		const currentTargets = targets();
 		const index = currentTargets.findIndex(t => t.turnId === id);
 		if (index < 0) return;
+		typedFrom = undefined;
 		selected.set(index);
 		// A single Tern tap can activate a row. Don't skip its block choices.
 		if (activate && blocksOf(currentTargets[index]!).length === 0) pick();
@@ -612,6 +635,13 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 				return openLink();
 			case "earlier":
 				return loadEarlier();
+			case "filter":
+				if (blockAt() === undefined && !filter()) openFilter();
+				return;
+			// Tern's own "Clear search" button, shown when nothing matches.
+			case "clear":
+				if (filter()) filterKeys.edit({ text: "", cursor: 0 });
+				return;
 			case "close":
 				return escape();
 		}
@@ -622,7 +652,7 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		const at = blockAt();
 		return current && at !== undefined
 			? blocksOf(current).map((block, index) => blockPickerItem(current, block, index))
-			: targets().map(timelineItem);
+			: matches().map(index => timelineItem(targets()[index]!));
 	});
 	const actions = (): TspPickerAction[] => {
 		const current = target();
@@ -630,11 +660,17 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		const at = blockAt();
 		const focused = at === undefined ? undefined : blocks[at];
 		const out = [pickerAction("pick", `${action[0]!.toUpperCase()}${action.slice(1)}`, "enter", { primary: true })];
-		if (at === undefined && blocks.length > 0) out.push(pickerAction("blocks", "Blocks", "right"));
+		if (at === undefined && blocks.length > 0) out.push(pickerAction("blocks", "Blocks", "tab"));
 		if (focused?.href && props.onOpen) out.push(pickerAction("open-link", "Open link", "o"));
-		if (at === undefined && truncated()) out.push(pickerAction("earlier", "Earlier turns", "a"));
+		// While the filter field is up, letters are its text: no action may claim one as its key.
+		if (at === undefined && !filter()) {
+			out.push(pickerAction("filter", "Filter", "f"));
+			if (truncated()) out.push(pickerAction("earlier", "Earlier turns", "a"));
+		}
 		out.push(
-			at !== undefined ? pickerAction("back", "Back", ["left", ...cancelKbd()], { end: true }) : closeAction(),
+			at !== undefined
+				? pickerAction("back", "Back", ["left", ...cancelKbd()], { end: true })
+				: closeAction(filter() ? "Show all" : undefined),
 		);
 		return out;
 	};
@@ -662,20 +698,27 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 		const at = blockAt();
 		const current = target();
 		const blocks = current ? blocksOf(current) : [];
+		const line = at === undefined ? filter() : undefined;
+		const shown = matches();
 		return {
 			look: "omp.copy",
 			role: "omp.copy",
 			heading: props.title,
-			turns: targets().map((t, index) => ({
-				blocks: views.blocks(t.turnId, messagesOf(t)),
-				outlined: index === selected() && at === undefined,
-				count: blocksOf(t).length,
-			})),
+			turns: shown.map(index => {
+				const t = targets()[index]!;
+				return {
+					blocks: views.blocks(t.turnId, messagesOf(t)),
+					outlined: index === selected() && at === undefined,
+					count: blocksOf(t).length,
+				};
+			}),
+			filter: line,
+			empty: line && shown.length === 0 ? `No turns match "${line.text.trim()}"` : undefined,
 			descended:
 				at === undefined || !current
 					? undefined
 					: {
-							at: selected(),
+							at: shown.indexOf(selected()),
 							blocks: blocks.map((block, index) => {
 								const lines = block.content.split("\n");
 								return {
@@ -689,9 +732,11 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 			counter:
 				at !== undefined
 					? `${at + 1}/${blocks.length}`
-					: targets().length > 0
-						? `${selected() + 1}/${targets().length}`
-						: "",
+					: shown.length > 0
+						? `${shown.indexOf(selected()) + 1}/${shown.length}`
+						: line
+							? "no matches"
+							: "",
 			action,
 			opens: props.onOpen !== undefined,
 			truncated: truncated(),
@@ -708,7 +753,9 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 			size="lg"
 			layout={() => (blockAt() === undefined ? "timeline" : "rows")}
 			preview="side"
-			query={null}
+			query={() => (blockAt() === undefined ? (filter()?.text ?? null) : null)}
+			cursor={() => (blockAt() === undefined ? filter()?.cursor : undefined)}
+			placeholder="words…"
 			columns={[{ id: "at", format: "dim", priority: 1 }]}
 			items={items}
 			selected={() => {
@@ -720,7 +767,7 @@ export function CopySelector(props: CopySelectorProps): JSXNode {
 				const current = target();
 				return blockAt() !== undefined && current ? blocksOf(current).length : targets().length;
 			}}
-			empty="Nothing to copy"
+			empty={() => (filter() ? `No turns match "${filter()!.text.trim()}"` : "Nothing to copy")}
 			focus="list"
 			actions={actions}
 			term={term}

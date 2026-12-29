@@ -1,3 +1,6 @@
+mod pinned;
+pub(super) mod share;
+
 use std::{
 	ffi::c_void,
 	io,
@@ -44,13 +47,15 @@ struct ScreenCast {
 	fd:       OwnedFd,
 	position: Option<(i32, i32)>,
 	size:     Option<(i32, i32)>,
-	session:  Session<Screencast>,
+	session:  std::sync::Arc<Session<Screencast>>,
+	pin:      Option<pinned::Pin>,
 }
 
 struct CapturedFrame {
-	image:  Option<RgbaImage>,
-	width:  u32,
-	height: u32,
+	received: Option<Instant>,
+	image:    Option<RgbaImage>,
+	width:    u32,
+	height:   u32,
 }
 
 async fn portal_request<T>(request: impl Future<Output = Result<T, String>>) -> CoreResult<T> {
@@ -78,7 +83,7 @@ fn picker_request<'a, T: 'a>(
 	}
 }
 
-async fn open_screencast() -> CoreResult<ScreenCast> {
+async fn open_screencast(retained: bool) -> CoreResult<ScreenCast> {
 	let portal = portal_request(async {
 		Screencast::new()
 			.await
@@ -92,7 +97,11 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 			.map_err(|err| format!("ScreenCast CreateSession: {err}"))
 	})
 	.await?;
+	let session = std::sync::Arc::new(session);
 	let opened = async {
+		let mut pin = retained
+			.then(|| pinned::Pin::watch(std::sync::Arc::clone(&session)))
+			.flatten();
 		let restore_token = read_token(SCREENCAST_TOKEN);
 		picker_request(async {
 			portal
@@ -109,6 +118,12 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 				.map_err(|err| format!("ScreenCast SelectSources: {err}"))
 		})
 		.await?;
+		// Only a listener registered before Start can attest that this source
+		// was not revoked. Do not postpone the ordinary snapshot/picker to
+		// obtain optional strict continuity metadata.
+		if pin.as_ref().is_some_and(|p| p.generation().is_none()) {
+			pin = None;
+		}
 		let response = picker_request(async {
 			portal
 				.start(&session, None, StartCastOptions::default())
@@ -126,6 +141,15 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 		let node = stream.pipe_wire_node_id();
 		let position = stream.position();
 		let size = stream.size();
+		if !pinned::identified_monitor(
+			response.streams().len(),
+			stream.source_type(),
+			node,
+			position,
+			size,
+		) {
+			pin = None;
+		}
 		let fd = portal_request(async {
 			portal
 				.open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
@@ -133,11 +157,13 @@ async fn open_screencast() -> CoreResult<ScreenCast> {
 				.map_err(|err| format!("ScreenCast OpenPipeWireRemote: {err}"))
 		})
 		.await?;
-		Ok::<_, DesktopError>((node, fd, position, size))
+		Ok::<_, DesktopError>((node, fd, position, size, pin))
 	}
 	.await;
 	match opened {
-		Ok((node, fd, position, size)) => Ok(ScreenCast { node, fd, position, size, session }),
+		Ok((node, fd, position, size, pin)) => {
+			Ok(ScreenCast { node, fd, position, size, session, pin })
+		},
 		Err(error) => {
 			let _ = tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await;
 			Err(error)
@@ -227,28 +253,46 @@ fn rgba_from_buffer(
 		.ok_or_else(|| "failed to construct PipeWire RGBA frame".to_string())
 }
 
+/// Copy a dequeued frame out as RGBA, waiting for its producer to finish it no
+/// later than `deadline`.
+fn rgba_from_plane(
+	plane: &pipewire::Plane<'_>,
+	format: VideoFormat,
+	deadline: Instant,
+) -> CoreResult<RgbaImage> {
+	plane
+		.with_memory(format, deadline, |chunk, bytes| rgba_from_buffer(format, chunk, bytes))
+		.unwrap_or_else(|| {
+			Err(if Instant::now() >= deadline {
+				"PipeWire frame timed out".to_string()
+			} else {
+				"PipeWire frame buffer is not memory-mapped readable".to_string()
+			})
+		})
+		.map_err(DesktopError::capture_failed)
+}
+
 /// What the stream callbacks share with the loop waiting for a frame.
 struct Listener {
-	pw:     &'static PipeWire,
-	stream: *mut pipewire::Stream,
-	pixels: bool,
-	format: Option<VideoFormat>,
-	frame:  Option<CoreResult<CapturedFrame>>,
+	pw:       &'static PipeWire,
+	stream:   *mut pipewire::Stream,
+	pixels:   bool,
+	format:   Option<VideoFormat>,
+	frame:    Option<CoreResult<CapturedFrame>>,
+	deadline: Instant,
 }
 
 static STREAM_EVENTS: StreamEvents = StreamEvents::new(on_param_changed, on_process);
 
 unsafe extern "C" fn on_param_changed(data: *mut c_void, id: u32, param: *const SpaPod) {
-	if id != pipewire::SPA_PARAM_FORMAT || param.is_null() {
+	if id != pipewire::SPA_PARAM_FORMAT {
 		return;
 	}
 	// SAFETY: `data` is the stream's live `Listener`, and PipeWire calls back
 	// only from inside `pipewire::iterate`, while nothing else borrows it.
 	let listener = unsafe { &mut *data.cast::<Listener>() };
-	// SAFETY: PipeWire passes a valid POD for the duration of the call.
-	if let Some(format) = pipewire::parse_video_format(unsafe { pipewire::pod_bytes(param) }) {
-		listener.format = Some(format);
-	}
+	// SAFETY: a non-null format POD is valid for the duration of this callback.
+	listener.format = unsafe { pipewire::negotiated_format(param) };
 }
 
 unsafe extern "C" fn on_process(data: *mut c_void) {
@@ -263,48 +307,60 @@ unsafe extern "C" fn on_process(data: *mut c_void) {
 	if buffer.is_null() {
 		return;
 	}
+	let received = Instant::now();
 	// SAFETY: `buffer` stays dequeued until it is queued back below.
 	if let Some(plane) = unsafe { pipewire::first_plane(buffer) } {
-		let format = listener
-			.format
-			.unwrap_or(VideoFormat { format: 0, width: 0, height: 0 });
+		let format = listener.format.unwrap_or_default();
 		listener.frame = Some(if format.width == 0 || format.height == 0 {
 			Err(DesktopError::capture_failed("PipeWire negotiated an empty frame"))
 		} else if listener.pixels {
-			plane
-				.with_memory(|bytes| rgba_from_buffer(format, plane.chunk, bytes))
-				.unwrap_or_else(|| {
-					Err("PipeWire frame buffer is not memory-mapped readable".to_string())
-				})
-				.map(|image| CapturedFrame {
-					image:  Some(image),
-					width:  format.width,
-					height: format.height,
-				})
-				.map_err(DesktopError::capture_failed)
+			rgba_from_plane(&plane, format, listener.deadline).map(|image| CapturedFrame {
+				received: Some(received),
+				image:    Some(image),
+				width:    format.width,
+				height:   format.height,
+			})
 		} else {
 			// Validation needs the negotiated pixel extent, not a copy or
 			// conversion of the compositor's image buffer.
-			Ok(CapturedFrame { image: None, width: format.width, height: format.height })
+			Ok(CapturedFrame {
+				received: None,
+				image:    None,
+				width:    format.width,
+				height:   format.height,
+			})
 		});
 	}
 	// SAFETY: `buffer` was dequeued from this stream and is no longer read.
 	unsafe { (pw.pw_stream_queue_buffer)(listener.stream, buffer) };
 }
 
-/// The library objects of one capture, destroyed in reverse order of
+/// A stream listener, paired with the callbacks that read their `data` as it.
+trait StreamListener {
+	fn events() -> &'static StreamEvents;
+}
+
+impl StreamListener for Listener {
+	fn events() -> &'static StreamEvents {
+		&STREAM_EVENTS
+	}
+}
+
+/// The library objects of one stream, destroyed in reverse order of
 /// creation.
-struct Connection {
+struct Connection<L> {
 	pw:        &'static PipeWire,
 	main_loop: *mut pipewire::MainLoop,
+	/// The main loop's loop, which the stream's callbacks run in.
+	pw_loop:   *mut pipewire::Loop,
 	context:   *mut pipewire::Context,
 	core:      *mut pipewire::Core,
 	stream:    *mut pipewire::Stream,
 	hook:      *mut SpaHook,
-	listener:  *mut Listener,
+	listener:  *mut L,
 }
 
-impl Drop for Connection {
+impl<L> Drop for Connection<L> {
 	fn drop(&mut self) {
 		let pw = self.pw;
 		// SAFETY: each pointer is null or an object this connection created and
@@ -331,6 +387,97 @@ impl Drop for Connection {
 	}
 }
 
+impl<L: StreamListener> Connection<L> {
+	/// Connects a stream to the portal's `node` over `fd` with `flags`; its
+	/// callbacks reach the listener `listener` builds for the stream.
+	fn open(
+		pw: &'static PipeWire,
+		node: u32,
+		fd: OwnedFd,
+		flags: u32,
+		listener: impl FnOnce(*mut pipewire::Stream) -> L,
+	) -> CoreResult<Self> {
+		let failed =
+			|object: &str| DesktopError::capture_failed(format!("PipeWire {object}: creation failed"));
+		// SAFETY: pw_main_loop_new accepts null properties.
+		let main_loop = unsafe { (pw.pw_main_loop_new)(ptr::null()) };
+		if main_loop.is_null() {
+			return Err(failed("main loop"));
+		}
+		let mut connection = Self {
+			pw,
+			main_loop,
+			// SAFETY: `main_loop` is live.
+			pw_loop: unsafe { (pw.pw_main_loop_get_loop)(main_loop) },
+			context: ptr::null_mut(),
+			core: ptr::null_mut(),
+			stream: ptr::null_mut(),
+			hook: ptr::null_mut(),
+			listener: ptr::null_mut(),
+		};
+		// SAFETY: `pw_loop` is live; null properties are accepted.
+		connection.context = unsafe { (pw.pw_context_new)(connection.pw_loop, ptr::null_mut(), 0) };
+		if connection.context.is_null() {
+			return Err(failed("context"));
+		}
+		// SAFETY: the context is live and takes the fd, closing it on disconnect
+		// or failure.
+		connection.core = unsafe {
+			(pw.pw_context_connect_fd)(connection.context, fd.into_raw_fd(), ptr::null_mut(), 0)
+		};
+		if connection.core.is_null() {
+			return Err(failed("remote"));
+		}
+		let items = [
+			pipewire::SpaDictItem { key: c"media.type".as_ptr(), value: c"Video".as_ptr() },
+			pipewire::SpaDictItem { key: c"media.category".as_ptr(), value: c"Capture".as_ptr() },
+			pipewire::SpaDictItem { key: c"media.role".as_ptr(), value: c"Screen".as_ptr() },
+		];
+		let dict =
+			pipewire::SpaDict { flags: 0, n_items: items.len() as u32, items: items.as_ptr() };
+		// SAFETY: `dict` and its strings outlive the call, which copies them.
+		// The stream takes ownership of the properties.
+		connection.stream = unsafe {
+			let properties = (pw.pw_properties_new_dict)(&raw const dict);
+			(pw.pw_stream_new)(connection.core, c"omp-computer-capture".as_ptr(), properties)
+		};
+		if connection.stream.is_null() {
+			return Err(failed("stream"));
+		}
+		connection.hook = Box::into_raw(Box::new(SpaHook::new()));
+		connection.listener = Box::into_raw(Box::new(listener(connection.stream)));
+		let formats = pipewire::enum_formats();
+		let mut params = formats.each_ref().map(|pod| pod.as_ptr().cast::<SpaPod>());
+		// SAFETY: the stream is live; the hook and listener stay allocated until
+		// `Connection::drop` has destroyed the stream; the events table is
+		// static and reads `data` as `L`; the stream copies `params` during the
+		// call.
+		let connected = unsafe {
+			(pw.pw_stream_add_listener)(
+				connection.stream,
+				connection.hook,
+				L::events(),
+				connection.listener.cast(),
+			);
+			(pw.pw_stream_connect)(
+				connection.stream,
+				pipewire::SPA_DIRECTION_INPUT,
+				node,
+				flags,
+				params.as_mut_ptr(),
+				params.len() as u32,
+			)
+		};
+		if connected < 0 {
+			return Err(DesktopError::capture_failed(format!(
+				"PipeWire connect: {}",
+				io::Error::from_raw_os_error(-connected)
+			)));
+		}
+		Ok(connection)
+	}
+}
+
 fn grab_pipewire_frame(
 	pw: &'static PipeWire,
 	node: u32,
@@ -338,89 +485,15 @@ fn grab_pipewire_frame(
 	pixels: bool,
 ) -> CoreResult<CapturedFrame> {
 	control::check()?;
-	let failed =
-		|object: &str| DesktopError::capture_failed(format!("PipeWire {object}: creation failed"));
-	// SAFETY: pw_main_loop_new accepts null properties.
-	let main_loop = unsafe { (pw.pw_main_loop_new)(ptr::null()) };
-	if main_loop.is_null() {
-		return Err(failed("main loop"));
-	}
-	let mut connection = Connection {
-		pw,
-		main_loop,
-		context: ptr::null_mut(),
-		core: ptr::null_mut(),
-		stream: ptr::null_mut(),
-		hook: ptr::null_mut(),
-		listener: ptr::null_mut(),
-	};
-	// SAFETY: `main_loop` is live.
-	let pw_loop = unsafe { (pw.pw_main_loop_get_loop)(main_loop) };
-	// SAFETY: `pw_loop` is live; null properties are accepted.
-	connection.context = unsafe { (pw.pw_context_new)(pw_loop, ptr::null_mut(), 0) };
-	if connection.context.is_null() {
-		return Err(failed("context"));
-	}
-	// SAFETY: the context is live and takes the fd, closing it on disconnect or
-	// failure.
-	connection.core = unsafe {
-		(pw.pw_context_connect_fd)(connection.context, fd.into_raw_fd(), ptr::null_mut(), 0)
-	};
-	if connection.core.is_null() {
-		return Err(failed("remote"));
-	}
-	let items = [
-		pipewire::SpaDictItem { key: c"media.type".as_ptr(), value: c"Video".as_ptr() },
-		pipewire::SpaDictItem { key: c"media.category".as_ptr(), value: c"Capture".as_ptr() },
-		pipewire::SpaDictItem { key: c"media.role".as_ptr(), value: c"Screen".as_ptr() },
-	];
-	let dict =
-		pipewire::SpaDict { flags: 0, n_items: items.len() as u32, items: items.as_ptr() };
-	// SAFETY: `dict` and its strings outlive the call, which copies them. The
-	// stream takes ownership of the properties.
-	connection.stream = unsafe {
-		let properties = (pw.pw_properties_new_dict)(&raw const dict);
-		(pw.pw_stream_new)(connection.core, c"omp-computer-capture".as_ptr(), properties)
-	};
-	if connection.stream.is_null() {
-		return Err(failed("stream"));
-	}
-	connection.hook = Box::into_raw(Box::new(SpaHook::new()));
-	connection.listener = Box::into_raw(Box::new(Listener {
-		pw,
-		stream: connection.stream,
-		pixels,
-		format: None,
-		frame: None,
-	}));
-	let format = pipewire::enum_format();
-	let mut params = [format.as_ptr().cast::<SpaPod>()];
-	// SAFETY: the stream is live; the hook and listener stay allocated until
-	// `Connection::drop` has destroyed the stream; the events table is static;
-	// the stream copies `params` during the call.
-	let connected = unsafe {
-		(pw.pw_stream_add_listener)(
-			connection.stream,
-			connection.hook,
-			&raw const STREAM_EVENTS,
-			connection.listener.cast(),
-		);
-		(pw.pw_stream_connect)(
-			connection.stream,
-			pipewire::SPA_DIRECTION_INPUT,
-			node,
-			pipewire::PW_STREAM_FLAG_AUTOCONNECT | pipewire::PW_STREAM_FLAG_MAP_BUFFERS,
-			params.as_mut_ptr(),
-			params.len() as u32,
-		)
-	};
-	if connected < 0 {
-		return Err(DesktopError::capture_failed(format!(
-			"PipeWire connect: {}",
-			io::Error::from_raw_os_error(-connected)
-		)));
-	}
 	let deadline = Instant::now() + FRAME_TIMEOUT;
+	let connection = Connection::open(
+		pw,
+		node,
+		fd,
+		pipewire::PW_STREAM_FLAG_AUTOCONNECT | pipewire::PW_STREAM_FLAG_MAP_BUFFERS,
+		|stream| Listener { pw, stream, pixels, format: None, frame: None, deadline },
+	)?;
+	let pw_loop = connection.pw_loop;
 	loop {
 		control::check()?;
 		// SAFETY: the callbacks run only inside `pipewire::iterate`, so nothing
@@ -438,18 +511,23 @@ fn grab_pipewire_frame(
 	}
 }
 
+fn loaded(pw: pipewire::Loaded) -> CoreResult<&'static PipeWire> {
+	pw.map_err(|reason| {
+		DesktopError::capture_failed(format!(
+			"Wayland capture needs PipeWire's client library: {reason}"
+		))
+	})
+}
+
 fn capture_stream(
 	pw: pipewire::Loaded,
 	pixels: bool,
 ) -> CoreResult<(CapturedFrame, super::PortalGeometry)> {
 	control::check()?;
-	let pw = pw.map_err(|reason| {
-		DesktopError::capture_failed(format!(
-			"Wayland capture needs PipeWire's client library: {reason}"
-		))
-	})?;
+	let pw = loaded(pw)?;
 	let runtime = super::portal::portal_runtime()?;
-	let ScreenCast { node, fd, position, size, session } = runtime.block_on(open_screencast())?;
+	let ScreenCast { node, fd, position, size, session, .. } =
+		runtime.block_on(open_screencast(false))?;
 	let captured = grab_pipewire_frame(pw, node, fd, pixels);
 	let _ = runtime.block_on(async {
 		tokio::time::timeout(crate::desktop::CLOSE_TIMEOUT, session.close()).await
@@ -460,12 +538,14 @@ fn capture_stream(
 	Ok((captured, geometry))
 }
 
-pub(super) fn capture(pw: pipewire::Loaded) -> CoreResult<(RgbaImage, super::PortalGeometry)> {
+pub(super) fn capture(
+	pw: pipewire::Loaded,
+) -> CoreResult<(RgbaImage, super::PortalGeometry, Option<Instant>)> {
 	let (frame, geometry) = capture_stream(pw, true)?;
 	let image = frame
 		.image
 		.ok_or_else(|| DesktopError::internal("PipeWire capture omitted pixels"))?;
-	Ok((image, geometry))
+	Ok((image, geometry, frame.received))
 }
 
 pub(super) fn geometry(pw: pipewire::Loaded) -> CoreResult<super::PortalGeometry> {

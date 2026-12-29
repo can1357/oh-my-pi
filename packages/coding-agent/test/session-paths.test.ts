@@ -7,6 +7,7 @@ import {
 	computeDefaultSessionDirAsync,
 	hasPositiveMovedProjectEvidence,
 	readCwdIdentity,
+	sessionDirForCwd,
 	writeTerminalBreadcrumb,
 } from "@oh-my-pi/pi-coding-agent/session/session-paths";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -139,6 +140,16 @@ describe("legacy session directory migration", () => {
 			}
 		},
 	);
+
+	// Issue #21783: `\\?\` reached the directory name, and Windows refuses `?` in names.
+	test.skipIf(process.platform !== "win32")("files an extended-length cwd under the plain path's directory", () => {
+		const sessionsRoot = makeTempDir("omp-session-extlen-");
+		const plain = makeTempDir("omp-session-extlen-cwd-");
+		expect(sessionDirForCwd(`\\\\?\\${plain}`, sessionsRoot)).toBe(sessionDirForCwd(plain, sessionsRoot));
+		expect(sessionDirForCwd("\\\\?\\UNC\\server\\share\\x", sessionsRoot)).toBe(
+			sessionDirForCwd("\\\\server\\share\\x", sessionsRoot),
+		);
+	});
 
 	test("keeps normal home and temp session directory names", () => {
 		const root = makeTempDir("omp-session-scopes-");

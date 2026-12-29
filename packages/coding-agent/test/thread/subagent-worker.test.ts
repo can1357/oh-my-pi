@@ -79,18 +79,24 @@ describe("SubagentWorker", () => {
 			},
 		};
 		const exits: string[] = [];
+		const listen = vi.spyOn(Worker.prototype, "addEventListener");
+		cleanups.push(() => listen.mockRestore());
 		const worker = startWorker({
 			services: [...THREAD_SERVICES, probe],
 			entry: new URL("../fixtures/subagent-crash-worker.ts", import.meta.url),
 			onExit: (_worker, reason) => exits.push(reason),
 		});
+		// Registered after the SubagentWorker's own listener, so it runs once that one has seen the close.
+		const closed = Promise.withResolvers<void>();
+		const thread: unknown = listen.mock.contexts[0];
+		if (!(thread instanceof Worker)) throw new Error("the SubagentWorker attached no listener to its thread");
+		thread.addEventListener("close", () => closed.resolve());
 		await worker.ready;
 		await expect(worker.link.call("ping", -1)).rejects.toBeInstanceOf(RpcClosedError);
 		expect(worker.link.closed).toBe(true);
 		expect(worker.alive).toBe(false);
-		// The real worker's trailing `close` event arrives from another thread with no
-		// observable signal; give it time to land, then assert it reported nothing more.
-		await Bun.sleep(50);
+		// The crash already reported the exit; the thread's trailing `close` event must not report it again.
+		await closed.promise;
 		expect(exits).toHaveLength(1);
 		expect(exits[0]).toContain("crashed");
 		expect(serviceExits).toEqual(exits);
@@ -98,7 +104,7 @@ describe("SubagentWorker", () => {
 	});
 
 	it("delivers records logged while the worker module evaluates to main's sinks, in order and tagged", async () => {
-		const dir = TempDir.createSync("@pi-early-log-");
+		const dir = TempDir.createSync("pi-early-log-");
 		logger.setTransports({ console: false, file: path.join(dir.path(), "logs") });
 		const events: logger.LogEvent[] = [];
 		const unregister = logger.registerLogSink(event => {

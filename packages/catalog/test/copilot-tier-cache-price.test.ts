@@ -79,7 +79,7 @@ describe("Copilot tier cache pricing", () => {
 		// rule overlap, the other an identity tie. Every other row resolves through the real rules.
 		const resolveCatalogAxes = resolve.resolveCatalogAxes;
 		const unplaceable = new Set<string>();
-		spyOn(resolve, "resolveCatalogAxes").mockImplementation((spec, route) => {
+		spyOn(resolve, "resolveCatalogAxes").mockImplementation(spec => {
 			if (spec.id === "claude-sonnet-5.5-1m") {
 				unplaceable.add(spec.id);
 				throw new AmbiguousOverlapError("github-copilot", spec.id, "tierCacheFollowsInput", "a", "b");
@@ -88,7 +88,7 @@ describe("Copilot tier cache pricing", () => {
 				unplaceable.add(spec.id);
 				throw new AmbiguousIdentityError(spec.id, "a", "b", "family");
 			}
-			return resolveCatalogAxes(spec, route);
+			return resolveCatalogAxes(spec);
 		});
 		const data = [SONNET, HAIKU, entry("gpt-6-luna", [272_000, 13, 50], [936_000, 26, 75])];
 		const cost = await resolveCosts(data);

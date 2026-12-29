@@ -21,7 +21,7 @@ import {
 import type { UserMessageStats } from "@oh-my-pi/omp-stats/types";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-frustration-");
+installStatsTestIsolation("pi-stats-frustration-");
 
 afterEach(() => {
 	setStatsJudgeProvider(undefined);

@@ -29,7 +29,7 @@ afterEach(() => {
 });
 
 function makeCwd(): string {
-	tempDir = TempDir.createSync("@pi-plan-autosave-");
+	tempDir = TempDir.createSync("pi-plan-autosave-");
 	return tempDir.path();
 }
 
@@ -128,6 +128,7 @@ describe("plan-yolo approval autosave", () => {
 				capturedHandler = handler ?? undefined;
 			},
 			waitForSessionMessagePersistence: async () => {},
+			proposeHeadRefresh: async () => {},
 			localProtocolOptions: () => localOptions,
 		};
 		const host = new Proxy(members, {

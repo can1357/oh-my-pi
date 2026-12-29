@@ -1,12 +1,8 @@
 import { afterEach, expect, it } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
-import {
-	loadMnemopi,
-	loadMnemopiCore,
-	MnemopiSessionState,
-	setMnemopiSessionState,
-} from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
+import { MnemopiSessionState, setMnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
@@ -20,7 +16,7 @@ const states: MnemopiSessionState[] = [];
 const dirs: TempDir[] = [];
 
 function startSession(overrides: Record<string, unknown>): { state: MnemopiSessionState; tools: ToolSession } {
-	const dir = TempDir.createSync("@mnemopi-recall-features-");
+	const dir = TempDir.createSync("mnemopi-recall-features-");
 	dirs.push(dir);
 	const settings = Settings.isolated({
 		"memory.backend": "mnemopi",
@@ -90,9 +86,13 @@ it.each([false, true])("follows graph-linked memories only with polyphonic recal
 it.each([false, true])("only enhanced recall uses the per-instance query cache (%s)", async enhancedRecall => {
 	const { state, tools } = startSession({ "mnemopi.enhancedRecall": enhancedRecall });
 	await retain(tools, "The deploy runbook lives in the ops wiki");
-	await recallText(tools, "deploy runbook");
-	await recallText(tools, "deploy runbook");
-	const cache = state.getScopedRecallTargets()[0].memory.beam.caches.queryCache;
-	if (enhancedRecall) expect(cache?.stats()).toMatchObject({ hits: 1, misses: 1 });
-	else expect(cache).toBeUndefined();
+	const memory = state.getScopedRecallTargets()[0].memory;
+	// Each recall bumps the row's recall count; a cache hit replays the first recall's
+	// results, recorded before that bump, while a fresh ranking reads the bumped count.
+	const counts: number[] = [];
+	for (let i = 0; i < 2; i++) {
+		const [hit] = await memory.recallEnhanced("deploy runbook", 5);
+		counts.push(Number(hit?.recall_count));
+	}
+	expect(counts).toEqual(enhancedRecall ? [0, 0] : [0, 1]);
 });

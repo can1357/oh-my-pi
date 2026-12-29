@@ -414,9 +414,10 @@ function emit(mode: ScanMode, rows: readonly Map<number, number[]>[], layout: La
 			}
 		}
 		const order = [...groups.keys()].sort((a, b) => Number(b >>> 1 === state) - Number(a >>> 1 === state));
-		const shared = narrow && mode === FIND ? sharedRun(rows, state) : undefined;
+		const pairs = mode === FIND && narrow && groups.has(state << 1) ? restartPairs(rows, state) : undefined;
+		const shared = mode === FIND && !pairs ? sharedRun(rows, state, layout) : undefined;
 		// The pair scan runs on dispatch, not on every scalar self-loop iteration.
-		if (shared) emitSharedRun(c, shared, exitDepth);
+		if (shared) emitSharedRun(c, shared, exitDepth, layout);
 		/** Takes `action` from inside `nested` blocks of this state's loop. */
 		const act = (action: number, nested: number): void => {
 			if (action === EXIT) {
@@ -451,7 +452,7 @@ function emit(mode: ScanMode, rows: readonly Map<number, number[]>[], layout: La
 
 		c.loop();
 		const unmarkedStay = groups.get(state << 1);
-		if (unmarkedStay) emitSkip(c, unmarkedStay, { narrow, back, marked: false, markAddress });
+		if (unmarkedStay) emitSkip(c, unmarkedStay, { narrow, back, marked: false, markAddress }, pairs);
 		const markedStay = groups.get((state << 1) | 1);
 		if (markedStay) emitSkip(c, markedStay, { narrow, back, marked: true, markAddress });
 		c.get(P)
@@ -513,6 +514,44 @@ function emit(mode: ScanMode, rows: readonly Map<number, number[]>[], layout: La
 	]);
 }
 
+interface RestartPairs {
+	/** Units that can exit immediately, even when followed by a reset. */
+	barriers: number[];
+	/** Units that don't return every possible successor to the starting state. */
+	exceptions: number[];
+}
+
+/**
+ * A prefix like `gh|gl|sk` leaves the search state on every g and s. Most
+ * such starts fail one byte later. Skip the two bytes together when every
+ * possible successor returns to this state on the second byte.
+ */
+function restartPairs(rows: readonly Map<number, number[]>[], state: number): RestartPairs | undefined {
+	const row = rows[state]!;
+	if (row.size < 3 || row.size > 8) return undefined;
+	// A reset must itself stay so the first reported exception cannot
+	// land in the middle of a skipped pair.
+	let resets = row.get(state << 1)!;
+	let hasPair = false;
+	const barriers: number[] = [];
+	for (const [action, units] of row) {
+		if (action >>> 1 === state) continue;
+		const back = action < 0 ? undefined : rows[action >>> 1]?.get(state << 1);
+		if (back) {
+			const common = intersect(resets, back);
+			let count = 0;
+			for (let i = 0; i < common.length; i += 2) count += common[i + 1]! - common[i]! + 1;
+			if (count >= 80) {
+				resets = common;
+				hasPair = true;
+				continue;
+			}
+		}
+		barriers.push(...units);
+	}
+	return hasPair ? { barriers: joinRuns(barriers), exceptions: complement(resets, LAST_ASCII) } : undefined;
+}
+
 /**
  * At entry to a state loop, skips whole vectors of one self-loop action.
  * Unmarked, it then lands on the first unit with another action. Marked, it
@@ -522,6 +561,7 @@ function emitSkip(
 	c: Code,
 	stay: readonly number[],
 	{ narrow, back, marked, markAddress }: { narrow: boolean; back: boolean; marked: boolean; markAddress: () => void },
+	pairs?: RestartPairs,
 ): void {
 	const last = narrow ? LAST_ASCII : LAST_UNIT;
 	const leave = complement(stay, last);
@@ -552,6 +592,17 @@ function emitSkip(
 		else {
 			emitVectorRanges(c, tested, lane, last);
 			if (testStay) c.simd(0x4d); // v128.not: lanes that leave
+		}
+		if (pairs) {
+			// A leaving lane matters only if the next lane isn't a proven
+			// reset. The last lane has no follower; don't skip a start there.
+			emitAsciiMask(c, pairs.exceptions);
+			c.i32(-1).simd(0x0f).simd(0x0d).op(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16);
+			c.simd(0x4e); // v128.and
+			if (pairs.barriers.length) {
+				emitAsciiMask(c, pairs.barriers);
+				c.simd(0x50); // v128.or
+			}
 		}
 		c.set(V).get(V).simd(0x53).op(OP.eqz); // !v128.any_true
 	}
@@ -592,23 +643,36 @@ interface SharedRun {
 }
 
 /**
- * Both states must take exactly the same unmarked transition on each skipped byte.
- * Only the last skipped byte is then needed to recover the DFA state.
+ * Both states must take exactly the same unmarked transition on each skipped unit.
+ * Only the last skipped unit is then needed to recover the DFA state.
  */
-function sharedRun(rows: readonly ReadonlyMap<number, number[]>[], state: number): SharedRun | undefined {
+function sharedRun(
+	rows: readonly ReadonlyMap<number, number[]>[],
+	state: number,
+	layout: Layout,
+): SharedRun | undefined {
 	const ours = rows[state]!;
 	const stay = ours.get(state << 1);
 	if (!stay) return undefined;
 	let best: SharedRun | undefined;
+	// Require at most 64 exceptional units even on UTF-16; otherwise a pair
+	// scan can spend most of its time immediately returning to scalar dispatch.
 	let shortest = 65;
 	for (const [action, units] of ours) {
 		if (action < 0 || action & 1 || action >>> 1 === state) continue;
 		const other = action >>> 1;
-		const theirs = rows[other]!;
-		const toUs = intersect(stay, theirs.get(state << 1));
-		const toOther = intersect(units, theirs.get(action));
+		const theirs = rows[other];
+		if (!theirs) continue;
+		const otherStay = theirs.get(action);
+		const otherToUs = theirs.get(state << 1);
+		if (!otherStay || !otherToUs) continue;
+		// Cap pair planning and scalar state recovery at the cost of an ASCII row.
+		if (layout === WIDE && Math.max(stay.length, units.length, otherStay.length, otherToUs.length) > 128) continue;
+		const toUs = intersect(stay, otherToUs);
+		const toOther = intersect(units, otherStay);
 		if (toUs.length === 0 || toOther.length === 0) continue;
-		const leave = complement(joinRuns([...toUs, ...toOther]), LAST_ASCII);
+		const leave = complement(joinRuns([...toUs, ...toOther]), layout === NARROW ? LAST_ASCII : LAST_UNIT);
+		if (layout === WIDE && leave.length > 2 * MAX_SIMD_RUNS) continue;
 		let excluded = 0;
 		for (let i = 0; i < leave.length; i += 2) excluded += leave[i + 1]! - leave[i]! + 1;
 		if (excluded < shortest) {
@@ -619,9 +683,8 @@ function sharedRun(rows: readonly ReadonlyMap<number, number[]>[], state: number
 	return best;
 }
 
-function intersect(a: readonly number[], b: readonly number[] | undefined): number[] {
+function intersect(a: readonly number[], b: readonly number[]): number[] {
 	const out: number[] = [];
-	if (!b) return out;
 	for (let i = 0, j = 0; i < a.length && j < b.length;) {
 		const lo = Math.max(a[i]!, b[j]!);
 		const hi = Math.min(a[i + 1]!, b[j + 1]!);
@@ -632,22 +695,34 @@ function intersect(a: readonly number[], b: readonly number[] | undefined): numb
 	return out;
 }
 
-/** Skip full vectors, then recover the state before handling the first partial vector. */
-function emitSharedRun(c: Code, { leave, toOther, other }: SharedRun, exitDepth: number): void {
+/** Skip up to the first exceptional lane, recovering the state from the last skipped unit. */
+function emitSharedRun(c: Code, { leave, toOther, other }: SharedRun, exitDepth: number, layout: Layout): void {
+	const narrow = layout === NARROW;
+	const last = narrow ? LAST_ASCII : LAST_UNIT;
 	c.get(P).set(ENTRY);
-	c.block().loop();
-	c.get(P).i32(16).op(OP.add).get(STOP).op(OP.gtU).brIf(1);
 	if (leave.length) {
+		c.block().loop();
+		c.get(P).i32(16).op(OP.add).get(STOP).op(OP.gtU).brIf(1);
 		c.get(P).simd(0).op(0, 0).set(V);
-		if (leave.length <= 4) emitVectorRanges(c, leave, 0, LAST_ASCII);
-		else emitAsciiMembership(c, leave);
-		c.simd(0x53).brIf(1); // v128.any_true
+		if (narrow) emitAsciiMask(c, leave);
+		else emitVectorRanges(c, leave, layout, last);
+		c.set(V).get(V).simd(0x53).if(); // v128.any_true
+		c.get(P).get(V).simd(LANE.bitmask[layout]!).op(OP.ctz);
+		if (!narrow) c.i32(1).op(OP.shl);
+		c.op(OP.add).set(P).br(2).end();
+		c.get(P).i32(16).op(OP.add).set(P).br(0).end().end();
+	} else {
+		// No exceptional unit: the last transition alone determines the final state.
+		c.get(STOP).set(P);
 	}
-	c.get(P).i32(16).op(OP.add).set(P).br(0).end().end();
 	c.get(P).get(ENTRY).op(0x47).if(); // i32.ne
-	c.get(P).i32(1).op(OP.sub).op(0x2d, 0, 0).set(C);
+	c.get(P)
+		.i32(1 << layout)
+		.op(OP.sub)
+		.op(narrow ? 0x2d : 0x2f, layout, 0)
+		.set(C);
 	for (let i = 0; i < toOther.length; i += 2) {
-		emitRange(c, toOther[i]!, toOther[i + 1]!, LAST_ASCII);
+		emitRange(c, toOther[i]!, toOther[i + 1]!, last);
 		if (i > 0) c.op(OP.or);
 	}
 	c.if()
@@ -656,6 +731,16 @@ function emitSharedRun(c: Code, { leave, toOther, other }: SharedRun, exitDepth:
 		.br(exitDepth + 1)
 		.end()
 		.end();
+}
+
+/** Pushes all bits set in each matching ASCII lane, zero elsewhere. */
+function emitAsciiMask(c: Code, ranges: readonly number[]): void {
+	if (!ranges.length) c.i32(0).simd(0x0f);
+	else if (ranges.length <= 2 * MAX_SIMD_RUNS) emitVectorRanges(c, ranges, NARROW, LAST_ASCII);
+	else {
+		emitAsciiMembership(c, ranges);
+		c.i32(0).simd(0x0f).simd(0x24);
+	}
 }
 
 /** Pushes a vector with a nonzero byte for each ASCII lane of `V` in the given ranges. */

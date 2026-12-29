@@ -18,8 +18,10 @@
  *
  * Wire constraints (OpenAI reasoning guide): the GPT-6 family supports the item
  * in standard (not `pro`) reasoning mode, adjacent updates are rejected, and
- * `/responses/compact` rejects histories containing them — compaction
- * requests are built outside this planner and never carry the items.
+ * `/responses/compact` rejects histories containing them — V1 compaction is
+ * built outside this planner and never carries the items. V2 compaction
+ * re-issues the turn on `/responses` and replays them from a forked state
+ * (`forkEffortControls`), so it reads the turn's cached prefix.
  */
 
 /** `configuration_update` input item; only `reasoning.effort` is updatable. */
@@ -42,6 +44,8 @@ export interface OpenAIEffortControlState<TEffort extends string = string> {
 	baseEffort?: TEffort;
 	currentEffort?: TEffort;
 	transitions: EffortTransition<TEffort>[];
+	/** Efforts rejected by the endpoint and remapped via reasoning-effort fallback. */
+	fallbackEfforts?: Record<string, TEffort>;
 }
 
 export function createOpenAIEffortControlState<TEffort extends string>(
@@ -78,21 +82,24 @@ function getOpenAIEffortControlState<TEffort extends string>(
 
 /**
  * Control state a Responses or Codex request plans against. A side request
- * (`parentSessionId`) gets a throwaway copy of its parent's state, fresh when
- * the parent has none: it replays the parent's updates, and its own effort
- * change never reaches the parent. Other requests get their session's state.
+ * (`parentSessionId`) or a `fork` of its own session gets a throwaway copy of
+ * the source state, fresh when it has none: it replays the source's updates,
+ * and its own effort change never reaches the source. Other requests get
+ * their session's state.
  */
 export function resolveOpenAIEffortControlState<TEffort extends string>(
 	states: Map<string, OpenAIEffortControlState<TEffort>>,
 	keyOf: (sessionId: string) => string,
 	sessionId: string,
 	parentSessionId: string | undefined,
+	fork = false,
+	/** Where the parent's states live: `states`, or the parent's own map (`parentProviderSessionState`). */
+	parentStates: Map<string, OpenAIEffortControlState<TEffort>> | undefined,
 ): OpenAIEffortControlState<TEffort> {
-	if (parentSessionId === undefined || parentSessionId === sessionId) {
-		return getOpenAIEffortControlState(states, keyOf(sessionId), sessionId);
-	}
-	const parent = states.get(keyOf(parentSessionId));
-	return parent ? { ...structuredClone(parent), sessionId } : createOpenAIEffortControlState(sessionId);
+	const ownSession = parentSessionId === undefined || parentSessionId === sessionId;
+	if (ownSession && !fork) return getOpenAIEffortControlState(states, keyOf(sessionId), sessionId);
+	const source = ownSession ? states.get(keyOf(sessionId)) : parentStates?.get(keyOf(parentSessionId));
+	return source ? { ...structuredClone(source), sessionId } : createOpenAIEffortControlState(sessionId);
 }
 
 /** Release one conversation's effort state from the Responses and Codex `releaseSession` implementations. */
@@ -132,6 +139,42 @@ function resetOpenAIEffortControlState(state: OpenAIEffortControlState<string>):
 }
 
 /**
+ * Sync the conversation effort state after a request succeeded via a reasoning-effort fallback,
+ * so subsequent turns and forked compaction requests reuse the accepted effort instead of
+ * re-sending the rejected one.
+ */
+export function applyEffortFallbackToControlState<TEffort extends string>(
+	state: OpenAIEffortControlState<TEffort>,
+	rejectedEffort: string | undefined,
+	fallbackEffort: TEffort | null,
+): void {
+	if (fallbackEffort === null) {
+		resetOpenAIEffortControlState(state);
+		return;
+	}
+	if (rejectedEffort !== undefined) {
+		state.fallbackEfforts = { ...state.fallbackEfforts, [rejectedEffort]: fallbackEffort };
+	}
+	if (rejectedEffort === undefined || state.baseEffort === rejectedEffort) {
+		state.baseEffort = fallbackEffort;
+	}
+	if (rejectedEffort === undefined || state.currentEffort === rejectedEffort) {
+		state.currentEffort = fallbackEffort;
+	}
+	for (const transition of state.transitions) {
+		if (rejectedEffort === undefined || transition.effort === rejectedEffort) {
+			transition.effort = fallbackEffort;
+		}
+	}
+	let active = state.baseEffort;
+	state.transitions = state.transitions.filter(transition => {
+		if (transition.effort === active) return false;
+		active = transition.effort;
+		return true;
+	});
+}
+
+/**
  * Discard the baseline when the request no longer continues the conversation
  * it was captured for: a wire history that shrank or was rewritten under a
  * recorded transition (compaction, branch switch, `/clear`). The next request
@@ -165,12 +208,14 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 	minimized?: TEffort,
 ): TEffort {
 	syncOpenAIEffortControlState(state, input);
+	const effectiveRequested = state.fallbackEfforts?.[requested] ?? requested;
+	const effectiveMinimized = minimized !== undefined ? (state.fallbackEfforts?.[minimized] ?? minimized) : undefined;
 	if (state.baseEffort === undefined) {
-		state.baseEffort = requested;
-		state.currentEffort = requested;
-		return requested;
+		state.baseEffort = effectiveRequested;
+		state.currentEffort = effectiveRequested;
+		return effectiveRequested;
 	}
-	const effort = minimized ?? requested;
+	const effort = effectiveMinimized ?? effectiveRequested;
 	if (state.currentEffort !== effort) {
 		const last = input[input.length - 1];
 		const index = last && "role" in last && last.role === "user" ? input.length - 1 : input.length;

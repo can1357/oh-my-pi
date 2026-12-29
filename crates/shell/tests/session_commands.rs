@@ -223,14 +223,11 @@ fn reserved_names_cover_every_earlier_resolution() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn session_commands_resolve_between_builtins_and_path() {
-	use std::os::unix::fs::PermissionsExt as _;
-
 	let root = tempfile::tempdir().expect("tempdir");
 	let bin = root.path().join("bin");
 	std::fs::create_dir(&bin).expect("mkdir bin");
 	let program = bin.join("probe");
-	std::fs::write(&program, "#!/bin/sh\necho from-path\n").expect("write program");
-	std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+	omp_shell::testkit::program::write(&program, "#!/bin/sh\necho from-path\n", 0o755);
 	let on_path = "PATH=\"$PWD/bin:$PATH\"; probe";
 
 	let shell = Shell::new(None);
@@ -441,26 +438,25 @@ async fn each_run_installs_its_own_commands() {
 	assert_eq!(result.exit_code, Some(127));
 }
 
-/// A background job that outlives its run cannot reach the handler: a call
-/// still waiting for its input fails once the run ends, and a later
-/// invocation no longer resolves.
+/// A background job keeps its run's commands after the run returned, also
+/// while a later run without them is in the foreground, which never sees
+/// them.
 #[tokio::test(flavor = "multi_thread")]
-async fn background_jobs_lose_the_commands_when_their_run_ends() {
+async fn background_jobs_keep_their_runs_commands() {
 	let root = tempfile::tempdir().expect("tempdir");
 	let shell = Shell::new(None);
 	let calls = Arc::new(AtomicUsize::new(0));
 	let counted = {
 		let calls = Arc::clone(&calls);
-		commands(&["omp_probe"], move |_| {
+		commands(&["omp_probe"], move |request| {
 			calls.fetch_add(1, Ordering::AcqRel);
-			Box::pin(async { Ok(ok("must-not-run")) })
+			Box::pin(async move { Ok(ok(&format!("{}\n", request.argv.join(",")))) })
 		})
 	};
 	let (result, output) = run(
 		&shell,
-		"{ while [ ! -e go ]; do sleep 0.01; done; } | omp_probe - 2> pending & { while [ ! -e go \
-		 ]; do sleep 0.01; done; omp_probe late 2>/dev/null; echo \"status=$?\" > late; } & sleep \
-		 0.3; printf done",
+		"{ while [ ! -e go ]; do sleep 0.01; done; printf ready | omp_probe late - > late 2>&1; \
+		 echo \"status=$?\" >> late; } & printf done",
 		Some(counted),
 		Some(root.path()),
 		Some(10_000),
@@ -470,7 +466,7 @@ async fn background_jobs_lose_the_commands_when_their_run_ends() {
 
 	let (result, output) = run(
 		&shell,
-		"while [ ! -s pending ]; do sleep 0.01; done; cat pending; touch go; while [ ! -s late ]; \
+		"omp_probe 2>/dev/null; echo \"fg=$?\"; touch go; while ! grep -q status late 2>/dev/null; \
 		 do sleep 0.01; done; cat late",
 		None,
 		Some(root.path()),
@@ -478,9 +474,6 @@ async fn background_jobs_lose_the_commands_when_their_run_ends() {
 	)
 	.await;
 	assert_eq!(result.exit_code, Some(0), "{output}");
-	let lines: Vec<&str> = output.lines().collect();
-	assert_eq!(lines.len(), 2, "{output}");
-	assert!(lines[0].starts_with("omp_probe: "), "{output}");
-	assert_eq!(lines[1], "status=127");
-	assert_eq!(calls.load(Ordering::Acquire), 0);
+	assert_eq!(output, "fg=127\nlate,-\nstatus=0\n");
+	assert_eq!(calls.load(Ordering::Acquire), 1);
 }

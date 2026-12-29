@@ -18,7 +18,7 @@ type RetryStart = Extract<AgentSessionEvent, { type: "auto_retry_start" }>;
 type RetryEnd = Extract<AgentSessionEvent, { type: "auto_retry_end" }>;
 
 const activeSessions: AgentSession[] = [];
-const sharedDir = TempDir.createSync("@pi-empty-stop-guard-shared-");
+const sharedDir = TempDir.createSync("pi-empty-stop-guard-shared-");
 const sharedAuthStorage = await AuthStorage.create(path.join(sharedDir.path(), "auth.db"));
 const sharedModelRegistry = new ModelRegistry(sharedAuthStorage, path.join(sharedDir.path(), "models.yml"));
 

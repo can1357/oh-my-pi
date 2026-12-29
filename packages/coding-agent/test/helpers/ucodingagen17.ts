@@ -83,7 +83,7 @@ export function fakePrintSession(overrides: Record<string, unknown> = {}, reply?
 			if (reply) messages.push(reply);
 			return true;
 		},
-		setTextOutputCommitted: () => {},
+		setTextOutput: () => {},
 		disableStopTimeTodoReminders: () => {},
 		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
@@ -103,7 +103,7 @@ export async function mockModelSession(
 		sessionManager,
 	}: { settings: Record<string, unknown>; tools?: AgentTool[]; sessionManager?: SessionManager },
 ) {
-	const dir = TempDir.createSync("@pi-print-mode-");
+	const dir = TempDir.createSync("pi-print-mode-");
 	const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
 	auth.keys.setRuntime(model.provider, "test-key");
 	const session = new AgentSession({

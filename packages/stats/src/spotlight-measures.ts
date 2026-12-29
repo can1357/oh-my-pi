@@ -34,7 +34,7 @@ const CHARS_PER_TOKEN = 4;
 const MIN_HOLDOUTS = 30;
 /** Step combinations with fewer cuts in the range fold into `other`. */
 const MIN_STEP_CUTS = 10;
-/** Original lines a trace's heat covers at most (pi's `SPOTLIGHT_VIEW_LINES`); later lines are unscored. */
+/** Original lines a trace's heat covers at most (pi's `SPOTLIGHT_VIEW_LINES`); later scores are not recorded. */
 const HEAT_LINES = 5_000;
 /** The hottest share of a result's lines the top lift compares. */
 const TOP_SHARE = 0.1;

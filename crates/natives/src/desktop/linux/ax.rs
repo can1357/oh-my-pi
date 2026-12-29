@@ -8,14 +8,18 @@ use atspi::{
 	},
 	zbus::{self, Connection, names::UniqueName, proxy::CacheProperties},
 };
-use tokio::runtime::{Builder, Runtime};
+use tokio::{
+	runtime::{Builder, Runtime},
+	sync::{Mutex, mpsc},
+	time::Instant,
+};
 
 use crate::desktop::{
 	ax::{
 		AxBounds, AxHandle, AxProps, WalkBounds, bounded_number, masks, normalize_role_atspi,
 		text_readback,
 	},
-	backend::AxBackend,
+	backend::{AxBackend, AxRead},
 	control::cancellable,
 	error::{CoreResult, DesktopError, ErrorCode},
 	types::DesktopWindow,
@@ -143,6 +147,40 @@ fn state_enabled(states: StateSet) -> bool {
 	states.contains(State::Enabled) || states.contains(State::Sensitive)
 }
 
+/// The refusal of a press or value write on an element that reports itself
+/// disabled: GTK 3 and Chromium answer a disabled control's action with
+/// success and do nothing, while GTK and Qt take a disabled field's text or
+/// value.
+const DISABLED: &str = "the element reports itself disabled, so nothing was sent: wait for it to \
+                        become enabled, or do what enables it first";
+
+/// How long a press or value write waits for the element's states before it
+/// goes ahead without them, under the request's own deadline.
+const STATE_READ: Duration = Duration::from_millis(500);
+
+/// The states of an element still in its application: `None` when they
+/// cannot be read within [`STATE_READ`] or include `Defunct` (Chrome reports
+/// only that for a node that left the page).
+async fn live_states(accessible: &AccessibleProxy<'_>) -> Option<StateSet> {
+	tokio::time::timeout(STATE_READ, accessible.get_state())
+		.await
+		.ok()?
+		.ok()
+		.filter(|states| !states.contains(State::Defunct))
+}
+
+/// Refuses a value write to an element that reports itself disabled, read
+/// right before the write.
+async fn refuse_disabled(accessible: &AccessibleProxy<'_>) -> CoreResult<()> {
+	if live_states(accessible)
+		.await
+		.is_some_and(|states| !state_enabled(states))
+	{
+		return Err(DesktopError::ax_failed(DISABLED));
+	}
+	Ok(())
+}
+
 fn unanswered(who: &str, within: Duration) -> DesktopError {
 	DesktopError::timeout(format!(
 		"AT-SPI: {who} did not answer within {} s. An app answers no accessibility request while it \
@@ -263,6 +301,8 @@ pub fn resolve_focus(
 const MAX_CHILDREN: u32 = 5_000;
 // Bound in-flight replies to avoid flooding the application's bus.
 const CHILD_READ_CONCURRENCY: usize = 32;
+/// Most elements a walk has unanswered questions about at once.
+const WALK_OVERLAP: usize = 4;
 
 /// Read at most `limit` children by index; a stale count never authorizes an
 /// unbounded whole-list request. Failed indices count as unread; if none
@@ -301,6 +341,10 @@ async fn children_of(
 	}
 	Ok((children, unread))
 }
+
+/// Tells a walk about the element being read: gets its children once they are
+/// read, and closes once the last question about the element is out.
+type Asking = mpsc::UnboundedSender<Vec<ObjectRefOwned>>;
 
 impl AtSpiAx {
 	pub(crate) fn new() -> CoreResult<Self> {
@@ -794,11 +838,12 @@ impl AtSpiAx {
 			*reply_timeout,
 			Self::read_element(
 				connection,
-				frames,
+				&Mutex::new(frames),
 				native.as_deref(),
 				Self::object(h),
 				bounds,
 				children,
+				None,
 			),
 		)))??
 	}
@@ -807,11 +852,12 @@ impl AtSpiAx {
 	/// children and only the interfaces the element implements.
 	async fn read_element(
 		bus: &zbus::Connection,
-		frames: &mut FrameCache,
+		frames: &Mutex<&mut FrameCache>,
 		native: Option<&dyn NativeWindows>,
 		object: &ObjectRefOwned,
 		bounds: WalkBounds,
 		children: Option<u32>,
+		asking: Option<Asking>,
 	) -> CoreResult<(AxProps, Vec<ObjectRefOwned>)> {
 		let proxy = object
 			.as_accessible_proxy(bus)
@@ -839,10 +885,21 @@ impl AtSpiAx {
 				.ok()
 				.is_none_or(|interfaces| interfaces.contains(interface))
 		};
+		// Each part drops its `asking` right before its last question.
+		let (value_asking, place_asking, action_asking) =
+			(asking.clone(), asking.clone(), asking.clone());
 		let (value, bounds, actions, child_refs) = futures::join!(
 			async {
+				let has_number = interfaces
+					.as_ref()
+					.is_ok_and(|interfaces| interfaces.contains(atspi::Interface::Value));
+				let (text_asking, number_asking) = if has_number {
+					(None, value_asking)
+				} else {
+					(value_asking, None)
+				};
 				let text = if has(atspi::Interface::Text) {
-					text_value(bus, object).await
+					text_value(bus, object, text_asking).await
 				} else {
 					None
 				};
@@ -851,19 +908,13 @@ impl AtSpiAx {
 				// element that lists `Value`: an element that cannot list its
 				// interfaces shows no number, as before.
 				match text {
-					None
-						if interfaces
-							.as_ref()
-							.is_ok_and(|interfaces| interfaces.contains(atspi::Interface::Value)) =>
-					{
-						numeric_value(bus, object).await
-					},
+					None if has_number => numeric_value(bus, object, number_asking).await,
 					text => text,
 				}
 			},
 			async {
 				if bounds == WalkBounds::Read && has(atspi::Interface::Component) {
-					frames.screen_bounds(bus, native, object).await
+					FrameCache::screen_bounds(frames, bus, native, object, place_asking).await
 				} else {
 					None
 				}
@@ -873,15 +924,22 @@ impl AtSpiAx {
 					return Vec::new();
 				}
 				match Self::action(bus, object).await {
-					Ok(action) => action_names(&action).await.unwrap_or_default(),
+					Ok(action) => action_names(&action, action_asking)
+						.await
+						.unwrap_or_default(),
 					Err(_) => Vec::new(),
 				}
 			},
 			async {
 				if let Some(limit) = children {
-					children_of(&proxy, child_count.as_ref().ok().map(|n| (*n).max(0) as u32), limit)
+					let count = child_count.as_ref().ok().map(|n| (*n).max(0) as u32);
+					let read = children_of(&proxy, count, limit)
 						.await
-						.map_err(|err| DesktopError::ax_failed(format!("AT-SPI children: {err}")))
+						.map_err(|err| DesktopError::ax_failed(format!("AT-SPI children: {err}")))?;
+					if let Some(asking) = asking {
+						let _ = asking.send(read.0.clone());
+					}
+					Ok(read)
 				} else {
 					Ok((Vec::new(), 0))
 				}
@@ -906,6 +964,7 @@ impl AtSpiAx {
 			title: title.ok().filter(|s| !s.is_empty()),
 			value,
 			description: description.ok().filter(|s| !s.is_empty()),
+			url: None,
 			enabled: state.is_some_and(state_enabled),
 			focused: state
 				.as_ref()
@@ -917,8 +976,8 @@ impl AtSpiAx {
 			partial: false,
 			label_complete: false,
 			selected: state
-				.as_ref()
-				.is_some_and(|states| states.contains(State::Selected)),
+				.filter(|states| states.contains(State::Selectable) || states.contains(State::Selected))
+				.map(|states| states.contains(State::Selected)),
 			role_name: None,
 			unread_children,
 		};
@@ -1010,24 +1069,36 @@ impl FrameCache {
 	/// placed by its window extents and where `native` says its frame is, and
 	/// is left as reported where `native` cannot say.
 	async fn screen_bounds(
-		&mut self,
+		frames: &Mutex<&mut Self>,
 		connection: &zbus::Connection,
 		native: Option<&dyn NativeWindows>,
 		object: &ObjectRefOwned,
+		asking: Option<Asking>,
 	) -> Option<AxBounds> {
 		let component = AtSpiAx::component(connection, object).await.ok()?;
+		// Only an element `native` may have to place is asked anything more.
+		let asking = asking.filter(|_| native.is_some());
 		let (mut x, mut y, width, height) = component.get_extents(CoordType::Screen).await.ok()?;
 		if width < 0 || height < 0 {
 			return None;
 		}
 		if (x, y) == (0, 0)
 			&& let Some(native) = native
-			&& let Some(frame) = self.frame(connection, object).await
-			&& let Some(placement) = self.placement(connection, native, &frame).await
-			&& let Ok((window_x, window_y, ..)) = component.get_extents(CoordType::Window).await
 		{
-			x = placement.x.saturating_add(window_x);
-			y = placement.y.saturating_add(window_y);
+			let placement = {
+				let mut frames = frames.lock().await;
+				match frames.frame(connection, object).await {
+					Some(frame) => frames.placement(connection, native, &frame).await,
+					None => None,
+				}
+			};
+			if let Some(placement) = placement {
+				drop(asking);
+				if let Ok((window_x, window_y, ..)) = component.get_extents(CoordType::Window).await {
+					x = placement.x.saturating_add(window_x);
+					y = placement.y.saturating_add(window_y);
+				}
+			}
 		}
 		Some(AxBounds {
 			x:      f64::from(x),
@@ -1310,6 +1381,7 @@ async fn write_text(
 		CoreResult::Ok(read().await)
 	};
 	let old = read().await;
+	refuse_disabled(accessible).await?;
 	let actual = replace(value).await?;
 	if actual.as_deref() == Some(value) {
 		return Ok(());
@@ -1566,6 +1638,7 @@ async fn text_proxy(
 async fn text_value(
 	connection: &atspi::zbus::Connection,
 	object: &ObjectRefOwned,
+	asking: Option<Asking>,
 ) -> Option<String> {
 	let text = atspi::proxy::text::TextProxy::builder(connection)
 		.destination(object.name()?.clone())
@@ -1577,6 +1650,7 @@ async fn text_value(
 		.await
 		.ok()?;
 	let count = text.character_count().await.unwrap_or(0).min(16_384);
+	drop(asking);
 	text.get_text(0, count).await.ok().filter(|s| !s.is_empty())
 }
 
@@ -1586,6 +1660,7 @@ async fn text_value(
 async fn numeric_value(
 	connection: &atspi::zbus::Connection,
 	object: &ObjectRefOwned,
+	asking: Option<Asking>,
 ) -> Option<String> {
 	let value = atspi::proxy::value::ValueProxy::builder(connection)
 		.destination(object.name()?.clone())
@@ -1595,10 +1670,9 @@ async fn numeric_value(
 		.cache_properties(atspi::zbus::proxy::CacheProperties::No)
 		.build()
 		.await
-		.ok()?
-		.current_value()
-		.await
 		.ok()?;
+	drop(asking);
+	let value = value.current_value().await.ok()?;
 	value.is_finite().then(|| bounded_number(value))
 }
 
@@ -1679,8 +1753,10 @@ const MAX_ACTIONS: i32 = 256;
 /// every toolkit translates them under a non-English locale.
 async fn action_names(
 	proxy: &atspi::proxy::action::ActionProxy<'_>,
+	asking: Option<Asking>,
 ) -> atspi::zbus::Result<Vec<String>> {
 	let count = proxy.n_actions().await?.clamp(0, MAX_ACTIONS);
+	drop(asking);
 	futures::future::try_join_all((0..count).map(|index| proxy.get_name(index))).await
 }
 
@@ -1692,7 +1768,7 @@ async fn resolve_action(
 	accessible: &atspi::proxy::accessible::AccessibleProxy<'_>,
 	action: &str,
 ) -> CoreResult<i32> {
-	let names = action_names(proxy)
+	let names = action_names(proxy, None)
 		.await
 		.map_err(|err| DesktopError::ax_failed(format!("AT-SPI actions: {err}")))?;
 	let names = || names.iter().map(String::as_str);
@@ -1717,6 +1793,10 @@ async fn resolve_action(
 }
 
 impl AxBackend for AtSpiAx {
+	fn paste_bus(&self) -> Option<(&tokio::runtime::Runtime, &atspi::zbus::Connection)> {
+		Some((&self.rt, &self.connection))
+	}
+
 	fn window_root(&mut self, win: &DesktopWindow) -> CoreResult<AxHandle> {
 		self.frames = FrameCache::default();
 		let failed = |err: String| DesktopError::ax_failed(format!("AT-SPI window root: {err}"));
@@ -1813,6 +1893,95 @@ impl AxBackend for AtSpiAx {
 		Ok((props, children.into_iter().map(AxHandle::AtSpi).collect()))
 	}
 
+	/// Asks about the next element once the one before it has listed its
+	/// children and been asked everything. The first settles which element is
+	/// next and that the walk visits it, so nothing is asked that a walk
+	/// reading one by one would not ask. The second keeps every question about
+	/// an element ahead of those about later ones, so an application that
+	/// answers in order spends nothing on them first, and each element keeps
+	/// the reply limit it has when read alone.
+	fn walk_reads(
+		&mut self,
+		root: &AxHandle,
+		bounds: WalkBounds,
+		max_nodes: u32,
+		max_depth: u32,
+	) -> CoreResult<Vec<(AxHandle, CoreResult<AxRead>)>> {
+		use futures::{StreamExt, stream::FuturesOrdered};
+
+		let Self { rt, connection, native, frames, reply_timeout, .. } = self;
+		let (connection, native, frames) = (&*connection, native.as_deref(), &Mutex::new(frames));
+		rt.block_on(cancellable(async {
+			let mut reads = Vec::new();
+			let mut unread = vec![(Self::object(root).clone(), 0)];
+			let mut reading = FuturesOrdered::new();
+			let mut asked = 0;
+			// What the element asked about last lists, at depth `below`.
+			let mut listing: Option<mpsc::UnboundedReceiver<_>> = None;
+			let mut below = 0;
+			// Until when the first of `reading` may take: the limit from its
+			// start, or from the end of the one before it if that came later.
+			let mut until = Instant::now() + *reply_timeout;
+			loop {
+				if listing.is_none()
+					&& asked < max_nodes
+					&& reading.len() < WALK_OVERLAP
+					&& let Some((object, depth)) = unread.pop()
+				{
+					asked += 1;
+					let children = if depth < max_depth {
+						max_nodes - asked
+					} else {
+						0
+					};
+					let (asking, list) = mpsc::unbounded_channel();
+					listing = Some(list);
+					below = depth + 1;
+					if reading.is_empty() {
+						until = Instant::now() + *reply_timeout;
+					}
+					reading.push_back(async move {
+						let read = Self::read_element(
+							connection,
+							frames,
+							native,
+							&object,
+							bounds,
+							Some(children),
+							Some(asking),
+						)
+						.await
+						.map(|(props, children)| {
+							(props, children.into_iter().map(AxHandle::AtSpi).collect())
+						});
+						(AxHandle::AtSpi(object), read)
+					});
+				}
+				if listing.is_none() && reading.is_empty() {
+					return Ok(reads);
+				}
+				tokio::select! {
+					biased;
+					children = async { listing.as_mut().unwrap().recv().await }, if listing.is_some() => {
+						match children {
+							Some(children) => {
+								unread.extend(children.into_iter().rev().map(|child| (child, below)));
+							},
+							None => listing = None,
+						}
+					},
+					Some(read) = reading.next() => {
+						reads.push(read);
+						until = Instant::now() + *reply_timeout;
+					},
+					() = tokio::time::sleep_until(until) => {
+						return Err(unanswered("the application", *reply_timeout));
+					},
+				}
+			}
+		}))?
+	}
+
 	fn children(&mut self, h: &AxHandle) -> CoreResult<Vec<AxHandle>> {
 		self
 			.read_children(h, None, MAX_CHILDREN)
@@ -1857,6 +2026,22 @@ impl AxBackend for AtSpiAx {
 						.map_err(|err| DesktopError::ax_failed(format!("AT-SPI actions: {err}")))?;
 					if combo::opens_grabbing_list(&name) {
 						return Err(self.combo_press_refusal(&object).await?);
+					}
+				}
+				// Qt drops `Visible` and `Showing` from a control in a hidden part
+				// of its window and still runs its action; a control scrolled out
+				// of view stays `Visible`.
+				if action.eq_ignore_ascii_case("press")
+					&& let Some(states) = live_states(&accessible).await
+				{
+					if !state_enabled(states) {
+						return Err(DesktopError::ax_failed(DISABLED));
+					}
+					if !states.contains(State::Visible) && !states.contains(State::Showing) {
+						return Err(DesktopError::ax_failed(
+							"the element is not shown, so a person could not click it and nothing was \
+							 sent: read the window again",
+						));
 					}
 				}
 				proxy
@@ -1943,6 +2128,7 @@ impl AxBackend for AtSpiAx {
 				if !numeric.is_finite() {
 					return Err(DesktopError::ax_failed("AT-SPI numeric value must be finite"));
 				}
+				refuse_disabled(&accessible).await?;
 				write_value(&self.connection, &name, &object, numeric).await
 			})
 			.map_err(|error| text_write_error(unconfirmed(error), emptied))
@@ -2208,7 +2394,7 @@ mod tests {
 			let object = ObjectRefOwned::from_static_str_unchecked(PEER, "/text");
 			let mut calls = Vec::new();
 			let text = tokio::select! {
-				text = text_value(&client, &object) => text,
+				text = text_value(&client, &object, None) => text,
 				() = app(server, &mut calls) => unreachable!("the app stopped answering"),
 			};
 			(text, calls)
@@ -3586,7 +3772,7 @@ mod tests {
 				}
 				let object = ObjectRefOwned::from_static_str_unchecked(PEER, "/huge");
 				let action = AtSpiAx::action(&client, &object).await.unwrap();
-				(results, action_names(&action).await.unwrap().len())
+				(results, action_names(&action, None).await.unwrap().len())
 			};
 			tokio::select! {
 				reads = reads => reads,
@@ -3830,12 +4016,12 @@ mod tests {
 	}
 
 	async fn read_bounds(
-		cache: &mut FrameCache,
+		cache: &Mutex<&mut FrameCache>,
 		client: &atspi::zbus::Connection,
 		native: Option<&dyn NativeWindows>,
 		path: &'static str,
 	) -> Option<(f64, f64, f64, f64)> {
-		let bounds = cache.screen_bounds(client, native, &object(path)).await?;
+		let bounds = FrameCache::screen_bounds(cache, client, native, &object(path), None).await?;
 		Some((bounds.x, bounds.y, bounds.width, bounds.height))
 	}
 
@@ -3873,18 +4059,22 @@ mod tests {
 			.await;
 			let native = Native::new(&[("42", "Desktop", 300, 200)]);
 			let mut cache = FrameCache::default();
-			let mut bounds = Vec::new();
-			for path in ["/downloads", "/frame", "/placed", "/item"] {
-				bounds.push(read_bounds(&mut cache, &client, Some(&native), path).await);
-			}
-			// One walk reads the frame's window once, whatever it places.
+			// One walk reads the frame's window once, whatever it places and
+			// however many elements it asks about at a time.
+			let shared = Mutex::new(&mut cache);
+			let mut bounds = futures::future::join_all(
+				["/downloads", "/frame", "/placed", "/item"]
+					.map(|path| read_bounds(&shared, &client, Some(&native), path)),
+			)
+			.await;
 			let walk_reads = native.reads();
 			// The window was replaced by one elsewhere before the next operation.
 			*native.0.lock().unwrap() = vec![window("43", "Desktop", 500, 100)];
 			cache.refresh();
-			bounds.push(read_bounds(&mut cache, &client, Some(&native), "/downloads").await);
+			bounds
+				.push(read_bounds(&Mutex::new(&mut cache), &client, Some(&native), "/downloads").await);
 			// Without a display server that knows (Wayland), as reported.
-			bounds.push(read_bounds(&mut cache, &client, None, "/downloads").await);
+			bounds.push(read_bounds(&Mutex::new(&mut cache), &client, None, "/downloads").await);
 			drop(server);
 			(bounds, walk_reads)
 		});
@@ -4169,6 +4359,165 @@ mod tests {
 			let error =
 				control::with_token_for_test(&source.token(), || ax.props(&element)).unwrap_err();
 			assert_eq!(error.code, ErrorCode::Cancelled);
+		}
+
+		/// A window of a row with one cell, then two buttons. The cell answers
+		/// for its place only once the first button was asked about, and names
+		/// its action "late" if that was already so.
+		fn overlapping_window(asked: &Arc<tokio::sync::Semaphore>) -> (AtSpiAx, Connection) {
+			struct Node {
+				role:     &'static str,
+				children: &'static [&'static str],
+				asked:    Option<Arc<tokio::sync::Semaphore>>,
+			}
+
+			#[interface(name = "org.a11y.atspi.Accessible")]
+			impl Node {
+				#[zbus(property)]
+				fn child_count(&self) -> i32 {
+					self.children.len() as i32
+				}
+
+				fn get_role_name(&self) -> &str {
+					if let Some(asked) = &self.asked {
+						asked.add_permits(1);
+					}
+					self.role
+				}
+
+				fn get_child_at_index(&self, index: i32) -> (String, OwnedObjectPath) {
+					(PEER.to_owned(), path(self.children[index as usize]))
+				}
+			}
+
+			struct Place(Arc<tokio::sync::Semaphore>);
+
+			#[interface(name = "org.a11y.atspi.Component")]
+			impl Place {
+				async fn get_extents(&self, coord_type: u32) -> (i32, i32, i32, i32) {
+					assert_eq!(coord_type, CoordType::Screen as u32);
+					let _asked = self.0.acquire().await.unwrap();
+					(10, 20, 30, 40)
+				}
+			}
+
+			struct Press {
+				names: [&'static str; 1],
+				asked: Arc<tokio::sync::Semaphore>,
+			}
+
+			#[interface(name = "org.a11y.atspi.Action")]
+			impl Press {
+				#[zbus(property)]
+				fn n_actions(&self) -> i32 {
+					self.names.len() as i32
+				}
+
+				fn get_name(&self, index: i32) -> &str {
+					if self.asked.available_permits() == 0 {
+						self.names[index as usize]
+					} else {
+						"late"
+					}
+				}
+			}
+
+			backend(HUNG_CALL_TIMEOUT, |mut server| {
+				for (at, role, children) in [
+					("/window", "frame", &["/row", "/save", "/quit"][..]),
+					("/row", "table row", &["/cell"]),
+					("/cell", "table cell", &[]),
+					("/save", "push button", &[]),
+					("/quit", "push button", &[]),
+				] {
+					let asked = (role == "push button").then(|| asked.clone());
+					server = server.serve_at(at, Node { role, children, asked }).unwrap();
+				}
+				server
+					.serve_at("/cell", Place(asked.clone()))
+					.unwrap()
+					.serve_at("/cell", Press { names: ["press"], asked: asked.clone() })
+					.unwrap()
+			})
+		}
+
+		fn overlapping_root() -> crate::desktop::ax::WindowRoot {
+			crate::desktop::ax::WindowRoot {
+				id:      "7".to_owned(),
+				app:     "Shop".to_owned(),
+				state:   crate::desktop::ax::RootState::Visible { focused: true },
+				element: AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(PEER, "/window")),
+			}
+		}
+
+		/// It asks once its last question about the first is out: an application
+		/// that answers in order then spends none of that element's time on the
+		/// next.
+		#[test]
+		fn a_walk_asks_about_the_next_element_while_one_still_answers() {
+			let asked = Arc::new(tokio::sync::Semaphore::new(0));
+			let (mut ax, _server) = overlapping_window(&asked);
+			let found = crate::desktop::ax::query(
+				&mut ax,
+				&mut Default::default(),
+				&overlapping_root(),
+				&Default::default(),
+			)
+			.unwrap();
+			let places: Vec<_> = found.nodes.iter().map(|node| node.x).collect();
+			assert_eq!(places, [None, None, Some(10.0), None, None]);
+			assert_eq!(found.nodes[2].actions.as_deref(), Some(&["press".to_owned()][..]));
+		}
+
+		/// The first of two elements answers for its place after the reply limit,
+		/// the second answers its first questions meanwhile.
+		#[test]
+		fn an_answer_about_the_next_element_does_not_extend_the_wait_for_this_one() {
+			let (mut ax, _server) = backend(HUNG_CALL_TIMEOUT, |mut server| {
+				for (at, delay, children) in [
+					("/window", Duration::ZERO, &["/late", "/next"][..]),
+					("/late", Duration::ZERO, &[]),
+					("/next", HUNG_CALL_TIMEOUT * 4 / 5, &[]),
+				] {
+					let children = children
+						.iter()
+						.map(|child| (PEER.to_owned(), path(child)))
+						.collect();
+					let element =
+						Element { delay, name: at, role: Role::Panel, focused: false, children };
+					server = server.serve_at(at, element).unwrap();
+				}
+				let place = Extents { x: 10, y: 20, delay: HUNG_CALL_TIMEOUT * 3 / 2 };
+				server.serve_at("/late", place).unwrap()
+			});
+			let error = crate::desktop::ax::query(
+				&mut ax,
+				&mut Default::default(),
+				&overlapping_root(),
+				&Default::default(),
+			)
+			.map(|found| found.visited)
+			.unwrap_err();
+			assert_eq!(error.code, ErrorCode::Timeout);
+		}
+
+		/// Asking about an element can hang an application, so a walk asks
+		/// only about those its budget reaches.
+		#[test]
+		fn a_walk_never_asks_about_an_element_past_its_budget() {
+			let asked = Arc::new(tokio::sync::Semaphore::new(0));
+			let (mut ax, _server) = overlapping_window(&asked);
+			let options =
+				crate::desktop::types::AxSnapshotOptions { max_nodes: Some(4), ..Default::default() };
+			let read = crate::desktop::ax::snapshot(
+				&mut ax,
+				&mut Default::default(),
+				&overlapping_root(),
+				&options,
+			)
+			.unwrap();
+			assert!(read.truncated);
+			assert_eq!(asked.available_permits(), 1);
 		}
 
 		#[test]
@@ -4855,7 +5204,10 @@ mod tests {
 
 			fn get_state(&self) -> Vec<u32> {
 				let state = if self.enabled {
-					State::Enabled as u64 | State::Sensitive as u64
+					State::Enabled as u64
+						| State::Sensitive as u64
+						| State::Visible as u64
+						| State::Showing as u64
 				} else {
 					0
 				};
@@ -5141,6 +5493,96 @@ mod tests {
 			assert!(disabled.contains("disabled"), "{disabled}");
 			assert!(performed(&log).is_empty());
 		}
+
+		/// A slider reporting `states`, or never answering their read (`None`).
+		struct Slider(Option<u64>);
+		#[allow(clippy::unused_self, reason = "every fake slider has one role and interface set")]
+		#[interface(name = "org.a11y.atspi.Accessible")]
+		impl Slider {
+			fn get_role(&self) -> u32 {
+				Role::Slider as u32
+			}
+
+			fn get_interfaces(&self) -> Vec<&'static str> {
+				vec!["org.a11y.atspi.Accessible", "org.a11y.atspi.Action", "org.a11y.atspi.Value"]
+			}
+
+			async fn get_state(&self) -> Vec<u32> {
+				let Some(states) = self.0 else {
+					return std::future::pending().await;
+				};
+				vec![states as u32, (states >> 32) as u32]
+			}
+		}
+
+		struct SliderValue(Arc<Mutex<f64>>);
+		#[interface(name = "org.a11y.atspi.Value")]
+		impl SliderValue {
+			#[zbus(property)]
+			fn current_value(&self) -> f64 {
+				*self.0.lock().unwrap()
+			}
+
+			#[zbus(property)]
+			fn set_current_value(&self, value: f64) {
+				*self.0.lock().unwrap() = value;
+			}
+		}
+
+		#[test]
+		fn only_an_enabled_control_a_person_could_see_is_pressed_or_written() {
+			const ENABLED: u64 = State::Enabled as u64 | State::Sensitive as u64;
+			let slider = AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(PEER, "/slider"));
+			for (states, refusal) in [
+				(Some(State::Visible as u64 | State::Showing as u64), Some("disabled")),
+				(Some(ENABLED), Some("not shown")),
+				(Some(ENABLED | State::Visible as u64), None),
+				(None, None),
+			] {
+				let log = ComboLog::default();
+				let served = log.clone();
+				let value = Arc::new(Mutex::new(20.0));
+				let stored = value.clone();
+				let (mut ax, _server) = backend(Duration::from_secs(60), move |server| {
+					server
+						.serve_at("/slider", Slider(states))
+						.unwrap()
+						.serve_at("/slider", SliderValue(stored))
+						.unwrap()
+						.serve_at("/slider", ComboAction {
+							names:   &["click"],
+							title:   "Slide",
+							applies: false,
+							log:     served,
+						})
+						.unwrap()
+				});
+				let pressed = ax.perform(&slider, "press");
+				let wrote = ax
+					.set_value(&slider, "50")
+					.map(|()| value.lock().unwrap().to_string());
+				let Some(reason) = refusal else {
+					pressed.unwrap();
+					assert_eq!(*log.performed.lock().unwrap(), ["Slide"]);
+					assert_eq!(wrote.unwrap(), "50");
+					continue;
+				};
+				let error = pressed.unwrap_err();
+				assert_eq!(error.code, ErrorCode::AxFailed, "{}", error.message);
+				assert!(error.message.contains(reason), "{}", error.message);
+				assert!(log.performed.lock().unwrap().is_empty());
+				// A hidden control's value is written; a named action goes to both.
+				if reason == "disabled" {
+					let refused = wrote.unwrap_err();
+					assert_eq!((refused.code, refused.message), (error.code, error.message));
+					assert_eq!(value.lock().unwrap().to_string(), "20");
+				} else {
+					assert_eq!(wrote.unwrap(), "50");
+				}
+				ax.perform(&slider, "click").unwrap();
+				assert_eq!(*log.performed.lock().unwrap(), ["Slide"]);
+			}
+		}
 	}
 
 	#[test]
@@ -5234,10 +5676,10 @@ mod tests {
 								.unwrap();
 						},
 						"GetState" => {
-							let state = if path == "/button" {
-								State::Selected as u64
-							} else {
-								0
+							let state = match path.as_str() {
+								"/button" => State::Selected as u64,
+								"/text" => State::Selectable as u64,
+								_ => 0,
 							};
 							server
 								.reply(&header, &vec![state as u32, (state >> 32) as u32])
@@ -5347,11 +5789,12 @@ mod tests {
 				] {
 					let (props, _) = AtSpiAx::read_element(
 						&client,
-						&mut frames,
+						&tokio::sync::Mutex::new(&mut frames),
 						None,
 						&object(path),
 						WalkBounds::Read,
 						children.then_some(1),
+						None,
 					)
 					.await
 					.unwrap();
@@ -5393,12 +5836,12 @@ mod tests {
 			(role.to_owned(), Some(title.to_owned()), value.map(str::to_owned), actions, selected)
 		};
 		assert_eq!(reads, [
-			read("textfield", "notes.txt", Some("hello"), &[], false),
-			read("button", "New", None, &["press"], true),
-			read("textfield", "notes.txt", Some("hello"), &["press"], false),
-			read("button", "New", None, &["press"], true),
-			read("textfield", "notes.txt", None, &["press"], false),
-			read("slider", "New", Some("37.5"), &[], false),
+			read("textfield", "notes.txt", Some("hello"), &[], Some(false)),
+			read("button", "New", None, &["press"], Some(true)),
+			read("textfield", "notes.txt", Some("hello"), &["press"], None),
+			read("button", "New", None, &["press"], Some(true)),
+			read("textfield", "notes.txt", None, &["press"], None),
+			read("slider", "New", Some("37.5"), &[], None),
 		]);
 		assert_eq!(batches.into_inner().unwrap(), expected);
 	}

@@ -5,21 +5,36 @@
  * scrollback-clearing repaint (`clearTerminalHistory`).
  */
 import { afterEach, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
+import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { legacyTextToRichText } from "@oh-my-pi/pi-coding-agent/atoms/legacy";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionActions, ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import type { ToolActivityMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
-import type { SessionContext, StrippedToolCallsMarker } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import {
+	type SessionContext,
+	type StrippedToolCallsMarker,
+	type TranscriptSessionContextOptions,
+} from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { normalizeCustomMessagePayload } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { SessionProviderBoundary } from "@oh-my-pi/pi-coding-agent/session/session-provider-boundary";
+import {
+	LIVE_DELEGATION_MESSAGE_TYPE,
+	LIVE_TRANSCRIPT_ENTRY_TYPE,
+	normalizeCustomMessagePayload,
+} from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { ZERO_USAGE } from "../../helpers/agent-session-9";
 import { contextDisplay, createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
+import { writeJsonl } from "../../helpers/session-dirs-3";
 
 const restoreTheme = currentTheme();
 
@@ -85,15 +100,17 @@ const count = (haystack: string, needle: string) => haystack.split(needle).lengt
 interface RenderOptions {
 	showImages?: boolean;
 	toolActivity?: ToolActivityMode;
+	sessionManager?: SessionManager;
 }
 
 /** A context over `transcript` whose replay methods run through one real {@link UiHelpers}. */
 function makeRenderCtx(
-	transcript: SessionContext,
-	{ showImages = true, toolActivity = "detailed" }: RenderOptions = {},
+	transcript: SessionContext | ((options?: TranscriptSessionContextOptions) => SessionContext),
+	{ showImages = true, toolActivity = "detailed", sessionManager }: RenderOptions = {},
 ) {
-	const transcriptSpy = vi.fn((_options?: { collapseCompactedHistory?: boolean }) => transcript);
+	const transcriptSpy = vi.fn(typeof transcript === "function" ? transcript : () => transcript);
 	const ctx = createInteractiveModeContext({
+		sessionManager,
 		settings: Settings.isolated({ "terminal.showImages": showImages, "composer.recallClearedDrafts": false }),
 		session: {
 			buildTranscriptSessionContext: transcriptSpy,
@@ -146,6 +163,121 @@ describe("UiHelpers.renderInitialMessages", () => {
 		expect(harness.commits()).toEqual([false]);
 	});
 
+	it("replays old voice turns in journal order and leaves the coding turn and context intact", async () => {
+		using dir = TempDir.createSync("omp-live-replay-");
+		const at = 1_767_225_600_000;
+		const timestamp = new Date(at).toISOString();
+		const cwd = dir.path();
+		const typed = "Typed question";
+		const spoken = "Spoken question";
+		const request = "Check the last release";
+		const working = "Checking the release";
+		const voice = "I'll check *that*.";
+		const answer = "The release is ready";
+		function speech(id: string, parentId: string, data: unknown, time = timestamp) {
+			return { type: "custom", id, parentId, timestamp: time, customType: LIVE_TRANSCRIPT_ENTRY_TYPE, data };
+		}
+		function message(id: string, parentId: string | null, message: AgentMessage) {
+			return { type: "message", id, parentId, timestamp, message };
+		}
+		const file = await writeJsonl(path.join(cwd, "session.jsonl"), [
+			{ type: "session", version: 3, id: "voice-replay", timestamp, cwd },
+			message("typed", null, { role: "user", content: typed, timestamp: at }),
+			speech("spoken", "typed", { role: "user", text: spoken }),
+			{
+				type: "custom_message",
+				id: "delegation",
+				parentId: "spoken",
+				timestamp,
+				customType: LIVE_DELEGATION_MESSAGE_TYPE,
+				content: request,
+				display: true,
+				attribution: "agent",
+			},
+			speech("sibling", "delegation", { role: "user", text: "Off-branch speech" }),
+			message(
+				"work",
+				"delegation",
+				assistant(
+					[
+						{ type: "text", text: working },
+						{ type: "toolCall", id: "check", name: "bash", arguments: { command: "true" } },
+					],
+					{ timestamp: at + 1000, usage: { ...ZERO_USAGE, input: 30, output: 2, totalTokens: 32 } },
+				),
+			),
+			speech("malformed", "work", { role: "toolResult", text: "Malformed speech" }),
+			speech("blank", "malformed", { role: "user", text: " \t" }),
+			// Its time sorts before the question; its journal position is after the delegation.
+			speech("reply", "blank", { role: "assistant", text: voice }, new Date(at - 1000).toISOString()),
+			message("result", "reply", toolResult("check", "bash", "ok", { timestamp: at + 3000 })),
+			message(
+				"answer",
+				"result",
+				assistant([{ type: "text", text: answer }], {
+					timestamp: at + 4000,
+					completedAt: at + 6000,
+					usage: { ...ZERO_USAGE, input: 10, output: 3, totalTokens: 13 },
+				}),
+			),
+		]);
+		const manager = await SessionManager.open(file, cwd, undefined, { suppressBreadcrumb: true });
+		try {
+			const harness = makeRenderCtx(options => boundary.buildTranscriptSessionContext(options), {
+				sessionManager: manager,
+			});
+			const boundary: SessionProviderBoundary = new SessionProviderBoundary({
+				agent: harness.ctx.session.agent,
+				sessionManager: manager,
+				settings: harness.ctx.settings,
+				model: () => undefined,
+				localProtocolOptions: () => ({}),
+				imageDescriptions: undefined,
+				transformContext: messages => messages,
+				convertToLlm,
+				onPayload: undefined,
+				onResponse: undefined,
+				onSseEvent: undefined,
+				obfuscator: () => undefined,
+				runToolCallIds: () => new Set(),
+			});
+			const roles: AgentMessage["role"][] = ["user", "custom", "assistant", "toolResult", "assistant"];
+			const agentContext = boundary.buildDisplaySessionContext().messages;
+			expect(agentContext.map(message => message.role)).toEqual(roles);
+			expect(boundary.buildTranscriptSessionContext().messages.map(message => message.role)).toEqual(roles);
+			const providerInput = JSON.stringify(await boundary.convertMessagesToLlm(agentContext, undefined));
+			expect(providerInput).toContain(request);
+			expect(providerInput).not.toContain(spoken);
+			expect(providerInput).not.toContain(voice);
+
+			const markers = [typed, spoken, `Delegated to agent · ${request}`, working, voice, answer];
+			for (let draw = 0; draw < 2; draw++) {
+				await harness.helpers.renderInitialMessages();
+				const rows = renderTranscript(harness.ctx);
+				expect(rows.flatMap(row => markers.filter(marker => row.includes(marker)))).toEqual(markers);
+				expect(rows.join("\n")).not.toMatch(/Off-branch speech|Malformed speech/);
+				expect(count(rows.join("\n"), "45 tok this turn")).toBe(1);
+				expect(harness.ctx.lastAssistantUsage?.input).toBe(10);
+			}
+
+			const env = staticEnvironment(loadThemeSync("dark"));
+			const painted = harness.ctx.shell.transcript
+				.blocks()
+				.flatMap(block => paintNode(env, block.node, 90).rows)
+				.join("\n");
+			const [userInk] = env.theme().style("customMessageLabel em", spoken).split(spoken);
+			expect(painted).toContain(`${userInk}${spoken}`);
+			expect(painted).toContain(env.theme().style("accent em", voice));
+
+			manager.appendResetBoundary();
+			await harness.helpers.renderInitialMessages();
+			expect(harness.text()).not.toContain(spoken);
+			expect(harness.text()).not.toContain(voice);
+		} finally {
+			await manager.close();
+		}
+	});
+
 	it("shows only the brief intent on a settled shell card restored from raw arguments", async () => {
 		const args = { command: "ls -la", i: "Listing files: Which files have changed?" };
 		const text = (await rendered([toolCall("ls", "bash", args), toolResult("ls", "bash", "index.ts")])).text();
@@ -187,8 +319,8 @@ describe("UiHelpers.renderInitialMessages", () => {
 		await harness.helpers.renderInitialMessages({ clearTerminalHistory: true });
 
 		expect(harness.ctx.hud.queue.groups()).toEqual([
-			{ kind: "steering", messages: ["steer now"] },
-			{ kind: "follow-up", messages: ["queued one", "queued two"] },
+			{ kind: "steering", messages: [legacyTextToRichText("steer now")] },
+			{ kind: "follow-up", messages: [legacyTextToRichText("queued one"), legacyTextToRichText("queued two")] },
 		]);
 	});
 
@@ -368,7 +500,7 @@ describe("UiHelpers.renderInitialMessages — image replay", () => {
 	});
 
 	it("replays reopened session image blocks through the cold-start rebuild path", async () => {
-		using tempDir = TempDir.createSync("@pi-render-initial-image-replay-");
+		using tempDir = TempDir.createSync("pi-render-initial-image-replay-");
 		const session = SessionManager.create(tempDir.path(), tempDir.path());
 		for (const message of [
 			...readImage("read-reopened", "reopened.png"),

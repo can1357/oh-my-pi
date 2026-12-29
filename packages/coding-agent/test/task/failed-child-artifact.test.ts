@@ -76,7 +76,7 @@ afterEach(() => {
 
 describe("failed child evidence", () => {
 	it("hands the parent the finished child's exit status and readable artifact when the merge throws", async () => {
-		using tempDir = TempDir.createSync("@omp-failed-child-");
+		using tempDir = TempDir.createSync("omp-failed-child-");
 		mockDiscovery([AGENT]);
 		await initRepo(tempDir.path());
 		let artifactPath = "";
@@ -120,11 +120,11 @@ describe("failed child evidence", () => {
 		{ lane: "one child's merge throws", isolated: true },
 		{ lane: "both children finish", isolated: false },
 	])("marks a two-child call an error only when a child failed: $lane", async ({ isolated }) => {
-		using tempDir = TempDir.createSync("@omp-failed-child-");
+		using tempDir = TempDir.createSync("omp-failed-child-");
 		mockDiscovery([AGENT]);
 		await finishChildrenThenBreakMerge(tempDir.path());
 
-		const tool = await TaskTool.create(createSession(tempDir.path(), { "async.enabled": false }));
+		const tool = await TaskTool.create(createSession(tempDir.path(), {}));
 		const result = await tool.execute("tc-two-children", {
 			context: "Shared context.",
 			tasks: [
@@ -139,13 +139,13 @@ describe("failed child evidence", () => {
 	});
 
 	it("marks a mixed call an error when its blocking child's merge throws", async () => {
-		using tempDir = TempDir.createSync("@omp-failed-child-");
+		using tempDir = TempDir.createSync("omp-failed-child-");
 		mockDiscovery([AGENT, BLOCKING_AGENT]);
 		await finishChildrenThenBreakMerge(tempDir.path());
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
 
 		try {
-			const tool = await TaskTool.create(createSession(tempDir.path(), { "async.enabled": true }, manager));
+			const tool = await TaskTool.create(createSession(tempDir.path(), {}, manager));
 			const result = await tool.execute("tc-mixed", {
 				context: "Shared context.",
 				tasks: [

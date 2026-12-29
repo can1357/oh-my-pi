@@ -13,13 +13,15 @@ import {
 import type { Model } from "@oh-my-pi/pi-ai";
 import { resolveImageMaxEdge, resolveImageTokenization } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import type { CDPSession, Target, Viewport } from "puppeteer-core";
-import { callSessionTool } from "../../eval/js/tool-bridge";
 import { listenWorkerErrors, logWorkerMessage } from "../../subprocess/worker-client";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
 import { webpExclusionForModel } from "../../utils/image-input";
+import { redactUrlForLog } from "../../utils/redact-url";
 import hiddenFramesNotice from "../../prompts/tools/browser-hidden-frames.md" with { type: "text" };
 import type { ToolSession } from "../index";
 import { expandPath } from "../path-utils";
+import { cursorAppearance, cursorSlot } from "../cursor-appearance";
+import { cfgAgentCursorStyle } from "../settings";
 import { CELL_BUDGET_SLACK_MS } from "../run-scope";
 import { ToolAbortError, toWorkerErrorPayload } from "../tool-errors";
 import { ToolError } from "../tool-errors";
@@ -27,7 +29,6 @@ import { gracefulKillTreeOnce, isChromiumBrowserExecutable, pickElectronTarget }
 import type * as Cmux from "./cmux/cmux-tab";
 import { CmuxUnavailableError, mapWaitUntil } from "./cmux/rpc";
 import { browserConnection, DEFAULT_VIEWPORT, privateTargetId, targetIdForPage, targetIdForTarget } from "./launch";
-import { cfgComputerEnabled } from "../settings";
 import type { FrontTabSource, NativeTabWindow, PopupTab } from "./native-windows";
 import {
 	closeCdpTarget,
@@ -44,6 +45,7 @@ import {
 	type BrowserKindTag,
 	type CmuxBrowserHandle,
 	holdBrowser,
+	killParkedSpawnedApps,
 	type PuppeteerBrowserHandle,
 	type PuppeteerBrowserKind,
 	releaseBrowser,
@@ -74,7 +76,7 @@ import { cfgBrowserScreenshotDir } from "./settings";
 import { renderTabCall, type TabCallStep } from "./tab-call";
 import { listTernBlocks, noTernBlockError, pickTernBlock } from "./tern/blocks";
 import type * as Tern from "./tern/tern-tab";
-import { TernError } from "./tern/wire";
+import { TernError, TernPageUnfinishedError } from "./tern/wire";
 import { newUploadStagingDir, removeUploadStaging, sweepUploadStaging } from "./upload-files";
 import { WebKitUnavailableError } from "./webkit/host";
 
@@ -137,6 +139,10 @@ interface TabSessionBase<TBrowser extends BrowserHandle = BrowserHandle> {
 	 * Undefined when the acquirer did not identify itself.
 	 */
 	ownerSessionId?: string;
+	/** Registry id of the agent that created the tab, which a refused open names. */
+	ownerAgentId?: string;
+	/** Live session key (`instanceKey`) of the agent that created the tab; see `claimTabName`. */
+	ownerAgentKey?: string;
 	/**
 	 * Opt out of settle-freeze and idle-close reaping, and keep a page omp
 	 * opened in the user's Chrome (relay) open when the session ends. Set at
@@ -259,6 +265,12 @@ export interface AcquireTabOptions {
 	 * dispose. Optional — omitting it opts the tab out of session-scoped reap.
 	 */
 	ownerSessionId?: string;
+	/** Registry id of the acquiring agent, recorded on a tab it creates. */
+	ownerAgentId?: string;
+	/** Session key (`instanceKey`) of the acquiring agent, recorded on a tab it creates. */
+	ownerAgentKey?: string;
+	/** Session keys of the acquiring agent's ancestors, parent first; see `claimTabName`. */
+	ancestorAgentKeys?: readonly string[];
 	/**
 	 * Keep the tab live across turn settle and idle close, and open in the
 	 * user's Chrome (relay) after the session ends. Set at creation or explicit
@@ -289,7 +301,11 @@ export type RunInTabOptions = {
 	 * once rather than with the run's result, so a run that later fails or hangs still shows it.
 	 */
 	onNotice?: (text: string) => void;
-} & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
+} & (
+	| { code: string; callChain?: undefined; settle?: undefined }
+	/** `settle`: on a Chromium tab, let the actions before the call land first, as `tab.observe()` does. */
+	| { callChain: readonly TabCallStep[]; code?: undefined; settle?: boolean }
+);
 
 export interface ReleaseTabOptions {
 	kill?: boolean;
@@ -585,6 +601,40 @@ function workerTargetGone(tab: TabSession): boolean {
 	return !browser.targets().some(target => privateTargetId(target) === tab.targetId);
 }
 
+/** The agent opening a tab, as `acquireTab` records it on a tab it creates and `claimTabName` checks it. */
+export type TabOpener = Pick<
+	AcquireTabOptions,
+	"ownerSessionId" | "ownerAgentId" | "ownerAgentKey" | "ancestorAgentKeys"
+>;
+
+/**
+ * Refuses an open naming `tab` that would take over another agent's tab. Tab names are one namespace across the agents
+ * on a thread, so an open may reuse its own tab, an unowned one, or one an ancestor opened (a parent hands its tab to a
+ * subagent by name), and is refused any other: it would drive or close a page that agent is still using. An ancestor's
+ * tab is only reused as it is: an open that would close it to reopen it (`"replace"`) is refused, since the reopened
+ * tab would belong to the caller and close the page the ancestor may still be using. A tab already being closed holds
+ * no claim: the open joins its release and opens its own, as on any dead tab.
+ *
+ * The tab's creator is an ancestor when its session key is among the caller's ancestors (`ancestorAgentKeys`).
+ *
+ * Ownerless tabs and ownerless openers (an SDK host that passes no `ownerSessionId`) are not checked: names are then
+ * shared as before ownership existed, and the caller keeps them apart.
+ */
+export function claimTabName(tab: TabSession, opener: TabOpener, use: "reuse" | "replace"): void {
+	if (tab.state !== "alive" || !tab.ownerSessionId || !opener.ownerSessionId) return;
+	if (tab.ownerSessionId === opener.ownerSessionId) return;
+	const owner = tab.ownerAgentId === undefined ? "" : ` (${tab.ownerAgentId})`;
+	if (tab.ownerAgentKey !== undefined && opener.ancestorAgentKeys?.includes(tab.ownerAgentKey)) {
+		if (use === "reuse") return;
+		throw new ToolError(
+			`Tab ${JSON.stringify(tab.name)} was opened by an agent this one descends from${owner}; reopen it with the app and options it was opened with to reuse it, or open your own tab under another name.`,
+		);
+	}
+	throw new ToolError(
+		`Tab ${JSON.stringify(tab.name)} is open in another agent${owner}; open your own tab under another name.`,
+	);
+}
+
 export function acquireTab(name: string, browser: BrowserHandle, opts: AcquireTabOptions): Promise<AcquireTabResult> {
 	// Keep the supervisor's Puppeteer handle connected until initialization,
 	// worker termination, and abandoned-target cleanup have all been scheduled.
@@ -653,16 +703,19 @@ async function acquireTabImpl(
 	if (reattaching) await reattaching;
 	const existing = tabs.get(name);
 	if (existing) {
+		claimTabName(existing, opts, "reuse");
 		if (existing.backend === "webkit" && existing.ternTab.rendererFailure) {
 			throw existing.ternTab.rendererFailure;
 		}
 		if (existing.browser === browser && existing.state === "alive") {
 			const requestedCmuxSurface = "client" in browser ? (opts.cmuxSurface ?? browser.surface) : undefined;
 			if (existing.backend === "cmux" && existing.cmuxAttachedSurface !== requestedCmuxSurface) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
 			} else if (opts.dialogs !== undefined && opts.dialogs !== existing.dialogPolicy) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
@@ -670,10 +723,21 @@ async function acquireTabImpl(
 				(opts.allowedDomains !== undefined && !sameAllowedDomains(opts.allowedDomains, existing.allowedDomains)) ||
 				(existing.backend === "tern" && opts.target !== undefined && !(await adoptsSameBlock(existing, opts)))
 			) {
+				claimTabName(existing, opts, "replace");
 				holdBrowser(browser);
 				tempHold = true;
 				await releaseTab(name, { kill: false });
 			} else {
+				// Worker-init options cannot reach a live tab. An open recycles its own tab for them before it is
+				// queued; an ancestor's tab that was published while the open waited is not its to recycle.
+				if (
+					(opts.initScripts?.length ?? 0) > 0 ||
+					opts.downloadsPath !== undefined ||
+					opts.userAgent !== undefined ||
+					opts.insecure === true
+				) {
+					claimTabName(existing, opts, "replace");
+				}
 				readoptHeldOutTab(name, opts.timeoutMs);
 				const readopting = awaitWorkerRecovery(name, opts, "Browser tab open aborted");
 				if (readopting) await readopting;
@@ -777,6 +841,7 @@ async function acquireTabImpl(
 				return { tab: tabs.get(name)!, created: false, note };
 			}
 		} else {
+			claimTabName(existing, opts, "replace");
 			if (existing.browser === browser) {
 				holdBrowser(browser);
 				tempHold = true;
@@ -895,6 +960,8 @@ async function acquireTabImpl(
 		kindTag: browser.kind.kind,
 		ownsPage: ownsPage(initPayload),
 		ownerSessionId: opts.ownerSessionId,
+		ownerAgentId: opts.ownerAgentId,
+		ownerAgentKey: opts.ownerAgentKey,
 		persist: opts.persist ?? false,
 		lastActivityAt: Date.now(),
 		frozen: false,
@@ -922,6 +989,19 @@ async function acquireTabImpl(
 	return { tab, created: true, note };
 }
 
+/** What is left of an open's budget for its navigation, less the share that reports the navigation's own timeout. */
+function openNavigationMs(opts: AcquireTabOptions, startedAt: number): number {
+	const remainingMs = opts.timeoutMs - (performance.now() - startedAt);
+	return Math.max(1, Math.round(remainingMs - Math.min(OPEN_NAVIGATION_REPORT_MS, remainingMs / 2)));
+}
+
+/** The error of an open that failed for `reason` while its tab stays usable. */
+function tabStaysOpenError(name: string, reason: string): ToolError {
+	return new ToolError(
+		`${reason}\nTab ${JSON.stringify(name)} stays open on what loaded; reach it with browser.tab(${JSON.stringify(name)}).`,
+	);
+}
+
 /**
  * Navigate a tab for an open, within what is left of the open's budget. A
  * page that outlasts it fails with goto's own report while the tab stays on
@@ -938,8 +1018,7 @@ async function navigateOpenedTab(
 	startedAt: number,
 	created?: WorkerTabSession,
 ): Promise<string | undefined> {
-	const remainingMs = opts.timeoutMs - (performance.now() - startedAt);
-	const gotoMs = Math.max(1, Math.round(remainingMs - Math.min(OPEN_NAVIGATION_REPORT_MS, remainingMs / 2)));
+	const gotoMs = openNavigationMs(opts, startedAt);
 	try {
 		await runInTabWithSnapshot(
 			name,
@@ -947,6 +1026,7 @@ async function navigateOpenedTab(
 				callChain: [{ method: "goto", args: [url, { waitUntil: opts.waitUntil ?? "load" }] }],
 				// tab.goto bounds itself to the cell budget less CELL_BUDGET_SLACK_MS.
 				timeoutMs: gotoMs + CELL_BUDGET_SLACK_MS,
+				replyBy: Date.now() + opts.timeoutMs - (performance.now() - startedAt),
 				signal: opts.signal,
 			},
 			{ cwd: getProjectDir() },
@@ -975,9 +1055,7 @@ async function navigateOpenedTab(
 			tabs.get(name)?.state !== "alive"
 		)
 			throw error;
-		throw new ToolError(
-			`${error.message}\nTab ${JSON.stringify(name)} stays open on what loaded; reach it with browser.tab(${JSON.stringify(name)}).`,
-		);
+		throw tabStaysOpenError(name, error.message);
 	}
 	// An abort that lands as the navigation completes still cancels the open.
 	if (created && opts.signal?.aborted) {
@@ -1077,6 +1155,8 @@ async function acquireCmuxTab(
 			kindTag: browser.kind.kind,
 			cmuxAttachedSurface: attachedSurface,
 			ownerSessionId: opts.ownerSessionId,
+			ownerAgentId: opts.ownerAgentId,
+			ownerAgentKey: opts.ownerAgentKey,
 			persist: opts.persist ?? false,
 			lastActivityAt: Date.now(),
 			frozen: false,
@@ -1110,12 +1190,6 @@ async function adoptsSameBlock(existing: TernTabSession, opts: AcquireTabOptions
 	return pickTernBlock(blocks, opts.target, ternBlocksTaken(existing.name))?.block === existing.ternTab.block;
 }
 
-/**
- * Open a Tern browser PiP over omp's pane and configure it before its first
- * real navigation (the PiP closes again when anything after `open` fails), or
- * with `opts.target` adopt the user's browser block it names (released again,
- * never closed, on failure and on close).
- */
 /** Session fields of a freshly opened Tern-driver block (a Tern PiP or an omp WebKit block). */
 function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserHandle>(
 	name: string,
@@ -1136,24 +1210,54 @@ function ternDriverTabFields<TBrowser extends TernBrowserHandle | WebKitBrowserH
 		allowedDomains: opts.allowedDomains ? [...opts.allowedDomains] : undefined,
 		kindTag: browser.kind.kind,
 		ownerSessionId: opts.ownerSessionId,
+		ownerAgentId: opts.ownerAgentId,
+		ownerAgentKey: opts.ownerAgentKey,
 		persist: opts.persist ?? false,
 		lastActivityAt: Date.now(),
 		frozen: false,
 	};
 }
 
+/**
+ * The first navigation of a Tern-driver tab opened at `startedAt`. A page that
+ * arrived but never finished loading is usable: returns what to say about it
+ * instead of throwing, so its tab can stay.
+ */
+async function openTernPage(
+	ternTab: Tern.TernTab,
+	url: string,
+	opts: AcquireTabOptions,
+	startedAt: number,
+): Promise<string | undefined> {
+	const waitUntil = opts.waitUntil ?? "load";
+	try {
+		await ternTab.goto(url, { waitUntil, timeoutMs: openNavigationMs(opts, startedAt) });
+		return undefined;
+	} catch (error) {
+		if (!(error instanceof TernPageUnfinishedError)) throw error;
+		// A redirect may have added a signed query the caller never saw: name the page as a successful open does.
+		return `Browser open timed out: ${redactUrlForLog(error.url, "omit")} arrived, but the wait for "${waitUntil}" did not finish.`;
+	}
+}
+
+/**
+ * Open a Tern browser PiP over omp's pane and configure it before its first
+ * real navigation, or with `opts.target` adopt the user's browser block it
+ * names. When anything after that fails, the PiP closes again and an adopted
+ * block is released (never closed), except for a page that arrived but never
+ * finished loading: its tab stays.
+ */
 async function acquireTernTab(
 	name: string,
 	browser: TernBrowserHandle,
 	opts: AcquireTabOptions,
 ): Promise<AcquireTabResult> {
 	assertNoMobileViewport(opts.viewport);
+	const startedAt = opts.deadlineStartMs ?? performance.now();
 	// Tern's driver stays out of sessions that never open a Tern tab.
 	const { TernTab } = await import("./tern/tern-tab");
 	const settings = {
 		name,
-		url: opts.url,
-		waitUntil: opts.waitUntil,
 		timeoutMs: opts.timeoutMs,
 		signal: opts.signal,
 		dialogs: opts.dialogs,
@@ -1177,24 +1281,32 @@ async function acquireTernTab(
 		if (!block) throw noTernBlockError(blocks, opts.target, taken);
 		ternTab = await TernTab.adopt(browser.tern, { ...settings, block, viewport: opts.viewport });
 	}
+	let tab: TernTabSession;
+	let unfinished: string | undefined;
 	try {
+		// A new PiP already shows about:blank, and a Tern web view never reloads an unchanged address.
+		if (opts.url && (ternTab.adopted || opts.url !== "about:blank")) {
+			unfinished = await openTernPage(ternTab, opts.url, opts, startedAt);
+		}
 		const info = await ternTab.readyInfo();
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		holdBrowser(browser);
-		const tab: TernTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
+		tab = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "tern" };
 		tabs.set(name, tab);
-		return { tab, created: true };
 	} catch (error) {
 		await ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
 		throw error;
 	}
+	if (unfinished) throw tabStaysOpenError(name, unfinished);
+	return { tab, created: true };
 }
 
 /**
  * Open a block of omp's WebKit host through the Tern tab driver: a blank
  * block configured like a Tern PiP (plus the host's `identity` noise seed,
  * one per session), then the first real navigation. The block closes again
- * when anything after its open fails. A host that cannot open and configure
+ * when anything after its open fails, except a page that arrived but never
+ * finished loading: its tab stays. A host that cannot open and configure
  * even its first blank block is unusable here ({@link WebKitUnavailableError},
  * so the open falls back to Chromium); a failed navigation is the page's
  * failure and stays one. `opts.target` names nothing: the host has no pages
@@ -1208,7 +1320,7 @@ async function acquireWebKitTab(
 	assertNoMobileViewport(opts.viewport);
 	// Loaded on first use, like `acquireTernTab`: the driver stays out of sessions that never open such a tab.
 	const { TernTab } = await import("./tern/tern-tab");
-	const startedAt = performance.now();
+	const startedAt = opts.deadlineStartMs ?? performance.now();
 	let firstTab = true;
 	for (const tab of tabs.values()) {
 		if (tab.browser === browser && tab.state === "alive") firstTab = false;
@@ -1237,15 +1349,14 @@ async function acquireWebKitTab(
 		}
 		throw error;
 	}
+	let tab: WebKitTabSession;
+	let unfinished: string | undefined;
 	try {
 		// Before the navigation below: documents loaded afterwards see it.
 		await ternTab.setFileAccess(true);
 		if (opts.url && opts.url !== "about:blank") {
 			try {
-				await ternTab.goto(opts.url, {
-					waitUntil: opts.waitUntil ?? "load",
-					timeoutMs: Math.max(1, opts.timeoutMs - (performance.now() - startedAt)),
-				});
+				unfinished = await openTernPage(ternTab, opts.url, opts, startedAt);
 			} catch (error) {
 				// An engine built without TLS (ABKit on Windows) cannot load any https page: the open goes to Chromium.
 				const message = error instanceof Error ? error.message : String(error);
@@ -1258,15 +1369,17 @@ async function acquireWebKitTab(
 		if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		if (opts.visible) {
 			await browser.webkit.show(ternTab.block, webKitWindowTitle(name));
+			if (opts.signal?.aborted) throw new ToolAbortError("Browser tab open aborted");
 		}
 		holdBrowser(browser);
-		const tab: WebKitTabSession = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "webkit" };
+		tab = { ...ternDriverTabFields(name, browser, ternTab, info, opts), backend: "webkit" };
 		tabs.set(name, tab);
-		return { tab, created: true };
 	} catch (error) {
 		await ternTab.close({ timeoutMs: DEFAULT_TAB_CLOSE_TIMEOUT_MS }).catch(() => undefined);
 		throw error;
 	}
+	if (unfinished) throw tabStaysOpenError(name, unfinished);
+	return { tab, created: true };
 }
 
 /** Tern, WebKit and cmux pages take a size only: a mobile or touch viewport needs Chromium. */
@@ -1327,6 +1440,7 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 				signal: opts.signal,
 				session: opts.session,
 				waitsForDownload: opts.waitsForDownload,
+				settle: opts.settle,
 				onNotice: opts.onNotice,
 			}
 		: {
@@ -1337,12 +1451,20 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 				waitsForDownload: opts.waitsForDownload,
 				onNotice: opts.onNotice,
 			};
+	// Only the relay draws a cursor. Assign a slot to the caller, not the agent who opened the tab.
+	let cursor: SessionSnapshot["cursor"];
+	if (tabs.get(name)?.kindTag === "relay") {
+		const slot = cursorSlot(opts.session.getAgentId?.() ?? undefined);
+		cursor = { slot, appearance: cursorAppearance(slot, cfgAgentCursorStyle.get(opts.session.settings) === "umbra") };
+	}
 	const result = await runInTabWithSnapshot(name, invocation, {
 		cwd: opts.session.cwd,
 		browserScreenshotDir: expandBrowserScreenshotDir(opts.session),
 		excludeWebP: webpExclusionForModel(model),
 		screenshotLimits: model && screenshotLimits(model),
-		computerWindows: cfgComputerEnabled.get(opts.session.settings),
+		// Only a registered prelude defines the `computer` global the notice names; the setting alone does not.
+		computerWindows: opts.session.getEvalPreludes?.().some(prelude => prelude.name === "computer") === true,
+		cursor,
 	}).catch(error => {
 		// A worker's run reports this through its payload; an in-process (cmux, Tern) run throws the original.
 		if (isMissingPageGlobal(error)) addPageGlobalHint(error);
@@ -1362,11 +1484,14 @@ export async function runInTab(name: string, opts: RunInTabOptions): Promise<Run
 
 type RunTabOptions = {
 	timeoutMs: number;
+	/** When the caller stops waiting for the result (`Date.now()`), if that is not the end of `timeoutMs`. */
+	replyBy?: number;
 	signal?: AbortSignal;
 	session?: ToolSession;
 	/** This run follows a re-adoption that a detach before the previous attempt caused; it is not retried again. */
 	readopted?: boolean;
 	waitsForDownload?: boolean;
+	settle?: boolean;
 	onNotice?: (text: string) => void;
 } & ({ code: string; callChain?: undefined } | { callChain: readonly TabCallStep[]; code?: undefined });
 
@@ -1604,7 +1729,9 @@ async function dispatchRun(
 				name,
 				code,
 				timeoutMs: opts.timeoutMs,
+				replyBy: opts.replyBy,
 				session: snapshot,
+				settle: opts.settle,
 			});
 		} catch (error) {
 			// Bun throws `InvalidStateError` once the worker is gone, which can precede its exit event.
@@ -1960,6 +2087,7 @@ async function releaseClosedTab(
 	try {
 		await releaseBrowser(tab.browser, {
 			kill: opts.kill ?? false,
+			ownerId: tab.ownerSessionId,
 			timeoutMs,
 			resource: `tab ${JSON.stringify(name)}`,
 		});
@@ -2080,6 +2208,7 @@ async function releaseTabInner(tab: TabSession, name: string, opts: ReleaseTabOp
 	try {
 		await releaseBrowser(tab.browser, {
 			kill: opts.kill ?? false,
+			ownerId: tab.ownerSessionId,
 			timeoutMs,
 			resource: `tab ${JSON.stringify(name)}`,
 		});
@@ -2119,6 +2248,7 @@ export async function releaseAllTabs(opts: ReleaseTabOptions = {}): Promise<numb
 	for (const name of names) {
 		if (await releaseTab(name, opts)) count++;
 	}
+	if (opts.kill) await killParkedSpawnedApps();
 	return count;
 }
 
@@ -2154,6 +2284,8 @@ export async function releaseTabsForOwner(ownerId: string, opts: ReleaseTabOptio
 		const keepPage = tab?.persist === true && tab.kindTag === "relay";
 		if (await releaseTab(name, { ...opts, keepPage })) count++;
 	}
+	// Apps this owner spawned and left running after their last tab close die with it too (issue #15953).
+	if (opts.kill) await killParkedSpawnedApps(ownerId);
 	return count;
 }
 
@@ -2520,7 +2652,7 @@ function isLastSurfaceCloseError(err: unknown): boolean {
 	return /last/i.test(message);
 }
 
-function sameAllowedDomains(left: readonly string[], right: readonly string[] | undefined): boolean {
+export function sameAllowedDomains(left: readonly string[], right: readonly string[] | undefined): boolean {
 	if (!right || left.length !== right.length) return false;
 	return left.every((domain, index) => domain === right[index]);
 }
@@ -2719,6 +2851,8 @@ async function dispatchToolCall(
 	if (pending.signal?.aborted) onParentAbort();
 	else pending.signal?.addEventListener("abort", onParentAbort, { once: true });
 	try {
+		// Browser navigation and reads do not need the eval tool bridge.
+		const { callSessionTool } = await import("../../eval/js/tool-bridge");
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.session,
 			signal: ctrl.signal,

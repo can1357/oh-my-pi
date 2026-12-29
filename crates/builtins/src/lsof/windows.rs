@@ -7,6 +7,7 @@ use std::{
 	collections::HashMap,
 	ffi::c_void,
 	net::{IpAddr, Ipv4Addr, Ipv6Addr},
+	path::Path,
 };
 
 use super::{Entry, Fd, Inet, Listing, Node, Proto};
@@ -37,6 +38,17 @@ pub(super) fn command_name(process: &ProcInfo) -> String {
 
 pub(super) const fn normalize_dev(dev: u64) -> u64 {
 	dev
+}
+
+/// Not asked of the kernel here: the device rule decides
+/// (`lsof::is_mount_point`).
+pub(super) const fn mount_root(_path: &Path) -> Option<bool> {
+	None
+}
+
+/// No mount IDs here: a file-system operand matches by device alone.
+pub(super) const fn mount_id(_path: &Path) -> Option<u64> {
+	None
 }
 
 const AF_INET: u32 = 2;

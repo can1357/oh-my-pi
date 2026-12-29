@@ -1,5 +1,5 @@
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
-import type { AgentMessage } from "./types";
+import type { AgentMessage, AgentToolCallingOptions } from "./types";
 
 /**
  * Symbol-keyed carrier for passive context reported by a tool executed outside
@@ -13,6 +13,28 @@ export const TOOL_RESULT_ADDITIONAL_CONTEXT = Symbol("tool-result-additional-con
 
 /** A tool result optionally carrying {@link TOOL_RESULT_ADDITIONAL_CONTEXT}. */
 export type ToolResultWithAdditionalContext = ToolResultMessage & { [TOOL_RESULT_ADDITIONAL_CONTEXT]?: string };
+
+/** Apply the output boundary to a result created outside normal tool dispatch. */
+export function transformToolResultMessage(
+	message: ToolResultWithAdditionalContext,
+	transformResult: AgentToolCallingOptions["transformToolResult"],
+	sanitizeText?: AgentToolCallingOptions["sanitizeToolText"],
+): ToolResultWithAdditionalContext {
+	const transformed = transformResult?.(message, message.toolName) ?? message;
+	const context = message[TOOL_RESULT_ADDITIONAL_CONTEXT];
+	const safeContext = context !== undefined && sanitizeText ? sanitizeText(context) : context;
+	if (transformed === message && safeContext === context) return message;
+	return {
+		...message,
+		content: transformed.content,
+		details: transformed.details,
+		providerMetadata: transformed.providerMetadata,
+		isError: transformed.isError ?? message.isError,
+		useless: transformed.useless,
+		noop: transformed.noop,
+		...(safeContext !== undefined ? { [TOOL_RESULT_ADDITIONAL_CONTEXT]: safeContext } : {}),
+	};
+}
 
 /**
  * True for a passive-context value worth delivering: a string with at least

@@ -10,7 +10,7 @@ Patches files given diff hunks. Primary tool for existing-file edits.
    - class declaration
    - unique string literal/error message
    - config key with uncommon name
-2. On "Found multiple matches": add context lines, use multiple hunks with separate anchors, or use longer anchor substring
+2. On "Found N matches"/"Found N occurrences": add context lines, use multiple hunks with separate anchors, or use longer anchor substring
 **Context Lines:**
 Use enough ` `-prefixed lines to make match unique (usually 2–8)
 When editing structured blocks (nested braces, tags, indented regions), include opening and closing lines so edit stays inside block
@@ -36,8 +36,8 @@ type Entry =
 
 <output>
 Returns success/failure; on failure, error message indicates:
-- "Found multiple matches" — anchor/context not unique enough
-- "No match found" — context lines don't exist in file (wrong content or stale read)
+- "Found N matches"/"Found N occurrences": anchor/context not unique enough
+- "Failed to find expected lines"/"Failed to find context": context lines don't exist in file (wrong content or stale read)
 - Syntax errors in diff format
 </output>
 
@@ -47,6 +47,7 @@ Returns success/failure; on failure, error message indicates:
 - You NEVER use anchors as comments (no line numbers, location labels, placeholders like `@@ @@`)
 - You NEVER place new lines outside the intended block
 - If edit fails or breaks structure, you MUST re-read the file and produce a new patch from current content — you NEVER retry the same diff
+- You NEVER emit an `update` entry with `rename` but no `diff` in the same entry, and NEVER use `rename` as a placeholder (same path, `.tmp`, or dummy value). `rename` only moves a file together with its `@@` hunks in that entry; omit `rename` entirely for in-place edits. On "Update operation requires diff", add the missing `diff` to that entry — never retry by changing only `rename`.
 - NEVER use edit to fix indentation, whitespace, or reformat code. Formatting is a single command run once at the end (`bun fmt`, `cargo fmt`, `prettier --write`, etc.) — not N individual edits. If you see inconsistent indentation after an edit, leave it; the formatter will fix all of it in one pass.
 </critical>
 

@@ -145,19 +145,20 @@ function parseChanges(lines: readonly string[]): FileChanges[] {
 	return files;
 }
 
-function FileDiff(props: { readonly file: FileChanges }): JSXNode {
-	return <diff text={props.file.lines.join("\n")} path={props.file.path} />;
+/** A file's changes as a diff; `stream` while a partial result still grows it. */
+function FileDiff(props: { readonly file: FileChanges; readonly stream?: boolean }): JSXNode {
+	return <diff text={props.file.lines.join("\n")} path={props.file.path} stream={props.stream} />;
 }
 
 /** A file of a multi-file rewrite: a section headed by its path and `+a −d`, over its diff. */
-function FileSection(props: { readonly file: FileChanges }): JSXNode {
+function FileSection(props: { readonly file: FileChanges; readonly stream?: boolean }): JSXNode {
 	const { file } = props;
 	const head: TspSpan[] = [{ s: "path", t: displayPath(file.path) }];
 	if (file.added) head.push({ s: "ins", t: ` +${file.added}` });
 	if (file.removed) head.push({ s: "del", t: ` \u2212${file.removed}` });
 	return (
 		<section key={file.path} head={head} role="omp.tool.ast_edit.file">
-			<FileDiff file={file} />
+			<FileDiff file={file} stream={props.stream} />
 		</section>
 	);
 }
@@ -258,7 +259,11 @@ export const astEditPresenter: ToolPresenter<AstEditArgs, AstEditDetails> = {
 			removed += file.removed;
 		}
 		const single = fileCount === 1 && files.length === 1 ? files[0] : undefined;
-		const changes: JSXNode[] = single ? [<FileDiff file={single} />] : files.map(file => <FileSection file={file} />);
+		// A partial result grows only its last file.
+		const growing = state.isPartial && !state.cancelled ? files.at(-1) : undefined;
+		const changes: JSXNode[] = single
+			? [<FileDiff file={single} stream={single === growing} />]
+			: files.map(file => <FileSection file={file} stream={file === growing} />);
 		const ops = opsOf(args);
 		const pattern = ops.length === 1 ? patternPreview(ops[0]?.pat) : undefined;
 		const stats: string[] = [];

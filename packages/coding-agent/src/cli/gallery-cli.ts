@@ -23,7 +23,7 @@ import {
 import { GALLERY_NOW } from "./gallery-fixtures/status-facts";
 import { captureGalleryScreenshots } from "./gallery-screenshot";
 
-import { cfgColorBlindMode, cfgSymbolPreset, cfgThemeDark, cfgThemeLight } from "../modes/settings";
+import { themePreferences } from "../modes/settings";
 import { initTheme } from "../ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { bold } from "@oh-my-pi/pi-tui/theme/theme";
@@ -249,12 +249,7 @@ export async function runGalleryCommand(args: GalleryCommandArgs): Promise<void>
 	// terminal advertises its color support, so force truecolor before the theme
 	// (and therefore every SGR escape it emits) is built.
 	if (args.screenshot) process.env.COLORTERM = "truecolor";
-	initTheme({
-		symbolPreset: cfgSymbolPreset.get(settingsInstance),
-		colorBlindMode: cfgColorBlindMode.get(settingsInstance),
-		dark: cfgThemeDark.get(settingsInstance),
-		light: cfgThemeLight.get(settingsInstance),
-	});
+	initTheme(themePreferences(settingsInstance));
 
 	const width = resolveWidth(args.width);
 	for (const surface of resolveSurfaces(args)) {

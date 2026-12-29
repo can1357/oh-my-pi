@@ -7,8 +7,9 @@
 //! Windows) found on the shell's `PATH` instead, given the same arguments and
 //! stdin, while it has had no effect yet: when a switch it does not support
 //! (`-d`, `-d:MOD`, `-D`, `-u`, `-U`, from argv, `PERL5OPT` or the `#!` line)
-//! is given, or when compilation dies (syntax error, missing module, a `die`
-//! in `BEGIN`). Never for a program read from stdin, nor once anything was
+//! is given, when compilation dies (syntax error, missing module, a `die` in
+//! `BEGIN`), or when the compiled program calls `fork` or opens a pipe to
+//! itself. Never for a program read from stdin, nor once anything was
 //! read from stdin or written to stdout or stderr. Without a `PATH` perl, or
 //! with `OMP_PERL_FALLBACK=0` in the shell environment, the builtin reports
 //! its own error.

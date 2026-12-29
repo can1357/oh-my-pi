@@ -41,7 +41,7 @@ async function recover<T>(
 	verifyEmpty: (storage: T) => void,
 	verifyReopened: (storage: T) => void,
 ): Promise<void> {
-	await using temp = await TempDir.create("@omp-storage-errors-");
+	await using temp = await TempDir.create("omp-storage-errors-");
 	const dbPath = temp.join(file);
 	async function withOpen(run: (storage: T) => unknown | Promise<unknown>) {
 		const storage = await open(dbPath);
@@ -109,7 +109,7 @@ test("auth startup quarantines corruption and persists new credentials", async (
 });
 
 test("concurrent agent and auth startup share one private recovered database", async () => {
-	await using tempDir = await TempDir.create("@omp-storage-errors-");
+	await using tempDir = await TempDir.create("omp-storage-errors-");
 	const dbPath = tempDir.join("agent.db");
 	const damaged = await corruptDatabase(dbPath);
 
