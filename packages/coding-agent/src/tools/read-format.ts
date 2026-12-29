@@ -4,6 +4,7 @@ import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { countNewlines } from "@oh-my-pi/pi-utils";
 import { getEditStore, type OutputRows, recordUnseenSnapshot } from "../edit/store";
+import { readFileText, recordUnseenFileSnapshot } from "../sandbox/file-access";
 import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "./hashline-format";
 import { normalizeToLF } from "../edit/normalize";
 import { isMarkdownPath } from "../utils/lang-from-path";
@@ -92,16 +93,15 @@ export function formatReadHashlineHeader(displayPath: string, tag: string): stri
 	return formatHashlineHeader(anchor, tag);
 }
 
-function recordFullHashlineContext(
+/** Records `fullText` (the whole file) as the snapshot of `absolutePath`; `undefined` for a relative path. */
+function recordTextHashlineContext(
 	session: ToolSession,
 	absolutePath: string | undefined,
 	displayPath: string,
 	fullText: string,
-	sourceStartLine?: number,
 ): HashlineHeaderContext | undefined {
 	if (!absolutePath || !path.isAbsolute(absolutePath)) return undefined;
-	// An excerpt must never replace the backing file's full edit snapshot.
-	const normalized = sourceStartLine === undefined ? normalizeToLF(fullText) : undefined;
+	const normalized = normalizeToLF(fullText);
 	const tag = recordUnseenSnapshot(getEditStore(session), absolutePath, normalized);
 	if (!tag) return undefined;
 	return {
@@ -111,13 +111,32 @@ function recordFullHashlineContext(
 	};
 }
 
+async function recordFullHashlineContext(
+	session: ToolSession,
+	absolutePath: string | undefined,
+	displayPath: string,
+	fullText: string,
+	sourceStartLine?: number,
+): Promise<HashlineHeaderContext | undefined> {
+	if (sourceStartLine === undefined) return recordTextHashlineContext(session, absolutePath, displayPath, fullText);
+	if (!absolutePath || !path.isAbsolute(absolutePath)) return undefined;
+	// An excerpt must never replace the backing file's full edit snapshot.
+	const tag = await recordUnseenFileSnapshot(getEditStore(session), absolutePath);
+	if (!tag) return undefined;
+	return {
+		header: formatReadHashlineHeader(displayPath, tag),
+		tag,
+		fullText: undefined,
+	};
+}
+
 export async function readHashlineHeaderContext(
 	session: ToolSession,
 	absolutePath: string,
 	cwd: string,
 	displayPath?: string,
 ): Promise<HashlineHeaderContext> {
-	return hashlineHeaderContextForText(session, absolutePath, cwd, await Bun.file(absolutePath).text(), displayPath);
+	return hashlineHeaderContextForText(session, absolutePath, cwd, await readFileText(absolutePath), displayPath);
 }
 
 /**
@@ -132,7 +151,7 @@ export function hashlineHeaderContextForText(
 	fullText: string,
 	displayPath: string = formatPathRelativeToCwd(absolutePath, cwd),
 ): HashlineHeaderContext {
-	const context = recordFullHashlineContext(session, absolutePath, displayPath, fullText);
+	const context = recordTextHashlineContext(session, absolutePath, displayPath, fullText);
 	if (!context) throw new ToolError(`Cannot record hashline snapshot for non-absolute path: ${absolutePath}`);
 	return context;
 }
@@ -229,16 +248,16 @@ export function lineNumbersFromSpans(spans: readonly { startLine: number; endLin
  * Note the source `lines` a raw read of an editable file returned as `body`. A raw read emits no header, but a
  * same-content hashline tag inherits them. `text` is the whole file, read from disk when absent.
  */
-export function noteRawRows(
+export async function noteRawRows(
 	session: ToolSession,
 	details: ReadToolDetails,
 	absolutePath: string,
 	text: string | undefined,
 	body: string,
 	lines: number[],
-): void {
+): Promise<void> {
 	if (!path.isAbsolute(absolutePath) || lines.length === 0) return;
-	const tag = recordUnseenSnapshot(getEditStore(session), absolutePath, text);
+	const tag = await recordUnseenFileSnapshot(getEditStore(session), absolutePath, text);
 	if (tag) details[kReadRows] = [{ path: absolutePath, tag, at: 0, body, lines }];
 }
 
@@ -266,20 +285,20 @@ export function placeReadRows(result: AgentToolResult<ReadToolDetails>, start = 
 }
 
 /** {@link noteRawRows} for lines of an in-memory text, which may be an excerpt of its file. */
-function noteInMemoryRawRows(
+async function noteInMemoryRawRows(
 	session: ToolSession,
 	details: ReadToolDetails,
 	text: string,
 	{ sourcePath, sourceStartLine, immutable }: Omit<InMemoryTextOptions, "ignoreResultLimits">,
 	body: string,
 	lines: number[],
-): void {
+): Promise<void> {
 	if (!sourcePath || immutable) return;
 	if (sourceStartLine === undefined) {
-		noteRawRows(session, details, sourcePath, normalizeToLF(text), body, lines);
+		await noteRawRows(session, details, sourcePath, normalizeToLF(text), body, lines);
 	} else {
 		const fileLines = lines.map(line => line + sourceStartLine - 1);
-		noteRawRows(session, details, sourcePath, undefined, body, fileLines);
+		await noteRawRows(session, details, sourcePath, undefined, body, fileLines);
 	}
 }
 
@@ -293,19 +312,19 @@ function offsetLineEntries(entries: readonly LineEntry[], offset: number): reado
  * How an in-memory read prefixes its rows (hashlines win over line numbers), stamped on `details`, and the hashline
  * context it records for `options.sourcePath`.
  */
-function inMemoryRowFormat(
+async function inMemoryRowFormat(
 	session: ToolSession,
 	text: string,
 	options: Pick<InMemoryTextOptions, "sourcePath" | "hashlinePath" | "sourceStartLine">,
 	displayMode: FileDisplayMode,
 	details: ReadToolDetails,
-): { hashLines: boolean; lineNumbers: boolean; hashContext: HashlineHeaderContext | undefined } {
+): Promise<{ hashLines: boolean; lineNumbers: boolean; hashContext: HashlineHeaderContext | undefined }> {
 	const hashLines = displayMode.hashLines;
 	const lineNumbers = hashLines ? false : displayMode.lineNumbers;
 	details.rowPrefixes = hashLines || lineNumbers;
 	const hashContext =
 		hashLines && options.sourcePath
-			? recordFullHashlineContext(
+			? await recordFullHashlineContext(
 					session,
 					options.sourcePath,
 					options.hashlinePath ?? formatPathRelativeToCwd(options.sourcePath, session.cwd),
@@ -523,7 +542,7 @@ export async function buildInMemoryTextResult(
 		hashLines: shouldAddHashLines,
 		lineNumbers: shouldAddLineNumbers,
 		hashContext,
-	} = inMemoryRowFormat(session, text, options, displayMode, details);
+	} = await inMemoryRowFormat(session, text, options, displayMode, details);
 	let emittedHashlineHeader = false;
 	let rawSeenLines: number[] | undefined;
 	// Callers pass the displayed line count: raw content keeps its last line's terminator,
@@ -640,7 +659,7 @@ export async function buildInMemoryTextResult(
 		details[kReadRows] = [{ path: options.sourcePath, tag: hashContext.tag, at: 0, body: outputText }];
 	}
 	if (options.raw === true && rawSeenLines)
-		noteInMemoryRawRows(session, details, text, options, outputText, rawSeenLines);
+		await noteInMemoryRawRows(session, details, text, options, outputText, rawSeenLines);
 	resultBuilder.text(outputText);
 	// Like filesystem pages, converted documents and URL text can be re-read by source
 	// line. Preserve that continuation rather than spilling an already bounded page.
@@ -681,7 +700,7 @@ export async function buildInMemoryMultiRangeResult(
 		hashLines: shouldAddHashLines,
 		lineNumbers: shouldAddLineNumbers,
 		hashContext,
-	} = inMemoryRowFormat(session, text, options, displayMode, details);
+	} = await inMemoryRowFormat(session, text, options, displayMode, details);
 	let emittedHashlineHeader = false;
 
 	const resultBuilder = toolResult(details);
@@ -763,7 +782,7 @@ export async function buildInMemoryMultiRangeResult(
 		details[kReadRows] = [{ path: options.sourcePath, tag: hashContext.tag, at: 0, body: outputText }];
 	}
 	if (options.raw === true) {
-		noteInMemoryRawRows(session, details, text, options, outputText, lineNumbersFromSpans(visibleSpans));
+		await noteInMemoryRawRows(session, details, text, options, outputText, lineNumbersFromSpans(visibleSpans));
 	}
 	resultBuilder.text(outputText);
 	return resultBuilder.done();

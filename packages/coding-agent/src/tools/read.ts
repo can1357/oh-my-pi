@@ -9,6 +9,7 @@ import type {
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ReadTarget,
+	SandboxSubject,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
 import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
@@ -18,7 +19,6 @@ import {
 	type ImageMetadata,
 	IMAGE_METADATA_HEADER_BYTES,
 	hasFsCode,
-	isProbablyBinary,
 	isProbablyBinaryHeader,
 	isEnoent,
 	logger,
@@ -29,12 +29,21 @@ import {
 	readImageMetadata,
 	splitPathAndSel,
 } from "@oh-my-pi/pi-utils";
-import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
+import {
+	containedFileAccess,
+	containToolExecute,
+	openReadableFile,
+	outsideContainedFileAccess,
+	peekReadableFile,
+	readFileBytes,
+	readFileText,
+	recordUnseenFileSnapshot,
+} from "../sandbox/file-access";
 import { normalizeToLF } from "../edit/normalize";
 import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
 import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
-import { getEditStore, type OutputRows, recordUnseenSnapshot } from "../edit/store";
+import { getEditStore, type OutputRows } from "../edit/store";
 import {
 	extractUriScheme,
 	type InternalUrl,
@@ -101,6 +110,7 @@ import {
 } from "./fetch";
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
+import { webUrlSandboxSubjects } from "./web-url-subjects";
 import { approvalDirectoryKey } from "./approval-cache";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import {
@@ -211,7 +221,7 @@ import {
 } from "../spotlight";
 import type { ShapeInput } from "../spotlight/types";
 import { readBinary, resolveBinaryViewPath } from "./read-binary";
-import { readSqlite, resolveSqliteReadPath } from "./read-sqlite";
+import { type ResolvedSqliteReadPath, readSqlite, resolveSqliteReadPath } from "./read-sqlite";
 import {
 	type JsonSelector,
 	isJsonQueryText,
@@ -287,6 +297,14 @@ interface BufferedFileText {
 	readonly endsWithNewline: boolean;
 }
 
+/** Reads a SQLite database; SQLite opens its -wal/-shm sidecars itself, so a contained read runs whole in the host. */
+function readSqliteContained(
+	target: ResolvedSqliteReadPath,
+	signal: AbortSignal | undefined,
+): Promise<AgentToolResult<ReadToolDetails>> {
+	return containedFileAccess()?.request({ op: "sqlite.read", target }) ?? readSqlite(target, signal);
+}
+
 /**
  * Read the whole file, or `undefined` when the bytes cannot be read — which
  * drops the caller back to the streaming reader and reproduces today's error
@@ -298,7 +316,7 @@ interface BufferedFileText {
  */
 async function readWholeFile(absolutePath: string): Promise<Buffer | undefined> {
 	try {
-		return await fs.readFile(absolutePath);
+		return await readFileBytes(absolutePath);
 	} catch {
 		return undefined;
 	}
@@ -765,7 +783,7 @@ async function streamLinesFromFile(
 	setupLineState();
 
 	try {
-		fileHandle = await fs.open(filePath, "r");
+		fileHandle = await openReadableFile(filePath);
 		// Offsets from an earlier scan only hold for the same, unchanged file.
 		if (seek && !sameSeekFileIdentity(seek.identity, await fileHandle.stat())) {
 			lineIndex = 0;
@@ -898,7 +916,7 @@ async function resolveFileTailSelector(
 	let newlines = 0;
 	let position = 0;
 	let lastByte = -1;
-	const handle = await fs.open(filePath, "r");
+	const handle = await openReadableFile(filePath);
 	let identity: SeekFileIdentity;
 	try {
 		const stat = await handle.stat();
@@ -1662,6 +1680,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		return this.approvalCacheTargets(args);
 	}
+	/**
+	 * A web URL is fetched by omp on the host, outside the OS sandbox: the sandbox's network policy
+	 * reaches it only through the host this declares. Internal URL schemes and local paths declare none.
+	 */
+	readonly sandboxSubjects = (args: unknown): readonly SandboxSubject[] | undefined => {
+		const rawPath = args && typeof args === "object" && "path" in args ? args.path : undefined;
+		return typeof rawPath === "string" ? webUrlSandboxSubjects(this, args, [rawPath]) : undefined;
+	};
 	readonly label = "Read";
 	readonly loadMode = "essential";
 	/** Rendered per access so the hashline guidance follows a live `edit.mode` change. */
@@ -2126,49 +2152,55 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		sel: string | undefined,
 		signal: AbortSignal | undefined,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		using tmp = TempDir.createSync("@pi-fetch-media-");
-		const file = tmp.join(`media${extension}`);
-		await Bun.write(file, bytes);
-		const transcript = parseTranscriptSelector(sel);
-		const { content, details } = transcript
-			? await this.#readTranscript(file, bytes.byteLength, undefined, transcript.range, signal, url)
-			: isVideoPath(file)
-				? await this.#readVideoFile(file, sel, bytes.byteLength, undefined, undefined, signal, url)
-				: await this.#readAudioFile(
-						file,
-						bytes.byteLength,
-						undefined,
-						parseMediaRange(sel) ?? undefined,
-						signal,
-						url,
-					);
-		const method = details?.contentType?.startsWith("audio/") ? "audio" : "video";
-		return toolResult<ReadToolDetails>({
-			...entry,
-			url,
-			contentType: details?.contentType ?? entry.contentType,
-			method,
-		})
-			.content(content)
-			.sourceUrl(entry.finalUrl)
-			.done();
+		// The download is omp's own private copy, never workspace content, in a host temp dir the
+		// container may hide: it is written and read outside the contained call.
+		return outsideContainedFileAccess(async () => {
+			using tmp = TempDir.createSync("@pi-fetch-media-");
+			const file = tmp.join(`media${extension}`);
+			await Bun.write(file, bytes);
+			const transcript = parseTranscriptSelector(sel);
+			const { content, details } = transcript
+				? await this.#readTranscript(file, bytes.byteLength, undefined, transcript.range, signal, url)
+				: isVideoPath(file)
+					? await this.#readVideoFile(file, sel, bytes.byteLength, undefined, undefined, signal, url)
+					: await this.#readAudioFile(
+							file,
+							bytes.byteLength,
+							undefined,
+							parseMediaRange(sel) ?? undefined,
+							signal,
+							url,
+						);
+			const method = details?.contentType?.startsWith("audio/") ? "audio" : "video";
+			return toolResult<ReadToolDetails>({
+				...entry,
+				url,
+				contentType: details?.contentType ?? entry.contentType,
+				method,
+			})
+				.content(content)
+				.sourceUrl(entry.finalUrl)
+				.done();
+		});
 	}
 
 	async #readPdfPageScreenshot(options: PdfPageReadOptions): Promise<AgentToolResult<ReadToolDetails>> {
 		const { readPath, absolutePdfPath, page, pdfFileSize, question, suffixResolution, signal } = options;
 		const screenshot = await renderPdfPageScreenshot(this.session, absolutePdfPath, page, signal);
-		const screenshotFile = Bun.file(screenshot.dest);
-		const screenshotMetadata = await readImageMetadata(screenshot.dest);
-		const loaded = await this.#loadImageContent({
-			readPath,
-			absolutePath: screenshot.dest,
-			mimeType: screenshot.mimeType,
-			imageMetadata: screenshotMetadata,
-			fileSize: screenshotFile.size,
-			question,
-			questionPath: readPath,
-			signal,
-		});
+		// The screenshot is omp's own render of a verified copy, written where the container need not
+		// grant reads, so it loads outside the contained call.
+		const loaded = await outsideContainedFileAccess(async () =>
+			this.#loadImageContent({
+				readPath,
+				absolutePath: screenshot.dest,
+				mimeType: screenshot.mimeType,
+				imageMetadata: await readImageMetadata(screenshot.dest),
+				fileSize: Bun.file(screenshot.dest).size,
+				question,
+				questionPath: readPath,
+				signal,
+			}),
+		);
 		noteSuffixResolution(loaded.content, suffixResolution);
 		const image = loaded.content.find((entry): entry is ImageContent => entry.type === "image");
 		const details: ReadToolDetails = {
@@ -2509,14 +2541,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			raw: rawSelector || undefined,
 		};
 		if (shouldAddHashLines && outputText) {
-			const tag = recordUnseenSnapshot(getEditStore(this.session), absolutePath, buffered?.normalizedText);
+			const tag = await recordUnseenFileSnapshot(getEditStore(this.session), absolutePath, buffered?.normalizedText);
 			if (tag) {
 				outputText = `${formatReadHashlineHeader(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag)}\n${outputText}`;
 				details[kReadRows] = [{ path: absolutePath, tag, at: 0, body: outputText, cutLines: cuts.lines }];
 			}
 		} else if (rawSelector && !immutable) {
 			const lines = lineNumbersFromSpans(visibleSpans);
-			noteRawRows(this.session, details, absolutePath, buffered?.normalizedText, outputText, lines);
+			await noteRawRows(this.session, details, absolutePath, buffered?.normalizedText, outputText, lines);
 		}
 		if (notices.length > 0) {
 			const notice = notices.join("\n");
@@ -2524,6 +2556,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			outputText = appendReadBoundsNotice(outputText, notice, details, allRangesSkipped && fileSize > 0);
 		}
 		return { outputText, columnCut: cuts.cut, details };
+	}
+
+	static {
+		containToolExecute(this, tool => tool.session);
 	}
 
 	async execute(
@@ -2984,7 +3020,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// A disassembler database stored as SQLite (Binary Ninja `.bndb`) belongs to its backend:
 			// views take the disassembler route below and a bare read shows database metadata.
 			if (sqlitePath && !databaseOwner(sqlitePath.absolutePath)) {
-				return readSqlite(sqlitePath, signal);
+				return readSqliteContained(sqlitePath, signal);
 			}
 			const jsonPath = located
 				? located.jsonSelector && (await resolveLocatedJsonReadPath(literalSplit.path, located.jsonSelector))
@@ -3224,7 +3260,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			isRawSelector(parsed) && !rawImages
 				? undefined
 				: (wholeFileBytes?.subarray(0, IMAGE_METADATA_HEADER_BYTES) ??
-					(await peekFile(absolutePath, IMAGE_METADATA_HEADER_BYTES, header => header)));
+					(await peekReadableFile(absolutePath, IMAGE_METADATA_HEADER_BYTES, header => header)));
 		const imageMetadata = imageHeader ? parseImageMetadata(imageHeader) : null;
 		const mimeType = imageMetadata?.mimeType;
 		// HEIC, AVIF and other HEIF stills reach the model decoded by ffmpeg instead of as binary.
@@ -3241,8 +3277,8 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// that merely wears the extension falls through to the plain-text path.
 		if (!mimeType && parsed.kind === "none" && fileSize <= MAX_PROFILE_SUMMARY_BYTES) {
 			let rendered: string | null = null;
-			if (isSampleProfilePath(absolutePath)) rendered = renderSampleProfile(await Bun.file(absolutePath).text());
-			else if (isCpuProfilePath(absolutePath)) rendered = renderCpuProfile(await Bun.file(absolutePath).text());
+			if (isSampleProfilePath(absolutePath)) rendered = renderSampleProfile(await readFileText(absolutePath));
+			else if (isCpuProfilePath(absolutePath)) rendered = renderCpuProfile(await readFileText(absolutePath));
 			if (rendered) {
 				// One unnumbered document: `:N` addresses the file, so the summary carries no row
 				// numbers, snapshot tag or `:N` continuation, and no line count that would mark it a
@@ -3335,7 +3371,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		} else if (absolutePath.toLowerCase().endsWith(".ipynb") && !isRawSelector(parsed)) {
 			let notebookJson: string;
 			try {
-				notebookJson = await Bun.file(absolutePath).text();
+				notebookJson = await readFileText(absolutePath);
 			} catch (error) {
 				if (isEnoent(error)) {
 					const hint = snapcompactRecoveryHint(this.session, [localReadPath]);
@@ -3389,11 +3425,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				!isRawSelector(parsed) &&
 				(wholeFileBytes
 					? isProbablyBinaryHeader(wholeFileBytes.subarray(0, BINARY_SNIFF_BYTES))
-					: await isProbablyBinary(absolutePath));
+					: await peekReadableFile(absolutePath, BINARY_SNIFF_BYTES, isProbablyBinaryHeader));
 			if (looksBinary) {
 				// A database without a `.db`/`.sqlite` name (`state.vscdb`, Chrome's `History`) lists its tables.
 				if (parsed.kind === "none" && (await isSqliteFile(absolutePath))) {
-					return readSqlite({ absolutePath, sqliteSubPath: "", queryString: "", suffixResolution }, signal);
+					return readSqliteContained(
+						{ absolutePath, sqliteSubPath: "", queryString: "", suffixResolution },
+						signal,
+					);
 				}
 				return toolResult<ReadToolDetails>({ resolvedPath: absolutePath, suffixResolution })
 					.text(
@@ -3412,7 +3451,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// So does a program's `:raw` read: it parses the bytes, so a page or a cut line would corrupt them.
 			// Only model-facing raw calls reach the disk range formatters below.
 			if (located?.spec.unbounded || (programmatic && isRawSelector(parsed))) {
-				const text = buffered?.strippedText ?? (await Bun.file(absolutePath).text());
+				const text = buffered?.strippedText ?? (await readFileText(absolutePath));
 				return buildInMemorySelectorResult(this.session, text, parsed, {
 					details: { resolvedPath: absolutePath },
 					sourcePath: absolutePath,
@@ -3760,7 +3799,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							(isWholeFile
 								? normalizeToLF(`${collectedLines.join("\n")}${hasTrailingNewline ? "\n" : ""}`)
 								: undefined);
-						const tag = recordUnseenSnapshot(getEditStore(this.session), absolutePath, wholeText);
+						const tag = await recordUnseenFileSnapshot(getEditStore(this.session), absolutePath, wholeText);
 						if (tag) {
 							hashContext = hashlineHeaderContext(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag);
 						}
@@ -3918,7 +3957,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					}
 					if (rawSelector && !immutable && !firstLineExceedsLimit) {
 						const lines = contiguousLineNumbers(startLineDisplay, collectedLines.length);
-						noteRawRows(this.session, details, absolutePath, buffered?.normalizedText, outputText, lines);
+						await noteRawRows(this.session, details, absolutePath, buffered?.normalizedText, outputText, lines);
 					}
 
 					if (capturedDisplayContent) {
@@ -4126,12 +4165,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// Bytes take the file pipeline under the URL's identity: images and documents by their
 			// content and type, anything else as a binary file (`:raw` reads it verbatim).
 			const backing = await writeResourceBackingFile(url, resource.content, resource.contentType);
-			const result = await this.#readFilesystemPath(backing, {
-				located: { ...target, path: backing },
-				question,
-				signal,
-				toolContext,
-			});
+			// The backing file is omp's own copy of the resolved bytes: read it outside the contained call.
+			const result = await outsideContainedFileAccess(() =>
+				this.#readFilesystemPath(backing, {
+					located: { ...target, path: backing },
+					question,
+					signal,
+					toolContext,
+				}),
+			);
 			const details: ReadToolDetails = result.details ?? {};
 			details.meta = { ...details.meta, source: { type: "internal", value: url } };
 			return { ...result, details };

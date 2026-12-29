@@ -6,6 +6,7 @@ import type { ToolSession } from "../sdk";
 import { resolveFileDisplayMode } from "../utils/file-display-mode";
 import { ensureGrammar } from "../utils/grammars";
 import { countTextLines } from "./read-format";
+import { readFileText } from "../sandbox/file-access";
 import { formatReadSummary } from "./details/read";
 import { throwIfAborted } from "./tool-errors";
 import { getToolConversationState } from "./tool-state";
@@ -51,7 +52,7 @@ export async function trySummarize(
 	try {
 		throwIfAborted(signal);
 		const bridged = await routeReadThroughBridge(session, absolutePath).catch(() => undefined);
-		const code = bridged ?? diskText ?? (await Bun.file(absolutePath).text());
+		const code = bridged ?? diskText ?? (await readFileText(absolutePath));
 		throwIfAborted(signal);
 		const lineCount = countTextLines(code);
 		if (lineCount > MAX_SUMMARY_LINES) return null;

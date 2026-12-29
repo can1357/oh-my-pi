@@ -19,14 +19,14 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { getAgentCacheDir } from "@oh-my-pi/pi-utils";
+import { getTouchHookDir } from "@oh-my-pi/pi-utils";
 import { stageRunnerFiles } from "../runner-cache";
 import PYHOOK from "./_omp_pyhook.py" with { type: "text" };
 import PRELOAD from "./_omp_preload.cjs" with { type: "text" };
 import TRACKER from "./_omp_touch.cjs" with { type: "text" };
 import WORKER from "./_omp_touch_worker.cjs" with { type: "text" };
 import SITECUSTOMIZE from "./sitecustomize.py" with { type: "text" };
-import { TOUCH_PRELOAD, TOUCH_TRACKER, TOUCH_WORKER } from "./env";
+import { TOUCH_HOOK_FALLBACK_STAGING, TOUCH_PRELOAD, TOUCH_TRACKER, TOUCH_WORKER } from "./env";
 
 const HOOK_FILES: Record<string, string> = {
 	"sitecustomize.py": SITECUSTOMIZE,
@@ -40,9 +40,9 @@ const HOOK_HASH = Bun.hash(JSON.stringify(HOOK_FILES)).toString(36);
 
 /** The staged hook directory, for `touchHookEnv` and the JS eval worker; re-stages any file gone missing. */
 export async function touchHookDir(): Promise<string> {
-	const dir = path.join(getAgentCacheDir(), "touch-hook", HOOK_HASH);
+	const dir = path.join(getTouchHookDir(), HOOK_HASH);
 	// `BUN_OPTIONS=--preload=<path>` cannot quote a path with whitespace.
-	if (/\s/.test(dir)) return stageRunnerFiles("omp-touch-hook", HOOK_FILES);
+	if (/\s/.test(dir)) return stageRunnerFiles(TOUCH_HOOK_FALLBACK_STAGING, HOOK_FILES);
 	for (const name in HOOK_FILES) {
 		const target = path.join(dir, name);
 		if (fs.existsSync(target)) continue;

@@ -1,7 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { FileType } from "@oh-my-pi/pi-natives";
 import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
+import { containedFileAccess, containedGlob, mutateFile } from "../sandbox/file-access";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
 import { ToolError } from "../tools/tool-errors";
@@ -166,7 +168,7 @@ export function flattenWorkspaceTextEdits(edit: WorkspaceEdit): Map<string, Text
 export async function applyTextEdits(filePath: string, edits: TextEdit[]): Promise<string> {
 	const content = await readTextFromDisk(filePath);
 	const result = applyTextEditsToString(content, edits);
-	await Bun.write(filePath, result);
+	await mutateFile({ kind: "write", path: filePath, data: result });
 	return result;
 }
 
@@ -204,10 +206,12 @@ export async function applyEditsThenRename(
 	}
 	const moved = recordFileChange ? await snapshotFiles(source) : [];
 	try {
-		await fs.mkdir(path.dirname(dest), { recursive: true });
-		await fs.rename(source, dest);
+		await mutateFile({ kind: "mkdir", path: path.dirname(dest) });
+		await mutateFile({ kind: "rename", from: source, to: dest });
 	} catch (err) {
-		await Promise.all(backups.map(({ filePath, original }) => Bun.write(filePath, original)));
+		await Promise.all(
+			backups.map(({ filePath, original }) => mutateFile({ kind: "write", path: filePath, data: original })),
+		);
 		throw err;
 	}
 	if (recordFileChange) {
@@ -338,16 +342,29 @@ interface FileContents extends FileSnapshot {
 	path: string;
 }
 
-/** Contents of the regular files at or below `root`. Symlinks and what cannot be read go unjournaled. */
+/**
+ * Contents of the regular files at or below `root`. Symlinks and what cannot be read go unjournaled.
+ * Contained, the container walks the tree and each file is read through it.
+ */
 async function snapshotFiles(root: string): Promise<FileContents[]> {
 	let files: string[];
 	try {
 		const stat = await fs.lstat(root);
-		if (stat.isDirectory()) {
+		if (!stat.isDirectory()) {
+			files = stat.isFile() ? [root] : [];
+		} else if (containedFileAccess()) {
+			const { matches } = await containedGlob({
+				pattern: "**/*",
+				path: root,
+				fileType: FileType.File,
+				hidden: true,
+				gitignore: false,
+				includeNodeModules: true,
+			});
+			files = matches.map(match => path.join(root, match.path));
+		} else {
 			const entries = await fs.readdir(root, { recursive: true, withFileTypes: true });
 			files = entries.filter(entry => entry.isFile()).map(entry => path.join(entry.parentPath, entry.name));
-		} else {
-			files = stat.isFile() ? [root] : [];
 		}
 	} catch {
 		return [];
@@ -389,6 +406,20 @@ export interface WorkspaceEditResult {
 	executed: ExecutedWorkspaceChange[];
 }
 
+/** Every file a workspace edit writes, creates, renames (both ends) or deletes. */
+export function workspaceEditPaths(edit: WorkspaceEdit): string[] {
+	const paths: string[] = [];
+	if (edit.documentChanges) {
+		for (const op of planDocumentChanges(edit.documentChanges)) {
+			if (op.kind === "rename") paths.push(uriToFile(op.oldUri), uriToFile(op.newUri));
+			else paths.push(uriToFile(op.uri));
+		}
+	} else if (edit.changes) {
+		for (const uri in edit.changes) paths.push(uriToFile(uri));
+	}
+	return paths;
+}
+
 /**
  * Apply a workspace edit (collection of file changes).
  * All text-edit batches are overlap-validated before anything is written so a
@@ -426,15 +457,14 @@ export async function applyWorkspaceEdit(
 				record({ kind: "edit", uri: op.uri });
 			} else if (op.kind === "create") {
 				const filePath = uriToFile(op.uri);
-				await fs.mkdir(path.dirname(filePath), { recursive: true });
+				await mutateFile({ kind: "mkdir", path: path.dirname(filePath) });
 				// Without `overwrite` the create lands only where nothing existed.
 				const before = op.options?.overwrite ? recordFileChange && (await readSnapshot(filePath)) : { text: null };
 				try {
 					if (op.options?.overwrite) {
-						await Bun.write(filePath, "");
+						await mutateFile({ kind: "write", path: filePath, data: "" });
 					} else {
-						const handle = await fs.open(filePath, "wx");
-						await handle.close();
+						await mutateFile({ kind: "create", path: filePath });
 					}
 				} catch (error) {
 					if (!(op.options?.ignoreIfExists && !op.options.overwrite && isEexist(error))) {
@@ -448,10 +478,10 @@ export async function applyWorkspaceEdit(
 			} else if (op.kind === "rename") {
 				const oldPath = uriToFile(op.oldUri);
 				const newPath = uriToFile(op.newUri);
-				await fs.mkdir(path.dirname(newPath), { recursive: true });
+				await mutateFile({ kind: "mkdir", path: path.dirname(newPath) });
 				if (oldPath !== newPath) {
-					// Displace an overwritten destination into a kernel-reserved sibling
-					// temp dir (same filesystem, so the moves stay atomic) instead of
+					// Displace an overwritten destination into a uniquely named sibling
+					// dir (same filesystem, so the moves stay atomic) instead of
 					// deleting it, so a failed rename (EXDEV, permissions) can restore
 					// it and leave the workspace exactly as it was.
 					let displaced: { dir: string; file: string } | undefined;
@@ -469,12 +499,13 @@ export async function applyWorkspaceEdit(
 						const sourceStat = await fs.lstat(oldPath);
 						if (sourceStat.dev !== targetStat.dev || sourceStat.ino !== targetStat.ino) {
 							if (recordFileChange) overwritten = await snapshotFiles(newPath);
-							const holdDir = await fs.mkdtemp(path.join(path.dirname(newPath), ".omp-displaced-"));
+							const holdDir = path.join(path.dirname(newPath), `.omp-displaced-${crypto.randomUUID()}`);
+							await mutateFile({ kind: "mkdir", path: holdDir });
 							const holdFile = path.join(holdDir, path.basename(newPath));
 							try {
-								await fs.rename(newPath, holdFile);
+								await mutateFile({ kind: "rename", from: newPath, to: holdFile });
 							} catch (error) {
-								await fs.rm(holdDir, { recursive: true, force: true }).catch(() => {});
+								await mutateFile({ kind: "rm", path: holdDir, recursive: true, force: true }).catch(() => {});
 								throw error;
 							}
 							displaced = { dir: holdDir, file: holdFile };
@@ -484,29 +515,33 @@ export async function applyWorkspaceEdit(
 					}
 					const moved = recordFileChange ? await snapshotFiles(oldPath) : [];
 					try {
-						await fs.rename(oldPath, newPath);
+						await mutateFile({ kind: "rename", from: oldPath, to: newPath });
 					} catch (error) {
 						if (displaced) {
 							try {
-								await fs.rename(displaced.file, newPath);
+								await mutateFile({ kind: "rename", from: displaced.file, to: newPath });
 							} catch {
 								// Restoration failed: the destination really is gone, so
 								// report it to reconciliation as an executed delete.
 								if (recordFileChange) journalDelete(overwritten, recordFileChange);
 								record({ kind: "delete", uri: op.newUri });
 							}
-							await fs.rm(displaced.dir, { recursive: true, force: true }).catch(() => {});
+							await mutateFile({ kind: "rm", path: displaced.dir, recursive: true, force: true }).catch(
+								() => {},
+							);
 						}
 						throw error;
 					}
 					if (recordFileChange) journalMove(moved, oldPath, newPath, overwritten, recordFileChange);
 					if (displaced) {
-						await fs.rm(displaced.dir, { recursive: true, force: true }).catch((error: unknown) => {
-							logger.debug("LSP rename: failed to remove displaced overwrite target", {
-								displaced: displaced?.dir,
-								error: error instanceof Error ? error.message : String(error),
-							});
-						});
+						await mutateFile({ kind: "rm", path: displaced.dir, recursive: true, force: true }).catch(
+							(error: unknown) => {
+								logger.debug("LSP rename: failed to remove displaced overwrite target", {
+									displaced: displaced?.dir,
+									error: error instanceof Error ? error.message : String(error),
+								});
+							},
+						);
 					}
 				}
 				applied.push(`Renamed ${formatPathRelativeToCwd(oldPath, cwd)} → ${formatPathRelativeToCwd(newPath, cwd)}`);
@@ -517,9 +552,14 @@ export async function applyWorkspaceEdit(
 				try {
 					const stat = await fs.lstat(filePath);
 					if (stat.isDirectory() && !stat.isSymbolicLink() && !op.options?.recursive) {
-						await fs.rmdir(filePath);
+						await mutateFile({ kind: "rmdir", path: filePath });
 					} else {
-						await fs.rm(filePath, { recursive: op.options?.recursive ?? false });
+						await mutateFile({
+							kind: "rm",
+							path: filePath,
+							recursive: op.options?.recursive ?? false,
+							force: false,
+						});
 					}
 				} catch (error) {
 					if (!(op.options?.ignoreIfNotExists && isEnoent(error))) throw error;

@@ -25,6 +25,7 @@ import type {
 
 import { cfgDisabledExtensions } from "../extensibility/settings";
 import { cfgDisabledProviders } from "../config/model-settings";
+import { currentSandboxCreated, sandboxCreatedSkip } from "../sandbox/ledger";
 
 // =============================================================================
 // Registry State
@@ -206,6 +207,10 @@ async function loadImpl<T>(
 		}),
 	);
 
+	// Read once per load, after discovery: a contained command may create protected project config while
+	// the providers run, and the identity watch this post-discovery read runs records it in time to skip it.
+	const ledger = currentSandboxCreated();
+
 	for (const entry of results) {
 		const { provider } = entry;
 		if ("error" in entry) {
@@ -228,6 +233,16 @@ async function loadImpl<T>(
 				continue;
 			}
 			if (!projectTrusted && itemWithSource._source.level === "project") continue;
+
+			// Project config a sandboxed command created or replaced is never loaded until trusted.
+			const skipped =
+				itemWithSource._source.level === "project"
+					? sandboxCreatedSkip(itemWithSource._source.path, ctx.cwd, ledger)
+					: undefined;
+			if (skipped) {
+				allWarnings.push(`[${provider.displayName}] ${skipped}`);
+				continue;
+			}
 
 			const extensionId = capability.toExtensionId?.(itemWithSource);
 			const isDisabled =

@@ -18,7 +18,7 @@ import { DEFAULT_MAX_LINES, truncateHead } from "./streaming-output";
 import { ToolError, throwIfAborted } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
-interface ResolvedSqliteReadPath {
+export interface ResolvedSqliteReadPath {
 	absolutePath: string;
 	sqliteSubPath: string;
 	queryString: string;

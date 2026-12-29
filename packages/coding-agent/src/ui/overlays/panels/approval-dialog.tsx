@@ -208,6 +208,11 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 		else if (id === "session") props.onApprove({ kind: "session" });
 		else props.onApprove({ kind: "grant", index: Number(id.slice(5)), remember: untrack(remember) });
 	};
+	/** A row picked by pointer: input like a key, so the remember toggle restarts the countdown. */
+	const pick = (id: string) => {
+		if (id === "remember" && ids.includes(id)) resetCountdown();
+		choose(id);
+	};
 	const move = (delta: number) => {
 		const order = untrack(native) ? nativeOrder : ids;
 		const at = order.indexOf(untrack(selected));
@@ -449,8 +454,8 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 							key="choices"
 							role="omp.approval.choices"
 							selected={() => (extras.includes(current()) ? current() : null)}
-							onSelect={choose}
-							onActivate={choose}
+							onSelect={pick}
+							onActivate={pick}
 						>
 							{extras.map(id => (
 								<item key={id} role="omp.approval.choice" label={() => rowLabel(id)} />
@@ -458,7 +463,7 @@ export function ApprovalDialog(props: ApprovalDialogProps): JSXNode {
 						</list>
 					)
 				) : (
-					<list key="choices" role="omp.approval.choices" selected={current} onSelect={choose} onActivate={choose}>
+					<list key="choices" role="omp.approval.choices" selected={current} onSelect={pick} onActivate={pick}>
 						{ids.map(id => (
 							<item
 								key={id}

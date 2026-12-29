@@ -132,6 +132,7 @@ export const Process = lazyWasmClass("Process");
 export const PtySession = lazyWasmClass("PtySession");
 export const Reader = lazyWasmClass("Reader");
 export const RunTrace = lazyWasmClass("RunTrace");
+export const SandboxProcess = lazyWasmClass("SandboxProcess");
 export const Shell = lazyWasmClass("Shell");
 export const ShellDeadline = lazyWasmClass("ShellDeadline");
 export const ShellVisualization = lazyWasmClass("ShellVisualization");
@@ -254,6 +255,8 @@ export const repairHeredocContinuations = (...args) => callWasmExport("repairHer
 export const resolveSnapcompactFont = (...args) => callWasmExport("resolveSnapcompactFont", args);
 export const restoreConsoleInputMode = (...args) => callWasmExport("restoreConsoleInputMode", args);
 export const runShellMain = (...args) => callWasmExport("runShellMain", args);
+export const sandboxDiscoverPaths = (...args) => callWasmExport("sandboxDiscoverPaths", args);
+export const sandboxSupport = (...args) => callWasmExport("sandboxSupport", args);
 export const search = (...args) => callWasmExport("search", args);
 export const setHangulCompatJamoWidthOverride = (...args) => callWasmExport("setHangulCompatJamoWidthOverride", args);
 export const shellBuiltins = (...args) => callWasmExport("shellBuiltins", args);

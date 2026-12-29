@@ -18,6 +18,12 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { getConfigDirPaths } from "../../config";
 import { registerPluginCacheInvalidator, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
+import {
+	currentSandboxCreated,
+	type SandboxCreatedEntry,
+	sandboxCreatedRevision,
+	sandboxCreatedSkip,
+} from "../../sandbox/ledger";
 import { findExtensionDirectoryIndex, resolveExtensionDirectory } from "../extensions/directory-resolution";
 import { installLegacyPiSpecifierShim } from "./legacy-pi-compat";
 import { normalizePluginRuntimeConfig } from "./runtime-config";
@@ -67,8 +73,14 @@ async function loadRuntimeConfig(home?: string): Promise<PluginRuntimeConfig> {
 /**
  * Load project-local plugin overrides (checks .omp and .pi directories).
  */
-async function loadProjectOverrides(cwd: string, skipInvalid = false): Promise<ProjectPluginOverrides> {
+async function loadProjectOverrides(
+	cwd: string,
+	skipInvalid = false,
+	ledger: readonly SandboxCreatedEntry[] = currentSandboxCreated(),
+): Promise<ProjectPluginOverrides> {
+	// An overrides file a sandboxed command created or replaced is ignored until trusted (logged by the skip).
 	for (const overridesPath of getConfigDirPaths("plugin-overrides.json", { user: false, cwd })) {
+		if (sandboxCreatedSkip(overridesPath, cwd, ledger)) continue;
 		try {
 			const overrides: ProjectPluginOverrides = await Bun.file(overridesPath).json();
 			// Read as collectPluginsAtRoot does, so a file of the wrong shape is ignored like a malformed one.
@@ -269,11 +281,13 @@ export async function getEnabledPlugins(
 	opts: { home?: string; skipInvalid?: boolean } = {},
 ): Promise<ScopedInstalledPlugin[]> {
 	const { home, skipInvalid = false } = opts;
-	const cacheKey = enabledPluginsCacheKey(cwd, home, skipInvalid);
+	// The ledger is read (and the identity watch run) first so the cache key's revision covers it.
+	const ledger = currentSandboxCreated();
+	const cacheKey = `${enabledPluginsCacheKey(cwd, home, skipInvalid)}\0${sandboxCreatedRevision()}`;
 	const cached = enabledPluginsCache.get(cacheKey);
 	if (cached) return cached;
 
-	const loadPromise = loadEnabledPlugins(cwd, home, skipInvalid);
+	const loadPromise = loadEnabledPlugins(cwd, home, skipInvalid, ledger);
 	enabledPluginsCache.set(cacheKey, loadPromise);
 	try {
 		return await loadPromise;
@@ -289,8 +303,9 @@ async function loadEnabledPlugins(
 	cwd: string,
 	home: string | undefined,
 	skipInvalid: boolean,
+	ledger: readonly SandboxCreatedEntry[],
 ): Promise<ScopedInstalledPlugin[]> {
-	const projectOverrides = await loadProjectOverrides(cwd, skipInvalid);
+	const projectOverrides = await loadProjectOverrides(cwd, skipInvalid, ledger);
 
 	const userRoot = getPluginsDir(home);
 	const userPlugins = await collectPluginsAtRoot(userRoot, projectOverrides, "user", skipInvalid);
@@ -299,8 +314,14 @@ async function loadEnabledPlugins(
 	const projectRegistryPath = await resolveActiveProjectRegistryPath(cwd);
 	if (projectRegistryPath) {
 		const projectRoot = path.dirname(projectRegistryPath);
-		if (normalizePathForComparison(projectRoot) !== normalizePathForComparison(userRoot)) {
-			projectPlugins = await collectPluginsAtRoot(projectRoot, projectOverrides, "project", skipInvalid);
+		// A plugin root a sandboxed command created or replaced is ignored until trusted.
+		const untrusted =
+			sandboxCreatedSkip(projectRegistryPath, cwd, ledger) !== undefined ||
+			sandboxCreatedSkip(projectRoot, cwd, ledger) !== undefined;
+		if (!untrusted && normalizePathForComparison(projectRoot) !== normalizePathForComparison(userRoot)) {
+			projectPlugins = (await collectPluginsAtRoot(projectRoot, projectOverrides, "project", skipInvalid)).filter(
+				plugin => sandboxCreatedSkip(plugin.path, cwd, ledger) === undefined,
+			);
 		}
 	}
 

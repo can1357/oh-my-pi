@@ -12,22 +12,48 @@ const CR = 0x0d;
 // so one oversized frame does not pin its peak buffer for the stream's life.
 const CONCAT_SINK_RETAIN_BYTES = 1024 * 1024;
 
+/** Thrown by {@link readLines} for any line longer than its `maxLineBytes`, terminated or not. */
+export class LineTooLongError extends Error {
+	constructor(readonly maxLineBytes: number) {
+		super(`Line exceeds ${maxLineBytes} bytes`);
+		this.name = "LineTooLongError";
+	}
+}
+
 /**
  * Split a byte stream on LF boundaries.
  *
  * Every yielded line owns its bytes and remains unchanged after the generator
  * advances or drains. Line terminators are excluded. Set `requireTerminator`
- * for protocols that must not dispatch an incomplete final line.
+ * for protocols that must not dispatch an incomplete final line. With
+ * `maxLineBytes`, any line longer than it, terminated or not, throws
+ * {@link LineTooLongError}; an unterminated overflow throws before the
+ * overflowing chunk is buffered, so a peer cannot make the reader grow without bound.
  */
 export async function* readLines(
 	stream: ReadableStream<Uint8Array>,
 	signal?: AbortSignal,
-	options?: { requireTerminator?: boolean },
+	options?: { requireTerminator?: boolean; maxLineBytes?: number },
 ): AsyncGenerator<Uint8Array> {
+	const maxLineBytes = options?.maxLineBytes;
 	const buffer = new ConcatSink();
 	const source = abortableSource(stream, signal);
+	// Bytes of the line still open after the chunks seen so far.
+	let pending = 0;
 	try {
 		for await (const chunk of source) {
+			if (maxLineBytes !== undefined) {
+				// Every line in the chunk counts, terminated or not: the first
+				// segment extends the open line, later ones stand alone.
+				let start = 0;
+				for (let newline = chunk.indexOf(LF); newline !== -1; newline = chunk.indexOf(LF, start)) {
+					if (pending + (newline - start) > maxLineBytes) throw new LineTooLongError(maxLineBytes);
+					pending = 0;
+					start = newline + 1;
+				}
+				pending += chunk.length - start;
+				if (pending > maxLineBytes) throw new LineTooLongError(maxLineBytes);
+			}
 			for (const line of buffer.appendAndFlushLines(chunk)) {
 				yield line;
 			}

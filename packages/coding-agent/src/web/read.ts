@@ -8,10 +8,14 @@ import {
 } from "@oh-my-pi/pi-natives";
 import { ToolAbortError } from "../tools/tool-errors";
 import { browse } from "./browse";
+import { primaryRequest, requestHostGuarded } from "./host-guard";
 import { HttpSession } from "./http-session";
 
 /** Default cookie jar for reads without an explicit session or transport. */
 export const sharedHttpSession = new HttpSession((input, init) => fetch(input, init));
+
+/** Why the headless browser did not run under a read's host guard; the reader notes it as the browser's failure. */
+const BROWSER_UNGUARDED = "it fetches outside the sandbox's network policy, so it did not run";
 
 interface ReadOptions extends ReaderOptions {
 	session?: HttpSession;
@@ -65,10 +69,16 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 		if (!target) throw new Error(`Web reader ${step.kind} step is missing its URL`);
 		let response: ReaderResponse;
 		if (step.kind === "browse") {
+			if (requestHostGuarded()) {
+				// The browser follows redirects and loads subresources the read's host guard never sees: it does not run.
+				step = await reader.resolve({ status: 0, url: target, headers: [], error: BROWSER_UNGUARDED });
+				continue;
+			}
 			response = await browse(target, signal ?? new AbortController().signal, timeoutMs);
 			pageStatus = response.status;
 		} else {
 			const initial = step.purpose === "page";
+			const page = initial || step.purpose === "ua-retry" || step.purpose === "refresh";
 			let requestHeaders = step.headers;
 			if (initial && callerHeaders.entries().next().done !== true) {
 				const merged = new Headers(step.headers?.map(({ name, value }) => [name, value]));
@@ -76,18 +86,22 @@ export async function readUrl(url: string, options: ReadOptions): Promise<ReadOu
 				requestHeaders = Array.from(merged, ([name, value]) => ({ name, value }));
 			}
 			const cap = maxBytes === undefined ? step.maxBytes : Math.min(step.maxBytes ?? maxBytes, maxBytes);
-			response = await http.request({
-				url: target,
-				method: initial ? (method ?? step.method) : step.method,
-				headers: requestHeaders,
-				body: initial ? (body ?? step.body) : step.body,
-				maxBytes: cap,
-				skipBody,
-				retry: step.retry,
-				timeoutMs,
-				signal,
-			});
-			if (initial || step.purpose === "ua-retry" || step.purpose === "refresh") pageStatus = response.status;
+			const request = () =>
+				http.request({
+					url: target,
+					method: initial ? (method ?? step.method) : step.method,
+					headers: requestHeaders,
+					body: initial ? (body ?? step.body) : step.body,
+					maxBytes: cap,
+					skipBody,
+					retry: step.retry,
+					timeoutMs,
+					signal,
+				});
+			// The page itself is the read: a host guard's refusal of it (or of its redirects) fails the read,
+			// while any other request it refuses is skipped.
+			response = page ? await primaryRequest(request) : await request();
+			if (page) pageStatus = response.status;
 		}
 		if (signal?.aborted) throw new ToolAbortError();
 		// A remote reply can stand in for the page's content, not its transport metadata; neither can a browser

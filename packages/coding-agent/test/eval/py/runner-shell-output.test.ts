@@ -19,7 +19,9 @@ async function runCells(...codes: string[]): Promise<RunnerFrame[][]> {
 
 /** Runs `!python -c <child>` and then `report`, returning the cell's stdout chunks. */
 async function shellCell(child: string[], report: string): Promise<string[]> {
-	const [frames] = await runCells(`result = !${pythonPath} -c ${shellQuote(child.join(";"))}\nprint(${report})`);
+	const [frames] = await runCells(
+		`result = !${shellQuote(pythonPath)} -c ${shellQuote(child.join(";"))}\nprint(${report})`,
+	);
 	return frames.filter(frame => frame.type === "stdout").map(frame => frame.data ?? "");
 }
 
@@ -93,7 +95,9 @@ describe("Python runner shell output streaming", () => {
 	}, 30_000);
 
 	it("streams newline-free %%bash output without waiting for EOF", async () => {
-		const [frames] = await runCells(`%%bash\n${pythonPath} -c ${shellQuote(streamingChild("").join(";"))}`);
+		const [frames] = await runCells(
+			`%%bash\n${shellQuote(pythonPath)} -c ${shellQuote(streamingChild("").join(";"))}`,
+		);
 		expect(frames.find(frame => frame.type === "stdout")?.data).toBe("first");
 		// The cell has no value of its own: nothing follows the command's output.
 		expect(stdoutOf(frames)).toBe("firstsecond");
