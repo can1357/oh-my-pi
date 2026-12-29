@@ -116,9 +116,10 @@ export async function readArchive(
 		// `archive.zip:500` / `archive.zip:raw`: a subPath naming no member is a selector on the archive root.
 		const wholeSel = parseSel(archiveSubPath);
 		if (wholeSel.kind !== "none") {
+			// Join the line selector split off after the subPath (`raw:1-2` is `raw` and `1-2`) back on before the subPath is cleared.
+			sel = parseSel(lineSelector ? `${archiveSubPath}:${lineSelector}` : archiveSubPath);
 			node = archive.getNode("");
 			archiveSubPath = "";
-			sel = wholeSel;
 		}
 	}
 	if (!node && sel.kind === "none") {
