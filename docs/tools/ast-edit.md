@@ -87,7 +87,7 @@ Shared AST pattern grammar and language catalog: see [`ast_grep`](./ast-grep.md#
 
 - Filesystem
    - Preview reads files and scans directories.
-   - Each native apply pass stages its changed files in memory before writing; a compute/overlap failure in that pass cannot partially mutate earlier files. Write failures or cancellation during the write loop can still leave earlier writes applied. Multi-target calls run separate passes, so a later target's failure does not roll back earlier targets.
+   - Each native apply pass stages its changed files in memory before writing; a compute/overlap failure in that pass cannot partially mutate earlier files. Write failures or cancellation during the write loop can still leave earlier writes applied. Multi-target calls stage every target first, then rewrite each file once, for the first target that finds it. They write in separate passes, so a later target's write failure does not roll back earlier targets.
 - Session state (transcript, memory, jobs, checkpoints, registries)
    - Registers a non-forcing pending resolve invoker through `queueResolveHandler(...)`.
    - Surfaces a `SoftToolRequirement` (with the resolve reminder) while pending; the agent runtime escalates to a forced call of its `toolName` (`bash` while tool commands are mounted, `resolve` otherwise) only on non-compliance — no steering message and no per-preview forced tool choice.

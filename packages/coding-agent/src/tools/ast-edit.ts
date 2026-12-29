@@ -10,7 +10,13 @@ import type {
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 import type { ToolExample } from "@oh-my-pi/pi-ai";
-import { type AstReplaceChange, type AstReplaceFileChange, astEdit, type ShellFilesystem } from "@oh-my-pi/pi-natives";
+import {
+	type AstReplaceChange,
+	type AstReplaceFileChange,
+	type AstReplaceResult,
+	astEdit,
+	type ShellFilesystem,
+} from "@oh-my-pi/pi-natives";
 
 import { $envpos, isRecord, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { getEditStore } from "../edit/store";
@@ -65,6 +71,7 @@ interface AstEditCallOptions {
 	failOnParseError: boolean;
 	signal?: AbortSignal;
 	filesystem: ShellFilesystem;
+	context: ResolveContext;
 }
 
 interface AstEditTarget {
@@ -73,7 +80,7 @@ interface AstEditTarget {
 	isDirectory: boolean;
 }
 
-/** The changes of one native run, their paths as it reports them. */
+/** The changes a native run finds for one target, their paths as it reports them. */
 interface AstEditPass {
 	target: AstEditTarget;
 	changes: readonly AstReplaceChange[];
@@ -104,27 +111,44 @@ function rewrittenPath({ basePath, isDirectory }: AstEditTarget, displayPath: st
 	return process.platform !== "win32" && root.split("/").includes("..") ? file : path.normalize(file);
 }
 
-/** The files `passes` change, with the text they write to each, for the rule gates. */
-function rewrittenFiles(passes: readonly AstEditPass[], context: ResolveContext): Promise<ChangedFile[]> {
+/** Where a run on `target` finds the file it names `displayPath`, and the file it writes there, links followed. */
+async function locateRewritten(
+	target: AstEditTarget,
+	displayPath: string,
+	context: ResolveContext,
+): Promise<{ path: string; destination: string | undefined }> {
 	const router = InternalUrlRouter.instance();
-	const files = passes.flatMap(({ target, changes }) =>
-		Array.from(
-			Map.groupBy(changes, change => change.path),
-			async ([displayPath, found]): Promise<ChangedFile> => {
-				const file = rewrittenPath(target, displayPath);
-				const location = router.canHandle(file) ? await router.locate(file, context) : file;
-				const destination = location === null ? undefined : await writeDestination(location);
-				return { path: file, text: found.map(({ after }) => after), destination };
-			},
-		),
-	);
-	return Promise.all(files);
+	const file = rewrittenPath(target, displayPath);
+	const location = router.canHandle(file) ? await router.locate(file, context) : file;
+	return { path: file, destination: location === null ? undefined : await writeDestination(location) };
 }
 
+/** The files `passes` change, with the text they write to each, for the rule gates. */
+async function rewrittenFiles(passes: readonly AstEditPass[], context: ResolveContext): Promise<ChangedFile[]> {
+	const files = await Promise.all(
+		passes.flatMap(({ target, changes }) =>
+			Array.from(
+				Map.groupBy(changes, change => change.path),
+				async ([displayPath, found]): Promise<ChangedFile> => {
+					const { path: file, destination } = await locateRewritten(target, displayPath, context);
+					return {
+						path: file,
+						text: found.map(({ after }) => after),
+						destination,
+					};
+				},
+			),
+		),
+	);
+	// Overlapping targets report a file more than once.
+	return [...new Map(files.map(file => [JSON.stringify(file), file])).values()];
+}
+
+/** Rewrites each file once, for the first target that finds it: a second pass would rewrite what the first one wrote. */
 async function runAstEditTargets(
 	targets: AstEditTarget[],
 	commonBasePath: string,
-	options: AstEditCallOptions,
+	{ context, dryRun, ...options }: AstEditCallOptions,
 ): Promise<AstEditAggregatedResult> {
 	const passes: AstEditPass[] = [];
 	const aggregatedChanges: AstReplaceChange[] = [];
@@ -134,54 +158,67 @@ async function runAstEditTargets(
 	let totalReplacements = 0;
 	let filesSearched = 0;
 	let limitReached = false;
-	let applied = !options.dryRun;
 	// Stage every target before writing any: a target whose rewrite fails
 	// (an ambiguous overlap) must not leave the targets before it written.
-	if (!options.dryRun && targets.length > 1) {
-		for (const target of targets) {
-			await astEdit({
-				rewrites: options.rewrites,
-				path: target.basePath,
-				glob: target.glob,
-				dryRun: true,
-				maxFiles: options.maxFiles,
-				failOnParseError: options.failOnParseError,
-				signal: options.signal,
-				filesystem: options.filesystem,
-			});
-		}
-	}
+	const claimed = new Set<string>();
+	const staged: { target: AstEditTarget; result: AstReplaceResult; own: ReadonlySet<string> }[] = [];
 	for (const target of targets) {
-		const targetResult = await astEdit({
-			rewrites: options.rewrites,
-			path: target.basePath,
-			glob: target.glob,
-			dryRun: options.dryRun,
-			maxFiles: options.maxFiles,
-			failOnParseError: options.failOnParseError,
-			signal: options.signal,
-			filesystem: options.filesystem,
-		});
-		passes.push({ target, changes: targetResult.changes });
-		totalReplacements += targetResult.totalReplacements;
-		filesSearched += targetResult.filesSearched;
-		limitReached = limitReached || targetResult.limitReached;
-		applied = applied && targetResult.applied;
-		if (targetResult.parseErrors) parseErrors.push(...targetResult.parseErrors);
-		for (const language of targetResult.missingGrammars ?? []) missingGrammars.add(language);
-		for (const change of targetResult.changes) {
-			const absolute = resolveTargetResultPath(target, change.path);
-			aggregatedChanges.push({ ...change, path: relativeSearchResultPath(commonBasePath, absolute) });
+		const result = await astEdit({ ...options, path: target.basePath, glob: target.glob, dryRun: true });
+		limitReached ||= result.limitReached;
+		if (result.parseErrors) parseErrors.push(...result.parseErrors);
+		for (const language of result.missingGrammars ?? []) missingGrammars.add(language);
+		filesSearched += result.filesSearched;
+		passes.push({ target, changes: result.changes });
+		const found = await Promise.all(
+			result.fileChanges.map(async ({ path: displayPath }) => {
+				const { path: file, destination } = await locateRewritten(target, displayPath, context);
+				return { displayPath, key: destination ?? file };
+			}),
+		);
+		const own = new Set<string>();
+		for (const { displayPath, key } of found) {
+			if (claimed.has(key)) continue;
+			claimed.add(key);
+			own.add(displayPath);
 		}
-		for (const fileChange of targetResult.fileChanges) {
-			const absolute = resolveTargetResultPath(target, fileChange.path);
-			const rebased = relativeSearchResultPath(commonBasePath, absolute);
+		staged.push({ target, result, own });
+	}
+	const count = (
+		target: AstEditTarget,
+		{ changes, fileChanges }: Pick<AstReplaceResult, "changes" | "fileChanges">,
+	) => {
+		const rebase = (displayPath: string) =>
+			relativeSearchResultPath(commonBasePath, resolveTargetResultPath(target, displayPath));
+		for (const change of changes) aggregatedChanges.push({ ...change, path: rebase(change.path) });
+		for (const fileChange of fileChanges) {
+			const rebased = rebase(fileChange.path);
 			fileCounts.set(rebased, (fileCounts.get(rebased) ?? 0) + fileChange.count);
+			totalReplacements += fileChange.count;
+		}
+	};
+	for (const { target, result, own } of staged) {
+		if (dryRun) {
+			count(target, {
+				changes: result.changes.filter(change => own.has(change.path)),
+				fileChanges: result.fileChanges.filter(fileChange => own.has(fileChange.path)),
+			});
+		} else if (own.size === result.fileChanges.length) {
+			const written = await astEdit({ ...options, path: target.basePath, glob: target.glob, dryRun: false });
+			count(target, written);
+		} else {
+			// The native run cannot leave files out.
+			for (const displayPath of own) {
+				const written = await astEdit({ ...options, path: rewrittenPath(target, displayPath), dryRun: false });
+				count(target, {
+					changes: written.changes.map(change => ({ ...change, path: displayPath })),
+					fileChanges: written.fileChanges.map(fileChange => ({ ...fileChange, path: displayPath })),
+				});
+			}
 		}
 	}
-	const fileChanges: AstReplaceFileChange[] = Array.from(fileCounts, ([changePath, count]) => ({
+	const fileChanges: AstReplaceFileChange[] = Array.from(fileCounts, ([changePath, replacements]) => ({
 		path: changePath,
-		count,
+		count: replacements,
 	}));
 	return {
 		passes,
@@ -190,7 +227,7 @@ async function runAstEditTargets(
 		totalReplacements,
 		filesTouched: fileChanges.length,
 		filesSearched,
-		applied,
+		applied: !dryRun,
 		limitReached,
 		parseErrors: parseErrors.length > 0 ? parseErrors : undefined,
 		missingGrammars: missingGrammars.size > 0 ? [...missingGrammars] : undefined,
@@ -380,6 +417,7 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 					failOnParseError: false,
 					signal,
 					filesystem: urlFilesystem.shellFilesystem(),
+					context: resolveContext,
 				}),
 			);
 			const grammarNote = result.missingGrammars?.length ? missingGrammarsNote(result.missingGrammars) : undefined;
@@ -542,6 +580,7 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 							maxFiles,
 							failOnParseError: false,
 							filesystem: new InternalUrlFilesystem({ context: applyContext, tier }).shellFilesystem(),
+							context: applyContext,
 						};
 						if (judged) {
 							const { cwd, changes } = judged;
