@@ -13,18 +13,21 @@
 
 ### Breaking Changes
 
-- `generate_media` replaces the `generate_image` tool: turn on `generate_media.enabled` instead of `generate_image.enabled`, use the new name in tool lists and approval rules, and pass reference images as `images` instead of `input`
-- `generate_media` also replaces the `tts` tool, as its `speech` operation: turn on `generate_media.enabled` instead of `speechgen.enabled`, use the new name in tool lists and approval rules, and pass the voice as `voice` instead of `voice_id`
-- The package no longer exports `imageGenTool`, `imageGenSchema`, `getImageGenTools`, `getImageGenToolsWithRegistry` and `ttsTool`; `mediaGenTool` builds the new tool
+- The `media` object in eval cells replaces the `generate_image` and `tts` tools. Use `media.image.gen`, `media.image.edit` and `media.speech.speak`. Sessions without eval no longer generate media. Approval rules use the name `media`
+- `media.enabled`, on by default, replaces `generate_image.enabled` and `speechgen.enabled`
+- The package no longer exports `imageGenTool`, `imageGenSchema`, `getImageGenTools`, `getImageGenToolsWithRegistry` and `ttsTool`
 
 ### Added
 
 - RPC `get_state` and collab guests now see the saved model presets and which one is active ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
 - RPC hosts can show what fills the context window: `get_context_breakdown` returns the categories of the `/context` panel with their tokens ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95))
 - RPC hosts can show where omp prepares and runs automatic compaction: `get_state` and subagent progress report `compactionBoundaries` ([#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95))
-- `generate_media` also runs fal's video, 3D, music, speech and image models on the omp pass, saves the results, and fetches jobs started earlier. It shows the model only what your logins can run
-- Image and speech requests can use fal's models on the omp pass: set `modelRoles.image` or `modelRoles.speech` to a `stencil/fal/…` model, or name an image model in the call
-- Speech files are saved under the extension of the audio a model actually returned when it is not the one asked for, and without an `output_path` they go to a temporary folder
+- `help://eval/media` lists the available image, speech, audio, video, mesh and job actions and links to examples for each. File outputs can be passed straight to another action. Hosted requests adapt options to the model's schema and report adjustments
+- `media.job.models` and `media.job.schema` discover hosted models. `media.job.run` waits for results; `submit` starts a job that `get` can collect in a later cell or `cancel` can stop
+- In Tern, eval cells preview the audio, video and 3D files that `media` actions save, including files collected with `media.job.get`
+- Mention `@media` (**Media generation** under `@int:`) to point the agent at media generation; with `media.enabled` off, that turns it on for the session without changing your config
+- Image and speech requests accept a per-call `model` or use the configured roles. `media.speech.transcribe` also accepts recordings and speech files
+- Speech files are saved under the extension of the audio a model actually returned when it is not the one asked for, and without an output path they go to a temporary folder
 - With `dev.perfSampling` on, `dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of omp's own CPU hotspots and stalls to a service of yours every 12 hours. It leaves out extension, project and evaluated code, and nothing is sent unless both are set.
 
 ### Changed

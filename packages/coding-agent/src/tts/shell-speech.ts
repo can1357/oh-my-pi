@@ -3,7 +3,7 @@
  *
  * `say` asks the host first: when the session has speech set up — vocalization
  * on, an explicit `speech` role, or the local model already installed — the
- * text is synthesized by the same speech-role chain `generate_media` uses and
+ * text is synthesized by the same speech-role chain `media.speech.speak` uses and
  * played through the streaming player (or returned as PCM for `say -o`).
  * Otherwise the answer is `configured: false` and `say` uses the system
  * synthesizer; it asks again with `required` when the system has none.
