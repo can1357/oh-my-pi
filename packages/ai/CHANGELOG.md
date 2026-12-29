@@ -14,6 +14,9 @@
 - Added `ContextSnapshot.archiveFrames` to report how many snapcompact archive frames were included in the request that produced a reply ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz)).
 - Codex usage reports now show the purchased credit balance, whether credits are still usable, and whether the plan reports any included usage remaining. These details are available in `UsageReport.credits`, the auth broker and gateway `/v1/usage` endpoint, and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
 - Added support for serving-priority service tiers on Stencil models that expose them
+- `/usage` shows the omp pass media budget as its own 30-day limit
+- A spent omp pass media budget switches image and speech requests to another Stencil login, or names the reset time, and leaves chat models on the same login usable
+- Speech results report the audio container actually returned when it differs from the one requested
 
 ## [19.8.16] - 2026-12-29
 
