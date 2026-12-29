@@ -423,6 +423,38 @@ describe("automatic compaction method chain", () => {
 		expect(state.passesBefore.slice(0, 2)).toEqual([...passes]);
 	});
 
+	it.each([
+		{ name: "accepted", accepted: true },
+		{ name: "deferred", accepted: false },
+	])("counts live steering the model $name in a reply that would end the run", async ({ accepted }) => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			if (state.mock.calls.length < 2) throw new Error("400 invalid request");
+			return compactionResult(preparation);
+		});
+		const responses: MockHandler[] = [
+			{ ...toolCallResponse("noop", {}, "a"), usage: { input: 190_000 } },
+			async (_context, options) => {
+				const { liveSteering: live, signal } = options ?? {};
+				if (!live || !signal) throw new Error("live steering was not offered");
+				await state.session.steer(words(12_000));
+				const claim = await live.claim(signal);
+				if (accepted) claim?.accept();
+				else claim?.reject();
+				return { content: ["done"], usage: { input: 370_000 } };
+			},
+			{ content: ["again"], usage: { input: 1_000 } },
+		];
+		const state = await start(["soft"], responses, largeLastTurn, false);
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+
+		// Nothing waits in the queue, yet the third request delivers the steering and would not fit.
+		expect(state.passesBefore).toEqual([1, 2]);
+		expect(state.sessionManager.getLatestCompaction()?.method).toBe("soft");
+		expect(state.mock.calls).toHaveLength(3);
+	});
+
 	it("runs every method again over the window after a queued message it counted was withdrawn", async () => {
 		vi.spyOn(compactionModule, "compact").mockImplementation(async () => {
 			state.session.clearQueue();

@@ -4111,11 +4111,16 @@ export class SessionMaintenance {
 
 	/**
 	 * Query text of the user submission the loop delivers after this turn ({@link queuedSubmissionQuery}): the
-	 * queued steering, or at a stop boundary the follow-ups when no steering waits.
+	 * steering a provider took during the reply and the queued steering, or at a stop boundary the follow-ups when
+	 * no steering waits.
 	 */
 	#queuedSubmissionQuery(context: AgentTurnEndContext | undefined): string | undefined {
 		const agent = this.#host.agent;
-		const steering = agent.peekSteeringQueue();
+		const live = agent.peekLiveSteeredMessages();
+		// Once the model has any of it, the next request carries nothing else.
+		if (context?.liveSteeringAccepted) return queuedSubmissionQuery(live);
+		const queued = agent.peekSteeringQueue();
+		const steering = live.length > 0 ? [...live, ...queued] : queued;
 		return queuedSubmissionQuery(steering.length > 0 || context?.willContinue ? steering : agent.peekFollowUpQueue());
 	}
 
