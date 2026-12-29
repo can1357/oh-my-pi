@@ -6018,6 +6018,118 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
+/**
+ * Boundless `/v1/models` reasoning block: `{ values, always_reasons }`; `none` is the off switch, not a tier.
+ * The gateway publishes the block only on rows that reason and rejects any effort it does not list, so a row
+ * without a usable ladder gets no effort control.
+ */
+function extractBoundlessReasoning(value: unknown): AdvertisedReasoning {
+	const efforts = isRecord(value) ? knownEffortLadder(value.values) : undefined;
+	if (!isRecord(value) || !efforts) return { kind: "none" };
+	const alwaysReasons = value.always_reasons === true;
+	return {
+		kind: "ladder",
+		efforts,
+		// Inkling accepts `none` but runs it as `low`, so an always-reasoning row has no off switch.
+		acceptsNone: !alwaysReasons && Array.isArray(value.values) && value.values.includes("none"),
+		requiresEffort: alwaysReasons,
+	};
+}
+
+/** `/v1/model/info` rows by id. Best effort: without them rows keep what `/v1/models` and the seed say. */
+async function fetchBoundlessModelInfo(
+	baseUrl: string,
+	config: ProviderConfig | undefined,
+): Promise<Map<string, Record<string, unknown>>> {
+	const rows = new Map<string, Record<string, unknown>>();
+	try {
+		const payload = await withOpenAICompatibleDiscoveryTimeout(10_000, async signal => {
+			const response = await (config?.fetch ?? fetch)(`${baseUrl.replace(/\/+$/, "")}/model/info`, {
+				headers: { Accept: "application/json", Authorization: `Bearer ${config?.apiKey}` },
+				signal,
+			});
+			return response.ok ? ((await response.json()) as unknown) : undefined;
+		});
+		if (!isRecord(payload) || !Array.isArray(payload.data)) return rows;
+		for (const row of payload.data) {
+			if (isRecord(row) && typeof row.model_name === "string" && isRecord(row.model_info)) {
+				rows.set(row.model_name, row.model_info);
+			}
+		}
+	} catch (error) {
+		logger.debug("Boundless model info unavailable", { error });
+	}
+	return rows;
+}
+
+/** Boundless: `/v1/models` is the key's whole roster; `/v1/model/info` adds vision, tools and the cached price. */
+export function boundlessModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("boundless")!;
+	const baseUrl = config?.baseUrl ?? defaultBaseUrl;
+	const { fetchDynamicModels, ...options } = createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "boundless",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("boundless", { apiKey: config?.apiKey, baseUrl }),
+		dynamicModelsAuthoritative: true,
+		dynamicCostAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		requireApiKey: true,
+		skipPublishedEffortLadders: true,
+		filterModel: (_entry, model) => !isExcludedModel("boundless", model.id),
+		mapModel: (entry, defaults, reference) => {
+			const model = mapWithBundledReference(entry, defaults, reference);
+			const pricing = isRecord(entry.pricing) ? entry.pricing : {};
+			const contextWindow = model.contextWindow;
+			const reasoning = extractBoundlessReasoning(entry.reasoning);
+			return withAdvertisedEfforts(
+				{
+					...model,
+					// An id with no seed row needs this to pick up the provider's default effort.
+					reasoning: reasoning.kind === "ladder",
+					maxTokens: reference?.maxTokens ?? Math.min(contextWindow ?? 128_000, 128_000),
+					cost: {
+						...model.cost,
+						input: toPositiveNumber(pricing.input, model.cost.input),
+						output: toPositiveNumber(pricing.output, model.cost.output),
+					},
+				},
+				reasoning,
+				false,
+			) as ModelSpec<"openai-completions">;
+		},
+	});
+	return {
+		...options,
+		...(fetchDynamicModels && {
+			fetchDynamicModels: async () => {
+				const [models, info] = await Promise.all([fetchDynamicModels(), fetchBoundlessModelInfo(baseUrl, config)]);
+				if (!models) return models;
+				// The roster repeats some models under a bare legacy id (`glm-5.3` beside `z-ai/glm-5.3`).
+				const canonical = new Set(models.filter(({ id }) => id.includes("/")).map(({ id }) => bareModelId(id)));
+				return models.flatMap(model => {
+					if (!model.id.includes("/") && canonical.has(model.id)) return [];
+					const row = info.get(model.id);
+					if (!row) return [model];
+					// An agent cannot use a row that takes no tools.
+					if (row.supports_function_calling === false) return [];
+					const cacheRead = toNumber(row.cache_read_input_token_cost);
+					return [
+						{
+							...model,
+							...(typeof row.supports_vision === "boolean" && {
+								input: row.supports_vision ? (["text", "image"] as const).slice() : ["text" as const],
+							}),
+							...(cacheRead !== undefined && { cost: { ...model.cost, cacheRead: cacheRead * 1_000_000 } }),
+						},
+					];
+				});
+			},
+		}),
+	};
+}
+
 /** Otari: the workspace's OpenRouter-style `/models` roster is the whole catalog. */
 export function otariModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const credential = config?.apiKey ? parseOtariCredential(config.apiKey) : undefined;
