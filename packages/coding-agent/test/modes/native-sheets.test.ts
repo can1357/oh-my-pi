@@ -239,14 +239,22 @@ describe("sheets Tern draws", () => {
 		closed();
 	});
 
-	it("falls back to the default title for a plan without a title heading and picks with Enter", async () => {
+	it("does not approve a native Plan Review on Enter until the opening window ends", async () => {
 		await using ui = await nativeShell(mode.shell);
-		const choice = mode.showPlanReview("## One\n\nA.\n\n## Two\n\nB.\n", "Plan review", [
-			{ id: "apply", label: "Approve" },
-		]);
-		expect(sheetOf(ui).props.head).toBe("Plan review");
-		ui.type(ENTER);
-		expect(await choice).toBe("apply");
+		const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+		try {
+			const choice = mode.showPlanReview("## One\n\nA.\n\n## Two\n\nB.\n", "Plan review", [
+				{ id: "apply", label: "Approve" },
+			]);
+			expect(sheetOf(ui).props.head).toBe("Plan review");
+			ui.type(ENTER);
+			expect(ui.node("button", "main").p.text).toBe("Approve");
+			clock.mockReturnValue(500);
+			ui.type(ENTER);
+			expect(await choice).toBe("apply");
+		} finally {
+			clock.mockRestore();
+		}
 	});
 
 	it("asks for the plan path in a small bottom sheet whose field takes the keys", async () => {

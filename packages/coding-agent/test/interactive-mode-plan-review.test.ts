@@ -242,6 +242,14 @@ describe("InteractiveMode plan review rendering", () => {
 		});
 	}
 
+	/** Advance the review's monotonic clock without delaying its keyboard input. */
+	function controlReviewTime(): (milliseconds: number) => void {
+		const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+		return milliseconds => {
+			clock.mockReturnValue(milliseconds);
+		};
+	}
+
 	/** The open review's model, caught on the next key it takes. */
 	function catchReview(): { readonly current: PlanReviewModel | undefined } {
 		const caught: { current: PlanReviewModel | undefined } = { current: undefined };
@@ -499,6 +507,7 @@ describe("InteractiveMode plan review rendering", () => {
 						warnings.push(frame.event.message);
 				},
 			});
+			const setReviewTime = controlReviewTime();
 			const { settled } = await openReview();
 			expect(host.inputRequired).toBe(false);
 			const lateWriter = await joinWelcomed(host.link);
@@ -507,6 +516,7 @@ describe("InteractiveMode plan review rendering", () => {
 				await peer.expect("error"); // No live or replayed request precedes the barrier.
 			}
 			expect(warnings.some(message => message.includes("host terminal"))).toBe(true);
+			setReviewTime(500);
 			pressKey(mode.shell, "enter");
 			await settled;
 			expect(prompt).toHaveBeenCalledWith(expect.stringContaining(plan), { synthetic: true });
@@ -780,9 +790,18 @@ describe("InteractiveMode plan review rendering", () => {
 		expect(resolved[0]).toMatchObject({ choice: "refine", by: "extension" });
 	});
 
-	it("reports a terminal pick as local and rejects a later synchronous remote refinement", async () => {
+	it("keeps the review open for a stray Enter, then lets a deliberate terminal pick beat remote refinement", async () => {
 		await planReady();
-		onOverlayShown(() => pressKey(mode.shell, "enter"));
+		const setReviewTime = controlReviewTime();
+		onOverlayShown(() => {
+			pressKey(mode.shell, "enter");
+			expect(mode.getPendingPlanReview()).toBeDefined();
+			setReviewTime(499);
+			pressKey(mode.shell, "enter");
+			expect(mode.getPendingPlanReview()).toBeDefined();
+			setReviewTime(500);
+			pressKey(mode.shell, "enter");
+		});
 		stubClear();
 		const prompt = stubPrompt();
 		let remoteAccepted: boolean | undefined;
@@ -1382,7 +1401,9 @@ describe("InteractiveMode plan review rendering", () => {
 		await planReady();
 		contextUsage(undefined);
 		// "Approve and keep context" keeps the session, so no clear machinery runs.
+		const setReviewTime = controlReviewTime();
 		onOverlayShown(() => {
+			setReviewTime(500);
 			pressKey(mode.shell, "j");
 			pressKey(mode.shell, "j");
 			pressKey(mode.shell, "enter");

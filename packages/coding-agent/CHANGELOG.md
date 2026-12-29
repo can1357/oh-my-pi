@@ -12,6 +12,7 @@
 
 ### Fixed
 
+- Enter meant for the composer no longer approves a plan as Plan Review opens ([#24930](https://github.com/can1357/oh-my-pi/issues/24930)).
 - Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
 
 ## [19.8.16] - 2026-12-29

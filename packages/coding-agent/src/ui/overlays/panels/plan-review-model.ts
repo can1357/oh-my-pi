@@ -14,6 +14,7 @@ import type { Accessor, TextEdit } from "@oh-my-pi/pi-tui";
 import { signal, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
 import type {
 	PlanReviewAnnotationState,
 	PlanReviewOverlayChoice,
@@ -194,6 +195,8 @@ export class PlanReviewModel {
 	#pendingScrub = false;
 	#seq = 0;
 	#rev = 0;
+	// Enter meant for the composer can land just as the review takes focus.
+	readonly #approveFromKeyAt = performance.now() + APPROVE_ARM_MS;
 
 	constructor(
 		plan: string,
@@ -763,19 +766,21 @@ export class PlanReviewModel {
 		this.callbacks.onPick(id);
 	}
 
-	#runEntry(index: number): void {
+	#runEntry(index: number, source: "key" | "pointer"): void {
 		const entry = this.entries()[index];
 		if (!entry || this.isDisabled(index)) return;
 		if (entry.kind === "save") this.callbacks.onSave?.(this.content());
 		else if (entry.kind === "refine") this.#commit(entry.id, entry.label);
-		else this.#commit(entry.choice.id, entry.choice.label);
+		else if (source === "pointer" || performance.now() >= this.#approveFromKeyAt)
+			this.#commit(entry.choice.id, entry.choice.label);
 	}
 
-	#runMain(): void {
+	#runMainFromKey(): void {
 		if (this.hasFeedback && this.refine) {
 			this.#commit(this.refine.id, this.refine.label);
 			return;
 		}
+		if (performance.now() < this.#approveFromKeyAt) return;
 		const choice = this.choices.find(candidate => candidate.disabled === undefined);
 		if (choice) this.#commit(choice.id, choice.label);
 	}
@@ -913,7 +918,7 @@ export class PlanReviewModel {
 
 	/** Keys under the native dock: Enter runs the main button, ←/→ the model, ↑/↓/d the Contents, u undoes. */
 	#dockKey(id: string, text: string | undefined, raw: string): void {
-		if (id === "enter" || raw === "\n") return this.#runMain();
+		if (id === "enter" || raw === "\n") return this.#runMainFromKey();
 		if (id === "left") return this.#moveSlider(-1);
 		if (id === "right") return this.#moveSlider(1);
 		if (text === "u") return this.#undoLast();
@@ -955,7 +960,7 @@ export class PlanReviewModel {
 			return;
 		}
 		if (isDownKey(id, text)) return this.#moveSelection(1);
-		if (id === "enter") return this.#runEntry(this.selected);
+		if (id === "enter") return this.#runEntry(this.selected, "key");
 		this.#scrollKey(id, text);
 	}
 
@@ -1252,7 +1257,7 @@ export class PlanReviewModel {
 				if (!this.isDisabled(option)) {
 					this.focus = "actions";
 					this.selected = option;
-					this.#runEntry(option);
+					this.#runEntry(option, "pointer");
 				}
 			} else if (tocPos !== undefined && col < frame.sidebarClickCols) {
 				this.focus = "toc";
@@ -1286,7 +1291,7 @@ export class PlanReviewModel {
 				if (i < 0 || i >= this.entries().length || this.isDisabled(i)) return;
 				this.focus = "actions";
 				this.selected = i;
-				if (activate) this.#runEntry(i);
+				if (activate) this.#runEntry(i, "pointer");
 				break;
 			}
 			case "tabs": {
