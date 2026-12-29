@@ -113,6 +113,7 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		thinkingLevel: read.thinkingLevel(session),
 		sessionFile: read.sessionFile(session),
 		sessionId: read.sessionId(session),
+		movedOffSessionIds: session.sessionManager.getMovedOffSessionIds(),
 		cwd: read.cwd(session),
 		artifactsDir: read.artifactsDir(session),
 		usageStatistics: read.usageStatistics(session),

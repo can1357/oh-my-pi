@@ -28,6 +28,7 @@ import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { identityThreadService } from "../../src/thread/services/identity";
+import { moveOffSessionFile } from "../helpers/session-move-off";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
 export interface PeerReport {
@@ -51,6 +52,7 @@ export interface AgentsProbeOpenOptions {
 	monitored?: boolean;
 	parentId?: string;
 	parentSessionKey?: string;
+	rootSessionId?: string;
 }
 
 /** Operations the test drives on the worker. */
@@ -82,6 +84,8 @@ export interface AgentsProbe {
 	peerPrompt(id: string, text: string): Promise<{ accepted: boolean }>;
 	/** What the user asked for in the session of `id`, asked through its peer handle. */
 	peerUserAsk(id: string): Promise<string[]>;
+	/** Have a write conflict move the local session of `id` to a new file and id. */
+	moveOff(id: string): Promise<void>;
 	/** Event types and run states the peer subscriptions received. */
 	peerSeen(): Promise<{ events: string[]; runStates: string[] }>;
 	/**
@@ -207,6 +211,7 @@ const probe: AgentsProbe = {
 			kind: "sub",
 			parentId: options.parentId,
 			parentSessionKey: options.parentSessionKey,
+			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
 			session,
 			sessionFile: options.sessionFile ?? session.sessionFile ?? null,
 			status: "idle",
@@ -295,6 +300,10 @@ const probe: AgentsProbe = {
 		const session = AgentRegistry.global().get(id)?.session;
 		if (!session) throw new Error(`no session for ${id}`);
 		return (await session.userAsk()).requests;
+	},
+	moveOff: async id => {
+		await moveOffSessionFile(local(id).sessionManager);
+		await local(id).prompt("Go on.");
 	},
 	peerSeen: async () => ({ events: [...peerSeen.events], runStates: [...peerSeen.runStates] }),
 	adopt: async (id, options) => {

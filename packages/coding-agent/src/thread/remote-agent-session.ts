@@ -161,6 +161,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		thinkingLevel: undefined,
 		sessionFile: undefined,
 		sessionId: "",
+		movedOffSessionIds: [],
 		cwd: "",
 		artifactsDir: null,
 		usageStatistics: {
@@ -394,6 +395,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.sessionManager = {
 			getCwd: () => this.#state.cwd,
 			getSessionId: () => this.#state.sessionId,
+			continuesSession: sessionId =>
+				sessionId === this.#state.sessionId || this.#state.movedOffSessionIds.includes(sessionId),
 			getSessionFile: () => this.#state.sessionFile,
 			getArtifactsDir: () => this.#state.artifactsDir,
 			getUsageStatistics: () => this.#state.usageStatistics,

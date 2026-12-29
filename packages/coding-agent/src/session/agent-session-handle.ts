@@ -75,6 +75,8 @@ export interface AgentSessionManagerHandle {
 	getCwd(): string;
 	/** Stable session id. */
 	getSessionId(): string;
+	/** Whether this is still the conversation that had `sessionId`, also after a write conflict gave it a new id. */
+	continuesSession(sessionId: string): boolean;
 	/** Transcript path, or undefined when the session is not persisted. */
 	getSessionFile(): string | undefined;
 	/** Artifacts directory, or null when the session is not persisted. */

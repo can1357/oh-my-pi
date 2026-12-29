@@ -109,6 +109,7 @@ export class PeerAgentSession implements AgentSessionHandle {
 		this.sessionManager = {
 			getCwd: () => this.#field("cwd"),
 			getSessionId: () => this.#field("sessionId"),
+			continuesSession: sessionId => mainBridge().remote.callSync("continuesSession", this, sessionId),
 			getSessionFile: () => this.#field("sessionFile"),
 			getArtifactsDir: () => this.#field("artifactsDir"),
 			getUsageStatistics: () => this.#field("usageStatistics"),

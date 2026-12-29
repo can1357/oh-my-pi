@@ -5,7 +5,7 @@
 import * as path from "node:path";
 import type { AgentRef, AgentRegistryApi } from "../registry/agent-registry";
 import { sessionFileBelongsToRoot } from "../registry/persisted-agents";
-import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
+import type { AgentSessionHandle } from "../session/agent-session-handle";
 import { isThreadId } from "./identity";
 import { resolveSessionToken } from "./services/identity";
 import { localAgentSessions } from "./session-directory";
@@ -50,10 +50,8 @@ function spawner(ref: AgentRef, file: string | undefined, registry: AgentRegistr
 		const above = session.sessionFile;
 		return file && above && !sessionFileBelongsToRoot(file, above) ? undefined : session;
 	}
-	const current = isLocalAgentSession(session)
-		? session.sessionManager.continuesSession(rootId)
-		: session.sessionManager.getSessionId() === rootId;
-	if (current) return session;
+	// Asked of the handle, not of an `AgentSession`: a spawner collected on this very thread leaves only a closed one.
+	if (session.sessionManager.continuesSession(rootId)) return session;
 	// A subagent's own id is not the root's; its record names the root it was spawned under.
 	const above = registry.list().find(candidate => candidate.session === session);
 	return above?.history?.rootSessionId === rootId ? session : undefined;
@@ -86,7 +84,7 @@ export function* sessionsAbove(
 	const rootId = own.history?.rootSessionId;
 	if (rootId === undefined) return;
 	for (const { kind, session } of registry.list()) {
-		if (kind === "main" && session && session !== self && session.sessionManager.getSessionId() === rootId) {
+		if (kind === "main" && session && session !== self && session.sessionManager.continuesSession(rootId)) {
 			yield session;
 		}
 	}

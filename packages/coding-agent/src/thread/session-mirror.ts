@@ -260,6 +260,8 @@ export interface SessionMirrorState {
 	thinkingLevel: ThinkingLevel | undefined;
 	sessionFile: string | undefined;
 	sessionId: string;
+	/** Ids the conversation had before a write conflict gave it a new one (backs `continuesSession`). */
+	movedOffSessionIds: readonly string[];
 	cwd: string;
 	artifactsDir: string | null;
 	usageStatistics: UsageStatistics;
@@ -297,8 +299,8 @@ export interface PublishedSessionState extends Omit<
 /** One field of {@link SessionMirrorState}. */
 export type SessionStateField = keyof SessionMirrorState;
 
-/** Fields a worker can read on a session homed elsewhere (queued senders are only mirrored, never polled). */
-export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom">;
+/** Fields a worker can read on a session homed elsewhere (the others only back a query main answers). */
+export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom" | "movedOffSessionIds">;
 
 /** Change to a mirrored message list. */
 export type SessionMessagesDelta =
@@ -528,6 +530,7 @@ export type SessionBridgeProtocol = {
 	readMessages: RpcMethod<[session: AgentSessionHandle], AgentMessage[]>;
 	renderTranscript: RpcMethod<[session: AgentSessionHandle, options: TranscriptViewOptions], string | null>;
 	hasQueuedIrcFrom: RpcMethod<[session: AgentSessionHandle, from: string], boolean>;
+	continuesSession: RpcMethod<[session: AgentSessionHandle, sessionId: string], boolean>;
 	subscribe: RpcMethod<[session: AgentSessionHandle, listener: AgentSessionEventListener], () => void>;
 	subscribeRunState: RpcMethod<[session: AgentSessionHandle, listener: (state: SessionRunState) => void], () => void>;
 	prompt: RpcMethod<[session: AgentSessionHandle, text: string, options?: PromptOptions], boolean>;

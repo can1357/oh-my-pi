@@ -2488,6 +2488,17 @@ describe("tool guard", () => {
 			expect(await requestsOf(child)).toEqual(["Only the README."]);
 		});
 
+		it("is further up when the spawner was parked and collected", async () => {
+			await using kit = new LeanSessionKit("@omp-tool-guard-collected-");
+			const main = await asked(kit, "Delete /srv/old-exports.", { saved: true });
+			const parent = await subagent(kit, main, "Parent");
+			await parent.sessionManager.ensureOnDisk();
+			// A key of this thread that no session answers to, as a collected spawner leaves behind.
+			const child = await subagent(kit, parent, "Child", { parentSessionKey: `${parent.instanceKey}0` });
+			await park(parent, "Parent");
+			expect(await requestsOf(child)).toEqual(["Delete /srv/old-exports."]);
+		});
+
 		it("is the session whose transcript tree holds a restored agent's, never one that only has the id", async () => {
 			await using kit = new LeanSessionKit("@omp-tool-guard-restored-");
 			const main = await asked(kit, "Tidy the docs.", { saved: true });
