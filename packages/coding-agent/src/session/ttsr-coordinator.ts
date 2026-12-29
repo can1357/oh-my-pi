@@ -871,7 +871,7 @@ export class TtsrCoordinator {
 			(candidate.astMatch ? waiting : ready).push(candidate);
 		}
 		let refused = false;
-		// One output has one language and one set of files, so these all wait for the same grammar and names.
+		// One output has one language, so these wait for the same grammar; one request then asks about them all.
 		const judgeWaiting = async (): Promise<OutputVerdict | undefined> => {
 			const matches = await Promise.all(
 				waiting.map(({ astMatch }) => astMatch && untilAborted(deadline, astMatch).catch(() => true)),

@@ -1131,7 +1131,7 @@ export class TtsrManager {
 	 * rule's path globs, and past the `condition`/`astCondition` prefilter. No
 	 * repeat gate: a refused call retried unchanged is judged again. Tool scopes
 	 * match `context.toolName` or any of `toolAliases` (lowercase). A rule that only
-	 * a name `lookups` finds could match stays undecided until they are loaded.
+	 * a name `lookups` finds could match stays undecided until those that could are loaded.
 	 */
 	gateCandidates(
 		content: string,
@@ -1145,21 +1145,27 @@ export class TtsrManager {
 		const candidates: GateCandidate[] = [];
 		for (const entry of this.#rules.values()) {
 			if (!entry.gate || !entry.question) continue;
-			const matches = (paths: TtsrMatchContext, pending?: readonly NameLookup[]) =>
-				this.#matchesScope(entry, paths, toolAliases, pending) && this.#matchesGlobalPaths(entry, paths, pending);
-			const matched = matches(context);
-			if (!matched && !matches(context, lookups)) continue;
+			const inScope = (paths: TtsrMatchContext, pending?: readonly NameLookup[]) =>
+				this.#matchesScope(entry, paths, toolAliases, pending);
+			const inGlobs = (paths: TtsrMatchContext, pending?: readonly NameLookup[]) =>
+				this.#matchesGlobalPaths(entry, paths, pending);
+			const scoped = inScope(context);
+			const globbed = inGlobs(context);
+			if (!scoped && !inScope(context, lookups)) continue;
+			if (!globbed && !inGlobs(context, lookups)) continue;
 			let passes = this.#passesPrefilter(entry, content, context);
 			if (passes === false) continue;
-			if (!matched) {
-				const named = Promise.all(lookups.map(lookup => lookup.load())).then(names => {
-					const known = names.filter(found => found !== undefined).flat();
-					return (
-						names.includes(undefined) ||
-						matches({ ...context, filePaths: [...(context.filePaths ?? []), ...known] })
-					);
-				});
-				passes = Promise.all([passes, named]).then(results => results.every(Boolean));
+			if (!scoped || !globbed) {
+				// The names of the call's other files say nothing about this rule, nor does a failure to find them.
+				const relevant = lookups.filter(
+					lookup => (!scoped && inScope(context, [lookup])) || (!globbed && inGlobs(context, [lookup])),
+				);
+				passes = this.#passesOnceNamed(
+					passes,
+					context,
+					relevant,
+					(paths, pending) => inScope(paths, pending) && inGlobs(paths, pending),
+				);
 			}
 			candidates.push({
 				rule: entry.rule,
@@ -1168,6 +1174,43 @@ export class TtsrManager {
 			});
 		}
 		return candidates;
+	}
+
+	/**
+	 * `passes` when a rule covers the call by the names `lookups` find, else false; settled as soon as the lookups still
+	 * running cannot change it. One that fails counts as a match where `matches` says that a name it may find could be
+	 * one.
+	 */
+	#passesOnceNamed(
+		passes: true | Promise<boolean>,
+		context: TtsrMatchContext,
+		lookups: readonly NameLookup[],
+		matches: (paths: TtsrMatchContext, pending?: readonly NameLookup[]) => boolean,
+	): Promise<boolean> {
+		const { promise, resolve, reject } = Promise.withResolvers<boolean>();
+		const filePaths = [...(context.filePaths ?? [])];
+		const named = { ...context, filePaths };
+		const running = new Set(lookups);
+		const failed: NameLookup[] = [];
+		const settle = (lookup: NameLookup, names: string[] | undefined) => {
+			running.delete(lookup);
+			if (names) filePaths.push(...names);
+			else failed.push(lookup);
+			if (matches(named, failed)) resolve(passes);
+			else if (!matches(named, [...failed, ...running])) resolve(false);
+		};
+		for (const lookup of lookups) {
+			lookup.load().then(
+				names => settle(lookup, names),
+				() => settle(lookup, undefined),
+			);
+		}
+		if (passes !== true) {
+			passes.then(passed => {
+				if (!passed) resolve(false);
+			}, reject);
+		}
+		return promise;
 	}
 
 	/**

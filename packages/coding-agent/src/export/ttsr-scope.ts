@@ -15,7 +15,7 @@ export interface TtsrToolScope {
 
 /**
  * Names of a call's file that are not known yet: all start with `prefix` and have the last segment `end`, when that is
- * known. `load` answers undefined when it cannot find them.
+ * known. An empty `prefix` stands for local files. `load` answers undefined when it cannot find them.
  */
 export interface NameLookup {
 	prefix: string;
@@ -34,7 +34,10 @@ export function mayMatchNames(pattern: string, lookups: readonly NameLookup[]): 
 	const last = whole ? new Bun.Glob(tail) : undefined;
 	return lookups.some(({ prefix, end }) => {
 		if (end !== undefined && last?.match(end) === false) return false;
-		return slash === -1 || literal.startsWith(prefix) || prefix.startsWith(literal);
+		if (slash === -1) return true;
+		// No path of a local file holds `://`.
+		if (prefix === "") return !literal.includes("://");
+		return literal.startsWith(prefix) || prefix.startsWith(literal);
 	});
 }
 

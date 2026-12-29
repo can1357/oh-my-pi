@@ -27,6 +27,7 @@ import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { FindTool } from "@oh-my-pi/pi-coding-agent/tools/jfind";
+import * as pathUtils from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
@@ -538,6 +539,39 @@ describe("a gate on the file an internal URL opens", () => {
 		expect(await covered("**/7")).toEqual(urls.filter(url => !url.includes("diff")));
 		expect(await covered("pr://**")).toEqual(["issue://acme/widget/7", "issue://7", "pr://7/diff/2"]);
 		expect(await covered("pr://acme/other/7")).toEqual(["issue://7"]);
+	});
+
+	it("[gate-222] keeps a failed lookup of one listed file from holding a rule on another", async () => {
+		const search = vi.spyOn(pathUtils, "findUniqueWorkspaceSuffix").mockResolvedValue(undefined);
+		await $`git init -q ${cwd}`.quiet();
+		await $`git -C ${cwd} remote add origin https://github.com/acme/widget.git`.quiet();
+		const secret = "issue://acme/secret/7";
+		const covered = async (path: string, fields: Partial<Rule>) =>
+			(await gate(fields, { args: { path } }, 500)).covered;
+		const glab = vi.spyOn(gitlab, "json");
+		for (const answer of [
+			() => Promise.reject(new Error("no GitLab remote")),
+			() => Promise.withResolvers<never>().promise,
+		]) {
+			glab.mockReset().mockImplementation(answer);
+			for (const path of ["issue://acme/widget/7;mr://7", "issue://7;mr://7", "gone.ts;issue://7"]) {
+				for (const glob of [secret, "issue://acme/secret/**"]) {
+					expect([path, glob, await covered(path, { globs: [glob] })]).toEqual([path, glob, false]);
+				}
+				expect(await covered(path, { scope: [`tool:read(${secret})`] })).toBe(false);
+			}
+			// No name of the other files can match, so nothing asks for them.
+			expect(glab).not.toHaveBeenCalled();
+			expect(search).not.toHaveBeenCalled();
+
+			// The issue is another one, so the rule is out whatever the merge request turns out to be.
+			const both = { scope: [`tool:read(${secret})`], globs: ["mr://gitlab.com/acme/widget/7"] };
+			expect(await covered("issue://7;mr://7", both)).toBe(false);
+			// The file whose lookup fails could still be the one a rule names.
+			const either = { globs: [secret, "mr://gitlab.com/acme/widget/7"] };
+			expect(await covered("issue://7;mr://7", either)).toBe(true);
+			expect(await covered("issue://7;mr://8", either)).toBe(false);
+		}
 	});
 
 	it("[gate-103] names an agent by its registered id in any case", async () => {
