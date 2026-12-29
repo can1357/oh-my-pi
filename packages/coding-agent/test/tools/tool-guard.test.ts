@@ -85,6 +85,7 @@ import { createComputerPrelude } from "@oh-my-pi/pi-coding-agent/tools/computer"
 import type { ComputerWorkerInbound, ComputerWorkerOutbound } from "@oh-my-pi/pi-coding-agent/tools/computer/protocol";
 import { ComputerSupervisor } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { cfgToolGuardEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import {
 	type GuardJudge,
 	guardConsents,
@@ -2194,7 +2195,7 @@ describe("tool guard", () => {
 		expect(stops).toEqual([]);
 
 		// With the harm guard off nothing judges the call, so it says nothing about the row.
-		settings.override("tools.guard.enabled", false);
+		cfgToolGuardEnabled.override(settings, false);
 		expect(await guard.check(hostCall)).toBeUndefined();
 		expect(judge.requests).toHaveLength(1);
 		await refuse();
@@ -2637,7 +2638,7 @@ describe("tool guard", () => {
 							expect(stops).toEqual([stopped]);
 							// The harm guard judges the run itself; the gates see the cell and the calls the run makes.
 							const prelude = place === "the desktop" ? "computer" : "browser";
-							expect(harm.requests.map(({ state }) => (state as JudgedCall).call.tool)).toContain(prelude);
+							expect(harm.requests.map(({ state }) => (state as unknown as JudgedCall).call.tool)).toContain(prelude);
 							expect(new Set(gated)).toEqual(new Set(["eval", "bash", "flagged"]));
 						});
 

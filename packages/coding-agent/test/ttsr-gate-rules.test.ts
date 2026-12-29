@@ -133,6 +133,7 @@ function guardOver(coordinator: TtsrCoordinator, settings: Settings, stops: stri
 		gate: (call, signal) => coordinator.gateToolCall(call, signal),
 		askConsents: () => [],
 		parentRequests: () => [],
+		parentAsk: async () => undefined,
 		operatorFiles: () => [],
 		sessionFile: async () => null,
 		mask: text => text,

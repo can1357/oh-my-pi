@@ -1247,6 +1247,7 @@ describe("a gate on the files a language server changes", () => {
 			gate: (call, signal) => coordinator.gateToolCall(call, signal),
 			askConsents: () => [],
 			parentRequests: () => [],
+			parentAsk: async () => undefined,
 			operatorFiles: () => [],
 			sessionFile: async () => null,
 			mask: text => text,
