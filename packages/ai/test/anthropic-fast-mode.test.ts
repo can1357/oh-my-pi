@@ -5,7 +5,9 @@ import {
 	isAnthropicFastModeFallbackDisabled,
 	streamAnthropic,
 } from "@oh-my-pi/pi-ai/providers/anthropic";
+import type { FallbackParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type { FetchImpl, Model, ProviderSessionState, ServiceTier } from "@oh-my-pi/pi-ai/types";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
 import { textBlock } from "./helpers/tai10-anthropic";
@@ -123,13 +125,13 @@ describe("first-party Anthropic Fast mode accounting", () => {
 		{
 			startUsage,
 			deltaUsage,
-			serviceTier = "priority",
+			serviceTier,
 			fallbacks,
 		}: {
 			startUsage: Record<string, unknown>;
 			deltaUsage: Record<string, unknown>;
 			serviceTier?: ServiceTier;
-			fallbacks?: Array<{ model: string }>;
+			fallbacks?: FallbackParam[];
 		},
 	) {
 		const fetch: FetchImpl = async () =>
@@ -162,6 +164,22 @@ describe("first-party Anthropic Fast mode accounting", () => {
 			const claude = getBundledModels(provider).find(candidate => candidate.id.includes("opus-5"));
 			expect(claude?.serviceTierCost?.priority).toBeUndefined();
 		}
+		// Unlisted future revisions must not inherit a 2x Fast multiplier before Anthropic publishes one.
+		for (const futureId of ["claude-opus-5-7", "claude-fable-5-3", "claude-mythos-5-3"]) {
+			const future = buildModel({
+				id: futureId,
+				name: futureId,
+				api: "anthropic-messages",
+				provider: "anthropic",
+				baseUrl: "https://api.anthropic.com",
+				reasoning: true,
+				input: ["text"],
+				cost: { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+				contextWindow: 1_000_000,
+				maxTokens: 128_000,
+			});
+			expect(future.serviceTierCost?.priority).toBeUndefined();
+		}
 	});
 
 	it.each([
@@ -181,10 +199,12 @@ describe("first-party Anthropic Fast mode accounting", () => {
 			const baseDelta = { output_tokens: 1_000_000 };
 
 			const standard = await runTurn(opus, {
+				serviceTier: "priority",
 				startUsage: { ...baseStart, speed: "standard" },
 				deltaUsage: { ...baseDelta, speed: "standard" },
 			});
 			const fast = await runTurn(opus, {
+				serviceTier: "priority",
 				startUsage: { ...baseStart, ...(startExtra.speed ? startExtra : {}) },
 				deltaUsage: { ...baseDelta, ...(deltaExtra.speed ? deltaExtra : {}) },
 			});
@@ -205,6 +225,7 @@ describe("first-party Anthropic Fast mode accounting", () => {
 		const baseDelta = { output_tokens: 1_000_000 };
 
 		const downgraded = await runTurn(opus, {
+			serviceTier: "priority",
 			startUsage: { ...baseStart, speed: "fast" },
 			deltaUsage: { ...baseDelta, speed: "standard" },
 		});
@@ -212,7 +233,7 @@ describe("first-party Anthropic Fast mode accounting", () => {
 		expect(downgraded.usage.premiumRequests).toBe(0);
 		expect(downgraded.usage.cost.total).toBeCloseTo(24, 6);
 
-		const unattested = await runTurn(opus, { startUsage: baseStart, deltaUsage: baseDelta });
+		const unattested = await runTurn(opus, { serviceTier: "priority", startUsage: baseStart, deltaUsage: baseDelta });
 		expect(unattested.serviceTier).toBeUndefined();
 		expect(unattested.usage.premiumRequests).toBeUndefined();
 		expect(unattested.usage.cost.total).toBeCloseTo(24, 6);
@@ -221,6 +242,7 @@ describe("first-party Anthropic Fast mode accounting", () => {
 	it("does not invent a cost multiplier on Anthropic models without serviceTierCost.priority", async () => {
 		const sonnet = getBundledModel("anthropic", "claude-sonnet-5-6") as Model<"anthropic-messages">;
 		const result = await runTurn(sonnet, {
+			serviceTier: "priority",
 			startUsage: { input_tokens: 1_000_000, output_tokens: 0 },
 			deltaUsage: { output_tokens: 1_000_000, speed: "fast" },
 		});
@@ -238,6 +260,7 @@ describe("first-party Anthropic Fast mode accounting", () => {
 		];
 		for (const target of cases) {
 			const result = await runTurn(target, {
+				serviceTier: "priority",
 				startUsage: { input_tokens: 1_000_000, output_tokens: 0 },
 				deltaUsage: { output_tokens: 1_000_000, speed: "fast" },
 			});
@@ -275,50 +298,90 @@ describe("first-party Anthropic Fast mode accounting", () => {
 		expect(result.usage.cost).toEqual({ input: 8, output: 0, cacheRead: 0, cacheWrite: 10, total: 18 });
 	});
 
-	it("scales multi-iteration server-side fallback cost per resolved iteration model", async () => {
+	it("prices server-side fallback iterations from the fallback entry speed, not message_start usage.speed", async () => {
 		const fable = getBundledModel("anthropic", "claude-fable-5-2") as Model<"anthropic-messages">;
-		// Fallback to claude-opus-5 ($5/$25/$0.50, 2x fast -> $10/$50/$1):
-		// fallback_message bills input as cacheRead ($0.50 * 2 = $1) + output ($25 * 2 = $50) = $51.
-		const opus5Fallback = await runTurn(fable, {
-			fallbacks: [{ model: "claude-opus-5" }],
-			startUsage: { input_tokens: 1_000_000, output_tokens: 0 },
-			deltaUsage: {
-				output_tokens: 1_000_000,
-				speed: "fast",
-				iterations: [
-					{ type: "message", model: "claude-fable-5-2", input_tokens: 1_000_000, output_tokens: 0 },
-					{
-						type: "fallback_message",
-						model: "claude-opus-5",
-						input_tokens: 1_000_000,
-						output_tokens: 1_000_000,
-					},
-				],
-			},
-		});
-		expect(opus5Fallback.serviceTier).toBe("priority");
-		expect(opus5Fallback.usage.premiumRequests).toBe(1);
-		expect(opus5Fallback.usage.cost.total).toBeCloseTo(51, 6);
+		const fallbackIterations = (servedModel: string) => [
+			{ type: "message", model: "claude-fable-5-2", input_tokens: 1_000_000, output_tokens: 0 },
+			{ type: "fallback_message", model: servedModel, input_tokens: 1_000_000, output_tokens: 1_000_000 },
+		];
 
-		// Fallback to claude-opus-4-8 (no serviceTierCost.priority): stays 1x ($0.50 + $25 = $25.50).
-		const opus48Fallback = await runTurn(fable, {
-			fallbacks: [{ model: "claude-opus-4-8" }],
-			startUsage: { input_tokens: 1_000_000, output_tokens: 0 },
+		// 1. Primary request ran Fast (speed: "fast" on message_start), fallback entry omits speed:
+		// stream never attests the fallback model's speed, so keep 1x ($25.50) and clear serviceTier/premiumRequests.
+		const unattestedFallback = await runTurn(fable, {
+			serviceTier: "priority",
+			fallbacks: [{ model: "claude-opus-5" }],
+			startUsage: { input_tokens: 1_000_000, output_tokens: 0, speed: "fast" },
+			deltaUsage: { output_tokens: 1_000_000, iterations: fallbackIterations("claude-opus-5") },
+		});
+		expect(unattestedFallback.model).toBe("claude-opus-5");
+		expect(unattestedFallback.serviceTier).toBeUndefined();
+		expect(unattestedFallback.usage.premiumRequests).toBeUndefined();
+		expect(unattestedFallback.usage.cost.total).toBeCloseTo(25.5, 6);
+
+		// 2. Primary request ran Fast, fallback entry explicitly sets speed: "standard":
+		// guaranteed Standard -> default tier, 0 premium requests, 1x ($25.50).
+		const standardFallback = await runTurn(fable, {
+			serviceTier: "priority",
+			fallbacks: [{ model: "claude-opus-5", speed: "standard" } as unknown as FallbackParam],
+			startUsage: { input_tokens: 1_000_000, output_tokens: 0, speed: "fast" },
+			deltaUsage: { output_tokens: 1_000_000, iterations: fallbackIterations("claude-opus-5") },
+		});
+		expect(standardFallback.model).toBe("claude-opus-5");
+		expect(standardFallback.serviceTier).toBe("default");
+		expect(standardFallback.usage.premiumRequests).toBe(0);
+		expect(standardFallback.usage.cost.total).toBeCloseTo(25.5, 6);
+
+		// 3. Primary request did NOT ask for Fast (message_start speed: "standard"), fallback entry sets speed: "fast":
+		// fast-only fallback -> priority tier, 1 premium request, 2x Opus 5 ($0.50*2 + $25*2 = $51).
+		const fastOnlyFromStandard = await runTurn(fable, {
+			serviceTier: undefined,
+			fallbacks: [{ model: "claude-opus-5", speed: "fast" }],
+			startUsage: { input_tokens: 1_000_000, output_tokens: 0, speed: "standard" },
+			deltaUsage: { output_tokens: 1_000_000, iterations: fallbackIterations("claude-opus-5") },
+		});
+		expect(fastOnlyFromStandard.model).toBe("claude-opus-5");
+		expect(fastOnlyFromStandard.serviceTier).toBe("priority");
+		expect(fastOnlyFromStandard.usage.premiumRequests).toBe(1);
+		expect(fastOnlyFromStandard.usage.cost.total).toBeCloseTo(51, 6);
+
+		// 4. Primary request ran Fast AND fallback entry explicitly sets speed: "fast":
+		// Opus 5 scales 2x ($51); Opus 4.8 (no published Fast multiplier) stays 1x ($25.50).
+		const fastFallbackOpus5 = await runTurn(fable, {
+			serviceTier: "priority",
+			fallbacks: [{ model: "claude-opus-5", speed: "fast" }],
+			startUsage: { input_tokens: 1_000_000, output_tokens: 0, speed: "fast" },
+			deltaUsage: { output_tokens: 1_000_000, iterations: fallbackIterations("claude-opus-5") },
+		});
+		expect(fastFallbackOpus5.serviceTier).toBe("priority");
+		expect(fastFallbackOpus5.usage.premiumRequests).toBe(1);
+		expect(fastFallbackOpus5.usage.cost.total).toBeCloseTo(51, 6);
+
+		const fastFallbackOpus48 = await runTurn(fable, {
+			serviceTier: "priority",
+			fallbacks: [{ model: "claude-opus-4-8", speed: "fast" }],
+			startUsage: { input_tokens: 1_000_000, output_tokens: 0, speed: "fast" },
+			deltaUsage: { output_tokens: 1_000_000, iterations: fallbackIterations("claude-opus-4-8") },
+		});
+		expect(fastFallbackOpus48.serviceTier).toBe("priority");
+		expect(fastFallbackOpus48.usage.premiumRequests).toBe(1);
+		expect(fastFallbackOpus48.usage.cost.total).toBeCloseTo(25.5, 6);
+
+		// 5. Fallback configured, but primary Fable 5.2 answered without falling back:
+		// message_start speed: "fast" applies normally -> priority, 2x Fable 5.2 ($8*2 + $40*2 = $96).
+		const primaryAnswered = await runTurn(fable, {
+			serviceTier: "priority",
+			fallbacks: [{ model: "claude-opus-5" }],
+			startUsage: { input_tokens: 1_000_000, output_tokens: 0, speed: "fast" },
 			deltaUsage: {
 				output_tokens: 1_000_000,
-				speed: "fast",
 				iterations: [
-					{ type: "message", model: "claude-fable-5-2", input_tokens: 1_000_000, output_tokens: 0 },
-					{
-						type: "fallback_message",
-						model: "claude-opus-4-8",
-						input_tokens: 1_000_000,
-						output_tokens: 1_000_000,
-					},
+					{ type: "message", model: "claude-fable-5-2", input_tokens: 1_000_000, output_tokens: 1_000_000 },
 				],
 			},
 		});
-		expect(opus48Fallback.serviceTier).toBe("priority");
-		expect(opus48Fallback.usage.cost.total).toBeCloseTo(25.5, 6);
+		expect(primaryAnswered.model).toBe("claude-fable-5-2");
+		expect(primaryAnswered.serviceTier).toBe("priority");
+		expect(primaryAnswered.usage.premiumRequests).toBe(1);
+		expect(primaryAnswered.usage.cost.total).toBeCloseTo(96, 6);
 	});
 });
