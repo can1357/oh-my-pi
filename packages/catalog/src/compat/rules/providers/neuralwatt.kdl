@@ -10,6 +10,11 @@ provider "neuralwatt" {
 	thinking-format "openai"
 	max-tokens-field "max_tokens"
 	supports-store #false
+	// Routes a conversation to the server holding its prefix cache. Without it
+	// follow-up turns can land elsewhere and miss; `x-session-id` is ignored.
+	// https://docs.neuralwatt.com/api/sessions
+	session-header "x-nw-conversation-id"
+	session-header-max-length 256
 	// Advertised efforts are wire values, not aliases for a family's native scale.
 	models "*" {
 		reasoning-effort-map {}

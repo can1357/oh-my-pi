@@ -201,7 +201,7 @@ export interface OpenAIRequestSetupModel extends OpenAIModelIdentity, CatalogPol
 	headers?: Record<string, string>;
 	serviceTiers?: Model["serviceTiers"];
 	premiumMultiplier?: number;
-	compat?: Pick<ResolvedOpenAISharedCompat, "promptCacheSessionHeader" | "sessionHeader">;
+	compat?: Pick<ResolvedOpenAISharedCompat, "promptCacheSessionHeader" | "sessionHeader" | "sessionHeaderMaxLength">;
 }
 
 /** Cache identity controls shared by OpenAI-family transports. */

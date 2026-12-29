@@ -276,7 +276,7 @@ export interface InlineSystemPromptCandidate {
 export interface InlinePlanInput {
 	options: SnapcompactInlineOptions;
 	shape: snapcompact.Shape;
-	/** Provider per-request image cap (`providerImageBudget`). */
+	/** Most images the context may hold with the swaps (`providerTurnImageBudget`, so frames never overfill a turn). */
 	imageLimit: number;
 	/** Most frames the swaps may add in total ({@link swapFrameLimit}). */
 	frameLimit?: number;
@@ -704,7 +704,7 @@ export async function estimateInlineSavings(input: {
 
 	const shape = snapcompact.resolveShape(model, options.shape);
 	const tokenizer = new Tokenizer(model);
-	const imageLimit = snapcompact.providerImageBudget(model);
+	const imageLimit = snapcompact.providerTurnImageBudget(model);
 	const imageReadResults = snapcompact.readerImagesReadResults(model);
 	const scan = await scanInlineContext(input.messages, options.renderToolResults, tokenizer, shape, imageReadResults);
 	const candidates = scan.toolResults.map(built => built.candidate);
@@ -849,7 +849,7 @@ export class SnapcompactInlineTransformer {
 		const shape = snapcompact.resolveShape(model, options.shape);
 		const shapeKey = JSON.stringify(shape);
 		const tokenizer = new Tokenizer(model);
-		const imageLimit = snapcompact.providerImageBudget(model);
+		const imageLimit = snapcompact.providerTurnImageBudget(model);
 		const messages = [...context.messages];
 
 		// Tool-result candidates (in order) for the planner, plus the text/index

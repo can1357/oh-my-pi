@@ -189,6 +189,35 @@ describe("opencode and gpt session header on OpenAI transports", () => {
 		expect(headers.get("session-id")).toBeNull();
 	});
 
+	it("routes Neuralwatt conversations by its own header instead of the generic one", async () => {
+		const target = model("openai-completions", "neuralwatt", "nw-flash", "https://api.neuralwatt.com/v1");
+		const [headers] = await wireHeaders(target, [{ sessionId: "session-1" }]);
+		expect(headers.get("x-nw-conversation-id")).toBe("session-1");
+		expect(headers.get("x-session-id")).toBeNull();
+	});
+
+	it("sends ids Neuralwatt would reject as a stable hash, and accepted ones unchanged", async () => {
+		const target = model("openai-completions", "neuralwatt", "nw-flash", "https://api.neuralwatt.com/v1");
+		const longest = "a".repeat(256);
+		const tooLong = "a".repeat(257);
+		const ids = [longest, tooLong, tooLong, `${longest}b`, "run\t1", "   "];
+		const sent = (
+			await wireHeaders(
+				target,
+				ids.map(sessionId => ({ sessionId })),
+			)
+		).map(headers => headers.get("x-nw-conversation-id"));
+		expect(sent[0]).toBe(longest);
+		for (const id of sent.slice(1)) expect(id).toMatch(/^session_[0-9a-z]+$/);
+		expect(sent[2]).toBe(sent[1]);
+		// Different conversations must not merge into one.
+		expect(new Set(sent).size).toBe(5);
+
+		// A host without a limit still gets the id as given.
+		const [unlimited] = await wireHeaders(litellm(), [{ sessionId: tooLong }]);
+		expect(unlimited.get("x-litellm-session-id")).toBe(tooLong);
+	});
+
 	it("keeps a configured x-litellm-session-id over the conversation session id", () => {
 		const headers = setupHeaders(litellm(), {
 			extraHeaders: { "X-LiteLLM-Session-Id": "run-42" },

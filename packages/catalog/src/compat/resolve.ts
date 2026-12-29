@@ -620,6 +620,7 @@ function detectOpenAICompat(
 		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		promptCacheSessionHeader: undefined,
 		sessionHeader: undefined,
+		sessionHeaderMaxLength: undefined,
 		dropThinkingWhenReasoningEffort: false,
 		nativeKimiK3Reasoning: false,
 		zaiReasoningEffortDialect: false,
@@ -837,6 +838,7 @@ function resolveOpenAIResponsesPolicy(
 		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		promptCacheSessionHeader: undefined,
 		sessionHeader: undefined,
+		sessionHeaderMaxLength: undefined,
 		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS

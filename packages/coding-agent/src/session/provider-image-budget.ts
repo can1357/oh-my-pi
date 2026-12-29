@@ -388,6 +388,42 @@ export function steppedExcess(excess: number, budget: number, stepPercent = DEFA
 }
 
 /**
+ * Index of the current turn's first message: the one after the last assistant message the host receives. A failed,
+ * cancelled or empty reply may not be sent, so it does not end a turn.
+ */
+function currentTurnStart(messages: readonly Message[]): number {
+	return (
+		messages.findLastIndex(
+			message =>
+				message.role === "assistant" &&
+				message.stopReason !== "error" &&
+				message.stopReason !== "aborted" &&
+				message.content.some(
+					part => part.type === "toolCall" || (part.type === "text" && part.text.trim().length > 0),
+				),
+		) + 1
+	);
+}
+
+/** Drops the current turn's oldest images over `model`'s `turnImageCountBudget`; history is left alone. */
+function clampTurnImages(context: Context, model: Model, metadataWire: boolean, evicted?: Set<string>): Context {
+	if (model.turnImageCountBudget === undefined) return context;
+	const start = currentTurnStart(context.messages);
+	const turn = { ...context, messages: context.messages.slice(start) };
+	const remainingDrops = countImages(turn, metadataWire) - model.turnImageCountBudget;
+	if (remainingDrops <= 0) return context;
+	const clamped = clampImages(turn, {
+		remainingDrops,
+		inlineBytes: 0,
+		byteBudget: Number.POSITIVE_INFINITY,
+		model,
+		metadataWire,
+		evicted,
+	});
+	return { ...context, messages: [...context.messages.slice(0, start), ...clamped.messages] };
+}
+
+/**
  * Drops oldest transient image blocks so outgoing vision requests fit the active provider's image cap,
  * evicting in {@link steppedExcess} steps.
  *
@@ -397,6 +433,8 @@ export function steppedExcess(excess: number, budget: number, stepPercent = DEFA
  *
  * With `evicted` (`SentImages.evictedFor`), images it holds are always dropped, the steps are counted over the
  * rest, and every newly dropped image joins it: fewer images never bring an evicted one back.
+ *
+ * A host's separate limit on new images applies last ({@link clampTurnImages}).
  */
 export function clampProviderContextImages(
 	context: Context,
@@ -409,9 +447,9 @@ export function clampProviderContextImages(
 	const base = evicted ? dropEvictedImages(context, model, metadataWire, evicted) : context;
 	const totalImages = countImages(base, metadataWire);
 	const budget = providerImageBudget(model);
-	if (totalImages <= budget) return base;
+	if (totalImages <= budget) return clampTurnImages(base, model, metadataWire, evicted);
 	const remainingDrops = Math.min(totalImages, steppedExcess(totalImages - budget, budget, evictionStepPercent));
-	return clampImages(base, {
+	const clamped = clampImages(base, {
 		remainingDrops,
 		inlineBytes: 0,
 		byteBudget: Number.POSITIVE_INFINITY,
@@ -419,6 +457,7 @@ export function clampProviderContextImages(
 		metadataWire,
 		evicted,
 	});
+	return clampTurnImages(clamped, model, metadataWire, evicted);
 }
 
 /**
