@@ -1,3 +1,4 @@
+import { SentImages } from "@oh-my-pi/pi-coding-agent/session/sent-images";
 import { afterAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -5,7 +6,7 @@ import * as path from "node:path";
 import type { AssistantMessage, AssistantMessageEvent, Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { getProjectDir } from "@oh-my-pi/pi-utils";
+import { getProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { LocalBlobBackend } from "../src/blob-broker/broker";
 import { contextHasImageUrls, supportsRemoteImageUrls } from "../src/blob-broker/context-images";
@@ -113,6 +114,27 @@ describe("LocalBlobBackend (serve mode)", () => {
 		const base = publication.url.slice(0, publication.url.lastIndexOf("/"));
 		expect((await fetch(`${base}/${"0".repeat(32)}.png`)).status).toBe(404);
 		expect((await fetch(`${base}/anything`, { method: "POST" })).status).toBe(405);
+	});
+});
+
+describe("LocalBlobBackend (upload mode)", () => {
+	it("keeps same-type images apart in a destination that stores by name", async () => {
+		await using dir = TempDir.createSync("omp-blob-shared-folder-");
+		const backend = new LocalBlobBackend({
+			kind: "shared-folder",
+			options: { root: dir.path(), publicBaseUrl: "https://static.test" },
+			credentials: {},
+			bindHost: "127.0.0.1",
+		});
+		cleanups.push(() => backend.stop());
+		const texts = ["first-image", "second-image"];
+		const urls: string[] = [];
+		for (const text of texts) {
+			const key = new Bun.CryptoHasher("sha256").update(text).digest("hex");
+			urls.push((await backend.ensureBlob(key, "image/png", () => Buffer.from(text)))!.url);
+		}
+		const stored = urls.map(url => Bun.file(path.join(dir.path(), new URL(url).pathname)).text());
+		expect(await Promise.all(stored)).toEqual(texts);
 	});
 });
 
@@ -274,24 +296,28 @@ describe("ImageUrlService", () => {
 		};
 
 		it("keeps an image sent inline inline for the rest of its epoch after its upload lands", async () => {
+			let epoch = 0;
+			const sent = new SentImages({ epoch: () => epoch });
 			const { service, upload } = uploadingService();
 			expect(
-				imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile,
+				imageAt(await service.decorateContext(makeContext(), anthropicModel, sent), 0, 1).providerFile,
 			).toBeUndefined();
 			upload.landed = true;
-			const sameEpoch = await service.decorateContext(makeContext(), anthropicModel, 0);
+			const sameEpoch = await service.decorateContext(makeContext(), anthropicModel, sent);
 			expect(imageAt(sameEpoch, 0, 1)).toEqual({ type: "image", data: PNG_B64, mimeType: "image/png" });
 			expect(imageAt(sameEpoch, 1, 0).providerFile).toBeUndefined();
 			// A forced event moves the epoch: the new form goes out and holds from then on.
-			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 1), 0, 1).providerFile).toEqual(
+			epoch = 1;
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, sent), 0, 1).providerFile).toEqual(
 				FILE,
 			);
-			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 1), 0, 1).providerFile).toEqual(
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, sent), 0, 1).providerFile).toEqual(
 				FILE,
 			);
 		});
 
 		it("sends references instead of inline images the byte budget would drop", async () => {
+			const sent = new SentImages({ epoch: () => 0 });
 			const { service, upload } = uploadingService();
 			// The official Anthropic endpoint takes 120 MB of inline images per request.
 			const official = buildModel({ ...anthropicModel, baseUrl: "https://api.anthropic.com", compat: undefined });
@@ -310,22 +336,32 @@ describe("ImageUrlService", () => {
 						: [],
 				);
 			// Uploads are down: two images go inline, within the budget.
-			expect(providerFiles(await service.decorateContext(turns(2), official, 0))).toEqual([undefined, undefined]);
+			expect(providerFiles(await service.decorateContext(turns(2), official, sent))).toEqual([undefined, undefined]);
 			upload.landed = true;
 			// Within the budget the sent inline form holds; a new image goes by reference.
-			expect(providerFiles(await service.decorateContext(turns(3), official, 0))).toEqual([
+			expect(providerFiles(await service.decorateContext(turns(3), official, sent))).toEqual([
 				undefined,
 				undefined,
 				FILE,
 			]);
 			// Uploads go down again: the next image goes inline too, and three inline images exceed the budget.
 			upload.landed = false;
-			await service.decorateContext(turns(4), official, 0);
+			await service.decorateContext(turns(4), official, sent);
 			// Kept inline they would still exceed it, and the clamp would drop one: every image switches
 			// to its reference instead, and keeps it.
 			upload.landed = true;
-			expect(providerFiles(await service.decorateContext(turns(4), official, 0))).toEqual([FILE, FILE, FILE, FILE]);
-			expect(providerFiles(await service.decorateContext(turns(4), official, 0))).toEqual([FILE, FILE, FILE, FILE]);
+			expect(providerFiles(await service.decorateContext(turns(4), official, sent))).toEqual([
+				FILE,
+				FILE,
+				FILE,
+				FILE,
+			]);
+			expect(providerFiles(await service.decorateContext(turns(4), official, sent))).toEqual([
+				FILE,
+				FILE,
+				FILE,
+				FILE,
+			]);
 		});
 
 		it("keeps the forms of a byte-budget switch in the epoch the switch opens", async () => {
@@ -365,32 +401,32 @@ describe("ImageUrlService", () => {
 						? message.content.flatMap(block => (block.type === "image" ? [block.providerFile] : []))
 						: [],
 				);
-			let epoch = 0;
-			const moved = () => ++epoch;
+			const sent = new SentImages({ epoch: () => 0 });
 			// Two images go inline while uploads are down.
-			await service.decorateContext(turns(2), official, epoch, moved);
+			await service.decorateContext(turns(2), official, sent);
 			// The first three uploads land; kept inline, the four images exceed the budget, so the request
 			// switches to references and moves the epoch. The fourth, with no upload yet, stays inline.
 			for (const index of [0, 1, 2]) landed.add(big(index).slice(0, 4));
-			expect(sentFiles(await service.decorateContext(turns(4), official, epoch, moved))).toEqual([
+			expect(sentFiles(await service.decorateContext(turns(4), official, sent))).toEqual([
 				FILE,
 				FILE,
 				FILE,
 				undefined,
 			]);
-			expect(epoch).toBe(1);
+			expect(sent.epoch(official)).toBe(1);
 			// Its upload lands later: the next request, in the new epoch, still sends it inline.
 			landed.add(big(3).slice(0, 4));
-			expect(sentFiles(await service.decorateContext(turns(4), official, epoch, moved))).toEqual([
+			expect(sentFiles(await service.decorateContext(turns(4), official, sent))).toEqual([
 				FILE,
 				FILE,
 				FILE,
 				undefined,
 			]);
-			expect(epoch).toBe(1);
+			expect(sent.epoch(official)).toBe(1);
 		});
 
 		it("switches to the renewed URL once the URL first sent has expired", async () => {
+			const sent = new SentImages({ epoch: () => 0 });
 			let now = Date.now();
 			const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
 			let url = "https://blobs.test/first.png";
@@ -399,10 +435,10 @@ describe("ImageUrlService", () => {
 				.mockImplementation(async () => ({ url, destination: "direct", bytes: 24, expiresAt: now + 60_000 }));
 			try {
 				const service = makeService();
-				expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).url).toBe(url);
+				expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, sent), 0, 1).url).toBe(url);
 				now += 120_000;
 				url = "https://blobs.test/renewed.png";
-				expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).url).toBe(url);
+				expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, sent), 0, 1).url).toBe(url);
 			} finally {
 				ensureBlob.mockRestore();
 				clock.mockRestore();
@@ -410,6 +446,7 @@ describe("ImageUrlService", () => {
 		});
 
 		it("sends a re-issued provider file, not the one first sent", async () => {
+			const sent = new SentImages({ epoch: () => 0 });
 			let handle: { provider: "anthropic"; id: string } = FILE;
 			const providerFiles = {
 				decorateContext: async (context: Context) => ({
@@ -428,12 +465,24 @@ describe("ImageUrlService", () => {
 			} as unknown as ProviderFileManager;
 			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
 			cleanups.push(() => service.stop());
-			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile).toEqual(
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, sent), 0, 1).providerFile).toEqual(
 				FILE,
 			);
 			handle = { provider: "anthropic", id: "file_reissued" };
-			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile).toEqual(
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, sent), 0, 1).providerFile).toEqual(
 				handle,
+			);
+		});
+
+		it("lets a fork send another form without changing what the conversation sends", async () => {
+			const { service, upload } = uploadingService();
+			const sent = new SentImages({ epoch: () => 0 });
+			const fork = sent.fork();
+			// The fork's request sees the image first, before its upload lands.
+			await service.decorateContext(makeContext(), anthropicModel, fork);
+			upload.landed = true;
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, sent), 0, 1).providerFile).toEqual(
+				FILE,
 			);
 		});
 
@@ -447,11 +496,12 @@ describe("ImageUrlService", () => {
 		});
 
 		it("does not let an unepoched call freeze the cached requests' form", async () => {
+			const sent = new SentImages({ epoch: () => 0 });
 			const { service, upload } = uploadingService();
 			// An uncached side request (no epoch) sees the image inline first.
 			await service.decorateContext(makeContext(), anthropicModel);
 			upload.landed = true;
-			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile).toEqual(
+			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, sent), 0, 1).providerFile).toEqual(
 				FILE,
 			);
 		});

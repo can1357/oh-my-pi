@@ -157,12 +157,13 @@ function countContextTokens(context: Context, tokenizer: Tokenizer): number {
 
 /** System prompt and tool schemas: the request prefix outside `messages`. */
 function countFramingTokens(context: Context, tokenizer: Tokenizer): number {
-	const { systemPrompt, tools, inactiveTools } = context;
+	const { systemPrompt, tools, inactiveTools, supersededTools } = context;
 	return (
 		countFraming(systemPrompt, tokenizer, () => [...(systemPrompt ?? [])]) +
 		countFraming(tools, tokenizer, () => toolFragments(tools ?? [])) +
-		// Anthropic replays retired tool definitions, so they are prompt too.
-		countFraming(inactiveTools, tokenizer, () => toolFragments(inactiveTools ?? []))
+		// Anthropic replays retired and superseded tool definitions, so they are prompt too.
+		countFraming(inactiveTools, tokenizer, () => toolFragments(inactiveTools ?? [])) +
+		countFraming(supersededTools, tokenizer, () => toolFragments(supersededTools ?? []))
 	);
 }
 

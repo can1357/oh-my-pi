@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-/** A side answer's body: markdown, its `<inject>` block (the drafted steering prompt) shown apart as a card. */
+/** A side answer's body: markdown and its figures, its `<inject>` block (the drafted steering prompt) apart as a card. */
 import type { Accessor, JSXNode } from "@oh-my-pi/pi-tui";
 import type { TspMarkdownProps, TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayText } from "../../../extensibility/inventory/display-text";
@@ -12,6 +12,7 @@ import { formatBtwInjectText } from "../../../session/btw-history-model";
 import { type BtwInjectParts, splitBtwInject } from "../../../session/btw-inject";
 import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { providerDisplayText, providerMarkdown } from "../../transcript/provider-text";
+import type { SideFigures } from "./btw-figures";
 import "../../styles/panels/btw";
 
 /** Names the secrets a side answer's text holds placeholders of; without it they show unnamed. */
@@ -29,6 +30,38 @@ export function sideMarkdown(
 	return providerMarkdown(sanitizeDisplayText(text).trim(), obfuscator?.(), growing);
 }
 
+/** Side-answer text as Markdown, its images, pages and SVG fences drawn as figures. */
+export function SideText(props: {
+	readonly text: string;
+	readonly stream: boolean;
+	/** More text may follow (default: while it streams). */
+	readonly growing?: boolean;
+	readonly role?: string;
+	readonly nodeKey?: string;
+	readonly obfuscator?: SideAnswerSecrets;
+	/** Absent: the text stays one Markdown. */
+	readonly figures?: SideFigures;
+	/** Names this text among the view's texts. */
+	readonly scope?: string;
+}): JSXNode {
+	const { role, nodeKey, stream } = props;
+	const view = sideMarkdown(props.text, props.obfuscator, props.growing ?? stream);
+	// A figure must not take its address from text that holds a secret's placeholder.
+	const runs = view.marks ? undefined : props.figures?.runs(view.text ?? "", props.scope ?? "", stream);
+	if (!runs) return <md key={nodeKey} role={role} {...view} stream={stream || undefined} />;
+	return (
+		<col key={nodeKey} gap="sm">
+			{runs.map((run, index) =>
+				"text" in run ? (
+					<md role={role} text={run.text} stream={(stream && index === runs.length - 1) || undefined} />
+				) : (
+					run.figure
+				),
+			)}
+		</col>
+	);
+}
+
 /** An answer split around its `<inject>` block: prose before, the card (a text per line, then its state/action), prose after. */
 export function BtwInjectAnswer(props: {
 	readonly parts: BtwInjectParts;
@@ -43,10 +76,22 @@ export function BtwInjectAnswer(props: {
 	/** Optional keybinding hint shown beside the send action (e.g. `Alt+I`). */
 	readonly sendKey?: string;
 	readonly obfuscator?: SideAnswerSecrets;
+	readonly figures?: SideFigures;
+	readonly scope?: string;
 }): JSXNode {
 	const { parts, obfuscator } = props;
-	const before = sideMarkdown(parts.before, obfuscator);
-	const after = sideMarkdown(parts.after, obfuscator, props.stream);
+	const prose = (part: "before" | "after"): JSXNode =>
+		parts[part].trim() !== "" && (
+			<SideText
+				text={parts[part]}
+				stream={props.stream}
+				growing={part === "after" && props.stream}
+				role={props.role}
+				obfuscator={obfuscator}
+				figures={props.figures}
+				scope={`${props.scope ?? ""}:${part}`}
+			/>
+		);
 	const sent = props.state === "sent";
 	const clickable = !sent && !props.stream && props.sendAction !== undefined;
 	const rawInject = parts.verbatim ? (props.fallbackText ?? "") : parts.inject;
@@ -58,7 +103,7 @@ export function BtwInjectAnswer(props: {
 			];
 	return (
 		<col gap="sm">
-			{before.text && <md role={props.role} {...before} stream={props.stream} />}
+			{prose("before")}
 			<col role="omp.btw.inject" tone={sent ? "success" : "user"} gap="xs">
 				{providerDisplayText(formatBtwInjectText(rawInject), obfuscator?.(), props.stream && !parts.closed)
 					.split("\n")
@@ -72,7 +117,7 @@ export function BtwInjectAnswer(props: {
 					spans={actionSpans}
 				/>
 			</col>
-			{after.text && <md role={props.role} {...after} stream={props.stream} />}
+			{prose("after")}
 		</col>
 	);
 }
@@ -88,6 +133,8 @@ export function BtwAnswerBody(props: {
 	readonly sendAction?: string;
 	readonly sendKey?: string;
 	readonly obfuscator?: SideAnswerSecrets;
+	readonly figures?: SideFigures;
+	readonly scope?: string;
 }): JSXNode {
 	const parts = props.inject ? splitBtwInject(props.answer) : undefined;
 	if (parts && props.inject && (parts.closed || props.stream)) {
@@ -101,11 +148,20 @@ export function BtwAnswerBody(props: {
 				sendAction={props.sendAction}
 				sendKey={props.sendKey}
 				obfuscator={props.obfuscator}
+				figures={props.figures}
+				scope={props.scope}
 			/>
 		);
 	}
 	return (
-		<md role={props.role} {...sideMarkdown(props.answer, props.obfuscator, props.stream)} stream={props.stream} />
+		<SideText
+			text={props.answer}
+			stream={props.stream}
+			role={props.role}
+			obfuscator={props.obfuscator}
+			figures={props.figures}
+			scope={props.scope}
+		/>
 	);
 }
 

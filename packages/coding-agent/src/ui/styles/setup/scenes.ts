@@ -9,7 +9,8 @@ import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import { padTo, spaces, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { TspInputProps, TspText, TspTextProps } from "@oh-my-pi/pi-wire";
 import { selectRows } from "../forms/field";
-import { composerShapePreviewRows } from "../overlays/composer-shape-preview";
+import type { ComposerShapePreviewLook } from "../../overlays/composer-shape-preview";
+import { composerShapePreviewRows, previewStatus } from "../overlays/composer-shape-preview";
 
 /** Terminal facts of a scene body. */
 export type SceneTerm = { readonly maxLines?: number };
@@ -51,25 +52,24 @@ function paintChoiceScene(node: UiNode, cx: PaintContext): Block {
 defineRolePainter("col", "omp.setup.glyph", paintChoiceScene);
 defineRolePainter("col", "omp.setup.updates", paintChoiceScene);
 
-/** Terminal facts of the composer scene's preview. */
-type PreviewTerm = { readonly shape?: string };
-
 /**
- * Composer scene: intro, the live preview (the shape at the paint width), then
- * the list. The preview is the first thing given up when the rows run short.
+ * Composer scene: intro, the live preview (the shape and its status line at the
+ * paint width), then the list. The preview is the first thing given up when the
+ * rows run short.
  */
 defineRolePainter("col", "omp.setup.composer", (node, cx): Block => {
 	const [intro, list, preview] = node.children();
 	const introRows = intro ? sceneChildRows(intro, cx) : [];
 	const listRows = list ? sceneChildRows(list, cx) : [];
-	const shape = preview ? ((preview.props() as { term?: PreviewTerm }).term ?? {}).shape : undefined;
-	const shapeRows = shape === undefined ? [] : composerShapePreviewRows(cx.theme, shape, cx.width);
+	const look = preview ? (preview.props() as { term?: ComposerShapePreviewLook }).term : undefined;
+	const status = look?.status && previewStatus(cx, look.status);
+	const shapeRows = look ? composerShapePreviewRows(cx.theme, look.shape, cx.width, status) : [];
 	// Blank chrome rows are not drawn, but the budget counts them.
 	const previewRows =
-		shape === undefined ? [] : [cx.theme.fg("muted", "Preview:"), ...shapeRows.filter(row => row !== "")];
+		look === undefined ? [] : [cx.theme.fg("muted", "Preview:"), ...shapeRows.filter(row => row !== "")];
 	const max = ((node.props() as { term?: SceneTerm }).term ?? {}).maxLines;
 	const full = [...introRows, "", ...previewRows, "", ...listRows];
-	const needed = introRows.length + 2 + (shape === undefined ? 0 : 1 + shapeRows.length) + listRows.length;
+	const needed = introRows.length + 2 + (look === undefined ? 0 : 1 + shapeRows.length) + listRows.length;
 	const rows = max !== undefined && needed > max ? [...introRows, "", ...listRows] : full;
 	return { rows: clip(rows, node) };
 });
