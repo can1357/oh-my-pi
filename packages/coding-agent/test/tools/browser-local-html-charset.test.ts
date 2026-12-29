@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import { ensureChromiumExecutable } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { BrowserNetworkManager } from "@oh-my-pi/pi-coding-agent/tools/browser/network";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import puppeteer, { type Browser, type Page } from "puppeteer-core";
+import puppeteer, { type Browser, type CDPSession, type Page } from "puppeteer-core";
 import { chromiumAvailable } from "./chromium-probe";
 
 const available = await chromiumAvailable();
@@ -30,12 +30,35 @@ describe.skipIf(!available)("local HTML without a declared charset", () => {
 		return pathToFileURL(dir.join(name)).href;
 	}
 
-	async function open(): Promise<{ page: Page; network: BrowserNetworkManager }> {
+	/** Open a tab. On a `relay` one, further sessions are the page's own, as they are on the relay's one attachment. */
+	async function open(relay = false): Promise<{ page: Page; network: BrowserNetworkManager }> {
 		const page = await browser.newPage();
-		const network = new BrowserNetworkManager(page);
+		if (relay) {
+			// Puppeteer keeps the page's own session out of its types.
+			const { _client } = page as Page & { _client(): CDPSession };
+			const client = _client.call(page);
+			const shared: Pick<CDPSession, "on" | "send" | "detach"> = {
+				on: client.on.bind(client),
+				send: client.send.bind(client),
+				detach: async () => {},
+			};
+			page.createCDPSession = async () => shared as CDPSession;
+		}
+		const network = new BrowserNetworkManager(page, [], relay);
 		await network.start();
 		return { page, network };
 	}
+
+	/** A server that asks for the login `agent` / `secret`. */
+	const loginServer = () =>
+		Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: request =>
+				request.headers.get("authorization") === `Basic ${btoa("agent:secret")}`
+					? new Response("authorized")
+					: new Response("", { status: 401, headers: { "WWW-Authenticate": 'Basic realm="test"' } }),
+		});
 
 	/** What the page decoded: its encoding, the `#t` text, its URL and whether it stayed in standards mode. */
 	const read = (page: Page) =>
@@ -59,15 +82,7 @@ describe.skipIf(!available)("local HTML without a declared charset", () => {
 	});
 
 	it("answers an HTTP login while credentials are set, and reads local HTML as UTF-8 once they are cleared", async () => {
-		const login = `Basic ${btoa("agent:secret")}`;
-		using server = Bun.serve({
-			hostname: "127.0.0.1",
-			port: 0,
-			fetch: request =>
-				request.headers.get("authorization") === login
-					? new Response("authorized")
-					: new Response("", { status: 401, headers: { "WWW-Authenticate": 'Basic realm="test"' } }),
-		});
+		using server = loginServer();
 		const url = await file("after-login.html", `<!doctype html><body>${ASCII_LEAD}<p id="t">${TEXT}</p>`);
 		const { page, network } = await open();
 		await network.authenticate({ username: "agent", password: "secret" });
@@ -76,10 +91,37 @@ describe.skipIf(!available)("local HTML without a declared charset", () => {
 		await network.unroute();
 		const response = await page.goto(server.url.href, { timeout: 10_000 });
 		expect(await response?.text()).toBe("authorized");
+		// A route still set when the credentials go must not keep local HTML from being read.
+		await network.route("https://example.invalid/*", { abort: true });
 		await network.authenticate(null);
 		await page.goto(url);
 		expect(await read(page)).toMatchObject({ charset: "UTF-8", text: TEXT });
 		await network.close();
+		await page.close();
+	});
+
+	it("keeps a relay tab's routes when its credentials are cleared, and reads local HTML as UTF-8 after them", async () => {
+		const url = await file("relay.html", `<!doctype html><body>${ASCII_LEAD}<p id="t">${TEXT}</p>`);
+		const { page, network } = await open(true);
+		await network.route("http://127.0.0.1/*", { body: "routed" });
+		await network.authenticate({ username: "agent", password: "secret" });
+		await network.authenticate(null);
+		const response = await page.goto("http://127.0.0.1/", { timeout: 10_000 });
+		expect(await response?.text()).toBe("routed");
+		await network.unroute();
+		await page.goto(url);
+		expect(await read(page)).toMatchObject({ charset: "UTF-8", text: TEXT });
+		await network.close();
+		await page.close();
+	});
+
+	it("gives up the login of a relay tab left open", async () => {
+		using server = loginServer();
+		const { page, network } = await open(true);
+		await network.authenticate({ username: "agent", password: "secret" });
+		await network.close();
+		// Chromium turns the page down at once. With requests still paused the load would time out.
+		await expect(page.goto(server.url.href, { timeout: 10_000 })).rejects.toThrow("ERR_INVALID_AUTH_CREDENTIALS");
 		await page.close();
 	});
 

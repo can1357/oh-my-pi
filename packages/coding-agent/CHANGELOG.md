@@ -10,7 +10,7 @@
 
 ### Fixed
 
-- Pages that ask for an HTTP login load again after `tab.emulate({ credentials })`, instead of hanging until the timeout ([#24909](https://github.com/can1357/oh-my-pi/pull/24909) by [@nick-maderight](https://github.com/nick-maderight)).
+- Pages that ask for an HTTP login load again after `tab.emulate({ credentials })`, instead of hanging until the timeout. Until the credentials are cleared, a local HTML file that names no encoding is read in the browser's default one ([#24909](https://github.com/can1357/oh-my-pi/pull/24909) by [@nick-maderight](https://github.com/nick-maderight)).
 
 ## [19.8.16] - 2026-12-29
 

@@ -171,6 +171,7 @@ export class BrowserNetworkManager {
 	readonly #page: Page;
 	readonly #allowedDomains: string[];
 	readonly #localHtml: LocalHtmlCharset;
+	readonly #sharedAttachment: boolean;
 	readonly #routes: StoredRoute[] = [];
 	readonly #records: StoredRequest[] = [];
 	readonly #recordsById = new Map<string, StoredRequest>();
@@ -259,10 +260,16 @@ export class BrowserNetworkManager {
 		record.durationMs = Math.max(0, Date.now() - record.ts);
 	};
 
-	constructor(page: Page, allowedDomains: readonly string[] = []) {
+	constructor(
+		page: Page,
+		allowedDomains: readonly string[] = [],
+		/** Every session of the tab shares one debugger attachment, as on the omp relay. Its last `Fetch.enable` wins. */
+		sharedAttachment = false,
+	) {
 		this.#page = page;
 		this.#allowedDomains = normalizeAllowedDomains(allowedDomains);
 		this.#localHtml = new LocalHtmlCharset(page);
+		this.#sharedAttachment = sharedAttachment;
 	}
 
 	/** Install request/response observers and any required interception. */
@@ -287,10 +294,13 @@ export class BrowserNetworkManager {
 		this.#page.off("requestfailed", this.#onRequestFailed);
 		this.#pendingNavigations.clear();
 		this.#pendingRequests.clear();
-		if (this.#interceptionEnabled && !this.#page.isClosed()) {
-			await this.#page.setRequestInterception(false).catch(() => undefined);
+		if (!this.#page.isClosed()) {
+			if (this.#interceptionEnabled) await this.#page.setRequestInterception(false).catch(() => undefined);
+			// Puppeteer pauses requests while it holds a login. A relay tab left open would wait on them forever.
+			if (this.#hasCredentials) await this.#page.authenticate(null).catch(() => undefined);
 		}
 		this.#interceptionEnabled = false;
+		this.#hasCredentials = false;
 		await this.#localHtml.stop();
 	}
 
@@ -315,7 +325,8 @@ export class BrowserNetworkManager {
 		// Chromium drops the answer while a second session intercepts. Local HTML goes unpaused until the login is cleared.
 		if (credentials) await this.#localHtml.detach();
 		await this.#page.authenticate(credentials);
-		if (!credentials && !this.#interceptionEnabled) await this.#localHtml.start();
+		// On a shared attachment this pausing would replace the one routes need. It returns once they are gone.
+		if (!credentials && !(this.#sharedAttachment && this.#interceptionEnabled)) await this.#localHtml.start();
 	}
 
 	/** Register a persistent tab-level route. */
