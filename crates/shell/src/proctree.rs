@@ -882,13 +882,13 @@ impl Process {
 		ct: CancelToken,
 	) -> Result<bool> {
 		self
-			.terminate_tree_impl(group, graceful_ms, timeout_ms, ct)
+			.terminate_tree_with_forwarding(group, false, graceful_ms, timeout_ms, ct)
 			.await
 	}
 
 	/// Wait until this process exits, optionally bounded by `timeout`.
 	pub async fn wait_for_exit(&self, timeout: Option<Duration>, ct: CancelToken) -> Result<bool> {
-		wait_for_exit(self, &[], timeout, ct).await
+		wait_for_exit(self, &[], None, timeout, ct).await
 	}
 }
 
@@ -966,9 +966,13 @@ impl Process {
 			.collect()
 	}
 
-	async fn terminate_tree_impl(
+	/// Like [`Self::terminate_tree`], allowing a group leader that relays
+	/// TERM to signal its own children. A second TERM can interrupt their
+	/// EXIT handlers. Both modes retain the same hard-kill targets.
+	pub async fn terminate_tree_with_forwarding(
 		&self,
 		group: bool,
+		root_forwards_term: bool,
 		graceful_ms: i32,
 		timeout_ms: u32,
 		ct: CancelToken,
@@ -985,13 +989,32 @@ impl Process {
 		// in its own session (`setsid`, a detached spawn) would get no SIGTERM.
 		let mut descendants = self.signalable_descendants(&protected);
 
-		// Polite wave: SIGTERM the group, every captured descendant, then the
-		// root.
-		if let Some(pgid) = process_group {
-			let _ = kill_process_group(pgid, TERM_SIGNAL);
+		// A process shell notifies each script before the programs it waits
+		// for. Signal only group members it can no longer reach. Include
+		// new children in the exclusion even if born after the first walk.
+		let relay_group = process_group
+			.filter(|&pgid| root_forwards_term && pgid == self.pid() && !is_protected_pgid(pgid));
+		#[cfg(unix)]
+		if let Some(pgid) = relay_group
+			&& let Ok(members) = crate::sys::proc::group_members(pgid)
+		{
+			let mut known: HashSet<_> = descendants.iter().map(Self::pid).collect();
+			known.insert(pgid);
+			let parents = members.iter().map(|p| (p.pid, p.ppid)).collect();
+			crate::sys::proc::signal_each(
+				members
+					.iter()
+					.filter(|p| !pid_in_protected_subtree(p.pid, &known, &parents)),
+				TERM_SIGNAL,
+			);
 		}
-		for child in &descendants {
-			let _ = child.inner.kill(TERM_SIGNAL);
+		if relay_group.is_none() {
+			if let Some(pgid) = process_group {
+				let _ = kill_process_group(pgid, TERM_SIGNAL);
+			}
+			for child in &descendants {
+				let _ = child.inner.kill(TERM_SIGNAL);
+			}
 		}
 		if !protected.contains(&self.pid()) {
 			let _ = self.inner.kill(TERM_SIGNAL);
@@ -1004,6 +1027,7 @@ impl Process {
 			let exited = wait_for_exit(
 				self,
 				&descendants,
+				relay_group,
 				Some(Duration::from_millis(graceful_ms as u64)),
 				ct.clone(),
 			)
@@ -1035,8 +1059,14 @@ impl Process {
 			let _ = self.inner.kill(KILL_SIGNAL);
 		}
 
-		wait_for_exit(self, &descendants, Some(Duration::from_millis(u64::from(timeout_ms))), ct)
-			.await
+		wait_for_exit(
+			self,
+			&descendants,
+			relay_group,
+			Some(Duration::from_millis(u64::from(timeout_ms))),
+			ct,
+		)
+		.await
 	}
 }
 
@@ -1087,15 +1117,36 @@ fn pid_in_protected_subtree(
 async fn wait_for_exit(
 	root: &Process,
 	descendants: &[Process],
+	relay_group: Option<i32>,
 	timeout: Option<Duration>,
 	ct: CancelToken,
 ) -> Result<bool> {
 	ct.heartbeat()?;
-	if root.status() != ProcessStatus::Running
-		&& descendants
-			.iter()
-			.all(|process| process.status() != ProcessStatus::Running)
-	{
+	let exited = || {
+		if root.status() == ProcessStatus::Running
+			|| descendants
+				.iter()
+				.any(|p| p.status() == ProcessStatus::Running)
+		{
+			return false;
+		}
+		// A cleanup handler can spawn a helper after the initial snapshot.
+		// Keep the hard wave armed if the handler dies leaving it behind.
+		#[cfg(unix)]
+		if let Some(pgid) = relay_group
+			&& kill_process_group(pgid, 0)
+			&& let Ok(members) = crate::sys::proc::group_members(pgid)
+		{
+			// A live leader after the pinned root exited means a new group.
+			let mut live = members
+				.iter()
+				.filter(|p| p.state != crate::sys::proc::ProcState::Zombie)
+				.peekable();
+			return live.peek().is_none() || live.any(|p| p.pid == pgid);
+		}
+		true
+	};
+	if exited() {
 		return Ok(true);
 	}
 
@@ -1103,33 +1154,28 @@ async fn wait_for_exit(
 	// every waiter 20 times a second, and IPC workers wait on their parent for
 	// their whole life. Trees still poll: their membership changes.
 	if descendants.is_empty()
+		&& relay_group.is_none()
 		&& let Some(result) = wait_for_root_exit(root, timeout, &ct).await
 	{
 		return result;
 	}
 
 	let poll_interval = Duration::from_millis(50);
-	let mut elapsed = Duration::ZERO;
-	while timeout.is_none_or(|limit| elapsed < limit) {
-		let sleep_for =
-			timeout.map_or(poll_interval, |limit| limit.saturating_sub(elapsed).min(poll_interval));
+	// Account for the process-table walks as well as the sleeps.
+	let started = tokio::time::Instant::now();
+	loop {
+		let sleep_for = timeout
+			.map_or(poll_interval, |limit| limit.saturating_sub(started.elapsed()).min(poll_interval));
 		if sleep_for.is_zero() {
-			break;
+			return Ok(false);
 		}
 		ct.heartbeat()?;
 		tokio::time::sleep(sleep_for).await;
-		elapsed += sleep_for;
 
-		if root.status() != ProcessStatus::Running
-			&& descendants
-				.iter()
-				.all(|process| process.status() != ProcessStatus::Running)
-		{
+		if exited() {
 			return Ok(true);
 		}
 	}
-
-	Ok(false)
 }
 
 /// Waits for `root` to exit through the platform's exit notification:
@@ -1609,6 +1655,43 @@ mod tests {
 			.expect("wait result");
 		assert!(exited, "exit resolves the wait");
 		let _ = child.wait();
+	}
+
+	/// A service's cleanup can start a helper after the descendant snapshot.
+	/// The group still needs the hard signal if the service exits first.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn service_stop_reaps_a_helper_started_by_the_term_handler() {
+		use std::{
+			io::{BufRead, BufReader},
+			os::unix::process::CommandExt,
+			process::{Command, Stdio},
+		};
+
+		let mut child = Command::new("/bin/sh")
+			.args([
+				"-c",
+				"trap 'sleep 30 >/dev/null & echo $!; exit 0' TERM; echo ready; read -r input",
+			])
+			.process_group(0)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+		assert_eq!(lines.next().unwrap().unwrap(), "ready");
+		let leader = Process::from_pid(i32::try_from(child.id()).unwrap()).unwrap();
+		let stopped = leader
+			.terminate_tree_with_forwarding(true, true, 300, 2_000, CancelToken::default())
+			.await
+			.unwrap();
+		let helper = lines.next().unwrap().unwrap().parse().unwrap();
+		let survivor = Process::from_pid(helper).filter(|p| p.group_id() == Some(leader.pid()));
+		if let Some(p) = &survivor {
+			let _ = p.signal(KILL_SIGNAL);
+		}
+		let _ = child.wait();
+		assert!(stopped && survivor.is_none(), "helper {helper} outlived the stop");
 	}
 
 	/// Starts `sh`, which runs a `sleep 30` and waits for it, then `exec`s a

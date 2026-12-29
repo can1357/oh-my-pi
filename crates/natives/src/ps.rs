@@ -21,15 +21,18 @@ use crate::{js::into_string, task};
 #[napi(object)]
 pub struct ProcessTerminateOptions<'env> {
 	/// Also signal the process group when supported by the platform.
-	pub group:       Option<bool>,
+	pub group:              Option<bool>,
+	/// With `group` on Unix, let the group leader forward TERM to its
+	/// descendants. A hard kill still reaches the entire group.
+	pub root_forwards_term: Option<bool>,
 	/// Milliseconds to wait after polite termination before hard-killing.
 	/// Omit to use the default grace period. Pass a negative value to skip the
 	/// graceful phase and hard-kill immediately.
-	pub graceful_ms: Option<i32>,
+	pub graceful_ms:        Option<i32>,
 	/// Milliseconds to wait after hard-kill for the process tree to exit.
-	pub timeout_ms:  Option<u32>,
+	pub timeout_ms:         Option<u32>,
 	/// Abort signal for cancelling termination while waiting.
-	pub signal:      Option<Unknown<'env>>,
+	pub signal:             Option<Unknown<'env>>,
 }
 
 /// Options for waiting on a process exit.
@@ -150,13 +153,20 @@ impl Process {
 	) -> Result<PromiseRaw<'env, bool>> {
 		let options = options.unwrap_or_default();
 		let group = options.group.unwrap_or(false);
+		let root_forwards_term = options.root_forwards_term.unwrap_or(false);
 		let graceful_ms = options.graceful_ms.unwrap_or(1000);
 		let timeout_ms = options.timeout_ms.unwrap_or(5000);
 		let ct = task::CancelToken::new(None, options.signal);
 		let process = self.inner.clone();
 		task::future(env, "process.terminate", async move {
 			process
-				.terminate_tree(group, graceful_ms, timeout_ms, ct.into_core())
+				.terminate_tree_with_forwarding(
+					group,
+					root_forwards_term,
+					graceful_ms,
+					timeout_ms,
+					ct.into_core(),
+				)
 				.await
 				.map_err(|err| napi::Error::from_reason(err.to_string()))
 		})

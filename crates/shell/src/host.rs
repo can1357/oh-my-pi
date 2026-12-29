@@ -54,6 +54,10 @@ mod urls;
 /// unwinds the command that waits for it): pi's `TERM_GRACE`.
 pub const TERM_GRACE: Duration = Duration::from_secs(1);
 
+/// A service stop allows five seconds. Leave the process shell a second
+/// to reap its children and exit after escalating a stuck cleanup handler.
+pub(crate) const PROCESS_TERM_GRACE: Duration = Duration::from_secs(4);
+
 /// Told about every external a [`PiHost`] spawns, from the engine thread.
 ///
 /// The [`Session`](crate::session::Session) lists a run's live children
@@ -693,7 +697,11 @@ impl PiHost {
 			fs,
 			launcher: Launcher {
 				spawner:  NativeSpawner::new(SpawnConfig {
-					grace: TERM_GRACE,
+					grace: if cfg!(unix) && sessions == Sessions::Inherit {
+						PROCESS_TERM_GRACE
+					} else {
+						TERM_GRACE
+					},
 					sessions,
 					// The session driver is an async task: exits wake its waker
 					// from waiter threads.

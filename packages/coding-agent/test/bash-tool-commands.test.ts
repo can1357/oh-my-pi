@@ -24,6 +24,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
+import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
 
@@ -177,6 +178,39 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			await daemon.dispose();
 		}
 	});
+
+	it("stopping a named service sends its program one TERM and waits for cleanup", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		const settings = Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false });
+		const tool = new BashTool(bashSession([], { settings }));
+		// A second TERM during an EXIT trap can abort it. Count deliveries in
+		// the program itself so the test doesn't depend on that race.
+		await Bun.write(
+			path.join(cwd, "service.mjs"),
+			`let signals = 0;
+process.on("SIGTERM", async () => {
+	if (++signals !== 1) return;
+	await Bun.sleep(2000);
+	await Bun.write("cleaned", String(signals));
+	process.exit(0);
+});
+process.stdout.write("ready\\n");
+await Bun.sleep(30000);`,
+		);
+		const launched = await tool.execute("test-launch", {
+			name: "cleanup",
+			command: quotePosixArgv([process.execPath, "service.mjs"]),
+			pty: false,
+			ready: { log: "^ready$", timeout: 5 },
+		});
+		const pid = launched.details?.service?.pid;
+		if (!pid) throw new Error("Service did not start");
+		daemon.track(pid);
+
+		const stopped = await run(tool, "o2ctl services stop cleanup");
+		expect(stopped.result.isError).not.toBe(true);
+		expect(await Bun.file(path.join(cwd, "cleaned")).text()).toBe("1");
+	}, 30_000);
 
 	it("records mounted commands and their parsed arguments in invocation order", async () => {
 		const executed: unknown[] = [];

@@ -141,7 +141,7 @@ The interactive `services` namespace reaches the same project-scoped registry as
 - `o2ctl services list` (or `ls`) lists the project's services; `status <name>` shows one service's current state.
 - `o2ctl services logs <name> [--lines N]` writes a text tail to stdout, as the service's terminal shows it: a line the service redrew in place (a progress bar, a spinner) appears once, in its last state, without escape sequences. It defaults to 100 lines, accepts 1–1000, and works in a pipeline. Use `read proc://<name>` for state and logs together.
 - `o2ctl services restart <name>` restarts a service from its saved launch command. An adopted service has no saved command and cannot be restarted.
-- `o2ctl services stop <name>` stops the service and its process tree. For an adopted service, the daemon signals the tree rather than assuming the process leads a group.
+- `o2ctl services stop <name>` stops the service and its process tree. On Unix, a service started with `name` has up to four seconds to finish its `TERM` and `EXIT` traps. The daemon force-stops any remaining processes after five seconds. Run longer cleanup separately. For an adopted service, the daemon signals the tree rather than assuming the process leads a group.
 - `o2ctl services detach <name>` removes an adopted service from the registry without signalling its process. It does not change the original shell's lifetime rules and is not the `detached` hold mode.
 
 #### `o2ctl mcp`

@@ -36,6 +36,7 @@ use crate::{
 	cancel::{AbortReason, AbortToken, CancelToken},
 	commands::{RunLease, SessionCommands},
 	git::is_git_repo_location_var,
+	host::PROCESS_TERM_GRACE,
 	minimizer,
 	mounts::Mounts,
 	output_decode::CaptureDecoder,
@@ -841,7 +842,14 @@ async fn run_shell_session(
 		res = &mut run_task => res,
 		reason = ct.wait() => {
 			tokio_cancel.cancel();
-			let graceful = time::timeout(CANCEL_RUN_GRACE, &mut run_task).await;
+			// A process shell needs its full TERM grace before this fallback
+			// can discard the task. It has no output readers to drain.
+			let grace = if cfg!(unix) && process {
+				PROCESS_TERM_GRACE + Duration::from_secs(1)
+			} else {
+				CANCEL_RUN_GRACE
+			};
+			let graceful = time::timeout(grace, &mut run_task).await;
 			// A run that wound down by itself leaves the session usable, with
 			// the background jobs earlier commands left running (a cancel
 			// spares them). One that had to be dropped, or that failed, leaves

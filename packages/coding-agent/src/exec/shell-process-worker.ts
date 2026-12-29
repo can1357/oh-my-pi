@@ -29,7 +29,7 @@ const INTERRUPT_SETTLE_MS = 250;
 /**
  * How long a signal that ended the command waits for the programs it ended to
  * be reaped before this process exits anyway. The engine sends them `TERM` at
- * once and `KILL` after its grace (2 s), then reaps them in the background.
+ * once and `KILL` after its grace, then reaps them in the background.
  */
 const REAP_WAIT_MS = 5_000;
 const REAP_POLL_MS = 10;

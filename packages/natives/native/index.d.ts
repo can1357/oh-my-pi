@@ -4901,6 +4901,11 @@ export interface ProcessTerminateOptions {
   /** Also signal the process group when supported by the platform. */
   group?: boolean
   /**
+   * With `group` on Unix, let the group leader forward TERM to its
+   * descendants. A hard kill still reaches the entire group.
+   */
+  rootForwardsTerm?: boolean
+  /**
    * Milliseconds to wait after polite termination before hard-killing.
    * Omit to use the default grace period. Pass a negative value to skip the
    * graceful phase and hard-kill immediately.

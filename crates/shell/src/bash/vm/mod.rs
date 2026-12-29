@@ -2892,6 +2892,36 @@ impl Shell {
 		self.k.units.values().any(|u| u.token == token)
 	}
 
+	/// A step may report a queued result before applying a cancel request.
+	pub(crate) fn cancel_pending(&self) -> bool {
+		self.k.ctl.word() & CANCEL != 0
+	}
+
+	fn attached_to_run(&self, run: RunId) -> impl Iterator<Item = &Vproc> {
+		self
+			.procs
+			.iter()
+			.map(Box::as_ref)
+			.filter(move |p| p.lineage.run() == run && !p.lineage.detached)
+	}
+
+	/// The externals the control handle will signal for this run.
+	pub(crate) fn cancellable_externals(&self, run: RunId) -> impl Iterator<Item = u32> {
+		self
+			.attached_to_run(run)
+			.flat_map(|p| &p.frames)
+			.filter_map(|frame| match &frame.scratch.as_ref()?.live {
+				Live::Ext(ext) => Some(ext.pid()),
+				_ => None,
+			})
+	}
+
+	/// A cancelled root can report `Done` while a nested shell is still
+	/// running its TERM or EXIT trap. Detached trees outlive cancellation.
+	pub(crate) fn has_live_traps(&self, run: RunId) -> bool {
+		self.attached_to_run(run).any(|p| p.trap_frames != 0)
+	}
+
 	/// Signal one tracked command, even when it has been disowned.
 	pub fn cancel_unit(
 		&mut self,

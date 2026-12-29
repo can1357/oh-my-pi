@@ -12,7 +12,7 @@ import * as path from "node:path";
 import { killProcessFamily, Process, type PtyRunResult, PtySession, processOutputFiles } from "@oh-my-pi/pi-natives";
 import { truncateHead, truncateHeadBytes, truncateTail, truncateTailBytes } from "../tools/streaming-output";
 import type { DaemonReadySpec } from "./daemon-types";
-import { errorMessage, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils";
+import { errorMessage, isEnoent, logger, SHELL_PROCESS_SELECTOR, withTimeout } from "@oh-my-pi/pi-utils";
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { compileNotifyPattern, type NotifyBatch, OutputNotifier } from "../async/notify";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
@@ -2366,9 +2366,14 @@ export class UnitTable {
 		const pid = entry.snapshot.pids[0];
 		const processRef = pid === undefined ? null : Process.fromPid(pid);
 		if (processRef && entry.snapshot.adopted) await terminateAdopted(processRef, timeoutMs);
-		else if (processRef)
-			await processRef.terminate({ group: true, gracefulMs: timeoutMs, timeoutMs: timeoutMs + 1_000 });
-		else runtime.pty?.kill();
+		else if (processRef) {
+			await processRef.terminate({
+				group: true,
+				rootForwardsTerm: entry.proc?.args.includes(SHELL_PROCESS_SELECTOR),
+				gracefulMs: timeoutMs,
+				timeoutMs: timeoutMs + 1_000,
+			});
+		} else runtime.pty?.kill();
 		const settled = await this.#waitFor(entry, () => isTerminal(entry.snapshot.state), timeoutMs + 1_000);
 		if (!settled && runtime.pty) runtime.pty.kill();
 		if (!settled && !isTerminal(entry.snapshot.state)) {

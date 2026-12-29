@@ -39,9 +39,10 @@
 //! **Cancellation.** A cancelled run is stopped through the engine's
 //! [`ControlHandle::cancel`](crate::bash::ControlHandle::cancel): first `TERM`
 //! (signal traps run, externals get `TERM`, status 143), then, if the run
-//! has not ended after [`TERM_GRACE`], `KILL` (no traps, status 137).
-//! Unwinding drops the externals the run waits for; the spawner sends their
-//! process groups `TERM` and `KILL` after [`TERM_GRACE`] in the background.
+//! has not ended within its grace period, `KILL` (no traps, status 137).
+//! Unwinding drops the externals the run waits for. The spawner uses the
+//! same grace period for them: [`TERM_GRACE`] for ordinary sessions, longer
+//! for a Unix process shell so services can finish their cleanup.
 //! The cancel request reaches the engine only from the driver, while the run
 //! it targets is still in flight, so a late cancel never leaks into the next
 //! command. What `nohup` started ([`crate::tools`]) is detached: neither a
@@ -85,6 +86,7 @@ use crate::{
 	},
 	commands::SessionCommands,
 	host::{PiHost, SpawnObserver, TERM_GRACE},
+	proctree::{Process, TERM_SIGNAL},
 	sys::{OutputDecoding, Sessions},
 	taps::PipeTaps,
 	tools::{ToolCalls, ToolConfig},
@@ -602,6 +604,8 @@ pub struct Session {
 	jobs:     Option<Arc<flume::Sender<Request>>>,
 	units:    UnitControl,
 	driver:   tokio::task::AbortHandle,
+	/// The same TERM-to-KILL interval as the session's external processes.
+	grace:    Duration,
 	/// Rings the driver's bell.
 	waker:    Waker,
 	children: Children,
@@ -716,6 +720,7 @@ impl Session {
 		shell.set_event_mask(EventMask::NONE);
 		let source_jobs = image.map_or_else(Vec::new, |image| image.jobs.clone());
 		let image = LatestImage::new(&store, source_jobs.clone(), waker.clone());
+		let grace = host.spawner().config().grace;
 		let driver = Driver {
 			shell,
 			store,
@@ -732,7 +737,7 @@ impl Session {
 		let driver = runtime.spawn(driver.serve()).abort_handle();
 		let jobs = Arc::new(jobs);
 		let units = UnitControl { units, jobs: Arc::downgrade(&jobs), waker: waker.clone(), runtime };
-		Ok(Self { jobs: Some(jobs), units, driver, waker, children, image })
+		Ok(Self { jobs: Some(jobs), units, driver, grace, waker, children, image })
 	}
 
 	/// The session's state as of its last command boundary; see
@@ -789,10 +794,10 @@ impl Session {
 
 	/// Run one command to completion and report how it ended.
 	///
-	/// When `cancel` fires the run is stopped (`TERM`, then `KILL` after
-	/// [`TERM_GRACE`]) and the outcome says `cancelled`. Dropping the future
-	/// stops the run with `KILL`. A non-zero status (`exit 3`, `set -e`,
-	/// `nosuchcmd`) is an outcome, not an error: the session stays usable.
+	/// Cancellation sends `TERM`, then `KILL` after the session's grace
+	/// period. The outcome says `cancelled`. Dropping the future stops the
+	/// run with `KILL`. A non-zero status (`exit 3`, `set -e`, `nosuchcmd`)
+	/// leaves the session usable.
 	///
 	/// # Errors
 	///
@@ -840,7 +845,7 @@ impl Session {
 			Some(r)
 		} else {
 			guard.raise(CancelLevel::TERM);
-			if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
+			if let Ok(r) = tokio::time::timeout(self.grace, &mut reply).await {
 				Some(r)
 			} else {
 				guard.raise(CancelLevel::KILL);
@@ -1182,6 +1187,9 @@ impl Driver {
 		self.shell.reset_root_stdio(&mut self.host);
 		self.children.set_active(true);
 		let mut applied = 0;
+		let process_shell = cfg!(unix) && self.host.spawner().config().sessions == Sessions::Inherit;
+		let mut descendants = Vec::new();
+		let mut root_status = None;
 		let status = loop {
 			while let Ok(request) = self.jobs.try_recv() {
 				match request {
@@ -1198,6 +1206,15 @@ impl Driver {
 				} else {
 					Signal::Term
 				};
+				if process_shell && sig == Signal::Term {
+					// Snapshot before any trap can spawn its cleanup helpers.
+					descendants = self
+						.shell
+						.cancellable_externals(run)
+						.filter_map(|pid| Process::from_pid(i32::try_from(pid).ok()?))
+						.flat_map(|process| process.live_descendants())
+						.collect();
+				}
 				for token in self.host.units.live_in(origin) {
 					if sig == Signal::Kill {
 						self.shell.signal_unit(token, sig);
@@ -1208,16 +1225,36 @@ impl Driver {
 				self.shell.control().cancel(sig);
 			}
 			self.poll_tools();
-			match self.step(Budget::default()) {
-				Step::Done { run: done, status } if done == run => break status,
+			let step = self.step(Budget::default());
+			let blocked = matches!(step, Step::Blocked | Step::Paused);
+			match step {
+				Step::Done { run: done, status } if done == run => root_status = Some(status),
 				Step::Done { run, status } => self.on_done(run, status),
 				Step::Call { id, call } => self.on_call(id, call),
 				Step::Yield => tokio::task::yield_now().await,
-				Step::Blocked | Step::Paused => self.wait().await,
-				Step::SuspendReady => {},
-				// Unreachable while the run is queued (its `Done` is reported
-				// before `Idle`); end the run rather than spin.
-				Step::Idle => break 1,
+				Step::Blocked | Step::Paused | Step::SuspendReady => {},
+				Step::Idle => break root_status.unwrap_or(1),
+			}
+			// Notify a script before its foreground program. With `set -e`,
+			// losing that program first can start EXIT before TERM arrives,
+			// so TERM interrupts the cleanup. The snapshot is leaves first.
+			if process_shell && applied == CancelLevel::TERM {
+				if self.shell.cancel_pending() {
+					continue;
+				}
+				while let Some(child) = descendants.pop() {
+					let _ = child.signal(TERM_SIGNAL);
+				}
+			}
+			// A process shell exits as soon as we reply. Keep driving this
+			// run's traps through their waits, still accepting a hard cancel.
+			if let Some(status) = root_status
+				&& (applied != CancelLevel::TERM || !process_shell || !self.shell.has_live_traps(run))
+			{
+				break status;
+			}
+			if blocked {
+				self.wait().await;
 			}
 		};
 		if applied > 0 {
