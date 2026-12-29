@@ -1317,9 +1317,7 @@ describe("TTSR gate rules", () => {
 			it.each(["lookup", "grammar"])("[gate-224] judges a found rule beside a %s that never ends", async stuck => {
 				vi.spyOn(grammars, "ensureGrammar").mockImplementation(() => Promise.withResolvers<never>().promise);
 				const slow =
-					stuck === "lookup"
-						? named("slow")
-						: named("slow", { globs: undefined, astCondition: ["dropAll()"] });
+					stuck === "lookup" ? named("slow") : named("slow", { globs: undefined, astCondition: ["dropAll()"] });
 
 				const yes = controlled([slow, named("fast", { onJudgeError })]);
 				await yes.settle();
@@ -1399,7 +1397,8 @@ describe("TTSR gate rules", () => {
 					["b", "now", "a"],
 				]) {
 					const run = await start();
-					for (const name of order) await run.answer(name, (refusing as readonly string[]).includes(name) ? 0.9 : 0);
+					for (const name of order)
+						await run.answer(name, (refusing as readonly string[]).includes(name) ? 0.9 : 0);
 					expect([order, run.outcome()]).toEqual([order, refusedBy(reported)]);
 					expect(run.events.filter(event => event.type === "ttsr_triggered")).toHaveLength(1);
 					vi.restoreAllMocks();
