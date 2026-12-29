@@ -108,7 +108,7 @@ import {
 	type NonMessageTokenSource,
 } from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
-import { isCompleteReadResult } from "../tools/read-supersede";
+import { canSupersedeReadResult, isCompleteReadResult } from "../tools/read-supersede";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
@@ -1152,6 +1152,7 @@ export class SessionMaintenance {
 			this.#tokenizer,
 			this.#withPlanProtection({
 				supersedeKey: supersedeReads ? readToolSupersedeKey : undefined,
+				supersedeEligible: canSupersedeReadResult,
 				supersedeComplete: isCompleteReadResult,
 				pruneUseless: dropUseless,
 				protectedTools: [...DEFAULT_PRUNE_CONFIG.protectedTools],

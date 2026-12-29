@@ -473,6 +473,7 @@ export async function buildInMemoryTextResult(
 	}
 
 	if (requestedStart >= totalLines) {
+		details.canSupersede = false;
 		const suggestion =
 			totalLines === 0
 				? `The ${options.entityLabel} is empty.`
@@ -751,6 +752,7 @@ export async function buildInMemoryMultiRangeResult(
 	if (notices.length > 0) {
 		const notice = notices.join("\n");
 		const allRangesSkipped = outOfBounds.length === ranges.length;
+		if (allRangesSkipped) details.canSupersede = false;
 		outputText = appendReadBoundsNotice(
 			outputText,
 			notice,

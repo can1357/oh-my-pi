@@ -17,6 +17,8 @@ export const kReadRows = Symbol("read.rows");
 /** Display metadata for file and URL reads. */
 export interface ReadToolDetails extends Pick<ToolFileTargets, "readTarget"> {
 	kind?: "file" | "url";
+	/** False when the requested ranges returned only a bounds notice and no source lines. */
+	canSupersede?: boolean;
 	proc?: ProcReadDetails;
 	cfg?: CfgReadDetails;
 	/** Filesystem hyperlink target resolved by the executing tool. */

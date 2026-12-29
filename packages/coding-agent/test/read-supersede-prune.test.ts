@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { unlink } from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentMessage, type AgentToolResult, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import {
@@ -13,10 +14,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { localHandoff } from "@oh-my-pi/pi-coding-agent/session/compaction/local-handoff";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { isCompleteReadResult } from "@oh-my-pi/pi-coding-agent/tools/read-supersede";
+import { canSupersedeReadResult, isCompleteReadResult } from "@oh-my-pi/pi-coding-agent/tools/read-supersede";
 import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { fileToolSession, textOutput } from "./helpers/Ucodingagen26";
 
 // Real `ReadTool` results through the supersede pass, exercising each completeness signal end to end.
 
@@ -28,6 +30,12 @@ const codeFile = Array.from({ length: 40 }, (_, i) => {
 
 const tmp = TempDir.createSync("read-supersede-prune-");
 const cwd = tmp.path();
+const pruneConfig = {
+	supersedeKey: readToolSupersedeKey,
+	supersedeEligible: canSupersedeReadResult,
+	supersedeComplete: isCompleteReadResult,
+	protectedTools: [],
+};
 let reader: ReadTool;
 
 beforeAll(async () => {
@@ -112,7 +120,47 @@ function readEntries(id: string, readPath: string, result: AgentToolResult<ReadT
 }
 
 describe("real read results through the supersede pass", () => {
+	for (const source of ["disk", "ACP"]) {
+		test.each([
+			["a beyond-EOF notice preserves the earlier range", "80-81", 0],
+			["all ranges beyond EOF preserve the earlier ranges", "70-71,80-81", 0],
+			["a reread with source lines still supersedes despite a skipped range", "1,80-81", 1],
+		])(`${source}: %s`, async (_label, ranges, pruned) => {
+			const file = path.join(cwd, "ledger.txt");
+			const selector = `ledger.txt:${ranges}`;
+			let text = Array.from({ length: 90 }, (_, i) => `row ${i + 1}`).join("\n");
+			const bridge = { capabilities: { readTextFile: true }, readTextFile: async () => text };
+			const tool = source === "ACP" ? new ReadTool(fileToolSession(cwd, { getClientBridge: () => bridge })) : reader;
+			await Bun.write(file, source === "ACP" ? "disk only" : text);
+			const original = await tool.execute("original", { path: selector });
+			expect(textOutput(original)).toContain("row 80");
+			text = "row 1\nrow 2";
+			if (source === "disk") await Bun.write(file, text);
+			const notice = await tool.execute("notice", { path: selector });
+			expect(textOutput(notice)).toContain("beyond end of file");
+
+			const entries = [...readEntries("original", selector, original), ...readEntries("notice", selector, notice)];
+			const result = pruneSupersededToolResults(entries, new Tokenizer(), pruneConfig);
+			expect(result.prunedCount).toBe(pruned);
+		});
+	}
+
+	test("a range beyond the shortened directory listing keeps the earlier entries", async () => {
+		const file = path.join(cwd, "listing", "removed.txt");
+		await Bun.write(file, "contents");
+		const selector = "listing:2";
+		const original = await reader.execute("original", { path: selector });
+		expect(textOutput(original)).toContain("removed.txt");
+		await unlink(file);
+		const notice = await reader.execute("notice", { path: selector });
+		expect(textOutput(notice)).toContain("beyond end of listing");
+		const entries = [...readEntries("original", selector, original), ...readEntries("notice", selector, notice)];
+		const result = pruneSupersededToolResults(entries, new Tokenizer(), pruneConfig);
+		expect(result.prunedCount).toBe(0);
+	});
+
 	test.each([
+		["an identical successful range replaces the earlier read", "notes.txt:2-5", "notes.txt:2-5", 1],
 		["a code summary keeps an earlier range", "code.ts:10-40", "code.ts", 0],
 		["a complete bare read replaces an earlier range", "notes.txt:2-5", "notes.txt", 1],
 		["a profile summary keeps an earlier range of the report", "demo.sample.txt:6-8", "demo.sample.txt", 0],
@@ -124,12 +172,7 @@ describe("real read results through the supersede pass", () => {
 		const newerResult = await reader.execute("newer", { path: newer });
 		if (newer === "code.ts") expect(newerResult.details?.summary).toBeDefined();
 		const entries = [...readEntries("older", older, olderResult), ...readEntries("newer", newer, newerResult)];
-		const result = pruneSupersededToolResults(entries, new Tokenizer(), {
-			supersedeKey: readToolSupersedeKey,
-			supersedeComplete: isCompleteReadResult,
-			protectedTools: [],
-			now: Date.now(),
-		});
+		const result = pruneSupersededToolResults(entries, new Tokenizer(), pruneConfig);
 		expect(result.prunedCount).toBe(pruned);
 	});
 
@@ -147,12 +190,7 @@ describe("real read results through the supersede pass", () => {
 			...readEntries("svg-text", "logo.svg", fullSvgResult),
 		];
 		const tokenizer = new Tokenizer();
-		const pruned = pruneSupersededToolResults(entries, tokenizer, {
-			supersedeKey: readToolSupersedeKey,
-			supersedeComplete: isCompleteReadResult,
-			protectedTools: [],
-			now: Date.now(),
-		});
+		const pruned = pruneSupersededToolResults(entries, tokenizer, pruneConfig);
 
 		expect(pruned.prunedCount).toBe(1);
 		const resultAt = (index: number) =>
@@ -180,12 +218,7 @@ describe("real read results through the supersede pass", () => {
 			...readEntries("plain", "notes", plainResult),
 		];
 		const tokenizer = new Tokenizer();
-		const pruned = pruneSupersededToolResults(entries, tokenizer, {
-			supersedeKey: readToolSupersedeKey,
-			supersedeComplete: isCompleteReadResult,
-			protectedTools: [],
-			now: Date.now(),
-		});
+		const pruned = pruneSupersededToolResults(entries, tokenizer, pruneConfig);
 
 		expect(pruned.prunedCount).toBe(0);
 		const literalMsg = entries[2]?.type === "message" ? (entries[2].message as ToolResultMessage) : undefined;
@@ -202,12 +235,7 @@ describe("real read results through the supersede pass", () => {
 		// Re-reading the literal file itself still supersedes its earlier copy.
 		const literalReread = await reader.execute("literal-2", { path: "notes:-60" });
 		entries.push(...readEntries("literal-2", "notes:-60", literalReread));
-		const repruned = pruneSupersededToolResults(entries, tokenizer, {
-			supersedeKey: readToolSupersedeKey,
-			supersedeComplete: isCompleteReadResult,
-			protectedTools: [],
-			now: Date.now(),
-		});
+		const repruned = pruneSupersededToolResults(entries, tokenizer, pruneConfig);
 		expect(repruned.prunedCount).toBe(1);
 		expect(literalMsg?.content).toEqual([{ type: "text", text: SUPERSEDED_NOTICE }]);
 	});
