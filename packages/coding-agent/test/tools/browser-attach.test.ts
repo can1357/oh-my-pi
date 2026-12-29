@@ -1543,4 +1543,19 @@ describe("probeCdpStatus", () => {
 	test("returns null when the endpoint is unreachable", async () => {
 		expect(await probe(new URL(`http://127.0.0.1:${await findFreeCdpPort()}`), { timeoutMs: 500 })).toBeNull();
 	});
+
+	// Bun servers on Windows can reset a `Connection: close` request before answering, which made a live relay look dead.
+	test("reads a live endpoint that resets connections asked to close", async () => {
+		using server = Bun.listen({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				data(socket, chunk) {
+					if (/^connection:\s*close\r$/im.test(chunk.toString("latin1"))) socket.terminate();
+					else socket.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+				},
+			},
+		});
+		expect(await probe(new URL(`http://127.0.0.1:${server.port}`))).toBe(200);
+	});
 });
