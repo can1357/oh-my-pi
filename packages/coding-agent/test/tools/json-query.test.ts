@@ -78,6 +78,10 @@ describe("JSON query in read tool", () => {
 		expect(await text(`${jsonFile}?q=${query}`)).toBe(expected);
 	});
 
+	it("shows a query none of the process environment", async () => {
+		expect(await text(`${jsonFile}?q=[env, $ENV] | map(del(.PATH) | length)&compact=true`)).toBe("[0,0]");
+	});
+
 	it("filters JSONL records", async () => {
 		expect(await text(`${jsonlFile}?q=select(.status == "ok") | .user&raw=true`)).toBe("alice\ncharlie");
 	});
