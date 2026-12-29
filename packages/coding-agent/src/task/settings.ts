@@ -4,14 +4,22 @@
  */
 import { type OAuthAccountPools, validateAgentAccountPools } from "../config/account-pools";
 import { validateAgentSpotlightOverrides } from "../config/agent-spotlight";
-import { type CacheRetentionSettingValue, validateAgentCacheRetentionOverrides } from "../config/cache-retention";
+import {
+	CACHE_RETENTION_SETTING_VALUES,
+	type CacheRetentionSettingValue,
+	validateAgentCacheRetentionOverrides,
+} from "../config/cache-retention";
 import {
 	type AgentCompactionThresholdOverride,
 	validateAgentCompactionThresholdOverrides,
 } from "../config/compaction-threshold";
 import { effect, register } from "../config/registry";
 import type { Settings } from "../config/settings";
-import { type ServiceTierInheritSettingValue, validateAgentServiceTierOverrides } from "../config/service-tier";
+import {
+	SERVICE_TIER_INHERIT_SETTING_VALUES,
+	type ServiceTierInheritSettingValue,
+	validateAgentServiceTierOverrides,
+} from "../config/service-tier";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { $which, isRecord, logger, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { getThinkingLevelMetadata, parseEffort, type ThinkingLevelCeiling } from "../thinking/levels";
@@ -696,6 +704,7 @@ export const cfgTaskAgentSoftRequestBudget = register({
 	id: "task.agentSoftRequestBudget",
 	type: "record",
 	default: EMPTY_AGENT_SOFT_REQUEST_BUDGET,
+	schema: { "[string]": "number.integer >= 0 | null" },
 	validate: validateAgentSoftRequestBudget,
 });
 
@@ -745,6 +754,7 @@ export const cfgTaskMaxEffortByModel = register({
 	id: "task.maxEffortByModel",
 	type: "record",
 	default: EMPTY_EFFORT_RECORD,
+	schema: { "[string]": "string | null" },
 });
 
 /** Only reasoning depths can cap a spawn; persistent is a separate, opt-in mode. */
@@ -783,6 +793,7 @@ export const cfgTaskAgentModelOverrides = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: DEFAULT_AGENT_MODEL_OVERRIDES,
+	schema: { "[string]": "string | string[] | null" },
 });
 
 export const cfgTaskAgentServiceTierOverrides = register({
@@ -790,6 +801,7 @@ export const cfgTaskAgentServiceTierOverrides = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: EMPTY_AGENT_SERVICE_TIER_OVERRIDES,
+	schema: { "[string]": ["===", ...SERVICE_TIER_INHERIT_SETTING_VALUES] },
 	validate: validateAgentServiceTierOverrides,
 });
 
@@ -798,6 +810,7 @@ export const cfgTaskAgentCompactionThresholdOverrides = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: EMPTY_AGENT_COMPACTION_THRESHOLD_OVERRIDES,
+	schema: { "[string]": "number.integer > 0 | string | null" },
 	validate: validateAgentCompactionThresholdOverrides,
 });
 
@@ -806,6 +819,7 @@ export const cfgTaskAgentCacheRetentionOverrides = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: EMPTY_AGENT_CACHE_RETENTION_OVERRIDES,
+	schema: { "[string]": ["===", ...CACHE_RETENTION_SETTING_VALUES, null] },
 	validate: validateAgentCacheRetentionOverrides,
 });
 
@@ -814,6 +828,7 @@ export const cfgTaskAgentSpotlightOverrides = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: EMPTY_AGENT_SPOTLIGHT_OVERRIDES,
+	schema: { "[string]": "boolean | null" },
 	validate: validateAgentSpotlightOverrides,
 });
 
@@ -835,6 +850,7 @@ export const cfgTaskAgentAccountPools = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: EMPTY_AGENT_ACCOUNT_POOLS,
+	schema: { "[string]": [{ "[string]": "(string >= 1)[]" }, "|", "null"] },
 	validate: validateAgentAccountPools,
 });
 
@@ -843,6 +859,7 @@ export const cfgTaskAgentPrewalk = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string>,
+	schema: { "[string]": "string | null" },
 });
 
 /**
@@ -854,6 +871,7 @@ export const cfgTaskAgentMcp = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string | boolean | string[]>,
+	schema: { "[string]": "string | boolean | string[]" },
 	validate: raw => {
 		if (raw === undefined || raw === null) return;
 		if (!isRecord(raw)) throw new Error("Invalid task.agentMcp: expected a map of agent name to MCP servers.");
@@ -874,6 +892,7 @@ export const cfgTaskAgentPrewalkAuto = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string>,
+	schema: { "[string]": "string | null" },
 });
 
 export const cfgTaskAgentAdvisor = register({
@@ -881,6 +900,7 @@ export const cfgTaskAgentAdvisor = register({
 	protocolDefault: ["rpc", "acp"],
 	type: "record",
 	default: {} as Record<string, string>,
+	schema: { "[string]": "string | null" },
 });
 
 export const cfgTaskPrewalk = register({

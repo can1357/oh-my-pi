@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { combine, register, type SettingValueOf } from "../config/registry";
+import { combine, type ObjectSchema, register, type SettingValueOf } from "../config/registry";
 
 /** One bash-interceptor rule: commands matching `pattern` are redirected to `tool`. */
 export interface BashInterceptorRule {
@@ -158,6 +158,15 @@ export const cfgBashPatterns = register({
 	id: "bash.patterns",
 	type: "array",
 	default: EMPTY_BASH_PATTERNS,
+	schema: [
+		{
+			"+": "reject",
+			match: ["string", "@", "Command to match; `*` is the only wildcard."],
+			approval: "'allow' | 'deny' | 'prompt'",
+			"env?": ["string[]", "@", "Leading env assignment names an `allow` rule strips before matching."],
+		} satisfies ObjectSchema<BashApprovalPatternRule>,
+		"[]",
+	],
 	pathScoped: { valuesKey: "patterns", itemType: "object" },
 	merge: "prepend",
 	ui: {
@@ -199,6 +208,17 @@ export const cfgBashInterceptorPatterns = register({
 	id: "bashInterceptor.patterns",
 	type: "array",
 	default: DEFAULT_BASH_INTERCEPTOR_RULES,
+	schema: [
+		{
+			"+": "reject",
+			pattern: ["string", "@", "JavaScript regex matched against the command."],
+			"flags?": "string",
+			tool: ["string", "@", "Tool the command is redirected to."],
+			message: "string",
+			"allowSubcommands?": "string[]",
+		} satisfies ObjectSchema<BashInterceptorRule>,
+		"[]",
+	],
 	pathScoped: { valuesKey: "patterns", itemType: "object" },
 	merge: "prepend",
 });

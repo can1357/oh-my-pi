@@ -53,12 +53,14 @@ export const cfgImagesUrlsOptions = register({
 	id: "images.urls.options",
 	type: "record",
 	default: EMPTY_IMAGES_URLS_OPTIONS,
+	schema: { "[string]": [{ "[string]": "string | number | boolean" }, "|", "null"] },
 });
 
 export const cfgImagesUrlsCredentials = register({
 	id: "images.urls.credentials",
 	type: "record",
 	default: EMPTY_IMAGES_URLS_CREDENTIALS,
+	schema: { "[string]": [{ "[string]": "string" }, "|", "null"] },
 	credential: true,
 });
 

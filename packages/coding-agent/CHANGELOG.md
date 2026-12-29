@@ -4,6 +4,7 @@
 
 ### Added
 
+- Editors with YAML schema support now complete, document and check `config.yml`. New files link the schema automatically; add the `# yaml-language-server` line from the settings docs to an existing one ([#24217](https://github.com/can1357/oh-my-pi/pull/24217) by [@FNDEVVE](https://github.com/FNDEVVE)).
 - Connect StepFun China and Step Plan accounts through `/login` or their respective API-key environment variables. The `stepfun` provider now supports Step 5, DeepSeek V4.1 Flash, and video input ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
 - Extensions can check the current session approval mode at any time with `ctx.getApprovalMode()` and veto final tool inputs with `tool_call_final` after rewrites and host approval ([#23878](https://github.com/can1357/oh-my-pi/pull/23878) by [@geibos](https://github.com/geibos), [#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
 - Extensions answering tool approvals can read the call's `input` and what raised the prompt from `tool_approval_requested`, and explain their answer with `ctx.resolveToolApproval(id, answer, { reason })`; a denied call shows the reason to the model.

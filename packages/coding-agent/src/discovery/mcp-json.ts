@@ -35,22 +35,9 @@ interface MCPConfigFile {
 			cwd?: string;
 			url?: string;
 			headers?: Record<string, string>;
-			auth?: {
-				type: "oauth" | "apikey";
-				credentialId?: string;
-				tokenUrl?: string;
-				clientId?: string;
-				clientSecret?: string;
-			};
+			auth?: MCPServer["auth"];
 			type?: "stdio" | "sse" | "http";
-			oauth?: {
-				clientId?: string;
-				clientSecret?: string;
-				redirectUri?: string;
-				callbackPort?: number;
-				callbackPath?: string;
-				prompt?: string;
-			};
+			oauth?: MCPServer["oauth"];
 		}
 	>;
 }

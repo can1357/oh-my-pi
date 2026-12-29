@@ -18,6 +18,14 @@ import type { MCPProgress } from "../tools/mcp-progress";
 // =============================================================================
 
 import type { SourceMeta } from "../capability/types";
+import type {
+	MCPAuthEntry,
+	MCPConfigFileEntry,
+	MCPHttpServerEntry,
+	MCPOAuthEntry,
+	MCPSseServerEntry,
+	MCPStdioServerEntry,
+} from "./config-schema";
 import type { MCPElicitRequest, MCPElicitResult } from "./protocol";
 
 export interface JsonRpcRequest {
@@ -52,76 +60,44 @@ export type JsonRpcMessage = JsonRpcRequest | JsonRpcNotification | JsonRpcRespo
 // MCP Server Configuration (.mcp.json format)
 // =============================================================================
 
+// The file format is declared in `./config-schema`. The interfaces below add only
+// what discovery providers set at runtime and `mcp.json` must not contain.
+
 /** Authentication configuration for MCP servers */
-export interface MCPAuthConfig {
-	/** Authentication type */
-	type: "oauth" | "apikey";
-	/** Credential ID for OAuth (references agent.db) */
-	credentialId?: string;
-	/** Token endpoint URL — persisted for proactive token refresh */
-	tokenUrl?: string;
-	/** Client ID — persisted for token refresh */
-	clientId?: string;
-	/** Client secret — persisted for token refresh */
-	clientSecret?: string;
-	/** MCP resource URI — persisted for OAuth resource indicators during refresh */
-	resource?: string;
-}
+export type MCPAuthConfig = MCPAuthEntry;
 
-/** Encoding used for outgoing JSON-RPC request ids. */
-export type MCPRequestIdFormat = "string" | "number";
+/** OAuth client settings for servers requiring explicit client credentials */
+export type MCPOAuthConfig = MCPOAuthEntry;
 
-/** Base server config with shared options */
-interface MCPServerConfigBase {
-	/** Whether this server is enabled (default: true) */
-	enabled?: boolean;
-	/** MCP request timeout in milliseconds (default: 30000, 0 to disable) */
-	timeout?: number;
-	/**
-	 * Encoding for outgoing JSON-RPC request ids (default: `"number"`).
-	 *
-	 * Set `"string"` for servers that need collision-resistant snowflake string
-	 * ids instead of per-transport integers. See `RequestIdAllocator` in
-	 * `./request-id`.
-	 *
-	 * OMP-specific, so only the OMP-owned discovery providers parse it (native,
-	 * standalone `mcp.json`, OMP plugins). Providers that translate another
-	 * tool's config do not, since the key is not part of those formats.
-	 */
-	requestIdFormat?: MCPRequestIdFormat;
-	/**
-	 * Include server-provided instructions in the system prompt (default: true).
-	 * OMP-specific: only native config, standalone `mcp.json`, and OMP plugins
-	 * parse this option; providers for other tools' formats ignore it.
-	 */
-	instructions?: boolean;
-	/**
-	 * `process.platform` values the server runs on (default: every platform). On any
-	 * other platform discovery skips it, unless enabled by name for the session.
-	 * OMP-specific, parsed by the same providers as `instructions`.
-	 */
-	platforms?: NodeJS.Platform[];
-	/** Authentication configuration (optional) */
-	auth?: MCPAuthConfig;
-	/** OAuth configuration for servers requiring explicit client credentials */
-	oauth?: {
-		clientId?: string;
-		clientSecret?: string;
-		scope?: string;
-		redirectUri?: string;
-		callbackPort?: number;
-		callbackPath?: string;
-		/** `prompt` param for the authorization request (default "consent"; "" to omit) */
-		prompt?: string;
-	};
-}
+/** Encoding used for outgoing JSON-RPC request ids. See `RequestIdAllocator` in `./request-id`. */
+export type MCPRequestIdFormat = NonNullable<MCPStdioServerEntry["requestIdFormat"]>;
+
+/** `process.platform` values an MCP server's `platforms` list may name. */
+export const MCP_PLATFORMS: Record<NodeJS.Platform, true> = {
+	aix: true,
+	android: true,
+	cygwin: true,
+	darwin: true,
+	freebsd: true,
+	haiku: true,
+	linux: true,
+	netbsd: true,
+	openbsd: true,
+	sunos: true,
+	win32: true,
+};
+
+export const MCP_SERVER_NAME_MAX_LENGTH = 100;
+
+/**
+ * Colons and single inner spaces are allowed for namespaced and discovered names.
+ * Ends in `(?![\s\S])` because `$` also matches before a trailing newline in some
+ * JSON Schema validators' regex engines.
+ */
+export const MCP_SERVER_NAME_PATTERN = /^[a-zA-Z0-9_.:-]+(?: [a-zA-Z0-9_.:-]+)*(?![\s\S])/;
 
 /** Stdio server configuration */
-export interface MCPStdioServerConfig extends MCPServerConfigBase {
-	type?: "stdio"; // Default if not specified
-	command: string;
-	args?: string[];
-	env?: Record<string, string>;
+export interface MCPStdioServerConfig extends MCPStdioServerEntry {
 	/**
 	 * `literal`: env values are opaque plugin package data (Agent Plugins
 	 * §§4.1/9.2) — no env-name lookup, no `!command` execution, no dropping of
@@ -131,14 +107,10 @@ export interface MCPStdioServerConfig extends MCPServerConfigBase {
 	envPolicy?: "literal";
 	/** Env keys whose values are final package data; auth resolution keeps them verbatim. */
 	envLiteralKeys?: string[];
-	cwd?: string;
 }
 
 /** HTTP server configuration (Streamable HTTP transport) */
-export interface MCPHttpServerConfig extends MCPServerConfigBase {
-	type: "http";
-	url: string;
-	headers?: Record<string, string>;
+export interface MCPHttpServerConfig extends MCPHttpServerEntry {
 	/**
 	 * `origin-locked`: configured headers are literal package data pinned to the
 	 * configured URL's origin (Agent Plugins §7.2.1) — never expanded, never
@@ -148,10 +120,7 @@ export interface MCPHttpServerConfig extends MCPServerConfigBase {
 }
 
 /** SSE server configuration (deprecated, use HTTP) */
-export interface MCPSseServerConfig extends MCPServerConfigBase {
-	type: "sse";
-	url: string;
-	headers?: Record<string, string>;
+export interface MCPSseServerConfig extends MCPSseServerEntry {
 	/** See {@link MCPHttpServerConfig.headerPolicy}. */
 	headerPolicy?: "origin-locked";
 }
@@ -162,13 +131,8 @@ export const MCP_CONFIG_SCHEMA_URL =
 	"https://raw.githubusercontent.com/can1357/oh-my-pi/main/packages/coding-agent/src/config/mcp-schema.json";
 
 /** Root mcp.json/.mcp.json file structure */
-export interface MCPConfigFile {
-	$schema?: string;
+export interface MCPConfigFile extends Omit<MCPConfigFileEntry, "mcpServers"> {
 	mcpServers?: Record<string, MCPServerConfig>;
-	/** Names to hide regardless of any source `enabled` flag. Highest precedence. */
-	disabledServers?: string[];
-	/** Names to force-enable when a non-writable source reports `enabled: false` or a built-in transform would drop them. */
-	enabledServers?: string[];
 }
 
 // =============================================================================

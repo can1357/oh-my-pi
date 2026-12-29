@@ -11,7 +11,13 @@ import { withFileLock } from "@oh-my-pi/pi-utils/file-lock";
 import { invalidate as invalidateFsCache } from "../capability/fs";
 
 import { validateServerConfig } from "./config";
-import { MCP_CONFIG_SCHEMA_URL, type MCPConfigFile, type MCPServerConfig } from "./types";
+import {
+	MCP_CONFIG_SCHEMA_URL,
+	MCP_SERVER_NAME_MAX_LENGTH,
+	MCP_SERVER_NAME_PATTERN,
+	type MCPConfigFile,
+	type MCPServerConfig,
+} from "./types";
 
 function withSchema(config: MCPConfigFile): MCPConfigFile {
 	return {
@@ -87,8 +93,8 @@ export function validateServerName(name: string): string | undefined {
 	if (!name) {
 		return "Server name cannot be empty";
 	}
-	if (name.length > 100) {
-		return "Server name is too long (max 100 characters)";
+	if (name.length > MCP_SERVER_NAME_MAX_LENGTH) {
+		return `Server name is too long (max ${MCP_SERVER_NAME_MAX_LENGTH} characters)`;
 	}
 	// Check for invalid characters. Colons and spaces are allowed so namespaced
 	// plugin servers (e.g. "cloudflare:cloudflare-api" from a Claude Code
@@ -97,7 +103,7 @@ export function validateServerName(name: string): string | undefined {
 	// sanitize them via createMCPToolName, ownership matches on the raw name) and
 	// `/mcp reauth` writes such names back as a user-config override that shadows
 	// the discovered entry.
-	if (!/^[a-zA-Z0-9_.:-]+(?: [a-zA-Z0-9_.:-]+)*$/.test(name)) {
+	if (!MCP_SERVER_NAME_PATTERN.test(name)) {
 		return "Server name can only contain letters, numbers, dash, underscore, dot, colon, and single spaces";
 	}
 	return undefined;

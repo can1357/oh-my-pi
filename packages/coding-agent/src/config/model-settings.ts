@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { register, effect, operatorValue, type ScopeLike, type SettingValueOf } from "./registry";
+import { register, effect, type ObjectSchema, operatorValue, type ScopeLike, type SettingValueOf } from "./registry";
 import type { AuthAccountPolicies } from "@oh-my-pi/pi-ai/auth-storage";
 import { setUnpausedProviders } from "@oh-my-pi/pi-ai/oauth";
 import { authProviders, providerDisabledReason } from "@oh-my-pi/pi-catalog/compat/auth";
@@ -106,6 +106,31 @@ export const cfgAuthAccountPolicies = register({
 	id: "auth.accountPolicies",
 	type: "array",
 	default: EMPTY_AUTH_ACCOUNT_POLICIES,
+	schema: [
+		{
+			"+": "reject",
+			provider: "string >= 1",
+			account: {
+				"+": "reject",
+				"email?": "string >= 1",
+				"accountId?": "string >= 1",
+				"projectId?": "string >= 1",
+				"orgId?": [
+					"string >= 1",
+					"@",
+					"Organization or workspace qualifier; needs another identity field beside it.",
+				],
+			},
+			"priority?": ["number", "@", "Accounts with a higher value are used first."],
+			"reservePct?": ["0 <= number <= 100", "@", "Remaining quota percentage to keep unused on this account."],
+			"reclaimAbovePct?": [
+				"0 < number <= 100",
+				"@",
+				"Remaining quota percentage, above the reserve, at which sessions return to this account.",
+			],
+		} satisfies ObjectSchema<AuthAccountPolicies[number]>,
+		"[]",
+	],
 });
 
 /** Providers the auth rules pause (`disabled "<reason>"`) as of startup, offered as opt-back-in choices. */
@@ -209,7 +234,12 @@ export const cfgModelRoleStorage = register({
 	},
 });
 
-export const cfgModelRoles = register({ id: "modelRoles", type: "record", default: EMPTY_STRING_RECORD });
+export const cfgModelRoles = register({
+	id: "modelRoles",
+	type: "record",
+	default: EMPTY_STRING_RECORD,
+	schema: { "[string]": "string | string[] | null" },
+});
 
 /** Total provider budget for one native judge candidate, including setup and retries. */
 export const cfgJudgmentAttemptTimeoutMs = register({
@@ -229,12 +259,44 @@ export const cfgModelPresets = register({
 	id: "modelPresets",
 	type: "record",
 	default: EMPTY_MODEL_PRESETS_RECORD,
+	schema: {
+		"[string]": [
+			{
+				"+": "reject",
+				// Unlike the top-level `modelRoles`, a preset role takes one selector, not a list.
+				modelRoles: { "[string]": "/\\S/ | null" },
+				"defaultThinkingLevel?": [
+					"string",
+					"@",
+					"Level such as `high` or `auto`; short forms like `med` work too.",
+				],
+			} satisfies ObjectSchema<ModelPreset>,
+			"|",
+			"null",
+		],
+	},
 });
 
 /** The configured preset new sessions start on. */
 export const cfgModelPreset = register({ id: "modelPreset", type: "string", default: undefined });
 
-export const cfgModelTags = register({ id: "modelTags", type: "record", default: EMPTY_MODEL_TAGS_RECORD });
+export const cfgModelTags = register({
+	id: "modelTags",
+	type: "record",
+	default: EMPTY_MODEL_TAGS_RECORD,
+	schema: {
+		"[string]": [
+			{
+				"+": "reject",
+				"name?": ["string", "@", "Defaults to the role's built-in name, or its id."],
+				"color?": "string",
+				"hidden?": ["boolean", "@", "Keep the role working but leave it out of the model selector."],
+			} satisfies ObjectSchema<Partial<ModelTagDef>>,
+			"|",
+			"null",
+		],
+	},
+});
 
 export const cfgModelProviderOrder = register({ id: "modelProviderOrder", type: "array", default: EMPTY_STRING_ARRAY });
 

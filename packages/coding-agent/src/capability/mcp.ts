@@ -5,7 +5,7 @@
  * All providers translate their native format to this shape.
  */
 
-import type { MCPRequestIdFormat } from "../mcp/types";
+import type { MCPAuthConfig, MCPOAuthConfig, MCPRequestIdFormat } from "../mcp/types";
 import { defineCapability } from ".";
 import type { SourceMeta } from "./types";
 
@@ -51,24 +51,9 @@ export interface MCPServer {
 	 */
 	headerPolicy?: "origin-locked";
 	/** Authentication configuration */
-	auth?: {
-		type: "oauth" | "apikey";
-		credentialId?: string;
-		tokenUrl?: string;
-		clientId?: string;
-		clientSecret?: string;
-		resource?: string;
-	};
+	auth?: MCPAuthConfig;
 	/** OAuth configuration for servers requiring explicit client credentials */
-	oauth?: {
-		clientId?: string;
-		clientSecret?: string;
-		scope?: string;
-		redirectUri?: string;
-		callbackPort?: number;
-		callbackPath?: string;
-		prompt?: string;
-	};
+	oauth?: MCPOAuthConfig;
 	/** Transport type */
 	transport?: "stdio" | "sse" | "http";
 	/** Source metadata (added by loader) */
