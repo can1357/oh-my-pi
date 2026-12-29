@@ -761,6 +761,62 @@ describe("TTSR gate command probes", () => {
 		});
 	});
 
+	describe("[probe-29] never starts a probe that still waits when another rule refuses the call", () => {
+		/** The earlier calls of the message, which never finish. */
+		const earlierInMessage = () => Promise.withResolvers<void>().promise;
+		const waiting = (fields: Partial<Rule> = {}) =>
+			probeRule("waiting", "echo x >> runs; exit 1", { onJudgeError: "block", ...fields });
+		const asked = (fields: Partial<Rule> = {}) =>
+			judgedRule("asked", { gate: "before", question: DELETES, scope: ["tool:bash"], ...fields });
+
+		it.each([
+			["after", [asked(), waiting()]],
+			["before", [waiting(), asked()]],
+		])("%s it in rule order", async (_order, rules) => {
+			const { coordinator, events } = probeSetup(rules, undefined, fakeJudge({ [DELETES]: 0.9 }).judge);
+			const call = { tool: bash, args: RM, toolCallId: "call-1", earlierInMessage };
+			expect((await coordinator.gateToolCall(call)).refusal).toContain("asked guidance");
+			expect(events).toHaveLength(1);
+			expect(fs.existsSync(path.join(dir, "runs"))).toBe(false);
+		});
+
+		it.each([[["src/a.ts", "src/b.ts"]], [["src/b.ts", "src/a.ts"]]])("for another file of %j", async files => {
+			const edit = {
+				...bash,
+				name: "edit",
+				matcherEntries: () => files.map(file => ({ path: file, digest: "rm" })),
+			} as AgentTool;
+			const scope = ["tool:edit"];
+			const { coordinator } = probeSetup(
+				[waiting({ scope, globs: ["src/b.ts"] }), asked({ scope, globs: ["src/a.ts"] })],
+				undefined,
+				fakeJudge({ [DELETES]: 0.9 }).judge,
+			);
+			const call = { tool: edit, args: {}, toolCallId: "call-1", earlierInMessage };
+			expect((await coordinator.gateToolCall(call)).refusal).toContain("asked guidance");
+			expect(fs.existsSync(path.join(dir, "runs"))).toBe(false);
+		});
+	});
+
+	it("[probe-30] asks nothing more once a probe refused the call", async () => {
+		const found = Promise.withResolvers<boolean>();
+		const { judge, requests } = fakeJudge({ [DELETES]: 0.9 });
+		const { coordinator, manager } = probeSetup([probeRule("no-rm", "exit 1")], undefined, judge);
+		const slow = judgedRule("slow", { gate: "before", question: DELETES });
+		const probed = manager.gateCandidates.bind(manager);
+		vi.spyOn(manager, "gateCandidates").mockImplementation((...args) => [
+			{ rule: slow, question: DELETES, astMatch: found.promise },
+			...probed(...args),
+		]);
+
+		const { refusal } = await coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1" });
+		expect(refusal).toContain("no-rm guidance");
+		found.resolve(true);
+		// Only promises settled above are left to wait for, so microtasks are enough.
+		for (let i = 0; i < 200; i++) await Promise.resolve();
+		expect(requests).toHaveLength(0);
+	});
+
 	it.each([
 		["an eval cell", "origin"],
 		["a Cursor run", "cursorToolCall"],

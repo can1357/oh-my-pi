@@ -180,7 +180,7 @@ it("injects magic keyword notices and turn budgets from user-authored skill args
 it("counts only the positional words of a CLI skill prompt as the user's request", async () => {
 	const { session } = h.create({ settings: { "compaction.enabled": false } });
 	const host = { skillCommands: new Map([await skillCommand("review", "REVIEW BODY")]), session };
-	const requests = () => guardRequests(session.messages, [], text => text);
+	const requests = () => guardRequests(session.messages, text => text);
 	const command = "/skill:review check this";
 	const send = async (input: { stdinContent?: string; fileText?: string }) => {
 		const built = buildInitialMessage({ parsed: cliArgs([command]), ...input });

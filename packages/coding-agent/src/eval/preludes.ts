@@ -2,13 +2,19 @@ import type { AgentToolContext, AgentToolResult, AgentToolUpdateCallback, ToolAp
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
 import {
+	type ApprovalAnswerer,
+	type ApprovalMode,
+	type ApprovalSubject,
 	approvalRestrictions,
 	denyError,
 	extensionAnswerable,
 	requestApproval,
+	type ResolvedApproval,
 	resolveApproval,
 	resolveApprovalFromContext,
 } from "../tools/approval";
+import { nestedCallOrigin, pinCallContext } from "../tools/context";
+import { guardEvalHostCall } from "./host-call-guard";
 
 /** Host context supplied when an eval prelude calls back out of its language VM. */
 export interface EvalPreludeContext {
@@ -184,7 +190,8 @@ export function noteEvalPreludesNamed(code: string, language: "py" | "js", sessi
 	}
 }
 
-async function approvePreludeInvocation(
+/** Resolve approval for one host call, then have the tool guard screen it unless the user approved it in its own prompt. */
+async function authorizePreludeInvocation(
 	definition: EvalPreludeDefinition,
 	parameters: unknown,
 	context: EvalPreludeContext,
@@ -197,7 +204,7 @@ async function approvePreludeInvocation(
 	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
 		context.context ?? (settings ? { settings } : undefined),
 	);
-	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
+	const subject: ApprovalSubject = { name: definition.name };
 	if (definition.approval !== undefined) subject.approval = definition.approval;
 	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
 	const resolved = resolveApproval(
@@ -209,15 +216,53 @@ async function approvePreludeInvocation(
 		approvalRestrictions(settings, context.session.cwd),
 	);
 	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
-	if (resolved.policy !== "prompt") return;
+	// Pinned before anyone is asked: an answer or a judgment can take long.
+	const checkContext = pinCallContext(context.context?.sessionManager, () => context.session.cwd);
+	// The prompt, extensions, the journal and the guard's judge get the redacted parameters; the prelude runs with the originals.
+	const secrets = context.context?.toolSecrets;
+	const input = secrets ? secrets.sanitizeArguments({ parameters }, definition.name).parameters : parameters;
+	if (
+		resolved.policy === "prompt" &&
+		(await promptForPrelude(subject, resolved, mode, input, input !== parameters, context)) === "local"
+	) {
+		return;
+	}
 
+	// An approval or a judgment of the calling cell covers its source, not the values its variables hold here; an
+	// extension's answer to the prompt above does not show the user asked for the call.
+	await guardEvalHostCall(
+		{
+			toolCallId: context.toolCallId,
+			name: definition.name,
+			get description() {
+				return evalPreludeSummary(definition) ?? "";
+			},
+			tier: resolved.tier,
+			args: parameters,
+			shownArgs: input,
+		},
+		context.context,
+		context.context?.origin,
+		context.signal,
+	);
+	checkContext();
+}
+
+/** Ask for one host call's approval; returns who gave it and throws when it is denied or nobody can be asked. */
+async function promptForPrelude(
+	subject: ApprovalSubject,
+	resolved: ResolvedApproval,
+	approvalMode: ApprovalMode,
+	/** The parameters as shown, configured secrets masked. */
+	input: unknown,
+	masked: boolean,
+	context: EvalPreludeContext,
+): Promise<ApprovalAnswerer> {
 	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
 	// may answer it; a context without one (no extension runner) shows the dialog alone.
 	const broker = context.context?.approvalBroker;
-	// The prompt, extensions and the journal get the redacted parameters; the prelude runs with the originals.
 	const secrets = context.context?.toolSecrets;
-	const input = secrets ? secrets.sanitizeArguments({ parameters }, definition.name).parameters : parameters;
 	const requestReason = resolved.reason && (secrets?.sanitizeText(resolved.reason) ?? resolved.reason);
 	const { answer, by, reason } = await untilAborted(context.signal, () =>
 		requestApproval(ui, subject, input, {
@@ -232,12 +277,12 @@ async function approvePreludeInvocation(
 							approvalId: crypto.randomUUID(),
 							toolCallId: context.toolCallId,
 							...(context.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
-							toolName: definition.name,
+							toolName: subject.name,
 							...(requestReason ? { reason: requestReason } : {}),
-							approvalMode: mode,
+							approvalMode,
 							source: resolved.source,
 							input,
-							masked: input !== parameters,
+							masked,
 							safetyChecks: false,
 						},
 						answerable: extensionAnswerable(resolved, { hasUI: ui !== undefined, safetyChecks: false }),
@@ -247,15 +292,16 @@ async function approvePreludeInvocation(
 	);
 	if (!ui) {
 		throw new Error(
-			`Eval prelude "${definition.name}" requires approval but no interactive UI is available.\n` +
-				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
+			`Eval prelude "${subject.name}" requires approval but no interactive UI is available.\n` +
+				`Set tools.approval.${subject.name}: allow or use an interactive UI to approve the call.`,
 		);
 	}
 	if (answer === "deny") {
 		throw new Error(
-			`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}${reason ? `\nReason: ${reason}` : ""}`,
+			`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${subject.name}${reason ? `\nReason: ${reason}` : ""}`,
 		);
 	}
+	return by;
 }
 
 /**
@@ -274,13 +320,13 @@ export async function invokeEvalPrelude(
 	if (!definition) throw new Error(`Eval prelude "${name}" is not enabled in the current session.`);
 	if (!definition.invoke) throw new Error(`Eval prelude "${name}" has no host calls.`);
 
-	await approvePreludeInvocation(definition, parameters, context);
+	await authorizePreludeInvocation(definition, parameters, context);
 	context.signal?.throwIfAborted();
 	const current = findEnabledEvalPrelude(context.session, name);
 	if (!current) throw new Error(`Eval prelude "${name}" is not enabled in the current session.`);
 	if (current !== definition) {
 		definition = current;
-		await approvePreludeInvocation(definition, parameters, context);
+		await authorizePreludeInvocation(definition, parameters, context);
 		context.signal?.throwIfAborted();
 		if (findEnabledEvalPrelude(context.session, name) !== definition) {
 			throw new Error(`Eval prelude "${name}" changed while authorizing the call.`);
@@ -289,5 +335,9 @@ export async function invokeEvalPrelude(
 	if (!definition.invoke) throw new Error(`Eval prelude "${name}" has no host calls.`);
 	// Even a call that fails shows the model has reached for this prelude, so its guide is due.
 	if (hasEvalPreludeGuide(definition)) context.session.noteEvalPreludeCall?.(definition.name);
-	return definition.invoke(parameters, context);
+	const caller = context.context;
+	if (!caller?.origin) return definition.invoke(parameters, context);
+	// The tool calls its run makes also run for this call, which the guard may have let through on its own.
+	const origin = nestedCallOrigin(caller, context.toolCallId);
+	return definition.invoke(parameters, { ...context, context: { ...caller, origin } });
 }

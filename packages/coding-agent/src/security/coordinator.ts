@@ -86,6 +86,8 @@ export interface SecurityCoordinatorHost {
 	/** Root for Agent Hub visibility and spend; absent for a caller without a main tree. */
 	rootSessionId: string | undefined;
 	agentId?: string;
+	/** Identity of the calling session; its registry id alone can name another one. */
+	sessionKey?: string;
 	asyncJobManager?: AsyncJobManagerApi;
 }
 
@@ -284,6 +286,7 @@ async function createDefaultSecuritySession(input: SecurityScanSessionFactoryInp
 		// The scan transcript lives in the security store, outside the host's artifacts tree: the
 		// host id and root session id are what place the scan tree in the host's Agent Hub and spend.
 		parentAgentId: input.host.agentId,
+		parentSessionKey: input.host.sessionKey,
 		rootSessionId: input.host.rootSessionId,
 		// A helper for the host session: the host keeps the process-wide effects and provider toggles.
 		bindProcessState: false,

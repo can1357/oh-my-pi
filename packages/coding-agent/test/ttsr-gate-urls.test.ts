@@ -27,6 +27,7 @@ import { AstGrepTool } from "@oh-my-pi/pi-coding-agent/tools/ast-grep";
 import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { FindTool } from "@oh-my-pi/pi-coding-agent/tools/jfind";
+import * as pathUtils from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { gitlab } from "@oh-my-pi/pi-coding-agent/utils/gitlab";
@@ -167,8 +168,20 @@ describe("a gate on the file an internal URL opens", () => {
 		},
 		"history caller": {
 			globs: ["history://Scout", "history://current"],
-			same: ["history://Scout", "history://scout", "history://current", "history://current/full"],
+			same: [
+				"history://Scout",
+				"history://scout",
+				"history://current",
+				"history://CURRENT/full",
+				"history://current/archive",
+				"history://CURRENT/archive",
+			],
 			other: ["history://AuthLoader"],
+		},
+		"history archive": {
+			globs: ["history://current/archive"],
+			same: ["history://current/archive", "history://CURRENT/archive", "history://curr%65nt/archive"],
+			other: ["history://current", "history://current/full", "history://Scout", "history://AuthLoader"],
 		},
 		session: {
 			globs: [`session://${SESSION}`],
@@ -218,20 +231,113 @@ describe("a gate on the file an internal URL opens", () => {
 				"issue://acme/widget/7",
 				"issue://ACME/Widget/007",
 				"issue://github.com/acme/widget/7?comments=0",
+				"issue://www.github.com/acme/widget/7",
+				"issue://foo.github.com/acme/widget/7",
+				"issue://WWW.GitHub.com/acme/widget/7",
 				"issue://7",
 				"issue://07",
+				"pr://acme/widget/7",
+				"pr://7?comments=0",
 			],
-			other: ["issue://acme/widget/8", "issue://8", "issue://acme/other/7", "issue://ghe.example.com/acme/widget/7"],
+			other: [
+				"issue://acme/widget/8",
+				"issue://8",
+				"issue://acme/other/7",
+				"issue://www.github.com/acme/other/7",
+				"issue://ghe.example.com/acme/widget/7",
+				"issue://acme.ghe.com/acme/widget/7",
+				"issue://notgithub.com/acme/widget/7",
+				"issue://garage.github.com/acme/widget/7",
+				"pr://acme/other/7",
+				"pr://acme/widget/7/diff",
+			],
+		},
+		"issue enterprise": {
+			globs: ["issue://ghe.example.com/acme/widget/7"],
+			same: [
+				"issue://ghe.example.com/acme/widget/7",
+				"issue://GHE.example.com/acme/widget/7",
+				"issue://www.ghe.example.com/acme/widget/7",
+				"issue://ghe.example.com:443/acme/widget/7",
+				"issue://ghe.example.com./acme/widget/7",
+			],
+			other: [
+				"issue://7",
+				"issue://github.com/acme/widget/7",
+				"issue://example.com/acme/widget/7",
+				"issue://ghe2.example.com/acme/widget/7",
+				"issue://foo.ghe.example.com/acme/widget/7",
+				"issue://ghe.example.com:8443/acme/widget/7",
+			],
+		},
+		"issue tenant": {
+			globs: ["issue://acme.ghe.com/acme/widget/7"],
+			same: ["issue://acme.ghe.com/acme/widget/7", "issue://api.ACME.ghe.com/acme/widget/7"],
+			other: ["issue://other.ghe.com/acme/widget/7", "issue://acme.github.com/acme/widget/7"],
+		},
+		"pr host": {
+			globs: ["pr://acme/widget/7", "pr://7"],
+			same: [
+				"pr://acme/widget/7",
+				"pr://www.github.com/acme/widget/7?comments=0",
+				"issue://acme/widget/7",
+				"issue://7",
+			],
+			other: ["pr://ghe.example.com/acme/widget/7", "issue://ghe.example.com/acme/widget/7", "issue://8"],
+		},
+		"pr list": {
+			globs: ["pr://acme/widget"],
+			same: ["pr://acme/widget", "pr://www.github.com/acme/widget?state=all"],
+			other: ["pr://ghe.example.com/acme/widget", "issue://acme/widget"],
 		},
 		pr: {
 			globs: ["pr://acme/widget/7/diff/2", "pr://7/diff/2"],
 			same: ["pr://acme/widget/7/diff/2", "pr://Acme/widget/7/diff/02", "pr://7/diff/2?at=5"],
-			other: ["pr://acme/widget/7", "pr://7/diff", "pr://7/diff/all", "pr://acme/other/7/diff/2"],
+			other: [
+				"pr://acme/widget/7",
+				"pr://7/diff",
+				"pr://7/diff/all",
+				"pr://acme/other/7/diff/2",
+				"issue://acme/widget/7",
+			],
 		},
 		mr: {
 			globs: ["mr://gitlab.com/acme/widget/7", "mr://7"],
-			same: ["mr://gitlab.com/acme/widget/7", "mr://GITLAB.com/Acme/widget/07", "mr://7", "mr://7?comments=0"],
-			other: ["mr://8", "mr://7/diff", "mr://gitlab.com/acme/other/7"],
+			same: [
+				"mr://gitlab.com/acme/widget/7",
+				"mr://GITLAB.com/Acme/widget/07",
+				"mr://WWW.gitlab.com/acme/widget/7",
+				"mr://gitlab.com./acme/widget/7",
+				"mr://gitlab.com:443/acme/widget/7",
+				"mr://gitlab.com/acme/widget.git/7",
+				"mr://WWW.gitlab.com/Acme/Widget.git/07",
+				"mr://gitlab.com/acme/widget/.git/7",
+				"mr://7",
+				"mr://7?comments=0",
+			],
+			other: [
+				"mr://8",
+				"mr://7/diff",
+				"mr://gitlab.com/acme/other/7",
+				"mr://gitlab.com/acme/other.git/7",
+				"mr://gitlab.com/acme/widgetgit/7",
+				"mr://gitlab.com:8443/acme/widget/7",
+				"mr://www.gitlab.example.com/acme/widget/7",
+			],
+		},
+		"mr list": {
+			globs: ["mr://gitlab.com/acme/widget"],
+			same: [
+				"mr://gitlab.com/acme/widget",
+				"mr://gitlab.com/acme/widget.git",
+				"mr://gitlab.com/Acme/widget.git?state=all",
+			],
+			other: ["mr://gitlab.com/acme/other.git", "mr://gitlab.com/acme/widget.git/7"],
+		},
+		"mr diff": {
+			globs: ["mr://gitlab.com/acme/widget/7/diff/2", "mr://7/diff/2"],
+			same: ["mr://gitlab.com/acme/widget/7/diff/2", "mr://gitlab.com/acme/widget.git/7/diff/02", "mr://7/diff/2"],
+			other: ["mr://gitlab.com/acme/widget.git/7/diff", "mr://gitlab.com/acme/other.git/7/diff/2"],
 		},
 		mcp: {
 			globs: ["mcp://catalog://root/a", "catalog://root/a"],
@@ -391,43 +497,38 @@ describe("a gate on the file an internal URL opens", () => {
 		expect((await gate({ globs: ["ssh://root%40host/etc/a.ts"] }, call)).refusal).toBeDefined();
 	});
 
-	it("[gate-105] lets a forge URL pass only when the checkout has no default repository", async () => {
+	it("[gate-105] keeps a rule that a forge URL could name while the default repository is not known", async () => {
 		vi.spyOn(github, "text").mockRejectedValue(new Error("HTTP 502"));
 		vi.spyOn(gitlab, "json").mockRejectedValue(new Error("HTTP 502"));
-		const refusals = async () => {
-			const refused: string[] = [];
-			for (const [path, glob] of [
-				["issue://7", "issue://acme/widget/7"],
-				["issue://acme/widget/7", "issue://7"],
-				["pr://acme/widget/7", "pr://7"],
-				["mr://7", "mr://gitlab.com/acme/widget/7"],
-				["mr://gitlab.com/acme/widget/7", "mr://7"],
-			]) {
-				if ((await gate({ globs: [glob] }, { args: { path } })).refusal !== undefined) refused.push(path);
+		const wrong = async (place: string) => {
+			const found: string[] = [];
+			for (const [path, glob, held] of [
+				["issue://7", "issue://acme/widget/7", true],
+				["issue://acme/widget/7", "issue://7", true],
+				["pr://acme/widget/7", "pr://7", true],
+				["mr://7", "mr://gitlab.com/acme/widget/7", true],
+				["mr://gitlab.com/acme/widget/7", "mr://7", true],
+				// A URL with a repository opens that one, whatever the default is.
+				["issue://acme/other/7", "issue://acme/widget/7", false],
+				["pr://acme/other/7", "pr://acme/widget/7", false],
+				["mr://gitlab.com/acme/other/7", "mr://gitlab.com/acme/widget/7", false],
+			] as const) {
+				const refused = (await gate({ globs: [glob] }, { args: { path } })).refusal !== undefined;
+				if (refused !== held) found.push(`${place}: ${path} under ${glob}`);
 			}
-			return refused;
+			return found;
 		};
-		expect(await refusals()).toEqual([]);
+		// `issue://7` opens an issue of the `GH_REPO` repository even outside a git repository or without a remote.
+		expect(await wrong("no repository")).toEqual([]);
 		await $`git init -q ${cwd}`.quiet();
-		expect(await refusals()).toEqual([]);
-		// With a remote there is a default repository to find, so a failed lookup proves nothing.
+		expect(await wrong("no remote")).toEqual([]);
 		await $`git -C ${cwd} remote add origin https://example.com/acme/widget.git`.quiet();
-		expect(await refusals()).toEqual([
-			"issue://7",
-			"issue://acme/widget/7",
-			"pr://acme/widget/7",
-			"mr://7",
-			"mr://gitlab.com/acme/widget/7",
-		]);
+		expect(await wrong("unknown host")).toEqual([]);
 	});
 
 	it("[gate-106] lets a forge URL pass a gate no name of it can match when the lookup fails", async () => {
-		const failure = (forge: string) =>
-			`none of the git remotes configured for this repository point to a known ${forge} host`;
-		const text = vi.spyOn(github, "text").mockRejectedValue(new Error("HTTP 502"));
-		const json = vi.spyOn(gitlab, "json").mockRejectedValue(new Error("HTTP 502"));
-		await $`git init -q ${cwd}`.quiet();
-		await $`git -C ${cwd} remote add origin https://example.com/acme/widget.git`.quiet();
+		vi.spyOn(github, "text").mockRejectedValue(new Error("HTTP 502"));
+		vi.spyOn(gitlab, "json").mockRejectedValue(new Error("HTTP 502"));
 		const urls = ["issue://acme/widget/7", "issue://7", "pr://7/diff/2", "mr://7", "mr://gitlab.com/acme/widget/7"];
 		const covered = async (glob: string) => {
 			const passed = urls.map(async path => (await gate({ globs: [glob] }, { args: { path } })).covered && path);
@@ -436,12 +537,75 @@ describe("a gate on the file an internal URL opens", () => {
 		for (const glob of ["*.ts", "**/*.ts", "src/**", "**/{a,b}.ts"]) expect(await covered(glob)).toEqual([]);
 		// Globs that a name of the URL can match are still kept.
 		expect(await covered("**/7")).toEqual(urls.filter(url => !url.includes("diff")));
-		expect(await covered("pr://**")).toEqual(["pr://7/diff/2"]);
-		// With no remote on that forge there is no default repository to find, now or later.
-		text.mockRejectedValue(new Error(failure("GitHub")));
-		json.mockRejectedValue(new Error(failure("GitLab")));
-		expect(await covered("issue://acme/other/7")).toEqual([]);
-		expect(await covered("mr://gitlab.com/acme/other/7")).toEqual([]);
+		expect(await covered("pr://**")).toEqual(["issue://acme/widget/7", "issue://7", "pr://7/diff/2"]);
+		expect(await covered("pr://acme/other/7")).toEqual(["issue://7"]);
+	});
+
+	it("[gate-222] keeps a failed lookup of one listed file from holding a rule on another", async () => {
+		const search = vi.spyOn(pathUtils, "findUniqueWorkspaceSuffix").mockResolvedValue(undefined);
+		await $`git init -q ${cwd}`.quiet();
+		await $`git -C ${cwd} remote add origin https://github.com/acme/widget.git`.quiet();
+		const secret = "issue://acme/secret/7";
+		const covered = async (path: string, fields: Partial<Rule>) =>
+			(await gate(fields, { args: { path } }, 500)).covered;
+		const glab = vi.spyOn(gitlab, "json");
+		for (const answer of [
+			() => Promise.reject(new Error("no GitLab remote")),
+			() => Promise.withResolvers<never>().promise,
+		]) {
+			glab.mockReset().mockImplementation(answer);
+			for (const path of ["issue://acme/widget/7;mr://7", "issue://7;mr://7", "gone.ts;issue://7"]) {
+				for (const glob of [secret, "issue://acme/secret/**"]) {
+					expect([path, glob, await covered(path, { globs: [glob] })]).toEqual([path, glob, false]);
+				}
+				expect(await covered(path, { scope: [`tool:read(${secret})`] })).toBe(false);
+			}
+			// No name of the other files can match, so nothing asks for them.
+			expect(glab).not.toHaveBeenCalled();
+			expect(search).not.toHaveBeenCalled();
+
+			// The issue is another one, so the rule is out whatever the merge request turns out to be.
+			const both = { scope: [`tool:read(${secret})`], globs: ["mr://gitlab.com/acme/widget/7"] };
+			expect(await covered("issue://7;mr://7", both)).toBe(false);
+			// The file whose lookup fails could still be the one a rule names.
+			const either = { globs: [secret, "mr://gitlab.com/acme/widget/7"] };
+			expect(await covered("issue://7;mr://7", either)).toBe(true);
+			expect(await covered("issue://7;mr://8", either)).toBe(false);
+		}
+	});
+
+	it("[gate-223] holds no rule on another repository while the default repository is still looked up", async () => {
+		const hangs = () => Promise.withResolvers<never>().promise;
+		const gh = vi.spyOn(github, "text").mockImplementation(hangs);
+		const glab = vi.spyOn(gitlab, "json").mockImplementation(hangs);
+		// The gate's time is over at once: a rule that waits for a lookup is left to onJudgeError.
+		vi.spyOn(AbortSignal, "timeout").mockReturnValue(AbortSignal.abort());
+		const held: string[] = [];
+		for (const [path, ...globs] of [
+			["issue://acme/other/7", "issue://acme/widget/7", "pr://acme/widget/7", "issue://acme/widget/*"],
+			["pr://acme/other/7", "pr://acme/widget/7", "issue://acme/widget/7", "pr://acme/widget/**"],
+			["pr://acme/other/7/diff/2", "pr://acme/widget/7/diff/2"],
+			["pr://acme/other", "pr://acme/widget"],
+			["mr://gitlab.com/acme/other/7", "mr://gitlab.com/acme/widget/7", "mr://gitlab.com/acme/widget/**"],
+		]) {
+			for (const glob of globs) {
+				if ((await gate({ globs: [glob] }, { args: { path } })).covered) held.push(`${path} under ${glob}`);
+			}
+		}
+		expect(held).toEqual([]);
+		// None of them has a name to wait for.
+		expect(gh).not.toHaveBeenCalled();
+		expect(glab).not.toHaveBeenCalled();
+
+		// The short form is still open, so a rule on it stays with onJudgeError.
+		for (const [path, glob] of [
+			["issue://acme/other/7", "issue://7"],
+			["issue://acme/other/7", "pr://7"],
+			["pr://acme/other/7/diff/2", "pr://7/diff/2"],
+			["mr://gitlab.com/acme/other/7", "mr://7"],
+		]) {
+			expect([path, (await gate({ globs: [glob] }, { args: { path } })).covered]).toEqual([path, true]);
+		}
 	});
 
 	it("[gate-103] names an agent by its registered id in any case", async () => {

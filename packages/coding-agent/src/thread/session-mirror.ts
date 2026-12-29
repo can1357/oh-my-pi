@@ -70,6 +70,7 @@ import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } fr
 import type { TranscriptViewOptions } from "../session/transcript-view";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { UserAsk } from "../tools/tool-guard";
 import type { TokenRateSnapshot } from "../utils/token-rate";
 import type { RemoteObject, RpcMethod } from "./rpc";
 
@@ -259,6 +260,8 @@ export interface SessionMirrorState {
 	thinkingLevel: ThinkingLevel | undefined;
 	sessionFile: string | undefined;
 	sessionId: string;
+	/** Ids the conversation had before a write conflict gave it a new one (backs `continuesSession`). */
+	movedOffSessionIds: readonly string[];
 	cwd: string;
 	artifactsDir: string | null;
 	usageStatistics: UsageStatistics;
@@ -296,8 +299,8 @@ export interface PublishedSessionState extends Omit<
 /** One field of {@link SessionMirrorState}. */
 export type SessionStateField = keyof SessionMirrorState;
 
-/** Fields a worker can read on a session homed elsewhere (queued senders are only mirrored, never polled). */
-export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom">;
+/** Fields a worker can read on a session homed elsewhere (the others only back a query main answers). */
+export type PeerStateField = Exclude<SessionStateField, "ircQueuedFrom" | "movedOffSessionIds">;
 
 /** Change to a mirrored message list. */
 export type SessionMessagesDelta =
@@ -438,6 +441,7 @@ export type SessionHostProtocol = {
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[keepCache?: boolean], HeadReload>;
 	inheritableContext: RpcMethod<[], InheritedContext>;
+	userAsk: RpcMethod<[], UserAsk>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
@@ -526,6 +530,7 @@ export type SessionBridgeProtocol = {
 	readMessages: RpcMethod<[session: AgentSessionHandle], AgentMessage[]>;
 	renderTranscript: RpcMethod<[session: AgentSessionHandle, options: TranscriptViewOptions], string | null>;
 	hasQueuedIrcFrom: RpcMethod<[session: AgentSessionHandle, from: string], boolean>;
+	continuesSession: RpcMethod<[session: AgentSessionHandle, sessionId: string], boolean>;
 	subscribe: RpcMethod<[session: AgentSessionHandle, listener: AgentSessionEventListener], () => void>;
 	subscribeRunState: RpcMethod<[session: AgentSessionHandle, listener: (state: SessionRunState) => void], () => void>;
 	prompt: RpcMethod<[session: AgentSessionHandle, text: string, options?: PromptOptions], boolean>;
@@ -538,6 +543,7 @@ export type SessionBridgeProtocol = {
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], HeadReload>;
 	inheritableContext: RpcMethod<[session: AgentSessionHandle], InheritedContext>;
+	userAsk: RpcMethod<[session: AgentSessionHandle], UserAsk>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };
 

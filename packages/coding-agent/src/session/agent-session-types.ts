@@ -717,7 +717,7 @@ export interface SteerOptions {
 	liveControl?: boolean;
 	/** See {@link PromptOptions.typedRequest}. */
 	typedRequest?: string | true;
-	/** The session's own parent agent sent this text: recorded for the tool guard as its request ({@link ParentRequest}). */
+	/** The session's own parent agent sent this text: recorded for the tool guard, whose refusal counts it restarts ({@link ParentRequest}). */
 	parentRequest?: boolean;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
 	onPromptQueued?: PromptOptions["onPromptQueued"];

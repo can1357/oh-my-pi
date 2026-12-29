@@ -197,6 +197,8 @@ export interface ToolGuardCall {
 	tier: ToolTier;
 	/** The user approved this call in a prompt. */
 	prompted?: boolean;
+	/** Rule gates do not judge this call: a host call of an `eval` cell, which they judge as part of the cell. */
+	ungated?: boolean;
 	/**
 	 * The call only prepares another one that the guard judges as the same call of the model's (the read of a Cursor
 	 * StrReplace, before its write): a refusal counts, but letting it through ends no run of refusals.

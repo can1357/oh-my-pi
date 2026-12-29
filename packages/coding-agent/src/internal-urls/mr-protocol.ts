@@ -31,7 +31,6 @@ import {
 	type ForgeTarget,
 	forgeNameEnd,
 	forgeNames,
-	lacksRemotes,
 	renderDiffFamilyResource,
 	resolveCwd,
 	splitInternalUrlSegments,
@@ -273,6 +272,17 @@ async function fetchAndRenderMrList(
 }
 
 /**
+ * The project the handler asks for, so without a final `.git`, in lower case. Its host has no final dot or port 443,
+ * which name the same server, and www.gitlab.com, which redirects there, is gitlab.com.
+ */
+function canonicalProject(project: string): string {
+	return parseCanonicalGitlabProject(project)
+		.full.toLowerCase()
+		.replace(/^([^/:]+?)\.?(?::0*443)?(?=\/)/, "$1")
+		.replace(/^www\.(?=gitlab\.com\/)/, "");
+}
+
+/**
  * Handler for `mr://` URLs.
  */
 export class MrProtocolHandler implements ProtocolHandler {
@@ -281,26 +291,32 @@ export class MrProtocolHandler implements ProtocolHandler {
 
 	openedNames(url: InternalUrl): string[] {
 		const parsed = parseMrUrl(url);
-		return forgeNames("mr", [parsed.project ?? ""], forgeTarget(parsed));
+		const names = parsed.project ? [canonicalProject(parsed.project), parsed.project] : [""];
+		return forgeNames("mr", names, forgeTarget(parsed));
 	}
 
-	/** The names with the default project spelled out, or left out when the URL names that one. */
+	/** The names with the default project spelled out, or left out when the URL names that one or it is not known. */
 	async otherNames(url: InternalUrl, context?: ResolveContext): Promise<string[] | undefined> {
 		const parsed = parseMrUrl(url);
-		const cwd = resolveCwd(context);
-		let project: string;
+		let project: string | undefined;
 		try {
-			project = await resolveDefaultGitlabProjectMemoized(cwd, context?.signal);
-		} catch (error) {
-			// Without a default project a URL that names none opens nothing.
-			return (await lacksRemotes(cwd, error, context?.signal)) ? [] : undefined;
+			project = await resolveDefaultGitlabProjectMemoized(resolveCwd(context), context?.signal);
+		} catch {
+			// The read asks again and may find the project.
+			if (!parsed.project) return undefined;
 		}
-		if (parsed.project && parsed.project.toLowerCase() !== project.toLowerCase()) return [];
-		return forgeNames("mr", [parsed.project ? "" : project], forgeTarget(parsed));
+		if (parsed.project && project && canonicalProject(parsed.project) !== canonicalProject(project)) return [];
+		return forgeNames("mr", [parsed.project ? "" : (project ?? "")], forgeTarget(parsed));
 	}
 
 	otherNamesEnd(url: InternalUrl): string | undefined {
 		return forgeNameEnd(forgeTarget(parseMrUrl(url)));
+	}
+
+	/** A URL that names its project can only gain the name without one. */
+	possibleNames(url: InternalUrl): string[] | undefined {
+		const parsed = parseMrUrl(url);
+		return parsed.project ? forgeNames("mr", [""], forgeTarget(parsed)) : undefined;
 	}
 
 	promptDoc(): string | undefined {

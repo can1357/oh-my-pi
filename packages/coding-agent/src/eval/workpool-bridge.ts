@@ -7,18 +7,11 @@ import {
 	resolveEffectiveSubagentPolicy,
 } from "../task/structured-subagent";
 import { type WorkPoolPeekResult, type WorkPoolStatus, WorkPoolRegistry } from "../task/workpool";
-import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
-import type { JsStatusEvent } from "./js/shared/types";
+import { type EvalSpawnOptions, guardEvalSpawn } from "./host-call-guard";
 
 /** Synthetic bridge name reserved for eval work pools. */
 export const EVAL_WORKPOOL_BRIDGE_NAME = "__workpool__";
-
-interface EvalWorkpoolBridgeOptions {
-	session: ToolSession;
-	signal?: AbortSignal;
-	emitStatus?: (event: JsStatusEvent) => void;
-}
 
 export type EvalWorkpoolResult =
 	| { name: string; agent: string; limit: number }
@@ -63,7 +56,7 @@ function optionalBoolean(args: Record<string, unknown>, key: string): boolean | 
 	return value;
 }
 
-function getPool(options: EvalWorkpoolBridgeOptions, name: string) {
+function getPool(options: EvalSpawnOptions, name: string) {
 	const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 	const pool = WorkPoolRegistry.global().get(ownerId, name);
 	if (!pool) throw new ToolError(`unknown workpool "${name}"`);
@@ -71,7 +64,7 @@ function getPool(options: EvalWorkpoolBridgeOptions, name: string) {
 }
 
 /** Create or operate a process-local pool of keep-alive subagents. */
-export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridgeOptions): Promise<EvalWorkpoolResult> {
+export async function runEvalWorkpool(args: unknown, options: EvalSpawnOptions): Promise<EvalWorkpoolResult> {
 	const record = requireRecord(args);
 	const op = record.op;
 	if (typeof op !== "string") throw new ToolError("workpool() requires an op");
@@ -130,6 +123,15 @@ export async function runEvalWorkpool(args: unknown, options: EvalWorkpoolBridge
 	if (op === "push") {
 		if (!Array.isArray(record.items) || !record.items.every(item => typeof item === "string")) {
 			throw new ToolError("workpool push requires an items string array");
+		}
+		if (record.items.length > 0) {
+			// `create` starts no worker: its shared context first reaches one with the items.
+			await guardEvalSpawn(
+				"workpool",
+				"Gives each of `items` to a subagent as its assignment, with `context` beside it.",
+				{ agent: pool.policy.agentName, ...(pool.context ? { context: pool.context } : {}), items: record.items },
+				options,
+			);
 		}
 		const ids = pool.push(record.items);
 		options.emitStatus?.({ op: "workpool", action: "push", pool: name, count: ids.length });

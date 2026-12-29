@@ -113,6 +113,7 @@ export function captureSessionState(session: AgentSession): PublishedSessionStat
 		thinkingLevel: read.thinkingLevel(session),
 		sessionFile: read.sessionFile(session),
 		sessionId: read.sessionId(session),
+		movedOffSessionIds: session.sessionManager.getMovedOffSessionIds(),
 		cwd: read.cwd(session),
 		artifactsDir: read.artifactsDir(session),
 		usageStatistics: read.usageStatistics(session),
@@ -757,6 +758,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	setWorkPoolYieldItems: async (publisher, items) => settle(publisher, publisher.session.setWorkPoolYieldItems(items)),
 	reloadContext: (publisher, keepCache) => settle(publisher, publisher.session.reloadContext(keepCache)),
 	inheritableContext: publisher => publisher.session.inheritableContext(),
+	userAsk: publisher => publisher.session.userAsk(),
 	emitIrcRelayObservation: (publisher, record) => publisher.session.emitIrcRelayObservation(record),
 	watch: (publisher, on) => publisher.watch(on),
 	settleInFlightMessagePersistence: async publisher =>
