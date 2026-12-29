@@ -2,15 +2,23 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Codex usage now distinguishes a missing cache-read count from a reported zero ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
+## [19.8.16] - 2026-12-29
 
 ### Added
 
-- The omp log now records when a session moves to another OAuth account, with both accounts' credential ids and the rule that moved it ([#24498](https://github.com/can1357/oh-my-pi/pull/24498) by [@will-bogusz](https://github.com/will-bogusz))
-- Added `ContextSnapshot.archiveFrames`, how many snapcompact archive frames a reply's request carried ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
-- Codex usage reports carry the purchased credit balance, whether credits can still pay, and the plan's own included-usage verdict (`UsageReport.credits`), through the usage cache, auth broker/gateway `/v1/usage` and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
+- DeepSeek V4.1 Flash and Muse Glimmer 1.5 on Stencil now generate edits in the edit tool’s required format, without leading Markdown fences or missing file headers.
+- Added `ContextSnapshot.archiveFrames` to show how many snapcompact archive frames were included in the request that produced a reply ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz)).
+- Codex usage reports now show the purchased credit balance, whether those credits can still be used, and whether the plan reports any included usage remaining. These details are available through `UsageReport.credits`, the auth broker and gateway `/v1/usage` endpoint, and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Codex usage reports now distinguish an unavailable cache-read count from a reported count of zero ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
+- Codex now retries interrupted gateway streams if no output has been delivered, instead of ending the turn immediately ([#24654](https://github.com/can1357/oh-my-pi/pull/24654) by [@nakayama-shizuno](https://github.com/nakayama-shizuno)).
+- Large streamed tool calls, such as `write` and `edit`, now stay responsive with the Google Interactions provider ([#24639](https://github.com/can1357/oh-my-pi/pull/24639) by [@eggpeat](https://github.com/eggpeat)).
+- Antigravity CLI setup no longer times out while the managed download is progressing. Startup and initialization still have a timeout ([#24637](https://github.com/can1357/oh-my-pi/pull/24637) by [@eggpeat](https://github.com/eggpeat)).
+- HTTP errors now preserve the correct `type`, `param`, and `code` labels even when some fields are missing ([#24521](https://github.com/can1357/oh-my-pi/pull/24521) by [@eggpeat](https://github.com/eggpeat)).
+- Antigravity CLI follow-up side requests no longer incorrectly hit the 150,000-byte replay limit after an earlier side chat is deleted ([#24455](https://github.com/can1357/oh-my-pi/pull/24455) by [@eggpeat](https://github.com/eggpeat)).
+- When Bun’s `fetch` loses a connection before receiving a response, the error now reports the elapsed time and request body size instead of showing only `ECONNRESET` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.15] - 2026-12-27
 
@@ -2234,28 +2242,4 @@
 - Fixed Amazon Bedrock requests to OpenAI-schema models (the `gpt-5.x` SKUs) failing with HTTP 400 `unknown_parameter: 'thinking'` when reasoning was enabled, by sending `reasoning.effort` instead of Anthropic's `thinking` budget block for models the catalog marks as effort-controlled.
 - Fixed Cursor replay rejecting sessions with orphaned tool results while preserving their output as assistant context.
 
-## [18.0.7] - 2026-08-26
-
-### Added
-
-- Added application-level usage attribution for billing and usage reporting, with per-application aggregation and automatic client identification. Applications can set their label with `OMP_APP_NAME` (default: `omp`); update the broker before clients to support the new usage reports.
-
-### Fixed
-
-- Fixed Anthropic Claude subscription OAuth requests being rejected by the upstream service ([#9801](https://github.com/can1357/oh-my-pi/pull/9801)).
-- Fixed OpenAI-compatible streaming errors being reported as empty successful completions, enabling retries and model fallback when queue admission fails.
-- Fixed multimodal tool results in OpenAI Responses requests so inline, remote, and OpenAI file-backed images are preserved correctly.
-- Fixed resumed and forked Cursor sessions failing when their history came from a Responses-based provider such as Codex ([#9754](https://github.com/can1357/oh-my-pi/issues/9754)).
-- Fixed Cursor `composer-2.5` selections using the Fast variant instead of the Standard tier ([#9012](https://github.com/can1357/oh-my-pi/issues/9012)).
-
-## [18.0.6] - 2026-08-26
-
-### Added
-
-- Added the `backgroundIdleMs` option to customize how long background auth-broker activity remains active before automatically parking.
-
-### Fixed
-
-- Fixed auth-broker background activity keeping processes alive unnecessarily, so unused broker-backed auth storage now parks automatically and no longer prevents CLI exit.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@07e803d02b1e](https://github.com/can1357/oh-my-pi/blob/07e803d02b1e022f69794096f379b1c23bd60826/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@40b3b53e305a](https://github.com/can1357/oh-my-pi/blob/40b3b53e305a102e6cd11916cbabb7744c56c124/packages/ai/CHANGELOG.md).

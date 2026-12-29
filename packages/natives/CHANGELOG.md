@@ -2,10 +2,22 @@
 
 ## [Unreleased]
 
+## [19.8.16] - 2026-12-29
+
+### Added
+
+- Read Finder file selections from the macOS clipboard with `readMacFileUrlsFromClipboard()`, and preserve original clipboard image formats on Linux with `readImageFromClipboard({ preserveEncoding: true })`.
+
+### Changed
+
+- SVG and PDF previews now render text even when no fonts are installed. PDF extraction also recognizes headings, lists, and tables from the page layout.
+- Linux accessibility queries with `ax()` and `find()` now read Chrome windows about 15% faster and gedit windows about 8% faster ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ### Fixed
 
-- Fixed `computer` letter shortcuts such as `ctrl+c` being refused on Wayland while a Russian, Greek, Hebrew or other non-Latin layout is active beside a Latin one ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed Linux `ax()` and `find()` waiting for all of an element's answers before asking about the next: reading a Chrome window now takes about 15% less time, and a gedit window about 8% ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed letter shortcuts such as `ctrl+c` in `computer` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
+- PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error if they are cancelled or time out before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
+- Built-in `pgrep` now includes the calling host process if it matches and ancestor processes are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.15] - 2026-12-27
 
