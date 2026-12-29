@@ -63,13 +63,17 @@ function changedFilesTool(tool: AgentTool<any, any>, names: readonly string[][])
 		label: tool.label,
 		description: tool.description,
 		parameters: tool.parameters,
-		// The arguments hold no text an edit removes or a move carries, so no prefilter can rule a file out.
+		// Without the text an edit removes or a move carries (`lsp`), no prefilter can rule a file out.
 		// The files come from `args`: the judge is shown this for arguments with secrets masked.
 		matcherSections: args => {
 			const call = args as { changes: readonly ShownChange[] };
 			return types.map(({ indices, paths }) => {
 				const changes = indices.map(index => call.changes[index]);
-				return { path: changes[0].path, paths, text: JSON.stringify({ ...call, changes }), partial: true };
+				const partial = changes.some(({ removed }) => removed === undefined);
+				const texts = partial
+					? undefined
+					: [...new Set(changes.flatMap(({ removed = [], text = [] }) => [...removed, ...text]))];
+				return { path: changes[0].path, paths, text: JSON.stringify({ ...call, changes }), texts, partial };
 			});
 		},
 		execute: async () => {

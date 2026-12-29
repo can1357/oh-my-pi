@@ -123,7 +123,7 @@ async function locateRewritten(
 	return { path: file, destination: location === null ? undefined : await writeDestination(location) };
 }
 
-/** The files `passes` change, with the text they write to each, for the rule gates. */
+/** The files `passes` change, with the text they take out of each and put there, for the rule gates. */
 async function rewrittenFiles(passes: readonly AstEditPass[], context: ResolveContext): Promise<ChangedFile[]> {
 	const files = await Promise.all(
 		passes.flatMap(({ target, changes }) =>
@@ -133,6 +133,7 @@ async function rewrittenFiles(passes: readonly AstEditPass[], context: ResolveCo
 					const { path: file, destination } = await locateRewritten(target, displayPath, context);
 					return {
 						path: file,
+						removed: found.map(({ before }) => before),
 						text: found.map(({ after }) => after),
 						destination,
 					};

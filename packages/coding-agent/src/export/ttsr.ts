@@ -44,6 +44,8 @@ export interface TtsrMatchContext {
 	streamKey?: string;
 	/** The call also writes text to these files that the matched content does not hold. */
 	partial?: boolean;
+	/** Pieces of source that the matched content holds escaped: a gate's prefilter also matches each as it is. */
+	texts?: readonly string[];
 	/** Where one of the files is cannot be told, so it may be any file: every path glob matches. */
 	unresolved?: boolean;
 }
@@ -1036,7 +1038,8 @@ export class TtsrManager {
 	/**
 	 * Whether any of `patterns` matches `source`. `withoutGrammar` is the answer when the on-demand
 	 * grammar of `lang` cannot be installed or loaded; an unsupported language never matches. A
-	 * `partial` source always matches otherwise, since the rest of the text may.
+	 * `partial` source always matches otherwise, since the rest of the text may, and so does a `piece`
+	 * of a file with a syntax error, since it can be one only out of its place.
 	 */
 	async #astConditionsMatch(
 		patterns: string[],
@@ -1044,6 +1047,7 @@ export class TtsrManager {
 		lang: string,
 		withoutGrammar = false,
 		partial = false,
+		piece = false,
 	): Promise<boolean> {
 		try {
 			await ensureGrammar({ lang });
@@ -1054,7 +1058,9 @@ export class TtsrManager {
 				strictness: AstMatchStrictness.Smart,
 				limit: 1,
 			});
-			return partial || result.totalMatches > 0;
+			// `parseErrors` also names bad patterns; those match nothing.
+			const broken = piece && result.parseErrors?.some(issue => issue.startsWith("parse error"));
+			return partial || broken || result.totalMatches > 0;
 		} catch (error) {
 			const matched = withoutGrammar && wasmGrammarFor({ lang }) !== null;
 			logger.warn(`TTSR ast match failed, treating as ${matched ? "a possible" : "no"} match`, {
@@ -1222,17 +1228,32 @@ export class TtsrManager {
 		if (entry.conditions.length === 0 ? entry.astConditions.length === 0 : context.partial) {
 			return true;
 		}
-		if (
-			entry.conditions.some(condition => {
+		const texts = context.texts ?? [];
+		const sources = [content, ...texts];
+		for (const condition of entry.conditions) {
+			for (const source of sources) {
 				condition.lastIndex = 0;
-				return condition.test(content);
-			})
-		) {
-			return true;
+				if (condition.test(source)) return true;
+			}
 		}
 		const lang = context.source === "tool" ? this.#deriveLang(context) : undefined;
 		if (lang === undefined || entry.astConditions.length === 0) return false;
-		return this.#astConditionsMatch(entry.astConditions, content, lang, entry.gate, context.partial);
+		const matched = this.#astConditionsMatch(entry.astConditions, content, lang, entry.gate, context.partial);
+		return texts.length === 0 ? matched : this.#astConditionsMatchPiece(entry, texts, lang, matched);
+	}
+
+	/** Whether an `astCondition` `matched`, or matches one of `texts`; a piece that does not parse alone may match. */
+	async #astConditionsMatchPiece(
+		{ astConditions, gate }: TtsrEntry,
+		texts: readonly string[],
+		lang: string,
+		matched: Promise<boolean>,
+	): Promise<boolean> {
+		if (await matched) return true;
+		for (const text of texts) {
+			if (await this.#astConditionsMatch(astConditions, text, lang, gate, false, true)) return true;
+		}
+		return false;
 	}
 
 	/**

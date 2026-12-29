@@ -874,12 +874,17 @@ describe("a gate on the files an ast_edit rewrites", () => {
 	});
 
 	/**
-	 * Previews a rewrite of `target()` in `paths` through the session's wrapper, under a rule with `fields`. With
-	 * `delegated`, an extension re-registered `ast_edit`, and hands the native tool those paths.
+	 * Previews a rewrite (`ops`; of `target()` when unset) in `paths` through the session's wrapper, under a rule with
+	 * `fields`. With `delegated`, an extension re-registered `ast_edit`, and hands the native tool those paths.
 	 */
 	const preview = async (
 		paths: string[],
-		{ fields, judge, delegated }: { fields?: Partial<Rule>; judge?: Judge; delegated?: string[] } = {},
+		{
+			fields,
+			judge,
+			delegated,
+			ops = [{ pat: "target()", out: "renamed()" }],
+		}: { fields?: Partial<Rule>; judge?: Judge; delegated?: string[]; ops?: { pat: string; out: string }[] } = {},
 	) => {
 		const queue = new ToolChoiceQueue();
 		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
@@ -889,7 +894,6 @@ describe("a gate on the files an ast_edit rewrites", () => {
 			localProtocolOptions: localOptions,
 		});
 		const native = new AstEditTool(staging) as unknown as AgentTool;
-		const ops = [{ pat: "target()", out: "renamed()" }];
 		const runtime = new ExtensionRuntime();
 		const extension = await loadExtensionFromFactory(
 			pi => {
@@ -1009,6 +1013,60 @@ describe("a gate on the files an ast_edit rewrites", () => {
 		await Bun.write(path.join(cwd, secret), "target();\n");
 		await apply();
 		expect(await textOf(secret)).toBe("renamed();\n");
+	});
+
+	it("[gate-241] does not ask a rule whose condition or astCondition is about something else", async () => {
+		for (const fields of [{ condition: ["eval\\("] }, { astCondition: ["eval($A)"] }]) {
+			const { judge, requests } = fakeJudge({ "Is this file guarded?": 1 });
+			expect([fields, (await preview(["src"], { fields, judge })).refusal]).toEqual([fields, undefined]);
+			expect(requests).toHaveLength(0);
+			// Without a judge, a rule that is asked blocks.
+			expect([fields, (await preview(["src"], { fields })).refusal]).toEqual([fields, undefined]);
+		}
+	});
+
+	// The arguments name neither text: the pattern is `call($$$A)`.
+	const source = 'call("a\\\\b",\n\tlegacy);\n';
+	const ops = [{ pat: "call($$$A)", out: "wrap(call($$$A))" }];
+	it.each<[string, Partial<Rule>]>([
+		["removed text", { condition: ["^call\\("] }],
+		["removed text up to its end", { condition: ["legacy\\)$"] }],
+		["added text", { condition: ["^wrap\\(call\\("] }],
+		["text across lines", { condition: [",\\n\\tlegacy"] }],
+		["quotes", { condition: ['\\("a'] }],
+		["backslashes", { condition: ["a\\\\{2}b"] }],
+		["the syntax of removed text", { condition: ["nowhere"], astCondition: ["call($A, legacy)"] }],
+		["the syntax of added text", { astCondition: ["wrap(call($A, legacy))"] }],
+	])("[gate-242] asks a rule that matches %s", async (_what, fields) => {
+		await Bun.write(path.join(cwd, secret), source);
+		const { judge, requests } = fakeJudge({ "Is this file guarded?": 1 });
+		expect((await preview(["src"], { fields, judge, ops })).refusal).toContain(refused);
+		expect(requests).toHaveLength(1);
+	});
+
+	it("[gate-243] asks an astCondition rule about text that does not parse outside its place", async () => {
+		await Bun.write(path.join(cwd, "src/secret/a.json"), '{ "old": 1 }\n');
+		const { judge, requests } = fakeJudge({ "Is this file guarded?": 1 });
+		const { refusal } = await preview(["src/**/*.json"], {
+			fields: { astCondition: ['{ "old": $V }'] },
+			judge,
+			ops: [{ pat: '"old": $V', out: '"new": $V' }],
+		});
+		expect(refusal).toContain(refused);
+		expect(requests).toHaveLength(1);
+	});
+
+	it("[gate-244] writes what was judged when several paths cover a file", async () => {
+		await Bun.write(path.join(cwd, "other/a.ts"), "target();\n");
+		const { judge, requests } = fakeJudge({ "Is this file guarded?": 0 });
+		const { refusal, apply } = await preview(["src", "other", "src/secret"], {
+			judge,
+			ops: [{ pat: "target($$$A)", out: "wrap(target($$$A))" }],
+		});
+		expect(refusal).toBeUndefined();
+		expect(requests).toHaveLength(1);
+		await apply();
+		expect(await textOf(secret)).toBe("wrap(target());\n");
 	});
 });
 
