@@ -30,10 +30,10 @@
  * variadic, and the arm64-darwin ABI passes variadic arguments on the stack,
  * so a fixed-arity FFI signature would read garbage for the third argument.
  */
-import { dlopen, FFIType } from "bun:ffi";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as tty from "node:tty";
+import { ffi } from "./bun/builtin";
 import { getLogPath } from "./dirs";
 
 const STDOUT_FILENO = 1;
@@ -53,16 +53,16 @@ let libcFdOpsCache: LibcFdOps | null | undefined;
 function libcFdOps(): LibcFdOps | null {
 	if (libcFdOpsCache !== undefined) return libcFdOpsCache;
 	libcFdOpsCache = null;
-	if (process.platform === "win32") return null;
+	if (process.platform === "win32" || !ffi.isAvailable) return null;
 	// Darwin: dyld resolves libSystem from the shared cache. Linux: glibc
 	// first, then the generic soname for musl-style layouts.
 	const candidates =
 		process.platform === "darwin" ? ["libSystem.B.dylib", "/usr/lib/libSystem.B.dylib"] : ["libc.so.6", "libc.so"];
 	for (const candidate of candidates) {
 		try {
-			const libc = dlopen(candidate, {
-				dup2: { args: [FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-			});
+			const libc = ffi.dlopen(candidate, {
+				dup2: { args: [ffi.FFIType.i32, ffi.FFIType.i32], returns: ffi.FFIType.i32 },
+			}) as { symbols: LibcFdOps };
 			libcFdOpsCache = libc.symbols;
 			return libcFdOpsCache;
 		} catch {
