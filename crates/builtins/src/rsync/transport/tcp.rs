@@ -379,8 +379,8 @@ fn proxy_request(
 			if (joined.len() * 8 + 5) / 6 >= PROXY_BUF_SIZE - 3 {
 				return Err("authentication information is too long");
 			}
-			use base64::Engine as _;
-			let token = base64::engine::general_purpose::STANDARD.encode(joined.as_bytes());
+			use stencil_encoding::base64::{Engine as _, STANDARD};
+			let token = STANDARD.encode(joined.as_bytes());
 			("\r\nProxy-Authorization: Basic ", token)
 		}
 		None => ("", String::new()),

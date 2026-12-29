@@ -177,7 +177,7 @@ test("switching native checkbox notes saves the draft without checking either bo
 		),
 		{ onSubmit, onCancel: noop, claimKeys },
 	);
-	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
+	ui.shell.dock.slot("composer").set(() => HtmlFormDialog({ model }));
 	const list = ui.node("list", "f0");
 	const arm = ui.node("item", "o0");
 	const leg = ui.node("item", "o1");
@@ -230,7 +230,7 @@ test.each([
 		onCancel: noop,
 		claimKeys: () => ui.shell.focus(card),
 	});
-	ui.shell.dock.slot("ask").set(() => (card = resolveChildren(HtmlFormDialog({ model }))()[0]!));
+	ui.shell.dock.slot("composer").set(() => (card = resolveChildren(HtmlFormDialog({ model }))()[0]!));
 	const list = ui.node("list", "f0");
 	const before = [...list.c];
 	const chosen = [...model.answer(0).checked];
@@ -319,7 +319,7 @@ test.each([
 		onCancel: noop,
 		onPasteImage: noop,
 	});
-	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
+	ui.shell.dock.slot("composer").set(() => HtmlFormDialog({ model }));
 	const prefix = `🌳 ${formatAtomChip({ type: "image", n: 1 }).label} `;
 	ui.send({
 		ev: "edit",
@@ -345,7 +345,7 @@ test("native Other, saved option notes and their folded previews retain the comp
 		),
 		{ onSubmit: noop, onCancel: noop, onPasteImage: noop },
 	);
-	ui.shell.dock.slot("ask").set(() => HtmlFormDialog({ model }));
+	ui.shell.dock.slot("composer").set(() => HtmlFormDialog({ model }));
 	ui.send({ ev: "select", sf: ui.sf, id: ui.node("list", "f0").id, item: ui.node("item", "other").id });
 	model.attachImage(NATIVE_IMAGE, { width: 1, height: 1 });
 	expectNativeImageEditor(ui.node("editor", "other/input").p, "");
