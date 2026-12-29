@@ -228,6 +228,67 @@ describe("Transcript", () => {
 		expect(c2.node.disposed).toBe(false);
 		transcript.clear();
 	});
+
+	it("disposes obsolete parked compact wrappers on unpark when a run shrinks to one row or two runs join", () => {
+		// Case 1: removing the second member of a parked two-member compact run shrinks it to one bare block.
+		{
+			const transcript = new Transcript();
+			const c1 = transcript.append(() => <text text="c1" />, { compact: () => true });
+			const c2 = transcript.append(() => <text text="c2" />, { compact: () => true });
+			createRoot(dispose => {
+				const [run] = transcript.nativeNodes();
+				expect(run?.props()).toMatchObject({ role: "omp.compact" });
+
+				transcript.stage();
+				const worker = transcript.append(() => <text text="worker" />);
+				transcript.commit({ parkExcept: new Set() });
+				// Render the worker view so NativeRuns releases main's chunks before unpark.
+				expect(transcript.nativeNodes()).toEqual([content(worker)]);
+
+				transcript.remove(c2);
+				expect(c2.node.disposed).toBe(true);
+
+				transcript.unpark();
+				expect(transcript.nativeNodes()).toEqual([content(c1)]);
+				expect(run!.disposed).toBe(true);
+				dispose();
+			});
+			transcript.clear();
+		}
+
+		// Case 2: removing a parked noncompact block between two compact runs joins them and disposes the second wrapper.
+		{
+			const transcript = new Transcript();
+			const a1 = transcript.append(() => <text text="a1" />, { compact: () => true });
+			const a2 = transcript.append(() => <text text="a2" />, { compact: () => true });
+			const note = transcript.append(() => <text text="btw" />);
+			const b1 = transcript.append(() => <text text="b1" />, { compact: () => true });
+			const b2 = transcript.append(() => <text text="b2" />, { compact: () => true });
+			createRoot(dispose => {
+				const [runA, noteNode, runB] = transcript.nativeNodes();
+				expect(runA?.props()).toMatchObject({ role: "omp.compact" });
+				expect(noteNode).toBe(content(note));
+				expect(runB?.props()).toMatchObject({ role: "omp.compact" });
+
+				transcript.stage();
+				const worker = transcript.append(() => <text text="worker" />);
+				transcript.commit({ parkExcept: new Set() });
+				expect(transcript.nativeNodes()).toEqual([content(worker)]);
+
+				transcript.remove(note);
+				expect(note.node.disposed).toBe(true);
+
+				transcript.unpark();
+				const joined = transcript.nativeNodes();
+				expect(joined).toEqual([runA!]);
+				expect(runA!.children()).toEqual([content(a1), content(a2), content(b1), content(b2)]);
+				expect(runA!.disposed).toBe(false);
+				expect(runB!.disposed).toBe(true);
+				dispose();
+			});
+			transcript.clear();
+		}
+	});
 });
 
 describe("Overlays", () => {

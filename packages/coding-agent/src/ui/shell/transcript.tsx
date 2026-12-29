@@ -330,6 +330,7 @@ export class Transcript {
 					if (!borrowed.has(block)) block.dispose();
 				}
 				for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
+				this.#nativeRuns.reclaim(this.#parkedWrappers.values());
 				this.#parkedWrappers.clear();
 				for (const { finish } of finalizers.values()) finish();
 			}
@@ -351,6 +352,7 @@ export class Transcript {
 			const tail = this.staged ? this.#blocks.take() : [];
 			this.#target.set(this.#shown);
 			for (const [first, wrapper] of this.#parkedWrappers) this.#wrappers.set(first, wrapper);
+			this.#nativeRuns.reclaim(this.#parkedWrappers.values());
 			this.#parkedWrappers = new Map();
 			const retired = this.#swap(parked, "dispose", tail);
 			if (options?.renew) this.#host?.renew();
@@ -758,7 +760,7 @@ class NativeRuns {
 			if (run >= 0) this.#run(blocks, run, blocks.length, nodes, edges);
 		});
 		for (const wrapper of this.#dropped) {
-			if (wrapper.holds > 0) continue;
+			if (wrapper.holds > 0 || wrapper.node.disposed) continue;
 			const first = wrapper.blocks[0]!.node;
 			if (this.#parked().get(first) === wrapper) continue;
 			const registry = this.#registry();
@@ -772,6 +774,11 @@ class NativeRuns {
 			if (i === nodes.length) return previous;
 		}
 		return nodes.slice();
+	}
+
+	/** Queue restored parked wrappers so the next pass disposes any that no run holds. */
+	reclaim(wrappers: Iterable<CompactRun>): void {
+		for (const wrapper of wrappers) this.#dropped.push(wrapper);
 	}
 
 	#release(previous: readonly CompactRun[], from = 0): void {
