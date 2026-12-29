@@ -1,24 +1,30 @@
 /**
- * Cascade search: semantic passage maps before full-source reading.
+ * Semantic search over a source tree: Spotlight-native 1-wave / 2-wave search
+ * with a Jev 3-wave cascade fallback.
  *
- * 1. Lexical scan ranks every eligible file by query keywords.
- * 2. Filename ranking judges the top candidates by name and place in the tree,
- *    or Spotlight scores them all in one request (the `spotlight` ranker).
- * 3. Passage scoring reads the strongest files, cuts them into byte-bounded
- *    windows, and judges a budgeted verbatim sketch of each window.
- * 4. Verification judges the complete text of the sketches that survived, through `verifyJudge` when one is given.
+ * When Spotlight is available:
+ * - Small scopes (≤ 260 KB and packing into one parallel verification wave)
+ *   skip filename ranking and sketches altogether and verify every passage
+ *   verbatim in one parallel burst.
+ * - Larger scopes list files uncontended, then launch Spotlight filename
+ *   ranking concurrently with the native lexical count scan (zero wait for
+ *   grep). Huge monorepos (> 240 KB of paths) shard directories across
+ *   single-window Spotlight calls followed by a tiny Pass-2 global tournament
+ *   so they stay fast and avoid multi-window timeouts.
+ * - Candidate files go straight to multi-file packed verification (no Wave 2
+ *   sketch round trip), prioritizing lexical hits and whole-file spread.
  *
- * An explicitly named file skips filename ranking and sketches: a sketch cannot
- * stand for a whole file. Every window goes to verification within the same
- * passage budget, and a file that cannot be judged whole is refused, never
- * reported as a miss.
+ * Without Spotlight (or when Spotlight fails), the search falls back to the
+ * 3-wave judge cascade: lexical scan → filename batches → sketch routing →
+ * passage verification.
  *
- * Sketch judgments are only routing signals: a reported heat range always
- * comes from a complete passage. Each judged phase runs its requests through
- * a bounded-parallel dispatcher and drains fully before the next begins.
+ * An explicitly named file skips filename ranking and sketches: every window
+ * goes to verification within the same passage budget, and a file that cannot
+ * be judged whole is refused, never reported as a miss.
  */
 import * as path from "node:path";
 import type { Judge, JudgmentResult, NoulQuestion } from "@oh-my-pi/pi-ai";
+import type { ShellFilesystem } from "@oh-my-pi/pi-natives";
 import type { FindCoverage, FindHit, FindLexicalMatch, FindStats, FindTimeout } from "../details/find";
 import { formatBytes, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
@@ -27,11 +33,21 @@ import { type SpotlightClient, SpotlightError } from "../../spotlight/client";
 import type { SpotlightThinking } from "../../spotlight/types";
 import type { Semaphore } from "../../task/parallel";
 import { throwIfAborted } from "../tool-errors";
-import { fileScore, grepIndex, idf } from "./lexical";
+import { fileScore, type GrepIndex, grepIndex, idf } from "./lexical";
 import { keywords as deriveKeywords } from "./keywords";
-import { type HeatRange, mergeHeat, type Passage, plainContent, selectWindows, sketch, windows } from "./passages";
+import {
+	type HeatRange,
+	mergeHeat,
+	orderWindowsForVerify,
+	type Passage,
+	plainContent,
+	selectWindows,
+	sketch,
+	windows,
+} from "./passages";
 import {
 	entryKey,
+	multiPassageBatch,
 	nameBatch,
 	passageBatch,
 	passageKey,
@@ -39,6 +55,7 @@ import {
 	SPOTLIGHT_FILES,
 	type SketchCard,
 	sketchBatch,
+	spotlightFitsAll,
 	spotlightNameCount,
 	spotlightNames,
 } from "./questions";
@@ -51,7 +68,7 @@ export const PARALLEL = 16;
 const NAME_BATCH = 64;
 /** Lexically ranked files that receive a filename judgment. */
 const JUDGE_CANDIDATES = 128;
-/** Files whose content is read and sketched. */
+/** Files whose content is read and verified. */
 const FILES = 20;
 /** Windows kept per read file. */
 const WINDOWS = 24;
@@ -59,7 +76,7 @@ const WINDOWS = 24;
 const WINDOW_BYTES = 8192;
 /** Bytes per sketch card. */
 const SKETCH_BYTES = 384;
-/** Complete passages verified across all files. */
+/** Complete passages verified across all files in the judge cascade. */
 const FULL_LIMIT = 40;
 /** Windows judged for one explicitly named file: the whole passage budget of a directory search. */
 const FILE_WINDOWS = FULL_LIMIT;
@@ -82,28 +99,52 @@ const SKETCH_STATE_BYTES = 18_000;
 const SKETCH_CARDS_MAX = 48;
 /** Passage state budget per verification request, tags included. */
 const VERIFY_STATE_BYTES = 24 * 1024;
+/** Maximum passages packed into one multi-file verification request. */
+const VERIFY_MAX_PASSAGES_PER_BATCH = 12;
+/** Total source bytes below which a Spotlight search verifies every file directly in one wave. */
+const DIRECT_SCOPE_BYTES = 260 * 1024;
+/** File count cap for the 1-wave direct-verification shortcut. */
+const DIRECT_SCOPE_MAX_FILES = 48;
+/** Source bytes verified directly after Spotlight filename ranking (fits in one parallel wave). */
+const DIRECT_VERIFY_BYTES = 240 * 1024;
+/** Maximum passages verified directly after Spotlight filename ranking. */
+const DIRECT_VERIFY_PASSAGES = 48;
+/**
+ * Path-listing byte size above which Spotlight filename ranking switches from one unsplit
+ * request to directory-interleaved single-window shards plus a tiny Pass-2 global tournament.
+ */
+const SPOTLIGHT_SHARD_THRESHOLD_BYTES = 240_000;
+/** Target UTF-8 byte budget per single-window Spotlight filename shard (~27K tokens < 32K window). */
+const SPOTLIGHT_SHARD_TARGET_BYTES = 105_000;
+/** Upper bound on parallel Spotlight filename shards so mega-repos do not fan out unboundedly. */
+const SPOTLIGHT_MAX_SHARDS = 12;
+/** Top candidates forwarded per shard into the Pass-2 global tournament. */
+const SPOTLIGHT_TOURNAMENT_PER_SHARD = 32;
 /** Wall-clock budget for the native lexical scan. */
 const SCAN_TIMEOUT_MS = 30_000;
 /** Distinct failure messages retained for the report. */
 const FAILURES_KEPT = 5;
 
-/** Ranks eligible filenames in one Spotlight request instead of the judge's name batches. */
+/** Ranks eligible filenames with Spotlight instead of the judge's name batches. */
 export interface CascadeSpotlight {
 	client: Pick<SpotlightClient, "rank">;
 	thinking: SpotlightThinking;
 }
 
-/** How the filename shortlist was ranked, for the experiment journal. */
+/** How the candidate files were selected, for the experiment journal. */
 export interface CascadeRanking {
-	/** The ranker whose scores chose the read set: `judge` also when Spotlight failed and the judge took over. */
-	ranker: "judge" | "spotlight";
+	/**
+	 * The strategy that chose the read set: `direct` verified the whole scope in one wave,
+	 * `spotlight` ranked filenames with Spotlight, and `judge` ranked with the judge (also on Spotlight failure).
+	 */
+	ranker: "direct" | "judge" | "spotlight";
 	/** Candidates considered by the ranker that chose the read set. */
 	candidates: number;
 	/** Root-relative paths whose content was read, in selection order. */
 	read: string[];
-	/** The Spotlight request, when one was sent. */
+	/** The Spotlight request summary, when Spotlight was invoked. */
 	spotlight?: { ms: number; inputTokens: number; costUsd: number; error?: string };
-	/** Filename batches the judge did not have to answer. */
+	/** Judge requests avoided compared to the judge-only cascade (filename batches and skipped sketch batches). */
 	judgeRequestsSaved: number;
 }
 
@@ -160,6 +201,86 @@ interface FilePlan {
 	total: number;
 	truncated: boolean;
 	passages: Passage[];
+}
+
+interface VerifyItem {
+	f: number;
+	rel: string;
+	passage: Passage;
+	bytes: number;
+}
+
+interface VerifyJob {
+	items: VerifyItem[];
+	request: Request;
+}
+
+interface VerifiedFile {
+	score: number;
+	heat: HeatRange[];
+	lines: number;
+	bytes: number;
+}
+
+/**
+ * Partition path-ordered entry indices into balanced shards while keeping every
+ * directory's files together (preserving sibling locality and balancing `src/`/`test/` across shards).
+ */
+function dirInterleavedShards(
+	indices: readonly number[],
+	entries: readonly FileEntry[],
+	shardCount: number,
+): number[][] {
+	const dirs: number[][] = [];
+	let currentDir: string | undefined;
+	let group: number[] = [];
+	for (const idx of indices) {
+		const rel = entries[idx]!.rel;
+		const slash = rel.lastIndexOf("/");
+		const dir = slash === -1 ? "" : rel.slice(0, slash);
+		if (dir !== currentDir && group.length > 0) {
+			dirs.push(group);
+			group = [];
+		}
+		currentDir = dir;
+		group.push(idx);
+	}
+	if (group.length > 0) dirs.push(group);
+
+	const shards = Array.from({ length: shardCount }, () => ({ indices: [] as number[], bytes: 0 }));
+	for (const dirGroup of dirs) {
+		let target = 0;
+		for (let s = 1; s < shardCount; s++) {
+			if (shards[s]!.bytes < shards[target]!.bytes) target = s;
+		}
+		const bucket = shards[target]!;
+		for (const idx of dirGroup) {
+			bucket.indices.push(idx);
+			bucket.bytes += Buffer.byteLength(entries[idx]!.rel) + 1;
+		}
+	}
+	return shards.map(shard => shard.indices).filter(shard => shard.length > 0);
+}
+
+/** Pack passage verification items into byte-bounded multi-file requests, preserving item order. */
+function packVerifyBatches(query: string, items: readonly VerifyItem[]): VerifyJob[] {
+	const batches: VerifyItem[][] = [];
+	let current: VerifyItem[] = [];
+	let currentBytes = 0;
+	for (const item of items) {
+		if (
+			current.length > 0 &&
+			(currentBytes + item.bytes > VERIFY_STATE_BYTES || current.length >= VERIFY_MAX_PASSAGES_PER_BATCH)
+		) {
+			batches.push(current);
+			current = [];
+			currentBytes = 0;
+		}
+		current.push(item);
+		currentBytes += item.bytes;
+	}
+	if (current.length > 0) batches.push(current);
+	return batches.map(batch => ({ items: batch, request: multiPassageBatch(query, batch) }));
 }
 
 type Answers = JudgmentResult<Record<string, NoulQuestion>>;
@@ -332,60 +453,247 @@ class Cascade {
 	}
 
 	async run(): Promise<CascadeResult> {
-		const { root, filesystem, query, includeHidden, onProgress } = this.#options;
+		const { root, filesystem, query, includeHidden, onProgress, spotlight } = this.#options;
 		const signal = this.#signal;
 		const keywords = deriveKeywords(query, this.#options.extraKeywords);
 		const singleFile = root.type === "file";
+		const native = filesystem.shellFilesystem();
 
 		if (!singleFile) onProgress?.("lexical scan");
-		const native = filesystem.shellFilesystem();
-		const scanMs = singleFile ? undefined : this.#budgetMs(4);
+		if (singleFile) {
+			const entries = await listFiles(root, { includeHidden, filesystem: native, signal });
+			this.stats.listed = entries.length;
+			return this.#runSingleFile(entries, keywords);
+		}
+
+		if (spotlight) {
+			// List uncontended first (~1-85ms), then either verify tiny scopes in one wave
+			// or launch Spotlight filename ranking concurrently with the lexical scan.
+			const entries = await listFiles(root, { includeHidden, filesystem: native, signal });
+			this.stats.listed = entries.length;
+			if (entries.length === 0) {
+				const ranking: CascadeRanking = { ranker: "direct", candidates: 0, read: [], judgeRequestsSaved: 0 };
+				return this.#buildResult([], entries, [], keywords, ranking, false, 0, undefined);
+			}
+			const direct = await this.#tryDirectScope(entries, keywords);
+			if (direct) return direct;
+			return this.#runSpotlightSearch(entries, keywords, spotlight, native);
+		}
+
+		const scanMs = this.#budgetMs(4);
 		const [entries, index] = await Promise.all([
 			listFiles(root, { includeHidden, filesystem: native, signal }),
-			// A named file's lexical rank cannot reject it; scoring needs no index either.
-			singleFile
-				? Promise.resolve(undefined)
-				: grepIndex(root.path, keywords, {
-						includeHidden,
-						filesystem: native,
-						signal,
-						timeoutMs: scanMs === undefined ? SCAN_TIMEOUT_MS : undefined,
-						budgetMs: scanMs === undefined ? undefined : Math.min(scanMs, SCAN_TIMEOUT_MS),
-					}),
+			grepIndex(root.path, keywords, {
+				includeHidden,
+				filesystem: native,
+				signal,
+				timeoutMs: scanMs === undefined ? SCAN_TIMEOUT_MS : undefined,
+				budgetMs: scanMs === undefined ? undefined : Math.min(scanMs, SCAN_TIMEOUT_MS),
+			}),
 		]);
 		this.stats.listed = entries.length;
+		return this.#runJudgeCascade(entries, index, keywords, [], {
+			ranker: "judge",
+			candidates: Math.min(entries.length, JUDGE_CANDIDATES),
+			read: [],
+			judgeRequestsSaved: 0,
+		});
+	}
+
+	/** Explicit single file: verify every window whole or refuse. */
+	async #runSingleFile(entries: readonly FileEntry[], keywords: string[]): Promise<CascadeResult> {
+		const { query, onProgress } = this.#options;
+		const weights = keywords.map(() => 1);
+		const ranking: CascadeRanking = {
+			ranker: "judge",
+			candidates: entries.length,
+			read: entries.map(entry => entry.rel),
+			judgeRequestsSaved: 0,
+		};
+		if (entries.length === 0) {
+			return this.#buildResult([], entries, [], keywords, ranking, false, 0, undefined);
+		}
+		onProgress?.(`reading ${entries.length} files`);
+		const files = await this.#readFiles(
+			entries.map((_, node) => node),
+			entries,
+			keywords,
+			weights,
+			true,
+		);
+		const verifyJobs = this.#singleFileVerifyJobs(query, files, entries);
+		const totalPassages = files.reduce((sum, plan) => sum + plan.passages.length, 0);
+		onProgress?.(`verifying ${totalPassages} passages in ${files.length} files`);
+		const { results, timeout } = await this.#verifyBatches(verifyJobs, totalPassages, false);
+		return this.#buildResult(files, entries, [], keywords, ranking, false, 0, timeout, results);
+	}
+
+	/**
+	 * 1-wave direct verification when a Spotlight-enabled directory search is small enough
+	 * that every file's passages fit in one parallel verification wave (≤ {@link PARALLEL}
+	 * multi-file 24 KB batches). Returns `undefined` when the scope needs Wave 1 ranking.
+	 */
+	async #tryDirectScope(entries: readonly FileEntry[], keywords: string[]): Promise<CascadeResult | undefined> {
+		if (entries.length > DIRECT_SCOPE_MAX_FILES) return undefined;
+		let totalBytes = 0;
+		for (const entry of entries) {
+			totalBytes += entry.size;
+			if (totalBytes > DIRECT_SCOPE_BYTES) return undefined;
+		}
+		const { query, onProgress } = this.#options;
+		const weights = keywords.map(() => 1);
+		onProgress?.(`reading ${entries.length} files`);
+		const files = await this.#readFiles(
+			entries.map((_, node) => node),
+			entries,
+			keywords,
+			weights,
+			false,
+		);
+		const items: VerifyItem[] = [];
+		files.forEach((plan, f) => {
+			const rel = entries[plan.node]!.rel;
+			for (const passage of plan.passages) {
+				items.push({ f, rel, passage, bytes: Buffer.byteLength(plainContent(passage)) });
+			}
+		});
+		const verifyJobs = packVerifyBatches(query, items);
+		if (verifyJobs.length > PARALLEL) return undefined;
+		const sketchCardsPerBatch = Math.min(
+			SKETCH_CARDS_MAX,
+			Math.max(1, Math.floor(SKETCH_STATE_BYTES / SKETCH_BYTES)),
+		);
+		const ranking: CascadeRanking = {
+			ranker: "direct",
+			candidates: entries.length,
+			read: entries.map(entry => entry.rel),
+			judgeRequestsSaved:
+				Math.ceil(Math.min(entries.length, JUDGE_CANDIDATES) / NAME_BATCH) +
+				Math.ceil(items.length / sketchCardsPerBatch),
+		};
+		if (items.length === 0) {
+			return this.#buildResult(files, entries, [], keywords, ranking, false, 0, undefined);
+		}
+		onProgress?.(`verifying ${items.length} passages in ${files.length} files`);
+		const { results, timeout } = await this.#verifyBatches(verifyJobs, items.length, false);
+		return this.#buildResult(files, entries, [], keywords, ranking, false, 0, timeout, results);
+	}
+
+	/**
+	 * Spotlight 2-wave search: concurrent filename ranking + lexical count scan, then
+	 * direct multi-file packed verification without a sketch wave. Falls back to the
+	 * judge cascade on Spotlight failure.
+	 */
+	async #runSpotlightSearch(
+		entries: readonly FileEntry[],
+		keywords: string[],
+		spotlight: CascadeSpotlight,
+		native: ShellFilesystem,
+	): Promise<CascadeResult> {
+		const { root, query, includeHidden, onProgress } = this.#options;
+		const scanMs = this.#budgetMs(4);
+		const grepPromise = grepIndex(root.path, keywords, {
+			includeHidden,
+			filesystem: native,
+			signal: this.#options.signal,
+			budgetSignal: this.#options.deadline,
+			timeoutMs: scanMs === undefined ? SCAN_TIMEOUT_MS : undefined,
+			budgetMs: scanMs === undefined ? undefined : Math.min(scanMs, SCAN_TIMEOUT_MS),
+		});
+
+		const nameScore: (number | undefined)[] = [];
+		const ranking: CascadeRanking = {
+			ranker: "judge",
+			candidates: Math.min(entries.length, JUDGE_CANDIDATES),
+			read: [],
+			judgeRequestsSaved: 0,
+		};
+
+		const probeRequest = spotlightNames(query, [], spotlight.thinking);
+		let index: GrepIndex;
+		let deadlineHit: boolean;
+		if (spotlightFitsAll(probeRequest, entries)) {
+			// All filenames fit inside Spotlight's 1M context: launch Wave 1 immediately without waiting on grep.
+			const [hit, grepResult] = await Promise.all([
+				this.#untilDeadline(this.#spotlightNames(spotlight, undefined, entries, nameScore, ranking)),
+				grepPromise,
+			]);
+			deadlineHit = hit;
+			index = grepResult;
+		} else {
+			// Mega-repo (> 1M filename tokens): wait for lexical scores to choose the strongest prefix.
+			index = await grepPromise;
+			const weights = idf(index);
+			const ranked = this.#rankLexical(entries, index, weights, keywords);
+			deadlineHit = await this.#untilDeadline(this.#spotlightNames(spotlight, ranked, entries, nameScore, ranking));
+		}
+
+		if (ranking.ranker !== "spotlight") {
+			// Spotlight failed or timed out before answering: hand off cleanly to the judge cascade.
+			return this.#runJudgeCascade(entries, index, keywords, nameScore, ranking, deadlineHit);
+		}
+
+		if (index.partial) {
+			index.filesScanned = entries.length;
+			this.#fail("lexical scan", "scan budget expired; using partial keyword counts");
+		}
+		const weights = idf(index);
+		const ranked = this.#rankLexical(entries, index, weights, keywords);
+		const selected = this.#selectFiles(ranked, nameScore);
+		ranking.read = selected.map(node => entries[node]!.rel);
+		onProgress?.(`reading ${selected.length} files`);
+		const files = await this.#readFiles(selected, entries, keywords, weights, false);
+
+		// Direct multi-file packed verification: skip Wave 2 sketches completely.
+		const totalWindows = files.reduce((sum, plan) => sum + plan.passages.length, 0);
+		const sketchCardsPerBatch = Math.min(
+			SKETCH_CARDS_MAX,
+			Math.max(1, Math.floor(SKETCH_STATE_BYTES / SKETCH_BYTES)),
+		);
+		ranking.judgeRequestsSaved += Math.ceil(totalWindows / sketchCardsPerBatch);
+		const verifyItems = deadlineHit ? [] : this.#selectDirectPassages(files, entries);
+		if (!deadlineHit) this.stats.windowsPruned += totalWindows - verifyItems.length;
+		const verifyJobs = packVerifyBatches(query, verifyItems);
+		const filesTouched = new Set(verifyItems.map(item => item.f)).size;
+		if (!deadlineHit) onProgress?.(`verifying ${verifyItems.length} passages in ${filesTouched} files`);
+		const { results, timeout } = await this.#verifyBatches(verifyJobs, verifyItems.length, deadlineHit);
+		return this.#buildResult(
+			files,
+			entries,
+			nameScore,
+			keywords,
+			ranking,
+			Boolean(index.partial),
+			0,
+			timeout,
+			results,
+		);
+	}
+
+	/** Judge-only 3-wave cascade: filename batches → sketch routing → per-file passage verification. */
+	async #runJudgeCascade(
+		entries: readonly FileEntry[],
+		index: GrepIndex | undefined,
+		keywords: string[],
+		nameScore: (number | undefined)[],
+		ranking: CascadeRanking,
+		initialDeadlineHit = false,
+	): Promise<CascadeResult> {
+		const { root, query, onProgress } = this.#options;
+		const signal = this.#signal;
 		if (index?.partial) {
 			// The interrupted native scan has no final file count. Use the independent listing for IDF.
 			index.filesScanned = entries.length;
 			this.#fail("lexical scan", "scan budget expired; using partial keyword counts");
 		}
 		const weights = index ? idf(index) : keywords.map(() => 1);
-		const noCounts = Array.from({ length: keywords.length }, () => 0);
-		const ranked = entries
-			.map((entry, node) => ({
-				node,
-				lex: index ? fileScore(index.perFileKw.get(entry.rel) ?? noCounts, weights, entry.rel, keywords) : 0,
-			}))
-			.sort((a, b) => b.lex - a.lex || a.node - b.node);
-		const nameScore: (number | undefined)[] = [];
-		const ranking: CascadeRanking = {
-			ranker: "judge",
-			candidates: Math.min(ranked.length, JUDGE_CANDIDATES),
-			read: [],
-			judgeRequestsSaved: 0,
-		};
-		// Wave 1: Spotlight considers the whole listing when it fits. The judge
-		// only ever ranks its lexical shortlist, including on Spotlight failure.
-		let deadlineHit = false;
-		if (!singleFile && this.#options.spotlight && ranked.length > 0) {
-			deadlineHit = await this.#untilDeadline(
-				this.#spotlightNames(this.#options.spotlight, ranked, entries, nameScore, ranking),
-			);
-		}
+		const ranked = this.#rankLexical(entries, index, weights, keywords);
 		// If even 20 names couldn't fit, fill the read budget from the lexical leaders as usual.
 		ranked.length = Math.max(ranking.candidates, Math.min(FILES, ranked.length));
+
+		let deadlineHit = initialDeadlineHit;
 		let namesStalled = false;
-		if (!deadlineHit && !singleFile && ranking.ranker === "judge") {
+		if (!deadlineHit && ranked.length > 0) {
 			const project = path.basename(root.path);
 			const nameJobs = chunks(ranked, NAME_BATCH).map(batch => ({
 				batch,
@@ -420,63 +728,18 @@ class Cascade {
 			namesStalled = !deadlineHit && nameSignal?.aborted === true && answered === 0;
 		}
 
-		// The two strongest lexical candidates are read regardless of the name
-		// judgment; the rest of the budget follows name score, then lexical rank.
-		const selected = singleFile
-			? ranked.map(candidate => candidate.node)
-			: ranked.slice(0, Math.min(FILES, 2)).map(candidate => candidate.node);
-		if (!singleFile) {
-			ranked.sort((a, b) => (nameScore[b.node] ?? 0) - (nameScore[a.node] ?? 0) || b.lex - a.lex);
-			for (const candidate of ranked) {
-				if (selected.length >= FILES) break;
-				if (!selected.includes(candidate.node)) selected.push(candidate.node);
-			}
-		}
+		const selected = this.#selectFiles(ranked, nameScore);
 		ranking.read = selected.map(node => entries[node]!.rel);
 		onProgress?.(`reading ${selected.length} files`);
-		const plans = await Promise.all(
-			selected.map(async (node): Promise<FilePlan | undefined> => {
-				const entry = entries[node]!;
-				try {
-					const read = await readText(filesystem, entry.path, singleFile ? FILE_BYTES : READ_LIMIT);
-					if (singleFile && read.truncated) {
-						throw new ToolError(
-							`find cannot judge the whole explicit file: exceeds the ${formatBytes(FILE_BYTES)} read limit`,
-						);
-					}
-					const all = windows(read.text, WINDOW_BYTES, keywords, weights);
-					if (singleFile && all.some(passage => passage.truncated)) {
-						throw new ToolError(
-							`find cannot judge the whole explicit file: a line exceeds the ${formatBytes(WINDOW_BYTES)} passage limit`,
-						);
-					}
-					if (singleFile && all.length > FILE_WINDOWS) {
-						throw new ToolError(
-							`find cannot judge the whole explicit file: ${all.length} passages exceed the ${FILE_WINDOWS}-passage budget`,
-						);
-					}
-					const passages = singleFile ? all : selectWindows(all, WINDOWS);
-					if (passages.length === 0) return undefined;
-					return { node, total: lines(read.text).length, truncated: read.truncated, passages };
-				} catch (error) {
-					if (error instanceof ToolError) throw error;
-					// Binary and blank files are expected misses, not failures worth reporting.
-					if (!(error instanceof ReadTextError) || error.kind === "io") this.#fail(`read ${entry.rel}`, error);
-					return undefined;
-				}
-			}),
-		);
-		const files = plans.filter((plan): plan is FilePlan => plan !== undefined);
+		const files = await this.#readFiles(selected, entries, keywords, weights, false);
 
-		// Wave 2: sketch routing over mixed-file cards; a named file verifies every window.
+		// Wave 2: sketch routing over mixed-file cards.
 		const cards: { f: number; p: number }[] = [];
 		files.forEach((plan, f) => plan.passages.forEach((_, p) => cards.push({ f, p })));
 		let sketchSentBytes = 0;
 		const candidates: { f: number; p: number; score: number }[] = [];
 		if (!deadlineHit) {
-			if (singleFile) {
-				cards.forEach(card => candidates.push({ ...card, score: 1 }));
-			} else if (namesStalled) {
+			if (namesStalled) {
 				// Unrouted passages qualify at the cutoff and order by lexical passage score below.
 				cards.forEach(card => candidates.push({ ...card, score: CUTOFF }));
 				this.#fail("sketches", "skipped: the judge answered no filename batch in time");
@@ -516,10 +779,10 @@ class Cascade {
 		);
 		const survivors = deadlineHit
 			? []
-			: candidates.filter(candidate => singleFile || candidate.score >= CUTOFF).slice(0, FULL_LIMIT);
+			: candidates.filter(candidate => candidate.score >= CUTOFF).slice(0, FULL_LIMIT);
 		if (!deadlineHit) this.stats.windowsPruned += cards.length - survivors.length;
 
-		// Wave 3: queue each batch at its strongest survivor's rank, then fill it in place.
+		// Wave 3: queue each per-file batch at its strongest survivor's rank, then fill it in place.
 		const batchSize = Math.max(1, Math.floor(VERIFY_STATE_BYTES / WINDOW_BYTES));
 		const lastBatch = new Map<number, Passage[]>();
 		const batches: { f: number; passages: Passage[] }[] = [];
@@ -532,30 +795,170 @@ class Cascade {
 			}
 			passages.push(files[f]!.passages[p]!);
 		}
-		const verifyJobs = batches.map(({ f, passages }) => {
+		const verifyJobs: VerifyJob[] = batches.map(({ f, passages }) => {
 			const rel = entries[files[f]!.node]!.rel;
 			passages.sort((a, b) => a.start - b.start);
-			return { f, passages, request: passageBatch(query, rel, passages) };
+			return {
+				items: passages.map(passage => ({ f, rel, passage, bytes: Buffer.byteLength(plainContent(passage)) })),
+				request: passageBatch(query, rel, passages),
+			};
 		});
 		if (!deadlineHit) onProgress?.(`verifying ${survivors.length} passages in ${lastBatch.size} files`);
-		const results = new Map<number, { score: number; heat: HeatRange[]; lines: number; bytes: number }>();
+		const { results, timeout } = await this.#verifyBatches(verifyJobs, survivors.length, deadlineHit);
+		return this.#buildResult(
+			files,
+			entries,
+			nameScore,
+			keywords,
+			ranking,
+			Boolean(index?.partial),
+			sketchSentBytes,
+			timeout,
+			results,
+		);
+	}
+
+	#rankLexical(
+		entries: readonly FileEntry[],
+		index: GrepIndex | undefined,
+		weights: readonly number[],
+		keywords: readonly string[],
+	): { node: number; lex: number }[] {
+		const noCounts = Array.from({ length: keywords.length }, () => 0);
+		return entries
+			.map((entry, node) => ({
+				node,
+				lex: index ? fileScore(index.perFileKw.get(entry.rel) ?? noCounts, weights, entry.rel, keywords) : 0,
+			}))
+			.sort((a, b) => b.lex - a.lex || a.node - b.node);
+	}
+
+	/**
+	 * The two strongest lexical candidates are read regardless of the name judgment;
+	 * the rest of the read budget follows name score, then lexical rank.
+	 */
+	#selectFiles(ranked: { node: number; lex: number }[], nameScore: readonly (number | undefined)[]): number[] {
+		const selected = ranked.slice(0, Math.min(FILES, 2)).map(candidate => candidate.node);
+		const byName = [...ranked].sort((a, b) => (nameScore[b.node] ?? 0) - (nameScore[a.node] ?? 0) || b.lex - a.lex);
+		for (const candidate of byName) {
+			if (selected.length >= FILES) break;
+			if (!selected.includes(candidate.node)) selected.push(candidate.node);
+		}
+		return selected;
+	}
+
+	async #readFiles(
+		selected: readonly number[],
+		entries: readonly FileEntry[],
+		keywords: readonly string[],
+		weights: readonly number[],
+		singleFile: boolean,
+	): Promise<FilePlan[]> {
+		const { filesystem } = this.#options;
+		const plans = await Promise.all(
+			selected.map(async (node): Promise<FilePlan | undefined> => {
+				const entry = entries[node]!;
+				try {
+					const read = await readText(filesystem, entry.path, singleFile ? FILE_BYTES : READ_LIMIT);
+					if (singleFile && read.truncated) {
+						throw new ToolError(
+							`find cannot judge the whole explicit file: exceeds the ${formatBytes(FILE_BYTES)} read limit`,
+						);
+					}
+					const all = windows(read.text, WINDOW_BYTES, keywords, weights);
+					if (singleFile && all.some(passage => passage.truncated)) {
+						throw new ToolError(
+							`find cannot judge the whole explicit file: a line exceeds the ${formatBytes(WINDOW_BYTES)} passage limit`,
+						);
+					}
+					if (singleFile && all.length > FILE_WINDOWS) {
+						throw new ToolError(
+							`find cannot judge the whole explicit file: ${all.length} passages exceed the ${FILE_WINDOWS}-passage budget`,
+						);
+					}
+					const passages = singleFile ? all : selectWindows(all, WINDOWS);
+					if (passages.length === 0) return undefined;
+					return { node, total: lines(read.text).length, truncated: read.truncated, passages };
+				} catch (error) {
+					if (error instanceof ToolError) throw error;
+					// Binary and blank files are expected misses, not failures worth reporting.
+					if (!(error instanceof ReadTextError) || error.kind === "io") this.#fail(`read ${entry.rel}`, error);
+					return undefined;
+				}
+			}),
+		);
+		return plans.filter((plan): plan is FilePlan => plan !== undefined);
+	}
+
+	/**
+	 * Deal windows round-robin across read files in priority order (lexically matched
+	 * windows first, then whole-file spread) up to the direct-verification byte and
+	 * passage caps, then regroup by file priority and line order for tight packing.
+	 */
+	#selectDirectPassages(files: readonly FilePlan[], entries: readonly FileEntry[]): VerifyItem[] {
+		const orderedPerFile = files.map((plan, f) => ({
+			f,
+			rel: entries[plan.node]!.rel,
+			passages: orderWindowsForVerify(plan.passages),
+		}));
+		const picked: VerifyItem[] = [];
+		let usedBytes = 0;
+		for (let round = 0; picked.length < DIRECT_VERIFY_PASSAGES && usedBytes < DIRECT_VERIFY_BYTES; round++) {
+			let added = false;
+			for (const file of orderedPerFile) {
+				if (round >= file.passages.length || picked.length >= DIRECT_VERIFY_PASSAGES) continue;
+				const passage = file.passages[round]!;
+				const bytes = Buffer.byteLength(plainContent(passage));
+				if (picked.length > 0 && usedBytes + bytes > DIRECT_VERIFY_BYTES) continue;
+				picked.push({ f: file.f, rel: file.rel, passage, bytes });
+				usedBytes += bytes;
+				added = true;
+			}
+			if (!added) break;
+		}
+		picked.sort((a, b) => a.f - b.f || a.passage.start - b.passage.start);
+		return picked;
+	}
+
+	#singleFileVerifyJobs(query: string, files: readonly FilePlan[], entries: readonly FileEntry[]): VerifyJob[] {
+		const batchSize = Math.max(1, Math.floor(VERIFY_STATE_BYTES / WINDOW_BYTES));
+		const jobs: VerifyJob[] = [];
+		files.forEach((plan, f) => {
+			const rel = entries[plan.node]!.rel;
+			for (const batch of chunks(plan.passages, batchSize)) {
+				jobs.push({
+					items: batch.map(passage => ({ f, rel, passage, bytes: Buffer.byteLength(plainContent(passage)) })),
+					request: passageBatch(query, rel, batch),
+				});
+			}
+		});
+		return jobs;
+	}
+
+	async #verifyBatches(
+		verifyJobs: readonly VerifyJob[],
+		totalPassages: number,
+		deadlineHit: boolean,
+	): Promise<{ results: Map<number, VerifiedFile>; timeout: FindTimeout | undefined }> {
+		const results = new Map<number, VerifiedFile>();
 		let timeout: FindTimeout | undefined = deadlineHit ? { verified: 0, passages: 0 } : undefined;
+		if (deadlineHit || verifyJobs.length === 0) return { results, timeout };
 		const verifier = this.#options.verifyJudge ?? this.#options.judge;
-		const verification = this.#dispatch(verifier, verifyJobs, signal, (job, outcome) => {
+		const verification = this.#dispatch(verifier, verifyJobs, this.#signal, (job, outcome) => {
 			if (!outcome.ok) {
 				this.#fail("verification", outcome.error);
 				return;
 			}
-			let entry = results.get(job.f);
-			if (!entry) {
-				entry = { score: 0, heat: [], lines: 0, bytes: 0 };
-				results.set(job.f, entry);
-			}
-			job.passages.forEach((passage, k) => {
+			job.items.forEach(({ f, passage }, k) => {
 				const score = noul(outcome, passageKey(k));
 				if (score === undefined) {
 					this.stats.unanswered++;
 					return;
+				}
+				let entry = results.get(f);
+				if (!entry) {
+					entry = { score: 0, heat: [], lines: 0, bytes: 0 };
+					results.set(f, entry);
 				}
 				const text = plainContent(passage);
 				entry.score = Math.max(entry.score, score);
@@ -571,9 +974,22 @@ class Cascade {
 			});
 		});
 		if (await this.#untilDeadline(verification)) {
-			timeout = { verified: this.stats.windowsJudged, passages: survivors.length };
+			timeout = { verified: this.stats.windowsJudged, passages: totalPassages };
 		}
+		return { results, timeout };
+	}
 
+	#buildResult(
+		files: readonly FilePlan[],
+		entries: readonly FileEntry[],
+		nameScore: readonly (number | undefined)[],
+		keywords: string[],
+		ranking: CascadeRanking,
+		indexPartial: boolean,
+		sketchSentBytes: number,
+		timeout: FindTimeout | undefined,
+		results: ReadonlyMap<number, VerifiedFile> = new Map(),
+	): CascadeResult {
 		const threshold = this.#options.threshold ?? THRESHOLD;
 		const hits: FindHit[] = [];
 		this.stats.filesRead = files.length;
@@ -594,13 +1010,13 @@ class Cascade {
 		this.stats.fileBytes += sketchSentBytes;
 		hits.sort((a, b) => b.contentScore - a.contentScore);
 		const { requests, failed, expired } = this.stats;
-		const partial = failed > 0 || expired > 0 || timeout || index?.partial;
+		const partial = failed > 0 || expired > 0 || timeout || indexPartial;
 		const coverage: FindCoverage =
 			failed > 0 && failed + expired === requests ? "unavailable" : partial ? "partial" : "complete";
 		// Every judge request failed, or the deadline fired before any hit was
-		// verified, but the lexical pass already read the strongest files and
-		// cut keyword windows: surface those literal matches so the caller need
-		// not re-run the search with grep.
+		// verified, but the search already read the strongest files and cut
+		// keyword windows: surface those literal matches so the caller need not
+		// re-run the search with grep.
 		const lexicalFallback =
 			coverage === "unavailable" || (timeout !== undefined && hits.length === 0)
 				? fallbackMatches(files, entries, keywords)
@@ -620,45 +1036,127 @@ class Cascade {
 	}
 
 	/**
-	 * Fit one listing in lexical-priority order, but send it in path order.
+	 * Score filenames with Spotlight. Normal repositories go in one path-ordered request;
+	 * huge repositories (> {@link SPOTLIGHT_SHARD_THRESHOLD_BYTES} of path text) shard whole
+	 * directories into parallel single-window calls followed by one tiny Pass-2 global tournament
+	 * so Spotlight stays fast and avoids multi-window timeouts.
 	 */
 	async #spotlightNames(
 		spotlight: CascadeSpotlight,
-		ranked: readonly { node: number }[],
+		ranked: readonly { node: number }[] | undefined,
 		entries: readonly FileEntry[],
 		nameScore: (number | undefined)[],
 		ranking: CascadeRanking,
 	): Promise<void> {
 		const { query, onProgress, deadlineAt } = this.#options;
-		const items: string[] = [];
-		const request = spotlightNames(query, items, spotlight.thinking);
-		const count = spotlightNameCount(request, ranked, entries);
-		if (!count) return;
-		// listFiles already returns path order; only a bounded subset needs reordering.
-		const subset = count < entries.length ? ranked.slice(0, count).sort((a, b) => a.node - b.node) : undefined;
-		for (let i = 0; i < count; i++) items.push(entries[subset?.[i]?.node ?? i]!.rel);
+		let indices: number[];
+		let capped = false;
+		if (ranked === undefined) {
+			indices = entries.map((_, node) => node);
+		} else {
+			const probe = spotlightNames(query, [], spotlight.thinking);
+			const count = spotlightNameCount(probe, ranked, entries);
+			if (!count) return;
+			capped = count < entries.length;
+			indices = capped
+				? ranked
+						.slice(0, count)
+						.map(candidate => candidate.node)
+						.sort((a, b) => a - b)
+				: entries.map((_, node) => node);
+		}
+		if (indices.length === 0) return;
 
 		// In addition to the client's configured timeout, leave at least half the
-		// remaining find budget for the fallback judge, sketches, and verification.
+		// remaining find budget for verification (and fallback if Spotlight fails).
 		const ms = deadlineAt === undefined ? undefined : Math.floor((deadlineAt - performance.now()) / 2);
 		if (ms !== undefined && ms <= 0) return;
 		const timeout = ms === undefined ? undefined : AbortSignal.timeout(ms);
 		const signal = timeout && this.#signal ? AbortSignal.any([timeout, this.#signal]) : (timeout ?? this.#signal);
-		onProgress?.(`spotlight ranking ${count} files`);
+		onProgress?.(`spotlight ranking ${indices.length} files`);
 		const started = performance.now();
+		let pathBytes = 0;
+		for (const node of indices) pathBytes += Buffer.byteLength(entries[node]!.rel) + 1;
+
 		try {
-			const reply = await untilAborted(signal, () => spotlight.client.rank(request, signal));
-			const scores = reply.scores[SPOTLIGHT_FILES]!;
-			for (let i = 0; i < count; i++) nameScore[subset?.[i]?.node ?? i] = scores[i];
-			this.stats.judged += count;
+			let inputTokens = 0;
+			let costUsd = 0;
+			let apiMs = 0;
+			let spotlightMs = 0;
+			if (!capped && pathBytes > SPOTLIGHT_SHARD_THRESHOLD_BYTES) {
+				const shardCount = Math.min(
+					SPOTLIGHT_MAX_SHARDS,
+					Math.max(2, Math.ceil(pathBytes / SPOTLIGHT_SHARD_TARGET_BYTES)),
+				);
+				const shards = dirInterleavedShards(indices, entries, shardCount);
+				const replies = await untilAborted(signal, () =>
+					Promise.all(
+						shards.map(shard =>
+							spotlight.client.rank(
+								spotlightNames(
+									query,
+									shard.map(node => entries[node]!.rel),
+									spotlight.thinking,
+								),
+								signal,
+							),
+						),
+					),
+				);
+				const finalists: number[] = [];
+				let maxShardMs = 0;
+				replies.forEach((reply, s) => {
+					inputTokens += reply.inputTokens;
+					costUsd += reply.costUsd;
+					apiMs += reply.ms;
+					maxShardMs = Math.max(maxShardMs, reply.ms);
+					const shard = shards[s]!;
+					const scores = reply.scores[SPOTLIGHT_FILES]!;
+					const top = shard
+						.map((node, i) => ({ node, score: scores[i]! }))
+						.sort((a, b) => b.score - a.score)
+						.slice(0, SPOTLIGHT_TOURNAMENT_PER_SHARD);
+					for (const item of top) finalists.push(item.node);
+				});
+				finalists.sort((a, b) => a - b);
+				const tournament = await untilAborted(signal, () =>
+					spotlight.client.rank(
+						spotlightNames(
+							query,
+							finalists.map(node => entries[node]!.rel),
+							spotlight.thinking,
+						),
+						signal,
+					),
+				);
+				inputTokens += tournament.inputTokens;
+				costUsd += tournament.costUsd;
+				apiMs += tournament.ms;
+				spotlightMs = maxShardMs + tournament.ms;
+				for (const node of indices) nameScore[node] = 0;
+				const globalScores = tournament.scores[SPOTLIGHT_FILES]!;
+				for (let i = 0; i < finalists.length; i++) nameScore[finalists[i]!] = globalScores[i];
+			} else {
+				const items = indices.map(node => entries[node]!.rel);
+				const reply = await untilAborted(signal, () =>
+					spotlight.client.rank(spotlightNames(query, items, spotlight.thinking), signal),
+				);
+				inputTokens = reply.inputTokens;
+				costUsd = reply.costUsd;
+				apiMs = reply.ms;
+				spotlightMs = reply.ms;
+				const scores = reply.scores[SPOTLIGHT_FILES]!;
+				for (let i = 0; i < indices.length; i++) nameScore[indices[i]!] = scores[i];
+			}
+			this.stats.judged += indices.length;
 			// Spend shows in the report's totals; `requests` stays the judge's, since it decides coverage.
-			this.stats.inputTokens += reply.inputTokens;
-			this.stats.cost += reply.costUsd;
-			this.stats.apiMs += reply.ms;
+			this.stats.inputTokens += inputTokens;
+			this.stats.cost += costUsd;
+			this.stats.apiMs += apiMs;
 			ranking.ranker = "spotlight";
 			ranking.judgeRequestsSaved = Math.ceil(Math.min(entries.length, JUDGE_CANDIDATES) / NAME_BATCH);
-			ranking.candidates = count;
-			ranking.spotlight = { ms: reply.ms, inputTokens: reply.inputTokens, costUsd: reply.costUsd };
+			ranking.candidates = indices.length;
+			ranking.spotlight = { ms: spotlightMs, inputTokens, costUsd };
 		} catch (error) {
 			throwIfAborted(this.#options.signal);
 			const message = this.#options.deadline?.aborted

@@ -134,6 +134,7 @@ export interface PythonExecutorOptions {
 	onStatus?: (event: JsStatusEvent) => void;
 	/** Each file the cell changed: its own file I/O and Python it started, `sh()` and `write()`. */
 	onFileChange?: (change: FileChange) => void;
+	onMedia?: (path: string) => void;
 	/** @internal Bridge session id, set by `executePython` before delegating. */
 	bridgeSessionId?: string;
 	/** @internal Bridge endpoint info, set by `executePython` before delegating. */
