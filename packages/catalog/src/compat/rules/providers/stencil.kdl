@@ -365,6 +365,12 @@ provider "stencil" {
 		kind "image"
 	}
 
+	// Cloud resumes a Gemini reply past the vendor's 65,536-token request limit, up to 128k.
+	models "google/gemini-4-*" {
+		clamp-output-to-model-max #true
+		max-tokens-ceiling 131072
+	}
+
 	models "jev-*" {
 		kind "judge"
 		// Jev's bounds on OpenRouter Decisions, which serves Cloud's systemone.
