@@ -54,6 +54,47 @@ describe("Python runner request dispatch", () => {
 		expect(await status("later-cell", 'assert await sh("ok") == "ok"')).toBe("ok");
 	});
 
+	it("replays %reset preludes with top-level await and decides helper await on run-time results", async () => {
+		await using runner = spawnRunner();
+		const preludeSource = [
+			"def sh(command):",
+			"    return 'prelude:' + command",
+			"__omp_register_sync_helpers(sh)",
+		].join("\n");
+		const capSource = "import asyncio\ncap_value = await asyncio.sleep(0, result=42)\n";
+		const setup = await runner.cell(
+			"setup",
+			[`__omp_register_prelude(None, ${JSON.stringify(preludeSource)})`, preludeSource].join("\n"),
+		);
+		expect(setup.at(-1)?.status).toBe("ok");
+
+		const shadow = await runner.cell(
+			"shadow",
+			"async def sh(command):\n    return 'user:' + command\nprint(await sh('a'))",
+		);
+		expect(shadow.at(-1)?.status).toBe("ok");
+		expect(stdoutOf(shadow)).toContain("user:a");
+
+		const sameCell = await runner.cell("same-cell", "%reset\nprint(await sh('b'))");
+		expect(sameCell.at(-1)?.status).toBe("ok");
+		expect(stdoutOf(sameCell)).toContain("prelude:b");
+
+		const registerCap = await runner.cell(
+			"register-cap",
+			`__omp_register_prelude("cap", ${JSON.stringify(capSource)})`,
+		);
+		expect(registerCap.at(-1)?.status).toBe("ok");
+
+		const capReset = await runner.cell("cap-reset", "%reset\nprint('cap:', cap_value)");
+		expect(capReset.at(-1)?.status).toBe("ok");
+		expect(stdoutOf(capReset)).toContain("cap: 42");
+
+		const nextCell = await runner.cell("next-cell", "print(await sh('c'))\nprint('cap:', cap_value)");
+		expect(nextCell.at(-1)?.status).toBe("ok");
+		expect(stdoutOf(nextCell)).toContain("prelude:c");
+		expect(stdoutOf(nextCell)).toContain("cap: 42");
+	});
+
 	it.skipIf(posix || !numpyAvailable)(
 		"completes a native-extension import instead of deadlocking",
 		async () => {

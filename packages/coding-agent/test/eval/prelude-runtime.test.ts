@@ -7,7 +7,12 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
-import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import {
+	callPythonTool,
+	describePythonTools,
+	disposeAllKernelSessions,
+	executePython,
+} from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { normalizeModelContextMessages } from "@oh-my-pi/pi-coding-agent/utils/image-loading";
@@ -280,4 +285,75 @@ except RuntimeError as error:
 			}
 		});
 	}
+
+	it("restores helpers and current capability preludes on Python %reset while clearing user state and tools", async () => {
+		await using dir = await TempDir.create("eval-python-reset-");
+		const cwd = dir.path();
+		await Bun.write(dir.join("note.txt"), "from-disk");
+		const sessionId = "prelude-runtime-python-reset";
+		const pyPrelude = (name: string, python: string, exports: string[]): EvalPreludeDefinition => ({
+			name,
+			documentation: name,
+			javascript: "",
+			python,
+			exports,
+		});
+		let preludes: readonly EvalPreludeDefinition[] = [
+			pyPrelude(
+				"alpha",
+				"import asyncio\nshared_cap = await asyncio.sleep(0, result='alpha-v1')\nalpha_old = 'old-only'\n",
+				["shared_cap", "alpha_old"],
+			),
+			pyPrelude("beta", "beta_value = 7\n", ["beta_value"]),
+		];
+		const toolSession: ToolSession = { ...session(() => preludes), cwd, getSessionId: () => sessionId };
+		const options = { sessionId, cwd, toolSession, timeoutMs: 15_000 };
+
+		const initial = await executePython("print('INIT', shared_cap, alpha_old, beta_value)", options);
+		expect(initial.exitCode).toBe(0);
+		expect(initial.output).toContain("INIT alpha-v1 old-only 7");
+
+		// Replace `alpha` (with a top-level-await source and fewer exports) and remove `beta`.
+		preludes = [
+			pyPrelude("alpha", "import asyncio\nshared_cap = await asyncio.sleep(0, result='alpha-v2')\n", ["shared_cap"]),
+		];
+		const replaced = await executePython(
+			"async def sh(command):\n    return 'custom'\nuser_flag = 1\n@tool\ndef user_ping() -> str:\n    return 'pong'\nprint('BEFORE', shared_cap, 'alpha_old' in globals(), 'beta_value' in globals(), await sh('x'))",
+			options,
+		);
+		expect(replaced.exitCode).toBe(0);
+		expect(replaced.output).toContain("BEFORE alpha-v2 False False custom");
+		expect(await callPythonTool("user_ping", {}, options)).toEqual({ ok: true, value: "pong" });
+
+		const sameCell = await executePython(
+			[
+				"%reset",
+				"print('READ1', read('note.txt'))",
+				"print('SH1', await sh('printf shell-ok'))",
+				"print('CLEAN1', 'user_flag' in globals(), 'alpha_old' in globals(), 'beta_value' in globals(), tool.defined())",
+				"print('CAP1', shared_cap)",
+			].join("\n"),
+			options,
+		);
+		expect(sameCell.exitCode).toBe(0);
+		expect(sameCell.output).toContain("READ1 from-disk");
+		expect(sameCell.output).toContain("SH1 shell-ok");
+		expect(sameCell.output).toContain("CLEAN1 False False False []");
+		expect(sameCell.output).toContain("CAP1 alpha-v2");
+
+		const nextCell = await executePython(
+			[
+				"print('READ2', read('note.txt'))",
+				"print('SH2', await sh('printf next-ok'))",
+				"print('CLEAN2', 'user_flag' in globals(), tool.defined(), shared_cap)",
+			].join("\n"),
+			options,
+		);
+		expect(nextCell.exitCode).toBe(0);
+		expect(nextCell.output).toContain("READ2 from-disk");
+		expect(nextCell.output).toContain("SH2 next-ok");
+		expect(nextCell.output).toContain("CLEAN2 False [] alpha-v2");
+		expect(await callPythonTool("user_ping", {}, options)).toMatchObject({ ok: false });
+		expect(await describePythonTools(["user_ping"], options)).toEqual({ tools: [], missing: ["user_ping"] });
+	}, 60_000);
 });
