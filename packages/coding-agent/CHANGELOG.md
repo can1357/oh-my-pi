@@ -70,6 +70,12 @@
 - Killing an `&` job or a subagent now tells the agent once how it ended, with its last output, instead of also listing it as running or completed and sending a completion notice later ([#24422](https://github.com/can1357/oh-my-pi/pull/24422) by [@will-bogusz](https://github.com/will-bogusz))
 - SnapCompact keeps background job results and matching output lines from jobs and services in archived history ([#23394](https://github.com/can1357/oh-my-pi/pull/23394) by [@will-bogusz](https://github.com/will-bogusz))
 - `grep` and `ast_grep` now head matches from web pages with the page's URL instead of a cache file name, and no longer lose matches when two jq filters (`?q=`) read one JSON URL ([#24404](https://github.com/can1357/oh-my-pi/pull/24404) by [@will-bogusz](https://github.com/will-bogusz))
+### Changed
+
+- Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
+- Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
+- Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
@@ -91,6 +97,7 @@
 ### Fixed
 
 - Switching back to a recently used model compacts context before your next message when enough has accumulated. Resuming a long session shortly after a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz)).
+- Returning to a session with an expired prompt cache no longer shakes away old output to save a few percent: idle Shake and Spotlight now run, and show on the context meter, only when they free at least 20% of the context.
 - Tern updates background job cards in place instead of posting a new card for every progress update.
 - `/review pr://<N>` reviews the pull request in the checkout’s repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
 - Spotlight keeps tool-call secrets out of the search-ranking model even when secret masking is disabled, and preserves section headers when shortening non-test `bash` output ([#23878](https://github.com/can1357/oh-my-pi/pull/23878), [#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz)).
