@@ -241,3 +241,30 @@ it.each([
 	expect(await answer).toBe("one");
 	expect(git).not.toHaveBeenCalled();
 });
+
+it.each([
+	["the lookup fails", undefined, false],
+	["no other worktree was changed", 0, false],
+	["the only changed worktree opens from outside a repository", 1, true],
+] as const)("leaves a dialog opened during the worktree lookup as it is when %s", async (_, count, outside) => {
+	const repo = current;
+	if (outside) vi.spyOn(piUtils, "getProjectDir").mockReturnValue(await tempDir());
+	const git = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
+	const reading = Promise.withResolvers<void>();
+	const read = vi.spyOn(changedWorktrees, "changedWorktrees").mockImplementation(async () => {
+		await reading.promise;
+		if (count === undefined) throw new Error("unreadable");
+		const worktree = { root: repo, head: "main", agents: ["Main"], files: 1 };
+		return { worktrees: Array(count).fill(worktree), outside: 0 };
+	});
+	const status = vi.spyOn(h.mode, "showStatus");
+	click();
+	await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+	const answer = h.mode.showHookSelector("Pick", ["one", "two"]);
+	await pickerOpen(true);
+	reading.resolve();
+	await vi.waitFor(() => expect(status).toHaveBeenCalledTimes(1));
+	ui.type("\r");
+	expect(await answer).toBe("one");
+	expect(git).not.toHaveBeenCalled();
+});

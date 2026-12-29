@@ -895,9 +895,11 @@ export class SelectorController {
 		}
 	}
 
-	/** What {@link showGit} opens; undefined when there is nothing or the user cancels. */
+	/** What {@link showGit} opens; undefined when there is nothing, the user cancels, or a dialog is open. */
 	async #gitTarget(): Promise<{ cwd: string; revision?: string } | undefined> {
 		const cwd = getProjectDir();
+		// A dialog can open during the lookup, and the git UI would take the keys from it.
+		const unlessDialog = (folder: string) => (this.#dialogBlocksGit() ? undefined : { cwd: folder });
 		let records: ChangeRecord[];
 		let current: string | undefined;
 		let changes: SessionChanges;
@@ -910,15 +912,15 @@ export class SelectorController {
 			changes = await changedWorktrees(records, current);
 		} catch (error) {
 			logger.warn("Could not read the changes of this session", { error: String(error) });
-			return { cwd };
+			return unlessDialog(cwd);
 		}
 		const { worktrees, outside } = changes;
 		if (worktrees.length === 0) {
-			if (current || outside === 0) return { cwd };
+			if (current || outside === 0) return unlessDialog(cwd);
 			this.ctx.showStatus(`This session changed ${formatCount("file", outside)}, none in a Git repository`);
 			return undefined;
 		}
-		if (!current && worktrees.length === 1) return { cwd: worktrees[0]!.root };
+		if (!current && worktrees.length === 1) return unlessDialog(worktrees[0]!.root);
 		// The selector reads labels and descriptions as inline markdown.
 		const row = (root: string, detail: string) => ({
 			root,
