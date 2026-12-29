@@ -76,6 +76,7 @@ const OPTION_TIERS = {
 	syntheticApiFormat: "gateway",
 	preferWebsockets: "gateway",
 	deltaTunnel: "gateway",
+	cursorTransport: "gateway",
 	streamFunctionCallArguments: "gateway",
 	maxHttpAttempts: "gateway",
 	maxRetryDelayMs: "gateway",

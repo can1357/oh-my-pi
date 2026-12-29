@@ -206,6 +206,7 @@ export function startCursorRunSse({ runSseStatus, onRun, onOpen, onAppend }: Cur
 		maxTokens: 1,
 	});
 	return {
+		model,
 		get runSseOpens() {
 			return runSseOpens;
 		},

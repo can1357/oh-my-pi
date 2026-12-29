@@ -1,8 +1,15 @@
 import { expect, it } from "bun:test";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { AgentClientMessageSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { fromBinary } from "@oh-my-pi/pi-catalog/discovery/protobuf";
-import { cursorConnectFrame, cursorTextFrame, cursorTurnEndedFrame, startCursorRunSse } from "./helpers/uai7";
+import {
+	cursorConnectFrame,
+	cursorTextFrame,
+	cursorTurnEndedFrame,
+	startCursorRunSse,
+	userMessage,
+} from "./helpers/uai7";
 
 async function drain(response: AssistantMessageEventStream, onEvent?: (type: string) => void) {
 	const terminalEvents: string[] = [];
@@ -81,6 +88,24 @@ it("settles a caller abort on a live RunSSE stream as aborted", async () => {
 		);
 		expect(terminalEvents).toEqual(["error"]);
 		expect(result.stopReason).toBe("aborted");
+	} finally {
+		runSse.stop();
+	}
+}, 2_000);
+
+it("forwards SimpleStreamOptions.cursorTransport through streamSimple", async () => {
+	const runSse = startCursorRunSse();
+	try {
+		const { result, terminalEvents } = await drain(
+			streamSimple(
+				runSse.model,
+				{ messages: [userMessage("via streamSimple", 1)] },
+				{ apiKey: "test-token", cursorTransport: "http1" },
+			),
+		);
+		expect(terminalEvents).toEqual(["done"]);
+		expect(result.stopReason).toBe("stop");
+		expect(runSse.runSseOpens).toBe(1);
 	} finally {
 		runSse.stop();
 	}

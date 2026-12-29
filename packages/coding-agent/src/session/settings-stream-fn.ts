@@ -38,6 +38,7 @@ import {
 	cfgProvidersAnthropicDumpRefusals,
 	cfgProvidersAnthropicSlowMode,
 	configuredCacheRetention,
+	cfgProvidersCursorTransport,
 	cfgProvidersDeltaTunnel,
 	cfgProvidersGeminiStreamToolArguments,
 	cfgProvidersKimiApiFormat,
@@ -147,6 +148,11 @@ export function createSettingsAwareStreamFn(
 		// leaves the option unset so live model metadata keeps choosing the format.
 		const configuredKimiApiFormat = cfgProvidersKimiApiFormat.get(settings);
 		const kimiApiFormat = configuredKimiApiFormat === "auto" ? undefined : configuredKimiApiFormat;
+		const configuredCursorTransport =
+			model.api === "cursor-agent" ? cfgProvidersCursorTransport.get(settings) : undefined;
+		const cursorTransport =
+			streamOptions?.cursorTransport ??
+			(configuredCursorTransport && configuredCursorTransport !== "auto" ? configuredCursorTransport : undefined);
 		const textVerbosity =
 			model.api === "openai-codex-responses" || model.api === "openai-responses"
 				? cfgTextVerbosity.get(settings)
@@ -250,6 +256,7 @@ export function createSettingsAwareStreamFn(
 			liveSteering: cfgProvidersOpenaiLiveSteering.get(settings) ? streamOptions?.liveSteering : undefined,
 			...(fallbacks !== undefined ? { fallbacks } : {}),
 			...(storeResponses !== undefined ? { storeResponses } : {}),
+			...(cursorTransport !== undefined ? { cursorTransport } : {}),
 			// A per-call worker never switches models: no fallback chain, including a
 			// caller-supplied one.
 			...(slowModeContext?.disableServerSideFallback || cfgOffline.get(settings) ? { fallbacks: undefined } : {}),
