@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in `task.perCallServiceTier` (`"off"` | `"eval"` | `"on"`, default `"off"`) lets `task`, eval `agent()`, and eval `workpool()` pass a per-spawn `serviceTier` (Python `service_tier`) override for subagents while keeping operator `task.agentServiceTierOverrides` and user-tagged agent tiers protected against conflicting per-call overrides ([#24963](https://github.com/can1357/oh-my-pi/pull/24963) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
