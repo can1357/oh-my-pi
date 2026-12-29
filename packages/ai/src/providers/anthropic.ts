@@ -36,7 +36,7 @@ import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
 import { OUTPUT_FALLBACK_BUFFER } from "../stream";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
-import { anthropicSendsFastMode } from "../types";
+import { anthropicSendsFastMode, getPremiumServiceTierRequests } from "../types";
 import type {
 	AnthropicCompactionFiles,
 	AnthropicCompactionPayload,
@@ -177,7 +177,7 @@ import {
 } from "./github-copilot-headers";
 import { prepareAnthropicImageContext } from "./anthropic-images";
 import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from "./anthropic-signature";
-import { getOpenAIPromptCacheKey } from "./openai-shared";
+import { getOpenAIPromptCacheKey, scaleUsageCost } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
 import { applyStencilSpeedHeader, recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
 import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
@@ -967,10 +967,52 @@ function sumUsageTokens(usage: Usage): void {
 	usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
 }
 
-/** Anthropic's spend/processing `service_tier` is not its speed. Only usage.speed attests Fast. */
+/**
+ * Whether `model` is a direct first-party Anthropic model whose Fast mode is
+ * toggled via `speed: "fast"` rather than a dedicated fast-mode SKU (whose base
+ * price already includes fast serving).
+ */
+function isDirectAnthropicFastModeModel(model: Pick<Model<Api>, "provider" | "api" | "compat">): boolean {
+	if (model.provider !== "anthropic" || model.api !== "anthropic-messages") return false;
+	const compat = model.compat;
+	if (compat !== undefined && "firstPartyProvider" in compat) {
+		return compat.firstPartyProvider !== false && compat.fastMode !== true;
+	}
+	return true;
+}
+
+/**
+ * Anthropic's spend/processing `service_tier` is not its speed. Only `usage.speed`
+ * attests Fast: both Stencil Cloud and first-party Anthropic echo `"fast"` or
+ * `"standard"` when Fast mode was evaluated.
+ */
 function recordAnthropicSpeed(output: AssistantMessage, model: Model<Api>, usage: AnthropicWireUsage): void {
-	if (model.provider !== "stencil" || (usage.speed !== "fast" && usage.speed !== "standard")) return;
-	output.serviceTier = recordStencilServedTier(model, output.usage, usage.speed === "fast" ? "priority" : "default");
+	if (usage.speed !== "fast" && usage.speed !== "standard") return;
+	const servedTier = usage.speed === "fast" ? "priority" : "default";
+	if (model.provider === "stencil") {
+		output.serviceTier = recordStencilServedTier(model, output.usage, servedTier);
+		return;
+	}
+	if (!isDirectAnthropicFastModeModel(model)) return;
+	output.serviceTier = servedTier;
+	output.usage.premiumRequests = getPremiumServiceTierRequests(servedTier, model, { served: true });
+}
+
+/**
+ * Scale resolved Anthropic token cost when the response attested Fast mode
+ * (`usage.speed === "fast"`). Prompt caching multipliers stack on top of Fast
+ * mode rates, so scaling every cost component matches Anthropic's pricing card.
+ * Models without a catalog `serviceTierCost.priority` entry stay at 1x rather
+ * than inventing a multiplier.
+ */
+function applyAnthropicServiceTierCost(
+	model: Pick<Model<Api>, "provider" | "api" | "compat" | "serviceTierCost">,
+	usage: Usage,
+): void {
+	if (!isDirectAnthropicFastModeModel(model)) return;
+	const multiplier = model.serviceTierCost?.priority;
+	if (multiplier === undefined || multiplier === 1) return;
+	scaleUsageCost(usage, multiplier);
 }
 
 /** Copy a pre-warm response's usage onto `output`; its (empty) content is not kept. */
@@ -984,6 +1026,7 @@ function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, 
 	setAnthropicUsageCounts(output.usage, usage);
 	sumUsageTokens(output.usage);
 	calculateCost(model, output.usage, output.timestamp);
+	if (output.serviceTier === "priority") applyAnthropicServiceTierCost(model, output.usage);
 	if (typeof body.id === "string") output.responseId = body.id;
 }
 
@@ -1333,6 +1376,7 @@ function calculateIterationTurnCost(
 	usage: Usage,
 	source: AnthropicWireUsage,
 	timestamp: number,
+	servedFast: boolean,
 ): boolean {
 	const iterations = source.iterations ?? [];
 	const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
@@ -1349,7 +1393,9 @@ function calculateIterationTurnCost(
 		iterationUsage.input = isFallback ? 0 : inputTokens;
 		iterationUsage.cacheRead = isFallback ? cacheReadTokens + inputTokens : cacheReadTokens;
 		sumUsageTokens(iterationUsage);
-		calculateCost(resolveIterationModel(requestModel, iteration.model), iterationUsage, timestamp);
+		const iterationModel = resolveIterationModel(requestModel, iteration.model);
+		calculateCost(iterationModel, iterationUsage, timestamp);
+		if (servedFast) applyAnthropicServiceTierCost(iterationModel, iterationUsage);
 		for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
 			cost[key] += iterationUsage.cost[key];
 		}
@@ -2159,11 +2205,13 @@ const streamAnthropicOnce = (
 					const served = fallbackServedModelFromUsage(source);
 					if (served) output.model = served;
 				}
+				const servedFast = output.serviceTier === "priority";
 				if (
 					!(serverSideFallback || compacted) ||
-					!calculateIterationTurnCost(sourceModel, output.usage, source, output.timestamp)
+					!calculateIterationTurnCost(sourceModel, output.usage, source, output.timestamp, servedFast)
 				) {
 					calculateCost(sourceModel, output.usage, output.timestamp);
+					if (servedFast) applyAnthropicServiceTierCost(sourceModel, output.usage);
 				}
 			};
 			// Subscription slow mode (Claude Code `/low-priority`): first-party OAuth

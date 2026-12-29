@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Added `serviceTierCost.priority` (`2`) for first-party Anthropic models with published Fast mode pricing (`claude-opus-5`, `claude-opus-5-5`, `claude-opus-5-6`, `claude-fable-5-2`, and `claude-mythos-5-2`).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
