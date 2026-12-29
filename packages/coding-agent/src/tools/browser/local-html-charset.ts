@@ -30,36 +30,36 @@ export class LocalHtmlCharset {
 		this.#page = page;
 	}
 
-	/** Start pausing the tab's `file:` documents. A target refusing another session leaves pages as Chromium reads them. */
+	/**
+	 * Pause the tab's `file:` documents, and pause them again after Puppeteer turned its request interception off. On
+	 * the relay every session of a tab shares one debugger attachment, and Puppeteer's `Fetch.disable` ended this
+	 * pausing too. A target refusing another session leaves pages as Chromium reads them.
+	 */
 	async start(): Promise<void> {
-		if (this.#session) return;
-		let session: CDPSession;
-		try {
-			session = await this.#page.createCDPSession();
-		} catch {
-			return;
+		if (!this.#session) {
+			let session: CDPSession;
+			try {
+				session = await this.#page.createCDPSession();
+			} catch {
+				return;
+			}
+			this.#session = session;
+			session.on("Fetch.requestPaused", event => void this.#serve(session, event));
 		}
-		this.#session = session;
-		session.on("Fetch.requestPaused", event => void this.#serve(session, event));
-		await this.rearm();
+		await this.#session.send("Fetch.enable", { patterns: FILE_DOCUMENTS }).catch(() => undefined);
 	}
 
-	/**
-	 * Pause `file:` documents again after Puppeteer turned its request interception off. The relay gives every session
-	 * of a tab one debugger attachment, so that `Fetch.disable` ended this session's pausing too; elsewhere sessions
-	 * intercept apart and this changes nothing.
-	 */
-	async rearm(): Promise<void> {
-		await this.#session?.send("Fetch.enable", { patterns: FILE_DOCUMENTS }).catch(() => undefined);
+	/** Close the session, which ends its pausing but not Puppeteer's interception on the relay's shared attachment. */
+	async detach(): Promise<void> {
+		const session = this.#session;
+		this.#session = undefined;
+		await session?.detach().catch(() => undefined);
 	}
 
 	/** Stop pausing and close the session. */
 	async stop(): Promise<void> {
-		const session = this.#session;
-		this.#session = undefined;
-		if (!session) return;
-		await session.send("Fetch.disable").catch(() => undefined);
-		await session.detach().catch(() => undefined);
+		await this.#session?.send("Fetch.disable").catch(() => undefined);
+		await this.detach();
 	}
 
 	async #serve(session: CDPSession, event: Protocol.Fetch.RequestPausedEvent): Promise<void> {

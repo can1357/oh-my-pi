@@ -58,6 +58,31 @@ describe.skipIf(!available)("local HTML without a declared charset", () => {
 		await page.close();
 	});
 
+	it("answers an HTTP login while credentials are set, and reads local HTML as UTF-8 once they are cleared", async () => {
+		const login = `Basic ${btoa("agent:secret")}`;
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch: request =>
+				request.headers.get("authorization") === login
+					? new Response("authorized")
+					: new Response("", { status: 401, headers: { "WWW-Authenticate": 'Basic realm="test"' } }),
+		});
+		const url = await file("after-login.html", `<!doctype html><body>${ASCII_LEAD}<p id="t">${TEXT}</p>`);
+		const { page, network } = await open();
+		await network.authenticate({ username: "agent", password: "secret" });
+		// Turning a route off again must not bring the pause back while the credentials stay.
+		await network.route("https://example.invalid/*", { abort: true });
+		await network.unroute();
+		const response = await page.goto(server.url.href, { timeout: 10_000 });
+		expect(await response?.text()).toBe("authorized");
+		await network.authenticate(null);
+		await page.goto(url);
+		expect(await read(page)).toMatchObject({ charset: "UTF-8", text: TEXT });
+		await network.close();
+		await page.close();
+	});
+
 	it("leaves pages that name their encoding, or are not UTF-8, to the browser", async () => {
 		const latin1 = Buffer.from(`<body>${ASCII_LEAD}<p id="t">caf\xe9</p>`, "latin1");
 		const declared = await file(

@@ -2,7 +2,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { untilAborted } from "@oh-my-pi/pi-utils";
-import type { HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
+import type { Credentials, HTTPRequest, HTTPResponse, Page } from "puppeteer-core";
 import { ToolError } from "../tool-errors";
 import { LocalHtmlCharset } from "./local-html-charset";
 
@@ -178,6 +178,7 @@ export class BrowserNetworkManager {
 	readonly #pendingRequests = new Map<HTTPRequest, number>();
 	#nextSeq = 1;
 	#interceptionEnabled = false;
+	#hasCredentials = false;
 	#started = false;
 	#harSession?: HarSession;
 	/** Main-frame document requests that have neither a response nor a final failure/finish yet. */
@@ -308,6 +309,15 @@ export class BrowserNetworkManager {
 		await this.#setInterception(this.hasPersistentInterception(), signal, true);
 	}
 
+	/** Set or clear the login the page answers HTTP authentication with. */
+	async authenticate(credentials: Credentials | null): Promise<void> {
+		this.#hasCredentials = credentials !== null;
+		// Chromium drops the answer while a second session intercepts. Local HTML goes unpaused until the login is cleared.
+		if (credentials) await this.#localHtml.detach();
+		await this.#page.authenticate(credentials);
+		if (!credentials && !this.#interceptionEnabled) await this.#localHtml.start();
+	}
+
 	/** Register a persistent tab-level route. */
 	async route(pattern: NetworkPattern, options: NetworkRouteOptions = {}, signal?: AbortSignal): Promise<void> {
 		validatePattern(pattern, "tab.route");
@@ -418,7 +428,7 @@ export class BrowserNetworkManager {
 		if (!force && this.#interceptionEnabled === enabled) return;
 		await untilAborted(signal, () => this.#page.setRequestInterception(enabled));
 		this.#interceptionEnabled = enabled;
-		if (!enabled) await this.#localHtml.rearm();
+		if (!enabled && !this.#hasCredentials) await this.#localHtml.start();
 	}
 
 	#rememberRequest(request: HTTPRequest): StoredRequest {

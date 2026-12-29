@@ -1,7 +1,7 @@
 import { type } from "@oh-my-pi/omptype";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
-import type { Device, Frame, NetworkConditions, Page, Permission } from "puppeteer-core";
+import type { Credentials, Device, Frame, NetworkConditions, Page, Permission } from "puppeteer-core";
 import { pressKey } from "./interactions";
 import { applyViewport } from "./launch";
 import { viewportSchema } from "./viewport";
@@ -100,6 +100,7 @@ export class BrowserEmulationController {
 	readonly #networkConditions: Readonly<Record<string, NetworkConditions>>;
 	readonly #baseUserAgent: string;
 	readonly #baseLocale: string | undefined;
+	readonly #authenticate: (credentials: Credentials | null) => Promise<void>;
 	readonly #state: BrowserEmulateOptions = {};
 	readonly #permissionsByOrigin = new Map<string, Set<Permission>>();
 	#clipboardShim: string | undefined;
@@ -117,12 +118,15 @@ export class BrowserEmulationController {
 		baseUserAgent: string,
 		/** Locale stealth pinned for the tab (`StealthState.locale`); `locale: null` restores it. */
 		baseLocale?: string,
+		/** Applies `credentials`; a tab passes its network manager's, which makes room for them. */
+		authenticate = (credentials: Credentials | null) => page.authenticate(credentials),
 	) {
 		this.#page = page;
 		this.#devices = devices;
 		this.#networkConditions = networkConditions;
 		this.#baseUserAgent = baseUserAgent;
 		this.#baseLocale = baseLocale;
+		this.#authenticate = authenticate;
 		page.on("framenavigated", this.#navigationHandler);
 	}
 
@@ -179,7 +183,7 @@ export class BrowserEmulationController {
 		if (features.length > 0) await page.emulateMediaFeatures(features);
 		if (hasOwn(state, "media")) await page.emulateMediaType(state.media ?? undefined);
 		if (hasOwn(state, "headers")) await page.setExtraHTTPHeaders(state.headers ?? {});
-		if (hasOwn(state, "credentials")) await page.authenticate(state.credentials);
+		if (hasOwn(state, "credentials")) await this.#authenticate(state.credentials);
 		if (hasOwn(state, "timezone")) await page.emulateTimezone(state.timezone ?? undefined);
 		if (hasOwn(state, "locale")) await page.emulateLocale(state.locale ?? this.#baseLocale);
 		if (hasOwn(state, "cpuThrottling")) await page.emulateCPUThrottling(state.cpuThrottling);

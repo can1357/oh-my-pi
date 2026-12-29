@@ -2495,6 +2495,7 @@ export class WorkerCore {
 				loadedNetworkConditions(),
 				baseUserAgent,
 				baseLocale,
+				credentials => this.#requireNetwork().authenticate(credentials),
 			);
 			await this.#consoleCapture.install(this.#page);
 			this.#tracing = new BrowserTracingController(this.#page);

@@ -8,6 +8,10 @@
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 - Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
 
+### Fixed
+
+- Pages that ask for an HTTP login load again after `tab.emulate({ credentials })`, instead of hanging until the timeout ([#24909](https://github.com/can1357/oh-my-pi/pull/24909) by [@nick-maderight](https://github.com/nick-maderight)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
