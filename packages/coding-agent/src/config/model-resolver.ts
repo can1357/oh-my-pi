@@ -2039,6 +2039,35 @@ export function sessionModelDiscoveryProviders(
 }
 
 /**
+ * Discovery-backed providers that could still supply one of the unresolved
+ * `--model` selectors, or `undefined` when any provider could.
+ *
+ * A `vendor/id` selector may be another provider's flat id (`openai/gpt-oss-120b`
+ * on a gateway), so its prefix narrows discovery only when it names a registered
+ * provider that is neither in the provider catalog nor the leading segment of
+ * another provider's model ids. Roles, globs and bare ids never narrow it.
+ */
+export function deferredModelDiscoveryProviders(
+	modelRegistry: Pick<ModelRegistry, "getAll" | "getDiscoveryProviderId">,
+	selectors: readonly string[],
+): Set<string> | undefined {
+	const providers = new Set<string>();
+	for (const selector of selectors) {
+		const named = modelSelectorProviderHint(selector);
+		if (!named || providerEntry(named)) return undefined;
+		const discoverable = modelRegistry.getDiscoveryProviderId(named);
+		let registered = discoverable !== undefined;
+		for (const model of modelRegistry.getAll()) {
+			if (model.provider.toLowerCase() === named) registered = true;
+			else if (model.id.toLowerCase().startsWith(`${named}/`)) return undefined;
+		}
+		if (!registered) return undefined;
+		if (discoverable) providers.add(discoverable);
+	}
+	return providers;
+}
+
+/**
  * Resolve a list of override patterns to the first matching model, with an
  * auth-aware fallback to the parent session's active model.
  *

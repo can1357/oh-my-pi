@@ -696,6 +696,35 @@ describe("createAgentSession deferred model pattern resolution", () => {
 		expect(modelFallbackMessage).toBeUndefined();
 	});
 
+	test("a provider-qualified pattern discovers only the provider it names", async () => {
+		const { fetch, calls } = await discoveryProviders({
+			gateway: ["http://127.0.0.1:9995", "dynamic-model"],
+			unrelated: ["http://127.0.0.1:9996", "other-model"],
+		});
+		const env = authed([], { fetch });
+		const missing = await start({ ...env, modelPattern: "gateway/missing" });
+		expect(missing.session.model).toBeUndefined();
+		expect(missing.modelFallbackMessage).toContain('Model "gateway/missing" not found');
+		expect(calls.gateway).toBeGreaterThan(0);
+		expect(calls.unrelated).toBeUndefined();
+	});
+
+	test.each([
+		{ name: "a catalog provider", named: "gateway", flatId: "groq/private-model" },
+		{
+			name: "a vendor namespace that is also a configured provider",
+			named: "meta-llama",
+			flatId: "meta-llama/private",
+		},
+	])("still discovers another provider's flat id prefixed by $name", async ({ named, flatId }) => {
+		const { fetch } = await discoveryProviders({
+			[named]: ["http://127.0.0.1:9995", "dynamic-model"],
+			proxy: ["http://127.0.0.1:9996", flatId],
+		});
+		const { session } = await start({ ...authed([], { fetch }), modelPattern: flatId });
+		expect(modelKey(session.model)).toBe(`proxy/${flatId}`);
+	});
+
 	test.each([
 		{
 			// `low` differs from the model's default (`high`): the suffix must survive deferral.
