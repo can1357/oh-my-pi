@@ -165,10 +165,10 @@ export function createAgentsHubDeps(
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
-				// A second top-level "Main" would replace the host's registration, and its disposal would release
-				// the host's subagents.
+				// A second "Main" would replace the host's registration.
 				agentRegistry: new AgentRegistry(),
 				agentId: "AgentGenerator",
+				// Like a subagent's, a reply cut off by a provider error is asked for again.
 				taskDepth: 1,
 				// A helper for the host session: the host keeps the process-wide effects and provider toggles.
 				bindProcessState: false,
