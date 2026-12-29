@@ -62,11 +62,27 @@
 - On Chromium, a screenshot of a page that stopped drawing now says that it may be out of date, and that it shows the whole viewport when an element or the full page was asked for
 - On Chromium, a browser call that has finished no longer waits for a busy page before answering, which could end with its result lost and the tab closed ([#24516](https://github.com/can1357/oh-my-pi/pull/24516) by [@will-bogusz](https://github.com/will-bogusz))
 - `tab.expect()` right after a click or `tab.act()` no longer judges a Chromium page from before that step had landed, which returned `false` for steps that worked ([#24517](https://github.com/can1357/oh-my-pi/pull/24517) by [@will-bogusz](https://github.com/will-bogusz))
+### Added
+
+- RPC `get_state` and collab guests now see the saved model presets and which one is active ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
+- RPC hosts can show what fills the context window: `get_context_breakdown` returns the categories of the `/context` panel with their tokens ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95))
+- RPC hosts can show where omp prepares and runs automatic compaction: `get_state` and subagent progress report `compactionBoundaries` ([#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95))
+- With `dev.perfSampling` on, `dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of omp's own CPU hotspots and stalls to a service of yours every 12 hours. It leaves out extension, project and evaluated code, and nothing is sent unless both are set.
+
 ### Changed
 
+- Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
 - Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 - Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
+- Questions in Tern rise out of the composer like approvals and secret prompts, with the answer count beside Cancel and Submit, instead of a card at the end of the chat.
+
+### Fixed
+
+- A credential setting with a value of the wrong type (such as an unquoted number) no longer has that value written to the log.
+- Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
+- Compacting in Tern no longer crashes after you follow up on an aside and then send another one ([#24926](https://github.com/can1357/oh-my-pi/issues/24926)).
+- `/fast` and the `:fast` suffix now work for Gemini 4 Neon on Stencil with a Max pass, instead of reporting that fast mode is unavailable.
 
 ## [19.8.16] - 2026-12-29
 

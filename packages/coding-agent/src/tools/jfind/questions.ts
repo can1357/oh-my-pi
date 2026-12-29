@@ -104,6 +104,20 @@ const SPOTLIGHT_CONTEXT_TOKENS = 1_048_576;
 const FRAME_HEADROOM = 4096;
 
 /**
+ * Fast byte-bound check: true when every entry in `entries` fits inside one Spotlight
+ * filename ranking without loading the tokenizer or waiting for lexical ranking.
+ */
+export function spotlightFitsAll(request: SpotlightRequest, entries: readonly FileEntry[]): boolean {
+	const frameBytes = Buffer.byteLength(JSON.stringify(request));
+	let safeBytes = SPOTLIGHT_CONTEXT_TOKENS - FRAME_HEADROOM - frameBytes;
+	for (let i = 0; i < entries.length; i++) {
+		safeBytes -= Buffer.byteLength(entries[i]!.rel) + 1;
+		if (safeBytes < 0) return false;
+	}
+	return true;
+}
+
+/**
  * Largest lexical prefix that fits one filename ranking. For normal trees a byte per token is
  * already safe (even 6x JSON escaping stays under 32 MiB), so don't load the tokenizer.
  * For larger listings count Whiskers' Qwen3 tokens, allowing one newline between paths.
@@ -202,6 +216,41 @@ export function passageBatch(query: string, rel: string, passages: readonly Pass
 	});
 	return {
 		state: { criteria: PASSAGE_CRITERIA, file: rel, passages: entries, search: query },
+		questions,
+	};
+}
+
+/**
+ * Verification of complete passages from one or more files packed into one request.
+ * Single-file batches emit the compact {@link passageBatch} shape; mixed-file batches
+ * key passages by a deterministic file table so small files share a single judge round trip.
+ */
+export function multiPassageBatch(query: string, items: readonly { rel: string; passage: Passage }[]): Request {
+	const firstRel = items[0]!.rel;
+	if (items.every(item => item.rel === firstRel)) {
+		return passageBatch(
+			query,
+			firstRel,
+			items.map(item => item.passage),
+		);
+	}
+	const files: Record<string, string> = {};
+	const relToKey = new Map<string, string>();
+	const passages: Record<string, [string, string]> = {};
+	const questions: Record<string, NoulQuestion> = {};
+	items.forEach(({ rel, passage }, k) => {
+		let fileKey = relToKey.get(rel);
+		if (!fileKey) {
+			fileKey = `f${relToKey.size}`;
+			relToKey.set(rel, fileKey);
+			files[fileKey] = rel;
+		}
+		const key = passageKey(k);
+		passages[key] = [fileKey, plainContent(passage)];
+		questions[key] = renderQuestion(QUESTIONS.passage, { key });
+	});
+	return {
+		state: { criteria: PASSAGE_CRITERIA, files: sorted(files), passages, search: query },
 		questions,
 	};
 }
