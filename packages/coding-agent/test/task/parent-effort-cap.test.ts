@@ -1,8 +1,9 @@
 /**
  * A subagent never thinks harder than the session that spawned it: the parent's effective effort caps the
- * child's `auto` level and every later effort change, also after a revive from its stored session; a parent
- * thinking `off` spawns the child with thinking off; a child model whose floor is above the parent's effort
- * runs at that floor instead of failing.
+ * child's `auto` level and agent-originated effort changes (including `agent://` writes), also after a revive
+ * from its stored session; an explicit user selection can raise it above the cap and that override survives a
+ * revive; a parent thinking `off` spawns the child with thinking off; a child model whose floor is above the
+ * parent's effort runs at that floor instead of failing.
  */
 import { afterEach, expect, it, vi } from "bun:test";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
@@ -22,6 +23,11 @@ import { quietWorkerSettings, useMockWorkspace } from "../helpers/Ucodingagen10"
 const workspace = useMockWorkspace("omp-parent-effort-cap-", "test/parent-effort-cap", { headless: true });
 const lowToHigh = { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High] } as const;
 const highAndMax = { mode: "effort", efforts: [Effort.High, Effort.Max] } as const;
+const aliasedLowHighMax = {
+	mode: "effort",
+	efforts: [Effort.Low, Effort.High, Effort.Max],
+	effortMap: { [Effort.Medium]: Effort.High, [Effort.XHigh]: Effort.Max },
+} as const;
 const cleanups: (() => Promise<void> | void)[] = [];
 
 afterEach(async () => {
@@ -32,7 +38,7 @@ interface Spawn {
 	parent: ThinkingLevel;
 	/** The child's selector from its agent definition (`auto` for the bundled `task` agent). */
 	level?: typeof AUTO_THINKING | Effort;
-	thinking?: typeof lowToHigh | typeof highAndMax;
+	thinking?: typeof lowToHigh | typeof highAndMax | typeof aliasedLowHighMax;
 }
 
 /** Spawns a kept-alive `task` subagent on `mock/mock-model` under a parent at `parent`. */
@@ -102,13 +108,17 @@ async function spawn(id: string, { parent, level, thinking = lowToHigh }: Spawn)
 	};
 }
 
-it("caps the child's own level at the parent's effort, at spawn and on a later effort change", async () => {
+it("caps the child's own level at the parent's effort on agent changes but lets the user raise it", async () => {
 	const run = await spawn("Capped", { parent: ThinkingLevel.Medium, level: Effort.High });
 
 	expect(run.live.thinkingLevel).toBe(Effort.Medium);
 	// What `agent://Capped/effort` calls on the child.
 	const applied = await run.live.applyAgentModelChange({ effort: ThinkingLevel.High });
 	expect(applied.effort).toBe(Effort.Medium);
+	// The user's explicit selection (effort picker, cycling, `/effort`, set_thinking_level) is not capped.
+	expect(run.live.getAvailableEffortSelectors()).toContain(Effort.High);
+	run.live.setThinkingLevel(ThinkingLevel.High);
+	expect(run.live.thinkingLevel).toBe(Effort.High);
 }, 30_000);
 
 it("keeps the parent's cap after a revive from the stored session", async () => {
@@ -117,6 +127,20 @@ it("keeps the parent's cap after a revive from the stored session", async () => 
 
 	const applied = await revived.applyAgentModelChange({ effort: ThinkingLevel.High });
 
+	expect(applied.effort).toBe(Effort.Low);
+}, 30_000);
+
+it("keeps a user's effort override above the cap across a revive while still capping agent changes", async () => {
+	const run = await spawn("UserRaised", { parent: ThinkingLevel.Low, level: AUTO_THINKING });
+	expect(run.live.thinkingLevel).toBe(Effort.Low);
+	run.live.setThinkingLevel(ThinkingLevel.High);
+	expect(run.live.thinkingLevel).toBe(Effort.High);
+
+	const revived = await run.reviveFromStoredSession();
+	expect(revived.configuredThinkingLevel()).toBe(Effort.High);
+	expect(revived.thinkingLevel).toBe(Effort.High);
+	// The parent cap still bounds later agent-originated changes after the revive.
+	const applied = await revived.applyAgentModelChange({ effort: ThinkingLevel.High });
 	expect(applied.effort).toBe(Effort.Low);
 }, 30_000);
 
@@ -134,3 +158,20 @@ it("runs a child model whose floor is above the parent's effort at that floor", 
 	const applied = await run.live.applyAgentModelChange({ effort: ThinkingLevel.Max });
 	expect(applied.effort).toBe(Effort.High);
 }, 30_000);
+
+it.each([
+	["medium", ThinkingLevel.Medium, Effort.High],
+	["xhigh", ThinkingLevel.XHigh, Effort.Max],
+] as const)(
+	"maps a %s parent cap through the child model's effort aliases",
+	async (_name, parent, expected) => {
+		const run = await spawn("Aliased", {
+			parent,
+			level: Effort.Max,
+			thinking: aliasedLowHighMax,
+		});
+
+		expect(run.live.thinkingLevel).toBe(expected);
+	},
+	30_000,
+);

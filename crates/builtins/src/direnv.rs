@@ -32,7 +32,7 @@ use std::{
 	time::Duration,
 };
 
-use base64::Engine as _;
+use stencil_encoding::base64::{Engine as _, STANDARD, URL_SAFE};
 use omp_vfs::{FileTime as SetTime, OpenOptions};
 use regex::Regex;
 use serde_json::Value;
@@ -490,12 +490,12 @@ fn gzenv_encode(json: &str) -> String {
 	// Writes into a `Vec` cannot fail.
 	let _ = encoder.write_all(json.as_bytes());
 	let compressed = encoder.finish().unwrap_or_default();
-	base64::engine::general_purpose::URL_SAFE.encode(compressed)
+	URL_SAFE.encode(compressed)
 }
 
 /// The JSON document a `gzenv` string holds.
 fn gzenv_decode(gzenv: &str) -> Outcome<Value> {
-	let compressed = base64::engine::general_purpose::URL_SAFE
+	let compressed = URL_SAFE
 		.decode(gzenv.trim())
 		.map_err(|err| format!("unmarshal() base64 decoding: {err}"))?;
 	let mut json = Vec::new();
@@ -743,7 +743,7 @@ fn parse_sri(hash: &str) -> Outcome<Vec<u8>> {
 	if !matches!(algo, "sha256" | "sha384" | "sha512") {
 		return Err(format!("sri: unsupported algo {algo}"));
 	}
-	base64::engine::general_purpose::STANDARD
+	STANDARD
 		.decode(digest)
 		.map_err(|err| err.to_string())
 }
@@ -1800,7 +1800,7 @@ impl Run<'_> {
 		let digest = digest.finalize();
 		let calculated = format!(
 			"sha256-{}",
-			base64::engine::general_purpose::STANDARD.encode(digest.as_slice())
+			STANDARD.encode(digest.as_slice())
 		);
 		// Read-only and executable, for whatever is fetched to be run.
 		#[cfg(unix)]

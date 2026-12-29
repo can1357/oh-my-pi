@@ -1,9 +1,10 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { scheduler } from "node:timers/promises";
+import { loadPuppeteerInWorker } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import type { WorkerInbound, WorkerInitPayload } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-protocol";
 import { WorkerCore } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import { consumeWorkerInbox, installWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
@@ -20,11 +21,17 @@ describe("browser tab worker released while it starts", () => {
 		consumeWorkerInbox();
 		const payload: WorkerInitPayload = {
 			mode: "headless",
-			// A port that was free a moment ago and is closed now: the connect fails fast, with no browser.
-			browserWSEndpoint: `ws://127.0.0.1:${await findFreeCdpPort()}/devtools/browser/closed`,
+			browserWSEndpoint: "ws://127.0.0.1:1/devtools/browser/closed",
 			safeDir: dir.path,
 			uploadDir: path.join(dir.path, "uploads"),
 		};
+		// The connect is held until the core has closed, then refused; no browser and no socket.
+		const connecting = Promise.withResolvers<void>();
+		const connection = Promise.withResolvers<never>();
+		using _connect = spyOn(await loadPuppeteerInWorker(dir.path), "connect").mockImplementation(() => {
+			connecting.resolve();
+			return connection.promise;
+		});
 		port.emit("message", { type: "init", payload } satisfies WorkerInbound);
 		port.emit("message", { type: "close" } satisfies WorkerInbound);
 		// A core that ran this would answer it with a `result`.
@@ -69,9 +76,13 @@ describe("browser tab worker released while it starts", () => {
 				true,
 			);
 			await settled.promise;
-			// Nothing marks the end of what a stopped core might still send, so wait out several macrotasks: the queued
-			// run would answer after a zero-delay sleep, and the guard rethrows on a zero-delay timer.
-			await Bun.sleep(100);
+			await connecting.promise;
+			connection.reject(new Error("connect refused"));
+			// An `init-failed` would follow the refusal in the same loop turn. The queued run would answer after a
+			// zero-delay timer armed before this one, and the guard rethrows on such a timer too.
+			await scheduler.yield();
+			await Bun.sleep(0);
+			await scheduler.yield();
 
 			expect(fatal.map(String)).toEqual([]);
 			// The supervisor drops the worker once `closed` arrives, so it must go out before the transport closes.

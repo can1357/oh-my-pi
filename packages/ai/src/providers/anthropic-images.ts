@@ -3,6 +3,7 @@
  * leaves the client. Resolved policy may declare the host's limits
  * (`max-image-dimension` / `max-image-payload-bytes`).
  */
+import { resolveManyImageMaxEdge } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type Context,
@@ -244,8 +245,15 @@ export async function prepareAnthropicImageContext(
 	if (imageCount === 0) return unchanged;
 	// Many images share one request size budget, so they get the tighter cap.
 	// A smaller set only has to clear the host's per-image limit.
-	const manyImageCap = stickyManyImageCap || imageCount > ANTHROPIC_MANY_IMAGE_THRESHOLD;
-	const hostMaxDimension = model.compat.maxImageDimension ?? ANTHROPIC_MAX_IMAGE_DIMENSION;
+	// A model whose edge for any count is known gets it at every count instead, so
+	// crossing the threshold changes no image already sent.
+	const manyImageMaxEdge = resolveManyImageMaxEdge(model);
+	const manyImageCap =
+		manyImageMaxEdge === undefined && (stickyManyImageCap || imageCount > ANTHROPIC_MANY_IMAGE_THRESHOLD);
+	const hostMaxDimension = Math.min(
+		model.compat.maxImageDimension ?? ANTHROPIC_MAX_IMAGE_DIMENSION,
+		manyImageMaxEdge ?? Number.POSITIVE_INFINITY,
+	);
 	const maxDimension = manyImageCap
 		? Math.min(ANTHROPIC_MANY_IMAGE_MAX_DIMENSION, hostMaxDimension)
 		: hostMaxDimension;

@@ -44,6 +44,7 @@ function approvalRunner(settings: Settings): ExtensionRunner {
 		consumeToolCallEmitted: () => false,
 		hasUI: () => false,
 		hasSessionApproval: () => false,
+		continuesSession: () => true,
 		sessionId: "codemode-test",
 		cwd: "/tmp/test",
 		runScoped<T>(fn: () => T): T {

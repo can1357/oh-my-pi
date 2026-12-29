@@ -3,7 +3,15 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AudioContent, ImageContent, Model, ModelSpec, VideoReferenceContent } from "@oh-my-pi/pi-ai";
+import type {
+	AudioContent,
+	completeSimple,
+	Context,
+	ImageContent,
+	Model,
+	ModelSpec,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
@@ -16,11 +24,14 @@ import { VideoReadTool } from "@oh-my-pi/pi-coding-agent/tools/video-read";
 import { formatAtomChip } from "@oh-my-pi/pi-coding-agent/atoms";
 import { buildAtomHovercard } from "@oh-my-pi/pi-coding-agent/ui/transcript/atom-hovercard";
 import { AUDIO_WAVEFORM_BINS, AudioError, prepareAudioContent } from "@oh-my-pi/pi-coding-agent/utils/audio";
+import { generateFileMentionMessages } from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { persistSessionMediaFile, resolveSessionMediaPath } from "@oh-my-pi/pi-coding-agent/utils/media-file";
 import { findMediaBinary, runFfmpeg } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { executeVideoRead, probeVideoReadMetadata } from "@oh-my-pi/pi-coding-agent/utils/video-read";
+import { rejectionOf } from "./helpers/rejection";
 import { resultText, toolSession } from "./helpers/Ucodingagen5";
+import { assistantMessage } from "./helpers/ucodingagen14";
 
 const hasFfmpeg = Boolean(findMediaBinary("ffmpeg") && findMediaBinary("ffprobe"));
 const describeMedia = hasFfmpeg ? describe : describe.skip;
@@ -229,19 +240,29 @@ describeMedia("client-side video_read and native audio understanding", () => {
 	});
 
 	test("prepares native WAV audio verbatim and transcodes FLAC audio to MP3", async () => {
-		const native = await prepareAudioContent(wavAudioPath, { sourcePath: wavAudioPath });
+		const native = await prepareAudioContent(wavAudioPath, { sourcePath: wavAudioPath, waveform: true });
 		expect(native.transcoded).toBe(false);
 		expect(native.audio.mimeType).toBe("audio/wav");
 		expect(native.audio.durationSeconds).toBeGreaterThan(1.5);
 		expect(native.waveform).toHaveLength(AUDIO_WAVEFORM_BINS);
 		expect(Math.max(...(native.waveform ?? []))).toBe(1);
 
-		const transcoded = await prepareAudioContent(flacAudioPath, { sourcePath: flacAudioPath });
+		const nativeNoWave = await prepareAudioContent(wavAudioPath, { sourcePath: wavAudioPath });
+		expect(nativeNoWave.transcoded).toBe(false);
+		expect(nativeNoWave.audio).toEqual(native.audio);
+		expect(nativeNoWave.waveform).toBeUndefined();
+
+		const transcoded = await prepareAudioContent(flacAudioPath, { sourcePath: flacAudioPath, waveform: true });
 		expect(transcoded.transcoded).toBe(true);
 		expect(transcoded.audio.mimeType).toBe("audio/mpeg");
 		expect(transcoded.audio.data.length).toBeGreaterThan(0);
 		expect(transcoded.waveform).toHaveLength(AUDIO_WAVEFORM_BINS);
 		expect(Math.max(...(transcoded.waveform ?? []))).toBe(1);
+
+		const transcodedNoWave = await prepareAudioContent(flacAudioPath, { sourcePath: flacAudioPath });
+		expect(transcodedNoWave.transcoded).toBe(true);
+		expect(transcodedNoWave.audio).toEqual(transcoded.audio);
+		expect(transcodedNoWave.waveform).toBeUndefined();
 
 		const hovercard = buildAtomHovercard({
 			type: "audio",
@@ -268,6 +289,52 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		const emptyPath = path.join(tmpDir, "empty.wav");
 		await Bun.write(emptyPath, new Uint8Array(0));
 		await expect(prepareAudioContent(emptyPath)).rejects.toBeInstanceOf(AudioError);
+	});
+
+	test("rejects an over-duration WAV in ReadTool and @-mentions without leaving a session copy", async () => {
+		const caseDir = await fsp.mkdtemp(path.join(tmpDir, "overlong-"));
+		const freshArtifactsDir = path.join(caseDir, "artifacts");
+		await fsp.mkdir(freshArtifactsDir, { recursive: true });
+		const overlongPath = path.join(caseDir, "long.wav");
+		const mediaSession = { getArtifactsDir: () => freshArtifactsDir, getSessionId: () => "sess-overlong" };
+		const keepMediaFile = (p: string, kind: "video" | "audio") => persistSessionMediaFile(p, kind, mediaSession);
+		try {
+			await runFfmpeg([
+				"-y",
+				"-f",
+				"lavfi",
+				"-i",
+				"anullsrc=r=8000:cl=mono",
+				"-t",
+				"1201",
+				"-c:a",
+				"pcm_s16le",
+				overlongPath,
+			]);
+
+			const tool = new ReadTool({
+				cwd: caseDir,
+				hasUI: false,
+				settings: Settings.isolated(),
+				getActiveModel: () => astraModel,
+				keepMediaFile,
+			} as unknown as ToolSession);
+			await expect(tool.execute("overlong", { path: overlongPath })).rejects.toThrow(/exceeding the 20m/);
+
+			const skipped: string[] = [];
+			const mentions = await generateFileMentionMessages([path.basename(overlongPath)], caseDir, {
+				keepMediaFile,
+				onMediaSkipped: message => skipped.push(message),
+			});
+			expect(skipped).toEqual([expect.stringMatching(/exceeding the 20m/)]);
+			expect(mentions[0]?.files[0]?.audio).toBeUndefined();
+			expect(mentions[0]?.files[0]?.content).toContain("skipped auto-read");
+
+			const entries = await fsp.readdir(freshArtifactsDir, { recursive: true });
+			expect(entries.filter(entry => path.basename(entry).startsWith("attached-audio-"))).toEqual([]);
+		} finally {
+			await fsp.rm(caseDir, { recursive: true, force: true });
+		}
 	});
 
 	for (const [kind, name, before, after, codec] of [
@@ -310,6 +377,11 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		const audioRes = await makeTool(astraModel).execute("r1", { path: wavAudioPath });
 		expect(audioRes.content.some(b => b.type === "audio" && b.mimeType === "audio/wav")).toBe(true);
 
+		const clip = await makeTool(astraModel).execute("clip", { path: `${wavAudioPath}:0-1` });
+		expect(clip.content.find(b => b.type === "audio")?.durationSeconds).toBe(1);
+		const firstFrame = await makeTool(astraModel).execute("frame", { path: `${avVideoPath}:0:00` });
+		expect(firstFrame.content.some(b => b.type === "image")).toBe(true);
+
 		const audioFallback = await makeTool(nonMediaModel).execute("r2", { path: wavAudioPath });
 		expect(audioFallback.content.some(b => b.type === "audio")).toBe(false);
 		expect(audioFallback.content[0]?.type === "text" && audioFallback.content[0].text).toContain(
@@ -325,6 +397,101 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		const videoFallback = await makeTool(nonMediaModel).execute("r4", { path: avVideoPath });
 		expect(videoFallback.content.some(b => b.type === "video")).toBe(false);
 		expect(videoFallback.content.some(b => b.type === "image")).toBe(true);
+	});
+
+	const astraVision = { modelRoles: { vision: "openai/gpt-6.3-astra" } };
+
+	/** A reader with both models logged in, whose side requests are answered with `reply`. */
+	function transcriptReader(
+		settings: Record<string, unknown>,
+		reply = "[0:00.5] Hi.",
+		{ active = nonMediaModel, stopReason = "stop" as "stop" | "length" } = {},
+	) {
+		const requests: { model: string; context: Context }[] = [];
+		const session = toolSession(tmpDir, {
+			settings: Settings.isolated(settings),
+			getActiveModel: () => active,
+			getActiveModelString: () => `${active.provider}/${active.id}`,
+			modelRegistry: {
+				getAvailable: () => [nonMediaModel, astraModel],
+				resolver: () => async () => "test-key",
+			} as unknown as ToolSession["modelRegistry"],
+		});
+		const tool = new ReadTool(session, (async (model: Model, context: Context) => {
+			requests.push({ model: model.id, context });
+			return { ...assistantMessage([{ type: "text", text: reply }]), stopReason };
+		}) as unknown as typeof completeSimple);
+		return { requests, read: (target: string) => tool.execute("t", { path: path.join(tmpDir, target) }) };
+	}
+
+	test("only :transcript asks another model, and a clip's times count from the start of the file", async () => {
+		const reply = "[0:00.5] First.\n**[00:00:01]** Second.\n[1.5s - 1.9s] Third.\nStill third.";
+		const { requests, read } = transcriptReader(astraVision, reply);
+
+		expect(resultText(await read("tone.wav"))).toContain("tone.wav:transcript");
+		expect(resultText(await read("clip.mp4"))).toContain("clip.mp4:transcript");
+		expect(resultText(await read("tone.wav:1-2"))).toContain("tone.wav:1-2:transcript");
+		expect(resultText(await read("clip.mp4:1-3 "))).toContain("clip.mp4:1-3:transcript");
+		expect(requests).toHaveLength(0);
+
+		expect(resultText(await read("clip.mp4:0:01-0:03:transcript"))).toContain(
+			"[00:01.5] First.\n[00:02.0] Second.\n[00:02.5] Third.\nStill third.",
+		);
+		expect(requests.map(request => request.model)).toEqual(["gpt-6.3-astra"]);
+		expect(requests[0]?.context.messages[0]?.content).toContainEqual(
+			expect.objectContaining({ type: "audio", mimeType: "audio/mpeg" }),
+		);
+
+		// Models make up speech for a muted recording, so it is never sent.
+		await runFfmpeg([
+			"-y",
+			"-f",
+			"lavfi",
+			"-i",
+			"anullsrc=r=16000:cl=mono",
+			"-t",
+			"1",
+			path.join(tmpDir, "muted.wav"),
+		]);
+		expect(resultText(await read("muted.wav:transcript"))).toContain("is silent");
+
+		// `-live` leaves the length out of the header, as a browser recording does.
+		const tone = ["-y", "-f", "lavfi", "-i", "sine=frequency=440:duration=1210:sample_rate=8000"];
+		await runFfmpeg([...tone, "-c:a", "flac", "-live", "1", path.join(tmpDir, "long.mkv")]);
+		expect(String(await rejectionOf(read("long.mkv:transcript")))).toContain("exceeding the 20m 0s limit");
+		expect(requests).toHaveLength(1);
+	});
+
+	test("a recording never goes to a logged-in model the user did not configure", async () => {
+		for (const settings of [{}, { modelRoles: { vision: "openai/gpt-6.2-astra" } }]) {
+			const { requests, read } = transcriptReader(settings);
+			expect(resultText(await read("tone.wav"))).not.toContain(":transcript");
+			expect(String(await rejectionOf(read("tone.wav:transcript")))).toContain("modelRoles.vision");
+			expect(requests).toHaveLength(0);
+		}
+	});
+
+	test("a recording goes to a configured fallback, and stays on an active model that takes audio", async () => {
+		const fallback = transcriptReader({ "retry.fallbackChains": { vision: ["openai/gpt-6.3-astra"] } });
+		await fallback.read("tone.wav:transcript");
+		expect(fallback.requests.map(request => request.model)).toEqual(["gpt-6.3-astra"]);
+
+		const other = buildModel({ ...astraModel, provider: "other", id: "gpt-6.3-astra-other" } as ModelSpec);
+		const active = transcriptReader(astraVision, undefined, {
+			active: { ...other, input: astraModel.input } as typeof nonMediaModel,
+		});
+		await active.read("tone.wav:transcript");
+		expect(active.requests.map(request => request.model)).toEqual(["gpt-6.3-astra-other"]);
+	});
+
+	test("a cut-off transcript names the clip that is left, and a clip without an end is explained", async () => {
+		const { requests, read } = transcriptReader(astraVision, "[0:00.5] First.\n[0:01.0] Sec", {
+			stopReason: "length",
+		});
+		expect(resultText(await read("clip.mp4:1-3:transcript"))).toContain(":00:02.0-00:03.0:transcript");
+		expect(String(await rejectionOf(read("tone.wav:5:transcript")))).toContain("Invalid clip ':5'");
+		expect(String(await rejectionOf(read("clip.mp4:5:transcript")))).toContain("Invalid clip ':5'");
+		expect(requests).toHaveLength(1);
 	});
 
 	test("convertToLlm projects attached video contact sheets to VideoContent on gpt-6.3-astra and preserves AudioContent", () => {
