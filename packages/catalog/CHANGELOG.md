@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Neuralwatt follow-up turns are now routed to the server holding their prompt cache, and requests stay within each model's published image limit, so `gemma-4-31b` no longer fails once a session holds more than four images.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

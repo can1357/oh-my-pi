@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { resolveImageCountBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { neuralwattModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
@@ -70,6 +71,19 @@ test("sends no effort to a reasoning model that advertises no ladder", async () 
 		supportsReasoningEffort: false,
 		reasoningDisableMode: "omit",
 	});
+});
+
+test("budgets images by the stricter published limit, or not at all when none is published", async () => {
+	const limits = { max_context_length: 1000, max_output_tokens: 200 };
+	const { models } = await discover([
+		row("per-turn", { limits: { ...limits, max_images: 20, max_images_total: 200 } }),
+		row("per-conversation", { limits: { ...limits, max_images: 20, max_images_total: 4 } }),
+		row("unpublished", { limits: { ...limits, max_images: null, max_images_total: null } }),
+	]);
+	const budget = (id: string) => resolveImageCountBudget(models.get(id)!, true);
+	expect(budget("per-turn")).toBe(20);
+	expect(budget("per-conversation")).toBe(4);
+	expect(budget("unpublished")).toBeUndefined();
 });
 
 test("keeps a model without a cache price or output cap", async () => {

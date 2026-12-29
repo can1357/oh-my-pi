@@ -189,6 +189,13 @@ describe("opencode and gpt session header on OpenAI transports", () => {
 		expect(headers.get("session-id")).toBeNull();
 	});
 
+	it("routes Neuralwatt conversations by its own header instead of the generic one", async () => {
+		const target = model("openai-completions", "neuralwatt", "nw-flash", "https://api.neuralwatt.com/v1");
+		const [headers] = await wireHeaders(target, [{ sessionId: "session-1" }]);
+		expect(headers.get("x-nw-conversation-id")).toBe("session-1");
+		expect(headers.get("x-session-id")).toBeNull();
+	});
+
 	it("keeps a configured x-litellm-session-id over the conversation session id", () => {
 		const headers = setupHeaders(litellm(), {
 			extraHeaders: { "X-LiteLLM-Session-Id": "run-42" },

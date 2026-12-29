@@ -1910,7 +1910,8 @@ export interface Model<TApi extends Api = Api> {
 	 */
 	imageInputDecoder?: "stb";
 	/**
-	 * Most images one request may carry, from user configuration. Replaces the
+	 * Most images one request may carry, from user configuration or a host that
+	 * publishes per-model limits in its model list. Replaces the
 	 * catalog's `image-count-budget` for hosts no rule names, such as a custom
 	 * gateway in front of a vendor with a higher limit.
 	 */
