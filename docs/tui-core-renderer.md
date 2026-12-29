@@ -190,6 +190,13 @@ Dock rows a painter reports as `Block.covering` (the composer's completion
 popup) draw over the transcript instead of taking room from it: the room for
 `main` stays as it was, and the live rows under them are hidden, not retired.
 
+Dock blocks a painter reports as `Block.fittable` give rows back instead: when
+the dock would outgrow the screen they are painted at the height the rest of
+the dock leaves. Passive previews that also report `Block.yieldsToMain` (the
+deferred shell stack and the side-answer aside) stop three rows short of the
+screen while `main` has live rows, so they never squeeze the transcript to
+nothing; active prompts (an ask card, a `/btw` sheet) keep the room they had.
+
 Once the viewport has reached the bottom of the screen it keeps its height
 there: when live content shrinks, blank rows between the live main rows and the
 dock keep the dock at the bottom. Those rows are not live rows: retirement and

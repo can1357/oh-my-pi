@@ -606,14 +606,14 @@ describe("TermBackend main surface", () => {
 
 	/**
 	 * A transcript (`a` settled, `b` live) over a dock of an optional cover (a docked report: every
-	 * row of it draws over the transcript; a `fittable` or `plain` block takes room from it instead)
-	 * and a one-row composer.
+	 * row of it draws over the transcript; a `yielding`, `fittable` or `plain` block takes room from
+	 * it instead) and a one-row composer.
 	 */
 	function covered(
 		options: {
 			main?: () => unknown;
 			fit?: boolean;
-			block?: "fittable" | "plain" | (() => "fittable" | "plain");
+			block?: "yielding" | "fittable" | "plain" | (() => "yielding" | "fittable" | "plain");
 		} = {},
 	) {
 		const paints = { count: 0 };
@@ -624,6 +624,7 @@ describe("TermBackend main surface", () => {
 			const rows = options.fit && cx.height !== undefined ? all.slice(0, cx.height) : all;
 			const kind = typeof options.block === "function" ? options.block() : options.block;
 			if (kind === "plain") return { rows };
+			if (kind === "yielding") return { rows, fittable: true, yieldsToMain: true };
 			return kind === "fittable" ? { rows, fittable: true } : { rows, covering: rows.length };
 		});
 		const cover = signal<string[] | undefined>(undefined);
@@ -668,11 +669,43 @@ describe("TermBackend main surface", () => {
 		expect(show(lines("c", 8))).toEqual([...lines("c", 5), ">"]);
 	});
 
-	it("paints a fittable dock block in the rows the rest of the dock leaves it", () => {
-		const { driver, show } = covered({ fit: true, block: "fittable" });
-		expect(show(lines("c", 8))).toEqual([...lines("c", 5), ">"]);
+	it("paints a yielding dock preview in the rows the rest of the dock leaves it", () => {
+		const { driver, show } = covered({ fit: true, block: "yielding" });
+		// Six rows: the composer's one, then the cover's two under the three the live transcript keeps.
+		expect(show(lines("c", 8))).toEqual(["a2", "b0", "b1", "c0", "c1", ">"]);
 		// It takes room from the transcript: the settled rows it pushes off go into history.
+		expect(driver.history).toEqual(lines("a", 2));
+	});
+
+	it("keeps the live transcript on screen when a yielding dock preview would take every row", () => {
+		const { driver, show } = covered({
+			fit: true,
+			block: "yielding",
+			main: () => [<rows key="a" lines={lines("a", 3)} />, <rows key="b" lines={lines("b", 6)} />],
+		});
+		// The preview gets what the composer and the three transcript rows leave; the newest rows show.
+		expect(show(lines("c", 8))).toEqual(["b3", "b4", "b5", "c0", "c1", ">"]);
 		expect(driver.history).toEqual(lines("a", 3));
+	});
+
+	it("does not reserve transcript rows from an active fittable prompt", () => {
+		defineRolePainter("rows", "test.active", (node, cx) => {
+			const all = (node.props() as { lines: readonly string[] }).lines;
+			const rows = cx.height === undefined ? all : all.slice(0, cx.height);
+			return { rows, fittable: true };
+		});
+		const { render } = mount(
+			() => ({
+				main: [<rows key="a" lines={lines("a", 3)} />],
+				dock: [
+					<rows key="other" lines={lines("d", 5)} />,
+					<rows key="active" role="test.active" lines={lines("q", 8)} />,
+				],
+			}),
+			{ rows: 8 },
+		);
+		// Eight rows with five of other dock content: the prompt still gets the three rows it had, not zero.
+		expect(render().slice(-8)).toEqual([...lines("d", 5), "q0", "q1", "q2"]);
 	});
 
 	it("leaves any other dock block at its natural height when the dock overflows, painted once", () => {
@@ -683,9 +716,9 @@ describe("TermBackend main surface", () => {
 	});
 
 	it("gives a block that is no longer fittable its natural height back", () => {
-		const kind = signal<"fittable" | "plain">("fittable");
+		const kind = signal<"yielding" | "plain">("yielding");
 		const { backend, show, screen, paints } = covered({ fit: true, block: kind });
-		expect(show(lines("c", 8))).toEqual([...lines("c", 5), ">"]);
+		expect(show(lines("c", 8))).toEqual(["a2", "b0", "b1", "c0", "c1", ">"]);
 		kind.set("plain");
 		backend.renderNow();
 		expect(screen()).toEqual([...lines("c", 8).slice(3), ">"]);

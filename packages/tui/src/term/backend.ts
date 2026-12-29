@@ -81,6 +81,9 @@ import "./painters";
 /** Tick of a block drawing smooth motion (a shimmer sweep), ms. */
 const SMOOTH_TICK_MS = 1000 / 20;
 
+/** Rows a live transcript keeps on screen: the dock fits its blocks into the rest of the height. */
+const MAIN_MIN_ROWS = 3;
+
 /**
  * Where a session draws: `inline` on the normal screen (settled blocks retire into terminal
  * history), or `fullscreen` on the alternate screen (`main` scrolls in an app-owned window above
@@ -946,11 +949,15 @@ export class TermBackend {
 	 * first. A fitted block whose room or contents changed is measured at its natural height again.
 	 * Every height change repaints the subtree, so the painter's last run is the block composed on
 	 * screen.
+	 *
+	 * With `keepMain`, blocks that yield to the transcript (`yieldsToMain`) fit into the screen less
+	 * {@link MAIN_MIN_ROWS}, so a live transcript is never squeezed to no rows by dock previews.
 	 */
-	#paintDock(width: number, height: number): Block[] {
+	#paintDock(width: number, height: number, keepMain = false): Block[] {
 		const nodes = this.#surface.dock();
 		const blocks = nodes.map(node => this.#paint(node, width, this.#dockFit.get(node)?.height));
 		let total = blocks.reduce((sum, block) => sum + block.rows.length, 0);
+		const budget = keepMain ? Math.max(0, height - MAIN_MIN_ROWS) : height;
 		const fittable = (candidate: Block) => Boolean(candidate.covering || candidate.fittable);
 		for (let i = 0; i < blocks.length; i++) {
 			const node = nodes[i]!;
@@ -959,7 +966,10 @@ export class TermBackend {
 			// A block that is no longer fittable still drops a height remembered from when it was.
 			if (!fittable(block) && fit === undefined) continue;
 			// 0 when the rest of the dock fills the screen: a painter must draw nothing rather than a clipped row.
-			const room = Math.max(0, height - (total - block.rows.length));
+			// A covering block draws over the transcript, so it may use the whole height; the reserve is
+			// only for passive previews that give rows back, not active prompts.
+			const cap = block.covering ? height : keepMain && block.yieldsToMain ? budget : height;
+			const room = Math.max(0, cap - (total - block.rows.length));
 			if (fit === undefined ? block.rows.length <= room : room === fit.height && block === fit.block) continue;
 			let next = block;
 			if (fit !== undefined) {
@@ -1181,19 +1191,20 @@ export class TermBackend {
 		if (this.#window) this.#leavePointerWindow();
 		if (!flush) this.#anchor = undefined;
 
+		// The committed prefix of main stays in history; the rest is live.
+		const main = this.#surface.main();
+		const start = this.#checkFrontier(main);
+
 		const dock: Placed[] = [];
 		let dockRows = 0;
 		/** Dock rows drawn over the transcript (a completion popup): they take no room from `main`. */
 		let covering = 0;
-		for (const block of this.#paintDock(width, height)) {
+		for (const block of this.#paintDock(width, height, !flush && main.length > start)) {
 			dock.push({ block, top: dockRows, left: 0 });
 			dockRows += block.rows.length;
 			covering += Math.min(block.covering ?? 0, block.rows.length);
 		}
 
-		// The committed prefix of main stays in history; the rest is live.
-		const main = this.#surface.main();
-		const start = this.#checkFrontier(main);
 		const separator = this.#options.separator ?? (() => 1);
 		// Whether a resize replays history at its new width (else blocks leave history whole: see below).
 		const rowWise = this.#driver.replaysOnResize?.() ?? true;
@@ -1663,9 +1674,10 @@ export class TermBackend {
 	): { rows: string[]; cursor: Cell | null } {
 		let cursor: Cell | null = null;
 		const search = this.#search;
+		const main = this.#surface.main();
 		const dock: Placed[] = [];
 		let dockRows = search ? 1 : 0;
-		for (const block of search ? [] : this.#paintDock(screenWidth, height)) {
+		for (const block of search ? [] : this.#paintDock(screenWidth, height, main.length > 0)) {
 			// Inline dock painters include breathing room between the ledger and controls.
 			// On the fixed screen give leading, purely decorative blank rows back to the transcript.
 			let skip = 0;
@@ -1681,7 +1693,6 @@ export class TermBackend {
 			dockRows += block.rows.length - skip;
 		}
 		const room = Math.max(0, height - dockRows);
-		const main = this.#surface.main();
 		const lane = screenWidth > 1 && (this.#options.scrollbar?.() ?? true);
 		const width = lane ? screenWidth - 1 : screenWidth;
 		const doc = this.#document(width);

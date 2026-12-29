@@ -6,6 +6,7 @@
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { fitDockBlock } from "../dock/fit";
 import { appendPictures } from "../panels/btw-pictures";
 import { propsOf, roleOf } from "../panels/common";
 
@@ -32,5 +33,6 @@ defineRolePainter("col", "omp.btw.aside", (node, cx): Block => {
 		for (const row of paintWithoutImages(child, cx, inner)) rows.push(`${rail}${row}`);
 	}
 	if (rows.length === 0) return EMPTY_BLOCK;
-	return appendPictures(node, cx, rows) ? { rows, fittable: true } : { rows };
+	appendPictures(node, cx, rows);
+	return fitDockBlock({ rows }, cx.height);
 });

@@ -67,6 +67,13 @@ export interface Block {
 	 */
 	readonly fittable?: boolean;
 	/**
+	 * A `fittable` passive dock preview (a deferred shell run or aside answer):
+	 * while `main` has live rows its height stops three rows short of the
+	 * screen, so the transcript keeps those rows. Active prompts that only need
+	 * fitting (an ask card, a `/btw` sheet) leave this unset.
+	 */
+	readonly yieldsToMain?: boolean;
+	/**
 	 * Leading rows that name the block (a title that may wrap): a container
 	 * that shows only part of the block keeps them. Containers add their
 	 * offset.
@@ -82,6 +89,7 @@ function sameBlock(a: Block, b: Block): boolean {
 		a.stable !== b.stable ||
 		a.covering !== b.covering ||
 		a.fittable !== b.fittable ||
+		a.yieldsToMain !== b.yieldsToMain ||
 		a.heading !== b.heading ||
 		a.cursor?.row !== b.cursor?.row ||
 		a.cursor?.col !== b.cursor?.col
