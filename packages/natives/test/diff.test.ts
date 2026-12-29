@@ -223,4 +223,55 @@ describe("native diff correctness", () => {
 		const large = randomText(rng, 10_000);
 		verifyDiffInvariants(large, mutate(rng, large, 0.01));
 	});
+
+	test.each(["\n", "\r\n"])("a rewrite past the exact limit rebuilds the new file with %j line ends", eol => {
+		const old = Array.from({ length: 8_000 }, (_, i) => (i % 4 === 3 ? "}" : `const a${i} = ${i};`));
+		const next = old.map((line, i) => (i < 1_000 || i >= 7_000 || i % 4 === 3 ? line : `let b${i} = ${i};`));
+		next[100] = "changed near the start";
+		next[7_999] = "changed at the end";
+		const oldText = old.join(eol) + eol;
+		const newText = next.join(eol);
+
+		const hunks = structuredPatchHunks(oldText, newText, 3);
+		expect(applyHunks(oldText, hunks)).toBe(newText);
+		expect(hunks).toHaveLength(3);
+		expect(hunks[0]).toMatchObject({ oldStart: 98, oldLines: 7, newStart: 98, newLines: 7 });
+		expect(hunks[2]).toMatchObject({ oldStart: 7_997, oldLines: 4, newStart: 7_997, newLines: 4 });
+		expect(hunks[2]!.lines.at(-1)).toBe("\\ No newline at end of file");
+	});
+
+	test("distant edits in reordered sections of similar records keep their own hunks", () => {
+		const section = (name: string, records: number, k: number, edited: boolean) =>
+			Array.from({ length: records }, (_, q) => [
+				"  {",
+				`    "name": "${name}${q}${edited && q % 20 === 10 ? " edited" : ""}",`,
+				`    "type": "t${(q * k) % 5}",`,
+				`    "on": ${(q * k) % 3 === 0},`,
+				`    "n": ${(q * k) % 19},`,
+				'    "k": [',
+				"    ]",
+				"  },",
+			]).flat();
+		const unique = (word: string) => Array.from({ length: 50 }, (_, i) => `${word} ${i}`);
+		const file = (edited: boolean, order: readonly (readonly [string, number, number])[]) =>
+			[...unique("header"), ...order.flatMap(([n, r, k]) => section(n, r, k, edited)), ...unique("footer"), ""].join(
+				"\n",
+			);
+		const [a, b, c, d] = [
+			["a", 150, 1],
+			["b", 200, 2],
+			["c", 250, 3],
+			["d", 300, 4],
+		] as const;
+		const oldText = file(false, [a, b, c, d]);
+		const newText = file(true, [b, a, d, c]);
+
+		const hunks = structuredPatchHunks(oldText, newText, 3);
+		expect(applyHunks(oldText, hunks)).toBe(newText);
+		const editsAlone = hunks.filter(hunk => {
+			const changed = hunk.lines.filter(line => !line.startsWith(" "));
+			return changed.length === 2 && changed.some(line => line.endsWith(' edited",'));
+		});
+		expect(editsAlone).toHaveLength(25);
+	});
 });

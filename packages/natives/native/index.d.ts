@@ -294,8 +294,9 @@ export declare class DesktopSession {
 }
 
 /**
- * Incrementally ingests old/new text and computes an exact line diff on a
- * worker thread once both sides finish.
+ * Incrementally ingests old/new text and computes a line diff on a worker
+ * thread once both sides finish, with the limits of
+ * [`structured_patch_hunks`].
  *
  * Complete lines are observable during ingestion. Only equal leading lines
  * are declared stable before EOF; future input can change Myers alignment
@@ -326,7 +327,7 @@ export declare class DiffStream {
    * and back into the differ.
    */
   openFile(side: DiffSide, path: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<DiffStreamProgress>
-  /** Compute exact Myers runs and unified hunks off the JavaScript thread. */
+  /** Compute line runs and unified hunks off the JavaScript thread. */
   finish(context?: number | undefined | null): Promise<DiffStreamResult>
 }
 
@@ -2903,7 +2904,7 @@ export interface DiffStreamProgress {
   tooLarge: boolean
 }
 
-/** Exact line-diff output produced when a [`DiffStream`] finishes. */
+/** Line-diff output produced when a [`DiffStream`] finishes. */
 export interface DiffStreamResult {
   /** Line-token Myers runs used to align the complete files. */
   runs: Array<DiffRun>
@@ -6128,6 +6129,11 @@ export declare function startConsoleInputReader(callback: (err: null | Error, ch
  * Unified-diff hunks with jsdiff
  * `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`
  * semantics. `context` defaults to 4 like jsdiff.
+ *
+ * Past 5,120 added plus removed lines, the hunks still turn the old text into
+ * the new one, but they can differ from jsdiff's. Files with moved or repeated
+ * blocks can then show noticeably more changed lines, and distant edits in
+ * them can end up in one hunk.
  */
 export declare function structuredPatchHunks(oldText: string, newText: string, context?: number | undefined | null): Array<PatchHunk>
 

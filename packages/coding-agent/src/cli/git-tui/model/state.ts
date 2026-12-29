@@ -1,6 +1,6 @@
 import type { DiffStreamProgress, DiffStreamResult } from "@oh-my-pi/pi-natives";
 
-/** Context lines retained around each exact streamed hunk. */
+/** Context lines retained around each streamed hunk. */
 export const DIFF_CONTEXT_LINES = 3;
 
 /** Change classification shown beside a file path. */

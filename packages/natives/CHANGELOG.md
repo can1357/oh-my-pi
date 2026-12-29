@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines, where hunks can differ from jsdiff's: files with moved or repeated blocks can show noticeably more changed lines and join distant edits in one hunk.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

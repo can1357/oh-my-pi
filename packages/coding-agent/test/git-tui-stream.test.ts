@@ -137,6 +137,75 @@ describe("git TUI streamed document", () => {
 		});
 	});
 
+	test("stages one change past the exact diff limit and leaves the others unstaged", async () => {
+		const old = Array.from({ length: 6_000 }, (_, index) => `line ${index + 1}\r`);
+		const early = old.with(4, "changed 5\r");
+		const middle = old.map((line, index) => (index >= 500 && index < 5_000 ? `rewritten ${index + 1}\r` : line));
+		const original = old.join("\n") + "\n";
+		const modified = middle.with(4, "changed 5\r").with(5_999, "changed 6000").join("\n");
+		await withModifiedSeed(original, modified, async repo => {
+			const model = new GitModel(repo);
+			await model.refresh();
+			const contents = await model.streamContents(model.unstaged[0]!, () => {});
+			if (contents.kind !== "text") throw new Error("modified text file was not diffable");
+			const doc = buildDiffDocument(contents.oldText, contents.newText, "seed.txt", {
+				streamResult: contents.streamResult,
+			});
+			expect(doc.hunks).toHaveLength(3);
+			await model.applyPatch(doc.hunks[0]!.patch, { cached: true });
+			expect(await git(repo)`git show :seed.txt`).toBe(early.join("\n") + "\n");
+
+			await git(repo)`git reset -q`;
+			const from = doc.rows.findIndex(row => row.newRaw?.startsWith("rewritten "));
+			const to = doc.rows.findLastIndex(row => row.newRaw?.startsWith("rewritten "));
+			const patch = buildLineSelectionPatch(doc, from, to, "apply");
+			if (!patch) throw new Error("selected rows produced no patch");
+			await model.applyPatch(patch, { cached: true });
+			expect(await git(repo)`git show :seed.txt`).toBe(middle.join("\n") + "\n");
+			expect(await Bun.file(path.join(repo, "seed.txt")).text()).toBe(modified);
+		});
+	});
+
+	test("stages one edit past the exact diff limit when a repeated block joins several in one hunk", async () => {
+		const sizes = { header: 50, A: 1_600, B: 2_608, C: 2_000, footer: 50 };
+		const file = (blocks: (keyof typeof sizes)[], edited: boolean) =>
+			blocks.flatMap(name =>
+				Array.from(
+					{ length: sizes[name] },
+					(_, index) => `${name} line ${index}${edited && index % 301 === 300 ? " edited" : ""}`,
+				),
+			);
+		const old = file(["header", "B", "A", "B", "C", "B", "footer"], false);
+		const original = old.join("\n") + "\n";
+		const modified = file(["header", "A", "B", "C", "footer"], true).join("\n") + "\n";
+		await withModifiedSeed(original, modified, async repo => {
+			const doc = buildDiffDocument(original, modified, "seed.txt");
+			const joined = doc.hunks
+				.map(hunk => hunk.rows.filter(row => row.kind !== "context" && row.newRaw?.endsWith(" edited")))
+				.find(edits => edits.length > 1);
+			if (!joined) throw new Error("no hunk holds several edits");
+
+			const row = doc.rows.findIndex(item => item.newNum === joined[1]!.newNum);
+			const { oldRaw, newRaw } = doc.rows[row]!;
+			const before = doc.rows.slice(0, row).filter(item => item.oldRaw !== undefined).length;
+			const patch = buildLineSelectionPatch(doc, row, row, "apply");
+			if (!patch) throw new Error("selected row produced no patch");
+			await new GitModel(repo).applyPatch(patch, { cached: true });
+			const expected = old.toSpliced(before, oldRaw === undefined ? 0 : 1, newRaw!);
+			expect(await git(repo)`git show :seed.txt`).toBe(expected.join("\n") + "\n");
+		});
+	});
+
+	test("ignores whitespace past the exact diff limit", () => {
+		const old = Array.from({ length: 6_000 }, (_, index) => `line ${index + 1}`);
+		const next = old.map((line, index) => (index >= 500 && index < 5_000 ? `rewritten ${index + 1}` : line));
+		next[4] = "    line 5";
+		next[5_900] = "changed 5901";
+		const doc = buildDiffDocument(old.join("\n"), next.join("\n"), "seed.txt", { whitespace: "whitespace" });
+		expect(doc.hunks).toHaveLength(2);
+		expect(doc.rows[4]!.kind).toBe("context");
+	});
+
 	test.each([
 		["replacement", "a\nb\nc\n", "a\nx\nc\n", {}],
 		["insert and delete", "a\nb\nc\nd\n", "a\nnew\nb\nd\n", {}],
