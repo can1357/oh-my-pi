@@ -62,6 +62,7 @@ import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-rang
 import { isReadableUrlPath } from "./details/read";
 import { toPathList } from "../utils/render-utils";
 import { formatCodeFrameLine } from "../utils/render-utils";
+import { snapcompactRecoveryHint } from "../session/snapcompact-recovery";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
 
@@ -626,6 +627,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					surfaceExactFilePaths: true,
 					fanOutFileTargets: true,
 					multipathStatHint: " (`path` list entries must each exist relative to cwd)",
+					missingPathHint: paths => snapcompactRecoveryHint(this.session, paths),
 				});
 				const { searchPath, isDirectory, multiTargets, exactFilePaths, missingPaths, globFilter } = scope;
 				// Build the per-file line-range filter after URL materialization has run:
@@ -649,7 +651,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							: path.resolve(await resolveReadPath(resolved, this.session.cwd));
 						const stats = await urlFilesystem.stat(absKey).catch(() => null);
 						if (!stats) {
-							throw new ToolError(`Path not found for line-range selector: ${spec.original}`);
+							const hint = router.canHandle(resolved) ? "" : snapcompactRecoveryHint(this.session, [resolved]);
+							throw new ToolError(`Path not found for line-range selector: ${spec.original}${hint}`);
 						}
 						if (stats.type !== "file") {
 							throw new ToolError(`Line-range selector requires a single file: ${spec.original} is a directory`);
@@ -672,8 +675,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 						archiveUnreadable.length > 0
 							? ` (archive members were not searchable: ${archiveUnreadable.join(", ")})`
 							: "";
+					const hint = snapcompactRecoveryHint(this.session, missingPaths);
 					throw new ToolError(
-						`Path not found: ${missingPaths.join(", ")}; list each target in the semicolon-delimited \`path\`${archiveHint}`,
+						`Path not found: ${missingPaths.join(", ")}; list each target in the semicolon-delimited \`path\`${archiveHint}${hint}`,
 					);
 				}
 				const baseDisplayMode = resolveFileDisplayMode(this.session);
