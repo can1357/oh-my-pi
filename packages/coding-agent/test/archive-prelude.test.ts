@@ -22,6 +22,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { fileToolSession } from "./helpers/Ucodingagen26";
+import { rejectionOf } from "./helpers/rejection";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import {
@@ -323,6 +324,17 @@ describe("archive activity", () => {
 			expect(view.content).toContain("Running sed.");
 			expect(view.content).not.toContain(needle);
 		}
+	});
+
+	it("session://<id> reads a dash turn range like the comma form", async () => {
+		const read = async (turns: string) =>
+			(await InternalUrlRouter.instance().resolve(`session://${sessionId}?turns=${turns}`, { cwd: app })).content;
+		const comma = await read("1,2");
+		expect(comma).toContain("clean the build");
+		expect(comma).toContain("now the tests");
+		for (const range of ["1-2", "-2--1"]) expect(await read(range)).toBe(comma);
+		expect(String(await rejectionOf(read("1-")))).toContain("range like 3-5");
+		expect(String(await rejectionOf(read("1,3,5")))).toMatch(/turns=1,3 includes turn 2.*separate reads/);
 	});
 
 	it("tool-run SDK transcript snapshots omit private text while native replay and ordinary display still see the archive", async () => {
