@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Neuralwatt requests now send the conversation id as `x-nw-conversation-id` instead of `x-session-id`, so follow-up turns reuse the prompt cache. Ids Neuralwatt would reject are sent as a stable hash ([#24883](https://github.com/can1357/oh-my-pi/pull/24883) by [@wondercrash](https://github.com/wondercrash)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
