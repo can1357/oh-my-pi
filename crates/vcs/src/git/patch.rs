@@ -210,7 +210,16 @@ impl GitRepo {
 				})
 				.collect();
 			let reverse = ApplyOptions { reverse: true, ..options };
-			match apply_patches_to_map(repo, &mut affected, patches, &reverse) {
+			// Lines staged on top of a new file do not matter here, so its
+			// reverse is tested as an edit: a deletion would refuse them.
+			let mut staged = patch.clone();
+			if staged.old_path.is_none() {
+				staged.old_path.clone_from(&staged.new_path);
+			}
+			// Only the outcome counts: keep the blobs it makes out of the
+			// repository.
+			let scratch = repo.clone().with_object_memory();
+			match apply_patches_to_map(&scratch, &mut affected, &[staged], &reverse) {
 				Ok(()) => continue,
 				Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => {},
 				Err(err) => return Err(err),
@@ -1223,8 +1232,9 @@ fn apply_patches_to_map(
 		// applies refuse it unless those bytes are the blob the patch was built
 		// from, so a newer commit or staged copy is not overwritten. Three-way is
 		// left alone: a delta that fails to apply still merges from the recorded
-		// blob.
-		if !options.three_way {
+		// blob. A deletion has no such merge to fall back on, so it is checked
+		// too.
+		if !options.three_way || target_path.is_none() {
 			ensure_binary_preimage(
 				repo,
 				patch,
@@ -1245,6 +1255,17 @@ fn apply_patches_to_map(
 			},
 			Err(err) => return Err(err.into_error()),
 		};
+		if target_path.is_none()
+			&& !bytes.is_empty()
+			&& !deletes_named_blob(patch, source.as_ref(), options.reverse)
+		{
+			return Err(Error::PatchFailed {
+				message: format!(
+					"cannot delete {}: it has content the patch does not remove",
+					source_path.unwrap_or_default()
+				),
+			});
+		}
 		if let Some(path) = target_path {
 			validate_repo_path(path).map_err(ApplyFailure::into_error)?;
 			let id = repo
@@ -1302,6 +1323,24 @@ fn reject_file_directory_conflicts(
 		}
 	}
 	Ok(())
+}
+
+/// Whether a deletion that carries no content, as in `Binary files a/x and
+/// /dev/null differ`, names `source` on its `index` line.
+fn deletes_named_blob(patch: &FilePatch, source: Option<&FileEntry>, reverse: bool) -> bool {
+	let preimage = if reverse {
+		&patch.new_oid
+	} else {
+		&patch.old_oid
+	};
+	patch.hunks.is_empty()
+		&& patch.binary.is_empty()
+		&& preimage
+			.as_ref()
+			.zip(source)
+			.is_some_and(|(preimage, entry)| {
+				preimage.len() >= 7 && entry.id.to_string().starts_with(preimage.as_str())
+			})
 }
 
 fn gitlink_id(patch: &FilePatch, kind: u8) -> Result<gix::ObjectId> {
