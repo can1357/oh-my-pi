@@ -36,6 +36,7 @@ import type { ServingModel } from "../session/retry-fallback-chains";
 import type { TranscriptViewOptions } from "../session/transcript-view";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { UserAsk } from "../tools/tool-guard";
 import type { ThreadId } from "./identity";
 import { emptyMirrorState } from "./remote-agent-session";
 import { RpcClosedError } from "./rpc";
@@ -246,6 +247,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	inheritableContext(): Promise<InheritedContext> {
 		return mainBridge().remote.call("inheritableContext", this);
+	}
+
+	userAsk(): Promise<UserAsk> {
+		return mainBridge().remote.call("userAsk", this);
 	}
 
 	async renderTranscript(options: TranscriptViewOptions): Promise<string | null> {

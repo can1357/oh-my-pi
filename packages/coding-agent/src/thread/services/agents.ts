@@ -300,6 +300,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
 		reloadContext: (_bridge, session, keepCache) => session.reloadContext(keepCache),
 		inheritableContext: (_bridge, session) => session.inheritableContext(),
+		userAsk: (_bridge, session) => session.userAsk(),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
 	};
 }

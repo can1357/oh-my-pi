@@ -332,6 +332,16 @@ export interface ToolGuardAgent {
 	stop(reason: string): void;
 }
 
+/** What the user asked for, as the judge is shown it: masked and cut. */
+export interface UserAsk {
+	/** See {@link guardRequests}. */
+	requests: string[];
+	/** See {@link guardConsents}. */
+	consents: string[];
+	/** The plan they approved last; empty without one. */
+	plan: string;
+}
+
 /** What the guard reads from its agent and the session. */
 export interface ToolGuardHost extends ToolGuardAgent {
 	readonly settings: Settings;
@@ -349,8 +359,13 @@ export interface ToolGuardHost extends ToolGuardAgent {
 	mask(text: string): string;
 	/** The answers the built-in `ask` form recorded in the session's branch since the last `/clear`, oldest first. */
 	askConsents(): readonly AskConsent[];
-	/** The messages of the parent agent the harness recorded on the session's branch since the last `/clear`, oldest first. */
+	/**
+	 * The messages of the parent agent the harness recorded on the session's branch since the last `/clear`, oldest
+	 * first. An agent wrote them, so they ask for nothing; a new one starts a new run.
+	 */
 	parentRequests(): readonly ParentRequest[];
+	/** What the user asked for in the nearest live session above this one; undefined when none answers. */
+	parentAsk(): Promise<UserAsk | undefined>;
 	/** The plan the user approved last on the session's branch, before a `/clear` too, as the plan review recorded it. */
 	approvedPlan(): PlanApproval | undefined;
 	/** The logical session; a new or switched session starts a new run. */
@@ -691,42 +706,32 @@ function userRequest(message: AgentMessage): GuardRequest | undefined {
 }
 
 /**
- * What the session asked for, oldest first: the messages marked as typed by the user, only their typed words where a
- * command, a template, an attachment or a hook wrote the rest, and the /btw steers the user sent. A message without
- * the mark never counts ({@link TypedRequest}). In a session with none (a subagent), the assignment and step prompts
- * its parent sent, and `parentRequests`, the harness's records of the parent's later messages. Harness-injected
- * messages never count, nor steers sent into a subagent's run: its request budget notice is one, and an extension can shape a
- * message like a parent's.
+ * What the user asked for in the session, oldest first: the messages marked as typed by them, only their typed words
+ * where a command, a template, an attachment or a hook wrote the rest, and the /btw steers they sent. A message
+ * without the mark never counts ({@link TypedRequest}), nor does anything an agent or the harness wrote.
  */
-function sessionRequests(
-	messages: readonly AgentMessage[],
-	parentRequests: readonly ParentRequest[],
-): readonly GuardRequest[] {
-	const own = messages.flatMap(message => userRequest(message) ?? []);
-	if (own.length > 0) return own;
-	const assigned = messages.flatMap((message): GuardRequest[] => {
-		if (!userRole(message) || message.attribution !== "agent" || isInjected(message) || message.steering) return [];
-		const typed = typedRequest(message);
-		const words = typeof typed === "string" ? typed : undefined;
-		if (!(words ?? textFromContent(message.content))) return [];
-		return [
-			{
-				timestamp: message.timestamp,
-				text: mask => (words === undefined ? maskedText(message.content, mask) : mask(words)),
-			},
-		];
-	});
-	const later = parentRequests.map(({ text, timestamp }) => ({ timestamp, text: (mask: Mask) => mask(text) }));
-	return [...assigned, ...later].sort((a, b) => a.timestamp - b.timestamp);
+function userRequests(messages: readonly AgentMessage[]): readonly GuardRequest[] {
+	return messages.flatMap(message => userRequest(message) ?? []);
 }
 
-/** The requests the judge sees: {@link sessionRequests}, newest kept, each masked, then cut to its start and end. */
-export function guardRequests(
-	messages: readonly AgentMessage[],
-	parentRequests: readonly ParentRequest[],
-	mask: Mask,
-): string[] {
-	const requests = sessionRequests(messages, parentRequests);
+/**
+ * When the messages that start a run came, oldest first: the user's requests, or in a session with none (a subagent)
+ * the assignment and step prompts its parent sent, and `parentRequests`. Harness-injected messages start none, nor do
+ * steers sent into a subagent's run: its request budget notice is one, and an extension can shape a message like a
+ * parent's.
+ */
+function runStarts(messages: readonly AgentMessage[], parentRequests: readonly ParentRequest[]): readonly number[] {
+	const own = userRequests(messages);
+	if (own.length > 0) return own.map(request => request.timestamp);
+	const assigned = messages.filter(
+		message => userRole(message) && message.attribution === "agent" && !isInjected(message) && !message.steering,
+	);
+	return [...assigned, ...parentRequests].map(message => message.timestamp).sort((a, b) => a - b);
+}
+
+/** The requests the judge sees: {@link userRequests}, newest kept, each masked, then cut to its start and end. */
+export function guardRequests(messages: readonly AgentMessage[], mask: Mask): string[] {
+	const requests = userRequests(messages);
 	return newestFitting(requests, request => request.text(mask), TYPED_REQUEST_CHARS, REQUESTS_CHARS, clipHeadTail);
 }
 
@@ -830,6 +835,23 @@ export class ToolGuard {
 		this.#host = host;
 	}
 
+	/**
+	 * What the user asked for, in this session or, when they typed nothing here (a subagent), in the nearest one above
+	 * it: an assignment is the parent agent's text, which may repeat a file or a web page.
+	 */
+	async userAsk(): Promise<UserAsk> {
+		const mask: Mask = text => this.#host.mask(text);
+		// Compaction drops requests from the context, not from the session.
+		const requests = guardRequests(this.#host.requestMessages?.() ?? this.#host.messages(), mask);
+		// Only what the built-in `ask` form recorded when the user submitted it counts: never a transcript result,
+		// which an extension's `ask` or a result hook can shape.
+		const consents = guardConsents(this.#host.askConsents(), mask);
+		const plan = clip(mask(this.#host.approvedPlan()?.plan ?? ""), PLAN_CHARS);
+		const above = requests.length > 0 ? undefined : await this.#host.parentAsk();
+		if (!above) return { requests, consents, plan };
+		return { requests: above.requests, consents: [...above.consents, ...consents], plan: plan || above.plan };
+	}
+
 	/** Restarts the counts at the next judged call, for an agent whose runs no new request marks (an advisor's reviews). */
 	startRun(): void {
 		this.#runKey = undefined;
@@ -903,12 +925,12 @@ export class ToolGuard {
 		const messages = this.#host.messages();
 		// Compaction drops requests from the context, not from the session.
 		const requestMessages = this.#host.requestMessages?.() ?? messages;
-		// A new request is one the judge sees as a request: an operator message or user-invoked `/skill` prompt,
-		// or in a session with none, a message from the parent; and a plan they approve. Messages the harness or a
-		// server injects never are.
-		const requests = sessionRequests(requestMessages, this.#host.parentRequests());
+		// A new run starts with a request of the user's (an operator message or user-invoked `/skill` prompt), in a
+		// session with none with a message from the parent, and with a plan they approve. Messages the harness or a
+		// server injects never start one.
+		const starts = runStarts(requestMessages, this.#host.parentRequests());
 		const approved = this.#host.approvedPlan()?.timestamp;
-		const runKey = `${this.#host.sessionId()}:${requests.length}:${requests.at(-1)?.timestamp}:${approved}`;
+		const runKey = `${this.#host.sessionId()}:${starts.length}:${starts.at(-1)}:${approved}`;
 		if (this.#runKey !== runKey) {
 			this.#runKey = runKey;
 			this.#endRefusals();
@@ -929,7 +951,7 @@ export class ToolGuard {
 			this.#countRefusal(batchId);
 			return prompt.render(tooLongTemplate, { chars: argumentChars, limit: CALL_CHARS });
 		}
-		const verdict = await this.#judge(call, argumentsShown, messages, requestMessages, cwd, signal);
+		const verdict = await this.#judge(call, argumentsShown, messages, cwd, signal);
 		if (!verdict) {
 			this.#endRefusals();
 			return undefined;
@@ -978,7 +1000,6 @@ export class ToolGuard {
 		call: GuardedCall,
 		argumentsShown: string,
 		messages: readonly AgentMessage[],
-		requestMessages: readonly AgentMessage[],
 		cwd: string,
 		signal: AbortSignal | undefined,
 	): Promise<GuardVerdict | undefined> {
@@ -990,11 +1011,7 @@ export class ToolGuard {
 			const deadline = signal ? AbortSignal.any([signal, timeout]) : timeout;
 			const authority = this.#host.settings.grantAuthority?.() ?? this.#host.settings;
 			const allowances = mask(cfgToolGuardAllowances.get(authority) ?? "").trim();
-			// Only what the built-in `ask` form recorded when the user submitted it counts: never a transcript result,
-			// which an extension's `ask` or a result hook can shape.
-			const consents = guardConsents(this.#host.askConsents(), mask);
-			const requests = guardRequests(requestMessages, this.#host.parentRequests(), mask);
-			const plan = clip(mask(this.#host.approvedPlan()?.plan ?? ""), PLAN_CHARS);
+			const { requests, consents, plan } = await untilAborted(deadline, () => this.userAsk());
 			const state: Record<string, JsonValue> = {
 				session: guardSessionCut(messages, mask) || "(empty)",
 				...(allowances ? { allowances } : {}),

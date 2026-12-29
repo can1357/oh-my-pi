@@ -80,6 +80,8 @@ export interface AgentsProbe {
 	peerSubscribe(id: string): Promise<void>;
 	/** Prompt the session of `id` through its peer handle (main routes it to the home thread). */
 	peerPrompt(id: string, text: string): Promise<{ accepted: boolean }>;
+	/** What the user asked for in the session of `id`, asked through its peer handle. */
+	peerUserAsk(id: string): Promise<string[]>;
 	/** Event types and run states the peer subscriptions received. */
 	peerSeen(): Promise<{ events: string[]; runStates: string[] }>;
 	/**
@@ -287,6 +289,11 @@ const probe: AgentsProbe = {
 		const session = AgentRegistry.global().get(id)?.session;
 		if (!session) throw new Error(`no session for ${id}`);
 		return { accepted: await session.prompt(text) };
+	},
+	peerUserAsk: async id => {
+		const session = AgentRegistry.global().get(id)?.session;
+		if (!session) throw new Error(`no session for ${id}`);
+		return (await session.userAsk()).requests;
 	},
 	peerSeen: async () => ({ events: [...peerSeen.events], runStates: [...peerSeen.runStates] }),
 	adopt: async (id, options) => {

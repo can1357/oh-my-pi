@@ -103,6 +103,7 @@ import type { CustomMessage } from "../session/messages";
 import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
 import { computeOwnerWake, hasOwnerWake } from "../session/owner-wake";
 import type { ServingModel } from "../session/retry-fallback-chains";
+import type { UserAsk } from "../tools/tool-guard";
 import {
 	buildSessionContext,
 	type SessionContext,
@@ -975,6 +976,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	inheritableContext(): Promise<InheritedContext> {
 		return this.#command("inheritableContext");
+	}
+
+	userAsk(): Promise<UserAsk> {
+		return this.#command("userAsk");
 	}
 
 	/**

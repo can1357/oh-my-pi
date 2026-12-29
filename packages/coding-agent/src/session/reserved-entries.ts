@@ -3,7 +3,7 @@ import { ASK_CONSENT_ENTRY } from "../tools/details/ask";
 import { PARENT_REQUEST_ENTRY } from "./parent-request";
 
 /**
- * Throws when an extension writes a custom entry the tool guard reads as what the user or the parent agent asked for:
+ * Throws when an extension writes a custom entry the tool guard reads as what the user asked for or the parent agent sent:
  * only the harness records those.
  */
 export function assertExtensionEntryType(customType: string): void {

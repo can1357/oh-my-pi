@@ -1,5 +1,4 @@
 import type { AgentToolContext, AgentToolResult, AgentToolUpdateCallback, ToolApproval } from "@oh-my-pi/pi-agent-core";
-import { type } from "@oh-my-pi/omptype";
 import { untilAborted } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "../tools";
 import {
@@ -15,6 +14,7 @@ import {
 	resolveApprovalFromContext,
 } from "../tools/approval";
 import { pinCallContext } from "../tools/context";
+import { guardEvalHostCall } from "./host-call-guard";
 
 /** Host context supplied when an eval prelude calls back out of its language VM. */
 export interface EvalPreludeContext {
@@ -190,9 +190,6 @@ export function noteEvalPreludesNamed(code: string, language: "py" | "js", sessi
 	}
 }
 
-/** The guard reads a tool's name, description and arguments; a prelude has no parameter schema to show it. */
-const PRELUDE_PARAMETERS = type("unknown");
-
 /** Resolve approval for one host call, then have the tool guard screen it unless the user approved it in its own prompt. */
 async function authorizePreludeInvocation(
 	definition: EvalPreludeDefinition,
@@ -233,29 +230,20 @@ async function authorizePreludeInvocation(
 
 	// An approval or a judgment of the calling cell covers its source, not the values its variables hold here; an
 	// extension's answer to the prompt above does not show the user asked for the call.
-	const guard = context.context?.toolGuard;
-	if (!guard) return;
-	const refusal = await guard.check(
+	await guardEvalHostCall(
 		{
 			name: definition.name,
-			label: definition.name,
 			get description() {
 				return evalPreludeSummary(definition) ?? "";
 			},
-			parameters: PRELUDE_PARAMETERS,
-			approval: resolved.tier,
-			execute: async () => {
-				throw new Error(`Eval prelude "${definition.name}" runs outside the tool registry.`);
-			},
+			tier: resolved.tier,
+			args: parameters,
+			shownArgs: input,
 		},
-		parameters,
-		resolved.tier,
-		context.signal,
-		undefined,
-		input,
+		context.context,
 		context.parentToolCallId,
+		context.signal,
 	);
-	if (refusal !== undefined) throw new Error(refusal);
 	checkContext();
 }
 

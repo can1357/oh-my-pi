@@ -821,7 +821,7 @@ describe("InteractiveMode tray", () => {
 		expect(dockNode("omp.working.stop")).toBeUndefined();
 	});
 
-	it("keeps a retried subagent's assignment its request, not the sentence the tray sends", async () => {
+	it("takes neither a retried subagent's assignment nor the sentence the tray sends as the user's request", async () => {
 		await open();
 		const mock = createMockModel({ handler: { content: ["done"] } });
 		const child = await mockSession(mock);
@@ -848,7 +848,7 @@ describe("InteractiveMode tray", () => {
 		await prompted.mock.results[0]?.value;
 
 		expect(JSON.stringify(mock.calls.at(-1)?.context.messages)).toContain("Run your assignment again");
-		expect(guardRequests(child.messages, [], text => text)).toEqual([assignment]);
+		expect(guardRequests(child.messages, text => text)).toEqual([]);
 		expect(observed).toHaveBeenCalledTimes(1);
 	});
 

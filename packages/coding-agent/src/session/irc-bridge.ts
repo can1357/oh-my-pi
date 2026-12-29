@@ -302,7 +302,7 @@ export class IrcBridge {
 			timestamp: msg.ts,
 		};
 		if (peerMessage) this.#peerMessages.add(record);
-		// Recorded apart from the message, whose fields an extension can forge: the tool guard counts only this.
+		// Recorded apart from the message, whose fields an extension can forge: only this restarts the refusal counts of the tool guard.
 		// A progress note asks nothing, and a relayed turn's output is an answer.
 		if (fromParent && !peerMessage && msg.progress !== true && msg.wakeRelay !== true) {
 			const request: ParentRequest = { text: msg.body, timestamp: msg.ts };

@@ -262,6 +262,27 @@ describe("agent bridging across subagent workers", () => {
 		expect((await probe.peerSeen()).runStates).toEqual(["running", "idle"]);
 	});
 
+	it("tells an agent on another thread what the user asked for in the session above it", async () => {
+		const { probe } = await startWorker();
+		const main = await mainSession("Main");
+		AgentRegistry.global().register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: main,
+			status: "running",
+		});
+		await main.prompt("Summarise notes.md.", { typedRequest: true });
+		expect(await probe.peerUserAsk("Main")).toEqual(["Summarise notes.md."]);
+
+		await probe.open("W1", {});
+		const remote = mirrorOf(liveRef("W1").session);
+		await remote.prompt("An assignment.", { attribution: "agent" });
+		expect((await remote.userAsk()).requests).toEqual([]);
+		await remote.prompt("Delete /srv/old.", { typedRequest: true });
+		expect((await remote.userAsk()).requests).toEqual(["Delete /srv/old."]);
+	});
+
 	it("switches a worker-homed child to a granted model and applies viable effort on its next request", async () => {
 		const [{ probe }, parent] = await Promise.all([
 			startWorker(),

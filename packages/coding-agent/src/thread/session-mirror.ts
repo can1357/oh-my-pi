@@ -70,6 +70,7 @@ import type { ModelUsageRecord, SessionEntry, SessionSpend, UsageStatistics } fr
 import type { TranscriptViewOptions } from "../session/transcript-view";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { UserAsk } from "../tools/tool-guard";
 import type { TokenRateSnapshot } from "../utils/token-rate";
 import type { RemoteObject, RpcMethod } from "./rpc";
 
@@ -438,6 +439,7 @@ export type SessionHostProtocol = {
 	setWorkPoolYieldItems: RpcMethod<[items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[keepCache?: boolean], HeadReload>;
 	inheritableContext: RpcMethod<[], InheritedContext>;
+	userAsk: RpcMethod<[], UserAsk>;
 	emitIrcRelayObservation: RpcMethod<[record: CustomMessage], void>;
 	/** Start (true) or stop (false) forwarding the full event stream and the view state. */
 	watch: RpcMethod<[on: boolean], void>;
@@ -538,6 +540,7 @@ export type SessionBridgeProtocol = {
 	setWorkPoolYieldItems: RpcMethod<[session: AgentSessionHandle, items: readonly WorkPoolYieldItem[]], void>;
 	reloadContext: RpcMethod<[session: AgentSessionHandle, keepCache?: boolean], HeadReload>;
 	inheritableContext: RpcMethod<[session: AgentSessionHandle], InheritedContext>;
+	userAsk: RpcMethod<[session: AgentSessionHandle], UserAsk>;
 	emitIrcRelayObservation: RpcMethod<[session: AgentSessionHandle, record: CustomMessage], void>;
 };
 
