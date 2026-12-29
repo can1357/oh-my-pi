@@ -7,6 +7,7 @@ import type {
 	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
+	MatcherSection,
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 import {
@@ -515,7 +516,7 @@ export class WriteTool implements AgentTool<typeof writeSchema, WriteToolDetails
 	}
 
 	/** A `conflict://` write of a recorded side (`@ours`) writes text its content does not hold, so no prefilter can rule it out. */
-	matcherSections(args: unknown): readonly { path: string; text: string; partial: boolean }[] | undefined {
+	matcherSections(args: unknown): readonly MatcherSection[] | undefined {
 		const content = stringArg(args, "content");
 		if (content === undefined || !CONFLICT_SIDE_RE.test(content)) return undefined;
 		const router = InternalUrlRouter.instance();
