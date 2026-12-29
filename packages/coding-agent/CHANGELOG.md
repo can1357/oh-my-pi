@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- With Auto-Learn on, the agent no longer refuses to edit one of your own skills when you ask it to; it still leaves them alone unless asked ([#11346](https://github.com/can1357/oh-my-pi/issues/11346)) ([#24490](https://github.com/can1357/oh-my-pi/pull/24490) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
