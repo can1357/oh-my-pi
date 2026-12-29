@@ -206,6 +206,7 @@ import {
 } from "../config/service-tier";
 import { combine, type SettingsScope } from "../config/registry";
 import { type Settings, withActiveSettings } from "../config/settings";
+import type { GuardDelegation } from "../guard/context";
 import { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import { RequestMonitor } from "./request-trace";
 import { releaseAgentHandles } from "../eval/agent-bridge";
@@ -336,8 +337,9 @@ import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval, resolveToolTier } from "../tools/approval";
-import { type AskToolDetails } from "../tools/details/ask";
-import { recoverAskHtml } from "../tools/ask";
+import { ASK_SUBMISSION, type AskToolDetails } from "../tools/details/ask";
+import { recoverAskHtml, takeAskReanswer } from "../tools/ask";
+import { deepWalkStrings } from "../secrets/placeholder-scan";
 import {
 	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
@@ -4431,6 +4433,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** `"sub"` for a task subagent's session, else `"main"`. */
 	get agentKind(): "main" | "sub" {
 		return this.#agentKind;
+	}
+
+	get guardRoot(): () => GuardDelegation | undefined {
+		return this.#evalToolSession?.guardRoot ?? (() => undefined);
 	}
 
 	/** Main session whose tree work spawned by this session joins. */
@@ -19507,7 +19513,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			};
 			// The new sibling answer itself becomes the leaf below (`branch(newLeafId)`),
 			// so it must not record the pre-navigation leaf as its own.
-			newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, targetEntry.parentId, {
+			const toolCallId = targetEntry.message.toolCallId;
+			const previous = this.sessionManager
+				.getBranch(targetId)
+				.findLast(
+					entry =>
+						entry.type === "custom" &&
+						entry.customType === ASK_SUBMISSION &&
+						isRecord(entry.data) &&
+						entry.data.toolCallId === toolCallId,
+				);
+			const submitted = takeAskReanswer(reanswer);
+			let parentId = targetEntry.parentId;
+			if (submitted || previous) {
+				const fields = submitted
+					? deepWalkStrings(submitted, text => this.#providerBoundary.obfuscateText(text) ?? text)
+					: { answers: [] };
+				parentId = this.sessionManager.appendAskSubmission(
+					{ ...fields, toolCallId, replaces: previous?.id },
+					parentId,
+				);
+			}
+			newLeafId = this.sessionManager.appendMessageToBranch(toolResultMessage, parentId, {
 				preserveActiveLeaf: false,
 			});
 			isAskReanswerCompletion = true;

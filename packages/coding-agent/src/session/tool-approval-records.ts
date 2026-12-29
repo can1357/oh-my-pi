@@ -3,7 +3,7 @@ import type { ApprovalAnswerer, ApprovalMode } from "../tools/approval";
 import type { SessionManager } from "./session-manager";
 
 const TOOL_APPROVAL_REQUESTED_CUSTOM_TYPE = "tool_approval_requested";
-const TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE = "tool_approval_resolved";
+export const TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE = "tool_approval_resolved";
 
 /** Persisted when a tool call starts waiting on the user's approval. */
 export interface ToolApprovalRequestedData {

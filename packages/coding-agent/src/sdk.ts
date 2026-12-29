@@ -71,6 +71,9 @@ import {
 import { AsyncJobManager, type AsyncJobManagerApi } from "./async";
 import { AutoLearnController, buildAutoLearnInstructions } from "./autolearn/controller";
 import { createAutoresearchExtension } from "./autoresearch";
+import { createGuardExtension } from "./guard";
+import { createGuardModel } from "./guard/model";
+import { additionalWorkspaceDirectories, normalizeSessionWorkspace } from "./session/session-workspace";
 import { loadCapability, reset as resetCapabilities } from "./capability";
 import {
 	MAIN_AGENT_RULE_NAME,
@@ -390,6 +393,7 @@ import {
 	BUILTIN_TOOLS,
 	createTools,
 	createToolCommandState,
+	type ContextFileEntry,
 	type DeferredDiagnosticsEntry,
 	HIDDEN_TOOLS,
 	isBuiltinTaskPlanned,
@@ -1027,7 +1031,7 @@ export interface CreateAgentSessionOptions {
 	/** Rules. Default: discovered from multiple locations */
 	rules?: Rule[];
 	/** Context files (AGENTS.md content). Default: discovered walking up from cwd */
-	contextFiles?: Array<{ path: string; content: string }>;
+	contextFiles?: ContextFileEntry[];
 	/** Discover no context files: not from cwd (on start or a cwd change), not for additional workspace roots, and no nested AGENTS.md list. Explicit `contextFiles` still load. Inherited by subagents. */
 	noContextFiles?: boolean;
 	/** Drop every context file named `AGENTS.md`: from `contextFiles`, cwd discovery, and additional workspace roots. Set for task subagents. */
@@ -1168,6 +1172,7 @@ export interface CreateAgentSessionOptions {
 	parentAgentId?: string;
 	/** Identity of the live spawning session, recorded alongside its registry id. */
 	parentSessionKey?: string;
+	guardRoot?: ToolSession["guardRoot"];
 	/**
 	 * Id of the main session whose subagent tree this session joins, which its own spawns join too
 	 * (`ToolSession.getRootSessionId`). Undefined for a main session, and for a subagent spawned under none.
@@ -1461,10 +1466,12 @@ export async function discoverContextFiles(
 	cwd?: string,
 	_agentDir?: string,
 	disabledExtensions?: string[],
-): Promise<Array<{ path: string; content: string; depth?: number }>> {
+	workspaceRoots?: readonly string[],
+): Promise<ContextFileEntry[]> {
 	return await loadContextFilesInternal({
 		cwd: cwd ?? getProjectDir(),
 		disabledExtensions,
+		workspaceRoots,
 	});
 }
 
@@ -2383,9 +2390,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		: options.noContextFiles
 			? []
 			: undefined;
+	const configuredDirs = options.additionalDirectories ?? cfgWorkspaceAdditionalDirectories.get(settings);
 	const contextFilesPromise = pinnedContextFiles
 		? Promise.resolve(pinnedContextFiles)
-		: logger.time("discoverContextFiles", discoverContextFiles, cwd, agentDir).then(contextFileFilter);
+		: logger
+				.time("discoverContextFiles", () => {
+					const directories = [...(options.sessionManager?.getAdditionalDirectories() ?? []), ...configuredDirs];
+					const workspace = normalizeSessionWorkspace({ cwd, directories });
+					return discoverContextFiles(cwd, agentDir, undefined, additionalWorkspaceDirectories(workspace));
+				})
+				.then(contextFileFilter);
 	contextFilesPromise.catch(() => {});
 	// Races startup work against STARTUP_SCAN_DEADLINE_MS; `undefined` means it timed out. The
 	// work keeps running in the background so caches still warm.
@@ -2532,9 +2546,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	if (path.resolve(agentDir) !== path.resolve(getAgentDir())) {
 		sessionManager.setRecapJournalPath(getHistoryDbPath(agentDir));
 	}
-	const configuredDirs = options.additionalDirectories
-		? options.additionalDirectories
-		: cfgWorkspaceAdditionalDirectories.get(settings);
 	if (configuredDirs.length > 0) {
 		// Merge with any roots restored from the session header (resume/fork), not replace.
 		const existing = sessionManager.getAdditionalDirectories();
@@ -3135,6 +3146,15 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				session ? session.trackEvalExecution(execution, abortController) : execution,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 			getRootSessionId: () => options.rootSessionId,
+			get guardRoot() {
+				if (isSubagentSession) return options.guardRoot;
+				const owner = sessionManager.getSessionId();
+				return () => {
+					if (!sessionManager.continuesSession(owner))
+						throw new Error("Guard review refused: the root session changed.");
+					return guard.delegation();
+				};
+			},
 			isDisposed: () => session?.isDisposed ?? false,
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
@@ -3588,6 +3608,25 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				inlineExtensions.push(startupMcpToolsFactory);
 			}
 		}
+		let operatorInstructions = options.appendSystemPrompt;
+		const guard = createGuardExtension({
+			settings,
+			model: createGuardModel({
+				settings,
+				registry: modelRegistry,
+				sessionModel: () => session?.model,
+				sessionId: () => sessionManager.getSessionId(),
+				usageLedger: () => sessionManager,
+				metadataResolver: provider => agent.metadataForProvider(provider),
+			}),
+			getTool: name => (session.hasBuiltInTool(name) ? nativeToolsByName.get(name) : undefined),
+			entries: () => sessionManager.getBranchView(),
+			instructionFiles: () => toolSession.contextFiles ?? [],
+			operatorInstructions: () => operatorInstructions,
+			redact: text => secrets.obfuscator?.obfuscate(text) ?? text,
+			delegation: options.guardRoot,
+		});
+		inlineExtensions.push(guard);
 		// Forward the path list (NOT the loaded tools) to subagents so they
 		// re-bind under their own `CustomToolAPI` while skipping the FS scan.
 		toolSession.customToolPaths = customToolPaths;
@@ -3671,7 +3710,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// factory itself, while worker threads, which cannot import an `<inline-N>` source
 		// id, report it instead (see `thread/services/integrations`). `topLevelExtensions`
 		// and this session's own autoresearch/custom-tool factories stay with this session.
-		const rebindableInlineExtensionCount = options.extensions?.length ?? 0;
+		const rebindableInlineExtensionCount = restrictToolNames ? 0 : (options.extensions?.length ?? 0);
 		if (inlineExtensions.length > 0) {
 			for (let i = 0; i < inlineExtensions.length; i++) {
 				const factory = inlineExtensions[i];
@@ -4526,6 +4565,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					redactOutput ? obfuscator.withOutputRedaction(() => obfuscator.obfuscate(text)) : text,
 			};
 		};
+		const emitFinalToolCall = extensionRunner.emitFinalToolCall.bind(extensionRunner);
 		const getSessionContext = () => ({
 			sessionManager,
 			modelRegistry,
@@ -4541,6 +4581,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolSecrets: toolSecretBoundary(),
 			spotlightShape,
 			approvalBroker: extensionRunner.approvalBroker,
+			emitFinalToolCall: extensionRunner.hasHandlers("tool_call_final") ? emitFinalToolCall : undefined,
 		});
 		const toolContextStore = new ToolContextStore(getSessionContext, trackUserWait);
 		toolSession.getToolContext = () => toolContextStore.getContext();
@@ -5028,7 +5069,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				const [repoContext, refreshedContextFiles, ruleItems] = await Promise.all([
 					logger.time("resolveActiveRepoContext", resolveRepoContext, promptCwd),
 					pinnedContextFiles === undefined
-						? logger.time("discoverContextFiles", discoverContextFiles, promptCwd, agentDir, disabledExtensions)
+						? logger.time(
+								"discoverContextFiles",
+								discoverContextFiles,
+								promptCwd,
+								agentDir,
+								disabledExtensions,
+								sessionManager.getAdditionalDirectories(),
+							)
 						: undefined,
 					pinnedRules ??
 						logger
@@ -5182,6 +5230,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					])
 				: [];
 			const appendPrompt = composeAppendPrompt(appendParts, fileAppend ?? options.appendSystemPrompt);
+			operatorInstructions = files?.appendSystemPromptFile ? fileAppend : options.appendSystemPrompt;
 			modelInstructions = await modelInstructionsLoad;
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
@@ -6186,6 +6235,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			// Its spawns join the subagent tree of the session it advises, not one named by its own session id.
 			getRootSessionId: () => spawnRootSessionId(toolSession),
+			get guardRoot() {
+				return toolSession.guardRoot;
+			},
 			queueLaunchCompletion: notification =>
 				session?.queueLaunchCompletion(notification) ??
 				Promise.reject(new Error("Session unavailable for launch completion delivery")),

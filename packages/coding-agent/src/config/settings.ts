@@ -329,12 +329,21 @@ function assertKnownSettingPaths(layer: RawSettings, prefix = ""): void {
 
 /** `project` as it merges over the global layer: `null` (cleared) model roles fall back to global. */
 function projectLayerForMerge(project: RawSettings): RawSettings {
+	// A project cannot mask an operator change from live settings listeners in running subagents.
+	if (Object.hasOwn(project, "guard")) {
+		project = { ...project };
+		delete project.guard;
+	}
 	const projectRoles = getByPath(project, ["modelRoles"]);
 	if (!isRecord(projectRoles)) return project;
 
 	let filteredRoles: Record<string, unknown> | undefined;
 	for (const role in projectRoles) {
-		if (!Object.hasOwn(projectRoles, role) || modelRoleValueFromUnknown(projectRoles[role]) !== undefined) continue;
+		if (
+			!Object.hasOwn(projectRoles, role) ||
+			(role !== "guard" && modelRoleValueFromUnknown(projectRoles[role]) !== undefined)
+		)
+			continue;
 		filteredRoles ??= { ...projectRoles };
 		delete filteredRoles[role];
 	}

@@ -113,6 +113,7 @@ export interface PersistedReviveSpec {
 	 * function a worker calls synchronously, and the mirror of a worker-homed revival evaluates on main.
 	 */
 	readonly extensionRoots: () => EffectiveExtensionRoots;
+	readonly guardRoot: AgentSession["guardRoot"];
 	/**
 	 * Id of the main session whose subagent tree the revived agent and its spawns join: the one its record names
 	 * (a restored agent's, or one spawned before a `/new`), else {@link root}'s.
@@ -222,6 +223,7 @@ export function createPersistedSubagentReviverFactory(
 		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
+			const guardRoot = root.guardRoot;
 			const spec: PersistedReviveSpec = {
 				id: ref.id,
 				displayName: ref.displayName,
@@ -234,6 +236,7 @@ export function createPersistedSubagentReviverFactory(
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
+				guardRoot: rpcSync(() => guardRoot()),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
@@ -555,6 +558,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
 			extensionRoots: spec.extensionRoots,
+			guardRoot: spec.guardRoot,
 			preloadedPreparedExtensions: spec.preparedExtensions,
 			// Old files predate persisted spawns: deny re-spawning rather than let
 			// createAgentSession default to wildcard ("*").

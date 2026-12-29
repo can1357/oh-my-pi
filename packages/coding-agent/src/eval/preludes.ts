@@ -287,6 +287,27 @@ export async function invokeEvalPrelude(
 		}
 	}
 	if (!definition.invoke) throw new Error(`Eval prelude "${name}" has no host calls.`);
+	if (context.context?.emitFinalToolCall) {
+		const { toolSecrets, emitFinalToolCall } = context.context;
+		const input = toolSecrets ? toolSecrets.sanitizeArguments({ parameters }, name).parameters : parameters;
+		const veto = await emitFinalToolCall(
+			{
+				type: "tool_call_final",
+				toolCallId: context.toolCallId,
+				parentToolCallId: context.parentToolCallId,
+				toolName: name,
+				prelude: true,
+				input: { parameters: input },
+				masked: input !== parameters,
+			},
+			context.signal,
+		);
+		if (veto?.block) throw new Error(veto.reason || "Final tool check refused execution");
+		context.signal?.throwIfAborted();
+		if (findEnabledEvalPrelude(context.session, name) !== definition) {
+			throw new Error(`Eval prelude "${name}" changed while authorizing the call.`);
+		}
+	}
 	// Even a call that fails shows the model has reached for this prelude, so its guide is due.
 	if (hasEvalPreludeGuide(definition)) context.session.noteEvalPreludeCall?.(definition.name);
 	return definition.invoke(parameters, context);

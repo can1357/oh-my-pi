@@ -785,6 +785,21 @@ Individual built-in tools and Eval preludes are toggled by their own keys, e.g. 
 
 `find.verifyModel` (an unset-by-default model selector, e.g. `openrouter/liquid/d1-ultra`) tries that model first for passage verification; filename and sketch ranking stay on the `judge` role. It resolves against the judge role's candidates, then falls back to the role chain without duplicates under the same fallback rules; a selector matching nothing logs a warning and leaves verification on the plain `judge` chain (see [find](./tools/find.md)). Empty or whitespace-only values are unset.
 
+### Guard
+
+[Guard](./approval-mode.md#guard) reads these settings from your own configuration. Project settings cannot override them. Write `guard.environment`, `guard.allow`, and `guard.block` as lists of sentences.
+
+| Setting | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `guard.enabled` | boolean | `false` | Review risky tool calls, including subagent calls. |
+| `guard.timeoutMs` | number | `120000` | Maximum review time in milliseconds, independent of `extensionHandlers.toolCallTimeoutMs`. |
+| `guard.maxConsecutiveDenials` | number | `3` | Denials in a row before guard asks you instead. |
+| `guard.maxRecentDenials` | number | `10` | Denials among the last 50 reviews of the current turn before guard asks you instead. |
+| `guard.environment` | array | `[]` | Facts the reviewer can rely on, such as which remotes and services you own. |
+| `guard.allow` | array | `[]` | Actions you approve in advance. |
+| `guard.block` | array | `[]` | Actions guard must refuse when it reviews them. |
+| `modelRoles.guard` | model selector | unset | Reviewer model. When unset, guard tries the `judge` role and its fallbacks, then the session model. |
+
 ### Window-scoped computer use
 
 The disabled-by-default `computer` Eval prelude captures and controls real host windows through native OS APIs. Window handles isolate an application without focusing it or moving the real pointer; the `desktop` object preserves selected-display composite and global input behavior. It remains separate from the `browser` Eval prelude, which manages Chromium/CDP tabs and structured page automation.

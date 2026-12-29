@@ -675,6 +675,7 @@ export interface ExecutorOptions {
 	 * `preloadedExtensionPaths`, which only controls extension module loading.
 	 */
 	extensionRoots?: () => EffectiveExtensionRoots;
+	guardRoot?: CreateAgentSessionOptions["guardRoot"];
 	/**
 	 * Parent's discovered extension source paths. Forwarded to skip the
 	 * extension FS scan in the subagent; the subagent then re-binds each
@@ -6232,6 +6233,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					workspaceTree: options.workspaceTree,
 					rules: options.rules,
 					extensionRoots: options.extensionRoots,
+					guardRoot: options.guardRoot,
 					preloadedExtensionPaths: restrictToolNames ? [] : options.preloadedExtensionPaths,
 					preloadedPreparedExtensions: options.preloadedPreparedExtensions,
 					preloadedCustomToolPaths: restrictToolNames ? [] : options.preloadedCustomToolPaths,

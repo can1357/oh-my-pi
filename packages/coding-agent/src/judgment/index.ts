@@ -537,7 +537,7 @@ export function onJudgeRejection(registry: ModelRegistry, listener: () => void):
 }
 
 /** Restrict auxiliary judgments to the active provider when requested; an unknown provider fails closed. */
-function allowedJudgeCandidates(
+export function allowedJudgeCandidates(
 	candidates: RoleChainCandidate[],
 	settings: Settings,
 	sessionModel?: Model,

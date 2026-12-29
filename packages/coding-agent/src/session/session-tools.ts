@@ -39,6 +39,7 @@ import type {
 import { type EvalPreludeDefinition, evalPreludeSummary } from "../eval/preludes";
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { ExtensionToolWrapper } from "../extensibility/extensions/wrapper";
+import { normalizeToolEventInput, resolveToolEventInput } from "../extensibility/tool-event-input";
 import {
 	getActiveSkills,
 	isSkillListed,
@@ -69,6 +70,7 @@ import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prom
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
 import {
 	type ApprovalMode,
+	type ResolvedApproval,
 	approvalRestrictions,
 	denyError,
 	resolveApproval,
@@ -1716,9 +1718,10 @@ export class SessionTools {
 							async () => {
 								settleApproval = await this.#announceAcpApproval(
 									toolCallId,
-									target.name,
+									target,
+									args,
 									mode,
-									acpResolved.reason,
+									acpResolved,
 									permissionIntent.title,
 									ctx,
 									checkApprovalContext,
@@ -1790,15 +1793,17 @@ export class SessionTools {
 	 */
 	async #announceAcpApproval(
 		toolCallId: string,
-		toolName: string,
+		tool: AgentTool,
+		args: unknown,
 		approvalMode: ApprovalMode,
-		reason: string | undefined,
+		{ reason, source }: ResolvedApproval,
 		title: string,
 		ctx: AgentToolContext | undefined,
 		checkApprovalContext: () => void,
 	): Promise<(approved: boolean, reason?: string) => Promise<void>> {
 		const records = this.#host.sessionManager;
 		const sessionId = records.getSessionId();
+		const toolName = tool.name;
 		const secrets = ctx?.toolSecrets;
 		const requestedReason = reason === undefined ? undefined : (secrets?.sanitizeText(reason) ?? reason);
 		const ownerSessionId = await recordToolApprovalRequested(records, {
@@ -1835,15 +1840,24 @@ export class SessionTools {
 				logger.warn("Failed to emit ACP approval event", { type: event.type, toolCallId, error: String(error) });
 			});
 		};
+		const masked = isRecord(args) && secrets !== undefined && secrets.prepareArguments(args, toolName) !== args;
+		const visible = isRecord(args) && secrets ? secrets.sanitizeArguments(args, toolName) : args;
+		const input = isRecord(visible)
+			? normalizeToolEventInput(toolName, resolveToolEventInput(tool, visible))
+			: visible;
+		const label = secrets?.sanitizeText(title) ?? title;
 		report({
 			type: "tool_approval_requested",
 			sessionId,
 			approvalId,
 			toolCallId,
 			toolName,
-			...(reason ? { reason } : {}),
+			...(requestedReason ? { reason: requestedReason } : {}),
 			approvalMode,
-			prompt: { full: title, compact: title },
+			source,
+			input: structuredCloneJSON(input),
+			masked: masked || visible !== args,
+			prompt: { full: label, compact: label },
 			safetyChecks: false,
 			answerable: false,
 		});
@@ -1855,7 +1869,7 @@ export class SessionTools {
 				toolCallId,
 				toolName,
 				approved,
-				...(resolvedReason ? { reason: resolvedReason } : {}),
+				...(resolvedReason ? { reason: secrets?.sanitizeText(resolvedReason) ?? resolvedReason } : {}),
 				by: "local",
 			});
 			await recordResolved(approved, resolvedReason);

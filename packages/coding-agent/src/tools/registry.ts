@@ -11,6 +11,7 @@ import type { EffectiveExtensionRoots } from "../capability/types";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
+import type { GuardDelegation } from "../guard/context";
 import { EditTool } from "../edit";
 import { checkPythonKernelAvailability } from "../eval/py/kernel";
 import type { ToolPathWithSource } from "../extensibility/custom-tools";
@@ -126,6 +127,8 @@ export type ContextFileEntry = {
 	path: string;
 	content: string;
 	depth?: number;
+	level?: "user" | "project";
+	imports?: readonly string[];
 };
 
 /** Image attachment handle exposed to tools for user-facing labels such as `Image #1`. */
@@ -357,6 +360,7 @@ export interface ToolSession {
 				| "getModelBranchView"
 				| "getLeafId"
 				| "appendModelUsage"
+				| "appendAskSubmission"
 				| "saveArtifact"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
@@ -388,6 +392,8 @@ export interface ToolSession {
 	getSessionId?: () => string | null;
 	/** Id of the main session a session's spawns join when it holds one other than its own (see `spawnRootSessionId`). */
 	getRootSessionId?: () => string | undefined;
+	/** The main user's instructions at the time a subagent reviews a call. */
+	guardRoot?: () => GuardDelegation | undefined;
 	/** Get Hindsight runtime state for this agent session. */
 	getHindsightSessionState?: () => HindsightSessionState | undefined;
 	/** Get Mnemopi runtime state for this agent session. */

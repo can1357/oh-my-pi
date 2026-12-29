@@ -40,7 +40,9 @@ import {
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
 import { disambiguateDisplayLabels } from "../utils/render-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
-import type { AskToolDetails } from "./details/ask";
+import { guardOperator } from "../guard/settings";
+import { deepWalkStrings } from "../secrets/placeholder-scan";
+import type { AskSubmission, AskToolDetails } from "./details/ask";
 import { ToolError } from "./tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type {
@@ -484,6 +486,15 @@ async function askFieldByField(
 // Tool Class
 // =============================================================================
 
+// A reopened form has no journal until the user commits the new branch.
+const detachedSubmissions = new WeakMap<AgentToolResult<AskToolDetails>, AskSubmission>();
+
+export function takeAskReanswer(result: AgentToolResult<AskToolDetails>): AskSubmission | undefined {
+	const submission = detachedSubmissions.get(result);
+	detachedSubmissions.delete(result);
+	return submission;
+}
+
 /** Asks the user to fill in one HTML form and returns the submitted form data. */
 export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
 	readonly name = "ask";
@@ -573,7 +584,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: AskParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
@@ -741,6 +752,16 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 				})),
 		});
 		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
-		return { content: [{ type: "text", text }, ...imageBlocks], details };
+		const result: AgentToolResult<AskToolDetails> = { content: [{ type: "text", text }, ...imageBlocks], details };
+		if (!answered.timedOut && !context.autoApprove && guardOperator.enabled.get(this.session.settings)) {
+			const submission = deepWalkStrings(
+				{ toolCallId, answers: details.answers, notes: details.notes },
+				this.session.obfuscate ?? (value => value),
+			);
+			if (this.session.sessionManager)
+				this.session.sessionManager.appendAskSubmission?.(structuredClone(submission));
+			else detachedSubmissions.set(result, submission);
+		}
+		return result;
 	}
 }

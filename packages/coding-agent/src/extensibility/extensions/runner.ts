@@ -129,6 +129,7 @@ import type {
 	FinalToolCallEvent,
 	ToolCallEvent,
 	ToolCallEventResult,
+	ToolCallHandlerOptions,
 	ToolRegistrationListener,
 	ToolResultEvent,
 	ToolResultEventResult,
@@ -2872,7 +2873,7 @@ export class ExtensionRunner {
 	/**
 	 * Run one pre-execution handler (`tool_call`, `tool_call_final`).
 	 *
-	 * Each handler is bounded by `extensionHandlers.toolCallTimeoutMs` (default
+	 * Each handler gets its own timeout or `extensionHandlers.toolCallTimeoutMs` (default
 	 * 30s). This matches the timeout policy already applied to `emitToolResult` and every
 	 * other handler routed through `#runHandlerWithTimeout`; without it a single
 	 * hung extension (unresolved `await`, network call with no timeout) would
@@ -2885,14 +2886,18 @@ export class ExtensionRunner {
 	 * silent consent to run the tool.
 	 */
 	#runToolCallHandler(
-		handler: (event: ToolCallEvent | FinalToolCallEvent, ctx: ExtensionContext) => Promise<unknown>,
+		handler: ((event: ToolCallEvent | FinalToolCallEvent, ctx: ExtensionContext) => Promise<unknown>) & {
+			toolCallTimeoutMs?: ToolCallHandlerOptions["timeoutMs"];
+		},
 		event: ToolCallEvent | FinalToolCallEvent,
 		ctx: ExtensionContext,
 		ext: Extension,
 		signal: AbortSignal | undefined,
 	): Promise<ToolCallEventResult | undefined> {
+		const override = handler.toolCallTimeoutMs;
 		const timeoutMs = normalizeHandlerTimeout(
-			(this.settings ? cfgExtensionHandlersToolCallTimeoutMs.get(this.settings) : undefined) ??
+			(typeof override === "function" ? override() : override) ??
+				(this.settings ? cfgExtensionHandlersToolCallTimeoutMs.get(this.settings) : undefined) ??
 				extensionHandlerTimeoutMs,
 		);
 		return this.#runHandlerWithTimeout(

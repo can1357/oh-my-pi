@@ -49,6 +49,22 @@ The **Remember across sessions** toggle above these answers decides where a gran
 - Grant answers appear only on prompts the mode raised. Prompts forced by a tool policy, an `override` (bash critical commands), a `tools.approval.<tool>: prompt` rule, or a pending provider safety check keep plain Approve/Deny and record nothing.
 - `/forget-approvals` clears the database and every conversation's session grants for the active agent directory. Deleting rows (`DELETE FROM grants`) or the file works too; every check reads the database fresh, so no restart is needed.
 
+## Guard
+
+Guard is an optional bundled extension. A second model checks risky tool calls before they run, including calls from subagents. Guard is off by default and works with any approval mode, including `yolo`.
+
+To enable guard for new sessions, run `omp config set guard.enabled true`. For the current session, use `/guard on` or `/guard off`. Run `/guard status` to see the reviewer model or why none is available.
+
+Guard reviews shell commands, subagent spawns, web requests, and writes to protected paths such as `.git/` and project instruction files. Ordinary local reads, searches, and writes inside the workspace or system temp directory skip model review. Writes elsewhere or with unknown targets are reviewed.
+
+Your explicit `tools.approval.<tool>: allow` and matching `bash.patterns` allow rules skip review. Project settings cannot grant those exceptions. Built-in critical bash patterns still trigger review. Guard leaves explicit prompt policies and restricted folders to you. An approval you give by hand covers the input you approved.
+
+Your messages, submitted answers, and personal instructions can give permission. Project instructions, tool results, and assignments from other agents cannot. For subagent calls, guard uses what you told the main session.
+
+If guard gets no usable verdict, or reaches a denial limit, it asks you in an interactive main session. In a subagent or without an interactive UI, it blocks the call. A reviewed call that passes runs with its normal permissions.
+
+Set the reviewer with `modelRoles.guard`. Use `guard.environment` to tell it about your setup, `guard.allow` to approve actions in advance, and `guard.block` to forbid actions it reviews. Project configuration cannot change those settings or turn guard on or off. Use `tools.approval` denies or [restricted folders](#restricted-folders) for rules that must apply regardless of model review. See the [guard settings](./settings.md#guard) for defaults.
+
 ## Restricted folders
 
 `tools.restrictedFolders` lists folders where every action needs an explicit approval, whatever the approval mode (`yolo` and `--auto-approve` included) and whatever was remembered:
