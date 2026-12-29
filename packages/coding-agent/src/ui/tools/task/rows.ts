@@ -29,6 +29,7 @@ import {
 	shortenToolArgumentPaths,
 } from "../../../utils/render-utils";
 import { feedModel, feedModelBadge } from "../agent-common";
+import { formatArgValue } from "../args";
 import {
 	COLLAPSED_AGENT_LIMIT,
 	MAX_NESTED_DEPTH,
@@ -353,13 +354,7 @@ function jsonTreeLines(cx: RowContext, value: unknown): { lines: Line[]; truncat
 
 /** A scalar for a one-line summary. */
 function inlineScalar(value: unknown, max: number): string {
-	if (value === null) return "null";
-	if (value === undefined) return "undefined";
-	if (typeof value === "string")
-		return `"${truncate(sanitizeText(value).replace(/\n/g, "\\n").replace(/\t/g, "\\t"), max)}"`;
-	if (Array.isArray(value)) return `[${value.length} items]`;
-	if (typeof value === "object") return `{${Object.keys(value).length} keys}`;
-	return String(value);
+	return formatArgValue(typeof value === "string" ? sanitizeText(value) : value, max);
 }
 
 /** `Output: a=1, b=[2 items]`: a JSON output on one row. */
