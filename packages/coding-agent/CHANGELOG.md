@@ -2,24 +2,6 @@
 
 ## [Unreleased]
 
-## [19.8.16] - 2026-12-29
-
-### Added
-
-- Connect StepFun China and Step Plan accounts through `/login` or their respective API-key environment variables. The `stepfun` provider now supports Step 5, DeepSeek V4.1 Flash, and video input ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
-- Extensions can check the session’s approval mode at any time with `ctx.getApprovalMode()` and veto final tool inputs with `tool_call_final` after rewrites and host approval. Approval handlers can inspect the input and what triggered the prompt through `tool_approval_requested`, and pass a reason to `ctx.resolveToolApproval(id, answer, { reason })`. Denial reasons are shown to the model ([#23878](https://github.com/can1357/oh-my-pi/pull/23878) by [@geibos](https://github.com/geibos), [#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
-- Terminals that support OSC 7501 program status, such as Rex, now show the agent’s current activity, what a paused run is waiting for, and each running background job or agent separately. Once support is confirmed, the window title no longer duplicates the run status ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
-- In Spotlight experiment sessions, `web_search` surfaces the most relevant passages from long snippets without lengthening results ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz)).
-- `omp usage`, `/usage`, and the status line show purchased Codex credits separately from saved resets and indicate when credits are paying for requests or a cap prevents their use ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
-- After SnapCompact, `grep` and `read` can recover earlier tool inputs and outputs from `history://current/archive` on the current branch since the last `/clear`. Enable `compaction.snapcompactReminder` to remind the model after each SnapCompact ([#23419](https://github.com/can1357/oh-my-pi/pull/23419) by [@will-bogusz](https://github.com/will-bogusz)).
-
-### Changed
-
-- Clipboard paste can read Finder selections directly on macOS and no longer requires clipboard utilities on X11 or on Wayland with data-control support.
-- Reading or mentioning audio files is more efficient, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
-- The `/rewind` filter keeps the selection near your starting point as you type. `/copy` and `/annotate session` now use the same navigation as `/rewind`: `←` and `→` jump between user turns, `f` filters by words, and `Tab` browses blocks within a turn. `/copy` also hides context messages, so pressing `Enter` after resuming copies the last reply.
-- On Linux and macOS, each project or `app` browser profile limits cached pages and compiled scripts to about 100 MB each without clearing logins or site data. Windows retains Chromium’s default limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz)).
-
 ### Fixed
 
 - Secret redaction no longer turns another provider's permission error into an Anthropic account denial, avoiding an extra account switch ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
@@ -111,6 +93,27 @@
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
 - In Chromium, links that don’t open a page, such as downloads and `mailto:` links, no longer delay the next browser call while the current page is loading. Click and `tab.check()` timeouts for hidden checkboxes and radio buttons now suggest a label selector when one uniquely identifies the label ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz), [#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz)).
 - The Codex cache indicator, its tooltip, and `/session` now show actual cache usage for the last reply rather than predicting a hit on the next request ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.8.16] - 2026-12-29
+
+### Added
+
+- Connect StepFun China and Step Plan accounts through `/login` or their respective API-key environment variables. The `stepfun` provider now supports Step 5, DeepSeek V4.1 Flash, and video input ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
+- Extensions can check the session’s approval mode at any time with `ctx.getApprovalMode()` and veto final tool inputs with `tool_call_final` after rewrites and host approval. Approval handlers can inspect the input and what triggered the prompt through `tool_approval_requested`, and pass a reason to `ctx.resolveToolApproval(id, answer, { reason })`. Denial reasons are shown to the model ([#23878](https://github.com/can1357/oh-my-pi/pull/23878) by [@geibos](https://github.com/geibos), [#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
+- Terminals that support OSC 7501 program status, such as Rex, now show the agent’s current activity, what a paused run is waiting for, and each running background job or agent separately. Once support is confirmed, the window title no longer duplicates the run status ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- In Spotlight experiment sessions, `web_search` surfaces the most relevant passages from long snippets without lengthening results ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz)).
+- `omp usage`, `/usage`, and the status line show purchased Codex credits separately from saved resets and indicate when credits are paying for requests or a cap prevents their use ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
+- After SnapCompact, `grep` and `read` can recover earlier tool inputs and outputs from `history://current/archive` on the current branch since the last `/clear`. Enable `compaction.snapcompactReminder` to remind the model after each SnapCompact ([#23419](https://github.com/can1357/oh-my-pi/pull/23419) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Changed
+
+- Clipboard paste can read Finder selections directly on macOS and no longer requires clipboard utilities on X11 or on Wayland with data-control support.
+- Reading or mentioning audio files is more efficient, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- The `/rewind` filter keeps the selection near your starting point as you type. `/copy` and `/annotate session` now use the same navigation as `/rewind`: `←` and `→` jump between user turns, `f` filters by words, and `Tab` browses blocks within a turn. `/copy` also hides context messages, so pressing `Enter` after resuming copies the last reply.
+- On Linux and macOS, each project or `app` browser profile limits cached pages and compiled scripts to about 100 MB each without clearing logins or site data. Windows retains Chromium’s default limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
 - Switching back to a recently used model compacts context before your next message when enough has accumulated. Resuming a long session shortly after a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz)).
 - Tern updates background job cards in place instead of posting a new card for every progress update.
 - `/review pr://<N>` reviews the pull request in the checkout’s repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
