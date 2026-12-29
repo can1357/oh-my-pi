@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.9.0] - 2026-12-29
+
+### Added
+
+- Added `ModelPresetsState` and the optional `SessionState.modelPresets` field so clients can see a session’s saved model presets and which preset is active ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

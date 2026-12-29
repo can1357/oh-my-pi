@@ -1,5 +1,5 @@
 import type { ReviewDiffFile, ReviewDiffRow } from "../annotate/annotation-types";
-import { parseGitDiffSectionPaths } from "../../../../utils/git-diff-paths";
+import { parseGitDiffSectionPaths, patchSectionStarts } from "../../../../utils/git-diff-paths";
 
 export interface ExcludedReviewFile {
 	path: string;
@@ -51,13 +51,9 @@ interface ParsedRows {
 }
 
 function splitFileDiffs(rawDiff: string): string[] {
-	const starts: number[] = [];
-	for (const match of rawDiff.matchAll(/^diff --git /gm)) starts.push(match.index!);
-	return starts.map((start, index) => {
-		const end = starts[index + 1] ?? rawDiff.length;
-		const fileDiff = rawDiff.slice(start, end);
-		return fileDiff.replace(/\r?\n$/, "");
-	});
+	return patchSectionStarts(rawDiff).map((start, index, starts) =>
+		rawDiff.slice(start, starts[index + 1]).replace(/\r?\n$/, ""),
+	);
 }
 
 function parseRows(lines: readonly string[]): ParsedRows {
