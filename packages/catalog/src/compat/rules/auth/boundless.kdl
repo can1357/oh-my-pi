@@ -1,0 +1,12 @@
+auth "boundless" {
+	name "Boundless"
+	login "api-key" {
+		auth-url "https://inference.boundless.network/settings/api-keys"
+		instructions "Create an API key in the Boundless console and paste it here"
+		prompt "Paste your Boundless API key" placeholder="sk-..."
+		normalize "strip-bearer"
+		// `/v1/models` answers 401 without a key and to a wrong one (verified
+		// 2026-12-29), so validation spends no tokens.
+		validate "models-endpoint" label="Boundless" url="https://api.inference.boundless.network/v1/models"
+	}
+}

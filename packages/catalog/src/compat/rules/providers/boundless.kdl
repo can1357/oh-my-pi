@@ -1,0 +1,150 @@
+// Provider-wire compat for "boundless": Boundless Inference, an OpenAI-compatible
+// gateway at https://api.inference.boundless.network/v1. `/v1/models` lists the
+// models one key may call with their prices, context window and accepted
+// `reasoning_effort` values; `/v1/model/info` adds image input, tool support and
+// the cached-input price.
+// Docs: https://inference.boundless.network/docs/api-compatibility
+
+provider "boundless" {
+	default-model "deepseek/deepseek-v4.1-flash-1017"
+	env "BOUNDLESS_API_KEY"
+	base-url "https://api.inference.boundless.network/v1"
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="Boundless"
+
+	// Public chat catalog (https://inference.boundless.network/models, 2026-12-29).
+	// Discovery replaces prices, limits and efforts; the seed supplies names and
+	// the offline roster. The gateway accepts an output limit up to the context
+	// window on open-weight models and 128,000 on Claude and GPT, so 128,000 is
+	// valid on every row.
+	seed api="openai-completions" base-url="https://api.inference.boundless.network/v1" bundle="always" precedence="seed" {
+		model "thinkingmachines/inkling-2-mini" name="Inkling 2 Mini" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.034 output=0.135 cache-read=0.0068 cache-write=0
+			limits context=1048576 max-tokens=128000
+		}
+		model "z-ai/glm-5.3-flash" name="GLM-5.3 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.065 output=0.217 cache-read=0.013 cache-write=0
+			limits context=1048576 max-tokens=128000
+		}
+		model "xiaomi/mimo-v2.6-flash" name="MiMo-V2.6 Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.112 output=0.224 cache-read=0.00224 cache-write=0
+			limits context=1048576 max-tokens=128000
+		}
+		model "qwen/qwen4-35b-a3b" name="Qwen4-35B-A3B" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.048 output=0.288 cache-read=0.0024 cache-write=0
+			limits context=1048576 max-tokens=128000
+		}
+		model "deepseek/deepseek-v4.1-flash-1214" name="DeepSeek V4.1 Flash 1214" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.098 output=0.29 cache-read=0.002 cache-write=0
+			limits context=1048576 max-tokens=128000
+		}
+		model "deepseek/deepseek-v4.1-flash-1017" name="DeepSeek V4.1 Flash 1017" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.097 output=0.39 cache-read=0.0019 cache-write=0
+			limits context=1048576 max-tokens=128000
+		}
+		model "openai/gpt-6-luna" name="GPT-6 Luna" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.1 output=0.5 cache-read=0.01 cache-write=0
+			limits context=1050000 max-tokens=128000
+		}
+		model "anthropic/claude-haiku-5.5" name="Claude Haiku 5.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.1 output=0.5 cache-read=0.01 cache-write=0
+			limits context=1000000 max-tokens=128000
+		}
+		model "z-ai/glm-5.3" name="GLM-5.3" {
+			reasoning #true
+			input "text"
+			cost input=0.393 output=1.236 cache-read=0.073 cache-write=0
+			limits context=1048576 max-tokens=128000
+		}
+		model "amazon/ergo" name="Amazon Ergo" {
+			reasoning #true
+			input "text"
+			cost input=0.765 output=2.295 cache-read=0.0255 cache-write=0
+			limits context=1048576 max-tokens=128000
+		}
+		model "moonshotai/kimi-k3.1-pro" name="Kimi K3.1 Pro" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.788 output=3.94 cache-read=0.093 cache-write=0
+			limits context=1048576 max-tokens=128000
+		}
+		model "openai/gpt-6.1-terra" name="GPT-6.1 Terra" {
+			reasoning #true
+			input "text" "image"
+			cost input=1 output=5 cache-read=0.05 cache-write=0
+			limits context=1050000 max-tokens=128000
+		}
+		model "anthropic/claude-sonnet-5.6" name="Claude Sonnet 5.6" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-read=0.1 cache-write=0
+			limits context=1000000 max-tokens=128000
+		}
+		model "anthropic/claude-sonnet-5.5" name="Claude Sonnet 5.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-read=0.1 cache-write=0
+			limits context=1000000 max-tokens=128000
+		}
+		model "openai/gpt-6.2-sol" name="GPT-6.2 Sol" {
+			reasoning #true
+			input "text" "image"
+			cost input=2 output=10 cache-read=0.1 cache-write=0
+			limits context=1050000 max-tokens=128000
+		}
+		model "anthropic/claude-opus-5.6" name="Claude Opus 5.6" {
+			reasoning #true
+			input "text" "image"
+			cost input=4 output=20 cache-read=0.2 cache-write=0
+			limits context=1000000 max-tokens=128000
+		}
+		model "anthropic/claude-opus-5.5" name="Claude Opus 5.5" {
+			reasoning #true
+			input "text" "image"
+			cost input=4 output=20 cache-read=0.2 cache-write=0
+			limits context=1000000 max-tokens=128000
+		}
+		model "openai/gpt-6.2-astra" name="GPT-6.2 Astra" {
+			reasoning #true
+			input "text" "image"
+			cost input=8 output=40 cache-read=0.4 cache-write=0
+			limits context=1050000 max-tokens=128000
+		}
+		model "anthropic/claude-fable-5.2" name="Claude Fable 5.2" {
+			reasoning #true
+			input "text" "image"
+			cost input=8 output=40 cache-read=0.2 cache-write=0
+			limits context=1000000 max-tokens=128000
+		}
+	}
+
+	// The gateway takes `reasoning_effort` on every lineage, never a native
+	// switch such as Qwen's `enable_thinking`.
+	thinking-mode "effort"
+	supports-store #false
+	supports-developer-role #false
+	class "qwen" {
+		thinking-format "openai"
+		reasoning-disable-mode "none-effort"
+	}
+	class "deepseek" {
+		reasoning-disable-mode "none-effort"
+	}
+}

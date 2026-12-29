@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the Boundless provider with open-weight, Claude and GPT models. Sign in with `/login boundless` or set `BOUNDLESS_API_KEY`.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
