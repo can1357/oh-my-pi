@@ -565,8 +565,13 @@ export class TurnRecovery {
 	#usageLimitResetAt = new Map<string, number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
-	/** The latest unexpected stop nudge. A tool result after it marks new work. The next text-only stop is then judged again. */
-	#unexpectedStopNudge: AgentMessage | undefined;
+	/**
+	 * Tool results observed since the last unexpected-stop nudge, counted from
+	 * the event stream. A compaction rebuild can drop the nudge between nudge
+	 * and stop. It can also swap tool-result identities. Message identity then
+	 * cannot mark new work. Reset per nudge.
+	 */
+	#unexpectedStopToolResults = 0;
 	#preciseCorrectionCount = 0;
 	#lastPrecisePrediction: string | undefined;
 	#yieldAskCount = 0;
@@ -784,6 +789,15 @@ export class TurnRecovery {
 		if (this.#demotedReasoningOmittedFor === previousSessionId) {
 			this.#demotedReasoningOmittedFor = sessionId;
 		}
+	}
+
+	/**
+	 * Observe a settled tool result from the event stream. The unexpected-stop
+	 * guard tracks new work here because a compaction rebuild can drop its
+	 * nudge, and transcript identities change across rebuilds.
+	 */
+	noteToolResult(): void {
+		this.#unexpectedStopToolResults++;
 	}
 
 	/** Resets per-prompt recovery counters and terminal-stop acceptance. */
@@ -1590,15 +1604,12 @@ export class TurnRecovery {
 			// answer. Judging it again only chains no-op "nothing more to add"
 			// turns. A tool result after the nudge means the model went back to
 			// work. This stop is new. Judge it, and keep the count so the cap
-			// still ends a run that only announces.
-			if (this.#unexpectedStopRetryCount > 0) {
-				const latest = this.#host.agent.state.messages.findLast(
-					message => message === this.#unexpectedStopNudge || message.role === "toolResult",
-				);
-				if (latest === this.#unexpectedStopNudge) {
-					this.#unexpectedStopRetryCount = 0;
-					return false;
-				}
+			// still ends a run that only announces. Progress comes from the
+			// event stream. A compaction rebuild that drops the nudge cannot
+			// fake new work.
+			if (this.#unexpectedStopRetryCount > 0 && this.#unexpectedStopToolResults === 0) {
+				this.#unexpectedStopRetryCount = 0;
+				return false;
 			}
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), this.#unexpectedStopJudgeTimeoutMs);
@@ -1645,13 +1656,13 @@ export class TurnRecovery {
 			return false;
 		}
 
-		this.#unexpectedStopNudge = {
+		this.#unexpectedStopToolResults = 0;
+		this.#host.agent.appendMessage({
 			role: "developer",
 			content: [{ type: "text", text: this.#unexpectedStopRetryReminder() }],
 			attribution: "agent",
 			timestamp: Date.now(),
-		};
-		this.#host.agent.appendMessage(this.#unexpectedStopNudge);
+		});
 		this.#host.scheduleAgentContinue({
 			source: "unexpected-stop-retry",
 			generation: this.#host.promptGeneration(),

@@ -407,6 +407,29 @@ describe("AgentSession unexpected stop guard", () => {
 		expect(mock.calls).toHaveLength(modelCalls);
 	});
 
+	it("ends the turn when a history rebuild drops the nudge without new tool work", async () => {
+		const judgePrompts = stubJudgeVerdict("YES");
+		const { session, mock } = createHarness([textStop(PREMATURE), textStop(PREMATURE)], { mode: "smart" });
+		const { agent } = session;
+		const appendMessage = agent.appendMessage.bind(agent);
+		vi.spyOn(agent, "appendMessage").mockImplementation(message => {
+			appendMessage(message);
+			// A preflight compaction commit replaces live messages from the
+			// journal. The nudge only ever lived in live history. The raw
+			// assistant tail is summarized away. Neither survives the rebuild
+			// with its identity.
+			if (message.role === "developer") {
+				agent.replaceMessages(agent.state.messages.filter(m => m !== message && m.role !== "assistant"));
+			}
+		});
+		await session.prompt("do the thing");
+		await session.waitForIdle();
+
+		expect(judgePrompts).toHaveLength(1);
+		expect(mock.calls).toHaveLength(2);
+		expect(reminderCount(session)).toBe(0);
+	});
+
 	/** Classifier held until `release`; mirrors the real one by yielding no verdict once its signal aborts. */
 	function slowJudge() {
 		const verdict = Promise.withResolvers<boolean | undefined>();
