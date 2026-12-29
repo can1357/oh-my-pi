@@ -4,7 +4,7 @@
 
 ### Added
 
-- Models that see images, such as Claude, Gemini or GPT-6.3 Astra on a ChatGPT login, can now look closely at part of a video with `view_video`: frames at the rate, size and crop they choose, the real sound for models that take audio, and measured times of sounds and of picture changes, compared at up to 30 frames per second, that would fall between the frames
+- Models that see images, such as Claude, Gemini or GPT-6.3 Astra on a ChatGPT login, can now look closely at part of a video with `view_video`: frames at the rate, size and crop they choose, the real sound for models that take audio, and measured times of sounds and of picture changes, compared at up to 30 frames per second, that would fall between the frames ([#24879](https://github.com/can1357/oh-my-pi/pull/24879) by [@camjac251](https://github.com/camjac251))
 
 ### Fixed
 
