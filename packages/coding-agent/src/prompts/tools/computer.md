@@ -127,6 +127,7 @@ Control the host desktop from JavaScript or Python Eval with the global `compute
   and `win.find(…)` returns an ARRAY of them (`const [el] = await win.find(…)`).
   - An empty `find` proves absence only from a whole-window read; after a partial one the output says `the search was partial`:
     scroll the list to the target or read a narrower part with `ax()` before concluding it is absent.
+  - `win.ax()` stops at 800 nodes by default while `win.find()` searches 5,000; a target missing from a truncated `ax()` tree may still be found by `win.find()`.
   - Fields: `ref`, `role`, `nativeRole`, `title`, `description`, `enabled`, `focused`, `childCount`.
   - Helpers: `value`, `setValue`, `selectText`, `bounds`, `attributes`, `actions`, `perform`,
     `press` (no argument: native press; `press("enter")`: a key chord in that element),
@@ -197,7 +198,7 @@ await win.click(120, 48, button="right")
   - Several known AX steps in a row: `win.act(intent)` in a loop, with no `ax()` read between them.
 {% endif %}
   - Use window screenshots/pixels for canvases, mirrored devices, and custom-drawn controls.
-  - If the relevant controls are absent from AX, switch to pixels rather than repeatedly inspecting the same tree.
+  - If AX is slow, truncated, or lacks the target, try `win.find()` first: `ax()` stops at 800 nodes while `find()` searches 5,000. Use one screenshot and stay on pixels when `find` is complete and empty or AX itself is slow, rather than re-reading the same tree.
 - To type into a field you know, prefer `el.type(text)` over `win.type(text)`:
   on macOS it reaches that field or sends nothing and names what holds focus instead, while `win.type` goes wherever the window's focus is.
 - Remote screens (Screen Sharing, iPhone Mirroring) take background clicks, scrolls and keys like any window.
@@ -206,6 +207,7 @@ await win.click(120, 48, button="right")
     Its background keys also stop with `BackgroundUnavailable` while the user holds a modifier key or Caps Lock is on.
 - Pointer `x,y`: pixels in the MOST RECENT FULL screenshot of the SAME target.
   - `zoom` uses a rectangle in that frame and returns a detailed view without changing it; subsequent clicks still use the full screenshot, never zoom pixels.
+  - After a move, resize, or navigation, capture a fresh full screenshot before reusing `x,y` or `zoom` coordinates.
   - AX coordinates are global desktop coordinates. NEVER mix them.
 - Prefer a window screenshot to a desktop overview.
   Desktop capture defaults to the monitor containing the focused window, with primary-monitor fallback; an explicit `all` setting captures the combined desktop.
@@ -279,8 +281,8 @@ await win.click(120, 48, button="right")
     the message says whether the takeover sent nothing, part of the input, or possibly all of it.
 - When the user's setting refuses takeover, `perform("open")`, `perform("showMenu")`
   and every other spelling `perform()` takes for `AXOpen` and `AXShowMenu` are refused too.
-- On macOS, `AxUnconfirmed` means an AX action may already have taken effect.
-  Inspect fresh AX or a screenshot before repeating it; NEVER retry blindly.
+- `AxFailed` can report failure after writing to a field, and on macOS `AxUnconfirmed` means an AX action may already have taken effect.
+  Re-read the field value or a screenshot once before retrying either; NEVER retry a send/submit blindly.
 - `UserIntervened` (macOS, Windows or X11): the user kept typing or clicking until the takeover's admission deadline, so no takeover started;
   on macOS they also came to that app, or typed or clicked in it; on X11 they pressed a key or button during takeover.
   Nothing more was sent, and the tool never reruns it in takeover.
