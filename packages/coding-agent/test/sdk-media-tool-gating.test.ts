@@ -70,7 +70,7 @@ describe("generate_media tool gating", () => {
 		it.each([
 			["as a top-level tool", ["read", "generate_media"]],
 			["as a tool command", undefined],
-		])("registers nothing without a login, then follows each login's shape %s", async (_as, toolNames) => {
+		])("offers on-device speech without a login, then follows each login's shape %s", async (_as, toolNames) => {
 			await using keyless = new LeanSessionKit("pi-generate-media-logins-");
 			await using cloud = Bun.serve({
 				port: 0,
@@ -101,8 +101,9 @@ describe("generate_media tool gating", () => {
 					while (!ready(media()) && Date.now() < deadline) await Bun.sleep(5); // real HTTP to the fake Cloud
 					return media();
 				};
-				expect(media()).toBeUndefined();
-				expect(session.systemPrompt.join("\n")).not.toContain("generate_media");
+				const keylessTool = media();
+				expect(keylessTool?.description).toContain("on-device");
+				expect(keylessTool?.description).not.toMatch(/image|video/);
 
 				await authStorage.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
 				const hosted = await until(tool => tool?.description.includes("video") === true);
@@ -118,8 +119,9 @@ describe("generate_media tool gating", () => {
 				expect(media()).toBe(both);
 
 				await authStorage.credentials.set("stencil", []);
-				const imageOnly = await until(tool => tool?.description.includes("video") === false);
-				expect(imageOnly?.description).toContain("Generates or edits images");
+				const loggedOut = await until(tool => tool?.description.includes("video") === false);
+				expect(loggedOut?.description).toContain('op: "image"');
+				expect(loggedOut?.description).toContain('op: "speech"');
 			} finally {
 				delete process.env.STENCIL_CLOUD_URL;
 			}

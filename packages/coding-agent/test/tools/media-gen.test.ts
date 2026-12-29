@@ -44,7 +44,7 @@ function refusal(status: number, type: string, message: string, extra: Record<st
 }
 
 const ALL_KINDS: MediaKind[] = ["image", "video", "audio", "tts", "3d", "stt"];
-const hostedTool = mediaGenTool({ image: undefined, kinds: ALL_KINDS })!;
+const hostedTool = mediaGenTool({ image: undefined, speech: [], kinds: ALL_KINDS })!;
 
 describe("generate_media shape", () => {
 	/** Everything the model reads about the tool in this state. */
@@ -67,19 +67,47 @@ describe("generate_media shape", () => {
 	const hostedFields = ["cursor", "id", "input", "kind", "model", "op", "output_path", "query"];
 
 	it("is absent when nothing can be generated", () => {
-		expect(mediaGenTool({ image: undefined, kinds: [] })).toBeUndefined();
+		expect(mediaGenTool({ image: undefined, speech: [], kinds: [] })).toBeUndefined();
 	});
 
 	it("offers only the image request when only image models are available", () => {
-		const { fields, required, text } = shape({ image: "default", kinds: [] });
+		const { fields, required, text } = shape({ image: "default", speech: [], kinds: [] });
 		expect(fields).toEqual(imageFields);
 		expect(required).toEqual(["subject"]);
 		expect(text).not.toMatch(/\bop\b|video|3d|audio|music|speech|transcript|\bfal\b|upload|\bjob|hosted|omp pass/i);
-		expect(shape({ image: "explicit", kinds: [] }).required).toEqual(["subject", "model"]);
+		expect(shape({ image: "explicit", speech: [], kinds: [] }).required).toEqual(["subject", "model"]);
+	});
+
+	it("offers only what each speech backend can use when speech is all there is", () => {
+		const local = shape({ image: undefined, speech: ["local-inference"], kinds: [] });
+		expect(local.fields).toEqual(["output_path", "text"]);
+		expect(local.required).toEqual(["text"]);
+		expect(local.text).not.toMatch(/\bop\b|image|video|xai|mp3|\bjob|hosted|omp pass/i);
+
+		const cloud = shape({ image: undefined, speech: ["openai-speech"], kinds: [] });
+		expect(cloud.fields).toEqual(["output_path", "text", "voice"]);
+		expect(cloud.text).not.toMatch(/xai|on-device/i);
+
+		const xai = shape({ image: undefined, speech: ["local-inference", "xai-tts"], kinds: [] });
+		expect(xai.fields).toEqual(["bit_rate", "language", "output_path", "sample_rate", "text", "voice"]);
+		expect(xai.text).toContain("eve (default)");
+	});
+
+	it("offers speech beside the other operations, sharing their fields", () => {
+		const { fields, ops, required, text } = shape({
+			image: "explicit",
+			speech: ["local-inference"],
+			kinds: ["video"],
+		});
+		expect(ops).toEqual(["image", "speech", "models", "schema", "run", "job"]);
+		expect(fields).toEqual([...new Set([...imageFields, ...hostedFields])].sort());
+		expect(required).toEqual(["op"]);
+		expect(text).toContain("image: text to render; speech: what to say (required)");
+		expect(shape({ image: "default", speech: ["local-inference"], kinds: [] }).ops).toEqual(["image", "speech"]);
 	});
 
 	it("offers only hosted models of the available kinds without an image model", () => {
-		const { fields, ops, kinds, text } = shape({ image: undefined, kinds: ["video", "3d"] });
+		const { fields, ops, kinds, text } = shape({ image: undefined, speech: [], kinds: ["video", "3d"] });
 		expect(fields).toEqual(hostedFields);
 		expect(ops).toEqual(["models", "schema", "run", "job"]);
 		expect(kinds).toEqual(["video", "3d"]);
@@ -87,8 +115,8 @@ describe("generate_media shape", () => {
 		expect(text).not.toMatch(/image|audio|music|speech|transcript|subject/i);
 	});
 
-	it("offers both sides under one op when both are available", () => {
-		const { fields, ops, kinds, required, text } = shape({ image: "default", kinds: ["video", "3d"] });
+	it("offers images and hosted models under one op when both are available", () => {
+		const { fields, ops, kinds, required, text } = shape({ image: "default", speech: [], kinds: ["video", "3d"] });
 		expect(fields).toEqual([...new Set([...imageFields, ...hostedFields])].sort());
 		expect(ops).toEqual(["image", "models", "schema", "run", "job"]);
 		expect(kinds).toEqual(["video", "3d"]);
@@ -97,7 +125,7 @@ describe("generate_media shape", () => {
 	});
 
 	it("is the same tool, byte for byte, for the same availability", () => {
-		const available: MediaAvailability = { image: "default", kinds: ["video", "tts"] };
+		const available: MediaAvailability = { image: "default", speech: ["xai-tts"], kinds: ["video", "tts"] };
 		expect(mediaGenTool({ ...available, kinds: [...available.kinds] })).toBe(mediaGenTool(available));
 		expect(shape(available).text).toBe(shape(available).text);
 	});

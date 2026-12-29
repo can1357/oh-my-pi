@@ -1,4 +1,4 @@
-/** Local files going into and coming out of a `generate_media` job. */
+/** Local files going into and coming out of `generate_media`. */
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -97,7 +97,7 @@ export async function resolveMediaInput(
 	return resolveRecord(input);
 }
 
-/** A job output saved to disk. */
+/** A generated file saved to disk. */
 export interface SavedMedia {
 	path: string;
 	size: number;
@@ -107,12 +107,12 @@ export interface SavedMedia {
 	field?: string;
 }
 
-/** Decides where a job's outputs go; see {@link mediaDestination}. */
-type MediaDestination = (output: MediaOutput, index: number, extension: string) => Promise<string>;
+/** Path for output number `index`, which goes by `name` where the caller chose no file name. */
+type MediaDestination = (name: string, index: number, extension: string) => Promise<string>;
 
 /**
- * Destination of each output of job `jobId`:
- * - no `outputPath`: a per-job temporary directory, under the names the model gave;
+ * Destination of each output of one call:
+ * - no `outputPath`: the temporary directory `call`, under the outputs' own names;
  * - a directory (existing, or written with a trailing slash): the same names in it, never over a file there;
  * - a file: the first output takes it, with the extension of what the model returned; the rest are
  *   numbered next to it (`clip-2.png`).
@@ -120,11 +120,11 @@ type MediaDestination = (output: MediaOutput, index: number, extension: string) 
 export async function mediaDestination(
 	outputPath: string | undefined,
 	cwd: string,
-	jobId: string,
+	call: string,
 ): Promise<MediaDestination> {
 	const target = outputPath
 		? resolveToCwd(outputPath, cwd)
-		: path.join(os.tmpdir(), "omp-media", `job-${jobId.replace(/[^\w-]/g, "_")}`);
+		: path.join(os.tmpdir(), "omp-media", call.replace(/[^\w-]/g, "_"));
 	const isDirectory =
 		!outputPath ||
 		/[\\/]$/.test(outputPath) ||
@@ -133,11 +133,11 @@ export async function mediaDestination(
 			() => false,
 		));
 	if (isDirectory) {
-		return (output, index, extension) => freePath(target, outputStem(output, index), extension);
+		return (name, _index, extension) => freePath(target, name, extension);
 	}
 	const { dir, name, ext } = path.parse(target);
 	const stem = isGeneratedMediaExtension(ext) ? name : `${name}${ext}`;
-	return async (_output, index, extension) => {
+	return async (_name, index, extension) => {
 		if (index > 0) return freePath(dir, `${stem}-${index + 1}`, extension);
 		const same = ext.toLowerCase() === extension || (extension === ".jpg" && ext.toLowerCase() === ".jpeg");
 		return same || extension === ".bin" ? target : freePath(dir, stem, extension);
@@ -193,7 +193,7 @@ export async function downloadMedia(
 			const response = await fetchImpl(output.url, { signal });
 			if (!response.ok || !response.body) throw new Error(`HTTP ${response.status}`);
 			const contentType = output.content_type || response.headers.get("content-type") || undefined;
-			const file = await destination(output, index, outputExtension(output, contentType));
+			const file = await destination(outputStem(output, index), index, outputExtension(output, contentType));
 			const size = await streamToFile(response.body, file);
 			return {
 				path: file,

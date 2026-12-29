@@ -1,14 +1,23 @@
-{% if image and hosted %}
-Generates or edits images with the configured image-model role (`op: "image"`), and runs hosted models that make {{ kinds }} on the user's omp pass.
+{% if several %}
+Generates media files:
+{% if image %}
+- `op: "image"`: makes or edits images with the configured image-model role.
+{% endif %}
+{% if speech %}
+- `op: "speech"`: speaks text into an audio file with the configured speech-model role.
+{% endif %}
+{% if hosted %}
+- `op: "models"`, `"schema"`, `"run"`, `"job"`: run hosted models that make {{ kinds }} on the user's omp pass.
+{% endif %}
 {% elif image %}
 Generates or edits images with the configured image-model role.
 {% else %}
-Runs hosted models that make {{ kinds }} on the user's omp pass.
+Speaks text into an audio file with the configured speech-model role.
 {% endif %}
 
 <instruction>
 {% if image %}
-{% if hosted %}
+{% if several %}
 `op: "image"`, the default choice for a picture:
 {% endif %}
 - Write one detailed `subject` for generation or editing.
@@ -20,8 +29,29 @@ Runs hosted models that make {{ kinds }} on the user's omp pass.
 {% endif %}
 - Text: request "sharp, legible, correctly spelled"; keep it short.
 {% endif %}
-{% if hosted %}
+{% if speech %}
+{% if several %}
 {% if image %}
+
+{% endif %}
+`op: "speech"`, the default choice for spoken audio:
+{% endif %}
+- `text`: exactly the words to say, at most {{ speech_max_chars }} characters.
+{% if speech_cloud %}
+- `output_path` ending in `.wav` → WAV; any other file → MP3. A model that returns only the other format writes that, under its own extension.
+{% if xai_voices %}
+- `voice` on xAI: {{ xai_voices }}, or a custom voice id.
+{% endif %}
+{% if speech_local %}
+- On-device speech always writes WAV and takes its voice from the user's `tts.localVoice` setting, not `voice`. Asking for MP3 prefers a cloud model.
+{% endif %}
+{% else %}
+- Runs on-device and always writes WAV. The voice is the user's `tts.localVoice` setting.
+{% endif %}
+- Omit `output_path` for a temporary directory.
+{% endif %}
+{% if hosted %}
+{% if image or speech %}
 
 {% endif %}
 Hosted models, in three steps:

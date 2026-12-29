@@ -1,17 +1,18 @@
 /**
- * `generate_media`: images through the image model role, and any fal model Stencil Cloud hosts, run as a
- * job on the omp pass. The tool is built for what the session can run now ({@link mediaGenTool}), so the
- * model never reads about an operation, field or kind that cannot work.
+ * `generate_media`: images through the image model role, speech through the speech model role, and any fal
+ * model Stencil Cloud hosts, run as a job on the omp pass. The tool is built for what the session can run
+ * now ({@link mediaGenTool}), so the model never reads about an operation, field or kind that cannot work.
  */
 import { type } from "@oh-my-pi/omptype";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { Model, TSchema } from "@oh-my-pi/pi-ai";
+import { DEFAULT_XAI_VOICE_ID } from "@oh-my-pi/pi-ai/speech";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { formatBytes, isRecord, logger, prompt, truncate, untilAborted } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
-import type { CustomTool } from "../extensibility/custom-tools/types";
+import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
 import mediaGenDescription from "../prompts/tools/media-gen.md" with { type: "text" };
 import { jobFollowUp, MediaClient, type MediaJob } from "../stencil/media-client";
 import type { MediaKind } from "../stencil/media-roster";
@@ -26,6 +27,14 @@ import {
 	type ImageParams,
 } from "./media-image";
 import { MEDIA_TOOL_NAME } from "./media-job";
+import {
+	generateSpeechMedia,
+	MAX_SPEECH_CHARS,
+	speechAvailability,
+	type SpeechBackend,
+	type SpeechParams,
+	XAI_BUILTIN_VOICES,
+} from "./media-speech";
 import { formatPathRelativeToCwd } from "./path-utils";
 import { throwIfAborted, ToolError } from "./tool-errors";
 
@@ -40,6 +49,8 @@ const CANCEL_GRACE_MS = 5_000;
 export interface MediaAvailability {
 	/** Image requests: served by default, only with an explicit `model`, or not at all. */
 	readonly image: "default" | "explicit" | undefined;
+	/** What speech requests can run on, in name order. */
+	readonly speech: readonly SpeechBackend[];
 	/** Kinds of hosted model the session's Stencil login reaches, in {@link MediaKind} order. */
 	readonly kinds: readonly MediaKind[];
 }
@@ -47,21 +58,22 @@ export interface MediaAvailability {
 /** Operations on hosted models. */
 const HOSTED_OPS = ["models", "schema", "run", "job"] as const;
 
+type MediaOp = "image" | "speech" | (typeof HOSTED_OPS)[number];
+
 /** Arguments of a call. Which of them the model is offered depends on the {@link MediaAvailability}. */
-export interface MediaGenParams extends Partial<ImageParams> {
-	/** Absent when images are all the tool offers. */
-	op?: "image" | (typeof HOSTED_OPS)[number];
+export interface MediaGenParams extends Partial<ImageParams>, Partial<SpeechParams> {
+	/** Absent when the tool offers a single operation. */
+	op?: MediaOp;
 	query?: string;
 	kind?: MediaKind;
 	cursor?: string;
 	input?: Record<string, unknown>;
 	id?: string;
-	output_path?: string;
 }
 
-/** Structured outcome of a call, read by the transcript presenter: an image request's, or a hosted model's. */
+/** Structured outcome of a call, read by the transcript presenter. */
 export interface MediaGenDetails extends Partial<ImageDetails> {
-	op: NonNullable<MediaGenParams["op"]>;
+	op: MediaOp;
 	jobId?: string;
 	/** The job's state as of this (partial) result. */
 	status?: MediaJob["status"];
@@ -79,29 +91,49 @@ const KIND_NAMES: Record<MediaKind, string> = {
 	stt: "transcripts",
 };
 
-/** The parameters that work under `available`; with both sides on, each field names the ops that read it. */
-function mediaSchema({ image, kinds }: MediaAvailability) {
+/** The operations that work under `available`. */
+function mediaOps({ image, speech, kinds }: MediaAvailability): MediaOp[] {
+	return [
+		...(image ? (["image"] as const) : []),
+		...(speech.length > 0 ? (["speech"] as const) : []),
+		...(kinds.length > 0 ? HOSTED_OPS : []),
+	];
+}
+
+/** The parameters that work under `available`; with several operations, each field names the ones that read it. */
+function mediaSchema(available: MediaAvailability) {
+	const { image, speech, kinds } = available;
+	const ops = mediaOps(available);
+	const several = ops.length > 1;
 	const hosted = kinds.length > 0;
-	const prefix = hosted ? "image: " : "";
+	const speaks = speech.length > 0;
+	const prefix = several ? "image: " : "";
+	const speechPrefix = several ? "speech: " : "";
+	const xaiOnly = speech.length > 1 ? " (xAI only)" : "";
 	const text = (description: string) => type("string").describe(description);
 	const selector = image === "explicit" ? "image model selector (required)" : "image model selector for this request";
 	const hostedModel = "schema, run: model id, as op=models lists it";
 	return type({
-		...(hosted && {
+		...(several && {
 			op: type
-				.enumerated(...(image ? ["image"] : []), ...HOSTED_OPS)
+				.enumerated(...ops)
 				.describe(
-					`${image ? "make or edit an image, or " : ""}find models, read a model's input schema, run it, or fetch a job already started`,
+					[
+						image && "make or edit an image",
+						speaks && "speak text into an audio file",
+						hosted && "find models, read a model's input schema, run it, or fetch a job already started",
+					]
+						.filter(Boolean)
+						.join("; "),
 				),
 		}),
 		...(image && {
-			[hosted ? "subject?" : "subject"]: text(`${prefix}main subject${hosted ? " (required)" : ""}`),
+			[several ? "subject?" : "subject"]: text(`${prefix}main subject${several ? " (required)" : ""}`),
 			"action?": text(`${prefix}what subject is doing`),
 			"scene?": text(`${prefix}location or environment`),
 			"composition?": text(`${prefix}camera angle and framing`),
 			"lighting?": text(`${prefix}lighting setup`),
 			"style?": text(`${prefix}artistic style`),
-			"text?": text(`${prefix}text to render`),
 			"changes?": type("string[]").describe(`${prefix}edits to make`),
 			"aspect_ratio?": type.enumerated(...IMAGE_ASPECT_RATIOS).describe(`${prefix}aspect ratio`),
 			"image_size?": type.enumerated(...IMAGE_SIZES).describe(`${prefix}image size`),
@@ -113,16 +145,37 @@ function mediaSchema({ image, kinds }: MediaAvailability) {
 				.array()
 				.describe(`${prefix}input images`),
 		}),
-		[image === "explicit" && !hosted ? "model" : "model?"]: text(
-			[image && `${prefix}${selector}`, hosted && hostedModel].filter(Boolean).join("; "),
-		),
+		...((image || speaks) && {
+			[several || image ? "text?" : "text"]: text(
+				[image && `${prefix}text to render`, speaks && `${speechPrefix}what to say${several ? " (required)" : ""}`]
+					.filter(Boolean)
+					.join("; "),
+			),
+		}),
+		...(speech.some(backend => backend !== "local-inference") && {
+			"voice?": text(`${speechPrefix}voice id; omit for the model's default`),
+		}),
+		...(speech.includes("xai-tts") && {
+			"language?": text(`${speechPrefix}language code${xaiOnly}`),
+			"sample_rate?": type("number.integer").describe(`${speechPrefix}sample rate in Hz${xaiOnly}`),
+			"bit_rate?": type("number.integer").describe(`${speechPrefix}MP3 bit rate in bits per second${xaiOnly}`),
+		}),
+		...((image || hosted) && {
+			[image === "explicit" && !several ? "model" : "model?"]: text(
+				[image && `${prefix}${selector}`, hosted && hostedModel].filter(Boolean).join("; "),
+			),
+		}),
 		...(hosted && {
 			"query?": text("models: search text"),
 			"kind?": type.enumerated(...kinds).describe("models: output kind"),
 			"cursor?": text("models: cursor of the next page"),
 			"input?": type({ "[string]": "unknown" }).describe("run: the model's input, per its schema"),
 			"id?": text("job: id of the job"),
-			"output_path?": text("run, job: file, or directory ending in /"),
+		}),
+		...((speaks || hosted) && {
+			"output_path?": text(
+				`${several ? `${[speaks && "speech", hosted && "run, job"].filter(Boolean).join(", ")}: ` : ""}file, or directory ending in /`,
+			),
 		}),
 	});
 }
@@ -198,7 +251,7 @@ async function deliverJob(
 	if (outputs.length === 0) {
 		lines.push(truncate(JSON.stringify(job.result ?? null, null, 1), MAX_RESULT_CHARS));
 	} else {
-		const destination = await mediaDestination(outputPath, cwd, job.id);
+		const destination = await mediaDestination(outputPath, cwd, `job-${job.id}`);
 		for (const [index, output] of outputs.entries()) {
 			try {
 				files.push(await downloadMedia(output, index, destination, client.fetch, signal));
@@ -227,8 +280,8 @@ async function deliverJob(
 }
 
 /**
- * What `generate_media` can do for a session on `sessionModel`: image requests as their own candidates
- * and credentials allow, hosted models as the login's roster (`kinds`) does.
+ * What `generate_media` can do for a session on `sessionModel`: image and speech requests as their own
+ * candidates and credentials allow, hosted models as the login's roster (`kinds`) does.
  */
 export function mediaAvailability(
 	settingsInstance: Settings,
@@ -239,6 +292,7 @@ export function mediaAvailability(
 	const offline = cfgOffline.get(settingsInstance) && sessionModel?.provider !== STENCIL_PROVIDER;
 	return {
 		image: imageAvailability(settingsInstance, registry, sessionModel),
+		speech: speechAvailability(settingsInstance, registry, sessionModel),
 		kinds: offline ? [] : kinds,
 	};
 }
@@ -249,6 +303,7 @@ function approvalDetails(args: unknown): string[] | undefined {
 	const lines: string[] = [];
 	for (const [label, value] of [
 		["Subject", args.subject],
+		["Text", args.text],
 		["Job", args.id],
 		["Model", args.model],
 		["Input", args.input === undefined ? undefined : JSON.stringify(args.input)],
@@ -267,10 +322,11 @@ const tools = new Map<string, CustomTool>();
  * byte-identical.
  */
 export function mediaGenTool(available: MediaAvailability): CustomTool | undefined {
-	const { image, kinds } = available;
-	const hosted = kinds.length > 0;
-	if (!image && !hosted) return undefined;
-	const key = `${image ?? ""}|${kinds.join(",")}`;
+	const { image, speech, kinds } = available;
+	const ops = mediaOps(available);
+	const [firstOp] = ops;
+	if (!firstOp) return undefined;
+	const key = `${image ?? ""}|${speech.join(",")}|${kinds.join(",")}`;
 	const known = tools.get(key);
 	if (known) return known;
 	const tool: CustomTool = {
@@ -282,26 +338,39 @@ export function mediaGenTool(available: MediaAvailability): CustomTool | undefin
 		description: prompt.render(mediaGenDescription, {
 			image: image !== undefined,
 			image_model_required: image === "explicit",
-			hosted,
+			speech: speech.length > 0,
+			speech_cloud: speech.some(backend => backend !== "local-inference"),
+			speech_local: speech.includes("local-inference"),
+			speech_max_chars: MAX_SPEECH_CHARS.toLocaleString("en-US"),
+			xai_voices: speech.includes("xai-tts")
+				? XAI_BUILTIN_VOICES.map(v => (v === DEFAULT_XAI_VOICE_ID ? `${v} (default)` : v)).join(", ")
+				: "",
+			hosted: kinds.length > 0,
 			kinds: kinds.map(kind => KIND_NAMES[kind]).join(", "),
+			several: ops.length > 1,
 		}),
 		parameters: mediaSchema(available),
-		execute,
+		// Validated against this schema, which has no `op` when there is only one.
+		execute: (callId, params, onUpdate, ctx, signal) =>
+			execute(callId, { op: firstOp, ...(params as MediaGenParams) }, onUpdate, ctx, signal),
 	};
 	tools.set(key, tool);
 	return tool;
 }
 
-const execute: CustomTool<TSchema, MediaGenDetails>["execute"] = async (
-	_toolCallId,
-	rawParams,
-	onUpdate,
-	ctx,
-	signal,
-): Promise<MediaGenResult> => {
-	// Validated against the schema built for this session.
-	const params = rawParams as MediaGenParams;
-	const op = params.op ?? "image";
+async function execute(
+	callId: string,
+	params: MediaGenParams & { op: MediaOp },
+	onUpdate: AgentToolUpdateCallback<MediaGenDetails, TSchema> | undefined,
+	ctx: CustomToolContext,
+	signal: AbortSignal | undefined,
+): Promise<MediaGenResult> {
+	const { op } = params;
+	if (op === "speech") {
+		if (!params.text?.trim()) throw new ToolError("op=speech needs text to say.");
+		const { text, model, file } = await generateSpeechMedia({ ...params, text: params.text }, callId, ctx, signal);
+		return { content: [{ type: "text", text }], details: { op, model, files: [file] } };
+	}
 	if (op === "image") {
 		if (!params.subject) throw new ToolError("op=image needs a subject.");
 		const { content, details } = await generateImageMedia({ ...params, subject: params.subject }, ctx, signal);
@@ -347,4 +416,4 @@ const execute: CustomTool<TSchema, MediaGenDetails>["execute"] = async (
 	const input = await resolveMediaInput(params.input, client, cwd, signal);
 	const job = await runJob(client, model, input, signal, onState);
 	return deliverJob(client, job, op, params.output_path, cwd, signal);
-};
+}

@@ -136,7 +136,6 @@ export const TOOL_FAMILIES: ToolFamily[] = [
          { name: 'web_search' },
          { name: 'github', gated: true },
          { name: 'generate_media', gated: true },
-         { name: 'tts', gated: true },
       ],
    },
    {

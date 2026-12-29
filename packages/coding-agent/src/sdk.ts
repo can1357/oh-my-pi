@@ -435,7 +435,6 @@ import { wrapToolWithMetaNotice } from "./tools/output-meta";
 import { isFilesystemSourcePath } from "./tools/path-utils";
 import { isAutoQaEnabled } from "./tools/report-tool-issue";
 import { queueResolveHandler } from "./tools/resolve";
-import { ttsTool } from "./tools/tts";
 import type { ActiveRepoContext } from "./modes/view-model/status-line/host";
 import { resolveActiveRepoContext } from "./utils/active-repo-context";
 import { EventBus, emitSubagentFrame } from "./utils/event-bus";
@@ -460,7 +459,6 @@ import {
 	cfgRatchetEnabled,
 	cfgGenerateMediaEnabled,
 	cfgSecurityEnabled,
-	cfgSpeechgenEnabled,
 	cfgToolsAbortOnFabricatedResult,
 	cfgToolsIntentTracing,
 	cfgToolsMaxTimeout,
@@ -1577,7 +1575,6 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		ui: ctx.toolContext?.ui,
 		hasUI: ctx.toolContext?.hasUI,
 		toolCall: ctx.toolContext?.toolCall,
-		toolNames: ctx.toolContext?.toolNames,
 	};
 }
 
@@ -4652,10 +4649,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		for (const tool of toolRegistry.values()) {
 			toolRegistry.set(tool.name, new ExtensionToolWrapper(tool, extensionRunner));
 		}
-		// Media and speech generation are optional custom tools gated by live settings.
-		// They install here, not through the custom-tools extension, so the settings
-		// reconcile can add and remove exactly the entries it owns and never a
-		// same-named extension tool, which keeps precedence over them.
+		// Media generation is an optional custom tool gated by a live setting. It installs
+		// here, not through the custom-tools extension, so the settings reconcile can add
+		// and remove exactly the entry it owns and never a same-named extension tool,
+		// which keeps precedence over it.
 		const settingsGatedCustomEntries = new Map<string, { source: CustomTool; entry: Tool }>();
 		// Media generation also honors an explicit tool whitelist: custom tools are
 		// force-activated, so `--no-tools` or a list without it must keep it out (issue #5305).
@@ -4687,7 +4684,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const removed: string[] = [];
 			let replaced = false;
 			if (restrictToolNames) return { added, removed, replaced };
-			const wanted: CustomTool[] = [];
 			const rosterRefresh = refreshMediaRoster();
 			if (mediaToolWanted() && knownMediaKinds(settings.getStorage()) === undefined) {
 				// Only the first session ever waits, briefly; later ones start from the remembered kinds.
@@ -4697,8 +4693,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				clearTimeout(timer);
 			}
 			const mediaTool = currentMediaTool();
-			if (mediaTool) wanted.push(mediaTool);
-			if (cfgSpeechgenEnabled.get(settings)) wanted.push(ttsTool as unknown as CustomTool);
+			const wanted = mediaTool ? [mediaTool] : [];
 			for (const [name, { source, entry }] of settingsGatedCustomEntries) {
 				const next = wanted.find(tool => tool.name === name);
 				if (next === source) continue;
@@ -4718,10 +4713,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				);
 				if (!adapted) continue;
 				const entry = new ExtensionToolWrapper(wrapToolWithMetaNotice(adapted), extensionRunner) as Tool;
-				const reshaped = replaced && tool === mediaTool;
 				toolRegistry.set(tool.name, entry);
 				settingsGatedCustomEntries.set(tool.name, { source: tool, entry });
-				if (!reshaped) added.push(entry);
+				if (!replaced) added.push(entry);
 			}
 			return { added, removed, replaced };
 		};

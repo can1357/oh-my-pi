@@ -102,7 +102,7 @@ function hostedResponse(): Response {
 	);
 }
 
-const imageOnlyTool = mediaGenTool({ image: "default", kinds: [] })!;
+const imageOnlyTool = mediaGenTool({ image: "default", speech: [], kinds: [] })!;
 
 async function generate(ctx: CustomToolContext, params: Partial<ImageParams> = {}) {
 	const result = await imageOnlyTool.execute("image", { subject: "a lighthouse", ...params }, undefined, ctx);
@@ -221,9 +221,9 @@ describe("image requests by catalog model", () => {
 			return Response.json({ error: { type: "job_running", message: "running", jobId: "job_9" } }, { status: 504 });
 		};
 		const ctx = createContext({ models: [fal, fallback], settings: imageRole(fal, fallback), fetch });
-		const failure = async (toolNames: string[]) => {
+		const failure = async () => {
 			urls.length = 0;
-			const error = await generate({ ...ctx, toolNames }).catch((cause: Error) => cause);
+			const error = await generate(ctx).catch((cause: Error) => cause);
 			expect(urls).toEqual(["https://stencil.example/v1/images/generations"]);
 			return error instanceof Error ? error.message : "";
 		};
@@ -231,16 +231,15 @@ describe("image requests by catalog model", () => {
 		process.env.STENCIL_CLOUD_URL = "https://job-hint.example.test";
 		try {
 			// Without a hosted roster the tool has no `job` op to point at.
-			expect(await failure(["generate_media"])).not.toContain("generate_media");
+			const unlisted = await failure();
+			expect(unlisted).toContain("job_9");
+			expect(unlisted).not.toContain("generate_media");
 			const listed: FetchImpl = async input =>
 				Response.json({
 					data: new URL(String(input)).searchParams.get("kind") === "image" ? [mediaRow("image")] : [],
 				});
 			await refreshMediaKinds({ authStorage: ctx.modelRegistry.authStorage, sessionId: undefined, fetch: listed });
-			expect(await failure(["generate_media"])).toContain("generate_media op=job id=job_9");
-			const withoutTool = await failure(["read"]);
-			expect(withoutTool).toContain("job_9");
-			expect(withoutTool).not.toContain("generate_media");
+			expect(await failure()).toContain("generate_media op=job id=job_9");
 		} finally {
 			if (saved === undefined) delete process.env.STENCIL_CLOUD_URL;
 			else process.env.STENCIL_CLOUD_URL = saved;

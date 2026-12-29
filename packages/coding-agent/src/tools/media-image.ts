@@ -367,7 +367,7 @@ export function generateImageMedia(
 				return buildToolResult(model, result, params.image_size);
 			} catch (error) {
 				// An unsettled job is billed: another candidate would pay for the image twice.
-				if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error, ctx);
+				if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error);
 				if (!(error instanceof ProviderHttpError) || requestSignal?.aborted) throw error;
 				failures.push(error);
 			}

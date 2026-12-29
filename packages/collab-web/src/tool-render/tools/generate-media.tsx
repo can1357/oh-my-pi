@@ -1,7 +1,7 @@
 /**
- * `generate_media` — an image request's structured prompt plus the produced image(s); calls on hosted
- * models (`op` run, models, …) use the generic view. Also draws `generate_image` calls from saved
- * sessions, whose images travel in `details.images` and are merged into the result before thumbnailing.
+ * `generate_media` — an image request's structured prompt plus the produced image(s); speech requests and
+ * calls on hosted models (`op` run, models, …) use the generic view. Also draws `generate_image` calls from
+ * saved sessions, whose images travel in `details.images` and are merged into the result before thumbnailing.
  */
 import type { ReactNode } from "react";
 import { genericRenderer } from "../generic";
@@ -23,14 +23,14 @@ function withDetailImages(result: ToolResultLike | undefined): ToolResultLike | 
 	return { content: [...result.content, ...extra], details: result.details, isError: result.isError };
 }
 
-/** Whether a call runs or looks up a hosted model rather than requesting an image. */
-function isHostedCall(args: Record<string, unknown>): boolean {
-	return args.op !== undefined && args.op !== "image";
+/** Whether a call requests an image. A tool with a single operation has no `op`: a speech request then has `text` alone. */
+function isImageCall(args: Record<string, unknown>): boolean {
+	return args.op === undefined ? args.subject !== undefined || args.text === undefined : args.op === "image";
 }
 
 function Summary(props: ToolRenderProps): ReactNode {
 	const { args } = props;
-	if (isHostedCall(args)) return <genericRenderer.Summary {...props} />;
+	if (!isImageCall(args)) return <genericRenderer.Summary {...props} />;
 	const subject = str(args.subject);
 	const aspect = str(args.aspect_ratio);
 	const changes = Array.isArray(args.changes) ? args.changes.length : 0;
@@ -61,7 +61,7 @@ const PROMPT_FIELDS = [
 
 function Body(props: ToolRenderProps): ReactNode {
 	const { args, result } = props;
-	if (isHostedCall(args) && genericRenderer.Body) return <genericRenderer.Body {...props} />;
+	if (!isImageCall(args) && genericRenderer.Body) return <genericRenderer.Body {...props} />;
 	const changes = Array.isArray(args.changes) ? args.changes : null;
 	// `generate_image` called its reference images `input`.
 	const images = args.images ?? args.input;

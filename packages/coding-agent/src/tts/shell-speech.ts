@@ -3,7 +3,7 @@
  *
  * `say` asks the host first: when the session has speech set up — vocalization
  * on, an explicit `speech` role, or the local model already installed — the
- * text is synthesized by the same speech-role chain the `tts` tool uses and
+ * text is synthesized by the same speech-role chain `generate_media` uses and
  * played through the streaming player (or returned as PCM for `say -o`).
  * Otherwise the answer is `configured: false` and `say` uses the system
  * synthesizer; it asks again with `required` when the system has none.
@@ -27,7 +27,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../tools";
-import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tools/tts";
+import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tools/media-speech";
 import { isTtsModelCached } from "./downloader";
 import {
 	DEFAULT_TTS_VOICE,
