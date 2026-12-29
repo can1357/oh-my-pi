@@ -30,6 +30,7 @@ const GENERATED_EXTENSION_BY_MIME: ReadonlyMap<string, string> = new Map([
 	["model/gltf+json", ".gltf"],
 	["model/obj", ".obj"],
 	["model/stl", ".stl"],
+	["model/ply", ".ply"],
 	["model/vnd.usdz+zip", ".usdz"],
 	["application/zip", ".zip"],
 	["application/json", ".json"],
@@ -42,7 +43,6 @@ const GENERATED_EXTENSIONS = new Set([
 	...GENERATED_EXTENSION_BY_MIME.values(),
 	".jpeg",
 	".fbx",
-	".ply",
 	".mtl",
 	".vtt",
 ]);
@@ -62,6 +62,7 @@ const INPUT_MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
 	".glb": "model/gltf-binary",
 	".obj": "model/obj",
 	".stl": "model/stl",
+	".ply": "model/ply",
 };
 
 /** Leading bytes a file must be read by for {@link mediaInputMime}. */
