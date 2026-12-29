@@ -9,6 +9,11 @@
 
 - `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines; files with moved or repeated blocks can show more changed lines there ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 
+### Fixed
+
+- The embedded shell’s `diff` no longer takes minutes or gigabytes on heavily changed files, no longer loads large identical or binary files into memory, and stops when the command is cancelled or times out. ([#24954](https://github.com/can1357/oh-my-pi/pull/24954) by [@ayremon](https://github.com/ayremon))
+- The embedded shell’s `diff` now reports files that differ only in invalid UTF-8 bytes, and prints such lines with their original bytes. ([#24954](https://github.com/can1357/oh-my-pi/pull/24954) by [@ayremon](https://github.com/ayremon))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

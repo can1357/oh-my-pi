@@ -4,24 +4,35 @@
 //! default, unified (`-u`/`-U`) and context (`-c`/`-C`) formats, whitespace and
 //! case ignore flags, `-x` exclusion globs, and `-r`-gated directory recursion.
 
+mod linear;
+
 use std::{
 	borrow::Cow,
 	collections::BTreeSet,
 	ffi::{OsStr, OsString},
-	io::{Read, Write},
+	io::{Read, Seek, Write},
 	ops::Range,
 	path::{Path, PathBuf},
+	sync::atomic::{AtomicBool, Ordering},
 	time::SystemTime,
 };
 
 use clap::{ArgAction, Parser};
 use jiff::{Timestamp, tz::TimeZone};
-use stencil_diff::{Run, diff_line_tokens};
+use omp_vfs::{File, Metadata};
+use stencil_diff::Run;
 
 use crate::{
 	host::{Host, Utility, forward_slash_display, strip_errno},
 	time_zone::shell_time_zone,
 };
+
+/// Files at least this large are compared block by block before they are read
+/// whole for a line diff.
+const LARGE_FILE_BYTES: u64 = 1 << 20;
+const BLOCK_BYTES: usize = 256 * 1024;
+/// How much of a file [`is_binary`] looks at.
+const BINARY_SNIFF_BYTES: usize = 8192;
 
 /// Parsed `diff` invocation.
 #[derive(Parser)]
@@ -142,6 +153,22 @@ struct Options<'a> {
 	labels:              &'a [OsString],
 	excludes:            &'a [glob::Pattern],
 	time_zone:           &'a TimeZone,
+	cancel:              &'a AtomicBool,
+}
+
+impl Options<'_> {
+	fn cancelled(&self) -> bool {
+		self.cancel.load(Ordering::Relaxed)
+	}
+
+	/// Whether lines are compared as they are, without an ignore flag.
+	const fn exact(&self) -> bool {
+		!(self.ignore_case
+			|| self.ignore_all_space
+			|| self.ignore_space_change
+			|| self.ignore_blank_lines
+			|| self.strip_trailing_cr)
+	}
 }
 
 /// A classified operand and its resolved filesystem path.
@@ -149,7 +176,7 @@ enum Operand {
 	/// The builtin's standard input (`-`).
 	Stdin,
 	/// A regular (or other non-directory) file at the resolved path.
-	File(PathBuf),
+	File(PathBuf, Metadata),
 	/// A directory at the resolved path.
 	Dir(PathBuf),
 	/// A missing file tolerated by `-N` and compared as empty.
@@ -210,6 +237,7 @@ impl Utility for Diff {
 			Format::Normal
 		};
 		let time_zone = shell_time_zone(host);
+		let cancel = host.cancel_flag();
 		let opts = Options {
 			format,
 			brief: self.brief,
@@ -224,6 +252,7 @@ impl Utility for Diff {
 			labels: &self.labels,
 			excludes: &excludes,
 			time_zone: &time_zone,
+			cancel: &cancel,
 		};
 		match diff_main(&self.file1, &self.file2, opts, host) {
 			Ok(code) => code,
@@ -274,20 +303,186 @@ fn diff_main(file_a: &OsStr, file_b: &OsStr, opts: Options<'_>, host: &mut Host)
 	// Every diff line goes through one stdout writer (one write per line on
 	// pipes, block-buffered for files) rather than one raw write per
 	// formatted piece.
-	let mut out = host.stdout_writer();
+	let mut out = CancellableWriter { out: host.stdout_writer(), cancel: opts.cancel };
 	let differed = if let (Operand::Dir(res_a), Operand::Dir(res_b)) = (&op_a, &op_b) {
 		diff_dirs(&name_a, res_a, &name_b, res_b, opts, host, &mut out)
 	} else {
-		read_operand(&op_a, &name_a, host).and_then(|(bytes_a, mtime_a)| {
-			let (bytes_b, mtime_b) = read_operand(&op_b, &name_b, host)?;
-			diff_pair(&name_a, &bytes_a, mtime_a, &name_b, &bytes_b, mtime_b, opts, None, &mut out)
-		})
+		diff_operands(&name_a, &op_a, &name_b, &op_b, opts, host, &mut out)
 	};
 	// Output before a failure still lands, ahead of the error message.
 	let flushed = out.flush().map_err(|e| strip_errno(&e));
 	let differed = differed?;
 	flushed?;
 	Ok(i32::from(differed))
+}
+
+/// Fails once the command is cancelled, which ends whatever is writing.
+struct CancellableWriter<'a, W> {
+	out:    W,
+	cancel: &'a AtomicBool,
+}
+
+impl<W> CancellableWriter<'_, W> {
+	fn check(&self) -> std::io::Result<()> {
+		if self.cancel.load(Ordering::Relaxed) {
+			// Not `ErrorKind::Interrupted`: `write_all` retries that.
+			return Err(std::io::Error::other("interrupted"));
+		}
+		Ok(())
+	}
+}
+
+// `write_all` and `write_fmt` are forwarded whole: through `write`, the inner
+// line buffer would emit a line and its newline separately.
+impl<W: Write> Write for CancellableWriter<'_, W> {
+	fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+		self.check()?;
+		self.out.write(bytes)
+	}
+
+	fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+		self.check()?;
+		self.out.write_all(bytes)
+	}
+
+	fn write_fmt(&mut self, args: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+		self.check()?;
+		self.out.write_fmt(args)
+	}
+
+	fn flush(&mut self) -> std::io::Result<()> {
+		self.out.flush()
+	}
+}
+
+fn diff_operands(
+	name_a: &Path,
+	op_a: &Operand,
+	name_b: &Path,
+	op_b: &Operand,
+	opts: Options<'_>,
+	host: &mut Host,
+	out: &mut impl Write,
+) -> Result<bool, String> {
+	if let (Operand::File(path_a, meta_a), Operand::File(path_b, meta_b)) = (op_a, op_b) {
+		let a = NamedFile { name: name_a, path: path_a, meta: meta_a };
+		let b = NamedFile { name: name_b, path: path_b, meta: meta_b };
+		if let Some(differed) = diff_large_files(&a, &b, opts, None, host, out)? {
+			return Ok(differed);
+		}
+	}
+	let (bytes_a, mtime_a) = read_operand(op_a, name_a, host)?;
+	let (bytes_b, mtime_b) = read_operand(op_b, name_b, host)?;
+	diff_pair(name_a, &bytes_a, mtime_a, name_b, &bytes_b, mtime_b, opts, None, out)
+}
+
+/// A file to compare: `name` as shown, `path` as opened.
+struct NamedFile<'a> {
+	name: &'a Path,
+	path: &'a Path,
+	meta: &'a Metadata,
+}
+
+impl NamedFile<'_> {
+	fn failed(&self, err: &std::io::Error) -> String {
+		format!("{}: {}", self.name.display(), strip_errno(err))
+	}
+
+	/// Reads the file whole, wherever `file` stands.
+	fn read_again(&self, file: &mut File) -> Result<Vec<u8>, String> {
+		let mut bytes = Vec::new();
+		bytes
+			.try_reserve_exact(self.meta.len() as usize)
+			.map_err(std::io::Error::from)
+			.and_then(|()| file.rewind())
+			.and_then(|_| file.read_to_end(&mut bytes))
+			.map_err(|err| self.failed(&err))?;
+		Ok(bytes)
+	}
+}
+
+/// Diffs two files if one of them is large (else `None`), opening each once
+/// and reading them whole only when their lines have to be compared. `prefix`
+/// is that of [`diff_pair`].
+fn diff_large_files(
+	a: &NamedFile<'_>,
+	b: &NamedFile<'_>,
+	opts: Options<'_>,
+	prefix: Option<&str>,
+	host: &Host,
+	out: &mut impl Write,
+) -> Result<Option<bool>, String> {
+	let fs = host.fs();
+	// A provider's file or a descriptor may share its position, not seek, or
+	// misstate its length.
+	let plain = |file: &NamedFile<'_>| file.meta.is_file() && fs.is_native_local(file.path);
+	if a.meta.len().max(b.meta.len()) < LARGE_FILE_BYTES || !plain(a) || !plain(b) {
+		return Ok(None);
+	}
+	let mut file_a = fs.open(a.path).map_err(|err| a.failed(&err))?;
+	let mut file_b = fs.open(b.path).map_err(|err| b.failed(&err))?;
+	let (mut part_a, mut part_b) =
+		(Vec::with_capacity(BLOCK_BYTES), Vec::with_capacity(BLOCK_BYTES));
+	let mut binary = None;
+	loop {
+		if opts.cancelled() {
+			return Err("interrupted".to_string());
+		}
+		read_block(&mut file_a, &mut part_a).map_err(|err| a.failed(&err))?;
+		read_block(&mut file_b, &mut part_b).map_err(|err| b.failed(&err))?;
+		let binary = *binary.get_or_insert_with(|| is_binary(&part_a) || is_binary(&part_b));
+		if part_a != part_b {
+			if binary || opts.brief && opts.exact() {
+				report_differ(a.name, b.name, binary, opts, out)?;
+				return Ok(Some(true));
+			}
+			break;
+		}
+		if part_a.is_empty() {
+			report_identical(a.name, b.name, opts, out)?;
+			return Ok(Some(false));
+		}
+	}
+	drop((part_a, part_b));
+	let bytes_a = a.read_again(&mut file_a)?;
+	let mtime_a = fs.metadata(a.path).ok().and_then(|meta| meta.modified().ok());
+	let bytes_b = b.read_again(&mut file_b)?;
+	let mtime_b = fs.metadata(b.path).ok().and_then(|meta| meta.modified().ok());
+	diff_pair(a.name, &bytes_a, mtime_a, b.name, &bytes_b, mtime_b, opts, prefix, out).map(Some)
+}
+
+/// Replaces `block` by the next [`BLOCK_BYTES`], fewer only at the end.
+fn read_block(file: &mut impl Read, block: &mut Vec<u8>) -> std::io::Result<usize> {
+	block.clear();
+	file.take(BLOCK_BYTES as u64).read_to_end(block)
+}
+
+fn report_identical(
+	name_a: &Path,
+	name_b: &Path,
+	opts: Options<'_>,
+	out: &mut impl Write,
+) -> Result<(), String> {
+	if !opts.report_identical {
+		return Ok(());
+	}
+	let label_a = display_label(opts.labels.first(), name_a);
+	let label_b = display_label(opts.labels.get(1), name_b);
+	wline(out, format_args!("Files {label_a} and {label_b} are identical"))
+}
+
+/// The one line for a pair whose lines are not shown.
+fn report_differ(
+	name_a: &Path,
+	name_b: &Path,
+	binary: bool,
+	opts: Options<'_>,
+	out: &mut impl Write,
+) -> Result<(), String> {
+	let kind = if binary && !opts.brief { "Binary files" } else { "Files" };
+	let label_a = display_label(opts.labels.first(), name_a);
+	let label_b = display_label(opts.labels.get(1), name_b);
+	wline(out, format_args!("{kind} {label_a} and {label_b} differ"))
 }
 
 /// Replaces a directory operand with `<dir>/<basename of other>` for the GNU
@@ -307,7 +502,7 @@ fn classify(name: &Path, new_file: bool, host: &Host) -> Result<Operand, String>
 	let resolved = host.resolve(name);
 	match host.fs().metadata(&resolved) {
 		Ok(meta) if meta.is_dir() => Ok(Operand::Dir(resolved)),
-		Ok(_) => Ok(Operand::File(resolved)),
+		Ok(meta) => Ok(Operand::File(resolved, meta)),
 		Err(err) if err.kind() == std::io::ErrorKind::NotFound && new_file => Ok(Operand::Absent),
 		Err(err) => Err(format!("{}: {}", name.display(), strip_errno(&err))),
 	}
@@ -329,7 +524,7 @@ fn read_operand(
 				.map_err(|err| format!("-: {}", strip_errno(&err)))?;
 			Ok((buf, None))
 		},
-		Operand::File(resolved) => {
+		Operand::File(resolved, _) => {
 			let fs = host.fs();
 			let bytes = fs
 				.read(resolved)
@@ -342,75 +537,97 @@ fn read_operand(
 	}
 }
 
-/// One input split into lines without terminators, remembering whether the
-/// final line is missing its newline (for `\ No newline at end of file`).
+/// One input split into lines.
 struct FileLines<'a> {
-	lines:           Vec<&'a str>,
-	missing_newline: bool,
+	/// With their newline, which only the final line can lack.
+	lines: Vec<&'a [u8]>,
 }
 
 impl<'a> FileLines<'a> {
-	fn split(text: &'a str) -> Self {
-		let lines = text
-			.split_inclusive('\n')
-			.map(|line| line.strip_suffix('\n').unwrap_or(line))
-			.collect();
-		FileLines { lines, missing_newline: !text.is_empty() && !text.ends_with('\n') }
+	fn split(bytes: &'a [u8]) -> Self {
+		FileLines { lines: bytes.split_inclusive(|&byte| byte == b'\n').collect() }
 	}
 }
+
+/// A line without its newline, and whether it had one.
+fn strip_newline(line: &[u8]) -> (&[u8], bool) {
+	line
+		.strip_suffix(b"\n")
+		.map_or((line, false), |text| (text, true))
+}
+
+/// A line as the ignore flags compare it, and whether it ends in a newline
+/// (GNU diff tells the two apart, whatever the flags).
+type LineKey<'a> = (Cow<'a, [u8]>, bool);
 
 /// Normalizes one line for comparison per the ignore flags. Output always
-/// shows the original lines; only equality testing sees this form.
-fn normalize_line<'a>(line: &'a str, opts: Options<'_>) -> Cow<'a, str> {
-	let mut norm: Cow<'a, str> = Cow::Borrowed(line);
+/// shows the original lines; only equality testing sees this form. Bytes that
+/// are not UTF-8 stay as they are.
+fn normalize_line<'a>(line: &'a [u8], opts: Options<'_>) -> LineKey<'a> {
+	let (mut line, ended) = strip_newline(line);
 	if opts.strip_trailing_cr {
-		if let Some(stripped) = line.strip_suffix('\r') {
-			norm = Cow::Borrowed(stripped);
-		}
+		line = line.strip_suffix(b"\r").unwrap_or(line);
 	}
-	if opts.ignore_case {
-		norm = Cow::Owned(norm.to_lowercase());
+	let respaced = opts.ignore_all_space || opts.ignore_space_change;
+	if !opts.ignore_case
+		&& (!respaced
+			|| std::str::from_utf8(line).is_ok_and(|text| !text.contains(char::is_whitespace)))
+	{
+		return (Cow::Borrowed(line), ended);
 	}
-	if opts.ignore_all_space {
-		if norm.contains(char::is_whitespace) {
-			norm = Cow::Owned(norm.chars().filter(|ch| !ch.is_whitespace()).collect());
-		}
-	} else if opts.ignore_space_change && norm.contains(char::is_whitespace) {
-		norm = Cow::Owned(collapse_spaces(norm.trim_end()));
-	}
-	norm
-}
-
-/// Collapses each run of white space to a single space, GNU `-b` style.
-fn collapse_spaces(line: &str) -> String {
-	let mut out = String::with_capacity(line.len());
+	let mut key = Vec::with_capacity(line.len());
 	let mut in_space = false;
-	for ch in line.chars() {
-		if ch.is_whitespace() {
-			if !in_space {
-				out.push(' ');
-			}
-			in_space = true;
+	for chunk in line.utf8_chunks() {
+		let text = if opts.ignore_case {
+			Cow::Owned(chunk.valid().to_lowercase())
 		} else {
-			out.push(ch);
-			in_space = false;
+			Cow::Borrowed(chunk.valid())
+		};
+		if respaced {
+			for word in text.split_inclusive(char::is_whitespace) {
+				let kept = word.trim_end();
+				if !kept.is_empty() {
+					end_space(&mut key, &mut in_space, opts);
+					key.extend_from_slice(kept.as_bytes());
+				}
+				in_space |= kept.len() < word.len();
+			}
+		} else {
+			key.extend_from_slice(text.as_bytes());
+		}
+		if !chunk.invalid().is_empty() {
+			end_space(&mut key, &mut in_space, opts);
+			key.extend_from_slice(chunk.invalid());
 		}
 	}
-	out
+	(Cow::Owned(key), ended)
 }
 
-/// Comparison keys for a whole file. A final line missing its newline gets a
-/// NUL sentinel so `"a\n"` and `"a"` still compare unequal after
-/// normalization (real diff reports them with the no-newline marker).
-fn normalize_lines<'a>(file: &FileLines<'a>, opts: Options<'_>) -> Vec<Cow<'a, str>> {
-	let mut norm: Vec<Cow<'a, str>> =
-		file.lines.iter().map(|&line| normalize_line(line, opts)).collect();
-	if file.missing_newline {
-		if let Some(last) = norm.last_mut() {
-			last.to_mut().push('\0');
-		}
+/// Before more text: a run of white space counts as one space (`-b`) or as
+/// nothing (`-w`).
+fn end_space(key: &mut Vec<u8>, in_space: &mut bool, opts: Options<'_>) {
+	if std::mem::take(in_space) && !opts.ignore_all_space {
+		key.push(b' ');
 	}
-	norm
+}
+
+/// Comparison keys for a whole file; an error once cancelled.
+fn normalize_lines<'a>(file: &FileLines<'a>, opts: Options<'_>) -> Result<Vec<LineKey<'a>>, String> {
+	file
+		.lines
+		.iter()
+		.map(|line| {
+			if opts.cancelled() {
+				return Err("interrupted".to_string());
+			}
+			Ok(normalize_line(line, opts))
+		})
+		.collect()
+}
+
+/// A line `-B` ignores changes of.
+fn is_blank((line, ended): &LineKey<'_>) -> bool {
+	*ended && std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -466,15 +683,14 @@ fn line_edits(runs: &[Run]) -> Vec<LineEdit> {
 /// `-B`: a change is suppressed when every line it touches is blank.
 fn is_suppressed(
 	op: &LineEdit,
-	norm_a: &[Cow<'_, str>],
-	norm_b: &[Cow<'_, str>],
+	norm_a: &[LineKey<'_>],
+	norm_b: &[LineKey<'_>],
 	opts: Options<'_>,
 ) -> bool {
 	if !opts.ignore_blank_lines || op.kind == LineChange::Equal {
 		return false;
 	}
-	let blank = |line: &Cow<'_, str>| line.trim().is_empty();
-	norm_a[op.old.clone()].iter().all(blank) && norm_b[op.new.clone()].iter().all(blank)
+	norm_a[op.old.clone()].iter().all(is_blank) && norm_b[op.new.clone()].iter().all(is_blank)
 }
 
 /// Writes one line to the builtin's stdout writer, mapping I/O failures like
@@ -497,41 +713,37 @@ fn diff_pair(
 	prefix: Option<&str>,
 	out: &mut impl Write,
 ) -> Result<bool, String> {
-	let label_a = display_label(opts.labels.first(), name_a);
-	let label_b = display_label(opts.labels.get(1), name_b);
 	if bytes_a == bytes_b {
-		if opts.report_identical {
-			wline(out, format_args!("Files {label_a} and {label_b} are identical"))?;
-		}
+		report_identical(name_a, name_b, opts, out)?;
 		return Ok(false);
 	}
-	if is_binary(bytes_a) || is_binary(bytes_b) {
-		if opts.brief {
-			wline(out, format_args!("Files {label_a} and {label_b} differ"))?;
-		} else {
-			wline(out, format_args!("Binary files {label_a} and {label_b} differ"))?;
-		}
+	let binary = is_binary(bytes_a) || is_binary(bytes_b);
+	if binary || opts.brief && opts.exact() {
+		report_differ(name_a, name_b, binary, opts, out)?;
 		return Ok(true);
 	}
-	let text_a = String::from_utf8_lossy(bytes_a);
-	let text_b = String::from_utf8_lossy(bytes_b);
-	let old = FileLines::split(&text_a);
-	let new = FileLines::split(&text_b);
-	let norm_a = normalize_lines(&old, opts);
-	let norm_b = normalize_lines(&new, opts);
-	let ops = line_edits(&diff_line_tokens(&norm_a, &norm_b));
+	let (old, new) = (FileLines::split(bytes_a), FileLines::split(bytes_b));
+	let cancelled = || opts.cancelled();
+	let (runs, norm_a, norm_b);
+	if opts.exact() {
+		runs = linear::line_runs(&old.lines, &new.lines, |_| false, &cancelled);
+		(norm_a, norm_b) = (Vec::new(), Vec::new());
+	} else {
+		(norm_a, norm_b) = (normalize_lines(&old, opts)?, normalize_lines(&new, opts)?);
+		let ignored = |line: &LineKey<'_>| opts.ignore_blank_lines && is_blank(line);
+		runs = linear::line_runs(&norm_a, &norm_b, ignored, &cancelled);
+	}
+	let ops = line_edits(&runs.ok_or("interrupted")?);
 	let suppressed: Vec<bool> =
 		ops.iter().map(|op| is_suppressed(op, &norm_a, &norm_b, opts)).collect();
 	// Bytes differed, but every change is ignorable (-w/-b/-i/-B/CR): the
 	// files count as identical, exit 0.
 	if !ops.iter().zip(&suppressed).any(|(op, &sup)| op.kind != LineChange::Equal && !sup) {
-		if opts.report_identical {
-			wline(out, format_args!("Files {label_a} and {label_b} are identical"))?;
-		}
+		report_identical(name_a, name_b, opts, out)?;
 		return Ok(false);
 	}
 	if opts.brief {
-		wline(out, format_args!("Files {label_a} and {label_b} differ"))?;
+		report_differ(name_a, name_b, false, opts, out)?;
 		return Ok(true);
 	}
 	if let Some(line) = prefix {
@@ -588,8 +800,12 @@ fn write_marked(
 	file: &FileLines<'_>,
 ) -> Result<(), String> {
 	for idx in range {
-		wline(out, format_args!("{marker}{}", file.lines[idx]))?;
-		if idx + 1 == file.lines.len() && file.missing_newline {
+		let (text, ended) = strip_newline(file.lines[idx]);
+		[marker.as_bytes(), text, b"\n"]
+			.into_iter()
+			.try_for_each(|part| out.write_all(part))
+			.map_err(|err| strip_errno(&err))?;
+		if !ended {
 			wline(out, format_args!("\\ No newline at end of file"))?;
 		}
 	}
@@ -881,20 +1097,25 @@ fn diff_dirs(
 				differed = true;
 			},
 			(Some(ma), Some(mb)) => {
-				let bytes_a = host
-					.fs()
-					.read(&child_res_a)
-					.map_err(|err| format!("{}: {}", child_name_a.display(), strip_errno(&err)))?;
-				let bytes_b = host
-					.fs()
-					.read(&child_res_b)
-					.map_err(|err| format!("{}: {}", child_name_b.display(), strip_errno(&err)))?;
 				let prefix = pair_prefix(&child_name_a, &child_name_b, opts);
+				let a = NamedFile { name: &child_name_a, path: &child_res_a, meta: ma };
+				let b = NamedFile { name: &child_name_b, path: &child_res_b, meta: mb };
+				if let Some(pair_differed) = diff_large_files(&a, &b, opts, Some(&prefix), host, out)? {
+					differed |= pair_differed;
+					continue;
+				}
+				let read = |file: &NamedFile<'_>| {
+					host
+						.fs()
+						.read(file.path)
+						.map_err(|err| file.failed(&err))
+				};
+				let (bytes_a, bytes_b) = (read(&a)?, read(&b)?);
 				differed |= diff_pair(
-					&child_name_a,
+					a.name,
 					&bytes_a,
 					ma.modified().ok(),
-					&child_name_b,
+					b.name,
 					&bytes_b,
 					mb.modified().ok(),
 					opts,
@@ -955,7 +1176,7 @@ fn diff_dirs(
 /// NUL byte within the first 8 KiB marks the input as binary, matching GNU
 /// diff's heuristic for deciding between text and binary output.
 fn is_binary(bytes: &[u8]) -> bool {
-	bytes.iter().take(8192).any(|&byte| byte == 0)
+	bytes.iter().take(BINARY_SNIFF_BYTES).any(|&byte| byte == 0)
 }
 
 /// Display path of entry `name` inside the operand directory `dir`. GNU diff
@@ -972,7 +1193,9 @@ mod tests {
 	use chrono::TimeZone as _;
 	use clap::Parser as _;
 
-	use super::{Diff, Format, Options, diff_pair};
+	use super::{
+		AtomicBool, CancellableWriter, Diff, FileLines, Format, LARGE_FILE_BYTES, Options, Ordering, Write as _, diff_pair, wline, write_marked,
+	};
 	use crate::host::{Host, Utility, run_caught, run_util};
 
 	fn run_in(cwd: &Path, stdin: &str, args: &[&str]) -> (i32, String, String) {
@@ -1120,6 +1343,7 @@ mod tests {
 					ignore_case: false, ignore_all_space: false, ignore_space_change: false,
 					ignore_blank_lines: false, strip_trailing_cr: false, labels: &[], excludes: &[],
 					time_zone: &time_zone,
+					cancel: &std::sync::atomic::AtomicBool::new(false),
 				};
 				let mut output = Vec::new();
 				assert!(diff_pair(Path::new("a.txt"), b"old\n", Some(time), Path::new("b.txt"),
@@ -1525,5 +1749,185 @@ mod tests {
 		assert!(capture.out().contains("Usage:"));
 		assert!(capture.out().contains("Compare files line by line"));
 		assert_eq!(capture.err(), "");
+	}
+
+	/// A file of `lines` numbered lines, over [`LARGE_FILE_BYTES`] from 100k on.
+	fn numbered(lines: usize) -> String {
+		(0..lines).map(|n| format!("line number {n}\n")).collect()
+	}
+
+	#[test]
+	fn large_files_are_compared_like_small_ones() {
+		let dir = tempfile::tempdir().unwrap();
+		let base = numbered(100_000);
+		assert!(base.len() as u64 > LARGE_FILE_BYTES);
+		write_pair(dir.path(), &base, &base);
+		assert_eq!(
+			run_in(dir.path(), "", &["-s", "a.txt", "b.txt"]),
+			(0, "Files a.txt and b.txt are identical\n".to_string(), String::new())
+		);
+		write_pair(dir.path(), &base, &base.replace("line number 99998\n", "changed\n"));
+		assert_eq!(
+			run_in(dir.path(), "", &["a.txt", "b.txt"]),
+			(1, "99999c99999\n< line number 99998\n---\n> changed\n".to_string(), String::new())
+		);
+		assert_eq!(
+			run_in(dir.path(), "", &["-q", "a.txt", "b.txt"]),
+			(1, "Files a.txt and b.txt differ\n".to_string(), String::new())
+		);
+		write_pair(dir.path(), &base, &base.to_uppercase());
+		assert_eq!(run_in(dir.path(), "", &["-qi", "a.txt", "b.txt"]).0, 0);
+		// A NUL past the first block does not make a file binary.
+		write_pair(dir.path(), &format!("{base}\0x\n"), &format!("{base}\0y\n"));
+		assert_eq!(
+			run_in(dir.path(), "", &["a.txt", "b.txt"]),
+			(1, "100001c100001\n< \0x\n---\n> \0y\n".to_string(), String::new())
+		);
+		write_pair(dir.path(), &format!("\0{base}x"), &format!("\0{base}y"));
+		assert_eq!(
+			run_in(dir.path(), "", &["a.txt", "b.txt"]),
+			(1, "Binary files a.txt and b.txt differ\n".to_string(), String::new())
+		);
+	}
+
+	#[test]
+	fn a_rewritten_file_is_one_change() {
+		let dir = tempfile::tempdir().unwrap();
+		let (old, new) = (numbered(20_000), numbered(20_000).replace("line", "row"));
+		write_pair(dir.path(), &old, &new);
+		let (code, out, _) = run_in(dir.path(), "", &["a.txt", "b.txt"]);
+		assert_eq!(code, 1);
+		assert!(out.starts_with("1,20000c1,20000\n< line number 0\n"), "{}", &out[..80]);
+		assert_eq!(out.lines().count(), 40_002);
+	}
+
+	#[test]
+	fn large_files_in_directories_and_under_labels() {
+		let dir = tempfile::tempdir().unwrap();
+		let base = numbered(100_000);
+		for (name, text) in [("x", format!("{base}x\n")), ("y", format!("{base}y\n"))] {
+			fs::create_dir(dir.path().join(name)).unwrap();
+			fs::write(dir.path().join(name).join("f"), text).unwrap();
+			fs::write(dir.path().join(name).join("same"), &base).unwrap();
+		}
+		assert_eq!(
+			run_in(dir.path(), "", &["-rq", "x", "y"]),
+			(1, "Files x/f and y/f differ\n".to_string(), String::new())
+		);
+		let labels = ["--label", "one", "--label", "two"];
+		let labeled = |args: &[&str]| run_in(dir.path(), "", &[&labels, args].concat());
+		assert_eq!(labeled(&["-q", "x/f", "y/f"]).1, "Files one and two differ\n");
+		assert_eq!(labeled(&["-s", "x/same", "y/same"]).1, "Files one and two are identical\n");
+		fs::write(dir.path().join("bin"), format!("\0{base}")).unwrap();
+		assert_eq!(
+			run_in(dir.path(), "", &["-q", "bin", "x/f"]),
+			(1, "Files bin and x/f differ\n".to_string(), String::new())
+		);
+		assert_eq!(
+			run_in(dir.path(), "", &["bin", "x/f"]),
+			(1, "Binary files bin and x/f differ\n".to_string(), String::new())
+		);
+	}
+
+	// Blank lines are left out of the long search: equal ones must still pair up.
+	#[test]
+	fn ignored_blank_lines_stay_context_in_a_long_diff() {
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), "a\n\n\n", &format!("a\n\n\n{}", numbered(1025)));
+		assert!(run_in(dir.path(), "", &["-B", "a.txt", "b.txt"]).1.starts_with("3a4,1028\n"));
+		let (old, new) = ("x\n\n".repeat(600), "\nx\n".repeat(600));
+		write_pair(dir.path(), &old, &new);
+		assert_eq!(run_in(dir.path(), "", &["-B", "b.txt", "a.txt"]).1, "");
+		let text = |word: &str| (0..600).map(|n| format!("{word} {n}\n\n")).collect::<String>();
+		write_pair(dir.path(), &text("old"), &text("new"));
+		let out = run_in(dir.path(), "", &["-B", "a.txt", "b.txt"]).1;
+		assert!(out.starts_with("1c1\n< old 0\n---\n> new 0\n3c3\n"), "{}", &out[..60]);
+	}
+
+	#[test]
+	fn a_cancelled_comparison_of_large_files_stops() {
+		let dir = tempfile::tempdir().unwrap();
+		write_pair(dir.path(), &numbered(100_000), &numbered(100_000));
+		let (mut host, _capture) = Host::for_test("diff", "", dir.path());
+		host.cancel_flag().store(true, Ordering::Relaxed);
+		let parsed = Diff::try_parse_from(["diff", "a.txt", "b.txt"]).unwrap();
+		assert_eq!(run_caught::<Diff>(parsed, &mut host), 2);
+	}
+
+	// Defends: both read as U+FFFD, which made the files look identical.
+	#[test]
+	fn different_invalid_utf8_bytes_differ() {
+		let dir = tempfile::tempdir().unwrap();
+		fs::write(dir.path().join("a.txt"), b"x\n\xff\n").unwrap();
+		fs::write(dir.path().join("b.txt"), b"x\n\xfe\n").unwrap();
+		let (code, out, _) = run_in(dir.path(), "", &["a.txt", "b.txt"]);
+		assert_eq!((code, out.lines().next()), (1, Some("2c2")));
+		for flag in ["-q", "-i", "-w", "-b", "-B", "--strip-trailing-cr"] {
+			assert_eq!(run_in(dir.path(), "", &[flag, "a.txt", "b.txt"]).0, 1, "{flag}");
+		}
+		let (code, capture) = run_util::<Diff>(&["-w", "a.txt", "b.txt"], "", dir.path());
+		assert_eq!((code, capture.stdout()), (1, b"2c2\n< \xff\n---\n> \xfe\n".to_vec()));
+		// Ignored differences around such a byte are still ignored.
+		fs::write(dir.path().join("a.txt"), b"A \t\xff  B \r\n").unwrap();
+		fs::write(dir.path().join("b.txt"), b"a \xff b\n").unwrap();
+		assert_eq!(run_in(dir.path(), "", &["-bi", "a.txt", "b.txt"]).0, 0);
+		fs::write(dir.path().join("b.txt"), b"a\xffb\n").unwrap();
+		assert_eq!(run_in(dir.path(), "", &["-bi", "a.txt", "b.txt"]).0, 1);
+		assert_eq!(run_in(dir.path(), "", &["-wi", "a.txt", "b.txt"]).0, 0);
+	}
+
+	#[test]
+	fn a_line_is_one_write() {
+		struct Writes(Vec<Vec<u8>>);
+		impl std::io::Write for Writes {
+			fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+				self.0.push(bytes.to_vec());
+				Ok(bytes.len())
+			}
+
+			fn flush(&mut self) -> std::io::Result<()> {
+				Ok(())
+			}
+		}
+		let cancel = AtomicBool::new(false);
+		let lines = std::io::LineWriter::new(Writes(Vec::new()));
+		let mut out = CancellableWriter { out: lines, cancel: &cancel };
+		write_marked(&mut out, "< ", 0..2, &FileLines::split(b"one\ntwo\n")).unwrap();
+		wline(&mut out, format_args!("{}c{}", 1, 2)).unwrap();
+		let writes = &out.out.get_ref().0;
+		assert_eq!(writes, &[b"< one\n".to_vec(), b"< two\n".to_vec(), b"1c2\n".to_vec()]);
+	}
+
+	#[test]
+	fn cancelling_stops_the_output() {
+		let cancel = AtomicBool::new(false);
+		let mut out = CancellableWriter { out: Vec::new(), cancel: &cancel };
+		out.write_all(b"kept").unwrap();
+		cancel.store(true, Ordering::Relaxed);
+		assert!(out.write_all(b"dropped").is_err());
+		assert_eq!(out.out, b"kept");
+	}
+
+	#[test]
+	fn a_cancelled_diff_stops() {
+		let dir = tempfile::tempdir().unwrap();
+		// Few distinct lines in different orders: the slowest kind of input.
+		let shuffled = |step: usize| -> String {
+			(0..400_000usize)
+				.map(|n| if (n * n / step) % 3 == 0 { "a\n" } else { "b\n" })
+				.collect()
+		};
+		write_pair(dir.path(), &shuffled(7), &shuffled(11));
+		let (mut host, _capture) = Host::for_test("diff", "", dir.path());
+		let cancel = host.cancel_flag();
+		let stopper = std::thread::spawn(move || {
+			std::thread::sleep(std::time::Duration::from_millis(50));
+			cancel.store(true, Ordering::Relaxed);
+		});
+		let parsed = Diff::try_parse_from(["diff", "-w", "a.txt", "b.txt"]).unwrap();
+		let started = std::time::Instant::now();
+		assert_eq!(run_caught::<Diff>(parsed, &mut host), 2);
+		assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+		stopper.join().unwrap();
 	}
 }
