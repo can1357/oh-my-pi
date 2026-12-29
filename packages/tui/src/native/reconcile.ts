@@ -98,9 +98,17 @@ export function stringifyTspOp(op: TspOp): string {
 
 /** A described node has no prop to clear: `null` (the `set` spelling of "remove") is left out. */
 function describedProps(props: Props): Props | undefined {
-	let sent: Record<string, unknown> | undefined;
-	for (const name in props) if (props[name] !== null && props[name] !== undefined) (sent ??= {})[name] = props[name];
-	return sent;
+	let any = false;
+	for (const name in props) {
+		const value = props[name];
+		if (value === null || value === undefined) {
+			let sent: Record<string, unknown> | undefined;
+			for (const k in props) if (props[k] !== null && props[k] !== undefined) (sent ??= {})[k] = props[k];
+			return sent;
+		}
+		any = true;
+	}
+	return any ? props : undefined;
 }
 
 /** A record's wire node with `props` and `children`. */
@@ -1142,6 +1150,15 @@ export class Reconciler {
 
 	/** Rebuild one record whose old props were discarded, preserving its wire identity. */
 	#republish(rec: Rec, parent: Rec, before: string | null): void {
+		// A terminal-only change can wake the watcher without changing anything Tern holds.
+		// Replacements have no watcher and must install one over the new nodes.
+		if (rec.settled && rec.stop && rec.parent === parent && this.#sameSettled(rec)) {
+			rec.dirty = false;
+			rec.childDirty = false;
+			rec.marked = undefined;
+			this.#markPlaced(rec);
+			return;
+		}
 		for (const kid of rec.kids) {
 			if (kid.parent !== rec) continue;
 			this.#release(kid);
@@ -1168,6 +1185,35 @@ export class Reconciler {
 			return;
 		}
 		this.#ops.push(["del", rec.id], ["add", rec.id, parent.id, before, wire]);
+	}
+
+	/** Compare only stable placements. Leave rebinds, moves, hoists and effectful paint to the full pass. */
+	#sameSettled(rec: Rec): boolean {
+		const node = rec.node!;
+		if (rec.sent === undefined || node.kind === "canvas" || hoists(node) || rec.hoists.length) return false;
+		if (rec.revealN !== undefined || rec.scrollN || node.reveal() || node.scroll()) return false;
+		const children = node.children();
+		if (children !== rec.rawChildren || children.length !== rec.kids.length) return false;
+		// Only immutable scalar props are kept by identity; nested values must still match their wire hash.
+		if (!sameSentProps(rec.sent, this.#wireProps(rec, node))) return false;
+		for (let i = 0; i < children.length; i++) {
+			const child = children[i]!;
+			const kid = rec.kids[i]!;
+			if (kid.node !== child || kid.parent !== rec || kid.owner !== rec || kid.detached || kid.released)
+				return false;
+			if (kid.placed === this.#frame || this.#byNode.get(child) !== kid || this.#evicted?.has(child)) return false;
+			if (kid.id !== kid.slot || kid.slotSeg !== escapeSegment(child.key() ?? String(i))) return false;
+			if (!this.#sameSettled(kid)) return false;
+		}
+		return true;
+	}
+
+	/** As in `#describe`, later placements of a child in this frame are duplicates. */
+	#markPlaced(rec: Rec): void {
+		for (const kid of rec.kids) {
+			kid.placed = this.#frame;
+			this.#markPlaced(kid);
+		}
 	}
 
 	#kindOf(node: UiNode): TspKind {

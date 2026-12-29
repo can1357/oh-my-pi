@@ -2,15 +2,18 @@
 
 ## [Unreleased]
 
+## [19.8.16] - 2026-12-29
+
 ### Added
 
-- Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, plus the `step-5` and `deepseek-v4.1-flash` models on `stepfun`. Step 5 Preview reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
+- Added the `supportsArgumentGrammars` compatibility flag for Chat Completions hosts that enforce `x-grammar` constraints on string tool arguments.
+- Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, plus `step-5` and `deepseek-v4.1-flash` on `stepfun`. Step 5 Preview reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
 
 ### Fixed
 
-- Codex consumers can use `Usage.cacheReadMissing` to distinguish a missing cache-read count from a cache miss ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
-- Custom chat endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` now appear in chat model listings ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
-- Claude on Stencil no longer rejects and resends turns after changes to tools, the system prompt, or earlier messages. It preserves the prompt cache when you change the thinking level or toggle tools mid-conversation, and can display thinking titles or progress updates between tool calls.
+- Codex consumers can use `Usage.cacheReadMissing` to distinguish an unreported cache-read count from a cache miss ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
+- Chat model listings now include custom endpoints named `local`, `web`, `cloudflare-workers-ai`, `liquid`, `nace`, or `typesafe` in `models.yml` ([#23825](https://github.com/can1357/oh-my-pi/issues/23825), [#24484](https://github.com/can1357/oh-my-pi/pull/24484) by [@baisiqi6](https://github.com/baisiqi6)).
+- Claude on Stencil no longer rejects and resends turns when tools, the system prompt, or earlier messages change. It preserves the prompt cache when you change the thinking level or toggle tools mid-conversation, and can display thinking titles or progress updates between tool calls.
 
 ## [19.8.15] - 2026-12-27
 

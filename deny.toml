@@ -49,4 +49,4 @@ exceptions = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/stencil-hq/etude"]
+allow-git = ["https://github.com/stencil-hq/etude", "https://github.com/stencil-hq/tern"]
