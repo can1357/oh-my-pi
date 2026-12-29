@@ -510,8 +510,16 @@ export class Transcript {
 		const retired = this.retired(block);
 		// A shown block may go while a rebuild is staged (a notice, a displaced card).
 		this.#nativeRuns.checkOrder = true;
-		const removed = (this.staged && this.#parked.remove(block)) || this.#shown.remove(block);
-		if (removed && retired) this.#host?.replayHistory();
+		if (this.#shown.remove(block)) {
+			if (retired) this.#host?.replayHistory();
+			return;
+		}
+		// A parked block is off-screen (e.g. a main-session card dropped while viewing a subagent);
+		// removing it even after staging commits keeps `unpark()` from resurrecting an orphan.
+		if (this.#parked.remove(block)) {
+			this.#parkedWrappers.get(block.node)?.dispose();
+			this.#parkedWrappers.delete(block.node);
+		}
 	}
 
 	/**

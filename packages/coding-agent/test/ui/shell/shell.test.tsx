@@ -192,6 +192,42 @@ describe("Transcript", () => {
 		expect([0, 2, 3].map(i => blocks[i]!.node.disposed)).toEqual([true, true, true]);
 		expect(blocks[1]!.node.disposed).toBe(false);
 	});
+
+	it("removes a parked block even when no rebuild is staged, keeping unpark from resurrecting it", () => {
+		const { transcript, retired, replays } = attachedTranscript();
+		const a = transcript.append(() => <text text="a" />);
+		const c1 = transcript.append(() => <text text="c1" />, { compact: () => true });
+		const c2 = transcript.append(() => <text text="c2" />, { compact: () => true });
+		const note = transcript.append(() => <text text="btw" />);
+		retired.add(note.node);
+
+		let run: UiNode | undefined;
+		createRoot(dispose => {
+			run = transcript.nativeNodes()[1];
+			expect(run?.props()).toMatchObject({ role: "omp.compact" });
+			dispose();
+		});
+
+		transcript.stage();
+		const worker = transcript.append(() => <text text="worker" />);
+		transcript.commit({ parkExcept: new Set() });
+		expect(transcript.staged).toBe(false);
+		expect(transcript.shownBlocks()).toEqual([worker]);
+
+		const replaysBeforeRemove = replays();
+		transcript.remove(note);
+		transcript.remove(c1);
+		expect(note.node.disposed).toBe(true);
+		expect(c1.node.disposed).toBe(true);
+		expect(run!.disposed).toBe(true);
+		expect(replays()).toBe(replaysBeforeRemove);
+
+		transcript.unpark();
+		expect(transcript.shownBlocks()).toEqual([a, c2]);
+		expect(a.node.disposed).toBe(false);
+		expect(c2.node.disposed).toBe(false);
+		transcript.clear();
+	});
 });
 
 describe("Overlays", () => {

@@ -296,6 +296,49 @@ describe("BtwController under Tern", () => {
 		expect(ctx.shell.overlays.open()).toBe(false);
 		expect(ctx.shell.focused()).toBe(before);
 	});
+
+	it("does not duplicate persisted /btw cards across repeated subagent view switches", async () => {
+		await withManager(async manager => {
+			manager.appendMessage({ role: "user", content: "Main prompt", timestamp: 100 });
+			await manager.ensureOnDisk();
+
+			const mainSession = fakeSession(answering("Main answer"));
+			const ctx = makeCtx(mainSession);
+			Object.assign(ctx, { sessionManager: manager });
+			setNative(ctx.shell, true);
+
+			const controller = track(new BtwController(ctx));
+			await controller.start("Why so many changes?");
+			await drain();
+			await controller.flush();
+			expect(notesIn(ctx.shell)).toHaveLength(1);
+
+			const workerSession = fakeSession(answering(), {
+				sessionManager: {
+					getLeafId: () => "worker-leaf",
+					getBranch: () => [],
+					getSessionId: () => "worker-session",
+					getArtifactsDir: () => manager.getArtifactsDir(),
+					ensureOnDisk: async () => {},
+				},
+			});
+
+			for (let round = 0; round < 3; round++) {
+				// Entering a subagent parks main's blocks, commits the worker transcript, then runs placeNotes().
+				ctx.shell.transcript.stage();
+				ctx.shell.transcript.append(() => jsx("text", { text: `worker-${round}` }));
+				ctx.shell.transcript.commit({ parkExcept: new Set() });
+				focus(ctx, workerSession);
+				await controller.placeNotes();
+
+				// Returning to main unparks main's blocks, then runs placeNotes().
+				Object.assign(ctx, { focusedAgentId: undefined, viewSession: mainSession });
+				ctx.shell.transcript.unpark();
+				await controller.placeNotes();
+				expect(notesIn(ctx.shell)).toHaveLength(1);
+			}
+		});
+	});
 });
 
 describe("BtwController", () => {
