@@ -34,6 +34,8 @@ export interface EvalPreludeContext {
 	 * times out or loses its kernel keeps it. Absent when the call comes from no cell.
 	 */
 	print?: (text: string) => void;
+	/** Show a saved file on the cell's card without adding its bytes to the model's context. */
+	onMedia?: (path: string) => void;
 	/**
 	 * Journal what the calling cell changed so far but reports only when it ends (a Python cell's own file
 	 * I/O), so a call that reads the change journal sees it. Absent when the cell has nothing deferred.
