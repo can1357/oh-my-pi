@@ -10,7 +10,7 @@
 
 ### Fixed
 
-- Parked subagents of the main agent can still be resumed after a `/security` scan ends
+- Parked subagents of the main agent can still be resumed after a `/security` scan ends ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.16] - 2026-12-29
 
