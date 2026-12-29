@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `history://` and `session://` now accept `?turns=3-5` as well as `?turns=3,5` and explain how to read nonconsecutive turns when you pass a list ([#24187](https://github.com/can1357/oh-my-pi/pull/24187) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
