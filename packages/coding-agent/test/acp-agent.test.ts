@@ -52,7 +52,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
-import { getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
 	AgentSideConnection,
 	ClientCapabilities,
@@ -218,8 +218,8 @@ class FakeAgentSession {
 		return Settings.instance;
 	}
 
-	get sessionName(): string {
-		return this.sessionManager.getHeader()?.title ?? `Session ${this.sessionId}`;
+	get sessionName(): string | undefined {
+		return this.sessionManager.getSessionName();
 	}
 
 	get modelRegistry(): {
@@ -735,17 +735,298 @@ describe("ACP session titles", () => {
 		expect(await manager.setSessionName("New generated title", "auto")).toBe(false);
 	});
 
-	it("follows a live handle for rename when its original journal is absent", async () => {
-		const { harness, sessionId, session } = await openSession();
-		const original = session.sessionManager.getSessionFile()!;
-		await session.newSession();
-		await fs.promises.rm(original, { force: true });
-		expect(await harness.agent.setSessionTitle({ sessionId, title: "Continued journal" })).toEqual({
-			title: "Continued journal",
+	describe("threads", () => {
+		const say = (session: FakeAgentSession, text: string) => {
+			session.sessionManager.appendMessage(userMessage(text));
+			session.sessionManager.appendMessage(makeAssistantMessage("Done."));
+		};
+		const rows = async (harness: AgentHarness) =>
+			(await harness.agent.listSessions({ cwd: harness.cwdA })).sessions.map(row => [row.sessionId, row.title]);
+
+		it("lists, renames, forks and loads the conversation a thread went on in", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "Before.");
+			await session.sessionManager.setSessionName("Before the switch", "user");
+			const original = session.sessionManager.getSessionFile()!;
+			await session.newSession();
+			await session.sessionManager.ensureOnDisk();
+			// Nothing was said in the new session yet, so the thread keeps its row.
+			expect(await rows(harness)).toEqual([[sessionId, "Before the switch"]]);
+
+			await harness.agent.setSessionTitle({ sessionId, title: "Open rename" });
+			expect(await session.sessionManager.setSessionName("Generated", "auto")).toBe(false);
+			expect(await rows(harness)).toEqual([[sessionId, "Open rename"]]);
+			say(session, "After.");
+			const continued = session.sessionId;
+			await harness.agent.closeSession({ sessionId });
+			await harness.agent.setSessionTitle({ sessionId, title: "Closed rename" });
+			expect(await rows(harness)).toEqual([[sessionId, "Closed rename"]]);
+			expect(await Bun.file(original).text()).not.toContain("rename");
+
+			const fork = await harness.agent.unstable_forkSession({ sessionId, cwd: harness.cwdA, mcpServers: [] });
+			const forked = harness.sessions.at(-1)!;
+			expect(JSON.stringify(forked.sessionManager.getEntries())).toContain("After.");
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(continued);
+			// The fork is a thread of its own, not the newest session of this one.
+			expect((await rows(harness)).map(([id]) => id).sort()).toEqual([sessionId, fork.sessionId].sort());
 		});
-		const { sessions } = await harness.agent.listSessions({});
-		expect(sessions.map(({ sessionId, title }) => ({ sessionId, title }))).toEqual([
-			{ sessionId: session.sessionId, title: "Continued journal" },
+
+		it.each(["unsaved", "deleted"])("falls back to the previous conversation when the last one is %s", async last => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "First.");
+			await session.newSession();
+			say(session, "Second.");
+			await session.sessionManager.setSessionName("Second", "user");
+			const second = session.sessionId;
+			await session.newSession();
+			if (last === "deleted") say(session, "Third.");
+			await session.sessionManager.flush();
+			const third = session.sessionManager.getSessionFile()!;
+			await harness.agent.closeSession({ sessionId });
+			if (last === "deleted") await fs.promises.rm(third);
+			expect(await rows(harness)).toEqual([[sessionId, "Second"]]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(second);
+		});
+
+		it("lists a branched thread once", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "Before.");
+			await session.sessionManager.flush();
+			const leaf = session.sessionManager.getEntries().at(-1)!.id;
+			await session.switchSession(session.sessionManager.createBranchedSession(leaf)!);
+			say(session, "Branched.");
+			const branched = session.sessionId;
+			expect(branched).not.toBe(sessionId);
+			await harness.agent.closeSession({ sessionId });
+			expect((await rows(harness)).map(([id]) => id)).toEqual([sessionId]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(branched);
+		});
+
+		it("leaves both threads their own conversation when an extension switches one to the other", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "Thread A.");
+			await session.sessionManager.setSessionName("Thread A", "user");
+			const other = await storeSession(harness, [userMessage("Thread B."), makeAssistantMessage("Done.")]);
+			await other.sessionManager.setSessionName("Thread B", "user");
+			const file = other.sessionManager.getSessionFile()!;
+			await other.dispose();
+			await session.switchSession(file);
+			await harness.agent.closeSession({ sessionId });
+			expect(Object.fromEntries(await rows(harness))).toEqual({
+				[sessionId]: "Thread A",
+				[other.sessionId]: "Thread B",
+			});
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(sessionId);
+		});
+
+		it("stays on its latest conversation when an earlier one is renamed elsewhere", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "First.");
+			await session.sessionManager.flush();
+			const first = session.sessionManager.getSessionFile()!;
+			await session.newSession();
+			say(session, "Second.");
+			await session.sessionManager.setSessionName("Second", "user");
+			const second = session.sessionId;
+			await harness.agent.closeSession({ sessionId });
+			// As the terminal's resume picker does; this makes the first file the most recently modified.
+			await Bun.sleep(5);
+			await SessionManager.renameSessionTitle(first, "First renamed", { cwd: harness.cwdA });
+			expect(await rows(harness)).toEqual([[sessionId, "Second"]]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(second);
+		});
+
+		it("renames through the live writer when a load reached the same session by the thread's ID", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "First.");
+			await session.newSession();
+			say(session, "Second.");
+			const second = session.sessionId;
+			await harness.agent.closeSession({ sessionId });
+			const read = Promise.withResolvers<void>();
+			const register = Promise.withResolvers<void>();
+			const switchSession = FakeAgentSession.prototype.switchSession;
+			const spy = spyOn(FakeAgentSession.prototype, "switchSession").mockImplementation(async function (
+				this: FakeAgentSession,
+				sessionPath,
+			) {
+				const switched = await switchSession.call(this, sessionPath);
+				read.resolve();
+				await register.promise;
+				return switched;
+			});
+			const load = loadSession(harness, sessionId);
+			const tasks: Promise<unknown>[] = [load];
+			try {
+				await Promise.race([read.promise, load]);
+				const other = await storeSession(harness, [userMessage("Other."), makeAssistantMessage("Done.")]);
+				await other.dispose();
+				const rename = harness.agent.setSessionTitle({ sessionId: second, title: "By its own ID" });
+				tasks.push(rename);
+				// An unrelated rename started later finishes while this one waits for the load.
+				await harness.agent.setSessionTitle({ sessionId: other.sessionId, title: "Other" });
+				expect(await settlesThisTick(rename)).toBe(false);
+			} finally {
+				register.resolve();
+				await Promise.all(tasks);
+				spy.mockRestore();
+			}
+			const live = harness.sessions.at(-1)!;
+			const opened = harness.sessions.findLast(candidate => candidate.sessionId === second) ?? live;
+			expect(opened.sessionManager.getSessionName()).toBe("By its own ID");
+			expect(await opened.sessionManager.setSessionName("Generated", "auto")).toBe(false);
+		});
+
+		it("follows a thread whose first session has a caller-supplied ID that sorts last", async () => {
+			const harness = await createHarness();
+			const sessionId = "f47ac10b-58cc-4372-a567-0e02b2c3d479";
+			const first = SessionManager.create(harness.cwdA);
+			await first.newSession({ sessionId });
+			first.appendMessage(userMessage("First."));
+			first.appendMessage(makeAssistantMessage("Done."));
+			await first.close();
+			await Bun.sleep(5);
+			await loadSession(harness, sessionId);
+			const session = harness.sessions.at(-1)!;
+			await session.newSession();
+			say(session, "Second.");
+			const second = session.sessionId;
+			await harness.agent.closeSession({ sessionId });
+			expect((await rows(harness)).map(([id]) => id)).toEqual([sessionId]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(second);
+		});
+
+		it("keeps a session started while the thread is being opened in the thread", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "Before.");
+			await harness.agent.closeSession({ sessionId });
+			// As when another process writes the file: opening it moves the conversation to a new one.
+			const switchSession = FakeAgentSession.prototype.switchSession;
+			const spy = spyOn(FakeAgentSession.prototype, "switchSession").mockImplementation(async function (
+				this: FakeAgentSession,
+				sessionPath,
+			) {
+				await switchSession.call(this, sessionPath);
+				return await this.fork();
+			});
+			try {
+				await loadSession(harness, sessionId);
+			} finally {
+				spy.mockRestore();
+			}
+			const moved = harness.sessions.at(-1)!;
+			expect(moved.sessionId).not.toBe(sessionId);
+			say(moved, "After.");
+			await harness.agent.closeSession({ sessionId });
+			expect((await rows(harness)).map(([id]) => id)).toEqual([sessionId]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(moved.sessionId);
+		});
+
+		it("ignores a recorded move to a session older than the thread", async () => {
+			const harness = await createHarness();
+			const older = await storeSession(harness, [userMessage("Older."), makeAssistantMessage("Done.")]);
+			const thread = await storeSession(harness, [userMessage("Thread."), makeAssistantMessage("Done.")]);
+			await older.dispose();
+			await thread.dispose();
+			await Bun.write(
+				path.join(getAgentDir(), "acp-session-handles.json"),
+				JSON.stringify({ [thread.sessionId]: older.sessionId }),
+			);
+			expect((await rows(harness)).map(([id]) => id).sort()).toEqual([older.sessionId, thread.sessionId].sort());
+		});
+
+		it("still follows a thread recorded in acp-session-handles.json", async () => {
+			const harness = await createHarness();
+			const original = await storeSession(harness, [userMessage("Before."), makeAssistantMessage("Done.")]);
+			const continued = await storeSession(harness, [userMessage("After."), makeAssistantMessage("Done.")]);
+			await original.dispose();
+			await continued.dispose();
+			const { sessionId } = original;
+			await Bun.write(
+				path.join(getAgentDir(), "acp-session-handles.json"),
+				JSON.stringify({ [sessionId]: continued.sessionId }),
+			);
+			expect((await rows(harness)).map(([id]) => id)).toEqual([sessionId]);
+			await loadSession(harness, sessionId);
+			expect(harness.sessions.at(-1)!.sessionId).toBe(continued.sessionId);
+		});
+
+		it("opens the conversation being closed, not an older one, when a load overlaps the close", async () => {
+			const { harness, sessionId, session } = await openSession();
+			say(session, "First.");
+			await session.newSession();
+			say(session, "Second.");
+			const second = session.sessionId;
+			const closing = Promise.withResolvers<void>();
+			const dispose = session.dispose.bind(session);
+			const spy = spyOn(session, "dispose").mockImplementation(async () => {
+				await closing.promise;
+				await dispose();
+			});
+			const close = harness.agent.closeSession({ sessionId });
+			const load = loadSession(harness, sessionId);
+			try {
+				expect(await settlesThisTick(load)).toBe(false);
+			} finally {
+				closing.resolve();
+				await Promise.all([close, load]);
+				spy.mockRestore();
+			}
+			expect(harness.sessions.at(-1)!.sessionId).toBe(second);
+		});
+	});
+
+	it("names the unknown session in the error of every method that opens a stored one", async () => {
+		const harness = await createHarness();
+		const error = { code: -32002, data: { sessionId: "missing" } };
+		const target = { sessionId: "missing", cwd: harness.cwdA, mcpServers: [] };
+		await expect(harness.agent.setSessionTitle({ sessionId: "missing", title: "T" })).rejects.toMatchObject(error);
+		await expect(harness.agent.loadSession(target)).rejects.toMatchObject(error);
+		await expect(harness.agent.unstable_forkSession(target)).rejects.toMatchObject(error);
+	});
+
+	it("clears a sent title when the session turns unnamed right after a reload", async () => {
+		const { harness, sessionId, session } = await openSession();
+		await harness.agent.setSessionTitle({ sessionId, title: "Named" });
+		await loadSession(harness, sessionId);
+		// A switch before the bootstrap timer fires.
+		await session.newSession();
+		await Bun.sleep(ACP_BOOTSTRAP_RACE_GUARD_MS * 3);
+		expect(updatesOf(harness, "session_info_update", sessionId).at(-1)).toEqual({
+			sessionUpdate: "session_info_update",
+			title: null,
+		});
+	});
+
+	it("never clears the client's own title for an unnamed session, and resends a title on every load", async () => {
+		const harness = await createHarness();
+		const stored = await storeSession(harness, [userMessage("Check the parser."), makeAssistantMessage("Done.")]);
+		await stored.dispose();
+		const { sessionId } = stored;
+		const titlesAfterLoad = async () => {
+			const before = harness.updates.length;
+			await loadSession(harness, sessionId);
+			await Bun.sleep(ACP_BOOTSTRAP_RACE_GUARD_MS * 3);
+			return updatesOf(harness, "session_info_update", sessionId, before);
+		};
+		expect(await titlesAfterLoad()).toEqual([]);
+		await harness.agent.setSessionTitle({ sessionId, title: "Named" });
+		const named = { sessionUpdate: "session_info_update" as const, title: "Named" };
+		expect(await titlesAfterLoad()).toEqual([named]);
+		expect(await titlesAfterLoad()).toEqual([named]);
+
+		// A switch to an unnamed session does clear the title this client was sent.
+		const before = harness.updates.length;
+		await harness.sessions.at(-1)!.newSession();
+		expect(updatesOf(harness, "session_info_update", sessionId, before)).toEqual([
+			{ sessionUpdate: "session_info_update", title: null },
 		]);
 	});
 
@@ -1092,7 +1373,6 @@ describe("ACP agent", () => {
 			},
 			permissionHandler: request => permissions.push(request),
 		});
-		await session.sessionManager.setSessionName("Original journal", "user");
 		// Delegates to the real SessionManager, as extension ctx.newSession does, rolling the durable id in place.
 		await session.newSession();
 		expect(session.sessionId).not.toBe(sessionId);
@@ -1107,24 +1387,9 @@ describe("ACP agent", () => {
 		await session.clientBridge?.requestPermission?.({ toolCallId: "call", toolName: "test", title: "Run tool" }, []);
 		expect(permissions.map(request => request.sessionId)).toEqual([sessionId]);
 		const continued = session.sessionId;
-		await harness.agent.setSessionTitle({ sessionId: continued, title: "Continued journal" });
-		await harness.agent.setSessionTitle({ sessionId, title: "Rename original while handle is live" });
-		expect((await harness.agent.listSessions({})).sessions).toEqual(
-			expect.arrayContaining([
-				expect.objectContaining({ sessionId, title: "Rename original while handle is live" }),
-				expect.objectContaining({ sessionId: continued, title: "Continued journal" }),
-			]),
-		);
 
 		// After the handle closes (as across an agent restart), loading it reopens the conversation that continued under it.
 		await harness.agent.closeSession({ sessionId });
-		await harness.agent.setSessionTitle({ sessionId, title: "Rename original after handle closes" });
-		expect((await harness.agent.listSessions({})).sessions).toEqual(
-			expect.arrayContaining([
-				expect.objectContaining({ sessionId, title: "Rename original after handle closes" }),
-				expect.objectContaining({ sessionId: continued, title: "Continued journal" }),
-			]),
-		);
 		await loadSession(harness, sessionId);
 		expect(harness.sessions.at(-1)?.sessionId).toBe(continued);
 	});

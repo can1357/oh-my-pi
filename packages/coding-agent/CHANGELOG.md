@@ -38,6 +38,7 @@
 
 ### Fixed
 
+- An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
 - A credential setting with a value of the wrong type (such as an unquoted number) no longer has that value written to the log.
 - An omp command run from a `bash` call no longer makes the shared daemon's speech, LSP and MCP servers look like background processes that session left running. The agent was told to clean them up, and they were killed when the session ended, even while other sessions used them
 - Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
