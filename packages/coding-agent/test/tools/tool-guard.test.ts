@@ -2414,7 +2414,11 @@ describe("tool guard", () => {
 						runner.setToolGuard(guard);
 						const wrap = (inner: AgentTool<any>) => new ExtensionToolWrapper<any>(inner, runner);
 						const flagged = wrap({ ...tool("flagged", "exec"), parameters: type({}) });
-						const context = { settings, hasQueuedMessages: () => false } as unknown as AgentToolContext;
+						const context = {
+							settings,
+							toolGuard: guard,
+							hasQueuedMessages: () => false,
+						} as unknown as AgentToolContext;
 						const session: ToolSession = {
 							cwd,
 							hasUI: false,
