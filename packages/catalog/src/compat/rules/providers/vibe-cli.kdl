@@ -5,7 +5,8 @@ provider "vibe-cli" {
 	default-model "mistral-5-0-flash"
 	// ACP exposes model/thinking selection, but no per-request output-token cap.
 	preserves-max-output-tokens #false
-	// The Vibe harness executes its own native tools alongside the host's MCP tools.
+	// The Vibe harness owns built-in tools; the provider disables the action ones
+	// through VIBE_DISABLED_TOOLS so omp's MCP bridge stays the only action path.
 	requires-native-tools #true
 
 	// The roster `vibe-acp` 3.2.9 advertises in `session/new` config options.

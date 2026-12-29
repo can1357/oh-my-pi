@@ -9,6 +9,9 @@ import type { Api, AssistantMessage, Model, ToolCall, VibeCliPayload } from "../
 import type { AssistantMessageEventStream } from "../../utils/event-stream";
 import { applyFinalizeResult } from "../assistant-stream";
 
+/** Vibe prompt usage plus the host's missing-counter flag carried across merged prompts. */
+export type ReportedVibeUsage = NonNullable<PromptResponse["usage"]> & { cacheReadMissing?: boolean };
+
 export class StepWriter {
 	readonly output: AssistantMessage;
 	#model: Model<Api>;
@@ -102,12 +105,14 @@ export class StepWriter {
 	 * reports prompt tokens with cached reads included, while omp's `input` counts
 	 * uncached input separately from `cacheRead`.
 	 */
-	usage(contextTokens: number, turn?: PromptResponse["usage"]): void {
+	usage(contextTokens: number, turn?: ReportedVibeUsage): void {
 		if (this.done) return;
 		const usage = this.output.usage;
 		usage.contextTokens = contextTokens;
 		if (turn) {
+			const cacheReadMissing = turn.cacheReadMissing === true || turn.cachedReadTokens == null;
 			usage.cacheRead = turn.cachedReadTokens ?? 0;
+			if (cacheReadMissing) usage.cacheReadMissing = true;
 			usage.cacheWrite = turn.cachedWriteTokens ?? 0;
 			usage.input = Math.max(0, turn.inputTokens - usage.cacheRead);
 			usage.output = turn.outputTokens;

@@ -29,6 +29,12 @@ export type McpCallHandler = (name: string, args: unknown) => Promise<McpToolOut
 const PROTOCOL_VERSION = "2025-11-25";
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]);
 const SERVER_INFO = { name: "omp", version: "1.0.0" };
+/**
+ * Bun.serve closes idle HTTP requests after 10 seconds by default. A parked tool call waits up
+ * to the host's 165-second hold limit plus cancellation drain, so keep the connection alive for
+ * the maximum Bun allows.
+ */
+const MCP_IDLE_TIMEOUT_SECONDS = 255;
 
 type JsonRpcId = string | number;
 
@@ -60,15 +66,21 @@ function resultResponse(id: JsonRpcId, result: unknown): Response {
 export class McpHttpBridge {
 	/** Streamable HTTP endpoint passed to `session/new` and `session/load`. */
 	readonly url: string;
+	/** Per-process bearer header Vibe must send with every MCP request. */
+	readonly headers: Array<{ name: string; value: string }>;
 	readonly #server: Server<undefined>;
+	readonly #authorization: string;
 	#closed = false;
 
 	constructor(tools: readonly McpToolDefinition[], onCall: McpCallHandler) {
 		const byName = new Map(tools.map(tool => [tool.name, tool]));
 		if (byName.size !== tools.length) throw new Error("Duplicate Vibe CLI tool name");
+		this.#authorization = `Bearer ${Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64url")}`;
+		this.headers = [{ name: "Authorization", value: this.#authorization }];
 		this.#server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
+			idleTimeout: MCP_IDLE_TIMEOUT_SECONDS,
 			fetch: request => this.#handle(request, tools, byName, onCall),
 		});
 		this.url = `http://127.0.0.1:${this.#server.port}/mcp`;
@@ -89,6 +101,9 @@ export class McpHttpBridge {
 	): Promise<Response> {
 		const pathname = new URL(request.url).pathname;
 		if (pathname !== "/mcp") return new Response("Not found", { status: 404 });
+		if (!this.#isAuthorized(request)) {
+			return new Response("Unauthorized", { status: 401, headers: { "www-authenticate": "Bearer" } });
+		}
 		switch (request.method) {
 			case "GET":
 				// No server-initiated stream: omitting Mcp-Session-Id keeps the client from polling one.
@@ -115,6 +130,14 @@ export class McpHttpBridge {
 			return responses.length === 0 ? new Response(null, { status: 202 }) : jsonResponse(responses);
 		}
 		return this.#dispatch(message, tools, byName, onCall);
+	}
+
+	#isAuthorized(request: Request): boolean {
+		const actual = request.headers.get("authorization");
+		if (!actual) return false;
+		const a = new TextEncoder().encode(actual);
+		const b = new TextEncoder().encode(this.#authorization);
+		return a.length === b.length && crypto.timingSafeEqual(a, b);
 	}
 
 	async #dispatch(

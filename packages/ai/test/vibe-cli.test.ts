@@ -1,4 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { AssistantMessage, Context, Message, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
@@ -21,7 +24,7 @@ import {
 	type VibeTransport,
 	type VibeTransportOptions,
 } from "../src/providers/vibe-cli/host";
-import type { McpToolOutput } from "../src/providers/vibe-cli/mcp-http";
+import { McpHttpBridge, type McpToolOutput } from "../src/providers/vibe-cli/mcp-http";
 import { StepWriter } from "../src/providers/vibe-cli/step-writer";
 import { testModel, toolResultMessage } from "./helpers/uai2";
 
@@ -46,6 +49,9 @@ class FakeVibe implements VibeTransport {
 	readonly newSessionRequests: NewSessionRequest[] = [];
 	readonly configCalls: { configId: string; value: string | boolean }[] = [];
 	readonly sessions: string[] = [];
+	readonly loadSessionCalls: string[] = [];
+	hangCleanup = false;
+	cancelUsage: PromptResponse["usage"];
 	readonly #pending = new Set<FakePrompt>();
 	readonly #abort = new AbortController();
 	readonly #promptWaiters: { count: number; resolve(): void }[] = [];
@@ -70,10 +76,11 @@ class FakeVibe implements VibeTransport {
 			},
 			loadSession: async request => {
 				this.currentId = request.sessionId;
+				this.loadSessionCalls.push(request.sessionId);
 				return { configOptions: this.configOptions(), modes: this.modes() };
 			},
-			closeSession: async () => ({}),
-			deleteSession: async () => {},
+			closeSession: async () => (this.hangCleanup ? new Promise<never>(() => {}) : {}),
+			deleteSession: async () => (this.hangCleanup ? new Promise<never>(() => {}) : undefined),
 			setSessionConfigOption: async request => {
 				this.configCalls.push({ configId: request.configId, value: request.value });
 				if (request.configId === "model" && typeof request.value === "string") this.#config.model = request.value;
@@ -97,7 +104,8 @@ class FakeVibe implements VibeTransport {
 				return prompt.response.promise;
 			},
 			cancel: async () => {
-				for (const prompt of this.#pending) prompt.response.resolve({ stopReason: "cancelled" });
+				for (const prompt of this.#pending)
+					prompt.response.resolve({ stopReason: "cancelled", usage: this.cancelUsage });
 			},
 		};
 	}
@@ -181,8 +189,11 @@ class FakeVibe implements VibeTransport {
 	}
 }
 
+const tempDirs: string[] = [];
+
 class Harness {
 	readonly transports: FakeVibe[] = [];
+	readonly ledgerDir: string;
 	readonly #transportWaiters: { count: number; resolve(fake: FakeVibe): void }[] = [];
 	readonly timers: (VibeTimer & { delayMs: number; callback(): void; cancelled: boolean })[] = [];
 	readonly schedule: VibeScheduler = (delayMs, callback) => {
@@ -198,7 +209,10 @@ class Harness {
 		return timer;
 	};
 
-	constructor() {}
+	constructor() {
+		this.ledgerDir = mkdtempSync(path.join(tmpdir(), "vibe-host-test-"));
+		tempDirs.push(this.ledgerDir);
+	}
 
 	startTransport = async (options: VibeTransportOptions): Promise<VibeTransport> => {
 		const fake = new FakeVibe(options);
@@ -226,6 +240,7 @@ class Harness {
 			announcementTimeoutMs: 30,
 			schedule: this.schedule,
 			startTransport: this.startTransport,
+			ledgerDir: this.ledgerDir,
 			...options,
 		});
 	}
@@ -253,6 +268,7 @@ class Harness {
 const cleanup: VibeHost[] = [];
 afterEach(async () => {
 	for (const host of cleanup.splice(0)) host.close();
+	for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 
 function promptText(prompt: FakePrompt): string {
@@ -268,7 +284,7 @@ function readResult(message: AssistantMessage, text: string): ToolResultMessage 
 }
 
 describe("VibeHost", () => {
-	it("streams text, configures model/thinking/auto-approve, and sends the host system prompt", async () => {
+	it("streams text, configures model/thinking, and sends the host system prompt", async () => {
 		const harness = new Harness();
 		const host = harness.host();
 		cleanup.push(host);
@@ -282,7 +298,6 @@ describe("VibeHost", () => {
 		expect(fake.configCalls).toEqual([
 			{ configId: "model", value: "mistral-5-0-flash" },
 			{ configId: "thinking", value: "low" },
-			{ configId: "mode", value: "auto-approve" },
 		]);
 		const blocks = fake.prompts[0]!.request.prompt;
 		expect(blocks[0]).toMatchObject({ type: "text" });
@@ -376,6 +391,7 @@ describe("VibeHost", () => {
 		const assistant = await first;
 		expect(assistant.stopReason).toBe("toolUse");
 
+		fake.cancelUsage = { inputTokens: 100, outputTokens: 5, totalTokens: 105 };
 		const second = harness.step(
 			[user("read a.txt"), assistant, readResult(assistant, "file body"), user("also explain")],
 			host,
@@ -388,8 +404,117 @@ describe("VibeHost", () => {
 		expect(steering).toContain("file body");
 		expect(steering).toContain("also explain");
 		fake.text("Explained.");
+		fake.resolvePrompt(1, {
+			stopReason: "end_turn",
+			usage: { inputTokens: 200, outputTokens: 10, cachedReadTokens: 50, totalTokens: 210 },
+		});
+		const explained = await second;
+		expect(explained.content).toEqual([{ type: "text", text: "Explained." }]);
+		expect(explained.usage.cacheRead).toBe(50);
+		expect(explained.usage.cacheReadMissing).toBe(true);
+		expect(explained.usage.input).toBe(250);
+	});
+
+	it("keeps the model's default effort when a later request omits thinking", async () => {
+		const harness = new Harness();
+		const host = harness.host();
+		cleanup.push(host);
+		const firstStep = harness.step([user("first")], host, { reasoning: "low" });
+		const fake = await harness.waitForTransport();
+		await fake.waitForPrompts();
+		fake.text("one");
+		fake.resolvePrompt(0, { stopReason: "end_turn" });
+		const first = await firstStep;
+		const secondStep = harness.step([user("first"), first, user("second")], host);
+		await fake.waitForPrompts(2);
+		fake.text("two");
 		fake.resolvePrompt(1, { stopReason: "end_turn" });
-		expect((await second).content).toEqual([{ type: "text", text: "Explained." }]);
+		await secondStep;
+		expect(fake.configCalls).toEqual([
+			{ configId: "model", value: "mistral-5-0-flash" },
+			{ configId: "thinking", value: "low" },
+			{ configId: "thinking", value: "high" },
+		]);
+	});
+
+	it("reloads a saved native conversation on reopen from the validated ledger", async () => {
+		const harness = new Harness();
+		const session = () => ({
+			id: "session-1",
+			key: "vibe-acp:session-1",
+			states: new Map(),
+			ownerId: "session-1",
+		});
+		const firstHost = new VibeHost(
+			{
+				startupTimeoutMs: 500,
+				cancelTimeoutMs: 60,
+				announcementTimeoutMs: 30,
+				schedule: harness.schedule,
+				startTransport: harness.startTransport,
+				ledgerDir: harness.ledgerDir,
+			},
+			session(),
+		);
+		cleanup.push(firstHost);
+		const firstStep = harness.step([user("hello")], firstHost);
+		const firstFake = await harness.waitForTransport();
+		await firstFake.waitForPrompts();
+		firstFake.text("first answer");
+		firstFake.resolvePrompt(0, { stopReason: "end_turn" });
+		const first = await firstStep;
+		const conversationId = first.providerPayload?.type === "vibeCli" ? first.providerPayload.conversationId : "";
+		expect(conversationId).not.toBe("");
+		firstHost.close();
+
+		const secondHost = new VibeHost(
+			{
+				startupTimeoutMs: 500,
+				cancelTimeoutMs: 60,
+				announcementTimeoutMs: 30,
+				schedule: harness.schedule,
+				startTransport: harness.startTransport,
+				ledgerDir: harness.ledgerDir,
+			},
+			session(),
+		);
+		cleanup.push(secondHost);
+		const secondStep = harness.step([user("hello"), first, user("follow up")], secondHost);
+		const secondFake = await harness.waitForTransport(1);
+		await secondFake.waitForPrompts();
+		expect(secondFake.loadSessionCalls).toEqual([conversationId]);
+		expect(secondFake.newSessionRequests).toHaveLength(0);
+		expect(promptText(secondFake.prompts[0]!)).toBe("follow up");
+		secondFake.text("second answer");
+		secondFake.resolvePrompt(0, { stopReason: "end_turn" });
+		expect((await secondStep).content).toEqual([{ type: "text", text: "second answer" }]);
+	});
+
+	it("bounds cleanup RPCs and closes the transport when Vibe stops answering", async () => {
+		const harness = new Harness();
+		const host = harness.host();
+		cleanup.push(host);
+		const step = harness.step([user("hi")], host);
+		const fake = await harness.waitForTransport();
+		await fake.waitForPrompts();
+		fake.text("done");
+		fake.resolvePrompt(0, { stopReason: "end_turn" });
+		await step;
+		fake.hangCleanup = true;
+		let settled = false;
+		const disposing = host.dispose().then(() => {
+			settled = true;
+		});
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		for (const timer of harness.timers) {
+			if (timer.cancelled) continue;
+			timer.cancelled = true;
+			timer.callback();
+			await Promise.resolve();
+		}
+		await disposing;
+		expect(fake.closed).toBe(true);
 	});
 
 	it("rejects an overlapping step without disturbing the active request", async () => {
@@ -423,5 +548,83 @@ describe("Vibe StepWriter", () => {
 		writer.usage(10, { inputTokens: 100, outputTokens: 5, cachedReadTokens: 150, totalTokens: 105 });
 		expect(writer.output.usage.input).toBe(0);
 		expect(writer.output.usage.cacheRead).toBe(150);
+	});
+
+	it("keeps omitted cache reads distinct from an observed zero", () => {
+		const omitted = new StepWriter(model, new AssistantMessageEventStream());
+		omitted.usage(10, { inputTokens: 100, outputTokens: 5, totalTokens: 105 });
+		expect(omitted.output.usage.cacheRead).toBe(0);
+		expect(omitted.output.usage.cacheReadMissing).toBe(true);
+
+		const zero = new StepWriter(model, new AssistantMessageEventStream());
+		zero.usage(10, { inputTokens: 100, outputTokens: 5, cachedReadTokens: 0, totalTokens: 105 });
+		expect(zero.output.usage.cacheRead).toBe(0);
+		expect(zero.output.usage.cacheReadMissing).toBeUndefined();
+
+		const positive = new StepWriter(model, new AssistantMessageEventStream());
+		positive.usage(10, { inputTokens: 100, outputTokens: 5, cachedReadTokens: 25, totalTokens: 105 });
+		expect(positive.output.usage.cacheRead).toBe(25);
+		expect(positive.output.usage.cacheReadMissing).toBeUndefined();
+	});
+});
+
+describe("Vibe McpHttpBridge", () => {
+	it("requires its bearer header before dispatch and serves tools/call over HTTP", async () => {
+		const called = Promise.withResolvers<{ name: string; args: unknown }>();
+		const held = Promise.withResolvers<McpToolOutput>();
+		const bridge = new McpHttpBridge(
+			[{ name: "read", description: "Read a file", inputSchema: { type: "object" } }],
+			(name, args) => {
+				called.resolve({ name, args });
+				return held.promise;
+			},
+		);
+		try {
+			const unauthorized = await fetch(bridge.url, {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+			});
+			expect(unauthorized.status).toBe(401);
+			expect((await fetch(bridge.url)).status).toBe(401);
+
+			const authHeaders = Object.fromEntries(bridge.headers.map(header => [header.name, header.value]));
+			expect(authHeaders.Authorization).toMatch(/^Bearer /);
+			expect((await fetch(bridge.url, { headers: authHeaders })).status).toBe(405);
+
+			const headers = { ...authHeaders, "content-type": "application/json" };
+			const init = await fetch(bridge.url, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "initialize",
+					params: { protocolVersion: "2025-11-25" },
+				}),
+			});
+			expect(init.status).toBe(200);
+			expect(await init.json()).toMatchObject({ jsonrpc: "2.0", id: 1, result: { serverInfo: { name: "omp" } } });
+
+			const call = fetch(bridge.url, {
+				method: "POST",
+				headers,
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 2,
+					method: "tools/call",
+					params: { name: "read", arguments: { path: "a.txt" } },
+				}),
+			});
+			expect(await called.promise).toEqual({ name: "read", args: { path: "a.txt" } });
+			held.resolve({ content: [{ type: "text", text: "file body" }] });
+			expect(await (await call).json()).toEqual({
+				jsonrpc: "2.0",
+				id: 2,
+				result: { content: [{ type: "text", text: "file body" }] },
+			});
+		} finally {
+			bridge.close();
+		}
 	});
 });

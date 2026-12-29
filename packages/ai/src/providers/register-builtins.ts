@@ -16,6 +16,7 @@ import {
 } from "../utils/idle-iterator";
 import type * as BedrockProvider from "./amazon-bedrock";
 import type * as CursorProvider from "./cursor";
+import { streamVibeCli as streamVibeCliProvider } from "./vibe-cli";
 
 type ProviderStream<TApi extends Api> = (
 	model: Model<TApi>,
@@ -214,6 +215,38 @@ function createProviderStreamError<TApi extends Api>(
 // Provider stream wrapper
 // ---------------------------------------------------------------------------
 
+function forwardProviderStream<TApi extends Api>(
+	outer: EventStreamImpl,
+	provider: ProviderStream<TApi>,
+	model: Model<TApi>,
+	context: Context,
+	streamOptions: OptionsForApi<TApi>,
+	limits?: StreamLimits,
+): void {
+	const abortTracker = createAbortSourceTracker(streamOptions.signal);
+	const providerOptions: OptionsForApi<TApi> = { ...streamOptions, signal: abortTracker.requestSignal };
+	const inner = provider(model, context, providerOptions);
+	forwardStream(outer, inner, model, streamOptions, abortTracker, limits);
+}
+
+function createProviderStream<TApi extends Api>(
+	provider: ProviderStream<TApi>,
+	limits?: StreamLimits,
+): (model: Model<TApi>, context: Context, options: OptionsForApi<TApi>) => EventStreamImpl {
+	return (model, context, options) => {
+		const outer = new EventStreamImpl();
+		const streamOptions: OptionsForApi<TApi> = options ?? {};
+		try {
+			forwardProviderStream(outer, provider, model, context, streamOptions, limits);
+		} catch (error) {
+			const message = createProviderStreamError(model, error);
+			outer.push({ type: "error", reason: "error", error: message });
+			outer.end(message);
+		}
+		return outer;
+	};
+}
+
 /**
  * Wraps a provider stream whose module loads on first call.
  *
@@ -232,10 +265,7 @@ function createLazyProviderStream<TModule, TApi extends Api>(
 
 		load()
 			.then(mod => {
-				const abortTracker = createAbortSourceTracker(streamOptions.signal);
-				const providerOptions: OptionsForApi<TApi> = { ...streamOptions, signal: abortTracker.requestSignal };
-				const inner = pick(mod)(model, context, providerOptions);
-				forwardStream(outer, inner, model, streamOptions, abortTracker, limits);
+				forwardProviderStream(outer, pick(mod), model, context, streamOptions, limits);
 			})
 			.catch(error => {
 				const message = createProviderStreamError(model, error);
@@ -333,10 +363,7 @@ export const streamAntigravityCli = createLazyProviderStream(
 );
 
 /** Stream the Mistral Vibe CLI (`vibe-acp`) through the shared watchdog. */
-export const streamVibeCli = createLazyProviderStream(
-	() => import("./vibe-cli"),
-	mod => mod.streamVibeCli,
-);
+export const streamVibeCli = createProviderStream(streamVibeCliProvider);
 
 /** Stream Apple's on-device Foundation Model through the shared watchdog. */
 export const streamAppleFoundationModels = createLazyProviderStream(

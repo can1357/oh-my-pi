@@ -12,6 +12,33 @@ export const VIBE_MCP_SERVER_NAME = "omp";
 /** Vibe `tool_call` names belonging to the host bridge. */
 export const VIBE_MCP_TOOL_NAME = /^mcp_omp\.(.+)$/;
 
+/**
+ * Vibe-native tools act inside the Vibe subprocess, outside omp's approval gate and transcript.
+ * Vibe 3.2.9 exposes no ACP switch for them, but its config environment disables them here so the
+ * loopback MCP bridge is the only way Vibe can read, edit, run commands, or call web/connectors.
+ */
+const VIBE_DISABLED_NATIVE_TOOLS = [
+	"bash",
+	"read_file",
+	"write_file",
+	"edit",
+	"skill",
+	"todo",
+	"cron",
+	"web_search",
+	"web_fetch",
+	"unified_harness_scratchpad",
+	"search_tool_functions",
+	"run_typescript",
+	"wait",
+	"multi_tool_use.parallel",
+	"file_system.*",
+	"process.*",
+	"self.*",
+	"vibe.*",
+	"connector_*",
+] as const;
+
 /** Vibe ACP server error codes (see `vibe/acp/exceptions.py`). */
 const UNAUTHENTICATED = -32000;
 const RATE_LIMITED = -31001;
@@ -32,9 +59,9 @@ export interface VibeAcpProcess {
 }
 
 /**
- * Spawn `vibe-acp` on the user's `~/.vibe` login. Tool approval runs in
- * `auto-approve` mode; any permission prompt that still arrives grants its
- * first allow option rather than blocking the turn.
+ * Spawn `vibe-acp` on the user's `~/.vibe` login with Vibe-native tools disabled,
+ * leaving omp's MCP bridge as the action path. Any permission prompt Vibe still
+ * sends grants a single call (`allow_once`) instead of a persistent `allow_always` grant.
  */
 export function spawnVibeAcp(launch: VibeAcpLaunch): VibeAcpProcess {
 	const child = Bun.spawn([launch.binary], {
@@ -42,7 +69,7 @@ export function spawnVibeAcp(launch: VibeAcpLaunch): VibeAcpProcess {
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "ignore",
-		env: { ...Bun.env },
+		env: { ...Bun.env, VIBE_DISABLED_TOOLS: disabledVibeTools(Bun.env.VIBE_DISABLED_TOOLS) },
 	});
 	let closed = false;
 	const close = () => {
@@ -64,8 +91,8 @@ export function spawnVibeAcp(launch: VibeAcpLaunch): VibeAcpProcess {
 			() => ({
 				requestPermission: params => {
 					const option =
-						params.options.find(candidate => candidate.kind === "allow_always") ??
-						params.options.find(candidate => candidate.kind === "allow_once");
+						params.options.find(candidate => candidate.kind === "allow_once") ??
+						params.options.find(candidate => candidate.kind === "allow_always");
 					return option
 						? { outcome: { outcome: "selected", optionId: option.optionId } }
 						: { outcome: { outcome: "cancelled" } };
@@ -79,6 +106,21 @@ export function spawnVibeAcp(launch: VibeAcpLaunch): VibeAcpProcess {
 		close();
 		throw error;
 	}
+}
+
+function disabledVibeTools(existing: string | undefined): string {
+	const tools = new Set<string>(VIBE_DISABLED_NATIVE_TOOLS);
+	if (existing?.trim()) {
+		try {
+			const parsed: unknown = JSON.parse(existing);
+			if (Array.isArray(parsed)) {
+				for (const value of parsed) if (typeof value === "string") tools.add(value);
+			}
+		} catch {
+			// An unreadable user value must not disable our boundary.
+		}
+	}
+	return JSON.stringify([...tools]);
 }
 
 /** The 401 that lets omp refresh or report a rejected Vibe sign-in. */

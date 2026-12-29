@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `ClientSideConnection.deleteSession()` and `ClientSideConnection.extMethod()` to the ACP client connection ([#24854](https://github.com/can1357/oh-my-pi/pull/24854) by [@AeikouFR](https://github.com/AeikouFR)).
+
 ### Changed
 
 - `isUnexpectedSocketCloseMessage` also recognizes a dropped connection worded as `connection lost after …, no response received` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).

@@ -5,7 +5,9 @@
  * only in a subsequent prompt. Vibe rejects a second prompt while a turn is
  * open, so steering a parked turn cancels it first.
  */
-import { isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { getAgentDir, isEnoent, isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type {
 	ContentBlock,
 	ClientSideConnection,
@@ -25,14 +27,16 @@ import { type McpCallHandler, McpHttpBridge, type McpToolDefinition, type McpToo
 import {
 	inputBlocks,
 	type Ledger,
+	type LedgerEntry,
 	lateToolResultPrompt,
+	latestConversationId,
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
 	transcriptDigest,
 } from "./reconcile";
-import type { StepWriter } from "./step-writer";
+import type { ReportedVibeUsage, StepWriter } from "./step-writer";
 import systemPromptTemplate from "./system-prompt.md" with { type: "text" };
 
 const STARTUP_TIMEOUT_MS = 90_000;
@@ -103,6 +107,8 @@ export interface VibeHostOptions {
 	startupTimeoutMs?: number;
 	idleStopMs?: number;
 	schedule?: VibeScheduler;
+	/** Directory holding the per-conversation replay ledger used to resume a reopened omp session. */
+	ledgerDir?: string;
 }
 
 interface VibeProcess extends VibeTransport {
@@ -217,6 +223,7 @@ export class VibeHost implements ProviderSessionState {
 			startupTimeoutMs: options.startupTimeoutMs ?? STARTUP_TIMEOUT_MS,
 			idleStopMs: options.idleStopMs ?? IDLE_STOP_MS,
 			schedule: options.schedule ?? scheduleTimer,
+			ledgerDir: options.ledgerDir ?? path.join(getAgentDir(), "vibe-cli", "ledgers"),
 		};
 		if (
 			this.#options.holdLimitMs <= 0 ||
@@ -296,6 +303,7 @@ export class VibeHost implements ProviderSessionState {
 					this.#conversation?.systemKey !== systemKey ||
 					this.#conversation.model !== model.id ||
 					this.#conversation.requestedEffort !== options.reasoning);
+			if (!this.#ledger) this.#reattach(context.messages, systemKey);
 			let plan = planTurn(context.messages, this.#ledger);
 			// A loaded conversation owes a tool result only to its parked call; a rebuilt one takes it late.
 			if (
@@ -336,11 +344,13 @@ export class VibeHost implements ProviderSessionState {
 				const process = this.#requireProcess();
 				const created = await this.#setup(process.connection.newSession({ cwd, mcpServers: [process.mcpServer] }));
 				this.#ownedConversations.add(created.sessionId);
+				const initial = readConfigOptions(created.configOptions, created.modes);
 				this.#conversation = {
 					id: created.sessionId,
 					systemKey,
 					loaded: true,
-					...readConfigOptions(created.configOptions, created.modes),
+					...initial,
+					defaultEffort: initial.effort,
 				};
 				this.#contextTokens = 0;
 				this.#unreportedUsage = undefined;
@@ -412,25 +422,49 @@ export class VibeHost implements ProviderSessionState {
 		this.#unreportedUsage = undefined;
 	}
 
-	/** Stop first, await process exit, then delete conversations this host created. */
+	/** Bound cleanup RPCs, always close the transport, await process exit, then forget owned conversations. */
 	async dispose(): Promise<void> {
 		const process = this.#process;
-		if (process) {
-			for (const id of this.#ownedConversations) {
-				try {
-					await process.connection.closeSession({ sessionId: id });
-				} catch {
-					// Already closed or still being torn down; delete below is best-effort too.
-				}
-				try {
-					await process.connection.deleteSession(id);
-				} catch (error) {
-					logger.debug("Vibe CLI conversation was not deleted", { error: String(error) });
-				}
+		const owned = [...this.#ownedConversations];
+		try {
+			if (process && owned.length > 0) {
+				const cleanup = async () => {
+					for (const id of owned) {
+						try {
+							await withTimeout(
+								process.connection.closeSession({ sessionId: id }),
+								this.#options.cancelTimeoutMs,
+								"Vibe CLI close timed out",
+								this.#options.schedule,
+							);
+						} catch (error) {
+							// Already closed or still being torn down; delete below is best-effort too.
+							logger.debug("Vibe CLI conversation was not closed", { error: String(error) });
+						}
+						try {
+							await withTimeout(
+								process.connection.deleteSession(id),
+								this.#options.cancelTimeoutMs,
+								"Vibe CLI delete timed out",
+								this.#options.schedule,
+							);
+							this.#deleteLedger(id);
+						} catch (error) {
+							logger.debug("Vibe CLI conversation was not deleted", { error: String(error) });
+						}
+					}
+				};
+				await withTimeout(
+					cleanup(),
+					this.#options.cancelTimeoutMs,
+					"Vibe CLI cleanup timed out",
+					this.#options.schedule,
+				).catch(error => logger.debug("Vibe CLI cleanup was abandoned", { error: String(error) }));
 			}
+		} finally {
+			this.#ownedConversations.clear();
+			this.close();
 		}
-		this.#ownedConversations.clear();
-		this.close();
 		await withTimeout(
 			Promise.all(this.#exits),
 			this.#options.cancelTimeoutMs,
@@ -591,12 +625,90 @@ export class VibeHost implements ProviderSessionState {
 
 	#commitLedger(conversationId: string, transcript: readonly Message[], pendingToolCallId?: string): void {
 		const ownerId = this.#session?.ownerId;
-		this.#ledger = {
+		const ledger: Ledger = {
 			entries: ledgerEntries(transcript),
 			pendingToolCallId,
 			...(ownerId !== undefined ? { ownerSessionId: ownerId } : {}),
 		};
-		void conversationId;
+		this.#ledger = ledger;
+		this.#saveLedger(conversationId, ledger);
+	}
+
+	#ledgerPath(conversationId: string): string {
+		const name = new Bun.SHA256().update(conversationId).digest("hex");
+		return path.join(this.#options.ledgerDir, `${name}.json`);
+	}
+
+	/** Record the ledger beside omp's other state so a reopened session can reload the native conversation. */
+	#saveLedger(conversationId: string, ledger: Ledger): void {
+		try {
+			fs.mkdirSync(this.#options.ledgerDir, { recursive: true });
+			fs.writeFileSync(
+				this.#ledgerPath(conversationId),
+				JSON.stringify({ type: "vibeCliLedger", conversationId, ...ledger }),
+				{ mode: 0o600 },
+			);
+		} catch (error) {
+			logger.debug("Vibe CLI ledger was not recorded", { error: String(error) });
+		}
+	}
+
+	#deleteLedger(conversationId: string): void {
+		try {
+			fs.rmSync(this.#ledgerPath(conversationId), { force: true });
+		} catch (error) {
+			logger.debug("Vibe CLI ledger was not deleted", { error: String(error) });
+		}
+	}
+
+	#readLedger(conversationId: string): Ledger | undefined {
+		try {
+			const value: unknown = JSON.parse(fs.readFileSync(this.#ledgerPath(conversationId), "utf8"));
+			if (
+				!isRecord(value) ||
+				value.type !== "vibeCliLedger" ||
+				value.conversationId !== conversationId ||
+				!Array.isArray(value.entries)
+			) {
+				return undefined;
+			}
+			const owner = typeof value.ownerSessionId === "string" ? value.ownerSessionId : undefined;
+			if (owner !== this.#session?.ownerId) return undefined;
+			const entries: LedgerEntry[] = [];
+			for (const entry of value.entries) {
+				if (!isRecord(entry) || typeof entry.digest !== "string" || !isMessageRole(entry.role)) return undefined;
+				if (entry.parts !== undefined && !Array.isArray(entry.parts)) return undefined;
+				if (entry.turnDigest !== undefined && typeof entry.turnDigest !== "string") return undefined;
+				if (
+					entry.toolResult !== undefined &&
+					(!isRecord(entry.toolResult) ||
+						typeof entry.toolResult.id !== "string" ||
+						typeof entry.toolResult.name !== "string" ||
+						typeof entry.toolResult.isError !== "boolean")
+				) {
+					return undefined;
+				}
+				entries.push(entry as unknown as LedgerEntry);
+			}
+			return {
+				entries,
+				pendingToolCallId: typeof value.pendingToolCallId === "string" ? value.pendingToolCallId : undefined,
+				...(owner !== undefined ? { ownerSessionId: owner } : {}),
+			};
+		} catch (error) {
+			if (!isEnoent(error)) logger.debug("Vibe CLI ledger is unreadable", { error: String(error) });
+			return undefined;
+		}
+	}
+
+	/** Re-adopt the saved native conversation a reopened omp session last ran in, when the ledger is ours. */
+	#reattach(messages: readonly Message[], systemKey: string): void {
+		const id = latestConversationId(messages);
+		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return;
+		const ledger = this.#readLedger(id);
+		if (!ledger) return;
+		this.#ledger = ledger;
+		if (this.#conversation?.id !== id) this.#conversation = { id, systemKey, loaded: false };
 	}
 
 	async #loadConversation(id: string, systemKey: string, cwd: string): Promise<void> {
@@ -613,11 +725,13 @@ export class VibeHost implements ProviderSessionState {
 			});
 			if (this.#process !== vibe || step !== this.#step || step?.controller.signal.aborted)
 				throw new Error("Vibe CLI load was interrupted");
+			const initial = readConfigOptions(loaded.configOptions, loaded.modes);
 			this.#conversation = {
 				id,
 				systemKey,
 				loaded: true,
-				...readConfigOptions(loaded.configOptions, loaded.modes),
+				...initial,
+				defaultEffort: initial.effort,
 			};
 			this.#contextTokens = 0;
 		} finally {
@@ -629,13 +743,16 @@ export class VibeHost implements ProviderSessionState {
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Vibe CLI conversation is unavailable");
 		const connection = this.#requireProcess().connection;
-		const apply = (response: { configOptions?: SessionConfigOption[] | null; modes?: SessionModeState | null }) => {
+		const apply = (
+			response: { configOptions?: SessionConfigOption[] | null; modes?: SessionModeState | null },
+			captureDefault = false,
+		) => {
 			const next = readConfigOptions(response.configOptions, response.modes);
 			conversation.models = next.models ?? conversation.models;
 			conversation.model = next.model ?? conversation.model;
 			conversation.efforts = next.efforts ?? conversation.efforts;
 			conversation.effort = next.effort ?? conversation.effort;
-			conversation.defaultEffort = next.effort ?? conversation.defaultEffort;
+			if (captureDefault) conversation.defaultEffort = next.effort ?? conversation.defaultEffort;
 			conversation.modes = next.modes ?? conversation.modes;
 			conversation.mode = next.mode ?? conversation.mode;
 		};
@@ -646,7 +763,8 @@ export class VibeHost implements ProviderSessionState {
 				value: model.id,
 			});
 			conversation.model = model.id;
-			apply(response);
+			// The model switch response carries the newly selected model's opening thinking level.
+			apply(response, true);
 		}
 		const desired = effort ?? conversation.defaultEffort;
 		if (
@@ -659,18 +777,6 @@ export class VibeHost implements ProviderSessionState {
 					sessionId: conversation.id,
 					configId: "thinking",
 					value: desired,
-				}),
-			);
-		}
-		if (
-			conversation.mode !== "auto-approve" &&
-			(!conversation.modes || conversation.modes.includes("auto-approve"))
-		) {
-			apply(
-				await connection.setSessionConfigOption({
-					sessionId: conversation.id,
-					configId: "mode",
-					value: "auto-approve",
 				}),
 			);
 		}
@@ -725,7 +831,7 @@ export class VibeHost implements ProviderSessionState {
 	}
 
 	/** Clear the unreported totals; return them only to a step of their own conversation and model. */
-	#takeUnreportedUsage(conversationId: string, modelId: string): VibeUsage | undefined {
+	#takeUnreportedUsage(conversationId: string, modelId: string): ReportedVibeUsage | undefined {
 		const unreported = this.#unreportedUsage;
 		this.#unreportedUsage = undefined;
 		return unreported?.conversationId === conversationId && unreported.modelId === modelId
@@ -1014,11 +1120,13 @@ export class VibeHost implements ProviderSessionState {
 interface UnreportedUsage {
 	conversationId: string;
 	modelId: string;
-	usage: VibeUsage;
+	usage: ReportedVibeUsage;
 }
 
 /** The sum of two of Vibe's per-prompt token totals; thought tokens stay absent until a prompt reports them. */
-function addUsage(total: VibeUsage, usage: VibeUsage): VibeUsage {
+function addUsage(total: ReportedVibeUsage, usage: VibeUsage): ReportedVibeUsage {
+	const cacheReadMissing =
+		total.cacheReadMissing === true || total.cachedReadTokens == null || usage.cachedReadTokens == null;
 	return {
 		inputTokens: total.inputTokens + usage.inputTokens,
 		outputTokens: total.outputTokens + usage.outputTokens,
@@ -1029,7 +1137,12 @@ function addUsage(total: VibeUsage, usage: VibeUsage): VibeUsage {
 				? undefined
 				: (total.thoughtTokens ?? 0) + (usage.thoughtTokens ?? 0),
 		totalTokens: total.totalTokens + usage.totalTokens,
+		...(cacheReadMissing ? { cacheReadMissing: true } : {}),
 	};
+}
+
+function isMessageRole(value: unknown): value is Message["role"] {
+	return value === "user" || value === "developer" || value === "assistant" || value === "toolResult";
 }
 
 /** Read model, thinking and mode choices from a Vibe session's `configOptions` and `modes`. */
@@ -1049,7 +1162,6 @@ function readConfigOptions(
 		model: model?.currentValue,
 		models: model?.options.map(choice => choice.value),
 		effort: thinking?.currentValue,
-		defaultEffort: thinking?.currentValue,
 		efforts: thinking?.options.map(choice => choice.value),
 		mode: mode?.currentValue ?? modes?.currentModeId,
 		modes: modeIds,
@@ -1086,7 +1198,7 @@ async function startTransport(options: VibeTransportOptions): Promise<VibeTransp
 		type: "http",
 		name: VIBE_MCP_SERVER_NAME,
 		url: bridge.url,
-		headers: [],
+		headers: bridge.headers,
 	};
 	return {
 		connection: process.connection,
