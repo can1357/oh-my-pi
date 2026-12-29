@@ -2152,32 +2152,36 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		sel: string | undefined,
 		signal: AbortSignal | undefined,
 	): Promise<AgentToolResult<ReadToolDetails>> {
-		using tmp = TempDir.createSync("@pi-fetch-media-");
-		const file = tmp.join(`media${extension}`);
-		await Bun.write(file, bytes);
-		const transcript = parseTranscriptSelector(sel);
-		const { content, details } = transcript
-			? await this.#readTranscript(file, bytes.byteLength, undefined, transcript.range, signal, url)
-			: isVideoPath(file)
-				? await this.#readVideoFile(file, sel, bytes.byteLength, undefined, undefined, signal, url)
-				: await this.#readAudioFile(
-						file,
-						bytes.byteLength,
-						undefined,
-						parseMediaRange(sel) ?? undefined,
-						signal,
-						url,
-					);
-		const method = details?.contentType?.startsWith("audio/") ? "audio" : "video";
-		return toolResult<ReadToolDetails>({
-			...entry,
-			url,
-			contentType: details?.contentType ?? entry.contentType,
-			method,
-		})
-			.content(content)
-			.sourceUrl(entry.finalUrl)
-			.done();
+		// The download is omp's own private copy, never workspace content, in a host temp dir the
+		// container may hide: it is written and read outside the contained call.
+		return outsideContainedFileAccess(async () => {
+			using tmp = TempDir.createSync("@pi-fetch-media-");
+			const file = tmp.join(`media${extension}`);
+			await Bun.write(file, bytes);
+			const transcript = parseTranscriptSelector(sel);
+			const { content, details } = transcript
+				? await this.#readTranscript(file, bytes.byteLength, undefined, transcript.range, signal, url)
+				: isVideoPath(file)
+					? await this.#readVideoFile(file, sel, bytes.byteLength, undefined, undefined, signal, url)
+					: await this.#readAudioFile(
+							file,
+							bytes.byteLength,
+							undefined,
+							parseMediaRange(sel) ?? undefined,
+							signal,
+							url,
+						);
+			const method = details?.contentType?.startsWith("audio/") ? "audio" : "video";
+			return toolResult<ReadToolDetails>({
+				...entry,
+				url,
+				contentType: details?.contentType ?? entry.contentType,
+				method,
+			})
+				.content(content)
+				.sourceUrl(entry.finalUrl)
+				.done();
+		});
 	}
 
 	async #readPdfPageScreenshot(options: PdfPageReadOptions): Promise<AgentToolResult<ReadToolDetails>> {

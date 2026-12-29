@@ -436,8 +436,10 @@ export async function writeMp4(
 				"scale='trunc(min(1280,iw)/2)*2':-2",
 			];
 	const streams = ["-map", "0:v:0", "-map", "0:a:0?", ...video, "-c:a", "aac", "-b:a", "96k", "-ac", "2"];
-	await runFfmpeg(
-		[...rangeInputArgs(range), "-i", absolutePath, ...streams, "-movflags", "+faststart", output],
+	await using media = await openMediaInputs(absolutePath);
+	await runFfmpegOn(
+		media,
+		source => [...rangeInputArgs(range), "-i", source, ...streams, "-movflags", "+faststart", output],
 		signal,
 	);
 }

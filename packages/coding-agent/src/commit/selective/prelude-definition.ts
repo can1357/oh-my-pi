@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import type { VcsHookExit, VcsHookRun } from "@oh-my-pi/pi-natives";
@@ -15,6 +16,7 @@ import { resolveToCwd } from "../../tools/path-utils";
 import { owningSessionId } from "../../tools/session-id";
 import { cfgCommitEnabled } from "../../tools/settings";
 import { sessionSandboxWritableRoots } from "../../internal-urls/context";
+import { isWithin } from "../../sandbox/platform";
 import { renderSandboxDenialNotice } from "../../sandbox/denial-notice";
 import { containedProcessEnv } from "../../sandbox/env";
 import { SandboxRuntime } from "../../sandbox/runtime";
@@ -115,6 +117,13 @@ async function repositoryRoot(dir: string): Promise<string | undefined> {
 	return root === undefined ? undefined : await fs.realpath(root);
 }
 
+/** Whether `dir` is inside `workspace`, by its name and by where its symlinks lead; a missing `dir` counts by name. */
+async function withinWorkspace(dir: string, workspace: string): Promise<boolean> {
+	if (!isWithin(path.resolve(dir), workspace, process.platform)) return false;
+	const real = await fs.realpath(dir).catch(() => undefined);
+	return real === undefined || isWithin(real, workspace, process.platform);
+}
+
 /**
  * Commit hooks started through `sandbox`, under the policy of contained eval cells, and the
  * sandbox annotation of the last hook whose failure failed the commit.
@@ -186,19 +195,24 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 			// The process reports real paths; a session directory reached through a symlink has not moved.
 			if (processCwd !== undefined && processCwd !== (await fs.realpath(session.cwd).catch(() => session.cwd))) {
 				const processTarget = repo === undefined ? processCwd : resolveToCwd(repo, processCwd);
-				// A `repo` that exists only from the session directory can mean only that one: git discovery would walk up
-				// from the missing path to a repository `repo` never named.
-				const onlySession = !(await fs.exists(processTarget)) && (await fs.exists(cwd));
-				const [root, processRoot] = await Promise.all([
-					repositoryRoot(cwd),
-					onlySession ? undefined : repositoryRoot(processTarget),
-				]);
-				if (processRoot !== undefined && processRoot !== root) {
-					throw new ToolError(
-						`${repo === undefined ? "No repo given" : `repo ${JSON.stringify(repo)} depends on the current directory`}, and the session directory and eval's current directory lead to different places: ` +
-							`${root ?? `${cwd} (not inside a git repository)`} from ${session.cwd}, ${processRoot} from ${processCwd}. ` +
-							"Pass the one you mean to commit.draft as an absolute `repo` path.",
-					);
+				// A contained cell reports its own directory: the host probes it only inside the workspace,
+				// so the kernel cannot use the refusal to find repositories in places it cannot read.
+				const sandbox = await SandboxRuntime.forScope(session.cwd, "eval");
+				if (sandbox === undefined || (await withinWorkspace(processTarget, sandbox.workspace))) {
+					// A `repo` that exists only from the session directory can mean only that one: git discovery would walk up
+					// from the missing path to a repository `repo` never named.
+					const onlySession = !(await fs.exists(processTarget)) && (await fs.exists(cwd));
+					const [root, processRoot] = await Promise.all([
+						repositoryRoot(cwd),
+						onlySession ? undefined : repositoryRoot(processTarget),
+					]);
+					if (processRoot !== undefined && processRoot !== root) {
+						throw new ToolError(
+							`${repo === undefined ? "No repo given" : `repo ${JSON.stringify(repo)} depends on the current directory`}, and the session directory and eval's current directory lead to different places: ` +
+								`${root ?? `${cwd} (not inside a git repository)`} from ${session.cwd}, ${processRoot} from ${processCwd}. ` +
+								"Pass the one you mean to commit.draft as an absolute `repo` path.",
+						);
+					}
 				}
 			}
 			const draft = await draftFor(context(signal, cwd), params.agents);

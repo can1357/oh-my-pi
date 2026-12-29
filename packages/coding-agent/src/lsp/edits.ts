@@ -1,8 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { FileType } from "@oh-my-pi/pi-natives";
 import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
-import { mutateFile } from "../sandbox/file-access";
+import { containedFileAccess, containedGlob, mutateFile } from "../sandbox/file-access";
 import { formatPathRelativeToCwd } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
 import { ToolError } from "../tools/tool-errors";
@@ -341,16 +342,29 @@ interface FileContents extends FileSnapshot {
 	path: string;
 }
 
-/** Contents of the regular files at or below `root`. Symlinks and what cannot be read go unjournaled. */
+/**
+ * Contents of the regular files at or below `root`. Symlinks and what cannot be read go unjournaled.
+ * Contained, the container walks the tree and each file is read through it.
+ */
 async function snapshotFiles(root: string): Promise<FileContents[]> {
 	let files: string[];
 	try {
 		const stat = await fs.lstat(root);
-		if (stat.isDirectory()) {
+		if (!stat.isDirectory()) {
+			files = stat.isFile() ? [root] : [];
+		} else if (containedFileAccess()) {
+			const { matches } = await containedGlob({
+				pattern: "**/*",
+				path: root,
+				fileType: FileType.File,
+				hidden: true,
+				gitignore: false,
+				includeNodeModules: true,
+			});
+			files = matches.map(match => path.join(root, match.path));
+		} else {
 			const entries = await fs.readdir(root, { recursive: true, withFileTypes: true });
 			files = entries.filter(entry => entry.isFile()).map(entry => path.join(entry.parentPath, entry.name));
-		} else {
-			files = stat.isFile() ? [root] : [];
 		}
 	} catch {
 		return [];

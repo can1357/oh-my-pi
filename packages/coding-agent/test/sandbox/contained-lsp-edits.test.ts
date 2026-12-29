@@ -14,7 +14,9 @@ import { applyWorkspaceEdit } from "@oh-my-pi/pi-coding-agent/lsp/edits";
 import type { LspClient, ServerConfig, TextEdit, WorkspaceEdit } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import { containedFileAccess, withContainedFileAccess } from "@oh-my-pi/pi-coding-agent/sandbox/file-access";
+import { cfgSandboxDenyRead } from "@oh-my-pi/pi-coding-agent/sandbox/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { FileChangeReport } from "@oh-my-pi/pi-coding-agent/tools/registry";
 import {
 	beginContainedSandboxTest,
 	CONTAINED_SOURCE_RUNS,
@@ -126,6 +128,56 @@ describe.skipIf(!SANDBOX_BACKEND_PRESENT || !CONTAINED_SOURCE_RUNS)("workspace e
 		expect(fs.readFileSync(victim, "utf8")).toBe("keep\n");
 		expect(fs.readFileSync(mine, "utf8")).toBe("mine\n");
 		expect(fs.existsSync(path.join(workspace, "taken.txt"))).toBe(false);
+	});
+
+	describe("journaling", () => {
+		it("journals nothing for a FIFO at an edited path, never blocking on it", async () => {
+			const fifo = path.join(workspace, "edited.ts");
+			expect(Bun.spawnSync(["mkfifo", fifo]).exitCode).toBe(0);
+			const journal: FileChangeReport[] = [];
+			const edit: WorkspaceEdit = { changes: { [fileToUri(fifo)]: replaceFirstWord("new") } };
+
+			// Watchdog only (cleared once the edit settles): a hang settles nothing that could end the wait.
+			const timer = Promise.withResolvers<string>();
+			const hung = setTimeout(() => timer.resolve("hung"), 5_000);
+			const run = contained(() =>
+				applyWorkspaceEdit(edit, workspace, { recordFileChange: change => journal.push(change) }),
+			).then(
+				() => "applied",
+				() => "refused",
+			);
+			const result = await Promise.race([run, timer.promise]);
+			clearTimeout(hung);
+			// A reader blocked on the FIFO (a read outside containment) is released by a writer.
+			if (result === "hung") fs.closeSync(fs.openSync(fifo, fs.constants.O_RDWR));
+			expect(result).toBe("refused");
+			expect(journal).toEqual([]);
+		}, 15_000);
+
+		it("journals a renamed directory's files without one a symlink in it leads to that reads are denied", async () => {
+			const vault = path.join(outside, "vault");
+			fs.mkdirSync(vault);
+			fs.writeFileSync(path.join(vault, "key.txt"), "TOP SECRET\n");
+			cfgSandboxDenyRead.set(fixture.settings, [vault]);
+			const source = path.join(workspace, "dir");
+			const dest = path.join(workspace, "moved");
+			fs.mkdirSync(source);
+			fs.writeFileSync(path.join(source, "plain.txt"), "plain\n");
+			fs.symlinkSync(vault, path.join(source, "sub"));
+			const journal: FileChangeReport[] = [];
+			const edit: WorkspaceEdit = {
+				documentChanges: [{ kind: "rename", oldUri: fileToUri(source), newUri: fileToUri(dest) }],
+			};
+
+			await contained(() =>
+				applyWorkspaceEdit(edit, workspace, { recordFileChange: change => journal.push(change) }),
+			);
+			expect(fs.readFileSync(path.join(dest, "plain.txt"), "utf8")).toBe("plain\n");
+			expect(journal).toEqual([
+				{ path: path.join(source, "plain.txt"), tool: "lsp", before: "plain\n", after: null },
+				{ path: path.join(dest, "plain.txt"), tool: "lsp", before: null, after: "plain\n" },
+			]);
+		});
 	});
 
 	describe("rename_file reference edits", () => {

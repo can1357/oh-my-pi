@@ -2,12 +2,14 @@
  * Timestamped transcripts of recordings for `read <file>:transcript`, from a chat model that takes
  * audio input, so a session on a model that takes none still gets what is said.
  */
+import * as path from "node:path";
 import type { completeSimple } from "@oh-my-pi/pi-ai";
 import { sendsAudioInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import transcribeInstruction from "../prompts/tools/media-transcript.md" with { type: "text" };
 import transcribeSystemPrompt from "../prompts/tools/media-transcript-system.md" with { type: "text" };
+import { withReadableCopy } from "../sandbox/file-access";
 import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { checkedAudioDuration, measureAudio, probeAudio, transcodeToMp3 } from "./audio";
@@ -63,22 +65,27 @@ export async function transcribeRecording(
 	signal: AbortSignal | undefined,
 	completeImpl: typeof completeSimple,
 ): Promise<string | undefined> {
-	const meta = await probeAudio(absolutePath, signal);
-	const clipSelector = ":<start>-<end>:transcript (e.g. :0-1200:transcript)";
-	checkedAudioDuration(absolutePath, meta, range, clipSelector);
-	const measured = await measureAudio(absolutePath, range, signal);
-	if (measured.peakDb === undefined) {
-		const where = range ? ` from ${range.start}s to ${range.end}s; that may be past its end` : "";
-		throw new ToolError(`The file has no audio to transcribe${where}.`);
-	}
-	if (measured.durationSec !== undefined) {
-		// A header can state no length (piped and browser-recorded files) or a wrong one (variable-bitrate MP3).
-		const durationSec = (range?.start ?? 0) + measured.durationSec;
-		checkedAudioDuration(absolutePath, { ...meta, durationSec }, range, clipSelector);
-	}
-	// Models invent speech for a silent recording.
-	if (measured.peakDb < SILENCE_PEAK_DB) return undefined;
-	const audio = await transcodeToMp3(absolutePath, range, signal);
+	// The audio helpers run host ffmpeg on a path, so a contained read hands them a private copy.
+	const clip = await withReadableCopy(absolutePath, path.basename(absolutePath), async source => {
+		const meta = await probeAudio(source, signal);
+		const clipSelector = ":<start>-<end>:transcript (e.g. :0-1200:transcript)";
+		checkedAudioDuration(absolutePath, meta, range, clipSelector);
+		const measured = await measureAudio(source, range, signal);
+		if (measured.peakDb === undefined) {
+			const where = range ? ` from ${range.start}s to ${range.end}s; that may be past its end` : "";
+			throw new ToolError(`The file has no audio to transcribe${where}.`);
+		}
+		if (measured.durationSec !== undefined) {
+			// A header can state no length (piped and browser-recorded files) or a wrong one (variable-bitrate MP3).
+			const durationSec = (range?.start ?? 0) + measured.durationSec;
+			checkedAudioDuration(absolutePath, { ...meta, durationSec }, range, clipSelector);
+		}
+		// Models invent speech for a silent recording.
+		if (measured.peakDb < SILENCE_PEAK_DB) return undefined;
+		return { measured, audio: await transcodeToMp3(source, range, signal) };
+	});
+	if (!clip) return undefined;
+	const { measured, audio } = clip;
 	const response = await completeMediaRequest(
 		session,
 		resolved,

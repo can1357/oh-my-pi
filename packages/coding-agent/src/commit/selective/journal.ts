@@ -21,6 +21,7 @@ import * as path from "node:path";
 import type { ShellFileChange } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, parseJsonlLenient } from "@oh-my-pi/pi-utils";
 import { CHANGE_BLOBS_DIR, CHANGE_JOURNAL_FILE } from "../../session/artifacts-dir-entries";
+import { readFileBytes } from "../../sandbox/file-access";
 import { changedRegionsWithin, fromLines, toLines } from "./attribution";
 
 /** Larger snapshots are not stored; their record leaves the path without replayable history. */
@@ -106,7 +107,7 @@ export interface FileSnapshot {
 /** Read `file` before writing it; `undefined` when it cannot be read (the write then goes unjournaled). */
 export async function readSnapshot(file: string): Promise<FileSnapshot | undefined> {
 	try {
-		return { text: UTF8.decode(await Bun.file(file).bytes()) };
+		return { text: UTF8.decode(await readFileBytes(file)) };
 	} catch (error) {
 		return isEnoent(error) ? { text: null } : undefined;
 	}

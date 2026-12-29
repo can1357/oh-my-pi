@@ -3,13 +3,19 @@
  * tool, @mentions and composer paste share this contract — a bare `:90` stays a frame, never 90s.
  *
  * Under the OS sandbox the media binaries never open the path themselves: they read the verified
- * file as stdin, or on ffmpeg before 6.0 a private copy made once per operation. The contained
- * cases skip where no sandbox backend (or, for the stdin cases, an ffmpeg 6.0+ on PATH) exists.
+ * file as stdin, or on ffmpeg before 6.0 a private copy made once per operation (a transcript always
+ * reads a private copy). The contained cases skip where no sandbox backend (or ffmpeg, or for the
+ * stdin cases an ffmpeg 6.0+ on PATH) exists.
  */
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { completeSimple } from "@oh-my-pi/pi-ai";
 import { withContainedFileAccess } from "@oh-my-pi/pi-coding-agent/sandbox/file-access";
+import { cfgSandboxDenyRead } from "@oh-my-pi/pi-coding-agent/sandbox/settings";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { ResolvedMediaModel } from "@oh-my-pi/pi-coding-agent/utils/image-question";
+import { transcribeRecording } from "@oh-my-pi/pi-coding-agent/utils/media-transcript";
 import {
 	buildVideoContactSheetPng,
 	extractVideoFramePng,
@@ -19,12 +25,14 @@ import {
 	probeVideo,
 	splitVideoReadTarget,
 	type VideoMetadata,
+	writeMp4,
 } from "@oh-my-pi/pi-coding-agent/utils/video";
 import {
 	beginContainedSandboxTest,
 	type ContainedSandboxTest,
 	containedToolSession,
 	endContainedSandboxTest,
+	failure,
 	SANDBOX_BACKEND_PRESENT,
 } from "../helpers/sandbox-test-state";
 
@@ -87,6 +95,13 @@ function binaryMajor(name: "ffmpeg" | "ffprobe"): number | undefined {
 }
 
 const modernMedia = (binaryMajor("ffmpeg") ?? 0) >= 6 && (binaryMajor("ffprobe") ?? 0) >= 6;
+const anyMedia = Bun.which("ffmpeg") !== null && Bun.which("ffprobe") !== null;
+
+/** Renders a lavfi source (`args` holds `-i <source>` and any output options) into `file` with the host ffmpeg. */
+function render(file: string, ...args: string[]): void {
+	const made = Bun.spawnSync(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", ...args, file]);
+	expect(made.exitCode).toBe(0);
+}
 
 let fixture: ContainedSandboxTest;
 let workspace: string;
@@ -174,5 +189,45 @@ describe.skipIf(!SANDBOX_BACKEND_PRESENT || process.platform === "win32")("media
 		expect(new Set(copies).size).toBe(1);
 		expect(copies[0]).not.toBe(clip);
 		expect(fs.existsSync(copies[0]!)).toBe(false);
+	});
+
+	// A contained shell can swap a file omp already probed for a link to a denied one; the host ffmpeg
+	// must still read only what the container opens.
+	it.skipIf(!anyMedia)("cuts a clip from the verified file, never from a denied file swapped in by name", async () => {
+		const clip = path.join(workspace, "clip.mp4");
+		const swapped = path.join(workspace, "swapped.mp4");
+		const secret = path.join(fixture.outside, "secret.mp4");
+		for (const file of [clip, secret]) render(file, "-i", "testsrc=duration=2:size=64x48:rate=25", "-c:v", "mpeg4");
+		fs.symlinkSync(secret, swapped);
+		cfgSandboxDenyRead.set(fixture.settings, [fixture.outside]);
+		const out = path.join(path.dirname(workspace), "tmp");
+		await withContainedFileAccess(containedToolSession(fixture), async () => {
+			const meta = await probeVideo(clip);
+			await writeMp4(clip, path.join(out, "clip.mp4"), meta, { start: 0, end: 1 });
+			expect(fs.statSync(path.join(out, "clip.mp4")).size).toBeGreaterThan(0);
+			const refused = await failure(writeMp4(swapped, path.join(out, "secret.mp4"), meta, { start: 0, end: 1 }));
+			expect(String(refused)).toMatch(/\b(ENOENT|EACCES|EPERM)\b/);
+		});
+		expect(fs.existsSync(path.join(out, "secret.mp4"))).toBe(false);
+	});
+
+	it.skipIf(!anyMedia)("transcribes from the verified file, never from a denied file swapped in by name", async () => {
+		const quiet = path.join(workspace, "quiet.wav");
+		const swapped = path.join(workspace, "swapped.wav");
+		const secret = path.join(fixture.outside, "secret.wav");
+		// Far below the silence threshold, so a readable file returns no transcript and makes no request.
+		for (const file of [quiet, secret]) render(file, "-i", "sine=frequency=440:duration=1,volume=0.0001");
+		fs.symlinkSync(secret, swapped);
+		cfgSandboxDenyRead.set(fixture.settings, [fixture.outside]);
+		const noRequest = (() => {
+			throw new Error("no model request expected");
+		}) as unknown as typeof completeSimple;
+		const transcribe = (file: string) =>
+			transcribeRecording({} as ToolSession, {} as ResolvedMediaModel, file, undefined, undefined, noRequest);
+		await withContainedFileAccess(containedToolSession(fixture), async () => {
+			expect(await transcribe(quiet)).toBeUndefined();
+			const refused = await failure(transcribe(swapped));
+			expect(String(refused)).toMatch(/\b(ENOENT|EACCES|EPERM)\b/);
+		});
 	});
 });
