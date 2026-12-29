@@ -2,7 +2,8 @@
  * `/copy`'s terminal look (`term.look = "omp.copy"`): the transcript
  * selectors' screen (`./transcript-view`) headed `⧉ Copy · pick what to put
  * on the clipboard` (or the caller's title), the outlined turn boxed in green
- * with `N blocks →` on its top edge when it has blocks, then the key hints.
+ * with `N blocks ⇥` on its top edge when it has blocks, then the key hints
+ * (after the filter field while filtering).
  *
  * Descended into its blocks, the turn shows each block under a caption
  * (`i/n · label · N lines  ⧉ copy  ↗ open`), the focused one boxed; the
@@ -13,8 +14,9 @@ import type { Block, PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { definePickerLook, type PickerTerm, sheetHit } from "@oh-my-pi/pi-tui/term/painters/picker";
 import { defineRoleWidget } from "@oh-my-pi/pi-tui/term/widgets";
 import { truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import { expandKeyLabel } from "../../keys/hints";
+import { expandKeyLabel, keyLabel } from "../../keys/hints";
 import { termOf } from "../panels/common";
+import { filterFooter } from "./common";
 import { type LaneItem, laneRows, transcriptScreen, wheelTranscriptView } from "./transcript-view";
 
 /** One turn as the look draws it. */
@@ -22,7 +24,7 @@ export type CopyLookTurn = {
 	/** The turn's transcript blocks. */
 	readonly blocks: readonly UiNode[];
 	readonly outlined: boolean;
-	/** Inner blocks → descends into. */
+	/** Inner blocks ⇥ descends into. */
 	readonly count: number;
 };
 
@@ -48,6 +50,10 @@ export type CopyLookTerm = PickerTerm & {
 	readonly descended?: { readonly at: number; readonly blocks: readonly CopyLookBlock[] };
 	/** `i/n` of the outlined turn or block; empty without turns. */
 	readonly counter: string;
+	/** The open filter field (not while descended). */
+	readonly filter?: { readonly text: string; readonly cursor: number };
+	/** Shown instead of the turns (a filter matching nothing). */
+	readonly empty?: string;
 	/** The pick verb. */
 	readonly action: string;
 	/** Links open (`o`, `↗ open`). */
@@ -88,6 +94,7 @@ function paintCopy(node: UiNode, cx: PaintContext): Block {
 	const width = cx.width;
 	if (!term.turns || width < 8) return { rows: [] };
 	const descended = term.descended;
+	const blocksKey = keyLabel(theme, "tab");
 	const items = term.turns.flatMap((turn, index): LaneItem[] =>
 		descended?.at === index
 			? blockItems(term, cx, descended.blocks, width - 1)
@@ -97,7 +104,7 @@ function paintCopy(node: UiNode, cx: PaintContext): Block {
 						outlined: turn.outlined,
 						label:
 							turn.outlined && turn.count > 0
-								? ` ${turn.count} block${turn.count === 1 ? "" : "s"} → `
+								? ` ${turn.count} block${turn.count === 1 ? "" : "s"} ${blocksKey} `
 								: undefined,
 					},
 				],
@@ -115,19 +122,24 @@ function paintCopy(node: UiNode, cx: PaintContext): Block {
 		: [
 				term.counter,
 				"↑/↓ step",
-				term.turns.some(turn => turn.outlined && turn.count > 0) ? "→ blocks" : "",
+				"←/→ user turns",
+				term.turns.some(turn => turn.outlined && turn.count > 0) ? `${blocksKey} blocks` : "",
+				term.filter ? "" : "f filter",
 				`⏎ ${term.action}`,
-				term.truncated ? "a earlier turns" : "",
-				`${expandKeyLabel(theme)} expand`,
-				"⎋ close",
+				term.truncated && !term.filter ? "a earlier turns" : "",
+				term.filter ? "" : `${expandKeyLabel(theme)} expand`,
+				term.filter ? "⎋ show all" : "⎋ close",
 			];
 	const head = term.heading
 		? ` ${theme.style("strong", term.heading)}`
 		: ` ⧉ ${theme.style("strong", "Copy")} · ${theme.style("dim", "pick what to put on the clipboard")}`;
 	const screen = transcriptScreen(node, cx, {
 		head,
-		body: laneRows(cx, items, width - 1, "success"),
-		footer: ` ${theme.style("dim", hints.filter(Boolean).join("  "))}`,
+		body:
+			term.empty === undefined
+				? laneRows(cx, items, width - 1, "success")
+				: { rows: [theme.style("muted", `  ${term.empty}`)] },
+		footer: filterFooter(theme, term.filter, theme.style("dim", hints.filter(Boolean).join("  ")), width),
 		rows: term.screenRows,
 	});
 	return { ...screen, hits: [sheetHit(node, width, screen.rows.length)] };

@@ -41,7 +41,7 @@ Near top, inside `<system-conventions>`, state once:
 
 > RFC 2119 applies to MUST, REQUIRED, SHOULD, RECOMMENDED, MAY, OPTIONAL. `NEVER` and `AVOID` MUST be interpreted as aliases for `MUST NOT` and `SHOULD NOT` respectively.
 
-NEVER convert factual descriptions (tool returns, parameter behavior), code blocks, examples, schema, or Handlebars template syntax.
+NEVER convert factual descriptions (tool returns, parameter behavior), code blocks, examples, schema, or template syntax (`{{ }}`, `{% %}`).
 
 ## Density
 
