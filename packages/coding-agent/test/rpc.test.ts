@@ -5,7 +5,7 @@ import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { type FileEntry, parseSessionEntries } from "@oh-my-pi/pi-coding-agent";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { removeSyncWithRetries, removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
 import { e2eApiKey } from "./utilities";
 
@@ -141,9 +141,8 @@ describe.each([
 
 	afterEach(async () => {
 		await client.stop();
-		if (sessionDir && fs.existsSync(sessionDir)) {
-			removeSyncWithRetries(sessionDir);
-		}
+		// The daemon this client started outlives it and may still be writing here. Removal is best effort.
+		await removeWithRetries(sessionDir).catch(() => {});
 	});
 
 	test(`reports fastModeSupported ${supported} and ${supported ? "turns Fast on" : "refuses to turn Fast on"}`, async () => {
@@ -188,9 +187,8 @@ describe("RPC fast mode with unsupported Fireworks model and priority tier", () 
 
 	afterEach(async () => {
 		await client.stop();
-		if (sessionDir && fs.existsSync(sessionDir)) {
-			removeSyncWithRetries(sessionDir);
-		}
+		// The daemon this client started outlives it and may still be writing here. Removal is best effort.
+		await removeWithRetries(sessionDir).catch(() => {});
 	});
 
 	test("rejects enable but disable preserves Fireworks priority activity", async () => {
