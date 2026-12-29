@@ -5,6 +5,7 @@
 ### Fixed
 
 - Idle subagents of other omp instances no longer answer an instance's automatic closing messages across the agent mesh: the wake relay mark now survives the whole delivery ([#24429](https://github.com/can1357/oh-my-pi/issues/24429), [#24452](https://github.com/can1357/oh-my-pi/pull/24452) by [@koeria](https://github.com/koeria))
+- Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.9.0] - 2026-12-29
 
