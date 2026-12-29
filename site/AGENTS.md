@@ -15,7 +15,7 @@ The build prerenders route HTML and SEO for Cloudflare Pages, plus `sitemap.xml`
 
 Use the shared `@stencil-hq/ui` components and styles. `vendor/stencil-ui/` contains the compiled package; do not copy source or patch the generated output within this app. The omp palette is in `src/site/palette.css` and `src/site/theme.ts`.
 
-Transmissions appends turns to one recording, without restarting the terminal on channel changes. `src/home/casts/` contains the opening, generated session, and wide/narrow stills for both themes. Stills also cover reduced-motion and browsers without WebGPU. The page no longer uses MP4 captures.
+Transmissions plays one recorded omp session, a turn per channel. `src/home/casts/session.ompcast` is the recording; `bun scripts/films.ts` films it with Tern's own renderer into `src/home/casts/films` (per channel: a track, and an atlas and a still for each theme, in a wide and a narrow grid), which `TernReplay` replays. Nothing on the page uses WebGPU: the sky is a `quiet` `Eclipse`, painted again only as it moves. Stills cover reduced motion and Save-Data.
 
 ## Commands
 
