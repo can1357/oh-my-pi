@@ -521,6 +521,10 @@ export function resolveCliArgv(argv: string[]): ResolvedCliArgv {
 		const sub = argv[subIndex];
 		const leading = argv.slice(0, subIndex);
 		const trailing = argv.slice(subIndex + 1);
+		// Dropping this one would run the subcommand with the trust the user withheld.
+		if (LAUNCH_FLAG_COMMANDS[sub] !== true && leading.includes("--untrusted-project")) {
+			return { error: `--untrusted-project is not supported by \`omp ${sub}\`` };
+		}
 		const forwardedLeading = LAUNCH_FLAG_COMMANDS[sub] === true ? leading : stripLaunchGlobalFlags(sub, leading);
 		return { argv: [sub, ...forwardedLeading, ...trailing] };
 	}
