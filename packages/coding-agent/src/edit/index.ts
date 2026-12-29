@@ -8,6 +8,7 @@ import type {
 	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
+	MatcherSection,
 	ToolApprovalDecision,
 } from "@oh-my-pi/pi-agent-core";
 import type { Model, ToolExample } from "@oh-my-pi/pi-ai";
@@ -767,7 +768,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool, TargetFind
 	 * Each file's section of the payload, for per-file gating. A mode without sections gives the whole
 	 * payload to each file once it writes text the payload does not hold.
 	 */
-	matcherSections(args: unknown): readonly { path: string; text: string; partial: boolean }[] | undefined {
+	matcherSections(args: unknown): readonly MatcherSection[] | undefined {
 		const { paths, sections, unseen } = this.#inspect(args);
 		if (sections.length > 0) return sections.map(section => ({ ...section, partial: unseen.includes(section.path) }));
 		if (unseen.length === 0) return undefined;

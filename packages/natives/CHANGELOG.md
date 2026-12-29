@@ -4,8 +4,8 @@
 
 ### Added
 
-- `editInspect()` results now include `sections`, each touched file's part of the payload, and `unseen`, the files that also get text the payload does not hold; an optional `roots` argument resolves paths as an edit session does ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
-- `EditSession.targets()` reports the file an edit would write for each path it names, and passing that answer to `EditSession.apply()` as `targets` keeps the edit to those files; `EditUrlResolution.mirror` marks a URL answer that is a local copy of a remote file, which is no target ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- `editInspect()` results now include each touched file's part of the payload as `sections`, and paths can resolve from `roots` ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
+- `EditSession.targets()` reports the files an edit would write, and `apply()` can be limited to them with `targets` ([#19893](https://github.com/can1357/oh-my-pi/pull/19893) by [@Xytronix](https://github.com/Xytronix)).
 - Read selected Finder files with `readMacFileUrlsFromClipboard()` and keep original Linux clipboard image encodings with `readImageFromClipboard({ preserveEncoding: true })`.
 
 ### Changed

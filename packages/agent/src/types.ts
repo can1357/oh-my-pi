@@ -1168,6 +1168,15 @@ export interface AgentToolArgStreamInit {
 	emit(update: unknown): void;
 }
 
+/** One touched file's part of a tool call, as {@link AgentTool.matcherSections} returns it. */
+export interface MatcherSection {
+	path: string;
+	text: string;
+	texts?: readonly string[];
+	partial?: boolean;
+	paths?: readonly string[];
+}
+
 // AgentTool extends Tool but adds the execute function
 export interface AgentTool<
 	TParameters extends TSchema = TSchema,
@@ -1293,15 +1302,7 @@ export interface AgentTool<
 	 * it is. Returns `undefined` (or empty) when the whole payload is about one
 	 * file and holds all it writes.
 	 */
-	matcherSections?: (args: unknown) =>
-		| readonly {
-				path: string;
-				text: string;
-				texts?: readonly string[];
-				partial?: boolean;
-				paths?: readonly string[];
-		  }[]
-		| undefined;
+	matcherSections?: (args: unknown) => readonly MatcherSection[] | undefined;
 
 	/** Capability tier declaration used by approval gates. Omitted means "exec". */
 	approval?: ToolApproval;

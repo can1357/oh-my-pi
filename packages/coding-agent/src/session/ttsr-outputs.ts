@@ -6,7 +6,7 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AgentTool } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, MatcherSection } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ToolCall } from "@oh-my-pi/pi-ai";
 import {
 	isRecord,
@@ -56,7 +56,7 @@ interface MatcherHookResults {
 	matcherPaths: readonly string[] | undefined;
 	matcherDigest: string | undefined;
 	matcherEntries: MatcherEntries | undefined;
-	matcherSections: ReturnType<NonNullable<AgentTool["matcherSections"]>>;
+	matcherSections: readonly MatcherSection[] | undefined;
 }
 type MatcherHookResult<H extends TtsrMatcherHook> = MatcherHookResults[H];
 
