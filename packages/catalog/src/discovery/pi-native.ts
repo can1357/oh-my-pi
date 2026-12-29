@@ -30,6 +30,7 @@ export type PiNativeModelSpec = Pick<
 	| "thinking"
 	| "input"
 	| "contextWindow"
+	| "advertisedContextWindow"
 	| "maxContextWindow"
 	| "contextWindowAuthoritative"
 	| "maxTokens"
@@ -65,6 +66,7 @@ function pickPiNativeSpec(spec: PiNativeModelSpec): PiNativeModelSpec {
 		thinking: spec.thinking,
 		input: spec.input,
 		contextWindow: spec.contextWindow,
+		advertisedContextWindow: spec.advertisedContextWindow,
 		maxContextWindow: spec.maxContextWindow,
 		contextWindowAuthoritative: spec.contextWindowAuthoritative,
 		maxTokens: spec.maxTokens,

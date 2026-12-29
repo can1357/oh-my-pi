@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added the Fluence provider: `/login fluence` or `FLUENCE_API_KEY`, with models, limits and prices (long-context tiers included) discovered live, and a context window of 70% of each route's limit as Fluence recommends ([#22889](https://github.com/can1357/oh-my-pi/pull/22889) by [@danielsdlv](https://github.com/danielsdlv))
 - Added the `supportsArgumentGrammars` compat flag for chat-completions hosts that hold a tool's string argument to a grammar sent as `x-grammar` in its schema.
 - Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, plus the `step-5` and `deepseek-v4.1-flash` models on `stepfun`. Step 5 Preview reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
 

@@ -131,6 +131,7 @@ export const TERN_LOGOS: readonly string[] = [
 	"litellm",
 	"bifrost",
 	"otari",
+	"fluence",
 	"ollama",
 	"lm-studio",
 	"llama-cpp",

@@ -1,0 +1,25 @@
+// Fluence Inference: an OpenAI-compatible router (https://api.fluence.cloud/v1)
+// that sends each request to one of several upstream providers.
+// Docs: https://inference.fluence.cloud/docs
+//
+// Deliberately no `discovery` node: that node enrolls a provider in
+// generate-models.ts, and Fluence reprices every few minutes, so a bundled
+// snapshot would go stale at once. `fluenceModelManagerOptions` reads the live
+// `/v1/models` roster, which carries limits, prices, tools and reasoning.
+
+provider "fluence" {
+	default-model "deepseek/deepseek-v4.1-flash"
+	env "FLUENCE_API_KEY"
+	dynamic-models-authoritative #true
+
+	// Unknown request fields answer 400 `unsupported_provider_control`, so
+	// keep to the documented Chat Completions surface.
+	supports-developer-role #false
+	supports-store #false
+	// Qwen models default to `enable_thinking`, which is not an accepted field.
+	thinking-format "openai"
+	// Fluence admits a request on a byte-based estimate plus output and
+	// overhead, and tells coding clients to fill 70% of the window.
+	// https://inference.fluence.cloud/docs#context-windows
+	context-window-share 0.7
+}

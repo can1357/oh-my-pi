@@ -1,0 +1,12 @@
+auth "fluence" {
+	name "Fluence"
+	env "FLUENCE_API_KEY"
+	login "api-key" {
+		auth-url "https://inference.fluence.cloud/app/keys"
+		instructions "Create an API key with the inference permission, then paste it here"
+		prompt "Paste your Fluence API key" placeholder="..."
+		normalize "strip-bearer"
+		// `/models` is non-billable: public without a key, 401 for an invalid one.
+		validate "models-endpoint" label="Fluence" url="https://api.fluence.cloud/v1/models"
+	}
+}
