@@ -504,7 +504,9 @@ async function smokeTestJsEvalSession(worker: JsEvalWorkerHandle, sandbox: strin
 				`JS eval worker smoke: \`bun --version\` in the kernel reached neither bun nor the bun stub: ${JSON.stringify(probe)}`,
 			);
 		}
-		await smokeTrackedWrite(session);
+		// The tracked-write probe reports over a socket in the system temp dir, which the contained evaluator
+		// can neither write nor reach: contained touch reports go to the sandbox host.
+		if (sandbox === undefined) await smokeTrackedWrite(session);
 	} finally {
 		await worker.terminate().catch(() => undefined);
 	}
