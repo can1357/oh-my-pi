@@ -149,13 +149,14 @@ enum Access<'a> {
 
 /// Build the hardened argv prefix.
 ///
-/// Reads get `--no-optional-locks`, which already keeps them from rewriting
-/// the index, so status keeps the built-in fsmonitor and the untracked cache: a
+/// Reads get `--no-optional-locks`. It keeps `git status` from rewriting the
+/// index, so status keeps the built-in fsmonitor and the untracked cache: a
 /// whole-worktree status on a large repo polled by every open session is far
-/// cheaper with both. Other reads gain nothing from fsmonitor, so they pin it
-/// off rather than find out whether it is a hook. Writes pin both off so a
-/// transient subprocess never mutates fsmonitor/untracked-cache state in the
-/// index.
+/// cheaper with both. `git diff` refreshes the index even so, unless it runs
+/// with `diff.autoRefreshIndex=false`. Other reads gain nothing from fsmonitor,
+/// so they pin it off rather than find out whether it is a hook. Writes pin
+/// both off so a transient subprocess never mutates fsmonitor/untracked-cache
+/// state in the index.
 fn hardened_args(args: &[String], access: Access<'_>) -> Vec<String> {
 	let mut out = Vec::with_capacity(args.len() + 5);
 	if !matches!(access, Access::Write) && !args.iter().any(|arg| arg == "--no-optional-locks") {
