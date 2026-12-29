@@ -163,7 +163,9 @@ async function runGateProbe(
 			windowsVerbatimArguments: cmdShell,
 			stdin: Buffer.from(input),
 			signal,
-			detached: true,
+			// A group to kill on POSIX. Windows kills the process tree without one, and a detached child there may open
+			// console windows.
+			detached: process.platform !== "win32",
 		});
 		// Drains both pipes; a background process that kept them open can outlast the shell's exit.
 		const finished = child.wait({ allowNonZero: true, allowAbort: true });
@@ -1085,11 +1087,19 @@ export class TtsrCoordinator {
 		const probeVerdicts = candidates.map(candidate =>
 			"command" in candidate ? probe(candidate.rule, candidate.command) : undefined,
 		);
-		const judge = asked.length > 0 ? this.#host.ruleJudge() : undefined;
-		let judged: RuleProbabilities | undefined;
-		if (judge) {
+		/** The first probe among the first `count` candidates, in rule order, that refuses the call. */
+		const probeRefusal = async (count: number): Promise<OutputVerdict | undefined> => {
+			for (let index = 0; index < count; index++) {
+				const probed = await probeVerdicts[index];
+				if (probed) return { rule: candidates[index]!.rule, output: shown, unjudged: probed.unjudged, probed: true };
+			}
+			return undefined;
+		};
+		const askJudge = async (): Promise<RuleProbabilities | undefined> => {
+			const judge = asked.length > 0 ? this.#host.ruleJudge() : undefined;
+			if (!judge) return undefined;
 			try {
-				judged = await untilAborted(deadline, () =>
+				return await untilAborted(deadline, () =>
 					judgeRuleProbabilities(judge, shown, asked, { signal: deadline }),
 				);
 			} catch (error) {
@@ -1099,8 +1109,15 @@ export class TtsrCoordinator {
 					subject: shown.subject,
 					error: error instanceof Error ? error.message : String(error),
 				});
+				return undefined;
 			}
-		}
+		};
+		const answer = askJudge();
+		// No answer changes a refusal by a probe that comes before every judged rule.
+		const leading = candidates.findIndex(candidate => !("command" in candidate));
+		const early = await Promise.race([probeRefusal(Math.max(leading, 0)), answer.then(() => undefined)]);
+		if (early) return early;
+		const judged = await answer;
 		const truncated = judged?.truncated === true;
 		let askedIndex = 0;
 		let judgeRefusal: OutputVerdict | undefined;
@@ -1133,11 +1150,7 @@ export class TtsrCoordinator {
 			}
 		}
 		if (judgeRefusal) refusal.abort();
-		for (let index = 0; index < before; index++) {
-			const probed = await probeVerdicts[index];
-			if (probed) return { rule: candidates[index]!.rule, output: shown, unjudged: probed.unjudged, probed: true };
-		}
-		return judgeRefusal ?? { output: shown };
+		return (await probeRefusal(before)) ?? judgeRefusal ?? { output: shown };
 	}
 
 	/**

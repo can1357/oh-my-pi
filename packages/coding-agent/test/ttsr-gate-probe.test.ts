@@ -174,6 +174,23 @@ describe("TTSR gate command probes", () => {
 		expect(fs.readFileSync(path.join(dir, "runs"), "utf8")).toBe("x\n");
 	});
 
+	it("[probe-31] refuses for a probe before every judged rule without waiting for the judge", async () => {
+		const { judge } = fakeJudge({}, Promise.withResolvers<void>().promise);
+		const asked = judgedRule("asked", { gate: "before", question: DELETES, scope: ["tool:bash"] });
+		const refusalOf = (rules: Rule[]) =>
+			Promise.race([
+				probeSetup(rules, undefined, judge)
+					.coordinator.gateToolCall({ tool: bash, args: RM, toolCallId: "call-1" })
+					.then(({ refusal }) => refusal),
+				Bun.sleep(1_000).then(() => "still waiting"),
+			]);
+		expect(await refusalOf([probeRule("allows", "exit 0"), probeRule("no-rm", "exit 1"), asked])).toContain(
+			"no-rm guidance",
+		);
+		// A judged rule before the probe may still be the one that refuses.
+		expect(await refusalOf([asked, probeRule("no-rm", "exit 1")])).toBe("still waiting");
+	});
+
 	it("[probe-27] logs the end of a timed-out command's stderr at debug level, not in its warning", async () => {
 		const timeout = new AbortController();
 		vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeout.signal);
