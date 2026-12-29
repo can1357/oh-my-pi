@@ -141,6 +141,11 @@ _ADVISOR_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "paused", 
 _decode_advisor_status = cast("Decoder[AdvisorStatus]", literal(_ADVISOR_STATUS_VALUES))
 
 
+ContextCategory: TypeAlias = Literal["system-prompt", "instruction-files", "skills", "built-in-tools", "custom-tools", "user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"]
+_CONTEXT_CATEGORY_VALUES: Final[frozenset[str]] = frozenset({"system-prompt", "instruction-files", "skills", "built-in-tools", "custom-tools", "user-messages", "assistant-messages", "assistant-thinking", "tool-calls", "tool-output"})
+_decode_context_category = cast("Decoder[ContextCategory]", literal(_CONTEXT_CATEGORY_VALUES))
+
+
 BtwStatus: TypeAlias = Literal["running", "complete", "cancelled", "error", "interrupted"]
 """Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran."""
 _BTW_STATUS_VALUES: Final[frozenset[str]] = frozenset({"running", "complete", "cancelled", "error", "interrupted"})
@@ -729,6 +734,13 @@ class AdvisorInfo:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ModelPresetsState:
+    """Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own."""
+    names: tuple[str, ...]
+    active: str | None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionState:
     session_id: str
     model: ModelInfo | None = None
@@ -784,6 +796,8 @@ class SessionState:
     """System prompt sections, for session dumps."""
     dump_tools: tuple[ToolDescriptor, ...] = ()
     context_usage: ContextUsage | None = None
+    model_presets: ModelPresetsState = field(default_factory=lambda: parse_model_presets_state({"names": [], "active": None}, "modelPresets"))
+    """Saved model presets and the active one; `active` is `null` when none."""
     compaction_boundaries: CompactionBoundaries | None = None
     """Where automatic compaction runs; null when no automatic compaction would run or the window is unknown."""
     goal: GoalModeState | None = None
@@ -1045,6 +1059,28 @@ class SessionStats:
     edit_rejections: dict[str, float] | None = None
     """Failed edits by the engine's `errorKind`."""
     context_usage: ContextUsage | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextCategoryUsage:
+    id: ContextCategory
+    label: str
+    tokens: int
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ContextCategoryBreakdown:
+    """Context usage by the categories of the `/context` panel."""
+    context_window: int
+    used_tokens: int
+    auto_compact_buffer_tokens: int
+    """Tokens kept free above the configured compaction threshold."""
+    free_tokens: int
+    """What is left of the window after the used tokens and the buffer."""
+    categories: tuple[ContextCategoryUsage, ...]
+    """Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`."""
+    threshold_tokens: int | None = None
+    """The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -2404,6 +2440,14 @@ def parse_advisor_info(value: object, path: str = "AdvisorInfo") -> AdvisorInfo:
     )
 
 
+def parse_model_presets_state(value: object, path: str = "ModelPresetsState") -> ModelPresetsState:
+    payload = expect_object(value, path)
+    return ModelPresetsState(
+        names=required(payload, "names", array(decode_str), path),
+        active=required(payload, "active", nullable(decode_str), path),
+    )
+
+
 def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
     payload = expect_object(value, path)
     return SessionState(
@@ -2444,6 +2488,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         system_prompt=defaulted(payload, "systemPrompt", scalar_or_array(decode_str), path, ()),
         dump_tools=defaulted(payload, "dumpTools", array(parse_tool_descriptor), path, ()),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
+        model_presets=defaulted(payload, "modelPresets", parse_model_presets_state, path, parse_model_presets_state({"names": [], "active": None}, path)),
         compaction_boundaries=defaulted(payload, "compactionBoundaries", nullable(parse_compaction_boundaries), path, None),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
         loop=defaulted(payload, "loop", nullable(parse_loop_state), path, None),
@@ -2709,6 +2754,27 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
         routed_models=optional(payload, "routedModels", record(decode_float), path),
         edit_rejections=optional(payload, "editRejections", record(decode_float), path),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
+    )
+
+
+def parse_context_category_usage(value: object, path: str = "ContextCategoryUsage") -> ContextCategoryUsage:
+    payload = expect_object(value, path)
+    return ContextCategoryUsage(
+        id=required(payload, "id", _decode_context_category, path),
+        label=required(payload, "label", decode_str, path),
+        tokens=required(payload, "tokens", decode_int, path),
+    )
+
+
+def parse_context_category_breakdown(value: object, path: str = "ContextCategoryBreakdown") -> ContextCategoryBreakdown:
+    payload = expect_object(value, path)
+    return ContextCategoryBreakdown(
+        context_window=required(payload, "contextWindow", decode_int, path),
+        used_tokens=required(payload, "usedTokens", decode_int, path),
+        auto_compact_buffer_tokens=required(payload, "autoCompactBufferTokens", decode_int, path),
+        free_tokens=required(payload, "freeTokens", decode_int, path),
+        categories=required(payload, "categories", array(parse_context_category_usage), path),
+        threshold_tokens=optional(payload, "thresholdTokens", decode_int, path),
     )
 
 
@@ -4241,6 +4307,11 @@ class WireClient:
         params: dict[str, object] = {}
         return parse_session_stats(self._command("get_session_stats", params), "get_session_stats")
 
+    def get_context_breakdown(self) -> ContextCategoryBreakdown:
+        """What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown."""
+        params: dict[str, object] = {}
+        return parse_context_category_breakdown(self._command("get_context_breakdown", params), "get_context_breakdown")
+
     def get_session_lease(self, session_ids: Sequence[str]) -> GetSessionLeaseResult:
         """Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed."""
         params: dict[str, object] = {}
@@ -4713,6 +4784,9 @@ __all__ = [
     "ConfigWarningsChangedEvent",
     "ConfiguredThinkingLevel",
     "ConfirmUiRequest",
+    "ContextCategory",
+    "ContextCategoryBreakdown",
+    "ContextCategoryUsage",
     "ContextUsage",
     "CustomMessage",
     "DeveloperMessage",
@@ -4779,6 +4853,7 @@ __all__ = [
     "ModelPickerResult",
     "ModelPickerRole",
     "ModelPickerRow",
+    "ModelPresetsState",
     "NavigateTreeResult",
     "NegotiateProtocolResult",
     "NoticeEvent",
@@ -4931,6 +5006,8 @@ __all__ = [
     "parse_config_update_event",
     "parse_config_warnings_changed_event",
     "parse_confirm_ui_request",
+    "parse_context_category_breakdown",
+    "parse_context_category_usage",
     "parse_context_usage",
     "parse_custom_message",
     "parse_developer_message",
@@ -4988,6 +5065,7 @@ __all__ = [
     "parse_model_picker_result",
     "parse_model_picker_role",
     "parse_model_picker_row",
+    "parse_model_presets_state",
     "parse_navigate_tree_result",
     "parse_negotiate_protocol_result",
     "parse_notice_event",

@@ -564,6 +564,12 @@ export interface AdvisorInfo {
 	model?: AdvisorModel;
 }
 
+/** Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own. */
+export interface ModelPresetsState {
+	names: string[];
+	active: string | null;
+}
+
 export interface SessionState {
 	sessionId: string;
 	model?: ModelInfo;
@@ -619,6 +625,8 @@ export interface SessionState {
 	systemPrompt?: string[];
 	dumpTools?: ToolDescriptor[];
 	contextUsage?: ContextUsage;
+	/** Saved model presets and the active one; `active` is `null` when none. */
+	modelPresets?: ModelPresetsState;
 	/** Where automatic compaction runs; null when no automatic compaction would run or the window is unknown. */
 	compactionBoundaries?: CompactionBoundaries | null;
 	/** Current goal mode; null when the session has no goal. */
@@ -856,6 +864,28 @@ export interface SessionStats {
 	/** Failed edits by the engine's `errorKind`. */
 	editRejections?: Record<string, number>;
 	contextUsage?: ContextUsage;
+}
+
+export type ContextCategory = "system-prompt" | "instruction-files" | "skills" | "built-in-tools" | "custom-tools" | "user-messages" | "assistant-messages" | "assistant-thinking" | "tool-calls" | "tool-output";
+
+export interface ContextCategoryUsage {
+	id: ContextCategory;
+	label: string;
+	tokens: number;
+}
+
+/** Context usage by the categories of the `/context` panel. */
+export interface ContextCategoryBreakdown {
+	contextWindow: number;
+	usedTokens: number;
+	/** Tokens kept free above the configured compaction threshold. */
+	autoCompactBufferTokens: number;
+	/** What is left of the window after the used tokens and the buffer. */
+	freeTokens: number;
+	/** Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`. */
+	categories: ContextCategoryUsage[];
+	/** The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover. */
+	thresholdTokens?: number;
 }
 
 export interface MessagesPage {
@@ -2269,6 +2299,7 @@ export interface RpcWireCommands {
 	bash: { params: BashParams; result: BashResult };
 	abort_bash: { params: undefined; result: undefined };
 	get_session_stats: { params: undefined; result: SessionStats };
+	get_context_breakdown: { params: undefined; result: ContextCategoryBreakdown };
 	get_session_lease: { params: GetSessionLeaseParams; result: GetSessionLeaseResult };
 	export_html: { params: ExportHtmlParams; result: ExportHtmlResult };
 	switch_session: { params: SwitchSessionParams; result: CancellationResult };

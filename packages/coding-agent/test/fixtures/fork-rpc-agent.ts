@@ -5,13 +5,13 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAdvisorEnabled } from "@oh-my-pi/pi-coding-agent/advisor/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
+import { cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import {
-	cfgCompactionAsyncEnabled,
 	cfgCompactionMethodOrder,
 	cfgCompactionThresholdTokens,
 	cfgExtendedContext,
@@ -75,31 +75,25 @@ const side = createMockModel({
 		return { content: ["Branch summary"] };
 	},
 });
-const sessionModel = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 const agent = new Agent({
 	getApiKey: () => "test-key",
-	initialState: {
-		model: defaultOn.has("text-only") ? { ...sessionModel, input: ["text"] } : sessionModel,
-		systemPrompt: ["Test"],
-		tools: [],
-	},
+	initialState: { model: getBundledModel("anthropic", "claude-sonnet-4-5")!, systemPrompt: ["Test"], tools: [] },
 	streamFn: mock.stream,
 });
 // Config values, not overrides, so the slash commands can turn them off again.
 const settings = Settings.isolated({
-	...(defaultOn.has("compaction") ? {} : { "compaction.enabled": false }),
+	"compaction.enabled": defaultOn.has("compaction"),
 	"goal.continuationModes": ["rpc"],
 });
 if (defaultOn.has("extended-context")) cfgExtendedContext.set(settings, true);
-// `compaction` compacts at half of the session model's 200K window, with a summary it can prepare in the background.
+// Compacts at half of the session model's 200K window, with a summary it can prepare in the background.
 if (defaultOn.has("compaction")) {
 	cfgCompactionThresholdTokens.set(settings, 100_000);
 	cfgCompactionMethodOrder.set(settings, ["soft"]);
 }
-if (defaultOn.has("compaction-sync")) cfgCompactionAsyncEnabled.set(settings, false);
-if (defaultOn.has("compaction-no-method")) cfgCompactionMethodOrder.set(settings, []);
-// The session model of `text-only` cannot read the images this method archives history into.
-if (defaultOn.has("compaction-images")) cfgCompactionMethodOrder.set(settings, ["snapcompact"]);
+if (defaultOn.has("model-preset")) {
+	cfgModelPresets.setEntry(settings, "alpha", { modelRoles: { default: "anthropic/claude-sonnet-4-5" } });
+}
 if (defaultOn.has("computer")) cfgComputerEnabled.set(settings, true);
 if (defaultOn.has("stt")) cfgSttEnabled.set(settings, true);
 if (defaultOn.has("offline")) cfgOffline.set(settings, true);

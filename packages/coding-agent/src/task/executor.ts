@@ -2132,22 +2132,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		// Keep the current preview when it is unchanged, so its identity marks a change.
 		if (!progress.streaming || !sameFields(progress.streaming, next)) progress.streaming = next;
 	};
-	/**
-	 * Reads where the session compacts at the emit boundary, so it follows model switches and settings changes.
-	 * Returns whether the positions changed.
-	 */
-	const refreshCompactionBoundaries = (): boolean => {
-		const model = activeSession?.model;
-		// A switched-to model that has not answered yet is not the one `progress` describes: keep the last positions.
-		if (!activeSession || !model || formatModelStringWithRouting(model) !== progress.resolvedModelIdentity) {
-			return false;
-		}
-		const current = compactionBoundaries;
-		const next = activeSession.compactionBoundaries;
-		if (current === next || (current && next && sameFields(current, next))) return false;
-		compactionBoundaries = next;
-		return true;
-	};
 	/** What the model now produces, other than a call it is writing; undefined once nothing streams. */
 	const setStreaming = (state: AgentStreaming | undefined) => {
 		streamingCall = undefined;
@@ -2185,7 +2169,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	const emitProgressNow = (force = false) => {
 		refreshRecentOutput();
 		refreshStreamingCall();
-		const boundariesChanged = refreshCompactionBoundaries();
 		const now = Date.now();
 		lastProgressCheckMs = now;
 		// The registry's liveness follows the agent's work, not the published cadence: a reasoning
@@ -2193,13 +2176,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		const activityGist =
 			progress.lastIntent ?? (progress.currentTool ? `running ${progress.currentTool}` : undefined);
 		if (activityGist && activeSession) reportActivity(activityGist, activeSession, now);
-		if (
-			!force &&
-			!boundariesChanged &&
-			now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS &&
-			!progressChangedSinceEmit()
-		) {
-			return;
+		if (!force && now - lastProgressEmitMs < PROGRESS_HEARTBEAT_MS && !progressChangedSinceEmit()) return;
+		// A switched-to model that has not answered yet is not the one `progress` describes: keep the last positions.
+		const model = activeSession?.model;
+		if (activeSession && model && formatModelStringWithRouting(model) === progress.resolvedModelIdentity) {
+			compactionBoundaries = activeSession.compactionBoundaries;
 		}
 		progress.durationMs = now - startTime;
 		lastEmittedProgress = { ...progress };

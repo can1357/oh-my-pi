@@ -2853,6 +2853,28 @@ func (v *AdvisorInfo) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own.
+type ModelPresetsState struct {
+	Names  []string `json:"names"`
+	Active *string  `json:"active"`
+}
+
+func (v *ModelPresetsState) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ModelPresetsState", v.decodeFrom)
+}
+
+func (v *ModelPresetsState) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ModelPresetsState
+	d := fieldDecoder{raw: raw, owner: "ModelPresetsState"}
+	d.required("names", &out.Names)
+	d.nullable("active", &out.Active)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SessionState struct {
 	SessionID     string         `json:"sessionId"`
 	Model         *ModelInfo     `json:"model,omitempty"`
@@ -2908,6 +2930,8 @@ type SessionState struct {
 	SystemPrompt []string         `json:"systemPrompt"`
 	DumpTools    []ToolDescriptor `json:"dumpTools"`
 	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
+	// Saved model presets and the active one; `active` is `null` when none.
+	ModelPresets ModelPresetsState `json:"modelPresets"`
 	// Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.
 	CompactionBoundaries *CompactionBoundaries `json:"compactionBoundaries"`
 	// Current goal mode; null when the session has no goal.
@@ -2961,6 +2985,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("systemPrompt", &out.SystemPrompt, `[]`)
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
 	d.optional("contextUsage", &out.ContextUsage)
+	d.defaulted("modelPresets", &out.ModelPresets, `{"names":[],"active":null}`)
 	d.defaulted("compactionBoundaries", &out.CompactionBoundaries, `null`)
 	d.defaulted("goal", &out.Goal, `null`)
 	d.defaulted("loop", &out.Loop, `null`)
@@ -3649,6 +3674,91 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("routedModels", &out.RoutedModels)
 	d.optional("editRejections", &out.EditRejections)
 	d.optional("contextUsage", &out.ContextUsage)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ContextCategory string
+
+const (
+	ContextCategorySystemPrompt      ContextCategory = "system-prompt"
+	ContextCategoryInstructionFiles  ContextCategory = "instruction-files"
+	ContextCategorySkills            ContextCategory = "skills"
+	ContextCategoryBuiltInTools      ContextCategory = "built-in-tools"
+	ContextCategoryCustomTools       ContextCategory = "custom-tools"
+	ContextCategoryUserMessages      ContextCategory = "user-messages"
+	ContextCategoryAssistantMessages ContextCategory = "assistant-messages"
+	ContextCategoryAssistantThinking ContextCategory = "assistant-thinking"
+	ContextCategoryToolCalls         ContextCategory = "tool-calls"
+	ContextCategoryToolOutput        ContextCategory = "tool-output"
+)
+
+func (v *ContextCategory) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ContextCategory")
+	if err != nil {
+		return err
+	}
+	switch value := ContextCategory(s); value {
+	case ContextCategorySystemPrompt, ContextCategoryInstructionFiles, ContextCategorySkills, ContextCategoryBuiltInTools, ContextCategoryCustomTools, ContextCategoryUserMessages, ContextCategoryAssistantMessages, ContextCategoryAssistantThinking, ContextCategoryToolCalls, ContextCategoryToolOutput:
+		*v = value
+		return nil
+	}
+	return unknownValue("ContextCategory", s)
+}
+
+type ContextCategoryUsage struct {
+	ID     ContextCategory `json:"id"`
+	Label  string          `json:"label"`
+	Tokens int64           `json:"tokens"`
+}
+
+func (v *ContextCategoryUsage) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextCategoryUsage", v.decodeFrom)
+}
+
+func (v *ContextCategoryUsage) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextCategoryUsage
+	d := fieldDecoder{raw: raw, owner: "ContextCategoryUsage"}
+	d.required("id", &out.ID)
+	d.required("label", &out.Label)
+	d.required("tokens", &out.Tokens)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Context usage by the categories of the `/context` panel.
+type ContextCategoryBreakdown struct {
+	ContextWindow int64 `json:"contextWindow"`
+	UsedTokens    int64 `json:"usedTokens"`
+	// Tokens kept free above the configured compaction threshold.
+	AutoCompactBufferTokens int64 `json:"autoCompactBufferTokens"`
+	// What is left of the window after the used tokens and the buffer.
+	FreeTokens int64 `json:"freeTokens"`
+	// Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`.
+	Categories []ContextCategoryUsage `json:"categories"`
+	// The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover.
+	ThresholdTokens *int64 `json:"thresholdTokens,omitempty"`
+}
+
+func (v *ContextCategoryBreakdown) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextCategoryBreakdown", v.decodeFrom)
+}
+
+func (v *ContextCategoryBreakdown) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextCategoryBreakdown
+	d := fieldDecoder{raw: raw, owner: "ContextCategoryBreakdown"}
+	d.required("contextWindow", &out.ContextWindow)
+	d.required("usedTokens", &out.UsedTokens)
+	d.required("autoCompactBufferTokens", &out.AutoCompactBufferTokens)
+	d.required("freeTokens", &out.FreeTokens)
+	d.required("categories", &out.Categories)
+	d.optional("thresholdTokens", &out.ThresholdTokens)
 	if d.err != nil {
 		return d.err
 	}
@@ -9277,6 +9387,13 @@ func (c Commands) AbortBash(ctx context.Context) error {
 func (c Commands) GetSessionStats(ctx context.Context) (SessionStats, error) {
 	var out SessionStats
 	err := c.call(ctx, "get_session_stats", nil, 0, &out)
+	return out, err
+}
+
+// GetContextBreakdown sends "get_context_breakdown": What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown.
+func (c Commands) GetContextBreakdown(ctx context.Context) (ContextCategoryBreakdown, error) {
+	var out ContextCategoryBreakdown
+	err := c.call(ctx, "get_context_breakdown", nil, 0, &out)
 	return out, err
 }
 

@@ -160,6 +160,9 @@ Environment variables are never written back to `config.yml`. Variables declared
 | `PI_INTENT_TRACING`                                 | `tools.intentTracing`                             | Uses the boolean env parser.                                                                                      |
 | `PI_SSH_MULTIPLEXING`                               | `ssh.multiplexing`                                | `0` stops `ssh://` from injecting ControlMaster/ControlPath/ControlPersist; ssh_config applies as is.             |
 | `PI_AUTO_QA`                                        | `dev.autoqa`                                      | Enables/disables automated tool issue reporting, subject to saved consent.                                        |
+| `PI_PERF_SAMPLING`                                  | `dev.perfSampling`                                | Uses the boolean env parser.                                                                                      |
+| `PI_PERF_PUSH_URL`                                  | `dev.perfPush.endpoint`                           | Ignored when it comes from the project's `.env`.                                                                  |
+| `PI_PERF_PUSH_TOKEN`                                | `dev.perfPush.token`                              | Bearer token for the digest endpoint.                                                                             |
 | `PI_NO_THINKING_LOOP_GUARD`                         | `model.loopGuard.enabled`                         | Only `1` disables; other values do not override the setting.                                                      |
 | `SEARXNG_ENDPOINT` / `SEARXNG_TOKEN`                | `searxng.endpoint` / `searxng.token`              | Fallbacks when the setting is absent, null, or blank.                                                             |
 | `SEARXNG_BASIC_USERNAME` / `SEARXNG_BASIC_PASSWORD` | `searxng.basicUsername` / `searxng.basicPassword` | Fallbacks only when absent or null; configured empty strings remain valid credentials.                            |
@@ -1370,6 +1373,30 @@ The session journal (`session.jsonl`) records the experiment as `custom` entries
 - `spotlight:find` — one per `find` call the session ran: `ranker` is `spotlight`, or `judge` when `spotlight.experiment.find` is off or Spotlight failed.
 
 The result's `details.spotlight` trace carries the same sizes and coins, `savedTokens`, and for a changed text `original` (the original as a session artifact, its kept runs and reasons, and its per-line heat: each line's rank among the lines Spotlight scored, `0`–`9`). A held-out result's trace adds `holdout: true`; `savedTokens` is the would-be saving, `original.kept` the would-be kept runs, and `original.shapedUrl` the session artifact holding the would-be text.
+
+### Background CPU sampling
+
+`dev.perfSampling` (default `false`) CPU-profiles every `omp` thread for 5–20 s at random intervals while an agent run is active. The samples stay on this machine, in `perf/perf.db` under the agent directory; `/perf [days]` shows them.
+
+To have a service of your own look for something to optimize, set both of these as well. The daemon then sends it a digest of the last two UTC days every 12 hours:
+
+```yaml
+dev:
+  perfSampling: true
+  perfPush:
+    endpoint: https://example.com/intake/owner/repo
+    token: your-bearer-token
+```
+
+| Key                     | Type   | Default | Notes                                                                                                                  |
+| ----------------------- | ------ | ------- | ---------------------------------------------------------------------------------------------------------------------- |
+| `dev.perfPush.endpoint` | string | unset   | Complete URL that receives the digest as a JSON `POST`. Redirects are not followed.                                    |
+| `dev.perfPush.token`    | string | unset   | Sent as `Authorization: Bearer`. A credential: masked in `/settings` and in `omp config`.                              |
+
+- Nothing is sent unless both are set and sampling is on, or when nothing was sampled since the last digest.
+- A digest holds `omp`'s own functions and source locations, thread names, times and counts. Extensions, project files and evaluated code appear only as `(other code)`.
+- An unreachable or overloaded endpoint is tried again after 15 minutes at the earliest; any other refusal waits for the next digest. Failures are in the log only.
+- Project settings and a project's `.env` cannot set the endpoint, so a repository cannot redirect your token.
 
 ### Other groups
 

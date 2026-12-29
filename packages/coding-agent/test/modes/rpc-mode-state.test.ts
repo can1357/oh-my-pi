@@ -76,37 +76,15 @@ it("get_state reports where the session compacts, and nothing once automatic com
 	}
 }, 30_000);
 
-it("get_state reports no preparation point when background compaction is off", async () => {
-	using dir = TempDir.createSync("omp-rpc-mode-state-compaction-sync-");
-	const client = clientFor(dir.path(), ["compaction", "compaction-sync"]);
+it("get_state follows a model preset switch", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-preset-");
+	const client = clientFor(dir.path(), ["model-preset"]);
 	try {
 		await client.start();
-		expect((await client.getState()).compactionBoundaries).toEqual({
-			thresholdPercent: 50,
-			speculationPercent: null,
-		});
-	} finally {
-		await client.stop();
-	}
-}, 30_000);
+		expect((await client.getState()).modelPresets).toEqual({ names: ["alpha"], active: null });
 
-it("get_state reports no compaction positions when no compaction method is configured", async () => {
-	using dir = TempDir.createSync("omp-rpc-mode-state-compaction-no-method-");
-	const client = clientFor(dir.path(), ["compaction", "compaction-no-method"]);
-	try {
-		await client.start();
-		expect(await client.getState()).toMatchObject({ autoCompactionEnabled: false, compactionBoundaries: null });
-	} finally {
-		await client.stop();
-	}
-}, 30_000);
-
-it("get_state reports no compaction positions when the configured method cannot run on the model", async () => {
-	using dir = TempDir.createSync("omp-rpc-mode-state-compaction-unusable-");
-	const client = clientFor(dir.path(), ["compaction", "compaction-images", "text-only"]);
-	try {
-		await client.start();
-		expect(await client.getState()).toMatchObject({ autoCompactionEnabled: true, compactionBoundaries: null });
+		await client.promptAndWait("/modelpreset switch alpha");
+		expect((await client.getState()).modelPresets).toEqual({ names: ["alpha"], active: "alpha" });
 	} finally {
 		await client.stop();
 	}

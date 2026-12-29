@@ -150,6 +150,10 @@ export const stateDefs = {
 		},
 		"One configured advisor: its name, runtime status, and resolved model.",
 	),
+	ModelPresetsState: doc(
+		{ names: "string[]", active: "string | null" },
+		"Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own.",
+	),
 	SessionState: {
 		"model?": "ModelInfo",
 		"thinkingLevel?": "ThinkingLevel",
@@ -230,6 +234,10 @@ export const stateDefs = {
 		systemPrompt: absentAs(doc("string[]", "System prompt sections, for session dumps."), []),
 		dumpTools: absentAs("ToolDescriptor[]", []),
 		"contextUsage?": "ContextUsage",
+		modelPresets: absentAs(
+			doc("ModelPresetsState", "Saved model presets and the active one; `active` is `null` when none."),
+			{ names: [], active: null },
+		),
 		compactionBoundaries: absentAs(
 			doc(
 				"CompactionBoundaries | null",
@@ -446,6 +454,26 @@ export const stateDefs = {
 		"editRejections?": doc("Record<string, number>", "Failed edits by the engine's `errorKind`."),
 		"contextUsage?": "ContextUsage",
 	},
+	ContextCategory:
+		"'system-prompt' | 'instruction-files' | 'skills' | 'built-in-tools' | 'custom-tools' | 'user-messages' | 'assistant-messages' | 'assistant-thinking' | 'tool-calls' | 'tool-output'",
+	ContextCategoryUsage: { id: "ContextCategory", label: "string", tokens: "number.integer" },
+	ContextCategoryBreakdown: doc(
+		{
+			contextWindow: "number.integer",
+			usedTokens: "number.integer",
+			autoCompactBufferTokens: doc("number.integer", "Tokens kept free above the configured compaction threshold."),
+			freeTokens: doc("number.integer", "What is left of the window after the used tokens and the buffer."),
+			"thresholdTokens?": doc(
+				"number.integer",
+				"The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover.",
+			),
+			categories: doc(
+				"ContextCategoryUsage[]",
+				"Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`.",
+			),
+		},
+		"Context usage by the categories of the `/context` panel.",
+	),
 	MessagesPage: {
 		messages: "AgentMessage[]",
 		totalMessages: "number.integer",

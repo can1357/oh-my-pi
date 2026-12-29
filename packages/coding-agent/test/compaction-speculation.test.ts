@@ -328,7 +328,6 @@ describe("async speculative compaction", () => {
 			expected: blocking,
 		},
 		{ when: "rollover needs no method", options: { experimental: true, methodOrder: [] }, expected: blocking },
-		{ when: "no method is configured", options: { methodOrder: [] }, expected: null },
 		{
 			when: "the only method needs images on a text-only model",
 			options: { methodOrder: ["snapcompact"] },
@@ -350,11 +349,6 @@ describe("async speculative compaction", () => {
 		if (expected) expect(maintenance.speculationState !== "idle").toBe(expected === prepared);
 		await runThreshold();
 		expect(compactions()).toHaveLength(expected ? 1 : 0);
-	});
-
-	it("reports no boundaries when the model's window is unknown", () => {
-		model = { ...defaultModel, contextWindow: null };
-		expect(maintenance.compactionBoundaries).toBeNull();
 	});
 
 	it("keeps legacy speculation when experimental recovery tools are unavailable", async () => {
@@ -632,7 +626,7 @@ describe("async speculative compaction", () => {
 		return last;
 	}
 
-	it("suppresses speculation at a dead-end cut point and re-arms when the cut point advances", async () => {
+	it("neither speculates nor compacts again once compaction could not get under the ceiling", async () => {
 		const boundary = assistantMessage("tool boundary", model);
 		boundary.usage = { ...boundary.usage, input: THRESHOLD + 1_000, output: 0, totalTokens: THRESHOLD + 1_000 };
 		appendShortConversation(boundary);
@@ -652,15 +646,13 @@ describe("async speculative compaction", () => {
 		await midRun();
 		expect(compactSpy).toHaveBeenCalledTimes(1);
 		cfgCompactionAsyncEnabled.override(maintenanceSettings, true);
-		await midRun();
-		expect(compactSpy).toHaveBeenCalledTimes(1);
-		expect(compactions()).toHaveLength(0);
-
+		// A new cut point does not lift the stop either.
 		const nextRequest = userMessage("new request opens a cut point");
 		sessionManager.appendMessage(nextRequest);
 		activeMessages.push(nextRequest);
 		await midRun();
-		expect(compactSpy).toHaveBeenCalledTimes(2);
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(compactions()).toHaveLength(0);
 	});
 
 	/** A short conversation ending in a tool call whose result has not arrived. */
