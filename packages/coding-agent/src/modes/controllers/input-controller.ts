@@ -518,7 +518,8 @@ export class InputController {
 				if (this.ctx.session.sessionId !== sessionId) return;
 				if (collapsesPaste(text)) {
 					const lineCount = text.split("\n").length;
-					await this.#resolveLargePaste(rich, lineCount);
+					if (this.#largePasteOpensMenu(lineCount)) await this.presentLargePasteMenu(rich, lineCount);
+					else this.ctx.composer.insertTextAttachment(rich);
 				} else {
 					this.ctx.composer.insertRichText(rich);
 				}
@@ -531,13 +532,13 @@ export class InputController {
 			this.handleLargePaste(text, lineCount);
 			return true;
 		}
-		if (!this.#savesLargePasteToFile(text, lineCount) && !this.#largePasteOpensMenu(lineCount)) return false;
+		if (!this.#largePasteOpensMenu(lineCount)) return false;
 		const pending = { text, lineCount };
 		this.#pendingLargePaste = pending;
 		queueMicrotask(() => {
 			if (this.#pendingLargePaste !== pending) return;
 			this.#pendingLargePaste = undefined;
-			void this.#resolveLargePaste(text, lineCount);
+			void this.presentLargePasteMenu(text, lineCount);
 		});
 		return true;
 	}
@@ -3647,10 +3648,10 @@ export class InputController {
 				return;
 			}
 			if (destination === "composer") {
-				// Markers add no lines, so the text alone tells whether the menu or a file is in reach.
+				// Markers add no lines, so the text alone tells whether the menu is in reach.
 				const unmarked = parts.filter(part => typeof part === "string").join("");
 				const lineCount = unmarked.split("\n").length;
-				if (this.#savesLargePasteToFile(unmarked, lineCount) || this.#largePasteOpensMenu(lineCount)) {
+				if (this.#largePasteOpensMenu(lineCount)) {
 					// Numbered as the composer will number their chips, after the images the draft keeps.
 					let n = this.ctx.composer.keptImageCount();
 					const text = parts.map(part => (typeof part === "string" ? part : `[image ${++n}]`)).join("");
@@ -3694,7 +3695,7 @@ export class InputController {
 			const spans = isSecretsPasteEnabled(cfgSecretsEnabled.get(this.ctx.settings)) ? detectPastedSecrets(text) : [];
 			const content = spans.length > 0 ? await this.#namePastedSecrets(text, spans) : text;
 			if (this.ctx.session.sessionId !== sessionId) return;
-			await this.#resolveLargePaste(content, lineCount);
+			await this.presentLargePasteMenu(content, lineCount);
 			// The composer that took the text, not whatever holds focus once the menu closes.
 			await this.#trackImagePaste(chips => {
 				const sink = this.#editorImageSink(chips);
@@ -4044,14 +4045,12 @@ export class InputController {
 	}
 
 	/**
-	 * A paste big enough to collapse, read from the clipboard into the composer: pastes over
-	 * `paste.autoFileThreshold` lines save straight to a `local://` file, pastes reaching
-	 * `paste.largeMenuThreshold` open the large-paste menu (fired and forgotten), and the rest
-	 * collapse to a text chip.
+	 * A paste big enough to collapse, read from the clipboard into the composer: at the configured
+	 * `paste.largeMenuThreshold` line count the large-paste menu decides what it becomes (fired and
+	 * forgotten); below it, or with the menu off, it is staged as a text chip.
 	 */
 	handleLargePaste(text: string, lineCount: number): void {
-		if (this.#savesLargePasteToFile(text, lineCount) || this.#largePasteOpensMenu(lineCount))
-			void this.#resolveLargePaste(text, lineCount);
+		if (this.#largePasteOpensMenu(lineCount)) void this.presentLargePasteMenu(text, lineCount);
 		else this.ctx.composer.insertTextAttachment(text);
 	}
 
@@ -4061,28 +4060,10 @@ export class InputController {
 		return threshold > 0 && lineCount >= threshold;
 	}
 
-	/**
-	 * Whether a paste skips the large-paste menu and saves straight to a `local://` file
-	 * (`paste.autoFileThreshold`; 0 disables auto-saving).
-	 */
-	#savesLargePasteToFile(content: RichText, lineCount: number): content is string {
+	/** Whether the large-paste menu offers a file first for `lineCount` lines (`paste.autoFileThreshold`; 0 never). */
+	#prefersPasteFile(lineCount: number): boolean {
 		const threshold = cfgPasteAutoFileThreshold.get(this.ctx.settings);
-		return threshold > 0 && lineCount > threshold && typeof content === "string";
-	}
-
-	/**
-	 * Apply the large-paste decision: over `paste.autoFileThreshold` lines save straight to
-	 * `local://`, at the menu threshold present the menu, otherwise collapse to a text chip. Saves
-	 * hold later input until the file and its reference are in the draft.
-	 */
-	async #resolveLargePaste(content: RichText, lineCount: number): Promise<void> {
-		if (this.#savesLargePasteToFile(content, lineCount)) {
-			await this.#duringProtectedPaste(() => this.#attachPasteAsFile(content, lineCount));
-		} else if (this.#largePasteOpensMenu(lineCount)) {
-			await this.presentLargePasteMenu(content, lineCount);
-		} else {
-			this.ctx.composer.insertTextAttachment(content);
-		}
+		return threshold > 0 && lineCount > threshold;
 	}
 
 	/**
@@ -4099,22 +4080,29 @@ export class InputController {
 		const INLINE = "Paste inline";
 		const EDITABLE_TEXT = "Insert as editable text";
 
+		const options = [
+			{
+				label: WRAPPED_BLOCK,
+				description: "Wrap the text in <attachment> tags, collapsed to a chip",
+				icon: "code",
+			},
+			{ label: INLINE, description: "Collapse the text to an inline chip", icon: "tag" },
+			{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed", icon: "pen" },
+		];
+		if (typeof content === "string") {
+			// The menu opens on its first option, so leading with the file also makes it the default.
+			options.splice(this.#prefersPasteFile(lineCount) ? 0 : 1, 0, {
+				label: LOCAL_FILE,
+				description: "Save the text to a local://paste file",
+				icon: "file",
+			});
+		}
+
 		let choice: string | undefined;
 		try {
 			choice = await this.ctx.showHookSelector(
 				`Pasted ${lineCount} lines`,
-				[
-					{
-						label: WRAPPED_BLOCK,
-						description: "Wrap the text in <attachment> tags, collapsed to a chip",
-						icon: "code",
-					},
-					...(typeof content === "string"
-						? [{ label: LOCAL_FILE, description: "Save the text to a local://paste file", icon: "file" }]
-						: []),
-					{ label: INLINE, description: "Collapse the text to an inline chip", icon: "tag" },
-					{ label: EDITABLE_TEXT, description: "Insert the raw text into the editor, uncollapsed", icon: "pen" },
-				],
+				options,
 				{
 					helpText: `${actionKey("tui.select.cancel", this.ctx.keybindings)} to paste inline`,
 				},
