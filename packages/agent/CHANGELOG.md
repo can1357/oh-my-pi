@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.8.16] - 2026-12-29
+
+### Fixed
+
+- Cancelling conversation compaction no longer triggers a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added
