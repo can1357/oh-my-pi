@@ -4,7 +4,7 @@
  * working; no glyph while the call's spinner is stopped). The call follows
  * the streaming content (the last {@link STREAM_ROWS} lines while
  * collapsed, `streaming` in the bottom edge until the args are final); the
- * result shows the first {@link PREVIEW_ROWS} lines then `… N more lines`,
+ * result shows the first {@link PREVIEW_ROWS} wrapped rows then an expand hint,
  * the progress text while partial and the diagnostics tree.
  *
  * `write-card`: a URL write's status line (`⏳ IRC ➤ Reviewer`, `✔ Config:
@@ -24,7 +24,7 @@ import { diagnosticsRows, fileLink, sectionDiagnostics, wrapGutterRow } from "./
 import { bracketed, expandHint, frameInner, frameRows, isActive, spinnerGlyph, statusIcon } from "./frame";
 import { defineToolLook, type ToolProps, toolProps } from "./look";
 
-/** Lines a collapsed result shows. */
+/** Wrapped source rows a collapsed result shows. */
 const PREVIEW_ROWS = 6;
 /** Lines a collapsed streaming call shows (its tail). */
 const STREAM_ROWS = 12;
@@ -82,11 +82,21 @@ function sourceRows(cx: PaintContext, source: UiNode, term: WriteTerm, expanded:
 		);
 		return rows;
 	}
-	const shown = expanded ? total : Math.min(total, PREVIEW_ROWS);
-	highlightCode(lines.slice(0, shown).join("\n"), lang, theme).forEach((line, i) =>
-		rows.push(...wrapGutterRow(theme, i + 1, gutter, replaceTabs(line), inner)),
-	);
-	const hidden = total - shown;
+	const limit = expanded ? Infinity : PREVIEW_ROWS;
+	const highlighted = highlightCode(total <= limit ? text : lines.slice(0, limit).join("\n"), lang, theme);
+	let complete = 0;
+	for (const line of highlighted) {
+		const room = limit - rows.length;
+		if (room === 0) break;
+		const wrapped = wrapGutterRow(theme, complete + 1, gutter, replaceTabs(line), inner);
+		if (wrapped.length > room) {
+			rows.push(...wrapped.slice(0, room));
+			break;
+		}
+		for (const row of wrapped) rows.push(row);
+		complete++;
+	}
+	const hidden = total - complete;
 	if (!expanded && hidden > 0)
 		rows.push(theme.fg("dim", `… ${hidden} more line${hidden === 1 ? "" : "s"} ${expandHint(theme)}`));
 	return rows;

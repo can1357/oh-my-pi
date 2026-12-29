@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { fileChangeCalls } from "../../../src/session/transcript/file-change-calls";
+import { FileChanges } from "../../../src/tools/file-changes";
 import "../../../src/ui/styles/tools/index";
 import "../../../src/ui/tools/index";
 import { printRows } from "../../../src/ui/print-rows";
@@ -52,6 +53,39 @@ describe("file change cards", () => {
 		});
 		expect(cards[0]?.args.path).toBeUndefined();
 	});
+});
+
+it("folds a bash-created single-line JSON file by wrapped rows and reveals the rest on expand", async () => {
+	const files = new FileChanges();
+	files.add({
+		path: outside("big.trace.json"),
+		before: null,
+		after: JSON.stringify({ start: "a".repeat(4096), retained: "after-the-fold", pad: "b".repeat(64 * 1024) }),
+	});
+	const [change] = fileChangeCalls("call", "bash", await files.details());
+	if (!change) throw new Error("Missing file change card");
+	const render = (width: number, expanded: boolean): string[] =>
+		printRows(
+			() => {
+				const call = fileChangeToolCall(change);
+				call.setExpanded(expanded);
+				return ToolBlock({ call });
+			},
+			width,
+			{ hyperlinks: false },
+		).map(row => Bun.stripANSI(row));
+
+	for (const width of [120, 160, 200]) {
+		const collapsed = render(width, false);
+		expect(collapsed.filter(row => /a{24}/.test(row))).toHaveLength(6);
+		const text = collapsed.join("\n");
+		expect(text).toContain("Ctrl+O: Expand");
+		expect(text).not.toContain("after-the-fold");
+	}
+	const expanded = render(120, true).join("\n");
+	expect(expanded).toContain("after-the-fold");
+	expect(expanded).toContain("… (truncated)");
+	expect(expanded).not.toContain("Ctrl+O: Expand");
 });
 
 describe("changes look", () => {
