@@ -25,6 +25,7 @@
 - `/fast` and the `:fast` suffix now work for Gemini 4 Neon on Stencil with a Max pass, instead of reporting that fast mode is unavailable.
 - Generating an agent in `/agents` no longer stops subagents from messaging the main agent, or parked subagents from being resumed, until omp is restarted ([#24908](https://github.com/can1357/oh-my-pi/pull/24908) by [@Xytronix](https://github.com/Xytronix))
 - A finished security scan no longer releases the parked subagents of the session that started it; only the scan's own agents end with it.
+- When Spotlight or `shake` fails or frees too little during automatic compaction, omp now shortens long tool output before it removes images ([#24869](https://github.com/can1357/oh-my-pi/pull/24869) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.16] - 2026-12-29
 
