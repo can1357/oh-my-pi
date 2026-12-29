@@ -34,6 +34,12 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { type CustomMessage, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { ModelMentionRegistry } from "@oh-my-pi/pi-coding-agent/session/model-mentions";
+import * as pyExecutor from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import * as jsContext from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { SubagentWorkerPool } from "@oh-my-pi/pi-coding-agent/thread/subagent-worker";
+import { revivePersistedPlaced } from "@oh-my-pi/pi-coding-agent/thread/executor-routing";
+import type { CustomTool } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools/types";
 import {
 	findRetryFallbackCandidates,
 	getRetryFallbackChains,
@@ -49,6 +55,7 @@ import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { buildWakeRelayBody } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { PerCallModelError, PerCallModelUnavailableError } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { createPersistedSubagentReviverFactory } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
+import type { PersistedReviveSpec } from "@oh-my-pi/pi-coding-agent/task/persisted-revive";
 import { cfgTaskMaxEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
@@ -161,6 +168,7 @@ function createRevivedSession(activeToolNames: string[][], extensionRunner?: unk
 		trackIrcReply: (pending: Promise<void>) => {
 			trackedReplies.push(pending);
 		},
+		sendCustomMessage: vi.fn(async () => undefined),
 		getLastAssistantMessage: () => lastAssistant,
 		extensionRunner,
 	} as unknown as AgentSession;
@@ -205,6 +213,8 @@ interface ReviveOwnerOptions {
 	eventBus?: EventBus;
 	/** Root session model; it grants per-call models only to the root's direct children. */
 	model?: Model;
+	/** The parent's eval tool session, whose kernels define the `@tool`/`tool()` tools it gave its child. */
+	evalToolSession?: ToolSession;
 }
 
 function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
@@ -223,6 +233,7 @@ function createFactory(cwd: string, owner: ReviveOwnerOptions = {}) {
 		allowRestrictedExtensionTools: owner.allowRestrictedExtensionTools === true,
 		getSessionAgents: () => owner.sessionAgents ?? [],
 		model: owner.model,
+		evalToolSession: owner.evalToolSession,
 	} as unknown as AgentSession;
 	return createPersistedSubagentReviverFactory({
 		session: parentSession,
@@ -518,6 +529,51 @@ describe("persisted subagent revival", () => {
 		expect([options?.mcpManager, options?.customTools, options?.mcpTools]).toEqual([undefined, undefined, undefined]);
 		expect(hostileMcpGetTools).not.toHaveBeenCalled();
 		expect(created.activeToolNames).toEqual([["read", "yield"]]);
+	});
+
+	it("rebinds the parent's eval tools on a cold revive and names the ones its kernel no longer defines", async () => {
+		const descriptor = {
+			name: "rawslice",
+			description: "Read a row",
+			parameters: { type: "object", properties: { n: { type: "number" } } },
+			language: "python" as const,
+		};
+		vi.spyOn(pyExecutor, "describePythonTools").mockResolvedValue({ tools: [descriptor], missing: ["count_corpus"] });
+		vi.spyOn(jsContext, "invokeJsTool").mockResolvedValue({ ok: true, tools: [], missing: [] } as never);
+		const evalToolSession = {
+			cwd: makeTempDir(),
+			hasUI: false,
+			settings: Settings.isolated({ "eval.tools.enabled": true }),
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			getEvalSessionId: () => "parent-eval",
+		} as unknown as ToolSession;
+		const created = stubCreate();
+		await revivePersisted(
+			{ tools: ["read", "rawslice", "yield"], evalTools: ["rawslice", "count_corpus"] },
+			{ evalToolSession },
+		);
+
+		expect((created.options?.customTools ?? []).map(tool => tool.name)).toEqual(["rawslice"]);
+		expect(created.handle?.session.sendCustomMessage).toHaveBeenCalledWith(
+			expect.objectContaining({ content: expect.stringContaining("count_corpus") }),
+			{ deliverAs: "nextTurn" },
+		);
+	});
+
+	it("revives a child with eval tools on the main thread, not a worker", async () => {
+		const acquire = vi.fn();
+		const reviveHere = vi.fn(async () => ({}) as never);
+
+		await revivePersistedPlaced(
+			{ acquire } as unknown as SubagentWorkerPool,
+			{ evalTools: ["rawslice"] } as unknown as PersistedReviveSpec,
+			createRef("child.jsonl"),
+			reviveHere,
+		);
+
+		expect(acquire).not.toHaveBeenCalled();
+		expect(reviveHere).toHaveBeenCalledTimes(1);
 	});
 
 	it("preserves explicitly writable cold-revival contracts", async () => {

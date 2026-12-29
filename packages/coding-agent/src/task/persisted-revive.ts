@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { logger } from "@oh-my-pi/pi-utils";
+import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { MAIN_AGENT_RULE_NAME, SUB_AGENT_RULE_NAME } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import { validateAgentAccountPools } from "../config/account-pools";
@@ -26,12 +26,14 @@ import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycl
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import type { AgentSession } from "../session/agent-session";
-import type { AgentSessionHandle } from "../session/agent-session-handle";
+import evalToolsMissingTemplate from "../prompts/system/eval-tools-missing.md" with { type: "text" };
 import type { ArtifactManagerApi } from "../session/artifacts";
+import { type AgentSessionHandle, isLocalAgentSession } from "../session/agent-session-handle";
 import type { CostGateApi } from "../session/cost-gate";
 import { installRetryFallbackRole } from "../session/retry-fallback-chains";
 import type { AuthStorage } from "../session/auth-storage";
 import { revivePersistedPlaced } from "../thread/executor-routing";
+import { rebindEvalTools } from "./eval-tools";
 import { rpcSync } from "../thread/rpc";
 import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
@@ -100,6 +102,8 @@ export interface PersistedReviveSpec {
 	readonly sessionFile: string;
 	/** Backend that supplied the child's persisted session contract. */
 	readonly sessionStorage?: SessionStorage;
+	/** Eval tools the child was spawned with. A child that has any revives on the main thread, where the spawner's kernel lives. */
+	readonly evalTools?: readonly string[];
 	/** Depth derived from the persisted parent chain (drives capability gating). */
 	readonly taskDepth: number;
 	readonly backgroundLifecycle?: AgentSession["backgroundLifecycle"];
@@ -219,6 +223,7 @@ export function createPersistedSubagentReviverFactory(
 			taskDepth++;
 			parentId = registry.get(parentId)?.parentId;
 		}
+		const persistedEvalTools = peek.init.evalTools;
 		return async (expectedRef, wait) => {
 			// Live root state is read per revive, so a later `/new` or cwd move is followed.
 			const root = ctx.session;
@@ -230,6 +235,7 @@ export function createPersistedSubagentReviverFactory(
 				sessionStorage,
 				taskDepth,
 				root,
+				evalTools: persistedEvalTools,
 				backgroundLifecycle: root.backgroundLifecycle,
 				timedPromotion: root.timedPromotion,
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
@@ -321,6 +327,14 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	const resolveParentSession = () =>
 		ref.parentId === spec.rootAgentId ? spec.root : registry.get(ref.parentId ?? "")?.session;
 	const parentSession = resolveParentSession();
+	// Eval tools run in the spawner's kernel, which only a session on this thread can reach.
+	const evalTools = await rebindEvalTools(
+		parentSession && isLocalAgentSession(parentSession) ? parentSession.evalToolSession : undefined,
+		init.evalTools ?? [],
+	).catch(async error => {
+		await reopened.close();
+		throw error;
+	});
 	let perCallModel: Model | undefined;
 	let assertApprovedModel: ((model: Model) => void) | undefined;
 	if (init.perCallModel) {
@@ -470,11 +484,15 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	// The revived session reopens its own view from the grants its record kept. A record restored from
 	// its transcript has none, so that view opens from the owner's, as in a new process.
 	const mcpFollower = mcpManager
-		? followMCPTools(scopeMCPManager(mcpManager, mcpServers), {
-				scope: reopened.getSessionId(),
-				grants: expectedRef.history?.mcpToolGrants,
-				onClose: recordMCPToolGrants(ref.id),
-			})
+		? followMCPTools(
+				scopeMCPManager(mcpManager, mcpServers),
+				{
+					scope: reopened.getSessionId(),
+					grants: expectedRef.history?.mcpToolGrants,
+					onClose: recordMCPToolGrants(ref.id),
+				},
+				new Set(evalTools.tools.map(tool => tool.name)),
+			)
 		: undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
 	// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel, and a per-call worker, keep the
@@ -578,6 +596,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 						mcpToolScope: mcpFollower?.scope,
 						syncMCPTools: mcpFollower ? () => mcpFollower.sync() : undefined,
 					}),
+			customTools: !restrictToolNames && evalTools.tools.length > 0 ? evalTools.tools : undefined,
 		}));
 	} catch (error) {
 		mcpFollower?.dispose();
@@ -631,6 +650,18 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		reportRuntimeError: err => logger.error("Extension error", { path: err.extensionPath, error: err.error }),
 	});
 	await replayRevivedAgentStart(session);
+	// Named up front, or the child learns a tool is gone only from a "not found" call.
+	if (evalTools.missing.length > 0) {
+		await session.sendCustomMessage(
+			{
+				customType: "eval-tools-missing",
+				content: prompt.render(evalToolsMissingTemplate, { names: evalTools.missing.join(", ") }),
+				display: false,
+				attribution: "agent",
+			},
+			{ deliverAs: "nextTurn" },
+		);
+	}
 	// Cold revives must drive registry status themselves — createAgentSession
 	// doesn't wire this generically (the live path does it in the executor).
 	// The internal run-state signal precedes deferrable public `agent_end`,

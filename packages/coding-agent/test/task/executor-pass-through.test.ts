@@ -205,6 +205,19 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 		expect(appendSessionInit).toHaveBeenCalledWith(expect.objectContaining({ tools: persisted }));
 	});
 
+	it("persists the names of the eval tools a child was spawned with", async () => {
+		const fake = yieldingSession();
+		const appendSessionInit = vi.spyOn(fake.session.sessionManager, "appendSessionInit");
+		const customTools = [
+			{ name: "rawslice", label: "rawslice", description: "", parameters: { type: "object" }, execute: vi.fn() },
+		];
+
+		const { result } = await spawnWith({ customTools } as never, fake);
+
+		expect(result.exitCode).toBe(0);
+		expect(appendSessionInit).toHaveBeenCalledWith(expect.objectContaining({ evalTools: ["rawslice"] }));
+	});
+
 	it("persists @advisor expanded against the spawning owner's roles so cold revival keeps its model", async () => {
 		const fake = yieldingSession();
 		const appendSessionInit = vi.spyOn(fake.session.sessionManager, "appendSessionInit");

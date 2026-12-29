@@ -217,7 +217,8 @@ export async function revivePersistedPlaced(
 	reviveHere: (spec: PersistedReviveSpec, expected: AgentRef) => Promise<AgentSessionHandle>,
 	wait?: AbortSignal,
 ): Promise<AgentSessionHandle> {
-	if (customSessionStorage(spec.sessionStorage)) return reviveHere(spec, expected);
+	// Eval tools run in the spawner's kernel, which only the main thread reaches.
+	if (spec.evalTools?.length || customSessionStorage(spec.sessionStorage)) return reviveHere(spec, expected);
 	const placement = await pool.acquire();
 	if (placement.worker && wait) {
 		if (wait.aborted) placement.release();

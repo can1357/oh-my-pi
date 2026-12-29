@@ -485,6 +485,8 @@ export interface PersistedSessionInit {
 	tools: string[];
 	/** Names in `tools` presented as tool commands instead of top-level tools (absent from older files). */
 	mountedTools?: string[];
+	/** Names of the eval-defined tools the spawner gave it. A cold revive rebinds them to the spawner's kernel. */
+	evalTools?: string[];
 	/** Agent definition name (for example `scout` or `reviewer`). */
 	agent?: string;
 	/** Semantic model role declared by the agent, retained even after concrete model resolution. */

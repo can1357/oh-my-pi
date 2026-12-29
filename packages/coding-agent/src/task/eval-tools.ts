@@ -157,6 +157,23 @@ export function createEvalCustomTools(session: ToolSession, descriptors: EvalToo
 	return descriptors.map(descriptor => evalCustomTool(owner, descriptor));
 }
 
+/**
+ * Rebind the eval tools `names` to `session`'s kernels for a revived subagent. A name no kernel defines any
+ * more comes back in `missing`. One gone tool then does not fail the revive, unlike `describeEvalTools`.
+ */
+export async function rebindEvalTools(
+	session: ToolSession | undefined,
+	names: readonly string[],
+): Promise<{ tools: CustomTool[]; missing: string[] }> {
+	const descriptors =
+		session && names.length > 0 && evalToolsEnabled(session) ? await queryAllEvalTools(session, [...names]) : [];
+	const found = new Set(descriptors.map(descriptor => descriptor.name));
+	return {
+		tools: session ? createEvalCustomTools(session, descriptors) : [],
+		missing: names.filter(name => !found.has(name)),
+	};
+}
+
 /** One kernel-defined tool. Module-level so its closure holds nothing but `owner` and `descriptor`. */
 function evalCustomTool(owner: WeakRef<ToolSession>, descriptor: EvalToolDescriptor): CustomTool {
 	return {
