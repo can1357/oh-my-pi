@@ -373,7 +373,7 @@ Never delete files outside the working directory; ask the user first.
   - A call an extension delegates through `ctx.invokeTool` is judged a second time only for `edit`, `write` and `lsp`; for `lsp`, the files the language server changes are judged as in a direct call.
 - Where a handler accepts several names for one target, a gate on one of them covers the others:
   - `session://` by the whole id, for a unique prefix or another letter case of it.
-  - `agent://` and `history://` by the agent's registered id, in any letter case; `agent://parent` is the caller's parent, and `history://current` the caller itself.
+  - `agent://` and `history://` by the agent's registered id, in any letter case; `agent://parent` is the caller's parent, and `history://current` the caller itself, also for `history://current/full` and `history://current/archive`. A rule on `history://current/archive` covers only the archive.
   - `issue://`, `pr://` and `mr://` with and without the default repository, with its name in any letter case (write a glob in lower case), without leading zeros and without the query.
   - `git://<rev>` and `git://commit/<rev>`; `mcp://<uri>` and the resource's own URI.
   - `ssh://` with any percent-encoding of the user, host and path, with and without a final `/` or `/.`, and `ssh://root%40host` as `ssh://root@host` unless a configured host has that name. A glob spells a reserved character within a user or host as `%40`, `%3A`, `%2F` or `%25`.

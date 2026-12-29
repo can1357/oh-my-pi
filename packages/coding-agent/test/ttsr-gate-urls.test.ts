@@ -167,8 +167,20 @@ describe("a gate on the file an internal URL opens", () => {
 		},
 		"history caller": {
 			globs: ["history://Scout", "history://current"],
-			same: ["history://Scout", "history://scout", "history://current", "history://current/full"],
+			same: [
+				"history://Scout",
+				"history://scout",
+				"history://current",
+				"history://CURRENT/full",
+				"history://current/archive",
+				"history://CURRENT/archive",
+			],
 			other: ["history://AuthLoader"],
+		},
+		"history archive": {
+			globs: ["history://current/archive"],
+			same: ["history://current/archive", "history://CURRENT/archive", "history://curr%65nt/archive"],
+			other: ["history://current", "history://current/full", "history://Scout", "history://AuthLoader"],
 		},
 		session: {
 			globs: [`session://${SESSION}`],

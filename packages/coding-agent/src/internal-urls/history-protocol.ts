@@ -648,7 +648,10 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		return historyPromptDoc.trim();
 	}
 
-	/** The agent by its registered id, whatever case the URL writes it in; `current` and `current/full` name one branch. */
+	/**
+	 * The agent by its registered id, whatever case the URL writes it in; `current` and `current/full` name one branch,
+	 * and `current/archive` a part of it, which has a name of its own too.
+	 */
 	openedNames(url: InternalUrl, context?: ResolveContext): string[] {
 		const agentId = url.rawHost || url.hostname;
 		const refs = (context?.agentRegistry ?? AgentRegistry.global()).list();
@@ -658,8 +661,11 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		);
 		const current = currentRoute(url);
 		const own = context?.agentId;
-		if (current === "full" || (current && !ref)) {
-			return ["history://current", "history://current/full", ...(own ? [`history://${own}`] : [])];
+		if (current === "full" || current === "archive" || (current && !ref)) {
+			const names = ["history://current", "history://current/full"];
+			if (current === "archive") names.unshift("history://current/archive");
+			if (own) names.push(`history://${own}`);
+			return names;
 		}
 		const id = ref?.id ?? agentId;
 		return id && id === own ? [`history://${id}`, "history://current"] : [`history://${id}`];
