@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `composer.predictionModel` to a model or role to get suggestions without switching your conversation model ([#16287](https://github.com/can1357/oh-my-pi/issues/16287)) ([#24030](https://github.com/can1357/oh-my-pi/pull/24030) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
