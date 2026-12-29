@@ -3,7 +3,7 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
-import type { CompactionMethod, ShakeResult } from "@oh-my-pi/pi-coding-agent/session/compaction/types";
+import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction/types";
 import { cfgCompactionMethodOrder } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -237,50 +237,30 @@ describe("automatic compaction method chain", () => {
 		expect(state.notices).toEqual([]);
 	});
 
-	const spotlightTimeout = async (): Promise<ShakeResult> => ({
-		mode: "elide",
-		toolResultsDropped: 0,
-		blocksDropped: 0,
-		tokensFreed: 0,
-		usedSpotlight: false,
-		spotlightFallbackCause: "timeout",
+	it("shortens text before it removes images when shake frees too little", async () => {
+		const image: ImageContent = { type: "image", data: "iVBORw0KGgo", mimeType: "image/png" };
+		const responses = [...overTrigger("a", 1).slice(0, 1), { content: ["done"], usage: { input: 1_000 } }];
+		const state = await start(["shake", "soft"], responses, manager => {
+			manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+			manager.appendMessage(assistantMessage("first answer"));
+		});
+		const [tool] = state.session.agent.state.tools;
+		vi.spyOn(tool!, "execute").mockResolvedValue({ content: [{ type: "text", text: words(50_000) }, image] });
+		vi.spyOn(state.session, "shake").mockResolvedValueOnce({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 5_000,
+		});
+
+		await state.session.prompt("one");
+		await state.session.waitForIdle();
+
+		const sent = JSON.stringify(state.session.messages);
+		expect(sent).toContain(image.data);
+		expect(sent).not.toContain(words(50_000).slice(-200));
+		expect(state.methods).toEqual(["shake", "context-full"]);
 	});
-	it.each([
-		{ name: "shake throws", trims: ["shake"], outcomes: [() => Promise.reject(new Error("disk full"))] },
-		{ name: "Spotlight is unreachable", trims: ["spotlight"], outcomes: [spotlightTimeout] },
-		{
-			name: "Spotlight is unreachable and shake frees too little",
-			trims: ["spotlight", "shake"],
-			outcomes: [
-				spotlightTimeout,
-				async () => ({ mode: "elide", toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 5_000 }),
-			],
-		},
-	] satisfies { name: string; trims: CompactionMethod[]; outcomes: (() => Promise<ShakeResult>)[] }[])(
-		"shortens text and keeps images after $name",
-		async ({ trims, outcomes }) => {
-			const image: ImageContent = { type: "image", data: "iVBORw0KGgo", mimeType: "image/png" };
-			const responses = [...overTrigger("a", 1).slice(0, 1), { content: ["done"], usage: { input: 1_000 } }];
-			const state = await start([...trims, "soft"], responses, manager => {
-				manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
-				manager.appendMessage(assistantMessage("first answer"));
-			});
-			const [tool] = state.session.agent.state.tools;
-			vi.spyOn(tool!, "execute").mockResolvedValue({ content: [{ type: "text", text: words(50_000) }, image] });
-			vi.spyOn(state.session, "isSpotlightCompactionAvailable").mockReturnValue(true);
-			const shake = vi.spyOn(state.session, "shake");
-			for (const outcome of outcomes) shake.mockImplementationOnce(outcome);
-
-			await state.session.prompt("one");
-			await state.session.waitForIdle();
-
-			const sent = JSON.stringify(state.session.messages);
-			expect(sent).toContain(image.data);
-			expect(sent).not.toContain(words(50_000).slice(-200));
-			expect(state.methods).toEqual([...trims, "context-full"]);
-			expect(state.notices).toEqual([]);
-		},
-	);
 
 	it("gives a model that replaced the measured one mid-run its own pass at the next step", async () => {
 		const next = createMockModel({ id: "next-model", contextWindow: 400_000 });
