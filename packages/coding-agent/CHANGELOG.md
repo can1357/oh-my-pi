@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Valid `^model` mentions now appear as chips as soon as you accept a composer prediction or choose an alternative ([#24715](https://github.com/can1357/oh-my-pi/pull/24715) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
