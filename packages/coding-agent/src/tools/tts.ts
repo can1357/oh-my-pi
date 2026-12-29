@@ -4,11 +4,12 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { MediaJobUnsettledError, MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import {
 	DEFAULT_XAI_VOICE_ID,
 	isSpeechApi,
 	type SpeechApi,
+	type SpeechFormat,
 	speechModelSupportsFormat,
 	synthesizeSpeech,
 } from "@oh-my-pi/pi-ai/speech";
@@ -25,6 +26,7 @@ import { DEFAULT_TTS_VOICE, TTS_LOCAL_VOICES } from "../tts/models";
 import { cfgTtsLocalSpeed, cfgTtsLocalVoice } from "../tts/settings";
 import { ttsClient } from "../tts/tts-client";
 import { encodeWav } from "../tts/wav";
+import { withJobFollowUp } from "./media-job";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 
 // Built-in voices per xAI Tier-1 docs (2026-05-16). xAI also accepts custom voice IDs,
@@ -55,7 +57,7 @@ type TtsResult = AgentToolResult<TtsToolDetails, typeof ttsSchema.infer>;
 interface TtsToolDetails {
 	bytes: number;
 	voiceId: string;
-	codec: TtsCodec;
+	codec: SpeechFormat;
 	backend: "local-inference" | SpeechApi;
 }
 
@@ -82,7 +84,7 @@ export function resolveSpeechCandidates(
  * `outputPath`, or its sibling ending in `.${codec}` when it names another
  * container. Local output is always WAV (no MP3 encoder is bundled).
  */
-function resolveCodecPath(outputPath: string, codec: TtsCodec): string {
+function resolveCodecPath(outputPath: string, codec: SpeechFormat): string {
 	if (outputPath.toLowerCase().endsWith(`.${codec}`)) return outputPath;
 	const slash = Math.max(outputPath.lastIndexOf("/"), outputPath.lastIndexOf("\\"));
 	const dot = outputPath.lastIndexOf(".");
@@ -160,21 +162,23 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 			);
 		};
 
-		const synthesizeCloud = async (model: Model, modelCodec: TtsCodec, api: SpeechApi): Promise<TtsResult> => {
-			const cloudPath = modelCodec === codec ? outputPath : resolveCodecPath(outputPath, modelCodec);
+		const synthesizeCloud = async (model: Model, requestCodec: TtsCodec, api: SpeechApi): Promise<TtsResult> => {
+			const sessionId = ctx.sessionManager.getSessionId();
 			const xai = model.api === "xai-tts";
 			const result = await synthesizeSpeech(
 				model,
 				{
 					text: params.text,
-					format: modelCodec,
+					format: requestCodec,
 					...(params.voice_id !== undefined ? { voice: params.voice_id } : {}),
 					...(params.language !== undefined ? { language: params.language } : {}),
 					...(xai && params.sample_rate !== undefined ? { sampleRate: params.sample_rate } : {}),
 					...(xai && params.bit_rate !== undefined ? { bitRate: params.bit_rate } : {}),
 				},
-				{ apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()), fetch: ctx.fetch, signal },
+				{ apiKey: ctx.modelRegistry.resolver(model, sessionId), fetch: ctx.fetch, signal, sessionId },
 			);
+			const modelCodec = result.format;
+			const cloudPath = modelCodec === codec ? outputPath : resolveCodecPath(outputPath, modelCodec);
 			await writeAudio(cloudPath, result.audio);
 			const voiceId = params.voice_id ?? model.voice ?? (xai ? DEFAULT_XAI_VOICE_ID : "default");
 			const upper = modelCodec.toUpperCase();
@@ -215,6 +219,8 @@ export const ttsTool: CustomTool<typeof ttsSchema, TtsToolDetails> = {
 				}
 				return await synthesizeCloud(model, modelCodec, model.api);
 			} catch (error) {
+				// An unsettled job is billed: another candidate would pay for the speech twice.
+				if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error, ctx);
 				if (signal?.aborted || !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError)) {
 					throw error;
 				}

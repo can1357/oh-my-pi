@@ -1212,7 +1212,7 @@ export interface ExtensionContext {
 	 * a registered tool is executing. It can differ from {@link ui}/{@link hasUI}:
 	 * plain RPC mode gives extensions a UI but tools none.
 	 */
-	toolContext?: Pick<AgentToolContext, "ui" | "hasUI" | "toolCall">;
+	toolContext?: Pick<AgentToolContext, "ui" | "hasUI" | "toolCall" | "toolNames">;
 	/**
 	 * Run the NATIVE built-in implementation of the tool this handler re-registered, with `params`,
 	 * and return its result. Lets a tool that re-registers a built-in (e.g. wrapping `write` to add

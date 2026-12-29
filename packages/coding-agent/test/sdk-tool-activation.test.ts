@@ -1154,7 +1154,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const configuredSettings = () =>
 			Settings.isolated({
 				modelRoles: { image: "openai/gpt-image-1" },
-				"generate_image.enabled": true,
+				"generate_media.enabled": true,
 				"speechgen.enabled": true,
 				"memory.backend": "hindsight",
 				"autolearn.enabled": true,
@@ -1182,7 +1182,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			settings: configuredSettings(),
 			extensions: [toolActivationExtension],
 			customTools: [sdkCustomTool],
-			toolNames: ["read", "generate_image"],
+			toolNames: ["read", "generate_media"],
 			requireYieldTool: true,
 			restrictToolNames: false,
 		});
@@ -1191,7 +1191,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			expect.arrayContaining([
 				"read",
 				"yield",
-				"generate_image",
+				"generate_media",
 				"learn",
 				"manage_skill",
 				"tts",

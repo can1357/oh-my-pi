@@ -18,6 +18,12 @@ provider "stencil" {
 	}
 	// The manager adds System One judges only for accounts with a pass.
 	dynamic-models-authoritative #true runners=#true
+	// `GET /v1/media/models` lists these kinds; each runs on the wire named here.
+	kind-apis {
+		image "openai-images"
+		tts "openai-speech"
+		video "openrouter-video"
+	}
 	// The roster's `listPrice` is the only list price for the pass; no same-id fills.
 	skip-cross-provider-reference-fills #true
 	// Pass models show struck-through list prices. Discovery reports the pool per row.

@@ -171,6 +171,49 @@ describe("tts speech chain execution", () => {
 	});
 });
 
+describe("omp pass speech models", () => {
+	const id = "fal/fal-ai/gemini-tts";
+
+	/** A registry whose Stencil Cloud lists one chat model and one fal speech model. */
+	async function pass(settings: Settings): Promise<ModelRegistry> {
+		await authStorage.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+		const models = new ModelRegistry(authStorage, path.join(tempDir, "models.yml"), {
+			settings,
+			fetch: async input => {
+				const url = new URL(String(input));
+				if (url.pathname === "/v1/models") {
+					return Response.json({ data: [{ id: "google/gemini-4-neon", capabilities: ["streaming"] }] });
+				}
+				const speech = url.pathname === "/v1/media/models" && url.searchParams.get("kind") === "tts";
+				return Response.json({ data: speech ? [{ id, name: "Gemini TTS", kind: "tts" }] : [], next_cursor: null });
+			},
+		});
+		await models.refreshProvider("stencil", "online");
+		return models;
+	}
+
+	test("the speech role runs a discovered fal model, which no default or chat list picks up", async () => {
+		const settings = pinned(`stencil/${id}`);
+		const models = await pass(settings);
+		const wav = new Uint8Array(Buffer.from("RIFF\0\0\0\0WAVEfmt "));
+		const { result, bodies, urls } = await speak(
+			settings,
+			{ text: "Hello pass", output_path: "voice.mp3" },
+			() => new Response(wav),
+			models,
+		);
+		expect(urls).toEqual(["https://cloud.stencil.so/v1/audio/speech"]);
+		expect(bodies).toEqual([{ model: id, input: "Hello pass", response_format: "mp3" }]);
+		// The model answered WAV, so the file is saved as one.
+		expect(result.details).toMatchObject({ codec: "wav", backend: "openai-speech" });
+		expect([exists("voice.wav"), exists("voice.mp3")]).toEqual([true, false]);
+
+		const unset = Settings.isolated();
+		expect(resolveSpeechCandidates(unset, models, true).map(({ model }) => model.id)).not.toContain(id);
+		expect(models.getAvailable().map(model => model.id)).not.toContain(id);
+	});
+});
+
 describe("configured gateway speech models", () => {
 	function gateway(settings: Settings): ModelRegistry {
 		const modelsPath = path.join(tempDir, "models.yml");

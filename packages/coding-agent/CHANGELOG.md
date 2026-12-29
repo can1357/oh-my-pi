@@ -2,11 +2,19 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `generate_media` replaces the `generate_image` tool: turn on `generate_media.enabled` instead of `generate_image.enabled`, use the new name in tool lists and approval rules, and pass reference images as `images` instead of `input`
+- The package no longer exports `imageGenTool`, `imageGenSchema`, `getImageGenTools` and `getImageGenToolsWithRegistry`; `mediaGenTool` builds the new tool
+
 ### Added
 
 - RPC `get_state` and collab guests now see the saved model presets and which one is active ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
 - RPC hosts can show what fills the context window: `get_context_breakdown` returns the categories of the `/context` panel with their tokens ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95))
 - RPC hosts can show where omp prepares and runs automatic compaction: `get_state` and subagent progress report `compactionBoundaries` ([#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95))
+- `generate_media` also runs fal's video, 3D, music, speech and image models on the omp pass, saves the results, and fetches jobs started earlier. It shows the model only what your logins can run
+- Image requests and `tts` can use fal's models on the omp pass: set `modelRoles.image` or `modelRoles.speech` to a `stencil/fal/…` model, or name an image model in the call
+- `tts` saves a file under the extension of the audio a model actually returned when it is not the one asked for
 - With `dev.perfSampling` on, `dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of omp's own CPU hotspots and stalls to a service of yours every 12 hours. It leaves out extension, project and evaluated code, and nothing is sent unless both are set.
 
 ### Changed

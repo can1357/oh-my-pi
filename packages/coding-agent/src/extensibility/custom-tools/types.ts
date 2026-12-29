@@ -112,6 +112,8 @@ export interface CustomToolContext {
 	hasUI?: boolean;
 	/** The calling tool call, for its steering signal. */
 	toolCall?: AgentToolContext["toolCall"];
+	/** Names of the tools the session offers, for a result that points at another tool. */
+	toolNames?: AgentToolContext["toolNames"];
 }
 
 /** Session event passed to onSession callback */
