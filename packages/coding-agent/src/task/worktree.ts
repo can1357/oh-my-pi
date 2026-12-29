@@ -10,7 +10,7 @@ import { errorMessage, formatBytes, getWorktreeDir, isEnoent, isEnotdir, logger,
 import type { SettingValueOf } from "../config/registry";
 
 import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
-import { parseGitBool } from "../utils/git-config";
+import { isBareRepository } from "../utils/git-config";
 import { withRepoLock } from "../utils/repo-lock";
 import { needsNativeTeardown, writeIsolationOwner, writeRetainedBackend } from "./isolation-ownership";
 import { mapWithConcurrencyLimit } from "./parallel";
@@ -69,10 +69,8 @@ export async function getRepoRoot(cwd: string): Promise<string> {
 
 	const repo = vcs.git(cwd);
 	if (!repo) throw new Error("Git repository not found for isolated task execution.");
-	const { repoRoot, gitDir, commonDir } = repo.info();
-	// A linked work tree's git dir differs from the common dir; git ignores
-	// `core.bare` there, so only the main git dir can be bare.
-	if (gitDir === commonDir && parseGitBool(await repo.configGet("core.bare")) === true) {
+	const { repoRoot, gitDir } = repo.info();
+	if (await isBareRepository(repo)) {
 		// The listing names the bare repository itself too, by its real path, and
 		// in git's forward-slash form on Windows; `path.resolve` normalizes both.
 		const own = new Set(

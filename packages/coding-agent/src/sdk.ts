@@ -3210,6 +3210,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					parent: owner.parent,
 					tool: change.tool,
 					path: change.path,
+					started: change.started,
 					before: change.before,
 					after: change.after,
 				});

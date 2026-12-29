@@ -58,8 +58,13 @@ type StoredDelta = LineDelta | string;
  */
 export interface ChangeRecord extends JournalAgent {
 	type: "change";
-	/** Epoch ms when the write landed. */
+	/** Epoch ms when the write was recorded. */
 	at: number;
+	/**
+	 * Epoch ms when the eval cell or shell run that wrote started. Its writes can be recorded long after
+	 * they landed, once it or a program in it ends.
+	 */
+	started?: number;
 	/** Tool that wrote (`edit`, `write`, `ast_edit`, `lsp`, `task`, `bash`, `eval`). */
 	tool: string;
 	/** Absolute path. */
@@ -82,6 +87,8 @@ export interface ChangeRecord extends JournalAgent {
 export interface ChangeInput extends JournalAgent {
 	tool: string;
 	path: string;
+	/** See {@link ChangeRecord.started}. */
+	started?: number;
 	before: string | null;
 	after: string | null;
 }
@@ -214,6 +221,7 @@ export class ChangeJournal {
 			const record: ChangeRecord = {
 				type: "change",
 				at,
+				started: input.started,
 				agent: input.agent,
 				parent: input.parent,
 				tool: input.tool,

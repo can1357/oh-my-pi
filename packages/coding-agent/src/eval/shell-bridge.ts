@@ -130,6 +130,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	const requested = timeout ?? (session.strictJobScope ? TOOL_TIMEOUTS.bash.default : 0);
 	const seconds = maxTimeout > 0 ? Math.min(requested || maxTimeout, maxTimeout) : requested;
 	const deadline = seconds > 0 ? new ShellDeadline(seconds * 1000) : undefined;
+	const started = Date.now();
 	const result = await executeBash(command, {
 		cwd: session.cwd,
 		env: {
@@ -160,7 +161,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			tier: "read",
 			onFileChange:
 				session.recordFileChange || options.onFileChange
-					? change => recordEvalChange(change, session, options.onFileChange)
+					? change => recordEvalChange(change, session, options.onFileChange, started)
 					: undefined,
 		}).shellFilesystem(),
 		speech: sessionShellSpeech(session),

@@ -1158,6 +1158,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		access?: BashRunAccess,
 	): InternalUrlFilesystem {
 		const recordFileChange = this.session.recordFileChange;
+		const started = Date.now();
 		return new InternalUrlFilesystem({
 			...options,
 			context: sessionResolveContext(this.session, { signal }),
@@ -1167,7 +1168,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				recordFileChange || access
 					? change => {
 							access?.change(change);
-							recordFileChange?.({ tool: "bash", ...shellChangeSnapshots(change) });
+							recordFileChange?.({ tool: "bash", started, ...shellChangeSnapshots(change) });
 						}
 					: undefined,
 			onAccess: access && (kind => access.note(kind)),

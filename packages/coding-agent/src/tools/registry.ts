@@ -168,6 +168,8 @@ export interface FileChangeReport {
 	tool: string;
 	before: string | null;
 	after: string | null;
+	/** Epoch ms when the eval cell or shell run that wrote started. */
+	started?: number;
 	/** Agent whose work this is, when not the reporting session's own (isolated subagent merge-back). */
 	agent?: { agent: string; parent?: string };
 }

@@ -1,6 +1,7 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import { $ } from "bun";
+import { sessionCommits } from "@oh-my-pi/pi-coding-agent/commit/selective/changed-worktrees";
 import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
 import { ChangeJournal, type ChangeRecord } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { createCommitPrelude } from "@oh-my-pi/pi-coding-agent/commit/selective/prelude-definition";
@@ -140,6 +141,37 @@ describe("eval write() journaling", () => {
 			},
 		);
 	}
+
+	it("js: a commit the cell made of its own write counts as the session's", async () => {
+		const root = await tempDir(trackedFilesPrefix("omp-eval-cell-commit-"));
+		await initRepo(root);
+		await commitFiles(root, { "keep.txt": "one\n" });
+		const journal = new ChangeJournal(await tempDir("omp-eval-cell-commit-artifacts-"));
+		const session: ToolSession = {
+			cwd: root,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			settings: Settings.isolated(),
+			// As if the cell had gone on for a minute after its commit.
+			recordFileChange: change => {
+				const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+				journal.recordChange({ ...change, agent: "Main" });
+				clock.mockRestore();
+			},
+		};
+		const sessionId = `eval-cell-commit-${crypto.randomUUID()}`;
+		cleanups.push(() => resetVmContext(sessionId));
+		const code = [
+			'import * as fs from "node:fs";',
+			'fs.writeFileSync("keep.txt", "two\\n");',
+			`Bun.spawnSync(["git", "-C", ${JSON.stringify(root)}, "commit", "-qam", "in the cell"]);`,
+		].join("\n");
+		expect((await executeJs(code, { cwd: root, sessionId, session })).exitCode).toBe(0);
+
+		const commits = await sessionCommits(await journal.read(), root);
+		expect(commits.map(commit => commit.subject)).toContain("in the cell");
+	});
 
 	it.skipIf(!PY_KERNEL)("py: preselects what the cell's own file I/O and its Python children wrote", async () => {
 		const root = await tempDir(trackedFilesPrefix("omp-eval-io-journal-"));
