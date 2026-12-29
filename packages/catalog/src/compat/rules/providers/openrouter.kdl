@@ -192,6 +192,11 @@ provider "openrouter" {
 			supports-tools #false
 		}
 	}
+	on-api "openrouter-decisions" {
+		// Only explicitly verified deployments (Jev 1.14+) answer box questions.
+		judgment-question-types "noul" "choice" "score"
+		judgment-upload "none"
+	}
 	models "~typesafe/*" "typesafe/*" {
 		kind "judge"
 	}
@@ -209,6 +214,34 @@ provider "openrouter" {
 			min-side 280
 			max-side 1568
 		}
+	}
+	models "~typesafe/jev-latest" "typesafe/jev-1.14" "typesafe/jev-1.16" {
+		// Box questions are verified on Jev 1.14+.
+		judgment-question-types "noul" "choice" "score" "box"
+	}
+	models "google/gemini-decision-*" "~google/gemini-decision-*" {
+		kind "judge"
+		input-modalities "text" "image" "audio" "video" "document"
+		judgment-question-types "noul" "choice" "score"
+		judgment-media-only #true
+		judgment-upload "none"
+	}
+	models "cloudflare/clef" "cloudflare/clef-flash" {
+		kind "judge"
+		input-modalities "text" "image"
+		judgment-question-types "noul" "choice" "score"
+		judgment-upload "none"
+	}
+	models "cloudflare/clef-omni" {
+		kind "judge"
+		input-modalities "text" "image" "audio" "video"
+		judgment-question-types "noul" "choice" "score"
+		judgment-upload "none"
+	}
+	models "cloudflare/clef*" {
+		kind "judge"
+		judgment-question-types "noul" "choice" "score"
+		judgment-upload "none"
 	}
 	models "cohere/rerank-v3.5" {
 		kind "rerank"

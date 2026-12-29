@@ -3,27 +3,25 @@
  *
  * Questions render into one system prompt asking for keyword answers (an
  * option label, `yes`/`no`, or a level number); the state is the user text block,
- * with separate image content blocks beside it, so the question part stays byte-identical
- * hit. Several questions batch into a single completion answered one line per
- * question id. Answers are one-hot: a parsed keyword yields probability 1 and
- * confidence 1, since a text completion carries no distribution.
- *
- * The {@link TextBackend} decides *how* text is completed — a chat model via
- * {@link chatTextBackend}, or an on-device worker — so this file never
- * depends on chat transports.
+ * with separate media content blocks beside it, so the question part stays
+ * byte-identical for prompt caching. Answers are one-hot: a parsed keyword yields
+ * probability 1 and confidence 1, since a text completion carries no distribution.
  */
 import { escapeXmlAttribute, escapeXmlText, prompt } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 import * as AIError from "../error";
 import type { ImageContent, Usage } from "../types";
+import { hasJudgmentState, materializeMediaBase64, normalizeJudgmentRequest, planJudgmentRequestAsync } from "./media";
 import textJudgeRetryTemplate from "./text-judge-retry.md" with { type: "text" };
 import textJudgeStateTemplate from "./text-judge-state.md" with { type: "text" };
 import textJudgeTemplate from "./text-judge.md" with { type: "text" };
 import {
 	type Answer,
 	idMap,
+	type InlineJudgmentMedia,
 	type Judge,
 	type JudgeOptions,
+	type JudgmentCapabilities,
 	type JudgmentRequest,
 	type JudgmentResult,
 	JudgmentParseError,
@@ -39,6 +37,8 @@ export interface TextPrompt {
 	user: string;
 	/** Images are kept as distinct content blocks, never rendered into JSON text. */
 	images?: readonly ImageContent[];
+	/** Inline multimodal attachments (images and, when supported on the wire, audio). */
+	media?: readonly InlineJudgmentMedia[];
 	/** Format-correction attempt; chat backends may enforce tool suppression on the wire. */
 	retry?: boolean;
 }
@@ -56,6 +56,10 @@ export interface TextBackend {
 	readonly model: string;
 	/** Whether this backend can send image content on the wire. */
 	readonly supportsImages?: boolean;
+	/** Whether this backend can send inline audio content on the wire. */
+	readonly supportsAudio?: boolean;
+	/** Resolved capability descriptor; defaults to deriving from `supportsImages`/`supportsAudio`. */
+	readonly capabilities?: JudgmentCapabilities;
 	/** State guard for agent-tuned chat models; on-device classifier workers may disable it. */
 	readonly guardState?: boolean;
 	/** Format-correction retries after a completion cannot be parsed. */
@@ -103,15 +107,53 @@ function renderStateField(key: string, value: JsonValue): string {
 	return `${open}\n${escapeXmlText(yaml)}\n${close}`;
 }
 
+function extractInlineImages(
+	request: JudgmentRequest,
+	media: readonly InlineJudgmentMedia[] | undefined,
+): readonly ImageContent[] | undefined {
+	// Preserve caller's `request.images` reference when all media came directly from inline images.
+	const canReuseImages =
+		request.images !== undefined &&
+		request.images.length > 0 &&
+		(media === undefined || (media.length === request.images.length && media.every(item => item.type === "image"))) &&
+		request.images.every(item => item.data !== undefined && item.type === "image");
+	if (canReuseImages) return request.images as readonly ImageContent[];
+
+	if (media !== undefined) {
+		const out: ImageContent[] = [];
+		for (const item of media) {
+			if (item.type !== "image") continue;
+			out.push({
+				type: "image",
+				data: item.data,
+				mimeType: item.mimeType,
+				...(item.detail !== undefined && { detail: item.detail }),
+			});
+		}
+		return out.length > 0 ? out : undefined;
+	}
+
+	if (!request.images) return undefined;
+	const out: ImageContent[] = [];
+	for (const item of request.images) {
+		if (item.data === undefined) continue;
+		out.push({
+			type: "image",
+			data: item.data,
+			mimeType: item.mimeType,
+			...(item.detail !== undefined && { detail: item.detail }),
+		});
+	}
+	return out.length > 0 ? out : undefined;
+}
+
 /**
- * Render a request: the system prompt carries the preamble and question
- * definitions (constant across states, so prompt caches hit); the user text
- * carries XML-field state followed by the answer-format cue. Images remain
- * separate content blocks. Small models act on a bare request (answer it,
- * emit tool calls) instead of classifying it — explicit tags and the trailing
- * cue keep them on task.
+ * Render a request into system and user prompt strings plus optional inline media blocks.
  */
-export function renderJudgmentPrompt(request: JudgmentRequest, options: { guardState?: boolean } = {}): TextPrompt {
+export function renderJudgmentPrompt(
+	request: JudgmentRequest,
+	options: { guardState?: boolean; inlineMedia?: readonly InlineJudgmentMedia[] } = {},
+): TextPrompt {
 	const questions: RenderedQuestion[] = [];
 	for (const id in request.questions) {
 		const question = request.questions[id];
@@ -136,21 +178,25 @@ export function renderJudgmentPrompt(request: JudgmentRequest, options: { guardS
 	}
 	const multi = questions.length > 1;
 	const guardState = options.guardState !== false;
+	const media = options.inlineMedia;
+	const inlineImages = extractInlineImages(request, media);
 	return {
 		system: prompt.render(textJudgeTemplate, { questions, multi, guardState }),
 		user: prompt.render(textJudgeStateTemplate, {
 			...questions[0],
 			guardState,
 			multi,
-			state: renderJudgmentState(request.state),
+			state: hasJudgmentState(request.state)
+				? renderJudgmentState(request.state)
+				: "<state>Evaluate the attached media.</state>",
 		}),
-		...(request.images ? { images: request.images } : {}),
+		...(inlineImages ? { images: inlineImages } : {}),
+		...(media && media.length > 0 ? { media } : {}),
 	};
 }
 
 const WORD = /[\p{L}\p{N}_]/u;
 
-/** Index of the earliest whole-word, case-insensitive occurrence of `needle` in `text`, or -1. */
 function indexOfWord(text: string, needle: string): number {
 	const lower = text.toLowerCase();
 	const target = needle.toLowerCase();
@@ -168,10 +214,6 @@ function indexOfWord(text: string, needle: string): number {
 	return -1;
 }
 
-/**
- * Earliest option label mentioned in `text`; a longer label wins a tie at the
- * same position (so `xhigh` beats `high` where both start together).
- */
 export function parseChoiceReply<L extends string>(text: string, labels: readonly L[]): L | undefined {
 	let best: L | undefined;
 	let bestAt = Number.POSITIVE_INFINITY;
@@ -186,7 +228,6 @@ export function parseChoiceReply<L extends string>(text: string, labels: readonl
 	return best;
 }
 
-/** `true` when a yes-word precedes any no-word, `false` for the reverse, `undefined` when neither appears. */
 export function parseNoulReply(text: string): boolean | undefined {
 	const yes = [indexOfWord(text, "yes"), indexOfWord(text, "true")].filter(at => at >= 0);
 	const no = [indexOfWord(text, "no"), indexOfWord(text, "false")].filter(at => at >= 0);
@@ -198,10 +239,8 @@ export function parseNoulReply(text: string): boolean | undefined {
 	return yesAt < noAt;
 }
 
-/** Standalone integers: not glued to a word (`v2`) and not one side of a decimal (`1.5`); a trailing period is fine. */
 const INTEGER = /(?<![\p{L}\p{N}_])(?<!\d\.)(\d+)(?![\p{L}\p{N}_])(?!\.\d)/gu;
 
-/** First standalone integer in `[0, levels)`, or `undefined`. */
 export function parseScoreReply(text: string, levels: number): number | undefined {
 	for (const match of text.matchAll(INTEGER)) {
 		const value = Number(match[1]);
@@ -210,11 +249,6 @@ export function parseScoreReply(text: string, levels: number): number | undefine
 	return undefined;
 }
 
-/**
- * Split a multi-question reply into `id → answer text`. Lines are matched as
- * `<id>: <answer>` (also `=` / `-` separators and quoted ids); unknown ids are
- * ignored so a chatty preamble does not poison parsing.
- */
 export function splitAnswerLines(text: string, ids: readonly string[]): Map<string, string> {
 	const byId = new Map<string, string>();
 	const wanted = new Set(ids);
@@ -263,14 +297,29 @@ export function parseAnswer(id: string, question: Question, reply: string): Answ
 	}
 }
 
+function capabilitiesForTextBackend(backend: TextBackend): JudgmentCapabilities {
+	if (backend.capabilities) return backend.capabilities;
+	return {
+		modalities: {
+			...(backend.supportsImages === true && { image: { supportsDetail: true } }),
+			...(backend.supportsAudio === true && { audio: {} }),
+		},
+		questionTypes: ["noul", "choice", "score"],
+		allowsMediaOnly: backend.supportsImages === true || backend.supportsAudio === true,
+		upload: "none",
+	};
+}
+
 export class TextJudge implements Judge {
+	readonly capabilities: JudgmentCapabilities;
 	readonly supportsImages?: boolean;
 	readonly label: string;
 	readonly #backend: TextBackend;
 
 	constructor(backend: TextBackend) {
 		this.#backend = backend;
-		if (backend.supportsImages === true) this.supportsImages = true;
+		this.capabilities = capabilitiesForTextBackend(backend);
+		if (this.capabilities.modalities.image !== undefined) this.supportsImages = true;
 		this.label = `${backend.provider}/${backend.model}`;
 	}
 
@@ -280,17 +329,45 @@ export class TextJudge implements Judge {
 	): Promise<JudgmentResult<Q>> {
 		const ids = Object.keys(request.questions);
 		if (ids.length === 0) throw new Error("judgment request has no questions");
-		if (request.images?.length && this.#backend.supportsImages !== true) {
-			throw new AIError.ValidationError(`Text judgment backend ${this.label} does not support image inputs`);
+		const canonical = normalizeJudgmentRequest(request);
+		await planJudgmentRequestAsync(this.label, canonical, canonical.media, this.capabilities, {
+			backendPrefix: "Text judgment backend",
+		});
+
+		const inlineMedia: InlineJudgmentMedia[] = [];
+		for (const item of canonical.media) {
+			const data = await materializeMediaBase64(item, options.signal);
+			if (item.type === "image") {
+				inlineMedia.push({
+					type: "image",
+					kind: "inline",
+					mimeType: item.mimeType,
+					data,
+					...(item.filename !== undefined && { filename: item.filename }),
+					...(item.detail !== undefined && { detail: item.detail }),
+				});
+			} else if (item.type === "audio") {
+				inlineMedia.push({
+					type: "audio",
+					kind: "inline",
+					mimeType: item.mimeType,
+					data,
+					...(item.filename !== undefined && { filename: item.filename }),
+				});
+			} else {
+				throw new AIError.ValidationError(
+					`Text judgment backend ${this.label} does not support ${item.type} inputs`,
+				);
+			}
 		}
-		for (const id of ids) {
-			if (request.questions[id].type !== "box") continue;
-			throw new AIError.ValidationError(`Text judgment backend ${this.label} does not answer box questions`);
-		}
-		const rendered = renderJudgmentPrompt(request, { guardState: this.#backend.guardState });
+
+		const rendered = renderJudgmentPrompt(request, {
+			guardState: this.#backend.guardState,
+			inlineMedia: inlineMedia.length > 0 ? inlineMedia : undefined,
+		});
 		const retries = this.#backend.parseRetries ?? 0;
 		for (let attempt = 0; ; attempt++) {
-			const textPrompt =
+			const textPrompt: TextPrompt =
 				attempt === 0
 					? rendered
 					: {
@@ -300,6 +377,7 @@ export class TextJudge implements Judge {
 							}),
 							user: rendered.user,
 							...(rendered.images ? { images: rendered.images } : {}),
+							...(rendered.media ? { media: rendered.media } : {}),
 							retry: true,
 						};
 			const completion = await this.#backend.complete(textPrompt, options);

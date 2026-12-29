@@ -54,6 +54,11 @@ provider "typesafe" {
 		}
 	}
 
+	models "jev-1.13.0" {
+		// Box questions require Jev 1.14+.
+		judgment-question-types "noul" "choice" "score"
+	}
+
 	on-api "typesafe" {
 		models "*" {
 			kind "judge"

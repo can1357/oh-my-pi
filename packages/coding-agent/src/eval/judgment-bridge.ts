@@ -1,42 +1,53 @@
 /**
  * Host-side handler for the eval `judge()` helper.
  *
- * Cell code awaits `judge(state, questions)`; the prelude forwards
- * `{ state, questions }` through {@link EVAL_JUDGMENT_BRIDGE_NAME} and this
- * module answers every question with the session's resolved {@link Judge}
- * role chain (see `../judgment`), returning the typed answers directly. Bulk
- * classification goes through `judge_batch()` (`./judgment-batch-bridge`),
- * which reuses the parsers and answer shaping exported here.
+ * Cell code awaits `judge(state, questions, { images?, audio?, videos?, documents?, media? })`;
+ * the prelude forwards the payload through {@link EVAL_JUDGMENT_BRIDGE_NAME} and this module
+ * answers every question with the session's resolved {@link Judge} role chain, returning typed
+ * answers directly. Bulk classification goes through `judge_batch()` (`./judgment-batch-bridge`),
+ * which reuses the parsers and attachment loaders exported here.
  *
  * Cell code sees the yes/no kind as `bool` (`{ type: "bool", bool: P(yes) }`);
  * the library's `noul` name stays internal.
  */
 import type {
-	ImageContent,
 	Answer,
 	BoxQuestion,
 	ChoiceQuestion,
+	ImageContent,
+	JsonValue,
+	JudgmentAttachments,
+	JudgmentAudioInputItem,
+	JudgmentDocumentInputItem,
+	JudgmentImageInputItem,
+	JudgmentRequest,
 	JudgmentResult,
 	JudgmentState,
-	JsonValue,
+	JudgmentVideoInputItem,
 	NoulQuestion,
 	Question,
 	Questions,
 	ScoreQuestion,
 } from "@oh-my-pi/pi-ai";
 import { idMap } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
 import { isEmbeddedImageContent } from "@oh-my-pi/pi-ai/images/shared";
-import type { LoadedImageInput } from "../utils/image-loading";
-import { loadImageAttachmentInput, loadImageInput, loadSvgImageInput } from "../utils/image-loading";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type ChainJudge,
 	type JudgmentUsage,
 	journalJudgmentUsage,
+	type LoadJudgmentMediaOptions,
+	loadJudgmentMediaList,
 	resolveJudge,
 	sharedJudgmentCache,
 } from "../judgment";
 import { ToolError } from "../tools/tool-errors";
+import {
+	type LoadedImageInput,
+	loadImageAttachmentInput,
+	loadImageInput,
+	loadSvgImageInput,
+} from "../utils/image-loading";
 import { withBridgeTimeoutPause } from "./bridge-timeout";
 import { type EvalCompletionBridgeOptions, evalRequestSlots } from "./completion-bridge";
 
@@ -51,6 +62,12 @@ export interface EvalJudgmentResult {
 	answers: Record<string, CellAnswer>;
 	model: string;
 }
+
+/** Loaded multimodal attachments ready to merge onto a {@link JudgmentRequest}. */
+export type EvalJudgmentAttachments = JudgmentAttachments;
+
+export const EVAL_MEDIA_FIELDS = ["images", "audio", "videos", "documents", "media"] as const;
+export type EvalMediaField = (typeof EVAL_MEDIA_FIELDS)[number];
 
 function invalidImage(detail: string): ToolError {
 	return new ToolError(`invalid judgment image source: ${detail}`);
@@ -112,6 +129,46 @@ export async function loadEvalJudgmentImages(value: unknown, cwd: string): Promi
 	return images.length > 0 ? images : undefined;
 }
 
+/** Load split modality fields (`images`, `audio`, `videos`, `documents`) or ordered `media` for an eval judgment. */
+export async function loadEvalJudgmentAttachments(
+	sources: Partial<Record<EvalMediaField, unknown>>,
+	options: LoadJudgmentMediaOptions,
+): Promise<EvalJudgmentAttachments> {
+	const hasMedia = sources.media !== undefined;
+	const hasSplit =
+		sources.images !== undefined ||
+		sources.audio !== undefined ||
+		sources.videos !== undefined ||
+		sources.documents !== undefined;
+	if (hasMedia && hasSplit) {
+		throw invalid(
+			"pass either `media` or split modality fields (`images`, `audio`, `videos`, `documents`), not both",
+		);
+	}
+	if (hasMedia) {
+		const media = await loadJudgmentMediaList(sources.media, undefined, "media", options);
+		return media ? { media } : {};
+	}
+	const [images, audio, videos, documents] = await Promise.all([
+		loadJudgmentMediaList(sources.images, "image", "images", options) as Promise<
+			JudgmentImageInputItem[] | undefined
+		>,
+		loadJudgmentMediaList(sources.audio, "audio", "audio", options) as Promise<JudgmentAudioInputItem[] | undefined>,
+		loadJudgmentMediaList(sources.videos, "video", "videos", options) as Promise<
+			JudgmentVideoInputItem[] | undefined
+		>,
+		loadJudgmentMediaList(sources.documents, "document", "documents", options) as Promise<
+			JudgmentDocumentInputItem[] | undefined
+		>,
+	]);
+	return {
+		...(images ? { images } : {}),
+		...(audio ? { audio } : {}),
+		...(videos ? { videos } : {}),
+		...(documents ? { documents } : {}),
+	};
+}
+
 function invalid(detail: string): ToolError {
 	return new ToolError(`judge() received invalid arguments: ${detail}`);
 }
@@ -143,6 +200,12 @@ export function parseState(value: unknown): JudgmentState {
 	}
 	if ((Array.isArray(value) || isRecord(value)) && isJsonValue(value)) return value;
 	throw invalid("state must be a string, a JSON object, or a JSON array");
+}
+
+/** Parse optional `state` when media is provided (`null`/`undefined` means media-only). */
+export function parseOptionalState(value: unknown, hasMediaSources: boolean): JudgmentState | undefined {
+	if ((value === undefined || value === null) && hasMediaSources) return undefined;
+	return parseState(value);
 }
 
 function parseInstructions(id: string, value: unknown): string {
@@ -243,11 +306,6 @@ export function toEvalJudgmentResult(result: JudgmentResult<Questions>): EvalJud
 	return { answers, model: `${result.provider}/${result.model}` };
 }
 
-/**
- * Resolve the judge role chain for a bridge call's session; `purpose` labels its
- * cost on the session ledger. `onUsage` additionally observes every attempt
- * (retries and failures included) alongside the ledger.
- */
 export function sessionJudge(
 	options: Pick<EvalCompletionBridgeOptions, "session">,
 	purpose: string,
@@ -282,7 +340,8 @@ export async function runEvalJudgment(
 	options: EvalCompletionBridgeOptions,
 ): Promise<EvalJudgmentResult> {
 	if (!isRecord(args)) throw invalid("expected { state, questions }");
-	const state = parseState(args.state);
+	const hasAnyMediaSource = EVAL_MEDIA_FIELDS.some(field => args[field] !== undefined);
+	const state = parseOptionalState(args.state, hasAnyMediaSource);
 	const questions = parseQuestions(args.questions);
 	const judge = sessionJudge(options, "judge");
 	const signal = options.signal;
@@ -290,11 +349,27 @@ export async function runEvalJudgment(
 		await evalRequestSlots.acquire(signal);
 		try {
 			signal?.throwIfAborted();
-			const images = await loadEvalJudgmentImages(args.images, options.session.cwd);
-			signal?.throwIfAborted();
-			return toEvalJudgmentResult(
-				await judge.judge({ state, questions, ...(images === undefined ? {} : { images }) }, { signal }),
+			const attachments = await loadEvalJudgmentAttachments(
+				{
+					images: args.images,
+					audio: args.audio,
+					videos: args.videos,
+					documents: args.documents,
+					media: args.media,
+				},
+				{
+					cwd: options.session.cwd,
+					artifactsDir: options.session.getArtifactsDir?.(),
+					sessionId: options.session.getSessionId?.(),
+				},
 			);
+			signal?.throwIfAborted();
+			const request: JudgmentRequest = {
+				...(state !== undefined ? { state } : {}),
+				questions,
+				...attachments,
+			};
+			return toEvalJudgmentResult(await judge.judge(request, { signal }));
 		} finally {
 			evalRequestSlots.release();
 		}
