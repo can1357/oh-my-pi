@@ -372,7 +372,7 @@ Anthropic `oauth` · OpenAI · OpenAI Codex `oauth` · Google Gemini · Google V
 
 Subscription-routed. `/login` attaches the session.
 
-Cursor `oauth` · GitHub Copilot `oauth` · GitLab Duo · Devin `oauth` · Kiro `oauth` · Kimi Code `plan` · Moonshot · MiniMax Coding Plan `plan` · MiniMax Coding Plan CN `plan` · Alibaba Coding Plan `plan` · Qwen Portal `oauth` · Z.AI / GLM Coding Plan `plan` · Zhipu Coding Plan `plan` · Xiaomi MiMo · Qianfan · Umans `plan` · NanoGPT · Novita · Venice · Kilo · ZenMux · OpenCode Go · OpenCode Zen
+Cursor `oauth` · GitHub Copilot `oauth` · GitLab Duo · Devin `oauth` · Kiro `oauth` · Kimi Code `plan` · Moonshot · MiniMax Coding Plan `plan` · MiniMax Coding Plan CN `plan` · Alibaba Coding Plan `plan` · Qwen Portal `oauth` · Z.AI / GLM Coding Plan `plan` · Zhipu Coding Plan `plan` · StepFun Step Plan `plan` · StepFun Step Plan CN `plan` · Xiaomi MiMo · Qianfan · Umans `plan` · NanoGPT · Novita · Venice · Kilo · ZenMux · OpenCode Go · OpenCode Zen
 
 ### Run it yourself
 
@@ -504,15 +504,15 @@ Inside `omp-natives`, the per-module breakdown (glue and tests omitted):
 | snapcompact   | Bitmap-frame rasterization + PNG encode for context compression                   | image · png                               |  1,760 |
 | keys          | Kitty keyboard protocol with xterm fallback · PHF perfect-hash lookup             | phf                                       |  1,740 |
 | ast           | ast-grep pattern matching and structural rewrites                                 | ast-grep-core                             |  1,510 |
-| diff          | Structured file diffing for tools and previews                                    | in-tree                                   |  1,030 |
+| diff          | Structured file diffing for tools and previews                                    | stencil-diff                              |    880 |
 | pty           | Native PTY allocation for sudo · ssh interactive prompts                          | in-tree                                   |    630 |
 | crash_handler | Native crash capture and reporting                                                | in-tree                                   |    610 |
-| highlight     | Syntax highlighting · 11 semantic categories · 30+ aliases                        | syntect                                   |    550 |
+| highlight     | Syntax highlighting · 11 semantic categories · 30+ aliases                        | stencil-syntax                            |  1,060 |
 | appearance    | Mode 2031 + native macOS dark/light via CoreFoundation FFI                        | core-foundation                           |    450 |
 | task          | Blocking work on libuv thread pool · cancellation · timeout · profiling           | tokio · napi                              |    440 |
 | glob          | Discovery with glob · type filters · mtime sort · gitignore respect               | ignore · globset                          |    430 |
 | fd            | Filesystem walker for find-tool replacement                                       | ignore                                    |    385 |
-| clipboard     | Text copy and image read from system clipboard · no xclip/pbcopy                  | arboard                                   |    370 |
+| clipboard     | Native text, image and Finder file paste                                          | stencil-clipboard                         |     80 |
 | workspace     | Workspace walker with gitignore + AGENTS.md discovery in one pass                 | ignore                                    |    275 |
 | power         | macOS power-assertion API for idle/system/display-sleep prevention                | IOKit FFI                                 |    270 |
 | prof          | Circular buffer profiler with folded-stack and SVG flamegraph output              | inferno                                   |    240 |
@@ -520,7 +520,7 @@ Inside `omp-natives`, the per-module breakdown (glue and tests omitted):
 | ps            | Cross-platform process-tree kill and descendant listing                           | libc · libproc · CreateToolhelp32Snapshot |    195 |
 | tokens        | O200k / Cl100k BPE token counting · both tables embedded                          | tiktoken-rs                               |     70 |
 | html          | HTML to Markdown with optional content cleaning                                   | html-to-markdown-rs                       |     60 |
-| sixel         | Terminal image rendering · decode PNG · JPEG · WebP · GIF · resize · SIXEL encode | icy_sixel · image                         |     55 |
+| sixel         | Terminal image encoding and bounded SIXEL decoding                                | stencil-sixel                             |     80 |
 
 ## Four entry points: _interactive_, _one-shot_, RPC, and ACP.
 
@@ -623,6 +623,8 @@ mcp:
 ```
 
 Use `--no-extensions` to skip ambient extension discovery; or use `--trusted-extension /absolute/path/to/file.ts` for an exact extension allowlist. `--no-tools` disables built-in tools, but project tool modules remain a separate discovery surface. These flags narrow inputs without changing the repository-trust model.
+
+To work on code you do not trust, such as a stranger's pull request, start omp from a directory you control and point it at the checkout: `omp --cwd /path/to/checkout --untrusted-project`. omp then ignores every project input listed above, including context files and `SYSTEM.md`, and turns LSP off; your user-level configuration still applies. Start it elsewhere because Bun and omp read `.env` and `bunfig.toml` from the launch directory before any flag is parsed. Relative paths in `--config`, `--extension` and your user-level configuration resolve against the agent directory (`~/.omp/agent`) instead of the project, so pass absolute ones. The flag does not sandbox the agent: commands it runs, such as the project's tests, still execute the project's code.
 
 ---
 

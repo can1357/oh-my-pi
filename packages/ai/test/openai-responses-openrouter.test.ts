@@ -393,7 +393,7 @@ describe("OpenRouter Responses reasoning replay after a tool-call turn", () => {
 		{ id: MUSE, turn: "need to run echo 1", replayed: [] },
 		{ id: MUSE, turn: "compacted", replayed: [] },
 		{ id: MUSE, turn: "foreign", replayed: [] },
-		{ id: "moonshotai/kimi-k2.5", turn: "foreign", replayed: [PLACEHOLDER] },
+		{ id: "moonshotai/kimi-k2.5", turn: "foreign", replayed: [] },
 		{ id: "anthropic/claude-sonnet-4", turn: "running command", replayed: [] },
 		{ id: "anthropic/claude-sonnet-4", turn: "foreign", replayed: [] },
 		{ id: DEEPSEEK, turn: "deepseek thinking trace", replayed: ["deepseek thinking trace"] },

@@ -486,6 +486,9 @@ export class Transcript {
 		untrack(() => buildTree(block.node));
 		runWithOwner(holds.owner, () =>
 			effect(() => {
+				if (holds.pending().some(pending => pending())) return;
+				// The change that released the last hold may bring content with holds of its own (a side answer's figures).
+				untrack(() => buildTree(block.node));
 				if (!holds.pending().some(pending => pending())) untrack(() => settleBlock(block));
 			}),
 		);

@@ -1,0 +1,41 @@
+/* Opening: the headline in three tones and the install line under it, on the plate beside the sky. */
+
+/* The plate is six tiles wide: at this size each of the three lines sits on one row. */
+.oh-hero-line {
+   display: block;
+   font-size: 3.875rem;
+   white-space: nowrap;
+}
+
+.oh-hero-dim {
+   color: var(--ink-3);
+}
+
+.oh-hero-accent {
+   color: var(--blue);
+}
+
+.oh-hero-windows {
+   margin-top: 0.75rem;
+   color: var(--ink);
+   font-weight: 500;
+}
+
+.oh-hero-windows s {
+   color: var(--ink-3);
+   text-decoration-color: var(--blue);
+   text-decoration-thickness: 2px;
+}
+
+/* The install commands take the full row of the plate's foot; the two keys sit under them. */
+.oh-home .masthead-actions > .install {
+   flex: 1 0 100%;
+   min-width: 0;
+   margin-bottom: 0.5rem;
+}
+
+@media (max-width: 1079px) {
+   .oh-hero-line {
+      font-size: min(3.25rem, 12.4vw);
+   }
+}

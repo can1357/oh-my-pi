@@ -346,6 +346,7 @@ export async function invokeBrowser(
 					parsed.threshold === undefined ? {} : { threshold: parsed.threshold },
 					timeoutMs,
 					context.signal,
+					context.print && (text => context.print?.(`${text}\n`)),
 				);
 				details.value = verdict.pass;
 				return toolResult(details).text(describeExpectVerdict(parsed.condition, verdict)).done();

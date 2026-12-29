@@ -24,11 +24,29 @@ function firstUsage(session: SessionManager): AssistantMessage["usage"] | undefi
 	return message?.role === "assistant" ? message.usage : undefined;
 }
 
+const loaders: [string, (file: string, dir: string) => Promise<SessionManager>][] = [
+	["open", (file, dir) => SessionManager.open(file, dir)],
+	["forkFrom", (file, dir) => SessionManager.forkFrom(file, dir, path.join(dir, "forks"))],
+];
+
+// Context usage and the request builder parse the model id of past turns.
+it.each(loaders)("%s loads an assistant message persisted without a model as unknown", async (_name, load) => {
+	using tempDir = TempDir.createSync("pi-missing-model-");
+	const usage = {
+		input: 1,
+		output: 2,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 3,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+	const file = await writeAssistantSession(tempDir.path(), { content: [{ type: "text", text: "hi" }], usage });
+	const session = await load(file, tempDir.path());
+	expect(session.buildSessionContext().messages).toMatchObject([{ model: "unknown", usage }]);
+});
+
 describe("assistant messages persisted without usage", () => {
-	it.each([
-		["open", (file: string, dir: string) => SessionManager.open(file, dir)],
-		["forkFrom", (file: string, dir: string) => SessionManager.forkFrom(file, dir, path.join(dir, "forks"))],
-	])("%s loads them as zero usage instead of crashing the transcript", async (_name, load) => {
+	it.each(loaders)("%s loads them as zero usage instead of crashing the transcript", async (_name, load) => {
 		using tempDir = TempDir.createSync("pi-missing-usage-");
 		const file = await writeAssistantSession(tempDir.path(), { content: [{ type: "text", text: "hi" }] });
 		const session = await load(file, tempDir.path());

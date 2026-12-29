@@ -34,15 +34,11 @@ export function getBtwTurnKey(record: BtwHistoryRecord, turnIndex = record.follo
 	return `${record.id}:${turnIndex}`;
 }
 
-/** Copy the most recent nonblank answer, preserving its original whitespace. */
-export function getBtwCopyText(record: BtwHistoryRecord): string | undefined {
-	if (record.followUps) {
-		for (let index = record.followUps.length - 1; index >= 0; index--) {
-			const answer = record.followUps[index]!.answer;
-			if (answer.trim()) return answer;
-		}
-	}
-	return record.answer.trim() ? record.answer : undefined;
+/** Copy the most recent nonblank answer from turn `firstTurn` on, preserving its original whitespace. */
+export function getBtwCopyText(record: BtwHistoryRecord, firstTurn = 0): string | undefined {
+	return getBtwTurns(record)
+		.slice(firstTurn)
+		.findLast(turn => turn.answer.trim())?.answer;
 }
 
 /**
