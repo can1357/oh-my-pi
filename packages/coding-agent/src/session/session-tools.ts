@@ -229,8 +229,6 @@ export interface SkillVisibilitySnapshot {
 }
 
 const NO_HIDDEN_SKILLS: ReadonlySet<string> = new Set();
-
-const isVideoTool = (name: string): boolean => name === "video_read" || name === "view_video";
 /** A warm revival with no hides still holds the parked listing until its first model call. */
 export const EMPTY_SKILL_VISIBILITY: SkillVisibilitySnapshot = {
 	hiddenNames: NO_HIDDEN_SKILLS,
@@ -3137,7 +3135,7 @@ export class SessionTools {
 					...nonMCPToolNames,
 					...currentMCPToolNames,
 					// The snapshot can be of a model without a video tool.
-					...this.getEnabledToolNames().filter(name => isLateNonBuiltIn(name) || isVideoTool(name)),
+					...this.getEnabledToolNames().filter(name => isLateNonBuiltIn(name) || this.#isVideoTool(name)),
 				]),
 				new Set(
 					normalizeToolNames([
@@ -3237,14 +3235,23 @@ export class SessionTools {
 		return native && view;
 	}
 
+	/** Whether an extension or SDK tool goes by `name`, which then keeps its own activation. */
+	#isOverridden(name: string): boolean {
+		return this.#toolRegistry.has(name) && !this.#builtInToolNames.has(name);
+	}
+
+	#isVideoTool(name: string): boolean {
+		return (name === "video_read" || name === "view_video") && !this.#isOverridden(name);
+	}
+
 	/**
 	 * Replaces the video tool in `toolNames` with the one the active model can use, or drops it: a saved,
 	 * restored or extension-chosen list can name another model's, or `view_video` without `read`.
 	 */
 	async #withModelVideoTool(toolNames: string[]): Promise<string[]> {
-		const at = toolNames.findIndex(isVideoTool);
+		const at = toolNames.findIndex(name => this.#isVideoTool(name));
 		if (at === -1) return toolNames;
-		const others = toolNames.filter(name => !isVideoTool(name));
+		const others = toolNames.filter(name => !this.#isVideoTool(name));
 		const model = this.#host.model();
 		const name = supportsVideoRead(model)
 			? "video_read"
@@ -3260,7 +3267,7 @@ export class SessionTools {
 
 	/** Registers built-in `name`, constructing it with `create` unless the session already has it. */
 	async #registerGatedTool(name: string, create: (() => Promise<AgentTool | null>) | undefined): Promise<boolean> {
-		if (this.#toolRegistry.has(name)) return true;
+		if (this.#toolRegistry.has(name)) return this.#builtInToolNames.has(name);
 		const tool = await create?.();
 		if (tool?.name !== name) return false;
 		const wrapped = this.#wrapRuntimeTool(tool);
@@ -3276,6 +3283,7 @@ export class SessionTools {
 		create: (() => Promise<AgentTool | null>) | undefined,
 	): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
+			if (this.#isOverridden(name)) return true;
 			const active = this.getEnabledToolNames();
 			if (!enabled) {
 				if (active.includes(name)) {

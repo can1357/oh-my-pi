@@ -461,6 +461,18 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(videoTools(withoutRead)).toEqual([]);
 	});
 
+	it("leaves an extension's own view_video as the extension and the user set it", async () => {
+		grantAuth("anthropic", "openai");
+		const claude = getBundledModel("anthropic", "claude-opus-5-5");
+		const gpt = getBundledModel("openai", "gpt-6.3-astra");
+		const session = await open({ model: gpt, extensions: [staticExt(def("view_video", { defaultInactive: true }))] });
+		await session.setModel(claude);
+		expect(session.getActiveToolNames()).not.toContain("view_video");
+		await session.setActiveToolsByName(["read", "view_video"]);
+		await session.setModel(gpt);
+		expect(session.getActiveToolNames()).toContain("view_video");
+	});
+
 	it("forces think and sends reasoning effort off for a Responses turn", async () => {
 		const requestTexts: string[] = [];
 		const sse = (...events: unknown[]): Response =>

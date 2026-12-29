@@ -265,10 +265,16 @@ describeMedia("view_video", () => {
 	});
 
 	it("says so when a part is too long to measure", async () => {
-		await runFfmpeg(["-y", ...lavfi("color=black:s=64x48:d=301:r=1"), ...h264, path.join(dir, "hours.mp4")]);
-		expect(texts(await view(deaf, { path: "hours.mp4", fps: 0.01 }))[0]).toContain(
-			"Picture changes: not measured, the part is longer than 5 minutes.",
-		);
+		await runFfmpeg([
+			"-y",
+			...lavfi("color=black:s=64x48:d=1201:r=1"),
+			...lavfi("anullsrc=r=8000:cl=mono:d=1201"),
+			...h264,
+			path.join(dir, "hours.mp4"),
+		]);
+		const [text] = texts(await view(deaf, { path: "hours.mp4", fps: 0.01 }));
+		expect(text).toContain("Picture changes: not measured, the part is longer than 5 minutes.");
+		expect(text).toContain("Sound: not measured, the part is longer than 20 minutes.");
 	});
 
 	it("measures when there is sound", async () => {

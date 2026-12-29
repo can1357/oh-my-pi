@@ -16,7 +16,7 @@ import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { providerImageBudget } from "@oh-my-pi/snapcompact";
 import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
 import viewVideoDescription from "../prompts/tools/view-video.md" with { type: "text" };
-import { AudioError, findSounds, prepareAudioContent, SILENCE_DB } from "../utils/audio";
+import { AudioError, findSounds, MAX_AUDIO_DURATION_SEC, prepareAudioContent, SILENCE_DB } from "../utils/audio";
 import { transcriptHint } from "../utils/media-transcript";
 import { buildVideoContactSheetPng, type MediaRange, probeVideo } from "../utils/video";
 import {
@@ -124,7 +124,10 @@ function describeChanges(measured: PictureChanges | undefined, length: number, c
 	return `${head}, ${rate}, with the area in source pixels:\n${listed(lines)}`;
 }
 
-function describeSounds(sounds: MediaRange[] | undefined): string {
+function describeSounds(sounds: MediaRange[] | undefined, length: number): string {
+	if (length > MAX_AUDIO_DURATION_SEC) {
+		return `Sound: not measured, the part is longer than ${MAX_AUDIO_DURATION_SEC / 60} minutes.`;
+	}
 	if (!sounds) return "Sound: could not be measured.";
 	return sounds.length === 0
 		? `Sound, measured: nothing above ${SILENCE_DB} dB in the first audio track.`
@@ -216,7 +219,9 @@ export class ViewVideoTool implements AgentTool<typeof viewVideoSchema, ViewVide
 			length > MAX_COMPARED_SECONDS
 				? undefined
 				: optional(findPictureChanges(file, meta, start, end, crop, running)),
-			withSound ? optional(findSounds(file, { start, end }, running)) : undefined,
+			withSound && length <= MAX_AUDIO_DURATION_SEC
+				? optional(findSounds(file, { start, end }, running))
+				: undefined,
 		]).catch(error => {
 			failed.abort();
 			throw error;
@@ -231,7 +236,7 @@ export class ViewVideoTool implements AgentTool<typeof viewVideoSchema, ViewVide
 				text: [
 					`Video ${part} of ${seconds(meta.duration_seconds)}s, ${meta.width}x${meta.height}, ${meta.has_audio ? "with sound" : "no sound"}. Frames at ${Number(fps.toPrecision(3))} fps, ${size.width}x${size.height}${crop ? ` of only the area at x ${crop.x}, y ${crop.y}, ${crop.width}x${crop.height}` : ""}.`,
 					describeChanges(changes, length, crop !== undefined),
-					...(withSound ? [describeSounds(sounds)] : []),
+					...(withSound ? [describeSounds(sounds, length)] : []),
 				].join("\n"),
 			},
 			...shown.content,

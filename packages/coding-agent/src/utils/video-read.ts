@@ -208,12 +208,13 @@ export function samplingInput(absolutePath: string, start: number): string[] {
 /** Filters that yield the picture on screen at `start`, `start + 1 / fps` and on, without end. */
 export function samplingFilters(start: number, fps: number): string[] {
 	return [
+		"settb=AVTB",
+		// The last picture stays on screen until the video ends, though nothing is stored after it. Must come before
+		// `setpts`, which clears the frame rate in ffmpeg 7: the copies would then never advance in time.
+		"tpad=stop=-1:stop_mode=clone",
 		// Containers round times to their own tick (a millisecond in Matroska), which can put a frame just after its
 		// step: 1 ms of slack keeps it there.
-		"settb=AVTB",
 		"setpts=PTS-1000",
-		// The last picture stays on screen until the video ends, though nothing is stored after it.
-		"tpad=stop=-1:stop_mode=clone",
 		// `round=up` shows the frame on screen at each step; rounding to the nearest shows one before it appears.
 		`fps=${fps}:start_time=${start.toFixed(6)}:round=up`,
 	];
@@ -390,6 +391,9 @@ export async function writeSampledClip(
 				filters.join(","),
 				"-frames:v",
 				String(frameCount),
+				// `setpts` clears the rate in ffmpeg 7, which would then write 25 frames per second.
+				"-r",
+				String(options.fps),
 				"-c:v",
 				"libx264",
 				"-preset",

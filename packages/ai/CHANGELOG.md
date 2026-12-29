@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `samplingFps` on a video block to choose how many frames per second Gemini looks at. Other providers ignore it ([#24879](https://github.com/can1357/oh-my-pi/pull/24879) by [@camjac251](https://github.com/camjac251))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
