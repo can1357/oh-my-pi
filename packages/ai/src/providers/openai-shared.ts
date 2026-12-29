@@ -1583,6 +1583,7 @@ export function isCompiledGrammarTooLargeStrictError(
 
 interface StrictToolsRetryContext {
 	model: OpenAIModelIdentity;
+	/** A tool went out `strict` or with an argument grammar. */
 	strictToolsApplied: boolean;
 	tools: Tool[] | undefined;
 }
@@ -1631,7 +1632,7 @@ export function shouldRetryWithoutStrictTools(
 		.filter((value): value is string => typeof value === "string" && value.trim().length > 0)
 		.join("\n");
 	if (
-		/wrong_api_format|mixed values for 'strict'|tool[s]?\b.*strict|\bstrict\b.*tool|tool parameters? schema|invalid schema for function|structured[_ -]?outputs?\b[^\n]*(?:not (?:supported|available|enabled)|unsupported)|(?:not support|unsupported)[^\n]*structured[_ -]?outputs?\b/i.test(
+		/wrong_api_format|x-grammar|mixed values for 'strict'|tool[s]?\b.*strict|\bstrict\b.*tool|tool parameters? schema|invalid schema for function|structured[_ -]?outputs?\b[^\n]*(?:not (?:supported|available|enabled)|unsupported)|(?:not support|unsupported)[^\n]*structured[_ -]?outputs?\b/i.test(
 			messageParts,
 		)
 	) {

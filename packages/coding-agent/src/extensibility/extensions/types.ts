@@ -117,7 +117,7 @@ import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
-import type { ApprovalMode } from "../../tools/approval";
+import type { ApprovalMode, ResolvedApproval } from "../../tools/approval";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import type { EventBus } from "../../utils/event-bus";
 import type {
@@ -1083,8 +1083,10 @@ export interface ExtensionContext {
 	 * An answer given while the call's turn is being aborted is discarded and the call fails closed, even when
 	 * this returned true. Once `tool_approval_resolved` has reported an approval, a later abort does not rewrite
 	 * it: `approved` reports the answer, and the call's tool result shows the abort.
+	 * `input.reason` says why: `tool_approval_resolved` and the session journal report it, and a denied call
+	 * shows it to the model. Named secrets in it are redacted.
 	 */
-	resolveToolApproval(approvalId: string, answer: ExtensionApprovalAnswer): boolean;
+	resolveToolApproval(approvalId: string, answer: ExtensionApprovalAnswer, input?: { reason?: string }): boolean;
 	/**
 	 * Tool approvals still awaiting an answer, oldest first, as `tool_approval_requested` reported them,
 	 * including the live `signal`: an extension that connects mid-prompt can still cancel its remote work.
@@ -1740,6 +1742,18 @@ export interface ToolApprovalRequestedEvent {
 	toolName: string;
 	reason?: string;
 	approvalMode: ApprovalMode;
+	/**
+	 * What raised the prompt: the approval `mode`, a `tool` or `user` policy, or a `restriction`
+	 * (`tools.restrictedFolders`). Absent when only provider safety checks did, and when only the ACP client can answer.
+	 */
+	source?: ResolvedApproval["source"];
+	/**
+	 * The input that will run, in the shape `tool_call_final` reports; an eval prelude's is any JSON value. A copy
+	 * shared by this event's handlers: changing it never changes the call. Absent when only the ACP client can answer.
+	 */
+	input?: unknown;
+	/** The call runs with named secrets that `input` shows as placeholders. Present with `input`. */
+	masked?: boolean;
 	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
 	prompt: ExtensionApprovalPrompt;
 	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */
@@ -1885,6 +1899,15 @@ export interface AgentViewChangedEvent {
 	sessionId: string;
 }
 
+/** Veto only, after rewrites and approval. Each handler gets its own sanitized copy. */
+export interface FinalToolCallEvent extends ToolEventIdentity {
+	type: "tool_call_final";
+	toolName: string;
+	input: Record<string, unknown>;
+	/** The tool runs with named secrets that `input` shows as placeholders. */
+	masked: boolean;
+}
+
 interface ToolCallEventBase extends ToolEventIdentity {
 	type: "tool_call";
 }
@@ -2017,6 +2040,7 @@ export type ExtensionEvent =
 	| UserPythonEvent
 	| InputEvent
 	| ToolCallEvent
+	| FinalToolCallEvent
 	| ToolResultEvent
 	| ToolApprovalRequestedEvent
 	| ToolApprovalResolvedEvent
@@ -2210,6 +2234,9 @@ export type ShortcutConflict =
  * Methods retain their extension binding when destructured or passed as callbacks.
  */
 export interface ExtensionAPI {
+	/** Feature detection for extensions that must fall back to tool_call on older hosts. */
+	readonly supportsFinalToolCall?: true;
+
 	// =========================================================================
 	// Module Access
 	// =========================================================================
@@ -2307,6 +2334,7 @@ export interface ExtensionAPI {
 	on(event: "mode_changed", handler: ExtensionHandler<ModeChangedEvent>): void;
 	on(event: "agent_view_changed", handler: ExtensionHandler<AgentViewChangedEvent>): void;
 	on(event: "tool_call", handler: ExtensionHandler<ToolCallEvent, ToolCallEventResult>): void;
+	on(event: "tool_call_final", handler: ExtensionHandler<FinalToolCallEvent, { block: true; reason: string }>): void;
 	on(event: "tool_result", handler: ExtensionHandler<ToolResultEvent, ToolResultEventResult>): void;
 	on(event: "user_bash", handler: ExtensionHandler<UserBashEvent, UserBashEventResult>): void;
 	on(event: "user_python", handler: ExtensionHandler<UserPythonEvent, UserPythonEventResult>): void;
