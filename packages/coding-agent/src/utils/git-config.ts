@@ -1,6 +1,6 @@
-import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
+import { isEnoent } from "@oh-my-pi/pi-utils";
 
 /**
  * Git's reading of a boolean config value (`true`/`yes`/`on`, `false`/`no`/`off`, integers);
@@ -26,10 +26,10 @@ export async function isBareRepository(repo: VcsGitRepo): Promise<boolean> {
 /** The commits at the boundary of a shallow clone, whose parents were not fetched; empty for a full clone. */
 export async function shallowCommits(repo: VcsGitRepo): Promise<Set<string>> {
 	try {
-		const text = await fs.readFile(path.join(repo.info().commonDir, "shallow"), "utf8");
+		const text = await Bun.file(path.join(repo.info().commonDir, "shallow")).text();
 		return new Set(text.split("\n").map(line => line.trim()));
 	} catch (err) {
-		if (err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT") return new Set();
+		if (isEnoent(err)) return new Set();
 		throw err;
 	}
 }
