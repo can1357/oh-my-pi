@@ -16,6 +16,7 @@ import { errorMessage, isEnoent, logger, withTimeout } from "@oh-my-pi/pi-utils"
 import { TerminalQueryResponder } from "@oh-my-pi/pi-utils/vterm";
 import { compileNotifyPattern, type NotifyBatch, OutputNotifier } from "../async/notify";
 import { hostHasInheritableConsole } from "../eval/py/spawn-options";
+import { withoutBashSession } from "../exec/session-processes";
 import { TextTap } from "../job-widgets/text-tap";
 import { resolveDaemonSpawnOptions } from "../launch/spawn-options";
 import { TerminalLines } from "../launch/terminal-lines";
@@ -1915,7 +1916,7 @@ export class UnitTable {
 				application: proc.application,
 				args: proc.args,
 				cwd: proc.cwd,
-				env: { TERM: "xterm-256color", ...proc.env },
+				env: { TERM: "xterm-256color", ...withoutBashSession(proc.env) },
 				cols: DAEMON_PTY_COLUMNS,
 				rows: DAEMON_PTY_ROWS,
 			},
@@ -1963,7 +1964,12 @@ export class UnitTable {
 
 	#launchPipe(entry: UnitEntry, launch: number): void {
 		const proc = entry.proc!;
-		const child = spawnManagedChild({ application: proc.application, args: proc.args, env: proc.env, cwd: proc.cwd });
+		const child = spawnManagedChild({
+			application: proc.application,
+			args: proc.args,
+			env: withoutBashSession(proc.env),
+			cwd: proc.cwd,
+		});
 		this.#wirePipeChild(entry, launch, child);
 		this.#setPid(entry, child.pid);
 	}
@@ -1980,7 +1986,7 @@ export class UnitTable {
 		try {
 			const child = Bun.spawn([proc.application, ...proc.args], {
 				cwd: proc.cwd,
-				env: proc.env,
+				env: withoutBashSession(proc.env),
 				stdio: ["ignore", output.fd, output.fd],
 				...resolveDaemonSpawnOptions({
 					platform: process.platform,
@@ -2618,7 +2624,7 @@ export class UnitTable {
 				}
 				return stateDir;
 			},
-			spawn: spec => table.#trackModuleChild(spawnManagedChild(spec)),
+			spawn: spec => table.#trackModuleChild(spawnManagedChild({ ...spec, env: withoutBashSession(spec.env) })),
 			adoptChild: state => {
 				// Only fds inherited from the previous image name this child's pipes; any other number may alias a live fd.
 				const fds = [state.stdin, state.stdout, state.stderr];
