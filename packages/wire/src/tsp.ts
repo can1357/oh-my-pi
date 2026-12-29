@@ -143,6 +143,8 @@ export interface TspSpan {
 	from?: number;
 	to?: number;
 	s?: string;
+	/** On an `md` mark, draw this icon in place of the first Unicode scalar of `t` when available. */
+	leadingIcon?: string;
 	/** Explicit foreground RGB override, such as `#ffb366`. */
 	fg?: string;
 	fx?: TspEffect;
@@ -870,6 +872,8 @@ export interface TspEditorDecoration {
 	fx?: TspEffect;
 	/** An indivisible editor range: caret, selection, and deletion snap around it. */
 	atom?: boolean;
+	/** Draw this icon in place of the atom's first Unicode scalar when available, without changing the text. */
+	leadingIcon?: string;
 	/** Structured clipboard payload for the atom. */
 	richAtom?: RichTextAtom;
 	/** Plain-text fallback for copies into other apps. */
