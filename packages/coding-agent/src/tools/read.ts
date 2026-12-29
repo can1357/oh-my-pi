@@ -29,6 +29,7 @@ import {
 	readImageMetadata,
 	splitPathAndSel,
 } from "@oh-my-pi/pi-utils";
+import { parseArchivePathCandidates } from "@oh-my-pi/pi-utils/ar";
 import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
 import { normalizeToLF } from "../edit/normalize";
@@ -2807,7 +2808,25 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			const target = await internalRouter.target(normalizedPath, sessionResolveContext(this.session, { signal }));
 			if (target) {
 				const url = target.url.rawHref ?? target.url.href;
-				if (target.kind === "resource") {
+				if (target.kind === "resource" && target.spec.backing === "file") {
+					// A file-backed URL whose literal path misses may address an archive member
+					// (`local://plain.zip:open.txt`). Try locating each archive prefix before falling
+					// back to the handler's resource resolver so literal colon filenames still win above.
+					const context = sessionResolveContext(this.session, { signal });
+					for (const candidate of parseArchivePathCandidates(url)) {
+						if (!candidate.subPath || candidate.archivePath === url) continue;
+						const archiveTarget = await internalRouter.target(candidate.archivePath, context);
+						if (archiveTarget?.kind !== "file") continue;
+						located = {
+							url,
+							path: `${archiveTarget.path}:${candidate.subPath}`,
+							sel: target.sel,
+							spec: archiveTarget.spec,
+						};
+						break;
+					}
+				}
+				if (!located && target.kind === "resource") {
 					try {
 						return await this.#handleInternalUrl(
 							{ url, spec: target.spec, sel: selectorFreeRaw ? "raw" : target.sel },
@@ -2821,7 +2840,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						// path (`Dockerfile:5`), so read it as one instead of reporting an MCP miss.
 						if (!(error instanceof McpResourceNotFoundError) || url.includes("://")) throw error;
 					}
-				} else {
+				} else if (!located) {
 					// Only a located file can take this selector, not a virtual view of a file-backed scheme.
 					// Like a plain file, it ignores query keys that are not selector keys.
 					const query = target.url.hash ? null : splitJsonQueryTarget(url);
