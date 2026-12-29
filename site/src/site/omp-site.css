@@ -1,0 +1,5 @@
+/* The screen's box: at least one viewport tall, so a short page still ends on the closing plate. */
+
+.os-site {
+   min-height: 100svh;
+}
