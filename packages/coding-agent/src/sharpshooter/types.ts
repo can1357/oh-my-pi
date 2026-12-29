@@ -7,6 +7,9 @@
  * three markdown decision files ({@link SHARPSHOOTER_MEMORY_FILES}).
  */
 
+/** `notice` source of Sharpshooter extraction problems; print mode writes these to stderr. */
+export const SHARPSHOOTER_NOTICE_SOURCE = "Sharpshooter";
+
 /** Decision categories a delta may claim. Consolidation maps them onto the three memory files. */
 export type SharpshooterDeltaKind =
 	| "architecture_decision"

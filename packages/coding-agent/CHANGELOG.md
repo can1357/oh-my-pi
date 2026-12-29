@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Sharpshooter memory saves decisions when `smol` is unset, using your `default` role or the built-in `smol` models, and warns when no model is available ([#24870](https://github.com/can1357/oh-my-pi/issues/24870)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
