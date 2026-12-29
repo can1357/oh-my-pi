@@ -136,12 +136,26 @@ export function defaultGhHost(): string {
 	return (process.env.GH_HOST || "github.com").toLowerCase();
 }
 
+/**
+ * The host whose API `gh --repo HOST/OWNER/REPO` asks, so that two spellings of one host compare equal. As in `gh`, a
+ * lower-case `www.` is dropped, and a subdomain of github.com, github.localhost or a `<tenant>.ghe.com` is that host,
+ * except garage.github.com. A final dot and the port 443 name the same server too.
+ */
+export function canonicalGhHost(host: string): string {
+	const name = host
+		.replace(/^www\./, "")
+		.toLowerCase()
+		.replace(/\.?(?::0*443)?$/, "");
+	if (name === "garage.github.com") return name;
+	return /(?:^|\.)(github\.com|github\.localhost|[^.]+\.ghe\.com)$/.exec(name)?.[1] ?? name;
+}
+
 /** Case-insensitive repo comparison; a host-less ref means `GH_HOST`'s instance, not any host. */
 export function githubRepoSlugEquals(left: string | undefined, right: string): boolean {
 	if (left === undefined) return false;
 	const leftRef = parseRepoRef(left);
 	const rightRef = parseRepoRef(right);
-	const host = (ref: GhRepoRef) => ref.host?.toLowerCase() ?? defaultGhHost();
+	const host = (ref: GhRepoRef) => canonicalGhHost(ref.host ?? defaultGhHost());
 	return host(leftRef) === host(rightRef) && leftRef.slug.toLowerCase() === rightRef.slug.toLowerCase();
 }
 

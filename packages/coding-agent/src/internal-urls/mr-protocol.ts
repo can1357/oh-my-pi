@@ -272,6 +272,14 @@ async function fetchAndRenderMrList(
 	};
 }
 
+/** `project` without a final dot in its host, and with www.gitlab.com, which redirects there, as gitlab.com. */
+function canonicalProject(project: string): string {
+	return project
+		.toLowerCase()
+		.replace(/^([^/]+)\.(?=\/)/, "$1")
+		.replace(/^www\.(?=gitlab\.com\/)/, "");
+}
+
 /**
  * Handler for `mr://` URLs.
  */
@@ -281,7 +289,8 @@ export class MrProtocolHandler implements ProtocolHandler {
 
 	openedNames(url: InternalUrl): string[] {
 		const parsed = parseMrUrl(url);
-		return forgeNames("mr", [parsed.project ?? ""], forgeTarget(parsed));
+		const names = parsed.project ? [canonicalProject(parsed.project), parsed.project] : [""];
+		return forgeNames("mr", names, forgeTarget(parsed));
 	}
 
 	/** The names with the default project spelled out, or left out when the URL names that one. */
@@ -295,7 +304,7 @@ export class MrProtocolHandler implements ProtocolHandler {
 			// Without a default project a URL that names none opens nothing.
 			return (await lacksRemotes(cwd, error, context?.signal)) ? [] : undefined;
 		}
-		if (parsed.project && parsed.project.toLowerCase() !== project.toLowerCase()) return [];
+		if (parsed.project && canonicalProject(parsed.project) !== canonicalProject(project)) return [];
 		return forgeNames("mr", [parsed.project ? "" : project], forgeTarget(parsed));
 	}
 

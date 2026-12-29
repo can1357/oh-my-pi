@@ -43,6 +43,9 @@ export class CwdLookupMemo {
 	}
 }
 
+/** How `gh` and `glab` start their error in a checkout whose remotes are all on hosts they do not know. */
+export const UNKNOWN_REMOTES = "none of the git remotes configured for this repository";
+
 /** Captured result of a completed forge CLI (`gh`/`glab`) invocation. */
 export interface ForgeCliResult {
 	exitCode: number;

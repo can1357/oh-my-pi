@@ -9,6 +9,7 @@ import { AgentRegistry } from "../registry/agent-registry";
 import type { PrDiffFile, PrDiffPayload } from "../tools/gh-pr-diff";
 import type { ViewLookupResult } from "../tools/gh-view";
 import { formatFreshnessNote } from "../tools/github-cache";
+import { UNKNOWN_REMOTES } from "../utils/forge-cli";
 import type { InternalResource, InternalUrl, ResolveContext } from "./types";
 
 /**
@@ -32,7 +33,7 @@ export function resolveCwd(context: ResolveContext | undefined, explicitTarget?:
  */
 export async function lacksRemotes(cwd: string, error: unknown, signal?: AbortSignal): Promise<boolean> {
 	// `gh` and `glab` say so for remotes that are all on hosts they do not know.
-	if (errorMessage(error).includes("none of the git remotes configured for this repository")) return true;
+	if (errorMessage(error).includes(UNKNOWN_REMOTES)) return true;
 	// `gh` and `glab` also work in a bare repository.
 	const repository = vcs.git(cwd, { gitDirs: true });
 	return !repository || (await repository.remoteList(signal)).length === 0;

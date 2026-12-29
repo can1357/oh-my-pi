@@ -1,7 +1,13 @@
 import { $env, $which, logger, toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { GITLAB_TOKEN_ENV_VARS } from "../tools/github-cache";
 import { ToolAbortError, ToolError, throwIfAborted } from "../tools/tool-errors";
-import { FORGE_NON_INTERACTIVE_ENV, type ForgeCliResult, type ForgeCliSpec, runForgeCli } from "./forge-cli";
+import {
+	FORGE_NON_INTERACTIVE_ENV,
+	type ForgeCliResult,
+	type ForgeCliSpec,
+	runForgeCli,
+	UNKNOWN_REMOTES,
+} from "./forge-cli";
 
 /** Options shaping `glab` output handling. */
 export interface GlabCommandOptions {
@@ -99,6 +105,10 @@ function extractGlabHost(args: readonly string[], message: string): string | und
 export function formatGlabFailure(args: readonly string[], stdout: string, stderr: string): string {
 	const message = (stderr || stdout).trim();
 	if (GLAB_AUTH_FAILURE_PATTERN.test(message)) {
+		// This error names `glab auth login` too, but as the way to add a host; `glab` pads and wraps it.
+		if (message.includes(UNKNOWN_REMOTES)) {
+			return `${UNKNOWN_REMOTES} point to a known GitLab host. To add a host, run \`glab auth login\`.`;
+		}
 		const host = extractGlabHost(args, message);
 		if (host) return `GitLab CLI is not authenticated for ${host}. Run \`glab auth login --hostname ${host}\`.`;
 		return "GitLab CLI is not authenticated. Run `glab auth login`.";

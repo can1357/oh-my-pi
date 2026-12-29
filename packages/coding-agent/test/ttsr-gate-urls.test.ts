@@ -230,10 +230,55 @@ describe("a gate on the file an internal URL opens", () => {
 				"issue://acme/widget/7",
 				"issue://ACME/Widget/007",
 				"issue://github.com/acme/widget/7?comments=0",
+				"issue://www.github.com/acme/widget/7",
+				"issue://foo.github.com/acme/widget/7",
+				"issue://WWW.GitHub.com/acme/widget/7",
 				"issue://7",
 				"issue://07",
 			],
-			other: ["issue://acme/widget/8", "issue://8", "issue://acme/other/7", "issue://ghe.example.com/acme/widget/7"],
+			other: [
+				"issue://acme/widget/8",
+				"issue://8",
+				"issue://acme/other/7",
+				"issue://www.github.com/acme/other/7",
+				"issue://ghe.example.com/acme/widget/7",
+				"issue://acme.ghe.com/acme/widget/7",
+				"issue://notgithub.com/acme/widget/7",
+				"issue://garage.github.com/acme/widget/7",
+			],
+		},
+		"issue enterprise": {
+			globs: ["issue://ghe.example.com/acme/widget/7"],
+			same: [
+				"issue://ghe.example.com/acme/widget/7",
+				"issue://GHE.example.com/acme/widget/7",
+				"issue://www.ghe.example.com/acme/widget/7",
+				"issue://ghe.example.com:443/acme/widget/7",
+				"issue://ghe.example.com./acme/widget/7",
+			],
+			other: [
+				"issue://7",
+				"issue://github.com/acme/widget/7",
+				"issue://example.com/acme/widget/7",
+				"issue://ghe2.example.com/acme/widget/7",
+				"issue://foo.ghe.example.com/acme/widget/7",
+				"issue://ghe.example.com:8443/acme/widget/7",
+			],
+		},
+		"issue tenant": {
+			globs: ["issue://acme.ghe.com/acme/widget/7"],
+			same: ["issue://acme.ghe.com/acme/widget/7", "issue://api.ACME.ghe.com/acme/widget/7"],
+			other: ["issue://other.ghe.com/acme/widget/7", "issue://acme.github.com/acme/widget/7"],
+		},
+		"pr host": {
+			globs: ["pr://acme/widget/7", "pr://7"],
+			same: ["pr://acme/widget/7", "pr://www.github.com/acme/widget/7?comments=0"],
+			other: ["pr://ghe.example.com/acme/widget/7"],
+		},
+		"pr list": {
+			globs: ["pr://acme/widget"],
+			same: ["pr://acme/widget", "pr://www.github.com/acme/widget?state=all"],
+			other: ["pr://ghe.example.com/acme/widget"],
 		},
 		pr: {
 			globs: ["pr://acme/widget/7/diff/2", "pr://7/diff/2"],
@@ -242,8 +287,15 @@ describe("a gate on the file an internal URL opens", () => {
 		},
 		mr: {
 			globs: ["mr://gitlab.com/acme/widget/7", "mr://7"],
-			same: ["mr://gitlab.com/acme/widget/7", "mr://GITLAB.com/Acme/widget/07", "mr://7", "mr://7?comments=0"],
-			other: ["mr://8", "mr://7/diff", "mr://gitlab.com/acme/other/7"],
+			same: [
+				"mr://gitlab.com/acme/widget/7",
+				"mr://GITLAB.com/Acme/widget/07",
+				"mr://WWW.gitlab.com/acme/widget/7",
+				"mr://gitlab.com./acme/widget/7",
+				"mr://7",
+				"mr://7?comments=0",
+			],
+			other: ["mr://8", "mr://7/diff", "mr://gitlab.com/acme/other/7", "mr://www.gitlab.example.com/acme/widget/7"],
 		},
 		mcp: {
 			globs: ["mcp://catalog://root/a", "catalog://root/a"],
@@ -434,8 +486,7 @@ describe("a gate on the file an internal URL opens", () => {
 	});
 
 	it("[gate-106] lets a forge URL pass a gate no name of it can match when the lookup fails", async () => {
-		const failure = (forge: string) =>
-			`none of the git remotes configured for this repository point to a known ${forge} host`;
+		const failure = (stderr: string) => ({ exitCode: 1, stdout: "", stderr });
 		const text = vi.spyOn(github, "text").mockRejectedValue(new Error("HTTP 502"));
 		const json = vi.spyOn(gitlab, "json").mockRejectedValue(new Error("HTTP 502"));
 		await $`git init -q ${cwd}`.quiet();
@@ -450,8 +501,18 @@ describe("a gate on the file an internal URL opens", () => {
 		expect(await covered("**/7")).toEqual(urls.filter(url => !url.includes("diff")));
 		expect(await covered("pr://**")).toEqual(["pr://7/diff/2"]);
 		// With no remote on that forge there is no default repository to find, now or later.
-		text.mockRejectedValue(new Error(failure("GitHub")));
-		json.mockRejectedValue(new Error(failure("GitLab")));
+		text.mockRestore();
+		json.mockRestore();
+		vi.spyOn(github, "run").mockResolvedValue(
+			failure(
+				"none of the git remotes configured for this repository point to a known GitHub host. To tell gh about a new GitHub host, please use `gh auth login`",
+			),
+		);
+		vi.spyOn(gitlab, "run").mockResolvedValue(
+			failure(
+				"   ERROR  \n\n  `repository` is required when not running in a Git repository.  \n  none of the git remotes configured for this repository point to a known GitLab host. Please use `glab auth login` to\n  authenticate and configure a new host for glab.  \n\n  Configured remotes: example.com.",
+			),
+		);
 		expect(await covered("issue://acme/other/7")).toEqual([]);
 		expect(await covered("mr://gitlab.com/acme/other/7")).toEqual([]);
 	});

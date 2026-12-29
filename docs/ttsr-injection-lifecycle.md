@@ -375,6 +375,7 @@ Never delete files outside the working directory; ask the user first.
   - `session://` by the whole id, for a unique prefix or another letter case of it.
   - `agent://` and `history://` by the agent's registered id, in any letter case; `agent://parent` is the caller's parent, and `history://current` the caller itself, also for `history://current/full` and `history://current/archive`. A rule on `history://current/archive` covers only the archive.
   - `issue://`, `pr://` and `mr://` with and without the default repository, with its name in any letter case (write a glob in lower case), without leading zeros and without the query.
+    - The host counts as the one `gh` or `glab` asks: `www.github.com` and any other subdomain of github.com as `github.com`, `api.acme.ghe.com` as `acme.ghe.com`, `www.ghe.example.com` as `ghe.example.com`, and `www.gitlab.com` as `gitlab.com`. Write a glob with the second form; other hosts stay separate.
   - `git://<rev>` and `git://commit/<rev>`; `mcp://<uri>` and the resource's own URI.
   - `ssh://` with any percent-encoding of the user, host and path, with and without a final `/` or `/.`, and `ssh://root%40host` as `ssh://root@host` unless a configured host has that name. A glob spells a reserved character within a user or host as `%40`, `%3A`, `%2F` or `%25`.
 

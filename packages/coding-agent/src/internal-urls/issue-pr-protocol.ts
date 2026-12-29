@@ -33,7 +33,13 @@ import {
 	parsePositiveDecimalInt,
 	resolveDefaultRepoMemoized,
 } from "../tools/gh";
-import { defaultGhHost, GITHUB_REPO_SEGMENT_PATTERN, githubRepoSlugEquals, parseRepoRef } from "../tools/gh-common";
+import {
+	canonicalGhHost,
+	defaultGhHost,
+	GITHUB_REPO_SEGMENT_PATTERN,
+	githubRepoSlugEquals,
+	parseRepoRef,
+} from "../tools/gh-common";
 import { type CacheStatus, formatFreshnessNote } from "../tools/github-cache";
 import { github } from "../utils/github";
 import {
@@ -280,12 +286,13 @@ function diffSnapshotQuery(fetchedAt: number | undefined): string {
 	return fetchedAt === undefined ? "" : `?at=${fetchedAt}`;
 }
 
-/** `repo` with and without its host when that is the one `gh` takes for a repository without a host. */
+/** `repo` with its host as `gh` and as the URL spells it, and without when `gh` takes it for a repository without one. */
 function repoSpellings(repo: string | undefined): string[] {
 	if (!repo) return [""];
 	const { host = defaultGhHost(), slug } = parseRepoRef(repo);
-	const full = formatRepoRef(host.toLowerCase(), slug);
-	return host.toLowerCase() === defaultGhHost() ? [slug, full] : [full];
+	const asked = canonicalGhHost(host);
+	const full = [formatRepoRef(asked, slug), formatRepoRef(host.toLowerCase(), slug)];
+	return asked === canonicalGhHost(defaultGhHost()) ? [slug, ...full] : full;
 }
 
 function forgeTarget(parsed: ParsedPrUrl): ForgeTarget {
