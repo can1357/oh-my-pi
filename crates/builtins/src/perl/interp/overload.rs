@@ -75,12 +75,9 @@ impl Interp<'_> {
 		let numeric = self.hints().features.bitwise && numeric_bitwise(op);
 		if nomethod || numeric { args.push(new_sv(if nomethod { Value::str(op) } else { Value::Undef })); }
 		if numeric { args.push(new_sv(Value::Int(1))); }
-		let result = if let Value::Ref(Ref::Code(cv)) = handler {
-			args.insert(0, inv);
-			self.call_sub(&cv, args, cx)
-		} else {
-			self.invoke_method(inv, &handler.to_pstr().to_string_lossy(), args, cx)
-		};
+		args.insert(0, inv);
+		let result = if let Value::Ref(Ref::Code(cv)) = handler { self.call_sub(&cv, args, cx) }
+			else { self.invoke_method(&handler.to_pstr().to_string_lossy(), args, cx) };
 		self.in_overload -= 1;
 		result
 	}
