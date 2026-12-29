@@ -4115,6 +4115,18 @@ export class SessionMaintenance {
 		return queuedSubmissionQuery(steering.length > 0 || context?.willContinue ? steering : agent.peekFollowUpQueue());
 	}
 
+	/** Tokens of the input the loop adds to the next request after this turn, which no reply or transcript counts yet. */
+	#queuedInputTokens(context: AgentTurnEndContext | undefined): number {
+		const agent = this.#host.agent;
+		// Steering a provider took during the reply goes out ahead of the queue, and holds follow-ups back too.
+		const live = agent.peekLiveSteeredMessages();
+		const steers = context?.willContinue || live.length > 0 || agent.peekSteeringQueue().length > 0;
+		return (
+			this.#tokenizer.countMessages(live) +
+			this.#tokenizer.countMessages(agent.peekNextQueuedBatch(steers ? "steering" : "followUp"))
+		);
+	}
+
 	#replaceActiveMessages(activeMessages: AgentMessage[]): void {
 		const compactedMessages = this.#host.agent.state.messages;
 		if (compactedMessages === activeMessages) return;
@@ -4258,20 +4270,24 @@ export class SessionMaintenance {
 				return;
 			}
 		}
-		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
-			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
-			return;
-		}
-		// The reply's usage leaves out the tool results that go out with the next request.
+		// The reply's usage leaves out the tool results and queued messages that go out with the next request.
+		const failed = this.#compactionFailed();
+		const pendingTokens = failed ? this.#queuedInputTokens(context) : 0;
 		const requestTokens =
-			serverTokens === undefined && !coldPassRan && this.#compactionFailed()
+			pendingTokens +
+			(failed && serverTokens === undefined && !coldPassRan
 				? Math.max(
 						contextTokens,
 						calculateContextTokens(lastAssistant.usage) +
 							countServerOccupancyTail(this.#tokenizer, activeMessages, lastAssistantIndex),
 					)
-				: contextTokens;
+				: contextTokens);
 		const shakeOnly = this.#waitsForTurnEnd(requestTokens, contextWindow);
+		// A request that nearly fills the window gets its pass even when the reply was billed under the trigger.
+		if (!shouldCompact(shakeOnly ? contextTokens : requestTokens, contextWindow, compactionSettings)) {
+			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
+			return;
+		}
 		if (shakeOnly && !resolveCompactionMethodOrder(compactionSettings.methodOrder).includes("shake")) return;
 		// Grace band: keep the tool loop moving while a background speculation
 		// (live or started here) produces the summary. Deferred boundaries never await the journal.
@@ -4305,6 +4321,7 @@ export class SessionMaintenance {
 			autoContinue: false,
 			suppressContinuation: true,
 			triggerContextTokens: requestTokens,
+			pendingContextTokens: pendingTokens,
 			phase: "mid_turn",
 			detachPostCommit: true,
 			...(shakeOnly && { methodsOverride: ["shake"] }),

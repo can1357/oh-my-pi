@@ -366,6 +366,89 @@ describe("automatic compaction method chain", () => {
 		expect(state.notices).toEqual([FAILED]);
 	});
 
+	it("counts a queued message in the request that delivers it", async () => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			if (state.mock.calls.length < 3) throw new Error("400 invalid request");
+			return compactionResult(preparation);
+		});
+		const step = (id: string, input: number): MockResponse => ({
+			...toolCallResponse("noop", {}, id),
+			usage: { input },
+		});
+		const responses = [
+			step("a", 190_000),
+			step("b", 370_000),
+			step("c", 370_000),
+			{ content: ["done"], usage: { input: 1_000 } },
+		];
+		const state = await start(["soft"], responses, largeLastTurn, false);
+		const [tool] = state.session.agent.state.tools;
+		let calls = 0;
+		vi.spyOn(tool!, "execute").mockImplementation(async () => {
+			if (++calls === 2) {
+				await state.session.steer("short");
+				await state.session.steer(words(12_000));
+			}
+			return { content: [{ type: "text", text: "ok" }] };
+		});
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+
+		// Steers go out one at a time: the third request takes the short one, the fourth the one that would not fit.
+		expect(state.passesBefore).toEqual([1, 3]);
+		expect(state.sessionManager.getLatestCompaction()?.method).toBe("soft");
+		expect(state.mock.calls).toHaveLength(4);
+	});
+
+	it("counts a follow-up that the run delivers when it would stop", async () => {
+		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
+			if (state.mock.calls.length < 3) throw new Error("400 invalid request");
+			return compactionResult(preparation);
+		});
+		const responses: MockResponse[] = [
+			{ ...toolCallResponse("noop", {}, "a"), usage: { input: 190_000 } },
+			{ ...toolCallResponse("noop", {}, "b"), usage: { input: 370_000 } },
+			{ content: ["done"], usage: { input: 370_000 } },
+			{ content: ["again"], usage: { input: 1_000 } },
+		];
+		const state = await start(["soft"], responses, largeLastTurn, false);
+		const [tool] = state.session.agent.state.tools;
+		let calls = 0;
+		vi.spyOn(tool!, "execute").mockImplementation(async () => {
+			if (++calls === 2) await state.session.followUp(words(12_000));
+			return { content: [{ type: "text", text: "ok" }] };
+		});
+
+		await state.session.agent.continue();
+		await state.session.waitForIdle();
+
+		// The follow-up waits through the tool step, so only the request after the answer is too long.
+		expect(state.passesBefore).toEqual([1, 3]);
+		expect(state.mock.calls).toHaveLength(4);
+	});
+
+	it("runs every method for a queued message that would overflow from under the trigger", async () => {
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		const responses: MockResponse[] = [
+			{ ...toolCallResponse("noop", {}, "a"), usage: { input: 190_000 } },
+			{ ...toolCallResponse("noop", {}, "b"), usage: { input: 95_000 } },
+			{ content: ["done"], usage: { input: 1_000 } },
+		];
+		const state = await start(["soft"], responses, undefined, false);
+		const [tool] = state.session.agent.state.tools;
+		let calls = 0;
+		vi.spyOn(tool!, "execute").mockImplementation(async () => {
+			if (++calls === 2) await state.session.steer(words(110_000));
+			return { content: [{ type: "text", text: "ok" }] };
+		});
+
+		await state.session.prompt("one");
+		await state.session.waitForIdle();
+
+		expect(state.passesBefore.slice(0, 2)).toEqual([1, 2]);
+	});
+
 	it("runs every method again before a prompt that would nearly fill the window", async () => {
 		const compact = vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
 		const responses: MockResponse[] = [

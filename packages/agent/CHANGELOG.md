@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added `Agent.peekNextQueuedBatch(queue)` to inspect the queued messages the next request will deliver without dequeuing them.
+
 ## [19.8.16] - 2026-12-29
 
 ### Fixed

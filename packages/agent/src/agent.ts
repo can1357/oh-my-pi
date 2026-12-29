@@ -1891,6 +1891,16 @@ export class Agent {
 		return claim ? [...claim.messages, ...this.#followUpQueue] : this.#followUpQueue;
 	}
 
+	/** Non-consuming view of the batch `queue` delivers next under its mode and grouping, before the
+	 *  {@link queuedMessageGate} has vetoed any of it. */
+	peekNextQueuedBatch(queue: QueuedMessageQueue): readonly AgentMessage[] {
+		const claim = this.#queuedMessageClaims[queue];
+		if (claim) return claim.messages;
+		return queue === "steering"
+			? this.#dequeueMessages(this.#steeringQueue, this.#steeringMode)
+			: this.#dequeueMessages(this.#followUpQueue, this.#followUpMode);
+	}
+
 	/** Nonblocking snapshot of the latest results, including provisional payloads while transforms are pending. */
 	getPendingToolResults(): readonly ToolResultMessage[] {
 		const results = this.#cursorToolResultDrain?.map(({ toolResult }) => toolResult) ?? [];
