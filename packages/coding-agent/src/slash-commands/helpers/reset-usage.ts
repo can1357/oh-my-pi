@@ -6,7 +6,7 @@
  */
 import { groupResetCreditsByClears, type UsageResetCredit } from "@oh-my-pi/pi-ai";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatDuration, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { ResetCreditAccountStatus, ResetCreditRedeemOutcome, ResetCreditTarget } from "../../session/auth-storage";
 import type { ResetUsageAccount } from "../../modes/view-model/overlays/reset-usage-selector";
 import { formatUsageResetWindow, summarizeUsageResetCredits } from "../../session/usage-display";
@@ -43,6 +43,8 @@ export interface ResetUsageTarget {
 	provider: string;
 	/** Lowercased account part: a credential id, or `active`. */
 	account: string;
+	/** `account` as a stored credential id; undefined for `active` or anything not numeric. */
+	credentialId?: number;
 	/** The exact saved reset to spend, as the listing names it. */
 	creditId?: string;
 }
@@ -64,12 +66,23 @@ export function parseResetUsageTarget(arg: string, command: string): ResetUsageT
 	const rest = text.slice(slash + 1);
 	const colon = rest.indexOf(":");
 	const account = (colon < 0 ? rest : rest.slice(0, colon)).trim().toLowerCase();
-	if (colon < 0) return { provider, account };
+	const credentialId = /^\d+$/.test(account) ? Number(account) : undefined;
+	if (colon < 0) return { provider, account, credentialId };
 	const creditId = rest.slice(colon + 1).trim();
 	if (!creditId) {
 		return { error: `Name the saved reset after the colon, as \`${command}\` lists it, or leave the colon out.` };
 	}
-	return { provider, account, creditId };
+	return { provider, account, credentialId, creditId };
+}
+
+/** When to repeat a throttled lookup, given the provider's wait (`0` when it named none). */
+function retryAdvice(retryAfterMs: number): string {
+	return retryAfterMs > 0 ? `try again in ${formatDuration(retryAfterMs)}` : "try again later";
+}
+
+/** Why an account's lookup failed and, when the provider throttled it, when to try again. */
+function describeLookupError(error: string, retryAfterMs: number | undefined): string {
+	return retryAfterMs === undefined ? oneLine(error) : `${oneLine(error)}; ${retryAdvice(retryAfterMs)}`;
 }
 
 /** The limits a credit clears, in words; undefined when the provider does not report them (Codex). */
@@ -145,11 +158,10 @@ export function resolveResetUsageTarget(
 ): { account: ResetUsageAccount } | { error: string } {
 	const target = parseResetUsageTarget(arg, command);
 	if ("error" in target) return target;
-	const credentialId = /^\d+$/.test(target.account) ? Number(target.account) : undefined;
 	const account = accounts.find(candidate => {
 		if (candidate.provider !== target.provider) return false;
 		if (target.account === "active") return candidate.active;
-		return credentialId !== undefined && candidate.target.credentialId === credentialId;
+		return candidate.target.credentialId === target.credentialId;
 	});
 	if (!account) {
 		return {
@@ -159,7 +171,7 @@ export function resolveResetUsageTarget(
 	const who = `${oneLine(account.label)} [${oneLine(account.providerLabel)}]`;
 	if (account.error) {
 		return {
-			error: `${who}: saved resets unavailable (${oneLine(account.error)}), so nothing was spent.`,
+			error: `${who}: saved resets unavailable (${describeLookupError(account.error, account.retryAfterMs)}), so nothing was spent.`,
 		};
 	}
 	const credits = account.credits ?? [];
@@ -217,7 +229,7 @@ export function resolveResetUsageTarget(
 export function formatResetUsageAccountLine(account: ResetUsageAccount): string {
 	let detail: string;
 	if (account.error) {
-		detail = `unavailable (${oneLine(account.error)})`;
+		detail = `unavailable (${describeLookupError(account.error, account.retryAfterMs)})`;
 	} else {
 		detail = `${account.availableCount} saved, ${account.redeemableCount} usable now`;
 		if (account.expiresAt) detail += `, expires ${oneLine(account.expiresAt)}`;
@@ -271,6 +283,7 @@ export function toResetUsageAccount(status: ResetCreditAccountStatus): ResetUsag
 		} satisfies ResetCreditTarget,
 		active: status.active,
 		error: status.error,
+		retryAfterMs: status.retryAfterMs,
 		unavailableReason,
 		expiresAt: summary?.soonestExpiry,
 		credit,
@@ -360,6 +373,9 @@ export function describeRedeemOutcome(outcome: ResetCreditRedeemOutcome, label: 
 		case "no_credit":
 			return `${label}${provider}: no saved resets available to spend${reason}.`;
 		case "credit_list_failed":
+			if (outcome.retryAfterMs !== undefined) {
+				return `${label}${provider}: the provider throttled the saved-reset lookup with HTTP 429 — nothing was spent, ${retryAdvice(outcome.retryAfterMs)}.`;
+			}
 			return `${label}${provider}: couldn't load this account's saved resets (network/auth) — nothing was spent, try again.`;
 		case "nothing_to_reset":
 			return `${label}${provider}: nothing to reset right now — your covered limits aren't constrained, so no credit was spent.`;

@@ -19,6 +19,8 @@ export interface ResetUsageAccount {
 	};
 	active: boolean;
 	error?: string;
+	/** Set beside `error` when the provider throttled the lookup: the wait it asked for, or `0` when it named none. */
+	retryAfterMs?: number;
 	unavailableReason?: string;
 	expiresAt?: string;
 	credit?: UsageResetCreditDetail;

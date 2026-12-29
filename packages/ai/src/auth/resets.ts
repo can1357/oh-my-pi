@@ -82,7 +82,7 @@ export class ResetCredits implements ResetsApi {
 			.find(account => account.active)?.credentialId;
 		// Discovery is sequential and probes the active account first, so only
 		// callers sharing that account can share one pass.
-		const key = JSON.stringify([provider, baseUrl, activeId]);
+		const key = JSON.stringify([provider, baseUrl, activeId, options?.credentialId]);
 		let pending = this.#listInFlight.get(key);
 		if (!pending) {
 			pending = this.#listAccounts(provider, baseUrl, {
@@ -99,7 +99,10 @@ export class ResetCredits implements ResetsApi {
 		baseUrl: string | undefined,
 		options?: ListResetCreditsOptions,
 	): Promise<ResetCreditAccountStatus[]> {
-		const accounts = this.#deps.oauth.accounts(provider, options?.sessionId);
+		let accounts = this.#deps.oauth.accounts(provider, options?.sessionId);
+		if (options?.credentialId !== undefined) {
+			accounts = accounts.filter(account => account.credentialId === options.credentialId);
+		}
 		const loadAccount = async (account: OAuthAccountSummary): Promise<ResetCreditAccountStatus> => {
 			const base = { ...account, provider };
 			const access = await this.#deps.oauth.accessById(provider, account.credentialId, {
@@ -133,8 +136,12 @@ export class ResetCredits implements ResetsApi {
 					...base,
 					availableCount: 0,
 					credits: [],
-					error: "Failed to load saved resets",
-					...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+					...(retryAfterMs !== undefined
+						? {
+								error: "Failed to load saved resets: the provider throttled the lookup with HTTP 429",
+								retryAfterMs,
+							}
+						: { error: "Failed to load saved resets" }),
 				};
 			return { ...base, ...list };
 		};
@@ -214,11 +221,15 @@ export class ResetCredits implements ResetsApi {
 			email: access.email,
 			orgId: access.orgId,
 		};
+		let retryAfterMs: number | undefined;
 		const auth = {
 			...access,
 			baseUrl: options.baseUrl,
 			fetch: this.#deps.usage.fetch,
 			signal: options.signal,
+			onRateLimited: (delay: number | undefined) => {
+				retryAfterMs = delay ?? 0;
+			},
 		};
 		let creditId = options.creditId;
 		let result: ResetCreditRedeemOutcome;
@@ -226,7 +237,7 @@ export class ResetCredits implements ResetsApi {
 		let spentAt: number | undefined;
 		if (provider === "anthropic") {
 			const list = await listClaudeResetCredits(auth);
-			if (!list) return { ...identity, ok: false, code: "credit_list_failed" };
+			if (!list) return { ...identity, ok: false, code: "credit_list_failed", retryAfterMs };
 			const selected = list.credits.find(credit => credit.id === list.nextCreditId);
 			if (creditId && creditId !== list.nextCreditId) {
 				return { ...identity, ok: false, code: "offer_changed", creditId };
@@ -331,7 +342,7 @@ export class ResetCredits implements ResetsApi {
 					creditId = pending.creditId;
 				} else {
 					const list = await listStencilResetCredits(auth);
-					if (!list) return { ...identity, ok: false, code: "credit_list_failed" };
+					if (!list) return { ...identity, ok: false, code: "credit_list_failed", retryAfterMs };
 					if (!list.nextCreditId || (list.redeemableCount ?? 0) < 1) {
 						return {
 							...identity,

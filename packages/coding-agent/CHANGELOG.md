@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp usage reset` says when the provider throttled the saved-reset lookup (HTTP 429) and when to try again, and `--json` includes `retryAfterMs`. Spending a reset looks up only the named account and retries a throttled lookup for up to a minute before giving up ([#24868](https://github.com/can1357/oh-my-pi/issues/24868)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

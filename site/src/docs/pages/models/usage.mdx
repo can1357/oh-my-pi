@@ -93,6 +93,8 @@ omp usage reset                # list saved resets with each account's <provider
 omp usage reset codex/3        # spend one saved reset on account 3
 ```
 
+If the provider throttles the lookup, the listing says so, and `--json` reports the wait it asked for as `retryAfterMs` (`0` when it named none). Spending a reset retries a throttled lookup for up to a minute before giving up; nothing is spent until a lookup succeeds.
+
 Inside a session, run `/usage reset` to open a picker, or `/usage reset <provider>/active` to spend a reset on the active account.
 
 You can also let omp redeem saved resets automatically when an account is blocked for a long wait, or salvage credits about to expire. Codex (`codexResets.*`) and Claude (`claudeResets.*`) are configured independently, and each window (`autoRedeem5h`, `autoRedeemWeekly`, plus `claudeResets.autoRedeemFable`) defaults to `unset`:
