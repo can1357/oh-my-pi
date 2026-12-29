@@ -8,7 +8,7 @@ import { createAgentsHubDeps } from "@oh-my-pi/pi-coding-agent/modes/agents-hub-
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { __resetDirsFromEnvForTests, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 const SOURCE = "agents-hub-deps-test";
@@ -16,8 +16,10 @@ const SPEC = '{"identifier":"helper"}';
 
 describe("generating an agent in /agents", () => {
 	let kit: LeanSessionKit;
+	let restoreDirs: () => void;
 
 	beforeEach(() => {
+		restoreDirs = __saveDirsForTests();
 		AgentRegistry.resetGlobalForTests();
 		AgentLifecycleManager.resetGlobalForTests();
 		IrcBus.resetGlobalForTests();
@@ -32,7 +34,7 @@ describe("generating an agent in /agents", () => {
 		} finally {
 			vi.restoreAllMocks();
 			unregisterCustomApis(SOURCE);
-			__resetDirsFromEnvForTests();
+			restoreDirs();
 			IrcBus.resetGlobalForTests();
 			AgentLifecycleManager.resetGlobalForTests();
 			AgentRegistry.resetGlobalForTests();
