@@ -88,8 +88,15 @@ describe("managed-skills discovery", () => {
 		expect(skills.filter(skill => skill.name === "dup").map(skill => skill.source)).toEqual([source]);
 	});
 
-	it.each([true, false])("preserves hide: %s when updating a managed skill", async hide => {
-		await writeSkill("managed", "demo", `description: Old\nhide: ${hide}`);
+	it.each([
+		{ flags: "hide: true", hide: true, standard: undefined },
+		{ flags: "hide: false", hide: false, standard: undefined },
+		{ flags: "disable-model-invocation: true", hide: undefined, standard: true },
+		{ flags: "disableModelInvocation: true", hide: undefined, standard: true },
+		{ flags: "disableModelInvocation: true\ndisable-model-invocation: false", hide: undefined, standard: false },
+		{ flags: "", hide: undefined, standard: undefined },
+	])("preserves managed skill visibility on update: $flags", async ({ flags, hide, standard }) => {
+		await writeSkill("managed", "demo", `description: Old\n${flags}\nalwaysApply: true`);
 		const { path: file } = await writeManagedSkill({
 			action: "update",
 			name: "demo",
@@ -99,8 +106,13 @@ describe("managed-skills discovery", () => {
 		});
 		const { frontmatter } = parseFrontmatter(await Bun.file(file).text(), { source: file });
 		expect(frontmatter.hide).toBe(hide);
+		expect(frontmatter.disableModelInvocation).toBe(standard);
+		expect(frontmatter.alwaysApply).toBeUndefined();
 		const { skills } = await load();
-		expect(skills.find(skill => skill.name === "demo")).toMatchObject({ description: "Updated", hide });
+		expect(skills.find(skill => skill.name === "demo")).toMatchObject({
+			description: "Updated",
+			hide: hide === true || standard === true,
+		});
 	});
 
 	it("never lets a managed skill take the bare name of a collided authored skill", async () => {
