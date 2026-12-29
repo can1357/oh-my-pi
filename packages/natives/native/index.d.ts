@@ -294,8 +294,9 @@ export declare class DesktopSession {
 }
 
 /**
- * Incrementally ingests old/new text and computes an exact line diff on a
- * worker thread once both sides finish.
+ * Incrementally ingests old/new text and computes a line diff on a worker
+ * thread once both sides finish, with the limits of
+ * [`structured_patch_hunks`].
  *
  * Complete lines are observable during ingestion. Only equal leading lines
  * are declared stable before EOF; future input can change Myers alignment
@@ -326,7 +327,7 @@ export declare class DiffStream {
    * and back into the differ.
    */
   openFile(side: DiffSide, path: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<DiffStreamProgress>
-  /** Compute exact Myers runs and unified hunks off the JavaScript thread. */
+  /** Compute line runs and unified hunks off the JavaScript thread. */
   finish(context?: number | undefined | null): Promise<DiffStreamResult>
 }
 
@@ -633,6 +634,55 @@ export declare class LineMatcher {
    * per line per pattern; ordered by line then pattern index.
    */
   matchLines(text: string): LineMatches
+}
+
+/**
+ * Microphone and speaker of a live call whose Opus packets travel over the
+ * host's own socket.
+ *
+ * The microphone is processed as in `LiveWebRtcPeer` (echo cancellation,
+ * noise suppression, auto gain); received packets may arrive faster than
+ * real time and queue ahead of the speaker.
+ */
+export declare class LiveSocketAudio {
+  /**
+   * Create idle call audio and register its callbacks, plus devices and
+   * microphone processing. `onPacket` receives one 20 ms Opus packet
+   * (48 kHz mono) of the processed microphone at a time, silence while
+   * muted; `onLevels` reports as in `LiveWebRtcPeer`; `onFailure` fires at
+   * most once, when the audio broke and only `close` is left to do.
+   */
+  constructor(onPacket: (error: Error | null, packet: Buffer) => void, onLevels: (error: Error | null, levels: LiveLevels) => void, onFailure: (error: Error | null, message: string) => void, options?: LiveSocketAudioOptions | undefined | null)
+  /**
+   * Open the microphone, then the speaker. Waits while the OS asks for
+   * microphone permission; `close` cancels that wait. Rejects when a
+   * device cannot be opened, when already open, and after `close`.
+   */
+  open(): Promise<void>
+  /**
+   * Decode one mono Opus packet of any duration and queue it for the
+   * speaker. A malformed packet is skipped; packets before `open` resolves
+   * and after `close` are ignored.
+   */
+  play(packet: Uint8Array): void
+  /**
+   * Drop everything queued and not yet played, so the speaker goes quiet,
+   * and return how many ms were dropped. The next packet starts a new
+   * stream with a fresh decoder.
+   */
+  clear(): number
+  /** Audio queued and not yet played, in ms. */
+  get queuedMs(): number
+  /**
+   * Send silence instead of the microphone while `muted`; capture and
+   * echo cancellation keep running.
+   */
+  setMuted(muted: boolean): void
+  /**
+   * Stop and release the microphone and the speaker. Idempotent, and safe
+   * before and during `open`, which then rejects.
+   */
+  close(): Promise<void>
 }
 
 /**
@@ -1047,6 +1097,15 @@ export declare class Shell {
    * timed out.
    */
   run(options: ShellRunOptions, onChunk?: ((error: Error | null, chunk: string) => void) | undefined | null): Promise<ShellRunResult>
+  /**
+   * Run in this session with separate raw stdout and stderr buffers.
+   * Rejects before execution when the shell was created with `process: true`.
+   * Callbacks consume bytes synchronously, in order within each stream.
+   * Shell redirections apply before capture. Bypasses text minimization.
+   * Check `outputIncomplete` before trusting the bytes: a callback that
+   * blocks for over a second after the command exits can lose the rest.
+   */
+  runStreams(options: ShellRunOptions, onStdout: (error: Error | null, chunk: Buffer) => void, onStderr: (error: Error | null, chunk: Buffer) => void): Promise<ShellRunResult>
   /**
    * Abort all running commands for this shell session.
    *
@@ -2179,12 +2238,21 @@ export interface ChromiumProcess {
  */
 export declare function chromiumProcesses(executable: string, binaryName: string): Array<ChromiumProcess>
 
-/** Clipboard image payload encoded as PNG bytes. */
+/** Encoded clipboard picture and the MIME type of its bytes. */
 export interface ClipboardImage {
-  /** PNG-encoded image bytes. */
+  /** Encoded picture data. */
   data: Uint8Array
-  /** MIME type for the encoded image payload. */
+  /** Image MIME type, PNG unless the caller requests the original encoding. */
   mimeType: string
+}
+
+/** Controls whether clipboard reads can return the copied encoding. */
+export interface ClipboardImageOptions {
+  /**
+   * Keep a supported original image, including animations, instead of
+   * flattening to PNG.
+   */
+  preserveEncoding: boolean
 }
 
 /**
@@ -2219,13 +2287,11 @@ export interface ContextLine {
 }
 
 /**
- * Copy plain text to the system clipboard.
- *
- * # Parameters
- * - `text`: UTF-8 text to place on the clipboard.
+ * Copy plain text synchronously so writes stay in invocation order.
  *
  * # Errors
- * Returns an error if clipboard access fails.
+ * Returns a native error when the clipboard is unavailable or rejects the
+ * write.
  */
 export declare function copyToClipboard(text: string): void
 
@@ -2690,9 +2756,11 @@ export interface DesktopSessionOptions {
 /** What a typing call did. */
 export interface DesktopTypeResult {
   /**
-   * Why the text was sent but the target was not seen reading it before
-   * focus went back; absent when it was, or the backend does not wait for
-   * it (only Windows takeover typing does).
+   * Why the text was sent but the target may not have read it: Windows
+   * takeover typing did not see it read before focus went back, or the
+   * target of Windows background typing did not answer, or could not be
+   * asked before the run ended. Absent otherwise, and on backends that
+   * check neither.
    */
   unconfirmed?: string
   /**
@@ -2845,7 +2913,7 @@ export interface DiffStreamProgress {
   tooLarge: boolean
 }
 
-/** Exact line-diff output produced when a [`DiffStream`] finishes. */
+/** Line-diff output produced when a [`DiffStream`] finishes. */
 export interface DiffStreamResult {
   /** Line-token Myers runs used to align the complete files. */
   runs: Array<DiffRun>
@@ -3137,7 +3205,7 @@ export interface EnclosingBoundaryOptions {
  * (not resampled when it already has them), then partial alpha is composited
  * against `background_rgb` (packed `0xRRGGBB`). Fully transparent pixels
  * remain transparent. Encoding uses whole 6-pixel bands: a partial last band
- * is dropped, see [`band_rows`]. Prefer
+ * is dropped unless the entire image is shorter than one band. Prefer
  * [`encode_sixel_async`] unless the caller cannot wait: the decode, resize
  * and dither block the JS thread.
  *
@@ -3555,6 +3623,8 @@ export interface GrepResult {
    * their content matches; search one as an explicit path to read it as text.
    */
   binaryMatches?: Array<string>
+  /** Why the pattern is no valid regex, when it was searched as literal text. */
+  literalFallback?: string
 }
 
 /**
@@ -4166,6 +4236,29 @@ export interface LiveOpusModeHistogram {
   celt: number
 }
 
+/** Optional `LiveSocketAudio` behavior. */
+export interface LiveSocketAudioOptions {
+  /**
+   * Speaker id from `listAudioDevices().outputs`; unset plays to the
+   * system default. An unknown id fails `open` with an error naming it.
+   */
+  outputDeviceId?: string
+  /**
+   * Microphone id from `listAudioDevices().inputs`; unset captures from
+   * the system default. An unknown id fails `open` with an error naming it.
+   */
+  inputDeviceId?: string
+  /** Cancel the speaker's echo in the microphone (AEC3). Default true. */
+  echoCancellation?: boolean
+  /** Suppress stationary background noise. Default true. */
+  noiseSuppression?: boolean
+  /**
+   * Adapt the microphone's digital gain toward a speech target (AGC2).
+   * Default true.
+   */
+  autoGain?: boolean
+}
+
 /** Optional `LiveWebRtcPeer` behavior. */
 export interface LiveWebRtcPeerOptions {
   /**
@@ -4437,6 +4530,12 @@ export interface MinimizerResult {
  * unless a text mixes U+FFFD words with lone-surrogate words.
  */
 export declare function mmrRerankIndices(contents: Array<string>, scores: Float64Array, lambdaParam: number, topK: number): Uint32Array
+
+/**
+ * The path under the system temp directory that the POSIX alias `/tmp/x`
+ * names, as the shell resolves it; `null` for any other path or off Windows.
+ */
+export declare function msysTmpAlias(path: string): string | null
 
 /** Construction options for [`NativeOAuthCallback`]. */
 export interface NativeOAuthCallbackOptions {
@@ -5068,24 +5167,18 @@ export interface ReaderStep {
 }
 
 /**
- * Read an image from the system clipboard.
- *
- * Returns `Ok(None)` when no image data is available.
- *
- * # Errors
- * Returns an error if clipboard access fails or image encoding fails.
+ * Read a clipboard picture as PNG by default. A missing picture resolves
+ * empty; a failed transfer or undecodable bitmap rejects the promise.
  */
-export declare function readImageFromClipboard(): Promise<ClipboardImage | undefined | null>
+export declare function readImageFromClipboard(options?: ClipboardImageOptions | undefined | null): Promise<ClipboardImage | undefined | null>
 
 /**
- * Read plain text from the system clipboard.
- *
- * Returns `Ok(None)` when the clipboard holds no text, so callers can tell
- * "empty" from "unreadable" without spawning a shell bridge.
- *
- * # Errors
- * Returns an error if clipboard access fails.
+ * Read POSIX paths from macOS file-URL pasteboard items, in selection order.
+ * Other systems have no Finder selection.
  */
+export declare function readMacFileUrlsFromClipboard(): Promise<Array<string>>
+
+/** Read plain text off the JS thread. No text is distinct from a failed read. */
 export declare function readTextFromClipboard(): Promise<string | undefined | null>
 
 /** waitpid for a direct child (also one inherited across execReplace). */
@@ -5830,6 +5923,10 @@ export interface ShellRunResult {
    * output ended: a forward stalled past the per-chunk deadline or the
    * callback failed, and later output was discarded so the child could not
    * wedge. The exit status is still the command's own.
+   *
+   * With `runStreams`, also set when a stream was cut off before its end:
+   * by a read error, a cancel or timeout, or because a background job still
+   * held it open when the command exited.
    */
   outputIncomplete: boolean
   /**
@@ -6045,6 +6142,11 @@ export declare function startConsoleInputReader(callback: (err: null | Error, ch
  * Unified-diff hunks with jsdiff
  * `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`
  * semantics. `context` defaults to 4 like jsdiff.
+ *
+ * Past 5,120 added plus removed lines, the hunks still turn the old text into
+ * the new one, but they can differ from jsdiff's. Files with moved or repeated
+ * blocks can then show noticeably more changed lines, and distant edits in
+ * them can end up in one hunk.
  */
 export declare function structuredPatchHunks(oldText: string, newText: string, context?: number | undefined | null): Array<PatchHunk>
 

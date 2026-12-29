@@ -1,0 +1,215 @@
+/* Transmissions: one terminal over the sky and the list of channels beside it, directly under the
+   section's heading. */
+
+/* The section's row is as tall as it is, not a whole number of tiles. */
+.oh-home .wall:has(> .oh-tx) {
+   grid-auto-rows: auto;
+}
+
+.oh-tx {
+   --tile-cols: 18;
+   position: relative;
+}
+
+.oh-tx-pin {
+   display: grid;
+   grid-template-columns: minmax(0, 1fr) calc(5 * var(--u));
+   gap: 1.5rem;
+   padding: 0.75rem 1.5rem;
+}
+
+.oh-tx-terminal {
+   position: relative;
+   min-width: 0;
+   aspect-ratio: 8 / 7;
+}
+
+/* Where the terminal can fill the viewport under the bar, the section is pinned there for one and a
+   quarter viewports of scrolling, which step through the channels. On a taller window pinning would
+   hold bare page under it: there the section just scrolls past and steps as it goes. */
+@media (max-width: 1079px), (min-aspect-ratio: 19 / 12) and (max-width: 1520px), (max-height: 1000px) and (min-width: 1521px) {
+   .oh-tx {
+      height: calc(225svh - var(--u));
+   }
+
+   .oh-tx-pin {
+      position: sticky;
+      top: var(--u);
+      height: calc(100svh - var(--u));
+   }
+
+   .oh-tx-terminal {
+      aspect-ratio: auto;
+   }
+}
+
+/* The terminal's ground: a plain tint over the sky, then, a moment after the section is reached, a
+   light frost that eases in. The ring and its dust stay visible through it. */
+.oh-tx-ground {
+   position: absolute;
+   inset: 0;
+   border: 1px solid transparent;
+   border-radius: var(--r-glass);
+   background: color-mix(in srgb, var(--wall) 30%, transparent);
+   -webkit-backdrop-filter: blur(0) saturate(100%);
+   backdrop-filter: blur(0) saturate(100%);
+   transition-property: background-color, border-color, box-shadow, -webkit-backdrop-filter, backdrop-filter;
+   transition-duration: 800ms;
+   transition-timing-function: ease-in-out;
+}
+
+.oh-tx-pin.is-reached .oh-tx-ground {
+   border-color: var(--glass-line);
+   background: color-mix(in srgb, var(--glass) 70%, transparent);
+   box-shadow: inset 0 1px 0 var(--glass-hi);
+   -webkit-backdrop-filter: blur(3px) saturate(125%);
+   backdrop-filter: blur(3px) saturate(125%);
+   transition-delay: 200ms;
+}
+
+/* The Tern pane. */
+.oh-tx-pane {
+   position: absolute;
+   inset: 0;
+   opacity: 0.94;
+}
+
+/* Over the pending prompt, unseen: a press submits it. */
+.oh-tx-submit {
+   position: absolute;
+   inset: 0;
+   width: 100%;
+   padding: 0;
+   border: 0;
+   border-radius: var(--r-glass);
+   background: transparent;
+   cursor: pointer;
+}
+
+.oh-tx-list {
+   position: relative;
+   display: grid;
+   grid-template-rows: repeat(8, minmax(0, 1fr));
+   min-height: 0;
+   margin: 0;
+   padding: 0;
+   list-style: none;
+}
+
+.oh-tx-list li {
+   min-width: 0;
+   border-top: 1px solid var(--line);
+}
+
+.oh-tx-list li:first-child {
+   border-top: 0;
+}
+
+/* A channel: a lit square, its number, its name, and what it shows. */
+.oh-ch {
+   display: grid;
+   grid-template-columns: auto auto minmax(0, 1fr);
+   align-content: center;
+   align-items: center;
+   gap: 0.375rem 0.625rem;
+   width: 100%;
+   height: 100%;
+   padding: 0 0.875rem;
+   border: 0;
+   border-radius: var(--r-tile);
+   background: color-mix(in srgb, var(--wall) 55%, transparent);
+   color: var(--ink-2);
+   font: inherit;
+   text-align: left;
+   cursor: pointer;
+   outline-offset: -3px;
+   transition: background-color var(--dur-hover) var(--ease);
+}
+
+.oh-ch.is-current {
+   background:
+      linear-gradient(var(--purple-wash), var(--purple-wash)),
+      color-mix(in srgb, var(--wall) 55%, transparent);
+   color: var(--ink);
+}
+
+.oh-ch-led {
+   width: 0.375rem;
+   height: 0.375rem;
+   background: var(--line-3);
+}
+
+.oh-ch.is-current .oh-ch-led {
+   background: var(--purple);
+   box-shadow: 0 0 var(--glow-r) var(--purple);
+}
+
+.oh-ch-no {
+   font-size: 1.125rem;
+   font-weight: 500;
+   line-height: 1;
+   letter-spacing: -0.03em;
+}
+
+.oh-ch-label {
+   overflow: hidden;
+   white-space: nowrap;
+   text-overflow: ellipsis;
+}
+
+.oh-ch-caption {
+   grid-column: 2 / -1;
+   color: var(--ink-3);
+   font-size: var(--t-xs);
+   line-height: 1.3;
+}
+
+.oh-ch.is-current .oh-ch-caption {
+   color: var(--ink-2);
+}
+
+@media (max-width: 1079px) {
+   .oh-tx {
+      --tile-cols: 8;
+      height: calc(225svh - 4.25rem);
+   }
+
+   .oh-tx-pin {
+      grid-template-columns: minmax(0, 1fr);
+      grid-template-rows: minmax(0, 1fr) auto;
+      gap: 0.5rem;
+      top: 4.25rem;
+      height: calc(100svh - 4.25rem);
+      padding: 0.5rem;
+   }
+
+   .oh-tx-list {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      grid-template-rows: repeat(4, 2.5rem);
+      grid-auto-flow: column;
+   }
+
+   .oh-tx-list li:nth-child(5) {
+      border-top: 0;
+   }
+
+   .oh-ch {
+      padding: 0 0.5rem;
+      gap: 0.5rem;
+   }
+
+   .oh-ch-no {
+      font-size: var(--t-base);
+   }
+
+   .oh-ch-caption {
+      display: none;
+   }
+}
+
+@media (prefers-reduced-motion: reduce) {
+   .oh-tx-ground,
+   .oh-tx-pin.is-reached .oh-tx-ground {
+      transition: none;
+   }
+}

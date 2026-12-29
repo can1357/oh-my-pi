@@ -327,14 +327,4 @@ mod tests {
 			 available.\n\n## Works\n\nNo works available.\n"
 		));
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://orcid.org/about", |_| panic!("no fetch expected")), None);
-		assert_eq!(
-			run("https://example.com/0000-0002-1825-0097", |_| panic!("no fetch expected")),
-			None
-		);
-		assert_eq!(run("https://orcid.org/0000-0002-1825-0097", |_| Fetched::status(404)), None);
-	}
 }

@@ -155,7 +155,9 @@ describe("ModelRegistry default custom models config", () => {
 			},
 		});
 		await registry.refreshProvider(provider, "online");
-		expect(providerIds(registry, provider)).toEqual([id]);
+		// Images also run on credits, so their unlisted rows stay without a pass.
+		const available = [id, "xai/grok-imagine-image", "xai/grok-imagine-image-2.0"];
+		expect(providerIds(registry, provider).sort()).toEqual(available);
 		const selected = pickDefaultAvailableModel(registry.getAvailableForProviders(new Set([provider])))!;
 		expect(selected).toMatchObject({
 			id,
@@ -168,7 +170,7 @@ describe("ModelRegistry default custom models config", () => {
 		expect(await registry.getApiKey(selected)).toBe(access);
 		const warm = new ModelRegistry(fx.auth, path, { fetch: offlineFetch });
 		await warm.hydrateCredentialScopedModelCaches(new Set([provider]));
-		expect(providerIds(warm, provider)).toEqual([id]);
+		expect(providerIds(warm, provider).sort()).toEqual(available);
 	});
 
 	test.each(["direct", "pi-native"] as const)("warm Stencil %s discovery isolates Max speeds", async transport => {

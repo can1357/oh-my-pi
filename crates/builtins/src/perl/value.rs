@@ -40,6 +40,13 @@ impl PStr {
 	/// Copy an unflagged Latin-1 byte string.
 	pub fn from_bytes(b: &[u8]) -> Self { Self::new(b.to_vec(), false) }
 
+	/// Copy text the host supplied (environment, paths, account names) as the
+	/// undecoded bytes perl sees, unlike [`Self::from_str`].
+	pub fn from_native(s: &str) -> Self { Self::from_bytes(s.as_bytes()) }
+
+	/// Read the string's bytes as host text: the inverse of [`Self::from_native`].
+	pub fn native_lossy(&self) -> Cow<'_, str> { String::from_utf8_lossy(&self.bytes) }
+
 	/// Encode code points, keeping a byte representation when possible.
 	pub fn from_codepoints(cps: impl IntoIterator<Item = u32>) -> Self {
 		let cps = cps.into_iter();
@@ -337,6 +344,9 @@ impl Value {
 
 	/// Create a scalar from unflagged Latin-1 bytes.
 	pub fn bytes(b: &[u8]) -> Value { Self::Str(PStr::from_bytes(b)) }
+
+	/// Create a scalar from host text; see [`PStr::from_native`].
+	pub fn native(s: &str) -> Value { Self::Str(PStr::from_native(s)) }
 
 	/// Test whether the scalar is undefined.
 	pub fn is_undef(&self) -> bool { matches!(self, Self::Undef) }

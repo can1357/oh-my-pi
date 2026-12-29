@@ -11,6 +11,7 @@ test.each([
 	[["--append-system-prompt", "You are running inside Tern.", "--no-session"], true],
 	[["-e", "empty.ts", "-p", "hello"], false],
 	[["--model", "gpt-5"], false],
+	[["--resume-prefix", '["tern-kata","agent","--"]', "--no-session"], true],
 ])("prepaint evaluates flags independently of value-flag values (#20158): %j", (argv, safe) => {
 	expect(scanPrepaintArgv(argv).safe).toBe(safe);
 });

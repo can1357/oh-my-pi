@@ -145,9 +145,20 @@ describe("shell process on pipes", () => {
 			const { exitCode, printed } = await terminate("/bin/sh -c 'echo $$; exec sleep 60'; echo after", "SIGTERM");
 
 			expect(exitCode).toBe(143);
-			// Nothing after the program ran, and the program is gone with its shell.
+			// Nothing after the program ran, and the program is gone with its shell. Its exit and
+			// reaping can trail the shell's own exit, so give it a bounded moment.
 			expect(printed).toMatch(/^\d+\n$/);
-			expect(() => process.kill(Number(printed), 0)).toThrow();
+			const pid = Number(printed);
+			let alive = true;
+			for (const deadline = Date.now() + 5_000; alive && Date.now() < deadline;) {
+				try {
+					process.kill(pid, 0);
+					await Bun.sleep(20);
+				} catch {
+					alive = false;
+				}
+			}
+			expect(alive).toBe(false);
 		},
 		60_000,
 	);

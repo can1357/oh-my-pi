@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, type Mock, setSystemTime, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
+import { calculatePromptTokens } from "@oh-my-pi/pi-agent-core/compaction";
 import type { Message, Model } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -242,6 +243,22 @@ describe("tool roster changes against a warm prompt cache", () => {
 		},
 	);
 
+	it("does not charge tools twice when a held roster folds before the next request", async () => {
+		const harness = await firstTurn();
+		const { session } = harness;
+		await roster(harness);
+		expect(session.headChangeHeld).toBe(true);
+		setSystemTime(new Date(Date.now() + 60 * 60_000));
+
+		await session.prompt("second");
+
+		expect(harness.wireTools[1]).toEqual(BOTH);
+		const reply = session.messages.at(-1);
+		if (reply?.role !== "assistant") throw new Error("Expected the second reply");
+		expect(reply.contextSnapshot?.toolSchemaTokens).toBe(session.getContextBreakdown()?.systemToolsTokens);
+		expect(session.getContextUsage()?.tokens).toBe(calculatePromptTokens(reply.usage));
+	});
+
 	it.each(["empty transcript", "uncached reply", "expired cache"] as const)(
 		"folds a roster change at once while the cache is cold (%s)",
 		async state => {
@@ -342,21 +359,48 @@ describe("tool roster changes against a warm prompt cache", () => {
 			expect(requestText(resumed, 1)).toContain(ADDED_NOTICE);
 		});
 
-		it("holds a roster change that lands while the first resumed request is in flight", async () => {
+		it.each([
+			["warm", 0],
+			["expired", 60 * 60_000],
+		])(
+			"holds a roster change that lands while the first resumed request is in flight (%s cache)",
+			async (_, idleMs) => {
+				const transcript = await liveTranscript(READ);
+				// An expired cache is written again, whole history included, by the request in flight.
+				if (idleMs > 0) setSystemTime(new Date(Date.now() + idleMs));
+				let lateRegistration: Promise<void> | undefined;
+				const resumed = await resume(transcript.sessionManager, {
+					// Provider setup (credentials, a Bedrock round trip) runs between the
+					// prompt capture and the reply; a tool registers meanwhile.
+					beforeRequest: async () => {
+						lateRegistration ??= roster(resumed);
+						await lateRegistration;
+					},
+				});
+				await resumed.session.prompt("second");
+
+				await resumed.session.prompt("third");
+
+				expect(resumed.systemPrompts[1]).toEqual(resumed.systemPrompts[0]);
+				expect(resumed.wireTools[1]).toEqual(READ);
+				expect(requestText(resumed, 1)).toContain(ADDED_NOTICE);
+			},
+		);
+
+		it("holds a roster change that lands after the first resumed request captured its head, before it went out", async () => {
 			const transcript = await liveTranscript(READ);
+			setSystemTime(new Date(Date.now() + 60 * 60_000));
+			const resumed = await resume(transcript.sessionManager);
 			let lateRegistration: Promise<void> | undefined;
-			const resumed = await resume(transcript.sessionManager, {
-				// Provider setup (credentials, a Bedrock round trip) runs between the
-				// prompt capture and the reply; a tool registers meanwhile.
-				beforeRequest: async () => {
-					lateRegistration ??= roster(resumed);
-					await lateRegistration;
-				},
+			resumed.session.agent.addBeforeModelCall(async () => {
+				lateRegistration ??= roster(resumed);
+				await lateRegistration;
+				return undefined;
 			});
 			await resumed.session.prompt("second");
-
 			await resumed.session.prompt("third");
 
+			expect(resumed.wireTools[0]).toEqual(READ);
 			expect(resumed.systemPrompts[1]).toEqual(resumed.systemPrompts[0]);
 			expect(resumed.wireTools[1]).toEqual(READ);
 			expect(requestText(resumed, 1)).toContain(ADDED_NOTICE);
@@ -543,6 +587,87 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(notices(harness)).toHaveLength(0);
 	});
 
+	it("redefines a reshaped tool on a warm cache without a notice, and /reload keeps that cache", async () => {
+		const harness = await firstTurn();
+		const model = harness.session.agent.state.model!;
+		harness.session.agent.setModel({
+			...model,
+			// The catalog endpoint, as redefining tools requires.
+			baseUrl: "https://api.openai.com/v1",
+			compat: { ...model.compat, supportsMidConversationToolChanges: true, toolRedefinition: "any" },
+		} as typeof model);
+		const forced = harness.session.forcedHeadSeq;
+		const read = harness.session.agent.state.tools.find(tool => tool.name === "read")!;
+		read.parameters = type({ path: "string" }) as never;
+
+		expect(await harness.session.foldHead()).toBe("carried");
+		expect(harness.session.agent.wireTools?.tools[0]?.parameters).toMatchObject({ required: ["path"] });
+		await harness.session.prompt("second");
+
+		expect(notices(harness)).toHaveLength(0);
+		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
+		// Nothing is left to apply, though the head still declares the old spec.
+		expect(await harness.session.foldHead()).toBe("unchanged");
+		expect(harness.session.forcedHeadSeq).toBe(forced);
+	});
+
+	it.each([
+		["Anthropic", { supportsMidConversationToolChanges: true, toolRedefinition: "any" }, undefined, true],
+		["OpenAI, for an added tool", { supportsAdditionalTools: true, toolRedefinition: "added" }, [], true],
+		["OpenAI, not a top-level tool", { supportsAdditionalTools: true, toolRedefinition: "added" }, ["read"], false],
+	] as const)("updates a tool on /reload keep through %s", async (_label, compat, declared, updates) => {
+		const harness = await firstTurn();
+		if (declared) {
+			const reply = harness.session.agent.state.messages.findLast(message => message.role === "assistant")!;
+			Object.assign(reply, { responsesToolControls: { messageIndex: 1, declared: [...declared], added: ["read"] } });
+		}
+		const model = harness.session.agent.state.model!;
+		harness.session.agent.setModel({
+			...model,
+			...("supportsAdditionalTools" in compat ? { api: "openai-responses" } : {}),
+			// The catalog endpoint, as redefining tools requires.
+			baseUrl: "https://api.openai.com/v1",
+			compat: { ...model.compat, ...compat },
+		} as typeof model);
+		const read = harness.session.agent.state.tools.find(tool => tool.name === "read")!;
+		const reload = async () => {
+			read.parameters = type({ path: "string" }) as never;
+			harness.changePromptInputs();
+		};
+
+		expect(await harness.session.foldHead(reload, true)).toBe(updates ? "carried" : "unchanged");
+		expect(harness.session.headChangeHeld).toBe(true);
+		const parameters = harness.session.agent.wireTools?.tools[0]?.parameters as { required?: string[] };
+		expect(parameters.required?.includes("path") ?? false).toBe(updates);
+		await harness.session.prompt("second");
+		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
+		// A definition that cannot move is announced instead.
+		expect(notices(harness)).toHaveLength(updates ? 0 : 1);
+	});
+
+	it("tells the model when a withdrawn tool it cannot redefine comes back reshaped", async () => {
+		const harness = fixture();
+		await roster(harness, BOTH);
+		await harness.session.prompt("first");
+		const reply = harness.session.agent.state.messages.findLast(message => message.role === "assistant")!;
+		Object.assign(reply, { responsesToolControls: { messageIndex: 1, declared: [...BOTH], added: [] } });
+		const model = harness.session.agent.state.model!;
+		harness.session.agent.setModel({
+			...model,
+			api: "openai-responses",
+			baseUrl: "https://api.openai.com/v1",
+			compat: { ...model.compat, supportsAdditionalTools: true, toolRedefinition: "added" },
+		} as typeof model);
+		const bash = harness.session.agent.state.tools.find(tool => tool.name === "bash")!;
+
+		await roster(harness, READ);
+		bash.parameters = type({ script: "string" }) as never;
+		await roster(harness, BOTH);
+		await harness.session.prompt("second");
+
+		expect(notices(harness).at(-1)).toMatchObject({ details: { changed: ["bash"] } });
+	});
+
 	it("holds only a refresh that changes the head, and lets one changed back go", async () => {
 		const harness = await firstTurn();
 		const forced = harness.session.forcedHeadSeq;
@@ -558,7 +683,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.session.headChangeHeld).toBe(false);
 
 		// `/reload` finds nothing to apply and moves nothing.
-		expect(await harness.session.foldHead()).toBe(false);
+		expect(await harness.session.foldHead()).toBe("unchanged");
 		expect(harness.session.forcedHeadSeq).toBe(forced);
 		await harness.session.prompt("second");
 		expect(harness.systemPrompts[1]).toEqual(harness.systemPrompts[0]);
@@ -569,7 +694,7 @@ describe("tool roster changes against a warm prompt cache", () => {
 		// A file edited on disk: nothing proposed a refresh.
 		harness.changePromptInputs();
 
-		expect(await harness.session.foldHead()).toBe(true);
+		expect(await harness.session.foldHead()).toBe("folded");
 		await harness.session.prompt("second");
 
 		expect(harness.systemPrompts[1]).toEqual(["tools:read;changed"]);

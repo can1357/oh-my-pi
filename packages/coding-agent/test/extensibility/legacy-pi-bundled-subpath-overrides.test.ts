@@ -146,6 +146,9 @@ export const observed = [ui.isUiNode(runtime.jsx("text", { text: "x" })), typeof
 		"@oh-my-pi/pi-coding-agent/web/search/providers/firecrawl",
 		"@oh-my-pi/pi-coding-agent/web/search/providers/duckduckgo",
 		"@oh-my-pi/pi-coding-agent/registry/agent-registry",
+		// RPC/SDK hosts call `renderGuidedGoalInterview` from extensions (#16073, #22268).
+		"@oh-my-pi/pi-coding-agent/goals",
+		"@oh-my-pi/pi-coding-agent/goals/guided-interview",
 		// `*` matches across `/`; a real extension (`quota-hud.ts`) broke on this nested key.
 		"@oh-my-pi/pi-coding-agent/slash-commands/helpers/active-oauth-account",
 	])("bundles %s behind its virtual specifier", key => {

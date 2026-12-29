@@ -52,7 +52,10 @@ export function getExtraHelpText(): string {
   COMMAND_CODE_API_KEY       - Command Code Provider API models
   CHARM_HYPER_API_KEY        - Charm Hyper inference gateway models
   AI_GATEWAY_API_KEY         - Vercel AI Gateway
-  STEPFUN_API_KEY            - StepFun Step models
+  STEPFUN_API_KEY            - StepFun global pay-as-you-go models
+  STEPFUN_PLAN_API_KEY       - StepFun global Step Plan models
+  STEPFUN_CN_API_KEY         - StepFun China pay-as-you-go models
+  STEPFUN_PLAN_CN_API_KEY    - StepFun China Step Plan models
   HELMCODE_API_KEY           - Helmcode private EU inference
   WAFER_SERVERLESS_API_KEY   - Wafer Serverless (pay-as-you-go)
   YOLO_AUTO_API_KEY          - Yolo-Auto flat-rate Qwen models
@@ -103,9 +106,6 @@ ${renderBuiltinTools("optional")}
 
   Browser and computer use run inside eval: toggle with the browser.enabled
   (default on) and computer.enabled (default off) settings.
-
-${chalk.bold("Plugin Options:")}
-  --plugin-dir <path>        Load plugin from directory (repeatable)
 
 ${chalk.bold("Useful Commands:")}
   omp agents unpack           - Export bundled subagents to ~/.omp/agent/agents (default)

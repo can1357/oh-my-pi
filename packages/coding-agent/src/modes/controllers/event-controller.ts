@@ -12,11 +12,12 @@ import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
-import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { type AgentViewSession, hasOpenRun, isLocalAgentSession } from "../../session/agent-session-handle";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { journalCompletion } from "../../session/model-usage-journal";
 import type { RequestTrace } from "../../session/request-trace";
+import { describeFallbackApplied } from "../../session/retry-fallback-reason";
 import type { WakeSources } from "../../session/agent-session-events";
 import {
 	type CustomMessage,
@@ -69,8 +70,8 @@ import { SpeechEnhancer } from "../../tts/speech-enhancer";
 import { vocalizer } from "../../tts/vocalizer";
 import type { TranscriptBlock } from "../../ui/shell";
 import { toolEditMode } from "../../ui/tools/edit";
-import { PREVIEW_LIMITS, previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
-import { type RunFlowStatus, setRunStatus } from "../../utils/run-status";
+import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { type RunActivity, type RunFlowStatus, setRunActivity, setRunStatus } from "../../utils/run-status";
 import { reportProgramResume } from "../../utils/program-resume";
 import {
 	cfgCompletionNotify,
@@ -271,6 +272,12 @@ function normalizeIntent(intent: unknown): string | undefined {
 
 function workingIntentLabel(intent: unknown): string | undefined {
 	return typeof intent === "string" ? normalizeIntent(toolIntentLabel(intent)) : undefined;
+}
+
+/** The newest of a titles block's lines ({@link ThinkingContent.titles}), as working-line text. */
+function latestThinkingTitle(thinking: string): string | undefined {
+	const titles = thinking.trimEnd();
+	return normalizeIntent(titles.slice(titles.lastIndexOf("\n") + 1));
 }
 
 /** Ids per kind the awaiting working row lists before collapsing the rest to `+N`. */
@@ -532,6 +539,18 @@ export class EventController {
 	#mainRetryPending = false;
 	/** {@link #stoppedWaiting} for the main session's run status, consumed by its `agent_end`. */
 	#mainStoppedWaiting = false;
+	/** Intents of the main run's executing tool calls, by call id, the newest started last. */
+	readonly #mainToolIntents = new Map<string, string>();
+	/**
+	 * What the main run is doing, for the program status `msg`: the newest
+	 * executing call's intent or thinking title, kept until another replaces it
+	 * or a reply without tool calls ends that work, as the working row does.
+	 */
+	#mainIntent: string | undefined;
+	/** The call {@link #mainIntent} names, `undefined` for a thinking title. */
+	#mainIntentCallId: string | undefined;
+	/** What the paused main run waits on, which the program status names over {@link #mainIntent}. */
+	#mainWait: RunActivity | undefined;
 	// Coalescing window for `message_update` events at the subscription boundary.
 	// `message_update` carries the CUMULATIVE assistant message (every update
 	// re-lists all content blocks), so when a burst of deltas arrives faster than
@@ -653,6 +672,8 @@ export class EventController {
 			ttsr_triggered: e => this.#handleTtsrTriggered(e),
 			todo_reminder: e => this.#handleTodoReminder(e),
 			todo_auto_clear: e => this.#handleTodoAutoClear(e),
+			// The panel refreshes itself: from `todo` and `eval` tool results, and directly on `/todo`.
+			todo_updated: async () => {},
 			irc_message: e => this.#handleIrcMessage(e),
 			notice: e => this.#handleNotice(e),
 			model_changed: async () => {
@@ -762,9 +783,9 @@ export class EventController {
 		if (tool?.group) this.#settleClosedReadGroup(tool);
 	}
 
-	/** A rebuild may replace settled read groups while preserving groups with in-flight reads. */
-	reconcileReadGroupAfterRebuild(): void {
-		if (this.#lastReadGroup && !this.ctx.shell.transcript.blocks().includes(this.#lastReadGroup.block)) {
+	/** A rebuild replays settled read groups closed; only a group among its `live` blocks takes further reads. */
+	reconcileReadGroupAfterRebuild(live: ReadonlySet<TranscriptBlock>): void {
+		if (this.#lastReadGroup && !live.has(this.#lastReadGroup.block)) {
 			this.#resetReadGroup();
 		}
 	}
@@ -1298,7 +1319,55 @@ export class EventController {
 				this.#mainRunning = true;
 				this.#mainRunGeneration++;
 				setRunStatus({ state: "working" });
+				this.#resetMainActivity();
 				this.#syncTerminalProgress();
+				return;
+			case "tool_execution_start": {
+				const intent = this.#mainToolIntent(event);
+				if (intent === undefined) return;
+				this.#mainToolIntents.delete(event.toolCallId);
+				this.#mainToolIntents.set(event.toolCallId, intent);
+				this.#setMainIntent(event.toolCallId, intent);
+				return;
+			}
+			case "tool_execution_end": {
+				if (!this.#mainToolIntents.delete(event.toolCallId) || this.#mainIntentCallId !== event.toolCallId) return;
+				let newest: [id: string, intent: string] | undefined;
+				for (const entry of this.#mainToolIntents) newest = entry;
+				if (newest !== undefined) this.#setMainIntent(...newest);
+				return;
+			}
+			case "message_update": {
+				if (event.message.role !== "assistant") return;
+				// Blocks stream in order, so only the last one can carry a new title.
+				const block = event.message.content.at(-1);
+				if (block?.type !== "thinking" || !block.titles) return;
+				const title = latestThinkingTitle(block.thinking);
+				if (title !== undefined) this.#setMainIntent(undefined, title);
+				return;
+			}
+			case "message_end": {
+				const { message } = event;
+				if (message.role !== "assistant" || message.stopReason === "aborted" || message.stopReason === "error")
+					return;
+				if (this.#mainToolIntents.size > 0 || message.content.some(block => block.type === "toolCall")) return;
+				this.#setMainIntent(undefined, undefined);
+				return;
+			}
+			case "agent_pause": {
+				const session = this.ctx.session;
+				if (!event.yielded || session.wakeSources === undefined) return;
+				this.#mainWait = () => formatAsyncWaitLabel(session.wakeSources);
+				this.#publishMainActivity();
+				return;
+			}
+			case "advisor_catchup_start":
+				this.#mainWait = formatAdvisorWaitLabel(event.advisors);
+				this.#publishMainActivity();
+				return;
+			case "advisor_catchup_end":
+				this.#mainWait = undefined;
+				this.#publishMainActivity();
 				return;
 			case "auto_retry_start":
 				this.#mainRetryPending = true;
@@ -1325,6 +1394,7 @@ export class EventController {
 				return;
 			case "agent_end": {
 				this.#mainRunEnds++;
+				this.#resetMainActivity();
 				const stoppedWaiting = this.#mainStoppedWaiting;
 				this.#mainStoppedWaiting = false;
 				const status = stoppedWaiting
@@ -1335,6 +1405,39 @@ export class EventController {
 				return;
 			}
 		}
+	}
+
+	/** The intent a main-run tool call states, else the one its tool derives from the arguments. */
+	#mainToolIntent(event: Extract<AgentSessionEvent, { type: "tool_execution_start" }>): string | undefined {
+		const stated = workingIntentLabel(event.intent ?? (isRecord(event.args) ? event.args[INTENT_FIELD] : undefined));
+		if (stated !== undefined) return stated;
+		const tool = this.ctx.session.getToolByName(event.toolName);
+		if (typeof tool?.intent !== "function") return undefined;
+		try {
+			return normalizeIntent(tool.intent(event.args));
+		} catch {
+			// An intent function must never break the run's status.
+			return undefined;
+		}
+	}
+
+	#setMainIntent(toolCallId: string | undefined, intent: string | undefined): void {
+		this.#mainIntentCallId = toolCallId;
+		if (intent === this.#mainIntent) return;
+		this.#mainIntent = intent;
+		this.#publishMainActivity();
+	}
+
+	#publishMainActivity(): void {
+		setRunActivity(this.#mainWait ?? this.#mainIntent);
+	}
+
+	#resetMainActivity(): void {
+		this.#mainToolIntents.clear();
+		this.#mainIntentCallId = undefined;
+		this.#mainIntent = undefined;
+		this.#mainWait = undefined;
+		this.#publishMainActivity();
 	}
 
 	/**
@@ -1454,6 +1557,7 @@ export class EventController {
 		if (this.ctx.viewSession === this.ctx.session) this.#retryPending = false;
 		this.#mainStoppedWaiting = false;
 		this.#heldMainStatus = undefined;
+		this.#resetMainActivity();
 		if (!this.#viewRunning) {
 			setRunStatus({ state: "idle" });
 		}
@@ -1811,7 +1915,7 @@ export class EventController {
 	reconcileTerminalProgress(): void {
 		const mainRunning = this.ctx.collabGuest ? this.#mainRunning : this.ctx.session.isRunActive;
 		const view = this.ctx.viewSession;
-		const viewRunning = view !== this.ctx.session && (view.isStreaming || view.runStartedAt !== undefined);
+		const viewRunning = view !== this.ctx.session && hasOpenRun(view);
 		const wasMainRunning = this.#mainRunning;
 		this.#mainRunning = mainRunning;
 		this.#viewRunning = viewRunning;
@@ -1887,7 +1991,7 @@ export class EventController {
 		this.#orphanedToolCompletions.clear();
 		this.#postToolAssistantComponents.clear();
 		// A new loop must not inherit a tool intent or a wait label.
-		if (this.#workingIntentCallId !== undefined || this.#waitPhase !== undefined) this.ctx.setWorkingMessage();
+		if (this.#workingIntent !== undefined || this.#waitPhase !== undefined) this.ctx.setWorkingMessage();
 		this.#waitPhase = undefined;
 		this.#resetToolIntents();
 		this.#readToolCallArgs.clear();
@@ -1947,7 +2051,11 @@ export class EventController {
 			) {
 				// The optimistic `/skill:` row painted at submit time (issue #8895):
 				// swap it for the canonical message instead of appending a duplicate.
+				// The swap can append the card below the reply view mounted when the
+				// request went out, so keep that view below it (#22861).
 				this.ctx.reconcileOptimisticSkillMessage(event.message);
+				this.#closeOpenWait();
+				this.#repositionPendingReply();
 			} else if (taskJobToast) {
 				// Native: the task call's `agent` nodes already settled in place
 				// (its terminal async update); the agent's receipt (with the tray), else
@@ -1996,7 +2104,9 @@ export class EventController {
 			if (wasOptimistic) {
 				this.ctx.clearOptimisticUserMessage();
 			} else if (replacesOptimistic) {
+				// The replacement is appended at the tail, below a reply view its request already mounted (#23910).
 				this.ctx.replaceOptimisticUserMessage(event.message);
+				this.#repositionPendingReply();
 			} else {
 				// Append synchronously: #emit dispatches to this listener fire-and-forget
 				// (see AgentSession.#emit), so any await between the user message_start and
@@ -2197,6 +2307,16 @@ export class EventController {
 		if (!previous) return undefined;
 		this.#displaceablePollComponent = undefined;
 		return settleOpenWait(previous, nextToolName, this.ctx.shell.transcript);
+	}
+
+	/**
+	 * Track `tool`, a `wait` card its result left open, as the one the next block settles. The card
+	 * tracked before it (a parallel `wait` of the same message) seals in place: an untracked open
+	 * card would stay live and hold every later block out of terminal scrollback.
+	 */
+	#adoptOpenWait(tool: PendingTool): void {
+		this.#resolveDisplaceablePoll();
+		this.#displaceablePollComponent = tool;
 	}
 
 	/** Something visible landed below the open wait block: it closes unless it is a bare waiting poll. */
@@ -2620,13 +2740,19 @@ export class EventController {
 				if (closed) component?.finalized.set(true);
 			}
 
-			// Update working message with the intent of the LAST intent-bearing
-			// streamed tool call. Scanning in reverse skips the redundant
+			// Update working message with the LAST intent-bearing streamed tool
+			// call or thinking title. Scanning in reverse skips the redundant
 			// intermediate setWorkingMessage calls a forward pass would make
 			// (only the last one survives the flush anyway).
 			const blocks = this.ctx.streamingMessage.content;
 			for (let index = blocks.length - 1; index >= 0; index--) {
 				const block = blocks[index];
+				if (block?.type === "thinking" && block.titles) {
+					const title = latestThinkingTitle(block.thinking);
+					if (!title) continue;
+					this.#setWorkingToolIntent(undefined, title);
+					break;
+				}
 				if (block?.type !== "toolCall" || this.#hasToolCompletion(block.id)) continue;
 				const args = block.arguments;
 				if (!args || typeof args !== "object") continue;
@@ -3014,8 +3140,12 @@ export class EventController {
 		this.#forgetToolIntent(event.toolCallId);
 		if (read) this.clearReadToolCall(event.toolCallId);
 		// Mirrors the displacement bookkeeping in `#handleToolExecutionEnd`:
-		// a successful snapshot supersedes the previous live panel.
-		if (event.toolName === "todo" && displaceableBy(component) === "todo") {
+		// an open wait is tracked until the next block settles it, and a
+		// successful snapshot supersedes the previous live panel.
+		const displaceable = displaceableBy(component);
+		if (displaceable === "wait" && event.toolName === "wait") {
+			this.#adoptOpenWait(component);
+		} else if (displaceable === "todo" && event.toolName === "todo") {
 			this.#adoptTodoSnapshot(component, event.toolCallId);
 		}
 	}
@@ -3086,9 +3216,6 @@ export class EventController {
 		component.updateResult({ ...event.result, isError: event.isError }, partial, event.toolCallId);
 		if (parks) {
 			component.parkAsBackground();
-			// The call returned: its card is final for the transcript (a native terminal still
-			// repaints it with the job's frames; a plain one retires it as it stands).
-			this.ctx.shell.transcript.settle(component.block);
 			this.#backgroundCallIds.add(event.toolCallId);
 		} else {
 			this.#releasePendingTool(event.toolCallId, component);
@@ -3133,8 +3260,7 @@ export class EventController {
 				this.#applyToolCompletion(component, event);
 				const displaceable = displaceableBy(component);
 				if (displaceable === "wait" && event.toolName === "wait") {
-					// Remember the waiting poll so the next `wait` call can displace it.
-					this.#displaceablePollComponent = component;
+					this.#adoptOpenWait(component);
 				} else if (displaceable === "todo" && event.toolName === "todo") {
 					// Successful todo update supersedes the prior live snapshot. A failed
 					// follow-up never reaches this branch (errored results are not
@@ -3484,7 +3610,7 @@ export class EventController {
 			label: `${reasonText}${actionLabel}…`,
 			startedAt: Date.now(),
 			variant: { kind: "compaction" },
-			interruptKey: this.ctx.maintenanceInterruptKey(),
+			interruptKey: this.ctx.viewInterruptKey(),
 		};
 	}
 
@@ -3500,12 +3626,12 @@ export class EventController {
 
 	#showAutoCompactionRow(event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>): void {
 		// Replaces the turn's row; while a subagent is focused Esc returns to main
-		// instead of cancelling (#2819), so the row offers no cancel then.
+		// instead of cancelling (#2819), so the row names no cancel key then.
 		if (this.ctx.viewSession === this.ctx.session) {
 			const tracked = this.#compactionWorkingSpecs.get(this.ctx.session);
 			if (tracked?.kind === "maintenance") return;
 			if (tracked?.kind === "compaction") {
-				const spec = { ...tracked.spec, interruptKey: this.ctx.maintenanceInterruptKey() };
+				const spec = { ...tracked.spec, interruptKey: this.ctx.viewInterruptKey() };
 				this.ctx.showWorking("compaction", spec);
 				return;
 			}
@@ -3520,7 +3646,7 @@ export class EventController {
 		const view = this.ctx.viewSession;
 		const tracked = this.#compactionWorkingSpecs.get(view);
 		if (tracked?.kind === "compaction") {
-			this.ctx.showWorking("compaction", { ...tracked.spec, interruptKey: this.ctx.maintenanceInterruptKey() });
+			this.ctx.showWorking("compaction", { ...tracked.spec, interruptKey: this.ctx.viewInterruptKey() });
 			return;
 		}
 		const spec = this.#buildAutoCompactionSpec(event);
@@ -3574,7 +3700,7 @@ export class EventController {
 				this.ctx.showStatus(label("done"), feedback.state);
 			}
 		} else if (event.result) {
-			this.ctx.rebuildChatFromMessages();
+			this.ctx.rebuildChatFromMessages({ reuseRows: true });
 			this.ctx.statusLine.refresh();
 			if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
 			else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.state);
@@ -3649,7 +3775,7 @@ export class EventController {
 				reason: reason || undefined,
 				...(resetMs !== undefined && resetMs > 0 ? { resetAt: startedAt + resetMs } : {}),
 			},
-			interruptKey: this.ctx.maintenanceInterruptKey(),
+			interruptKey: this.ctx.viewInterruptKey(),
 		});
 	}
 
@@ -3738,10 +3864,7 @@ export class EventController {
 	async #handleRetryFallbackApplied(
 		event: Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>,
 	): Promise<void> {
-		const reason = event.reason
-			? `\n${previewLine(sanitizeText(event.reason), TRUNCATE_LENGTHS.LINE * PREVIEW_LIMITS.COLLAPSED_LINES)}`
-			: "";
-		this.ctx.showWarning(`Fallback: ${event.from} -> ${event.to}${reason}`);
+		this.ctx.showWarning(describeFallbackApplied(event));
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {

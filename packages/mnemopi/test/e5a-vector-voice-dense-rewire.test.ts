@@ -2,7 +2,7 @@ import { expect, it } from "bun:test";
 import { BeamMemory } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { PolyphonicRecallEngine } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
-import { closing } from "./helpers/Umnemopi2";
+import { owned as closing } from "./helpers/Umnemopi1";
 
 it("ranks both embedding tiers, excludes retired rows, and attributes vector scores to recall", () => {
 	using beam = closing(new BeamMemory({ sessionId: "e5a", dbPath: ":memory:" }));

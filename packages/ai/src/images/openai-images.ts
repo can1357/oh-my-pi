@@ -1,4 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-catalog/types";
+import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import * as AIError from "../error";
 import { resolveXaiBaseUrl } from "../providers/xai-base-url";
 import {
@@ -13,6 +14,10 @@ import {
 import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
 export const XAI_MAX_EDIT_IMAGES = 3;
+export const STENCIL_MAX_EDIT_IMAGES = 5;
+
+/** Aspect ratios of the non-square sizes; a square reply would be stretched to them. */
+const SIZE_ASPECT_RATIOS: Record<string, string> = { "1536x1024": "3:2", "1024x1536": "2:3" };
 
 export function resolveXAIResolution(imageSize?: string): "1k" | "2k" {
 	return !imageSize || imageSize === "1024x1024" ? "1k" : "2k";
@@ -30,16 +35,18 @@ export async function generateOpenAIImage(
 	// Hand-built image models (SDK callers, tests) may skip `buildModel` and carry no identity.
 	const isGptImage = model.identity?.family === "gpt-image";
 	const isXAI = model.provider === "xai" || model.provider === "xai-oauth";
+	const isStencil = model.provider === STENCIL_PROVIDER;
 	// Provider-specific body params (e.g. `watermark: false` for SenseNova) ride the
 	// same `compat.extraBody` knob chat transports honor.
 	// Hand-built models may carry no resolved compat.
 	const extraBody = (model as Model<"openai-images">).compat?.extraBody;
+	const sizeAspectRatio = isStencil && request.imageSize ? SIZE_ASPECT_RATIOS[request.imageSize] : undefined;
 	const generationBody: Record<string, unknown> = {
-		...(isXAI
+		...(isXAI || isStencil
 			? {
 					model: wireModelId,
 					prompt: request.prompt,
-					aspect_ratio: request.aspectRatio ?? "1:1",
+					aspect_ratio: request.aspectRatio ?? sizeAspectRatio ?? "1:1",
 					resolution: resolveXAIResolution(request.imageSize),
 					n: count,
 					...(isGptImage ? {} : { response_format: "b64_json" }),
@@ -54,9 +61,10 @@ export async function generateOpenAIImage(
 		...extraBody,
 	};
 	const inputImages = request.inputImages ?? [];
-	if (isXAI && inputImages.length > XAI_MAX_EDIT_IMAGES) {
+	const maxEditImages = isXAI ? XAI_MAX_EDIT_IMAGES : isStencil ? STENCIL_MAX_EDIT_IMAGES : Infinity;
+	if (inputImages.length > maxEditImages) {
 		throw new AIError.ValidationError(
-			`${model.provider} image edits accept up to ${XAI_MAX_EDIT_IMAGES} reference images; got ${inputImages.length}`,
+			`${model.provider} image edits accept up to ${maxEditImages} reference images; got ${inputImages.length}`,
 		);
 	}
 	const baseUrl = imageBaseUrl(model);
@@ -74,6 +82,7 @@ export async function generateOpenAIImage(
 			apiKey: options.apiKey,
 			fetch: fetchImpl,
 			signal: options.signal,
+			sessionId: options.sessionId,
 		});
 	} else {
 		// Data URLs copy every multi-MB reference, so only the JSON routes build
@@ -130,6 +139,7 @@ export async function generateOpenAIImage(
 					apiKey: options.apiKey,
 					fetch: fetchImpl,
 					signal: options.signal,
+					sessionId: options.sessionId,
 				});
 			}
 		} catch (error) {
@@ -141,6 +151,7 @@ export async function generateOpenAIImage(
 				apiKey: options.apiKey,
 				fetch: fetchImpl,
 				signal: options.signal,
+				sessionId: options.sessionId,
 			});
 		}
 	}

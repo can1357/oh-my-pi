@@ -28,14 +28,12 @@ export function isProseSummaryPath(filePath: string): boolean {
 	return isMarkdownPath(filePath) || path.extname(filePath).toLowerCase() === ".txt";
 }
 
-export function routeReadThroughBridge(
-	session: ToolSession,
-	absolutePath: string,
-	options?: { line?: number; limit?: number },
-): Promise<string> | undefined {
+/** The editor's text of a file, unsaved changes included; `undefined` when omp must read the disk itself. */
+export async function routeReadThroughBridge(session: ToolSession, absolutePath: string): Promise<string | undefined> {
 	const bridge = session.getClientBridge?.();
 	if (!bridge?.capabilities.readTextFile || !bridge.readTextFile) return undefined;
-	return bridge.readTextFile({ path: absolutePath, ...options });
+	if ((await bridge.sharesFilesystem?.()) === false) return undefined;
+	return bridge.readTextFile({ path: absolutePath });
 }
 /**
  * Structural summary of `absolutePath`, or `null` when too large, too short, or unparseable. `diskText` spares
@@ -52,9 +50,8 @@ export async function trySummarize(
 
 	try {
 		throwIfAborted(signal);
-		const bridgePromise = routeReadThroughBridge(session, absolutePath);
-		const readDisk = async () => diskText ?? (await Bun.file(absolutePath).text());
-		const code = bridgePromise !== undefined ? await bridgePromise.catch(readDisk) : await readDisk();
+		const bridged = await routeReadThroughBridge(session, absolutePath).catch(() => undefined);
+		const code = bridged ?? diskText ?? (await Bun.file(absolutePath).text());
 		throwIfAborted(signal);
 		const lineCount = countTextLines(code);
 		if (lineCount > MAX_SUMMARY_LINES) return null;

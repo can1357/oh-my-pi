@@ -1,4 +1,4 @@
-import { describe, expect, it, jest } from "bun:test";
+import { describe, expect, it, jest, setSystemTime } from "bun:test";
 import { createHash } from "node:crypto";
 import { BROWSER_PAGE_PROTOCOL_TIMEOUT_MS } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { closeRelayTarget } from "@oh-my-pi/pi-coding-agent/tools/browser/orphan-registry";
@@ -2251,6 +2251,102 @@ describe("RelayBridge downloads", () => {
 		).toEqual(["in_progress", "complete"]);
 		expect(events(one, "OMP.download")[0]?.params).toMatchObject({ targetId: pageId(1) });
 		expect(events(two, "OMP.download")).toEqual([]);
+	});
+
+	/** Item ids of the `OMP.download` changes `cdp` received, with their states. */
+	const received = (cdp: FakeCdpSocket) =>
+		events(cdp, "OMP.download").map(event => {
+			const { id, state } = (event.params as { download: { id: number; state: string } }).download;
+			return `${id}:${state}`;
+		});
+	const done = (id: number) => item(id, { state: "complete", filename: "/d/statement.pdf" });
+
+	it("keeps a download no armed worker took for the next worker that arms the tab", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [idle] = await driveTab(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: done(9), tabId: 1 });
+		expect(received(idle)).toEqual(["9:complete"]);
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1, { armed: false });
+		expect(received(next)).toEqual([]);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual(["9:complete"]);
+	});
+
+	it("gives a download that ends after Chrome detached its armed worker to the worker that re-adopts the tab", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [detached, detachedConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, detachedConn, 1);
+		// Chrome opened its PDF viewer; the old worker still claims the tab while it winds down.
+		await fromExt(bridge, ext, { t: "detached", tabId: 1, reason: "target_closed" });
+		await fromExt(bridge, ext, { t: "download", download: done(11), tabId: 1 });
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual(["11:complete"]);
+		expect(received(detached)).toEqual(["11:complete"]);
+	});
+
+	it("delivers the end of a download Chrome resumed after an interruption, and no late change after it", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [worker, workerConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, workerConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(5), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(5, { state: "interrupted", bytesReceived: 4 }) });
+		// The extension reads the item after Chrome reports the resume. A short resume has completed by then.
+		await fromExt(bridge, ext, { t: "download", download: { ...done(5), bytesReceived: 8 } });
+		await fromExt(bridge, ext, { t: "download", download: { ...done(5), bytesReceived: 8, fileSize: 8 } });
+		expect(received(worker)).toEqual(["5:in_progress", "5:interrupted", "5:complete"]);
+	});
+
+	it("keeps the resumed end of a download whose interruption an armed worker took for the next worker", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [, armedConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, armedConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(6), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(6, { state: "interrupted", bytesReceived: 4 }) });
+		await arm(bridge, armedConn, 1, { armed: false });
+		await fromExt(bridge, ext, { t: "download", download: done(6) });
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual(["6:complete"]);
+	});
+
+	it("keeps only where a download stands for the next worker, never a running state before its end", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [idle, idleConn] = await driveTab(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: item(7), tabId: 1 });
+		await fromExt(bridge, ext, { t: "download", download: item(7, { state: "interrupted", bytesReceived: 4 }) });
+		// A running state handed over after the interruption would read as Chrome resuming the download.
+		await arm(bridge, idleConn, 1);
+		expect(received(idle)).toEqual(["7:in_progress", "7:interrupted", "7:interrupted"]);
+	});
+
+	it("hands no download kept past the hold to a worker that arms the tab later", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		await driveTab(bridge, ext, 1);
+		await fromExt(bridge, ext, { t: "download", download: done(8), tabId: 1 });
+		setSystemTime(new Date(Date.now() + 6 * 60_000));
+		try {
+			const [next, nextConn] = await driveTab(bridge, ext, 1);
+			await arm(bridge, nextConn, 1);
+			expect(received(next)).toEqual([]);
+		} finally {
+			setSystemTime();
+		}
+	});
+
+	it("keeps a late change to a download an armed worker took from the next worker", async () => {
+		const { bridge, ext } = relay([tab({ tabId: 1 })], {}, { downloadsProtocol: 2 });
+		const [armed, armedConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, armedConn, 1);
+		await fromExt(bridge, ext, { t: "download", download: done(12), tabId: 1 });
+		expect(received(armed)).toEqual(["12:complete"]);
+		await arm(bridge, armedConn, 1, { armed: false });
+		// Chrome resends a finished download when its size or end time settles.
+		await fromExt(bridge, ext, { t: "download", download: { ...done(12), fileSize: 8 } });
+		const [next, nextConn] = await driveTab(bridge, ext, 1);
+		await arm(bridge, nextConn, 1);
+		expect(received(next)).toEqual([]);
 	});
 
 	it("gives an unreported download to the one armed tab its referrer belongs to, never to another tab", async () => {

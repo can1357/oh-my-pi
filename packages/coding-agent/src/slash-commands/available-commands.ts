@@ -8,6 +8,7 @@ import { type FileSlashCommand, loadSlashCommands } from "../extensibility/slash
 import { ACP_BUILTIN_RESERVED_NAMES, isAcpBuiltinShadowedName } from "./acp-builtins";
 import { compactInputHint } from "./builtin-lifecycle";
 import { BUILTIN_SLASH_COMMANDS_INTERNAL } from "./builtin-registry";
+import type { SlashCommandHostFeature } from "./types";
 
 export type AvailableSlashCommandSource = "builtin" | "skill" | "extension" | "custom" | "mcp_prompt" | "file";
 
@@ -33,8 +34,12 @@ export interface AvailableCommandsSession {
 	isSpotlightCompactionAvailable(): boolean;
 }
 
+/**
+ * @param hostFeatures what the calling host can run; a builtin needing another feature is not listed
+ */
 export async function buildAvailableSlashCommands(
 	session: AvailableCommandsSession,
+	hostFeatures: Readonly<Record<SlashCommandHostFeature, boolean>>,
 	loadFileCommands: (cwd: string) => Promise<FileSlashCommand[]> = cwd =>
 		loadSlashCommands({ cwd, extensionRoots: session.effectiveExtensionRoots }),
 ): Promise<InternalAvailableSlashCommand[]> {
@@ -48,6 +53,11 @@ export async function buildAvailableSlashCommands(
 
 	for (const command of BUILTIN_SLASH_COMMANDS_INTERNAL) {
 		if (!command.handle) continue;
+		if (command.hostFeature && !hostFeatures[command.hostFeature]) {
+			// Still dispatched as a builtin, so no other command may be listed under its names.
+			for (const name of [command.name, ...(command.aliases ?? [])]) seenNames.add(name);
+			continue;
+		}
 		let { subcommands } = command;
 		let hint = command.acpInputHint ?? command.inlineHint;
 		// As in its TUI completions, `/compact` names `spotlight` only where Spotlight may serve the session.

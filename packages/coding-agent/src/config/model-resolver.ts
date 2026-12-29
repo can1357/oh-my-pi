@@ -195,12 +195,13 @@ export function findScopedModelIndex(scoped: ReadonlyArray<{ model: Model }>, mo
  */
 export function splitCliModelSpeed(
 	selector: string,
-	models: readonly Model<Api>[],
+	models: readonly Model<Api>[] | (() => readonly Model<Api>[]),
 ): { base: string; speed?: ModelSpeed } {
 	const split = splitSpeedSuffix(selector);
 	if (!split.speed) return split;
+	const list = typeof models === "function" ? models() : models;
 	const lowered = selector.toLowerCase();
-	const literal = models.some(
+	const literal = list.some(
 		model => model.id.toLowerCase() === lowered || formatModelString(model).toLowerCase() === lowered,
 	);
 	return literal ? { base: selector } : split;
@@ -379,20 +380,23 @@ export function withUpstreamPinOf(model: Model<Api>, source: Model<Api>): Model<
 	return upstream && supportsUpstreamRouting(model) ? applyUpstreamRouting(model, upstream) : model;
 }
 
-const kAllowList = Symbol("model-resolver.allowList");
-type AllowList = Model<Api>[] & { [kAllowList]?: true };
+// Resolver caches and marks are keyed by array identity in weak collections, never stored on the
+// arrays themselves: callers own those arrays and compare, spread and serialize them.
+type ModelPool = readonly Model<Api>[];
+
+const allowLists = new WeakSet<ModelPool>();
 
 /**
- * Mark `allowed` as an allow-list, so matching never re-pins its routes. The mark lives on this
+ * Mark `allowed` as an allow-list, so matching never re-pins its routes. The mark belongs to this
  * array instance: a filtered or spread copy is an open pool again.
  */
 function markAllowList(allowed: Model<Api>[]): Model<Api>[] {
-	(allowed as AllowList)[kAllowList] = true;
+	allowLists.add(allowed);
 	return allowed;
 }
 
-function isAllowList(models: readonly Model<Api>[]): boolean {
-	return (models as AllowList)[kAllowList] === true;
+function isAllowList(models: ModelPool): boolean {
+	return allowLists.has(models);
 }
 
 /** An explicit session or startup scope as an allow-list. */
@@ -400,19 +404,12 @@ export function scopeAllowList(scoped: ReadonlyArray<{ model: Model<Api> }>): Mo
 	return markAllowList(scoped.map(entry => entry.model));
 }
 
-const kRevisionSuffixIndex = Symbol("model-resolver.revisionSuffixIndex");
-const kProviderModelIndex = Symbol("model-resolver.providerIndex");
-const kProviderExactIndex = Symbol("model-resolver.providerExactIndex");
-const kProviderSpellingIndex = Symbol("model-resolver.providerSpellingIndex");
-type ProviderIndexKey = typeof kProviderModelIndex | typeof kProviderExactIndex | typeof kProviderSpellingIndex;
-type ModelsWithProviderIndex = readonly Model<Api>[] & {
-	[key in ProviderIndexKey]?: Map<string, Model<Api> | null>;
-} & {
-	[kRevisionSuffixIndex]?: {
-		revision: number;
-		byId: Map<string, Model<Api>>;
-	};
-};
+/** One provider pool's rows by an id spelling; `null` marks a spelling several rows share. */
+type ProviderIdIndexes = WeakMap<ModelPool, Map<string, Model<Api> | null>>;
+const providerModelIndexes: ProviderIdIndexes = new WeakMap();
+const providerExactIndexes: ProviderIdIndexes = new WeakMap();
+const providerSpellingIndexes: ProviderIdIndexes = new WeakMap();
+const revisionSuffixIndexes = new WeakMap<ModelPool, { revision: number; byId: Map<string, Model<Api>> }>();
 
 /**
  * Collapse the dotted revision spelling aggregators use (`claude-fable-5.1`,
@@ -432,8 +429,7 @@ interface ModelPoolIndexes {
 	partial?: Map<string, Model<Api>[]>;
 }
 
-const kPoolIndexes = Symbol("model-resolver.poolIndexes");
-type IndexedPool = readonly Model<Api>[] & { [kPoolIndexes]?: ModelPoolIndexes };
+const poolIndexes = new WeakMap<ModelPool, ModelPoolIndexes>();
 /** Most-recent-first pool indexes; several slots so alternating role pools (session, `widget`, `tiny`) all hit. */
 const recentPoolIndexes: WeakRef<ModelPoolIndexes>[] = [];
 const RECENT_POOL_SLOTS = 4;
@@ -443,9 +439,9 @@ const RECENT_POOL_SLOTS = 4;
  * a new array even when no rows changed. Reuse an index only for the same ordered row snapshot:
  * membership, metadata replacements, and preference tie order all invalidate it.
  */
-function indexesForPool(rows: IndexedPool): ModelPoolIndexes {
-	if (rows[kPoolIndexes]) return rows[kPoolIndexes];
-	let index: ModelPoolIndexes | undefined;
+function indexesForPool(rows: ModelPool): ModelPoolIndexes {
+	let index = poolIndexes.get(rows);
+	if (index) return index;
 	for (let slot = 0; slot < recentPoolIndexes.length; slot++) {
 		const recent = recentPoolIndexes[slot].deref();
 		if (recent && recent.rows.length === rows.length && rows.every((row, i) => row === recent.rows[i])) {
@@ -461,37 +457,30 @@ function indexesForPool(rows: IndexedPool): ModelPoolIndexes {
 		recentPoolIndexes.unshift(new WeakRef(index));
 		recentPoolIndexes.length = Math.min(recentPoolIndexes.length, RECENT_POOL_SLOTS);
 	}
-	if (Object.isExtensible(rows)) rows[kPoolIndexes] = index;
+	poolIndexes.set(rows, index);
 	return index;
 }
 
 /** `pool` contains only the named provider's rows; null means multiple rows matched. */
-function lookupProviderId(
-	pool: ModelsWithProviderIndex,
-	id: string,
-	key: ProviderIndexKey,
-): Model<Api> | null | undefined {
-	let index = pool[key];
+function lookupProviderId(pool: ModelPool, id: string, key: ProviderIdIndexes): Model<Api> | null | undefined {
+	let index = key.get(pool);
 	if (!index) {
 		index = new Map<string, Model<Api> | null>();
 		for (const model of pool) {
 			const entry = providerIndexId(model.id, key);
 			index.set(entry, index.has(entry) ? null : model);
 		}
-		pool[key] = index;
+		key.set(pool, index);
 	}
 	return index.get(id);
 }
 
-function providerIndexId(id: string, key: ProviderIndexKey): string {
-	if (key === kProviderExactIndex) return id;
-	return key === kProviderModelIndex ? id.toLowerCase() : revisionSpellingKey(id);
+function providerIndexId(id: string, key: ProviderIdIndexes): string {
+	if (key === providerExactIndexes) return id;
+	return key === providerModelIndexes ? id.toLowerCase() : revisionSpellingKey(id);
 }
 
-const kProviderWireRouteIndex = Symbol("model-resolver.wireRouteIndex");
-type ModelsWithWireRouteIndex = readonly Model<Api>[] & {
-	[kProviderWireRouteIndex]?: Map<string, Model<Api> | null>;
-};
+const wireRouteIndexes = new WeakMap<ModelPool, Map<string, Model<Api> | null>>();
 
 /**
  * Reverse index over collapsed models' `thinking.effortRouting`:
@@ -501,8 +490,8 @@ type ModelsWithWireRouteIndex = readonly Model<Api>[] & {
  * (two logical models routing to one uid) map to the `null` sentinel and
  * resolve to nothing, exactly like the exact-id index.
  */
-function getProviderWireRouteIndex(providerModels: ModelsWithWireRouteIndex): Map<string, Model<Api> | null> {
-	const cached = providerModels[kProviderWireRouteIndex];
+function getProviderWireRouteIndex(providerModels: ModelPool): Map<string, Model<Api> | null> {
+	const cached = wireRouteIndexes.get(providerModels);
 	if (cached) return cached;
 	const index = new Map<string, Model<Api> | null>();
 	for (const m of providerModels) {
@@ -520,14 +509,14 @@ function getProviderWireRouteIndex(providerModels: ModelsWithWireRouteIndex): Ma
 			}
 		}
 	}
-	providerModels[kProviderWireRouteIndex] = index;
+	wireRouteIndexes.set(providerModels, index);
 	return index;
 }
 
 /** Index only rows whose policy provider could assign a suffix (including custom providerType aliases). */
-function revisionSuffixMatch(pool: ModelsWithProviderIndex, id: string): Model<Api> | undefined {
+function revisionSuffixMatch(pool: ModelPool, id: string): Model<Api> | undefined {
 	const revision = cascadeRulesRevision();
-	let cache = pool[kRevisionSuffixIndex];
+	let cache = revisionSuffixIndexes.get(pool);
 	if (cache?.revision !== revision) {
 		const scope = catalogAxisProviders("selectorRevisionSuffix");
 		const byId = new Map<string, Model<Api>>();
@@ -541,7 +530,8 @@ function revisionSuffixMatch(pool: ModelsWithProviderIndex, id: string): Model<A
 			const base = modelId.slice(0, -lowerSuffix.length);
 			if (!byId.has(base)) byId.set(base, model); // first candidate wins, even on a case collision
 		}
-		cache = pool[kRevisionSuffixIndex] = { revision, byId };
+		cache = { revision, byId };
+		revisionSuffixIndexes.set(pool, cache);
 	}
 	return cache.byId.get(id);
 }
@@ -576,11 +566,11 @@ export function resolveProviderModelReference(
 	const providers = (indexes.providers ??= groupModelCandidates(availableModels, "provider"));
 	const providerModels = providers.get(normalizedProvider);
 	if (!providerModels) return undefined;
-	const exactCase = lookupProviderId(providerModels, trimmedModelId, kProviderExactIndex);
+	const exactCase = lookupProviderId(providerModels, trimmedModelId, providerExactIndexes);
 	if (exactCase !== undefined) return exactCase ?? undefined; // duplicate exact ids are also ambiguous folded
 
 	const normalizedModelId = trimmedModelId.toLowerCase();
-	const exact = lookupProviderId(providerModels, normalizedModelId, kProviderModelIndex);
+	const exact = lookupProviderId(providerModels, normalizedModelId, providerModelIndexes);
 	if (exact === null) {
 		return undefined; // ambiguous
 	}
@@ -596,7 +586,7 @@ export function resolveProviderModelReference(
 		resolveVariantSelector(normalizedProvider, normalizedModelId) ??
 		(collapsedVariant.thinkingVariant ? collapsedVariant.logicalId : undefined);
 	if (variantAliasId) {
-		const aliased = lookupProviderId(providerModels, variantAliasId.toLowerCase(), kProviderModelIndex);
+		const aliased = lookupProviderId(providerModels, variantAliasId.toLowerCase(), providerModelIndexes);
 		if (aliased) {
 			return aliased;
 		}
@@ -621,7 +611,7 @@ export function resolveProviderModelReference(
 	// provider, keeps the selector from falling through to the exact-bare-id
 	// phase, where the dotted form is verbatim an aggregator id (OpenRouter's
 	// `anthropic/claude-fable-5.1`) and would silently re-bind the request.
-	const spelled = lookupProviderId(providerModels, revisionSpellingKey(normalizedModelId), kProviderSpellingIndex);
+	const spelled = lookupProviderId(providerModels, revisionSpellingKey(normalizedModelId), providerSpellingIndexes);
 	if (spelled) {
 		return spelled;
 	}
@@ -638,7 +628,7 @@ export function resolveProviderModelReference(
 	}
 
 	for (const fallbackId of getOpenRouterFallbackModelIds(modelId).slice(1)) {
-		const fallback = lookupProviderId(providerModels, fallbackId.toLowerCase(), kProviderModelIndex);
+		const fallback = lookupProviderId(providerModels, fallbackId.toLowerCase(), providerModelIndexes);
 		if (fallback === null) {
 			return undefined;
 		}
@@ -1345,10 +1335,10 @@ function shouldInheritDefaultBeforePriority(role: ModelRole): boolean {
 }
 
 /**
- * Roles that have no catalog default chain (`roleDefaultModels()`) reuse another role's
- * list. The advisor — a second-opinion reviewer — uses a configured `slow`
- * role before that list, but never inherits the primary's model when `slow`
- * is unset, so it stays a distinct strong model out of the box. The `tiny`
+ * Roles that follow another role's catalog default chain (`roleDefaultModels()`), after
+ * their own if they have one. The advisor — a second-opinion reviewer — uses a configured
+ * `slow` role before either list, but never inherits the primary's model when `slow` is
+ * unset; its own chain favors models other than the provider's default. The `tiny`
  * role — the override for online title/classifier tasks — resolves through
  * `smol` so it picks the same configured, inherited, or built-in fast model.
  * The `memory` role first reuses a configured/effective `tiny` role, then the
@@ -1379,12 +1369,13 @@ function hasOwnKey<T extends object>(value: T, key: PropertyKey): key is keyof T
 	return Object.hasOwn(value, key);
 }
 
-/** Built-in priority patterns for a role, following {@link ROLE_PRIORITY_ALIAS}. */
+/** Built-in priority patterns for a role: its own chain, then the one it follows in {@link ROLE_PRIORITY_ALIAS}. */
 export function rolePriorityDefaults(role: string): string[] {
-	const alias = hasOwnKey(ROLE_PRIORITY_ALIAS, role) ? ROLE_PRIORITY_ALIAS[role] : undefined;
-	const key = alias ?? role;
 	const defaults = roleDefaultModels();
-	return hasOwnKey(defaults, key) ? normalizeModelPatternList([...defaults[key]]) : [];
+	const alias = hasOwnKey(ROLE_PRIORITY_ALIAS, role) ? ROLE_PRIORITY_ALIAS[role] : undefined;
+	const own = hasOwnKey(defaults, role) ? defaults[role] : [];
+	const followed = alias !== undefined && hasOwnKey(defaults, alias) ? defaults[alias] : [];
+	return normalizeModelPatternList([...new Set([...own, ...followed])]);
 }
 
 /** Resolve aliases inside a configured pattern list without leaking cycles to model matching. */

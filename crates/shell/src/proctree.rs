@@ -1162,14 +1162,18 @@ async fn wait_for_root_exit(
 #[allow(clippy::missing_const_for_fn, reason = "Dispatches to platform-specific implementation")]
 #[must_use]
 pub fn kill_process_group(pgid: i32, signal: i32) -> bool {
-	// Defense in depth: refuse to deliver a signal to the harness's own
-	// process group. Doing so terminates the harness along with the targets.
-	// Callers only ever hold pgids of processes they spawned (never the
-	// harness pgid); this catches any future caller that gets that wrong.
-	if pgid <= 0 || is_self_process_group(pgid) {
+	if is_protected_pgid(pgid) {
 		return false;
 	}
 	platform_kill_process_group(pgid, signal)
+}
+
+/// Whether signalling `pgid` would hit the harness or, for 1 (`kill(-1)`),
+/// every permitted process. A predicate of its own so tests can check the guard
+/// without sending a signal.
+#[allow(clippy::missing_const_for_fn, reason = "Dispatches to platform-specific implementation")]
+fn is_protected_pgid(pgid: i32) -> bool {
+	pgid <= 1 || is_self_process_group(pgid)
 }
 
 #[cfg(unix)]
@@ -1475,22 +1479,18 @@ mod tests {
 	/// `kill_process_group` is the last line of defense: even if a future
 	/// caller manages to feed the harness's own pgid into the signal path,
 	/// this wrapper must refuse to deliver the signal.
+	/// Checked through the predicate: a regressed guard must not signal the test
+	/// run.
 	#[cfg(unix)]
 	#[test]
-	fn kill_process_group_refuses_self_pgroup() {
+	fn protected_pgid_boundary_rejects_own_and_broadcast_groups() {
 		// SAFETY: `getpgid(0)` queries the calling process and does not touch
 		// caller-owned memory.
 		let self_pgid = unsafe { libc::getpgid(0) };
 		assert!(self_pgid > 0, "getpgid(0) failed");
-		assert!(
-			!kill_process_group(self_pgid, TERM_SIGNAL),
-			"kill_process_group must refuse the harness pgid; otherwise the test process would have \
-			 been SIGTERMed",
-		);
-		assert!(
-			!kill_process_group(0, TERM_SIGNAL),
-			"kill_process_group must reject non-positive pgids",
-		);
+		for pgid in [-1, 0, 1, self_pgid] {
+			assert!(is_protected_pgid(pgid), "pgid {pgid} must be refused");
+		}
 	}
 
 	/// Regression test for the macOS `proc_listchildpids` brokenness: on

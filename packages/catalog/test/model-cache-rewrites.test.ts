@@ -15,7 +15,7 @@ import {
 	writeModelCache,
 } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { type GeneratedProvider, getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
+import { getBundledModels, getBundledProviders } from "@oh-my-pi/pi-catalog/models";
 import { modelsDevCatalogFallback } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { VERSION } from "@oh-my-pi/pi-utils";
@@ -452,15 +452,12 @@ describe("model cache write churn", () => {
 		expect(readIds(clock, provider)?.sort()).toEqual(["dynamic-a", "static-a"]);
 	});
 
-	it("reads back every bundled provider snapshot it writes", () => {
-		const rejected: string[] = [];
-		for (const providerId of getBundledProviders()) {
-			const models = getBundledModels(providerId as GeneratedProvider);
-			writeModelCache(providerId, Date.now(), models, false, "fp", dbPath);
-			const entry = readModelCache(providerId, TTL_MS, Date.now, dbPath);
-			if (entry?.models.length !== models.length) rejected.push(providerId);
-		}
-		expect(rejected).toEqual([]);
+	// One case per provider: every bundled catalog's disk round trip on one clock can outlast the 5 s case bound on a
+	// loaded machine.
+	it.each(getBundledProviders())("reads back the bundled %s snapshot it writes", providerId => {
+		const models = getBundledModels(providerId);
+		writeModelCache(providerId, Date.now(), models, false, "fp", dbPath);
+		expect(readModelCache(providerId, TTL_MS, Date.now, dbPath)?.models.length).toBe(models.length);
 	});
 
 	it("keeps an offline fallback snapshot instead of writing and deleting it every startup", async () => {

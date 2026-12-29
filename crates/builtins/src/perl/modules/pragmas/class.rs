@@ -326,7 +326,7 @@ pub(super) fn autodie_result(i: &mut Interp<'_>, name: &str, result: PResult<Ret
 	let message = format!("Can't {name}: '{}' at {} line {}\n", errno.to_pstr().to_string_lossy(), loc.file, loc.line);
 	for (keyname, v) in [("message", Value::str(&message)), ("errno", errno), ("context", Value::str(context)),
 		("function", Value::str(&format!("CORE::{name}"))), ("return", value), ("package", Value::str(&package)),
-		("file", Value::str(&loc.file)), ("line", Value::Int(loc.line.into()))]
+		("file", Value::native(&loc.file)), ("line", Value::Int(loc.line.into()))]
 	{ h.entries_mut().insert(key(keyname), new_sv(v)); }
 	let exception = Ref::Hash(h);
 	exception.bless(Rc::from(if name == "system" { "autodie::exception::system" } else { "autodie::exception" }));

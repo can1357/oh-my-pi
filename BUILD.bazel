@@ -12,10 +12,6 @@ exports_files([
     "Cargo.toml",
     "Cargo.lock",
     "rustfmt.toml",
-    # Generated from the native agent cursor; `//crates/natives:pi_natives_test` checks them.
-    "packages/browser-relay/extension/overlay/cursor-art.generated.json",
-    "packages/browser-relay/test/fixtures/cursor-trail.generated.json",
-    "packages/coding-agent/src/tools/cursor-palettes.generated.json",
 ])
 _ADDONS = {
     "linux-x64": ("//bazel/platforms:linux-x64", "pi_natives.linux-x64.node"),

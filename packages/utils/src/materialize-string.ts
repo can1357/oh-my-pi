@@ -1,10 +1,13 @@
 /**
- * Copy text into independent UTF-16 backing storage before a bounded substring outlives its source.
+ * Copy text into independent backing storage before a bounded substring outlives its source.
  *
- * The UTF-16 round trip preserves every JavaScript code unit, including lone
- * surrogates that a UTF-8 round trip would replace.
+ * Text that fits Latin-1 is copied through Latin-1 so it stays an 8-bit string;
+ * a UTF-16 copy would store ASCII at two bytes per character. Anything else, lone
+ * surrogates included, takes the lossless UTF-16 round trip that a UTF-8 round
+ * trip would not be.
  */
 export function materializeString(text: string): string {
 	if (text.length === 0) return "";
-	return Buffer.from(text, "utf16le").toString("utf16le");
+	const narrow = Buffer.from(text, "latin1").toString("latin1");
+	return narrow === text ? narrow : Buffer.from(text, "utf16le").toString("utf16le");
 }

@@ -40,6 +40,7 @@ import { StreamNewlineNormalizer } from "../utils/stream-newlines";
 import { TerminalGraphicsDecoder } from "../utils/terminal-graphics";
 import { appendImageLinks } from "../utils/image-temp";
 import { loadDirenvEnv } from "./direnv";
+import { LIVE_IDLE_RATIO, LIVE_MAX_MS } from "./live-frames";
 import {
 	hasShellJobTransport,
 	shellJobController,
@@ -50,7 +51,7 @@ import {
 import { attachShellTrace } from "../tools/shell-viz";
 import { buildNonInteractiveEnv } from "./non-interactive-env";
 import { openDaemonTouch, type DaemonTouchRoute } from "../daemon/touch-client";
-import { TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
+import { TOUCH_HOOK_ENV, TOUCH_ID_ENV, TOUCH_SOCK_ENV, TOUCH_SYNC_ENV, touchHookEnv } from "../eval/touch-hook/env";
 import { touchHookDir } from "../eval/touch-hook/stage";
 import {
 	cfgBashDirenv,
@@ -90,6 +91,11 @@ export interface BashExecutorOptions {
 	/** Publish units left by an embedded-shell command before returning its root status. */
 	backgroundJobs?: ShellJobLaunch;
 	onChunk?: (chunk: string) => void;
+	/**
+	 * Receives every output chunk as the command wrote it, unthrottled and with its escape
+	 * sequences ({@link onChunk} gets sanitized text). Only inline images are removed.
+	 */
+	onRawChunk?: (chunk: string) => void;
 	/**
 	 * Receives the sink's current inline view ({@link OutputSink.preview}: the
 	 * body the final result will carry so far) at the `onChunk` cadence. Use it
@@ -240,10 +246,6 @@ const URL_CWD_RE = /^[a-z][a-z0-9+.-]*:\/\//i;
 
 /** First `onTrace` poll of an embedded run, and the floor of its cadence. */
 const TRACE_POLL_MS = 80;
-/** Ceiling of the `onTrace` cadence; a live card still presents the native run between snapshots. */
-const TRACE_POLL_MAX_MS = 1_000;
-/** Idle time after a forwarded snapshot per unit of the time it took: keeps a growing trace near a 10% duty cycle. */
-const TRACE_POLL_IDLE_RATIO = 9;
 /** Distinguishes embedded shell runs that share an enclosing tool call ID. */
 let touchStepSeq = 0;
 
@@ -303,8 +305,9 @@ function readTraceFrame(trace: RunTrace, previous: TraceFrame | undefined): Trac
  * bound to the run so a card presents the run itself; `stop()` takes the final one.
  *
  * Only changed units and journal records cross napi, but consumers can still
- * redact and publish the whole frame. Wait {@link TRACE_POLL_IDLE_RATIO} times
- * as long as forwarding took, between {@link TRACE_POLL_MS} and {@link TRACE_POLL_MAX_MS}.
+ * redact and publish the whole frame. Wait {@link LIVE_IDLE_RATIO} times
+ * as long as forwarding took, between {@link TRACE_POLL_MS} and {@link LIVE_MAX_MS}
+ * (a live card still presents the native run between snapshots).
  * When the trace is unchanged, double the interval up to the same ceiling.
  *
  * An invalid snapshot is logged once and skipped: the poll runs from a timer,
@@ -346,8 +349,8 @@ function pollRunTrace(trace: RunTrace, onTrace: (trace: ShellTrace) => void): { 
 				forward(version);
 			}
 		} finally {
-			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * TRACE_POLL_IDLE_RATIO;
-			delay = Math.min(TRACE_POLL_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
+			const nextDelay = started === undefined ? delay * 2 : (performance.now() - started) * LIVE_IDLE_RATIO;
+			delay = Math.min(LIVE_MAX_MS, Math.max(TRACE_POLL_MS, nextDelay));
 			timer = setTimeout(poll, delay);
 		}
 	};
@@ -381,14 +384,13 @@ export interface DirenvPreflightOptions {
 	/** `bash.direnv` setting — `"off"` skips the load entirely. */
 	direnvSetting: "auto" | "off";
 	/** Shell wrapper prefix (profiler/strace) to place *after* the unset prefix,
-	 *  matching `executeBash`'s ordering. Backends that apply their own shell
-	 *  wrapping (ACP `wrapShellLineForClientTerminal`) omit this. */
+	 *  matching `executeBash`'s ordering. */
 	commandPrefix?: string | undefined;
 }
 
 /**
  * Load the repo's direnv/devenv env and fold it into a `(command, env)` pair so
- * every bash backend (one-shot `executeBash`, ACP client terminal, PTY) exposes
+ * every bash backend (one-shot `executeBash`, PTY) exposes
  * the same devenv tools. Encapsulates: load the diff, merge `set` under the
  * caller's overlay (caller wins), and prepend a regex-gated `unset -v` for
  * variables the `.envrc` removes (skipping any the caller re-supplied).
@@ -979,13 +981,18 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	const enqueueChunk = (chunk: string) => {
 		if (!acceptingChunks) return;
 		const clean = graphics.push(chunk);
-		if (clean) sink.push(clean);
+		if (!clean) return;
+		options?.onRawChunk?.(clean);
+		sink.push(clean);
 	};
 	const dump = async (notice?: string): Promise<OutputSummary & { images?: ImageContent[] }> => {
 		if (!graphicsFinished) {
 			graphicsFinished = true;
 			const tail = graphics.finish();
-			if (tail) sink.push(tail);
+			if (tail) {
+				options?.onRawChunk?.(tail);
+				sink.push(tail);
+			}
 			decodedImages = await graphics.images();
 		}
 		const summary = await sink.dump(notice);
@@ -1028,9 +1035,11 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 
 	// The embedded shell reads its builtin switches from the session env; a
 	// different env also keys a separate persistent session.
-	const sessionEnv = options?.gitGuard
-		? { ...shellEnv, PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" }
-		: shellEnv;
+	const sessionEnv = {
+		...shellEnv,
+		...touchHookEnv(undefined, shellEnv),
+		...(options?.gitGuard ? { PI_GIT_GUARD: "1", PI_GIT_GUARD_OVNFS: options.ovnfs ?? "" } : {}),
+	};
 	// Daemon-backed commands like ovnfs report over the touch channel even on Linux: the writes
 	// happen outside the invoking process tree. Only interpreter preloads are redundant with seccomp.
 	const touchTracked = Boolean(options?.filesystem?.onFileChange);
@@ -1158,7 +1167,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	};
 
 	try {
-		const hooks = preloadHooks ? touchHookEnv(await touchHookDir(), commandEnv) : undefined;
+		const hook = preloadHooks ? await touchHookDir() : undefined;
 		if (touchTracked) {
 			const step = commandEnv.PI_TOOL_CALL_ID || "bash";
 			touchRoute = await openDaemonTouch(`${step}:${++touchStepSeq}`);
@@ -1174,7 +1183,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		const runEnv = touchRoute
 			? {
 					...commandEnv,
-					...hooks,
+					// The shell adds the hook to each launch; its variables hold only the user's values.
+					...(hook ? { ...touchHookEnv(undefined, commandEnv), [TOUCH_HOOK_ENV]: hook } : {}),
 					[TOUCH_SOCK_ENV]: touchRoute.sock,
 					[TOUCH_ID_ENV]: touchRoute.id,
 					[TOUCH_SYNC_ENV]: "0",

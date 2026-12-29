@@ -617,6 +617,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_context_breakdown",
+				"doc": "What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown.",
+				"params": null,
+				"result": "ContextCategoryBreakdown",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_session_lease",
 				"doc": "Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.",
 				"params": "GetSessionLeaseParams",
@@ -1248,6 +1259,10 @@
 				"aiuMissing": {
 					"type": "boolean",
 					"description": "The model reports AI credits and this call's billing frame never arrived."
+				},
+				"cacheReadMissing": {
+					"type": "boolean",
+					"description": "The provider omitted the cache-read count. Zero is not an observed miss."
 				},
 				"tokensMissing": {
 					"type": "boolean",
@@ -2522,6 +2537,31 @@
 				"percent"
 			]
 		},
+		"CompactionBoundaries": {
+			"type": "object",
+			"properties": {
+				"thresholdPercent": {
+					"type": "number",
+					"description": "Where automatic compaction runs."
+				},
+				"speculationPercent": {
+					"anyOf": [
+						{
+							"type": "number"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where omp starts preparing the summary in the background; null when it prepares none."
+				}
+			},
+			"required": [
+				"thresholdPercent",
+				"speculationPercent"
+			],
+			"description": "Automatic compaction positions, in percent (0-100) of the context window."
+		},
 		"QueuedMessagesState": {
 			"type": "object",
 			"properties": {
@@ -2665,6 +2705,96 @@
 			],
 			"description": "Outcome of every `goal` op; both fields are null when the session has no goal."
 		},
+		"LoopIterationsLimit": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "iterations"
+				},
+				"initial": {
+					"type": "integer"
+				},
+				"remaining": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"kind",
+				"initial",
+				"remaining"
+			],
+			"description": "A loop bounded by a count of automatic iterations."
+		},
+		"LoopDurationLimit": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"const": "duration"
+				},
+				"durationMs": {
+					"type": "integer"
+				},
+				"deadlineMs": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"kind",
+				"durationMs",
+				"deadlineMs"
+			],
+			"description": "A loop bounded by time; `deadlineMs` is epoch milliseconds."
+		},
+		"LoopLimit": {
+			"anyOf": [
+				{
+					"$ref": "#/$defs/LoopIterationsLimit"
+				},
+				{
+					"$ref": "#/$defs/LoopDurationLimit"
+				}
+			],
+			"description": "A loop's budget, discriminated by `kind`: iterations left, or a deadline."
+		},
+		"LoopCondition": {
+			"type": "object",
+			"properties": {
+				"command": {
+					"type": "string"
+				},
+				"until": {
+					"type": "boolean"
+				}
+			},
+			"required": [
+				"command",
+				"until"
+			],
+			"description": "`--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds."
+		},
+		"LoopState": {
+			"type": "object",
+			"properties": {
+				"state": {
+					"enum": [
+						"waiting",
+						"running",
+						"paused"
+					],
+					"type": "string"
+				},
+				"limit": {
+					"$ref": "#/$defs/LoopLimit"
+				},
+				"condition": {
+					"$ref": "#/$defs/LoopCondition"
+				}
+			},
+			"required": [
+				"state"
+			],
+			"description": "Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt."
+		},
 		"SlowModeScope": {
 			"enum": [
 				"session",
@@ -2772,6 +2902,32 @@
 				"status"
 			],
 			"description": "One configured advisor: its name, runtime status, and resolved model."
+		},
+		"ModelPresetsState": {
+			"type": "object",
+			"properties": {
+				"names": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"active": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"names",
+				"active"
+			],
+			"description": "Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own."
 		},
 		"SessionState": {
 			"type": "object",
@@ -2959,6 +3115,26 @@
 				"contextUsage": {
 					"$ref": "#/$defs/ContextUsage"
 				},
+				"modelPresets": {
+					"$ref": "#/$defs/ModelPresetsState",
+					"description": "Saved model presets and the active one; `active` is `null` when none.",
+					"default": {
+						"names": [],
+						"active": null
+					}
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.",
+					"default": null
+				},
 				"goal": {
 					"anyOf": [
 						{
@@ -2969,6 +3145,18 @@
 						}
 					],
 					"description": "Current goal mode; null when the session has no goal.",
+					"default": null
+				},
+				"loop": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/LoopState"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Loop mode; null when off. `/loop` switches it.",
 					"default": null
 				}
 			},
@@ -3647,6 +3835,78 @@
 				"cost"
 			]
 		},
+		"ContextCategory": {
+			"enum": [
+				"system-prompt",
+				"instruction-files",
+				"skills",
+				"built-in-tools",
+				"custom-tools",
+				"user-messages",
+				"assistant-messages",
+				"assistant-thinking",
+				"tool-calls",
+				"tool-output"
+			],
+			"type": "string"
+		},
+		"ContextCategoryUsage": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"$ref": "#/$defs/ContextCategory"
+				},
+				"label": {
+					"type": "string"
+				},
+				"tokens": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"id",
+				"label",
+				"tokens"
+			]
+		},
+		"ContextCategoryBreakdown": {
+			"type": "object",
+			"properties": {
+				"contextWindow": {
+					"type": "integer"
+				},
+				"usedTokens": {
+					"type": "integer"
+				},
+				"autoCompactBufferTokens": {
+					"type": "integer",
+					"description": "Tokens kept free above the configured compaction threshold."
+				},
+				"freeTokens": {
+					"type": "integer",
+					"description": "What is left of the window after the used tokens and the buffer."
+				},
+				"categories": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ContextCategoryUsage"
+					},
+					"description": "Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`."
+				},
+				"thresholdTokens": {
+					"type": "integer",
+					"description": "The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover."
+				}
+			},
+			"required": [
+				"contextWindow",
+				"usedTokens",
+				"autoCompactBufferTokens",
+				"freeTokens",
+				"categories"
+			],
+			"description": "Context usage by the categories of the `/context` panel."
+		},
 		"MessagesPage": {
 			"type": "object",
 			"properties": {
@@ -3821,6 +4081,17 @@
 					"properties": {},
 					"additionalProperties": {},
 					"description": "Raw `AgentProgress` record."
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Latest positions from the subagent's progress frames; absent until its session reports."
 				},
 				"parentToolCallId": {
 					"type": "string"
@@ -4797,6 +5068,25 @@
 				"type"
 			]
 		},
+		"TodoUpdatedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "todo_updated"
+				},
+				"phases": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/TodoPhase"
+					}
+				}
+			},
+			"required": [
+				"type",
+				"phases"
+			],
+			"description": "The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result."
+		},
 		"IrcMessageEvent": {
 			"type": "object",
 			"properties": {
@@ -5005,6 +5295,9 @@
 				},
 				{
 					"$ref": "#/$defs/TodoAutoClearEvent"
+				},
+				{
+					"$ref": "#/$defs/TodoUpdatedEvent"
 				},
 				{
 					"$ref": "#/$defs/IrcMessageEvent"
@@ -5254,6 +5547,17 @@
 				"assignment": {
 					"type": "string"
 				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports."
+				},
 				"sessionFile": {
 					"type": "string"
 				},
@@ -5474,6 +5778,26 @@
 			],
 			"description": "Full accumulated draft preview; replaces the previous preview for this capture."
 		},
+		"DictationLevelsEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "dictation_levels"
+				},
+				"captureId": {
+					"type": "string"
+				},
+				"level": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"type",
+				"captureId",
+				"level"
+			],
+			"description": "Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends."
+		},
 		"DictationEndEvent": {
 			"type": "object",
 			"properties": {
@@ -5552,6 +5876,29 @@
 				"text"
 			],
 			"description": "Output of a builtin slash command."
+		},
+		"LoopUpdatedEvent": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"const": "loop_updated"
+				},
+				"loop": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/LoopState"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"type",
+				"loop"
+			],
+			"description": "Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`)."
 		},
 		"SessionInfoUpdateEvent": {
 			"type": "object",
@@ -6676,6 +7023,9 @@
 					"$ref": "#/$defs/DictationTranscriptEvent"
 				},
 				{
+					"$ref": "#/$defs/DictationLevelsEvent"
+				},
+				{
 					"$ref": "#/$defs/DictationEndEvent"
 				},
 				{
@@ -6692,6 +7042,9 @@
 				},
 				{
 					"$ref": "#/$defs/ConfigUpdateEvent"
+				},
+				{
+					"$ref": "#/$defs/LoopUpdatedEvent"
 				},
 				{
 					"$ref": "#/$defs/RpcFrameErrorEvent"

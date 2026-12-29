@@ -8,7 +8,7 @@ it("validates novita keys through chat completions", async () => {
 	expectBearerProbe(requests, "https://api.novita.ai/openai/v1/chat/completions", "novita-test-key", "POST");
 	expect(requests[0]?.headers.get("content-type")).toBe("application/json");
 	expect(requests[0]?.body).toEqual({
-		model: "moonshotai/kimi-k2.7-code",
+		model: "deepseek/deepseek-v4.1-flash",
 		messages: [{ role: "user", content: "ping" }],
 		max_tokens: 1,
 		temperature: 0,

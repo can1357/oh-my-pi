@@ -217,6 +217,20 @@ describe("dispatchRpcSkillPrompt", () => {
 		expect(calls).toHaveLength(0);
 	});
 
+	test("does not render a skill prompt cancelled while its file loads", async () => {
+		const { session, calls } = recordingSession();
+		let renders = 0;
+		const render = session.renderUserSkillPrompt;
+		session.renderUserSkillPrompt = async (skill, input, body) => {
+			renders += 1;
+			return render(skill, input, body);
+		};
+
+		expect(await dispatch(session, { isCurrent: () => false })).toBe("cancelled");
+		expect(renders).toBe(0);
+		expect(calls).toHaveLength(0);
+	});
+
 	test("returns null for non-skill messages", async () => {
 		expect(await dispatch(recordingSession().session, { message: "just a normal prompt" })).toBeNull();
 	});

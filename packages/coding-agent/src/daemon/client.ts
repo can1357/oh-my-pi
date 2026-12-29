@@ -26,7 +26,7 @@ import {
 import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
-import { claimDaemonLaunch, liveHandover } from "./launch";
+import { claimDaemonLaunch, liveHandover, noteLaunchedDaemon, startingDaemon } from "./launch";
 import { canonicalProjectDir, daemonDir, daemonEndpoint, daemonTcpAddress, daemonTokenPath } from "./paths";
 import {
 	compareDaemonBuilds,
@@ -63,9 +63,10 @@ const DIAL_TIMEOUT_MS = 250;
 const START_TIMEOUT_MS = 10_000;
 const DIAL_RETRY_MS = 50;
 /**
- * Spawn again when nothing answered this long after the last spawn: that daemon
- * may have lost the lock to one that was still exiting. Also how long one
- * client's launch claim holds back every other client's spawn.
+ * Spawn again when nothing answered this long after the last spawn and that
+ * daemon exited: it may have lost the lock to one that was still exiting. Also
+ * how long one client's launch claim holds back every other client's spawn
+ * before it names the spawned daemon.
  */
 const RESPAWN_MS = 1_000;
 const HELLO_TIMEOUT_MS = 10_000;
@@ -231,11 +232,13 @@ function dial(): Promise<IpcConnection> {
  * PPID-walking tree killers would otherwise follow (issue #22618); on Windows
  * it breaks away from this process's job objects where they permit it (issue
  * #20722), and it has no console, so its units spawn hidden.
+ *
+ * Returns the daemon's pid.
  */
-function spawnDaemon(): void {
+function spawnDaemon(): number {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
 	const [application, ...args] = spawn.cmd;
-	spawnBreakaway({
+	return spawnBreakaway({
 		application,
 		args,
 		env: filterChildShellEnv(Bun.env, getDotenvProjectDir()),
@@ -257,10 +260,13 @@ function untilAborted<T>(promise: Promise<T>, signal: AbortSignal | undefined, o
 	return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", abort));
 }
 
-function unreachableError(lastError: Error | undefined): Error {
+function unreachableError(lastError: Error | undefined, startingPid: number | undefined): Error {
 	return new Error(
 		`The omp daemon did not answer at ${daemonAddress()} within ${START_TIMEOUT_MS / 1000}s: ` +
 			`${lastError?.message ?? "endpoint unavailable"}. Runtime dir: ${daemonDir()}. ` +
+			(startingPid === undefined
+				? ""
+				: `Process ${startingPid} was launched but has not started; no other is launched until it exits. `) +
 			"Run `omp --smoke-test` to verify daemon startup, or `omp ps` to inspect it.",
 	);
 }
@@ -749,8 +755,9 @@ class DaemonConnection implements DaemonClient {
 	/**
 	 * Dial and hello until a daemon welcomes this client. In `start` mode a
 	 * daemon re-exec'ing in place is waited for; otherwise the client holding
-	 * the shared launch claim spawns one, and the daemon's single-instance lock
-	 * settles any remaining race. A daemon that refuses new clients while it
+	 * the shared launch claim spawns one, never while the last one launched is
+	 * still starting, and the daemon's single-instance lock settles any
+	 * remaining race. A daemon that refuses new clients while it
 	 * exits is waited out, then replaced when `mode` is `start`.
 	 */
 	async #establish(token: string, mode: DialMode): Promise<Link> {
@@ -774,7 +781,9 @@ class DaemonConnection implements DaemonClient {
 					}
 					launchCheckedAt = Date.now();
 					// The daemon keeps its pid across a re-exec and comes back on the same endpoint.
-					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) spawnDaemon();
+					if (!(await liveHandover()) && (await claimDaemonLaunch(RESPAWN_MS))) {
+						await noteLaunchedDaemon(spawnDaemon());
+					}
 				}
 			}
 			if (conn) {
@@ -787,7 +796,7 @@ class DaemonConnection implements DaemonClient {
 					launchCheckedAt = undefined;
 				}
 			}
-			if (Date.now() >= deadline) throw unreachableError(lastError);
+			if (Date.now() >= deadline) throw unreachableError(lastError, await startingDaemon());
 			await Bun.sleep(DIAL_RETRY_MS);
 		}
 	}

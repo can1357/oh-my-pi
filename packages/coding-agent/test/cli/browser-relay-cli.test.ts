@@ -83,7 +83,7 @@ class NativeHostPort {
  */
 function runExtensionWorker(script: string, port: number, manifest: object, id: string): () => void {
 	const hosts: NativeHostPort[] = [];
-	const event = { addListener() {}, removeListener() {} };
+	const event = { addListener() {}, removeListener() {}, hasListener: () => false };
 	// Only storage defaults and the runtime's identity/native link need real behavior; `inert` covers the rest.
 	const known = {
 		storage: {

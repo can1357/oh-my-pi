@@ -544,6 +544,8 @@ type Usage struct {
 	Aiu             map[string]json.RawMessage `json:"aiu,omitempty"`
 	// The model reports AI credits and this call's billing frame never arrived.
 	AiuMissing *bool `json:"aiuMissing,omitempty"`
+	// The provider omitted the cache-read count. Zero is not an observed miss.
+	CacheReadMissing *bool `json:"cacheReadMissing,omitempty"`
 	// The provider reported no token counts: they and `cost` are unknown, not zero.
 	TokensMissing *bool `json:"tokensMissing,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
@@ -573,6 +575,7 @@ func (v *Usage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("credits", &out.Credits)
 	d.optional("aiu", &out.Aiu)
 	d.optional("aiuMissing", &out.AiuMissing)
+	d.optional("cacheReadMissing", &out.CacheReadMissing)
 	d.optional("tokensMissing", &out.TokensMissing)
 	out.Extra = d.rest()
 	if d.err != nil {
@@ -2294,6 +2297,30 @@ func (v *ContextUsage) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// Automatic compaction positions, in percent (0-100) of the context window.
+type CompactionBoundaries struct {
+	// Where automatic compaction runs.
+	ThresholdPercent float64 `json:"thresholdPercent"`
+	// Where omp starts preparing the summary in the background; null when it prepares none.
+	SpeculationPercent *float64 `json:"speculationPercent"`
+}
+
+func (v *CompactionBoundaries) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "CompactionBoundaries", v.decodeFrom)
+}
+
+func (v *CompactionBoundaries) decodeFrom(raw map[string]json.RawMessage) error {
+	var out CompactionBoundaries
+	d := fieldDecoder{raw: raw, owner: "CompactionBoundaries"}
+	d.required("thresholdPercent", &out.ThresholdPercent)
+	d.nullable("speculationPercent", &out.SpeculationPercent)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 type QueuedMessagesState struct {
 	Steering []string `json:"steering"`
@@ -2463,6 +2490,172 @@ func (v *GoalResult) decodeFrom(raw map[string]json.RawMessage) error {
 	}
 	*v = out
 	return nil
+}
+
+// A loop bounded by a count of automatic iterations.
+type LoopIterationsLimit struct {
+	Initial   int64 `json:"initial"`
+	Remaining int64 `json:"remaining"`
+}
+
+func (v *LoopIterationsLimit) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopIterationsLimit", v.decodeFrom)
+}
+
+func (v *LoopIterationsLimit) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LoopIterationsLimit
+	d := fieldDecoder{raw: raw, owner: "LoopIterationsLimit"}
+	d.constant("kind", "iterations")
+	d.required("initial", &out.Initial)
+	d.required("remaining", &out.Remaining)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v LoopIterationsLimit) MarshalJSON() ([]byte, error) {
+	type plain LoopIterationsLimit
+	return encodeObject(plain(v), `"kind":"iterations"`, nil)
+}
+
+// A loop bounded by time; `deadlineMs` is epoch milliseconds.
+type LoopDurationLimit struct {
+	DurationMs int64 `json:"durationMs"`
+	DeadlineMs int64 `json:"deadlineMs"`
+}
+
+func (v *LoopDurationLimit) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopDurationLimit", v.decodeFrom)
+}
+
+func (v *LoopDurationLimit) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LoopDurationLimit
+	d := fieldDecoder{raw: raw, owner: "LoopDurationLimit"}
+	d.constant("kind", "duration")
+	d.required("durationMs", &out.DurationMs)
+	d.required("deadlineMs", &out.DeadlineMs)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v LoopDurationLimit) MarshalJSON() ([]byte, error) {
+	type plain LoopDurationLimit
+	return encodeObject(plain(v), `"kind":"duration"`, nil)
+}
+
+// A loop's budget, discriminated by `kind`: iterations left, or a deadline.
+type LoopLimit struct {
+	// Value holds one variant, chosen by "kind" on decode.
+	Value LoopLimitVariant
+}
+
+// LoopLimitVariant is implemented by the types LoopLimit can hold.
+type LoopLimitVariant interface {
+	isLoopLimit()
+}
+
+func (LoopIterationsLimit) isLoopLimit() {}
+func (LoopDurationLimit) isLoopLimit()   {}
+
+func (v LoopLimit) MarshalJSON() ([]byte, error) {
+	return encodeVariant("LoopLimit", v.Value)
+}
+
+func (v *LoopLimit) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopLimit", v.decodeFrom)
+}
+
+func (v *LoopLimit) decodeFrom(raw map[string]json.RawMessage) error {
+	tag, err := unionTag(raw, "LoopLimit", "kind")
+	if err != nil {
+		return err
+	}
+	var value LoopLimitVariant
+	switch tag {
+	case "iterations":
+		value, err = decodeVariant[LoopIterationsLimit](raw)
+	case "duration":
+		value, err = decodeVariant[LoopDurationLimit](raw)
+	default:
+		return unknownValue("LoopLimit.kind", tag)
+	}
+	if err != nil {
+		return err
+	}
+	v.Value = value
+	return nil
+}
+
+// `--while`/`--until` gate: `until` continues while the command fails, otherwise while it succeeds.
+type LoopCondition struct {
+	Command string `json:"command"`
+	Until   bool   `json:"until"`
+}
+
+func (v *LoopCondition) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopCondition", v.decodeFrom)
+}
+
+func (v *LoopCondition) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LoopCondition
+	d := fieldDecoder{raw: raw, owner: "LoopCondition"}
+	d.required("command", &out.Command)
+	d.required("until", &out.Until)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Loop mode: `waiting` for its first prompt, `running` its prompt, or `paused` until the next host prompt.
+type LoopState struct {
+	State     LoopStateState `json:"state"`
+	Limit     *LoopLimit     `json:"limit,omitempty"`
+	Condition *LoopCondition `json:"condition,omitempty"`
+}
+
+func (v *LoopState) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopState", v.decodeFrom)
+}
+
+func (v *LoopState) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LoopState
+	d := fieldDecoder{raw: raw, owner: "LoopState"}
+	d.required("state", &out.State)
+	d.optional("limit", &out.Limit)
+	d.optional("condition", &out.Condition)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type LoopStateState string
+
+const (
+	LoopStateStateWaiting LoopStateState = "waiting"
+	LoopStateStateRunning LoopStateState = "running"
+	LoopStateStatePaused  LoopStateState = "paused"
+)
+
+func (v *LoopStateState) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "LoopStateState")
+	if err != nil {
+		return err
+	}
+	switch value := LoopStateState(s); value {
+	case LoopStateStateWaiting, LoopStateStateRunning, LoopStateStatePaused:
+		*v = value
+		return nil
+	}
+	return unknownValue("LoopStateState", s)
 }
 
 // Where `/slow` lives: persisted config shared by every session, or this session's flex tier.
@@ -2660,6 +2853,28 @@ func (v *AdvisorInfo) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own.
+type ModelPresetsState struct {
+	Names  []string `json:"names"`
+	Active *string  `json:"active"`
+}
+
+func (v *ModelPresetsState) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ModelPresetsState", v.decodeFrom)
+}
+
+func (v *ModelPresetsState) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ModelPresetsState
+	d := fieldDecoder{raw: raw, owner: "ModelPresetsState"}
+	d.required("names", &out.Names)
+	d.nullable("active", &out.Active)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type SessionState struct {
 	SessionID     string         `json:"sessionId"`
 	Model         *ModelInfo     `json:"model,omitempty"`
@@ -2715,8 +2930,14 @@ type SessionState struct {
 	SystemPrompt []string         `json:"systemPrompt"`
 	DumpTools    []ToolDescriptor `json:"dumpTools"`
 	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
+	// Saved model presets and the active one; `active` is `null` when none.
+	ModelPresets ModelPresetsState `json:"modelPresets"`
+	// Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.
+	CompactionBoundaries *CompactionBoundaries `json:"compactionBoundaries"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
+	// Loop mode; null when off. `/loop` switches it.
+	Loop *LoopState `json:"loop"`
 }
 
 func (v *SessionState) UnmarshalJSON(data []byte) error {
@@ -2764,7 +2985,10 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.defaulted("systemPrompt", &out.SystemPrompt, `[]`)
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
 	d.optional("contextUsage", &out.ContextUsage)
+	d.defaulted("modelPresets", &out.ModelPresets, `{"names":[],"active":null}`)
+	d.defaulted("compactionBoundaries", &out.CompactionBoundaries, `null`)
 	d.defaulted("goal", &out.Goal, `null`)
+	d.defaulted("loop", &out.Loop, `null`)
 	if d.err != nil {
 		return d.err
 	}
@@ -3457,6 +3681,91 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type ContextCategory string
+
+const (
+	ContextCategorySystemPrompt      ContextCategory = "system-prompt"
+	ContextCategoryInstructionFiles  ContextCategory = "instruction-files"
+	ContextCategorySkills            ContextCategory = "skills"
+	ContextCategoryBuiltInTools      ContextCategory = "built-in-tools"
+	ContextCategoryCustomTools       ContextCategory = "custom-tools"
+	ContextCategoryUserMessages      ContextCategory = "user-messages"
+	ContextCategoryAssistantMessages ContextCategory = "assistant-messages"
+	ContextCategoryAssistantThinking ContextCategory = "assistant-thinking"
+	ContextCategoryToolCalls         ContextCategory = "tool-calls"
+	ContextCategoryToolOutput        ContextCategory = "tool-output"
+)
+
+func (v *ContextCategory) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ContextCategory")
+	if err != nil {
+		return err
+	}
+	switch value := ContextCategory(s); value {
+	case ContextCategorySystemPrompt, ContextCategoryInstructionFiles, ContextCategorySkills, ContextCategoryBuiltInTools, ContextCategoryCustomTools, ContextCategoryUserMessages, ContextCategoryAssistantMessages, ContextCategoryAssistantThinking, ContextCategoryToolCalls, ContextCategoryToolOutput:
+		*v = value
+		return nil
+	}
+	return unknownValue("ContextCategory", s)
+}
+
+type ContextCategoryUsage struct {
+	ID     ContextCategory `json:"id"`
+	Label  string          `json:"label"`
+	Tokens int64           `json:"tokens"`
+}
+
+func (v *ContextCategoryUsage) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextCategoryUsage", v.decodeFrom)
+}
+
+func (v *ContextCategoryUsage) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextCategoryUsage
+	d := fieldDecoder{raw: raw, owner: "ContextCategoryUsage"}
+	d.required("id", &out.ID)
+	d.required("label", &out.Label)
+	d.required("tokens", &out.Tokens)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Context usage by the categories of the `/context` panel.
+type ContextCategoryBreakdown struct {
+	ContextWindow int64 `json:"contextWindow"`
+	UsedTokens    int64 `json:"usedTokens"`
+	// Tokens kept free above the configured compaction threshold.
+	AutoCompactBufferTokens int64 `json:"autoCompactBufferTokens"`
+	// What is left of the window after the used tokens and the buffer.
+	FreeTokens int64 `json:"freeTokens"`
+	// Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`.
+	Categories []ContextCategoryUsage `json:"categories"`
+	// The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover.
+	ThresholdTokens *int64 `json:"thresholdTokens,omitempty"`
+}
+
+func (v *ContextCategoryBreakdown) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ContextCategoryBreakdown", v.decodeFrom)
+}
+
+func (v *ContextCategoryBreakdown) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ContextCategoryBreakdown
+	d := fieldDecoder{raw: raw, owner: "ContextCategoryBreakdown"}
+	d.required("contextWindow", &out.ContextWindow)
+	d.required("usedTokens", &out.UsedTokens)
+	d.required("autoCompactBufferTokens", &out.AutoCompactBufferTokens)
+	d.required("freeTokens", &out.FreeTokens)
+	d.required("categories", &out.Categories)
+	d.optional("thresholdTokens", &out.ThresholdTokens)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type MessagesPage struct {
 	Messages      []AgentMessage `json:"messages"`
 	TotalMessages int64          `json:"totalMessages"`
@@ -3608,8 +3917,10 @@ type SubagentSnapshot struct {
 	Assignment  *string        `json:"assignment,omitempty"`
 	SessionFile *string        `json:"sessionFile,omitempty"`
 	// Raw `AgentProgress` record.
-	Progress         map[string]json.RawMessage `json:"progress,omitempty"`
-	ParentToolCallID *string                    `json:"parentToolCallId,omitempty"`
+	Progress map[string]json.RawMessage `json:"progress,omitempty"`
+	// Latest positions from the subagent's progress frames; absent until its session reports.
+	CompactionBoundaries *CompactionBoundaries `json:"compactionBoundaries,omitempty"`
+	ParentToolCallID     *string               `json:"parentToolCallId,omitempty"`
 }
 
 func (v *SubagentSnapshot) UnmarshalJSON(data []byte) error {
@@ -3630,6 +3941,7 @@ func (v *SubagentSnapshot) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("assignment", &out.Assignment)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("progress", &out.Progress)
+	d.optional("compactionBoundaries", &out.CompactionBoundaries)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
 	if d.err != nil {
 		return d.err
@@ -4917,6 +5229,32 @@ func (v TodoAutoClearEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"todo_auto_clear"`, nil)
 }
 
+// The todo list was committed outside the native `todo` tool result path: a `todo` call inside an eval cell or through Cursor todo sync, or `/todo` and `set_todos`. A direct `todo` call reports its list in its tool result.
+type TodoUpdatedEvent struct {
+	Phases []TodoPhase `json:"phases"`
+}
+
+func (v *TodoUpdatedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "TodoUpdatedEvent", v.decodeFrom)
+}
+
+func (v *TodoUpdatedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out TodoUpdatedEvent
+	d := fieldDecoder{raw: raw, owner: "TodoUpdatedEvent"}
+	d.constant("type", "todo_updated")
+	d.required("phases", &out.Phases)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v TodoUpdatedEvent) MarshalJSON() ([]byte, error) {
+	type plain TodoUpdatedEvent
+	return encodeObject(plain(v), `"type":"todo_updated"`, nil)
+}
+
 type IrcMessageEvent struct {
 	Message CustomMessage `json:"message"`
 }
@@ -5104,6 +5442,7 @@ func (AdvisorCatchupEndEvent) isRpcAgentEvent()      {}
 func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
+func (TodoUpdatedEvent) isRpcAgentEvent()            {}
 func (IrcMessageEvent) isRpcAgentEvent()             {}
 func (NoticeEvent) isRpcAgentEvent()                 {}
 func (ThinkingLevelChangedEvent) isRpcAgentEvent()   {}
@@ -5190,6 +5529,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -5497,8 +5838,10 @@ type SubagentProgressPayload struct {
 	Progress         map[string]json.RawMessage `json:"progress"`
 	ParentToolCallID *string                    `json:"parentToolCallId,omitempty"`
 	Assignment       *string                    `json:"assignment,omitempty"`
-	SessionFile      *string                    `json:"sessionFile,omitempty"`
-	Detached         *bool                      `json:"detached,omitempty"`
+	// Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports.
+	CompactionBoundaries *CompactionBoundaries `json:"compactionBoundaries,omitempty"`
+	SessionFile          *string               `json:"sessionFile,omitempty"`
+	Detached             *bool                 `json:"detached,omitempty"`
 }
 
 func (v *SubagentProgressPayload) UnmarshalJSON(data []byte) error {
@@ -5515,6 +5858,7 @@ func (v *SubagentProgressPayload) decodeFrom(raw map[string]json.RawMessage) err
 	d.required("progress", &out.Progress)
 	d.optional("parentToolCallId", &out.ParentToolCallID)
 	d.optional("assignment", &out.Assignment)
+	d.optional("compactionBoundaries", &out.CompactionBoundaries)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("detached", &out.Detached)
 	if d.err != nil {
@@ -5855,6 +6199,34 @@ func (v DictationTranscriptEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"dictation_transcript"`, nil)
 }
 
+// Microphone RMS in [0, 1] while recording, at most every 100 ms; never sent after recording ends.
+type DictationLevelsEvent struct {
+	CaptureID string  `json:"captureId"`
+	Level     float64 `json:"level"`
+}
+
+func (v *DictationLevelsEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "DictationLevelsEvent", v.decodeFrom)
+}
+
+func (v *DictationLevelsEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out DictationLevelsEvent
+	d := fieldDecoder{raw: raw, owner: "DictationLevelsEvent"}
+	d.constant("type", "dictation_levels")
+	d.required("captureId", &out.CaptureID)
+	d.required("level", &out.Level)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v DictationLevelsEvent) MarshalJSON() ([]byte, error) {
+	type plain DictationLevelsEvent
+	return encodeObject(plain(v), `"type":"dictation_levels"`, nil)
+}
+
 // Exactly one terminal frame per capture; text is the accumulated result.
 type DictationEndEvent struct {
 	CaptureID string  `json:"captureId"`
@@ -5966,6 +6338,32 @@ func (v *CommandOutputEvent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v CommandOutputEvent) MarshalJSON() ([]byte, error) {
 	type plain CommandOutputEvent
 	return encodeObject(plain(v), `"type":"command_output"`, nil)
+}
+
+// Loop mode changed: enabled, prompt set, paused, an iteration counted, or ended (`null`).
+type LoopUpdatedEvent struct {
+	Loop *LoopState `json:"loop"`
+}
+
+func (v *LoopUpdatedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "LoopUpdatedEvent", v.decodeFrom)
+}
+
+func (v *LoopUpdatedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out LoopUpdatedEvent
+	d := fieldDecoder{raw: raw, owner: "LoopUpdatedEvent"}
+	d.constant("type", "loop_updated")
+	d.nullable("loop", &out.Loop)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v LoopUpdatedEvent) MarshalJSON() ([]byte, error) {
+	type plain LoopUpdatedEvent
+	return encodeObject(plain(v), `"type":"loop_updated"`, nil)
 }
 
 // A builtin slash command changed the session title.
@@ -7366,12 +7764,14 @@ func (LiveTranscriptEvent) isRpcNotification()          {}
 func (LiveEndEvent) isRpcNotification()                 {}
 func (DictationStateEvent) isRpcNotification()          {}
 func (DictationTranscriptEvent) isRpcNotification()     {}
+func (DictationLevelsEvent) isRpcNotification()         {}
 func (DictationEndEvent) isRpcNotification()            {}
 func (BtwDeltaEvent) isRpcNotification()                {}
 func (BtwRecordEvent) isRpcNotification()               {}
 func (CommandOutputEvent) isRpcNotification()           {}
 func (SessionInfoUpdateEvent) isRpcNotification()       {}
 func (ConfigUpdateEvent) isRpcNotification()            {}
+func (LoopUpdatedEvent) isRpcNotification()             {}
 func (RpcFrameErrorEvent) isRpcNotification()           {}
 func (AgentStartEvent) isRpcNotification()              {}
 func (AgentEndEvent) isRpcNotification()                {}
@@ -7403,6 +7803,7 @@ func (AdvisorCatchupEndEvent) isRpcNotification()       {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
+func (TodoUpdatedEvent) isRpcNotification()             {}
 func (IrcMessageEvent) isRpcNotification()              {}
 func (NoticeEvent) isRpcNotification()                  {}
 func (ThinkingLevelChangedEvent) isRpcNotification()    {}
@@ -7452,6 +7853,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[DictationStateEvent](raw)
 	case "dictation_transcript":
 		value, err = decodeVariant[DictationTranscriptEvent](raw)
+	case "dictation_levels":
+		value, err = decodeVariant[DictationLevelsEvent](raw)
 	case "dictation_end":
 		value, err = decodeVariant[DictationEndEvent](raw)
 	case "btw_delta":
@@ -7464,6 +7867,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
+	case "loop_updated":
+		value, err = decodeVariant[LoopUpdatedEvent](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -7526,6 +7931,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -7577,12 +7984,14 @@ func (LiveTranscriptEvent) isRpcServerFrame()          {}
 func (LiveEndEvent) isRpcServerFrame()                 {}
 func (DictationStateEvent) isRpcServerFrame()          {}
 func (DictationTranscriptEvent) isRpcServerFrame()     {}
+func (DictationLevelsEvent) isRpcServerFrame()         {}
 func (DictationEndEvent) isRpcServerFrame()            {}
 func (BtwDeltaEvent) isRpcServerFrame()                {}
 func (BtwRecordEvent) isRpcServerFrame()               {}
 func (CommandOutputEvent) isRpcServerFrame()           {}
 func (SessionInfoUpdateEvent) isRpcServerFrame()       {}
 func (ConfigUpdateEvent) isRpcServerFrame()            {}
+func (LoopUpdatedEvent) isRpcServerFrame()             {}
 func (RpcFrameErrorEvent) isRpcServerFrame()           {}
 func (AgentStartEvent) isRpcServerFrame()              {}
 func (AgentEndEvent) isRpcServerFrame()                {}
@@ -7614,6 +8023,7 @@ func (AdvisorCatchupEndEvent) isRpcServerFrame()       {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
+func (TodoUpdatedEvent) isRpcServerFrame()             {}
 func (IrcMessageEvent) isRpcServerFrame()              {}
 func (NoticeEvent) isRpcServerFrame()                  {}
 func (ThinkingLevelChangedEvent) isRpcServerFrame()    {}
@@ -7673,6 +8083,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[DictationStateEvent](raw)
 	case "dictation_transcript":
 		value, err = decodeVariant[DictationTranscriptEvent](raw)
+	case "dictation_levels":
+		value, err = decodeVariant[DictationLevelsEvent](raw)
 	case "dictation_end":
 		value, err = decodeVariant[DictationEndEvent](raw)
 	case "btw_delta":
@@ -7685,6 +8097,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[SessionInfoUpdateEvent](raw)
 	case "config_update":
 		value, err = decodeVariant[ConfigUpdateEvent](raw)
+	case "loop_updated":
+		value, err = decodeVariant[LoopUpdatedEvent](raw)
 	case "rpc_frame_error":
 		value, err = decodeVariant[RpcFrameErrorEvent](raw)
 	case "agent_start":
@@ -7747,6 +8161,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[TodoReminderEvent](raw)
 	case "todo_auto_clear":
 		value, err = decodeVariant[TodoAutoClearEvent](raw)
+	case "todo_updated":
+		value, err = decodeVariant[TodoUpdatedEvent](raw)
 	case "irc_message":
 		value, err = decodeVariant[IrcMessageEvent](raw)
 	case "notice":
@@ -8971,6 +9387,13 @@ func (c Commands) AbortBash(ctx context.Context) error {
 func (c Commands) GetSessionStats(ctx context.Context) (SessionStats, error) {
 	var out SessionStats
 	err := c.call(ctx, "get_session_stats", nil, 0, &out)
+	return out, err
+}
+
+// GetContextBreakdown sends "get_context_breakdown": What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown.
+func (c Commands) GetContextBreakdown(ctx context.Context) (ContextCategoryBreakdown, error) {
+	var out ContextCategoryBreakdown
+	err := c.call(ctx, "get_context_breakdown", nil, 0, &out)
 	return out, err
 }
 

@@ -2,9 +2,9 @@
  * Mounted tools as bare commands of the bash tool's embedded engine, end to end
  * through `BashTool.execute` (and the eval `sh()` bridge): output, dispatch
  * records, images, precedence over the session's functions and aliases, and the
- * runners that never see tool commands (pty, client terminals).
+ * runners that never see tool commands (pty).
  */
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,9 +16,10 @@ import type { JsStatusEvent } from "@oh-my-pi/pi-coding-agent/eval/js/shared/typ
 import { runEvalShell } from "@oh-my-pi/pi-coding-agent/eval/shell-bridge";
 import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
-import type { ClientBridge, ClientBridgeTerminalHandle } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { BashToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/bash";
+import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp/tool";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
@@ -189,9 +190,64 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		]);
 	});
 
+	it.each(["foreground", "managed"])("bounds the card updates of a %s loop but returns every call", async mode => {
+		const manager = mode === "managed" ? new AsyncJobManager({}) : undefined;
+		// The last call returns once a card update showed all those before it.
+		const caughtUp = Promise.withResolvers<void>();
+		const gate: Tool = {
+			...flagTool("gate"),
+			execute: async () => {
+				await caughtUp.promise;
+				return { content: [{ type: "text", text: "open" }] };
+			},
+		};
+		const tool = new BashTool(
+			bashSession([flagTool("fake"), gate], {
+				settings: Settings.isolated(),
+				...(manager && { asyncJobManager: manager }),
+			}),
+		);
+		const updates: BashToolDetails[] = [];
+		try {
+			const result = await tool.execute(
+				"bash-tool-commands-loop",
+				{ command: "for i in $(seq 40); do fake --flag $i; done; gate --flag last", timeout: 30 },
+				undefined,
+				update => {
+					if (!update.details) return;
+					updates.push(update.details);
+					if (update.details.toolCommandsOmitted === 30) caughtUp.resolve();
+				},
+			);
+			expect(result.details?.toolCommands).toHaveLength(41);
+			expect(result.details?.toolCommandsOmitted).toBeUndefined();
+			for (const { toolCommands = [], toolCommandsOmitted = 0 } of updates) {
+				expect(toolCommands.length).toBeLessThanOrEqual(10);
+				// What is shown is the tail right after what is counted.
+				if (toolCommandsOmitted > 0) {
+					expect(toolCommands[0]).toMatchObject({ args: { flag: String(toolCommandsOmitted + 1) } });
+				}
+			}
+		} finally {
+			await manager?.dispose();
+		}
+	});
+
 	it("pipes a tool's stdout into the next command", async () => {
 		const { text } = await run(new BashTool(bashSession([flagTool("fake")])), "fake --flag piped | tr a-z A-Z");
 		expect(text).toContain("FAKE:PIPED");
+	});
+
+	it("fails a failed lsp lookup like any command: exit 1, text on stderr, no && continuation", async () => {
+		const bash = new BashTool(bashSession([new LspTool(bashSession([]))]));
+		const lookup = "lsp references --file a.unhandled --line 1 --symbol x";
+
+		const { text } = await run(bash, `${lookup} > out 2> err; echo "exit=$?"; ${lookup} && echo continued`);
+
+		expect(text).toContain("exit=1");
+		expect(text).not.toContain("continued");
+		expect(await Bun.file(path.join(cwd, "out")).text()).toBe("");
+		expect(await Bun.file(path.join(cwd, "err")).text()).toContain("No language server handles .unhandled files");
 	});
 
 	it("redirects a large result whole, not its display spill (#21396)", async () => {
@@ -368,38 +424,6 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		await expect(
 			tool.execute("bash-tool-commands-o2ctl", { command: "sleep 0; o2ctl services list", ...params }),
 		).rejects.toThrow("runs only in the embedded shell");
-	});
-
-	it("keeps a tool-command line on the embedded engine when the client advertises a terminal", async () => {
-		const handle: ClientBridgeTerminalHandle = {
-			terminalId: "term-tool-commands",
-			waitForExit: async () => ({ exitCode: 0, signal: null }),
-			currentOutput: async () => ({ output: "from-client-terminal\n", truncated: false }),
-			kill: async () => {},
-			release: async () => {},
-		};
-		const bridge: ClientBridge = {
-			capabilities: { terminal: true },
-			createTerminal: async () => handle,
-		};
-		const createTerminal = spyOn(bridge, "createTerminal");
-		// The client route resolves the configured shell; any existing file stands in for it.
-		const shellPath = path.join(cwd, "bash");
-		await Bun.write(shellPath, "");
-		const tool = new BashTool(
-			bashSession([flagTool("fake")], {
-				settings: Settings.isolated({ shellPath }),
-				getClientBridge: () => bridge,
-			}),
-		);
-
-		// Control: a plain line does go to the client terminal.
-		expect((await run(tool, "echo plain")).text).toContain("from-client-terminal");
-		expect(createTerminal).toHaveBeenCalledTimes(1);
-
-		const { text } = await run(tool, "fake --flag v");
-		expect(text).toContain("fake:v");
-		expect(createTerminal).toHaveBeenCalledTimes(1);
 	});
 
 	it("waits on a plan proposal's verdict in the foreground past the auto-background threshold (#21296)", async () => {
