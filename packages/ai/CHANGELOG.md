@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity CLI now rejects unoffered models before sending them to `session/set_config_option` and shares account model roster discovery over ACP ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
@@ -12,7 +16,6 @@
 
 ### Fixed
 
-- Antigravity CLI now rejects unoffered models before sending them to `session/set_config_option` and shares account model roster discovery over ACP ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
 - Codex usage reports now distinguish an unavailable cache-read count from a reported count of zero ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
 - Codex now retries interrupted gateway streams if no output has been delivered, instead of ending the turn immediately ([#24654](https://github.com/can1357/oh-my-pi/pull/24654) by [@nakayama-shizuno](https://github.com/nakayama-shizuno)).
 - Large streamed tool calls, such as `write` and `edit`, now stay responsive with the Google Interactions provider ([#24639](https://github.com/can1357/oh-my-pi/pull/24639) by [@eggpeat](https://github.com/eggpeat)).
