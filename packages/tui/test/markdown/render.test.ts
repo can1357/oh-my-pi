@@ -513,6 +513,18 @@ describe("hyperlinks", () => {
 		);
 		expect(render("path ~/meta/www.share/blog", 80, { hyperlinks: true }).join("")).not.toContain("\x1b]8;;http");
 	});
+
+	it("autolinks after non-ASCII punctuation without a space", () => {
+		const url = "http://172.16.228.100:3000/AgentOS/insightone-desktop/pulls/318";
+		for (const source of [`PR：${url}`, `说明。${url}`, `（${url}）`, `「${url}」`, `“${url}”`, `见：${url}。然后`]) {
+			const rows = render(source, 120, { hyperlinks: true });
+			const targets = linkTargets(rows)
+				.flat()
+				.filter((target): target is string => target !== null);
+			expect(plainRows(rows)).toEqual([source]);
+			expect(new Set(targets)).toEqual(new Set([url]));
+		}
+	});
 });
 
 describe("host look", () => {

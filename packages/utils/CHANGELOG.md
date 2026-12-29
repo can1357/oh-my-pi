@@ -6,6 +6,10 @@
 
 - `isUnexpectedSocketCloseMessage` also recognizes a dropped connection worded as `connection lost after …, no response received` ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
 
+### Fixed
+
+- Bare URLs followed directly by CJK punctuation or closing quotes now end before the punctuation ([#24725](https://github.com/can1357/oh-my-pi/pull/24725) by [@marszhongx](https://github.com/marszhongx)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added

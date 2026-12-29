@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- URLs directly after CJK or fullwidth punctuation now render as Markdown autolinks without requiring a space ([#24725](https://github.com/can1357/oh-my-pi/pull/24725) by [@marszhongx](https://github.com/marszhongx)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Fixed
