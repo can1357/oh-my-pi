@@ -34,6 +34,7 @@ export interface JsExecutorOptions {
 	onStatus?: (event: JsStatusEvent) => void;
 	/** Each file the cell's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
+	onMedia?: (path: string) => void;
 	signal?: AbortSignal;
 	sessionId: string;
 	parentToolCallId?: string;
@@ -173,6 +174,7 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			runState: {
 				signal,
 				onFileChange: options.onFileChange,
+				onMedia: options.onMedia,
 				touchLog,
 				parentToolCallId: options.parentToolCallId,
 				onText: chunk => outputSink.push(chunk),

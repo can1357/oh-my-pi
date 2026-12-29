@@ -137,7 +137,7 @@ function claim(db: Database, now: number): string | undefined {
 		.immediate();
 }
 
-/** The request body; undefined when the samples expired since the claim. */
+/** The request body; undefined when the samples expired since the claim, or none of them names omp's code yet. */
 async function digestBody(db: Database, id: string, now: number, signal: AbortSignal): Promise<string | undefined> {
 	const report = await digestReport(db, now, signal);
 	if (!report) return undefined;
@@ -179,6 +179,8 @@ async function digestReport(db: Database, now: number, signal: AbortSignal): Pro
 			.all()
 			.map(row => row.frame),
 	);
+	// Windows from builds before `app` was recorded name no frame as omp's: the digest would be all `(other code)`.
+	if (app.size === 0) return undefined;
 	const summary = new StackSummarizer();
 	// Ungrouped, in key order: grouping would sort every stack before the first row.
 	const rows = db

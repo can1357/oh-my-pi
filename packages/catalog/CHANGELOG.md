@@ -5,7 +5,12 @@
 ### Added
 
 - The Stencil provider policy carries the Codex-only live-voice ids its public GPT-Live API rejects, so the transport validates against catalog data instead of a hardcoded roster ([#24063](https://github.com/can1357/oh-my-pi/pull/24063) by [@koeria](https://github.com/koeria)).
-- The omp pass lists fal's image, speech, and video models as `stencil/fal/…`
+
+## [19.9.0] - 2026-12-29
+
+### Added
+
+- The omp pass now lists fal’s image, speech, and video models under the `stencil/fal/` prefix.
 
 ## [19.8.16] - 2026-12-29
 
