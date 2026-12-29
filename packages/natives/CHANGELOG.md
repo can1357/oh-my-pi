@@ -4,22 +4,29 @@
 
 ### Added
 
-- Read selected Finder files with `readMacFileUrlsFromClipboard()` and keep original Linux clipboard image encodings with `readImageFromClipboard({ preserveEncoding: true })`.
-
+- `OMP_DISABLE_FILE_TRACKING` (alias `PI_DISABLE_FILE_TRACKING`) opts a spawned command's process tree out of the bash tool's Linux file-change tracking (`seccomp_unotify`), so processes meant to outlive the session (multiplexer servers, editor daemons) are not left holding a filter whose listener is gone — tracked calls in them would fail with `ENOSYS` after the session exits ([#23219](https://github.com/can1357/oh-my-pi/pull/23219) by [@koeria](https://github.com/koeria))
+- Unix process shells can forward `SIGTERM` with `Shell.run({ termSignal })` and leave the stop deadline to `Process.terminate({ group: true, rootForwardsTerm: true })` ([#24644](https://github.com/can1357/oh-my-pi/issues/24644), [#24944](https://github.com/can1357/oh-my-pi/pull/24944) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Added `Shell.runStreams()` to read stdout and stderr as separate byte streams while retaining shell session state ([#24340](https://github.com/can1357/oh-my-pi/pull/24340) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
 ### Changed
 
-- SVG and PDF previews can draw text on machines without installed fonts, and PDF extraction recognizes headings, lists, and tables from page layout.
+- `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines; files with moved or repeated blocks can show more changed lines there ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 
-### Fixed
+## [19.8.16] - 2026-12-29
 
 ### Added
 
-- `OMP_DISABLE_FILE_TRACKING` (alias `PI_DISABLE_FILE_TRACKING`) opts a spawned command's process tree out of the bash tool's Linux file-change tracking (`seccomp_unotify`), so processes meant to outlive the session (multiplexer servers, editor daemons) are not left holding a filter whose listener is gone — tracked calls in them would fail with `ENOSYS` after the session exits ([#23219](https://github.com/can1357/oh-my-pi/pull/23219) by [@koeria](https://github.com/koeria))
+- Read Finder file selections from the macOS clipboard with `readMacFileUrlsFromClipboard()`, and preserve original clipboard image formats on Linux with `readImageFromClipboard({ preserveEncoding: true })`.
 
-- Fixed `computer` letter shortcuts such as `ctrl+c` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
-- Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
-- PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
-- Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
+### Changed
+
+- SVG and PDF previews now render text even when no fonts are installed. PDF extraction also recognizes headings, lists, and tables from the page layout.
+- Linux accessibility queries with `ax()` and `find()` now read Chrome windows about 15% faster and gedit windows about 8% faster ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Fixed letter shortcuts such as `ctrl+c` in `computer` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
+- PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error if they are cancelled or time out before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
+- Built-in `pgrep` now includes the calling host process if it matches and ancestor processes are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.15] - 2026-12-27
 
