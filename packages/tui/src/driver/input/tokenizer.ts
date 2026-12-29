@@ -35,6 +35,8 @@ export interface TokenSink {
 
 export interface TokenizerOptions {
 	readonly clock?: Clock;
+	/** Test support: observe held input without forcing its timers or delivery. */
+	readonly observePending?: (pending: () => boolean) => void;
 	/** Lone ESC and ESC + introducer. */
 	readonly keyTimeout?: number;
 	/**
@@ -244,6 +246,7 @@ export class InputTokenizer {
 		this.#dedupWindow = options.dedupWindow ?? 10;
 		this.#maxCsi = options.maxCsiBytes ?? 4096;
 		this.#maxString = options.maxStringBytes ?? 16 * 1024 * 1024;
+		options.observePending?.(() => this.#buf !== "" || this.#burst !== "" || this.#waiting !== null || this.inPaste);
 	}
 
 	/** The partial sequence held for the next read. */

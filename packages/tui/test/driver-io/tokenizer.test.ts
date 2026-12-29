@@ -112,6 +112,62 @@ describe("InputTokenizer timeouts", () => {
 	]);
 });
 
+describe("InputTokenizer pending-input observation", () => {
+	it.each([
+		["a lone Escape", "\x1b", 19, 1, ["\x1b"]],
+		["an Enter burst", "\r", 9, 1, ["\r"]],
+		["a partial key sequence", "\x1b[1;5", 99, 1, ["\x1b[1;5"]],
+		["an unfinished paste", "\x1b[200~hello", 499, 1, ["<paste:hello>"]],
+	] as const)("keeps %s pending until its input is delivered", (_name, input, before, last, expected) => {
+		let pending = () => false;
+		const { tokenizer, clock, log } = setup({
+			observePending: probe => {
+				pending = probe;
+			},
+		});
+		tokenizer.process(input);
+		clock.advance(before);
+		expect(log).toEqual([]);
+		expect(pending()).toBe(true);
+		clock.advance(last);
+		expect(log).toEqual([...expected]);
+		expect(pending()).toBe(false);
+	});
+
+	it("keeps keys queued behind Enter pending until the next turn delivers them", () => {
+		let pending = () => false;
+		let resume: (() => void) | undefined;
+		const clock = new FakeClock();
+		const log: string[] = [];
+		const tokenizer = new InputTokenizer(
+			{ sequence: key => log.push(key), paste: text => log.push(text) },
+			{
+				observePending: probe => {
+					pending = probe;
+				},
+				clock: {
+					now: () => clock.now(),
+					schedule(ms, fn) {
+						if (ms !== 0) return clock.schedule(ms, fn);
+						resume = fn;
+						return () => {
+							resume = undefined;
+						};
+					},
+				},
+			},
+		);
+		tokenizer.process("\rnext");
+		clock.advance(10);
+		expect(log).toEqual(["\r"]);
+		tokenizer.process("!");
+		expect(pending()).toBe(true);
+		resume?.();
+		expect(log).toEqual(["\r", "n", "e", "x", "t", "!"]);
+		expect(pending()).toBe(false);
+	});
+});
+
 describe("InputTokenizer kitty duplicate printable", () => {
 	cases([
 		["swallows the bare duplicate of a kitty printable in the same read", ["\x1b[97ua", ["\x1b[97u"]]],
