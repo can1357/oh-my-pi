@@ -495,20 +495,37 @@ describe("SQLite tool support", () => {
 		);
 	});
 
-	it("shows each value of a query whose columns share a name, paged or not", async () => {
-		const cells = async (sql: string, page = "") => {
-			const table = await read(`${sqlitePath}?q=${encodeURIComponent(sql)}${page}`);
-			return table
-				.split("\n")[2]!
-				.split("|")
-				.map(cell => cell.trim())
-				.filter(Boolean);
+	it("shows every column of a query that repeats a name, with the same headers on every page", async () => {
+		const table = async (sql: string, page = "") => {
+			const text = await read(`${sqlitePath}?q=${encodeURIComponent(sql)}${page}`);
+			const [header, , ...rows] = text.split("\n").filter(line => line.startsWith("|"));
+			return [header, ...rows].map(line =>
+				line!
+					.split("|")
+					.slice(1, -1)
+					.map(cell => cell.trim()),
+			);
 		};
 		const join = "SELECT a.id, b.id, b.name FROM users a JOIN users b ON b.id = a.id + 1 ORDER BY a.id";
-		expect(await cells(join)).toEqual(["1", "2", "Bob"]);
-		expect(await cells(join, "&limit=1&offset=1")).toEqual(["2", "3", "Carol"]);
-		// SQLite compares column names without case, so it renames this repeat too.
-		expect(await cells("SELECT 1 AS id, 2 AS ID", "&limit=1")).toEqual(["1", "2"]);
+		const headers = ["id", "id:1", "name"];
+		expect((await table(join)).slice(0, 2)).toEqual([headers, ["1", "2", "Bob"]]);
+		expect(await table(join, "&limit=1&offset=1")).toEqual([headers, ["2", "3", "Carol"]]);
+
+		const cases: Array<[sql: string, headers: string[], row: string[]]> = [
+			["SELECT 1 AS id, 2 AS ID", ["id", "ID"], ["1", "2"]],
+			["SELECT 1 AS id, 2 AS id; -- report ids", ["id", "id:1"], ["1", "2"]],
+			["SELECT 1 AS id, 2 AS id /* report */ ;", ["id", "id:1"], ["1", "2"]],
+			["SELECT 1 AS id, 2 AS id, 3 AS 'id:1'", ["id", "id:2", "id:1"], ["1", "2", "3"]],
+			[
+				"SELECT 1 AS id, 2 AS id, 3 AS id, 4 AS id, 5 AS id, 6 AS id",
+				["id", "id:1", "id:2", "id:3", "id:4", "id:5"],
+				["1", "2", "3", "4", "5", "6"],
+			],
+		];
+		for (const [sql, header, row] of cases) {
+			expect(await table(sql)).toEqual([header, row]);
+			expect(await table(sql, "&limit=1")).toEqual([header, row]);
+		}
 	});
 
 	it("keeps rendered tables within the width budget, falling back to vertical row blocks for many columns (#3107)", () => {
