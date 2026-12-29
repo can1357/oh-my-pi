@@ -246,6 +246,71 @@ fn selective_commit_of_a_deletion_keeps_lines_staged_by_others() {
 	assert!(notes.iter().any(|note| note.starts_with("gone:")), "{notes:?}");
 }
 
+/// Git can neither commit nor stash an index that holds both `d` and `d/b`.
+#[test]
+fn selective_commit_never_leaves_a_path_both_file_and_directory() {
+	for (committed, added, staged, content) in [
+		("d/b", "d", "d/b", "one\nmine\n"),
+		("d/b", "d", "d/b", "mine\none\n"),
+		// Staged beside the selected paths, so no patch names it.
+		("d/b", "d", "d/c", "mine\n"),
+		("d", "d/b", "d", "one\nmine\n"),
+	] {
+		let (temp, _) = deletion(b"one\n", false);
+		let root = temp.path();
+		let write = |path: &str, content: &str| {
+			let path = root.join(path);
+			fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+			fs::write(path, content).expect("write file");
+		};
+		write(committed, "one\n");
+		git(root, &["add", "-A"]);
+		git(root, &["commit", "-qm", "with d"]);
+		git(root, &["rm", "-rq", "d"]);
+		write(added, "file\n");
+		git(root, &["add", "-A"]);
+		let patch = git(root, &["diff", "--no-ext-diff", "--no-renames", "--cached"]);
+		git(root, &["reset", "-q", "--hard"]);
+
+		let notes = commit_selection(root, &patch, || {
+			write(staged, content);
+			git(root, &["add", staged]);
+		});
+		git(root, &["write-tree"]);
+		assert_eq!(git(root, &["ls-files"]), format!("a.txt\n{staged}\ngone\n"));
+		assert_eq!(git(root, &["show", &format!(":{staged}")]), content);
+		assert_eq!(git(root, &["show", &format!("HEAD:{added}")]), "file\n");
+		let blocked = format!("{added}: left out");
+		assert!(
+			notes
+				.iter()
+				.any(|note| note.starts_with(&blocked) && note.contains(staged)),
+			"{notes:?}"
+		);
+	}
+}
+
+/// A rename carries lines staged in its source, so they go back there when the
+/// index has no room for its target.
+#[test]
+fn selective_commit_of_a_blocked_rename_keeps_lines_staged_in_its_source() {
+	let (temp, _) = deletion(b"one\n", false);
+	let root = temp.path();
+	let patch =
+		"diff --git a/gone b/d/moved\nsimilarity index 100%\nrename from gone\nrename to d/moved\n";
+	let notes = commit_selection(root, patch, || {
+		edit(root, b"one\nmine\n");
+		fs::write(root.join("d"), "mine\n").expect("write d");
+		git(root, &["add", "d"]);
+	});
+	git(root, &["write-tree"]);
+	assert_eq!(git(root, &["ls-files"]), "a.txt\nd\ngone\n");
+	assert_eq!(git(root, &["show", ":gone"]), "one\nmine\n");
+	for path in ["d/moved:", "gone:"] {
+		assert!(notes.iter().any(|note| note.starts_with(path)), "{notes:?}");
+	}
+}
+
 #[test]
 fn selective_commit_of_a_new_file_accepts_lines_staged_on_top() {
 	let (temp, patch) = deletion(b"one\n", true);

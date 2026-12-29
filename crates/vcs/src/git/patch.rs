@@ -295,13 +295,60 @@ impl GitRepo {
 			}
 			kept.extend(paths.into_iter().flatten());
 		}
+		// An entry left in the index can be a directory where the commit has a
+		// file, or the reverse. Git neither commits nor stashes such an index, so
+		// the path this selection added gives way and its patch is undone. That
+		// may bring back the source of a rename, which can be in the way of
+		// another added path: repeat until nothing changes.
+		let mut blocked = BTreeMap::new();
+		loop {
+			let undone = blocked.len();
+			for patch in selection.iter().chain(&hook_patches) {
+				let Some(new_path) = patch.new_path.as_deref() else {
+					continue;
+				};
+				let added = state.contains_key(new_path)
+					&& index
+						.entry_by_path_and_stage(new_path.into(), Stage::Unconflicted)
+						.is_none();
+				if !added {
+					continue;
+				}
+				let Some(other) = file_directory_conflict(&state, new_path).map(str::to_owned) else {
+					continue;
+				};
+				let original = &*original_index.get_or_insert_with(|| index_state_map(&index));
+				for path in [patch.old_path.as_deref(), Some(new_path)]
+					.into_iter()
+					.flatten()
+				{
+					match original.get(path) {
+						Some(entry) => state.insert(path.to_owned(), entry.clone()),
+						None => state.remove(path),
+					};
+					kept.insert(path);
+				}
+				blocked.insert(new_path, other);
+			}
+			if blocked.len() == undone {
+				break;
+			}
+		}
 		let notes = kept
 			.into_iter()
 			.map(|path| {
-				format!(
-					"{path}: its shared-index entry holds someone else's staged changes and was left \
-					 as is; inspect `git diff --cached` before committing it."
-				)
+				if let Some(other) = blocked.get(path) {
+					format!(
+						"{path}: left out of the shared index, because {other} is staged there and git \
+						 cannot hold both; committing that index would delete {path}, so inspect `git \
+						 diff --cached` first."
+					)
+				} else {
+					format!(
+						"{path}: its shared-index entry holds someone else's staged changes and was \
+						 left as is; inspect `git diff --cached` before committing it."
+					)
+				}
 			})
 			.collect();
 		Ok((prepare_index_map(repo, &state, None, Some(&index), lock)?, notes))
@@ -1316,25 +1363,37 @@ fn reject_file_directory_conflicts(
 		if !state.contains_key(path) {
 			continue;
 		}
-		let conflict = path
-			.match_indices('/')
-			.map(|(at, _)| &path[..at])
-			.find(|dir| state.contains_key(*dir))
-			.or_else(|| {
-				let prefix = format!("{path}/");
-				state
-					.range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
-					.next()
-					.is_some_and(|(child, _)| child.starts_with(&prefix))
-					.then_some(path)
-			});
-		if let Some(conflict) = conflict {
+		if let Some(other) = file_directory_conflict(state, path) {
+			let conflict = if other.len() < path.len() {
+				other
+			} else {
+				path
+			};
 			return Err(Error::PatchFailed {
 				message: format!("'{conflict}' appears as both a file and as a directory"),
 			});
 		}
 	}
 	Ok(())
+}
+
+/// The entry of `state` that keeps `path` from being a file: one of its parent
+/// directories, or a path below it.
+fn file_directory_conflict<'a>(
+	state: &'a BTreeMap<String, FileEntry>,
+	path: &str,
+) -> Option<&'a str> {
+	path
+		.match_indices('/')
+		.find_map(|(at, _)| state.get_key_value(&path[..at]))
+		.or_else(|| {
+			let prefix = format!("{path}/");
+			state
+				.range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+				.next()
+				.filter(|(child, _)| child.starts_with(&prefix))
+		})
+		.map(|(other, _)| other.as_str())
 }
 
 /// Whether a deletion that leaves `rest` of `source` removes all of it. One
