@@ -56,6 +56,8 @@ const MONTHLY_SPEND = anthropicRateLimit(
 );
 const CREDITS_REQUIRED =
 	'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","model":"claude-fable-5"}}}';
+const CREDITS_REQUIRED_MODEL_ONLY =
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","exhausted_included_allowance":false,"model":"claude-fable-5-1"}}}';
 const OPENCODE_BALANCE = "401 Insufficient balance. Manage your billing here: https://opencode.ai/workspace/demo";
 const OPENCODE_GO_WINDOW =
 	"429 5-hour usage limit reached. Resets in 2hr 15min. To continue using this model now, enable usage from your available balance: https://opencode.ai/workspace/wrk_1/go";
@@ -210,6 +212,7 @@ describe("parseRateLimitReason", () => {
 		[ACCOUNT_RATE_LIMIT, "QUOTA_EXHAUSTED"],
 		[MONTHLY_SPEND, "QUOTA_EXHAUSTED"],
 		[CREDITS_REQUIRED, "QUOTA_EXHAUSTED"],
+		[CREDITS_REQUIRED_MODEL_ONLY, "UNKNOWN"],
 		[OPENCODE_BALANCE, "QUOTA_EXHAUSTED"],
 		[OPENCODE_GO_WINDOW, "QUOTA_EXHAUSTED"],
 		[XAI_CREDITS, "QUOTA_EXHAUSTED"],
@@ -488,6 +491,7 @@ describe("isUsageLimitOutcome", () => {
 		[402, CONCURRENT_REACHED, true],
 		[429, CONCURRENT_REACHED, false],
 		[429, CREDITS_REQUIRED, true],
+		[429, CREDITS_REQUIRED_MODEL_ONLY, false],
 		[500, "500 Failed to fetch usage credits from billing service", false],
 		[429, "429 Usage credits are limited per minute for this workspace", false],
 		...[
@@ -505,6 +509,8 @@ describe("isUsageLimitOutcome", () => {
 		expect(matchesUsageLimitText("Cursor USAGE_PRICING_REQUIRED_CHANGEABLE: Switch to a different model")).toBe(
 			false,
 		);
+		expect(matchesUsageLimitText(CREDITS_REQUIRED_MODEL_ONLY)).toBe(false);
+		expect(isBillingCapUsageLimit(429, CREDITS_REQUIRED_MODEL_ONLY)).toBe(false);
 		expect(matchesUsageLimitText("500 Failed to fetch usage credits from billing service")).toBe(false);
 		expect(calculateRateLimitBackoffMs(parseRateLimitReason(TPM_EXHAUSTED))).toBeLessThanOrEqual(60_000);
 	});
