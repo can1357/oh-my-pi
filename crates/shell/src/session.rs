@@ -130,6 +130,14 @@ pub struct SessionConfig {
 	pub output_decoding: Option<Arc<dyn OutputDecoding>>,
 }
 
+/// Variable records by name; `None` is an unset variable.
+type Overlay = Vec<(BString, Option<Record>)>;
+
+/// [`RunOptions::env`] as one run of a command left it, for the command's next
+/// run.
+#[derive(Clone, Default)]
+pub struct EnvCarry(Arc<Mutex<Option<Overlay>>>);
+
 /// One command of a [`Session`].
 #[derive(Clone, Default)]
 pub struct RunOptions {
@@ -140,6 +148,9 @@ pub struct RunOptions {
 	/// variable is back to what it was before, whatever the command did to
 	/// it.
 	pub env:            Vec<(BString, BString)>,
+	/// Shared by the runs of one command that a host splits: each starts with
+	/// the `env` variables as the previous one left them.
+	pub env_carry:      Option<EnvCarry>,
 	/// Working directory to change to before the command (absolute, or a
 	/// `scheme://` URL path the filesystem serves); like `cd`, it persists.
 	pub cwd:            Option<BString>,
@@ -191,6 +202,7 @@ impl RunOptions {
 		Self {
 			command:        command.into(),
 			env:            Vec::new(),
+			env_carry:      None,
 			cwd:            None,
 			pipe_tap:       None,
 			reported_error: None,
@@ -211,6 +223,7 @@ impl std::fmt::Debug for RunOptions {
 		f.debug_struct("RunOptions")
 			.field("command", &self.command)
 			.field("env", &self.env)
+			.field("env_carry", &self.env_carry.is_some())
 			.field("cwd", &self.cwd)
 			.field("pipe_tap", &self.pipe_tap.is_some())
 			.field("reported_error", &self.reported_error)
@@ -1109,7 +1122,8 @@ impl Driver {
 		let Job { options, stdio, group, cancel, reply } = job;
 		let RunOptions {
 			command,
-			env,
+			mut env,
+			env_carry,
 			cwd,
 			pipe_tap,
 			reported_error,
@@ -1136,10 +1150,11 @@ impl Driver {
 			.set_event_mask(events.as_ref().map_or(EventMask::NONE, |sink| sink.mask()));
 		self.host.set_reported_error(reported_error);
 		// The values the overlay hides, restored after the run.
-		let saved: Vec<(BString, Option<Record>)> = env
-			.iter()
-			.map(|(name, _)| (name.clone(), self.store.record(Key::Var(name.as_bstr())).cloned()))
-			.collect();
+		let saved = self.overlay(env.iter().map(|(name, _)| name));
+		if let Some(carried) = env_carry.as_ref().and_then(|carry| carry.0.lock().take()) {
+			self.restore_overlay(carried);
+			env.clear();
+		}
 		// Submission only queues the script. Bind its exact identity before
 		// any scheduler turn can announce an older background tool child.
 		let run = self.shell.submit(Script {
@@ -1248,6 +1263,9 @@ impl Driver {
 		self.shell.set_event_mask(EventMask::NONE);
 		self.host.set_reported_error(None);
 		self.host.close_touch_routes();
+		if let Some(carry) = env_carry {
+			*carry.0.lock() = Some(self.overlay(saved.iter().map(|(name, _)| name)));
+		}
 		self.restore_overlay(saved);
 		let mut jobs = self.source_jobs.clone();
 		jobs.extend(self.shell.live_jobs());
@@ -1280,9 +1298,16 @@ impl Driver {
 		}
 	}
 
+	/// The current records of the variables `names`.
+	fn overlay<'n>(&self, names: impl Iterator<Item = &'n BString>) -> Overlay {
+		names
+			.map(|name| (name.clone(), self.store.record(Key::Var(name.as_bstr())).cloned()))
+			.collect()
+	}
+
 	/// Put back the variables a run's env overlay replaced, newest first so
 	/// a name given twice ends at its original value.
-	fn restore_overlay(&mut self, saved: Vec<(BString, Option<Record>)>) {
+	fn restore_overlay(&mut self, saved: Overlay) {
 		for (name, record) in saved.into_iter().rev() {
 			let key = Key::Var(name.as_bstr());
 			match record {

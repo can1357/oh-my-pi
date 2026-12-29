@@ -2,7 +2,10 @@
 import { expect, test } from "bun:test";
 import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
+import { bubbleKey } from "@oh-my-pi/pi-tui/dispatch";
+import { withPainted } from "../../../helpers/codingagen-11";
 import { nativeShell } from "../../../helpers/native-shell";
+import { keyFromRaw } from "../harness";
 import type { TranscriptEntryLike } from "../../../../src/session/transcript/transcript-entry";
 import type { CopyPickSource } from "../../../../src/modes/view-model/overlays/copy-selector";
 import { CopySelector } from "../../../../src/ui/overlays/pickers/copy-selector";
@@ -103,6 +106,24 @@ test("the native transcript picker previews the selected code block and hands of
 	expect(back.keys).toContain("esc");
 	send("action", back.id);
 	expect(picker().items!.map(item => item.id)).toEqual(["turn", "other"]);
+});
+
+test("Tern's Clear search button brings every turn back when the filter matches nothing", () => {
+	const entries = [
+		entry("one", null, { role: "user", content: "first", timestamp: 1 }),
+		entry("two", "one", { role: "user", content: "second", timestamp: 2 }),
+	];
+	withPainted(
+		() => <CopySelector entries={entries} onPick={noop} onCancel={noop} />,
+		(_paint, node) => {
+			const picker = () => node.props() as unknown as TspPickerProps;
+			for (const raw of ["f", "z"]) bubbleKey([node], keyFromRaw(raw));
+			expect(picker()).toMatchObject({ query: "z", items: [], selected: null });
+			node.handlers.onAction?.("clear", { type: "action", key: "", act: "clear", mods: [] });
+			expect(picker().items!.map(item => item.id)).toEqual(["one", "two"]);
+			expect(picker()).toMatchObject({ query: "", selected: "two" });
+		},
+	);
 });
 
 test("activating a turn without blocks accepts it at once", async () => {
