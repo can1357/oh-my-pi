@@ -86,6 +86,15 @@ impl PStr {
 		}
 	}
 
+	/// Append a value's string form. Integers and strings need no temporary buffer.
+	pub fn push_value(&mut self, value: &Value) {
+		match value {
+			Value::Str(s) => self.push(s),
+			Value::Int(n) => self.bytes.extend_from_slice(decimal_key(n.unsigned_abs(), *n < 0, &mut [0; 20])),
+			other => self.push(&other.to_pstr()),
+		}
+	}
+
 	/// Append Latin-1 characters in the receiver's current encoding.
 	pub fn push_bytes(&mut self, latin1: &[u8]) {
 		if self.utf8 && !latin1.is_ascii() {
@@ -863,6 +872,28 @@ impl ScalarBody {
 		if self.has(WEAK | LVALUE | TIED | REGISTERED | LITERAL_READONLY) { None } else { self.value.try_borrow().ok() }
 	}
 
+	/// The integer an ordinary interpreter read would find, if the cell holds one.
+	#[inline(always)]
+	pub(super) fn plain_int(&self) -> Option<i64> {
+		if self.has(WEAK | LVALUE | TIED | REGISTERED | LITERAL_READONLY) { return None; }
+		// SAFETY: the shared reference ends with this expression, before anything can borrow the cell mutably.
+		match unsafe { self.value.try_borrow_unguarded() } { Ok(Value::Int(n)) => Some(*n), _ => None }
+	}
+
+	/// Replace the integer in an ordinary writable cell with `f` of it, as an assignment would. False, leaving
+	/// the cell alone, when it holds anything else or `f` yields nothing (overflow).
+	#[inline(always)]
+	pub(super) fn update_int(&self, f: impl FnOnce(i64) -> Option<i64>) -> bool {
+		if self.flags.get() & !TRACKED != 0 { return false; }
+		let Ok(mut value) = self.value.try_borrow_mut() else { return false; };
+		let Value::Int(n) = &mut *value else { return false; };
+		let Some(next) = f(*n) else { return false; };
+		*n = next;
+		drop(value);
+		self.set_pos(None);
+		true
+	}
+
 	/// Read the stored scalar, upgrading a live weak reference or returning undef.
 	/// Use `Interp::read_sv` when the operation can invoke Perl magic.
 	#[inline]
@@ -1111,6 +1142,14 @@ pub(in crate::perl) fn end_cycle_tracking(id: u64) {
 	}
 }
 
+/// Every reference currently held in a scalar cell, for the interpreter running on this thread.
+pub(in crate::perl) fn tracked_references() -> Vec<Ref> {
+	CYCLE_TRACKERS.with(|t| t.borrow().last().map_or_else(Vec::new, |tracker| {
+		tracker.cells.iter().filter_map(Weak::upgrade)
+			.filter_map(|cell| match cell.get() { Value::Ref(r) => Some(r), _ => None }).collect()
+	}))
+}
+
 /// List a Perl sub as a cycle candidate (its captures can refer back to it).
 pub(in crate::perl) fn track_code(cv: &Cv) {
 	let _ = CYCLE_TRACKERS.try_with(|t| {
@@ -1175,6 +1214,9 @@ impl ArrayBody {
 	/// Replace the underlying array slots without invoking callbacks.
 	pub fn replace_elems(&self, items: Vec<Sv>) -> Vec<Sv> { self.elems.replace(items) }
 
+	/// Whether element access goes through a tie object.
+	#[inline]
+	pub(super) fn is_tied(&self) -> bool { self.tie.borrow().is_some() }
 	pub(super) fn tie(&self) -> Option<Value> { self.tie.borrow().clone() }
 	pub(super) fn replace_tie(&self, tie: Option<Value>) -> Option<Value> { self.tie.replace(tie) }
 }
@@ -1249,6 +1291,9 @@ impl HashBody {
 		Some(sv)
 	}
 
+	/// Whether element access goes through a tie object.
+	#[inline]
+	pub(super) fn is_tied(&self) -> bool { self.tie.borrow().is_some() }
 	pub(super) fn tie(&self) -> Option<Value> { self.tie.borrow().clone() }
 	pub(super) fn replace_tie(&self, tie: Option<Value>) -> Option<Value> { self.tie.replace(tie) }
 }

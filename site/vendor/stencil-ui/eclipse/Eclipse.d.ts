@@ -19,6 +19,12 @@ export interface EclipseProps {
      * sweeps the ground behind a flaring corona, for as long as the page's tile flip takes.
      */
     ground?: EclipseGround;
+    /**
+     * A still sky: no WebGPU, no drifting dust. It is painted again only as its shape or its box
+     * changes, off the main thread. For a sky behind a whole page, where a canvas that never
+     * rests keeps the page's glass and the reader's GPU busy. Read once, at mount.
+     */
+    quiet?: boolean;
     class?: string;
     /** Names the eclipse as an image; without it the eclipse is decoration. */
     'aria-label'?: string;

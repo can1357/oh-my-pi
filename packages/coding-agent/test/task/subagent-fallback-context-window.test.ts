@@ -13,7 +13,12 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
+import {
+	type SubagentProgressPayload,
+	TASK_SUBAGENT_PROGRESS_CHANNEL,
+} from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import {
 	assistantStop,
 	childSessionDefaults,
@@ -49,6 +54,11 @@ describe("subagent context window after a model swap", () => {
 		const primary = model("sub-omp", "k3-256k", 256_000);
 		const fallback = model("openai-codex", "gpt-6-sol", 500_000);
 		const snapshots: AgentProgress[] = [];
+		const frames: SubagentProgressPayload[] = [];
+		const eventBus = new EventBus();
+		eventBus.on(TASK_SUBAGENT_PROGRESS_CHANNEL, payload => {
+			frames.push(payload as SubagentProgressPayload);
+		});
 		const { emit, subscribe } = sessionEvents();
 		let activeModel = primary;
 		const recovery = new TurnRecovery({
@@ -65,6 +75,9 @@ describe("subagent context window after a model swap", () => {
 			subscribe,
 			get servingModel() {
 				return recovery.servingModel;
+			},
+			get compactionBoundaries() {
+				return { thresholdPercent: (128_000 / activeModel.contextWindow!) * 100, speculationPercent: null };
 			},
 			prompt: async () => {
 				activeModel = fallback;
@@ -92,6 +105,7 @@ describe("subagent context window after a model swap", () => {
 					getAvailable: () => [primary, fallback],
 					getApiKey: async () => "test-key",
 				} as never,
+				eventBus,
 				onProgress: progress => {
 					snapshots.push({ ...progress });
 				},
@@ -104,5 +118,11 @@ describe("subagent context window after a model swap", () => {
 		expect(
 			snapshots.findLast(snapshot => snapshot.resolvedModelIdentity === "openai-codex/gpt-6-sol")?.contextWindow,
 		).toBe(500_000);
+		// RPC hosts draw these on the gauge, so they must describe the same model as its window.
+		for (const { progress, compactionBoundaries } of frames) {
+			if (compactionBoundaries)
+				expect(compactionBoundaries.thresholdPercent).toBe(12_800_000 / progress.contextWindow!);
+		}
+		expect(frames.at(-1)?.compactionBoundaries?.thresholdPercent).toBe(25.6);
 	});
 });
