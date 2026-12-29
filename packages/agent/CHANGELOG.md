@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/compact` no longer drops the end of a message too large to summarize: it now stops and suggests `/compact shake` or `/compact spotlight` ([#24314](https://github.com/can1357/oh-my-pi/pull/24314) by [@ArcueidMP](https://github.com/ArcueidMP)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Fixed

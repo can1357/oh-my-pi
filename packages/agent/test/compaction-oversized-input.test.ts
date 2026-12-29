@@ -152,6 +152,28 @@ describe("summarization input budget", () => {
 		expect(accepted.at(-1)).toContain("turn 59");
 	});
 
+	test("retries a rejected pair without dropping a message larger than the halved budget", async () => {
+		// Each " work" is one token here. The 170k pair exceeds the provider's
+		// 160k limit, but both messages fit alone, including the 110k second one.
+		const first = `FIRST${" work".repeat(60_000)} END FIRST`;
+		const second = `SECOND${" work".repeat(110_000)} END SECOND`;
+		const messages: AgentMessage[] = [
+			{ role: "user", content: first, timestamp: 1 },
+			{ role: "user", content: second, timestamp: 2 },
+		];
+		let call = 0;
+		const { accepted, rejected } = spyProviderCap(160_000 * 5, () => `summary ${++call}`);
+
+		const summary = await generateSummary(messages, model(1_000_000), 16_384, "test-key");
+
+		expect(rejected).toHaveLength(1);
+		expect(accepted).toHaveLength(2);
+		expect(accepted[0].includes(first)).toBe(true);
+		expect(accepted[1].includes(second)).toBe(true);
+		expect(accepted[1]).toContain("<previous-summary>\nsummary 1\n</previous-summary>");
+		expect(summary).toBe("summary 2");
+	});
+
 	test("keeps the window floor inside a small model's context", async () => {
 		// An absolute 16,384-token floor plus reserves would exceed a 40k window outright; the floor
 		// scales with the window, so a small-context model still folds.
@@ -182,6 +204,36 @@ describe("summarization input budget", () => {
 
 		expect(rejected.length).toBeGreaterThan(0);
 		expect(summary).toBe(`summary ${call}`);
+	});
+
+	test.each([
+		["the catalog window rules out", 40_000, 0],
+		["the provider rejects", 400_000, 1],
+	])("fails rather than cutting a message %s", async (_, contextWindow, requests) => {
+		const { accepted, rejected } = spyProviderCap(160_000, () => "summary");
+		const paste: AgentMessage = { role: "user", content: `${"work ".repeat(60_000)}END OF PASTE`, timestamp: 1 };
+		const error = await generateSummary([paste], model(contextWindow), 16_384, "test-key").catch(error => error);
+
+		// Auto-compaction reads this flag to move on to a larger model or the next method instead of retrying.
+		expect(AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)).toBe(true);
+		expect(rejected).toHaveLength(requests);
+		expect(accepted).toEqual([]);
+	});
+
+	test.each([
+		["only the planning margin would exclude it", model(200_000), 150_000],
+		["the output allowance leaves the window no room", model(16_000), 1_500],
+		// Gemini 4 budgets are checked in bytes, several times the token count.
+		[
+			"only its byte count exceeds the budget",
+			{ ...getBundledModel("google", "gemini-4-neon"), contextWindow: 40_000 },
+			10_000,
+		],
+	])("sends a message whole when %s", async (_, summarizer, words) => {
+		const spy = spyComplete();
+		const text = `${"work ".repeat(words)}END OF MESSAGE`;
+		await generateSummary([{ role: "user", content: text, timestamp: 1 }], summarizer, 16_384, "test-key");
+		expect(promptsOf(spy)[0].includes(text)).toBe(true);
 	});
 
 	test("propagates a non-overflow failure instead of shrinking", async () => {
