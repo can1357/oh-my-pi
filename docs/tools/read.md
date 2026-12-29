@@ -87,7 +87,7 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 
 1. `ReadTool.execute()` accepts `{ path }`. `file://...` inputs are expanded first with `expandPath()`.
 2. It tries web URL handling via `parseReadUrlTarget()` from `packages/coding-agent/src/tools/fetch.ts`.
-   - Plain URL reads call `executeReadUrl()`.
+   - Plain URL reads call `fetchReadUrl()`.
    - URL reads with line selectors fetch/render into the URL cache as needed, then paginate the rendered text locally.
 3. It checks the internal URL router, including built-ins and MCP-advertised schemes.
    - URLs of file-backed schemes that the router locates to a local file (`local://` (spills included), `agent://`, `skill://`, `memory://root/...`, `vault://`, ...) read that file through the filesystem pipeline, so images, `:img`, conversion, selectors, streaming, and snapshots behave like filesystem reads while the URL stays the result's source. An image question (`?q=`) is split off only for `local://` and `attachment://` images; on other schemes `?q=` stays part of the URL.
@@ -173,9 +173,19 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 
 ### Video
 
-- Requires `ffmpeg` and `ffprobe`. Bare video reads return metadata plus a contact-sheet preview for image-capable models; text-only models receive metadata and frame-read hints.
+- Requires `ffmpeg` and `ffprobe`. A model that takes video input is sent the video itself, unless it is over the provider's request size limit. Other image-capable models get metadata plus a contact-sheet preview; text-only models get metadata and frame-read hints.
+- `:90-150` or `:1:30-2:30` reads that part of a video or audio file; a bare number is seconds.
 - `:412` selects a frame index; `:1h5m42s`, `:90s`, or `:01:23` selects a timestamp. These are frame selectors, not text line numbers.
 - `?q=` image questions are not supported for video.
+
+### Transcripts
+
+For sounds, tone of voice, or background noise, read the recording directly with a model that takes audio. A transcript captures speech only, and its timestamps are approximate.
+
+- `talk.mp3:transcript` or `clip.mp4:transcript` returns what is said as `[mm:ss.s] text` lines. `:10:00-12:00:transcript` transcribes part of a recording; its times still count from the start of the file. Requires `ffmpeg`.
+- Each `:transcript` read is one request. It goes to the active model if that takes audio, else to the first model that does among those you set in `modelRoles` or `retry.fallbackChains` for `vision`, then `default`. With none configured the read fails and nothing is sent; other logged-in models are never used. `images.questionRouting: active` allows only the active model, and `images.questionTimeoutMs` limits the request. No other read makes that request, and a silent recording is reported without one.
+- One read covers up to 20 minutes; read a longer recording in clips.
+- When a recording or clip returns metadata or a preview without sound, the result names the model `:transcript` would use, if there is one. The suggested selector keeps the clip's bounds.
 
 ### Profiler reports
 
@@ -277,6 +287,7 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
    - `help://<tool>` lists that tool's doc topics, one `help://<tool>/<topic>` per line; `help://<tool>/<topic>` reads one topic. The scheme is read-only.
    - `ssh://host/<path>` reads a remote UTF-8 file or directory; bare `ssh://` lists configured hosts. Files and directory listing responses are limited to 1 MiB and require a verified POSIX remote shell. Directory scopes are also traversable by search tools without a local mount. `ssh://host/~/path` and `ssh://host/~` resolve against the connected remote account's `HOME`, never the local home; only this literal `/~/` or `/~` URI spelling expands. `/%7E/` remains a literal absolute tilde directory, `/~user` is unsupported, and other shell expansions do not run. Percent-encode literal `:`, `?`, or `#` in the path.
    - `history://current/full` exposes the caller's complete current branch when `compaction.experimentalContextManagement` is enabled. It includes original text, tool outputs, entry IDs, and compaction boundaries. Use shared line/raw selectors such as `history://current/full:raw:1-200`. `?detail=`, `?budget=` and `?turns=` read the branch as a `history://<id>` transcript, compacted turns included. A fragment, an extra path, or a trailing slash after `full` is rejected. It requires a matching live session owner and never falls back to registry or disk lookup. Bare `history://current` reads the same unless an agent is named `current`. See [experimental context windows](../compaction.md#experimental-notes-backed-context-windows).
+   - `history://current/archive` reads the caller's archived tool arguments and text results after [SnapCompact](../compaction.md#snapcompact-method), even with experimental context management off. It stops at the latest `/clear` and excludes the retained tail. Search with `grep`, then read lines such as `history://current/archive:45-50:raw`. Queries, fragments and subpaths are rejected.
 - `#handleInternalUrl()` behavior:
    - parses the URL with `parseInternalUrl()` so colons inside the host segment are legal
    - handles URLs with no local file (virtual, remote, and device schemes, plus located schemes whose target is a directory or missing)
@@ -294,7 +305,8 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 ### Web URLs
 
 - `parseReadUrlTarget()` accepts `http://`, `https://`, or `www.` targets.
-- Plain URL reads call `executeReadUrl()` in `packages/coding-agent/src/tools/fetch.ts`.
+- Plain URL reads call `fetchReadUrl()` in `packages/coding-agent/src/tools/fetch.ts`.
+- A link to an audio or video file is downloaded (up to 50 MiB) when the model takes that input, then read like a local file; `:90-150` and `:1:30-2:30` clips work. Otherwise only its type is reported. `:transcript` on a link that ends in an audio or video extension downloads it whatever the model takes.
 - `:raw` returns the response body without a transport header or whitespace normalization; URL, Content-Type, Method, and notes remain in structured details. Plain URL reads prefer rendered/reader-friendly output and keep the transport header below.
 - `:N`, `:A-B`, `:A+C`, and comma-separated multi-ranges do not refetch when cached output is usable. They page over cached output from the prior or current URL render.
 - URL render pipeline in `renderUrl()`:
@@ -371,7 +383,7 @@ Notes: ...
    - table list cap `500`
    - render width `120`, column width `40`
    - busy timeout `3000` ms
-- URL read result shown to the model is truncated to `300` lines and `50 KiB` in `executeReadUrl()`; full cached output can be attached as an artifact.
+- URL read result shown to the model is truncated to `300` lines and `50 KiB` in `readUrlEntryResult()`; full cached output can be attached as an artifact. A program's read (eval's `read()` and `tool.read()`) skips these preview limits and the footer naming the next range, but not the `50 MiB` download cap. A page cut by that cap says so in the `Notes:` line of a plain read's header; `:raw` and line-range text does not, so check `details.truncated` and `details.notes` from `tool.read()`.
 - Inline fetched URL images:
    - source bytes cap `20 MiB`
    - post-resize inline output cap `300 KiB`
