@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- When an isolated task deletes a file that you have added lines to since it started, merging its changes back no longer deletes the file with your lines. The patch is not applied, and nothing is changed.
+- When an isolated task deletes a file that you have added lines to since it started, merging its changes back no longer deletes the file with your lines. The patch is not applied, and nothing is changed. AI staging in `/git` and selective commits no longer drop staged lines when they delete a file.
 
 ## [19.8.16] - 2026-12-29
 
