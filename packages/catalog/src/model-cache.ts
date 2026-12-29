@@ -909,7 +909,7 @@ const MaterializedModel = type({
 	// configuration at request time, and their bundled rows carry "".
 	baseUrl: "string",
 	reasoning: "boolean",
-	input: "('text' | 'image' | 'audio')[] > 0",
+	input: "('text' | 'image' | 'audio' | 'video')[] > 0",
 	"headers?": "undefined",
 	supportsComputerUseConfig: "boolean | null",
 	contextWindow: "number > 0 | null",
@@ -1022,6 +1022,24 @@ export function readCacheForHeaderRestore<TApi extends Api>(
 ): CacheEntry<TApi> | null {
 	if (snapshots) return forReader(withFreshness(snapshots.get(providerId) ?? null, ttlMs, now), "restoreHeaders");
 	return readCache(providerId, ttlMs, now, dbPath, "restoreHeaders");
+}
+
+/** The namespace starting with `prefix` whose complete discovered list was written last, if any. */
+export function newestModelCacheNamespace(prefix: string, dbPath?: string): string | undefined {
+	try {
+		const { resolvedPath, shared } = resolveCacheDb(dbPath);
+		return runModelCacheDb(resolvedPath, shared, db =>
+			db
+				.query<{ provider_id: string }, [string, string, number]>(
+					`SELECT provider_id FROM model_cache
+					WHERE provider_id >= ? AND provider_id < ? AND version = ? AND authoritative = 1
+					ORDER BY updated_at DESC LIMIT 1`,
+				)
+				.get(prefix, `${prefix}\u{10ffff}`, CACHE_SCHEMA_VERSION),
+		)?.provider_id;
+	} catch {
+		return undefined;
+	}
 }
 
 type CacheRead = "shared" | "restoreHeaders";

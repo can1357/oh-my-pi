@@ -26,7 +26,7 @@ impl<'s, 'h> Parser<'s, 'h> {
 			kind: ExprKind::Regex(RegexExpr { kind: RegexKind::Compile, pattern, modifiers: if extended { vec![b'x'] } else { Vec::new() } }),
 		};
 		let stmt = Stmt { location: location.clone(), label: None, kind: StmtKind::Expr(expr) };
-		Ok(Program { file: self.file.clone(), package: self.pkg.clone(), body: Block { location, stmts: vec![stmt] }, data: None })
+		Ok(Program { file: self.file.clone(), package: self.pkg.clone(), body: Block { location, stmts: vec![stmt], scope: ScopeFacts::default() }, data: None })
 	}
 
 	/// Parse unprefixed strings, backticks or slash-delimited matches.
@@ -246,7 +246,7 @@ impl<'s, 'h> Parser<'s, 'h> {
 			child.scope(|inner| Box::pin(async move {
 				let stmts = inner.statements(false).await?;
 				if inner.peek().kind != Kind::Eof { return Err(inner.error()); }
-				Ok(Block { location: loc, stmts })
+				Ok(Block { location: loc, stmts, scope: ScopeFacts::default() })
 			})).await
 		}.await;
 		if let (Some(before), Some(after)) = (tail, child.lex.take_heredoc_tail())
