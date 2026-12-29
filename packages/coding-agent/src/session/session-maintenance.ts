@@ -4122,8 +4122,9 @@ export class SessionMaintenance {
 	#queuedSubmissionQuery(context: AgentTurnEndContext | undefined): string | undefined {
 		const agent = this.#host.agent;
 		const live = agent.peekLiveSteeredMessages();
-		// Once the model has any of it, the next request carries nothing else.
-		if (context?.liveSteeringAccepted) return queuedSubmissionQuery(live);
+		// Once the model has any of it, the next request carries nothing else. Steering queued during a replayed
+		// tool batch waits too, but still gets its cold pass now: the next request already goes out on the cold cache.
+		if (context?.queueWaits && live.length > 0) return queuedSubmissionQuery(live);
 		const queued = agent.peekSteeringQueue();
 		const steering = live.length > 0 ? [...live, ...queued] : queued;
 		return queuedSubmissionQuery(steering.length > 0 || context?.willContinue ? steering : agent.peekFollowUpQueue());
@@ -4137,12 +4138,12 @@ export class SessionMaintenance {
 		const agent = this.#host.agent;
 		// Steering a provider took during the reply goes out ahead of the queue, and holds follow-ups back too.
 		const live = agent.peekLiveSteeredMessages();
-		// Once the model has any of it, the next request carries nothing else.
-		if (context?.liveSteeringAccepted) return this.#tokenizer.countMessages(live);
-		// A resumed tool batch ran after the run took its first steering, and the queue waits behind that. A record
-		// can outlast its message entering the context, which counts it already.
-		const taken = agent.peekDeliveringMessages().filter(message => !activeMessages.includes(message));
-		if (taken.length > 0) return this.#tokenizer.countMessages(taken);
+		if (context?.queueWaits) {
+			// A replayed tool batch ran after the run took its first steering. A record can outlast its message
+			// entering the context, which counts it already.
+			const taken = agent.peekDeliveringMessages().filter(message => !activeMessages.includes(message));
+			return this.#tokenizer.countMessages(live) + this.#tokenizer.countMessages(taken);
+		}
 		const steers = context?.willContinue || live.length > 0 || agent.peekSteeringQueue().length > 0;
 		return (
 			this.#tokenizer.countMessages(live) +

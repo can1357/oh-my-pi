@@ -114,8 +114,11 @@ export interface AgentTurnEndContext {
 	 * as text. The agent loop always sends it; absent is equivalent to `false`.
 	 */
 	continuesTurn?: boolean;
-	/** True when the provider took steering into this response: the next request adds only live steering, not the queue. */
-	liveSteeringAccepted?: boolean;
+	/**
+	 * True when the next request takes nothing more from the queue: it adds only the live steering the provider
+	 * took into this response, or after a replayed tool batch only the steering dequeued before that batch ran.
+	 */
+	queueWaits?: boolean;
 	/** Tool calls in `message` that resolved to no tool (unknown name), so nothing ran. */
 	unresolvedToolCallIds?: string[];
 }

@@ -1559,6 +1559,8 @@ async function runLoopBody(
 			await emitTurnEnd(stream, currentContext, resumeTail, executionResult.toolResults, config, signal, {
 				willContinue: !isDeadlineExceeded(config.deadline),
 				unresolvedToolCallIds: executionResult.unresolvedToolCallIds,
+				// Steering was polled before the batch, and is not polled again until after the next reply.
+				queueWaits: true,
 				...(resumeContextMessage ? { additionalMessages: [resumeContextMessage] } : {}),
 			});
 			turnOpen = false;
@@ -2076,7 +2078,7 @@ async function runLoopBody(
 					willContinue: hasMoreToolCalls && !isDeadlineExceeded(config.deadline),
 					unresolvedToolCallIds,
 					continuesTurn,
-					liveSteeringAccepted: liveAccepted.length > 0,
+					queueWaits: liveAccepted.length > 0,
 				});
 				turnOpen = false;
 

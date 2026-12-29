@@ -633,7 +633,11 @@ describe("automatic compaction method chain", () => {
 		expect(state.passesBefore).toEqual([1, 3]);
 	});
 
-	it("counts steering taken before a replayed tool batch", async () => {
+	it.each([
+		{ name: "taken before the batch, in the next request", duringBatch: false, passes: [1, 3] },
+		// The next request goes out without it; the one after that reply delivers it.
+		{ name: "sent during the batch, one request later", duringBatch: true, passes: [1, 4] },
+	])("counts steering around a replayed tool batch: $name", async ({ duringBatch, passes }) => {
 		vi.spyOn(compactionModule, "compact").mockImplementation(async preparation => {
 			if (state.mock.calls.length < 3) throw new Error("400 invalid request");
 			return compactionResult(preparation);
@@ -642,13 +646,16 @@ describe("automatic compaction method chain", () => {
 			{ content: ["done"], usage: { input: 370_000 } },
 			{ ...toolCallResponse("noop", {}, "a"), usage: { input: 370_000 } },
 			{ content: [], stopReason: "error", errorMessage: "invalid_request_error: bad request" },
-			{ content: ["again"], usage: { input: 1_000 } },
+			{ content: ["again"], usage: { input: duringBatch ? 370_000 : 1_000 } },
+			{ content: ["last"], usage: { input: 1_000 } },
 		];
 		const state = await start(["soft"], responses, largeLastTurn, false);
 		const [tool] = state.session.agent.state.tools;
+		const steer = () => state.session.agent.steer({ role: "user", content: words(12_000), timestamp: Date.now() });
 		let calls = 0;
 		vi.spyOn(tool!, "execute").mockImplementation(async () => {
 			if (++calls === 1) throw new Error("interrupted");
+			if (duringBatch) steer();
 			return { content: [{ type: "text", text: "ok" }] };
 		});
 
@@ -657,11 +664,12 @@ describe("automatic compaction method chain", () => {
 		await state.session.prompt("two");
 		await state.session.waitForIdle();
 		expect(await state.session.retry()).toBe(true);
-		state.session.agent.steer({ role: "user", content: words(12_000), timestamp: Date.now() });
+		if (!duringBatch) steer();
 		await state.session.waitForIdle();
 
 		expect(calls).toBe(2);
-		expect(state.passesBefore).toEqual([1, 3]);
+		expect(state.passesBefore).toEqual([...passes]);
+		expect(state.mock.calls).toHaveLength(duringBatch ? 5 : 4);
 	});
 
 	it("compacts again when the model rejects a request as too long", async () => {
