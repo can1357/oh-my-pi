@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Azure OpenAI Responses no longer replays a request after a transient HTTP error response that its transport already retried or chose not to retry ([#24960](https://github.com/can1357/oh-my-pi/pull/24960) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
