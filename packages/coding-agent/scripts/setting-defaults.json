@@ -93,6 +93,7 @@
 		],
 		"compaction.midTurnEnabled": true,
 		"compaction.remoteStreamingV2Enabled": true,
+		"compaction.snapcompactReminder": false,
 		"compaction.spotlightTargetTokens": 64000,
 		"compaction.supersedeReads": true,
 		"compaction.thresholdPercent": -1,
