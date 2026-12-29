@@ -294,8 +294,9 @@ export declare class DesktopSession {
 }
 
 /**
- * Incrementally ingests old/new text and computes an exact line diff on a
- * worker thread once both sides finish.
+ * Incrementally ingests old/new text and computes a line diff on a worker
+ * thread once both sides finish, with the limits of
+ * [`structured_patch_hunks`].
  *
  * Complete lines are observable during ingestion. Only equal leading lines
  * are declared stable before EOF; future input can change Myers alignment
@@ -326,7 +327,7 @@ export declare class DiffStream {
    * and back into the differ.
    */
   openFile(side: DiffSide, path: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<DiffStreamProgress>
-  /** Compute exact Myers runs and unified hunks off the JavaScript thread. */
+  /** Compute line runs and unified hunks off the JavaScript thread. */
   finish(context?: number | undefined | null): Promise<DiffStreamResult>
 }
 
@@ -2912,7 +2913,7 @@ export interface DiffStreamProgress {
   tooLarge: boolean
 }
 
-/** Exact line-diff output produced when a [`DiffStream`] finishes. */
+/** Line-diff output produced when a [`DiffStream`] finishes. */
 export interface DiffStreamResult {
   /** Line-token Myers runs used to align the complete files. */
   runs: Array<DiffRun>
@@ -4901,6 +4902,12 @@ export interface ProcessTerminateOptions {
   /** Also signal the process group when supported by the platform. */
   group?: boolean
   /**
+   * On Unix, send TERM to this process alone: it forwards the signal and
+   * exits once what it runs is gone. A hard kill still reaches the group and
+   * all descendants.
+   */
+  rootForwardsTerm?: boolean
+  /**
    * Milliseconds to wait after polite termination before hard-killing.
    * Omit to use the default grace period. Pass a negative value to skip the
    * graceful phase and hard-kill immediately.
@@ -5853,6 +5860,11 @@ export interface ShellRunOptions {
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
+   * Unix process shells only. Forward TERM without starting a deadline.
+   * The normal abort signal still bounds cleanup on a subsequent hangup.
+   */
+  termSignal?: AbortSignal
+  /**
    * Filesystem for this run and the background jobs it leaves, replacing
    * the session's; later runs see the session's filesystem again.
    */
@@ -6141,6 +6153,11 @@ export declare function startConsoleInputReader(callback: (err: null | Error, ch
  * Unified-diff hunks with jsdiff
  * `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`
  * semantics. `context` defaults to 4 like jsdiff.
+ *
+ * Past 5,120 added plus removed lines, the hunks still turn the old text into
+ * the new one, but they can differ from jsdiff's. Files with moved or repeated
+ * blocks can then show noticeably more changed lines, and distant edits in
+ * them can end up in one hunk.
  */
 export declare function structuredPatchHunks(oldText: string, newText: string, context?: number | undefined | null): Array<PatchHunk>
 
