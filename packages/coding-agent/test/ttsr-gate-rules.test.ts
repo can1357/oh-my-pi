@@ -1870,6 +1870,9 @@ describe("TTSR gate rules", () => {
 
 		it.skipIf(process.platform === "win32").each([
 			["an archive member", "pack.zip:a.ts", ["pack.zip"]],
+			["an archive member under ./", "./pack.zip:a.ts", ["pack.zip"]],
+			["an archive member by absolute path", "<cwd>/pack.zip:a.ts", ["pack.zip"]],
+			["a database row under ./", "./data.db:files:a.ts", ["data.db"]],
 			["conflict://*", "conflict://*", ["src/a.ts", "src/b.ts"]],
 		])("[probe-17] tells a command every file a write to %s changes", async (_kind, target, files) => {
 			const session = newSession();
@@ -1891,7 +1894,7 @@ describe("TTSR gate rules", () => {
 				[tool],
 				cwd,
 			);
-			const args = { path: target, content: "one();" };
+			const args = { path: target.replace("<cwd>", cwd), content: "one();" };
 
 			expect(await coordinator.gateToolCall({ tool, args, toolCallId: "call-1" })).toEqual({ covered: true });
 			// One object: the command ran once, whatever number of files the call changes.

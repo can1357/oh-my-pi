@@ -45,7 +45,10 @@ export type TtsrHookErrorHandler = (toolName: string, hook: TtsrMatcherHook, err
 export interface GateOutput {
 	output: TtsrOutput;
 	judged: TtsrOutput;
-	/** Files the call writes for this output that its arguments do not name: a recovered path, or a link's target. */
+	/**
+	 * Files the call writes for this output that its arguments do not name: a recovered path, a link's target, or the
+	 * archive or database holding a member or row, never the member or row itself.
+	 */
 	written?: readonly string[];
 }
 
@@ -286,8 +289,14 @@ export class TtsrToolInspector {
 	): GateOutput[] {
 		const { output, judged } = gateOutput;
 		const filePaths = output.context.filePaths ?? [];
-		/** By location, the names each changed file has besides `filePaths`, and the paths that tell its language. */
-		const changed = new Map<string, { names: Set<string>; spellings: string[]; languagePaths: string[] }>();
+		/**
+		 * By location, the names each changed file and its written members or rows have besides `filePaths`, and the
+		 * paths that tell its language.
+		 */
+		const changed = new Map<
+			string,
+			{ names: Set<string>; members: Set<string>; spellings: string[]; languagePaths: string[] }
+		>();
 		for (const { path: named, file, location, canonical, member } of targets) {
 			if (file === undefined || location === undefined || canonical === undefined) continue;
 			if (!this.#normalizePathCandidates(named).some(candidate => filePaths.includes(candidate))) continue;
@@ -300,15 +309,16 @@ export class TtsrToolInspector {
 				const followed = this.#gate && !spellingsOf(location, this.#gate.spellings).entries.includes(canonical);
 				entry = {
 					names: new Set(),
+					members: new Set(),
 					spellings: this.#normalizePathCandidates(location, followed, true),
 					languagePaths: paths.flatMap(name => this.#normalizePathCandidates(name, false, true)),
 				};
 				changed.set(location, entry);
 			}
-			const { names } = entry;
+			const { names, members } = entry;
 			if (file !== named) names.add(file);
 			const inner = `${file}:${member}`;
-			if (member !== undefined && inner !== named) names.add(inner);
+			if (member !== undefined && inner !== named) members.add(inner);
 			const opened = path.normalize(location).replaceAll("\\", "/");
 			// `file` only adds names to match by when the call names it otherwise.
 			const added = file !== named && this.#foundNames(file).includes(opened);
@@ -330,17 +340,18 @@ export class TtsrToolInspector {
 		const renamed = [...changed.values()].filter(({ names }) => names.size > 0);
 		// The files that only have the names the call gives them share the output as it is.
 		const plain = renamed.length === 0 || renamed.length < changed.size ? [gateOutput] : [];
-		const resolved = renamed.map(({ names, spellings, languagePaths }) => {
-			const files = [...names];
-			const shown = files.map(file => `\`${sanitizeText?.(file) ?? file}\``).join(", ");
-			const written = files.flatMap(file => this.#foundNames(file));
+		const resolved = renamed.map(({ names, members, spellings, languagePaths }) => {
+			const written = [...names];
+			const found = [...written, ...members];
+			const shown = found.map(name => `\`${sanitizeText?.(name) ?? name}\``).join(", ");
+			const foundPaths = found.flatMap(name => this.#foundNames(name));
 			return {
 				output: {
 					...output,
-					context: { ...output.context, filePaths: [...written, ...spellings, ...filePaths], languagePaths },
+					context: { ...output.context, filePaths: [...foundPaths, ...spellings, ...filePaths], languagePaths },
 				},
 				judged: { ...judged, subject: `${judged.subject} (writes ${shown})` },
-				written: files,
+				written,
 			};
 		});
 		return [...plain, ...resolved];
