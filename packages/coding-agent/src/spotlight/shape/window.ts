@@ -78,6 +78,8 @@ export interface WindowKnobs {
 	/** Absent for unscored or uniform results, whose ordinary selection is final. */
 	passages?: {
 		peaks: readonly number[];
+		/** Search peaks to fit without optional neighbours on the first pass. */
+		singleRows?: readonly number[];
 		named(line: number): boolean;
 		/** Only unstructured results may spend extra space from the preview's savings. */
 		previewChars?: number;
@@ -309,8 +311,8 @@ function passage({ table, diff, labels }: WindowKnobs, lo: number, hi: number): 
 
 /**
  * The valve's frame within `budget`. `width[i]` is line i's shown size; lines with `skip` set (already seen) are never
- * chosen. The first and last open lines first, then best-first by `scores` with neighbours; a table row brings its
- * table's structure, charged with it.
+ * chosen. After the first and last open lines, fit by `scores`. Searches rank named lines and markers ahead of
+ * up to three raw peaks, which initially skip optional neighbours. Required headers and labels are still charged.
  */
 export function frameLines(
 	width: readonly number[],
@@ -358,7 +360,8 @@ export function frameLines(
 		.sort((a, b) => scores[b] - scores[a] || a - b);
 	for (const i of order) {
 		if (why[i] !== "b") continue;
-		let unit = passage(k, ...neighborhood(lines, i, k.ctx));
+		const reach = k.passages?.singleRows?.includes(i) ? 0 : k.ctx;
+		let unit = passage(k, ...neighborhood(lines, i, reach));
 		let cost = FRAME_MARKER + hidden(unit);
 		if (used + cost > k.budget) {
 			unit = passage(k, i, i);
@@ -535,6 +538,15 @@ function exchangePassages(
 		if (missing) bids.push({ line, unit, priority: bids.length ? missing : 0 });
 	}
 	if (!bids.length) return initial;
+	// A reserved search hit can win first refusal just for its neighbours. Try the strongest
+	// hidden row first, but leave its full passage in the queue in case the context also fits.
+	if (k.passages?.singleRows?.length && reasonShows(prior[bids[0].line])) {
+		const hidden = bids.find(bid => prior[bid.line] === "b");
+		if (hidden) {
+			const { line } = hidden;
+			bids.push({ line, unit: passage(k, line, line), priority: -1 });
+		}
+	}
 	const limit = Math.min(footprint(width, prior), initial.budget);
 	let used = footprint(width, why);
 	if (used >= limit) return initial;

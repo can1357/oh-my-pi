@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Spotlight gives up to three top-ranked search hits priority over optional context so longer matches are less likely to disappear ([#24852](https://github.com/can1357/oh-my-pi/pull/24852) by [@dbc-hbin](https://github.com/dbc-hbin)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

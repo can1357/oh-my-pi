@@ -677,6 +677,10 @@ async function shapeSubject(
 		const budget = Math.min(Math.max(EXEMPT_MAX, windowBudget), windowBudget + bodies);
 		const peaks =
 			spot && !uniform && (!b.view.scores || !source?.length) ? peakLines(lines, witnessed, spot, order) : undefined;
+		// Put the strongest search hits above density (at most 1), below markers and named lines (10+).
+		// Fit the rows first. The passage pass can still fill in their neighbours.
+		const singleRows = search && peaks ? peaks.slice(0, 3).filter(i => !forced[i] && !namedBody(i)) : [];
+		for (const [rank, i] of singleRows.entries()) scores[i] = singleRows.length - rank;
 		const chosen = frameLines(width, lines, witnessed, scores, {
 			budget,
 			// Neighbours of a line that differs in uniform output are routine lines themselves.
@@ -690,6 +694,7 @@ async function shapeSubject(
 			passages: peaks?.length
 				? {
 						peaks,
+						singleRows,
 						named: i => asked[i] || namedBody(i),
 						previewChars: folded ? undefined : previewChars,
 					}

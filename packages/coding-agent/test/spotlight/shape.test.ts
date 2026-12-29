@@ -1629,6 +1629,60 @@ describe("spotlight shaping", () => {
 		expect(out.text.length).toBeLessThan(input.text.length / 2);
 	});
 
+	it("keeps the highest-scored search hit even when its length pushes it down the density order", async () => {
+		const bodies = ["return total", "raise ValueError()", "key = read(obj)", "if ok:"];
+		const lines = Array.from({ length: 181 }, (_, i) =>
+			`src/f.py:${i + 1}: ${bodies[i % bodies.length]}`.padEnd(i === 17 ? 96 : 60, "x"),
+		);
+		const text = lines.join("\n");
+		const rank = (item: string) => {
+			const i = lines.indexOf(item);
+			return i === 17 ? 1 : ((i * 37) % 181) / 362;
+		};
+		for (const tool of ["bash", "grep", "find", "glob"]) {
+			const input = tool === "bash" ? bash("rg -n . src", text) : { tool, path: "src", text, cwd: "/nonexistent" };
+			const out = await shape(input, { rank });
+			expect(out.lines?.why[17]).toBe("a");
+			expect(out.text).toContain(lines[17]);
+		}
+	});
+
+	it("keeps an intent match ahead of three long search peaks competing for the same window", async () => {
+		const bodies = ["fetch(item)", "42", "True", "build(ctx)"];
+		const lines = Array.from({ length: 80 }, (_, i) =>
+			`src/f.py:${i + 1}: result_${i} = ${bodies[i % bodies.length]}`.padEnd(105, "x"),
+		);
+		const peaks = [15, 35, 55];
+		for (const i of peaks) lines[i] = `src/f.py:${i + 1}: record_${i} = ${"x".repeat(330)}`;
+		lines[65] = `src/f.py:66: retryBackoff = ${"x".repeat(320)}`;
+		const input = bash("rg -n . src", lines.join("\n"));
+		const rank = (item: string) => (peaks.includes(lines.indexOf(item)) ? 1 : 0);
+		const unnamed = await shape(input, { rank });
+		expect(unnamed.text).not.toContain(lines[65]);
+		for (const i of peaks) expect(unnamed.text).toContain(lines[i]);
+
+		const named = await shape(input, { rank, ctx: { intent: "Find retryBackoff" } });
+		expect(named.text).toContain(lines[65]);
+		expect(named.lines?.rank?.budget).toBe(2_000);
+		expect(named.lines?.rank?.used).toBeLessThanOrEqual(2_000);
+	});
+
+	it("fits a hidden fourth search hit before filling in neighbours of an already visible peak", async () => {
+		const bodies = ["one", "two", "three", "four"];
+		const lines = Array.from({ length: 100 }, (_, i) =>
+			`src/f.py:${i}: ${bodies[i % bodies.length]}`.padEnd(i === 70 ? 180 : 80, "x"),
+		);
+		const peaks = [10, 30, 50, 70];
+		const out = await shape(bash("rg -n . src", lines.join("\n")), {
+			rank: item => {
+				const i = lines.indexOf(item);
+				return peaks.includes(i) ? 1 - i / 1_000 : (((i * 37) % 100) / 100) * 0.3;
+			},
+		});
+		for (const i of peaks) expect(out.text).toContain(lines[i]);
+		expect(out.lines?.rank?.used).toBeLessThanOrEqual(2_000);
+	});
+
 	it("uses the tighter ~2.6k search valve for grep and bash rg/find without cutting diffs", async () => {
 		const hits = Array.from(
 			{ length: 42 },
