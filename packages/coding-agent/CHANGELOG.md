@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
+- Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
+
 ### Fixed
 
 - Lines added at the end of a file and staged already are no longer staged a second time when an agent commits them ([#24717](https://github.com/can1357/oh-my-pi/pull/24717) by [@ArcueidMP](https://github.com/ArcueidMP)).
