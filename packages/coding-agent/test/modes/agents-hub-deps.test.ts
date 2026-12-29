@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
-import { createMockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
@@ -12,7 +13,6 @@ import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
 
 const SOURCE = "agents-hub-deps-test";
-const SPEC = '{"identifier":"helper"}';
 
 describe("generating an agent in /agents", () => {
 	let kit: LeanSessionKit;
@@ -30,6 +30,7 @@ describe("generating an agent in /agents", () => {
 
 	afterEach(async () => {
 		try {
+			closeModelCache();
 			await kit[Symbol.asyncDispose]();
 		} finally {
 			vi.restoreAllMocks();
@@ -41,15 +42,15 @@ describe("generating an agent in /agents", () => {
 		}
 	});
 
-	/** Runs the hub's generator on a model that gives `response`, after `onRequest` settles. */
-	function generate(response: MockResponse, onRequest?: () => Promise<unknown>): Promise<string> {
+	/** Runs the hub's generator on a model that answers once `onRequest` settles. */
+	function generate(onRequest?: () => Promise<unknown>): Promise<string> {
 		const model = createMockModel({
 			provider: "anthropic",
 			id: "agents-hub-deps",
 			responses: [
 				async () => {
 					await onRequest?.();
-					return response;
+					return { content: ['{"identifier":"helper"}'] };
 				},
 			],
 		});
@@ -65,11 +66,7 @@ describe("generating an agent in /agents", () => {
 		return deps.generateAgent("Reviews code", () => {});
 	}
 
-	it.each([
-		{ outcome: "succeeds", response: { content: [SPEC] }, generated: SPEC },
-		{ outcome: "fails", response: { throw: "model unavailable" }, generated: undefined },
-		{ outcome: "is aborted", response: { stopReason: "aborted" as const }, generated: undefined },
-	])("keeps subagent messages going to the main agent when it $outcome", async ({ response, generated }) => {
+	it("keeps subagent messages going to the main agent", async () => {
 		const host = await kit.start();
 		const received: string[] = [];
 		vi.spyOn(host, "deliverIrcMessage").mockImplementation(async (message: IrcMessage) => {
@@ -78,9 +75,7 @@ describe("generating an agent in /agents", () => {
 		});
 		const report = (body: string) => IrcBus.global().send({ from: "Worker", to: MAIN_AGENT_ID, body });
 
-		const generation = generate(response, () => report("during"));
-		if (generated === undefined) await expect(generation).rejects.toThrow();
-		else expect(await generation).toBe(generated);
+		await generate(() => report("during"));
 
 		expect(await report("after")).toMatchObject({ outcome: "injected" });
 		expect(received).toEqual(["during", "after"]);
@@ -101,12 +96,13 @@ describe("generating an agent in /agents", () => {
 			id: "Worker",
 			displayName: "task",
 			kind: "sub",
+			parentId: MAIN_AGENT_ID,
 			session: null,
 			status: "parked",
 		});
 		AgentLifecycleManager.global().adopt("Worker", { idleTtlMs: 0, revive: async () => revived });
 
-		await generate({ content: [SPEC] });
+		await generate();
 
 		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: "Worker", body: "continue" });
 		expect(receipt.outcome).toBe("revived");

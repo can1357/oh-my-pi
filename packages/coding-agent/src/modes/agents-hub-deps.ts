@@ -165,8 +165,8 @@ export function createAgentsHubDeps(
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
-				// Its own registry, id and depth: a second top-level "Main" would replace the host's registration,
-				// and disposing it would tear down the host's subagents.
+				// A second top-level "Main" would replace the host's registration, and its disposal would release
+				// the host's subagents.
 				agentRegistry: new AgentRegistry(),
 				agentId: "AgentGenerator",
 				taskDepth: 1,
