@@ -2642,7 +2642,9 @@ describe("tool guard", () => {
 							expect(stops).toEqual([stopped]);
 							// The harm guard judges the run itself; the gates see the cell and the calls the run makes.
 							const prelude = place === "the desktop" ? "computer" : "browser";
-							expect(harm.requests.map(({ state }) => (state as unknown as JudgedCall).call.tool)).toContain(prelude);
+							expect(harm.requests.map(({ state }) => (state as unknown as JudgedCall).call.tool)).toContain(
+								prelude,
+							);
 							expect(new Set(gated)).toEqual(new Set(["eval", "bash", "flagged"]));
 						});
 
