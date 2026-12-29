@@ -272,11 +272,14 @@ async function fetchAndRenderMrList(
 	};
 }
 
-/** `project` without a final dot in its host, and with www.gitlab.com, which redirects there, as gitlab.com. */
+/**
+ * The project the handler asks for, so without a final `.git`, in lower case. Its host has no final dot or port 443,
+ * which name the same server, and www.gitlab.com, which redirects there, is gitlab.com.
+ */
 function canonicalProject(project: string): string {
-	return project
-		.toLowerCase()
-		.replace(/^([^/]+)\.(?=\/)/, "$1")
+	return parseCanonicalGitlabProject(project)
+		.full.toLowerCase()
+		.replace(/^([^/:]+?)\.?(?::0*443)?(?=\/)/, "$1")
 		.replace(/^www\.(?=gitlab\.com\/)/, "");
 }
 
