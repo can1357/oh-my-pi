@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- JSON queries in `read` (`file.json?q=...`) can no longer read omp's environment variables through `$ENV` or `env` ([#24862](https://github.com/can1357/oh-my-pi/pull/24862) by [@Delije4](https://github.com/Delije4)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
