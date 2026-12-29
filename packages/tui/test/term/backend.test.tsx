@@ -113,26 +113,26 @@ describe("TermBackend animation", () => {
 		expect(driver.viewport).toEqual(["80"]);
 	});
 
-	it("keeps ticking an animation that starts between frames", async () => {
+	it("keeps ticking an animation that starts between frames", () => {
+		vi.useFakeTimers({ now: 0 });
 		// The welcome intro: a cached block repaints, reading the clock, the moment its start is set.
-		let clockReads = 0;
 		defineRolePainter("canvas", "test.intro", (node, cx) => {
 			if ((node.props() as { term?: { running?: boolean } }).term?.running !== true) {
 				return { rows: ["still"], width: 5 };
 			}
-			clockReads++;
 			return { rows: [`t${cx.now()}`], width: 20 };
 		});
 		const running = signal(false);
-		const { driver, backend } = mount(
+		const { driver } = mount(
 			() => ({ main: <canvas role="test.intro" paint={() => []} term={() => ({ running: running() })} /> }),
 			{ spinnerInterval: 5 },
 		);
+		expect(driver.viewport).toEqual(["still"]);
 		running.set(true);
-		await Bun.sleep(100);
-		backend.stop();
-		expect(clockReads).toBeGreaterThan(3);
-		expect(new Set(driver.frames.map(frame => frame.viewport.join("\n"))).size).toBeGreaterThan(3);
+		for (const now of [5, 10, 15, 20]) {
+			vi.advanceTimersByTime(5);
+			expect(driver.viewport).toEqual([`t${now}`]);
+		}
 	});
 });
 

@@ -545,7 +545,7 @@
    },
    "expect": {
     "textContains": [
-     "Operation 2 did not match a.ts"
+     "Note: operation 2 overlaps operation 1, so it was located in the file as operation 1 left it.\nOperation 2 did not match a.ts"
     ],
     "files": {
      "a.ts": "const value = newValue;\n"
