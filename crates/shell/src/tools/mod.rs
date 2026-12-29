@@ -300,6 +300,12 @@ impl SpawnLog {
 		child
 	}
 
+	/// The external `pid` now belongs to a run being stopped, which signals and
+	/// awaits it itself: the tool that ran it must not `KILL` it as left behind.
+	pub fn disown(&self, pid: u32) {
+		self.0.lock().spawns.retain(|s| s.pid != pid);
+	}
+
 	/// The tracked external `pid` is about to be reaped or let go of.
 	#[cfg(unix)]
 	fn release(&self, pid: u32) {

@@ -111,11 +111,11 @@ describe("apply_patch rendering", () => {
 	it("aligns rendered edit diff separators", () => {
 		const rendered = toolText({
 			name: "edit",
-			args: { path: "packages/coding-agent/src/tools/image-gen.ts" },
+			args: { path: "packages/coding-agent/src/tools/media-gen.ts" },
 			result: {
 				content: [{ type: "text", text: "" }],
 				details: {
-					path: "packages/coding-agent/src/tools/image-gen.ts",
+					path: "packages/coding-agent/src/tools/media-gen.ts",
 					op: "update",
 					diff: [
 						" 10|}",
