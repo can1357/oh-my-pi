@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Run `omp stats --predictions` to see how often you inserted at least one suggestion per turn alongside the per-alternative rate ([#23314](https://github.com/can1357/oh-my-pi/pull/23314) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Changed
 
 - Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
