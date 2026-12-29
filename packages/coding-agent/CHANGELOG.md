@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Mid-turn asides show how many images went to the agent with a request, including when you fold the card or reopen the session ([#24808](https://github.com/can1357/oh-my-pi/pull/24808) by [@wolfiesch](https://github.com/wolfiesch)).
+
 ### Changed
 
 - Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
