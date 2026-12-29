@@ -1091,7 +1091,8 @@ export class TtsrCoordinator {
 		const probeRefusal = async (count: number): Promise<OutputVerdict | undefined> => {
 			for (let index = 0; index < count; index++) {
 				const probed = await probeVerdicts[index];
-				if (probed) return { rule: candidates[index]!.rule, output: shown, unjudged: probed.unjudged, probed: true };
+				if (probed)
+					return { rule: candidates[index]!.rule, output: shown, unjudged: probed.unjudged, probed: true };
 			}
 			return undefined;
 		};
