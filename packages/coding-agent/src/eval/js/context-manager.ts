@@ -1,4 +1,6 @@
 import * as fs from "node:fs";
+import * as net from "node:net";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import type * as WorkerThreads from "node:worker_threads";
@@ -37,6 +39,7 @@ import {
 } from "../executor-base";
 import { shouldDetachKernel } from "../py/spawn-options";
 import { updateEvalState } from "../state";
+import { touchHookDir } from "../touch-hook/stage";
 import type { CellTouchLog } from "../touch-log";
 import {
 	type EvalDisplayOutput,
@@ -460,13 +463,61 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 				`JS eval worker smoke: \`bun --version\` in the kernel reached neither bun nor the bun stub: ${JSON.stringify(probe)}`,
 			);
 		}
+		await smokeTrackedWrite(session);
 	} finally {
 		await worker.terminate().catch(() => undefined);
 	}
 }
 
+/**
+ * A cell's `Bun.file().write()` must work and be reported while the file still has its old content.
+ * An executable whose built-in prototypes are read-only breaks the touch hook there.
+ */
+async function smokeTrackedWrite(session: JsSession): Promise<void> {
+	const root = await fs.promises.realpath(await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-touch-smoke-")));
+	const target = path.join(root, "tracked.txt");
+	const sock =
+		process.platform === "win32" ? `\\\\.\\pipe\\omp-touch-smoke-${crypto.randomUUID()}` : path.join(root, "s");
+	const reported: string[] = [];
+	const server = net.createServer(conn => {
+		let pending: Buffer = Buffer.alloc(0);
+		conn.on("error", () => conn.destroy());
+		conn.on("data", (chunk: Buffer) => {
+			pending = pending.length ? Buffer.concat([pending, chunk]) : chunk;
+			while (pending.length >= 4) {
+				const end = 4 + pending.readUInt32LE();
+				if (pending.length < end) return;
+				if (pending.subarray(4, end).includes("tracked.txt")) reported.push(fs.readFileSync(target, "utf8"));
+				pending = pending.subarray(end);
+				conn.write(Uint8Array.of(1));
+			}
+		});
+	});
+	try {
+		// The hook only reports files inside a repository.
+		await fs.promises.mkdir(path.join(root, ".git"));
+		await Bun.write(target, "before");
+		const listening = Promise.withResolvers<void>();
+		server.once("error", listening.reject);
+		server.listen(sock, listening.resolve);
+		await listening.promise;
+		await smokeRun(session, {
+			runId: "smoke-touch",
+			code: `await Bun.file(${JSON.stringify(target)}).write("after");`,
+			touchLog: { sock, id: "smoke", hook: await touchHookDir() },
+		});
+		const written = await Bun.file(target).text();
+		if (written !== "after" || reported[0] !== "before") {
+			throw new Error(`JS eval worker smoke: tracked write failed: ${JSON.stringify({ written, reported })}`);
+		}
+	} finally {
+		server.close();
+		await fs.promises.rm(root, { recursive: true, force: true });
+	}
+}
+
 /** Run one cell in a smoke session and return what it printed; the worker speaks the run protocol directly. */
-function smokeRun(session: JsSession, run: { runId: string; code: string }): Promise<string> {
+function smokeRun(session: JsSession, run: { runId: string; code: string; touchLog?: RunTouchLog }): Promise<string> {
 	const { promise, resolve, reject } = Promise.withResolvers<string>();
 	let text = "";
 	const unsubscribe = session.worker.onMessage(msg => {
@@ -485,6 +536,7 @@ function smokeRun(session: JsSession, run: { runId: string; code: string }): Pro
 		code: run.code,
 		filename: `${run.runId}.ts`,
 		snapshot: { cwd: session.cwd, sessionId: session.sessionId },
+		touchLog: run.touchLog,
 	});
 	return raceWithTimeout(promise, WORKER_INIT_TIMEOUT_MS, "JS eval worker smoke cell timed out");
 }

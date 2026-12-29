@@ -444,6 +444,18 @@ describe("queued messages of a focused worker-homed session", () => {
 		expect(remote.popLastQueuedMessage()).toBeUndefined();
 	});
 
+	it("hands queued input back for a Stop, and the worker never delivers it", async () => {
+		const { probe, remote, running } = await followUpBehindHeldTurn("take this back");
+
+		const withdrawn = remote.withdrawQueuedInput();
+		const stopped = remote.abort();
+		// Alt+Up before the worker answers must not restore the same message a second time.
+		expect(remote.popLastQueuedMessage()).toBeUndefined();
+		expect((await withdrawn).map(message => message.text)).toEqual(["take this back"]);
+		await Promise.all([stopped, running]);
+		expect((await probe.report("W1")).userTexts).toEqual(["[hold] working"]);
+	});
+
 	it("does not restore a follow-up the worker claimed before the mirror caught up", async () => {
 		const { probe, remote, running, applyViewPatch, onViewPatch } = await followUpBehindHeldTurn("deliver this");
 		const popped: Array<RestoredQueuedMessage | undefined> = [];

@@ -15,38 +15,57 @@ crate-type = ["cdylib"]
 [lints]
 workspace = true
 
+# Pure-Rust dependencies shared by the native and WebAssembly builds.
 [dependencies]
-aho-corasick.workspace = true
-anyhow.workspace = true
-async-trait.workspace = true
-arboard.workspace = true
-base64.workspace = true
+fontdb.workspace = true
 fontdue.workspace = true
 ttf-parser.workspace = true
-grep-matcher.workspace = true
 futures.workspace = true
-# Already in the graph via omp-builtins; git-ignore rules for the shell's file change reports.
-ignore.workspace = true
-image = { workspace = true, features = ["bmp"] }
-# Already in the graph via omp-shell; transcript timestamps and local days for archive scans.
-jiff.workspace = true
-resvg.workspace = true
-# Feature activation only (see workspace manifest): zune-jpeg needs `log` to compile.
-zune-jpeg.workspace = true
 napi.workspace = true
 napi-derive.workspace = true
 log = "0.4"
 # Already in the graph via omp-builtins; SIMD newline search for IPC line framing.
 memchr = "2.8.3"
-omp-vcs.workspace = true
-parking_lot.workspace = true
-hayro.workspace = true
-pdf-inspector.workspace = true
 phf.workspace = true
+omp-web.workspace = true
+parking_lot.workspace = true
+png.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
+smallvec.workspace = true
+stencil-diff.workspace = true
+stencil-encoding.workspace = true
+stencil-hpatch.workspace = true
+stencil-pdf.workspace = true
+stencil-raster.workspace = true
+stencil-sixel.workspace = true
+stencil-syntax.workspace = true
+tiny-skia.workspace = true
+xutf.workspace = true
+
+[target.'cfg(not(target_family = "wasm"))'.dependencies]
+aho-corasick.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+bytemuck.workspace = true
+image.workspace = true
+stencil-clipboard.workspace = true
+stencil-image.workspace = true
+grep-matcher.workspace = true
+# Already in the graph via omp-builtins; git-ignore rules for the shell's file change reports.
+ignore.workspace = true
+# Already in the graph via omp-shell; transcript timestamps and local days for archive scans.
+jiff.workspace = true
+# Snapcompact ranks installed faces by coverage; WASI only uses bundled fonts.
+fontdb = { workspace = true, features = ["fs", "fontconfig"] }
+stencil-hash.workspace = true
+stencil-path.workspace = true
+stencil-svg.workspace = true
+omp-vcs.workspace = true
 flume.workspace = true
 omp-ast = { workspace = true, features = ["wasm"] }
 omp-builtins.workspace = true
-omp-diff.workspace = true
 omp-edit.workspace = true
 omp-xfs.workspace = true
 omp-iso.workspace = true
@@ -54,22 +73,18 @@ omp-predict.workspace = true
 omp-shell.workspace = true
 omp-vfs.workspace = true
 omp-voice.workspace = true
-omp-web.workspace = true
 ptts.workspace = true
-png.workspace = true
 prost.workspace = true
 rayon.workspace = true
-regex.workspace = true
-serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
-smallvec.workspace = true
-syntect.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-xutf.workspace = true
 tokenizers.workspace = true
-zstd.workspace = true
 xxhash-rust.workspace = true
+zstd.workspace = true
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+# Pure-Rust zstd decoder: zstd-sys's C archive is not linkable on wasm here.
+ruzstd = "0.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ashpd = { version = "=0.13.13", default-features = false, features = ["remote_desktop", "screencast", "tokio"] }
@@ -153,7 +168,6 @@ windows-sys = { workspace = true, features = [
    "Win32_UI_Shell",
    "Win32_UI_WindowsAndMessaging",
 ] }
-clipboard-win.workspace = true
 uiautomation = "=0.25.3"
 winreg.workspace = true
 
@@ -162,15 +176,9 @@ fancy-regex.workspace = true # utok scanner differential oracle
 shlex.workspace = true
 tempfile.workspace = true
 tiktoken-rs.workspace = true # utok openai differential oracle
-two-face.workspace = true # syntaxes/builder.rs, which the highlight tests rebuild
+image = { workspace = true, features = ["png"] }
 xkeysym = "=0.2.1"
 
 [build-dependencies]
 napi-build.workspace = true
 shlex.workspace = true
-syntect.workspace = true
-two-face.workspace = true
-
-[package.metadata.cargo-machete]
-# Feature activation only: no code names zune-jpeg.
-ignored = ["zune-jpeg"]
