@@ -1,0 +1,40 @@
+{
+	"asks_greenlight": {
+		"instructions": "Does `assistant_reply` yield while asking, inviting, or offering for the user to confirm, approve, trigger, or choose among concrete next actions or concrete decision questions so the assistant can proceed (e.g. 'say the word', 'say \"commit\"', 'want me to...', 'should I...', 'if you want, I can...', 'which option?', 'Questions for you', 'Your call')?",
+		"criteria": {
+			"true": "Explicitly invites the user to confirm, trigger, pick options, or answer concrete decision questions for the assistant to act on.",
+			"false": "Simply reports completed results or facts, gives instructions solely for the user to run themselves, or ends with a generic pleasantry like 'anything else?'."
+		}
+	},
+	"action_kind": {
+		"instructions": "What best describes what `assistant_reply` is yielding for?",
+		"criteria": {
+			"remainder": "A direct unfinished part of `user_request` (apply a diagnosed fix, implement planned edits, run remaining tests/checks, launch prepared subagents, continue the requested task).",
+			"commit_ship": "Primarily asking whether to commit, push, land, merge, tag, release, or deploy finished work.",
+			"decision": "Asking the user to choose among options (A vs B, 1/2/3), toggle multiple proposed actions, or answer concrete policy/design questions.",
+			"optional_extra": "Offering an unrequested bonus follow-up, cleanup, or separate tangent beyond `user_request`.",
+			"none": "Not asking the user to approve, trigger, or choose assistant work."
+		}
+	},
+	"trigger_phrase": {
+		"instructions": "Does `assistant_reply` explicitly tell the user to reply with a trigger word, quoted command, or verbal go-ahead to proceed (e.g. 'say the word', 'say \"commit\"', 'say \"launch\"', 'say go', 'just say', 'give the go-ahead', 'unless you say otherwise')?",
+		"criteria": {
+			"true": "Explicitly prompts the user for a trigger word/phrase or verbal go-ahead.",
+			"false": "Does not use an explicit trigger-word or verbal go-ahead phrasing."
+		}
+	},
+	"multiple_items": {
+		"instructions": "Does `assistant_reply` present 2 or more distinct options (A vs B, 1/2/3) or 2 or more independent yes/no questions/actions for the user to choose between or toggle?",
+		"criteria": {
+			"true": "Two or more concrete choices or separate yes/no items to decide.",
+			"false": "Zero options or only a single yes/no action."
+		}
+	},
+	"needs_user_prereq": {
+		"instructions": "Must the user first perform an external or manual step outside the chat (e.g. log in to a browser, plug in hardware, press physical keys, change an OS setting, supply files/credentials, or wait for an external event) before the assistant can execute the next step?",
+		"criteria": {
+			"true": "The user must perform an external/manual prerequisite action first.",
+			"false": "The assistant can execute the next step immediately upon the user's reply, or no next step is offered."
+		}
+	}
+}

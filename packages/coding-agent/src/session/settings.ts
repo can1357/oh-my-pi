@@ -1291,6 +1291,25 @@ export const cfgFeaturesUnexpectedStopDetection = register({
 	},
 });
 
+export const cfgFeaturesYieldToAsk = register({
+	id: "features.yieldToAsk",
+	type: "enum",
+	values: ["auto", "on", "off"] as const,
+	default: "auto",
+	ui: {
+		tab: "interaction",
+		group: "Agent",
+		label: "Yield to Ask",
+		description:
+			"Detect when the assistant yields in prose asking for confirmation or a choice and open an interactive ask form before marking the turn complete.",
+		options: [
+			{ value: "auto", label: "Auto", description: "Enabled when a native judge is available (default)" },
+			{ value: "on", label: "On", description: "Always classify text-only stops in interactive TUI sessions" },
+			{ value: "off", label: "Off", description: "Disabled" },
+		],
+	},
+});
+
 export const cfgProvidersKimiApiFormat = register({
 	id: "providers.kimiApiFormat",
 	type: "enum",
