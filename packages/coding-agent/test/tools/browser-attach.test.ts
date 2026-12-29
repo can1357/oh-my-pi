@@ -26,6 +26,7 @@ import {
 	probeCdpStatus,
 	waitForCdp,
 	waitForMainFrame,
+	keptProfileCacheArgs,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
 import {
 	ensureChromiumExecutable,
@@ -1136,6 +1137,19 @@ describe("spawned app arguments", () => {
 			"--foo",
 			"--allow-file-access-from-files",
 		]);
+	});
+
+	test("caps the page caches of an omp-owned Chromium profile unless the caller sizes or moves them", () => {
+		// Over a cap, Chromium on Windows drops the whole cache at the next start.
+		expect(keptProfileCacheArgs("win32")).toEqual([]);
+		const capped = (...appArgs: string[]) =>
+			buildSpawnArgs("/usr/bin/google-chrome-stable", appArgs).includes("--disk-cache-size=104857600");
+		expect(capped()).toBe(process.platform !== "win32");
+		expect(capped("--disk-cache-size=1")).toBe(false);
+		// Chromium takes one dash too, and the last size given wins.
+		expect(capped("-disk-cache-size=1")).toBe(false);
+		expect(capped("--disk-cache-dir=/home/me/cache")).toBe(false);
+		expect(capped("-disk-cache-dir=/home/me/cache")).toBe(false);
 	});
 
 	test("bypasses the OS keystore only for omp-owned Chromium profiles", () => {

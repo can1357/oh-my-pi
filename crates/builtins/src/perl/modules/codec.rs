@@ -2,7 +2,7 @@
 
 use std::{borrow::Cow, io::Read as _, rc::Rc};
 
-use base64::{Engine as _, engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD}};
+use stencil_encoding::base64::{Engine as _, STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD};
 use md5::{Digest, Md5};
 use sha1::Sha1;
 use sha2::{Sha224, Sha256, Sha384, Sha512, Sha512_224, Sha512_256};
@@ -57,7 +57,6 @@ fn eol(i: &mut Interp<'_>, args: &[Sv]) -> PResult<PStr> {
 	if val.is_undef() { Ok(PStr::from_bytes(b"\n")) } else { i.stringify(&val) }
 }
 fn b64_encode(i: &mut Interp<'_>, args: Vec<Sv>, _: Cx) -> PResult<Ret> {
-	use base64::engine::general_purpose::STANDARD;
 	let source = i.stringify(&arg(&args, 0))?;
 	let src = byte_view(&source).ok_or_else(|| width(i, "subroutine entry"))?;
 	let eol = eol(i, &args)?;
