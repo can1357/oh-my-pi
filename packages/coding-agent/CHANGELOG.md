@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When `Ctrl+P` can't cycle models, omp identifies unset cycle roles and points to `/model` → **Roles** ([#24871](https://github.com/can1357/oh-my-pi/issues/24871)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

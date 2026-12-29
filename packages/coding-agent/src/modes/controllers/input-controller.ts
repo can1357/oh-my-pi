@@ -82,7 +82,7 @@ import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/
 import { loadImageInput } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
 import { type ImageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
-import { shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
+import { previewLine, shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { resendProgramStatus } from "../../utils/run-status";
 import { resendProgramResume } from "../../utils/program-resume";
 import { truncateToWidth } from "../../utils/text-width";
@@ -4368,9 +4368,15 @@ export class InputController {
 	async cycleRoleModel(direction: "forward" | "backward" = "forward"): Promise<void> {
 		try {
 			const cycleOrder = cfgCycleOrder.get(settings);
-			const result = await this.ctx.viewSession.cycleRoleModels(cycleOrder, direction);
+			const session = this.ctx.viewSession;
+			const result = await session.cycleRoleModels(cycleOrder, direction);
 			if (!result) {
-				this.ctx.showStatus("Only one role model available");
+				const unset = cycleOrder.filter(role => role !== "default" && !session.settings.getModelRole(role));
+				const reason = unset.length
+					? `Unset cycle roles: ${previewLine(sanitizeText(unset.join(", ")), TRUNCATE_LENGTHS.SHORT)}.`
+					: "Need at least two role models to cycle.";
+				const location = this.ctx.focusedAgentId ? " in the main session" : "";
+				this.ctx.showStatus(`${reason} Open /model → Roles${location}.`);
 				return;
 			}
 
