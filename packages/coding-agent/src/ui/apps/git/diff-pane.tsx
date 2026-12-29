@@ -18,11 +18,10 @@ import type { DiffPaneModel } from "./diff-pane-model";
 export function unifiedText(doc: DiffDocument, whole = false): string {
 	const out: string[] = [];
 	const emit = (rows: DiffDocument["rows"]): void => {
-		let dels: string[] = [];
 		let adds: string[] = [];
 		const flush = (): void => {
-			out.push(...dels, ...adds);
-			dels = [];
+			// Can be as long as the file, which is too much for the arguments of one call.
+			for (const line of adds) out.push(line);
 			adds = [];
 		};
 		for (const row of rows) {
@@ -31,7 +30,7 @@ export function unifiedText(doc: DiffDocument, whole = false): string {
 				out.push(` ${row.newText}`);
 				continue;
 			}
-			if (row.oldNum !== undefined) dels.push(`-${row.oldText}`);
+			if (row.oldNum !== undefined) out.push(`-${row.oldText}`);
 			if (row.newNum !== undefined) adds.push(`+${row.newText}`);
 		}
 		flush();
