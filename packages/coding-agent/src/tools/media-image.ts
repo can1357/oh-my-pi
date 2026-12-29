@@ -1,6 +1,8 @@
-/** The image side of `generate_media`: which image models can serve a request, and running it through them. */
+/** The image side of media generation: which image models can serve a request, and running it through them. */
 import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import {
+	type FetchImpl,
 	type GeneratedImage,
 	generateImage,
 	type ImageContent,
@@ -17,10 +19,10 @@ import { type RoleChainCandidate, resolveModelRoleValue, resolveRoleChain } from
 import { roleCandidatePool } from "../config/model-roles";
 import { isAuthenticated, type ModelRegistry } from "../config/model-registry";
 import { settings, type Settings } from "../config/settings";
-import type { CustomToolContext } from "../extensibility/custom-tools/types";
+import type { MediaContext } from "./media-context";
 import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
-import { saveImagesToTemp } from "../utils/image-temp";
+import { mediaDestination } from "./media-files";
 import { withJobFollowUp } from "./media-job";
 import { resolveReadPath, specialFileKind } from "./path-utils";
 import { ToolError } from "./tool-errors";
@@ -35,9 +37,10 @@ export const IMAGE_ASPECT_RATIOS = ["1:1", "3:4", "4:3", "9:16", "16:9", "3:2", 
 /** Output sizes an image request accepts. */
 export const IMAGE_SIZES = ["1024x1024", "1536x1024", "1024x1536"] as const;
 
-/** One reference image: a local file, or base64 data with its type. */
-interface ImageInput {
+/** One reference image: a local file, a URL, or base64 data with its type. */
+export interface ImageInput {
 	path?: string;
+	url?: string;
 	data?: string;
 	mime_type?: string;
 }
@@ -52,10 +55,14 @@ export interface ImageParams {
 	style?: string;
 	text?: string;
 	changes?: string[];
-	aspect_ratio?: (typeof IMAGE_ASPECT_RATIOS)[number];
-	image_size?: (typeof IMAGE_SIZES)[number];
+	aspect_ratio?: string;
+	image_size?: string;
 	images?: ImageInput[];
 	model?: string;
+	output_path?: string;
+	count?: number;
+	output_format?: string;
+	call_id?: string;
 }
 
 /** What an image request made. */
@@ -66,6 +73,7 @@ export interface ImageDetails {
 	imagePaths: string[];
 	responseText?: string;
 	usage?: ImageGenerationResult["usage"];
+	adjustments?: string[];
 }
 
 /** An image request's tool content and structured details. */
@@ -74,7 +82,8 @@ export interface ImageOutcome {
 	details: ImageDetails;
 }
 
-function assemblePrompt(params: ImageParams): string {
+/** Assemble the final prompt text from a structured image request. */
+export function assemblePrompt(params: ImageParams): string {
 	const subject = [params.subject];
 	if (params.action) subject.push(params.action);
 	if (params.scene) subject.push(params.scene);
@@ -106,7 +115,30 @@ async function loadImageFromPath(imagePath: string, cwd: string): Promise<{ data
 	}
 }
 
-async function resolveInputImage(input: ImageInput, cwd: string): Promise<{ data: string; mimeType: string }> {
+async function fetchImageFromUrl(
+	imageUrl: string,
+	fetchImpl: FetchImpl,
+	signal: AbortSignal | undefined,
+): Promise<{ data: string; mimeType: string }> {
+	const response = await fetchImpl(imageUrl, { signal });
+	if (!response.ok) throw new Error(`Could not fetch image ${imageUrl}: HTTP ${response.status}`);
+	const declared = Number(response.headers.get("content-length"));
+	if (Number.isFinite(declared) && declared > MAX_IMAGE_SIZE) throw new Error(`Image URL too large: ${imageUrl}`);
+	const buffer = Buffer.from(await response.arrayBuffer());
+	if (buffer.length > MAX_IMAGE_SIZE) throw new Error(`Image URL too large: ${imageUrl}`);
+	const mimeType = parseImageMetadata(buffer)?.mimeType;
+	if (!mimeType) throw new Error(`Unsupported image type: ${imageUrl}`);
+	return { data: buffer.toBase64(), mimeType };
+}
+
+async function resolveInputImage(
+	input: ImageInput,
+	cwd: string,
+	fetchImpl: FetchImpl,
+	signal: AbortSignal | undefined,
+): Promise<{ data: string; mimeType: string }> {
+	const remote = input.url ?? (input.path && /^https?:\/\//i.test(input.path) ? input.path : undefined);
+	if (remote) return fetchImageFromUrl(remote, fetchImpl, signal);
 	if (input.path) return loadImageFromPath(input.path, cwd);
 	if (!input.data) throw new Error("images entries must include either path or data.");
 	const raw = input.data.trim();
@@ -196,27 +228,81 @@ export function imageAvailability(
  * `image` at the requested `WIDTHxHEIGHT`: providers treat the size as a hint (gpt-image returns its native
  * sizes), so a different one is resampled to what was asked for.
  */
-async function atRequestedSize(image: GeneratedImage, requested: string | undefined): Promise<GeneratedImage> {
-	if (!requested) return image;
+async function atRequestedSize(
+	image: GeneratedImage,
+	requested: string | undefined,
+): Promise<{ image: GeneratedImage; resampled?: string }> {
+	if (!requested) return { image };
 	const [width, height] = requested.split("x").map(Number) as [number, number];
+	if (!Number.isFinite(width) || !Number.isFinite(height)) return { image };
 	const bytes = Buffer.from(image.data, "base64");
 	const actual = await new Bun.Image(bytes).metadata();
-	if (actual.width === width && actual.height === height) return { ...image, size: requested };
+	if (actual.width === width && actual.height === height) return { image: { ...image, size: requested } };
 	const resized = new Bun.Image(bytes).resize(width, height);
 	const jpeg = image.mimeType === "image/jpeg";
 	const encoded = await (jpeg ? resized.jpeg({ quality: 92 }) : resized.png()).bytes();
 	return {
-		...image,
-		data: Buffer.from(encoded).toBase64(),
-		mimeType: jpeg ? "image/jpeg" : "image/png",
-		size: requested,
+		image: {
+			...image,
+			data: Buffer.from(encoded).toBase64(),
+			mimeType: jpeg ? "image/jpeg" : "image/png",
+			size: requested,
+		},
+		resampled: `${actual.width}x${actual.height} -> ${requested}`,
 	};
+}
+
+const MIME_EXTENSIONS: Record<string, string> = {
+	"image/png": ".png",
+	"image/jpeg": ".jpg",
+	"image/webp": ".webp",
+	"image/gif": ".gif",
+};
+const FORMAT_MIME_TYPES: Record<string, string> = {
+	png: "image/png",
+	jpeg: "image/jpeg",
+	webp: "image/webp",
+};
+
+type RasterFormat = "png" | "jpeg" | "webp";
+
+function normalizeImageFormat(value: string | undefined): RasterFormat | undefined {
+	if (!value) return undefined;
+	const cleaned = value
+		.trim()
+		.toLowerCase()
+		.replace(/^image\//, "")
+		.replace(/^\./, "");
+	if (cleaned === "jpg" || cleaned === "jpeg") return "jpeg";
+	if (cleaned === "png" || cleaned === "webp") return cleaned;
+	return undefined;
+}
+
+function outputPathFormat(outputPath: string | undefined): RasterFormat | undefined {
+	if (!outputPath || /[\\/]$/.test(outputPath)) return undefined;
+	const name = outputPath.split(/[\\/]/).pop() ?? "";
+	const extension = name.match(/\.([a-z0-9]+)$/i)?.[1];
+	return normalizeImageFormat(extension);
+}
+
+async function encodeGeneratedImage(image: GeneratedImage, format: RasterFormat): Promise<GeneratedImage> {
+	const target = FORMAT_MIME_TYPES[format]!;
+	if (image.mimeType === target) return image;
+	const decoder = new Bun.Image(Buffer.from(image.data, "base64"));
+	const encoded =
+		format === "jpeg"
+			? await decoder.jpeg({ quality: 92 }).bytes()
+			: format === "webp"
+				? await decoder.webp({ quality: 92 }).bytes()
+				: await decoder.png().bytes();
+	return { ...image, data: Buffer.from(encoded).toBase64(), mimeType: target };
 }
 
 async function buildToolResult(
 	model: Model,
 	generated: ImageGenerationResult,
 	requestedSize: string | undefined,
+	options: { outputPath?: string; cwd: string; outputFormat?: string; call?: string },
 ): Promise<ImageOutcome> {
 	// Hosted backends may run a different model than the selected catalog entry; report what actually ran.
 	const ranModel = generated.model ?? model.id;
@@ -225,11 +311,23 @@ async function buildToolResult(
 			`${model.provider}/${ranModel} returned no image.${generated.text ? `\n\n${generated.text}` : ""}`,
 		);
 	}
+	const format = normalizeImageFormat(options.outputFormat) ?? outputPathFormat(options.outputPath);
+	const sizedImages = await Promise.all(generated.images.map(image => atRequestedSize(image, requestedSize)));
+	const adjustments = sizedImages.filter(entry => entry.resampled).map(entry => `size: resampled ${entry.resampled}`);
 	const result = {
 		...generated,
-		images: await Promise.all(generated.images.map(i => atRequestedSize(i, requestedSize))),
+		images: await Promise.all(
+			sizedImages.map(async ({ image }) => (format ? encodeGeneratedImage(image, format) : image)),
+		),
 	};
-	const imagePaths = await saveImagesToTemp(result.images);
+	const destination = await mediaDestination(options.outputPath, options.cwd, options.call ?? "image");
+	const imagePaths: string[] = [];
+	for (const [index, image] of result.images.entries()) {
+		const file = await destination("image", index, MIME_EXTENSIONS[image.mimeType] ?? ".png");
+		await fs.mkdir(path.dirname(file), { recursive: true });
+		await Bun.write(file, Buffer.from(image.data, "base64"));
+		imagePaths.push(file);
+	}
 	const modelLine =
 		ranModel === model.id ? `Model: ${ranModel}` : `Model: ${ranModel} (catalog entry ${model.provider}/${model.id})`;
 	const lines = [`Provider: ${model.provider}`, modelLine, `Generated ${imagePaths.length} image(s):`];
@@ -249,6 +347,7 @@ async function buildToolResult(
 			imagePaths,
 			responseText: result.text,
 			usage: result.usage,
+			...(adjustments.length > 0 && { adjustments }),
 		},
 	};
 }
@@ -261,7 +360,7 @@ function withRegistryHeaders(model: Model, registry: ModelRegistry): Model {
 /** Generate or edit an image with the named model, or the first of the default candidates that delivers. */
 export function generateImageMedia(
 	params: ImageParams,
-	ctx: CustomToolContext,
+	ctx: MediaContext,
 	signal: AbortSignal | undefined,
 ): Promise<ImageOutcome> {
 	return untilAborted(signal, async () => {
@@ -326,7 +425,9 @@ export function generateImageMedia(
 			if (!inputImages) {
 				inputImages = [];
 				for (const input of params.images ?? []) {
-					inputImages.push(await resolveInputImage(input, ctx.sessionManager.getCwd()));
+					inputImages.push(
+						await resolveInputImage(input, ctx.sessionManager.getCwd(), ctx.fetch ?? fetch, requestSignal),
+					);
 				}
 			}
 			const request: ImageGenerationRequest = {
@@ -334,7 +435,7 @@ export function generateImageMedia(
 				inputImages,
 				aspectRatio: params.aspect_ratio,
 				imageSize: params.image_size,
-				count: 1,
+				count: params.count ?? 1,
 			};
 			// The tool result's `details.usage` is display-only: session totals never sum it, so the request is
 			// journaled here. Usage only: the result already names the images. The context types its manager
@@ -364,7 +465,12 @@ export function generateImageMedia(
 					timestamp: Date.now(),
 					duration: Math.round(performance.now() - started),
 				});
-				return buildToolResult(model, result, params.image_size);
+				return buildToolResult(model, result, params.image_size, {
+					outputPath: params.output_path,
+					cwd: ctx.sessionManager.getCwd(),
+					outputFormat: params.output_format,
+					call: params.call_id,
+				});
 			} catch (error) {
 				// An unsettled job is billed: another candidate would pay for the image twice.
 				if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error);

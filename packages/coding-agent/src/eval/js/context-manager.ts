@@ -76,6 +76,7 @@ export interface VmRunState {
 	onDisplay?: (output: EvalDisplayOutput) => void;
 	/** Each file the run's `sh()` and `write()` calls change. */
 	onFileChange?: (change: FileChange) => void;
+	onMedia?: (path: string) => void;
 	/** Host-side collector, never serialized into the worker. */
 	touchLog?: CellTouchLog;
 }
@@ -875,6 +876,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 			cellTimeoutMs: pending.cellTimeoutMs,
 			onText: pending.runState.onText,
 			onFileChange: pending.runState.onFileChange,
+			onMedia: pending.runState.onMedia,
 			touchLog: pending.runState.touchLog,
 			emitStatus: (event: JsStatusEvent) => {
 				trackDeferPhase(pending, event);
