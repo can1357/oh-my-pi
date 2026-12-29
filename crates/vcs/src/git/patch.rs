@@ -119,13 +119,13 @@ impl GitRepo {
 			// between would otherwise have its entries overwritten by this map.
 			let lock = lock_index(&repo, options.index_path.as_deref())?;
 			let mut state = index_map_at(&repo, options.index_path.as_deref())?;
-			apply_patches_to_map(&repo, &mut state, &patches, options)?;
+			apply_patches_to_map(&repo, &mut state, &patches, options, false)?;
 			reject_file_directory_conflicts(&state, &patches, options.reverse)?;
 			return write_index_map_at(&repo, &state, options.index_path.as_deref(), lock);
 		}
 		let mut filter = apply_filter(&repo, &patches, options.reverse)?;
 		let mut state = patch_worktree_map(self, &repo, &mut filter, &patches, options.reverse)?;
-		apply_patches_to_map(&repo, &mut state, &patches, options)?;
+		apply_patches_to_map(&repo, &mut state, &patches, options, false)?;
 		write_patch_worktree(self, &repo, &mut filter, &patches, options.reverse, &state)
 	}
 
@@ -144,13 +144,14 @@ impl GitRepo {
 			let mut filter = apply_filter(&repo, &patches, options.reverse)?;
 			patch_worktree_map(self, &repo, &mut filter, &patches, options.reverse)?
 		};
-		let applied = apply_patches_to_map(&repo, &mut state, &patches, options).and_then(|()| {
-			if options.cached {
-				reject_file_directory_conflicts(&state, &patches, options.reverse)
-			} else {
-				Ok(())
-			}
-		});
+		let applied =
+			apply_patches_to_map(&repo, &mut state, &patches, options, false).and_then(|()| {
+				if options.cached {
+					reject_file_directory_conflicts(&state, &patches, options.reverse)
+				} else {
+					Ok(())
+				}
+			});
 		match applied {
 			Ok(()) => Ok(true),
 			Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => Ok(false),
@@ -193,7 +194,7 @@ impl GitRepo {
 			}
 			let options = ApplyOptions { cached: true, ..Default::default() };
 			let patches = std::slice::from_ref(patch);
-			match apply_patches_to_map(repo, &mut state, patches, &options) {
+			match apply_patches_to_map(repo, &mut state, patches, &options, false) {
 				Ok(()) => continue,
 				Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => {},
 				Err(err) => return Err(err),
@@ -213,14 +214,11 @@ impl GitRepo {
 			// Lines staged on top of a new file do not matter here, so its
 			// reverse is tested as an edit: a deletion would refuse them. A new
 			// gitlink has no lines, and no old commit an edit could go back to.
-			let mut staged = patch.clone();
-			if staged.old_path.is_none() && staged.new_mode != Some(Mode::COMMIT) {
-				staged.old_path.clone_from(&staged.new_path);
-			}
+			let keep_rest = patch.new_mode != Some(Mode::COMMIT);
 			// Only the outcome counts: keep the blobs it makes out of the
 			// repository.
 			let scratch = repo.clone().with_object_memory();
-			match apply_patches_to_map(&scratch, &mut affected, &[staged], &reverse) {
+			match apply_patches_to_map(&scratch, &mut affected, patches, &reverse, keep_rest) {
 				Ok(()) => continue,
 				Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => {},
 				Err(err) => return Err(err),
@@ -279,7 +277,7 @@ impl GitRepo {
 							probe.insert(old_path.to_owned(), base.clone());
 						}
 						let forward = ApplyOptions { cached: true, ..Default::default() };
-						apply_patches_to_map(repo, &mut probe, std::slice::from_ref(patch), &forward)?;
+						apply_patches_to_map(repo, &mut probe, patches, &forward, false)?;
 						Ok::<_, Error>(
 							patch
 								.new_path
@@ -1160,15 +1158,21 @@ fn extract_file_header(raw: &str) -> &str {
 	raw.find("\n@@").map_or(raw, |position| &raw[..=position])
 }
 
+/// Apply `patches` to `state`. With `keep_rest`, a deletion leaves the content
+/// it does not remove at its path instead of being refused for it.
 fn apply_patches_to_map(
 	repo: &gix::Repository,
 	state: &mut BTreeMap<String, FileEntry>,
 	patches: &[FilePatch],
 	options: &ApplyOptions,
+	keep_rest: bool,
 ) -> Result<()> {
 	for patch in patches {
-		let (source_path, target_path, source_mode, target_mode) =
+		let (source_path, mut target_path, source_mode, target_mode) =
 			patch_sides(patch, options.reverse);
+		if keep_rest {
+			target_path = target_path.or(source_path);
+		}
 		// A create patch may land on an intent-to-add entry: git treats the
 		// promised path as absent and stages the real content over it.
 		if source_path.is_none()
