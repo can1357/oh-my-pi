@@ -4,6 +4,7 @@
 
 ### Changed
 
+- The `computer` prompt now tells the model to try `win.find()` before leaving a truncated or slow AX tree, to read back after `AxFailed` may have written, and to take a fresh screenshot after a window move, resize, or navigation.
 - Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
 - Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
