@@ -45,6 +45,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/secrets/message-transform";
 import { type SecretEntry, SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import {
+	SecretValueSet,
 	sanitizeSecretFriendlyName,
 	secretEntriesNeedPlaceholderKey,
 	secretEntryNeedsPlaceholderKey,
@@ -2472,5 +2473,74 @@ describe("masked secret rendering", () => {
 
 		const { text } = richTextToMarkdownView(answer, { symbols: () => "🔒" });
 		expect(text).toBe("Use 🔒 #deploy-key, 🔒 #2, then 🔒.");
+	});
+});
+
+describe("configured-literal probes and batch replay cache correctness", () => {
+	it("redacts short, medium, long shared-prefix, and Unicode/surrogate literals without false positives on probe-only substrings", () => {
+		const pemHeader = "-----BEGIN TEST KEY-----\n";
+		const pemFooter = "\n-----END TEST KEY-----";
+		const literals = [
+			"short_key",
+			"https://api.example.com/v1/secret/alpha_token_01",
+			"https://api.example.com/v1/secret/alpha_token_02",
+			`${pemHeader}${"A".repeat(40)}MID_UNIQUE_1${"B".repeat(40)}${pemFooter}`,
+			`${pemHeader}${"A".repeat(40)}MID_UNIQUE_2${"B".repeat(40)}${pemFooter}`,
+			`${"🦊".repeat(12)}emoji_secret_tail`,
+			`prefix_${"\ud83d"}_unpaired_surrogate_secret_value`,
+			"帳戶密碼測試資料_unicode_secret_value_12345",
+		];
+		const obfuscator = new SecretObfuscator(
+			literals.map(content => plain(content)),
+			KEY,
+		);
+
+		for (const secret of literals) {
+			const input = `before ${secret} after`;
+			const output = obfuscator.obfuscate(input);
+			expect(output).not.toContain(secret);
+			expect(obfuscator.deobfuscate(output)).toBe(input);
+
+			// A string containing only the tail/middle substring (without the full secret) stays untouched.
+			const probeOnly = `before ${secret.slice(1)} after`;
+			expect(obfuscator.obfuscate(probeOnly)).toBe(probeOnly);
+		}
+	});
+
+	it("invalidates batch replay scans on mid-batch literal registration, nested batches, and sharedEpoch eviction", () => {
+		const obfuscator = new SecretObfuscator([rx("tok_[a-z0-9]+", { literalPrefixes: ["tok_"] })], KEY);
+		const texts = ["alpha body", "beta tok_12345 body", "gamma dynamic_secret_99 body"];
+
+		obfuscator.batch(() => {
+			const shared = new SecretValueSet();
+			for (const text of texts) obfuscator.collectTextForObfuscation(text, shared);
+			// Pass 2 replays the exact same sequence via the batch replay fast path.
+			const firstPass = texts.map(text => obfuscator.obfuscate(text, shared));
+			expect(firstPass[0]).toBe("alpha body");
+			expect(firstPass[1]).not.toContain("tok_12345");
+			expect(firstPass[2]).toBe("gamma dynamic_secret_99 body");
+
+			// Nested batch registers a new named literal mid-batch; replay/last-scan must recompute hasLiteral & output.
+			const afterNested = obfuscator.batch(() => {
+				obfuscator.registerNamedSecret("dyn-key", "dynamic_secret_99");
+				return texts.map(text => obfuscator.obfuscate(text, shared));
+			});
+			expect(afterNested[2]).not.toContain("dynamic_secret_99");
+			expect(obfuscator.deobfuscate(afterNested[2]!)).toBe("gamma dynamic_secret_99 body");
+		});
+
+		// sharedEpoch must never alias an evicted key through its last-key memo.
+		const firstSet = new SecretValueSet(["val_0"]);
+		const epoch0 = obfuscator.sharedEpoch(firstSet);
+		expect(epoch0).toBeDefined();
+		for (let i = 1; i <= 70; i++) {
+			obfuscator.sharedEpoch(new SecretValueSet([`val_${i}`]));
+		}
+		const epoch0AfterEvict = obfuscator.sharedEpoch(firstSet);
+		expect(epoch0AfterEvict).toBeGreaterThan(epoch0!);
+
+		// Mutating a SecretValueSet must yield a distinct epoch immediately.
+		firstSet.add("val_extra");
+		expect(obfuscator.sharedEpoch(firstSet)).toBeGreaterThan(epoch0AfterEvict!);
 	});
 });
