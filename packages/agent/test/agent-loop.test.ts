@@ -3615,8 +3615,8 @@ describe("agentLoop passive additionalContext", () => {
 			expect(queuedFollowUps).toHaveLength(1);
 		});
 
-		/** Provider that only observes the abort signal the loop hands it; `reply` optionally answers later. */
-		function signalProbe(reply?: Promise<unknown>) {
+		/** Provider that only observes the abort signal the loop hands it; `reply` starts with the request and answers it. */
+		function signalProbe(reply?: () => Promise<unknown>) {
 			const probe = {
 				reason: undefined as unknown,
 				aborted: false,
@@ -3626,7 +3626,7 @@ describe("agentLoop passive additionalContext", () => {
 						probe.reason = options.signal?.reason;
 					});
 					const stream = new AssistantMessageEventStream();
-					void reply?.then(() =>
+					void reply?.().then(() =>
 						stream.push({
 							type: "done",
 							reason: "stop",
@@ -3654,9 +3654,9 @@ describe("agentLoop passive additionalContext", () => {
 		});
 
 		it("does not abort the turn when the deadline lies beyond the 32-bit timer range", async () => {
-			// `--max-time 600h`: a single setTimeout this long overflows and fires in ~1 ms. The real
-			// delay gives an overflowed platform timer the chance to fire first.
-			const probe = signalProbe(Bun.sleep(50));
+			// `--max-time 600h`: a single setTimeout this long overflows and fires in ~1 ms. The reply's
+			// timer is armed after the deadline's and is due later, so an overflowed one always fires first.
+			const probe = signalProbe(() => Bun.sleep(50));
 			const messages = await startLoop({
 				deadline: Date.now() + 600 * 60 * 60 * 1000,
 				streamFn: probe.streamFn,
