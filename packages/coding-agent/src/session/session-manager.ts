@@ -46,6 +46,7 @@ import { resolveLocalRoot } from "../internal-urls/local-root";
 import { ArtifactManager, type ArtifactManagerApi } from "./artifacts";
 import { type ProjectPathMove, remapMovePath } from "./move-control";
 import { ProjectMoveWriter } from "./project-move-writer";
+import { recordSpill } from "./spill-scope";
 import { type BlobPutOptions, type BlobPutResult, BlobStore, lazyImageDataSync } from "./blob-store";
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
 import { ColdStore, readColdTransiently } from "./cold-store";
@@ -4494,14 +4495,20 @@ export class SessionManager {
 	async allocateArtifactPath(): Promise<{ id?: string; path?: string }> {
 		using _writer = this.#moveWriter.enter();
 		if (this.#released) return {};
-		return await this.#artifactManagerForSession().allocatePath();
+		const manager = this.#artifactManagerForSession();
+		const spill = await manager.allocatePath();
+		recordSpill(manager, spill.id);
+		return spill;
 	}
 
 	/** Save `content` as a spill read back at `spillUrl(id)`; undefined once released. */
 	async saveArtifact(content: string): Promise<string | undefined> {
 		using _writer = this.#moveWriter.enter();
 		if (this.#released) return undefined;
-		return await this.#artifactManagerForSession().save(content);
+		const manager = this.#artifactManagerForSession();
+		const id = await manager.save(content);
+		recordSpill(manager, id);
+		return id;
 	}
 
 	async getArtifactPath(id: string): Promise<string | null> {

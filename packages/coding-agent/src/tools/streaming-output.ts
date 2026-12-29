@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { formatBytes, materializeString, sanitizeText } from "@oh-my-pi/pi-utils";
@@ -1057,7 +1058,9 @@ export class OutputSink {
 			artifactMaxBytes = ARTIFACT_DEFAULT_MAX_BYTES,
 			artifactHeadBytes,
 		} = options ?? {};
-		this.#allocateArtifact = allocateArtifact;
+		// Chunks can arrive on callbacks of a kernel or shell older than the call: claim the spill in the context of the
+		// call that made the sink, so its `SpillScope` learns of the file.
+		this.#allocateArtifact = allocateArtifact && AsyncLocalStorage.bind(allocateArtifact);
 		this.#sanitizeOutput = sanitizeOutput;
 		this.#spillThreshold = spillThreshold;
 		this.#headLimit = Math.max(0, Math.min(headBytes, Math.floor(spillThreshold / 2)));

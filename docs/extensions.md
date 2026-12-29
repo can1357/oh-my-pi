@@ -817,6 +817,8 @@ and `/new`. Commands retain their explicit prefill and session-transition action
 
 `tool_call` and `tool_result` identify the call with `toolCallId`. When a JS or Python eval cell or kernel-defined tool calls a session tool, both events also carry `parentToolCallId`: the ID of the invocation that made the nested call, not the ID of the eval that defined the tool. Direct calls omit this field.
 
+A large result is already saved in full as `local://N.log` when `tool_result` fires, and `event.content` holds only its head and tail with a link. If a handler returns `content` that no longer contains all the text it was given, omp overwrites the file with the returned text before the model sees the result, so replaced output cannot be read back. A handler that only adds text leaves the full output in place, including the middle that `event.content` elides.
+
 `tool_result` is middleware-style: handlers run in extension order and each sees prior modifications. Distinct non-blank `additionalContext` from every handler is preserved in registration order (repeats, compared ignoring surrounding whitespace, are dropped) and delivered before that call's `tool_call` context.
 
 ### Answering tool approvals

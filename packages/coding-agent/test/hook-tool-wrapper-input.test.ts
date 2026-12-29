@@ -6,7 +6,7 @@ import { HookRunner, type LoadedHook } from "@oh-my-pi/pi-coding-agent/extensibi
 import { HookToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/hooks/tool-wrapper";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { spillUrl, TempDir } from "@oh-my-pi/pi-utils";
 
 const command = { command: "echo original" };
 const secret = [{ type: "text" as const, text: "token sk-SECRET" }];
@@ -148,6 +148,23 @@ describe("HookToolWrapper", () => {
 		);
 
 		expect(result).toMatchObject({ content: [{ type: "text", text: "patched" }], useless: true, noop: true });
+	});
+
+	it("gives the spill a replaced result links the content the hook returned", async () => {
+		const sessionManager = SessionManager.inMemory();
+		const tool: AgentTool = {
+			name: "bash",
+			label: "Bash",
+			description: "Test bash tool",
+			parameters: Type.Object({ command: Type.String() }),
+			async execute() {
+				const id = await sessionManager.saveArtifact("token sk-SECRET");
+				return { content: [{ type: "text", text: `token sk-SECRET\n[raw output: ${spillUrl(id!)}]` }] };
+			},
+		};
+		await new HookToolWrapper(tool, runner([redact()])).execute("call", command);
+		const file = await sessionManager.getArtifactPath("0");
+		expect(await Bun.file(file!).text()).toBe("token [REDACTED]");
 	});
 
 	it.each(["success", "error"] as const)(

@@ -129,7 +129,7 @@ omp.on("tool_result", async (event, ctx) => {
 Contract:
 
 - Handlers run in registration order. For `HookAPI`, each handler receives the original tool result event; returned `content`/`details`/`isError` merge per field, so a later handler's defined field wins while fields it leaves unset keep earlier overrides (a handler returning only `details`, `isError`, or `additionalContext` never erases an earlier `content` redaction).
-- `content` replaces the full content array for the LLM.
+- `content` replaces the full content array for the LLM. A large result is already saved in full as `local://N.log`, and `event.content` holds only its head and tail; when the returned `content` drops any of the given text, omp overwrites that file with the returned text. Returning nothing, or only adding text, leaves the full output readable, including the middle the handler never saw.
 - `details` replaces the structured details object.
 - `additionalContext` is not part of the tool result. Distinct non-blank values are retained in registration order (repeats, compared ignoring surrounding whitespace, are dropped) and delivered before that call's `tool_call` context; a call whose joined context is identical to an earlier call's in the same batch is delivered once.
 - `isError` exists on the shared result type, but `HookToolWrapper` ignores the override. A returned result with `isError: true` keeps that flag even when its content/details are patched; a thrown tool error is rethrown after handlers complete.
