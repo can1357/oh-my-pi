@@ -108,11 +108,14 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 
 	if (!input.isUserTurn) return { shouldRun: false, reason: "not-user-turn" };
 	if (plan.coldResumeMethods.length === 0) return { shouldRun: false, reason: "no-eligible-methods" };
+	const cache = input.promptCacheStatus;
 	// Transcript inference knows the reply's provider/model, not its routed upstream. Only a
 	// confirmed destination entry can veto a one-shot switch; ordinary resumes trust either.
-	if (input.promptCacheStatus?.state === "warm" && (!switched || !input.promptCacheStatus.inferred))
+	// That entry ends where the target last ran: turns other models added since are uncached, and
+	// enough of them to compact on their own make the switch cold.
+	if (cache?.state === "warm" && (!switched || (!cache.inferred && contextTokens - cache.cachedTokens < runAtTokens)))
 		return { shouldRun: false, reason: "cache-warm" };
-	const kind = input.promptCacheStatus?.reason?.kind;
+	const kind = cache?.reason?.kind;
 	let coldReason: ColdReason;
 	if (switched) {
 		coldReason = "model-switch";

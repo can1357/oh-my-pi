@@ -1,12 +1,20 @@
 /** A bash call's shell presentation across its result frames. */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { createRoot, effect } from "@oh-my-pi/pi-tui";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { isShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
-import { attachedShellVisualization, persistedShellTrace } from "../../../src/tools/shell-viz";
+import { RunTrace, ShellVisualization } from "@oh-my-pi/pi-natives";
+import { isShellTrace, type ShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
+import {
+	attachedShellVisualization,
+	decodeShellPresentation,
+	defaultShellVizPreferences,
+	persistedShellTrace,
+	shellPresentationOptions,
+} from "../../../src/tools/shell-viz";
 import "../../../src/ui/tools";
+import { presentShellTrace } from "../../../src/ui/tools/shell-viz";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
 import { liveAfterGc } from "../../helpers/gc";
 
@@ -162,5 +170,57 @@ describe("a bash call's shell presentation", () => {
 		const replay = await nextPresentation(rebuilt, frame => frame.timeline.length > 0);
 		expect(replay.output).toBe("done\n");
 		rebuilt.dispose();
+	});
+
+	it("advances live output without rebuilding the rows, but replays the requested journal position", async () => {
+		const command = "echo hello";
+		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
+		const trace = run.trace;
+		if (!trace?.history) throw new Error("Missing execution journal");
+		const index = trace.history.findIndex(event => event.kind === "Output");
+		const output = trace.history[index];
+		if (!output || index < 1) throw new Error("Missing output after command start");
+
+		// Replay two successive snapshots deterministically, without racing a native poll timer.
+		const prev = trace.history[index - 1]!;
+		const before: ShellTrace = {
+			...trace,
+			status: undefined,
+			seq: prev.seq,
+			t_ns: prev.t_ns,
+			history: trace.history.slice(0, index),
+		};
+		const after: ShellTrace = {
+			...before,
+			seq: output.seq,
+			t_ns: output.t_ns,
+			history: trace.history.slice(0, index + 1),
+		};
+		const live = new RunTrace(command);
+		let current = before;
+		let source = await ShellVisualization.restore(JSON.stringify(current));
+		const version = vi.spyOn(live, "version").mockImplementation(() => current.seq);
+		const present = vi.spyOn(live, "present").mockImplementation(options => source.present(options));
+		try {
+			const prefs = defaultShellVizPreferences();
+			const previous = source;
+			const latest = await ShellVisualization.restore(JSON.stringify(after));
+			for (const options of [prefs, { ...prefs, cursor: index }]) {
+				current = before;
+				source = previous;
+				const initial = presentShellTrace(before, options, true, live);
+				current = after;
+				source = latest;
+				const updated = presentShellTrace(after, options, true, live);
+				expect(updated).toEqual(
+					decodeShellPresentation(latest.present(shellPresentationOptions(options, after, true))),
+				);
+				if (options.cursor === undefined) expect(updated?.rows).toBe(initial?.rows);
+				else expect(updated?.timeline.cursor).toBe(index);
+			}
+		} finally {
+			present.mockRestore();
+			version.mockRestore();
+		}
 	});
 });
