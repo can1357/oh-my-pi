@@ -160,7 +160,8 @@ it.each([
 	["429 rests until 2099-09-01T09:44:51Z (quota)", "2099-09-01T09:44:51Z", undefined],
 ] as const)("parses %j with expected UTC conversion %s", (body, target, options) => {
 	const hint = extractRetryHint(undefined, body, options);
-	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(100);
+	// Time passes between the two clock reads. A wrong zone or date is off by hours.
+	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(minute);
 });
 
 it("only trusts an absolute reset over a relative hint when its timezone is known", () => {
