@@ -21,6 +21,8 @@ fontdb.workspace = true
 fontdue.workspace = true
 ttf-parser.workspace = true
 futures.workspace = true
+# Already in the graph via gix; line diff with cost limits for large rewrites.
+gix-imara-diff = "0.3.4"
 napi.workspace = true
 napi-derive.workspace = true
 log = "0.4"
