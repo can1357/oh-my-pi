@@ -182,13 +182,13 @@ describe("shell process on pipes", () => {
 	);
 
 	it.skipIf(process.platform === "win32").each(["bash", "/bin/sh"])(
-		"lets %s finish its EXIT trap before the service shell exits on SIGTERM",
+		"direct SIGTERM lets %s finish an EXIT trap longer than the daemon stop deadline",
 		async program => {
 			// A bare bash runs inside the engine. An absolute path starts an OS process.
 			// The foreground program announces readiness. Killing it before the shell
 			// would start EXIT through errexit, then interrupt cleanup with TERM.
 			const script = `set -e
-cleanup() { echo cleaning; sleep 2; echo cleaned; }
+cleanup() { echo cleaning; sleep 6; echo cleaned; }
 trap cleanup EXIT
 trap "exit 143" TERM
 /bin/sh -c 'echo ready; exec sleep 12'`;

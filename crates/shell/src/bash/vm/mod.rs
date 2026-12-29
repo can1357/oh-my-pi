@@ -74,7 +74,7 @@ use crate::bash::{
 	event::{AssignScope, Event, EventData, EventMask, Origin, OriginChain, OriginLink},
 	fd::{FdOrigin, FdRef, FdTable},
 	fs::File,
-	host::{EnvView, Host, StdFd, Verdict},
+	host::{EnvView, ExtProc, Host, StdFd, Verdict},
 	ids::{CallId, CmdTag, Dialect, JobId, JobToken, ModeId, RunId, ToolRef, UnitId, Vpid},
 	image::Records,
 	ir::{self, Unit},
@@ -2892,34 +2892,36 @@ impl Shell {
 		self.k.units.values().any(|u| u.token == token)
 	}
 
-	/// A step may report a queued result before applying a cancel request.
-	pub(crate) fn cancel_pending(&self) -> bool {
-		self.k.ctl.word() & CANCEL != 0
-	}
-
-	fn attached_to_run(&self, run: RunId) -> impl Iterator<Item = &Vproc> {
+	/// Transfer this run's attached programs to the process shell before
+	/// cancellation unwinds their frames. Dropping a running handle here
+	/// would arm the spawner's independent TERM-to-KILL timer.
+	pub(crate) fn take_run_externals(&mut self, run: RunId) -> Vec<Box<dyn ExtProc>> {
 		self
 			.procs
-			.iter()
-			.map(Box::as_ref)
-			.filter(move |p| p.lineage.run() == run && !p.lineage.detached)
-	}
-
-	/// The externals the control handle will signal for this run.
-	pub(crate) fn cancellable_externals(&self, run: RunId) -> impl Iterator<Item = u32> {
-		self
-			.attached_to_run(run)
-			.flat_map(|p| &p.frames)
-			.filter_map(|frame| match &frame.scratch.as_ref()?.live {
-				Live::Ext(ext) => Some(ext.pid()),
-				_ => None,
+			.iter_mut()
+			.filter(|p| p.lineage.run() == run && !p.lineage.detached && p.lineage.unit.is_none())
+			.flat_map(|p| &mut p.frames)
+			.filter_map(|frame| {
+				let live = &mut frame.scratch.as_mut()?.live;
+				match std::mem::take(live) {
+					Live::Ext(child) => Some(child),
+					other => {
+						*live = other;
+						None
+					},
+				}
 			})
+			.collect()
 	}
 
-	/// A cancelled root can report `Done` while a nested shell is still
-	/// running its TERM or EXIT trap. Detached trees outlive cancellation.
-	pub(crate) fn has_live_traps(&self, run: RunId) -> bool {
-		self.attached_to_run(run).any(|p| p.trap_frames != 0)
+	/// A queued root result can precede the cancel request or a nested
+	/// shell finishing its TERM or EXIT trap. Detached trees outlive it.
+	pub(crate) fn cancellation_pending(&self, run: RunId) -> bool {
+		self.k.ctl.word() & CANCEL != 0
+			|| self
+				.procs
+				.iter()
+				.any(|p| p.trap_frames != 0 && p.lineage.run() == run && !p.lineage.detached)
 	}
 
 	/// Signal one tracked command, even when it has been disowned.

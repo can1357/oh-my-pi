@@ -36,7 +36,6 @@ use crate::{
 	cancel::{AbortReason, AbortToken, CancelToken},
 	commands::{RunLease, SessionCommands},
 	git::is_git_repo_location_var,
-	host::PROCESS_TERM_GRACE,
 	minimizer,
 	mounts::Mounts,
 	output_decode::CaptureDecoder,
@@ -695,8 +694,8 @@ pub async fn execute_shell_streams(
 /// it (discarding any output still queued in the pipe readers, and stopping
 /// the command with `KILL`).
 ///
-/// The session's own cancel sends `TERM`, then `KILL` after its 1 s grace;
-/// a run that ends within these two seconds reports normally. Windows needs a
+/// An ordinary session sends `TERM`, then `KILL` after its 1 s grace.
+/// Unix process shells skip this fallback for signals. Windows needs a
 /// wider budget: in-process pipeline producers stop on a poll between
 /// writes, so producer exit, pipe EOF, the consumer's final flush and the
 /// reader's last read each need a separate thread wakeup; under heavy load
@@ -842,14 +841,13 @@ async fn run_shell_session(
 		res = &mut run_task => res,
 		reason = ct.wait() => {
 			tokio_cancel.cancel();
-			// A process shell needs its full TERM grace before this fallback
-			// can discard the task. It has no output readers to drain.
-			let grace = if cfg!(unix) && process {
-				PROCESS_TERM_GRACE + Duration::from_secs(1)
+			// A Unix shell process forwards a stop. Only its caller decides
+			// when to escalate. Explicit command timeouts are still bounded.
+			let graceful = if cfg!(unix) && process && matches!(reason, AbortReason::Signal) {
+				Ok((&mut run_task).await)
 			} else {
-				CANCEL_RUN_GRACE
+				time::timeout(CANCEL_RUN_GRACE, &mut run_task).await
 			};
-			let graceful = time::timeout(grace, &mut run_task).await;
 			// A run that wound down by itself leaves the session usable, with
 			// the background jobs earlier commands left running (a cancel
 			// spares them). One that had to be dropped, or that failed, leaves
