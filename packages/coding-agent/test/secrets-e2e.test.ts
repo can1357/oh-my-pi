@@ -700,6 +700,13 @@ describe("session secret boundaries", () => {
 			.join("");
 		expect(svcResultText).toContain("persistent shell service");
 
+		// Arguments a tool passes on (a scoring model, an extension) are masked again too.
+		const received = execute.mock.calls[1];
+		expect(received?.[1]).toMatchObject({ command: `echo ${EPHEMERAL_SECRET}` });
+		expect(
+			received?.[4]?.toolSecrets?.sanitizeArguments(received[1] as unknown as Record<string, unknown>, "bash"),
+		).toMatchObject({ command: `echo ${ephemeral.placeholder}` });
+
 		// Calls without placeholder substitution must not force-redact output once secrets.enabled is "off".
 		const plainResultText = toolResults[3]?.content
 			.filter((c): c is { type: "text"; text: string } => c.type === "text")

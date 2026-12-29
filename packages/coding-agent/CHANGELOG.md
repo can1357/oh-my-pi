@@ -4,15 +4,21 @@
 
 ### Added
 
-- Extensions can read the effective session approval mode with `ctx.getApprovalMode()` without waiting for a prompt ([#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
-- Terminals that show program status over OSC 7501, such as Rex, now show what the agent is working on (the current tool's intent or thinking title, or the background jobs and agents a paused run waits on) and list each running background job or agent as its own entry ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
-- In Spotlight experiment sessions, `web_search` shows the most relevant passages of each long source snippet instead of its first 240 characters while the result stays short, so evidence deep in a snippet reaches the model ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz))
-- `omp usage`, `/usage` and the status line show a Codex account's purchased credit balance, apart from saved resets, and when credits are paying for requests or a cap stops them ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz))
+- Connect StepFun China and Step Plan accounts through `/login` or their respective API-key environment variables. The `stepfun` provider now supports Step 5, DeepSeek V4.1 Flash, and video input ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
+- Extensions can check the current session approval mode at any time with `ctx.getApprovalMode()` and veto final tool inputs with `tool_call_final` after rewrites and host approval ([#23878](https://github.com/can1357/oh-my-pi/pull/23878) by [@geibos](https://github.com/geibos), [#23883](https://github.com/can1357/oh-my-pi/pull/23883) by [@geibos](https://github.com/geibos)).
+- Extensions answering tool approvals can read the call's `input` and what raised the prompt from `tool_approval_requested`, and explain their answer with `ctx.resolveToolApproval(id, answer, { reason })`; a denied call shows the reason to the model.
+- Terminals that support OSC 7501 program status, such as Rex, now show what the agent is working on, what a paused run is waiting for, and each running background job or agent separately. When the terminal confirms support, the window title drops its redundant run-state separator and spinner ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- In Spotlight experiment sessions, `web_search` now surfaces the most relevant passages from long snippets without making results longer ([#23424](https://github.com/can1357/oh-my-pi/pull/23424) by [@will-bogusz](https://github.com/will-bogusz)).
+- `omp usage`, `/usage`, and the status line now show purchased Codex credits separately from saved resets and indicate when credits are paying for requests or a cap blocks credit use ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
+- After SnapCompact, `grep` and `read` can recover earlier tool arguments and output from `history://current/archive` on the current branch since the last `/clear`. Turn on `compaction.snapcompactReminder` to remind the model of it after each SnapCompact ([#23419](https://github.com/can1357/oh-my-pi/pull/23419) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Changed
 
-- In terminals that confirm OSC 7501 program status, the terminal title no longer carries the run-state separator or spinner, since the terminal shows that state itself ([#23712](https://github.com/can1357/oh-my-pi/pull/23712) by [@ryanskidmore](https://github.com/ryanskidmore)).
-- Reading or mentioning an audio file no longer decodes an unused waveform, and a recording refused for length or size no longer leaves a copy in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat))
+- Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
+- Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
+- Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
+- `/copy` no longer lists hidden context messages, so pressing `Enter` right after resuming a session copies the last reply
+- `/copy` and `/annotate session` now navigate like `/rewind`: `←`/`→` jump between user turns and `f` filters turns by words. Browse a turn's blocks with `Tab` instead of `→`
 
 ### Fixed
 
@@ -31,6 +37,31 @@
 - On Linux, omp no longer gets suspended at startup (`suspended (tty input)`) when the update check runs an `ldd` wrapper on `PATH` that takes over the terminal ([#24605](https://github.com/can1357/oh-my-pi/issues/24605))
 - An extension aside sent to an idle session starts a turn again after you pressed Enter to interrupt the agent and send your queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597))
 - Fixed a waiting ask form being squeezed out of view on short terminals by the todo and subagents HUDs, which now step aside until you answer ([#24041](https://github.com/can1357/oh-my-pi/issues/24041), [#24084](https://github.com/can1357/oh-my-pi/pull/24084) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- `/review pr://<N>` now reviews that PR in the checkout's repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
+- In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
+- An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
+- Automatic compaction that cannot get context under your compaction limit no longer repeats Spotlight, `@smol` or summary requests at every step: omp reports the failure, finishes the turn, and tries them again at the end of each turn. `shake` still trims as it goes.
+- Automatic `smolscan` that would free too little now lets the next compaction method try first, and temporary Spotlight or `@smol` failures are retried once.
+- Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
+- In Chromium, links that don’t open a page, such as downloads and `mailto:` links, no longer delay the next browser call while the current page is loading. Click and `tab.check()` timeouts for hidden checkboxes and radio buttons now suggest a label selector when one uniquely identifies the label ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz), [#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz)).
+- On macOS and Windows, a `PYTHONPATH`, `NODE_OPTIONS` or `BUN_OPTIONS` that you export in a bash call or set before starting omp is no longer replaced ([#24844](https://github.com/can1357/oh-my-pi/pull/24844) by [@alphastorm](https://github.com/alphastorm)).
+- The Codex cache indicator, its tooltip, and `/session` now show actual cache usage for the last reply rather than predicting a hit on the next request ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
+- Text-only retry models are no longer skipped when they can fit the text of a compacted session archive but not its images ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz)).
+- Session ownership is reported as unknown, not available, if the daemon stalls while registering an offline claim ([#24659](https://github.com/can1357/oh-my-pi/pull/24659) by [@eggpeat](https://github.com/eggpeat)).
+- Rejected edits now retain a single explanation when they overlap an earlier operation in the same call ([#24534](https://github.com/can1357/oh-my-pi/pull/24534) by [@eggpeat](https://github.com/eggpeat)).
+- `read` now returns the requested bioRxiv or medRxiv preprint revision with version-specific article and PDF links. If the revision doesn’t exist, it returns the latest version and explains why ([#24528](https://github.com/can1357/oh-my-pi/pull/24528) by [@gudkovWay](https://github.com/gudkovWay)).
+- In eval, a Python task that is still running after its cell ended can `write()` files, and a tool call from it now fails with the reason ([#24845](https://github.com/can1357/oh-my-pi/pull/24845) by [@alphastorm](https://github.com/alphastorm)).
+- Starting `/live` mid-chat no longer fails when truncating an earlier message would split an emoji or icon ([#24515](https://github.com/can1357/oh-my-pi/pull/24515) by [@camjac251](https://github.com/camjac251)).
+- `tab.waitForText` now matches case-insensitively on non-native Tern tabs unless `exact` is set ([#24482](https://github.com/can1357/oh-my-pi/pull/24482) by [@eggpeat](https://github.com/eggpeat)).
+- `help://read` and its topics now work in `omp read` and through `read`, `grep`, and `bash` when a `read` override delegates without supplying its own documentation ([#24436](https://github.com/can1357/oh-my-pi/pull/24436) by [@DragonFSKY](https://github.com/DragonFSKY)).
+- Hindsight now warns when loaded mental models failed their last refresh, explains how to refresh them, and flags them in `/memory mm list` ([#24407](https://github.com/can1357/oh-my-pi/pull/24407) by [@rgeraskin](https://github.com/rgeraskin)).
+- Fixed a Linux startup hang caused by an `ldd` wrapper taking over terminal input during the update check ([#24605](https://github.com/can1357/oh-my-pi/issues/24605)).
+- `export CI=…`, `unset PAGER` and other changes to the variables omp sets for a bash call now apply to the rest of the command when the shell minimizer is on ([#24846](https://github.com/can1357/oh-my-pi/pull/24846) by [@alphastorm](https://github.com/alphastorm)).
+- An extension aside can once again start a turn in an idle session after you press Enter to interrupt the agent and send a queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597)).
+- Manual subagent effort changes can exceed `task.capEffortAtParent` and `task.maxEffort` and persist when a subagent is revived. Automatic and agent-initiated changes remain capped, using the child model’s effort aliases. Model selectors, `/effort`, and model mentions now apply and display the actual tier each alias maps to.
+- On Linux and macOS, the browser profiles omp keeps for each project and each `app` browser now hold at most about 100 MB of downloaded pages and 100 MB of compiled scripts; logins and site data are not touched. Windows keeps Chromium's own limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz))
+- Spotlight now keeps the `== a.ts` or `==> a.log <==` line a command printed above each section when shortening `bash` output other than test logs, instead of leaving lines under the previous section's label ([#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz))
+- Returning to a long session within minutes of a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.15] - 2026-12-27
 
