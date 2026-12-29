@@ -134,17 +134,14 @@ if "__omp_prelude_loaded__" not in globals():
             _emit_status("write", path=str(path), chars=len(content))
             return path
         p = _resolve_omp_path(path)
-        if _tool_bridge_available():
-            # The host writes it (`eval/write-bridge.ts`) so the session's change journal records it.
-            try:
-                _bridge_call("__write__", {"path": os.path.abspath(p), "content": content})
-            except RuntimeError as exc:
-                # An interrupted cell's bridge rejects new calls; cleanup code (`finally:`) still writes.
-                if "eval cell was interrupted" not in str(exc):
-                    raise
-                p.parent.mkdir(parents=True, exist_ok=True)
-                p.write_text(content, encoding="utf-8", newline="")
-        else:
+        # The host writes it (`eval/write-bridge.ts`) so the session's change journal records it.
+        try:
+            _bridge_call("__write__", {"path": os.path.abspath(p), "content": content})
+        except RuntimeError as exc:
+            # Without an executing cell there is no host to ask, and an interrupted cell's bridge
+            # rejects new calls; cleanup code (`finally:`) still writes.
+            if not isinstance(exc, _BridgeUnavailable) and "eval cell was interrupted" not in str(exc):
+                raise
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(content, encoding="utf-8", newline="")
         _emit_status("write", path=str(p), chars=len(content))
@@ -403,22 +400,16 @@ if "__omp_prelude_loaded__" not in globals():
 
         return current
 
+    class _BridgeUnavailable(RuntimeError):
+        """No host session or executing cell to send a bridge call for."""
+
     def _tool_proxy_from_env() -> tuple[str, str, str]:
         base = os.environ.get("PI_TOOL_BRIDGE_URL")
         token = os.environ.get("PI_TOOL_BRIDGE_TOKEN")
         session = os.environ.get("PI_TOOL_BRIDGE_SESSION")
         if not base or not token or not session:
-            raise RuntimeError("tool bridge is unavailable in this kernel")
+            raise _BridgeUnavailable("tool bridge is unavailable in this kernel")
         return (base.rstrip("/"), token, session)
-
-    def _tool_bridge_available() -> bool:
-        """Whether this kernel runs under a host session with an executing cell (`_bridge_call` can reach it)."""
-        try:
-            _tool_proxy_from_env()
-        except RuntimeError:
-            return False
-        getter = globals().get("__omp_current_run_id__")
-        return not callable(getter) or bool(getter())
 
     import urllib.error, urllib.request
 
@@ -437,7 +428,7 @@ if "__omp_prelude_loaded__" not in globals():
         )
         # Only the runner tracks executing cells; a bare prelude (no getter) sends what it has.
         if callable(_run_id_getter) and not _run_id:
-            raise RuntimeError(
+            raise _BridgeUnavailable(
                 f"bridge call {name!r} ran outside an executing cell: helper and tool calls must settle"
                 " inside the cell that started them (a task left running after its cell cannot call tools)"
             )
