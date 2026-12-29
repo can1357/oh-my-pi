@@ -1328,6 +1328,24 @@ export const cfgProvidersKimiApiFormat = register({
 	},
 });
 
+export const cfgProvidersCursorTransport = register({
+	id: "providers.cursor.transport",
+	type: "enum",
+	values: ["auto", "http2", "http1"] as const,
+	default: "auto",
+	ui: {
+		tab: "providers",
+		group: "Protocol",
+		label: "Cursor Transport",
+		description: "Wire transport for Cursor requests (auto starts on HTTP/2 and falls back to HTTP/1.1 RunSSE)",
+		options: [
+			{ value: "auto", label: "Auto", description: "HTTP/2 with automatic HTTP/1.1 RunSSE fallback" },
+			{ value: "http2", label: "HTTP/2", description: "Require HTTP/2 (AgentService/Run)" },
+			{ value: "http1", label: "HTTP/1.1", description: "Force HTTP/1.1 RunSSE/BidiAppend" },
+		],
+	},
+});
+
 export const cfgProvidersOpenaiWebsockets = register({
 	id: "providers.openaiWebsockets",
 	type: "enum",

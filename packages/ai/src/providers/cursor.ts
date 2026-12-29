@@ -311,6 +311,8 @@ const rotatedConversationIds = new Map<string, string>();
 const successfulRotatedConversationIds = new Set<string>();
 const freshRotatedConversationIds = new Set<string>();
 
+export type CursorTransport = "auto" | "http2" | "http1";
+
 export interface CursorOptions extends StreamOptions {
 	customSystemPrompt?: string;
 	conversationId?: string;
@@ -320,8 +322,8 @@ export interface CursorOptions extends StreamOptions {
 	externalToolExecutor?: boolean;
 	/** Wire model id selected after thinking-effort routing (`resolveWireModelId`). */
 	wireModelId?: string;
-	/** Run transport. `auto` starts with HTTP/2 and falls back on failed ALPN negotiation or a TLS reset. */
-	transport?: "auto" | "http2" | "http1";
+	/** Run transport. `auto` starts with HTTP/2 and falls back on failed ALPN negotiation, TLS resets, or pre-progress HTTP/2 internal errors. */
+	transport?: CursorTransport;
 	/**
 	 * Keep the thinking text Cursor streams out of the stream and the message: each thinking block stays empty and
 	 * still ends the tool round before it. This hides the thinking; it does not remove it from storage. Cursor's own
@@ -574,11 +576,34 @@ function wrapHttp2RunTransport(request: http2.ClientHttp2Stream): CursorRunTrans
 			if (!request.writableEnded) request.end();
 		},
 		listen(events) {
+			let ended = false;
+			let errored = false;
+			let endImmediate: NodeJS.Immediate | undefined;
+			const emitEnd = (): void => {
+				if (errored || !ended) return;
+				ended = false;
+				clearImmediate(endImmediate);
+				endImmediate = undefined;
+				events.end();
+			};
 			request.on("response", events.response);
 			request.on("data", events.data);
 			request.on("trailers", events.trailers);
-			request.on("end", events.end);
-			request.on("error", events.error);
+			// Bun's node:http2 emits `end` before `error` on RST_STREAM; wait for `close` or the next check phase
+			// so an HTTP/2 reset settles as its reset error rather than a plain incomplete stream.
+			request.on("end", () => {
+				if (errored) return;
+				ended = true;
+				if (request.closed) emitEnd();
+				else endImmediate = setImmediate(emitEnd);
+			});
+			request.on("close", emitEnd);
+			request.on("error", error => {
+				errored = true;
+				clearImmediate(endImmediate);
+				endImmediate = undefined;
+				events.error(error);
+			});
 		},
 	};
 }
@@ -755,6 +780,19 @@ function isHttp2Unavailable(error: unknown): boolean {
 	return tlsReset || isHttp2AlpnRejected(error);
 }
 
+function isHttp2ResetCode(code: unknown): boolean {
+	return code === "ERR_HTTP2_STREAM_ERROR" || code === "ERR_HTTP2_SESSION_ERROR" || code === "ERR_HTTP2_ERROR";
+}
+
+function isHttp2StreamReset(error: unknown): boolean {
+	return isHttp2ResetCode(errorCodeAndMessage(error).code);
+}
+
+function isHttp2InternalError(error: unknown): boolean {
+	const { code, message } = errorCodeAndMessage(error);
+	return isHttp2ResetCode(code) && /(?:NGHTTP2_INTERNAL_ERROR|\berror code 2\b)/i.test(message);
+}
+
 const http2Unavailable = new LRUCache<string, true>({ max: 32, ttl: 10 * 60_000 });
 
 /** Maps an opaque HTTP/2 negotiation failure into an actionable error. */
@@ -842,10 +880,10 @@ function streamCursorWithWireMode(
 
 	(async () => {
 		const retryContext = timing?.retry;
+		const baseUrl = model.baseUrl || CURSOR_API_URL;
 		const transportMode =
 			timing?.transport ??
-			(options?.transport === "http1" ||
-			(options?.transport !== "http2" && http2Unavailable.get(model.baseUrl || CURSOR_API_URL))
+			(options?.transport === "http1" || (options?.transport !== "http2" && http2Unavailable.get(baseUrl))
 				? "http1"
 				: "http2");
 		let startTime = timing?.startTime ?? performance.now();
@@ -906,22 +944,35 @@ function streamCursorWithWireMode(
 		const settleH2 = (error?: unknown): void => {
 			if (h2Settled) return;
 			h2Settled = true;
+			const turnCompletedAtStep =
+				stepCompletedIsLatest &&
+				output.content.at(-1)?.type === "text" &&
+				openBlockState?.currentToolCall === null &&
+				openBlockState.openToolCalls.size === 0;
 			if (error !== undefined || endStreamError) {
 				if (sawTurnEnded && latestCheckpointTerminal) {
 					h2Completion.resolve();
-				} else {
-					h2Completion.reject(error ?? endStreamError);
+					return;
 				}
+				// An HTTP/2 stream or session reset after the turn already finished (with no explicit Connect/gRPC
+				// error or caller abort) lost nothing observable; resolve it just like a clean stream end.
+				if (!endStreamError && !options?.signal?.aborted && error !== undefined && isHttp2StreamReset(error)) {
+					if (sawTurnEnded) {
+						h2Completion.resolve();
+						return;
+					}
+					if (turnCompletedAtStep) {
+						logger.debug("cursor stream reset after stepCompleted without turnEnded", { model: model.id });
+						h2Completion.resolve();
+						return;
+					}
+				}
+				h2Completion.reject(error ?? endStreamError);
 				return;
 			}
 			if (!sawTurnEnded) {
 				// A stream cut after the final step lost only usage and a repeat checkpoint, so the turn is complete.
-				if (
-					stepCompletedIsLatest &&
-					output.content.at(-1)?.type === "text" &&
-					openBlockState?.currentToolCall === null &&
-					openBlockState.openToolCalls.size === 0
-				) {
+				if (turnCompletedAtStep) {
 					logger.debug("cursor stream ended after stepCompleted without turnEnded", { model: model.id });
 					h2Completion.resolve();
 					return;
@@ -1091,7 +1142,6 @@ function streamCursorWithWireMode(
 				options?.execHandlers,
 			);
 
-			const baseUrl = model.baseUrl || CURSOR_API_URL;
 			const requestPath = transportMode === "http2" ? CURSOR_RUN_PATH : CURSOR_RUN_SSE_PATH;
 			const requestId = crypto.randomUUID();
 			originalRequestId = retryContext?.originalRequestId ?? requestId;
@@ -1275,13 +1325,15 @@ function streamCursorWithWireMode(
 					msgCase === "interactionUpdate" ? serverMessage.message.value.message?.case : undefined;
 				const heartbeat = interactionCase === "heartbeat";
 				const kv = msgCase === "kvServerMessage";
+				const usageOnly = interactionCase === "tokenDelta";
 				// Every frame but a keepalive is progress or a side effect that must block the discovered-id retry.
 				if (!heartbeat) {
 					sawProgressOrSideEffect = true;
-					progressVersion++;
 				}
 				if (interactionCase === "stepCompleted") stepCompletedIsLatest = true;
-				else if (!heartbeat && !kv && msgCase !== "conversationCheckpointUpdate") stepCompletedIsLatest = false;
+				else if (!heartbeat && !kv && !usageOnly && msgCase !== "conversationCheckpointUpdate") {
+					stepCompletedIsLatest = false;
+				}
 				if (msgCase === "conversationCheckpointUpdate") {
 					latestCheckpoint = serverMessage.message.value;
 					latestCheckpointProgressVersion = progressVersion;
@@ -1292,10 +1344,11 @@ function streamCursorWithWireMode(
 					// Blob traffic, keepalives, usage and step/turn ends add nothing the turn's records hold.
 					!kv &&
 					!heartbeat &&
-					interactionCase !== "tokenDelta" &&
+					!usageOnly &&
 					interactionCase !== "stepCompleted" &&
 					interactionCase !== "turnEnded"
 				) {
+					progressVersion++;
 					checkpointCoversTurn = false;
 				}
 				// A parked run's response has ended: what Cursor sends meanwhile belongs to the response that resumes it.
@@ -1632,11 +1685,12 @@ function streamCursorWithWireMode(
 					stream.forwardLocalWorkFrom(undefined);
 				}
 			};
-			const baseUrl = model.baseUrl || CURSOR_API_URL;
 			const h2Unavailable = transportMode === "http2" && isHttp2Unavailable(error);
+			const h2InternalError = transportMode === "http2" && isHttp2InternalError(error);
+			const h2Fallback = h2Unavailable || (h2InternalError && retryContext?.checkpoint === undefined);
 			if (h2Unavailable && isHttp2AlpnRejected(error)) http2Unavailable.set(baseUrl, true);
 			const http1Retry =
-				h2Unavailable && options?.transport !== "http2" && !sawProgressOrSideEffect && !options?.signal?.aborted
+				h2Fallback && options?.transport !== "http2" && !sawProgressOrSideEffect && !options?.signal?.aborted
 					? retryFrom({
 							attempt: retryContext?.attempt ?? 0,
 							checkpoint: retryContext?.checkpoint,
@@ -1655,7 +1709,9 @@ function streamCursorWithWireMode(
 					transport: "http1",
 					retry: http1Retry,
 				});
-				await continueWith(next, () => http2Unavailable.set(baseUrl, true));
+				// Only cache `http2Unavailable` when HTTP/2 itself failed to negotiate (ALPN/TLS); a single
+				// pre-progress `NGHTTP2_INTERNAL_ERROR` can be transient and pinning RunSSE breaks large sessions.
+				await continueWith(next, h2Unavailable ? () => http2Unavailable.set(baseUrl, true) : undefined);
 				return;
 			}
 			if (h2Unavailable) error = mapH2TransportError(error, baseUrl);

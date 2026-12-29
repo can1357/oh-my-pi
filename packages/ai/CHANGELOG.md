@@ -4,7 +4,12 @@
 
 ### Added
 
+- Added `SimpleStreamOptions.cursorTransport` (`auto` | `http2` | `http1`) for selecting Cursor's wire transport ([#24841](https://github.com/can1357/oh-my-pi/pull/24841) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
 - Added support for serving-priority service tiers on Stencil models that expose them
+
+### Fixed
+
+- Cursor turns in `auto` transport mode now fall back to HTTP/1.1 `RunSSE`/`BidiAppend` on pre-progress `NGHTTP2_INTERNAL_ERROR` resets, resolve completed turns despite trailing HTTP/2 resets, and preserve checkpoint freshness across `kvServerMessage`/`tokenDelta` frames ([#24841](https://github.com/can1357/oh-my-pi/pull/24841) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
 
 ## [19.8.16] - 2026-12-29
 
