@@ -234,7 +234,7 @@ omp supports creating, listing, loading, resuming, forking, and closing sessions
 
 Advertise `asyncTasks` in `initialize.clientCapabilities._meta.jetbrains.air` with `version: 1` and `capabilities: ["asyncTasks"]`. Check the matching declaration in `result._meta.jetbrains.air`. omp follows the [JetBrains Air async task convention](https://github.com/agentclientprotocol/claude-agent-acp/blob/main/docs/air-extensions.md#async-tasks).
 
-Track each `async_task_spawned` by session and `asyncTaskId` until an `async_task_state_update` reports `completed`, `failed`, or `stopped`. A job can outlive `session/prompt`. Keep the process alive through result delivery, including for passive jobs. These events describe observed work and do not guarantee a complete inventory after reconnecting.
+Track each `async_task_spawned` by session and `asyncTaskId` until an `async_task_state_update` reports `completed`, `failed`, or `stopped`. A job can outlive `session/prompt`. Keep the process alive through result delivery, including for passive jobs. `name` is the shortened command or the agent's name. `toolCallId`, when present, names the tool call that launched the job, so several jobs can share one. For a command left running with `&`, `summary` on the final update says how it ended, such as `exit 3`. These events describe observed work and do not guarantee a complete inventory after reconnecting.
 
 Observing jobs leaves the existing prompt and wake behavior unchanged. Closing a session stops tracking its remaining tasks.
 

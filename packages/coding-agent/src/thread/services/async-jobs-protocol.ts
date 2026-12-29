@@ -58,6 +58,7 @@ export interface AsyncJobWire {
 	readonly label: string;
 	readonly intent?: string;
 	readonly toolCallId?: string;
+	readonly launchToolCallId?: string;
 	readonly resultText?: string;
 	readonly errorText?: string;
 	readonly structured?: AsyncJob["structured"];
@@ -134,6 +135,7 @@ export interface WireRegisterOptions {
 	readonly deliveryGroup?: string;
 	readonly intent?: string;
 	readonly toolCallId?: string;
+	readonly launchToolCallId?: string;
 	readonly feed?: WireJobFeed;
 }
 

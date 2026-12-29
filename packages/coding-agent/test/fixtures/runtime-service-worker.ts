@@ -87,6 +87,7 @@ function registerBody(jobs: AsyncJobManagerApi, ownerId: string, withInputs: boo
 		},
 		{
 			ownerId,
+			launchToolCallId: "fixture-call",
 			...(tap
 				? {
 						process: { command: "fixture --run", cwd: "/fixture", pids: () => [4242] },
@@ -123,6 +124,7 @@ const probe: RuntimeProbe = async (op, ...args) => {
 				},
 				{
 					ownerId: "Sub",
+					launchToolCallId: "sub-call",
 					origin: "shellChild",
 					holdsRun: false,
 					quietEligible: true,

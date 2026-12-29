@@ -90,6 +90,7 @@ describe("runtime thread services: async jobs", () => {
 		const job = manager.getJob(id);
 		expect(job?.status).toBe("running");
 		expect(job?.ownerId).toBe("Worker");
+		expect(job?.launchToolCallId).toBe("fixture-call");
 		expect(manager.getRunningJobs({ ownerId: "Worker" }).map(row => row.id)).toEqual([id]);
 
 		await probe("progress", id, "halfway");
@@ -132,6 +133,7 @@ describe("runtime thread services: async jobs", () => {
 		const row = manager.getJob(id)!;
 		await row.promise;
 		expect(row).toMatchObject({ origin: "shellChild", ownerId: "Main", holdsRun: false, quietEligible: false });
+		expect(row.launchToolCallId).toBeUndefined();
 		expect(row.resultTail?.lines).toEqual(["from worker"]);
 		expect((await row.outputs?.readLines(0, { from: 1, max: 1 }))?.lines).toEqual(["from worker"]);
 		expect(await reader("firstLine", manager, id)).toEqual(["from worker"]);

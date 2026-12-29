@@ -2273,13 +2273,14 @@ export class AcpAgent implements Agent {
 				if (active.has(id)) continue;
 				const asyncTaskId = `omp-job-${crypto.randomUUID()}`;
 				active.set(id, asyncTaskId);
-				const type = manager.getJob(id)?.type;
+				const job = manager.getJob(id);
 				send({
 					sessionUpdate: "async_task_spawned",
 					asyncTaskId,
-					taskType: type === "bash" ? "shell" : "task",
-					name: "OMP background job",
-					description: type ?? "Job result",
+					taskType: job?.type === "bash" ? "shell" : "task",
+					name: job?.label || "OMP background job",
+					description: job?.type ?? "Job result",
+					...(job?.launchToolCallId ? { toolCallId: job.launchToolCallId } : {}),
 					showInTranscript: false,
 					canStop: false,
 				});
@@ -2287,9 +2288,12 @@ export class AcpAgent implements Agent {
 			for (const [id, asyncTaskId] of active) {
 				if (ids.has(id)) continue;
 				active.delete(id);
-				const status = manager.getJob(id)?.status;
-				const state = status === "completed" || status === "failed" ? status : "stopped";
-				send({ sessionUpdate: "async_task_state_update", asyncTaskId, state });
+				const job = manager.getJob(id);
+				const state = job?.status === "completed" || job?.status === "failed" ? job.status : "stopped";
+				// A shell child's result opens with how it ended (`exit 3`, `killed by SIGTERM`); other results are output.
+				const summary =
+					job?.origin === "shellChild" ? (job.errorText ?? job.resultText)?.split("\n", 1)[0] : undefined;
+				send({ sessionUpdate: "async_task_state_update", asyncTaskId, state, ...(summary ? { summary } : {}) });
 			}
 		};
 		const stopJobs = manager.onJobsChanged(publish);

@@ -3518,12 +3518,19 @@ describe("ACP agent", () => {
 				ownerId: "owner",
 				holdsRun: false,
 				origin: "shellChild",
+				launchToolCallId: "bash-call",
 			});
 			await advanceBootstrapGuard();
 			expect(events()).toHaveLength(1);
-			expect(events()[0]).toMatchObject({ sessionUpdate: "async_task_spawned", taskType: "shell", canStop: false });
+			expect(events()[0]).toMatchObject({
+				sessionUpdate: "async_task_spawned",
+				taskType: "shell",
+				name: "own",
+				toolCallId: "bash-call",
+				canStop: false,
+			});
 
-			done.resolve("finished");
+			done.resolve("exit 0\n\nStill running: proc://child");
 			await started.promise;
 			expect(events()).toHaveLength(1);
 			delivered.resolve();
@@ -3532,6 +3539,7 @@ describe("ACP agent", () => {
 			expect(events()[1]).toMatchObject({
 				sessionUpdate: "async_task_state_update",
 				state: "completed",
+				summary: "exit 0",
 				asyncTaskId: Reflect.get(events()[0], "asyncTaskId"),
 			});
 		} finally {

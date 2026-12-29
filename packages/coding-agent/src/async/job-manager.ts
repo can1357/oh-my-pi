@@ -201,6 +201,13 @@ export interface AsyncJob {
 	 */
 	toolCallId?: string;
 	/**
+	 * The owner's tool call that launched this job, for clients that link a job to its call's card.
+	 * Unlike {@link toolCallId} it also covers the `&` children a command left, which are not that call's
+	 * run: a `wait` issued inside the call may wait on them. Defaults to `toolCallId`; cleared when the job
+	 * moves to another owner, whose transcript does not hold the call.
+	 */
+	launchToolCallId?: string;
+	/**
 	 * The user's request a `/tan` job carries out, verbatim. The owner never ran
 	 * that work, so its completion reaches the owner as a breadcrumb and a hidden
 	 * record linking the output, never as an `async-result` turn, and the job
@@ -450,6 +457,8 @@ export interface AsyncJobRegisterOptions {
 	intent?: string;
 	/** See {@link AsyncJob.toolCallId}. */
 	toolCallId?: string;
+	/** See {@link AsyncJob.launchToolCallId}. */
+	launchToolCallId?: string;
 	/** See {@link AsyncJob.request}. */
 	request?: string;
 	/** See {@link AsyncJob.widgetInputs}. */
@@ -851,6 +860,9 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		const abortController = new AbortController();
 		const startTime = options?.startTime ?? Date.now();
 
+		// A handed-off parent gives its child the new owner, whose transcript does not hold the launching call.
+		const launchToolCallId =
+			parent && parent.ownerId !== options?.ownerId ? undefined : (options?.launchToolCallId ?? options?.toolCallId);
 		const job: AsyncJob = {
 			id,
 			type,
@@ -865,6 +877,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 			label,
 			...(options?.intent ? { intent: options.intent } : {}),
 			...(options?.toolCallId ? { toolCallId: options.toolCallId } : {}),
+			...(launchToolCallId ? { launchToolCallId } : {}),
 			...(options?.request ? { request: options.request } : {}),
 			abortController,
 			promise: Promise.resolve(),
@@ -1250,6 +1263,7 @@ export class AsyncJobManager implements AsyncJobManagerApi {
 		for (const job of this.#jobs.values()) {
 			if (job.ownerId !== fromOwnerId || job.type !== "bash" || job.foreground || job.status !== "running") continue;
 			job.ownerId = ownerId;
+			job.launchToolCallId = undefined;
 			job.quietEligible = false;
 			this.#watchedJobs.delete(job.id);
 			moved.push({ id: job.id, label: job.label, deadlineAt: job.deadlineAt, observeOnly: job.holdsRun === false });

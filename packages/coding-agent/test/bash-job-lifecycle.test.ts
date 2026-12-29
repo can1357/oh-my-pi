@@ -104,7 +104,14 @@ it("publishes each survivor before returning a failing launcher, and preserves e
 	for (const { id } of jobs) {
 		expect(text).toContain(`proc://${id}`);
 		const job = manager.getJob(id);
-		expect(job).toMatchObject({ status: "running", holdsRun: false, origin: "shellChild" });
+		expect(job).toMatchObject({
+			status: "running",
+			holdsRun: false,
+			origin: "shellChild",
+			launchToolCallId: "two",
+		});
+		// Not the call's own run: a `wait` issued inside the call must still see its siblings.
+		expect(job?.toolCallId).toBeUndefined();
 		expect(job?.deadlineAt).toBeUndefined();
 	}
 	await Bun.write(dir.join("finish"), "");
@@ -120,11 +127,14 @@ it("publishes the still-live child of a handed-off unit to its current owner", a
 	const id = result.details?.backgroundJobs?.[0]?.id;
 	const outer = id && manager.getJob(id);
 	if (!outer) throw new Error("expected outer unit");
+	expect(outer.launchToolCallId).toBe("outer");
 	manager.transferJobs("worker", "parent");
+	expect(outer.launchToolCallId).toBeUndefined();
 	await Bun.write(dir.join("release-outer"), "");
 	await outer.promise;
 	const [inner] = manager.getRunningJobs({ ownerId: "parent" });
 	if (!inner) throw new Error("expected surviving inner unit");
+	expect(inner.launchToolCallId).toBeUndefined();
 	expect(outer.errorText).toContain(`proc://${inner.id}`);
 	expect(manager.cancel(inner.id, { ownerId: "worker" })).toBe(false);
 	expect(manager.cancel(inner.id, { ownerId: "parent" })).toBe(true);
