@@ -216,7 +216,7 @@ impl Flow {
 			|| (list.is_none()
 				&& self
 					.list_margin
-					.is_some_and(|x| first.x <= x + first.size * 0.25));
+					.is_some_and(|x| first.x <= first.size.mul_add(0.25, x)));
 		if heading || new_block || (self.list_margin.is_none() && list.is_some()) {
 			self.list_margin = None;
 			out.push_str("\n\n");
