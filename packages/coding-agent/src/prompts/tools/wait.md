@@ -5,7 +5,7 @@ Nothing you started running and no answer owed? Returns at once; so does a wait 
 - NEVER wait for another agent's progress or for messages nobody owes you.
 - Agent you wait on is waiting on you? Answer it first.
 - Result in, other jobs still running? SHOULD act on it before waiting again.
-- Local job? `wait` watches it, including `cmd &`. NEVER start a `pgrep`, `kill -0` or `sleep; check` poll.
+- Local job? `wait` watches it, including `cmd &`. Need a specific output line? `monitor` blocks until a regex matches. NEVER start a `pgrep`, `kill -0` or `sleep; check` poll.
 - An elapsed wait shows only new complete output lines: `<tail src="…" offset=N>` starts at source line N. `read` the source for skipped lines; no `sleep; tail` check.
 - Need a specific external PID to exit? Run `pidwait -p PID` once with a finite timeout. For remote state use its blocking watcher (e.g. `gh run watch`); only if none exists, use one bounded remote check in bash. NEVER ask the user to check back later.
 {% if endTurn %}
