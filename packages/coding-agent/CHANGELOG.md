@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `perl` builtin runs loops, array access, sub calls and method calls several times faster
+- The `perl` builtin keeps `$1` and the other match variables after an `if` or `unless` whose condition matched, and restores them after a postfix `for`
+- The `perl` builtin runs programs that call `fork`, or that `use threads` or `use B`, on the system `perl`; where it cannot, `fork` dies instead of returning undef
+- `Getopt::Long` in the `perl` builtin collects `name=s@` and `name=s%` options into an array or hash when the destination is a scalar reference
+- `Exporter::export_tags` and `export_ok_tags` work in the `perl` builtin, so `use Text::Balanced qw(...)` loads
+
 ### Breaking Changes
 
 - `generate_media` replaces the `generate_image` tool: turn on `generate_media.enabled` instead of `generate_image.enabled`, use the new name in tool lists and approval rules, and pass reference images as `images` instead of `input`
