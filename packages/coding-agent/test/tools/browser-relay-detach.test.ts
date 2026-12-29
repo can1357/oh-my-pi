@@ -598,12 +598,10 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tabs Chrome detaches omp from", () =
 			await handled;
 			const tab = getTab(name);
 			if (tab?.backend !== "worker") throw new Error("expected a worker tab");
-			const now = spyOn(performance, "now").mockReturnValue(0);
-			const terminate = tab.worker.terminate.bind(tab.worker);
-			const held = spyOn(tab.worker, "terminate").mockImplementation(async () => {
-				await terminate();
-				now.mockReturnValue(30_000);
-			});
+			// The clock jumps once the reattach has published its new worker. A jump before that leaves the
+			// worker's start only its two-second floor, which a loaded host misses.
+			const detachedWorker = tab.worker;
+			const now = spyOn(performance, "now").mockImplementation(() => (tab.worker === detachedWorker ? 0 : 30_000));
 			try {
 				const result = await invoke({ action: "open", url: `${pageUrl}&never`, timeout: 20 }).catch(
 					(error: unknown) => error,
@@ -614,7 +612,6 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("relay tabs Chrome detaches omp from", () =
 				expect(page?.url()).toBe(pageUrl);
 			} finally {
 				now.mockRestore();
-				held.mockRestore();
 			}
 		},
 	);

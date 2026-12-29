@@ -372,11 +372,13 @@ describe.skipIf(notLinux)("ptree subreaper stop", () => {
 			const pidFile = path.join(dir, "pid");
 			const marker = path.join(dir, "cleaned");
 			const controller = new AbortController();
+			// The stop signals children first. A shell that left `wait` when its sleep died could exit
+			// before its own SIGTERM arrived. The loop leaves only through the trap.
 			const child = spawn(
 				[
 					"/bin/sh",
 					"-c",
-					`trap 'echo cleaned > "${marker}"; exit 0' TERM; echo $$ > '${pidFile}'; sleep 3600 & wait`,
+					`trap 'echo cleaned > "${marker}"; exit 0' TERM; echo $$ > '${pidFile}'; while :; do sleep 3600 & wait; done`,
 				],
 				{ subreaper: true, signal: controller.signal },
 			);

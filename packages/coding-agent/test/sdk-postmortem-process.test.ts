@@ -66,9 +66,15 @@ describe("createAgentSession dispose releases postmortem registrations", () => {
 		};
 
 		await cycle();
-		const afterFirst = new Map(live);
 		await cycle();
 		await cycle();
-		expect(live).toEqual(afterFirst);
+		// Process singletons (ssh, python kernels, the local MCP host) register once and stay. A per-session
+		// registration left behind adds an unknown id or grows a count.
+		const singletons: Record<string, true> = {
+			"ssh-cleanup": true,
+			"python-cleanup": true,
+			"mcp-local-host": true,
+		};
+		expect([...live].filter(([id, count]) => count > 1 || singletons[id] !== true)).toEqual([]);
 	});
 });
