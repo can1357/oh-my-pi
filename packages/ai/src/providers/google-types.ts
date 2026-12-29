@@ -96,6 +96,8 @@ export interface Part {
 	thought?: boolean;
 	thoughtSignature?: string;
 	inlineData?: InlineDataPart;
+	/** How to sample a video in `inlineData`; `fps` lies in (0, 24], 1 by default. */
+	videoMetadata?: { fps?: number };
 	fileData?: FileDataPart;
 	functionCall?: FunctionCallPart;
 	functionResponse?: FunctionResponsePart;

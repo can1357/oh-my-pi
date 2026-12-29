@@ -5326,11 +5326,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		) {
 			explicitlyRequestedToolNames.push("yield");
 		}
-		// Session-managed builtins may be force-included by createTools. Keep the
-		// active set consistent with that registry decision, using built-in
-		// provenance so same-named extension tools are never force-activated.
+		// Session-managed builtins and the model's video tool may be force-included by
+		// createTools. Keep the active set consistent with that registry decision, using
+		// built-in provenance so same-named extension tools are never force-activated.
 		if (!restrictToolNames && explicitlyRequestedToolNames) {
-			for (const name of SESSION_MANAGED_BUILTIN_TOOL_NAMES) {
+			for (const name of [...SESSION_MANAGED_BUILTIN_TOOL_NAMES, "video_read", "view_video"]) {
 				if (builtInToolNames.includes(name) && !explicitlyRequestedToolNames.includes(name)) {
 					explicitlyRequestedToolNames.push(name);
 				}
@@ -6444,9 +6444,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						return tools.filter((tool): tool is AgentTool => tool !== null);
 					},
 			createThinkTool: async () => (await HIDDEN_TOOLS.think(toolSession)) ?? null,
-			createVideoReadTool: restrictToolNames
-				? undefined
-				: async () => (await HIDDEN_TOOLS.video_read(toolSession)) ?? null,
+			createVideoTool: restrictToolNames ? undefined : async name => (await HIDDEN_TOOLS[name](toolSession)) ?? null,
 			createVibeTools:
 				(options.taskDepth ?? 0) === 0 && !options.parentTaskPrefix
 					? () => {

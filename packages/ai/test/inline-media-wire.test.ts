@@ -65,6 +65,23 @@ describe("inline audio and video on the wire", () => {
 		} as never);
 	});
 
+	it("gives Google the rate to sample a video at", () => {
+		const media = [{ ...VIDEO, samplingFps: 15 }];
+		const generate = model("google-generative-ai", ["text", "video"]);
+		expect(convertGoogle(generate, context(generate, media))[0]?.parts?.[1]).toEqual({
+			inlineData: { mimeType: "video/mp4", data: "VklERU8=" },
+			videoMetadata: { fps: 15 },
+		});
+		const interactions = model("google-interactions", ["text", "video"]);
+		expect(convertInteractionSteps(interactions, context(interactions, media))[0]).toEqual({
+			type: "user_input",
+			content: [
+				{ type: "text", text: "look" },
+				{ type: "video", mime_type: "video/mp4", data: "VklERU8=", processing: { type: "static", fps: 15 } },
+			],
+		} as never);
+	});
+
 	it("Chat Completions gets video_url and input_audio", () => {
 		const target = model("openai-completions", ["text", "image", "audio", "video"]);
 		const messages = convertCompletions(target, context(target, [AUDIO, VIDEO]), target.compat);

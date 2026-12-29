@@ -91,7 +91,12 @@ export interface GoogleInteractionsOptions extends StreamOptions {
 
 type InteractionText = { type: "text"; text: string };
 type InteractionImage = { type: "image"; mime_type: string; data: string };
-type InteractionClip = { type: "audio" | "video"; mime_type: string; data: string };
+type InteractionClip = {
+	type: "audio" | "video";
+	mime_type: string;
+	data: string;
+	processing?: { type: "static"; fps: number };
+};
 type InteractionContent = InteractionText | InteractionImage | InteractionClip;
 
 export type InteractionStep =
@@ -185,7 +190,10 @@ interface InteractionEvent {
 // ---------------------------------------------------------------------------
 
 function clipContent(clip: AudioContent | InlineVideo): InteractionClip {
-	return { type: clip.type, mime_type: clip.mimeType, data: clip.data };
+	const content = { type: clip.type, mime_type: clip.mimeType, data: clip.data };
+	return clip.type === "video" && clip.samplingFps !== undefined
+		? { ...content, processing: { type: "static", fps: clip.samplingFps } }
+		: content;
 }
 
 function userContent(

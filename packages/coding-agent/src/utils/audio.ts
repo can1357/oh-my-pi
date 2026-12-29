@@ -390,6 +390,8 @@ export async function prepareAudioContent(
 		mimeType?: string;
 		/** Attach only this part of the recording. */
 		range?: MediaRange;
+		/** Fill what `range` covers without sound with silence, so the clip lasts as long as the range. */
+		padSilence?: boolean;
 		/** Decode amplitude peaks for composer waveform rendering. Off by default. */
 		waveform?: boolean;
 	},
@@ -443,7 +445,7 @@ export async function prepareAudioContent(
 		);
 	}
 
-	const transcodedBytes = await transcodeToMp3(absolutePath, range, signal);
+	const transcodedBytes = await transcodeToMp3(absolutePath, range, signal, options?.padSilence);
 	if (inlineDataUrlLength(MP3_MIME, transcodedBytes.byteLength) > MAX_INLINE_AUDIO_DATA_URL_BYTES) {
 		throw new AudioError(
 			`Audio '${path.basename(absolutePath)}' exceeds the 50 MiB inline limit even after transcoding.`,
@@ -493,15 +495,78 @@ export async function measureAudio(
 	};
 }
 
-/** Encode a recording, or the `range` of it, as mono 96 kbps MP3, which every audio model takes. */
+/** Sound quieter than this counts as silence, and a gap in it shorter than {@link MIN_GAP_SECONDS} as sound. */
+export const SILENCE_DB = -40;
+const MIN_GAP_SECONDS = 0.1;
+/** Shorter than any real gap, longer than a low tone takes to cross zero. */
+const MIN_SILENCE_SECONDS = 0.02;
+
+/**
+ * When there is sound in `range`, in seconds of the recording. Models hear what a sound is but place it up to
+ * seconds off, and miscount quick ones.
+ */
+export async function findSounds(absolutePath: string, range: MediaRange, signal?: AbortSignal): Promise<MediaRange[]> {
+	const length = range.end - range.start;
+	const minSilence = Math.min(MIN_SILENCE_SECONDS, length / 2).toFixed(6);
+	const child = Bun.spawn(
+		[
+			requireMediaBinary("ffmpeg"),
+			"-nostdin",
+			"-hide_banner",
+			...rangeInputArgs(range),
+			"-i",
+			absolutePath,
+			"-vn",
+			"-af",
+			// Counted in samples: after the last sound of a recording, ffmpeg's own clock starts at a random number.
+			`aresample=async=1:first_pts=0,apad,asetpts=N/SR/TB,silencedetect=noise=${SILENCE_DB}dB:d=${minSilence}`,
+			"-t",
+			length.toFixed(6),
+			"-f",
+			"null",
+			"-",
+		],
+		{ stdout: "pipe", stderr: "pipe" },
+	);
+	const [, stderr, exitCode] = await waitForMediaProcess(child, signal);
+	if (exitCode !== 0) throw new AudioError(`Could not decode the sound of '${path.basename(absolutePath)}'.`);
+	const sounds: MediaRange[] = [];
+	const add = (from: number, to: number) => {
+		const last = sounds.at(-1);
+		if (last && range.start + from - last.end < MIN_GAP_SECONDS) last.end = range.start + to;
+		else sounds.push({ start: range.start + from, end: range.start + to });
+	};
+	let from: number | undefined = 0;
+	for (const [, edge, value] of stderr.matchAll(/silence_(start|end): (-?[\d.]+)/g)) {
+		const at = Math.min(length, Math.max(0, Number(value)));
+		if (edge === "end") {
+			from = at;
+		} else if (from !== undefined) {
+			if (at > from) add(from, at);
+			from = undefined;
+		}
+	}
+	if (from !== undefined && length > from) add(from, length);
+	return sounds;
+}
+
+/**
+ * Encode a recording, or the `range` of it, as mono 96 kbps MP3, which every audio model takes.
+ * `padSilence` fills what the range covers before the sound starts or after it ends.
+ */
 export async function transcodeToMp3(
 	absolutePath: string,
 	range: MediaRange | undefined,
 	signal: AbortSignal | undefined,
+	padSilence = false,
 ): Promise<Buffer> {
 	using tmp = TempDir.createSync("@pi-audio-transcode-");
 	const outPath = tmp.join("audio.mp3");
-	const encoding = ["-vn", "-ac", "1", "-c:a", "libmp3lame", "-b:a", "96k", outPath];
+	const padding =
+		range && padSilence
+			? ["-af", "aresample=async=1:first_pts=0,apad", "-t", (range.end - range.start).toFixed(6)]
+			: [];
+	const encoding = ["-vn", ...padding, "-ac", "1", "-c:a", "libmp3lame", "-b:a", "96k", outPath];
 	try {
 		await runFfmpeg([...rangeInputArgs(range), "-i", absolutePath, ...encoding], signal);
 	} catch (error) {

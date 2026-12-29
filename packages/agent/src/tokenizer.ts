@@ -609,7 +609,9 @@ export class Tokenizer {
 				const seconds = block.durationSeconds ?? (block.data.length * 3) / 4 / AUDIO_BYTES_PER_SECOND;
 				tokens += seconds * AUDIO_TOKENS_PER_SECOND;
 			} else if (block.type === "video" && base64Length(block.metadata?.fileSize ?? 0) < this.#videoBudget) {
-				tokens += (block.metadata?.durationSeconds ?? 0) * (VIDEO_TOKENS_PER_SECOND + AUDIO_TOKENS_PER_SECOND);
+				const sound = block.metadata?.hasAudio === false ? 0 : AUDIO_TOKENS_PER_SECOND;
+				const perSecond = VIDEO_TOKENS_PER_SECOND * (block.samplingFps ?? 1) + sound;
+				tokens += (block.metadata?.durationSeconds ?? 0) * perSecond;
 			}
 		}
 		return Math.ceil(tokens);

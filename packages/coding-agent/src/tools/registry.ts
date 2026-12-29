@@ -82,6 +82,7 @@ import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
 import { TodoTool } from "./todo";
 import { supportsVideoRead, VideoReadTool } from "./video-read";
+import { supportsViewVideo, ViewVideoTool } from "./view-video";
 import { WriteTool } from "./write";
 import type * as VibeTools from "./vibe";
 import { WaitTool } from "./wait";
@@ -683,6 +684,7 @@ export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
 	video_read: s => new VideoReadTool(s),
+	view_video: s => new ViewVideoTool(s),
 };
 
 export type ToolName = BuiltinToolName;
@@ -750,6 +752,7 @@ async function buildBuiltinToolPlan(
 	const externalThinkingActive =
 		cfgExternalThinking.get(session.settings) && supportsExternalThinking(session.getActiveModel?.());
 	const videoReadActive = !restrictToolNames && supportsVideoRead(session.getActiveModel?.());
+	const viewVideoActive = !restrictToolNames && supportsViewVideo(session.getActiveModel?.());
 	if (goalModeActive && requestedTools && !requestedTools.includes("goal")) {
 		requestedTools.push("goal");
 	}
@@ -880,6 +883,9 @@ async function buildBuiltinToolPlan(
 		if (name === "web_search") return cfgWebSearchEnabled.get(session.settings);
 		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
 		if (name === "think") return externalThinkingActive;
+		if (name === "video_read") return supportsVideoRead(session.getActiveModel?.());
+		if (name === "view_video")
+			return supportsViewVideo(session.getActiveModel?.()) && (requestedTools?.includes("read") ?? true);
 		if (name === "ask") return cfgAskEnabled.get(session.settings);
 		if (name === "context_notes" || name === "new_context")
 			return cfgCompactionExperimentalContextManagement.get(session.settings);
@@ -933,6 +939,9 @@ async function buildBuiltinToolPlan(
 	];
 	if (requestedTools && videoReadActive && !names.includes("video_read")) {
 		names.push("video_read");
+	}
+	if (viewVideoActive && names.includes("read") && !names.includes("view_video")) {
+		names.push("view_video");
 	}
 	return { requestedTools, names, isAllowed: isToolAllowed };
 }

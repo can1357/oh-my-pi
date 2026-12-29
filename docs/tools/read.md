@@ -176,6 +176,8 @@ Literal filesystem paths take precedence over selector interpretation, so an exi
 - `:90-150` or `:1:30-2:30` reads that part of a video or audio file; a bare number is seconds.
 - `:412` selects a frame index; `:1h5m42s`, `:90s`, or `:01:23` selects a timestamp. These are frame selectors, not text line numbers.
 - `?q=` image questions are not supported for video.
+- A model that sees images also gets `view_video`, for the parts the preview, or its own look at the video, is too coarse for. It returns up to 40 frames of `start`–`end` at the chosen `fps`, `size` and `crop`, each with its time, plus the sound if the model takes audio. Gemini gets the frames as one clip of up to 240, which costs far fewer tokens, unless the session is not saved.
+- `view_video` also lists when and where the picture changed, measured at up to 30 frames per second for parts of up to 5 minutes, and when there was sound. On the OpenAI API, GPT-6.3 Astra uses the provider's own `video_read` instead.
 
 ### Transcripts
 

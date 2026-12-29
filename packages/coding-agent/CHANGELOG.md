@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Models that see images, such as Claude, Gemini or GPT-6.3 Astra on a ChatGPT login, can now look closely at part of a video with `view_video`: frames at the rate, size and crop they choose, the real sound for models that take audio, and measured times of sounds and of picture changes, compared at up to 30 frames per second, that would fall between the frames
+
 ### Fixed
 
 - When GPT-6.3 Astra looks at part of a video on the OpenAI API, each frame is now the picture on screen at that time. It could be one from slightly later, or missing when the picture held still ([#24878](https://github.com/can1357/oh-my-pi/pull/24878) by [@camjac251](https://github.com/camjac251))

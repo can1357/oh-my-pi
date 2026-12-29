@@ -413,6 +413,54 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		}
 	});
 
+	it("offers view_video to models that see images and have no video_read, and only beside read", async () => {
+		grantAuth("anthropic", "google", "openai", "openai-codex");
+		const claude = getBundledModel("anthropic", "claude-opus-5-5");
+		const session = await open({ model: claude });
+		expect(session.getActiveToolNames()).toContain("view_video");
+		for (const [model, active] of [
+			[getBundledModel("openai", "gpt-6.3-astra"), false],
+			[getBundledModel("openai-codex", "gpt-6.3-astra"), true],
+			[getBundledModel("google", "gemini-2.5-flash"), true],
+			[claude, true],
+		] as const) {
+			await session.setModel(model);
+			expect(session.getActiveToolNames().includes("view_video")).toBe(active);
+		}
+
+		for (const [toolNames, active] of [
+			[["read"], true],
+			[["bash"], false],
+			[["bash", "view_video"], false],
+		] as const) {
+			const listed = await open({ model: claude, toolNames: [...toolNames] });
+			expect(listed.getActiveToolNames().includes("view_video")).toBe(active);
+			await listed.setModel(getBundledModel("openai-codex", "gpt-6.3-astra"));
+			expect(listed.getActiveToolNames().includes("view_video")).toBe(active);
+		}
+	});
+
+	it("keeps the active model's video tool when a tool list names another model's", async () => {
+		grantAuth("anthropic", "openai");
+		const videoTools = (session: AgentSession) =>
+			session.getActiveToolNames().filter(name => name === "video_read" || name === "view_video");
+		const native = await open({ model: getBundledModel("openai", "gpt-6.3-astra"), toolNames: ["read"] });
+		expect(videoTools(native)).toEqual(["video_read"]);
+
+		const session = await open({ model: getBundledModel("anthropic", "claude-opus-5-5") });
+		await session.setActiveToolsByName(["read", "bash", "video_read"]);
+		expect(videoTools(session)).toEqual(["view_video"]);
+		// A snapshot from before the session had this model, as leaving plan mode restores it.
+		await session.restoreNonMCPToolPresentation(["read", "bash"], [], ["read", "bash", "view_video"]);
+		expect(videoTools(session)).toEqual(["view_video"]);
+		await session.setActiveToolsByName(["bash", "view_video"]);
+		expect(videoTools(session)).toEqual([]);
+
+		const withoutRead = await open({ model: getBundledModel("anthropic", "claude-opus-5-5"), toolNames: ["bash"] });
+		await withoutRead.setActiveToolsByName(["read", "bash", "view_video"]);
+		expect(videoTools(withoutRead)).toEqual([]);
+	});
+
 	it("forces think and sends reasoning effort off for a Responses turn", async () => {
 		const requestTexts: string[] = [];
 		const sse = (...events: unknown[]): Response =>

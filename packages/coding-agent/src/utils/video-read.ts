@@ -193,15 +193,44 @@ export interface VideoReadExecutionOptions {
 	readonly remainingInlineBytes?: number;
 }
 
-async function extractVideoReadFrames(
-	absolutePath: string,
+/**
+ * ffmpeg input arguments to sample `absolutePath` from `start`, on the file's own clock. A recording that holds
+ * still stores no frame until it changes, so the frame on screen at `start` can lie well before it: decoding
+ * starts at the keyframe, and {@link samplingFilters} drops the frames that others replace before `start`.
+ * The second before `start` matters in files whose frames before a keyframe need it (open GOP, usual in HEVC):
+ * seeking right to them lands on that keyframe and loses them.
+ */
+export function samplingInput(absolutePath: string, start: number): string[] {
+	const seek = start > 1 ? ["-ss", (start - 1).toFixed(6)] : [];
+	return ["-copyts", "-start_at_zero", "-noaccurate_seek", ...seek, "-i", absolutePath, "-an", "-sn", "-dn"];
+}
+
+/** Filters that yield the picture on screen at `start`, `start + 1 / fps` and on, without end. */
+export function samplingFilters(start: number, fps: number): string[] {
+	return [
+		// Containers round times to their own tick (a millisecond in Matroska), which can put a frame just after its
+		// step: 1 ms of slack keeps it there.
+		"settb=AVTB",
+		"setpts=PTS-1000",
+		// The last picture stays on screen until the video ends, though nothing is stored after it.
+		"tpad=stop=-1:stop_mode=clone",
+		// `round=up` shows the frame on screen at each step; rounding to the nearest shows one before it appears.
+		`fps=${fps}:start_time=${start.toFixed(6)}:round=up`,
+	];
+}
+
+/** Samples at `start`, `start + 1 / fps` and on, before `end`; the slack absorbs float error in the product. */
+export function countSamples(start: number, end: number, fps: number): number {
+	return Math.max(1, Math.ceil((end - start) * fps - 1e-6));
+}
+
+/** Checks `options` against the video and gives the ffmpeg run that samples it. */
+function planSampling(
 	info: ProbedVideoReadInfo,
 	start: number,
 	end: number,
 	options: VideoReadFrameOptions,
-	remainingBytes: number,
-	signal: AbortSignal | undefined,
-): Promise<{ frames: Array<{ timestamp_seconds: number; image_url: string }>; bytesUsed: number }> {
+): { ffmpeg: string; frameCount: number; filters: string[] } {
 	if (!Number.isFinite(options.fps) || options.fps <= 0) {
 		throw new SafeVideoReadError("Choose a positive frame rate.");
 	}
@@ -233,8 +262,7 @@ async function extractVideoReadFrames(
 		throw new SafeVideoReadError("Choose positive frame dimensions.");
 	}
 
-	// One frame at `start`, `start + 1 / fps` and on, before `end`; the slack absorbs float error in the product.
-	const frameCount = Math.max(1, Math.ceil((end - start) * options.fps - 1e-6));
+	const frameCount = countSamples(start, end, options.fps);
 	if (frameCount > MAX_VIDEO_FRAMES) {
 		throw new SafeVideoReadError("The read exceeds 16,384 frames. Try a shorter interval or lower frame rate.");
 	}
@@ -246,16 +274,7 @@ async function extractVideoReadFrames(
 		throw new SafeVideoReadError("Video reading is unavailable because ffmpeg is not installed on the host.");
 	}
 
-	const filters = [
-		// Containers round times to their own tick (a millisecond in Matroska), which can put a frame just after its
-		// step: 1 ms of slack keeps it there.
-		"settb=AVTB",
-		"setpts=PTS-1000",
-		// The last picture stays on screen until the video ends, though nothing is stored after it.
-		"tpad=stop=-1:stop_mode=clone",
-		// `round=up` shows the frame on screen at each step; rounding to the nearest shows one before it appears.
-		`fps=${options.fps}:start_time=${start.toFixed(6)}:round=up`,
-	];
+	const filters = samplingFilters(start, options.fps);
 	if (Math.abs(info.sarRatio - 1) > 1e-4) {
 		filters.push(`scale=${info.metadata.width}:${info.metadata.height}:flags=bilinear`);
 	}
@@ -265,30 +284,29 @@ async function extractVideoReadFrames(
 	if (size && (size.width !== w || size.height !== h)) {
 		filters.push(`scale=${size.width}:${size.height}:flags=lanczos`);
 	}
+	return { ffmpeg, frameCount, filters };
+}
 
+async function extractVideoReadFrames(
+	absolutePath: string,
+	info: ProbedVideoReadInfo,
+	start: number,
+	end: number,
+	options: VideoReadFrameOptions,
+	remainingBytes: number,
+	signal: AbortSignal | undefined,
+): Promise<{ frames: Array<{ timestamp_seconds: number; image_url: string }>; bytesUsed: number }> {
+	const { ffmpeg, frameCount, filters } = planSampling(info, start, end, options);
 	const tmp = TempDir.createSync("@pi-video-read-frames-");
 	try {
 		const outPattern = path.join(tmp.path(), "frame_%06d.jpg");
-		// A recording that holds still stores no frame until it changes, so the frame on screen at `start` can lie well
-		// before it: decoding starts at the keyframe, and the `fps` filter drops what is replaced before `start`. The
-		// second before `start` matters in files whose frames before a keyframe need it (open GOP, usual in HEVC):
-		// seeking right to them lands on that keyframe and loses them.
-		const seek = start > 1 ? ["-ss", (start - 1).toFixed(6)] : [];
 		const args = [
 			ffmpeg,
 			"-hide_banner",
 			"-nostdin",
 			"-loglevel",
 			"error",
-			"-copyts",
-			"-start_at_zero",
-			"-noaccurate_seek",
-			...seek,
-			"-i",
-			absolutePath,
-			"-an",
-			"-sn",
-			"-dn",
+			...samplingInput(absolutePath, start),
 			"-vf",
 			filters.join(","),
 			"-frames:v",
@@ -340,6 +358,55 @@ async function extractVideoReadFrames(
 		return { frames, bytesUsed };
 	} finally {
 		tmp.removeSync();
+	}
+}
+
+/**
+ * Write the frames a read of `start` to `end` with `options` would return as an MP4 without sound, in which
+ * frame `i` is on screen from `i / fps`. Returns how many there are, or a safe diagnostic on failure.
+ */
+export async function writeSampledClip(
+	absolutePath: string,
+	start: number,
+	end: number,
+	options: VideoReadFrameOptions,
+	output: string,
+	signal?: AbortSignal,
+): Promise<number | string> {
+	try {
+		const info = await probeVideoReadInfo(absolutePath, signal);
+		const { ffmpeg, frameCount, filters } = planSampling(info, start, end, options);
+		filters.push("setpts=PTS-STARTPTS", "format=yuv420p");
+		const child = Bun.spawn(
+			[
+				ffmpeg,
+				"-hide_banner",
+				"-nostdin",
+				"-loglevel",
+				"error",
+				"-y",
+				...samplingInput(absolutePath, start),
+				"-vf",
+				filters.join(","),
+				"-frames:v",
+				String(frameCount),
+				"-c:v",
+				"libx264",
+				"-preset",
+				"veryfast",
+				"-crf",
+				"18",
+				"-movflags",
+				"+faststart",
+				output,
+			],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		const [, , exitCode] = await waitForMediaProcess(child, signal);
+		return exitCode === 0 ? frameCount : "The decoder could not read this interval.";
+	} catch (error) {
+		if (error instanceof SafeVideoReadError) return error.message;
+		return "The decoder could not read this interval.";
 	}
 }
 
