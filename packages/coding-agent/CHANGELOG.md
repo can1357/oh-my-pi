@@ -8,6 +8,7 @@
 - RPC hosts can show what fills the context window: `get_context_breakdown` returns the categories of the `/context` panel with their tokens ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95))
 - RPC hosts can show where omp prepares and runs automatic compaction: `get_state` and subagent progress report `compactionBoundaries` ([#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95))
 - With `dev.perfSampling` on, `dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of omp's own CPU hotspots and stalls to a service of yours every 12 hours. It leaves out extension, project and evaluated code, and nothing is sent unless both are set.
+- In Tern, turn on `display.groupSteps` to fold earlier tool calls and thinking by step. Expand a step to inspect its output. Step captions are optional ([#22991](https://github.com/can1357/oh-my-pi/pull/22991) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 
