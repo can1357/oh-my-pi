@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed browser opens on Windows failing with "Nothing serves the omp browser relay" while the relay was running ([#24986](https://github.com/can1357/oh-my-pi/pull/24986) by [@mehlun](https://github.com/mehlun))
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes

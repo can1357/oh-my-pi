@@ -59,6 +59,10 @@ interface RawGetOptions {
  * so a local proxy that 502s internal addresses makes a healthy daemon look
  * dead and the CDP readiness checks tear it down (issue #8567). Talking to the
  * socket over raw TCP sidesteps proxy env entirely.
+ *
+ * The request leaves out `Connection: close`: on Windows, a Bun server (the
+ * relay) can reset such a connection before its answer arrives. `finish` closes
+ * the socket instead.
  */
 async function rawHttpGet(url: string, opts: RawGetOptions): Promise<CdpProbeResponse | null> {
 	let target: URL;
@@ -100,7 +104,7 @@ async function rawHttpGet(url: string, opts: RawGetOptions): Promise<CdpProbeRes
 			port,
 			socket: {
 				open(s) {
-					s.write(`GET ${requestPath} HTTP/1.1\r\nHost: ${target.hostname}:${port}\r\nConnection: close\r\n\r\n`);
+					s.write(`GET ${requestPath} HTTP/1.1\r\nHost: ${target.hostname}:${port}\r\n\r\n`);
 				},
 				data(_s, chunk) {
 					buffered += chunk.toString("latin1");
