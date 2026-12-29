@@ -136,7 +136,6 @@ rust_library(
     version = "0.2.0",
     deps = all_crate_deps(normal = True) + [
         "//crates/ast",
-        "//crates/diff",
         "//crates/xfs",
         "//crates/iso",
         "//crates/vfs",

@@ -15,6 +15,7 @@ import {
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
+import type { InitialRetryFallbackState } from "./agent-session-types";
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
@@ -53,11 +54,7 @@ export interface RetryFallbackResolutionContext {
 }
 
 /** Active retry fallback state retained until the primary can be restored. */
-export interface ActiveRetryFallbackState {
-	/** Chain key that produced this fallback: a model-role name or a model-selector key. */
-	role: string;
-	originalSelector: string;
-	originalThinkingLevel: ConfiguredThinkingLevel | undefined;
+export interface ActiveRetryFallbackState extends InitialRetryFallbackState {
 	lastAppliedFallbackThinkingLevel: ConfiguredThinkingLevel | undefined;
 	pinned: boolean;
 	/**
@@ -66,6 +63,16 @@ export interface ActiveRetryFallbackState {
 	 * model, so no observer may report the run as having used it.
 	 */
 	served?: boolean;
+}
+
+/** The model a usage fallback stands in for, as the session's status shows it. */
+export interface PreferredModel {
+	/** `provider/id` of the model the session left, with routing and no thinking suffix. */
+	selector: string;
+	/** Whether the session returns to it by itself (the revert policy allows it). */
+	returns: boolean;
+	/** Earliest reported reset of its usage (epoch ms), when one was reported. */
+	resetsAt: number | undefined;
 }
 
 /** Model a session's produced work is attributed to. */
