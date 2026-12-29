@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In Tern, expand folded tool calls to load hidden output. For Bash, preview the plain command while folded and expand to see the interactive shell visualization ([#22973](https://github.com/can1357/oh-my-pi/pull/22973) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
