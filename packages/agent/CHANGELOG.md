@@ -5,6 +5,7 @@
 ### Fixed
 
 - Fixed an issue where cancelling conversation compaction could still trigger a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
+- Remote compaction no longer splits an emoji or other supplementary character when shortening a kept user message, which made every later request fail with HTTP 400 ([#24857](https://github.com/can1357/oh-my-pi/issues/24857)).
 
 ## [19.8.15] - 2026-12-27
 

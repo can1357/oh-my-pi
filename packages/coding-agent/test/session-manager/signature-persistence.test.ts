@@ -75,6 +75,32 @@ describe("SessionManager signature persistence", () => {
 		expect(message(reloaded, "user").providerPayload).toEqual(providerPayload);
 	});
 
+	it("reopens a session whose remote compaction persisted half a surrogate pair with replayable text", async () => {
+		const session = SessionManager.create(tempDir.path(), tempDir.path());
+		const keptId = session.appendMessage({ role: "user", content: "hello", timestamp: 1 });
+		session.appendMessage(assistant([{ type: "text", text: "done" }], { provider: "openai-codex" }));
+		const compactionItem = { type: "compaction", encrypted_content: "enc_v2" };
+		const history = (text: string) => [
+			{ role: "user", content: [{ type: "input_text", text }] },
+			{ role: "user", content: [{ type: "input_text", text: "intact 😡" }] },
+			compactionItem,
+		];
+		session.appendCompaction("summary", undefined, keptId, 1000, {
+			preserveData: {
+				openaiRemoteCompaction: {
+					version: "v2",
+					provider: "openai-codex",
+					replacementHistory: history("head \ud83d…110 tokens truncated…tail"),
+				},
+			},
+		});
+
+		const reloaded = await reload(session);
+		const summary = reloaded.buildSessionContext().messages.find(item => item.role === "compactionSummary");
+		await reloaded.close();
+		expect(summary?.providerPayload).toMatchObject({ items: history("head \ufffd…110 tokens truncated…tail") });
+	});
+
 	it("externalizes and restores tool result image blocks across reload", async () => {
 		const session = SessionManager.create(tempDir.path(), tempDir.path());
 		const image = (seed: string): ImageContent => ({

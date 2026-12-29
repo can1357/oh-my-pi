@@ -14,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import {
+	buildCompactionV2ReplacementHistory,
 	buildCompactionV2Request,
 	buildOpenAiNativeHistory,
 	CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE,
@@ -4371,6 +4372,36 @@ describe("compact() remote compaction", () => {
 			expect(result.preserveData?.openaiRemoteCompaction).toMatchObject({ retainedImageCount: 1 });
 		},
 	);
+
+	test.each([
+		[
+			"head cut",
+			`${"a".repeat(422)}😡${"b".repeat(884)}`,
+			217,
+			`${"a".repeat(422)}…110 tokens truncated…${"b".repeat(423)}`,
+		],
+		[
+			"tail cut",
+			`${"a".repeat(884)}😡${"b".repeat(422)}`,
+			217,
+			`${"a".repeat(423)}…110 tokens truncated…${"b".repeat(422)}`,
+		],
+		["prefix-only cut", `aaa😡${"b".repeat(100)}`, 1, "aaa"],
+		[
+			"cuts beside whole pairs",
+			`${"a".repeat(421)}😡${"b".repeat(462)}😡${"c".repeat(421)}`,
+			217,
+			`${"a".repeat(421)}😡…110 tokens truncated…😡${"c".repeat(421)}`,
+		],
+	])("keeps surrogate pairs whole when truncating V2 retained text: %s", (_name, text, budget, expected) => {
+		const { replacementHistory } = buildCompactionV2ReplacementHistory(
+			[{ role: "user", content: [{ type: "input_text", text }] }],
+			{ type: "compaction", encrypted_content: "enc_v2" },
+			budget,
+		);
+
+		expect(textsOf(replacementHistory)).toEqual([expected]);
+	});
 
 	test("retains custom turns the host marks as user-written in V2 replacement history", async () => {
 		const iso = (n: number) => new Date(n).toISOString();
