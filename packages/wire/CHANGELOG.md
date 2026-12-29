@@ -6,6 +6,10 @@
 
 - Added `ModelPresetsState` and an optional `SessionState.modelPresets` carrying the session's saved model presets and active one ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
 
+### Fixed
+
+- `TspEvent` now includes the numeric `change` event sent when a native slider is released ([#24939](https://github.com/can1357/oh-my-pi/issues/24939)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added
