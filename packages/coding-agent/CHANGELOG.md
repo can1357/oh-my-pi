@@ -2,13 +2,27 @@
 
 ## [Unreleased]
 
+### Added
+
+- RPC `get_state` and collab guests now see the saved model presets and which one is active ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
+- RPC hosts can show what fills the context window: `get_context_breakdown` returns the categories of the `/context` panel with their tokens ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95))
+- RPC hosts can show where omp prepares and runs automatic compaction: `get_state` and subagent progress report `compactionBoundaries` ([#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95))
+- With `dev.perfSampling` on, `dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of omp's own CPU hotspots and stalls to a service of yours every 12 hours. It leaves out extension, project and evaluated code, and nothing is sent unless both are set.
+
 ### Changed
 
+- Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
 - Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
+- Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
+- Questions in Tern rise out of the composer like approvals and secret prompts, with the answer count beside Cancel and Submit, instead of a card at the end of the chat.
 
 ### Fixed
 
+- A credential setting with a value of the wrong type (such as an unquoted number) no longer has that value written to the log.
+- Resuming in Tern no longer crashes when an automatic chart is skipped and an inline image redraws ([#24901](https://github.com/can1357/oh-my-pi/issues/24901)).
+- Compacting in Tern no longer crashes after you follow up on an aside and then send another one ([#24926](https://github.com/can1357/oh-my-pi/issues/24926)).
+- `/fast` and the `:fast` suffix now work for Gemini 4 Neon on Stencil with a Max pass, instead of reporting that fast mode is unavailable.
 - Generating an agent in `/agents` no longer stops subagents from messaging the main agent, or parked subagents from being resumed, until omp is restarted ([#24908](https://github.com/can1357/oh-my-pi/pull/24908) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.16] - 2026-12-29
@@ -32,6 +46,7 @@
 ### Fixed
 
 - Switching back to a recently used model compacts context before your next message when enough has accumulated. Resuming a long session shortly after a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz)).
+- Returning to a session with an expired prompt cache no longer shakes away old output to save a few percent: idle Shake and Spotlight now run, and show on the context meter, only when they free at least 20% of the context.
 - Tern updates background job cards in place instead of posting a new card for every progress update.
 - `/review pr://<N>` reviews the pull request in the checkout’s repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
 - Spotlight keeps tool-call secrets out of the search-ranking model even when secret masking is disabled, and preserves section headers when shortening non-test `bash` output ([#23878](https://github.com/can1357/oh-my-pi/pull/23878), [#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz)).
