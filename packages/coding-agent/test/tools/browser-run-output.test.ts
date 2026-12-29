@@ -1,5 +1,4 @@
 import { describe, expect, it } from "bun:test";
-import { EventEmitter } from "node:events";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
 import { formatSelectorMatchHint } from "@oh-my-pi/pi-coding-agent/tools/browser/selector-wait";
 import { type HandleOpGuard, toActionableHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
@@ -114,7 +113,7 @@ describe("browser handle enrichment — guarded actions", () => {
 			mouse: { move: async () => {}, down: mousePress, up: async () => {} },
 			mainFrame: () => frame,
 		};
-		const frame = { page: () => page, client: new EventEmitter() };
+		const frame = { page: () => page };
 		return {
 			boundingBox: async () => ({ x: 10, y: 10, width: 20, height: 20 }),
 			evaluate: async () => ({ ok: true, x: 20, y: 20 }),

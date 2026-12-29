@@ -215,18 +215,8 @@ export class ClickRefusedError extends ToolAbortError {
 	}
 }
 
-/**
- * A click aborted while the page waited for the next document it asked for once the button came up; `loadStopped`
- * says that omp has cancelled that load since.
- */
-export class ClickNavigatingError extends ToolAbortError {
-	constructor(
-		readonly loadStopped: boolean,
-		options?: ErrorOptions,
-	) {
-		super(undefined, options);
-	}
-}
+/** A click aborted after its first release went out, so the page may have acted on it. */
+export class ClickSentError extends ToolAbortError {}
 
 /**
  * Text entry aborted after input reached the page; `progress` says what the field may already hold.
@@ -256,7 +246,7 @@ export class ElementDetachedError extends ToolError {
  * it reports is that replacement.
  */
 function replacedRefusal(error: unknown, replaced: boolean, signal: AbortSignal): unknown {
-	return replaced && signal.aborted && !(error instanceof ClickRefusedError || error instanceof ClickNavigatingError)
+	return replaced && signal.aborted && !(error instanceof ClickRefusedError || error instanceof ClickSentError)
 		? new ClickRefusedError("detached (the page kept replacing this element)", { cause: signal.reason })
 		: error;
 }
@@ -902,16 +892,10 @@ export async function clickElement(
 						}
 					});
 				};
-	// A page that leaves in answer to the pointer moving or pressing asks before the button comes up, and so before this.
-	let navigating = false;
-	const main = frame.page().mainFrame();
-	const onNavigation = (event: Protocol.Page.FrameRequestedNavigationEvent): void => {
-		if (event.disposition === "currentTab" && event.frameId === devtoolsFrameId(main)) navigating = true;
-	};
-	using _listening = { [Symbol.dispose]: () => main.client.off("Page.frameRequestedNavigation", onNavigation) };
+	let released = false;
 	const beforeRelease = async (): Promise<void> => {
 		await checkWhileDown?.();
-		main.client.on("Page.frameRequestedNavigation", onNavigation);
+		released = true;
 	};
 	try {
 		if (await untilAborted(signal, () => watch.evaluate(state => state.detached))) {
@@ -924,7 +908,7 @@ export async function clickElement(
 			.evaluate(state => state.stop())
 			.catch(() => undefined)
 			.finally(() => watch.dispose().catch(() => undefined));
-		throw error;
+		throw released && signal?.aborted ? new ClickSentError(undefined, { cause: error }) : error;
 	}
 	// A click that navigated away, or whose frame the page removed after the release, took the page's record
 	// with it; it reached the page. A cancelled call still fails as cancelled.
@@ -934,7 +918,7 @@ export async function clickElement(
 			return state.delivered();
 		}),
 	).catch((error: unknown) => {
-		if (signal?.aborted) throw navigating ? new ClickNavigatingError(false, { cause: error }) : error;
+		if (signal?.aborted) throw new ClickSentError(undefined, { cause: error });
 		return true;
 	});
 	await watch.dispose().catch(() => undefined);
