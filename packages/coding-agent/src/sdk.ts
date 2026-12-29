@@ -224,7 +224,12 @@ import type { MnemopiSessionStateApi } from "./mnemopi/state";
 import autolearnCaptureRefused from "./prompts/system/autolearn-capture-refused.md" with { type: "text" };
 import mcpToolCommandGuidanceTemplate from "./prompts/system/mcp-tool-command-guidance.md" with { type: "text" };
 import lateDiagnosticTemplate from "./prompts/tools/lsp-late-diagnostic.md" with { type: "text" };
-import { AgentIdOwnedError, AgentLifecycleManager, freeAgentIdForSpawn } from "./registry/agent-lifecycle";
+import {
+	AgentIdOwnedError,
+	AgentLifecycleManager,
+	freeAgentIdForSpawn,
+	releaseSpawnedAgents,
+} from "./registry/agent-lifecycle";
 import { IrcBus } from "./irc/bus";
 import {
 	type AgentKind,
@@ -1108,8 +1113,9 @@ export interface CreateAgentSessionOptions {
 	 * Whether this top-level session takes over, until disposed, the process-global state that
 	 * follows one settings instance (setting effects and capability provider toggles), and publishes
 	 * its skills and rules as the lists `skill://` and `rule://` read for a caller that names no
-	 * session. Helper sessions a host session spawns on its behalf (security scan, agent-spec
-	 * generation) pass `false`. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
+	 * session. Disposing it also tears down the process-global agent lifecycle. Helper sessions a host
+	 * session spawns on its behalf (security scan, agent-spec generation) pass `false`, and release
+	 * only the agents they spawned. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
 	 */
 	bindProcessState?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
@@ -7159,7 +7165,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						// Top-level teardown owns the global agent lifecycle: park timers,
 						// adopted subagent sessions, revivers. Tear it down while shared
 						// resources (kernels, MCP, LSP) are still live. Subagent disposal
-						// must NOT touch the global lifecycle.
+						// must NOT touch the global lifecycle, and a helper session ends
+						// only its own agents: its host's live there too.
 						const vibeRegistry = VibeSessionRegistry.global();
 						const vibeParentSession = {
 							getAgentId: () => resolvedAgentId,
@@ -7171,9 +7178,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							getActiveModelString,
 						};
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
-						await AgentLifecycleManager.global().dispose();
+						if (bindsProcessState) await AgentLifecycleManager.global().dispose();
 					}
-					await originalDispose(disposeOptions);
+					if (agentKind === "main" && !bindsProcessState) {
+						await releaseSpawnedAgents(session.instanceKey, () => originalDispose(disposeOptions));
+					} else {
+						await originalDispose(disposeOptions);
+					}
 				} finally {
 					// The tiny-model client is a process singleton shared by every session.
 					// Only the session that owns process state drops its connections, once:

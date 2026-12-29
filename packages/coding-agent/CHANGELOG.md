@@ -8,6 +8,10 @@
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 - Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
 
+### Fixed
+
+- Parked subagents of the main agent can still be resumed after a `/security` scan ends
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

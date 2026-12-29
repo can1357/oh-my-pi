@@ -971,6 +971,53 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	}
 }
 
+/**
+ * Run `dispose`, which ends the session `sessionKey` ({@link AgentSessionHandle.instanceKey}), and release the adopted
+ * agents that it spawned, and theirs. For a helper session (a security scan) that ends while its host goes on: the
+ * host's agents share the global lifecycle and stay adopted.
+ */
+export async function releaseSpawnedAgents(sessionKey: string, dispose: () => Promise<void>): Promise<void> {
+	const registry = AgentRegistry.global();
+	// Refs, noted while their spawner is still registered: `dispose` can unregister it before what it spawned.
+	const spawned = new Set<AgentRef>();
+	const note = (ref: AgentRef): void => {
+		const parent = ref.parentId === undefined ? undefined : registry.get(ref.parentId);
+		if (ref.parentSessionKey === sessionKey || (parent && spawned.has(parent))) spawned.add(ref);
+	};
+	const unsubscribe = registry.onChange(({ type, ref }) => {
+		if (type === "registered") note(ref);
+	});
+	try {
+		// Registration order: a spawner comes before what it spawned.
+		for (const ref of registry.list()) note(ref);
+		await releaseAdopted(spawned);
+		await dispose();
+	} finally {
+		// An agent that finished while `dispose` stopped the session's jobs was adopted after the first pass.
+		await releaseAdopted(spawned);
+		unsubscribe();
+	}
+}
+
+/** Release those of `refs` that are adopted, each within the teardown grace. */
+async function releaseAdopted(refs: Iterable<AgentRef>): Promise<void> {
+	const lifecycle = AgentLifecycleManager.global();
+	const deadline = AbortSignal.timeout(AGENT_RELEASE_GRACE_MS);
+	const releases: Promise<void>[] = [];
+	for (const ref of refs) {
+		const { id } = ref;
+		if (!lifecycle.has(id, ref)) continue;
+		const release = lifecycle.release(id, ref).then(() => {});
+		releases.push(
+			untilAborted(deadline, () => release).catch(error => {
+				if (deadline.aborted) trackLateCleanup(release, { id, resource: "adopted-agent" });
+				logger.warn("Spawned agent cleanup failed", { id, error: String(error) });
+			}),
+		);
+	}
+	await Promise.all(releases);
+}
+
 /** A fresh spawn's id is held by another agent generation, so the spawn may not take it. */
 export class AgentIdOwnedError extends Error {
 	constructor(agentId: string) {

@@ -5,6 +5,7 @@ import {
 	type AgentLifecycleApi,
 	AgentLifecycleManager,
 	type PersistedSubagentReviverFactory,
+	releaseSpawnedAgents,
 } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import {
 	type AgentRef,
@@ -271,6 +272,41 @@ describe("AgentLifecycleManager", () => {
 			session: revived.session,
 			sessionFile: "/tmp/3-Sub.jsonl",
 		});
+	});
+
+	it("releaseSpawnedAgents ends one session's agents and theirs, not those of another session with the same agent id", async () => {
+		const spawn = (id: string, parentId: string, parentSessionKey: string) => {
+			const stub = makeSessionStub();
+			const ref = sub(id, { parentId, parentSessionKey, session: stub.session, status: "idle" });
+			lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+			return stub;
+		};
+		const child = spawn("Child", "Helper", "helper-key");
+		const grandchild = spawn("Grandchild", "Child", "child-key");
+		const other = spawn("Other", "Helper", "other-key");
+
+		await releaseSpawnedAgents("helper-key", async () => {});
+
+		expect([child, grandchild, other].map(stub => stub.disposeCalls())).toEqual([1, 1, 0]);
+		expect(registry.list().map(ref => ref.id)).toEqual(["Other"]);
+		expect(lifecycle.has("Other")).toBe(true);
+	});
+
+	it("releaseSpawnedAgents tells a spawner that is gone from another session's agent that took its id", async () => {
+		const adopt = (id: string, parentId: string, parentSessionKey: string) => {
+			const ref = sub(id, { parentId, parentSessionKey, session: makeSessionStub().session, status: "idle" });
+			lifecycle.adopt(id, { idleTtlMs: 0 }, ref);
+		};
+		const child = sub("Child", { parentId: "Helper", parentSessionKey: "helper-key", status: "running" });
+
+		await releaseSpawnedAgents("helper-key", async () => {
+			adopt("Child.Late", "Child", "child-key");
+			registry.unregister("Child", child);
+			adopt("Child", MAIN_AGENT_ID, "main-key");
+			adopt("Child.Other", "Child", "new-child-key");
+		});
+
+		expect(registry.list().map(ref => ref.id)).toEqual(["Child", "Child.Other"]);
 	});
 
 	it("reclaimDeadCorpse frees a parked, session-less, unadopted id and refuses live/adopted refs (#8490)", async () => {
