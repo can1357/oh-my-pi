@@ -566,30 +566,35 @@ export class UsageService implements UsageApi {
 		const providerImpl = this.providerFor(request.provider);
 		const floor = providerImpl?.minRefreshIntervalMs ?? 0;
 		const interval = this.#refreshIntervalMs;
+		// A refresh asked while a 429 held the endpoint is still owed to reports fetched before it.
+		const owedRefresh = (report: UsageReport | null | undefined): boolean =>
+			!!report && report.fetchedAt <= this.#deps.cache.heldRefreshAt(request);
 		if (
 			cached &&
 			cached.expiresAt > now &&
 			(interval === null ||
 				cached.expiresAt - now <= Math.max(interval, floor) ||
-				(cached.refreshNotBefore ?? 0) > now)
+				(cached.refreshNotBefore ?? 0) > now) &&
+			!owedRefresh(cached.value)
 		) {
 			return cached.value;
 		}
 		// Status polling and credential selection never start or await an on-demand probe.
 		if (options.background && providerImpl?.onDemandOnly) return null;
 
+		const failure = this.#deps.cache.get<number | null>(failureKey);
+		const throttle = this.#deps.cache.get<null>(this.#deps.cache.throttleKey(request));
+		const held = throttle !== undefined && throttle.expiresAt > now;
+		if (held || (failure && failure.expiresAt > now)) {
+			const lastGood = this.#deps.cache.lastGood(cacheKey);
+			// Only the hold lets a report stand in for the refresh it is owed.
+			return held || !owedRefresh(lastGood) ? lastGood : null;
+		}
+
+		// Polling off spends its one probe per refresh only once a probe can run.
 		if (interval === null) {
 			const lastGood = this.#deps.cache.lastGood(cacheKey);
 			if (!this.#offProbeDue(request.provider, cacheKey, lastGood, now)) return lastGood;
-		}
-
-		const failure = this.#deps.cache.get<number | null>(failureKey);
-		if (failure && failure.expiresAt > now) {
-			return this.#deps.cache.lastGood(cacheKey);
-		}
-		const throttle = this.#deps.cache.get<null>(this.#deps.cache.throttleKey(request));
-		if (throttle && throttle.expiresAt > now) {
-			return this.#deps.cache.lastGood(cacheKey);
 		}
 
 		// Invalidation must not fork an already-running credential probe. Share it;
@@ -640,7 +645,8 @@ export class UsageService implements UsageApi {
 			// Read the current cache, not the snapshot at probe start. A reset
 			// can preserve unaffected windows while another account gets blocked.
 			const retainLastGood = providerImpl?.retainLastGoodOnFailure !== false;
-			const lastGood = retainLastGood ? this.#deps.cache.lastGood(cacheKey) : null;
+			const retained = retainLastGood ? this.#deps.cache.lastGood(cacheKey) : null;
+			const lastGood = owedRefresh(retained) ? null : retained;
 			const failureBackoffMs = providerImpl?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS;
 			const backoffJitter = failureBackoffMs * (Math.random() * 0.5 - 0.25);
 			const coolDown = Date.now() + failureBackoffMs + backoffJitter;
@@ -1374,7 +1380,9 @@ export class UsageService implements UsageApi {
 	/**
 	 * Discard cached usage reports before a user-requested refresh. The next
 	 * read probes upstream serially per provider unless a failure cooldown is
-	 * active. Failed probes never replay an invalidated last-good snapshot.
+	 * active. Failed probes never replay an invalidated last-good snapshot. An
+	 * endpoint a 429 is holding keeps its reports until the hold ends, since
+	 * nothing can probe it before then; the first read after it probes.
 	 */
 	async invalidate(provider?: string, signal?: AbortSignal): Promise<void> {
 		await this.#deps.cache.clearReports(provider, () => this.#collectUsageRequests());

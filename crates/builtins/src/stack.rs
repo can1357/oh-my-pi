@@ -7,17 +7,22 @@ thread_local! {
 	static STACK_LOW: Cell<usize> = const { Cell::new(0) };
 }
 
+/// Low address of the current thread's stack, or `None` when the platform's
+/// stack bounds cannot be read.
+pub(crate) fn low() -> Option<usize> {
+	STACK_LOW.with(|cached| match cached.get() {
+		0 => stack_low().inspect(|&low| cached.set(low)),
+		low => Some(low),
+	})
+}
+
 /// Bytes between the current stack pointer and the low end of the current
 /// thread's stack, or `None` when the platform's stack bounds cannot be read.
 pub(crate) fn remaining() -> Option<usize> {
 	let marker = 0u8;
 	let sp = (&raw const marker).addr();
-	let low = STACK_LOW.with(|cached| match cached.get() {
-		0 => stack_low().inspect(|&low| cached.set(low)),
-		low => Some(low),
-	})?;
 	// Stacks grow downward on every supported target.
-	Some(sp.saturating_sub(low))
+	Some(sp.saturating_sub(low()?))
 }
 
 /// Runs `f`, panicking before it starts when less than `red_zone` bytes of

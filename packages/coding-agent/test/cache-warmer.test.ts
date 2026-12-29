@@ -1317,6 +1317,13 @@ describe("cache warmer rent and buy-out", () => {
 });
 
 describe("cache warmer settle anchoring (#23263)", () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
 	test("re-anchors the entry and the armed refresh to the reply's settle time", async () => {
 		const h = harness();
 		start(h);

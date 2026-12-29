@@ -119,11 +119,14 @@ export const COMPACTION_METHOD_CHOICES = COMPACTION_METHOD_DEFS.map(({ value, la
 	condition,
 }));
 
-/** Default threshold/overflow fallback order: server-native first, then local/fast methods, portable summary last. */
+/**
+ * Default threshold/overflow fallback order: the methods that read the warm prompt cache in the
+ * background first (server-native, then handoff), then local/fast methods, portable summary last.
+ */
 export const DEFAULT_COMPACTION_METHOD_ORDER: CompactionMethod[] = [
 	"remote",
-	"snapcompact",
 	"handoff",
+	"snapcompact",
 	"spotlight",
 	"shake",
 	"smolscan",
@@ -251,15 +254,15 @@ export function resolveIdleCompactionPlan(
 /**
  * First configured method a threshold pass would run, or undefined when it is
  * local/prefix-free (`snapcompact`/`shake`/`spotlight`/`smolscan`) — those do not
- * speculate against the active model's prefix.
+ * speculate against the active model's prefix. `failed` methods are passed over.
  */
 export function resolveSpeculationMethod(
 	model: Model | null | undefined,
 	settings: CompactionSettings,
-	{ skipRemote = false, spotlightAvailable }: { skipRemote?: boolean; spotlightAvailable?: boolean } = {},
+	{ failed, spotlightAvailable }: { failed?: ReadonlySet<CompactionMethod>; spotlightAvailable?: boolean } = {},
 ): "remote" | "handoff" | "soft" | undefined {
 	for (const candidate of resolveCompactionMethodOrder(settings.methodOrder)) {
-		if (skipRemote && candidate === "remote") continue;
+		if (failed?.has(candidate)) continue;
 		const available = isCompactionMethodUsable(candidate, "threshold", model ?? undefined, settings, false, {
 			spotlightAvailable,
 		});

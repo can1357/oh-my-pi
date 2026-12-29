@@ -346,7 +346,6 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 		<col
 			role="omp.ask.card"
 			gap="md"
-			reveal="start"
 			term={look}
 			onKey={key => {
 				restart();
@@ -358,10 +357,6 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 				model.action(act, event.key);
 			}}
 		>
-			<row key="head" role="omp.ask.card.head" align="baseline" gap="sm" justify="between">
-				<text role="omp.ask.card.tag" spans={[{ s: "accent", t: "ask" }]} />
-				{() => <text role="omp.ask.card.progress" spans={[{ s: "muted", t: model.progress() }]} />}
-			</row>
 			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (props.skipNotice?.() ? "drop" : undefined)}>
 				{() => {
 					const media = props.media?.();

@@ -2,7 +2,9 @@ import type { AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
 import type { AnthropicServerToolContent, AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
+	allocateUsage,
 	CONTEXT_CATEGORIES,
+	type ContextCategoryBreakdown,
 	type ContextCategoryId,
 	type ContextThinkingGroup,
 	type ContextViewCategory,
@@ -180,12 +182,15 @@ function appendSystemPromptEntries(session: AgentSession, state: SnapshotBuildSt
 
 function appendToolDefinitionEntries(session: AgentSession, state: SnapshotBuildState): void {
 	const toolSourcesByName = new Map(session.getAllToolInfos().map(info => [info.name, info.sourceInfo]));
-	for (const [index, tool] of session.agent.state.tools.entries()) {
+	const normalized = session.agent.contextTools();
+	const pruneDescriptions = session.agent.prunesToolDescriptions(session.model);
+	for (const [index, tool] of (normalized ?? session.agent.state.tools).entries()) {
 		const categoryId = session.hasBuiltInTool(tool.name) ? "built-in-tools" : "custom-tools";
 		// Count the compact wire text; show the same fragments with an indented schema.
 		const { fragments, display, schemaError } = toolSchemaFragments(tool, {
 			displayIndent: 2,
-			pruneDescriptions: session.agent.prunesToolDescriptions(session.model),
+			pruneDescriptions,
+			normalized: normalized !== undefined,
 		});
 		const tokens = session.model?.toolSchemasInContext === false ? 0 : session.agent.tokenizer.countTokens(fragments);
 		const shown = display ?? fragments;
@@ -443,4 +448,26 @@ export function buildSessionContextView(
 	finalizeToolOutputGroups(state);
 
 	return { breakdown, categories, notices };
+}
+
+/** The numbers of the `/context` Overview, without its entries. Undefined when the context window is unknown. */
+export function computeSessionContextCategories(session: AgentSession): ContextCategoryBreakdown | undefined {
+	const contextWindow = session.model?.contextWindow;
+	if (!contextWindow) return undefined;
+	const { breakdown, categories } = buildSessionContextView(session);
+	const { usedTokens, autoCompactBufferTokens, freeTokens, thresholdTokens } = breakdown;
+	const allocation = allocateUsage(categories, usedTokens);
+	return {
+		contextWindow,
+		usedTokens,
+		// A fixed threshold may be fractional. Rounding these in opposite directions keeps the parts adding up to the window.
+		autoCompactBufferTokens: Math.ceil(autoCompactBufferTokens),
+		freeTokens: Math.floor(freeTokens),
+		thresholdTokens: thresholdTokens === undefined ? undefined : Math.floor(thresholdTokens),
+		categories: categories.map(category => ({
+			id: category.id,
+			label: category.label,
+			tokens: allocation?.get(category) ?? 0,
+		})),
+	};
 }
