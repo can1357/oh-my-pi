@@ -184,7 +184,7 @@ The Anthropic provider (`packages/ai/src/providers/anthropic.ts`) implements the
 - **Paused replies**: `pause_turn` ends the current turn; `max_tokens` and `server_timeout` return a truncated reply. omp keeps the partial output without sending a continuation request. This is separate from continuing a message thread when the user sends another prompt.
 - **Cache keepalive** (`anthropic-cache-keepalive.ts`, `providers.anthropic.cacheKeepalive`, on by default): with a session id and the 1h OAuth cache, agent-loop requests add `cache-keepalive-2026-09-03`. A response with `anthropic-cache-keepalive: active` arms a sender that `POST`s `/v1/messages/cache_touch {request_id}` every 30 s while the session saw activity (requests, typing via `noteClaudeCacheActivity`) within the hour; records lapse about 5 minutes after their last renewal. 400/403 disables it for the process, three straight failures for an hour. The cache warmer reads the live record (`claudeCacheKeepaliveHeldUntil`): the entry counts as warm until the record would lapse, and the warmer holds its own refreshes off until a minute before then.
 - **Progress-update display**: `thinkingProgressUpdates` sends `thinking.display: "updates"` with `thinking-display-updates-2026-08-18` on models KDL marks `supports-thinking-display-updates` (Fable 5+, Mythos 5.1+, Opus 5.5, Sonnet 5.5); elsewhere `"summarized"`. `hideThinkingSummary` wins.
-- **Thinking titles**: `thinkingTitles` sends `thinking.display: "titles"` with `thinking-display-titles-2026-12-01` on models KDL marks `supports-thinking-display-titles` (Claude 4+ on the Anthropic API and Cloudflare AI Gateway); elsewhere `"summarized"`. It wins over `thinkingProgressUpdates`; `hideThinkingSummary` wins over both.
+- **Thinking titles**: `thinkingTitles` sends `thinking.display: "titles"` with `thinking-display-titles-2026-12-01` on models KDL marks `supports-thinking-display-titles` (Claude 4+ on the Anthropic API, Cloudflare AI Gateway and Stencil); elsewhere `"summarized"`. It wins over `thinkingProgressUpdates`; `hideThinkingSummary` wins over both.
 - **Silent thinking**: Claude 5.6 returns each summary only after its reasoning ends and sends empty `thinking_delta` events meanwhile. Models KDL marks `sends-thinking-heartbeat` count those as stream progress for up to an hour.
 - **Schema enforcement failures**: Claude 5.6 can end a strict-tool response with `schema_enforcement_failed`. The turn becomes an error, runs no tools, and is discarded and resent at most three times. If its text was already shown, the turn stays and a reminder asks for the calls again, under the same cap.
 - **System-Prompt Injection**: `buildAnthropicSystemBlocks` (`packages/ai/src/providers/anthropic.ts`) automatically prepends `claudeCodeSystemInstruction` ("You are Claude Code, Anthropic's official CLI for Claude.") as `system[0]` for OAuth credentials. Mid-conversation system messages in turn history are enabled for Opus 4.8+ / Sonnet 5+ via `mid-conversation-system-2026-04-07`.
@@ -204,7 +204,7 @@ The Anthropic provider (`packages/ai/src/providers/anthropic.ts`) implements the
 
 ### Auth & usage
 
-- **OAuth authentication**: `packages/catalog/src/compat/rules/auth/anthropic.kdl` declares PKCE authorization and token exchange, executed by the generic OAuth-code engine. Identity is resolved by `anthropicIdentityHook` and `fetchAnthropicBootstrapIdentity` in `packages/ai/src/registry/oauth/anthropic.ts`. The grant TTL is 30 days (`ANTHROPIC_OAUTH_GRANT_TTL_MS` in `anthropic-constants.ts`), independent of refresh-token rotation.
+- **OAuth authentication**: `packages/catalog/src/compat/rules/auth/anthropic.kdl` declares PKCE authorization and token exchange, executed by the generic OAuth-code engine. Identity is resolved by `anthropicIdentityHook` and `fetchAnthropicBootstrapIdentity` in `packages/ai/src/registry/oauth/anthropic.ts`. The grant TTL is 30 days (`grant-ttl-ms` in the same file), independent of refresh-token rotation.
 - **1-year login**: `packages/catalog/src/compat/rules/auth/anthropic-long-lived.kdl` runs the same PKCE flow with scopes `user:inference user:profile` and `expires_in: 31536000` in the token request; the server grants 365 days with account/organization identity, and `/api/oauth/profile`, `/usage` and `/api/claude_cli/bootstrap` answer it. The full Claude Code scope set with `expires_in` is refused (`400 invalid_request`). The row stores no refresh token (`refresh literal=""`), and the `anthropic` refresh rule's `require "refresh"` fails it locally, so it never refreshes. Both logins record the granted `scope`; `resolveProviderFileCredential` (`packages/coding-agent/src/blob-broker/provider-files.ts`) keeps a grant without `user:file_upload` off the Files API, while regular OAuth tokens upload with a Bearer header. Rows are stored as `anthropic` (`store-as`), so either login replaces the other's row for the same account and org. `omp usage` dates the re-login warning by whichever lasts longer, the ~30d grant or the access token.
 - **Quota Tracking & Account Rotation**: `packages/ai/src/usage/claude.ts` polls `https://api.anthropic.com/api/oauth/usage` to track rolling `five_hour`, `seven_day`, `limits[]` (`weekly_scoped`), and `anthropic-ratelimit-unified-*` headers. Errors matching `isUsageLimitOutcome` (`packages/ai/src/error/rate-limit.ts`) and `parseRateLimitReason` (`QUOTA_EXHAUSTED`) trigger automatic credential rotation.
 - **Error Classification**: HTTP errors are categorized by `parseRateLimitReason` (`packages/ai/src/error/rate-limit.ts`) into `QUOTA_EXHAUSTED` (30m backoff / rotation), `RATE_LIMIT_EXCEEDED` (30s backoff), `CONCURRENT_LIMIT` (5s backoff), and `MODEL_CAPACITY_EXHAUSTED` (45s ± 15s backoff). Transient HTTP 408/409/429/5xx errors are retried by `AnthropicMessagesClient` (`packages/ai/src/providers/anthropic-client.ts`), respecting `retry-after-ms` / `retry-after` headers.
@@ -419,7 +419,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/moon
    - `openai`: Retains `model.baseUrl` (`https://api.kimi.com/coding/v1`; `https://api.kimi.ai/coding/v1` for `kimi-code-global`), injects `getKimiCommonHeaders()`, passes `reasoning` effort, and streams via `streamOpenAICompletions`.
 - **Turn & Token Invariants**:
    - `alwaysSendMaxTokens: isKimiModel` in `packages/catalog/src/compat/resolve.ts`: Kimi calculates rate limits (TPM) based on `max_tokens` rather than emitted tokens, requiring explicit max tokens on every request.
-   - `requiresReasoningContentForToolCalls`: True for Kimi models on non-OpenCode providers (`packages/catalog/src/compat/resolve.ts`). Prior assistant tool-call turns must carry `reasoning_content` on thinking follow-ups, with synthetic placeholder `"."` allowed when raw reasoning is missing (`allowsSyntheticReasoningContentForToolCalls`).
+   - `requiresReasoningContentForToolCalls`: True for Kimi models on Moonshot and Kimi Code hosts (`packages/catalog/src/compat/resolve.ts`); other hosts replay only real reasoning (`replayReasoningContent`). Prior assistant tool-call turns must carry `reasoning_content` on thinking follow-ups, with synthetic placeholder `"."` allowed when raw reasoning is missing (`allowsSyntheticReasoningContentForToolCalls`).
    - `requiresAssistantContentForToolCalls`: Forces non-empty text content in assistant tool-calling turns.
 
 ### Stream behavior
@@ -1922,30 +1922,34 @@ SiliconFlow (China) is the domestic China deployment of SiliconFlow's AI model p
 - **Dynamic-Only Model Discovery**: Deliberately omitted from `MODELS_DEV_PROVIDER_DESCRIPTORS` and static catalog generation (`scripts/generate-models.ts`), fetching available chat models live from `https://api.siliconflow.cn/v1/models`.
 - **Runtime Reference Hydration**: Live discovered models are cross-referenced with models.dev catalog entries (`SILICONFLOW_MODELS_DEV_DESCRIPTORS`) with a 5-second timeout (`SILICONFLOW_MODELS_DEV_REFERENCE_TIMEOUT_MS`) in `loadSiliconFlowModelsDevReferences` (`packages/catalog/src/provider-models/openai-compat.ts`) to hydrate pricing and limit metadata.
 
-## StepFun (`stepfun`)
+## StepFun (`stepfun`, `stepfun-cn`, `stepfun-plan`, `stepfun-plan-cn`)
 
-StepFun is the OpenAI-compatible Open Platform endpoint at `https://api.stepfun.ai/v1` serving StepFun's own chat models (`step-5-preview`, `step-3.7-flash`, `step-3.5-flash`, `step-3.5-flash-2603`). It uses the OpenAI Chat Completions transport (`openai-completions`). StepFun's China deployment (`api.stepfun.com`) and Step Plan subscription endpoints (`/step_plan/v1`) are separate deployments whose API keys are not interchangeable with `.ai` keys.
+StepFun has four OpenAI-compatible deployments. Each is a separate provider because keys are region-scoped (the other region answers `401`) and Step Plan bills in Credits rather than pay-as-you-go. omp uses only their Chat Completions endpoints (`openai-completions`).
+
+| Provider | Channel | Base URL | Environment variable | Default model |
+| - | - | - | - | - |
+| `stepfun` | Pay-as-you-go, global | `https://api.stepfun.ai/v1` | `STEPFUN_API_KEY` | `step-5-preview` |
+| `stepfun-cn` | Pay-as-you-go, China | `https://api.stepfun.com/v1` | `STEPFUN_CN_API_KEY` | `step-5` |
+| `stepfun-plan` | Step Plan, global | `https://api.stepfun.ai/step_plan/v1` | `STEPFUN_PLAN_API_KEY` | `step-5` |
+| `stepfun-plan-cn` | Step Plan, China | `https://api.stepfun.com/step_plan/v1` | `STEPFUN_PLAN_CN_API_KEY` | `step-5` |
 
 ### Special casings
 
-- **`max_tokens` Only**: The provider rule sets `max-tokens-field "max_tokens"` in `packages/catalog/src/compat/rules/providers/stepfun.kdl`. StepFun documents `max_tokens` (default `INF`) and never the `max_completion_tokens` spelling the OpenAI baseline assumes, which the endpoint silently ignores — output budgets would go unlimited.
-- **Provider-Owned Effort Ladder**: The same rule file assigns `thinking-mode "effort"` and `thinking-efforts "low" "medium" "high"` for the `stepfun` class/`step` family. The census ladder for this class spans `minimal`…`xhigh` because relay hosts (OpenRouter, NanoGPT, NVIDIA, ZenMux) advertise those tiers; StepFun's own API rejects them, so the provider scope overrides the relay default.
+- **`max_tokens` Only**: Every provider sets `max-tokens-field "max_tokens"`; the endpoint silently ignores `max_completion_tokens`, so output budgets would go unlimited. `supports-store` and `supports-developer-role` are `false`.
+- **Effort Ladders**: `step-5` accepts `low`…`max`; other Step models accept `low`/`medium`/`high` (`classes/stepfun.kdl`). `deepseek-v4.1-flash` accepts `low`/`high`/`max`, defaults to `high`, and turns thinking off with `none` (`classes/deepseek.kdl`).
 - **`reasoning_content` Reasoning Field**: Reasoning streams arrive as `reasoning_content` deltas (StepFun's `reasoning_format: "general"` default returns a `reasoning` field, and both are parsed), handled by the generic dispatch in `packages/ai/src/providers/openai-completions.ts`.
-- **Non-Chat Roster Filtering**: `/v1/models` interleaves StepAudio (ASR/TTS/realtime/gen), image-generation, and web search (`dr-search-api`) SKUs with the chat models. `isStepfunChatModelId` in `packages/catalog/src/provider-models/openai-compat.ts` drops them using the `exclude-models provider="stepfun"` policy in `packages/catalog/src/compat/rules/runtime/behavior.kdl`.
-- **No Cross-Host Limit Backfill**: The provider entry sets `skip-cross-provider-reference-fills #true` so the generator never copies relay-host output ceilings (e.g. the 256K figures on NanoGPT/Hugging Face rows) onto first-party rows where StepFun publishes no cap.
+- **Peak-Hour Pricing**: `deepseek-v4.1-flash` everywhere, and `step-5` on Step Plan, cost twice as much Monday–Friday `01:00–04:00` and `06:00–10:00` UTC. Chinese public holidays, which are off-peak, cannot be encoded.
 
 ### Auth & usage
 
-- **Environment Variable**: Authenticates via `STEPFUN_API_KEY` (provider entry in `packages/catalog/src/compat/rules/providers/stepfun.kdl`). Keys are region-scoped: `.ai` keys work against `api.stepfun.ai`, `.com` keys against `api.stepfun.com`.
-- **API Key Login**: Declared in `packages/catalog/src/compat/rules/auth/stepfun.kdl` as a `login "api-key"` rule (`packages/ai/src/registry/engine/api-key.ts`) with console URL `https://platform.stepfun.ai/interface-key` and chat-completions validation model `step-5-preview`.
+- **API Key Logins**: `packages/catalog/src/compat/rules/auth/stepfun*.kdl` validate a key against its deployment's `/models`, which bills nothing. Each provider reads only its own variable, so a pay-as-you-go key does not enable Step Plan.
 - **No Usage Tracking**: No dedicated quota or usage resolution module is present under `packages/ai/src/usage/`; prompt caching is billed by StepFun as the cache-miss input rate, so rows carry `cacheWrite: 0`.
 
 ### Catalog model handling
 
-- **Provider entry (`stepfun`)**: `packages/catalog/src/compat/rules/providers/stepfun.kdl` declares default model `step-5-preview`. Environment keys: `STEPFUN_API_KEY`.
-- **Discovery replacement**: Successful authoritative discovery replaces fallback provider rows rather than retaining retired seed models.
-- **Authored seeds**: `step-5-preview`, `step-3.7-flash`, `step-3.5-flash`, `step-3.5-flash-2603`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows.
-- **Live Discovery**: `stepfunModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts` treats a successful `/v1/models` snapshot as authoritative (`dynamicModelsAuthoritative`): it replaces the seed rows, hydrated by `mapWithBundledReference`, so retired models leave the picker and models StepFun ships later become selectable without an omp release.
+- **Live Discovery**: `stepfunModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts` treats `<base>/models` as authoritative for the roster, limits, image input, and reasoning. Bundled seeds supply names, prices, video input, and values the endpoint omits.
+- **Corrections**: The endpoint reports 128K output for `step-5`; `max-tokens-ceiling` caps it and `step-5-preview` at the documented 64K. It also reports `deepseek-v4.1-flash` as non-reasoning, which `thinking-upgrade-neutral` repairs.
+- **Non-Chat Roster Filtering**: Audio, image, embedding, and search rows are dropped by `supported_protocols`/`model_type`, or by the `exclude-models provider="stepfun"` list in `runtime/behavior.kdl` when a row has no metadata.
 
 ## Synthetic (`synthetic`)
 

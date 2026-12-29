@@ -1,0 +1,101 @@
+/* The manual's index: a head strip, then ten folding sections that scroll on their own. */
+
+.dx-index {
+   display: flex;
+   flex-direction: column;
+   min-height: 0;
+   height: 100%;
+}
+
+.dx-index-head {
+   display: flex;
+   flex: none;
+   align-items: center;
+   gap: 0.5rem;
+   height: 2.5rem;
+   padding: 0 0.375rem 0 0.875rem;
+   border-bottom: 1px solid var(--line-2);
+}
+
+.dx-index-total {
+   margin-left: auto;
+   color: var(--ink-3);
+   font-size: var(--t-xs);
+   white-space: nowrap;
+}
+
+.dx-index-list {
+   flex: 1;
+   min-height: 0;
+   overflow-y: auto;
+   overscroll-behavior: contain;
+   scrollbar-width: thin;
+   scrollbar-color: var(--line-3) transparent;
+}
+
+.dx-index-section {
+   border-bottom: 1px solid var(--line);
+}
+
+/* The tab of a section: numeral, name, page count, chevron. */
+.dx-index-tab {
+   display: grid;
+   grid-template-columns: 2.625rem minmax(0, 1fr) auto auto;
+   align-items: center;
+   gap: 0.375rem;
+   width: 100%;
+   height: 2.5rem;
+   padding: 0 0.625rem 0 0.875rem;
+   border: 0;
+   background: none;
+   color: var(--ink);
+   font: inherit;
+   text-align: left;
+   cursor: pointer;
+   transition: background-color var(--dur-hover) var(--ease);
+}
+
+.dx-index-tab:hover {
+   background: var(--line);
+}
+
+.dx-index-tab:focus-visible {
+   outline-offset: -2px;
+}
+
+.dx-index-numeral {
+   color: var(--ink-3);
+   font-size: var(--t-xs);
+   letter-spacing: 0.02em;
+}
+
+.dx-index-section.is-here .dx-index-numeral {
+   color: var(--blue-ink);
+}
+
+.dx-index-name {
+   overflow: hidden;
+   font-size: var(--t-ui);
+   font-weight: 500;
+   letter-spacing: -0.005em;
+   white-space: nowrap;
+   text-overflow: ellipsis;
+}
+
+.dx-index-count {
+   color: var(--ink-4);
+   font-size: var(--t-xs);
+}
+
+.dx-index-chevron {
+   color: var(--ink-4);
+   transition: transform var(--dur-move) var(--ease-out);
+}
+
+.dx-index-section.is-open .dx-index-chevron {
+   transform: rotate(180deg);
+}
+
+.dx-index-pages {
+   padding: 0 0.375rem 0.625rem;
+}
