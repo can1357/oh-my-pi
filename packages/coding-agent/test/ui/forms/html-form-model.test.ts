@@ -67,6 +67,13 @@ describe("html form model", () => {
 			return { model, press, onAction, onCancel, onSubmit };
 		}
 
+		it("lets the keyboard cancel a plain form without submitting its checked default", () => {
+			const { press, onSubmit, onCancel } = dialog(DB_FORM);
+			press("tab", "right", "enter");
+			expect(onCancel).toHaveBeenCalledTimes(1);
+			expect(onSubmit).not.toHaveBeenCalled();
+		});
+
 		it("ends once however it ends: a repeated Enter or a later Cancel reports nothing more", () => {
 			const declined = onSubmitRow();
 			declined.press("right", "enter", "enter", "right", "enter"); // Decline twice, then Cancel

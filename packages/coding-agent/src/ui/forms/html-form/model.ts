@@ -95,7 +95,7 @@ export interface HtmlFormAction {
 	readonly label: string;
 }
 
-/** The form's own Cancel button as a Submit-row entry: once a form has actions, ←/→ reaches it too. */
+/** The form's own Cancel button as a Submit-row entry: ←/→ reaches it even on a form without extra actions. */
 export const CANCEL_ENTRY: HtmlFormAction = { id: "cancel", label: "Cancel" };
 
 /** How the host hears from the dialog. */
@@ -243,7 +243,7 @@ export class HtmlFormModel {
 			/** Whether Tern draws the form (reactive); a plain terminal when omitted. */
 			native?: () => boolean;
 			/**
-			 * Buttons beside Cancel and Submit that end the form without submitting it. With any, ←/→ on
+			 * Buttons beside Cancel and Submit that end the form without submitting it. ←/→ on
 			 * the Submit row picks among Submit, them and Cancel, and Enter presses the one picked.
 			 */
 			actions?: readonly HtmlFormAction[];
@@ -1005,7 +1005,7 @@ export class HtmlFormModel {
 
 	#submitKey(key: KeyEvent): boolean {
 		const id = listKeyId(key);
-		if (this.actions.length > 0 && (id === "left" || id === "right")) {
+		if (id === "left" || id === "right") {
 			const row = [undefined, ...this.actions, CANCEL_ENTRY];
 			const at = row.indexOf(untrack(this.pressed));
 			this.pressed.set(row[(at + (id === "right" ? 1 : row.length - 1)) % row.length]);

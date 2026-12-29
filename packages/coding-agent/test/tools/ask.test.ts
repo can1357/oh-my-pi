@@ -217,12 +217,66 @@ describe("AskTool form dialog", () => {
 		expect(result.details).toEqual({ answers: [], timedOut: true });
 	});
 
-	it("aborts the turn when the user cancels the form", async () => {
-		const abort = vi.fn();
-		const outcome = ask({ formDialog: async () => undefined, abort });
+	it("returns cancellation to the model without another user message or the form defaults", async () => {
+		const controller = new AbortController();
+		const context = createContext({ formDialog: async () => undefined, abort: () => controller.abort() });
+		const mock = createMockModel({
+			responses: [
+				{ content: [{ type: "toolCall", id: "ask-1", name: "ask", arguments: { html: DB_FORM } }] },
+				{ content: ["No store selected."] },
+			],
+		});
+		const config: AgentLoopConfig = {
+			model: mock.model,
+			convertToLlm: messages => messages as Message[],
+			getToolContext: toolCall => ({ ...context, toolCall }) as AgentToolContext,
+		};
+		const events = [];
+		for await (const event of agentLoop(
+			[{ role: "user", content: "Choose a store", timestamp: Date.now() }],
+			{ systemPrompt: ["Test"], messages: [], tools: [new AskTool(createSession())] },
+			config,
+			controller.signal,
+			mock.stream,
+		)) {
+			events.push(event);
+		}
 
-		await expect(outcome).rejects.toThrow(new ToolAbortError("Ask tool was cancelled by the user"));
-		expect(abort).toHaveBeenCalledTimes(1);
+		expect(controller.signal.aborted).toBe(false);
+		expect(mock.calls).toHaveLength(2);
+		const messages = mock.calls[1]!.context.messages;
+		expect(messages.filter(message => message.role === "user")).toHaveLength(1);
+		expect(messages.find(message => message.role === "toolResult")).toMatchObject({
+			toolCallId: "ask-1",
+			isError: false,
+			content: [{ type: "text", text: "cancelled" }],
+		});
+		expect(
+			events.some(
+				event =>
+					event.type === "message_end" &&
+					event.message.role === "assistant" &&
+					event.message.stopReason === "stop",
+			),
+		).toBe(true);
+	});
+
+	it("keeps an explicit turn abort distinct from dismissing the form", async () => {
+		const controller = new AbortController();
+		const context = createContext({
+			formDialog: async () => {
+				controller.abort();
+				return undefined;
+			},
+		});
+		const outcome = new AskTool(createSession()).execute(
+			"ask",
+			{ html: DB_FORM },
+			controller.signal,
+			undefined,
+			context,
+		);
+		await expect(outcome).rejects.toThrow(new ToolAbortError("Ask input was cancelled"));
 	});
 
 	it("surfaces a failed form dialog as a tool error without aborting the turn", async () => {
@@ -581,12 +635,14 @@ describe("AskTool without a form surface", () => {
 		expect(text(result)).toBe("User answers:\n{}");
 	});
 
-	it("aborts the turn when the user cancels a later field", async () => {
+	it("discards earlier field answers when the user cancels a later field", async () => {
 		const abort = vi.fn();
-		const outcome = ask({ select: async () => "SQLite", editor: async () => undefined, abort });
+		const result = await ask({ select: async () => "SQLite", editor: async () => undefined, abort });
 
-		await expect(outcome).rejects.toBeInstanceOf(ToolAbortError);
-		expect(abort).toHaveBeenCalledTimes(1);
+		expect(text(result)).toBe("cancelled");
+		expect(result.details).toBeUndefined();
+		expect(result.isError).not.toBe(true);
+		expect(abort).not.toHaveBeenCalled();
 	});
 });
 
