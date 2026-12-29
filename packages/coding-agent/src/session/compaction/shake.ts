@@ -19,6 +19,12 @@ import {
 /** Default target token budget when `/compact shake` or cold-resumption shake trims to budget. */
 export const DEFAULT_SHAKE_COMPACT_TARGET_TOKENS = 64_000;
 
+/**
+ * Share of the context an idle or cold-resume `shake`/`spotlight` pass must free to run at all. Below it the
+ * pass drops history the model may still need while the next request costs about the same.
+ */
+export const IDLE_SHAKE_MIN_SAVINGS_RATIO = 0.2;
+
 /** Plan a score-free progressive shake compaction targeting `targetTokens`. */
 export function planShakeCompaction(
 	entries: SessionEntry[],

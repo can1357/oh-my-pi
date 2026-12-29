@@ -617,6 +617,101 @@ describe("prefix-aware idle compaction routing", () => {
 		).toBe(false);
 	});
 
+	it.each([
+		{
+			name: "leaves history alone when a cold shake would free a sliver of the context",
+			contextTokens: 60_000,
+			shakes: 0,
+		},
+		{
+			name: "shakes on a cold cache when the same output is a large share of the context",
+			contextTokens: 6_000,
+			shakes: 1,
+		},
+	])("$name", async ({ contextTokens, shakes }) => {
+		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: twoHoursAgo });
+		sessionManager.appendMessage(
+			assistantMessage([{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "list" } }], {
+				timestamp: twoHoursAgo + 500,
+				stopReason: "toolUse",
+			}),
+		);
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc-1",
+			toolName: "bash",
+			content: [{ type: "text", text: "old noisy log line ".repeat(1_000) }],
+			isError: false,
+			timestamp: twoHoursAgo + 1_000,
+		});
+		sessionManager.appendMessage(assistantMessage("done with old task", { timestamp: twoHoursAgo + 2_000 }));
+
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"spotlight.experiment.enabled": true,
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["spotlight", "shake"],
+				"compaction.idleThresholdTokens": 500,
+				"compaction.spotlightTargetTokens": 200,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		session.modelRegistry.authStorage.keys.setRuntime(session.model!.provider, "test-key");
+		session.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
+		session.agent.getApiKey = () => "test-key";
+		session.agent.streamFn = () => {
+			throw new Error("stop-before-network");
+		};
+		vi.spyOn(session, "getContextUsage").mockReturnValue({
+			tokens: contextTokens,
+			contextWindow: 200_000,
+			percent: contextTokens / 2_000,
+		});
+		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+			state: "cold",
+			reason: { kind: "expired", at: Date.now() - 60_000 },
+			inferred: false,
+			tier: "long",
+			touchedAt: twoHoursAgo,
+			ttlMs: 3_600_000,
+			cachedTokens: contextTokens,
+			nextTokens: contextTokens,
+		});
+		const rank = vi.spyOn(SpotlightClient.prototype, "rank").mockImplementation(async req => ({
+			scores: { followup: req.items.map(() => 0.1), state: req.items.map(() => 0.1) },
+			inputTokens: 100,
+			costUsd: 0,
+			ms: 1,
+			requestId: "savings-share",
+		}));
+		const warnings: string[] = [];
+		const ended: string[] = [];
+		session.subscribe(event => {
+			if (event.type !== "auto_compaction_end") return;
+			ended.push(event.action);
+			if (event.errorMessage) warnings.push(event.errorMessage);
+		});
+
+		try {
+			await session.prompt("cold followup");
+		} catch (err) {
+			if (!(err instanceof Error) || !err.message.includes("stop-before-network")) throw err;
+		}
+
+		const deltas = sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE);
+		expect(deltas).toHaveLength(shakes);
+		// A pass that cannot pay off never buys a ranking, and is no fault to warn about.
+		expect(rank.mock.calls.length > 0).toBe(shakes > 0);
+		expect(ended).toEqual(shakes > 0 ? ["spotlight"] : ["spotlight", "shake"]);
+		expect(warnings).toEqual([]);
+	});
+
 	it("skips spotlight when Stencil auth or Spotlight privileges (403 waitlisted) are absent and advances cleanly to the next method", async () => {
 		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);

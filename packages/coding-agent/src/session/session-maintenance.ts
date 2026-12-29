@@ -123,6 +123,7 @@ import {
 	formatShakeSummary,
 	type HandoffGenerationOptions,
 	HandoffTimeoutError,
+	IDLE_SHAKE_MIN_SAVINGS_RATIO,
 	type IdleCompactionGateDecision,
 	type IdleCompactionGateSkipReason,
 	isCompactionMethodUsable,
@@ -8715,16 +8716,22 @@ export class SessionMaintenance {
 		try {
 			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
-			const shakeConfig =
-				action === "spotlight"
-					? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
-					: reason === "idle"
-						? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
-						: DEFAULT_SHAKE_CONFIG;
 			const tokensBefore =
 				typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
 					? Math.max(0, Math.round(triggerContextTokens))
 					: Math.max(0, Math.round(this.#projectCurrentBranchContextTokens()));
+			// Nothing forces an idle pass, so it must free a real share of the context. The other reasons
+			// need whatever they can get.
+			const shakeConfig: ShakeConfig =
+				reason === "idle"
+					? {
+							...AGGRESSIVE_SHAKE_CONFIG,
+							targetTokens,
+							minSavings: Math.ceil(tokensBefore * IDLE_SHAKE_MIN_SAVINGS_RATIO),
+						}
+					: action === "spotlight"
+						? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
+						: DEFAULT_SHAKE_CONFIG;
 			const result = await this.#host.shake("elide", {
 				config: shakeConfig,
 				signal,
@@ -8798,13 +8805,23 @@ export class SessionMaintenance {
 				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
 				// Auth/privilege skips (missing Stencil login, 403 waitlisted/forbidden, offline policy)
 				// advance quietly to the next method without warning spam, matching how `find` skips Spotlight.
-				const errorMessage = spotlightUnavailable
-					? undefined
-					: spotlightFailed
-						? `${label} unavailable (${result.spotlightFallbackCause ?? "error"}); trying the next preferred compaction method.`
-						: reclaimed
-							? `${label} reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
-							: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
+				// So does an idle pass that would free too little: leaving the history alone is the right outcome.
+				const savesTooLittle = reason === "idle" && !spotlightFailed;
+				if (savesTooLittle) {
+					logger.debug("Idle shake skipped: savings below the minimum share of the context", {
+						action,
+						tokensBefore,
+						minSavings: shakeConfig.minSavings,
+					});
+				}
+				const errorMessage =
+					spotlightUnavailable || savesTooLittle
+						? undefined
+						: spotlightFailed
+							? `${label} unavailable (${result.spotlightFallbackCause ?? "error"}); trying the next preferred compaction method.`
+							: reclaimed
+								? `${label} reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
+								: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
 				await emitAuto(
 					{
 						type: "auto_compaction_end",
