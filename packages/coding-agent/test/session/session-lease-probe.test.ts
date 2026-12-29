@@ -9,7 +9,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { __resetDirsFromEnvForTests, getSessionsDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { daemonClient } from "../../src/daemon/client";
+import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { daemonDir, daemonEndpoint } from "../../src/daemon/paths";
 import { SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
@@ -405,6 +405,7 @@ Bun.listen({
 		expect(lease).not.toBeNull();
 		try {
 			process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+			await closeDaemonClient();
 			const peer = await daemonClient();
 			daemon.track(peer.welcome.daemon.pid);
 			const params = { profile: getSessionsDir(), ids: [id] };
