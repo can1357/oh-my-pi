@@ -223,5 +223,19 @@ export function patchSectionPaths(section: string): string[] {
 }
 
 export function splitPatchSections(patch: string): string[] {
-	return patch.split(/^(?=diff --git )/m);
+	const starts = patchSectionStarts(patch);
+	if (starts[0] !== 0) starts.unshift(0);
+	return starts.map((start, index) => patch.slice(start, starts[index + 1]));
+}
+
+/**
+ * Offsets of the `diff --git ` headers in `patch`. Only a line feed ends a patch line: a regex `^` with the `m`
+ * flag would also match after a carriage return or U+2028 inside a changed line.
+ */
+export function patchSectionStarts(patch: string): number[] {
+	const starts = patch.startsWith("diff --git ") ? [0] : [];
+	for (let at = patch.indexOf("\ndiff --git "); at !== -1; at = patch.indexOf("\ndiff --git ", at + 1)) {
+		starts.push(at + 1);
+	}
+	return starts;
 }
