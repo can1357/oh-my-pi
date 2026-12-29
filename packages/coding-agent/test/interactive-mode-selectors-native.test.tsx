@@ -244,6 +244,15 @@ describe("inline selectors in a Tern terminal", () => {
 		expect(String(h.session.configuredThinkingLevel())).toBe(target.id);
 	});
 
+	it("the session model switcher tells Tern that the switch is session-only", async () => {
+		await using ui = await nativeShell(h.mode.shell);
+		h.mode.showModelSelector({ temporaryOnly: true });
+		const picker = ui.node("picker").p as TspPickerProps;
+		expect(picker.title).toBe("Session-only model");
+		expect(picker.search).toBe("head");
+		expect(picker.subtitle).toEqual([{ s: "muted", t: "Session-only switch — role models stay unchanged" }]);
+	});
+
 	it("history search, the session tree and the reset picker are hoisted pickers over the open composer", async () => {
 		await using ui = await nativeShell(h.mode.shell);
 		const entries = [

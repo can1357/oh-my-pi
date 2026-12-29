@@ -136,13 +136,16 @@ describe("ModelPicker", () => {
 		const standIn = "Standing in for test/left-model while its usage is low; switches back once it recovers";
 		const native = () => firstOfKind(picker.term.surface.layer()[0]!, "picker")!.props() as TspPickerProps;
 		expect(text()).toContain(standIn);
-		expect(native().title).toBe("Switch model");
+		expect(native().title).toBe("Session-only model");
+		expect(native().search).toBe("head");
 		expect(native().subtitle).toEqual([{ s: "warning", t: standIn }]);
 
 		picker.handleInput("@");
 		expect(text()).not.toContain(standIn);
-		expect(native().title).toBeUndefined();
-		expect(native().subtitle).toBeUndefined();
+		expect(native().title).toBe("Session-only model");
+		expect(native().subtitle).toEqual([
+			{ s: "muted", t: "Quick role switch — applies its model and thinking for this session" },
+		]);
 	});
 
 	test("the slider can explicitly pick persistent but does not carry it to an unsupported row", () => {
