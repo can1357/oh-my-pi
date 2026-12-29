@@ -24,6 +24,12 @@ provider "deepseek" {
 		}
 	}
 	supports-reasoning-effort #true
+	// DeepSeek's context check bills 400 tokens above the request's `max_tokens`
+	// ("... in the completion" = max_tokens + 400): logged deepseek-flash 400s on
+	// 2026-12-29 reported 392932→393332, 392444→392844, and 387731→388131. The
+	// default 64-token headway left those fitted requests 283–329 tokens over
+	// the window. Reserve 1024 for the surcharge plus framing and estimate slack.
+	output-fit-headway 1024
 	class "deepseek" {
 		thinking-mode "effort"
 	}
