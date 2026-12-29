@@ -22,6 +22,7 @@ export type KnownApi =
 	| "gitlab-duo-agent"
 	| "devin-agent"
 	| "antigravity-acp"
+	| "vibe-acp"
 	| "apple-foundation-models";
 export type Api = KnownApi | (string & {});
 

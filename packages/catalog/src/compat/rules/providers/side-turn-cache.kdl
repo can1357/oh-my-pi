@@ -3,3 +3,8 @@
 on-api "antigravity-acp" {
 	side-turn-cache "turn-end"
 }
+// The Vibe host keeps one ACP conversation and replays a cold transcript when
+// a fork diverges, so side turns never share its live conversation.
+on-api "vibe-acp" {
+	side-turn-cache "never"
+}

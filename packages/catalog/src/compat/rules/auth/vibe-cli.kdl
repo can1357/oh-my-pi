@@ -1,0 +1,11 @@
+// Sign-in adopts the Mistral Vibe CLI's existing login: `vibe-acp` reads the
+// CLI's own ~/.vibe session (OIDC or API key), so the stored omp credential is
+// only the account marker that authorizes the provider.
+auth "vibe-cli" {
+	name "Mistral Vibe CLI (Vibe plan)"
+	connected-name "Mistral Vibe CLI"
+	logo "mistral"
+	login "custom" hook="vibe-cli"
+	refresh hook="vibe-cli"
+	api-key-format "structured"
+}
