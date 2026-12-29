@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.9.0] - 2026-12-29
+
 ### Changed
 
 - Media generation now displays the prompt and generated images, matching the image generation experience in older sessions.

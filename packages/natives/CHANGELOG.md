@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.9.0] - 2026-12-29
+
 ### Added
 
 - On Unix, use `Shell.run({ termSignal })` to forward `SIGTERM` and `Process.terminate({ group: true, rootForwardsTerm: true })` to enforce the shutdown deadline for the process group ([#24644](https://github.com/can1357/oh-my-pi/issues/24644), [#24944](https://github.com/can1357/oh-my-pi/pull/24944) by [@ArcueidMP](https://github.com/ArcueidMP)).

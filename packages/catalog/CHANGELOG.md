@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [19.9.0] - 2026-12-29
+
 ### Added
 
 - The omp pass now lists fal’s image, speech, and video models under the `stencil/fal/` prefix.
