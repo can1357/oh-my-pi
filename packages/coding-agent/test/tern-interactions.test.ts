@@ -44,6 +44,7 @@ async function waitForClose(ctl: TernHarness["ctl"], selector: string, timeout: 
 async function withTern(
 	run: (harness: TernHarness) => Promise<void>,
 	session?: (cwd: string) => readonly unknown[],
+	config?: string,
 ): Promise<void> {
 	if (!tern || !available) throw new Error("test:tern requires Tern with `serve` and `ctl` on PATH and a POSIX shell");
 	await using dir = await TempDir.create("omp-tern-");
@@ -80,6 +81,7 @@ async function withTern(
 			},
 		}),
 	);
+	if (config) await Bun.write(path.join(agent, "config.yml"), config);
 	const sessionPath = dir.join("fixture.jsonl");
 	const entries = session?.(dir.path());
 	if (entries) await Bun.write(sessionPath, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
@@ -188,6 +190,60 @@ async function withTern(
 		await server.exited;
 	}
 }
+
+test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
+	"clicking a provider in Tern edits its request limit and Clear all removes every limit",
+	async () => {
+		await withTern(
+			async ({ ctl, visible, click, enterText }) => {
+				const viewport = [1200, 800] as const;
+				const editor = ".pf-editor";
+				const openLimits = async () => {
+					await click(await visible(".pf-row .btn", node => node.text === "Edit…", "Edit limits", viewport));
+				};
+				const rows = `${editor} .sf-item`;
+				const provider = (name: string, detail: string) =>
+					visible(
+						rows,
+						node => node.text?.toLowerCase().startsWith(name) === true && node.text.endsWith(detail),
+						`${name} with ${detail}`,
+						viewport,
+					);
+
+				await enterText("/settings");
+				await ctl("key", "Enter");
+				await click(await visible(".pf-search", () => true, "settings search", viewport));
+				await enterText("flight");
+				await openLimits();
+				await click(await provider("openai", "Limit: 8"));
+				await visible(
+					`${editor} .sf-text`,
+					node => node.text === "Max In-Flight Requests: OpenAI",
+					"OpenAI's request limit editor",
+					viewport,
+				);
+				await ctl("key", "Backspace");
+				await ctl("key", "3");
+				await ctl("key", "Enter");
+				await waitForClose(ctl, `${editor}.on`, 10_000);
+				await openLimits();
+				await provider("openai", "Limit: 3");
+				await provider("smoke", "Limit: 4");
+
+				const clearAll = (node: Element) => node.text?.startsWith("Clear all limits") === true;
+				await click(await visible(rows, clearAll, "Clear all limits", viewport));
+				await waitForClose(ctl, `${editor}.on`, 10_000);
+				await openLimits();
+				// Only the available fixture provider remains in the picker without a configured limit.
+				await provider("smoke", "Unlimited");
+				expect((await ctl("tree", rows)).nodes?.some(clearAll)).toBe(false);
+			},
+			undefined,
+			"providers:\n  maxInFlightRequests:\n    openai: 8\n    smoke: 4\n",
+		);
+	},
+	40_000,
+);
 
 test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 	"real Tern pointer controls preserve the draft and annotate a highlighted source line",
