@@ -221,15 +221,10 @@ export class GitAppModel {
 			})
 			.catch(error => {
 				if (seq !== this.#loadSeq || abort.signal.aborted) return;
-				this.#showFailure(error);
+				this.#setError(error);
+				this.pane.emptyMessage = untrack(this.status).text;
+				this.pane.setDocument(null, "empty");
 			});
-	}
-
-	/** Say why the selected file cannot be shown: a view must not end the session. */
-	#showFailure(error: unknown): void {
-		this.#setError(error);
-		this.pane.emptyMessage = untrack(this.status).text;
-		this.pane.setDocument(null, "empty");
 	}
 
 	/** Build the pane's document from the loaded contents (view toggles re-run it). */
@@ -499,11 +494,7 @@ export class GitAppModel {
 					? "Ignoring whitespace-only line changes"
 					: "Ignoring formatting and import-only changes",
 		);
-		try {
-			this.#rebuildDocument();
-		} catch (error) {
-			this.#showFailure(error);
-		}
+		this.#rebuildDocument();
 	}
 
 	/** Next/previous change, rolling into the adjacent file at the edges. */

@@ -300,18 +300,17 @@ export class DiffPaneModel {
 	updateStream(update: FileStreamUpdate): void {
 		const streaming = untrack(this.#streaming);
 		if (!streaming) return;
-		const oldLines = update.oldLines.map(displayLine);
-		const newLines = update.newLines.map(displayLine);
 		// A whole file can arrive at once, which is too much for the arguments of one call.
 		const merge = (into: string[], offset: number, lines: readonly string[]): void => {
 			into.length = Math.min(into.length, offset);
-			for (const line of lines) {
+			for (const raw of lines) {
+				const line = displayLine(raw);
 				into.push(line);
 				streaming.maxLineWidth = Math.max(streaming.maxLineWidth, line.length);
 			}
 		};
-		merge(streaming.oldLines, update.oldLineOffset, oldLines);
-		merge(streaming.newLines, update.newLineOffset, newLines);
+		merge(streaming.oldLines, update.oldLineOffset, update.oldLines);
+		merge(streaming.newLines, update.newLineOffset, update.newLines);
 		streaming.stableCommonLines = update.progress.stableCommonLines;
 		batch(() => {
 			this.#streamVersion.update(v => v + 1);

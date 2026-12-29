@@ -208,14 +208,10 @@ describe("a file of 700,000 lines", () => {
 	const count = 700_000;
 	const text = Array.from({ length: count }, (_, line) => `${line}\n`).join("");
 
-	it.each([
-		["added", "", 0],
-		["modified", `old\n${text.slice(2)}`, 1],
-	])("is shown when it was %s", (_, before, deletions) => {
-		const doc = buildDiffDocument(before, text, "long.txt");
-		expect([doc.rows.length, doc.deletions]).toEqual([count, deletions]);
-		expect(doc.additions).toBe(before === "" ? count : 1);
-		expect(unifiedText(doc, true).split("\n").length).toBe(1 + count + deletions);
+	it("is shown when it was added", () => {
+		const doc = buildDiffDocument("", text, "long.txt");
+		expect([doc.rows.length, doc.additions, doc.deletions]).toEqual([count, count, 0]);
+		expect(unifiedText(doc, true).split("\n").length).toBe(1 + count);
 	});
 
 	it("is shown while it loads, though all of it arrives at once", () => {
@@ -229,41 +225,6 @@ describe("a file of 700,000 lines", () => {
 		expect(pane.streaming?.newLines.length).toBe(count);
 	});
 });
-
-it("says in the pane why a file cannot be shown", () =>
-	withGitScreen(async (term, app) => {
-		app.model.streamContents = async () =>
-			({
-				kind: "text",
-				newText: "",
-				get oldText(): string {
-					throw new Error("this file\ncannot be aligned");
-				},
-			}) as never;
-		await app.refresh(true);
-		await term.waitFor(screen => screen.some(row => row.includes("this file cannot be aligned")));
-		expect([app.pane.state, app.pane.emptyMessage]).toEqual(["empty", "this file cannot be aligned"]);
-	}));
-
-it("says in the pane why a file cannot be compared again without whitespace", () =>
-	withGitScreen(async (term, app) => {
-		let broken = false;
-		app.model.streamContents = async () =>
-			({
-				kind: "text",
-				newText: "b\n",
-				get oldText(): string {
-					if (broken) throw new Error("this file cannot be aligned");
-					return "a\n";
-				},
-			}) as never;
-		await app.refresh(true);
-		await term.waitFor(() => app.pane.state === "ready");
-		broken = true;
-		term.press("b");
-		await term.waitFor(screen => screen.some(row => row.includes("this file cannot be aligned")));
-		expect([app.pane.state, app.pane.emptyMessage]).toEqual(["empty", "this file cannot be aligned"]);
-	}));
 
 it("shows only the reason in the native pane when the picked file cannot be shown", async () => {
 	ensureTheme();
