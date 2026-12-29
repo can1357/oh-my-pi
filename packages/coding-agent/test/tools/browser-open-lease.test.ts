@@ -208,6 +208,36 @@ describe("browser open — an abandoned browser acquisition does not hold up the
 		expect(disposedBeforeRelease).toBe(1);
 	});
 
+	it("replaces an unreachable parked process even when the requested mode changed", async () => {
+		const kind = { kind: "spawned" as const, path: process.execPath, args: ["-e", "await Bun.sleep(30_000)"] };
+		const cwd = os.tmpdir();
+		const browser = {
+			connected: true,
+			disconnect: () => undefined,
+			wsEndpoint: () => "ws://127.0.0.1/devtools/browser/test",
+		} as unknown as Browser;
+		spyOn(attach, "findReusableCdp")
+			.mockResolvedValueOnce(null)
+			.mockResolvedValue({ cdpUrl: "http://127.0.0.1:1", pid: 4242, headed: false });
+		spyOn(attach, "waitForCdp").mockResolvedValue(undefined);
+		spyOn(launch, "connectPuppeteer")
+			.mockResolvedValueOnce(browser)
+			.mockRejectedValueOnce(new Error("endpoint gone"))
+			.mockResolvedValue(browser);
+		const first = await registry.acquireBrowser(kind, { cwd });
+		if (!("subprocess" in first) || !first.subprocess) throw new Error("Expected a spawned process");
+		const ownerId = crypto.randomUUID();
+		await registry.releaseBrowser(first, { kill: false, ownerId });
+		try {
+			const replacement = await registry.acquireBrowser({ ...kind, headed: false }, { cwd });
+			await registry.releaseBrowser(replacement, { kill: false });
+			expect(replacement).toMatchObject({ pid: 4242 });
+			await first.subprocess.exited;
+		} finally {
+			await registry.killParkedSpawnedApps(ownerId);
+		}
+	});
+
 	it("waits until a spawned app's abandoned acquisition has killed the app before looking for one to reuse", async () => {
 		// A long-lived stand-in app that exists on every platform: this Bun binary sleeping.
 		const kind = { kind: "spawned" as const, path: process.execPath, args: ["-e", "await Bun.sleep(30_000)"] };
