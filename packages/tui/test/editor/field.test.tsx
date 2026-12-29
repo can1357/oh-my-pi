@@ -6,6 +6,7 @@ import { paintNode, staticEnvironment } from "../../src/term/paint";
 import { setWidgetKeymap } from "../../src/term/keymap";
 import { widgetContext, widgetFor } from "../../src/term/widgets";
 import { plainRows } from "../../src/testing/cells";
+import { createTestTerminal } from "../../src/testing/terminal";
 import { loadThemeSync } from "../../src/theme";
 import "../../src/term/painters";
 
@@ -123,6 +124,87 @@ describe("layout", () => {
 });
 
 describe("painting", () => {
+	test("reports only the ghost text cells in the presented frame, not a measurement, cover or ellipsis", () => {
+		const painted: unknown[][] = [];
+		const covered = signal(false);
+		let editor!: UiNode;
+		const term = createTestTerminal(
+			() => {
+				editor = (<editor text="a" ghost="界xy" onGhostPaint={(...args) => painted.push(args)} />) as UiNode;
+				paintNode(staticEnvironment(theme, { focus: editor }), editor, 20);
+				return { dock: editor, layer: () => covered() && <rows lines={["cover"]} /> };
+			},
+			{ columns: 2, rows: 1 },
+		);
+		try {
+			term.focus(editor);
+			expect(term.screen()).toEqual(["a▏"]);
+			term.resize(3, 1);
+			expect(term.screen()).toEqual(["a▏…"]);
+			covered.set(true);
+			term.resize(5, 1);
+			expect(term.screen()).toEqual(["cover"]);
+			expect(painted).toEqual([]);
+			covered.set(false);
+			term.render();
+			expect(term.screen()).toEqual(["a▏界…"]);
+			expect(painted).toEqual([["界xy"]]);
+			term.resize(6, 1);
+			expect(term.screen()).toEqual(["a▏界xy"]);
+			expect(painted).toEqual([["界xy"], ["界xy"]]);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("counts only ghost cells remaining beside a centered sheet", () => {
+		const painted: string[] = [];
+		const ghost = signal("abcdefghij");
+		let editor!: UiNode;
+		const term = createTestTerminal(
+			() => {
+				editor = (<editor text="a" ghost={ghost} onGhostPaint={text => painted.push(text)} />) as UiNode;
+				return { dock: editor, layer: <overlay size="sm" /> };
+			},
+			{ columns: 12, rows: 3 },
+		);
+		try {
+			term.focus(editor);
+			expect(term.screen()[0]).toMatch(/^a▏a.*hij$/);
+			expect(painted).toEqual(["abcdefghij"]);
+			ghost.set(" abc");
+			term.render();
+			expect(painted).toEqual(["abcdefghij"]);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("positions a ghost after the entire recording glyph inside a sheet", () => {
+		const painted: string[] = [];
+		let editor!: UiNode;
+		const term = createTestTerminal(
+			() => {
+				editor = (
+					<editor text="a" term={{ caretGlyph: "MIC" }} ghost="xy" onGhostPaint={text => painted.push(text)} />
+				) as UiNode;
+				return { layer: <overlay term={{ width: "full" }}>{editor}</overlay> };
+			},
+			{ columns: 8, rows: 3 },
+		);
+		try {
+			term.focus(editor);
+			expect(term.screen().join("")).toContain("aMIC");
+			expect(painted).toEqual([]);
+			term.resize(10, 3);
+			expect(term.screen().join("")).toContain("aMICxy");
+			expect(term.cursor()).toBeNull();
+			expect(painted).toEqual(["xy"]);
+		} finally {
+			term.dispose();
+		}
+	});
+
 	test("bar caret after the text, inverse block on a character", () => {
 		const f = field("editor", "hi");
 		expect(f.rows(10)).toEqual(["hi▏"]);
