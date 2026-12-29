@@ -39,6 +39,14 @@ describe("buildNonInteractiveEnv", () => {
 		expect(effective("LC_CTYPE")).toBe("en_US.UTF-8");
 	});
 
+	// ICU reads an empty LC_ALL as the locale name: Node resolved `und` and dated `M01 4`.
+	it("leaves LC_ALL unset on macOS when nothing inherited one", () => {
+		const baseEnv = { LANG: "en_US.UTF-8" };
+		const env = buildNonInteractiveEnv(undefined, { baseEnv, platform: "darwin" });
+		expect(env).not.toHaveProperty("LC_ALL");
+		expect({ ...baseEnv, ...env }.LANG).toBe("C");
+	});
+
 	it("gives the command's locale and encoding precedence", () => {
 		const overrides = { PYTHONUTF8: "0", LC_CTYPE: "en_US.UTF-8" };
 		const env = buildNonInteractiveEnv(overrides, { baseEnv: {}, platform: "win32" });
