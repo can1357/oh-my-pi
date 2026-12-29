@@ -18,6 +18,7 @@ import {
 import type { Settings } from "../config/settings";
 import agentCreationArchitectPrompt from "../prompts/system/agent-creation-architect.md" with { type: "text" };
 import agentCreationUserPrompt from "../prompts/system/agent-creation-user.md" with { type: "text" };
+import { AgentRegistry } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
 import { refreshAgentDiscovery } from "../task";
 import { discoverAgents } from "../task/discovery";
@@ -164,6 +165,11 @@ export function createAgentsHubDeps(
 				contextFiles: [],
 				promptTemplates: [],
 				slashCommands: [],
+				// Its own registry, id and depth: a second top-level "Main" would replace the host's registration,
+				// and disposing it would tear down the host's subagents.
+				agentRegistry: new AgentRegistry(),
+				agentId: "AgentGenerator",
+				taskDepth: 1,
 				// A helper for the host session: the host keeps the process-wide effects and provider toggles.
 				bindProcessState: false,
 			});
