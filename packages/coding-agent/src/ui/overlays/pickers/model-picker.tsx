@@ -15,7 +15,7 @@
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getSupportedEfforts, resolveServedEffortForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { batch, computed, effect, type JSXNode, type KeyEvent, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
@@ -290,7 +290,11 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 		if (!levelFor || mode() !== "session") return undefined;
 		const model = browser.selected()?.model;
 		if (!model) return undefined;
-		const typed = options.agentTargets ? agentSearch(browser.query.trim()).thinkingLevel : undefined;
+		const typedEffort = options.agentTargets ? agentSearch(browser.query.trim()).thinkingLevel : undefined;
+		const typed =
+			typedEffort === undefined || typedEffort === AUTO_THINKING
+				? typedEffort
+				: resolveServedEffortForModel(model, typedEffort);
 		return thinkingSlider(model, typed ?? pendingLevel(model) ?? levelFor(model));
 	};
 
@@ -428,10 +432,14 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			pickError.set("Complete or remove the model suffix.");
 			return;
 		}
-		const { speed, thinkingLevel: effort } = typed ?? {};
+		const { speed, thinkingLevel: typedEffort } = typed ?? {};
+		const effort =
+			typedEffort === undefined || typedEffort === AUTO_THINKING
+				? typedEffort
+				: resolveServedEffortForModel(item.model, typedEffort);
 		const error =
-			(effort && effort !== AUTO_THINKING && !getSupportedEfforts(item.model).includes(effort)
-				? `${item.model.name} does not support ${effort} effort.`
+			(typedEffort && typedEffort !== AUTO_THINKING && effort === undefined
+				? `${item.model.name} does not support ${typedEffort} effort.`
 				: undefined) ??
 			(speed && modelSpeedError(item.model, speed));
 		if (error) {
