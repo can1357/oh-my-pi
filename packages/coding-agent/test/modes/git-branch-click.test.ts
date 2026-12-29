@@ -1,11 +1,13 @@
 /** The status line's branch (`status.git`) opens `/git`, and unlike the typed command can be clicked at any time. */
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as changedWorktrees from "@oh-my-pi/pi-coding-agent/commit/selective/changed-worktrees";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import type { TspEvent } from "@oh-my-pi/pi-wire";
+import type { TspEvent, TspNode } from "@oh-my-pi/pi-wire";
 import * as gitTui from "../../src/cli/git-tui";
 import * as hookSelector from "../../src/ui/overlays/pickers/hook-selector";
 import { type NativeNode, nativeShell } from "../helpers/native-shell";
@@ -15,6 +17,7 @@ import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "../helpers/tcod
 interface NativeUi extends AsyncDisposable {
 	readonly sf: string;
 	node(kind: string, key?: string): NativeNode;
+	tree(id: string): TspNode;
 	children(node: NativeNode): NativeNode[];
 	send(event: TspEvent): void;
 	type(text: string): void;
@@ -26,7 +29,9 @@ let current: string;
 
 beforeEach(async () => {
 	const other = await tempDir();
-	current = await tempDir();
+	// Reads as bold where markdown is parsed.
+	current = path.join(await tempDir(), "__proj__");
+	await fs.mkdir(current);
 	for (const repo of [current, other]) {
 		await initRepo(repo);
 		await commitFiles(repo, { "a.ts": "a\n" });
@@ -163,4 +168,70 @@ it("does not hold back later questions when another menu replaces it", async () 
 	await pickerOpen(true);
 	ui.type("\r");
 	expect(await answer).toBe("one");
+});
+
+/** Have the session commit twice in the current repository, and open the list of its commits. */
+async function openCommits(): Promise<void> {
+	for (const text of ["one\n", "two\n"]) {
+		ChangeJournal.at(h.session.sessionManager.getArtifactsDir()!).recordChange({
+			agent: "Main",
+			tool: "write",
+			path: path.join(current, "a.ts"),
+			before: null,
+			after: text,
+		});
+		await commitFiles(current, { "a.ts": text }, text);
+	}
+	const select = vi.spyOn(hookSelector, "HookSelector");
+	click();
+	await pickerOpen(true);
+	ui.type("\r");
+	await vi.waitFor(() => expect(select).toHaveBeenCalledTimes(2));
+	await pickerOpen(true);
+	click();
+	expect(select).toHaveBeenCalledTimes(2);
+}
+
+it("names the picked worktree's folder as it is above its commits", async () => {
+	await openCommits();
+	expect(JSON.stringify(ui.tree(ui.node("col", "head").id))).toContain("__proj__");
+});
+
+it("does not hold back /git or later questions when another menu replaces the commits", async () => {
+	const git = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
+	await openCommits();
+	h.mode.showThinkingSelector();
+	ui.type("\x1b[27u");
+	await pickerOpen(false);
+	const answer = h.mode.showHookSelector("Pick", ["one", "two"]);
+	await pickerOpen(true);
+	ui.type("\r");
+	expect(await answer).toBe("one");
+	expect(git).not.toHaveBeenCalled();
+	await vi.waitFor(() => {
+		click();
+		expect(h.mode.editorAreaDialogOpen()).toBe(true);
+	});
+});
+
+it("leaves a dialog opened while the commits are read as it is", async () => {
+	const git = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
+	const reading = Promise.withResolvers<[]>();
+	const read = vi.spyOn(changedWorktrees, "sessionCommits").mockImplementation(async () => {
+		await reading.promise;
+		const commit = { shortSha: "", authorName: "", date: new Date().toISOString() };
+		return ["one", "two"].map(sha => ({ ...commit, sha, subject: sha }));
+	});
+	const status = vi.spyOn(h.mode, "showStatus");
+	click();
+	await pickerOpen(true);
+	ui.type("\r");
+	await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+	const answer = h.mode.showHookSelector("Pick", ["one", "two"]);
+	await pickerOpen(true);
+	reading.resolve([]);
+	await vi.waitFor(() => expect(status).toHaveBeenCalledTimes(1));
+	ui.type("\r");
+	expect(await answer).toBe("one");
+	expect(git).not.toHaveBeenCalled();
 });

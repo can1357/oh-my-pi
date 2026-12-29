@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as piUtils from "@oh-my-pi/pi-utils";
-import { changedWorktrees } from "@oh-my-pi/pi-coding-agent/commit/selective/changed-worktrees";
+import { changedWorktrees, sessionCommits } from "@oh-my-pi/pi-coding-agent/commit/selective/changed-worktrees";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { jsx } from "@oh-my-pi/pi-tui/jsx-runtime";
@@ -31,11 +31,16 @@ afterEach(async () => {
 	await cleanupTempDirs();
 });
 
+const HOUR = 3_600_000;
+const supportsReftable = Bun.spawnSync(["git", "init", "-h"]).stdout.includes("--ref-format");
+
+/** A repository whose only commit is older than the session. */
 async function repository(name: string): Promise<string> {
 	const dir = path.join(root, name);
 	await fs.mkdir(dir, { recursive: true });
 	await initRepo(dir);
 	await commitFiles(dir, { "a.ts": "a\n", "old/b.ts": "b\n" });
+	await git(dir, ["commit", "-q", "--amend", "--no-edit", "--date", new Date(Date.now() - HOUR).toISOString()]);
 	return dir;
 }
 
@@ -324,15 +329,199 @@ describe("changedWorktrees", () => {
 	});
 });
 
+describe("sessionCommits", () => {
+	const subjects = async (repo: string) =>
+		(await sessionCommits(await journal.read(), repo)).map(commit => commit.subject);
+	/** Commit everything in `repo` as if authored `age` ms ago. */
+	async function commit(repo: string, message: string, age = 0): Promise<void> {
+		await git(repo, ["add", "-A"]);
+		await git(repo, ["commit", "-qm", message, "--date", new Date(Date.now() - age).toISOString()]);
+	}
+
+	it("lists commits since the first write that change a written file, latest first", async () => {
+		const repo = await repository("repo");
+		await Bun.write(path.join(repo, "a.ts"), "earlier\n");
+		await commit(repo, "before the session", HOUR / 2);
+		await write("Main", path.join(repo, "a.ts"));
+		await commit(repo, "first");
+		await Bun.write(path.join(repo, "other.ts"), "other\n");
+		await commit(repo, "unrelated file");
+		await write("Alpha", path.join(repo, "new/[id].ts"));
+		await commit(repo, "second");
+
+		expect(await subjects(repo)).toEqual(["second", "first"]);
+	});
+
+	it("includes a commit made during a run whose writes were recorded at its end", async () => {
+		const repo = await repository("repo");
+		const file = path.join(repo, "a.ts");
+		await Bun.write(file, "earlier\n");
+		await commit(repo, "before the run", (HOUR * 3) / 4);
+		await Bun.write(file, "Main\n");
+		await commit(repo, "during the run", HOUR / 4);
+		const started = Date.now() - HOUR / 2;
+		journal.recordChange({ agent: "Main", tool: "eval", path: file, started, before: "earlier\n", after: "Main\n" });
+
+		expect(await subjects(repo)).toEqual(["during the run"]);
+	});
+
+	it("judges each worktree by its own writes and HEAD", async () => {
+		const repo = await repository("repo");
+		const linked = path.join(root, "linked");
+		await git(repo, ["worktree", "add", "-q", "--detach", linked]);
+		await write("Main", path.join(repo, "a.ts"));
+		await commit(repo, "on main");
+		await write("Alpha", path.join(linked, "old/b.ts"));
+		await commit(linked, "detached");
+
+		expect(await subjects(repo)).toEqual(["on main"]);
+		expect(await subjects(linked)).toEqual(["detached"]);
+	});
+
+	it("lists the same commits when omp runs in a subfolder or a nested worktree", async () => {
+		const repo = await repository("repo");
+		await write("Main", path.join(repo, "a.ts"));
+		await commit(repo, "mine");
+		await Bun.write(path.join(repo, "old/a.ts"), "theirs\n");
+		await commit(repo, "same name elsewhere");
+		const nested = path.join(repo, ".wt/x");
+		await git(repo, ["worktree", "add", "-q", "--detach", nested]);
+
+		const cwd = process.cwd();
+		const listed: string[][] = [];
+		try {
+			for (const folder of [repo, path.join(repo, "old"), nested]) {
+				process.chdir(folder);
+				listed.push(await subjects(repo));
+			}
+		} finally {
+			process.chdir(cwd);
+		}
+		expect(listed).toEqual([["mine"], ["mine"], ["mine"]]);
+	});
+
+	for (const format of ["files", "reftable"]) {
+		it.skipIf(format === "reftable" && !supportsReftable)(
+			`takes brackets in file and folder names literally, with ${format} refs`,
+			async () => {
+				const repo = path.join(root, "repo [x]");
+				await fs.mkdir(repo);
+				await git(repo, ["init", "-q", ...(format === "reftable" ? ["--ref-format=reftable"] : [])]);
+				await git(repo, ["config", "user.name", "Test"]);
+				await git(repo, ["config", "user.email", "test@example.com"]);
+				await Bun.write(path.join(repo, "a.ts"), "a\n");
+				await commit(repo, "seed", HOUR);
+				await write("Main", path.join(repo, "app/[id].ts"));
+				await write("Main", path.join(repo, "app/[user]/page.tsx"));
+				for (const file of ["app/d.ts", "app/u/page.tsx"]) {
+					await Bun.write(path.join(repo, file), "theirs\n");
+					await git(repo, ["add", file]);
+					await git(repo, ["commit", "-qm", `theirs: ${file}`]);
+				}
+				expect(await subjects(repo)).toEqual([]);
+
+				await git(repo, ["add", ":(literal)app/[id].ts"]);
+				await git(repo, ["commit", "-qm", "file"]);
+				await commit(repo, "folder");
+				expect(await subjects(repo)).toEqual(["folder", "file"]);
+			},
+		);
+	}
+
+	it("leaves out merges and merged commits that are older or change other files", async () => {
+		const repo = await repository("repo");
+		await git(repo, ["checkout", "-qb", "feature"]);
+		await write("Main", path.join(repo, "a.ts"));
+		await commit(repo, "mine");
+		await git(repo, ["checkout", "-q", "main"]);
+		await Bun.write(path.join(repo, "a.ts"), "a\n// upstream\n");
+		await commit(repo, "older upstream", HOUR / 2);
+		await Bun.write(path.join(repo, "upstream.ts"), "upstream\n");
+		await commit(repo, "upstream elsewhere");
+		await git(repo, ["checkout", "-q", "feature"]);
+		await git(repo, ["merge", "-q", "-X", "ours", "-m", "merge main", "main"]);
+
+		expect(await subjects(repo)).toEqual(["mine"]);
+	});
+
+	it("follows amended and rebased commits", async () => {
+		const repo = await repository("repo");
+		await git(repo, ["checkout", "-qb", "feature"]);
+		await write("Main", path.join(repo, "a.ts"));
+		await commit(repo, "draft");
+		await git(repo, ["commit", "-q", "--amend", "-m", "final"]);
+		await git(repo, ["checkout", "-q", "main"]);
+		await Bun.write(path.join(repo, "upstream.ts"), "upstream\n");
+		await commit(repo, "upstream", HOUR / 2);
+		await git(repo, ["checkout", "-q", "feature"]);
+		await git(repo, ["rebase", "-q", "main"]);
+
+		expect(await subjects(repo)).toEqual(["final"]);
+	});
+
+	it("includes a commit amended after its file's folder was moved away", async () => {
+		const repo = await repository("repo");
+		const [draft, final] = [path.join(repo, "draft/c.ts"), path.join(repo, "final/c.ts")];
+		const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() - HOUR / 2);
+		await write("Main", draft);
+		clock.mockRestore();
+		await commit(repo, "moved", HOUR / 4);
+		await git(repo, ["mv", "draft", "final"]);
+		journal.recordChange({ agent: "Main", tool: "bash", path: draft, before: "Main\n", after: null });
+		journal.recordChange({ agent: "Main", tool: "bash", path: final, before: null, after: "Main\n" });
+		await git(repo, ["commit", "-q", "--amend", "--no-edit"]);
+		await write("Main", path.join(repo, "a.ts"));
+		await commit(repo, "later");
+
+		expect(await subjects(repo)).toEqual(["later", "moved"]);
+	});
+
+	it("includes commits that rename or delete a written file", async () => {
+		const repo = await repository("repo");
+		await write("Main", path.join(repo, "a.ts"));
+		await write("Main", path.join(repo, "old/b.ts"));
+		await commit(repo, "write");
+		await git(repo, ["mv", "a.ts", "renamed.ts"]);
+		await commit(repo, "rename");
+		await git(repo, ["rm", "-q", "old/b.ts"]);
+		await commit(repo, "delete");
+
+		expect(await subjects(repo)).toEqual(["delete", "rename", "write"]);
+	});
+
+	it("handles a repository without commits, then its root commit", async () => {
+		const repo = path.join(root, "fresh");
+		await fs.mkdir(repo);
+		await initRepo(repo);
+		await write("Main", path.join(repo, "a.ts"));
+		expect(await subjects(repo)).toEqual([]);
+
+		await commit(repo, "root");
+		expect(await subjects(repo)).toEqual(["root"]);
+	});
+
+	// A limit of the rule: Git does not tell which session made a commit.
+	it("includes someone else's later commit to a written file", async () => {
+		const repo = await repository("repo");
+		await write("Main", path.join(repo, "a.ts"));
+		await commit(repo, "mine");
+		await Bun.write(path.join(repo, "a.ts"), "theirs\n");
+		await commit(repo, "theirs");
+
+		expect(await subjects(repo)).toEqual(["theirs", "mine"]);
+	});
+});
+
 describe("/git", () => {
-	/** `/git` in `cwd`, picking row `pick` when asked (none: Escape). */
-	function open(cwd: string, pick?: number) {
+	/** `/git` in `cwd`, picking row `picks[n]` of the nth picker (none: Escape). */
+	function open(cwd: string, ...picks: number[]) {
 		vi.spyOn(piUtils, "getProjectDir").mockReturnValue(cwd);
 		const overlay = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
 		const select = vi.fn((_options: HookSelectorOption[]) => {});
 		vi.spyOn(hookSelector, "HookSelector").mockImplementation(props => {
 			const options = props.options as HookSelectorOption[];
 			select(options);
+			const pick = picks.shift();
 			queueMicrotask(() => (pick === undefined ? props.onCancel() : props.onSelect(options[pick]!.label)));
 			return jsx("picker", {});
 		});
@@ -346,6 +535,7 @@ describe("/git", () => {
 			showStatus,
 			run: () => new SelectorController(ctx).showGit(),
 			opened: () => overlay.mock.calls.map(([, options]) => options?.cwd),
+			revision: () => overlay.mock.calls.at(-1)?.[1]?.revision,
 			rows: () => select.mock.calls.map(([options]) => options.map(option => plainInlineMarkdown(option.label))),
 		};
 	}
@@ -537,5 +727,106 @@ describe("/git", () => {
 	it("shows backslashes as they are", () => {
 		const text = "C:\\[web]\\(a)\\_b_\\\\$c$";
 		expect(plainInlineMarkdown(literalInlineMarkdown(text))).toBe(text);
+	});
+
+	/** Two commits of the session to `a.ts` in `repo`, latest first. */
+	async function commitTwice(repo: string): Promise<string[]> {
+		for (const name of ["first *x*", "second"]) {
+			await write(name, path.join(repo, "a.ts"));
+			await git(repo, ["commit", "-qam", name]);
+		}
+		return (await git(repo, ["log", "-2", "--format=%H"])).trim().split("\n");
+	}
+
+	it("offers the session's commits and uncommitted changes of the picked worktree", async () => {
+		const [repo, other] = [await repository("repo"), await repository("other")];
+		const [second, first] = await commitTwice(other);
+
+		// Also the latest commit of a clean worktree by its hash, or the view would move on with new work.
+		for (const [pick, revision] of [second, first].entries()) {
+			const clean = open(repo, 1, pick);
+			await clean.run();
+			expect(clean.rows().at(-1)).toEqual([`${second!.slice(0, 7)} second`, `${first!.slice(0, 7)} first *x*`]);
+			expect([clean.opened().at(-1), clean.revision()]).toEqual([other, revision]);
+		}
+
+		await write("third", path.join(other, "a.ts"));
+		for (const [pick, revision] of [undefined, second, first].entries()) {
+			const dirty = open(repo, 1, pick);
+			await dirty.run();
+			expect([dirty.opened().at(-1), dirty.revision()]).toEqual([other, revision]);
+		}
+	});
+
+	it("removes control characters from commit subjects and author names", async () => {
+		const [repo, other] = [await repository("repo"), await repository("other")];
+		await write("Main", path.join(other, "a.ts"));
+		await git(other, ["commit", "-qam", "one\x1bc\x07 two", "--author", "E\x1bc\x07ve <eve@example.com>"]);
+		expect(await git(other, ["log", "-1", "--format=%an %s"])).toContain("E\x1bc\x07ve one\x1bc\x07 two");
+		await write("Again", path.join(other, "a.ts"));
+		const asked = open(repo, 1);
+		await asked.run();
+		const { label, description } = asked.select.mock.calls[1]![0][1]!;
+		expect(label).toEndWith(" one two");
+		expect(description).toStartWith("Eve ");
+	});
+
+	it("offers the commits of the current repository when it is picked", async () => {
+		const repo = await repository("repo");
+		const [, first] = await commitTwice(repo);
+		await write("Main", path.join(await repository("other"), "a.ts"));
+		const git = open(repo, 0, 1);
+		await git.run();
+		expect(git.opened()).toEqual([repo]);
+		expect(git.revision()).toBe(first);
+	});
+
+	it("does not offer commits when it opens without a worktree picker", async () => {
+		const repo = await repository("repo");
+		await commitTwice(repo);
+		for (const cwd of [repo, root]) {
+			const git = open(cwd);
+			await git.run();
+			expect(git.select).not.toHaveBeenCalled();
+			expect([git.opened().at(-1), git.revision()]).toEqual([repo, undefined]);
+		}
+	});
+
+	it("opens the session's only commit directly, by its hash when someone else's is the latest", async () => {
+		const [repo, other] = [await repository("repo"), await repository("other")];
+		await write("Main", path.join(other, "a.ts"));
+		await git(other, ["commit", "-qam", "mine"]);
+		const latest = open(repo, 1);
+		await latest.run();
+		expect(latest.select).toHaveBeenCalledTimes(1);
+		expect([latest.opened(), latest.revision()]).toEqual([[other], undefined]);
+		vi.restoreAllMocks();
+
+		const mine = (await git(other, ["rev-parse", "HEAD"])).trim();
+		await commitFiles(other, { "other.ts": "other\n" });
+		const asked = open(repo, 1);
+		await asked.run();
+		expect(asked.select).toHaveBeenCalledTimes(1);
+		expect([asked.opened(), asked.revision()]).toEqual([[other], mine]);
+	});
+
+	it("opens nothing on Escape from the commits", async () => {
+		const [repo, other] = [await repository("repo"), await repository("other")];
+		await commitTwice(other);
+		const git = open(repo, 1);
+		await git.run();
+		expect(git.select).toHaveBeenCalledTimes(2);
+		expect(git.opened()).toEqual([]);
+	});
+
+	it("opens the picked worktree without a commit list when its commits cannot be read", async () => {
+		const [repo, other] = [await repository("repo"), await repository("other")];
+		await commitTwice(other);
+		await Bun.write(path.join(other, ".git/HEAD"), `${"1".repeat(40)}\n`);
+		const git = open(repo, 1);
+		await git.run();
+		expect(git.select).toHaveBeenCalledTimes(1);
+		expect([git.opened(), git.revision()]).toEqual([[other], undefined]);
+		expect(git.showStatus).not.toHaveBeenCalled();
 	});
 });

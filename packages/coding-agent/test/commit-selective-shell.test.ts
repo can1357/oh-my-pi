@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import { createConnection } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
+import { sessionCommits } from "@oh-my-pi/pi-coding-agent/commit/selective/changed-worktrees";
 import { createDraft } from "@oh-my-pi/pi-coding-agent/commit/selective/draft";
 import {
 	ChangeJournal,
@@ -12,6 +13,7 @@ import {
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
+import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { hasSeccompTracking } from "@oh-my-pi/pi-natives";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
@@ -126,6 +128,33 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 		// The redirection's file is compared once the spawned program is done writing through it.
 		const late = records.filter(entry => entry.path === path.join(root, "late.txt"));
 		expect(await journal.snapshots(late)).toEqual([{ agent: "Main", before: null, after: "late\n" }]);
+	});
+
+	it("counts a commit a command made before its write was recorded as the session's", async () => {
+		const root = await repoWith({ "keep.txt": "one\n" });
+		const journal = new ChangeJournal(await tempDir("omp-shell-commit-artifacts-"));
+		const recorded = Promise.withResolvers<void>();
+		const bash = new BashTool({
+			cwd: root,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => null,
+			settings: Settings.isolated({ "bashInterceptor.enabled": false }),
+			// As if the program had gone on for a minute after its commit.
+			recordFileChange: change => {
+				const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+				journal.recordChange({ ...change, agent: "Main" });
+				clock.mockRestore();
+				recorded.resolve();
+			},
+		});
+		// The redirection is recorded once the program ends, after its commit.
+		const command = "/bin/sh -c 'echo two; git commit -qam \"in the command\"' > keep.txt";
+		expect((await bash.execute("call", { command })).isError).not.toBe(true);
+		await recorded.promise;
+
+		const commits = await sessionCommits(await journal.read(), root);
+		expect(commits.map(commit => commit.subject)).toContain("in the command");
 	});
 
 	it("attributes subprocess and daemon writes of the same file against one baseline", async () => {

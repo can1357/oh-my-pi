@@ -7,6 +7,7 @@
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { VcsLogEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import { isBareRepository } from "../../utils/git-config";
@@ -14,6 +15,9 @@ import type { ChangeRecord } from "./journal";
 
 /** Paths passed to one git command, in characters; Windows caps a command line at 32K. */
 const PATHS_LENGTH = 16_000;
+
+/** Commits looked through, latest first, for those of the session. */
+const MAX_COMMITS = 200;
 
 /** One worktree with the session's writes in it. */
 export interface ChangedWorktree {
@@ -85,16 +89,22 @@ export async function headLabel(root: string): Promise<string> {
 	return "unknown branch";
 }
 
-/** Group the files of `records` (oldest first) by the worktree they are in, leaving out the one at `current`. */
-export async function changedWorktrees(records: readonly ChangeRecord[], current?: string): Promise<SessionChanges> {
+/** The files `records` (oldest first) wrote, latest write first. */
+function writtenFiles(records: readonly ChangeRecord[]) {
 	const cache = new Map<string, string>();
 	const resolve = (target: string) => resolveEquivalentPath(target, { throughMissing: true, cache });
-	// A write follows links, a deletion does not. Newest first: insertion order is the order shown.
-	const writes = records.toReversed().map(({ path: recorded, sum, agent }) => {
+	// A write follows links, a deletion does not.
+	return records.toReversed().map(({ path: recorded, sum, agent, at, started = at }) => {
 		const deleted = sum === "-";
 		const file = deleted ? path.join(resolve(path.dirname(recorded)), path.basename(recorded)) : resolve(recorded);
-		return { file, deleted, agent };
+		return { file, deleted, agent, started };
 	});
+}
+
+/** Group the files of `records` (oldest first) by the worktree they are in, leaving out the one at `current`. */
+export async function changedWorktrees(records: readonly ChangeRecord[], current?: string): Promise<SessionChanges> {
+	// Insertion order is the order shown.
+	const writes = writtenFiles(records);
 
 	const roots = new Map<string, string | undefined>();
 	const places = new Map(
@@ -143,4 +153,38 @@ export async function changedWorktrees(records: readonly ChangeRecord[], current
 		})),
 	);
 	return { worktrees, outside: outside.size };
+}
+
+/**
+ * The session's commits in the worktree at `root`, latest first: those reachable from HEAD, authored
+ * no earlier than its first write there, that change a file it wrote there. A cell or shell run counts from
+ * its start, since it can commit what it wrote before the write is recorded. Amending and rebasing keep
+ * the author date. Merges are left out; the commits they bring in are judged on their own.
+ */
+export async function sessionCommits(records: readonly ChangeRecord[], root: string): Promise<VcsLogEntry[]> {
+	const repo = vcs.requireGit(root);
+	// Absolute, since a relative path is looked up from the folder omp runs in. Literal, since a name like
+	// `[id].ts` is a pattern otherwise; the git command reftable repositories need gets that mark natively.
+	const literal = repo.info().isReftable ? "" : ":(literal)";
+	const files = new Set<string>();
+	let since = Number.POSITIVE_INFINITY;
+	const roots = new Map<string, string | undefined>();
+	for (const { file, started } of writtenFiles(records)) {
+		const dir = path.dirname(file);
+		if (!roots.has(dir)) roots.set(dir, repositoryRoot(dir));
+		if (roots.get(dir) !== root) continue;
+		files.add(literal + file);
+		since = Math.min(since, started);
+	}
+	if (files.size === 0) return [];
+	// Git dates have whole seconds.
+	since = Math.floor(since / 1000) * 1000;
+	const recent = (await repo.logCommits({ limit: MAX_COMMITS })).filter(({ date }) => Date.parse(date) >= since);
+	const own = await Promise.all(
+		recent.map(async ({ sha }) => {
+			const { parents } = await repo.commitDetails(sha);
+			return parents.length < 2 && (await repo.hasDiff({ base: parents[0], head: sha, files: [...files] }));
+		}),
+	);
+	return recent.filter((_, index) => own[index]);
 }

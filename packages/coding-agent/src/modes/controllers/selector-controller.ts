@@ -18,6 +18,7 @@ import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
+	formatAge,
 	formatCount,
 	getAgentDir,
 	getProjectDir,
@@ -37,9 +38,10 @@ import {
 	headLabel,
 	isBare,
 	repositoryRoot,
+	sessionCommits,
 	type SessionChanges,
 } from "../../commit/selective/changed-worktrees";
-import { ChangeJournal } from "../../commit/selective/journal";
+import { type ChangeRecord, ChangeJournal } from "../../commit/selective/journal";
 import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
 	acquireModelRoleMutation,
@@ -163,7 +165,7 @@ import { AgentHub, type AgentHubHandle, type AgentHubProps } from "../../ui/over
 import { AgentsHub, type AgentsHubHandle } from "../../ui/overlays/pickers/agents-hub";
 import { CopySelector } from "../../ui/overlays/pickers/copy-selector";
 import { HistorySearch } from "../../ui/overlays/pickers/history-search";
-import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
+import { HookSelector, type HookSelectorOption } from "../../ui/overlays/pickers/hook-selector";
 import { LogoutAccountSelector } from "../../ui/overlays/pickers/logout-account-selector";
 import { ModelHub, type ModelHubProps } from "../../ui/overlays/pickers/model-hub";
 import type { ModelHubState } from "../../ui/overlays/pickers/model-hub-state";
@@ -886,36 +888,37 @@ export class SelectorController {
 		if (this.#gitOpen) return;
 		this.#gitOpen = true;
 		try {
-			const folder = await this.#gitFolder();
-			if (folder) await this.showGitTui(undefined, folder);
+			const target = await this.#gitTarget();
+			if (target) await this.showGitTui(target.revision, target.cwd);
 		} finally {
 			this.#gitOpen = false;
 		}
 	}
 
-	/** The folder {@link showGit} opens; undefined when there is none or the user cancels. */
-	async #gitFolder(): Promise<string | undefined> {
+	/** What {@link showGit} opens; undefined when there is nothing or the user cancels. */
+	async #gitTarget(): Promise<{ cwd: string; revision?: string } | undefined> {
 		const cwd = getProjectDir();
+		let records: ChangeRecord[];
 		let current: string | undefined;
 		let changes: SessionChanges;
 		try {
 			const dir = this.ctx.sessionManager.getArtifactsDir();
-			const records = dir ? await ChangeJournal.at(dir).read() : [];
-			if (records.length === 0) return cwd;
+			records = dir ? await ChangeJournal.at(dir).read() : [];
+			if (records.length === 0) return { cwd };
 			current = repositoryRoot(resolveEquivalentPath(cwd));
 			if (current && (await isBare(current))) current = undefined;
 			changes = await changedWorktrees(records, current);
 		} catch (error) {
 			logger.warn("Could not read the changes of this session", { error: String(error) });
-			return cwd;
+			return { cwd };
 		}
 		const { worktrees, outside } = changes;
 		if (worktrees.length === 0) {
-			if (current || outside === 0) return cwd;
+			if (current || outside === 0) return { cwd };
 			this.ctx.showStatus(`This session changed ${formatCount("file", outside)}, none in a Git repository`);
 			return undefined;
 		}
-		if (!current && worktrees.length === 1) return worktrees[0]!.root;
+		if (!current && worktrees.length === 1) return { cwd: worktrees[0]!.root };
 		// The selector reads labels and descriptions as inline markdown.
 		const row = (root: string, detail: string) => ({
 			root,
@@ -926,6 +929,51 @@ export class SelectorController {
 			row(root, `${head} · ${formatCount("file", files)} · ${agents.join(", ")}`),
 		);
 		if (current) options.unshift(row(current, `${await headLabel(current)} · current repository`));
+		const title = "Choose a worktree";
+		const picked = await this.#pickForGit(
+			outside > 0 ? `${title}\n${formatCount("file", outside)} changed outside any repository` : title,
+			options,
+		);
+		return picked && this.#sessionWork(records, picked.root);
+	}
+
+	/** What to open in the picked worktree at `root`, asking when the session left more there than one view shows. */
+	async #sessionWork(
+		records: readonly ChangeRecord[],
+		root: string,
+	): Promise<{ cwd: string; revision?: string } | undefined> {
+		let choices: Array<HookSelectorOption & { revision?: string }>;
+		try {
+			const repo = vcs.requireGit(root);
+			const [commits, dirty, head] = await Promise.all([
+				sessionCommits(records, root),
+				repo.isDirty(),
+				repo.headSha(),
+			]);
+			choices = commits.map(({ sha, shortSha, subject, authorName, date }) => ({
+				revision: sha,
+				label: literalInlineMarkdown(`${shortSha} ${sanitizeText(subject)}`),
+				description: literalInlineMarkdown(
+					`${sanitizeText(authorName)} · ${formatAge(Math.max(1, (Date.now() - Date.parse(date)) / 1000))}`,
+				),
+			}));
+			if (dirty) choices.unshift({ label: "Uncommitted changes" });
+			if (choices.length < 2) {
+				// Nobody asked for HEAD itself: without a revision, the git UI shows it and follows new work.
+				const revision = choices[0]?.revision;
+				return { cwd: root, revision: revision === head ? undefined : revision };
+			}
+		} catch (error) {
+			logger.warn("Could not read the commits of this session", { root, error: String(error) });
+			return { cwd: root };
+		}
+		// The selector reads the first line of a title as inline markdown, but not the others.
+		const picked = await this.#pickForGit(`Choose what to open\n${shortenPath(root)}`, choices);
+		return picked && { cwd: root, revision: picked.revision };
+	}
+
+	/** Ask {@link showGit}'s user for one of `options`; undefined when cancelled, replaced, or a dialog is already open. */
+	async #pickForGit<T extends HookSelectorOption>(title: string, options: readonly T[]): Promise<T | undefined> {
 		// A click can arrive while a dialog is up, which the picker would close or wait behind.
 		const { dock, overlays } = this.ctx.shell;
 		const focused = this.ctx.shell.focused();
@@ -939,18 +987,17 @@ export class SelectorController {
 			this.ctx.showStatus("Answer or close the open dialog first");
 			return undefined;
 		}
-		const title = "Choose a worktree";
-		const { promise, resolve } = Promise.withResolvers<string | undefined>();
+		const { promise, resolve } = Promise.withResolvers<T | undefined>();
 		this.#showInEditorArea(
 			done => {
 				onCleanup(() => resolve(undefined));
 				return HookSelector({
-					title: outside > 0 ? `${title}\n${formatCount("file", outside)} changed outside any repository` : title,
+					title,
 					options,
 					inline: this.ctx.shell.native(),
 					maxVisible: Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12)),
 					onSelect: label => {
-						resolve(options.find(option => option.label === label)?.root);
+						resolve(options.find(option => option.label === label));
 						done();
 					},
 					onCancel: done,

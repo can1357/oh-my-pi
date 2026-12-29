@@ -20,15 +20,19 @@ import { getFileChangePrivacy } from "../exec/file-change-privacy";
 import type { ToolSession } from "../tools";
 import type { FileChange } from "../tools/file-changes";
 
-/** Send a filtered native snapshot to the eval card and the same session's change journal. */
+/**
+ * Send a filtered native snapshot to the eval card and the same session's change journal. `started`
+ * is when the run that wrote began, for a change reported later than it was made.
+ */
 export function recordEvalChange(
 	change: ShellFileChange,
 	session: ToolSession | undefined,
 	onFileChange?: (change: FileChange) => void,
+	started?: number,
 ): void {
 	const snapshots = shellChangeSnapshots(change);
 	onFileChange?.(snapshots);
-	session?.recordFileChange?.({ tool: "eval", ...snapshots });
+	session?.recordFileChange?.({ tool: "eval", started, ...snapshots });
 }
 
 /** One eval cell's touch log. */
@@ -68,12 +72,13 @@ export async function openCellTouchLog(
 		logger.warn("Eval touch channel unavailable", { error: String(error) });
 		return undefined;
 	}
+	const started = Date.now();
 	// Syncs and the final record run one at a time, in call order.
 	let queue = Promise.resolve();
 	const drain = (what: string, run: () => Promise<ShellFileChange[]>) =>
 		(queue = queue.then(async () => {
 			try {
-				for (const change of await run()) recordEvalChange(change, session, onFileChange);
+				for (const change of await run()) recordEvalChange(change, session, onFileChange, started);
 			} catch (error) {
 				logger.warn(what, { stepId, error: String(error) });
 			}
