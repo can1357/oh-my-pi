@@ -1824,6 +1824,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			{
 				id: agentId,
 				agentId,
+				launchToolCallId: toolCallId,
 				queued: true,
 				ownerId: this.session.getAgentId?.() ?? undefined,
 				deliveryGroup: options.deliveryGroup,

@@ -395,6 +395,7 @@ export class ShellJobController {
 					(!parent || parent.ownerId === launch.ownerId),
 				outputs,
 				intent: launch.intent,
+				launchToolCallId: parent ? parent.launchToolCallId : launch.toolCallId,
 				onRetire: retire,
 				process: {
 					command,

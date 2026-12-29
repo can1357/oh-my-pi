@@ -19,6 +19,7 @@
 
 ### Added
 
+- ACP clients using JetBrains Air `asyncTasks` can track background jobs through delivery, including passive jobs ([#23912](https://github.com/can1357/oh-my-pi/pull/23912) by [@Phoenix-](https://github.com/Phoenix-)).
 - RPC `get_state` and collab guests now see the saved model presets and which one is active ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
 - RPC hosts can show what fills the context window: `get_context_breakdown` returns the categories of the `/context` panel with their tokens ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95))
 - RPC hosts can show where omp prepares and runs automatic compaction: `get_state` and subagent progress report `compactionBoundaries` ([#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95))
