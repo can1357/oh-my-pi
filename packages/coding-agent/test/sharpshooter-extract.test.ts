@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -30,13 +30,16 @@ function extractionDependencies(
 	prompt: string,
 	sessionId = "session-extract",
 	overrides: Record<string, unknown> = {},
+	pool?: Model[],
 ) {
 	const model = getBundledModel("anthropic", "claude-haiku-4-5");
 	if (!model) throw new Error("Expected bundled Claude Haiku model");
+	const available = pool ?? [model];
+	const notices: string[] = [];
 	const settings = Settings.isolated({ "sharpshooter.model": `${model.provider}/${model.id}`, ...overrides });
 	const modelRegistry = {
-		getAll: () => [model],
-		getAvailable: () => [model],
+		getAll: () => available,
+		getAvailable: () => available,
 		resolver: () => async () => "test-key",
 	} as unknown as ModelRegistry;
 	const session = {
@@ -44,8 +47,9 @@ function extractionDependencies(
 		messages: [message("user", prompt)],
 		sessionId,
 		sessionManager: { getCwd: () => cwd },
+		emitNotice: (level: string, text: string) => notices.push(`${level}: ${text}`),
 	} as unknown as AgentSession;
-	return { modelRegistry, session, settings };
+	return { modelRegistry, session, settings, notices };
 }
 
 afterEach(() => {
@@ -132,6 +136,56 @@ describe("maybeStartSharpshooterExtraction", () => {
 		expect(await extractionStarts("好", { "sharpshooter.minPromptLength": 0 })).toBe(false);
 		// "👍" is one character even though its UTF-16 length is 2.
 		expect(await extractionStarts("👍", { "sharpshooter.minPromptLength": 2 })).toBe(false);
+	});
+
+	it.each([
+		["built-in smol list", {}, "claude-haiku-5-5"],
+		["configured default", { default: "anthropic/claude-sonnet-4-5" }, "claude-sonnet-4-5"],
+		[
+			"configured smol over default",
+			{ default: "anthropic/claude-sonnet-4-5", smol: "anthropic/claude-haiku-4-5" },
+			"claude-haiku-4-5",
+		],
+	])("extracts with the %s when sharpshooter.model is unset", async (_source, modelRoles, expected) => {
+		const pool = ["claude-sonnet-4-5", "claude-haiku-4-5", "claude-haiku-5-5"].map(id => {
+			const model = getBundledModel("anthropic", id);
+			if (!model) throw new Error(`Expected bundled model ${id}`);
+			return model;
+		});
+		const deps = extractionDependencies(
+			path.join(os.tmpdir(), "sharpshooter-role-project"),
+			"Preserve this product behavior across releases.",
+			"session-role",
+			{ "sharpshooter.model": undefined, modelRoles },
+			pool,
+		);
+		const completion = vi.spyOn(ai, "completeSimple").mockResolvedValue(noToolReply());
+
+		maybeStartSharpshooterExtraction({ agentDir: path.join(os.tmpdir(), "sharpshooter-role-agent"), ...deps });
+		await flushSharpshooterExtraction(deps.session);
+
+		expect(completion.mock.calls.map(([model]) => model.id)).toEqual([expected]);
+		expect(deps.notices).toEqual([]);
+	});
+
+	it("warns once per session when no model is available", async () => {
+		const deps = extractionDependencies(
+			path.join(os.tmpdir(), "sharpshooter-no-model-project"),
+			"Preserve this product behavior across releases.",
+			"session-no-model",
+			{ "sharpshooter.model": undefined },
+			[],
+		);
+		const completion = vi.spyOn(ai, "completeSimple").mockResolvedValue(noToolReply());
+		const agentDir = path.join(os.tmpdir(), "sharpshooter-no-model-agent");
+
+		for (let turn = 0; turn < 2; turn++) {
+			maybeStartSharpshooterExtraction({ agentDir, ...deps });
+			await flushSharpshooterExtraction(deps.session);
+		}
+
+		expect(completion).not.toHaveBeenCalled();
+		expect(deps.notices).toEqual([expect.stringMatching(/^warning: .*no extraction model is available/)]);
 	});
 
 	it.each([false, true])("only stores queued deltas with verbatim evidence (tool response: %s)", async toolCall => {

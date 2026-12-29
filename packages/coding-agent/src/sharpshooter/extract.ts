@@ -6,7 +6,7 @@ import { logger, prompt } from "@oh-my-pi/pi-utils";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleSelection } from "../config/model-resolver";
+import { getModelMatchPreferences, resolveModelRoleValue, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import extractInputTemplate from "../prompts/memories/sharpshooter-extract-input.md" with { type: "text" };
 import extractSystemTemplate from "../prompts/memories/sharpshooter-extract-system.md" with { type: "text" };
@@ -14,7 +14,13 @@ import type { AgentSession } from "../session/agent-session";
 import { customMessageContentText } from "../session/checkpoint-entries";
 import { journalCompletion } from "../session/model-usage-journal";
 import { appendSharpshooterDelta } from "./queue";
-import type { SharpshooterDelta, SharpshooterDeltaKind, SharpshooterDeltaSource, SharpshooterFriction } from "./types";
+import {
+	SHARPSHOOTER_NOTICE_SOURCE,
+	type SharpshooterDelta,
+	type SharpshooterDeltaKind,
+	type SharpshooterDeltaSource,
+	type SharpshooterFriction,
+} from "./types";
 
 import { cfgSharpshooterMinPromptLength, cfgSharpshooterModel } from "./settings";
 
@@ -52,6 +58,7 @@ const recordDeltasTool = {
 };
 
 const kExtractionInFlight = Symbol("sharpshooter.extractionInFlight");
+const kNoModelWarned = Symbol("sharpshooter.noModelWarned");
 
 // Empty prompts never reach the length gate, so a floor of 1 filters nothing;
 // 2 is the smallest floor that still drops one-character acks ("好", "y").
@@ -59,6 +66,8 @@ const MIN_PROMPT_LENGTH_FLOOR = 2;
 
 interface ExtractionHost extends AgentSession {
 	[kExtractionInFlight]?: Promise<void>;
+	/** Set once this session has warned that no extraction model is available. */
+	[kNoModelWarned]?: boolean;
 }
 
 /**
@@ -164,7 +173,10 @@ export function buildSharpshooterEnvelope(
 	};
 }
 
-/** Resolve the configured extraction model, then fall back to the `smol` role. */
+/**
+ * Resolve the configured extraction model, then fall back to the `smol` role chain:
+ * configured `smol`, inherited `default`, then the built-in list.
+ */
 export async function resolveSharpshooterModel(
 	settings: Settings,
 	modelRegistry: ModelRegistry,
@@ -186,11 +198,11 @@ export async function resolveSharpshooterModel(
 	}
 
 	const available = modelRegistry.getAvailable();
-	const fallback = resolveRoleSelection(
-		["smol"],
+	const fallback = resolveRoleChain(
+		"smol",
 		settings,
 		offline ? available.filter(model => model.provider === provider) : available,
-	)?.model;
+	)[0]?.model;
 	if (!fallback) logger.debug("Sharpshooter extraction skipped: no model available");
 	return fallback;
 }
@@ -246,7 +258,19 @@ async function runSharpshooterExtraction(
 ): Promise<void> {
 	const { session, settings, modelRegistry, agentDir } = options;
 	const model = await resolveSharpshooterModel(settings, modelRegistry, session.model?.provider);
-	if (!model || session.isDisposed || (cfgOffline.get(settings) && session.model?.provider !== model.provider)) return;
+	if (session.isDisposed) return;
+	if (!model) {
+		const host = session as ExtractionHost;
+		if (host[kNoModelWarned]) return;
+		host[kNoModelWarned] = true;
+		session.emitNotice(
+			"warning",
+			"Sharpshooter memory is not saving decisions: no extraction model is available. Sign in to a provider, or set `sharpshooter.model` to an available model.",
+			SHARPSHOOTER_NOTICE_SOURCE,
+		);
+		return;
+	}
+	if (cfgOffline.get(settings) && session.model?.provider !== model.provider) return;
 
 	const input = prompt.render(extractInputTemplate, { ...envelope });
 	const journal = journalCompletion(session.sessionManager, { purpose: "sharpshooter:extract" });

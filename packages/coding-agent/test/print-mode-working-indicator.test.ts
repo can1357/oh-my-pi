@@ -10,6 +10,7 @@ import type { PlanModeState } from "@oh-my-pi/pi-coding-agent/plan-mode/state";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { TextOutputSink } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { CREDENTIAL_DISABLED_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/session/credential-disabled-notice";
+import { SHARPSHOOTER_NOTICE_SOURCE } from "@oh-my-pi/pi-coding-agent/sharpshooter/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { PlanProposalHandler } from "@oh-my-pi/pi-coding-agent/tools/resolve";
 import { assistantText, type CapturedStdio, captureStdio, fakePrintSession } from "./helpers/ucodingagen17";
@@ -199,6 +200,20 @@ describe("print mode working indicator", () => {
 			});
 		});
 		expect(stdio.err()).toBe(`Working...\nWarning: ${signedOut}\n`);
+		expect(stdio.out()).toBe("final answer\n");
+	});
+
+	it("writes a Sharpshooter memory warning to stderr in text mode", async () => {
+		const delayed = createDelayedSession("final answer");
+		await runDelayed(delayed, { mode: "text" }, () => {
+			delayed.emit({
+				type: "notice",
+				level: "warning",
+				message: "No extraction model",
+				source: SHARPSHOOTER_NOTICE_SOURCE,
+			});
+		});
+		expect(stdio.err()).toBe("Working...\nWarning: No extraction model\n");
 		expect(stdio.out()).toBe("final answer\n");
 	});
 
