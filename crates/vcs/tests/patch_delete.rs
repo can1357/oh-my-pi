@@ -120,6 +120,7 @@ fn deletion_keeps_a_file_with_lines_the_patch_does_not_name() {
 			("one\n", "one\nmine\n", "does not remove"),
 			("one\n", "mine\none\n", "hunk at line 1 does not apply"),
 			("one\n", "mine\n", "hunk at line 1 does not apply"),
+			("one\n", "", "hunk at line 1 does not apply"),
 			("", "mine\n", "does not remove"),
 		] {
 			let (temp, patch) = deletion(committed.as_bytes(), options.reverse);
@@ -144,8 +145,8 @@ fn three_way_deletion_without_the_base_blob_names_the_file() {
 		.expect("discover repo")
 		.apply_patch(&foreign, &options)
 		.expect_err("refuse patch");
-	assert_eq!(err.kind(), "Backend");
-	assert!(err.to_string().contains("gone"), "{err}");
+	assert_eq!(err.kind(), "PatchFailed");
+	assert!(err.to_string().contains("cannot delete gone"), "{err}");
 	assert_eq!(fs::read(root.join("gone")).expect("read gone"), b"mine\none\n");
 	assert_eq!(fs::read(root.join("a.txt")).expect("read a.txt"), b"one\n");
 }

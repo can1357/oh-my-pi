@@ -1251,27 +1251,17 @@ fn apply_patches_to_map(
 		let refuse_deletion = |reason: &str| Error::PatchFailed {
 			message: format!("cannot delete {}: {reason}", source_path.unwrap_or_default()),
 		};
-		let direct = apply_file_bytes(patch, &source_bytes, options.reverse);
-		let bytes = match direct {
+		let bytes = match apply_file_bytes(patch, &source_bytes, options.reverse) {
 			Ok(bytes) => bytes,
-			Err(ApplyFailure::Context(reason)) if options.three_way => {
-				merge_patch_bytes(repo, patch, source.as_ref(), options.reverse).map_err(
-					|err| match (target_path, err) {
-						(None, err @ (Error::PatchFailed { .. } | Error::Conflict { .. })) => {
-							refuse_deletion(&format!("{reason}; three-way merge: {err}"))
-						},
-						(None, Error::Backend { context, message }) => Error::backend(
-							context,
-							format!("{}: {message}", source_path.unwrap_or_default()),
-						),
-						(_, err) => err,
-					},
-				)?
-			},
+			// Like git, never merge a deletion: the merge cannot tell an emptied
+			// file from a deleted one.
 			Err(ApplyFailure::Context(reason) | ApplyFailure::Invalid(reason))
 				if target_path.is_none() =>
 			{
 				return Err(refuse_deletion(&reason));
+			},
+			Err(ApplyFailure::Context(_)) if options.three_way => {
+				merge_patch_bytes(repo, patch, source.as_ref(), options.reverse)?
 			},
 			Err(err) => return Err(err.into_error()),
 		};
