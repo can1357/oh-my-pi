@@ -3491,6 +3491,7 @@ export class InputController {
 	 * propagates to the caller's clipboard-fallback handling.
 	 */
 	async #attachPastedVideo(pastedPath: string, hold?: PasteHold): Promise<void> {
+		const sessionId = this.ctx.sessionManager.getSessionId();
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
 		const load = this.#beginComposerAttachment("video");
 		hold?.release();
@@ -3501,7 +3502,7 @@ export class InputController {
 			if (!meta.videoCodec && meta.audioCodec) {
 				// Audio-only WebM container: drop the video chip and attach through the audio pipeline.
 				load.fail();
-				await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath));
+				await this.#attachPastedAudio(pastedPath, hold, audioMimeForPath(absolutePath), sessionId);
 				return;
 			}
 			load.progress(0.2);
@@ -3532,25 +3533,46 @@ export class InputController {
 		}
 	}
 
-	async #attachPastedAudio(pastedPath: string, hold?: PasteHold, mimeOverride?: string): Promise<void> {
+	async #attachPastedAudio(
+		pastedPath: string,
+		hold?: PasteHold,
+		mimeOverride?: string,
+		sessionId = this.ctx.sessionManager.getSessionId(),
+	): Promise<void> {
+		if (this.ctx.sessionManager.getSessionId() !== sessionId) return;
 		const absolutePath = await resolveReadPath(pastedPath, this.ctx.sessionManager.getCwd());
+		if (this.ctx.sessionManager.getSessionId() !== sessionId) return;
 		const load = this.ctx.composer.beginAudioAttachment();
 		hold?.release();
 		const timeout = AbortSignal.timeout(VIDEO_PASTE_TIMEOUT_MS);
 		const signal = hold ? AbortSignal.any([hold.signal, timeout]) : timeout;
 		try {
 			load.progress(0.2);
-			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
-			load.progress(0.5);
 			const prepared = await prepareAudioContent(absolutePath, {
 				signal,
-				sourcePath: kept?.url ?? absolutePath,
 				mimeType: mimeOverride,
+				waveform: true,
 			});
+			// Skip persistence and landing if /new or a session switch happened while preparing.
+			if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+				load.fail();
+				return;
+			}
+			load.progress(0.5);
+			const kept = await persistSessionMediaFile(absolutePath, "audio", this.ctx.sessionManager);
+			if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+				load.fail();
+				return;
+			}
+			const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };
 			load.progress(0.95);
-			load.land(prepared.audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
+			load.land(audio, prepared.meta.durationSec, absolutePath, prepared.waveform);
 		} catch (error) {
 			if (error instanceof AudioError) {
+				if (this.ctx.sessionManager.getSessionId() !== sessionId) {
+					load.fail();
+					return;
+				}
 				this.ctx.composer.insertText(pastedPath);
 				load.fail();
 				this.ctx.showStatus(error.message);
@@ -3919,26 +3941,8 @@ export class InputController {
 			const promptTarget = modalFocus ? this.#focusedPromptPasteTarget() : undefined;
 			if (promptTarget) promptPaste = this.#beginPromptImagePaste(promptTarget);
 			const textOnlyFocus = modalFocus !== null && promptPaste === undefined;
-			// #8769: On macOS, Finder `Cmd+C` on an image file puts BOTH a
-			// `public.file-url` representation and a generated 1024x1024
-			// file-icon bitmap on the pasteboard. `arboard::get_image()`
-			// succeeds with the icon, so probing the image representation first
-			// would attach the generic Finder icon instead of the copied
-			// screenshot — a vision model then sees a white `PNG` document
-			// icon. Probe the file URLs before the bitmap and let any that
-			// resolve to a supported image file win over the icon: the
-			// authoritative file bytes are what the user copied.
-			//
-			// #3506: this branch also recovers file-url-only pasteboards
-			// (Finder selections, certain screenshot tools) where
-			// `arboard::get_image()` returns `ContentNotAvailable` and
-			// `pbpaste` is empty. Every image-shaped path routes through
-			// {@link #pasteImagePath}, matching the bracketed-paste
-			// paste interceptor (`#onComposerPaste`); multi-image Finder
-			// selections must not silently drop after the first attach.
-			// `readMacFileUrls` returns an empty list off Darwin, so on every
-			// other platform this is a no-op and the bitmap read below still
-			// runs first.
+			// Finder selections can carry only file URLs or include an icon bitmap.
+			// Attach the actual files in selection order, never their icons (#8769, #3506).
 			const paths: string[] = [];
 			if (!textOnlyFocus) {
 				for (const url of (await clipboard.readMacFileUrls?.()) ?? []) {
