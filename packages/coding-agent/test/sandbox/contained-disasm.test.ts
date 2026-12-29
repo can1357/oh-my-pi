@@ -398,6 +398,119 @@ describe.skipIf(!SANDBOX_BACKEND_PRESENT || !CONTAINED_SOURCE_RUNS || !TEST_PYTH
 			expect(daemon).not.toHaveBeenCalled();
 		});
 
+		// The abandonment cases below watch a live contained worker's analysis in real time (a beat file
+		// it rewrites); fake timers cannot drive its I/O, and "stopped" can only be shown by its silence.
+		/** A stub `ida_domain` whose `Database.open` analyses for two minutes, rewriting `beat` every 100 ms meanwhile. */
+		const slowDatabaseStub = (beat: string) => `from _omp_ida_stub import _Any, module_getattr as __getattr__
+import threading, time
+def _beat():
+    while True:
+        with open(${JSON.stringify(beat)}, "w") as f:
+            f.write(str(time.time()))
+        time.sleep(0.1)
+class Database(_Any):
+    module = "stub.bin"
+    format = "stub"
+    architecture = "metapc"
+    bitness = 64
+    @classmethod
+    def open(cls, *args, **kwargs):
+        threading.Thread(target=_beat, daemon=True).start()
+        time.sleep(120)
+        return cls()
+    def close(self, save=False):
+        pass
+`;
+		/** Whether the analysis kept running over the next second: the beat file changed. */
+		const beating = async (beat: string) => {
+			const before = fs.readFileSync(beat, "utf8");
+			await Bun.sleep(800);
+			return fs.readFileSync(beat, "utf8") !== before;
+		};
+		const waitForFile = async (file: string) => {
+			for (const deadline = Date.now() + 20_000; !fs.existsSync(file); await Bun.sleep(50)) {
+				if (Date.now() > deadline) throw new Error(`timeout waiting for ${file}`);
+			}
+		};
+		/** A contained session whose dispose callbacks `dispose()` runs. */
+		const disposableSession = () => {
+			const disposers: (() => void)[] = [];
+			const session = {
+				...containedToolSession(contained),
+				settings,
+				registerDisposeCallback: (callback: () => void) => {
+					disposers.push(callback);
+					return () => {};
+				},
+			} as unknown as ToolSession;
+			return {
+				session,
+				dispose: () => {
+					for (const callback of disposers) callback();
+				},
+			};
+		};
+		/** Opens a database whose analysis never ends and returns the beat file and the binary's path. */
+		async function startSlowAnalysis() {
+			setAgentDir(path.join(path.dirname(workspace), "agent"));
+			const runtime = await createIdaWorkerRuntime(workspace);
+			const beat = path.join(workspace, "beat.txt");
+			await Bun.write(path.join(workspace, "stubs", "ida_domain", "__init__.py"), slowDatabaseStub(beat));
+			vi.spyOn(disasmRuntime, "resolveWorkerRuntime").mockResolvedValue(runtime);
+			vi.spyOn(daemonClient, "daemonClient").mockRejectedValue(new Error("daemon used"));
+			const binary = path.join(workspace, "prog.bin");
+			fs.writeFileSync(binary, ELF);
+			return { beat, binary };
+		}
+
+		it("keeps analysing an in-process open while a session that asked for it lives, and stops it once the last is gone", async () => {
+			const { beat, binary } = await startSlowAnalysis();
+			const first = disposableSession();
+			const second = disposableSession();
+			const firstCaller = new AbortController();
+			const secondCaller = new AbortController();
+			const firstOpening = failure(
+				withContainedFileAccess(first.session, () =>
+					acquireDatabase(first.session, "ida", binary, { signal: firstCaller.signal }),
+				),
+			);
+			await waitForFile(beat);
+			const secondOpening = failure(
+				withContainedFileAccess(second.session, () =>
+					acquireDatabase(second.session, "ida", binary, { signal: secondCaller.signal }),
+				),
+			);
+			expect(await beating(beat)).toBe(true);
+
+			// Both callers stop waiting, both sessions live: the analysis goes on.
+			firstCaller.abort();
+			secondCaller.abort();
+			await firstOpening;
+			await secondOpening;
+			expect(await beating(beat)).toBe(true);
+
+			first.dispose();
+			await Bun.sleep(1000);
+			expect(await beating(beat)).toBe(true);
+
+			// The last session that asked for it is gone: nobody wants the open, and its worker dies.
+			second.dispose();
+			await Bun.sleep(1500);
+			expect(await beating(beat)).toBe(false);
+		}, 60_000);
+
+		it("ends the worker of an in-process open still analysing when the databases are released", async () => {
+			const { beat, binary } = await startSlowAnalysis();
+			const session = { ...containedToolSession(contained), settings } as ToolSession;
+			const opening = failure(withContainedFileAccess(session, () => acquireDatabase(session, "ida", binary)));
+			await waitForFile(beat);
+
+			await releaseDatabases();
+
+			expect(String(await opening)).toContain("AbortError");
+			expect(await beating(beat)).toBe(false);
+		}, 60_000);
+
 		it("listens where no other contained process can replace the endpoint or plant one beside it", async () => {
 			setAgentDir(path.join(path.dirname(workspace), "agent"));
 			vi.spyOn(disasmRuntime, "resolveWorkerRuntime").mockResolvedValue(await createIdaWorkerRuntime(workspace));

@@ -164,19 +164,14 @@ function swiftlint(): LinterClient {
 }
 
 /**
- * A TypeScript workspace whose checker (`npx tsc --noEmit`) is a {@link plantTool} `tsc` in
- * `node_modules/.bin` reporting one error. `npx` is a stub first on `PATH` for contained runs,
- * which take `PATH` from the env they are given; an uncontained run resolves `npx` against the
- * PATH the process started with.
+ * A TypeScript workspace whose checker (`tsc --noEmit`, resolved from the project's
+ * `node_modules/.bin` when `package.json` marks a Node project) is a {@link plantTool} `tsc`
+ * reporting one error.
  */
 function plantTypescriptCheck(): void {
+	fs.writeFileSync(path.join(workspace, "package.json"), "{}");
 	fs.writeFileSync(path.join(workspace, "tsconfig.json"), "{}");
 	plantTool(path.join(workspace, "node_modules", ".bin", "tsc"), "tsc", "echo 'a.ts(1,1): error TS1: stub'\nexit 2");
-	writeExecutable(
-		path.join(workspace, "bin", "npx"),
-		`#!/bin/sh\ntool="$1"\nshift\nexec "./node_modules/.bin/$tool" "$@"\n`,
-	);
-	process.env.PATH = `${path.join(workspace, "bin")}${path.delimiter}${process.env.PATH ?? ""}`;
 }
 
 beforeEach(async () => {
@@ -281,9 +276,7 @@ describe.skipIf(!posix)("language servers without an applying sandbox", () => {
 		}
 	});
 
-	// Uncontained checkers resolve `npx` against the PATH omp started with, so the planted stub
-	// cannot stand in; this case needs the host's `npx`, which runs the planted `node_modules/.bin/tsc`.
-	it.skipIf(!Bun.which("npx"))("run the workspace checkers uncontained, as before, with the sandbox off", async () => {
+	it("run the workspace checkers uncontained, as before, with the sandbox off", async () => {
 		plantTypescriptCheck();
 
 		expect((await runWorkspaceDiagnostics(workspace)).output).toContain("error TS1: stub");
