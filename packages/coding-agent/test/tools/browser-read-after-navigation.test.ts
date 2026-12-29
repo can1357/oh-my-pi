@@ -35,7 +35,7 @@ function heldPage(): Response {
 	return new Response(body, { headers: { "content-type": "text/html" } });
 }
 
-/** `/asked` waits for a request for `/unanswered`; that one and `/late` wait for `/answer`. Fresh for each test. */
+/** `/asked` waits for a request for `/unanswered` or `/late`; both, and `/stuck`, wait for `/answer`. Fresh for each test. */
 const newGates = () => ({ asked: Promise.withResolvers<void>(), answered: Promise.withResolvers<void>() });
 let gates = newGates();
 
@@ -51,10 +51,10 @@ const server = Bun.serve({
 			return new Response("released");
 		}
 		if (pathname === "/no-content") return new Response(null, { status: 204 });
-		if (pathname === "/unanswered") gates.asked.resolve();
+		if (pathname === "/unanswered" || pathname === "/late") gates.asked.resolve();
 		if (pathname === "/asked") await gates.asked.promise;
 		if (pathname === "/answer") gates.answered.resolve();
-		if (pathname === "/late" || pathname === "/unanswered") await gates.answered.promise;
+		if (["/late", "/unanswered", "/stuck"].includes(pathname)) await gates.answered.promise;
 		if (pathname === "/drawing.svg") {
 			return new Response(`<svg xmlns="http://www.w3.org/2000/svg"/>`, {
 				headers: { "content-type": "image/svg+xml" },
@@ -238,6 +238,58 @@ describe("browser calls after a click that navigates", () => {
 				bodies: 0,
 				reads: ["Balance 42", "<h1>Balance 42</h1>", expect.stringContaining("Balance 42")],
 			});
+		},
+		45_000,
+	);
+});
+
+describe("a click that times out while the next page's server is slow", () => {
+	/** The error of `click` on a page of `body`, its deadline fired once the server has the request the click led to. */
+	const clickError = async (body: string, click: string): Promise<unknown> => {
+		gates = newGates();
+		try {
+			return await runOnPage(`
+				await tab.evaluate(body => { document.body.innerHTML = body; }, ${JSON.stringify(body)});
+				const [target] = (await tab.observe()).elements;
+				const { timeout } = AbortSignal;
+				const deadline = new AbortController();
+				AbortSignal.timeout = () => deadline.signal;
+				try {
+					const clicked = ${click}.then(() => "no error", error => error.message);
+					await fetch("${origin}/asked");
+					// The browser answers these while it holds the page, after what it reported of the request.
+					for (let trip = 0; trip < 10; trip++) await page.mainFrame().client.send("Target.getTargetInfo");
+					deadline.abort(new DOMException("The operation timed out.", "TimeoutError"));
+					return await clicked;
+				} finally {
+					AbortSignal.timeout = timeout;
+				}
+			`);
+		} finally {
+			gates.answered.resolve();
+		}
+	};
+	/** A button whose handler runs `first`, then holds the page, so the browser never acknowledges the release. */
+	const stuck = (first: string, path: string): string =>
+		`<button onclick="${first}; const wait = new XMLHttpRequest(); wait.open('GET', '${path}', false); wait.send()">Order</button>`;
+
+	it.skipIf(!CHROMIUM_AVAILABLE).each([
+		["a link, by selector", '<a href="/late">Report</a>', "tab.click('a')"],
+		["a link, by element", '<a href="/late">Report</a>', "tab.id(target.id).click()"],
+		["a release never acknowledged", stuck("location.href = '/late'", "/stuck"), "tab.id(target.id).click()"],
+	])(
+		"says that it was sent and may have taken effect: %s",
+		async (_, body, click) => {
+			expect(await clickError(body, click)).toMatch(/click was sent.*may already have taken effect/);
+		},
+		45_000,
+	);
+
+	it.skipIf(!CHROMIUM_AVAILABLE)(
+		"names no other page when the page is only stuck",
+		async () => {
+			const body = stuck("", "/unanswered");
+			expect(await clickError(body, "tab.id(target.id).click()")).toMatch(/timed out after \d+ms$/);
 		},
 		45_000,
 	);

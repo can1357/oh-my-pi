@@ -9,6 +9,7 @@
 - The `perl` builtin runs programs that call `fork`, or that `use threads` or `use B`, on the system `perl`; where it cannot, `fork` dies instead of returning undef
 - `Getopt::Long` in the `perl` builtin collects `name=s@` and `name=s%` options into an array or hash when the destination is a scalar reference
 - `Exporter::export_tags` and `export_ok_tags` work in the `perl` builtin, so `use Text::Balanced qw(...)` loads
+- When a page opened by a click in Chromium takes over 8 seconds to answer, the click's error now says that it was sent and may have taken effect, so agents repeat orders less often ([#24961](https://github.com/can1357/oh-my-pi/pull/24961) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Breaking Changes
 

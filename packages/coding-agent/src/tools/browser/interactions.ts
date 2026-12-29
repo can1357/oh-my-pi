@@ -215,6 +215,9 @@ export class ClickRefusedError extends ToolAbortError {
 	}
 }
 
+/** A click aborted after its first release went out, so the page may have acted on it. */
+export class ClickSentError extends ToolAbortError {}
+
 /**
  * Text entry aborted after input reached the page; `progress` says what the field may already hold.
  * The per-op timeout reports this instead of an actionability hint, since the element did take input.
@@ -243,7 +246,7 @@ export class ElementDetachedError extends ToolError {
  * it reports is that replacement.
  */
 function replacedRefusal(error: unknown, replaced: boolean, signal: AbortSignal): unknown {
-	return replaced && signal.aborted && !(error instanceof ClickRefusedError)
+	return replaced && signal.aborted && !(error instanceof ClickRefusedError || error instanceof ClickSentError)
 		? new ClickRefusedError("detached (the page kept replacing this element)", { cause: signal.reason })
 		: error;
 }
@@ -889,18 +892,23 @@ export async function clickElement(
 						}
 					});
 				};
+	let released = false;
+	const beforeRelease = async (): Promise<void> => {
+		await checkWhileDown?.();
+		released = true;
+	};
 	try {
 		if (await untilAborted(signal, () => watch.evaluate(state => state.detached))) {
 			throw new ElementDetachedError(label);
 		}
-		await clickPoint(frame.page(), point.x, point.y, options, signal, checkWhileDown);
+		await clickPoint(frame.page(), point.x, point.y, options, signal, beforeRelease);
 	} catch (error) {
 		// The page may be stuck; tidy up without waiting on it.
 		void watch
 			.evaluate(state => state.stop())
 			.catch(() => undefined)
 			.finally(() => watch.dispose().catch(() => undefined));
-		throw error;
+		throw released && signal?.aborted ? new ClickSentError(undefined, { cause: error }) : error;
 	}
 	// A click that navigated away, or whose frame the page removed after the release, took the page's record
 	// with it; it reached the page. A cancelled call still fails as cancelled.
@@ -910,7 +918,7 @@ export async function clickElement(
 			return state.delivered();
 		}),
 	).catch((error: unknown) => {
-		if (signal?.aborted) throw error;
+		if (signal?.aborted) throw new ClickSentError(undefined, { cause: error });
 		return true;
 	});
 	await watch.dispose().catch(() => undefined);

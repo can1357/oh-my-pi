@@ -205,6 +205,7 @@ import {
 } from "./snapshot-plus";
 import {
 	ClickRefusedError,
+	ClickSentError,
 	clickAt,
 	clickElement,
 	composedContains,
@@ -751,8 +752,10 @@ async function runGuardedHandleAction<T>(
 			HANDLE_ACTION_INVALIDATION_TIMEOUT_MS,
 			`Timed out invalidating ${label}`,
 		).catch(() => undefined);
-		// A click still refused, or typing cut short, when the deadline hit carries that on its own abort error.
-		throw actionError instanceof ClickRefusedError || actionError instanceof TypingInterruptedError
+		// A click refused so far or already sent, or typing cut short, carries that on its own abort error.
+		throw actionError instanceof ClickRefusedError ||
+			actionError instanceof ClickSentError ||
+			actionError instanceof TypingInterruptedError
 			? actionError
 			: error;
 	}
@@ -3161,6 +3164,9 @@ export class WorkerCore {
 		active.inflight.set(opId, { label, startedAt: Date.now() });
 		const capped = Number.isFinite(perOpTimeoutMs) && perOpTimeoutMs > 0;
 		const opTimeout = capped ? AbortSignal.timeout(perOpTimeoutMs) : undefined;
+		// Read at the deadline: a handle action's cleanup stops the load before its error gets here.
+		let leaving = false;
+		opTimeout?.addEventListener("abort", () => (leaving = this.#leavesDocument()), { once: true });
 		const opSignal = opTimeout ? AbortSignal.any([cellSignal, opTimeout]) : cellSignal;
 		const selector = opts?.selector;
 		// Fired when the watchdog or a dialog wins the race (tears down the in-flight action) and in
@@ -3221,6 +3227,9 @@ export class WorkerCore {
 							: `could not count matches: ${probe.failure}`;
 				let hint = "";
 				if (interrupted) hint = `; ${interrupted.progress}`;
+				else if (leaving && err instanceof ClickSentError)
+					hint =
+						": the click was sent, and the tab was waiting for another page that had not answered. The click may already have taken effect (an order placed, a form sent): check before clicking again";
 				else if (refusal)
 					hint = `; the element never became clickable (last check: ${refusal}${countNote ? `; ${countNote}` : ""})`;
 				else if (probe && "count" in probe) hint = formatSelectorMatchHint(probe.count);
