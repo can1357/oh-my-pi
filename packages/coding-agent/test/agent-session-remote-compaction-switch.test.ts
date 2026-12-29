@@ -11,7 +11,13 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { assistantMessage, compactionResult, useSessionHarness, userMessage } from "./helpers/agent-session-8";
+import {
+	appendTrimmableTurn,
+	assistantMessage,
+	compactionResult,
+	useSessionHarness,
+	userMessage,
+} from "./helpers/agent-session-8";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 
 const FACT = "COMPACTED-FACT";
@@ -115,6 +121,8 @@ describe("switch after an OpenAI remote compaction", () => {
 		const { session, sessionManager, compactSpy } = startSession(160, {
 			"compaction.methodOrder": ["remote", "soft"],
 		});
+		// A shake is owed only when it frees a fifth of the context, so give the history output worth dropping.
+		for (let i = 0; i < 8; i++) appendTrimmableTurn(sessionManager);
 		const handoffSpy = vi.spyOn(compactionModule, "generateHandoffFromContext");
 		// The viewed usage fits the target; the history behind the compaction does not.
 		expect(session.getContextUsage()!.tokens).toBeLessThan(64_000);
