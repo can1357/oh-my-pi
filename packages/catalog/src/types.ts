@@ -22,6 +22,7 @@ export type KnownApi =
 	| "gitlab-duo-agent"
 	| "devin-agent"
 	| "antigravity-acp"
+	| "vibe-acp"
 	| "apple-foundation-models";
 export type Api = KnownApi | (string & {});
 
@@ -326,6 +327,11 @@ export interface Usage {
 	 * producing or billing anything.
 	 */
 	tokensMissing?: boolean;
+	/**
+	 * Set when the provider omitted its monetary cost: zero is an estimate placeholder, not a reported zero.
+	 * Image response decoding uses this to decide whether a catalog per-unit charge should apply.
+	 */
+	costMissing?: boolean;
 	cost: {
 		input: number;
 		output: number;
@@ -1743,6 +1749,18 @@ export interface TimeBasedCost {
  */
 export type ModelPromptCache = Partial<Record<"short" | "long", number>>;
 
+/** A dynamically discovered rate outside the token/image axes used for cost estimation. */
+export interface ModelPriceCharge {
+	/** Stable source key, such as an OpenRouter SKU or endpoint billable/unit. */
+	key: string;
+	/** USD amount in `unit`. */
+	amount: number;
+	/** Billing unit, for example `M tokens`, `image`, `second`, or `video token`. */
+	unit: string;
+	/** Optional human-readable variant or provider label. */
+	label?: string;
+}
+
 /** Billing unit of a per-unit image-generation charge. */
 export type ImageCostUnit = "image" | "megapixel" | "request";
 
@@ -1991,6 +2009,8 @@ export interface Model<TApi extends Api = Api> {
 	/** Cursor explicitly reports support for sandboxed execution. */
 	cursorSupportsSandboxing?: boolean;
 	cost: ModelCost;
+	/** Additional dynamically discovered rates, including video SKUs and pricing variants. */
+	priceCharges?: readonly ModelPriceCharge[];
 	/**
 	 * Prompt-cache entry lifetime per retention tier, in seconds. Populated only
 	 * for providers whose cache-expiry and replay behavior has been validated

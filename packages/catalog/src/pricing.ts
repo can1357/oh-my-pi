@@ -11,6 +11,13 @@ export const ImageCostShape = type({
 	"input?": Rate.or("undefined"),
 	"unit?": "'image' | 'megapixel' | 'request' | undefined",
 });
+/** A dynamically discovered rate outside the token/image cost axes. */
+export const PriceChargeShape = type({
+	key: "string > 0",
+	amount: Rate,
+	unit: "string > 0",
+	"label?": "string | undefined",
+});
 const LongContext = Rates.and({ inputThreshold: "number > 0", "inputThresholdInclusive?": "boolean | undefined" });
 const PeakWindow = type({
 	weekdays: type("0 <= number.integer <= 6").array().atLeastLength(1),

@@ -491,6 +491,18 @@ describe("ModelBrowser native model metadata", () => {
 		const [seedreamItem] = makeBrowser([seedream]).pickerItems(buildBrowserItems([seedream])).items;
 		expect(seedreamItem?.facts?.price).toBe("$0.02/img");
 
+		for (const [id, output] of [
+			["openrouter/bytedance-seed/seedream-5-0-flash", 0.018],
+			["openrouter/bytedance-seed/seedream-5-0-lite", 0.035],
+			["openrouter/bytedance-seed/seedream-5-0-pro", 0.045],
+		] as const) {
+			const precise = makeModel(id, {
+				cost: { ...FREE, image: { output, unit: "image" } },
+			});
+			expect(detailLine([precise])).toContain(`$${output}/img`);
+			expect(freeCount(makeBrowser([precise]))).toBe(0);
+		}
+
 		const flux = makeModel("openrouter/black-forest-labs/flux.2-pro", {
 			cost: { ...FREE, image: { output: 0.03, unit: "megapixel" } },
 		});
@@ -500,6 +512,44 @@ describe("ModelBrowser native model metadata", () => {
 			cost: { ...FREE, image: { output: 0.001, unit: "request" } },
 		});
 		expect(detailLine([rerank])).toContain("$0.001/req");
+	});
+
+	test("shows dynamic video SKUs and image variants without calling them free", () => {
+		const video = makeModel("openrouter/bytedance/seedance-2.0", {
+			cost: { ...FREE },
+			priceCharges: [
+				{ key: "video_tokens", amount: 0.000007, unit: "video token", label: "video tokens" },
+				{ key: "video_tokens_1080p", amount: 0.0000077, unit: "video token", label: "video tokens 1080p" },
+			],
+		});
+		expect(firstRow(makeBrowser([video]), 160)).toContain("varies");
+		const videoDetail = detailLine([video]);
+		expect(videoDetail).toContain("video tokens: $0.000007/video token");
+		expect(videoDetail).toContain("video tokens 1080p: $0.0000077/video token");
+		expect(freeCount(makeBrowser([video]))).toBe(0);
+
+		const stt = makeModel("openrouter/openai/whisper-1", {
+			cost: { ...FREE },
+			priceCharges: [{ key: "page:OpenAI:rate:0", amount: 0.0001, unit: "second", label: "OpenAI" }],
+		});
+		expect(firstRow(makeBrowser([stt]), 160)).toContain("$0.0001/second");
+		expect(detailLine([stt])).toContain("OpenAI: $0.0001/second");
+		expect(freeCount(makeBrowser([stt]))).toBe(0);
+
+		const image = makeModel("openrouter/bytedance-seed/seedream-5-5", {
+			cost: { ...FREE, image: { output: 0.02, unit: "image" } },
+			priceCharges: [
+				{
+					key: "output_image:image(high_resolution)",
+					amount: 0.035,
+					unit: "image",
+					label: "output_image (high_resolution)",
+				},
+			],
+		});
+		const imageDetail = detailLine([image]);
+		expect(imageDetail).toContain("$0.02/img");
+		expect(imageDetail).toContain("output_image (high_resolution): $0.035/img");
 	});
 
 	test("free search on the offline Stencil roster finds Glimmer, not the pass default", () => {

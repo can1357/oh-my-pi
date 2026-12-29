@@ -8,7 +8,13 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
-import { type ImageCostUnit, type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
+import {
+	type ImageCostUnit,
+	type ModelKind,
+	type ModelPriceCharge,
+	type ModelPricingStatus,
+	modelKind,
+} from "@oh-my-pi/pi-catalog/types";
 import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark, TspText } from "@oh-my-pi/pi-wire";
@@ -980,7 +986,8 @@ function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed
 	if (declared !== "free" && declared !== "included" && declared !== "variable" && declared !== "unknown") {
 		return undefined;
 	}
-	return model.cost && getModelPricingStatus(model) === "fixed" ? undefined : declared;
+	const status = model.cost && getModelPricingStatus(model);
+	return status === "fixed" || (status === "variable" && model.priceCharges?.length) ? undefined : declared;
 }
 
 /** `text` struck through when the plan includes the model and its rate card is the list price (the omp pass). */
@@ -1007,9 +1014,27 @@ function imagePricing(model: Model): { output?: number; input?: number; unit: Im
 	};
 }
 
+/** Image rates can be fractions of a cent; do not round them like compact token rates. */
+function formatImageCostLeg(n: number): string {
+	if (!Number.isFinite(n) || n < 0) return "?";
+	return n.toLocaleString("en-US", { useGrouping: false, maximumSignificantDigits: 8 });
+}
+
 function imagePriceLabel(pricing: { output?: number; input?: number; unit: ImageCostUnit }): string {
 	const amount = pricing.output ?? pricing.input ?? 0;
-	return `$${formatCostLeg(amount)}${IMAGE_COST_UNITS[pricing.unit].short}`;
+	return `$${formatImageCostLeg(amount)}${IMAGE_COST_UNITS[pricing.unit].short}`;
+}
+
+function formatPriceChargeUnit(unit: string): string {
+	if (unit === "image") return "img";
+	if (unit === "megapixel") return "MP";
+	if (unit === "request") return "req";
+	return unit;
+}
+
+function formatPriceCharge(model: Model, charge: ModelPriceCharge): TspText {
+	const label = charge.label ? `${charge.label}: ` : "";
+	return listPrice(model, `${label}$${formatImageCostLeg(charge.amount)}/${formatPriceChargeUnit(charge.unit)}`);
 }
 
 /** What follows a price's rates: their unit, and that the plan covers them. */
@@ -1023,6 +1048,7 @@ function priceUnit(model: Model): string {
 
 /** No token or image price (unless a pricing state is declared). */
 export function isFreeModel(model: Model): boolean {
+	if (model.priceCharges?.length) return false;
 	const declared = declaredPricingStatus(model);
 	return declared === undefined ? hasFreeRates(model) : declared === "free";
 }
@@ -1054,6 +1080,14 @@ function priceWith(model: Model, sep: string): TspText {
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
 	const image = imagePricing(model);
 	if (image) return listPrice(model, imagePriceLabel(image));
+	const charges = model.priceCharges ?? [];
+	if (!image && charges.length > 0) {
+		if (charges.length === 1) {
+			const charge = charges[0]!;
+			return listPrice(model, `$${formatImageCostLeg(charge.amount)}/${formatPriceChargeUnit(charge.unit)}`);
+		}
+		return "varies";
+	}
 	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
 	return listPrice(model, `$${formatCostLeg(cost.input)}${sep}${formatCostLeg(cost.output)}`);
@@ -1067,9 +1101,19 @@ export function formatCostPair(model: Model): TspText {
 /** `$3/15 per M`, or the declared pricing state in words. */
 export function formatCostDetail(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
-	return declared !== undefined
-		? PRICING_LABELS[declared].detail
-		: joinText([formatCostPair(model), priceUnit(model)], "");
+	if (declared !== undefined) return PRICING_LABELS[declared].detail;
+	const image = imagePricing(model);
+	const charges = model.priceCharges ?? [];
+	if (!image && charges.length > 0)
+		return joinText(
+			charges.map(charge => formatPriceCharge(model, charge)),
+			" · ",
+		);
+	const detail = joinText([formatCostPair(model), priceUnit(model)], "");
+	if (image && charges.length > 0) {
+		return joinText([detail, ...charges.map(charge => formatPriceCharge(model, charge))], " · ");
+	}
+	return detail;
 }
 
 /**
@@ -1096,8 +1140,14 @@ export function previewPrice(model: Model): TspText {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
 	const image = imagePricing(model);
+	const charges = model.priceCharges ?? [];
+	if (!image && charges.length > 0)
+		return joinText(
+			charges.map(charge => formatPriceCharge(model, charge)),
+			" · ",
+		);
 	if (image) {
-		const rate = (price: number): TspText => listPrice(model, `$${formatCostLeg(price)}`);
+		const rate = (price: number): TspText => listPrice(model, `$${formatImageCostLeg(price)}`);
 		const parts: TspText[] = [];
 		if (image.output !== undefined) parts.push(rate(image.output), " out");
 		if (image.input !== undefined) {

@@ -81,7 +81,10 @@ async function handleImages(
 			fetch: bootOpts.fetch,
 			signal: controller.signal,
 		});
-		if (result.usage.cost.total === 0) calculateCost(model, result.usage);
+		if (result.usage.costMissing) {
+			calculateCost(model, result.usage);
+			if (result.usage.cost.total > 0) delete result.usage.costMissing;
+		}
 		recordGatewayUsage(bootOpts.storage, model, client, result.usage);
 		return json(
 			200,

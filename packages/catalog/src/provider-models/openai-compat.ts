@@ -34,6 +34,15 @@ import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
 import {
+	mergeOpenRouterPriceCharges,
+	openRouterImageEndpointPricing,
+	openRouterModelPagePricing,
+	openRouterTokenPricing,
+	openRouterVideoPricing,
+	type OpenRouterImageEndpointPricing,
+	type OpenRouterModelPagePricing,
+} from "../openrouter-pricing";
+import {
 	type InputModality,
 	KIND_API_KINDS,
 	MODEL_KINDS,
@@ -43,6 +52,7 @@ import {
 	type Model,
 	type ModelCost,
 	type ModelKind,
+	type ModelPriceCharge,
 	type ModelSpec,
 	type OpenAICompat,
 	type Provider,
@@ -2553,127 +2563,207 @@ function openRouterMaxCompletionTokens(entry: OpenAICompatibleModelRecord): unkn
 /** OpenRouter's public API root; its `/models` roster needs no credential. */
 export const OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
 
+/** Best-effort per-model price enrichment never holds the roster longer than this. */
+const OPENROUTER_PRICE_ENRICHMENT_TIMEOUT_MS = 2_000;
+
+/** Chat-roster prices for a model id that also appears in OpenRouter's image listing. */
+export interface OpenRouterImageRosterCost {
+	/** Chat token rates from `/models`. */
+	cost: ModelCost;
+	/** Per-million-token rate for generated image tokens (`pricing.image_output`), when quoted. */
+	imageOutput?: number;
+	/** Additional rates and conditional overrides from the same roster row. */
+	priceCharges?: readonly ModelPriceCharge[];
+	/** Whether the row contains conditional or non-fixed pricing. */
+	variable?: boolean;
+}
+
 /** Options for {@link fetchOpenRouterChatModels}; `apiKey` scopes the roster to the key's guardrails. */
 export type OpenRouterChatModelsOptions = Partial<
-	Pick<FetchOpenAICompatibleModelsOptions<"openrouter">, "baseUrl" | "apiKey" | "timeoutMs" | "fetch">
+	Pick<FetchOpenAICompatibleModelsOptions<"openrouter">, "baseUrl" | "apiKey" | "timeoutMs" | "fetch" | "signal">
 > & {
-	/** Receives every roster row's token cost, including rows excluded by the tool-capable filter. */
-	tokenCosts?: Map<string, ModelCost>;
+	/** Receives every roster row's token cost and optional image-output rate, including rows excluded by the tool-capable filter. */
+	tokenCosts?: Map<string, OpenRouterImageRosterCost>;
 };
 
-interface OpenRouterPriceRow {
-	billable: string;
-	unit: string;
-	costUsd: number;
-	variant?: string;
+async function fetchOpenRouterPrice<T>(
+	url: string,
+	headers: Record<string, string>,
+	config: ProviderConfig | undefined,
+	signal: AbortSignal | undefined,
+	parse: (response: Response) => Promise<T>,
+): Promise<T | undefined> {
+	if (signal?.aborted) return undefined;
+	const controller = new AbortController();
+	const timer = setTimeout(
+		() => controller.abort(new DOMException("The operation timed out.", "TimeoutError")),
+		DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
+	);
+	const requestSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+	const aborted = Promise.withResolvers<undefined>();
+	requestSignal.addEventListener("abort", () => aborted.resolve(undefined), { once: true });
+	try {
+		const request = discoveryFetch(config?.fetch)(url, { method: "GET", headers, signal: requestSignal });
+		const response = await Promise.race([request.catch(() => undefined), aborted.promise]);
+		if (!response?.ok) return undefined;
+		return await parse(response);
+	} catch {
+		return undefined;
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
-function openRouterPricingRows(raw: unknown): OpenRouterPriceRow[] {
-	if (!isRecord(raw) || !Array.isArray(raw.pricing)) return [];
-	const rows: OpenRouterPriceRow[] = [];
-	for (const item of raw.pricing) {
-		if (!isRecord(item) || typeof item.billable !== "string" || typeof item.unit !== "string") continue;
-		const cost = typeof item.cost_usd === "number" ? item.cost_usd : Number(item.cost_usd);
-		if (!Number.isFinite(cost) || cost < 0) continue;
-		rows.push({
-			billable: item.billable,
-			unit: item.unit,
-			costUsd: cost,
-			...(typeof item.variant === "string" && item.variant.length > 0 ? { variant: item.variant } : {}),
-		});
-	}
-	return rows;
-}
-
-function medianOpenRouterPrice(values: readonly number[]): number {
-	const sorted = [...values].sort((left, right) => left - right);
-	const middle = Math.floor(sorted.length / 2);
-	return sorted.length % 2 === 1 ? sorted[middle]! : (sorted[middle - 1]! + sorted[middle]!) / 2;
-}
-
-/**
- * Turn OpenRouter's image endpoint pricing list into a catalog cost card:
- * per-image/megapixel/request charges become `cost.image`, token-billed rows
- * become token rates, and multi-endpoint quotes use the median like chat.
- */
-function openRouterImageEndpointCost(payload: unknown): ModelCost | undefined {
-	if (!isRecord(payload)) return undefined;
-	const endpoints = Array.isArray(payload.endpoints)
-		? payload.endpoints
-		: isRecord(payload.data) && Array.isArray(payload.data.endpoints)
-			? payload.data.endpoints
-			: [];
-	const prices = new Map<string, number[]>();
-	for (const endpoint of endpoints) {
-		if (!isRecord(endpoint) || !Array.isArray(endpoint.pricing)) continue;
-		const grouped = new Map<string, { base: number[]; variants: number[] }>();
-		for (const row of openRouterPricingRows(endpoint)) {
-			const key = `${row.billable}\u0000${row.unit}`;
-			const group = grouped.get(key) ?? { base: [], variants: [] };
-			grouped.set(key, group);
-			if (row.variant === undefined) group.base.push(row.costUsd);
-			else group.variants.push(row.costUsd);
-		}
-		for (const [key, group] of grouped) {
-			const values = group.base.length > 0 ? group.base : group.variants;
-			const list = prices.get(key);
-			const price = medianOpenRouterPrice(values);
-			if (list) list.push(price);
-			else prices.set(key, [price]);
-		}
-	}
-	const priceOf = (billable: string, unit: string): number | undefined => {
-		const values = prices.get(`${billable}\u0000${unit}`);
-		return values && values.length > 0 ? medianOpenRouterPrice(values) : undefined;
-	};
-	for (const unit of ["image", "megapixel", "request"] as const) {
-		const output = priceOf("output_image", unit);
-		const input = priceOf("input_image", unit);
-		if (output === undefined && input === undefined) continue;
-		return {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			image: { ...(output !== undefined && { output }), ...(input !== undefined && { input }), unit },
-		};
-	}
-	const outputToken = priceOf("output_image", "token");
-	const inputToken = Math.max(priceOf("input_text", "token") ?? 0, priceOf("input_image", "token") ?? 0);
-	if ((outputToken ?? 0) > 0 || inputToken > 0) {
-		return {
-			input: inputToken * 1_000_000,
-			output: (outputToken ?? 0) * 1_000_000,
-			cacheRead: 0,
-			cacheWrite: 0,
-		};
-	}
-	return undefined;
-}
-
-async function fetchOpenRouterImageEndpointCost(
+async function fetchOpenRouterModelPagePricing(
 	baseUrl: string,
 	id: string,
 	config: ProviderConfig | undefined,
-): Promise<ModelCost | undefined> {
-	const headers: Record<string, string> = { Accept: "application/json" };
-	if (config?.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
-	const path = id.split("/").map(encodeURIComponent).join("/");
+	signal?: AbortSignal,
+): Promise<OpenRouterModelPagePricing | undefined> {
+	let origin: string;
 	try {
-		const response = await (config?.fetch ?? fetch)(`${baseUrl}/images/models/${path}/endpoints`, {
-			method: "GET",
-			headers,
-			signal: AbortSignal.timeout(10_000),
-		});
-		if (!response.ok) return undefined;
-		return openRouterImageEndpointCost(await response.json());
+		const url = new URL(baseUrl);
+		if (url.hostname !== "openrouter.ai" && url.hostname !== "www.openrouter.ai") return undefined;
+		origin = url.origin;
 	} catch {
 		return undefined;
 	}
+	const path = id.split("/").map(encodeURIComponent).join("/");
+	return fetchOpenRouterPrice(
+		`${origin}/${path}/llms.txt`,
+		{ Accept: "text/markdown", "User-Agent": USER_AGENT },
+		config,
+		signal,
+		async response => openRouterModelPagePricing(await response.text()),
+	);
+}
+
+async function fetchOpenRouterImageEndpointPricing(
+	baseUrl: string,
+	id: string,
+	config: ProviderConfig | undefined,
+	signal?: AbortSignal,
+): Promise<OpenRouterImageEndpointPricing | undefined> {
+	const headers: Record<string, string> = { Accept: "application/json" };
+	if (config?.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
+	const path = id.split("/").map(encodeURIComponent).join("/");
+	return fetchOpenRouterPrice(`${baseUrl}/images/models/${path}/endpoints`, headers, config, signal, async response =>
+		openRouterImageEndpointPricing(await response.json()),
+	);
 }
 
 function hasOpenRouterTokenPrice(cost: ModelCost): boolean {
 	return [cost.input, cost.output, cost.cacheRead, cost.cacheWrite].some(value => Number.isFinite(value) && value > 0);
+}
+
+function openRouterPricingStatus(
+	variable: boolean,
+	priceCharges: readonly ModelPriceCharge[],
+	cost?: ModelCost,
+): "variable" | undefined {
+	return variable && priceCharges.length === 0 && (!cost || (!hasOpenRouterTokenPrice(cost) && !cost.image))
+		? "variable"
+		: undefined;
+}
+
+function openRouterEntryId(entry: OpenAICompatibleModelRecord): string {
+	return typeof entry.id === "string" ? entry.id : "";
+}
+
+function openRouterListingPricingStatus(
+	id: string,
+	variable: boolean,
+	priceCharges: readonly ModelPriceCharge[],
+	cost?: ModelCost,
+): "free" | "variable" | "unknown" | undefined {
+	const hasUnitPrice =
+		cost !== undefined &&
+		(hasOpenRouterTokenPrice(cost) || (cost.image?.output ?? 0) > 0 || (cost.image?.input ?? 0) > 0);
+	if (priceCharges.length > 0 || hasUnitPrice) return undefined;
+	if (id.endsWith(":free")) return "free";
+	return variable ? "variable" : "unknown";
+}
+
+function preserveOpenRouterRatePrecision(charge: ModelPriceCharge, flatCost: ModelCost): ModelPriceCharge {
+	const scale = charge.unit.startsWith("M ") ? 1_000_000 : 1;
+	const pageRate = charge.amount / scale;
+	const candidates = [flatCost.input, flatCost.output].filter(rate => rate > 0).map(rate => rate / 1_000_000);
+	let best: number | undefined;
+	for (const candidate of candidates) {
+		if (best === undefined || Math.abs(candidate - pageRate) < Math.abs(best - pageRate)) best = candidate;
+	}
+	if (best === undefined || Math.abs(best - pageRate) > Math.max(pageRate * 0.02, 1e-12)) return charge;
+	return { ...charge, amount: best * scale };
+}
+
+/** Best-effort enrichment that yields the roster even when a probe ignores its abort signal. */
+function withOpenRouterEnrichmentBudget(run: (signal: AbortSignal) => Promise<void>): Promise<void> {
+	const controller = new AbortController();
+	const done = Promise.withResolvers<void>();
+	const timer = setTimeout(() => {
+		controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+		done.resolve();
+	}, OPENROUTER_PRICE_ENRICHMENT_TIMEOUT_MS);
+	run(controller.signal).then(
+		() => {
+			clearTimeout(timer);
+			done.resolve();
+		},
+		() => {
+			clearTimeout(timer);
+			done.resolve();
+		},
+	);
+	return done.promise;
+}
+
+async function enrichOpenRouterModelPages<TApi extends Api>(
+	models: readonly ModelSpec<TApi>[],
+	baseUrl: string,
+	config: ProviderConfig | undefined,
+	signal: AbortSignal,
+): Promise<void> {
+	await mapOpenRouterItems(models, async model => {
+		if (signal.aborted) return;
+		const flatCost = model.cost;
+		const pagePricing = await fetchOpenRouterModelPagePricing(baseUrl, model.id, config, signal);
+		if (signal.aborted) return;
+		if (!pagePricing) {
+			model.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+			model.pricingStatus = model.id.endsWith(":free") ? "free" : "unknown";
+			return;
+		}
+		if (pagePricing.cost.input > 0 || pagePricing.cost.output > 0) model.cost = pagePricing.cost;
+		else model.cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+		const pageCharges =
+			pagePricing.priceCharges.length === 1
+				? [preserveOpenRouterRatePrecision(pagePricing.priceCharges[0]!, flatCost)]
+				: pagePricing.priceCharges;
+		model.priceCharges = mergeOpenRouterPriceCharges(model.priceCharges, pageCharges);
+		if (hasOpenRouterTokenPrice(model.cost) || model.priceCharges.length > 0) delete model.pricingStatus;
+		else if (model.id.endsWith(":free")) model.pricingStatus = "free";
+		else if (pagePricing.variable) model.pricingStatus = "unknown";
+	});
+}
+
+async function enrichOpenRouterListing<TApi extends Api, T extends { models: readonly ModelSpec<TApi>[] | null }>(
+	listing: Promise<T>,
+	baseUrl: string,
+	config: ProviderConfig | undefined,
+): Promise<T> {
+	const resolved = await listing;
+	if (!resolved.models) return resolved;
+	await withOpenRouterEnrichmentBudget(signal =>
+		enrichOpenRouterModelPages(resolved.models!, baseUrl, config, signal),
+	);
+	return resolved;
+}
+
+/** Build an image-listing token card from the chat roster, preferring the image-output rate over text output. */
+function openRouterImageTokenCost(priced: OpenRouterImageRosterCost | undefined): ModelCost | undefined {
+	if (!priced) return undefined;
+	const cost = priced.imageOutput !== undefined ? { ...priced.cost, output: priced.imageOutput } : priced.cost;
+	return hasOpenRouterTokenPrice(cost) ? cost : undefined;
 }
 
 /** Fetch OpenRouter's tool-capable chat roster; `null` on transport/protocol failures. */
@@ -2687,20 +2777,25 @@ export function fetchOpenRouterChatModels(
 		baseUrl: options.baseUrl ?? OPENROUTER_BASE_URL,
 		apiKey: options.apiKey,
 		timeoutMs: options.timeoutMs,
-		filterModel: entry => Array.isArray(entry.supported_parameters) && entry.supported_parameters.includes("tools"),
+		filterModel: entry => {
+			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
+			return !Array.isArray(architecture?.output_modalities) || architecture.output_modalities.includes("text");
+		},
 		mapModel: (entry, defaults): ModelSpec<"openrouter"> => {
 			const baseModel = mapWithBundledReference(entry, defaults, references.get(defaults.id));
 			const pricing = isRecord(entry.pricing) ? entry.pricing : {};
-			const cost: ModelCost = {
-				input: openRouterPerMillion(pricing.prompt),
-				output: openRouterPerMillion(pricing.completion),
-				cacheRead: openRouterPerMillion(pricing.input_cache_read),
-				cacheWrite: openRouterPerMillion(pricing.input_cache_write),
-			};
-			options.tokenCosts?.set(defaults.id, cost);
+			const { cost, priceCharges, variable } = openRouterTokenPricing(pricing);
+			const imageOutput = openRouterPerMillion(pricing.image_output);
+			options.tokenCosts?.set(defaults.id, {
+				cost,
+				...(imageOutput > 0 ? { imageOutput } : {}),
+				...(priceCharges.length > 0 ? { priceCharges } : {}),
+				...(variable ? { variable } : {}),
+			});
 			const params = Array.isArray(entry.supported_parameters)
 				? entry.supported_parameters.filter((value): value is string => typeof value === "string")
 				: [];
+			const pricingStatus = openRouterPricingStatus(variable, priceCharges, cost);
 			const thinking = mapOpenRouterThinking(entry, baseModel);
 			const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
 			const input: ("text" | "image")[] = Array.isArray(architecture?.input_modalities)
@@ -2711,9 +2806,12 @@ export function fetchOpenRouterChatModels(
 			return {
 				...baseModel,
 				reasoning: params.includes("reasoning"),
+				supportsTools: params.includes("tools"),
 				...(thinking !== undefined ? { thinking } : {}),
 				input,
 				cost,
+				...(priceCharges.length > 0 ? { priceCharges } : {}),
+				...(pricingStatus ? { pricingStatus } : {}),
 				contextWindow: toPositiveNumber(entry.context_length, baseModel.contextWindow),
 				maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), baseModel.maxTokens),
 				compat: {
@@ -2724,11 +2822,30 @@ export function fetchOpenRouterChatModels(
 			};
 		},
 		fetch: options.fetch,
+		signal: options.signal
+			? AbortSignal.any([
+					options.signal,
+					AbortSignal.timeout(options.timeoutMs ?? DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS),
+				])
+			: undefined,
 	});
 }
 
 type OpenRouterListingFields<TApi extends Api> = Pick<ModelSpec<TApi>, "kind" | "input"> &
-	Partial<Pick<ModelSpec<TApi>, "baseUrl" | "cost" | "contextWindow" | "maxTokens">>;
+	Partial<
+		Pick<ModelSpec<TApi>, "baseUrl" | "cost" | "contextWindow" | "maxTokens" | "priceCharges" | "pricingStatus">
+	>;
+
+async function mapOpenRouterItems<T>(items: readonly T[], visit: (item: T) => Promise<void>, limit = 8): Promise<void> {
+	let next = 0;
+	const worker = async () => {
+		while (next < items.length) {
+			const item = items[next++];
+			await visit(item);
+		}
+	};
+	await Promise.all(Array.from({ length: Math.min(limit, items.length) }, () => worker()));
+}
 
 export function openrouterModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
 	const apiKey = config?.apiKey;
@@ -2741,6 +2858,7 @@ export function openrouterModelManagerOptions(config?: ProviderConfig): ModelMan
 		path: string,
 		describe: (entry: OpenAICompatibleModelRecord) => OpenRouterListingFields<TApi>,
 		byModality?: { modality: string; query?: true },
+		signal?: AbortSignal,
 	) => {
 		const query = byModality?.query ? { output_modalities: byModality.modality } : undefined;
 		const models = await fetchOpenAICompatibleModels({
@@ -2769,6 +2887,9 @@ export function openrouterModelManagerOptions(config?: ProviderConfig): ModelMan
 				...describe(entry),
 			}),
 			fetch: config?.fetch,
+			signal: signal
+				? AbortSignal.any([signal, AbortSignal.timeout(DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS)])
+				: undefined,
 		});
 		return { label, endpoint: `${baseUrl}${path}/models${query ? `?${new URLSearchParams(query)}` : ""}`, models };
 	};
@@ -2778,58 +2899,52 @@ export function openrouterModelManagerOptions(config?: ProviderConfig): ModelMan
 		cacheProviderId: resolveModelCacheProviderId("openrouter", { apiKey, baseUrl }),
 		// A keyed `/models` lists only guardrail-allowed models; bundled rows must not widen it.
 		dynamicModelsAuthoritative: true,
-		fetchDynamicModels: async () => {
-			const tokenCosts = new Map<string, ModelCost>();
-			const chatModels = await fetchOpenRouterChatModels({
+		// OpenRouter zeros are live quotes (including explicit free rates), not
+		// missing evidence that should resurrect a stale bundled price.
+		dynamicCostAuthoritative: true,
+		fetchDynamicModels: async signal => {
+			const tokenCosts = new Map<string, OpenRouterImageRosterCost>();
+			// Start chat and every independent listing together; a failed chat roster
+			// returns before any best-effort price enrichment runs.
+			const chatModelsPromise = fetchOpenRouterChatModels({
 				baseUrl,
 				apiKey,
 				fetch: config?.fetch,
+				signal,
 				tokenCosts,
 			});
-			const [...listings] = await Promise.all([
-				// Image models missing from the chat roster fetch their endpoint price card.
+			const listingsPromise = Promise.all([
 				fetchListing(
 					"image",
 					"openrouter-images",
 					"/images",
-					entry => {
-						const priced = typeof entry.id === "string" ? tokenCosts.get(entry.id) : undefined;
-						return {
-							kind: "image",
-							input: ["text", "image"],
-							...(priced && hasOpenRouterTokenPrice(priced) ? { cost: priced } : {}),
-						};
-					},
+					() => ({ kind: "image", input: ["text", "image"] }),
 					{ modality: "image" },
-				).then(async listing => {
-					if (listing.models) {
-						await Promise.all(
-							listing.models.map(async model => {
-								if (model.cost.image || hasOpenRouterTokenPrice(model.cost)) return;
-								const endpointCost = await fetchOpenRouterImageEndpointCost(baseUrl, model.id, config);
-								if (endpointCost) model.cost = endpointCost;
-							}),
-						);
-					}
-					return listing;
-				}),
+					signal,
+				),
 				// Decision models are absent from the default roster and answer only on the Decisions API.
 				fetchListing(
 					"decision",
 					"openrouter-decisions",
 					"",
 					entry => {
-						const pricing = isRecord(entry.pricing) ? entry.pricing : {};
+						const { cost, priceCharges, variable } = openRouterTokenPricing(
+							isRecord(entry.pricing) ? entry.pricing : {},
+							{ requestAsImage: true },
+						);
+						const pricingStatus = openRouterListingPricingStatus(
+							openRouterEntryId(entry),
+							variable,
+							priceCharges,
+							cost,
+						);
 						return {
 							baseUrl: decisionsBaseUrl,
 							kind: "judge",
 							input: ["text"],
-							cost: {
-								input: openRouterPerMillion(pricing.prompt),
-								output: openRouterPerMillion(pricing.completion),
-								cacheRead: 0,
-								cacheWrite: 0,
-							},
+							cost,
+							...(priceCharges.length > 0 ? { priceCharges } : {}),
+							...(pricingStatus ? { pricingStatus } : {}),
 							// Some rows advertise `0` for unknown limits.
 							contextWindow: toPositiveNumber(entry.context_length, null),
 							maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), null),
@@ -2843,61 +2958,176 @@ export function openrouterModelManagerOptions(config?: ProviderConfig): ModelMan
 					"",
 					entry => {
 						const architecture = isRecord(entry.architecture) ? entry.architecture : undefined;
-						const pricing = isRecord(entry.pricing) ? entry.pricing : {};
-						const perRequest = Number(pricing.request ?? 0);
+						const { cost, priceCharges, variable } = openRouterTokenPricing(
+							isRecord(entry.pricing) ? entry.pricing : {},
+							{ requestAsImage: true },
+						);
+						const pricingStatus = openRouterListingPricingStatus(
+							openRouterEntryId(entry),
+							variable,
+							priceCharges,
+							cost,
+						);
 						return {
 							kind: "rerank",
 							input: Array.isArray(architecture?.input_modalities)
 								? toInputCapabilities(architecture.input_modalities)
 								: ["text"],
-							cost:
-								Number.isFinite(perRequest) && perRequest > 0
-									? {
-											input: 0,
-											output: 0,
-											cacheRead: 0,
-											cacheWrite: 0,
-											image: { output: perRequest, unit: "request" },
-										}
-									: {
-											input: openRouterPerMillion(pricing.prompt),
-											output: openRouterPerMillion(pricing.completion),
-											cacheRead: 0,
-											cacheWrite: 0,
-										},
+							cost,
+							...(priceCharges.length > 0 ? { priceCharges } : {}),
+							...(pricingStatus ? { pricingStatus } : {}),
 							contextWindow: toPositiveNumber(entry.context_length, null),
 							maxTokens: toPositiveNumber(openRouterMaxCompletionTokens(entry), null),
 						};
 					},
 					{ modality: "rerank", query: true },
 				),
-				// Video is billed per output second/SKU; ModelCost has no duration axis.
-				fetchListing("video", "openrouter-video", "/videos", () => ({ kind: "video", input: ["text", "image"] })),
-				fetchListing("embedding", "openai-embeddings", "/embeddings", entry => ({
-					kind: "embedding",
-					input: ["text"],
-					cost: {
-						input: openRouterPerMillion(isRecord(entry.pricing) ? entry.pricing.prompt : undefined),
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
+				// Video SKUs stay dynamic: their units are not token rates.
+				fetchListing("video", "openrouter-video", "/videos", entry => {
+					const { priceCharges, variable } = openRouterVideoPricing(entry.pricing_skus);
+					const pricingStatus = openRouterListingPricingStatus(openRouterEntryId(entry), variable, priceCharges);
+					return {
+						kind: "video",
+						input: ["text", "image"],
+						...(priceCharges.length > 0 ? { priceCharges } : {}),
+						...(pricingStatus ? { pricingStatus } : {}),
+					};
+				}),
+				fetchListing("embedding", "openai-embeddings", "/embeddings", entry => {
+					const { cost, priceCharges, variable } = openRouterTokenPricing(
+						isRecord(entry.pricing) ? entry.pricing : {},
+					);
+					const pricingStatus = openRouterListingPricingStatus(
+						openRouterEntryId(entry),
+						variable,
+						priceCharges,
+						cost,
+					);
+					return {
+						kind: "embedding",
+						input: ["text"],
+						cost,
+						...(priceCharges.length > 0 ? { priceCharges } : {}),
+						...(pricingStatus ? { pricingStatus } : {}),
+						contextWindow: toPositiveNumber(entry.context_length, null),
+					};
+				}),
+				fetchListing(
+					"speech",
+					"openai-speech",
+					"",
+					entry => {
+						const { cost, priceCharges, variable } = openRouterTokenPricing(
+							isRecord(entry.pricing) ? entry.pricing : {},
+						);
+						const pricingStatus = openRouterListingPricingStatus(
+							openRouterEntryId(entry),
+							variable,
+							priceCharges,
+							cost,
+						);
+						return {
+							kind: "tts",
+							input: ["text"],
+							cost,
+							...(priceCharges.length > 0 ? { priceCharges } : {}),
+							...(pricingStatus ? { pricingStatus } : {}),
+						};
 					},
-					contextWindow: toPositiveNumber(entry.context_length, null),
-				})),
+					{ modality: "speech", query: true },
+					signal,
+				),
+				fetchListing(
+					"transcription",
+					"openai-transcriptions",
+					"",
+					entry => {
+						const { cost, priceCharges, variable } = openRouterTokenPricing(
+							isRecord(entry.pricing) ? entry.pricing : {},
+						);
+						const pricingStatus = openRouterListingPricingStatus(
+							openRouterEntryId(entry),
+							variable,
+							priceCharges,
+							cost,
+						);
+						return {
+							kind: "stt",
+							input: ["audio"],
+							cost,
+							...(priceCharges.length > 0 ? { priceCharges } : {}),
+							...(pricingStatus ? { pricingStatus } : {}),
+						};
+					},
+					{ modality: "transcription", query: true },
+					signal,
+				),
 			]);
+			const chatModels = await chatModelsPromise;
+			if (chatModels === null) {
+				void listingsPromise.catch(() => undefined);
+				logger.warn("OpenRouter chat model discovery unavailable; keeping cached model catalog", {
+					endpoint: `${baseUrl}/models`,
+				});
+				return null;
+			}
+			const listings = await listingsPromise;
+			await Promise.all(
+				listings.map(async listing => {
+					if (!listing.models) return;
+					const models = listing.models as readonly ModelSpec<Api>[];
+					if (listing.label === "image") {
+						for (const model of models) {
+							const roster = tokenCosts.get(model.id);
+							const cost = openRouterImageTokenCost(roster);
+							const priceCharges = roster?.priceCharges?.filter(item => item.key !== "image_output") ?? [];
+							const pricingStatus = openRouterListingPricingStatus(
+								model.id,
+								roster?.variable ?? false,
+								priceCharges,
+								cost,
+							);
+							if (cost) model.cost = cost;
+							if (priceCharges.length > 0) model.priceCharges = priceCharges;
+							if (pricingStatus) model.pricingStatus = pricingStatus;
+						}
+						await withOpenRouterEnrichmentBudget(async enrichmentSignal => {
+							await mapOpenRouterItems(models, async model => {
+								if (enrichmentSignal.aborted) return;
+								const endpointPricing = await fetchOpenRouterImageEndpointPricing(
+									baseUrl,
+									model.id,
+									config,
+									enrichmentSignal,
+								);
+								if (!endpointPricing || enrichmentSignal.aborted) return;
+								if (!model.cost.image && !hasOpenRouterTokenPrice(model.cost) && endpointPricing.cost) {
+									model.cost = endpointPricing.cost;
+								}
+								const merged = mergeOpenRouterPriceCharges(model.priceCharges, endpointPricing.priceCharges);
+								if (merged.length > 0) model.priceCharges = merged;
+								if (
+									model.cost.image ||
+									hasOpenRouterTokenPrice(model.cost) ||
+									(model.priceCharges?.length ?? 0) > 0
+								) {
+									delete model.pricingStatus;
+								}
+							});
+						});
+					} else if (listing.label === "speech" || listing.label === "transcription") {
+						await withOpenRouterEnrichmentBudget(enrichmentSignal =>
+							enrichOpenRouterModelPages(models, baseUrl, config, enrichmentSignal),
+						);
+					}
+				}),
+			);
 			for (const { label, endpoint, models } of listings) {
 				if (models === null) {
 					logger.warn(`OpenRouter ${label} model discovery unavailable; preserving other model discovery`, {
 						endpoint,
 					});
 				}
-			}
-			// Without the chat roster, keep cached rows rather than prune on a media-only response.
-			if (chatModels === null) {
-				logger.warn("OpenRouter chat model discovery unavailable; keeping cached model catalog", {
-					endpoint: `${baseUrl}/models`,
-				});
-				return null;
 			}
 			const models = new Map<string, ModelSpec<Api>>();
 			for (const model of chatModels) models.set(model.id, model);

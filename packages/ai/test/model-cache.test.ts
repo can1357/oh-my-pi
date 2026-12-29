@@ -157,4 +157,23 @@ describe("model cache with authoritative provider discovery", () => {
 			"hf:zai-org/GLM-5.1",
 		]);
 	});
+
+	it("round-trips dynamic price charges through discovery and cache", async () => {
+		const model = syntheticModel("hf:video");
+		model.priceCharges = [{ key: "video_tokens", amount: 0.000007, unit: "video token", label: "video tokens" }];
+		const result = await resolveProviderModels(
+			{
+				providerId: "synthetic",
+				staticModels: [],
+				dynamicModelsAuthoritative: true,
+				fetchDynamicModels: async () => [model],
+				cacheDbPath: dbPath,
+			},
+			"online",
+		);
+		expect(result.models[0]?.priceCharges).toEqual(model.priceCharges);
+		expect(readModelCache("synthetic", TTL_MS, Date.now, dbPath)?.models[0]?.priceCharges).toEqual(
+			model.priceCharges,
+		);
+	});
 });

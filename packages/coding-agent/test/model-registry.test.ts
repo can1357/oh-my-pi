@@ -1290,6 +1290,17 @@ describe("ModelRegistry", () => {
 			expect(gpt56?.cost.longContext).toMatchObject({ inputThreshold: 272_000, input: 8, output: 30 });
 		});
 
+		test("model override changing the image billing unit replaces inherited legs", () => {
+			const base = row("openrouter", "img/unit-override", "openrouter-images", "https://openrouter.ai/api/v1", {
+				input: ["text", "image"],
+				cost: { ...ZERO_COST, image: { output: 0.02, input: 0.008, unit: "image" } },
+			});
+			const sameUnit = applyModelPatch(base, { cost: { image: { output: 0.03 } } }, "merge");
+			expect(sameUnit.cost.image).toEqual({ output: 0.03, input: 0.008, unit: "image" });
+			const newUnit = applyModelPatch(base, { cost: { image: { output: 0.03, unit: "megapixel" } } }, "merge");
+			expect(newUnit.cost.image).toEqual({ output: 0.03, unit: "megapixel" });
+		});
+
 		test("non-price overrides keep scheduled rates while user prices stay fixed across tariff changes", () => {
 			const registry = create({
 				deepseek: {

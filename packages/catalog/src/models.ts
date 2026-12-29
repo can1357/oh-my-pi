@@ -137,10 +137,13 @@ export function getBundledModelSliceHash(models: readonly unknown[]): string | u
 }
 
 /** Resolve display semantics without mistaking an absent rate card for a free model. */
-export function getModelPricingStatus(model: Pick<Model<Api>, "cost" | "pricingStatus">): ModelPricingStatus {
+export function getModelPricingStatus(
+	model: Pick<Model<Api>, "cost" | "pricingStatus" | "priceCharges">,
+): ModelPricingStatus {
 	const cost = getEffectiveTokenCost(model.cost);
 	if (cost.input !== 0 || cost.output !== 0 || cost.cacheRead !== 0 || cost.cacheWrite !== 0) return "fixed";
 	if ((model.cost.image?.output ?? 0) > 0 || (model.cost.image?.input ?? 0) > 0) return "fixed";
+	if (model.priceCharges?.length) return model.priceCharges.length > 1 ? "variable" : "fixed";
 	return model.pricingStatus ?? "unknown";
 }
 

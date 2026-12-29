@@ -10,6 +10,7 @@
 
 ### Fixed
 
+- Image generation now estimates an omitted provider cost using the model's per-image, per-megapixel, or per-request rate instead of multiplying every unit by the image count, and preserves an explicitly reported zero cost ([#24838](https://github.com/can1357/oh-my-pi/pull/24838)).
 - Codex usage reports now distinguish an unavailable cache-read count from a reported count of zero ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
 - Codex now retries gateway stream interruptions that occur before any output is delivered, rather than ending the turn immediately ([#24654](https://github.com/can1357/oh-my-pi/pull/24654) by [@nakayama-shizuno](https://github.com/nakayama-shizuno)).
 - Large streamed tool calls, such as `write` and `edit`, stay responsive with the Google Interactions provider ([#24639](https://github.com/can1357/oh-my-pi/pull/24639) by [@eggpeat](https://github.com/eggpeat)).

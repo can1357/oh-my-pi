@@ -548,6 +548,8 @@ type Usage struct {
 	CacheReadMissing *bool `json:"cacheReadMissing,omitempty"`
 	// The provider reported no token counts: they and `cost` are unknown, not zero.
 	TokensMissing *bool `json:"tokensMissing,omitempty"`
+	// The provider omitted its monetary cost: zero is a placeholder, not a reported zero.
+	CostMissing *bool `json:"costMissing,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -577,6 +579,7 @@ func (v *Usage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("aiuMissing", &out.AiuMissing)
 	d.optional("cacheReadMissing", &out.CacheReadMissing)
 	d.optional("tokensMissing", &out.TokensMissing)
+	d.optional("costMissing", &out.CostMissing)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err

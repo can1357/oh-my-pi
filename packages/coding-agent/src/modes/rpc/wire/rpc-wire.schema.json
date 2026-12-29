@@ -1256,6 +1256,10 @@
 				"tokensMissing": {
 					"type": "boolean",
 					"description": "The provider reported no token counts: they and `cost` are unknown, not zero."
+				},
+				"costMissing": {
+					"type": "boolean",
+					"description": "The provider omitted its monetary cost: zero is a placeholder, not a reported zero."
 				}
 			},
 			"required": [

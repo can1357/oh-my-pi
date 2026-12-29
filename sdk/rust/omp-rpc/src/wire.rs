@@ -768,6 +768,8 @@ pub struct Usage {
 	pub cache_read_missing: Option<bool>,
 	/// The provider reported no token counts: they and `cost` are unknown, not zero.
 	pub tokens_missing: Option<bool>,
+	/// The provider omitted its monetary cost: zero is a placeholder, not a reported zero.
+	pub cost_missing: Option<bool>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -826,6 +828,9 @@ impl Serialize for Usage {
 		if let Some(value) = &self.tokens_missing {
 			map.serialize_entry("tokensMissing", value)?;
 		}
+		if let Some(value) = &self.cost_missing {
+			map.serialize_entry("costMissing", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"input" if self.input.is_some() => continue,
@@ -845,6 +850,7 @@ impl Serialize for Usage {
 				"aiuMissing" if self.aiu_missing.is_some() => continue,
 				"cacheReadMissing" if self.cache_read_missing.is_some() => continue,
 				"tokensMissing" if self.tokens_missing.is_some() => continue,
+				"costMissing" if self.cost_missing.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -874,6 +880,7 @@ impl<'de> Deserialize<'de> for Usage {
 			aiu_missing: take(&mut extra, "aiuMissing"),
 			cache_read_missing: take(&mut extra, "cacheReadMissing"),
 			tokens_missing: take(&mut extra, "tokensMissing"),
+			cost_missing: take(&mut extra, "costMissing"),
 			extra,
 		})
 	}

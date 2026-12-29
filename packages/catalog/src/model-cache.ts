@@ -17,7 +17,7 @@ import {
 } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import rules from "./compat/rules.json" with { type: "json" };
-import { ImageCostShape } from "./pricing";
+import { ImageCostShape, PriceChargeShape } from "./pricing";
 import type { Api, Model } from "./types";
 
 // Rows persist fully materialized Models so compatible warm-cache reads do not
@@ -49,7 +49,7 @@ const HEADER_RESTORE_VERSION = 1;
  * semantics change without an app-version change. The compiled-rules content
  * hash catches every KDL policy edit even when the package version is unchanged.
  */
-const MODEL_MATERIALIZATION_VERSION = 2;
+const MODEL_MATERIALIZATION_VERSION = 5;
 const plainModelPolicy = `app-${VERSION}:builder-${MODEL_MATERIALIZATION_VERSION}:rules-${rules.version}-${rules.hash}`;
 // Old binaries must never mistake a compact compat reference for a resolved compat record.
 const compactModelPolicy = `${plainModelPolicy}:compat-ref-1`;
@@ -915,6 +915,7 @@ const MaterializedModel = type({
 	supportsComputerUseConfig: "boolean | null",
 	contextWindow: "number > 0 | null",
 	maxTokens: "number > 0 | null",
+	"priceCharges?": PriceChargeShape.array().or("undefined"),
 	identity: { class: "string" },
 	"compat?": type("object")
 		.narrow(compat => !Array.isArray(compat))

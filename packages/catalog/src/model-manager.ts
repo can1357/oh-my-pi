@@ -11,7 +11,7 @@ import {
 	getBundledProviderModelHash,
 	isBundledModelSlice,
 } from "./models";
-import { ImageCostShape, TimeBasedCostShape } from "./pricing";
+import { ImageCostShape, PriceChargeShape, TimeBasedCostShape } from "./pricing";
 import {
 	type Api,
 	INPUT_MODALITIES,
@@ -827,6 +827,7 @@ function mergeDynamicModel<TApi extends Api>(
 			dynamicModel.pricingStatus === "free"
 				? dynamicModel.cost
 				: mergeDiscoveryCost(dynamicModel.cost, existingModel.cost, authority.cost),
+		priceCharges: dynamicModel.priceCharges,
 		contextWindow: preferDiscoveryLimit(dynamicModel.contextWindow, existingModel.contextWindow),
 		maxTokens: preferDiscoveryLimit(dynamicModel.maxTokens, existingModel.maxTokens),
 		headers: resolveHeaders
@@ -861,6 +862,18 @@ function mergeDiscoveryImageCost(
 	fallback: ModelCost["image"],
 	zeroIsPrice: boolean,
 ): ModelCost["image"] {
+	// A rate for one billing unit cannot be relabeled as another: when the live
+	// card changes units, it replaces the fallback card as a whole.
+	if (live && fallback && (live.unit ?? "image") !== (fallback.unit ?? "image")) {
+		const output = live.output !== undefined && live.output > 0 ? live.output : undefined;
+		const input = live.input !== undefined && live.input > 0 ? live.input : undefined;
+		if (output === undefined && input === undefined) return undefined;
+		return {
+			...(output !== undefined && { output }),
+			...(input !== undefined && { input }),
+			...(live.unit !== undefined ? { unit: live.unit } : {}),
+		};
+	}
 	const output =
 		live?.output !== undefined
 			? preferDiscoveryCost(live.output, fallback?.output ?? 0, zeroIsPrice)
@@ -968,4 +981,5 @@ const ModelSpecShape = type({
 	}),
 	contextWindow: "number > 0 | null",
 	maxTokens: "number > 0 | null",
+	"priceCharges?": PriceChargeShape.array().or("undefined"),
 });

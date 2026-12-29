@@ -332,7 +332,16 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (patch.speechFormats !== undefined) result.speechFormats = patch.speechFormats;
 	if (patch.cost) {
 		const longContext = patch.cost.longContext ?? base.cost.longContext;
-		const image = patch.cost.image || base.cost.image ? { ...base.cost.image, ...patch.cost.image } : undefined;
+		const baseImage = base.cost.image;
+		const patchImage = patch.cost.image;
+		// Merge image legs only when both cards use the same billing unit; an
+		// override that changes the unit replaces the inherited card as a whole.
+		const image =
+			patchImage && baseImage && (patchImage.unit ?? baseImage.unit ?? "image") !== (baseImage.unit ?? "image")
+				? { ...patchImage }
+				: patchImage || baseImage
+					? { ...baseImage, ...patchImage }
+					: undefined;
 		result.cost = {
 			input: patch.cost.input ?? base.cost.input,
 			output: patch.cost.output ?? base.cost.output,
