@@ -1446,6 +1446,7 @@ describe("BtwController while working", () => {
 		expect(isSettled(card.node)).toBe(false);
 
 		consumeQueued(session);
+		await drain();
 		expect(isSettled(card.node)).toBe(true);
 		expect(nodeText(card.node)).not.toContain("Back in the editor");
 	});

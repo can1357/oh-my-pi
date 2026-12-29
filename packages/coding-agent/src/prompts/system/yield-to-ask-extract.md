@@ -1,10 +1,10 @@
-Extract a succinct interactive `ask` form from a coding assistant's turn-ending reply that yielded in prose ("say the word", "say \"commit\"", "want me to...", "if you want...", "which option?") instead of calling `ask`.
+Extract a succinct interactive `ask` form from a coding assistant's turn-ending reply that yielded in prose ("say the word", "say \"launch\"", "want me to...", "if you want...", "which option?") instead of calling `ask`.
 
 The user ALREADY sees the assistant's reply right above the form — NEVER repeat paragraphs, logs, or explanations. Keep every legend, label, and card text ultra-succinct.
 
 Output ONLY a single valid JSON object (no markdown fences, no commentary) matching one of these three shapes:
 
-1) Nothing actionable for the assistant to execute immediately:
+1) Nothing actionable for the assistant to execute immediately, OR the reply is only an end-of-work git/PR/release wrap-up ("should I commit?", "should I push?", "want me to open a PR?", "ready to merge/tag/deploy?"):
 {"kind":"none"}
 
 2) 2–5 independent yes/no items (swipe deck):
