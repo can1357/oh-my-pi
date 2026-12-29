@@ -21,7 +21,7 @@ import * as spotlightAccess from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { type SpotlightSessionAccess, spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { withTimeout } from "@oh-my-pi/pi-utils";
-import { assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
+import { appendTrimmableTurn, assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
 
 const IDLE_TIMEOUT_MS = 60_000;
 function flushSettlingCheck(): Promise<void> {
@@ -109,8 +109,7 @@ describe("prefix-aware idle compaction routing", () => {
 
 	it("defers a cross-provider switch until the next user submission and cancels a switch back before submission", async () => {
 		const sessionManager = SessionManager.inMemory(harness.cwd);
-		sessionManager.appendMessage(userMessage("recent task"));
-		sessionManager.appendMessage(assistantMessage());
+		appendTrimmableTurn(sessionManager);
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
@@ -119,6 +118,7 @@ describe("prefix-aware idle compaction routing", () => {
 				"compaction.idleMethodOrder": ["soft", "spotlight"],
 				"compaction.idleThresholdTokens": 1,
 				"compaction.idleTimeoutSeconds": 3600,
+				"compaction.spotlightTargetTokens": 200,
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
@@ -158,8 +158,7 @@ describe("prefix-aware idle compaction routing", () => {
 
 	it("exposes and cancels pending cold-resume and model-switch compaction before submission", async () => {
 		const sessionManager = SessionManager.inMemory(harness.cwd);
-		sessionManager.appendMessage(userMessage("recent task"));
-		sessionManager.appendMessage(assistantMessage());
+		appendTrimmableTurn(sessionManager);
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
@@ -167,7 +166,7 @@ describe("prefix-aware idle compaction routing", () => {
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 1,
 				"compaction.idleTimeoutSeconds": 3600,
-				"compaction.spotlightTargetTokens": 80_000,
+				"compaction.spotlightTargetTokens": 200,
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
@@ -195,7 +194,7 @@ describe("prefix-aware idle compaction routing", () => {
 			method: "spotlight",
 			methods: ["spotlight", "shake"],
 			reason: "model-switch",
-			targetTokens: 80_000,
+			targetTokens: 200,
 		});
 
 		// Switching back to the original model clears the pending preview.
@@ -209,7 +208,7 @@ describe("prefix-aware idle compaction routing", () => {
 			method: "shake",
 			methods: ["shake"],
 			reason: "model-switch",
-			targetTokens: 80_000,
+			targetTokens: 200,
 		});
 
 		// Cancelling clears the pending preview and prevents the next user turn from compacting.
@@ -224,7 +223,7 @@ describe("prefix-aware idle compaction routing", () => {
 		expect(session.getPendingColdCompaction()).toMatchObject({
 			method: "shake",
 			reason: "model-switch",
-			targetTokens: 80_000,
+			targetTokens: 200,
 		});
 		await session.prompt("run shake on this switch");
 		expect(shake).toHaveBeenCalledTimes(1);
@@ -240,8 +239,7 @@ describe("prefix-aware idle compaction routing", () => {
 		/** A session whose next submission after a switch owes the model-switch shake the composer previews. */
 		function startSession(responses: MockResponse[]) {
 			const sessionManager = SessionManager.inMemory(harness.cwd);
-			sessionManager.appendMessage(userMessage("recent task"));
-			sessionManager.appendMessage(assistantMessage());
+			appendTrimmableTurn(sessionManager);
 			const created = harness.create({
 				sessionManager,
 				mock: { responses },
@@ -250,6 +248,7 @@ describe("prefix-aware idle compaction routing", () => {
 					"compaction.idleMethodOrder": ["shake"],
 					"compaction.idleThresholdTokens": 1,
 					"compaction.idleTimeoutSeconds": 3600,
+					"compaction.spotlightTargetTokens": 200,
 				},
 			});
 			created.session.agent.replaceMessages(created.session.buildDisplaySessionContext().messages);
@@ -330,7 +329,21 @@ describe("prefix-aware idle compaction routing", () => {
 	] as const)("checks idle pressure on cache expiry: %o", async ({ managed, source, tokens, pending }) => {
 		const sessionManager = SessionManager.inMemory(harness.cwd);
 		const timestamp = Date.now() - 86_400_000;
-		sessionManager.appendMessage({ ...userMessage("old task ".repeat(20_000)), timestamp });
+		sessionManager.appendMessage({ ...userMessage("old task"), timestamp });
+		sessionManager.appendMessage(
+			assistantMessage([{ type: "toolCall", id: "tc-1", name: "bash", arguments: { command: "list" } }], {
+				timestamp,
+				stopReason: "toolUse",
+			}),
+		);
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "tc-1",
+			toolName: "bash",
+			content: [{ type: "text", text: "old task ".repeat(20_000) }],
+			isError: false,
+			timestamp,
+		});
 		const answer = assistantMessage("old reply", { timestamp: timestamp + 1_000 });
 		answer.usage.contextTokens = tokens;
 		answer.usage.contextTokensSource = source;
@@ -342,6 +355,7 @@ describe("prefix-aware idle compaction routing", () => {
 				"compaction.idleMethodOrder": ["shake"],
 				"compaction.idleThresholdTokens": 20_000,
 				"compaction.idleTimeoutSeconds": 300,
+				"compaction.spotlightTargetTokens": 200,
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
@@ -361,8 +375,7 @@ describe("prefix-aware idle compaction routing", () => {
 	it("surfaces and cancels pending cold-resume compaction on a resumed old session without any model switch", async () => {
 		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
 		const sessionManager = SessionManager.inMemory(harness.cwd);
-		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: tenDaysAgo });
-		sessionManager.appendMessage(assistantMessage("old reply", { timestamp: tenDaysAgo + 1_000 }));
+		appendTrimmableTurn(sessionManager, tenDaysAgo);
 		const { session } = harness.create({
 			sessionManager,
 			settings: {
@@ -370,7 +383,7 @@ describe("prefix-aware idle compaction routing", () => {
 				"compaction.idleMethodOrder": ["spotlight", "shake"],
 				"compaction.idleThresholdTokens": 1,
 				"compaction.idleTimeoutSeconds": 300,
-				"compaction.spotlightTargetTokens": 64_000,
+				"compaction.spotlightTargetTokens": 200,
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
@@ -391,7 +404,7 @@ describe("prefix-aware idle compaction routing", () => {
 			method: "spotlight",
 			methods: ["spotlight", "shake"],
 			reason: "idle-timeout",
-			targetTokens: 64_000,
+			targetTokens: 200,
 		});
 
 		// Cancelling suppresses the cold-resume pass on the next user turn.
@@ -405,8 +418,7 @@ describe("prefix-aware idle compaction routing", () => {
 		const resumedSession = () => {
 			const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
 			const sessionManager = SessionManager.inMemory(harness.cwd);
-			sessionManager.appendMessage({ ...userMessage("old task"), timestamp: tenDaysAgo });
-			sessionManager.appendMessage(assistantMessage("old reply", { timestamp: tenDaysAgo + 1_000 }));
+			appendTrimmableTurn(sessionManager, tenDaysAgo);
 			const { session } = harness.create({
 				sessionManager,
 				settings: {
@@ -414,6 +426,7 @@ describe("prefix-aware idle compaction routing", () => {
 					"compaction.idleMethodOrder": ["spotlight", "shake"],
 					"compaction.idleThresholdTokens": 1,
 					"compaction.idleTimeoutSeconds": 300,
+					"compaction.spotlightTargetTokens": 200,
 				},
 			});
 			session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
@@ -615,6 +628,110 @@ describe("prefix-aware idle compaction routing", () => {
 		expect(
 			session.messages.some(m => m.role === "custom" && m.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE),
 		).toBe(false);
+	});
+
+	it.each([
+		{
+			name: "leaves history alone when a cold shake would free a sliver of the context",
+			contextTokens: 60_000,
+			shakes: 0,
+		},
+		{
+			name: "shakes on a cold cache when the same output is a large share of the context",
+			contextTokens: 6_000,
+			shakes: 1,
+		},
+	])("$name", async ({ contextTokens, shakes }) => {
+		const twoHoursAgo = Date.now() - 2 * 60 * 60_000;
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		appendTrimmableTurn(sessionManager, twoHoursAgo);
+
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"spotlight.experiment.enabled": true,
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["spotlight", "shake"],
+				"compaction.idleThresholdTokens": 500,
+				"compaction.spotlightTargetTokens": 200,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		session.modelRegistry.authStorage.keys.setRuntime(session.model!.provider, "test-key");
+		session.modelRegistry.authStorage.keys.setRuntime("stencil", "test-stencil-token");
+		vi.spyOn(session, "offersSpotlightCompaction").mockReturnValue(true);
+		session.agent.getApiKey = () => "test-key";
+		session.agent.streamFn = () => {
+			throw new Error("stop-before-network");
+		};
+		vi.spyOn(session, "getContextUsage").mockReturnValue({
+			tokens: contextTokens,
+			contextWindow: 200_000,
+			percent: contextTokens / 2_000,
+		});
+		vi.spyOn(session, "getPromptCacheStatus").mockReturnValue({
+			state: "cold",
+			reason: { kind: "expired", at: Date.now() - 60_000 },
+			inferred: false,
+			tier: "long",
+			touchedAt: twoHoursAgo,
+			ttlMs: 3_600_000,
+			cachedTokens: contextTokens,
+			nextTokens: contextTokens,
+		});
+		const rank = vi.spyOn(SpotlightClient.prototype, "rank").mockImplementation(async req => ({
+			scores: { followup: req.items.map(() => 0.1), state: req.items.map(() => 0.1) },
+			inputTokens: 100,
+			costUsd: 0,
+			ms: 1,
+			requestId: "savings-share",
+		}));
+		const warnings: string[] = [];
+		const ended: string[] = [];
+		session.subscribe(event => {
+			if (event.type !== "auto_compaction_end") return;
+			ended.push(event.action);
+			if (event.errorMessage) warnings.push(event.errorMessage);
+		});
+
+		// The composer announces exactly what the send then does.
+		expect(session.getPendingColdCompaction()?.method).toBe(shakes > 0 ? "spotlight" : undefined);
+		try {
+			await session.prompt("cold followup");
+		} catch (err) {
+			if (!(err instanceof Error) || !err.message.includes("stop-before-network")) throw err;
+		}
+
+		const deltas = sessionManager
+			.getBranch()
+			.filter(entry => entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE);
+		expect(deltas).toHaveLength(shakes);
+		// A pass that cannot pay off never buys a ranking, and is no fault to warn about.
+		expect(rank.mock.calls.length > 0).toBe(shakes > 0);
+		expect(ended).toEqual(shakes > 0 ? ["spotlight"] : []);
+		expect(warnings).toEqual([]);
+	});
+
+	it("previews a cold shake once the branch holds something worth trimming", () => {
+		const tenDaysAgo = Date.now() - 10 * 24 * 60 * 60_000;
+		const sessionManager = SessionManager.inMemory(harness.cwd);
+		sessionManager.appendMessage({ ...userMessage("old task"), timestamp: tenDaysAgo });
+		sessionManager.appendMessage(assistantMessage("old reply", { timestamp: tenDaysAgo }));
+		const { session } = harness.create({
+			sessionManager,
+			settings: {
+				"compaction.idleEnabled": true,
+				"compaction.idleMethodOrder": ["shake"],
+				"compaction.idleThresholdTokens": 1,
+				"compaction.spotlightTargetTokens": 200,
+			},
+		});
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		expect(session.getPendingColdCompaction()).toBeUndefined();
+
+		appendTrimmableTurn(sessionManager, tenDaysAgo);
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		expect(session.getPendingColdCompaction()?.method).toBe("shake");
 	});
 
 	it("skips spotlight when Stencil auth or Spotlight privileges (403 waitlisted) are absent and advances cleanly to the next method", async () => {
