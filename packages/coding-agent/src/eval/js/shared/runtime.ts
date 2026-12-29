@@ -15,12 +15,16 @@ import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { EvalTableColumn } from "../../../tools/details/eval";
 import { type EvalDisplayOutput, evalImageMetadata } from "../../types";
 import { indexPreludeSnippets, samePreludeSnippet } from "../../prelude-sync";
-import type { EvalPreludeSource } from "../worker-protocol";
+import {
+	RUN_GONE_MESSAGE,
+	RUN_INTERRUPTED_MESSAGE,
+	type EvalPreludeSource,
+	type RunTouchLog,
+} from "../worker-protocol";
 import { createHelpers, type HelperBundle } from "./helpers";
 import { awaitMaybePromise, indirectEval } from "./indirect-eval";
 import { LocalModuleLoader } from "./local-module-loader";
 import { JAVASCRIPT_PRELUDE_SOURCE } from "./prelude";
-import type { RunTouchLog } from "../worker-protocol";
 import { trackedBuiltin } from "./file-tracking";
 import { diagnoseCellSyntaxError, wrapCode } from "./rewrite-imports";
 import type { JsStatusEvent } from "./types";
@@ -269,8 +273,23 @@ export class JsRuntime {
 				const hooks = this.#activeHooks("write");
 				// Outside a run there is no host session to journal it under; write in place.
 				// `__write__`: host handler in `eval/write-bridge.ts`.
-				if (hooks) await hooks.callTool("__write__", { path: filePath, content: text });
-				else await Bun.write(filePath, text);
+				if (hooks) {
+					try {
+						await hooks.callTool("__write__", { path: filePath, content: text });
+					} catch (error) {
+						// The host answers a call that arrives after its cell ended (or was interrupted)
+						// with an error instead of writing; write in place rather than lose the write,
+						// mirroring the Python prelude.
+						if (
+							error instanceof Error &&
+							(error.message.includes(RUN_GONE_MESSAGE) || error.message.includes(RUN_INTERRUPTED_MESSAGE))
+						) {
+							await Bun.write(filePath, text);
+						} else {
+							throw error;
+						}
+					}
+				} else await Bun.write(filePath, text);
 			},
 			emitStatus: event => this.#activeHooks("emitStatus")?.onDisplay({ type: "status", event }),
 		});
@@ -498,6 +517,8 @@ export class JsRuntime {
 	}
 
 	#activeHooks(action: string): RuntimeHooks | undefined {
+		// The host decides when a run is over: it keeps a cell open until its last tool call ends,
+		// so hooks stay live for work that outlives the cell's own code.
 		const hooks = this.#als.getStore()?.hooks;
 		if (!hooks) {
 			logger.warn("js runtime helper called outside an active run", { action });

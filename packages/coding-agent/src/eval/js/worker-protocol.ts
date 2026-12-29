@@ -39,6 +39,16 @@ export function evalErrorPayload(error: unknown): RunErrorPayload {
 
 export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
 
+/**
+ * Why the host refuses a tool call for a run it no longer tracks: the cell ended (or its session
+ * stopped) before the call arrived. The wording tells a task left running after its cell why its
+ * tool calls fail, and the worker-side `write()` falls back to a direct write on it.
+ */
+export const RUN_GONE_MESSAGE =
+	"Run no longer active: helper and tool calls must settle inside the cell that started them (a task left running after its cell cannot call tools)";
+/** Why the host refuses a tool call for a cell that was interrupted before the call arrived. */
+export const RUN_INTERRUPTED_MESSAGE = "Run was interrupted";
+
 /** Rebuilds a {@link RunErrorPayload} as a thrown error on the receiving side: a {@link ToolError} when flagged, else an Error. */
 export function errorFromRunPayload(payload: RunErrorPayload): Error {
 	const ctor = payload.isToolError ? ToolError : Error;

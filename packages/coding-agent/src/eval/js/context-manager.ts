@@ -59,6 +59,8 @@ import {
 	type RunErrorPayload,
 	type RunTouchLog,
 	evalErrorPayload,
+	RUN_GONE_MESSAGE,
+	RUN_INTERRUPTED_MESSAGE,
 	type SessionSnapshot,
 	type WorkerInbound,
 	type WorkerOutbound,
@@ -851,7 +853,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		safeSend(session, {
 			type: "tool-reply",
 			id: msg.id,
-			reply: { ok: false, error: { message: "Run no longer active" } },
+			reply: { ok: false, error: { message: RUN_GONE_MESSAGE } },
 		});
 		return;
 	}
@@ -859,7 +861,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		safeSend(session, {
 			type: "tool-reply",
 			id: msg.id,
-			reply: { ok: false, error: { message: "Run was interrupted" } },
+			reply: { ok: false, error: { message: RUN_INTERRUPTED_MESSAGE } },
 		});
 		return;
 	}
