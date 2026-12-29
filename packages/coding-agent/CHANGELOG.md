@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp session reload --all` runs `/reload keep` in local TUI and RPC sessions started with `session.allowCrossInstanceReload` enabled in the current profile. It waits for turns, compaction, session switches and dialogs to finish ([#24765](https://github.com/can1357/oh-my-pi/pull/24765) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Changed
 
 - Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
