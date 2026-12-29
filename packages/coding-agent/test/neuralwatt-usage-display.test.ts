@@ -99,6 +99,28 @@ it("shows daily free energy as unusable while the key's spending cap blocks it",
 	}
 });
 
+it("says a key is blocked without color and counts none of its cap as usable", async () => {
+	const usage = async (blocked: boolean) =>
+		stripVTControlCharacters(
+			formatUsageBreakdown(
+				[
+					await neuralwattReport({
+						key: { allowance: { limit_usd: 20, period: "weekly", spent_usd: 19, remaining_usd: 1, blocked } },
+					}),
+				],
+				[],
+				Date.now(),
+			),
+		);
+	const open = await usage(false);
+	expect(open).not.toContain("Blocked");
+	expect(open).toContain("0.05× quota left");
+	const blocked = await usage(true);
+	expect(blocked).toContain("Blocked");
+	expect(blocked).toContain("$19.00 / $20.00");
+	expect(blocked).toContain("0.00× quota left");
+});
+
 it("shows an overdrawn dollar balance as debt for any provider", () => {
 	for (const provider of ["neuralwatt", "venice"]) {
 		const { cli, tui } = render(provider, "Balance", { remaining: -1.5, unit: "usd" });

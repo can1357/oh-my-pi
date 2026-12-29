@@ -138,7 +138,12 @@ export const neuralwattUsageProvider: UsageProvider = {
 			if (row) {
 				// No pool: a spent cap stops every request on the key.
 				row.scope = { provider };
-				if (blocked === true) row.status = "exhausted";
+				if (blocked === true) {
+					row.status = "exhausted";
+					// A blocked key can have dollars left on its counters, but none it can spend.
+					row.amount = { ...row.amount, usedFraction: 1, remainingFraction: 0 };
+					row.notes = ["Blocked: Neuralwatt refuses requests on this key"];
+				}
 				limits.push(row);
 			}
 		}
