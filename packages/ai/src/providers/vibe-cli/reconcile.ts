@@ -13,8 +13,9 @@ import transcriptTemplate from "./transcript.md" with { type: "text" };
 
 type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
 
-// Vibe's prompt input is sent through ACP; budget UTF-8 bytes and leave room for framing.
-const REPLAY_TEXT_LIMIT = 150_000;
+// Vibe's ACP prompt has no transport cap; this budget keeps a cold replay well below the
+// 1M-token model context while still guarding against pathological prompts.
+const REPLAY_TEXT_LIMIT = 1_000_000;
 
 /** What the live conversation received for one transcript message. */
 export interface LedgerEntry {

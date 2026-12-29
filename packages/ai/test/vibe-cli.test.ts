@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { AssistantMessage, Context, Message, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
@@ -25,6 +26,7 @@ import {
 	type VibeTransportOptions,
 } from "../src/providers/vibe-cli/host";
 import { McpHttpBridge, type McpToolOutput } from "../src/providers/vibe-cli/mcp-http";
+import { replayPrompt } from "../src/providers/vibe-cli/reconcile";
 import { StepWriter } from "../src/providers/vibe-cli/step-writer";
 import { testModel, toolResultMessage } from "./helpers/uai2";
 
@@ -529,6 +531,24 @@ describe("VibeHost", () => {
 		fake.text("first done");
 		fake.resolvePrompt(0, { stopReason: "end_turn" });
 		expect((await first).content).toEqual([{ type: "text", text: "first done" }]);
+	});
+});
+
+describe("Vibe replayPrompt", () => {
+	it("accepts a cold replay above 150 KB and rejects one above 1 MB as a context overflow", async () => {
+		const accepted = replayPrompt([user("x".repeat(200_000))]);
+		expect(accepted.some(block => block.type === "text" && block.text.length === 200_000)).toBe(true);
+
+		const error = (() => {
+			try {
+				replayPrompt([user("x".repeat(1_000_001))]);
+			} catch (error) {
+				return error;
+			}
+			throw new Error("replayPrompt accepted a transcript above the replay limit");
+		})();
+		const finalized = await AIError.finalize(error, { api: "vibe-acp", provider: "vibe-cli" });
+		expect(AIError.is(finalized.id, AIError.Flag.ContextOverflow)).toBe(true);
 	});
 });
 
