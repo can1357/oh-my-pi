@@ -6,6 +6,10 @@
 
 - When image URLs are enabled, the public Litterbox upload host now requires explicit opt-in in `images.urls.backends`; the default chain is provider files, Tailscale, and Cloudflare, and images stay inline when no remaining backend can publish them. Existing explicit Litterbox entries keep working and users still on the old default are asked once ([#24268](https://github.com/can1357/oh-my-pi/issues/24268), [#24272](https://github.com/can1357/oh-my-pi/pull/24272) by [@koeria](https://github.com/koeria)).
 
+### Fixed
+
+- Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
