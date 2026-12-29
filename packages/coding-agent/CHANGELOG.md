@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `github` `run_watch` no longer reports that everything passed while GitHub still lists an unfinished job: it waits for the job, and says so if the job never finishes ([#23565](https://github.com/can1357/oh-my-pi/issues/23565)) ([#24069](https://github.com/can1357/oh-my-pi/pull/24069) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
