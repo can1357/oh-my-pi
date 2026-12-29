@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
+## [19.9.0] - 2026-12-29
+
 ### Fixed
 
-- Fixed subagent transcripts in Tern missing their beginning, with blank space below and nothing to scroll up to, when opened from a long session.
+- Fixed an issue where opening a subagent transcript from a long Tern session hid the first messages and prevented scrolling back to them.
 
 ## [19.8.15] - 2026-12-27
 
