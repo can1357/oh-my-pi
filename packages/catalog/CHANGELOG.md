@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Exposed paginated Gemini chat model metadata for gateways that use their own connection settings ([#21560](https://github.com/can1357/oh-my-pi/issues/21560), [#21574](https://github.com/can1357/oh-my-pi/pull/21574) by [@softsock](https://github.com/softsock)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
