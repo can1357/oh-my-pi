@@ -61,6 +61,7 @@ import { fixedAdvisorTools } from "./helpers/agent-session-setup";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
+import * as smolscanModule from "@oh-my-pi/pi-coding-agent/session/compaction/smolscan";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -3917,6 +3918,40 @@ describe("AgentSession retry fallback", () => {
 		expect(retryHistory).toContain(summary);
 		expect(retryHistory).not.toContain("archive me:");
 		expect(retryHistory).toContain("Retry on the other provider");
+	});
+
+	it("keeps an oversized smolscan result back so a later method can fit the fallback", async () => {
+		const windowed = await useWindowedRegistry(h);
+		vi.spyOn(h.registry, "getAvailable").mockReturnValue([windowed(SONNET), windowed(GPT4O)]);
+		// Fits the primary's trigger with room to spare, but not the fallback's 4k window.
+		const smolscan = vi.spyOn(smolscanModule, "runSmolscanCompaction").mockImplementation(async args => ({
+			summary: BIG_TEXT,
+			shortSummary: undefined,
+			firstKeptEntryId: args.entries.at(-1)!.id,
+			tokensBefore: 20_000,
+			details: undefined,
+		}));
+		const summary = "Retained decisions for the smaller fallback";
+		const { session, requested, contexts, events } = h.fallback({
+			model: windowed(SONNET),
+			chains: [MINI],
+			roles: { default: SONNET, smol: GPT4O },
+			agent: { convertToLlm },
+			session: { sideStreamFn: summarizeForFallback(summary) },
+			settings: {
+				...PRE_SWAP_COMPACTION,
+				"compaction.methodOrder": ["smolscan", "soft"],
+				"retry.fallbackOn": "usage-limit",
+			},
+			respond: { [SONNET]: [{ content: [BIG_TEXT] }, { throw: "HTTP 402 Payment Required" }] },
+		});
+		await turn(session, "Build a large turn");
+		await turn(session, "Fall back to the smaller window");
+
+		expect(smolscan).toHaveBeenCalledTimes(1);
+		expect(events("auto_compaction_start").map(event => event.action)).toEqual(["smolscan", "context-full"]);
+		expect(requested).toEqual([SONNET, SONNET, MINI]);
+		expect(JSON.stringify(contexts.at(-1)?.messages)).toContain(summary);
 	});
 
 	it("compacts again when the chain goes on to an even smaller fallback", async () => {
