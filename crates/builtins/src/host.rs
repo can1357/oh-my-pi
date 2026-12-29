@@ -49,6 +49,7 @@ use std::{
 
 use futures::{
 	FutureExt,
+	channel::mpsc,
 	future::BoxFuture,
 	stream::{FuturesUnordered, StreamExt},
 };
@@ -200,7 +201,7 @@ pub(crate) struct Host {
 	sigpipe:               Arc<Sigpipe>,
 	/// Requests to the adapter's [`CommandRunner`]; `None` unless the utility
 	/// set [`Utility::RUNS_COMMANDS`].
-	commands:              Option<flume::Sender<CommandRequest>>,
+	commands:              Option<mpsc::UnboundedSender<CommandRequest>>,
 	/// Raised when the utility reports an error yet goes on; `None` when the
 	/// shell asked for no such report.
 	reported_error:        Option<Arc<AtomicBool>>,
@@ -1232,7 +1233,7 @@ impl Host {
 	/// Failures to run the command itself surface from [`RunningCommand::wait`].
 	pub fn spawn_command(&mut self, command: ShellCommand) -> io::Result<RunningCommand> {
 		let (commands, request, response) = self.enqueue(command)?;
-		commands.send(request).map_err(|_| cancelled_command())?;
+		commands.unbounded_send(request).map_err(|_| cancelled_command())?;
 		Ok(RunningCommand { response })
 	}
 
@@ -1254,7 +1255,7 @@ impl Host {
 	pub async fn spawn_command_async(&mut self, command: ShellCommand) -> io::Result<RunningCommandAsync> {
 		let _ = self.drain_output(true).await;
 		let (commands, request, response) = self.enqueue(command)?;
-		commands.send_async(request).await.map_err(|_| cancelled_command())?;
+		commands.unbounded_send(request).map_err(|_| cancelled_command())?;
 		Ok(RunningCommandAsync { response })
 	}
 
@@ -1263,7 +1264,7 @@ impl Host {
 	fn enqueue(
 		&mut self,
 		mut command: ShellCommand,
-	) -> io::Result<(flume::Sender<CommandRequest>, CommandRequest, flume::Receiver<io::Result<CommandStatus>>)> {
+	) -> io::Result<(mpsc::UnboundedSender<CommandRequest>, CommandRequest, flume::Receiver<io::Result<CommandStatus>>)> {
 		let Some(commands) = self.commands.clone() else {
 			return Err(io::Error::new(
 				io::ErrorKind::Unsupported,
@@ -2408,7 +2409,11 @@ pub(crate) async fn run_async_utility<U: AsyncUtility>(invocation: Invocation) -
 }
 
 /// The runner serving a utility's command requests, and the requests.
-type Commands = (Box<dyn CommandRunner>, flume::Receiver<CommandRequest>);
+///
+/// Dropping the receiver must drop the requests still queued, which refuses
+/// them: a `flume` channel keeps them while a sender lives, and the utility
+/// would wait for its answer forever.
+type Commands = (Box<dyn CommandRunner>, mpsc::UnboundedReceiver<CommandRequest>);
 
 /// A utility ready to run: parsed arguments, its host, and the adapter's
 /// cancellation and command-serving state.
@@ -2457,7 +2462,7 @@ fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepar
 	let cancel_flag = host.cancel_flag();
 	let cancel_on_drop = CancelOnDrop(Arc::clone(&cancel_flag));
 	let commands = runner.map(|runner| {
-		let (sender, requests) = flume::unbounded();
+		let (sender, requests) = mpsc::unbounded();
 		host.commands = Some(sender);
 		(runner, requests)
 	});
@@ -2511,7 +2516,7 @@ async fn drive(
 				let interrupted = cancel.as_ref().is_some_and(CancellationToken::is_cancelled);
 				break final_status(spec.owns_cancellation, interrupted, result);
 			},
-			Some(request) = next_request(commands.as_ref().map(|(_, requests)| requests)) => {
+			Some(request) = next_request(commands.as_mut().map(|(_, requests)| requests)) => {
 				if let Some((runner, _)) = commands.as_mut() {
 					// The answer goes nowhere once the utility stopped waiting
 					// (it was cancelled); the command still runs to its end.
@@ -2552,9 +2557,9 @@ async fn drain<F: Future>(running: &mut FuturesUnordered<F>) {
 
 /// The next [`Host::spawn_command`] request, or `None` once the utility has
 /// dropped its host (or never had a runner).
-async fn next_request(requests: Option<&flume::Receiver<CommandRequest>>) -> Option<CommandRequest> {
+async fn next_request(requests: Option<&mut mpsc::UnboundedReceiver<CommandRequest>>) -> Option<CommandRequest> {
 	match requests {
-		Some(requests) => requests.recv_async().await.ok(),
+		Some(requests) => requests.next().await,
 		None => None,
 	}
 }
@@ -4519,3 +4524,61 @@ pub(crate) use testing::tree_with_sparse_file;
 #[allow(unused_imports, reason = "used by process utility test modules, which are feature-gated")]
 pub(crate) use testing::sleeper;
 
+#[cfg(test)]
+mod command_tests {
+	use super::*;
+
+	struct NoCommands;
+
+	impl CommandRunner for NoCommands {
+		fn start(&mut self, _: ShellCommand) -> BoxFuture<'static, io::Result<CommandStatus>> {
+			unreachable!("the utility is cancelled before its request is served")
+		}
+	}
+
+	// Defends: the request stayed in the queue of the adapter that had stopped
+	// reading it, and the utility waited for its answer forever.
+	#[tokio::test]
+	async fn a_command_requested_just_before_cancellation_is_refused() {
+		let (mut host, _capture) = Host::for_test("xargs", "", "/");
+		let (sender, requests) = mpsc::unbounded();
+		host.commands = Some(sender);
+		let running = host
+			.spawn_command(ShellCommand::new(vec!["true".into()]))
+			.unwrap();
+		let cancel = CancellationToken::new();
+		cancel.cancel();
+		let (finished, body) = tokio::sync::oneshot::channel();
+		// A plain thread: the runtime would wait for a stuck blocking task.
+		std::thread::spawn(move || {
+			let refused = running.wait().unwrap_err();
+			let next = host
+				.run_command(ShellCommand::new(vec!["true".into()]))
+				.unwrap_err();
+			let refused = [refused, next]
+				.iter()
+				.all(|err| err.kind() == io::ErrorKind::Interrupted);
+			let _ = finished.send(if refused { 7 } else { 8 });
+		});
+		let commands: Commands = (Box::new(NoCommands), requests);
+		let spec = Spec {
+			name:               "requester",
+			usage_error:        1,
+			runs_commands:      true,
+			checks_stdout_path: false,
+			owns_cancellation:  true,
+			async_io:           false,
+			rewrite_argv:       Ok,
+		};
+		let status = drive(
+			spec,
+			Some(cancel),
+			Arc::default(),
+			Some(commands),
+			async { body.await.ok() },
+			false,
+		);
+		let status = tokio::time::timeout(Duration::from_secs(10), status).await;
+		assert_eq!(status, Ok(7));
+	}
+}

@@ -494,7 +494,7 @@ impl CommandRunner for Runner {
 	) -> Pin<Box<dyn Future<Output = io::Result<CommandStatus>> + Send + 'static>> {
 		let signals = command.take_signals().map(|signals| {
 			self.signalled += 1;
-			(signals, self.signalled, self.requests.clone(), self.waker.clone())
+			(signals, self.signalled, self.requests.downgrade(), self.waker.clone())
 		});
 		let signalled = signals.as_ref().map(|&(_, id, ..)| id);
 		let response = self.lookup.program(&command).map(|program| {
@@ -525,7 +525,11 @@ impl CommandRunner for Runner {
 					outcome = response.recv_async() => return outcome.map_err(|_| cancelled())?,
 					signal = next => match signal {
 						Some(signal) => {
-							let _ = requests.send(Request::Signal { id, signal });
+							// Weak: a sender kept here would keep an abandoned call's
+							// queued request, and so this command's reply, alive.
+							if let Some(requests) = requests.upgrade() {
+								let _ = requests.send(Request::Signal { id, signal });
+							}
 							waker.wake_by_ref();
 						},
 						// The utility sends no more.
@@ -796,6 +800,22 @@ mod tests {
 			.commands
 			.set(Some(SessionCommands::new(["notify".to_owned()], Arc::new(Quiet))));
 		config
+	}
+
+	// Defends: the future of a command that takes signals kept the abandoned
+	// call's queue alive, and with it the reply it was waiting for.
+	#[tokio::test]
+	async fn an_abandoned_call_ends_a_command_that_takes_signals() {
+		let (requests, received) = flume::unbounded();
+		let lookup =
+			Lookup { path: None, cwd: PathBuf::from("/"), config: ToolConfig::default() };
+		let waker = std::task::Waker::noop().clone();
+		let mut runner = Runner { requests, waker, lookup, signalled: 0 };
+		let (_signals, taken) = flume::unbounded();
+		let ended = runner.start(ShellCommand::line("true").signals(taken));
+		drop((runner, received));
+		let ended = tokio::time::timeout(std::time::Duration::from_secs(10), ended).await;
+		assert_eq!(ended.unwrap().unwrap_err().kind(), io::ErrorKind::Interrupted);
 	}
 
 	#[test]

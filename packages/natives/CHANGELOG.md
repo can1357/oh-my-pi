@@ -9,6 +9,10 @@
 
 - `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines; files with moved or repeated blocks can show more changed lines there ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 
+### Fixed
+
+- Cancelling a command of the embedded shell that starts other commands (`xargs`, `env`, `find -exec`, `perl`, `watchexec`) no longer hangs it for good when the cancel arrives just as it starts one. ([#24955](https://github.com/can1357/oh-my-pi/pull/24955) by [@ayremon](https://github.com/ayremon))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
