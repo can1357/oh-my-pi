@@ -268,6 +268,7 @@ async function runSharpshooterExtraction(
 					maxTokens: 2048,
 					reasoning: clampThinkingLevelForModel(model, Effort.Low),
 					toolChoice: "required",
+					oneOff: true,
 				},
 			);
 		},

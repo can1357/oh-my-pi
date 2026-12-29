@@ -110,7 +110,7 @@ The server accepts this `SimpleStreamOptions` subset:
 `thinkingBudgets`, `toolChoice`, `serviceTier`, `guardrailIdentifier`,
 `guardrailVersion`, `guardrailTrace`, `requestMetadata`, `kimiApiFormat`,
 `syntheticApiFormat`, `preferWebsockets`, `openrouterVariant`, `loopGuard`,
-`acceptEmptyResponse`, and `anthropicCompaction`.
+`acceptEmptyResponse`, `anthropicCompaction`, and `textVerbosity`.
 
 Unknown, `null`, and `undefined` option values are silently dropped by the
 server. The client additionally strips runtime/server-owned fields:

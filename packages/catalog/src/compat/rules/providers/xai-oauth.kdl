@@ -2,6 +2,7 @@
 
 provider "xai-oauth" {
 	default-model "grok-4.6"
+	native-tool-calls #true
 	env "XAI_OAUTH_TOKEN" "XAI_API_KEY"
 	discovery label="xAI Grok OAuth (SuperGrok)" oauth-provider="xai-oauth"
 	kind-apis {

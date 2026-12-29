@@ -53,7 +53,7 @@ import type { PanelSession, PanelSnapshot, PanelWorker, QueuedDraft } from "./se
 import { sortShortcuts } from "./storage";
 import { hostOf, parsePrompt } from "./tab-context";
 import { imageSrc } from "./timeline";
-import { Favicon, IconButton, Menu, type MenuEntry, type MenuHandle } from "./ui";
+import { Favicon, focusIsIdle, IconButton, Menu, type MenuEntry, type MenuHandle } from "./ui";
 
 /** A notice docked to the top of the composer card. */
 export interface Strip {
@@ -129,6 +129,8 @@ export interface ComposerProps {
 	session: PanelSession | null;
 	snapshot: PanelSnapshot | null;
 	activeTab: TabContext | null;
+	/** False until the panel's boot lookup resolves which conversation owns this tab. */
+	focusReady: boolean;
 	shortcuts: readonly Shortcut[];
 	/** The conversation has a tab group to jump to. */
 	hasTabGroup: boolean;
@@ -283,6 +285,13 @@ export function Composer(props: ComposerProps): ReactNode {
 			alive = false;
 		};
 	}, [menu, props.windowId]);
+
+	// A new session object means the panel switched chats: the control that held focus (the switcher)
+	// is gone, so put keyboard focus in the new chat's composer. Menus return focus to their own
+	// invoker, so this only runs when nothing else claimed it.
+	useEffect(() => {
+		if (props.focusReady && focusIsIdle()) editorRef.current?.focus();
+	}, [session, props.focusReady]);
 
 	// ---- attachments ----
 	const patch = useCallback((id: number, next: Partial<Attachment> | null): void => {
@@ -836,6 +845,7 @@ export function Composer(props: ComposerProps): ReactNode {
 						<Editor
 							handle={editorRef}
 							disabled={!canPrompt}
+							ready={props.focusReady}
 							placeholder={placeholder}
 							onEmptyChange={setEmpty}
 							onSlash={query => {

@@ -179,6 +179,11 @@ impl PathPolicy {
 		if expanded.chars().all(|c| c == '/') {
 			return self.cwd.clone();
 		}
+		// `/tmp` names the directory the shell and the other file tools use.
+		#[cfg(windows)]
+		if let Some(temp) = omp_vfs::msys::tmp_alias(expanded.as_bytes()) {
+			return temp;
+		}
 		lexical_absolute(Path::new(&expanded), &self.cwd)
 	}
 
@@ -354,7 +359,7 @@ fn physical_path(path: &Path) -> Option<PathBuf> {
 fn expand_path(value: &str, home: &Path) -> String {
 	// Native Windows paths are preserved, but the TypeScript-only WSL and
 	// `normalizeWindowsDriveAliasPath` environment probes are intentionally
-	// omitted.
+	// omitted; only its `/tmp` alias applies, in `PathPolicy::resolve_path`.
 	let mut value = value.to_owned();
 	if value.starts_with(':') {
 		let rest = &value[1..];
@@ -393,8 +398,9 @@ fn expand_path(value: &str, home: &Path) -> String {
 	if value
 		.get(..7)
 		.is_some_and(|s| s.eq_ignore_ascii_case("file://"))
+		&& let Some(decoded) = stencil_encoding::percent::decode_str_strict(&value[7..])
 	{
-		value = percent_decode(value.get(7..).unwrap_or_default()).unwrap_or(value);
+		value = decoded.into_owned();
 	}
 	let stripped = strip_windows_verbatim(&value);
 	if stripped.len() != value.len() {
@@ -482,26 +488,6 @@ fn plain_prefix(prefix: Prefix<'_>, rooted: bool) -> Option<OsString> {
 		},
 		_ => None,
 	}
-}
-
-fn percent_decode(value: &str) -> Result<String, String> {
-	let bytes = value.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%' {
-			if i + 2 >= bytes.len() {
-				return Err("Invalid URL encoding".into());
-			}
-			let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).map_err(|_| "Invalid URL encoding")?;
-			out.push(u8::from_str_radix(hex, 16).map_err(|_| "Invalid URL encoding")?);
-			i += 3;
-		} else {
-			out.push(bytes[i]);
-			i += 1;
-		}
-	}
-	String::from_utf8(out).map_err(|_| "Invalid URL encoding".into())
 }
 
 fn lexical_absolute(path: &Path, cwd: &Path) -> PathBuf {
@@ -1217,6 +1203,17 @@ mod tests {
 		assert_eq!(
 			strip_windows_verbatim_path(PathBuf::from(r"C:\proj\a.ts")),
 			PathBuf::from(r"C:\proj\a.ts")
+		);
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn resolves_tmp_under_the_temp_dir() {
+		let tmp = tempfile::tempdir().unwrap();
+		let p = policy(tmp.path());
+		let resolved = p.resolve("/tmp/a.txt", &HashMap::new()).unwrap();
+		assert!(
+			matches!(&resolved.location, Location::Disk(path) if *path == std::env::temp_dir().join("a.txt"))
 		);
 	}
 

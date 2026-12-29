@@ -142,6 +142,9 @@ function ScreenCard(props: {
 		<row gap="sm">
 			<badge text={screen.cli} tone={tone} term={{ color: STATE_COLOR[screen.state] }} />
 			{age === undefined ? undefined : <elapsed age={age} format="short" stopped={live ? undefined : age} />}
+			{working && screen.completionPercent !== undefined ? (
+				<text spans={[{ s: "accent", t: `${screen.completionPercent}%` }]} term={{ part: "percent" }} />
+			) : undefined}
 		</row>,
 	];
 	const line = (spans: TspSpan[], part: string): JSXNode => <text spans={spans} truncate="end" term={{ part }} />;
@@ -157,6 +160,7 @@ function ScreenCard(props: {
 					"message",
 				),
 			);
+		if (screen.stage) body.push(line([{ s: "muted", t: cleanText(screen.stage) }], "stage"));
 		for (const entry of screen.trace.slice(-TRACE_LINES))
 			body.push(line([{ s: "dim", t: cleanText(entry) }], "trace"));
 		const detail = intent ?? screen.currentToolArgs;

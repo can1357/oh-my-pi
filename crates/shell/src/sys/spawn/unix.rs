@@ -9,9 +9,11 @@
 //! It cannot set a umask, *ignore* a signal or raise the out-of-memory score,
 //! so a spec whose umask differs from the process's, or that ignores a signal
 //! the host does not ignore, and every spawn while [`omp_builtins::oom`]
-//! raising is on, takes the fork path: std's `Command` with an
-//! async-signal-safe `pre_exec` hook (umask, extra fds, dispositions,
-//! `setsid`, out-of-memory score). A spec with
+//! raising is on, finishes its setup in the child before the exec (umask,
+//! extra fds, dispositions, `setsid`, out-of-memory score). On Linux that
+//! child is a `CLONE_VM | CLONE_VFORK` one, which copies no page tables
+//! ([`clone_exec`]); elsewhere, and with glibc < 2.29, it is std's `Command`
+//! with an async-signal-safe `pre_exec` hook (`fork_exec`). A spec with
 //! redirections for the process to apply ([`SpawnSpec::redirs`]) takes a
 //! bare `fork`: std's `Command` and `posix_spawn` both wait for the exec,
 //! and an open in the child may wait for a FIFO's other end, which only the
@@ -26,7 +28,7 @@
 //! then targets the child's pid alone (a [`Scope`]). A job-controlled spawn
 //! (`PgroupSpec::Job`, under `Share` or `Inherit`) is placed like a `Share`
 //! one; a foreground job's child also takes the shell's terminal before it
-//! execs (the fork path: `posix_spawn` cannot), and the parent places it
+//! execs (`posix_spawn` cannot do that), and the parent places it
 //! and hands over the terminal again after the spawn, so neither side
 //! races the other.
 //!
@@ -44,10 +46,9 @@ use std::{
 	io::Read as _,
 	os::{
 		fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd},
-		unix::{ffi::OsStrExt, fs::OpenOptionsExt as _, process::CommandExt},
+		unix::{ffi::OsStrExt, fs::OpenOptionsExt as _},
 	},
 	path::Path,
-	process::{Command, Stdio},
 	sync::{
 		Arc, LazyLock,
 		atomic::{AtomicU64, Ordering},
@@ -55,6 +56,11 @@ use std::{
 	task::{Context, Poll},
 	thread,
 	time::{Duration, Instant},
+};
+#[cfg(any(not(target_os = "linux"), target_env = "gnu"))]
+use std::{
+	os::unix::process::CommandExt,
+	process::{Command, Stdio},
 };
 
 use bstr::BString;
@@ -173,7 +179,7 @@ fn next_wait(mb: &Arc<Mailbox>) -> Option<Wait> {
 /// Platform state of a spawner.
 pub(super) struct State {
 	/// The process umask when the spawner was created: `posix_spawn` cannot
-	/// set one, so specs asking for another take the fork path.
+	/// set one, so specs asking for another finish their setup in the child.
 	umask:     Option<u32>,
 	groups:    Mutex<Groups>,
 	/// Optional libc extension: without it `posix_spawn` cannot set the cwd
@@ -837,7 +843,176 @@ fn launch(
 	}
 	#[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 	let _ = state;
+	// Before 2.24, glibc's `clone` with `CLONE_VM` overwrites the calling
+	// thread's cached thread id. Every libc with `add_chdir` (2.29+) is past
+	// that; musl never did it.
+	#[cfg(all(target_os = "linux", target_env = "gnu"))]
+	if state.add_chdir.is_none() {
+		return fork_exec(prog, fds, place, seccomp.cloned());
+	}
+	#[cfg(target_os = "linux")]
+	return clone_exec(prog, fds, place, seccomp);
+	#[cfg(not(target_os = "linux"))]
 	fork_exec(prog, fds, place, seccomp.cloned())
+}
+
+/// What the child of [`clone_exec`] needs, prepared before the clone.
+#[cfg(target_os = "linux")]
+struct CloneChild<'a> {
+	exec:    &'a Exec,
+	fds:     &'a [(i32, RawFd)],
+	closed:  &'a [i32],
+	ignore:  &'a [bool; NSIG],
+	limits:  &'a [(rlimit::Resource, libc::rlimit)],
+	mask:    libc::mode_t,
+	place:   Place,
+	tty:     Option<RawFd>,
+	seccomp: Option<&'a Seccomp>,
+	/// Why the child did not exec; the parent reads it once the child is gone.
+	errno:   i32,
+}
+
+#[cfg(target_os = "linux")]
+impl CloneChild<'_> {
+	/// Finish the setup and exec; returns the `errno` of the step that failed.
+	///
+	/// # Safety
+	///
+	/// Runs in the cloned child, on the parent's memory while the calling
+	/// thread is suspended: async-signal-safe calls only, no allocation, no
+	/// lock, and no write to anything but this value and the child's stack.
+	unsafe fn run(&self) -> i32 {
+		// SAFETY: plain system calls on integers and on data prepared before the
+		// clone.
+		unsafe {
+			let errno = || *libc::__errno_location();
+			for &(target, src) in self.fds.iter().filter(|(t, _)| *t <= 2) {
+				if libc::dup2(src, target) < 0 {
+					return errno();
+				}
+			}
+			if libc::chdir(self.exec.cwd()) != 0 {
+				return errno();
+			}
+			if let Place::Group(pgid) = self.place
+				&& libc::setpgid(0, pgid) != 0
+			{
+				return errno();
+			}
+			// The child takes the terminal while it still has the shell's
+			// dispositions.
+			if let Some(tty) = self.tty {
+				attach_tty(tty, libc::getpgrp());
+			}
+			libc::umask(self.mask);
+			omp_builtins::oom::raise_self();
+			for &(target, src) in self.fds.iter().filter(|(t, _)| *t > 2) {
+				if libc::dup2(src, target) < 0 {
+					return errno();
+				}
+			}
+			for &target in self.closed {
+				libc::close(target);
+			}
+			for (n, &ign) in self.ignore.iter().enumerate().skip(1) {
+				let n = n as i32;
+				if n != libc::SIGKILL && n != libc::SIGSTOP {
+					libc::signal(n, if ign { libc::SIG_IGN } else { libc::SIG_DFL });
+				}
+			}
+			if self.place == Place::Session && libc::setsid() < 0 {
+				return errno();
+			}
+			for (res, lim) in self.limits {
+				if libc::setrlimit(*res, lim) != 0 {
+					return errno();
+				}
+			}
+			// No host handler is left, so signals may arrive again.
+			let mut none = std::mem::zeroed::<libc::sigset_t>();
+			libc::sigemptyset(&raw mut none);
+			libc::sigprocmask(libc::SIG_SETMASK, &raw const none, std::ptr::null_mut());
+			// Last: the filter must not see the setup above.
+			if let Some(setup) = self.seccomp {
+				setup.install_in_child();
+			}
+			libc::execve(
+				self.exec.path(),
+				self.exec.argv.as_ptr().cast(),
+				self.exec.env.ptrs.as_ptr().cast(),
+			);
+			errno()
+		}
+	}
+}
+
+/// The path for what `posix_spawn` cannot express, without `fork`: the child
+/// borrows the parent's memory until it execs (`CLONE_VM | CLONE_VFORK`, what
+/// glibc's `posix_spawn` does itself). `fork` copies the page tables under the
+/// memory-map lock, which stalls the host longer the more memory it holds.
+#[cfg(target_os = "linux")]
+fn clone_exec(
+	prog: &Program<'_>,
+	fds: &[(i32, Source)],
+	place: Place,
+	seccomp: Option<&Seccomp>,
+) -> io::Result<(i32, Place)> {
+	extern "C" fn enter(arg: *mut libc::c_void) -> libc::c_int {
+		// SAFETY: `arg` is the parent's `CloneChild`; the parent is suspended
+		// until this child execs or exits, so nothing else reads or writes it.
+		unsafe {
+			let child = &mut *arg.cast::<CloneChild<'_>>();
+			child.errno = child.run();
+			libc::_exit(127)
+		}
+	}
+	let exec = Exec::new(prog)?;
+	let raw: Vec<(i32, RawFd)> = fds.iter().map(|(t, fd)| (*t, fd.as_raw_fd())).collect();
+	let (ignore, limits) = (ignored(prog.ign), limits(prog));
+	// 64 KiB, 16-byte aligned; the child only makes system calls on it.
+	let mut stack = vec![0u128; 4096];
+	retry_join(place, |place| {
+		let mut child = CloneChild {
+			exec: &exec,
+			fds: &raw,
+			closed: prog.closed,
+			ignore: &ignore,
+			limits: &limits,
+			mask: prog.umask as libc::mode_t,
+			place,
+			tty: prog.tty,
+			seccomp,
+			errno: 0,
+		};
+		// SAFETY: signals stay blocked from before the clone until the child has
+		// replaced every handler, so no host handler runs on shared memory; the
+		// stack and `child` outlive the child's use of them (`CLONE_VFORK`).
+		unsafe {
+			let mut all = std::mem::zeroed::<libc::sigset_t>();
+			let mut old = std::mem::zeroed::<libc::sigset_t>();
+			libc::sigfillset(&raw mut all);
+			libc::pthread_sigmask(libc::SIG_SETMASK, &raw const all, &raw mut old);
+			let pid = libc::clone(
+				enter,
+				stack.as_mut_ptr_range().end.cast(),
+				libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+				(&raw mut child).cast(),
+			);
+			let failed = io::Error::last_os_error();
+			libc::pthread_sigmask(libc::SIG_SETMASK, &raw const old, std::ptr::null_mut());
+			if pid < 0 {
+				return Err(failed);
+			}
+			let errno = std::ptr::read_volatile(&raw const child.errno);
+			if errno != 0 {
+				while libc::waitpid(pid, std::ptr::null_mut(), 0) < 0
+					&& io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+				{}
+				return Err(io::Error::from_raw_os_error(errno));
+			}
+			Ok(pid)
+		}
+	})
 }
 
 /// Run `spawn` at `place`; a join refused with `EPERM` (the group emptied
@@ -958,9 +1133,11 @@ impl Exec {
 
 /// The fork path: std's `Command` (fork, stdio, cwd, process group) plus an
 /// async-signal-safe `pre_exec` that finishes the setup and calls `execve`
-/// itself. std would `execvp`, whose libc retries a file without `#!` as a
-/// `/bin/sh` script; the engine must see `ENOEXEC` instead and run such a
-/// script in-engine, like bash.
+/// itself. Linux uses [`clone_exec`] unless its glibc is too old. std would
+/// `execvp`, whose libc retries a file without `#!` as a `/bin/sh` script; the
+/// engine must see `ENOEXEC` instead and run such a script in-engine, like
+/// bash.
+#[cfg(any(not(target_os = "linux"), target_env = "gnu"))]
 fn fork_exec(
 	prog: &Program<'_>,
 	fds: &[(i32, Source)],

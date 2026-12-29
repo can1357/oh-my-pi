@@ -74,6 +74,20 @@ export const cfgAuthBrokerToken = register({
 	credential: true,
 });
 
+/** Allow `omp auth-broker` (`serve`, `login`, `list`) to discover and execute installed extensions. */
+export const cfgAuthBrokerExtensions = register({
+	id: "auth.broker.extensions",
+	type: "boolean",
+	default: false,
+});
+
+/** Allow `omp auth-gateway serve` to discover and execute installed extensions. */
+export const cfgAuthGatewayExtensions = register({
+	id: "auth.gateway.extensions",
+	type: "boolean",
+	default: false,
+});
+
 /**
  * Force sealing new credentials in this machine's agent.db under a master key kept in the OS
  * credential vault on or off. Unset, a store keeps its mode: encrypted stays encrypted, plaintext
