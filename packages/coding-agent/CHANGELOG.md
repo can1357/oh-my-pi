@@ -14,7 +14,7 @@
 
 ### Changed
 
-- Spotlight gives up to three top-ranked search hits priority over optional context so longer matches are less likely to disappear ([#24809](https://github.com/can1357/oh-my-pi/issues/24809)).
+- Spotlight gives up to three top-ranked search hits priority over optional context so longer matches are less likely to disappear ([#24852](https://github.com/can1357/oh-my-pi/pull/24852) by [@dbc-hbin](https://github.com/dbc-hbin)).
 - Clipboard paste reads Finder selections directly on macOS and no longer requires clipboard utilities on X11 or Wayland with data-control support.
 - Reading or mentioning audio files avoids unnecessary waveform decoding, and recordings rejected for length or size are no longer saved in the session ([#24630](https://github.com/can1357/oh-my-pi/pull/24630) by [@eggpeat](https://github.com/eggpeat)).
 - Typing in the `/rewind` filter keeps the selection near where you started instead of jumping to old turns that match half-typed words
