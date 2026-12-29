@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The leftover-process reminder and session-end cleanup no longer report or kill daemons a tool double-forked, such as `git fsmonitor--daemon` ([#24132](https://github.com/can1357/oh-my-pi/pull/24132) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
@@ -29,21 +33,6 @@
 
 ### Fixed
 
-- Reading several PDF pages at once no longer sometimes times out after 30 seconds when omp falls back to Chromium to render them
-- On Chromium, following a download, `mailto:` or other link that opens no page no longer makes the next browser call take 5 seconds when the current page is still loading ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed browser clicks and `tab.check()` on Chromium tabs timing out on a checkbox or radio the page hides behind its label (moved off-screen, zero-size or `pointer-events:none`) without saying what to click; the timeout now names a selector for that label when one matches it alone ([#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz))
-- Fixed the Codex cache marker, hover and `/session` showing a hit after a miss. They now report the last reply's cache usage instead of promising the next hit ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz))
-- A text-only retry fallback is no longer skipped as too small when its window holds a snapcompact archive's text but not the image frames the failed model was billed for ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz))
-- Session ownership checks report sessions as unknown instead of free when the daemon stalls while enrolling an offline claim ([#24659](https://github.com/can1357/oh-my-pi/pull/24659) by [@eggpeat](https://github.com/eggpeat))
-- Rejected sloppy edits that overlap an earlier operation in the same call now keep the overlap note on the rejection instead of dropping it or repeating it above the rejection notice ([#24534](https://github.com/can1357/oh-my-pi/pull/24534) by [@eggpeat](https://github.com/eggpeat))
-- Fixed `read` returning a newer bioRxiv or medRxiv preprint revision and unversioned article and PDF links when a specific version was requested; a version that does not exist shows the latest and says so ([#24528](https://github.com/can1357/oh-my-pi/pull/24528) by [@gudkovWay](https://github.com/gudkovWay))
-- Starting `/live` in the middle of a chat no longer fails with "Bad Request" when a long earlier message is shortened in the middle of an emoji or icon ([#24515](https://github.com/can1357/oh-my-pi/pull/24515) by [@camjac251](https://github.com/camjac251))
-- Fixed `tab.waitForText` matching case-sensitively on non-native Tern tabs when `exact` is not set ([#24482](https://github.com/can1357/oh-my-pi/pull/24482) by [@eggpeat](https://github.com/eggpeat))
-- `help://read` and its topics now work in `omp read` and through `read`, `grep`, and `bash` when a `read` override delegates without providing its own docs ([#24436](https://github.com/can1357/oh-my-pi/pull/24436) by [@DragonFSKY](https://github.com/DragonFSKY))
-- Hindsight mental models whose last refresh failed no longer go stale unnoticed: after the models load (at startup, in a new session or on `/memory mm reload`), a warning names them and how to refresh them, and `/memory mm list` marks them ([#24407](https://github.com/can1357/oh-my-pi/pull/24407) by [@rgeraskin](https://github.com/rgeraskin)).
-- On Linux, omp no longer gets suspended at startup (`suspended (tty input)`) when the update check runs an `ldd` wrapper on `PATH` that takes over the terminal ([#24605](https://github.com/can1357/oh-my-pi/issues/24605))
-- An extension aside sent to an idle session starts a turn again after you pressed Enter to interrupt the agent and send your queued message ([#24597](https://github.com/can1357/oh-my-pi/issues/24597))
-- The leftover-process reminder and session-end cleanup no longer report or kill daemons a tool double-forked, such as `git fsmonitor--daemon` ([#24132](https://github.com/can1357/oh-my-pi/pull/24132) by [@JamieJ5926](https://github.com/JamieJ5926)).
 - Provider-discovered models stay available in `/model` and `^` mentions during sign-in token rotation or account switches, until a fresh model list is fetched.
 - The `perl` builtin now preserves regex match variables after matching `if` and `unless` conditions and restores them after postfix `for` loops. It also fixes `Getopt::Long` array and hash options passed via scalar references and supports `Exporter` tag helpers used by modules such as `Text::Balanced`.
 - The `perl` builtin uses system Perl for programs that call `fork` or load `threads` or `B`. If system Perl cannot be used, `fork` raises an error instead of returning `undef`.
