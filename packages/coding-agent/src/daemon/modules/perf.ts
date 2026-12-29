@@ -7,11 +7,17 @@
  * agent dir's WALs at once, so windows written while no daemon ran are not left behind. Pinged
  * directories are kept for the daemon's lifetime: the daemon serves every profile.
  *
+ * A ping also carries where the directory's digest goes (`perf/digest.ts`), and the digest is sent on
+ * that ping when it is due, from what earlier aggregations recorded. The client resolves the target
+ * because only it has the settings and environment of its agent dir; the daemon keeps no copy, so a
+ * target that is turned off is not used again.
+ *
  * The client half ({@link pingPerfDaemon}) lives here too so both ends of the contract stay in one file.
  */
 import { type } from "@oh-my-pi/omptype";
 import { getPerfDir, logger } from "@oh-my-pi/pi-utils";
 import { aggregatePerfDir } from "../../perf/aggregate";
+import { type PerfPush, sendPerfDigest } from "../../perf/digest";
 import { daemonClient } from "../client";
 import type { DaemonModule } from "../module";
 import { DAEMON_DIR_ENV } from "../protocol";
@@ -20,16 +26,23 @@ import { DAEMON_DIR_ENV } from "../protocol";
 export const PERF_KIND = "perf";
 /** Bumped on incompatible changes to {@link PERF_PING_METHOD}'s params. */
 export const PERF_VERSION = 1;
-/** Call method: params `{ dir }`, the WAL directory to drain; result `{}`. */
+/** Call method: params `{ dir, push? }`, the WAL directory to drain and where its digest goes; result `{}`. */
 export const PERF_PING_METHOD = "ping";
 /** How long after a ping the pinged directories are drained. */
 const AGGREGATE_DELAY_MS = 10 * 60_000;
 
-const PingParams = type({ dir: "string > 0", "+": "reject" });
+const PingParams = type({
+	dir: "string > 0",
+	"push?": { endpoint: "string > 0", token: "string > 0", "+": "reject" },
+	"+": "reject",
+});
 
 const perfDirs = new Set<string>();
 let scheduled: NodeJS.Timeout | undefined;
 let running: Promise<void> | undefined;
+/** Digests being sent, and what aborts them when the daemon stops. */
+const sending = new Set<Promise<void>>();
+let stopSending = new AbortController();
 
 function noUnits(): never {
 	throw new Error("the perf module serves calls only");
@@ -50,6 +63,20 @@ function aggregate(): void {
 	})().finally(() => {
 		running = undefined;
 	});
+}
+
+/** Send `dir`'s digest in the background if it is due, once a running aggregation finished. */
+function digest(dir: string, push: PerfPush): void {
+	const { signal } = stopSending;
+	const send = (async () => {
+		await running;
+		if (!signal.aborted) await sendPerfDigest(dir, push, { signal });
+	})()
+		.catch(error => {
+			if (!signal.aborted) logger.warn("perf: preparing the digest failed", { dir, error: String(error) });
+		})
+		.finally(() => sending.delete(send));
+	sending.add(send);
 }
 
 /** Drains sampling WALs into `perf.db` for every omp process on the machine. */
@@ -76,20 +103,26 @@ export const perfModule: DaemonModule = {
 			}, AGGREGATE_DELAY_MS);
 			scheduled.unref();
 		}
+		if (target.push) digest(target.dir, target.push);
 		return {};
 	},
 	async dispose() {
 		clearTimeout(scheduled);
 		scheduled = undefined;
-		await running;
+		stopSending.abort();
+		stopSending = new AbortController();
+		await Promise.all([running, ...sending]);
 	},
 };
 
 // ── Client half ──────────────────────────────────────────────────────
 
-/** Tell the daemon (starting it when none runs) that `dir` receives sampling windows; a daemon without the module is left alone. */
-export async function pingPerfDaemon(dir: string): Promise<void> {
+/**
+ * Tell the daemon (starting it when none runs) that `dir` receives sampling windows and that its
+ * digest goes to `push`; a daemon without the module is left alone.
+ */
+export async function pingPerfDaemon(dir: string, push?: PerfPush): Promise<void> {
 	const daemon = await daemonClient();
 	if (daemon.welcome.caps[PERF_KIND] !== PERF_VERSION) return;
-	await daemon.call(PERF_KIND, PERF_PING_METHOD, { dir });
+	await daemon.call(PERF_KIND, PERF_PING_METHOD, push ? { dir, push } : { dir });
 }

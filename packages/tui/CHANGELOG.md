@@ -6,6 +6,20 @@
 
 - Fixed omp staying narrow after closing Herdr’s Files panel on Windows ([#22858](https://github.com/can1357/oh-my-pi/issues/22858), [#23076](https://github.com/can1357/oh-my-pi/pull/23076) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
+## [19.9.0] - 2026-12-29
+
+### Fixed
+
+- Fixed an issue where opening a subagent transcript from a long Tern session hid the first messages and prevented scrolling back to them.
+
+## [19.8.15] - 2026-12-27
+
+### Fixed
+
+- Fixed dropped scroll requests when Tern rebuilds a pane in the same update ([#24211](https://github.com/can1357/oh-my-pi/issues/24211)).
+- Fixed inline images disappearing when displayed again or lingering after being moved or removed in terminals that support Kitty graphics without placeholders, such as Konsole ([#24556](https://github.com/can1357/oh-my-pi/issues/24556)).
+- Fixed deleted text remaining visible in the Tern prompt after inserting, deleting, or replacing an emoji next to another emoji ([#24128](https://github.com/can1357/oh-my-pi/pull/24128) by [@jefgen](https://github.com/jefgen)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Fixed

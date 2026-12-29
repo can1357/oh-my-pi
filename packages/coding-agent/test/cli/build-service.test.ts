@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
 	type BuildHost,
@@ -104,6 +105,46 @@ describe("build service targets", () => {
 		["musl libc (x86_64)", true],
 	])("classifies ldd output %j as musl=%p", (lddOutput, musl) => {
 		expect(isMuslLinuxForTest({ platform: "linux", alpineRelease: false, lddOutput })).toBe(musl);
+	});
+
+	// An `ldd` wrapper sharing omp's session can take the terminal's foreground and get omp stopped (#24605).
+	it.skipIf(process.platform !== "linux")("reads musl from an ldd kept outside omp's terminal session", async () => {
+		using dir = TempDir.createSync("@omp-ldd-");
+		const sessionFile = path.join(dir.path(), "session");
+		const ldd = path.join(dir.path(), "ldd");
+		// Like musl's ldd: the version goes to stderr with a failing exit code.
+		await Bun.write(
+			ldd,
+			`#!/bin/sh
+read -r _ _ _ _ _ session _ < /proc/self/stat
+echo "$$ $session" > "$LDD_SESSION_FILE"
+echo "musl libc (x86_64)" >&2
+exit 1
+`,
+		);
+		await fs.chmod(ldd, 0o755);
+
+		// The host is detected once per process, so detect it in a fresh one.
+		const probe = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`import { currentBuildHost } from "@oh-my-pi/pi-coding-agent/cli/build-service";
+				console.log((await currentBuildHost()).target);`,
+			],
+			{
+				cwd: import.meta.dir,
+				env: { ...process.env, PATH: `${dir.path()}:${process.env.PATH}`, LDD_SESSION_FILE: sessionFile },
+				stdout: "pipe",
+				stderr: "inherit",
+			},
+		);
+		const target = (await probe.stdout.text()).trim();
+		expect(await probe.exited).toBe(0);
+		expect(target).toStartWith("linux-musl-");
+
+		const [pid, session] = (await Bun.file(sessionFile).text()).trim().split(" ");
+		expect(session).toBe(pid);
 	});
 });
 

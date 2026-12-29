@@ -4,9 +4,12 @@
  * to be felt ({@link PerfStall}).
  */
 import type { Profiler, Runtime } from "node:inspector";
+import { isBuiltin } from "node:module";
+import * as path from "node:path";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
+import { walkUpForPackageDir } from "../config";
 import { startInspectorProfile } from "../debug/profiler";
-import { frameLabel, IDLE_FRAME, ROOT_FRAME } from "../utils/cpuprofile";
+import { frameLabel, IDLE_FRAME, isRegExpFrame, ROOT_FRAME } from "../utils/cpuprofile";
 import { OTHER_STACK, type PerfStall, type PerfWindow } from "./protocol";
 
 /** 1 ms, Bun's default JSC rate: cheap enough to run unattended. */
@@ -22,8 +25,29 @@ const MAX_WINDOW_STACKS = 300;
 /** Longest frame label a window keeps; longer ones (`eval`'d or generated code) are cut. */
 const MAX_LABEL_CHARS = 200;
 
+/** Sources of the runtime and of a compiled omp. */
+const HOST_SOURCE =
+	/^(?:node|internal|bun|native):|^(?:file:\/\/)?\/\$bunfs\/|^(?:file:\/\/\/)?[a-z]:[\\/](?:~|%7E)BUN[\\/]/i;
+/**
+ * Directories of omp's own code: the one holding this package and its siblings (`packages/` in a
+ * checkout, `node_modules/@oh-my-pi/` when installed) and a checkout's `node_modules/`; as paths and
+ * as URLs. Empty in a compiled omp.
+ */
+const APP_SOURCES = (() => {
+	const packageDir = walkUpForPackageDir(import.meta.dir);
+	if (!packageDir) return [];
+	const siblings = path.dirname(packageDir);
+	return [siblings, path.join(path.dirname(siblings), "node_modules")].flatMap(dir => {
+		const prefix = dir + path.sep;
+		return [prefix, `file://${prefix}`, Bun.pathToFileURL(prefix).href];
+	});
+})();
+/** A function name as code spells one. JSC reports computed keys and assigned `name`s, which can hold any text. */
+const CODE_NAME =
+	/^(?:(?:get|set|async|bound) )*[#@]?[\w$]{1,64}$|^\((?:anonymous|module|program)\)$|^\.wasm-function\[\d+\]$/;
+
 /** The parts of a {@link PerfWindow} computed from its profile. */
-export type PerfProfileSummary = Pick<PerfWindow, "busyMs" | "stacks" | "stalls">;
+export type PerfProfileSummary = Pick<PerfWindow, "busyMs" | "stacks" | "stalls" | "app">;
 
 /**
  * Profile this thread for `ms` (less when `signal` aborts first) as `thread`. Undefined, after a
@@ -78,6 +102,7 @@ export function summarizeProfile(profile: Profiler.Profile, at: number): PerfPro
 	}
 	const folded = new Map<number, FoldedStack | null>();
 	const causes = new Map<string, string>();
+	const app = new Set<string>();
 	/** Folded stack of node `id`; null for the root and idle nodes. */
 	const foldedStack = (id: number): FoldedStack | null => {
 		const known = folded.get(id);
@@ -85,6 +110,8 @@ export function summarizeProfile(profile: Profiler.Profile, at: number): PerfPro
 		const frames: string[] = [];
 		let cause: string | undefined;
 		let depth = 0;
+		// Native frames since the last sourced one: omp's when the source that called them is.
+		let natives: string[] = [];
 		for (let current: number | undefined = id; current !== undefined; current = parent.get(current)) {
 			const frame = byId.get(current)?.callFrame;
 			if (!frame || frame.functionName === ROOT_FRAME) break;
@@ -93,13 +120,24 @@ export function summarizeProfile(profile: Profiler.Profile, at: number): PerfPro
 				break;
 			}
 			depth++;
+			const origin = frameOrigin(frame);
+			const isApp = origin === "app";
+			if (origin !== "native") {
+				if (isApp) for (const native of natives) app.add(native);
+				if (natives.length > 0) natives = [];
+			}
 			if (frames.length === MAX_STACK_DEPTH) continue;
 			const label = perfFrameLabel(frame);
 			frames.push(label);
 			if (cause === undefined && frame.url) cause = label;
+			if (origin === "other" || !(isRegExpFrame(frame) || CODE_NAME.test(frame.functionName || "(anonymous)")))
+				continue;
+			if (isApp) app.add(label);
+			else natives.push(label);
 		}
 		let entry: FoldedStack | null = null;
 		if (frames.length > 0) {
+			for (const native of natives) app.add(native);
 			if (depth > frames.length) frames.push("…");
 			const stack = frames.reverse().join(";");
 			entry = { stack, cause: cause ?? frames[frames.length - 1]! };
@@ -144,7 +182,29 @@ export function summarizeProfile(profile: Profiler.Profile, at: number): PerfPro
 		stretch.stacks.set(entry.stack, (stretch.stacks.get(entry.stack) ?? 0) + delta);
 	}
 	endStretch();
-	return { busyMs: Math.round(busyUs / 100) / 10, stacks: capStacks(stacks), stalls };
+	const kept = capStacks(stacks);
+	return { busyMs: Math.round(busyUs / 100) / 10, stacks: kept, stalls, app: keptLabels(app, kept, stalls) };
+}
+
+/** Whose code `frame` runs: omp's (dependencies and runtime modules included), the engine's, or any other (extensions, project files, evaluated code). */
+function frameOrigin(frame: Runtime.CallFrame): "app" | "native" | "other" {
+	const { url } = frame;
+	// Evaluated code has no URL either, but it has a line.
+	if (!url) return frame.lineNumber < 0 || isRegExpFrame(frame) ? "native" : "other";
+	return HOST_SOURCE.test(url) || APP_SOURCES.some(prefix => url.startsWith(prefix)) || isBuiltin(url)
+		? "app"
+		: "other";
+}
+
+/** The labels of `app` that `stacks` and `stalls` still hold. */
+function keptLabels(app: ReadonlySet<string>, stacks: Record<string, number>, stalls: readonly PerfStall[]): string[] {
+	const kept = new Set<string>();
+	const keep = (stack: string): void => {
+		for (const label of stack.split(";")) if (app.has(label)) kept.add(label);
+	};
+	for (const stack in stacks) keep(stack);
+	for (const stall of stalls) keep(stall.stack);
+	return [...kept];
 }
 
 /** A frame's label as a window records it: {@link frameLabel}, folded-stack safe and length-capped. */

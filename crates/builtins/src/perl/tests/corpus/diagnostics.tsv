@@ -26,3 +26,4 @@ unknown-sub	undefined_function();		stderr=Undefined subroutine &main::undefined_
 wrong-proto	sub f($$) {1} f(1);		stderr=Not enough arguments for main::f at wrong-proto.pl line 1, near "1)"␊Execution of wrong-proto.pl aborted due to compilation errors.␊	status=255
 wrong-signature-many	use feature 'signatures'; no warnings 'experimental::signatures'; sub f($a) {1} f(1,2);		stderr=Too many arguments for subroutine 'main::f' (got 2; expected 1) at wrong-signature-many.pl line 1.␊	status=255
 wrong-signature	use feature 'signatures'; no warnings 'experimental::signatures'; sub f($a,$b) {1} f(1);		stderr=Too few arguments for subroutine 'main::f' (got 1; expected 2) at wrong-signature.pl line 1.␊	status=255
+glob_operand_is_not_numeric	use warnings; our $q = 1; my $x = 1 + *main::q; print "$x\n";	1␊	stderr=Argument "*main::q" isn't numeric in addition (+) at glob_operand_is_not_numeric.pl line 1.␊

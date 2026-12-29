@@ -23,6 +23,7 @@ import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } f
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { errorMessage, isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { ModelPresetsState } from "@oh-my-pi/pi-wire";
 import type { AgentSession } from "../session/agent-session";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import { pickDefaultAvailableModel, resolveModelRoleValue, scopeAllowList } from "./model-resolver";
@@ -178,6 +179,11 @@ export function findActiveModelPreset(settings: Settings): string | undefined {
 	const current = settings.sessionModelPreset;
 	if (current?.preset === undefined || hasSessionModelPresetEdits(current)) return undefined;
 	return getModelPreset(settings, current.preset).kind === "found" ? current.preset : undefined;
+}
+
+/** The presets as collab and RPC clients see them. */
+export function modelPresetsState(settings: Settings): ModelPresetsState {
+	return { names: getModelPresetNames(settings), active: findActiveModelPreset(settings) ?? null };
 }
 
 /**
