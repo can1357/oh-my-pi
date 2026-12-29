@@ -124,6 +124,7 @@ import {
 	type HandoffGenerationOptions,
 	HandoffTimeoutError,
 	type IdleCompactionGateDecision,
+	type IdleCompactionGateSkipReason,
 	isCompactionMethodUsable,
 	type PendingColdCompaction,
 	rankShakeRegionsWithSpotlight,
@@ -3966,9 +3967,7 @@ export class SessionMaintenance {
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
 
-		if (cold && !cold.suppressed) {
-			await this.#runColdResumePass(model, contextWindow, cold.modelSwitched, options?.followupQuery);
-		}
+		if (cold) await this.#runColdResumePass(model, contextWindow, cold, options?.followupQuery);
 
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
 		if (!shouldCompact(contextTokens, contextWindow, compactionSettings)) {
@@ -4029,12 +4028,12 @@ export class SessionMaintenance {
 	 * cold resumption or a model switch — what {@link getPendingColdCompaction} previews — with the submission's
 	 * text as the query, under the idle timer's trigger and threshold gate. `midRun` runs it at a live run's turn
 	 * boundary: the finished turn is persisted first and the compacted history spliced into the loop's array.
-	 * Returns whether the pass ran.
+	 * Returns whether the pass ran; a skipped one logs why.
 	 */
 	async #runColdResumePass(
 		model: Model,
 		contextWindow: number,
-		modelSwitched: boolean,
+		{ modelSwitched, suppressed }: { modelSwitched: boolean; suppressed: boolean },
 		followupQuery: string | undefined,
 		midRun?: {
 			activeMessages: AgentMessage[];
@@ -4043,7 +4042,18 @@ export class SessionMaintenance {
 		},
 	): Promise<boolean> {
 		const settings = this.#compactionSettings;
-		if (!settings.idleEnabled || this.#compactionFailed()) return false;
+		const skip = (reason: IdleCompactionGateSkipReason | "dismissed" | "compaction-failed"): false => {
+			logger.debug("Cold-resumption idle compaction skipped", {
+				reason,
+				modelSwitched,
+				model: `${model.provider}/${model.id}`,
+				midRun: midRun !== undefined,
+			});
+			return false;
+		};
+		if (suppressed) return skip("dismissed");
+		if (!settings.idleEnabled) return skip("disabled");
+		if (this.#compactionFailed()) return skip("compaction-failed");
 		let decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
 		// Access still unknown: the evaluation (or the preview) started a probe; a short wait lets the run use its
 		// verdict.
@@ -4052,7 +4062,8 @@ export class SessionMaintenance {
 			await Promise.race([probe, Bun.sleep(SPOTLIGHT_PROBE_WAIT_MS)]);
 			decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
 		}
-		if (!decision.shouldRun || decision.mode !== "cold-resume") return false;
+		if (!decision.shouldRun) return skip(decision.reason);
+		if (decision.mode !== "cold-resume") return false;
 		if (midRun) {
 			if (!(await this.#host.persistTurnMessagesForMidRunCompaction(midRun.context))) return false;
 			if (midRun.signal?.aborted) return false;
@@ -4135,13 +4146,11 @@ export class SessionMaintenance {
 		let coldPassRan = false;
 		if (submission !== undefined && model) {
 			const cold = this.#takeColdCompactionState(model);
-			coldPassRan =
-				!cold.suppressed &&
-				(await this.#runColdResumePass(model, contextWindow, cold.modelSwitched, submission, {
-					activeMessages,
-					context,
-					signal,
-				}));
+			coldPassRan = await this.#runColdResumePass(model, contextWindow, cold, submission, {
+				activeMessages,
+				context,
+				signal,
+			});
 			if (signal?.aborted) return;
 		}
 		const compactionSettings = this.#compactionSettings;
