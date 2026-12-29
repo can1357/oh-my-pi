@@ -1359,6 +1359,10 @@ export class InputController {
 		// before the loader's abort.
 		const awaitingAsyncWork = this.ctx.eventController.isAwaitingAsyncWork();
 		if (this.ctx.working === "turn" && !awaitingAsyncWork) {
+			if (this.ctx.session.hasPendingYieldAsk && this.ctx.cancelAsk()) {
+				this.ctx.lastEscapeTime = 0;
+				return;
+			}
 			this.#confirmTurnStop(confirmed, () => {
 				if (this.ctx.working !== "turn") return;
 				// A turn the model has not answered yet — not even its first reasoning token — is
