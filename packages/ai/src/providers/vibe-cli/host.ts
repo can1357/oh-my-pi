@@ -28,6 +28,7 @@ import {
 	inputBlocks,
 	type Ledger,
 	type LedgerEntry,
+	type LedgerPart,
 	lateToolResultPrompt,
 	latestConversationId,
 	ledgerEntries,
@@ -142,6 +143,7 @@ interface Conversation {
 interface ActiveStep {
 	writer: StepWriter;
 	messages: readonly Message[];
+	systemKey: string;
 	done: PromiseWithResolvers<void>;
 	interrupted: PromiseWithResolvers<never>;
 	controller: AbortController;
@@ -271,6 +273,7 @@ export class VibeHost implements ProviderSessionState {
 		const step: ActiveStep = {
 			writer,
 			messages: context.messages,
+			systemKey: (context.systemPrompt ?? []).join("\n\n"),
 			done: Promise.withResolvers<void>(),
 			interrupted: Promise.withResolvers<never>(),
 			controller: new AbortController(),
@@ -290,8 +293,8 @@ export class VibeHost implements ProviderSessionState {
 			const cwd = options.cwd ?? process.cwd();
 			const tools = (context.tools ?? []).map(toMcpTool);
 			const toolsKey = stableStringifyJson(tools);
-			const system = (context.systemPrompt ?? []).join("\n\n");
-			const systemKey = system;
+			const system = step.systemKey;
+			const systemKey = step.systemKey;
 			const systemBlocks = systemPromptBlocks(system);
 			const vibe = this.#process;
 			const processMoves = !vibe || vibe.toolsKey !== toolsKey || vibe.cwd !== cwd;
@@ -303,7 +306,7 @@ export class VibeHost implements ProviderSessionState {
 					this.#conversation?.systemKey !== systemKey ||
 					this.#conversation.model !== model.id ||
 					this.#conversation.requestedEffort !== options.reasoning);
-			if (!this.#ledger) this.#reattach(context.messages, systemKey);
+			if (!this.#ledger) this.#reattach(context.messages);
 			let plan = planTurn(context.messages, this.#ledger);
 			// A loaded conversation owes a tool result only to its parked call; a rebuilt one takes it late.
 			if (
@@ -623,7 +626,12 @@ export class VibeHost implements ProviderSessionState {
 		}
 	}
 
-	#commitLedger(conversationId: string, transcript: readonly Message[], pendingToolCallId?: string): void {
+	#commitLedger(
+		conversationId: string,
+		transcript: readonly Message[],
+		systemKey: string,
+		pendingToolCallId?: string,
+	): void {
 		const ownerId = this.#session?.ownerId;
 		const ledger: Ledger = {
 			entries: ledgerEntries(transcript),
@@ -631,7 +639,7 @@ export class VibeHost implements ProviderSessionState {
 			...(ownerId !== undefined ? { ownerSessionId: ownerId } : {}),
 		};
 		this.#ledger = ledger;
-		this.#saveLedger(conversationId, ledger);
+		if (ownerId !== undefined) this.#saveLedger(conversationId, ledger, systemKey);
 	}
 
 	#ledgerPath(conversationId: string): string {
@@ -639,16 +647,22 @@ export class VibeHost implements ProviderSessionState {
 		return path.join(this.#options.ledgerDir, `${name}.json`);
 	}
 
-	/** Record the ledger beside omp's other state so a reopened session can reload the native conversation. */
-	#saveLedger(conversationId: string, ledger: Ledger): void {
+	/** Atomically record the ledger beside omp's other state so an owned reopened session can reload. */
+	#saveLedger(conversationId: string, ledger: Ledger, systemKey: string): void {
+		const target = this.#ledgerPath(conversationId);
+		const tmp = `${target}.${crypto.randomUUID()}.tmp`;
 		try {
 			fs.mkdirSync(this.#options.ledgerDir, { recursive: true });
-			fs.writeFileSync(
-				this.#ledgerPath(conversationId),
-				JSON.stringify({ type: "vibeCliLedger", conversationId, ...ledger }),
-				{ mode: 0o600 },
-			);
+			fs.writeFileSync(tmp, JSON.stringify({ type: "vibeCliLedger", conversationId, systemKey, ...ledger }), {
+				mode: 0o600,
+			});
+			fs.renameSync(tmp, target);
 		} catch (error) {
+			try {
+				fs.rmSync(tmp, { force: true });
+			} catch {
+				// Best-effort temp cleanup.
+			}
 			logger.debug("Vibe CLI ledger was not recorded", { error: String(error) });
 		}
 	}
@@ -661,39 +675,33 @@ export class VibeHost implements ProviderSessionState {
 		}
 	}
 
-	#readLedger(conversationId: string): Ledger | undefined {
+	#readLedger(conversationId: string): { ledger: Ledger; systemKey: string } | undefined {
+		const ownerId = this.#session?.ownerId;
+		if (ownerId === undefined) return undefined;
 		try {
 			const value: unknown = JSON.parse(fs.readFileSync(this.#ledgerPath(conversationId), "utf8"));
 			if (
 				!isRecord(value) ||
 				value.type !== "vibeCliLedger" ||
 				value.conversationId !== conversationId ||
+				value.ownerSessionId !== ownerId ||
 				!Array.isArray(value.entries)
 			) {
 				return undefined;
 			}
-			const owner = typeof value.ownerSessionId === "string" ? value.ownerSessionId : undefined;
-			if (owner !== this.#session?.ownerId) return undefined;
 			const entries: LedgerEntry[] = [];
-			for (const entry of value.entries) {
-				if (!isRecord(entry) || typeof entry.digest !== "string" || !isMessageRole(entry.role)) return undefined;
-				if (entry.parts !== undefined && !Array.isArray(entry.parts)) return undefined;
-				if (entry.turnDigest !== undefined && typeof entry.turnDigest !== "string") return undefined;
-				if (
-					entry.toolResult !== undefined &&
-					(!isRecord(entry.toolResult) ||
-						typeof entry.toolResult.id !== "string" ||
-						typeof entry.toolResult.name !== "string" ||
-						typeof entry.toolResult.isError !== "boolean")
-				) {
-					return undefined;
-				}
-				entries.push(entry as unknown as LedgerEntry);
+			for (const raw of value.entries) {
+				const entry = parseLedgerEntry(raw);
+				if (!entry) return undefined;
+				entries.push(entry);
 			}
 			return {
-				entries,
-				pendingToolCallId: typeof value.pendingToolCallId === "string" ? value.pendingToolCallId : undefined,
-				...(owner !== undefined ? { ownerSessionId: owner } : {}),
+				ledger: {
+					entries,
+					pendingToolCallId: typeof value.pendingToolCallId === "string" ? value.pendingToolCallId : undefined,
+					ownerSessionId: ownerId,
+				},
+				systemKey: typeof value.systemKey === "string" ? value.systemKey : "",
 			};
 		} catch (error) {
 			if (!isEnoent(error)) logger.debug("Vibe CLI ledger is unreadable", { error: String(error) });
@@ -702,13 +710,15 @@ export class VibeHost implements ProviderSessionState {
 	}
 
 	/** Re-adopt the saved native conversation a reopened omp session last ran in, when the ledger is ours. */
-	#reattach(messages: readonly Message[], systemKey: string): void {
+	#reattach(messages: readonly Message[]): void {
 		const id = latestConversationId(messages);
 		if (!id || (this.#conversation?.loaded && this.#conversation.id !== id)) return;
-		const ledger = this.#readLedger(id);
-		if (!ledger) return;
-		this.#ledger = ledger;
-		if (this.#conversation?.id !== id) this.#conversation = { id, systemKey, loaded: false };
+		const saved = this.#readLedger(id);
+		if (!saved) return;
+		this.#ledger = saved.ledger;
+		if (this.#conversation?.id !== id) {
+			this.#conversation = { id, systemKey: saved.systemKey, loaded: false };
+		}
 	}
 
 	async #loadConversation(id: string, systemKey: string, cwd: string): Promise<void> {
@@ -985,7 +995,7 @@ export class VibeHost implements ProviderSessionState {
 		const transcript = [...step.messages, step.writer.output];
 		const digest = transcriptDigest(transcript);
 		step.writer.finish("toolUse", { type: "vibeCli", conversationId, digest });
-		this.#commitLedger(conversationId, transcript, pending.call.id);
+		this.#commitLedger(conversationId, transcript, step.systemKey, pending.call.id);
 		step.done.resolve();
 		// Its hold limit passed while queued; omp still runs it and Vibe receives the result in a new turn.
 		if (pending.expired) this.#detach(pending);
@@ -1100,7 +1110,7 @@ export class VibeHost implements ProviderSessionState {
 			digest,
 		};
 		writer.finish(response.stopReason === "max_tokens" ? "length" : "stop", payload);
-		this.#commitLedger(turn.conversationId, transcript);
+		this.#commitLedger(turn.conversationId, transcript, step.systemKey);
 		step.done.resolve();
 	}
 
@@ -1143,6 +1153,56 @@ function addUsage(total: ReportedVibeUsage, usage: VibeUsage): ReportedVibeUsage
 
 function isMessageRole(value: unknown): value is Message["role"] {
 	return value === "user" || value === "developer" || value === "assistant" || value === "toolResult";
+}
+
+function parseLedgerPart(value: unknown): LedgerPart | undefined {
+	if (!isRecord(value)) return undefined;
+	if (value.type === "text" && typeof value.text === "string") return { type: "text", text: value.text };
+	if (
+		(value.type === "thinking" || value.type === "image" || value.type === "toolCall") &&
+		typeof value.value === "string"
+	) {
+		return { type: value.type, value: value.value };
+	}
+	return undefined;
+}
+
+function parseLedgerEntry(value: unknown): LedgerEntry | undefined {
+	if (!isRecord(value) || typeof value.digest !== "string" || !isMessageRole(value.role)) return undefined;
+	let parts: LedgerPart[] | undefined;
+	if (value.parts !== undefined) {
+		if (!Array.isArray(value.parts)) return undefined;
+		parts = [];
+		for (const rawPart of value.parts) {
+			const part = parseLedgerPart(rawPart);
+			if (!part) return undefined;
+			parts.push(part);
+		}
+	}
+	if (value.turnDigest !== undefined && typeof value.turnDigest !== "string") return undefined;
+	let toolResult: LedgerEntry["toolResult"];
+	if (value.toolResult !== undefined) {
+		if (
+			!isRecord(value.toolResult) ||
+			typeof value.toolResult.id !== "string" ||
+			typeof value.toolResult.name !== "string" ||
+			typeof value.toolResult.isError !== "boolean"
+		) {
+			return undefined;
+		}
+		toolResult = {
+			id: value.toolResult.id,
+			name: value.toolResult.name,
+			isError: value.toolResult.isError,
+		};
+	}
+	return {
+		digest: value.digest,
+		role: value.role,
+		...(parts !== undefined ? { parts } : {}),
+		...(value.turnDigest !== undefined ? { turnDigest: value.turnDigest } : {}),
+		...(toolResult !== undefined ? { toolResult } : {}),
+	};
 }
 
 /** Read model, thinking and mode choices from a Vibe session's `configOptions` and `modes`. */

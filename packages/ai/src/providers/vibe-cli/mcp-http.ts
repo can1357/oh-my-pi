@@ -6,6 +6,7 @@
  */
 import type { Server } from "bun";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { timingSafeEqual } from "../../auth-gateway/http";
 
 /** One fixed tool advertised over MCP `tools/list`. */
 export interface McpToolDefinition {
@@ -137,7 +138,7 @@ export class McpHttpBridge {
 		if (!actual) return false;
 		const a = new TextEncoder().encode(actual);
 		const b = new TextEncoder().encode(this.#authorization);
-		return a.length === b.length && crypto.timingSafeEqual(a, b);
+		return timingSafeEqual(a, b);
 	}
 
 	async #dispatch(

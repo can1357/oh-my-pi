@@ -11,7 +11,7 @@ import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" }
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
-type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
+export type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
 
 // Vibe's ACP prompt has no transport cap; this budget keeps a cold replay well below the
 // 1M-token model context while still guarding against pathological prompts.

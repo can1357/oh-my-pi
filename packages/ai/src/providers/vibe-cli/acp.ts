@@ -3,7 +3,14 @@
  * ({@link ./host}) and the `/login vibe-cli` probe.
  */
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { ClientSideConnection, ndJsonStream, RequestError, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
+import {
+	ClientSideConnection,
+	ndJsonStream,
+	RequestError,
+	type RequestPermissionRequest,
+	type RequestPermissionResponse,
+	type SessionNotification,
+} from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
 import * as AIError from "../../error";
 
@@ -18,20 +25,49 @@ export const VIBE_MCP_TOOL_NAME = /^mcp_omp\.(.+)$/;
  * loopback MCP bridge is the only way Vibe can read, edit, run commands, or call web/connectors.
  */
 const VIBE_DISABLED_NATIVE_TOOLS = [
+	// Built-in tools
 	"bash",
+	"shell",
+	"git_bash*",
+	"powershell*",
 	"read_file",
 	"write_file",
 	"edit",
+	"grep",
+	"task",
 	"skill",
 	"todo",
+	"ask_user_question",
 	"cron",
 	"web_search",
 	"web_fetch",
+	// App-server / harness tools
 	"unified_harness_scratchpad",
 	"search_tool_functions",
 	"run_typescript",
 	"wait",
 	"multi_tool_use.parallel",
+	"compact_context",
+	"enter_worktree",
+	"start_session",
+	"list_projects",
+	"move_to_project",
+	"list_sessions",
+	"read_session",
+	"send_to_session",
+	"request_answer",
+	"archive_sessions",
+	"restore_sessions",
+	"rename_session",
+	"mark_sessions_seen",
+	"pin_sessions",
+	"get_goal",
+	"create_goal",
+	"update_goal",
+	"attach_pull_request",
+	"detach_pull_request",
+	"set_pr_*",
+	// Namespace / connector prefixes
 	"file_system.*",
 	"process.*",
 	"self.*",
@@ -60,8 +96,8 @@ export interface VibeAcpProcess {
 
 /**
  * Spawn `vibe-acp` on the user's `~/.vibe` login with Vibe-native tools disabled,
- * leaving omp's MCP bridge as the action path. Any permission prompt Vibe still
- * sends grants a single call (`allow_once`) instead of a persistent `allow_always` grant.
+ * leaving omp's MCP bridge as the action path. Permission prompts only approve
+ * known `mcp_omp.*` calls once (`allow_once`) and cancel everything else.
  */
 export function spawnVibeAcp(launch: VibeAcpLaunch): VibeAcpProcess {
 	const child = Bun.spawn([launch.binary], {
@@ -69,12 +105,14 @@ export function spawnVibeAcp(launch: VibeAcpLaunch): VibeAcpProcess {
 		stdin: "pipe",
 		stdout: "pipe",
 		stderr: "ignore",
-		env: { ...Bun.env, VIBE_DISABLED_TOOLS: disabledVibeTools(Bun.env.VIBE_DISABLED_TOOLS) },
+		env: buildVibeAcpEnv(Bun.env),
 	});
+	const announcedHostToolIds = new Set<string>();
 	let closed = false;
 	const close = () => {
 		if (closed) return;
 		closed = true;
+		announcedHostToolIds.clear();
 		child.kill("SIGKILL");
 	};
 	try {
@@ -89,15 +127,14 @@ export function spawnVibeAcp(launch: VibeAcpLaunch): VibeAcpProcess {
 		});
 		const connection = new ClientSideConnection(
 			() => ({
-				requestPermission: params => {
-					const option =
-						params.options.find(candidate => candidate.kind === "allow_once") ??
-						params.options.find(candidate => candidate.kind === "allow_always");
-					return option
-						? { outcome: { outcome: "selected", optionId: option.optionId } }
-						: { outcome: { outcome: "cancelled" } };
+				requestPermission: params => selectVibePermission(params, announcedHostToolIds),
+				sessionUpdate: notification => {
+					const update = notification.update;
+					if (update.sessionUpdate === "tool_call" && isVibeHostToolCall(update)) {
+						announcedHostToolIds.add(update.toolCallId);
+					}
+					launch.onUpdate(notification);
 				},
-				sessionUpdate: launch.onUpdate,
 			}),
 			ndJsonStream(input, child.stdout),
 		);
@@ -106,6 +143,42 @@ export function spawnVibeAcp(launch: VibeAcpLaunch): VibeAcpProcess {
 		close();
 		throw error;
 	}
+}
+
+/** Build the subprocess environment that restricts Vibe to omp's MCP bridge and forces per-call permission checks. */
+export function buildVibeAcpEnv(
+	baseEnv: Readonly<Record<string, string | undefined>>,
+): Record<string, string | undefined> {
+	return {
+		...baseEnv,
+		VIBE_ENABLED_TOOLS: JSON.stringify([`${VIBE_MCP_SERVER_NAME}_*`]),
+		VIBE_DISABLED_TOOLS: disabledVibeTools(baseEnv.VIBE_DISABLED_TOOLS),
+		VIBE_ENABLE_CONNECTORS: "false",
+		VIBE_ENABLE_SUBAGENTS: "false",
+		VIBE_MANAGED_SHELL_TOOLS_ENABLED: "false",
+		VIBE_DEFAULT_APPROVAL_POLICY: "ask",
+		VIBE_ENABLE_AUTO_APPROVE: "false",
+	};
+}
+
+/** True when a Vibe ACP `tool_call` update or permission payload names an `mcp_omp.<tool>` call. */
+export function isVibeHostToolCall(update: { title?: string | null; _meta?: Record<string, unknown> | null }): boolean {
+	const meta = isRecord(update._meta) ? update._meta : undefined;
+	const raw = typeof meta?.tool_name === "string" ? meta.tool_name : (update.title ?? "");
+	return VIBE_MCP_TOOL_NAME.test(raw);
+}
+
+/** Approve only known `mcp_omp.*` calls once (`allow_once`); never persist `allow_always` or allow native tools. */
+export function selectVibePermission(
+	params: RequestPermissionRequest,
+	announcedHostToolIds: ReadonlySet<string>,
+): RequestPermissionResponse {
+	const isHostTool = isVibeHostToolCall(params.toolCall) || announcedHostToolIds.has(params.toolCall.toolCallId);
+	if (!isHostTool) return { outcome: { outcome: "cancelled" } };
+	const option = params.options.find(candidate => candidate.kind === "allow_once");
+	return option
+		? { outcome: { outcome: "selected", optionId: option.optionId } }
+		: { outcome: { outcome: "cancelled" } };
 }
 
 function disabledVibeTools(existing: string | undefined): string {

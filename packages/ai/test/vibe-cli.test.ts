@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -16,6 +16,7 @@ import type {
 	SessionModeState,
 	SessionNotification,
 } from "@oh-my-pi/pi-utils/acp";
+import { buildVibeAcpEnv, selectVibePermission } from "../src/providers/vibe-cli/acp";
 import {
 	VibeHost,
 	type VibeConnection,
@@ -492,6 +493,121 @@ describe("VibeHost", () => {
 		expect((await secondStep).content).toEqual([{ type: "text", text: "second answer" }]);
 	});
 
+	it("resends an updated system prompt when reopening a saved conversation", async () => {
+		const harness = new Harness();
+		const session = () => ({
+			id: "session-sys",
+			key: "vibe-acp:session-sys",
+			states: new Map(),
+			ownerId: "session-sys",
+		});
+		const firstHost = new VibeHost(
+			{
+				startupTimeoutMs: 500,
+				cancelTimeoutMs: 60,
+				announcementTimeoutMs: 30,
+				schedule: harness.schedule,
+				startTransport: harness.startTransport,
+				ledgerDir: harness.ledgerDir,
+			},
+			session(),
+		);
+		cleanup.push(firstHost);
+		const firstStep = harness.step([user("hello")], firstHost, {
+			systemPrompt: ["old system rules"],
+			reasoning: "low",
+		});
+		const firstFake = await harness.waitForTransport();
+		await firstFake.waitForPrompts();
+		firstFake.text("first answer");
+		firstFake.resolvePrompt(0, { stopReason: "end_turn" });
+		const first = await firstStep;
+		const conversationId = first.providerPayload?.type === "vibeCli" ? first.providerPayload.conversationId : "";
+		firstHost.close();
+
+		const secondHost = new VibeHost(
+			{
+				startupTimeoutMs: 500,
+				cancelTimeoutMs: 60,
+				announcementTimeoutMs: 30,
+				schedule: harness.schedule,
+				startTransport: harness.startTransport,
+				ledgerDir: harness.ledgerDir,
+			},
+			session(),
+		);
+		cleanup.push(secondHost);
+		const secondStep = harness.step([user("hello"), first, user("follow up")], secondHost, {
+			systemPrompt: ["new system rules"],
+			reasoning: "low",
+		});
+		const secondFake = await harness.waitForTransport(1);
+		await secondFake.waitForPrompts();
+		expect(secondFake.loadSessionCalls).toEqual([conversationId]);
+		const reopened = promptText(secondFake.prompts[0]!);
+		expect(reopened).toContain("new system rules");
+		expect(reopened).toContain("follow up");
+		secondFake.text("second answer");
+		secondFake.resolvePrompt(0, { stopReason: "end_turn" });
+		expect((await secondStep).content).toEqual([{ type: "text", text: "second answer" }]);
+	});
+
+	it("does not persist or reattach ledgers for unowned sessions and rejects malformed ledger parts", async () => {
+		const harness = new Harness();
+		const unownedHost = new VibeHost(
+			{
+				startupTimeoutMs: 500,
+				cancelTimeoutMs: 60,
+				announcementTimeoutMs: 30,
+				schedule: harness.schedule,
+				startTransport: harness.startTransport,
+				ledgerDir: harness.ledgerDir,
+			},
+			{ id: "default", key: "vibe-acp:default", states: new Map() },
+		);
+		cleanup.push(unownedHost);
+		const firstStep = harness.step([user("hello")], unownedHost);
+		const firstFake = await harness.waitForTransport();
+		await firstFake.waitForPrompts();
+		firstFake.text("first");
+		firstFake.resolvePrompt(0, { stopReason: "end_turn" });
+		const first = await firstStep;
+		expect(readdirSync(harness.ledgerDir)).toHaveLength(0);
+		unownedHost.close();
+
+		const conversationId = first.providerPayload?.type === "vibeCli" ? first.providerPayload.conversationId : "";
+		const ledgerFile = path.join(harness.ledgerDir, `${new Bun.SHA256().update(conversationId).digest("hex")}.json`);
+		writeFileSync(
+			ledgerFile,
+			JSON.stringify({
+				type: "vibeCliLedger",
+				conversationId,
+				ownerSessionId: "session-owned",
+				entries: [{ digest: "abc", role: "user", parts: [{ type: "text", text: 123 }] }],
+			}),
+		);
+		const ownedHost = new VibeHost(
+			{
+				startupTimeoutMs: 500,
+				cancelTimeoutMs: 60,
+				announcementTimeoutMs: 30,
+				schedule: harness.schedule,
+				startTransport: harness.startTransport,
+				ledgerDir: harness.ledgerDir,
+			},
+			{ id: "session-owned", key: "vibe-acp:session-owned", states: new Map(), ownerId: "session-owned" },
+		);
+		cleanup.push(ownedHost);
+		const secondStep = harness.step([user("hello"), first, user("after")], ownedHost);
+		const secondFake = await harness.waitForTransport(1);
+		await secondFake.waitForPrompts();
+		expect(secondFake.loadSessionCalls).toHaveLength(0);
+		expect(secondFake.newSessionRequests).toHaveLength(1);
+		secondFake.text("fresh");
+		secondFake.resolvePrompt(0, { stopReason: "end_turn" });
+		expect((await secondStep).content).toEqual([{ type: "text", text: "fresh" }]);
+	});
+
 	it("bounds cleanup RPCs and closes the transport when Vibe stops answering", async () => {
 		const harness = new Harness();
 		const host = harness.host();
@@ -588,6 +704,74 @@ describe("Vibe StepWriter", () => {
 	});
 });
 
+describe("Vibe tool boundary", () => {
+	it("disables Vibe-native action tools including Windows shells, grep, task, connectors, and subagents", () => {
+		const env = buildVibeAcpEnv({ VIBE_DISABLED_TOOLS: '["custom_tool"]' });
+		expect(JSON.parse(env.VIBE_ENABLED_TOOLS!)).toEqual(["omp_*"]);
+		expect(env.VIBE_ENABLE_CONNECTORS).toBe("false");
+		expect(env.VIBE_ENABLE_SUBAGENTS).toBe("false");
+		expect(env.VIBE_MANAGED_SHELL_TOOLS_ENABLED).toBe("false");
+		expect(env.VIBE_DEFAULT_APPROVAL_POLICY).toBe("ask");
+		expect(env.VIBE_ENABLE_AUTO_APPROVE).toBe("false");
+		const disabled = JSON.parse(env.VIBE_DISABLED_TOOLS!) as string[];
+		for (const tool of [
+			"bash",
+			"shell",
+			"git_bash*",
+			"powershell*",
+			"grep",
+			"task",
+			"ask_user_question",
+			"custom_tool",
+		]) {
+			expect(disabled).toContain(tool);
+		}
+		const fallback = JSON.parse(
+			buildVibeAcpEnv({ VIBE_DISABLED_TOOLS: "not-json" }).VIBE_DISABLED_TOOLS!,
+		) as string[];
+		expect(fallback).toContain("bash");
+		expect(fallback).toContain("powershell*");
+	});
+
+	it("only approves allow_once for known mcp_omp.* calls and cancels everything else", () => {
+		const options = [
+			{ optionId: "always", name: "Allow always", kind: "allow_always" as const },
+			{ optionId: "once", name: "Allow once", kind: "allow_once" as const },
+		];
+		expect(
+			selectVibePermission(
+				{ sessionId: "s", toolCall: { toolCallId: "tc-native", title: "powershell" }, options },
+				new Set(),
+			),
+		).toEqual({ outcome: { outcome: "cancelled" } });
+		expect(
+			selectVibePermission({ sessionId: "s", toolCall: { toolCallId: "tc-unknown" }, options }, new Set()),
+		).toEqual({ outcome: { outcome: "cancelled" } });
+		expect(
+			selectVibePermission(
+				{ sessionId: "s", toolCall: { toolCallId: "tc-omp", title: "mcp_omp.read" }, options },
+				new Set(),
+			),
+		).toEqual({ outcome: { outcome: "selected", optionId: "once" } });
+		expect(
+			selectVibePermission(
+				{ sessionId: "s", toolCall: { toolCallId: "tc-announced" }, options },
+				new Set(["tc-announced"]),
+			),
+		).toEqual({ outcome: { outcome: "selected", optionId: "once" } });
+		expect(
+			selectVibePermission(
+				{
+					sessionId: "s",
+					toolCall: { toolCallId: "tc-omp", title: "mcp_omp.read" },
+					options: [{ optionId: "always", name: "Allow always", kind: "allow_always" as const }],
+				},
+				new Set(),
+			),
+		).toEqual({ outcome: { outcome: "cancelled" } });
+	});
+});
+
 describe("Vibe McpHttpBridge", () => {
 	it("requires its bearer header before dispatch and serves tools/call over HTTP", async () => {
 		const called = Promise.withResolvers<{ name: string; args: unknown }>();
@@ -610,6 +794,16 @@ describe("Vibe McpHttpBridge", () => {
 
 			const authHeaders = Object.fromEntries(bridge.headers.map(header => [header.name, header.value]));
 			expect(authHeaders.Authorization).toMatch(/^Bearer /);
+			const wrongSameLength = `Bearer ${"A".repeat(authHeaders.Authorization.length - "Bearer ".length)}`;
+			expect(
+				(
+					await fetch(bridge.url, {
+						method: "POST",
+						headers: { Authorization: wrongSameLength, "content-type": "application/json" },
+						body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+					})
+				).status,
+			).toBe(401);
 			expect((await fetch(bridge.url, { headers: authHeaders })).status).toBe(405);
 
 			const headers = { ...authHeaders, "content-type": "application/json" };
@@ -647,4 +841,35 @@ describe("Vibe McpHttpBridge", () => {
 			bridge.close();
 		}
 	});
+
+	it("keeps a slow tools/call connected past Bun's 10-second default idle timeout", async () => {
+		const bridge = new McpHttpBridge(
+			[{ name: "read", description: "Read a file", inputSchema: { type: "object" } }],
+			async () => {
+				await Bun.sleep(10_600);
+				return { content: [{ type: "text", text: "slow body" }] };
+			},
+		);
+		try {
+			const authHeaders = Object.fromEntries(bridge.headers.map(header => [header.name, header.value]));
+			const response = await fetch(bridge.url, {
+				method: "POST",
+				headers: { ...authHeaders, "content-type": "application/json" },
+				body: JSON.stringify({
+					jsonrpc: "2.0",
+					id: 1,
+					method: "tools/call",
+					params: { name: "read", arguments: { path: "slow.txt" } },
+				}),
+			});
+			expect(response.status).toBe(200);
+			expect(await response.json()).toEqual({
+				jsonrpc: "2.0",
+				id: 1,
+				result: { content: [{ type: "text", text: "slow body" }] },
+			});
+		} finally {
+			bridge.close();
+		}
+	}, 20_000);
 });
