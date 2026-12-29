@@ -216,9 +216,12 @@ describe("ModelRegistry default custom models config", () => {
 		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
 		await warm.hydrateCredentialScopedModelCaches(scope);
 		expect(warm.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
+		// The last list from Cloud stands in for a new key's; a gateway's grants never pass to another client.
 		fx.auth.keys.setRuntime(provider, "sk-omp-other-workspace");
 		await warm.hydrateCredentialScopedModelCaches(scope);
-		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
+		expect(warm.find(provider, id)?.serviceTiers).toEqual(
+			transport === "direct" ? ["priority", "ultrafast"] : undefined,
+		);
 		fx.auth.keys.setRuntime(provider, maxKey);
 		await warm.hydrateCredentialScopedModelCaches(scope);
 		expect(warm.find(provider, id)?.serviceTiers).toEqual(["priority", "ultrafast"]);
@@ -226,6 +229,74 @@ describe("ModelRegistry default custom models config", () => {
 		await warm.hydrateCredentialScopedModelCaches(scope);
 		expect(warm.find(provider, id)?.serviceTiers).toBeUndefined();
 	});
+
+	/** Serves one Stencil model no bundled list has, and nothing else. */
+	function stencilCloud(baseUrl: string, id: string) {
+		const cloud = {
+			fetches: 0,
+			fetch: async (url: string | URL | Request) => {
+				if (String(url) !== `${baseUrl}/v1/models`) return new Response(null, { status: 404 });
+				cloud.fetches++;
+				return Response.json({ data: [{ id, capabilities: ["streaming"] }] });
+			},
+		};
+		return cloud;
+	}
+
+	test("a changed Stencil credential keeps the last discovered list until it is refetched", async () => {
+		const id = "zai/unbundled-model";
+		const baseUrl = "https://pass.example.test";
+		const cacheDbPath = fx.dir.join("models.db");
+		const cloud = stencilCloud(baseUrl, id);
+		const path = await writeProviders(fx.dir.join("models.yml"), { stencil: { baseUrl } });
+		const registry = new ModelRegistry(fx.auth, path, { fetch: cloud.fetch, cacheDbPath });
+		const token = (sub: string, iat: number) =>
+			`e30.${Buffer.from(JSON.stringify({ sub, iat })).toString("base64url")}.sig`;
+		fx.auth.keys.setRuntime("stencil", token("alice", 1));
+		await registry.refreshProvider("stencil", "online");
+
+		// A rotated token still reads its account's own fresh list.
+		fx.auth.keys.setRuntime("stencil", token("alice", 2));
+		await registry.reapplyModelPolicies();
+		expect(registry.getProviderDiscoveryState("stencil")?.stale).toBe(false);
+		expect(registry.find("stencil", id)).toBeDefined();
+
+		for (const other of [token("bob", 1), "sk-omp-other-workspace"]) {
+			fx.auth.keys.setRuntime("stencil", other);
+			await registry.reapplyModelPolicies();
+			expect(registry.getProviderDiscoveryState("stencil")?.stale).toBe(true);
+			expect(registry.find("stencil", id)).toBeDefined();
+		}
+		expect(cloud.fetches).toBe(1);
+
+		// Another host's rows would send it this credential.
+		const moved = await writeProviders(fx.dir.join("moved.yml"), {
+			stencil: { baseUrl: "https://moved.example.test" },
+		});
+		const elsewhere = new ModelRegistry(fx.auth, moved, { fetch: offlineFetch, cacheDbPath });
+		await elsewhere.hydrateCredentialScopedModelCaches(new Set(["stencil"]));
+		expect(elsewhere.find("stencil", id)).toBeUndefined();
+
+		await registry.refreshDiscoverableProviders(["stencil"], "online-if-uncached");
+		expect(cloud.fetches).toBe(2);
+		expect(registry.getProviderDiscoveryState("stencil")?.stale).toBe(false);
+	});
+
+	test.each(["refreshIfStale", "retryUnavailableDiscovery"] as const)(
+		"%s fetches a signed-in provider that has no cached list",
+		async view => {
+			const id = "zai/unbundled-model";
+			const baseUrl = "https://pass.example.test";
+			const path = await writeProviders(fx.dir.join("models.yml"), { stencil: { baseUrl } });
+			const registry = new ModelRegistry(fx.auth, path, { fetch: stencilCloud(baseUrl, id).fetch });
+			await registry.refresh("online-if-uncached");
+			fx.auth.keys.setRuntime("stencil", "sk-omp-new-login");
+			await registry.hydrateCredentialScopedModelCaches(new Set(["stencil"]));
+			expect(registry.find("stencil", id)).toBeUndefined();
+			await registry[view]();
+			expect(registry.find("stencil", id)).toBeDefined();
+		},
+	);
 
 	test("retains STB decoder metadata on a renamed custom provider and loads Bedrock cache capabilities from an override", async () => {
 		const compat = {

@@ -23,7 +23,7 @@ test("native device icons open the corresponding picker and track the selected d
 	await using ui = await nativeShell();
 	const model = createLiveCallModel();
 	const picked: string[] = [];
-	ui.shell.dock.slot("ask").set(() =>
+	ui.shell.dock.slot("composer").set(() =>
 		LiveVisualizer({
 			model,
 			onStop: () => {},

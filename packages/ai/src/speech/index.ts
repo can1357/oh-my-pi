@@ -11,7 +11,7 @@ export * from "./types";
 export * from "./xai-tts";
 export * from "./xiaomi-tts";
 
-/** Catalog APIs {@link synthesizeSpeech} serves; the `tts` tool and the gateway gate on these. */
+/** Catalog APIs {@link synthesizeSpeech} serves; media generation and the gateway gate on these. */
 export const SPEECH_APIS = ["xai-tts", "openai-speech", "xiaomi-tts"] as const;
 export type SpeechApi = (typeof SPEECH_APIS)[number];
 
