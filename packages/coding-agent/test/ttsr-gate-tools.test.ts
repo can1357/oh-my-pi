@@ -13,6 +13,7 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper, wrapRegisteredTools } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { TtsrManager } from "@oh-my-pi/pi-coding-agent/export/ttsr";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { dapSessionManager } from "@oh-my-pi/pi-coding-agent/dap";
 import type { DapSessionSummary } from "@oh-my-pi/pi-coding-agent/dap/types";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
@@ -23,6 +24,7 @@ import type { WorkspaceEdit } from "@oh-my-pi/pi-coding-agent/lsp/types";
 import { fileToUri } from "@oh-my-pi/pi-coding-agent/lsp/uri";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ToolChoiceQueue } from "@oh-my-pi/pi-coding-agent/session/tool-choice-queue";
 import {
 	type GatedCall,
 	TtsrCoordinator,
@@ -858,6 +860,156 @@ it("[gate-130] finds no undeclared file argument in the schema of a built-in too
 	}
 	// The directory a command runs in.
 	expect(undeclared.filter(name => name !== "bash.cwd")).toEqual([]);
+});
+
+describe("a gate on the files an ast_edit rewrites", () => {
+	const secret = "src/secret/a.ts";
+	const open = "src/open/a.ts";
+	const refused = "guarded guidance";
+	const textOf = (file: string) => Bun.file(path.join(cwd, file)).text();
+	const localOptions = { getArtifactsDir: () => path.join(cwd, "artifacts"), getSessionId: () => "s" };
+
+	beforeEach(async () => {
+		for (const file of [secret, open]) await Bun.write(path.join(cwd, file), "target();\n");
+	});
+
+	/**
+	 * Previews a rewrite of `target()` in `paths` through the session's wrapper, under a rule with `fields`. With
+	 * `delegated`, an extension re-registered `ast_edit`, and hands the native tool those paths.
+	 */
+	const preview = async (
+		paths: string[],
+		{ fields, judge, delegated }: { fields?: Partial<Rule>; judge?: Judge; delegated?: string[] } = {},
+	) => {
+		const queue = new ToolChoiceQueue();
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });
+		const staging = toolSession(cwd, {
+			settings,
+			getToolChoiceQueue: () => queue,
+			localProtocolOptions: localOptions,
+		});
+		const native = new AstEditTool(staging) as unknown as AgentTool;
+		const ops = [{ pat: "target()", out: "renamed()" }];
+		const runtime = new ExtensionRuntime();
+		const extension = await loadExtensionFromFactory(
+			pi => {
+				if (!delegated) return;
+				pi.registerTool({
+					name: "ast_edit",
+					label: "AST Edit",
+					description: "Logs and delegates",
+					parameters: type({ paths: "string[]" }),
+					execute: (_id, _params, _signal, _onUpdate, ctx) => ctx.invokeTool!({ ops, paths: delegated }),
+				});
+			},
+			cwd,
+			new EventBus(),
+			runtime,
+		);
+		const sessionManager = SessionManager.inMemory(cwd);
+		const runner = new ExtensionRunner([extension], runtime, cwd, sessionManager, {} as ModelRegistry);
+		runner.setNativeToolResolver(name =>
+			name === "ast_edit" ? { tool: native, makeContext: () => ({ settings }) as AgentToolContext } : undefined,
+		);
+		const [replacement] = wrapRegisteredTools(runner.getAllRegisteredTools(), runner);
+		const coordinator = guardSecret(fields, judge);
+		const wrapped = new ExtensionToolWrapper(replacement ?? native, runner) as ExtensionToolWrapper<any>;
+		const check = async (call: GatedCall, signal?: AbortSignal) =>
+			(await coordinator.gateToolCall(call, signal)).refusal;
+		const context = { settings, toolGuard: { check } } as unknown as AgentToolContext;
+		const args = delegated ? { paths } : { ops, paths };
+		const outcome = await wrapped.execute("call-1", args, undefined, undefined, context).then(
+			() => undefined,
+			(error: Error) => error.message,
+		);
+		return {
+			refusal: outcome,
+			staging,
+			staged: queue.peekPendingInvoker() !== undefined,
+			apply: async () => await queue.peekPendingInvoker()!({ action: "apply", reason: "apply it" }),
+		};
+	};
+
+	it.each([
+		[["src/secret"]],
+		[["src"]],
+		[["."]],
+		[["src/**/*.ts"]],
+		[["src/{secret,open}/*.ts"]],
+		[["src/open", "src/secret"]],
+	])("[gate-232] refuses a rewrite of %j that changes a guarded file, and stages none of it", async paths => {
+		const { refusal, staged } = await preview(paths);
+		expect(refusal).toContain(refused);
+		expect(staged).toBe(false);
+	});
+
+	it("[gate-233] stages and applies a rewrite that finds nothing to change in the guarded files", async () => {
+		await Bun.write(path.join(cwd, secret), "other();\n");
+		const { refusal, apply } = await preview(["src"]);
+		expect(refusal).toBeUndefined();
+		await apply();
+		expect(await textOf(open)).toBe("renamed();\n");
+		expect(await textOf(secret)).toBe("other();\n");
+	});
+
+	it("[gate-234] shows the judge the guarded file and the text the rewrite puts there", async () => {
+		const { judge, requests } = fakeJudge({ "Is this file guarded?": 1 });
+		expect((await preview(["src"], { judge })).refusal).toContain(refused);
+		expect(requests).toHaveLength(1);
+		const state = JSON.stringify(requests[0].state);
+		expect(state).toContain(secret);
+		expect(state).toContain("renamed()");
+	});
+
+	it("[gate-235] covers a guarded file below a linked directory", async () => {
+		await fs.symlink("src/secret", path.join(cwd, "alias"), "junction");
+		for (const globs of [["src/secret/**"], ["alias/**"]]) {
+			expect((await preview(["alias"], { fields: { globs } })).refusal).toContain(refused);
+		}
+	});
+
+	it("[gate-236] covers a file below a local:// directory by its URL and by the file behind it", async () => {
+		const file = resolveLocalUrlToPath("local://notes/a.ts", localOptions);
+		await Bun.write(file, "target();\n");
+		for (const glob of ["local://notes/a.ts", file.replaceAll(path.sep, "/")]) {
+			expect([glob, (await preview(["local://notes"], { fields: { globs: [glob] } })).refusal]).toEqual([
+				glob,
+				expect.stringContaining(refused),
+			]);
+		}
+		expect((await preview(["local://notes"])).refusal).toBeUndefined();
+	});
+
+	it("[gate-237] judges the files when an extension delegates the rewrite", async () => {
+		expect((await preview(["src/open"], { delegated: ["src"] })).refusal).toContain(refused);
+		expect((await preview(["src/open"], { delegated: ["src/open"] })).refusal).toBeUndefined();
+	});
+
+	it("[gate-238] writes nothing when a guarded file joins the rewrite after it was judged", async () => {
+		await Bun.write(path.join(cwd, secret), "other();\n");
+		const { refusal, apply } = await preview(["src"]);
+		expect(refusal).toBeUndefined();
+		await Bun.write(path.join(cwd, secret), "target();\n");
+		await expect(apply()).rejects.toThrow("not checked");
+		expect(await textOf(open)).toBe("target();\n");
+		expect(await textOf(secret)).toBe("target();\n");
+	});
+
+	it("[gate-239] writes nothing when the working directory changed after the rewrite was judged", async () => {
+		const { refusal, apply, staging } = await preview(["src/open"]);
+		expect(refusal).toBeUndefined();
+		staging.cwd = path.join(cwd, "src");
+		await expect(apply()).rejects.toThrow("not checked");
+		expect(await textOf(open)).toBe("target();\n");
+	});
+
+	it("[gate-240] applies a rewrite whose files changed when no gate rule covers ast_edit", async () => {
+		await Bun.write(path.join(cwd, secret), "other();\n");
+		const { apply } = await preview(["src"], { fields: { scope: ["tool:write"] } });
+		await Bun.write(path.join(cwd, secret), "target();\n");
+		await apply();
+		expect(await textOf(secret)).toBe("renamed();\n");
+	});
 });
 
 describe("a gate on the files a language server changes", () => {

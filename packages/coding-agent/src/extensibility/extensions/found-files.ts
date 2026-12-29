@@ -1,6 +1,6 @@
 /**
- * Rule gates for a tool that finds the files it changes only while it runs, like `lsp`: its call is judged once on its
- * arguments, and again on the files before they change.
+ * Rule gates for a tool that finds the files it changes only while it runs, like `lsp` and `ast_edit`: its call is
+ * judged once on its arguments, and again on the files before they change.
  */
 import * as path from "node:path";
 import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
@@ -34,7 +34,9 @@ function describeChange(
 	const linked = shown.path !== destination && shown.path !== below;
 	// The file the path leads to comes first: its extension tells the language of the text.
 	// A change through a link that leads to another link also counts as a change of that one.
-	const between = linked && !shown.moved ? spellingsOf(shown.path, spellings).paths : [];
+	// An internal URL is no path to follow.
+	const between =
+		linked && !shown.moved && path.isAbsolute(shown.path) ? spellingsOf(shown.path, spellings).paths : [];
 	return {
 		change: linked ? { ...shown, realPath: destination } : shown,
 		names: [destination, shown.path, ...between],

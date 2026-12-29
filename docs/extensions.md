@@ -976,9 +976,9 @@ metadata; explicit `signal` / `onUpdate` options override those channels. It is
 present only when a native built-in of that name exists — `ctx.invokeTool` is `undefined` for a
 net-new tool that shadows no built-in. The native call is not approved again, since it is the same tool
 you are already approved as, and delegation depth is guarded against accidental self-recursion. A
-delegated `edit`, `write` or `lsp` is judged by the active `gate: before` rules on the parameters you pass, after they
-judged the model's own call, and an `lsp` call also on the files the language server changes; a refusal rejects
-`ctx.invokeTool` with the rule's text.
+delegated `edit`, `write`, `lsp` or `ast_edit` is judged by the active `gate: before` rules on the parameters you pass,
+after they judged the model's own call, and an `lsp` or `ast_edit` call also on the files it finds to change; a refusal
+rejects `ctx.invokeTool` with the rule's text.
 
 Template:
 

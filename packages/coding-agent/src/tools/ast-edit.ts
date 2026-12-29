@@ -1,5 +1,6 @@
+import * as path from "node:path";
 import type { AstEditToolDetails } from "./details/ast-edit";
-import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
+import { type ChangedFile, earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
@@ -14,7 +15,7 @@ import { type AstReplaceChange, type AstReplaceFileChange, astEdit, type ShellFi
 import { $envpos, isRecord, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { getEditStore } from "../edit/store";
 import { normalizeToLF } from "../edit/normalize";
-import { InternalUrlRouter, sessionResolveContext } from "../internal-urls";
+import { InternalUrlRouter, type ResolveContext, sessionResolveContext } from "../internal-urls";
 import { InternalUrlFilesystem } from "../internal-urls/url-filesystem";
 import { formatHashlineHeader } from "./hashline-format";
 
@@ -32,8 +33,10 @@ import { openedPaths } from "./opened-paths";
 import {
 	expandDelimitedPathEntries,
 	relativeSearchResultPath,
+	resolveSearchResultPath,
 	resolveTargetResultPath,
 	resolveToolSearchScope,
+	writeDestination,
 } from "./path-utils";
 import { capParseErrors, formatCodeFrameLine, formatParseErrors } from "../utils/render-utils";
 import { formatCount } from "@oh-my-pi/pi-utils";
@@ -64,7 +67,20 @@ interface AstEditCallOptions {
 	filesystem: ShellFilesystem;
 }
 
+interface AstEditTarget {
+	basePath: string;
+	glob?: string;
+	isDirectory: boolean;
+}
+
+/** The changes of one native run, their paths as it reports them. */
+interface AstEditPass {
+	target: AstEditTarget;
+	changes: readonly AstReplaceChange[];
+}
+
 interface AstEditAggregatedResult {
+	passes: AstEditPass[];
 	changes: AstReplaceChange[];
 	fileChanges: AstReplaceFileChange[];
 	totalReplacements: number;
@@ -76,11 +92,41 @@ interface AstEditAggregatedResult {
 	missingGrammars?: string[];
 }
 
+/** The file a run on `target` changes under the name `displayPath`: an absolute path, or an internal URL. */
+function rewrittenPath({ basePath, isDirectory }: AstEditTarget, displayPath: string): string {
+	if (InternalUrlRouter.instance().canHandle(basePath)) {
+		return isDirectory ? resolveSearchResultPath(basePath, displayPath) : basePath;
+	}
+	// The native run trims its root.
+	const root = basePath.trim();
+	const file = isDirectory ? `${root}/${displayPath}` : root;
+	// A `..` after a link leaves the directory the link leads to, so it is kept; Windows resolves it first.
+	return process.platform !== "win32" && root.split("/").includes("..") ? file : path.normalize(file);
+}
+
+/** The files `passes` change, with the text they write to each, for the rule gates. */
+function rewrittenFiles(passes: readonly AstEditPass[], context: ResolveContext): Promise<ChangedFile[]> {
+	const router = InternalUrlRouter.instance();
+	const files = passes.flatMap(({ target, changes }) =>
+		Array.from(
+			Map.groupBy(changes, change => change.path),
+			async ([displayPath, found]): Promise<ChangedFile> => {
+				const file = rewrittenPath(target, displayPath);
+				const location = router.canHandle(file) ? await router.locate(file, context) : file;
+				const destination = location === null ? undefined : await writeDestination(location);
+				return { path: file, text: found.map(({ after }) => after), destination };
+			},
+		),
+	);
+	return Promise.all(files);
+}
+
 async function runAstEditTargets(
-	targets: Array<{ basePath: string; glob?: string; isDirectory: boolean }>,
+	targets: AstEditTarget[],
 	commonBasePath: string,
 	options: AstEditCallOptions,
 ): Promise<AstEditAggregatedResult> {
+	const passes: AstEditPass[] = [];
 	const aggregatedChanges: AstReplaceChange[] = [];
 	const fileCounts = new Map<string, number>();
 	const parseErrors: string[] = [];
@@ -116,6 +162,7 @@ async function runAstEditTargets(
 			signal: options.signal,
 			filesystem: options.filesystem,
 		});
+		passes.push({ target, changes: targetResult.changes });
 		totalReplacements += targetResult.totalReplacements;
 		filesSearched += targetResult.filesSearched;
 		limitReached = limitReached || targetResult.limitReached;
@@ -137,6 +184,7 @@ async function runAstEditTargets(
 		count,
 	}));
 	return {
+		passes,
 		changes: aggregatedChanges,
 		fileChanges,
 		totalReplacements,
@@ -149,25 +197,25 @@ async function runAstEditTargets(
 	};
 }
 
-function runAstEditOnce(
-	targets: Array<{ basePath: string; glob?: string; isDirectory: boolean }> | undefined,
-	resolvedSearchPath: string,
-	globFilter: string | undefined,
+async function runAstEditOnce(
+	targets: AstEditTarget[] | undefined,
+	scope: AstEditTarget,
 	options: AstEditCallOptions,
 ): Promise<AstEditAggregatedResult> {
 	if (targets) {
-		return runAstEditTargets(targets, resolvedSearchPath, options);
+		return runAstEditTargets(targets, scope.basePath, options);
 	}
-	return astEdit({
+	const result = await astEdit({
 		rewrites: options.rewrites,
-		path: resolvedSearchPath,
-		glob: globFilter,
+		path: scope.basePath,
+		glob: scope.glob,
 		dryRun: options.dryRun,
 		maxFiles: options.maxFiles,
 		failOnParseError: options.failOnParseError,
 		signal: options.signal,
 		filesystem: options.filesystem,
 	});
+	return { ...result, passes: [{ target: scope, changes: result.changes }] };
 }
 
 type AstEditSchemaInfer = typeof astEditSchema.infer;
@@ -198,6 +246,8 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 			this.session,
 		);
 	}
+	/** Which files below a directory or glob change shows only the preview, judged through `context.judgeFiles`. */
+	readonly judgesFoundFiles = true;
 	readonly waitsFor = () => OBSERVED_BY.write;
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const params = args as Partial<AstEditSchemaInfer>;
@@ -319,10 +369,11 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 				},
 			});
 			const { searchPath: resolvedSearchPath, scopePath, isDirectory, multiTargets, globFilter } = scope;
+			const searchTarget: AstEditTarget = { basePath: resolvedSearchPath, glob: globFilter, isDirectory };
 
 			// Dry run, so a re-run after installing missing grammars cannot double-apply.
 			const result = await rerunWithGrammars(() =>
-				runAstEditOnce(multiTargets, resolvedSearchPath, globFilter, {
+				runAstEditOnce(multiTargets, searchTarget, {
 					rewrites: normalizedRewrites,
 					dryRun: true,
 					maxFiles,
@@ -375,6 +426,16 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 				const grammarMessage = grammarNote ? `\n${grammarNote}` : "";
 				return toolResult(baseDetails).text(`No replacements made${parseMessage}${grammarMessage}`).done();
 			}
+
+			// `resolve` names no file, so the files are judged before the rewrite is staged. Set only when a gate rule
+			// covers the tool: the apply, which searches again, then makes no other change.
+			let judged: { cwd: string; changes: ReadonlySet<string> } | undefined;
+			await context?.judgeFiles?.(async () => {
+				const files = await rewrittenFiles(result.passes, resolveContext);
+				judged = { cwd: this.session.cwd, changes: new Set(files.map(file => JSON.stringify(file))) };
+				return files;
+			});
+			signal?.throwIfAborted();
 
 			const useHashLines = resolveFileDisplayMode(this.session).hashLines;
 			const hashContexts = new Map<string, { tag: string }>();
@@ -476,6 +537,25 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 					apply: async (_reason: string) => {
 						// The apply outlives the preview call: its filesystem carries no signal.
 						const applyContext = sessionResolveContext(this.session);
+						const applyOptions = {
+							rewrites: normalizedRewrites,
+							maxFiles,
+							failOnParseError: false,
+							filesystem: new InternalUrlFilesystem({ context: applyContext, tier }).shellFilesystem(),
+						};
+						if (judged) {
+							const { cwd, changes } = judged;
+							const { passes } = await runAstEditOnce(multiTargets, searchTarget, {
+								...applyOptions,
+								dryRun: true,
+							});
+							const files = await rewrittenFiles(passes, applyContext);
+							if (cwd !== this.session.cwd || !files.every(file => changes.has(JSON.stringify(file)))) {
+								throw new ToolError(
+									"This rewrite would make changes that were not checked: the files on disk or the working directory changed after the preview. Nothing was written. Discard it with `reject`, then run `ast_edit` again.",
+								);
+							}
+						}
 						// Snapshot the previewed files so each rewrite is journaled with its before/after.
 						const journaled: Array<{ path: string; before: FileSnapshot }> = [];
 						if (this.session.recordFileChange) {
@@ -485,12 +565,9 @@ export class AstEditTool implements AgentTool<typeof astEditSchema, AstEditToolD
 								if (absolute !== undefined && before) journaled.push({ path: absolute, before });
 							}
 						}
-						const applyResult = await runAstEditOnce(multiTargets, resolvedSearchPath, globFilter, {
-							rewrites: normalizedRewrites,
+						const applyResult = await runAstEditOnce(multiTargets, searchTarget, {
+							...applyOptions,
 							dryRun: false,
-							maxFiles,
-							failOnParseError: false,
-							filesystem: new InternalUrlFilesystem({ context: applyContext, tier }).shellFilesystem(),
 						});
 						for (const { path: file, before } of journaled) {
 							const after = await readSnapshot(file);
