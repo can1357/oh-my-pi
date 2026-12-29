@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -400,18 +400,22 @@ describe("connectProxiedSocket", () => {
 		["aborts", true, AIError.AbortError],
 	] as const)("closes an unresponsive CONNECT tunnel when it %s", async (_label, abort, ErrorClass) => {
 		const proxy = await createSilentProxyServer();
+		vi.useFakeTimers();
 		try {
 			const controller = new AbortController();
 			const pending = connectProxiedSocket(proxy.url, "https://cursor.example", {
 				signal: controller.signal,
-				timeoutMs: abort ? 1_000 : 20,
+				timeoutMs: 1_000,
 			}).catch((error: unknown) => error);
 			const socket = await proxy.accepted;
 			if (abort) controller.abort();
+			// Also after an abort: an ignored one then surfaces as the timeout error.
+			vi.advanceTimersByTime(1_000);
 			expect(await pending).toBeInstanceOf(ErrorClass);
 			await waitForSocketClose(socket);
 			expect(socket.destroyed).toBe(true);
 		} finally {
+			vi.useRealTimers();
 			await proxy.close();
 		}
 	});

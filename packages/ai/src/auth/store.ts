@@ -34,6 +34,14 @@ export interface CredentialRowStore {
 	pollExternalChanges?(): boolean;
 	/** Record the current auth revision after a local mutation already notified consumers. */
 	acknowledgeLocalChanges?(): void;
+	/**
+	 * Retry loading the key that opens `provider`'s encrypted rows, when it was
+	 * unavailable before. On success the next {@link pollExternalChanges} returns true.
+	 * Absent on stores that hold no encrypted rows.
+	 */
+	unlockSealedCredentials?(provider: string): Promise<void>;
+	/** Whether `provider` has an active row this store cannot decrypt, and so leaves out of its listings. */
+	hasSealedCredentials?(provider: string): boolean;
 	listAuthCredentials(provider?: string): StoredAuthCredential[];
 	/**
 	 * Optional store hook to re-hydrate the credential snapshot from its

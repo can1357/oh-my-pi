@@ -513,7 +513,7 @@ function fleetView(model: TrayModel, open: ReadonlySet<string>): FleetView {
 				reveal: 1,
 				tail: trayAgentDetail(sessionAt(agent, NOW), NOW).tail,
 				out: agent.output ? [agent.output] : [],
-				live: isActive(item.status),
+				stoppable: isActive(item.status),
 			};
 		},
 	};

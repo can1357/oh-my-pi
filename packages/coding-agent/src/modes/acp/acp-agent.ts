@@ -60,7 +60,6 @@ import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
 import { Settings } from "../../config/settings";
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
 	type ExtensionFormDialogResult,
 	type ExtensionFormDismissal,
@@ -96,7 +95,6 @@ import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
 import { DEFAULT_STT_MODEL_KEY, STT_MODELS } from "../../stt/models";
-import { refreshAgentDiscovery } from "../../task";
 import { AUTO_THINKING, canTurnThinkingOff, parseConfiguredThinkingLevel } from "../../thinking/levels";
 import {
 	cardContext,
@@ -1519,7 +1517,11 @@ export class AcpAgent implements Agent {
 			signal: promptTurn.abortController.signal,
 			output: output => this.#emitCommandOutput(record, promptTurn, output),
 			refreshCommands: () => this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
-			reloadPlugins: () => this.#reloadPluginState(record, promptTurn),
+			reloadPlugins: restartExtensions =>
+				record.session.reloadSources(restartExtensions && record.extensionsConfigured, {
+					refreshCommands: () =>
+						this.#trackCommandDelivery(promptTurn, () => this.#emitAvailableCommandsUpdate(record)),
+				}),
 			// `/mcp reauth` writes config-file credentials: reconnect the live
 			// manager's entry (with its client-supplied auth surface cleared, a
 			// pending automatic attempt superseded, and a name-collision with a
@@ -3210,22 +3212,6 @@ export class AcpAgent implements Agent {
 				availableCommands: await this.#buildAvailableCommands(record.session),
 			},
 		});
-	}
-
-	/**
-	 * Reload plugin/registry state for an ACP session. Mirrors the interactive
-	 * `/reload keep` flow: invalidates the plugin-roots cache,
-	 * refreshes task agents, resets the capability cache, refreshes the
-	 * session's slash-command state, then re-advertises commands so the client
-	 * sees newly installed/disabled plugins.
-	 */
-	async #reloadPluginState(record: ManagedSessionRecord, turn: PromptTurnState): Promise<void> {
-		const cwd = record.session.sessionManager.getCwd();
-		const projectPath = await resolveActiveProjectRegistryPath(cwd);
-		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-		await refreshAgentDiscovery(cwd, record.session.effectiveExtensionRoots);
-		await record.session.refreshSkillsAndCommands();
-		await this.#trackCommandDelivery(turn, () => this.#emitAvailableCommandsUpdate(record));
 	}
 
 	async #emitEndOfTurnUpdates(record: ManagedSessionRecord, promptTurn: PromptTurnState): Promise<void> {

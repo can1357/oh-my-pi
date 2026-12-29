@@ -28,6 +28,16 @@ export function resolveInlineImageByteBudget(model: Model, budgetedHost: boolean
 }
 
 /**
+ * Most inline audio and video base64 characters the deployment accepts in one request (`inline-media-byte-budget`),
+ * or `undefined` when no rule names it. Same gate as {@link resolveInlineImageByteBudget}.
+ */
+export function resolveInlineMediaByteBudget(model: Model, budgetedHost: boolean): number | undefined {
+	if (!budgetedHost) return undefined;
+	const value = resolveCatalogPolicy(model).inlineMediaByteBudget;
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
  * Largest request body the deployment accepts (`request-body-byte-limit`), or `undefined` when no rule names it.
  * Same gate as {@link resolveInlineImageByteBudget}.
  */
