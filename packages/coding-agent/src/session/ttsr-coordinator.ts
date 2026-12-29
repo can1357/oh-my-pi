@@ -89,7 +89,7 @@ interface TtsrContinueOptions {
 	onError?: () => void;
 }
 
-/** What the gate rules made of one output of a call: the first rule that refuses it, if any. */
+/** What the gate rules of one request made of an output of a call: the first rule that refuses it, if any. */
 interface OutputVerdict {
 	output: TtsrOutput;
 	rule?: Rule;
@@ -819,22 +819,18 @@ export class TtsrCoordinator {
 		const urlContext = this.#host.urlContext?.();
 		const inspector = this.#inspector.forGate(urlContext);
 		const recovered = inspector.nameLookups(tool, toolCall.arguments, deadline);
-		const verdicts = await Promise.all(
-			inspector
-				.gateOutputs(toolCall, call.tool, judgmentArgs)
-				.flatMap(output => inspector.withTargets(output, targets, call.sanitizeText))
-				.map(output => this.#gateOutput(manager, output, signal, deadline, toolAliases, urlContext, recovered)),
-		);
+		const outputs = inspector
+			.gateOutputs(toolCall, call.tool, judgmentArgs)
+			.flatMap(output => inspector.withTargets(output, targets, call.sanitizeText));
+		const verdict = await this.#judgeGate(manager, outputs, signal, deadline, toolAliases, urlContext, recovered);
 		// Prefiltering or a judge-less rule settles without waiting on the signal: an abort in
 		// between still rejects.
 		signal?.throwIfAborted();
-		const covered = verdicts.some(verdict => verdict !== undefined);
-		const refused = verdicts.find(verdict => verdict?.rule !== undefined);
-		if (!refused?.rule) return { covered };
-		const { rule, output, unjudged, truncated } = refused;
+		if (!verdict?.rule) return { covered: verdict !== undefined };
+		const { rule, output, unjudged, truncated } = verdict;
 		this.#host.emitSessionEvent({ type: "ttsr_triggered", rules: [rule] }).catch(() => {});
 		return {
-			covered,
+			covered: true,
 			refusal: prompt.render(ttsrGateRefusedTemplate, {
 				name: rule.name,
 				path: this.#displayRulePath(rule.path),
@@ -847,87 +843,95 @@ export class TtsrCoordinator {
 	}
 
 	/**
-	 * Undefined when no gate rule covers `output`; else the first gate rule that refuses it, or no rule
-	 * when every one allows it. Rules whose `astCondition` or file names must be found first are judged apart
+	 * Undefined when no gate rule covers any of a call's `outputs`; else the gate rule that refuses the call, or no
+	 * rule when every one allows it. Rules whose `astCondition` or file names must be found first are judged apart
 	 * from the others and in groups as they settle, so a grammar download or a slow lookup never uses up the time of
-	 * a rule that does not need it; one still undecided at `deadline` is left to its `onJudgeError`. Of several
-	 * refusals the one asked about first counts. Tool scopes also match `toolAliases`; `recovered` looks up the files
-	 * the call opens in place of missing ones.
+	 * a rule that does not need it; one still undecided at `deadline` is left to its `onJudgeError`. A refusal waits
+	 * only for the requests sent before it, of several the one asked about first counts, and nothing is asked after
+	 * one, whichever outputs they are about. Tool scopes also match `toolAliases`; `recovered` looks up the files the
+	 * call opens in place of missing ones.
 	 */
-	async #gateOutput(
+	#judgeGate(
 		manager: TtsrManager,
-		{ output, judged: shown }: GateOutput,
+		outputs: readonly GateOutput[],
 		signal: AbortSignal | undefined,
 		deadline: AbortSignal,
 		toolAliases: readonly string[] | undefined,
 		urlContext: ResolveContext | undefined,
 		recovered: readonly NameLookup[],
 	): Promise<OutputVerdict | undefined> {
-		const urls = InternalUrlRouter.instance().nameLookups(output.context.filePaths ?? [], {
-			...urlContext,
-			signal: deadline,
-		});
-		const lookups = [...urls, ...recovered];
-		const ready: GateCandidate[] = [];
-		const waiting: GateCandidate[] = [];
-		for (const candidate of manager.gateCandidates(output.content, output.context, toolAliases, lookups)) {
-			(candidate.astMatch ? waiting : ready).push(candidate);
-		}
 		const { promise, resolve, reject } = Promise.withResolvers<OutputVerdict | undefined>();
 		let refused = false;
 		let verdict: Promise<OutputVerdict | undefined> = Promise.resolve(undefined);
-		const ask = (candidates: readonly GateCandidate[]) => {
+		const ask = (candidates: readonly GateCandidate[], shown: TtsrOutput) => {
+			if (refused || candidates.length === 0) return;
 			const earlier = verdict;
 			const asked = this.#judgeCandidates(candidates, shown, signal, deadline);
-			// Awaited below, unless an earlier request refuses the call or the call is aborted.
-			asked.catch(() => {});
-			verdict = earlier.then(async first => (first?.rule ? first : ((await asked) ?? first)));
+			asked.then(
+				found => {
+					if (found.rule) refused = true;
+				},
+				// Awaited below, unless an earlier request refuses the call or the call is aborted.
+				() => {},
+			);
+			verdict = earlier.then(first => (first?.rule ? first : asked));
 			verdict.then(found => {
-				if (!found?.rule) return;
-				refused = true;
-				resolve(found);
+				if (found?.rule) resolve(found);
 			}, reject);
 		};
-		ask(ready);
-		if (waiting.length === 0) verdict.then(resolve, reject);
 
-		const settled = new Set<GateCandidate>();
-		let open = waiting.length;
-		let timer: NodeJS.Timeout | undefined;
-		const askSettled = () => {
-			clearTimeout(timer);
-			timer = undefined;
-			if (settled.size > 0 && !refused) ask(waiting.filter(candidate => settled.has(candidate)));
-			settled.clear();
-		};
-		for (const candidate of waiting) {
-			// At the deadline all that are left settle at once.
-			const passes = untilAborted(deadline, Promise.resolve(candidate.astMatch)).catch(() => true);
-			void passes.then(passed => {
-				open--;
-				if (passed) settled.add(candidate);
-				if (open === 0) {
-					askSettled();
-					verdict.then(resolve, reject);
-				} else if (settled.size > 0) {
-					timer ??= setTimeout(askSettled, GATE_GROUP_WAIT_MS);
-				}
+		let undecided = 0;
+		for (const { output, judged: shown } of outputs) {
+			const urls = InternalUrlRouter.instance().nameLookups(output.context.filePaths ?? [], {
+				...urlContext,
+				signal: deadline,
 			});
+			const lookups = [...urls, ...recovered];
+			const ready: GateCandidate[] = [];
+			const waiting: GateCandidate[] = [];
+			for (const candidate of manager.gateCandidates(output.content, output.context, toolAliases, lookups)) {
+				(candidate.astMatch ? waiting : ready).push(candidate);
+			}
+			ask(ready, shown);
+
+			const settled = new Set<GateCandidate>();
+			let open = waiting.length;
+			undecided += open;
+			let timer: NodeJS.Timeout | undefined;
+			const askSettled = () => {
+				clearTimeout(timer);
+				timer = undefined;
+				const group = waiting.filter(candidate => settled.has(candidate));
+				settled.clear();
+				ask(group, shown);
+			};
+			for (const candidate of waiting) {
+				// At the deadline all that are left settle at once.
+				const passes = untilAborted(deadline, Promise.resolve(candidate.astMatch)).catch(() => true);
+				void passes.then(passed => {
+					open--;
+					undecided--;
+					if (passed) settled.add(candidate);
+					if (open === 0) askSettled();
+					else if (settled.size > 0) timer ??= setTimeout(askSettled, GATE_GROUP_WAIT_MS);
+					if (undecided === 0) verdict.then(resolve, reject);
+				});
+			}
 		}
+		if (undecided === 0) verdict.then(resolve, reject);
 		return promise;
 	}
 
 	/**
-	 * Undefined without `candidates`; else the first one, in rule order, that refuses `shown` (`unjudged`
-	 * when the judge gave no answer, `truncated` when it read only a prefix), or no rule when all allow it.
+	 * The first of `candidates`, in rule order, that refuses `shown` (`unjudged` when the judge gave no answer,
+	 * `truncated` when it read only a prefix), or no rule when all allow it.
 	 */
 	async #judgeCandidates(
 		candidates: readonly GateCandidate[],
 		shown: TtsrOutput,
 		signal: AbortSignal | undefined,
 		deadline: AbortSignal,
-	): Promise<OutputVerdict | undefined> {
-		if (candidates.length === 0) return undefined;
+	): Promise<OutputVerdict> {
 		const judge = this.#host.ruleJudge();
 		let judged: RuleProbabilities | undefined;
 		if (judge) {

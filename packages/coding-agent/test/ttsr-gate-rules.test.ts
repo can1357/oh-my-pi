@@ -1241,8 +1241,11 @@ describe("TTSR gate rules", () => {
 	});
 
 	describe("with rules that wait for file names", () => {
-		/** A gate under the test's control: `find` ends the lookup of `<name>/`, `answer` the judge's request about it. */
-		const controlled = (rules: Rule[], controller?: AbortController) => {
+		/**
+		 * A gate under the test's control: `find` ends the lookup of `<name>/`, `answer` the judge's request about it.
+		 * With `files`, the call changes each of them, in that order.
+		 */
+		const controlled = (rules: Rule[], controller?: AbortController, files?: string[]) => {
 			vi.useFakeTimers();
 			const deadline = new AbortController();
 			vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
@@ -1253,6 +1256,7 @@ describe("TTSR gate rules", () => {
 				approval: "write",
 				nameLookups: () =>
 					Array.from(found, ([name, { promise }]) => ({ prefix: `${name}/`, load: () => promise })),
+				matcherSections: () => files?.map(file => ({ path: file, text: "dropAll();" })),
 			} as AgentTool;
 			const asked: string[][] = [];
 			const answers = new Map<string, (probability: number) => void>();
@@ -1420,6 +1424,53 @@ describe("TTSR gate rules", () => {
 			await run.pass(50);
 			await run.find("a");
 			expect(run.asked).toEqual([["now"]]);
+			vi.restoreAllMocks();
+
+			// A refusal still waiting for the answer to an earlier request counts too.
+			const held = controlled([named("a"), named("b"), named("now", { globs: undefined })]);
+			await held.settle();
+			await held.find("b");
+			await held.pass(50);
+			await held.answer("b", 0.9);
+			await held.find("a");
+			expect(held.asked).toEqual([["now"], ["b"]]);
+			await held.answer("now", 0);
+			expect(held.outcome()).toEqual(refusedBy("b"));
+		});
+
+		describe.each([[["src/a.ts", "src/b.ts"]], [["src/b.ts", "src/a.ts"]]])("in a call that changes %j", files => {
+			const fast = named("fast", { globs: ["src/a.ts"] });
+
+			it.each(["lookup", "grammar"])("[gate-230] refuses it for one file beside a stuck %s", async stuck => {
+				vi.spyOn(grammars, "ensureGrammar").mockImplementation(() => Promise.withResolvers<never>().promise);
+				const fields: Partial<Rule> = { scope: ["tool:write(src/b.ts)"], onJudgeError: "block" };
+				if (stuck === "grammar") Object.assign(fields, { globs: undefined, astCondition: ["dropAll()"] });
+				const run = controlled([named("slow", fields), fast], undefined, files);
+				await run.settle();
+				expect(run.asked).toEqual([["fast"]]);
+				await run.answer("fast", 0.9);
+				expect(run.outcome()).toEqual(refusedBy("fast"));
+				if (stuck === "lookup") await run.find("slow");
+				await run.expire();
+				expect(run.asked).toEqual([["fast"]]);
+			});
+
+			it("[gate-231] names the rule asked about first, whichever file it is about", async () => {
+				for (const [probability, reported] of [
+					[0.9, "fast"],
+					[0, "slow"],
+				] as const) {
+					const run = controlled([named("slow", { scope: ["tool:write(src/b.ts)"] }), fast], undefined, files);
+					await run.settle();
+					await run.find("slow");
+					expect(run.asked).toEqual([["fast"], ["slow"]]);
+					await run.answer("slow", 0.9);
+					expect(run.outcome()).toBeUndefined();
+					await run.answer("fast", probability);
+					expect(run.outcome()).toEqual(refusedBy(reported));
+					vi.restoreAllMocks();
+				}
+			});
 		});
 
 		it.each(["waiting to be asked about", "asked about"])(
