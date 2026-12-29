@@ -52,6 +52,8 @@ export interface PruneConfig extends CacheLookbackConfig {
 	supersedeKey?: SupersedeKeyFn;
 	/** Whether a keyed result shows its whole target (see {@link SupersedePruneConfig.supersedeComplete}). */
 	supersedeComplete?: SupersedeCompleteFn;
+	/** Whether a non-error keyed result carries replacement evidence for older successful reads. */
+	canSupersede?: SupersedeCompleteFn;
 	/** Useless-flagged results bypass the protect window (see {@link USELESS_NOTICE}). Default true. */
 	pruneUseless?: boolean;
 	/**
@@ -172,6 +174,13 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	 * detail is preferred over losing detail the summary does not show.
 	 */
 	supersedeComplete?: SupersedeCompleteFn;
+	/**
+	 * Whether a non-error keyed result carries replacement evidence for older
+	 * successful reads of the same key. Absent, every non-error result qualifies.
+	 * Notice-only results (for example a beyond-EOF range read after a file shrinks)
+	 * return `false` so they do not erase earlier source lines.
+	 */
+	canSupersede?: SupersedeCompleteFn;
 	/** Also prune results flagged useless by their tool. Default false. */
 	pruneUseless?: boolean;
 	/**
@@ -391,6 +400,7 @@ function collectSupersededResults(
 	toolCalls: SentToolCalls,
 	supersedeKey: SupersedeKeyFn,
 	supersedeComplete: SupersedeCompleteFn | undefined,
+	canSupersede: SupersedeCompleteFn | undefined,
 	protectedTools: readonly ProtectedToolMatcher[],
 ): SupersedeCandidate[] {
 	// Walk newest → oldest: supersession only depends on NEWER results, so
@@ -412,8 +422,9 @@ function collectSupersededResults(
 		const superseded = message.isError
 			? sameKey !== undefined || parent?.success === true
 			: sameKey?.success === true || parent?.complete === true;
+		const canReplace = !message.isError && (canSupersede?.(message) ?? true);
 		const newer = sameKey ?? { success: false, complete: false };
-		if (!message.isError && !newer.success) {
+		if (canReplace && !newer.success) {
 			newer.success = true;
 			newer.complete = supersedeComplete?.(message) ?? true;
 		}
@@ -483,6 +494,7 @@ function selectSupersededCandidates(
 				toolCalls,
 				config.supersedeKey,
 				config.supersedeComplete,
+				config.canSupersede,
 				config.protectedTools,
 			)
 		: [];
@@ -610,6 +622,7 @@ export function pruneToolOutputs(
 					toolCalls,
 					config.supersedeKey,
 					config.supersedeComplete,
+					config.canSupersede,
 					config.protectedTools,
 				).map(candidate => candidate.message),
 			)
