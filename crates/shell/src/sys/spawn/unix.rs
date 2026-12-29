@@ -646,11 +646,21 @@ pub(super) fn spawn(
 	// `/dev/tty`; taking the pty as its controlling terminal would hang
 	// the pty up for the session when it exits): no group placement
 	// applies.
-	let place = if ctty.is_some() {
+	let mut place = if ctty.is_some() {
 		Place::Session
 	} else {
 		place(shared.config.sessions, pgroup)?
 	};
+	// When the shell leads a PTY, its exit hangs up the foreground group
+	// before the daemon can TERM the survivors. Keep detached programs
+	// outside that session without changing their signal dispositions.
+	if place == Place::Inherit
+		&& lineage.detached
+		&& crate::sys::tty::session(libc::STDIN_FILENO)
+			.is_ok_and(|sid| sid == std::process::id() as i32)
+	{
+		place = Place::Session;
+	}
 	let tty = job_terminal(place, pgroup)?;
 	let mut pumps = Vec::new();
 	let mut feeds = Vec::new();

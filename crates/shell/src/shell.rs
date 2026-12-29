@@ -208,6 +208,7 @@ pub struct ShellOptions {
 struct ShellRunConfig {
 	observe_jobs: bool,
 	job_limit:    Option<u32>,
+	term_signal:  Option<CancelToken>,
 	command:      String,
 	cwd:          Option<String>,
 	env:          Option<HashMap<String, String>>,
@@ -229,6 +230,8 @@ struct ShellRunConfig {
 pub struct ShellRunOptions {
 	pub observe_jobs: bool,
 	pub job_limit:    Option<u32>,
+	/// A direct TERM for a Unix process shell. The caller owns escalation.
+	pub term_signal:  Option<CancelToken>,
 	pub command:      String,
 	pub cwd:          Option<String>,
 	pub env:          Option<HashMap<String, String>>,
@@ -486,6 +489,7 @@ impl Shell {
 		let run_config = ShellRunConfig {
 			observe_jobs: options.observe_jobs,
 			job_limit:    options.job_limit,
+			term_signal:  options.term_signal.filter(|_| cfg!(unix) && self.process),
 			command:      options.command,
 			cwd:          options.cwd,
 			env:          options.env,
@@ -619,6 +623,7 @@ pub async fn execute_shell(
 	let run_config = ShellRunConfig {
 		observe_jobs: false,
 		job_limit: None,
+		term_signal: None,
 		command: options.command,
 		cwd: options.cwd,
 		env: options.env,
@@ -680,6 +685,7 @@ pub async fn execute_shell_streams(
 		env:          options.env,
 		observe_jobs: false,
 		job_limit:    None,
+		term_signal:  None,
 		minimizer:    None,
 		filesystem:   None,
 		pipe_taps:    None,
@@ -694,8 +700,8 @@ pub async fn execute_shell_streams(
 /// it (discarding any output still queued in the pipe readers, and stopping
 /// the command with `KILL`).
 ///
-/// An ordinary session sends `TERM`, then `KILL` after its 1 s grace.
-/// Unix process shells skip this fallback for signals. Windows needs a
+/// The session's own cancel sends `TERM`, then `KILL` after its 1 s grace;
+/// a run that ends within these two seconds reports normally. Windows needs a
 /// wider budget: in-process pipeline producers stop on a poll between
 /// writes, so producer exit, pipe EOF, the consumer's final flush and the
 /// reader's last read each need a separate thread wakeup; under heavy load
@@ -841,13 +847,7 @@ async fn run_shell_session(
 		res = &mut run_task => res,
 		reason = ct.wait() => {
 			tokio_cancel.cancel();
-			// A Unix shell process forwards a stop. Only its caller decides
-			// when to escalate. Explicit command timeouts are still bounded.
-			let graceful = if cfg!(unix) && process && matches!(reason, AbortReason::Signal) {
-				Ok((&mut run_task).await)
-			} else {
-				time::timeout(CANCEL_RUN_GRACE, &mut run_task).await
-			};
+			let graceful = time::timeout(CANCEL_RUN_GRACE, &mut run_task).await;
 			// A run that wound down by itself leaves the session usable, with
 			// the background jobs earlier commands left running (a cancel
 			// spares them). One that had to be dropped, or that failed, leaves
@@ -1335,7 +1335,13 @@ async fn run_process_command(
 		let run = scope.run_options(command, cwd, None);
 		let mut result = session
 			.session
-			.run_with(run, process_stdio(), cancel_token.clone())
+			.run_in_group(
+				run,
+				process_stdio(),
+				cancel_token.clone(),
+				None,
+				options.term_signal.as_ref(),
+			)
 			.await;
 		if let Ok(outcome) = &mut result {
 			session.track(outcome);
@@ -2001,7 +2007,13 @@ async fn run_shell_command_once(
 	run.text_capture = true;
 	let mut result = session
 		.session
-		.run_in_group(run, stdio, cancel_token.clone(), scope.group.as_ref().map(|g| g.id.clone()))
+		.run_in_group(
+			run,
+			stdio,
+			cancel_token.clone(),
+			scope.group.as_ref().map(|g| g.id.clone()),
+			None,
+		)
 		.await;
 	if let Ok(outcome) = &mut result {
 		session.track(outcome);
@@ -2150,7 +2162,13 @@ async fn run_shell_command_streams(
 	let run = scope.run_options(command, cwd, None);
 	let mut result = session
 		.session
-		.run_in_group(run, stdio, cancel_token.clone(), scope.group.as_ref().map(|g| g.id.clone()))
+		.run_in_group(
+			run,
+			stdio,
+			cancel_token.clone(),
+			scope.group.as_ref().map(|g| g.id.clone()),
+			None,
+		)
 		.await;
 	if let Ok(outcome) = &mut result {
 		session.track(outcome);

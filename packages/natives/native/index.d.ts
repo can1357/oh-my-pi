@@ -5858,6 +5858,11 @@ export interface ShellRunOptions {
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
+   * Unix process shells only. Forward TERM without starting a deadline.
+   * The normal abort signal still bounds cleanup on a subsequent hangup.
+   */
+  termSignal?: AbortSignal
+  /**
    * Filesystem for this run and the background jobs it leaves, replacing
    * the session's; later runs see the session's filesystem again.
    */

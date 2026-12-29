@@ -28,7 +28,7 @@ const INTERRUPT_SETTLE_MS = 250;
 
 /**
  * On Windows the engine reaps cancelled programs in the background. Unix
- * process shells wait for them in the engine, without a local deadline.
+ * process shells wait for them in the engine.
  */
 const WINDOWS_REAP_WAIT_MS = 5_000;
 const REAP_POLL_MS = 10;
@@ -54,15 +54,18 @@ export async function runShellProcess(args: readonly string[]): Promise<never> {
 	});
 
 	const abort = new AbortController();
+	// Only direct TERM leaves escalation to its sender. A hangup can still
+	// start the normal bounded cancellation while a TERM handler is running.
+	const term = process.platform === "win32" ? undefined : new AbortController();
 	/** The status this process exits with once a signal ended the command. */
 	let signalStatus: number | undefined;
 	const ended = process.platform === "win32" ? new Set<number>() : undefined;
-	const stop = (status: number): void => {
+	const stop = (status: number, controller = abort): void => {
 		signalStatus ??= status;
 		if (ended) {
 			for (const pid of shell.pids()) ended.add(pid);
 		}
-		abort.abort();
+		controller.abort();
 	};
 	// The terminal sends its interrupt to the whole foreground group, the externals included.
 	const interrupt = (status: number): void => {
@@ -80,13 +83,18 @@ export async function runShellProcess(args: readonly string[]): Promise<never> {
 	// command's programs: one that loses leaves them running behind this process.
 	for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.removeAllListeners(signal);
 	process.on("SIGINT", () => interrupt(130));
-	process.on("SIGTERM", () => stop(143));
+	process.on("SIGTERM", () => stop(143, term));
 	process.on("SIGHUP", () => stop(129));
 	if (process.platform !== "win32") process.on("SIGQUIT", () => interrupt(131));
 
 	let status: number;
 	try {
-		const result = await shell.run({ command: spec.command, cwd: spec.cwd, signal: abort.signal });
+		const result = await shell.run({
+			command: spec.command,
+			cwd: spec.cwd,
+			signal: abort.signal,
+			termSignal: term?.signal,
+		});
 		status = signalStatus ?? result.exitCode ?? 1;
 	} catch (error) {
 		process.stderr.write(`omp: ${error instanceof Error ? error.message : String(error)}\n`);

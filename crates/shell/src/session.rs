@@ -38,9 +38,9 @@
 //!
 //! **Cancellation.** A cancelled run is stopped through the engine's
 //! [`ControlHandle::cancel`](crate::bash::ControlHandle::cancel): first `TERM`
-//! (signal traps run, externals get `TERM`, status 143). Ordinary sessions
-//! escalate to `KILL` after [`TERM_GRACE`]. A Unix process shell forwards
-//! `TERM` and waits for its programs and traps. Its caller owns escalation.
+//! (signal traps run, externals get `TERM`, status 143), then `KILL` after
+//! [`TERM_GRACE`]. A direct `SIGTERM` to a Unix process shell only forwards
+//! `TERM`. A hangup still starts the grace period, even after `SIGTERM`.
 //! The cancel request reaches the engine only from the driver, while the run
 //! it targets is still in flight, so a late cancel never leaks into the next
 //! command. What `nohup` started ([`crate::tools`]) is detached: neither a
@@ -78,13 +78,15 @@ use tokio_util::sync::CancellationToken;
 use crate::{
 	bash::{
 		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, ExtProc, Fs, ImageDiff,
-		JobToken, Lineage, LiveJob, MemStore, PipeTap, Profile, RestoreError, RestoreOpts, RunId,
-		Script, Shell, ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
+		JobToken, Lineage, LiveJob, MemStore, PipeTap, Platform, Profile, RestoreError, RestoreOpts,
+		RunId, Script, Shell, ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId,
+		VprocSel,
 		store::{BlobSlot, Key, MiscKey, OptId, Record, Table},
 	},
+	cancel::CancelToken,
 	commands::SessionCommands,
 	host::{PiHost, SpawnObserver, TERM_GRACE},
-	proctree::{Process, TERM_SIGNAL},
+	proctree::Process,
 	sys::{OutputDecoding, Sessions},
 	taps::PipeTaps,
 	tools::{ToolCalls, ToolConfig},
@@ -599,15 +601,13 @@ impl Wake for Bell {
 /// session's runtime (see the module docs), and state persists between them.
 pub struct Session {
 	/// Requests for the driver; `None` once the session is closed.
-	jobs:         Option<Arc<flume::Sender<Request>>>,
-	units:        UnitControl,
-	driver:       tokio::task::AbortHandle,
-	/// A Unix process shell waits for its caller to escalate a stop.
-	forward_term: bool,
+	jobs:     Option<Arc<flume::Sender<Request>>>,
+	units:    UnitControl,
+	driver:   tokio::task::AbortHandle,
 	/// Rings the driver's bell.
-	waker:        Waker,
-	children:     Children,
-	image:        LatestImage,
+	waker:    Waker,
+	children: Children,
+	image:    LatestImage,
 }
 
 impl Session {
@@ -628,9 +628,7 @@ impl Session {
 	/// service, a command on a pseudo-terminal the process leads): externals
 	/// stay in the process's session and process group
 	/// ([`Sessions::Inherit`]), so they share its controlling terminal and
-	/// the signals the terminal sends its foreground group. On Unix,
-	/// cancellation forwards TERM and waits for cleanup. The sender owns
-	/// any deadline for a subsequent KILL.
+	/// the signals the terminal sends its foreground group.
 	///
 	/// # Errors
 	///
@@ -720,7 +718,6 @@ impl Session {
 		shell.set_event_mask(EventMask::NONE);
 		let source_jobs = image.map_or_else(Vec::new, |image| image.jobs.clone());
 		let image = LatestImage::new(&store, source_jobs.clone(), waker.clone());
-		let forward_term = cfg!(unix) && sessions == Sessions::Inherit;
 		let driver = Driver {
 			shell,
 			store,
@@ -737,7 +734,7 @@ impl Session {
 		let driver = runtime.spawn(driver.serve()).abort_handle();
 		let jobs = Arc::new(jobs);
 		let units = UnitControl { units, jobs: Arc::downgrade(&jobs), waker: waker.clone(), runtime };
-		Ok(Self { jobs: Some(jobs), units, driver, forward_term, waker, children, image })
+		Ok(Self { jobs: Some(jobs), units, driver, waker, children, image })
 	}
 
 	/// The session's state as of its last command boundary; see
@@ -794,10 +791,10 @@ impl Session {
 
 	/// Run one command to completion and report how it ended.
 	///
-	/// Cancellation sends `TERM`. Only sessions that own the stop escalate
-	/// to `KILL`. The outcome says `cancelled`. Dropping the future stops the
-	/// run with `KILL`. A non-zero status (`exit 3`, `set -e`, `nosuchcmd`)
-	/// leaves the session usable.
+	/// When `cancel` fires the run is stopped (`TERM`, then `KILL` after
+	/// [`TERM_GRACE`]) and the outcome says `cancelled`. Dropping the future
+	/// stops the run with `KILL`. A non-zero status (`exit 3`, `set -e`,
+	/// `nosuchcmd`) is an outcome, not an error: the session stays usable.
 	///
 	/// # Errors
 	///
@@ -811,7 +808,7 @@ impl Session {
 		stdio: RunStdio,
 		cancel: CancellationToken,
 	) -> Result<RunOutcome, SessionError> {
-		self.run_in_group(options, stdio, cancel, None).await
+		self.run_in_group(options, stdio, cancel, None, None).await
 	}
 
 	pub(crate) async fn run_in_group(
@@ -820,6 +817,7 @@ impl Session {
 		stdio: RunStdio,
 		cancel: CancellationToken,
 		group: Option<Arc<std::sync::OnceLock<RunId>>>,
+		process_term: Option<&CancelToken>,
 	) -> Result<RunOutcome, SessionError> {
 		if let Some(cwd) = &options.cwd
 			&& !is_absolute(cwd)
@@ -837,23 +835,31 @@ impl Session {
 		let mut guard = CancelOnDrop { level: &level, waker: &self.waker, armed: true };
 		let reply = reply_rx.recv_async();
 		tokio::pin!(reply);
+		let stop = async {
+			if let Some(term) = process_term {
+				// Forward TERM once, whichever signal came first. Only a
+				// hangup, interrupt or explicit cancellation starts the timer.
+				tokio::select! {
+					_ = term.wait() => {},
+					() = cancel.cancelled() => {},
+				}
+				guard.raise(CancelLevel::FORWARD_TERM);
+				cancel.cancelled().await;
+			} else {
+				cancel.cancelled().await;
+				guard.raise(CancelLevel::TERM);
+			}
+		};
 		let outcome = tokio::select! {
 			r = &mut reply => Some(r),
-			() = cancel.cancelled() => None,
-		};
-		let outcome = if let Some(r) = outcome {
-			Some(r)
-		} else if self.forward_term {
-			guard.raise(CancelLevel::FORWARD_TERM);
-			Some(reply.await)
-		} else {
-			guard.raise(CancelLevel::TERM);
-			if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
-				Some(r)
-			} else {
-				guard.raise(CancelLevel::KILL);
-				tokio::time::timeout(KILL_WAIT, &mut reply).await.ok()
-			}
+			() = stop => {
+				if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
+					Some(r)
+				} else {
+					guard.raise(CancelLevel::KILL);
+					tokio::time::timeout(KILL_WAIT, &mut reply).await.ok()
+				}
+			},
 		};
 		guard.armed = false;
 		drop(guard);
@@ -1129,21 +1135,22 @@ impl Driver {
 	/// Notify the script before the program it waits for. With `set -e`,
 	/// losing that program first can start EXIT before TERM arrives, so
 	/// TERM interrupts the cleanup. Snapshot before any trap starts helpers.
-	fn forward_term(&mut self, run: RunId) -> Vec<Box<dyn ExtProc>> {
-		let mut children = self.shell.take_run_externals(run);
-		for child in &mut children {
+	fn signal_programs(children: &mut [Box<dyn ExtProc>], sig: Signal) {
+		let number = i32::from(sig.number(Platform::current()));
+		for child in children {
 			let descendants = i32::try_from(child.pid())
 				.ok()
 				.and_then(Process::from_pid)
 				.map_or_default(|p| p.live_descendants());
-			let _ = child.signal(Signal::Term);
-			let _ = child.cont();
+			let _ = child.signal(sig);
+			if sig == Signal::Term {
+				let _ = child.cont();
+			}
 			// live_descendants is ordered leaves first.
 			for process in descendants.into_iter().rev() {
-				let _ = process.signal(TERM_SIGNAL);
+				let _ = process.signal(number);
 			}
 		}
-		children
 	}
 
 	/// Run one job to completion and send its outcome.
@@ -1223,19 +1230,17 @@ impl Driver {
 			self.service_units();
 			let wanted = cancel.get();
 			if wanted > applied {
-				applied = wanted;
 				let sig = if wanted >= CancelLevel::KILL {
 					Signal::Kill
 				} else {
 					Signal::Term
 				};
-				if applied == CancelLevel::FORWARD_TERM {
-					stopping = self.forward_term(run);
-				} else if sig == Signal::Kill {
-					for child in &mut stopping {
-						let _ = child.signal(sig);
-					}
+				if wanted == CancelLevel::FORWARD_TERM || applied == CancelLevel::FORWARD_TERM {
+					// A hangup may escalate while a trap waits for a new helper.
+					stopping.extend(self.shell.take_run_externals(run));
+					Self::signal_programs(&mut stopping, sig);
 				}
+				applied = wanted;
 				for token in self.host.units.live_in(origin) {
 					if sig == Signal::Kill {
 						self.shell.signal_unit(token, sig);

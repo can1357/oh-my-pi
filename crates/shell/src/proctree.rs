@@ -888,7 +888,7 @@ impl Process {
 
 	/// Wait until this process exits, optionally bounded by `timeout`.
 	pub async fn wait_for_exit(&self, timeout: Option<Duration>, ct: CancelToken) -> Result<bool> {
-		wait_for_exit(self, &[], None, timeout, ct).await
+		wait_for_exit(self, &[], &[], timeout, ct).await
 	}
 }
 
@@ -968,7 +968,8 @@ impl Process {
 
 	/// Like [`Self::terminate_tree`], allowing a group leader that relays
 	/// TERM to signal its own children. A second TERM can interrupt their
-	/// EXIT handlers. Both modes retain the same hard-kill targets.
+	/// EXIT handlers. After it exits, stop any programs it spared within
+	/// the remainder of the same grace period.
 	pub async fn terminate_tree_with_forwarding(
 		&self,
 		group: bool,
@@ -990,25 +991,19 @@ impl Process {
 		let mut descendants = self.signalable_descendants(&protected);
 
 		// A process shell notifies each script before the programs it waits
-		// for. Signal only group members it can no longer reach. Include
-		// new children in the exclusion even if born after the first walk.
-		let relay_group = process_group
-			.filter(|&pgid| root_forwards_term && pgid == self.pid() && !is_protected_pgid(pgid));
-		#[cfg(unix)]
-		if let Some(pgid) = relay_group
-			&& let Ok(members) = crate::sys::proc::group_members(pgid)
-		{
-			let mut known: HashSet<_> = descendants.iter().map(Self::pid).collect();
-			known.insert(pgid);
-			let parents = members.iter().map(|p| (p.pid, p.ppid)).collect();
-			crate::sys::proc::signal_each(
-				members
+		// for. Give it the first turn so a second TERM cannot interrupt a trap.
+		let mut leaders = Vec::new();
+		if root_forwards_term && process_group == Some(self.pid()) && !is_protected_pgid(self.pid()) {
+			// Detached programs can lead their own groups. Their traps can
+			// start helpers outside the worker's group, even after it exits.
+			leaders.push(self.clone());
+			leaders.extend(
+				descendants
 					.iter()
-					.filter(|p| !pid_in_protected_subtree(p.pid, &known, &parents)),
-				TERM_SIGNAL,
+					.filter(|p| p.group_id() == Some(p.pid()))
+					.cloned(),
 			);
-		}
-		if relay_group.is_none() {
+		} else {
 			if let Some(pgid) = process_group {
 				let _ = kill_process_group(pgid, TERM_SIGNAL);
 			}
@@ -1024,11 +1019,33 @@ impl Process {
 		// (we still emit the polite signal so cleanup handlers can run before
 		// KILL).
 		if graceful_ms >= 0 {
+			let grace = Duration::from_millis(graceful_ms as u64);
+			let started = tokio::time::Instant::now();
+			#[cfg(unix)]
+			if !leaders.is_empty()
+				&& self.wait_for_exit(Some(grace), ct.clone()).await?
+				&& started.elapsed() < grace
+			{
+				// The worker spares detached programs (nohup, setsid). Only
+				// the daemon owns those too. Snapshot before signalling so
+				// cleanup helpers started by this wave don't get TERM.
+				let members: Vec<_> = leaders.iter().flat_map(Self::group_members).collect();
+				let mut sent = HashSet::new();
+				for child in descendants.iter().rev() {
+					if child.signal(TERM_SIGNAL) {
+						sent.insert(child.pid());
+					}
+				}
+				crate::sys::proc::signal_each(
+					members.iter().filter(|p| !sent.contains(&p.pid)),
+					TERM_SIGNAL,
+				);
+			}
 			let exited = wait_for_exit(
 				self,
 				&descendants,
-				relay_group,
-				Some(Duration::from_millis(graceful_ms as u64)),
+				&leaders,
+				Some(grace.saturating_sub(started.elapsed())),
 				ct.clone(),
 			)
 			.await?;
@@ -1041,8 +1058,18 @@ impl Process {
 		// session that ignored SIGTERM is outside the group and, once the root
 		// exits, no longer under it. Add anything spawned or re-parented to the
 		// root since.
-		if let Some(pgid) = process_group {
+		if let Some(pgid) = process_group
+			&& leaders.is_empty()
+		{
 			let _ = kill_process_group(pgid, KILL_SIGNAL);
+		}
+		#[cfg(unix)]
+		for leader in &leaders {
+			if leader.status() == ProcessStatus::Running {
+				let _ = kill_process_group(leader.pid(), KILL_SIGNAL);
+			} else {
+				crate::sys::proc::signal_each(&leader.group_members(), KILL_SIGNAL);
+			}
 		}
 		for fresh in self.signalable_descendants(&protected) {
 			let known = descendants
@@ -1062,11 +1089,27 @@ impl Process {
 		wait_for_exit(
 			self,
 			&descendants,
-			relay_group,
+			&leaders,
 			Some(Duration::from_millis(u64::from(timeout_ms))),
 			ct,
 		)
 		.await
+	}
+
+	/// A group can outlive its leader. A new live leader after the pinned
+	/// process exited means the group id has been reused.
+	#[cfg(unix)]
+	fn group_members(&self) -> Vec<crate::sys::proc::ProcInfo> {
+		let pgid = self.pid();
+		if !kill_process_group(pgid, 0) {
+			return Vec::new();
+		}
+		let mut members = crate::sys::proc::group_members(pgid).unwrap_or_default();
+		members.retain(|p| p.state != crate::sys::proc::ProcState::Zombie);
+		if members.iter().any(|p| p.pid == pgid) && self.status() != ProcessStatus::Running {
+			members.clear();
+		}
+		members
 	}
 }
 
@@ -1117,7 +1160,7 @@ fn pid_in_protected_subtree(
 async fn wait_for_exit(
 	root: &Process,
 	descendants: &[Process],
-	relay_group: Option<i32>,
+	leaders: &[Process],
 	timeout: Option<Duration>,
 	ct: CancelToken,
 ) -> Result<bool> {
@@ -1133,19 +1176,15 @@ async fn wait_for_exit(
 		// A cleanup handler can spawn a helper after the initial snapshot.
 		// Keep the hard wave armed if the handler dies leaving it behind.
 		#[cfg(unix)]
-		if let Some(pgid) = relay_group
-			&& kill_process_group(pgid, 0)
-			&& let Ok(members) = crate::sys::proc::group_members(pgid)
+		if leaders
+			.iter()
+			.any(|leader| !leader.group_members().is_empty())
 		{
-			// A live leader after the pinned root exited means a new group.
-			let mut live = members
-				.iter()
-				.filter(|p| p.state != crate::sys::proc::ProcState::Zombie)
-				.peekable();
-			return live.peek().is_none() || live.any(|p| p.pid == pgid);
+			return false;
 		}
 		true
 	};
+	let started = tokio::time::Instant::now();
 	if exited() {
 		return Ok(true);
 	}
@@ -1154,7 +1193,7 @@ async fn wait_for_exit(
 	// every waiter 20 times a second, and IPC workers wait on their parent for
 	// their whole life. Trees still poll: their membership changes.
 	if descendants.is_empty()
-		&& relay_group.is_none()
+		&& leaders.is_empty()
 		&& let Some(result) = wait_for_root_exit(root, timeout, &ct).await
 	{
 		return result;
@@ -1162,7 +1201,6 @@ async fn wait_for_exit(
 
 	let poll_interval = Duration::from_millis(50);
 	// Account for the process-table walks as well as the sleeps.
-	let started = tokio::time::Instant::now();
 	loop {
 		let sleep_for = timeout
 			.map_or(poll_interval, |limit| limit.saturating_sub(started.elapsed()).min(poll_interval));

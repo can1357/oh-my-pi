@@ -17,7 +17,6 @@ Long-lived services:
 {% if canManageServices %}
 - `o2ctl services add <name> <pid|%job>` adopts a job you intentionally backgrounded. NEVER adopt another tool's self-managed daemon.
 - `o2ctl services list`, `status <name>`, `logs <name> [--lines N]`, `restart <name>`, `stop <name>`, `detach <name>` (unregisters an adopted service without stopping it).
-- On Unix, `o2ctl services stop` allows up to 5s for cleanup in services started with `name`. Run longer cleanup separately.
 {% endif %}
 {% endif %}
 {% if hasMcpMount %}
