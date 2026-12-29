@@ -10,7 +10,7 @@ import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgBrowserEnabled } from "@oh-my-pi/pi-coding-agent/tools/browser/settings";
-import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgComputerEnabled, cfgMediaEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 const model = buildModel({
 	api: "openai-completions",
@@ -27,6 +27,7 @@ const model = buildModel({
 const PRELUDES = [
 	{ name: "computer", label: "Computer use", setting: cfgComputerEnabled },
 	{ name: "browser", label: "Browser use", setting: cfgBrowserEnabled },
+	{ name: "media", label: "Media generation", setting: cfgMediaEnabled },
 ] as const;
 const definition = (name: string): EvalPreludeDefinition => ({
 	name,
@@ -60,6 +61,7 @@ function createSession(replies: string[], { hasEval = true } = {}) {
 		"compaction.enabled": false,
 		"computer.enabled": false,
 		"browser.enabled": false,
+		"media.enabled": false,
 	});
 	const agent = new Agent({
 		getApiKey: () => "test-key",

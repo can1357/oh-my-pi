@@ -4,18 +4,22 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, spyOn, test, vi } from "bun:test";
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { type GeneratedProvider, getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { prompt } from "@oh-my-pi/pi-utils";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { type MediaGenDetails, mediaGenTool } from "@oh-my-pi/pi-coding-agent/tools/media-gen";
+import { sttClient } from "@oh-my-pi/pi-coding-agent/stt/asr-client";
+import { runMediaSpeechAction } from "@oh-my-pi/pi-coding-agent/tools/media/speech";
+import type { MediaActionOutcome, MediaAvailability, MediaFile } from "@oh-my-pi/pi-coding-agent/tools/media/types";
 import {
 	MAX_SPEECH_CHARS,
 	resolveSpeechCandidates,
 	speechAvailability,
-	type SpeechParams,
 } from "@oh-my-pi/pi-coding-agent/tools/media-speech";
 import { ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
+import { encodeWav } from "@oh-my-pi/pi-coding-agent/tts/wav";
+import mediaSpeechDocumentation from "../../src/prompts/tools/media-speech.md" with { type: "text" };
 
 function requireModel(provider: GeneratedProvider, id: string): Model {
 	const model = getBundledModel(provider, id);
@@ -51,40 +55,86 @@ function registry(settings: Settings, modelsPath = path.join(tempDir, "models.ym
 	return new ModelRegistry(authStorage, modelsPath, { settings });
 }
 
-const speechTool = mediaGenTool({ image: undefined, speech: ["local-inference", "xai-tts"], kinds: [] })!;
+const availabilityFor = (
+	speechTts: MediaAvailability["speechTts"] = [],
+	kinds: MediaAvailability["kinds"] = [],
+): MediaAvailability => ({
+	image: undefined,
+	speechTts,
+	speechStt: [],
+	openrouterVideo: false,
+	kinds,
+});
 
-/** Speak through `generate_media`; `bodies` collects each JSON request body sent through `respond`. */
+interface SpeakOptions {
+	available?: MediaAvailability;
+	fetch?: FetchImpl;
+	sessionModel?: Model;
+	speechTts?: MediaAvailability["speechTts"];
+	kinds?: MediaAvailability["kinds"];
+}
+
+interface SpeakResult {
+	error?: string;
+	outcome?: MediaActionOutcome;
+	text?: string;
+	model?: string;
+	file?: MediaFile;
+	adjustments?: string[];
+	bodies: Record<string, unknown>[];
+	urls: string[];
+}
+
+/** Run a speech request; `bodies` collects each JSON request body sent through `respond`. */
 async function speak(
 	settings: Settings,
-	params: SpeechParams,
+	params: Record<string, unknown>,
 	respond: (body: Record<string, unknown>, url: string) => Response = AUDIO_OK,
 	models?: ModelRegistry,
-) {
+	options: SpeakOptions = {},
+): Promise<SpeakResult> {
+	const modelRegistry = models ?? registry(settings);
 	const bodies: Record<string, unknown>[] = [];
 	const urls: string[] = [];
-	const fetchImpl: FetchImpl = async (input, init) => {
-		if (typeof init?.body !== "string") throw new Error("Expected JSON request body");
-		const body = JSON.parse(init.body) as Record<string, unknown>;
-		bodies.push(body);
-		urls.push(String(input));
-		return respond(body, String(input));
+	const fetchImpl =
+		options.fetch ??
+		(async (input, init) => {
+			if (typeof init?.body !== "string") throw new Error("Expected JSON request body");
+			const body = JSON.parse(init.body) as Record<string, unknown>;
+			bodies.push(body);
+			urls.push(String(input));
+			return respond(body, String(input));
+		});
+	const ctx = {
+		sessionManager: SessionManager.create(tempDir, tempDir),
+		modelRegistry,
+		model: options.sessionModel,
+		settings,
+		fetch: fetchImpl,
 	};
-	const outcome = await speechTool
-		.execute(`call-${path.basename(tempDir)}`, params, undefined, {
-			sessionManager: SessionManager.create(tempDir, tempDir),
-			modelRegistry: models ?? registry(settings),
-			model: undefined,
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort() {},
-			settings,
-			fetch: fetchImpl,
-		})
-		.catch((cause: Error) => cause);
-	if (outcome instanceof Error) return { error: outcome.message, bodies, urls };
-	const details = outcome.details as MediaGenDetails | undefined;
-	const text = outcome.content[0]?.type === "text" ? outcome.content[0].text : "";
-	return { text, model: details?.model, file: details?.files?.[0], bodies, urls };
+	const available =
+		options.available ??
+		availabilityFor(
+			options.speechTts ?? speechAvailability(settings, modelRegistry, options.sessionModel),
+			options.kinds,
+		);
+	const callId = `call-${path.basename(tempDir)}`;
+	try {
+		const outcome = await runMediaSpeechAction("speak", params, available, callId, ctx, undefined);
+		const details = outcome.details;
+		const text = outcome.content[0]?.type === "text" ? outcome.content[0].text : "";
+		return {
+			outcome,
+			text,
+			model: details?.model,
+			file: details?.files?.[0],
+			adjustments: details?.adjustments,
+			bodies,
+			urls,
+		};
+	} catch (cause) {
+		return { error: cause instanceof Error ? cause.message : String(cause), bodies, urls };
+	}
 }
 
 const mockLocalSynthesis = () =>
@@ -111,15 +161,20 @@ describe("speech role candidate ordering", () => {
 });
 
 describe("speech availability", () => {
-	test("follows the speech role, the logins and offline mode", async () => {
+	test("reports role defaults and explicit-only backends, and follows offline mode", async () => {
 		const available = (settings: Settings, sessionModel?: Model) =>
 			speechAvailability(settings, registry(settings), sessionModel);
 		expect(available(Settings.isolated())).toEqual(["local-inference"]);
 		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
 		expect(available(Settings.isolated())).toEqual(["local-inference", "xai-tts"]);
-		expect(available(pinned("xai/grok-tts"))).toEqual(["xai-tts"]);
+		// An explicitly pinned backend is reported alongside the default local backend.
+		expect(available(pinned("xai/grok-tts"))).toEqual(["local-inference", "xai-tts"]);
+		// A backend only reachable by an explicit model selector is reported too.
+		await authStorage.credentials.set("deepinfra", [{ type: "api_key", key: "deepinfra-test-key" }]);
+		expect(available(Settings.isolated())).toEqual(["local-inference", "openai-speech", "xai-tts"]);
 		const offline = Settings.isolated({ "models.offline": true });
 		expect(available(offline)).toEqual([]);
+		expect(available(offline, local)).toEqual(["local-inference"]);
 		expect(available(offline, xai)).toEqual(["xai-tts"]);
 	});
 });
@@ -183,6 +238,21 @@ describe("speech requests", () => {
 		expect(file).toMatchObject({ path: path.join(tempDir, "voice.mp3"), size: 3, contentType: "audio/mpeg" });
 	});
 
+	test("an explicit model selector overrides the configured speech role", async () => {
+		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
+		const synthesis = mockLocalSynthesis();
+		const { model, bodies } = await speak(pinned("local/phonon-31m"), {
+			text: "Override",
+			model: "xai/grok-tts",
+			voice: "ara",
+			language: "en",
+			output_path: "override.mp3",
+		});
+		expect(model).toBe("xai/grok-tts");
+		expect(bodies).toEqual([{ text: "Override", voice_id: "ara", language: "en" }]);
+		expect(synthesis).not.toHaveBeenCalled();
+	});
+
 	test("sends the requested language to xAI, which rejects payloads without one", async () => {
 		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
 		const { model, bodies } = await speak(pinned(`${xai.provider}/${xai.id}`), {
@@ -224,10 +294,55 @@ describe("speech requests", () => {
 		});
 		expect([exists("voice.wav"), exists("voice.mp3")]).toEqual([true, false]);
 	});
+
+	test("offline speech stays on the session provider and rejects other providers", async () => {
+		await authStorage.credentials.set("xai", [{ type: "api_key", key: "xai-test-key" }]);
+		const synthesis = mockLocalSynthesis();
+		const settings = Settings.isolated({ "models.offline": true });
+		const offline = await speak(
+			settings,
+			{ text: "Offline voice", language: "en", output_path: "offline.mp3" },
+			AUDIO_OK,
+			undefined,
+			{ sessionModel: xai },
+		);
+		expect(offline.error).toBeUndefined();
+		expect(offline.model).toBe("xai/grok-tts");
+		expect(offline.bodies).toEqual([{ text: "Offline voice", voice_id: "eve", language: "en" }]);
+		expect(synthesis).not.toHaveBeenCalled();
+
+		const noSession = await speak(settings, { text: "Offline" });
+		expect(noSession.error).toContain("No speech model");
+
+		const wrongProvider = await speak(
+			settings,
+			{ text: "Offline local", model: "local/phonon-31m" },
+			AUDIO_OK,
+			undefined,
+			{ sessionModel: xai },
+		);
+		expect(wrongProvider.error).toContain("offline");
+		expect(synthesis).not.toHaveBeenCalled();
+
+		const hostedOffline = await speak(
+			settings,
+			{ text: "Offline hosted", model: "fal/gemini-tts" },
+			AUDIO_OK,
+			undefined,
+			{ sessionModel: xai, kinds: ["tts", "audio"] },
+		);
+		expect(hostedOffline.error).toContain("offline");
+		expect(synthesis).not.toHaveBeenCalled();
+	});
 });
 
 describe("omp pass speech models", () => {
-	const id = "fal/fal-ai/gemini-tts";
+	const id = "fal/gemini-tts";
+	const geminiSchema = {
+		type: "object",
+		required: ["prompt"],
+		properties: { prompt: { type: "string" } },
+	};
 
 	/** A registry whose Stencil Cloud lists one chat model and one fal speech model. */
 	async function pass(settings: Settings): Promise<ModelRegistry> {
@@ -247,20 +362,54 @@ describe("omp pass speech models", () => {
 		return models;
 	}
 
-	test("the speech role runs a discovered fal model, which no default or chat list picks up", async () => {
+	test("a discovered fal speech model runs through media jobs, never the OpenAI speech endpoint", async () => {
 		const settings = pinned(`stencil/${id}`);
 		const models = await pass(settings);
+		const synthesis = mockLocalSynthesis();
 		const wav = new Uint8Array(Buffer.from("RIFF\0\0\0\0WAVEfmt "));
-		const { file, bodies, urls } = await speak(
-			settings,
-			{ text: "Hello pass", output_path: "voice.mp3" },
-			() => new Response(wav),
-			models,
-		);
-		expect(urls).toEqual(["https://cloud.stencil.so/v1/audio/speech"]);
-		expect(bodies).toEqual([{ model: id, input: "Hello pass", response_format: "mp3" }]);
+		const jobBodies: Record<string, unknown>[] = [];
+		const requests: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init) => {
+			const url = new URL(String(input));
+			requests.push(`${init?.method ?? "GET"} ${url.hostname}${url.pathname}`);
+			if (url.hostname === "cloud.stencil.so" && url.pathname.startsWith("/v1/media/models/")) {
+				return Response.json({ id, input_schema: geminiSchema });
+			}
+			if (url.hostname === "cloud.stencil.so" && url.pathname === "/v1/media/jobs" && init?.method === "POST") {
+				const body = JSON.parse(String(init.body)) as { input: Record<string, unknown> };
+				jobBodies.push(body);
+				return Response.json({
+					id: "job_pass_1",
+					model: id,
+					status: "succeeded",
+					outputs: [
+						{
+							url: "https://files.test/out.wav",
+							content_type: "audio/wav",
+							file_name: "out.wav",
+							field: "audio_file",
+						},
+					],
+				});
+			}
+			if (url.hostname === "files.test") {
+				return new Response(wav, { status: 200, headers: { "content-type": "audio/wav" } });
+			}
+			throw new Error(`Unexpected request: ${url.href}`);
+		};
+		const result = await speak(settings, { text: "Hello pass", output_path: "voice.mp3" }, AUDIO_OK, models, {
+			fetch: fetchImpl,
+			kinds: ["tts", "audio"],
+		});
+		expect(result.error).toBeUndefined();
+		expect(result.model).toBe(id);
+		expect(jobBodies).toHaveLength(1);
+		expect(jobBodies[0]).toMatchObject({ model: id, input: { prompt: "Hello pass" } });
+		expect(requests.some(request => request.includes("/v1/media/jobs"))).toBe(true);
+		expect(requests.some(request => request.includes("/audio/speech"))).toBe(false);
+		expect(synthesis).not.toHaveBeenCalled();
 		// The model answered WAV, so the file is saved as one.
-		expect(file?.contentType).toBe("audio/wav");
+		expect(result.file?.contentType).toBe("audio/wav");
 		expect([exists("voice.wav"), exists("voice.mp3")]).toEqual([true, false]);
 
 		const unset = Settings.isolated();
@@ -268,17 +417,31 @@ describe("omp pass speech models", () => {
 		expect(models.getAvailable().map(model => model.id)).not.toContain(id);
 	});
 
-	test("does not pay another model for speech whose job is still running", async () => {
+	test("does not pay another model for a hosted job whose outcome is uncertain", async () => {
 		const settings = pinned(`stencil/${id}`, ["local/phonon-31m"]);
+		const models = await pass(settings);
 		const synthesis = mockLocalSynthesis();
-		const { error, urls } = await speak(
-			settings,
-			{ text: "Slow", output_path: "voice.wav" },
-			() => Response.json({ error: { type: "job_running", message: "running", jobId: "job_9" } }, { status: 504 }),
-			await pass(settings),
-		);
+		const requests: string[] = [];
+		const fetchImpl: FetchImpl = async (input, init) => {
+			const url = new URL(String(input));
+			requests.push(`${init?.method ?? "GET"} ${url.pathname}`);
+			if (url.pathname.startsWith("/v1/media/models/")) {
+				return Response.json({ id, input_schema: geminiSchema });
+			}
+			if (url.pathname === "/v1/media/jobs" && init?.method === "POST") {
+				return Response.json(
+					{ error: { type: "job_running", message: "running", jobId: "job_9" } },
+					{ status: 504 },
+				);
+			}
+			throw new Error(`Unexpected request: ${url.href}`);
+		};
+		const { error } = await speak(settings, { text: "Slow", output_path: "voice.wav" }, AUDIO_OK, models, {
+			fetch: fetchImpl,
+			kinds: ["tts", "audio"],
+		});
 		expect(error).toContain("job_9");
-		expect(urls).toHaveLength(1);
+		expect(requests.filter(request => request.includes("/v1/media/jobs"))).toHaveLength(1);
 		expect(synthesis).not.toHaveBeenCalled();
 	});
 });
@@ -347,5 +510,101 @@ describe("configured gateway speech models", () => {
 		);
 		expect(error).toContain("voice is required");
 		expect(exists("voice.wav")).toBe(false);
+	});
+});
+
+describe("transcription routing", () => {
+	test("offline transcription stays on the session provider and rejects other providers", async () => {
+		await authStorage.credentials.set("xai-oauth", [{ type: "api_key", key: "xai-test-key" }]);
+		const wavPath = path.join(tempDir, "clip.wav");
+		fs.writeFileSync(wavPath, encodeWav(new Float32Array(1600).fill(0.1), 16_000));
+		const localTranscribe = spyOn(sttClient, "transcribe").mockResolvedValue("local transcript");
+		const settings = Settings.isolated({ "models.offline": true });
+		const sessionModel = requireModel("xai-oauth", "grok-voice-transcribe-2.0");
+		const models = registry(settings);
+		let xaiCalls = 0;
+		const fetchImpl: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.href === "https://api.x.ai/v1/stt") {
+				xaiCalls++;
+				return Response.json({
+					text: "bonjour",
+					language: "fr",
+					duration: 1,
+					words: [{ text: "bonjour", start: 0, end: 1 }],
+				});
+			}
+			throw new Error(`Unexpected request: ${url.href}`);
+		};
+		const ctx = {
+			sessionManager: SessionManager.create(tempDir, tempDir),
+			modelRegistry: models,
+			model: sessionModel,
+			settings,
+			fetch: fetchImpl,
+		};
+		const available = availabilityFor(speechAvailability(settings, models, sessionModel));
+		const outcome = await runMediaSpeechAction(
+			"transcribe",
+			{ audio: wavPath },
+			available,
+			"call-stt",
+			ctx,
+			undefined,
+		);
+		expect(outcome.details?.model).toBe("xai-oauth/grok-voice-transcribe-2.0");
+		expect(outcome.details?.text).toBe("bonjour");
+		expect(xaiCalls).toBe(1);
+		expect(localTranscribe).not.toHaveBeenCalled();
+
+		const error = await runMediaSpeechAction(
+			"transcribe",
+			{ audio: wavPath, model: "local/fluid-speech-pro" },
+			available,
+			"call-stt",
+			ctx,
+			undefined,
+		).then(
+			() => undefined,
+			(cause: Error) => cause.message,
+		);
+		expect(error).toContain("offline");
+		expect(localTranscribe).not.toHaveBeenCalled();
+	});
+});
+
+describe("media-speech help", () => {
+	test("local-only docs stay provider-agnostic and hide hosted actions", () => {
+		const localOnly = prompt.render(mediaSpeechDocumentation, {
+			tts: true,
+			stt: true,
+			hosted_tts: false,
+			hosted_stt: false,
+			hosted_audio: false,
+			speech_local: true,
+			stt_local: true,
+		});
+		expect(localOnly).toContain("media.speech.speak");
+		expect(localOnly).toContain("media.speech.transcribe");
+		expect(localOnly).not.toContain("media.speech.dialogue");
+		expect(localOnly).not.toContain("media.speech.convert");
+		expect(localOnly).not.toMatch(/xai|grok|elevenlabs|fal\//i);
+	});
+
+	test("hosted docs mention hosted actions and transcription models only when available", () => {
+		const hosted = prompt.render(mediaSpeechDocumentation, {
+			tts: false,
+			stt: true,
+			hosted_tts: false,
+			hosted_stt: true,
+			hosted_audio: true,
+			speech_local: false,
+			stt_local: false,
+		});
+		expect(hosted).toContain("media.speech.dialogue");
+		expect(hosted).toContain("media.speech.convert");
+		expect(hosted).toContain("fal/elevenlabs/speech-to-text/scribe-v2");
+		expect(hosted).toContain("media.speech.transcribe");
+		expect(hosted).not.toContain("media.speech.speak");
 	});
 });

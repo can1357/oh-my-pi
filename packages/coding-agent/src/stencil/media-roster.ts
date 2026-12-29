@@ -1,7 +1,6 @@
 /**
- * Which kinds of media model Stencil Cloud offers. `generate_media` names only these, so they are
- * remembered across sessions: a session starts with the shape the last one ended with, and the model's
- * tool prefix changes only when the roster really did.
+ * Which kinds of media model Stencil Cloud offers. The `media` guide names only these. They are remembered
+ * across sessions, so a session knows them before its own refresh lands.
  */
 import { stencilCloudOrigin } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { logger } from "@oh-my-pi/pi-utils";
