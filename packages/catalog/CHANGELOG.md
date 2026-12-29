@@ -6,9 +6,11 @@
 
 - Muse Glimmer ids (`glimmer*`, `muse-glimmer-*`) now classify as family `muse-glimmer` with the Llama 4 tokenizer; `muse-glimmer-1.5` parses as its own release ([#24203](https://github.com/can1357/oh-my-pi/issues/24203), [#24221](https://github.com/can1357/oh-my-pi/pull/24221) by [@koeria](https://github.com/koeria)).
 
+## [19.9.0] - 2026-12-29
+
 ### Added
 
-- The omp pass lists fal's image, speech, and video models as `stencil/fal/…`
+- The omp pass now lists fal’s image, speech, and video models under the `stencil/fal/` prefix.
 
 ## [19.8.16] - 2026-12-29
 

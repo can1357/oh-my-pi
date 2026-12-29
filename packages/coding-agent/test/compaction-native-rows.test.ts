@@ -206,6 +206,54 @@ describe("compaction in Tern", () => {
 		expect(drawn(ui, PROMPT)).toBe(1);
 	});
 
+	it("keeps a finished read's Spotlight notice final when compaction redraws it", async () => {
+		const call = {
+			type: "toolCall" as const,
+			id: "read-shaped",
+			name: "read",
+			arguments: { path: "https://docs.example.com/landlock.html" },
+		};
+		const result = {
+			content: [{ type: "text" as const, text: "Landlock ABI versions" }],
+			details: { spotlight: { tool: "read", holdout: true, savedTokens: 2535, plainTokens: 3253, outTokens: 718 } },
+		};
+		const message = assistant([call], 300);
+		const prompt = { role: "user" as const, content: PROMPT, timestamp: 302 };
+		const { sessionManager } = session;
+		const kept = sessionManager.appendMessage({ role: "user", content: "read the docs", timestamp: 299 });
+		await using ui = await nativeShell(mode.shell);
+		const openRows = (): (string | undefined)[] => {
+			const doc = ui.tern.doc(ui.sf);
+			return (doc.tree("main").c ?? []).filter(row => !doc.settled.has(row.id)).map(row => row.p?.role);
+		};
+		const { eventController } = mode;
+		const { id: toolCallId, name: toolName, arguments: args } = call;
+		await eventController.handleEvent({ type: "message_start", message });
+		await eventController.handleEvent({ type: "message_end", message });
+		await eventController.handleEvent({ type: "tool_execution_start", toolCallId, toolName, args });
+		await eventController.handleEvent({ type: "tool_execution_end", toolCallId, toolName, result, isError: false });
+		await eventController.handleEvent({ type: "message_start", message: prompt });
+		await drain(ui);
+		expect(drawn(ui, "held out")).toBe(1);
+		expect(openRows()).toEqual([]);
+
+		// The live read is dated by its call, the replayed one by its result: compaction redraws its rows.
+		sessionManager.appendMessage(message);
+		sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId,
+			toolName,
+			...result,
+			isError: false,
+			timestamp: 301,
+		});
+		sessionManager.appendMessage(prompt);
+		await compact(kept);
+		await drain(ui);
+		expect(drawn(ui, "held out")).toBe(1);
+		expect(openRows()).toEqual([]);
+	});
+
 	it("does not resend evicted rows in full history", async () => {
 		const kept = fillSession();
 		await using ui = await nativeShell(mode.shell);
