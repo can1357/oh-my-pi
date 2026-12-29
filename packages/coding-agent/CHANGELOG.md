@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `read` on a SQLite query that returns two columns with the same name, such as `a.id, b.id` in a join, now shows each column's own value instead of the last one in both ([#24861](https://github.com/can1357/oh-my-pi/pull/24861) by [@Delije4](https://github.com/Delije4)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

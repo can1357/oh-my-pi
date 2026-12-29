@@ -520,6 +520,18 @@ export function getRowByRowId(db: Database, table: string, key: string): Record<
 	return getRow(db, table, null, key);
 }
 
+/** Labels for a result's columns: a repeated name gets a number, as SQLite does in a subquery (`id`, `id:1`). */
+function distinctColumnLabels(names: readonly string[]): string[] {
+	const taken = new Set(names);
+	const seen = new Set<string>();
+	return names.map(name => {
+		let label = name;
+		for (let n = 1; seen.has(label) || (label !== name && taken.has(label)); n++) label = `${name}:${n}`;
+		seen.add(label);
+		return label;
+	});
+}
+
 /** Runs a read-only SQL query: capped at {@link MAX_RAW_QUERY_ROWS} without `page`; `truncated` says rows remain. */
 export function executeReadQuery(
 	db: Database,
@@ -530,26 +542,33 @@ export function executeReadQuery(
 	if (statement.paramsCount > 0) {
 		throw new ToolError("SQLite raw queries do not support bound parameters");
 	}
-	const columns = [...statement.columnNames];
-	// A query that nests as a subquery pages inside SQLite, so skipped rows are
-	// never built; the newline closes a trailing `--` comment. Statements that
-	// cannot nest (PRAGMA, EXPLAIN) fail to prepare, and repeated column names
-	// would come back renamed (`x`, `x:1`); both skip rows while iterating.
+	const columns = distinctColumnLabels(statement.columnNames);
+	const repeats = columns.some((label, index) => label !== statement.columnNames[index]);
 	const limit = page?.limit ?? MAX_RAW_QUERY_ROWS;
+	const offset = page?.offset ?? 0;
+	// Row objects keep one value per column name, so these rows are read by position.
+	const toRow = (cells: unknown[]): SqliteRow => Object.fromEntries(columns.map((label, i) => [label, cells[i]]));
 	let rows: SqliteRow[] | undefined;
-	if (page && new Set(columns).size === columns.length) {
-		let paged: Statement<SqliteRow, [number, number]> | undefined;
+	if (page || repeats) {
+		// A query that nests as a subquery pages inside SQLite, so skipped rows are never built.
+		// SQLite's own text of the statement ends at its semicolon, without a comment after it; the newline closes a
+		// comment before it. Statements that cannot nest (PRAGMA, EXPLAIN) fail to prepare.
+		let nested: Statement<SqliteRow, [number, number]> | undefined;
 		try {
-			paged = prepareRowQuery<[number, number]>(
+			nested = prepareRowQuery<[number, number]>(
 				db,
-				`SELECT * FROM (\n${sql.replace(/[\s;]+$/, "")}\n) LIMIT ? OFFSET ?`,
+				`SELECT * FROM (\n${statement.toString().replace(/;$/, "")}\n) LIMIT ? OFFSET ?`,
 			);
 		} catch {}
-		rows = paged?.all(limit + 1, page.offset);
+		rows = nested?.values(limit + 1, offset).map(toRow);
+	}
+	if (!rows && repeats) {
+		const cells = statement.values();
+		rows = cells.slice(offset, offset + limit + 1).map(toRow);
 	}
 	if (!rows) {
 		rows = [];
-		let skip = page?.offset ?? 0;
+		let skip = offset;
 		for (const row of statement.iterate()) {
 			if (skip > 0) {
 				skip--;
