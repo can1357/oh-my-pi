@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The omp pass lists fal's image, speech, and video models as `stencil/fal/…`
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

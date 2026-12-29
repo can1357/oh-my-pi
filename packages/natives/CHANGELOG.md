@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Unix process shells can forward `SIGTERM` with `Shell.run({ termSignal })` and leave the stop deadline to `Process.terminate({ group: true, rootForwardsTerm: true })` ([#24644](https://github.com/can1357/oh-my-pi/issues/24644), [#24944](https://github.com/can1357/oh-my-pi/pull/24944) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Added `Shell.runStreams()` to read stdout and stderr as separate byte streams while retaining shell session state ([#24340](https://github.com/can1357/oh-my-pi/pull/24340) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
+### Changed
+
+- `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines; files with moved or repeated blocks can show more changed lines there ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
