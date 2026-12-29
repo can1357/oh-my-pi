@@ -166,14 +166,19 @@ function nextProvenance(
 }
 
 /**
- * Serialize the `name`/`description` frontmatter block (plus provenance when
- * given) via the repo's YAML helper (round-trips through `parseFrontmatter`).
+ * Serialize managed skill metadata, preserving the stored visibility on update.
  */
-export function toSkillFrontmatter(name: string, description: string, provenance?: ManagedSkillProvenance): string {
+export function toSkillFrontmatter(
+	name: string,
+	description: string,
+	provenance?: ManagedSkillProvenance,
+	hide?: boolean,
+): string {
 	const frontmatter = YAML.stringify(
 		{
 			name,
 			description: sanitizeManagedDescription(description),
+			...(hide !== undefined ? { hide } : {}),
 			...(provenance ? { [MANAGED_SKILL_PROVENANCE_KEY]: provenance } : {}),
 		},
 		null,
@@ -276,9 +281,9 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 	if (!body) {
 		throw new Error(`Managed skill "${name}" needs a non-empty body.`);
 	}
-	const render = (prior: ManagedSkillProvenance | undefined): Buffer => {
+	const render = (prior: ManagedSkillProvenance | undefined, hide?: boolean): Buffer => {
 		const provenance = nextProvenance(input.action, prior, input.origin, new Date().toISOString());
-		const content = Buffer.from(`${toSkillFrontmatter(name, description, provenance)}\n${body}\n`, "utf8");
+		const content = Buffer.from(`${toSkillFrontmatter(name, description, provenance, hide)}\n${body}\n`, "utf8");
 		// Cap the UTF-8 byte size of the FINAL file (body + description + frontmatter),
 		// not the UTF-16 code-unit length of the body alone.
 		if (content.byteLength > MAX_MANAGED_SKILL_BYTES) {
@@ -341,13 +346,14 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 		try {
 			const openStat = await handle.stat();
 			assertManagedSkillFileSafeForUpdate(name, openStat);
-			// Carry the stored provenance forward (created date, contributing sessions/projects).
+			// Preserve the on-disk hide flag, not session or configuration overrides.
 			const { frontmatter } = parseFrontmatter(await handle.readFile({ encoding: "utf8" }), {
 				source: file,
 				rawKeys: true,
 				level: "off",
 			});
-			const content = render(readManagedSkillProvenance(frontmatter));
+			const hide = typeof frontmatter.hide === "boolean" ? frontmatter.hide : undefined;
+			const content = render(readManagedSkillProvenance(frontmatter), hide);
 			await handle.truncate(0);
 			// Positional writes: the read above advanced the handle's file position.
 			let offset = 0;

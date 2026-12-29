@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { getManagedSkillsDir } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
+import { getManagedSkillsDir, writeManagedSkill } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
 import "@oh-my-pi/pi-coding-agent/discovery";
 import { loadSkills } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { parseFrontmatter, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 
 type Location = "managed" | "native" | "agents" | "custom" | "claudeProject" | "claudeHome";
@@ -86,6 +86,21 @@ describe("managed-skills discovery", () => {
 		for (const location of locations) await writeSkill(location, "dup");
 		const { skills } = await load(options);
 		expect(skills.filter(skill => skill.name === "dup").map(skill => skill.source)).toEqual([source]);
+	});
+
+	it.each([true, false])("preserves hide: %s when updating a managed skill", async hide => {
+		await writeSkill("managed", "demo", `description: Old\nhide: ${hide}`);
+		const { path: file } = await writeManagedSkill({
+			action: "update",
+			name: "demo",
+			description: "Updated",
+			body: "New instructions",
+			origin: { generator: "manage_skill" },
+		});
+		const { frontmatter } = parseFrontmatter(await Bun.file(file).text(), { source: file });
+		expect(frontmatter.hide).toBe(hide);
+		const { skills } = await load();
+		expect(skills.find(skill => skill.name === "demo")).toMatchObject({ description: "Updated", hide });
 	});
 
 	it("never lets a managed skill take the bare name of a collided authored skill", async () => {
