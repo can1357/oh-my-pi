@@ -345,6 +345,37 @@ async fn required_approval_watches_the_input_and_its_marker() {
 	assert_eq!(code, 1);
 }
 
+/// An approved `.envrc` can add a watch with any direnv on the host: the
+/// standard library's `watch_file` runs `"$direnv" watch bash`, and `direnv`
+/// is a shell variable the script may point anywhere. Releases before 2.33
+/// marshal the Go field names (`Path`, `Modtime`, `Exists`), so reading only
+/// the lower-case names left an entry with an empty path and no timestamp,
+/// and an unchanged file read as changed on every load.
+#[tokio::test]
+async fn watch_list_imports_pre_2_33_field_names() {
+	let tree = Sandbox::new();
+	tree.write("proj/watched", "one");
+	let watched = super::lossy(&omp_vfs::normalize_lexically(&tree.path("proj/watched")));
+	let modtime = std::fs::metadata(tree.path("proj/watched"))
+		.and_then(|meta| meta.modified())
+		.expect("read the watched file's mtime")
+		.duration_since(std::time::UNIX_EPOCH)
+		.expect("an mtime at or after the epoch")
+		.as_secs();
+	let mut json = String::from("[{\"Path\":");
+	super::shells::json_string(&mut json, &watched);
+	json.push_str(&format!(",\"Modtime\":{modtime},\"Exists\":true}}]"));
+
+	let watching = tree.env(&[("DIRENV_WATCHES", &super::gzenv_encode(&json))]);
+	let (code, _, err) = tree.run("proj", watching.clone(), &["current", "watched"]).await;
+	assert_eq!(code, 0, "an unchanged file read as changed: {err}");
+
+	shift_mtime(&tree.path("proj/watched"), 60);
+	let (code, _, err) = tree.run("proj", watching, &["current", "watched"]).await;
+	assert_eq!(code, 1);
+	assert!(err.contains("has changed"), "{err}");
+}
+
 /// Contract: dumps are interchangeable with the real direnv's: `show_dump`
 /// reads its `gzenv`, and `apply_dump` turns a dumped environment (`gzenv`
 /// or, from a host without direnv, `env -0`) into the exports that reach it.
