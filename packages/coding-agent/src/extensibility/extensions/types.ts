@@ -117,7 +117,7 @@ import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
 import type { TodoOperation, TodoPhase } from "../../tools/details/todo";
-import type { ApprovalMode } from "../../tools/approval";
+import type { ApprovalMode, ResolvedApproval } from "../../tools/approval";
 import type { FileDeleteFallbackHandler, FileWriteFallbackHandler } from "../../tools/file-write-fallback";
 import type { EventBus } from "../../utils/event-bus";
 import type {
@@ -1083,8 +1083,10 @@ export interface ExtensionContext {
 	 * An answer given while the call's turn is being aborted is discarded and the call fails closed, even when
 	 * this returned true. Once `tool_approval_resolved` has reported an approval, a later abort does not rewrite
 	 * it: `approved` reports the answer, and the call's tool result shows the abort.
+	 * `input.reason` says why: `tool_approval_resolved` and the session journal report it, and a denied call
+	 * shows it to the model. Named secrets in it are redacted.
 	 */
-	resolveToolApproval(approvalId: string, answer: ExtensionApprovalAnswer): boolean;
+	resolveToolApproval(approvalId: string, answer: ExtensionApprovalAnswer, input?: { reason?: string }): boolean;
 	/**
 	 * Tool approvals still awaiting an answer, oldest first, as `tool_approval_requested` reported them,
 	 * including the live `signal`: an extension that connects mid-prompt can still cancel its remote work.
@@ -1740,6 +1742,18 @@ export interface ToolApprovalRequestedEvent {
 	toolName: string;
 	reason?: string;
 	approvalMode: ApprovalMode;
+	/**
+	 * What raised the prompt: the approval `mode`, a `tool` or `user` policy, or a `restriction`
+	 * (`tools.restrictedFolders`). Absent when only provider safety checks did, and when only the ACP client can answer.
+	 */
+	source?: ResolvedApproval["source"];
+	/**
+	 * The input that will run, in the shape `tool_call_final` reports; an eval prelude's is any JSON value. A copy
+	 * shared by this event's handlers: changing it never changes the call. Absent when only the ACP client can answer.
+	 */
+	input?: unknown;
+	/** The call runs with named secrets that `input` shows as placeholders. Present with `input`. */
+	masked?: boolean;
 	/** The rendered prompt: `session` and `grants` list the answers besides `once`/`deny` that this call accepts. */
 	prompt: ExtensionApprovalPrompt;
 	/** True when the call carries provider safety checks (listed at the end of `prompt.full`). */
