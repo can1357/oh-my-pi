@@ -167,7 +167,7 @@ function nextProvenance(
 
 /**
  * Serialize managed skill fields via YAML, round-tripping through `parseFrontmatter`.
- * Only on-disk visibility flags and managed provenance are carried forward.
+ * Only on-disk enablement, visibility flags and managed provenance are carried forward.
  */
 export function toSkillFrontmatter(
 	name: string,
@@ -175,11 +175,12 @@ export function toSkillFrontmatter(
 	provenance?: ManagedSkillProvenance,
 	prior?: Record<string, unknown>,
 ): string {
-	const { hide, disableModelInvocation } = prior ? normalizeFrontmatterKeys(prior) : {};
+	const { enabled, hide, disableModelInvocation } = prior ? normalizeFrontmatterKeys(prior) : {};
 	const frontmatter = YAML.stringify(
 		{
 			name,
 			description: sanitizeManagedDescription(description),
+			...(typeof enabled === "boolean" ? { enabled } : {}),
 			...(typeof hide === "boolean" ? { hide } : {}),
 			...(typeof disableModelInvocation === "boolean" ? { "disable-model-invocation": disableModelInvocation } : {}),
 			...(provenance ? { [MANAGED_SKILL_PROVENANCE_KEY]: provenance } : {}),
@@ -351,7 +352,7 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 		try {
 			const openStat = await handle.stat();
 			assertManagedSkillFileSafeForUpdate(name, openStat);
-			// Read visibility and provenance from the same handle we will update.
+			// Read settings and provenance from the same handle we will update.
 			const { frontmatter } = parseFrontmatter(await handle.readFile({ encoding: "utf8" }), {
 				source: file,
 				rawKeys: true,

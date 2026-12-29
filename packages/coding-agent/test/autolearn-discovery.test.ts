@@ -88,14 +88,7 @@ describe("managed-skills discovery", () => {
 		expect(skills.filter(skill => skill.name === "dup").map(skill => skill.source)).toEqual([source]);
 	});
 
-	it.each([
-		{ flags: "hide: true", hide: true, standard: undefined },
-		{ flags: "hide: false", hide: false, standard: undefined },
-		{ flags: "disable-model-invocation: true", hide: undefined, standard: true },
-		{ flags: "disableModelInvocation: true", hide: undefined, standard: true },
-		{ flags: "disableModelInvocation: true\ndisable-model-invocation: false", hide: undefined, standard: false },
-		{ flags: "", hide: undefined, standard: undefined },
-	])("preserves managed skill visibility on update: $flags", async ({ flags, hide, standard }) => {
+	const updateDemo = async (flags: string) => {
 		await writeSkill("managed", "demo", `description: Old\n${flags}\nalwaysApply: true`);
 		const { path: file } = await writeManagedSkill({
 			action: "update",
@@ -104,7 +97,19 @@ describe("managed-skills discovery", () => {
 			body: "New instructions",
 			origin: { generator: "manage_skill" },
 		});
-		const { frontmatter } = parseFrontmatter(await Bun.file(file).text(), { source: file });
+		return parseFrontmatter(await Bun.file(file).text(), { source: file }).frontmatter;
+	};
+
+	it.each([
+		{ flags: "hide: true", hide: true, standard: undefined },
+		{ flags: "hide: false", hide: false, standard: undefined },
+		{ flags: "disable-model-invocation: true", hide: undefined, standard: true },
+		{ flags: "disableModelInvocation: true", hide: undefined, standard: true },
+		{ flags: "disableModelInvocation: true\ndisable-model-invocation: false", hide: undefined, standard: false },
+		{ flags: "", hide: undefined, standard: undefined },
+	])("preserves managed skill visibility on update: $flags", async ({ flags, hide, standard }) => {
+		const frontmatter = await updateDemo(flags);
+		expect(frontmatter.enabled).toBeUndefined();
 		expect(frontmatter.hide).toBe(hide);
 		expect(frontmatter.disableModelInvocation).toBe(standard);
 		expect(frontmatter.alwaysApply).toBeUndefined();
@@ -113,6 +118,13 @@ describe("managed-skills discovery", () => {
 			description: "Updated",
 			hide: hide === true || standard === true,
 		});
+	});
+
+	it.each([false, true])("preserves enabled: %s when updating a managed skill", async enabled => {
+		const frontmatter = await updateDemo(`enabled: ${enabled}`);
+		expect(frontmatter.enabled).toBe(enabled);
+		const { skills } = await load();
+		expect(skills.some(skill => skill.name === "demo")).toBe(enabled);
 	});
 
 	it("never lets a managed skill take the bare name of a collided authored skill", async () => {
