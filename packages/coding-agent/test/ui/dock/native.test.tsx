@@ -472,6 +472,7 @@ describe("job lines", () => {
 		start: NOW - 47_300,
 		queued: false,
 		holds: true,
+		service: false,
 		...extra,
 	});
 	const row = (id: string, age: number) => ({
@@ -546,6 +547,18 @@ describe("job lines", () => {
 			},
 			described(() => <JobLines model={model} now={() => NOW} />),
 		);
+	});
+
+	test("a service gives way to jobs over the shown limit, and its row offers no job actions", () => {
+		const service = line("watch", { start: NOW - 1000, holds: false, service: true });
+		const model = new JobLinesModel(() => "none");
+		const rows = () => described(() => <JobLines model={model} now={() => NOW} />).c ?? [];
+		model.lines.set([line("a", { holds: false }), line("b", { holds: false }), service]);
+		expect(rows().map(node => node.p?.ref ?? node.p?.role)).toEqual(["a", "b", "omp.hud.job.more"]);
+		model.lines.set([service]);
+		expect(rows().map(node => [node.p?.role, node.p?.ref, node.p?.actions])).toEqual([
+			["omp.hud.job", "watch", undefined],
+		]);
 	});
 
 	test("a menu pick cancels its job even when another line now occupies its position", () => {

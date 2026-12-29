@@ -18,6 +18,10 @@
  * A click on a line sends `jobs.open=<id>`, on the count `jobs.open`: the jobs
  * sheet, on that job. Its context menu opens the same detail or cancels that job.
  *
+ * A named service that would end with omp ({@link serviceLines}, native hosts only) is a line
+ * too, after the jobs when not all fit: Tern keeps a tab awake while it has such rows. The
+ * jobs sheet does not list services, so its line has no actions.
+ *
  * A minimized interactive console (Tern only, {@link minimizedConsoles}) is a line
  * too, before the jobs and never counted: a terminal icon in the dot's column, its
  * command, its state and its clock. A click shows the console again
@@ -26,6 +30,7 @@
 import { type Accessor, actionRef, type JSXNode, signal, untrack } from "@oh-my-pi/pi-tui";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { type AsyncJob, holdsOwnerRun } from "../../async/job-manager";
+import type { UnitSnapshot } from "../../daemon/daemon-types";
 import { jobDisplayLabel } from "../../async/job-label";
 import type { JobWidgetView } from "../../tools/details/job-widget";
 import { previewLine, shortenEmbeddedPaths, TRUNCATE_LENGTHS } from "../../utils/render-utils";
@@ -40,7 +45,7 @@ export { type ConsoleLine, minimizedConsoles };
 /** Lines shown before the rest are counted. */
 export const JOB_LINES_SHOWN = 2;
 
-/** One live background job as its line shows it. */
+/** One live background job or service as its line shows it. */
 export interface JobLine {
 	readonly id: string;
 	/** What it is for: the intent of the call that started it, else its label. */
@@ -55,6 +60,8 @@ export interface JobLine {
 	readonly queued: boolean;
 	/** The turn stays open for its result; an observed job's result is only noted. */
 	readonly holds: boolean;
+	/** It is a named service of the daemon, not a job of the session. */
+	readonly service: boolean;
 }
 
 /** What a job line reads from a job. */
@@ -71,7 +78,7 @@ const NO_CONSOLES: readonly ConsoleLine[] = [];
 
 /** What the job lines show; the controller feeds it from the main session's jobs. */
 export class JobLinesModel {
-	/** Every live job, oldest first. */
+	/** Every live job, oldest first, then the services. */
 	readonly lines = signal<readonly JobLine[]>([]);
 	/** The main session is the one in view: its jobs hang under its own working row, not another agent's. */
 	readonly inView = signal(true);
@@ -146,6 +153,23 @@ export function jobLines<J extends JobLineSource>(
 			start: job.startTime,
 			queued: job.queued === true,
 			holds: holdsOwnerRun(job),
+			service: false,
+		}))
+		.sort((a, b) => a.start - b.start);
+}
+
+/** The lines of `services` (live ones the caller picked), oldest first. */
+export function serviceLines(services: readonly UnitSnapshot[]): JobLine[] {
+	return services
+		.map(unit => ({
+			id: unit.id,
+			name: rowText(unit.key, TRUNCATE_LENGTHS.TITLE),
+			label: unit.key,
+			tail: "service",
+			start: unit.startedAt,
+			queued: false,
+			holds: false,
+			service: true,
 		}))
 		.sort((a, b) => a.start - b.start);
 }
@@ -162,14 +186,16 @@ export function sameJobLines(a: readonly JobLine[], b: readonly JobLine[]): bool
 			line.tail === other.tail &&
 			line.start === other.start &&
 			line.queued === other.queued &&
-			line.holds === other.holds
+			line.holds === other.holds &&
+			line.service === other.service
 		);
 	});
 }
 
 /**
  * Which lines show and how many are only counted. Over {@link JOB_LINES_SHOWN}
- * the jobs the turn waits on win, then the newest; what shows keeps its order.
+ * the jobs the turn waits on win, then other jobs, then services, the newest
+ * first; what shows keeps its order.
  */
 export function jobLinesLayout(lines: readonly JobLine[]): {
 	readonly shown: readonly JobLine[];
@@ -177,7 +203,11 @@ export function jobLinesLayout(lines: readonly JobLine[]): {
 } {
 	if (lines.length <= JOB_LINES_SHOWN) return { shown: lines, more: 0 };
 	const kept = new Set(
-		lines.toSorted((a, b) => Number(b.holds) - Number(a.holds) || b.start - a.start).slice(0, JOB_LINES_SHOWN),
+		lines
+			.toSorted(
+				(a, b) => Number(b.holds) - Number(a.holds) || Number(a.service) - Number(b.service) || b.start - a.start,
+			)
+			.slice(0, JOB_LINES_SHOWN),
 	);
 	return { shown: lines.filter(line => kept.has(line)), more: lines.length - kept.size };
 }
@@ -217,13 +247,17 @@ export function JobLines(props: { readonly model: JobLinesModel; readonly now?: 
 						gap="xs"
 						align="center"
 						aria={[line.name, line.tail].filter(Boolean).join(", ")}
-						actions={{
-							click: `jobs.open=${line.id}`,
-							menu: [
-								{ id: `jobs.open=${line.id}`, label: "Show job details" },
-								{ id: `jobs.cancel=${line.id}`, label: "Cancel job", danger: true },
-							],
-						}}
+						actions={
+							line.service
+								? undefined
+								: {
+										click: `jobs.open=${line.id}`,
+										menu: [
+											{ id: `jobs.open=${line.id}`, label: "Show job details" },
+											{ id: `jobs.cancel=${line.id}`, label: "Cancel job", danger: true },
+										],
+									}
+						}
 					>
 						{/* The host draws both: the tree's branch to this line, and the job's state dot. */}
 						{hangs && <text key="hook" role="omp.hud.job.hook" spans={[]} />}

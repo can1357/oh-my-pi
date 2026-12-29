@@ -4,6 +4,9 @@ import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { probeDaemon } from "@oh-my-pi/pi-coding-agent/daemon/client";
+import { startService } from "@oh-my-pi/pi-coding-agent/launch/services";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
@@ -31,6 +34,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { NATIVE_DOCK, NATIVE_TAIL } from "../src/ui/shell/dock";
 import { initTheme } from "../src/ui/theme/service";
+import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
 import { createModeTerminal, type ModeTerminal } from "./helpers/mode-terminal";
 import { keyEvent } from "./helpers/input-harness";
 import { nativeShell } from "./helpers/native-shell";
@@ -856,6 +860,55 @@ describe("InteractiveMode tray", () => {
 		await traySynced();
 		expect(mode.hud.jobs.lines()).toEqual([]);
 	});
+
+	it.skipIf(process.platform === "win32")(
+		"lists the services that would end with omp as job lines on a native host, until they stop",
+		async () => {
+			await using daemon = await IsolatedDaemon.create();
+			const mode = await open();
+			jobsFeature.set(true);
+			const owner = (id: string, persist: boolean): ToolSession => ({
+				cwd: tempDir.path(),
+				hasUI: false,
+				getSessionId: () => id,
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+				settings: Settings.isolated({ "launch.enabled": true, "launch.persist": persist }),
+			});
+			const start = async (session: ToolSession, name: string) => {
+				const started = await startService(session, { name, command: "sleep 60", pty: false });
+				daemon.track(...started.daemon.pids);
+			};
+			const rows = () =>
+				describeDock(mode)
+					.flatMap(nodes)
+					.filter(node => role(node) === "omp.hud.job.name")
+					.map(node => node.p?.text);
+			const main = owner("svc-main", false);
+			await start(main, "watch");
+			await start(owner("svc-keep", true), "keeper");
+			await waitFor(() => rows().length > 0, "the leased service's row");
+			expect(rows()).toEqual(["watch"]);
+
+			// A text terminal draws no service rows.
+			native.set(false);
+			await traySynced();
+			expect(mode.hud.jobs.lines()).toEqual([]);
+			native.set(true);
+			await waitFor(() => rows().length > 0, "the row back on the native host");
+
+			// Stopped from another omp process: no completion reaches the owner.
+			const other = await probeDaemon();
+			try {
+				const { units } = await other!.request({ op: "list", kind: "proc" });
+				await other!.request({ op: "stop", unit: units.find(unit => unit.key === "watch")!.id, timeoutMs: 5_000 });
+			} finally {
+				other?.close();
+			}
+			await waitFor(() => rows().length === 0, "the stopped service's row to go");
+		},
+		60_000,
+	);
 
 	it("opens the Tape for /hub, only on a tray host", async () => {
 		const mode = await open();

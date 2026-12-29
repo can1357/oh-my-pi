@@ -14,12 +14,14 @@ import {
 	type DaemonLogs,
 	type DaemonOp,
 	type DaemonResult,
+	type OpenResult,
 	type ProcSpec,
 	projectScope,
 	type UnitPolicy,
 	type UnitScope,
 	type UnitSnapshot,
 } from "../daemon/protocol";
+import { leasedServices } from "./leased-services";
 import { shellProcessCommand } from "../exec/shell-process";
 import { shellJobController } from "../exec/shell-job-controller";
 import { isUrlPath } from "../internal-urls/url-filesystem";
@@ -219,6 +221,7 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 	});
 	// Leases died with the old connection: retake them before the units' idle grace runs out.
 	const unsubscribeReconnect = client.onReconnect(() => {
+		leasedServices.reconnected(client);
 		for (const [key, { leased, scope, id }] of serviceState(session).owned) {
 			if (!leased) continue;
 			client
@@ -238,7 +241,7 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 					// The unit changed owner or stopped living on leases: give the lease back.
 					if (result.unit.owner !== owner || result.unit.policy.hold !== "leases") {
 						releaseLease(client, result.lease);
-					}
+					} else leasedServices.hold(client, result.unit);
 				})
 				.catch(error => warnRetakeFailed(key, error));
 		}
@@ -259,7 +262,7 @@ function subscribe(session: ToolSession, client: DaemonClient): void {
 					// The unit turned owned or stopped living on leases: give the lease back.
 					if (result.unit.owner !== undefined || result.unit.policy.hold !== "leases") {
 						releaseLease(client, result.lease);
-					}
+					} else leasedServices.hold(client, result.unit);
 				})
 				.catch(error => warnRetakeFailed(key, error));
 		}
@@ -289,6 +292,19 @@ async function request<O extends DaemonOp>(
 	const client = await untilAborted(signal, daemonClient);
 	subscribe(session, client);
 	return client.request(operation, signal);
+}
+
+/** Open a service unit, recording the lease this process is granted on it. */
+async function openService(
+	session: ToolSession,
+	operation: Extract<DaemonOp, { op: "open" }>,
+	signal?: AbortSignal,
+): Promise<OpenResult> {
+	const client = await untilAborted(signal, daemonClient);
+	subscribe(session, client);
+	const opened = await client.request(operation, signal);
+	if (opened.lease !== undefined) leasedServices.hold(client, opened.unit);
+	return opened;
 }
 
 async function serviceRef(
@@ -477,7 +493,7 @@ export async function startService(
 		? { hold: "persist", restart: "no", survive: "exec" }
 		: { hold: "leases", idleMs: 0, onIdle: "stop", restart: "no", survive: "exec" };
 	const ref = { kind: SERVICE_KIND, scope, key: params.name };
-	const opened = await request(
+	const opened = await openService(
 		session,
 		{
 			op: "open",
@@ -552,7 +568,7 @@ export async function adoptService(
 			ownerId: session.getAgentId?.() ?? undefined,
 		});
 	const persist = cfgLaunchPersist.get(session.settings);
-	const { unit } = await request(
+	const { unit } = await openService(
 		session,
 		{
 			op: "open",
@@ -638,7 +654,7 @@ export async function modeService(
 	const lease =
 		mode === "session"
 			? (
-					await request(
+					await openService(
 						session,
 						{ op: "open", ...ref, owner: serviceOwner(session) ?? undefined, awaitReady: false },
 						signal,
