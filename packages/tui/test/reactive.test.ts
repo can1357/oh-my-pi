@@ -274,6 +274,120 @@ describe("reactive tracking", () => {
 		derived();
 		expect(downstreamRuns).toBe(1);
 	});
+
+	it("checks the new guard first after a computation changes read order", () => {
+		createRoot(dispose => {
+			const useBFirst = signal(false);
+			const a = signal(1);
+			const b = signal(1);
+			let aRuns = 0;
+			let bRuns = 0;
+			const compA = computed(() => {
+				aRuns++;
+				return a();
+			});
+			const compB = computed(() => {
+				bRuns++;
+				return b();
+			});
+			const view = computed(() => {
+				if (useBFirst()) {
+					if (compB() === 0) return -1;
+					return compA();
+				}
+				if (compA() === 0) return -1;
+				return compB();
+			});
+			expect(view()).toBe(1);
+			// Reorder sources to `[useBFirst, compB, compA]` while both computeds are clean (no nested run).
+			useBFirst.set(true);
+			expect(view()).toBe(1);
+			expect(aRuns).toBe(1);
+			expect(bRuns).toBe(1);
+			// Now `compB` precedes `compA`: setting `b = 0` must short-circuit without recomputing `compA`.
+			batch(() => {
+				b.set(0);
+				a.set(2);
+			});
+			expect(view()).toBe(-1);
+			expect(bRuns).toBe(2);
+			expect(aRuns).toBe(1);
+			dispose();
+		});
+	});
+
+	it("handles zero-dependency computeds and computations shrinking to zero sources", () => {
+		createRoot(dispose => {
+			const constant = computed(() => 42);
+			const dynamic = signal(1);
+			const seen: number[] = [];
+			effect(() => {
+				seen.push(constant() + dynamic());
+			});
+			dynamic.set(2);
+			expect(seen).toEqual([43, 44]);
+
+			// Shrink an active computation down to zero sources via an untracked flag.
+			let readSignal = true;
+			let runs = 0;
+			effect(() => {
+				runs++;
+				if (readSignal) dynamic();
+			});
+			expect(runs).toBe(1);
+			readSignal = false;
+			dynamic.set(3);
+			expect(runs).toBe(2);
+			dynamic.set(4);
+			expect(runs).toBe(2);
+			dispose();
+		});
+	});
+
+	it("preserves subscriptions when a reentrant run shortens the same computation's source list", () => {
+		createRoot(dispose => {
+			const s = signal(0);
+			const a = signal(10);
+			const b = signal(20);
+			const trigger = signal(0);
+			let mode: "init" | "outer" | "inner" | "after" = "init";
+			let runs = 0;
+			const target = computed(() => {
+				runs++;
+				const v = s();
+				if (mode === "init") return v + a() + b();
+				if (mode === "outer") {
+					mode = "inner";
+					trigger.set(1);
+					mode = "after";
+					// Inner run shortened `sources` to `[s]`; outer continues reading `a`.
+					return v + a();
+				}
+				if (mode === "inner") return v;
+				return v + a();
+			});
+			effect(() => {
+				if (trigger() === 1) {
+					s.set(2);
+					target();
+				}
+			});
+			expect(target()).toBe(30);
+			// Mark `target` dirty without triggering `effect`, then pull directly so `trigger.set(1)` flushes reentrantly.
+			s.set(1);
+			mode = "outer";
+			expect(target()).toBe(11);
+			const afterReentrant = runs;
+			// Outer run finished last with `[s, a]`: `b` was dropped, `a` must still trigger recomputes.
+			b.set(200);
+			expect(target()).toBe(11);
+			expect(runs).toBe(afterReentrant);
+			a.set(100);
+			expect(target()).toBe(102);
+			expect(runs).toBe(afterReentrant + 1);
+			dispose();
+		});
+	});
 });
 
 describe("reactive errors", () => {
