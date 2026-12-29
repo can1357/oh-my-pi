@@ -1031,7 +1031,7 @@ describe("persisted subagent revival", () => {
 		expect(other.calls).toHaveLength(0);
 		expect(model.calls).toHaveLength(0);
 		expect(JSON.stringify(session.getLastAssistantMessage())).toContain(
-			`Per-call model ${identity} cannot run as mock/${other.id}: a per-call subagent runs on its requested model only. Call list_models for the models you may pass as \`model\`; do not substitute another model.`,
+			`Per-call model ${identity} cannot run as mock/${other.id}: a per-call subagent runs on its requested model only.`,
 		);
 	});
 
