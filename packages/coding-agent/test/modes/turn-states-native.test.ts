@@ -19,6 +19,7 @@ import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 
 import { nativeShell } from "../helpers/native-shell";
+import { toolEnd } from "../helpers/tcodingagen17";
 import { useModeHarness } from "../helpers/tcodingagen19";
 import { createModeTerminal } from "../helpers/mode-terminal";
 
@@ -104,8 +105,11 @@ describe("turn states", () => {
 		}
 	});
 
-	it("keeps filling a returned background card with its job’s frames", async () => {
+	it("patches a returned background card in place and settles it with its last job frame", async () => {
 		const { mode } = harness;
+		await using ui = await nativeShell(mode.shell);
+		// The harness already started the native shell. Don't renegotiate on the mode's plain terminal.
+		mode.isInitialized = true;
 		const card = mode.presentToolCall({
 			name: "bash",
 			args: { command: "sleep 30" },
@@ -115,13 +119,28 @@ describe("turn states", () => {
 		});
 		card.setArgsComplete("job1");
 		card.setExecutionStarted("job1");
-		card.updateResult({ content: [{ type: "text", text: "started" }] }, true, "job1");
-		card.parkAsBackground();
-		mode.shell.transcript.settle(card.block);
-		await using ui = await nativeShell(mode.shell);
-		expect(ui.node("tool").p.status).toBe("running");
-		card.updateResult({ content: [{ type: "text", text: "late output" }] }, false, "job1");
-		expect(ui.node("tool").p.status).toBe("done");
+		mode.pendingTools.set("job1", card);
+		const job = { jobId: "job1", type: "bash" };
+		await mode.eventController.handleEvent(
+			toolEnd("job1", "bash", "started", { details: { async: { ...job, state: "running" } } }),
+		);
+		const { id } = ui.node("tool");
+		const from = ui.tern.frames.length;
+		const progress = (text: string, state: "running" | "completed") =>
+			mode.eventController.handleEvent({
+				type: "tool_execution_update",
+				toolCallId: "job1",
+				toolName: "bash",
+				args: card.call?.args,
+				partialResult: { content: [{ type: "text", text }], details: { async: { ...job, state } } },
+			});
+		await progress("late output", "running");
+		expect(ui.get(id).p.status).toBe("running");
+		expect(JSON.stringify(ui.tree(id))).toContain("late output");
+		await progress("finished", "completed");
+		expect(ui.get(id).p.status).toBe("done");
+		expect(ui.tern.opsSince(from)).not.toContainEqual(["del", id]);
+		expect(ui.tern.doc(ui.sf).settled.has(id)).toBe(true);
 	});
 
 	it("sends the todo reminder as a checklist of its own in main, hidden with tool activity", async () => {

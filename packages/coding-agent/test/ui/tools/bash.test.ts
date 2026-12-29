@@ -160,3 +160,41 @@ test("names the changed files a run lists no card for", () => {
 	);
 	expect(plainToolRows(call, env).join("\n")).toContain("+1968 more files changed");
 });
+
+test("repeated commands share a mounted tool lookup only within the current frame", () => {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	const calls: string[] = [];
+	let label = "Alpha Tool";
+	const call = new ToolCall({
+		id: "cmds",
+		name: "bash",
+		presenter: bashPresenter,
+		args: { command: "alpha first && beta --help && alpha second" },
+		resolveToolCommand(name) {
+			calls.push(name);
+			return { label: name === "alpha" ? label : "Beta Tool" };
+		},
+		shellVisualization: false,
+	});
+	const toolCommands = [
+		{ tool: "alpha", mode: "execute", exitCode: 0, args: { q: "first" } },
+		{ tool: "beta", mode: "help", exitCode: 0 },
+		{ tool: "alpha", mode: "execute", exitCode: 2, args: { q: "second" } },
+	];
+	try {
+		call.setExecutionStarted();
+		call.updateResult({ content: [{ type: "text", text: "run output" }], details: { toolCommands } }, true);
+		const rows = plainToolRows(call, env).join("\n");
+		expect(calls).toEqual(["alpha", "beta"]);
+		expect(rows).toContain("Alpha Tool");
+		expect(rows).toContain("Beta Tool");
+		expect(rows).toContain("--help");
+		expect(rows).not.toContain("(no output)");
+
+		label = "Alpha Renamed";
+		call.updateResult({ content: [{ type: "text", text: "done" }], details: { toolCommands } }, false);
+		expect(plainToolRows(call, env).join("\n")).toContain("Alpha Renamed");
+	} finally {
+		call.dispose();
+	}
+});
