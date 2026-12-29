@@ -57,6 +57,7 @@ import {
 	usageUnavailable,
 } from "../session/usage-display";
 import { reportMatchesStatus } from "../session/claude-auto-reset";
+import { calculateRetryBackoffDelayMs } from "../session/retry-fallback-chains";
 import { loginDeadline } from "../session/login-expiry";
 import {
 	classifyResetExpiry,
@@ -1467,6 +1468,32 @@ function failUsageReset(message: string): void {
 	process.exitCode = 1;
 }
 
+/** Longest one spend waits, over all its throttled lookups. */
+const THROTTLE_WAIT_BUDGET_MS = 60_000;
+
+/**
+ * Paces the lookups of one spend while the provider throttles them. Each call waits for the
+ * longer of the provider's wait and a growing backoff and resolves true, or resolves false at
+ * once when that wait would exceed what is left of {@link THROTTLE_WAIT_BUDGET_MS}.
+ */
+function throttledLookupWait(provider: string): (retryAfterMs: number) => Promise<boolean> {
+	let waitedMs = 0;
+	let attempt = 0;
+	return async retryAfterMs => {
+		attempt++;
+		const delayMs = Math.max(retryAfterMs, calculateRetryBackoffDelayMs(2_000, attempt));
+		if (waitedMs + delayMs > THROTTLE_WAIT_BUDGET_MS) return false;
+		waitedMs += delayMs;
+		process.stderr.write(
+			chalk.dim(
+				`${providerDisplayName(provider)} throttled the saved-reset lookup (HTTP 429); retrying in ${formatDuration(delayMs)}.\n`,
+			),
+		);
+		await Bun.sleep(delayMs);
+		return true;
+	};
+}
+
 /**
  * Mask each identity wherever it appears inside free text (`--redact`):
  * its stored spelling or its lowercase form, case-insensitively, in one pass so
@@ -1489,6 +1516,7 @@ function identityTextMasker(redaction: Map<string, string>): (text: string) => s
  * `omp usage reset [<provider>/<credential id>]`: list every stored Codex and
  * Claude account's saved resets, or spend one on the named account. Both run in
  * this process with the store's tokens, so a broker client works like the host.
+ * A spend waits out throttled lookups for a limited time; the consume is never repeated.
  */
 async function runUsageResetCommand(
 	cmd: UsageCommandArgs,
@@ -1496,6 +1524,7 @@ async function runUsageResetCommand(
 	authStorage: AuthStorage,
 ): Promise<void> {
 	let providers = ["openai-codex", "anthropic", "stencil"];
+	let credentialId: number | undefined;
 	if (cmd.target) {
 		const target = parseResetUsageTarget(cmd.target, RESET_COMMAND);
 		if ("error" in target) {
@@ -1509,6 +1538,7 @@ async function runUsageResetCommand(
 			return;
 		}
 		providers = [target.provider];
+		credentialId = target.credentialId;
 	} else if (cmd.provider) {
 		const provider = normalizeResetProvider(cmd.provider);
 		if (!provider) {
@@ -1523,17 +1553,27 @@ async function runUsageResetCommand(
 	const baseUrlResolver = (provider: string) => modelRegistry.getProviderBaseUrl(provider);
 	// Codex's listing requests carry no timeout of their own (Claude's discovery
 	// bounds each request), so a stalled endpoint cannot hang a script.
-	const statuses = (
-		await Promise.all(
-			providers.map(provider =>
-				authStorage.resets.list({
-					provider,
-					baseUrlResolver,
-					signal: provider === "anthropic" ? undefined : AbortSignal.timeout(10_000),
-				}),
-			),
-		)
-	).flat();
+	const listStatuses = async () =>
+		(
+			await Promise.all(
+				providers.map(provider =>
+					authStorage.resets.list({
+						provider,
+						credentialId,
+						baseUrlResolver,
+						signal: provider === "anthropic" ? undefined : AbortSignal.timeout(10_000),
+					}),
+				),
+			)
+		).flat();
+	const waitOutThrottle = throttledLookupWait(providers[0]!);
+	let statuses = await listStatuses();
+	if (credentialId !== undefined) {
+		// A named account is the only one listed.
+		while (statuses[0]?.retryAfterMs !== undefined && (await waitOutThrottle(statuses[0].retryAfterMs))) {
+			statuses = await listStatuses();
+		}
+	}
 	const redaction = cmd.redact
 		? buildRedactionMap(
 				statuses.flatMap(status =>
@@ -1576,6 +1616,7 @@ async function runUsageResetCommand(
 					soonestExpiry: account.expiresAt,
 					unavailableReason: account.unavailableReason,
 					error: account.error,
+					retryAfterMs: account.retryAfterMs,
 					// Typed credit fields only, so untyped provider text never reaches the output.
 					credits: status.credits.map(credit => ({
 						id: credit.id,
@@ -1629,54 +1670,67 @@ async function runUsageResetCommand(
 	let recorded: { code: "balance_spent" } | { code: "error"; error: string } | undefined;
 	// The fence a session's automatic spend takes: neither spends while the
 	// other's attempt is in flight or within a minute of it.
-	const result = await withResetFence<ResetCreditRedeemOutcome | ResetMarker>(
-		resetLockPath(lockKey),
-		async marker => marker,
-		async markedRedeem => {
-			if (provider === "openai-codex") {
-				const live = await authStorage.resets.list({
-					provider,
-					baseUrlResolver,
-					signal: AbortSignal.timeout(10_000),
-				});
-				const balance = checkCodexBalance(live, target.credentialId, availableCount);
-				if (balance === "spent") {
-					recorded = { code: "balance_spent" };
-					return { ok: false, code: "offer_changed", provider };
-				}
-				if (balance) return { ok: false, code: balance, provider };
-			}
-			const { outcome } = await markedRedeem(async () => {
-				try {
-					// Bounded like the session executor's redeem: the fence is held until it settles.
-					return await authStorage.resets.redeem({
-						target,
-						baseUrlResolver,
-						signal: AbortSignal.timeout(15_000),
-					});
-				} catch (error) {
-					// A transport failure can land after the provider applied the reset.
-					recorded = { code: "error", error: String(error) };
-					return {
-						ok: false,
-						code: "network_error",
+	const attemptSpend = () =>
+		withResetFence<ResetCreditRedeemOutcome | ResetMarker>(
+			resetLockPath(lockKey),
+			async marker => marker,
+			async markedRedeem => {
+				if (provider === "openai-codex") {
+					const live = await authStorage.resets.list({
 						provider,
-						reason: errorMessage(error),
-					};
+						credentialId,
+						baseUrlResolver,
+						signal: AbortSignal.timeout(10_000),
+					});
+					const balance = checkCodexBalance(live, target.credentialId, availableCount);
+					if (balance === "spent") {
+						recorded = { code: "balance_spent" };
+						return { ok: false, code: "offer_changed", provider };
+					}
+					if (balance) return { ok: false, code: balance, provider };
 				}
+				const { outcome } = await markedRedeem(async () => {
+					try {
+						// Bounded like the session executor's redeem: the fence is held until it settles.
+						return await authStorage.resets.redeem({
+							target,
+							baseUrlResolver,
+							signal: AbortSignal.timeout(15_000),
+						});
+					} catch (error) {
+						// A transport failure can land after the provider applied the reset.
+						recorded = { code: "error", error: String(error) };
+						return {
+							ok: false,
+							code: "network_error",
+							provider,
+							reason: errorMessage(error),
+						};
+					}
+				});
+				return outcome;
+			},
+		).catch(error => {
+			// The marker write after a spend can fail too; the attempt still gets its record.
+			logResetSpend({
+				trigger: "manual",
+				target,
+				code: "error",
+				error: String(error),
 			});
-			return outcome;
-		},
-	).catch(error => {
-		// The marker write after a spend can fail too; the attempt still gets its record.
-		logResetSpend({
-			trigger: "manual",
-			target,
-			code: "error",
-			error: String(error),
+			throw error;
 		});
-		throw error;
-	});
+	let result = await attemptSpend();
+	// Only the lookup before the consume reports a throttle here. Each wait runs outside the
+	// fence, so a session may spend meanwhile; the next attempt then finds its marker.
+	while (
+		!("state" in result) &&
+		result.code === "credit_list_failed" &&
+		result.retryAfterMs !== undefined &&
+		(await waitOutThrottle(result.retryAfterMs))
+	) {
+		result = await attemptSpend();
+	}
 	if ("state" in result) {
 		logResetSpend({
 			trigger: "manual",

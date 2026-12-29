@@ -1344,6 +1344,8 @@ describe("omp usage reset", () => {
 	let claudeGrantLabel: string;
 	/** Replaces the default one-grant Claude Cedar status when set. */
 	let claudeCedar: Record<string, unknown> | undefined;
+	/** Headers of the 429 that refuses the nth Claude lookup (from 1); undefined answers it. */
+	let claudeThrottle: (lookup: number) => Record<string, string> | undefined;
 	let authStorage: AuthStorage;
 	let out: CapturedOutput;
 	/** Settles once the command has listed the Codex accounts. */
@@ -1416,10 +1418,14 @@ describe("omp usage reset", () => {
 		if (pathname.endsWith("/reset_rate_limits")) {
 			return Response.json({ result: "reset", resets_left: 0, cleared: ["five_hour"] });
 		}
-		if (pathname.endsWith("/api/oauth/usage")) return Response.json(claudeUsage());
+		if (pathname.endsWith("/api/oauth/usage")) {
+			const headers = claudeThrottle(claudeLookups().length);
+			return headers ? new Response("rate limited", { status: 429, headers }) : Response.json(claudeUsage());
+		}
 		return new Response("not found", { status: 404 });
 	});
 
+	const claudeLookups = () => requests.filter(request => request.path.endsWith("/api/oauth/usage"));
 	const consumes = () => requests.filter(request => request.method === "POST");
 	const reset = (options: { target?: string; provider?: string; json?: boolean; redact?: boolean } = {}) =>
 		runUsageCommand({ action: "reset", noExtensions: true, ...options });
@@ -1443,6 +1449,7 @@ describe("omp usage reset", () => {
 		codexTeamCredits = 2;
 		claudeGrantLabel = "Reset for dev@example.test (Acme Corp)";
 		claudeCedar = undefined;
+		claudeThrottle = () => undefined;
 		authStorage = memoryAuthStorage({ usageFetch });
 		await authStorage.credentials.set("openai-codex", [
 			oauth("codex-team", { email: "dev@example.test", accountId: "acct-team" }),
@@ -1892,6 +1899,100 @@ describe("omp usage reset", () => {
 		expect(consumes()).toHaveLength(1);
 		expect(process.exitCode).toBe(1);
 		expect(info).toHaveBeenCalledWith("reset spend", expect.objectContaining({ trigger: "manual", code: recorded }));
+	});
+
+	describe("when Claude throttles the lookup", () => {
+		beforeEach(() => {
+			// The command closes the storage it discovered; keep it open for tests that run it twice.
+			vi.spyOn(authStorage, "close").mockImplementation(() => {});
+		});
+
+		afterEach(() => {
+			vi.restoreAllMocks();
+			authStorage.close();
+		});
+
+		/** Records each wait and returns at once. */
+		const skipWaits = (): number[] => {
+			const waits: number[] = [];
+			vi.spyOn(Bun, "sleep").mockImplementation(async ms => {
+				waits.push(Number(ms));
+			});
+			return waits;
+		};
+
+		it("lists the account as throttled with the wait Claude asked for", async () => {
+			claudeThrottle = () => ({ "retry-after": "240" });
+			await reset({ provider: "claude", json: true });
+			const [account]: Array<{ error?: string; retryAfterMs?: number }> = JSON.parse(out.stdout).accounts;
+			expect(account?.retryAfterMs).toBe(240_000);
+			expect(account?.error).toContain("429");
+
+			out.stdout = "";
+			await reset({ provider: "claude" });
+			expect(stripVTControlCharacters(out.stdout)).toMatch(/unavailable \(.*429.*try again in 4m/);
+		});
+
+		it.each([
+			["listing", 1],
+			["redeem's own lookup", 2],
+		])("waits out a throttled %s and spends once", async (_name, refused) => {
+			const { claude } = credentialIds();
+			claudeThrottle = lookup => (lookup === refused ? { "retry-after": "7" } : undefined);
+			const waits = skipWaits();
+			await reset({ target: `claude/${claude}` });
+			expect(waits).toEqual([7_000]);
+			expect(consumes().map(request => request.body?.grant_id)).toEqual(["saved-reset"]);
+			expect(stripVTControlCharacters(out.stdout)).toContain("Reset applied for");
+			expect(process.exitCode).toBe(0);
+		});
+
+		it.each([
+			["listing", 1],
+			["redeem's own lookup", 2],
+		])("stops waiting after a minute when the %s stays throttled", async (_name, firstRefused) => {
+			const { claude } = credentialIds();
+			claudeThrottle = lookup => (lookup >= firstRefused ? {} : undefined);
+			const waits = skipWaits();
+			await reset({ target: `claude/${claude}` });
+			expect(waits.length).toBeGreaterThan(1);
+			expect(waits.reduce((total, ms) => total + ms, 0)).toBeLessThanOrEqual(60_000);
+			const text = stripVTControlCharacters(out.stderr);
+			expect(text).toContain("429");
+			expect(text).toContain("nothing was spent");
+			expect(consumes()).toEqual([]);
+			expect(process.exitCode).toBe(1);
+
+			// Nothing was sent, so a later attempt is not held off as if a spend were in flight.
+			claudeThrottle = () => undefined;
+			process.exitCode = 0;
+			await reset({ target: `claude/${claude}` });
+			expect(consumes()).toHaveLength(1);
+			expect(process.exitCode).toBe(0);
+		});
+
+		it("says when to try again instead of waiting longer than a minute", async () => {
+			const { claude } = credentialIds();
+			claudeThrottle = () => ({ "retry-after": "240" });
+			const waits = skipWaits();
+			await reset({ target: `claude/${claude}` });
+			expect(waits).toEqual([]);
+			expect(stripVTControlCharacters(out.stderr)).toContain("try again in 4m");
+			expect(consumes()).toEqual([]);
+			expect(process.exitCode).toBe(1);
+		});
+
+		it("looks up only the named account", async () => {
+			const identity = { email: "second@example.test", orgId: "org-second" };
+			await authStorage.credentials.set("anthropic", [
+				oauth("claude-first", { email: "first@example.test", orgId: "org-first" }),
+				oauth("claude-second", identity),
+			]);
+			const named = authStorage.oauth.accounts("anthropic").find(account => account.email === identity.email);
+			await reset({ target: `claude/${named?.credentialId}` });
+			expect(new Set(claudeLookups().map(request => request.bearer))).toEqual(new Set(["Bearer claude-second"]));
+			expect(consumes().map(request => request.bearer)).toEqual(["Bearer claude-second"]);
+		});
 	});
 
 	it("spends on an auth-broker client with the broker's token from this process", async () => {

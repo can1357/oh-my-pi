@@ -99,7 +99,12 @@ export async function withResetFence<T>(
 				try {
 					if (outcome.code === "reset") {
 						await Bun.write(lockPath, `reset:${attemptedAt}`);
-					} else if (outcome.code === "no_credit" || outcome.code === "nothing_to_reset") {
+					} else if (
+						outcome.code === "no_credit" ||
+						outcome.code === "nothing_to_reset" ||
+						// The lookup before the consume failed, so no consume was sent.
+						outcome.code === "credit_list_failed"
+					) {
 						await Bun.write(lockPath, "");
 					}
 				} catch (error) {

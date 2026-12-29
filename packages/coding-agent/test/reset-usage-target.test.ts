@@ -7,6 +7,7 @@ describe("saved-reset targets", () => {
 			expect(parseResetUsageTarget(`${alias}/7`, "/usage reset")).toEqual({
 				provider: "stencil",
 				account: "7",
+				credentialId: 7,
 			});
 		}
 		expect(parseResetUsageTarget("codex/Active", "/usage reset")).toEqual({

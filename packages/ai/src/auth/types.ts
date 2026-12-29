@@ -736,6 +736,11 @@ export interface ResetCreditRedeemOutcome {
 	cleared?: string[];
 	/** The credit that was spent (when one was). */
 	creditId?: string;
+	/**
+	 * Set with `credit_list_failed` when the provider throttled the lookup (HTTP 429), so nothing
+	 * was sent to spend: the wait it asked for, or `0` when it named none.
+	 */
+	retryAfterMs?: number;
 }
 
 /** One stored account's live saved-reset status, from {@link AuthStorage.resets.list}. */
@@ -743,7 +748,10 @@ export interface ResetCreditAccountStatus extends UsageResetCredits {
 	provider: string;
 	/** Live quota evidence from this exact account's reset-discovery response. */
 	report?: UsageReport;
-	/** Provider-requested wait before retrying throttled reset discovery (not redemption). */
+	/**
+	 * Set when the provider throttled reset discovery (HTTP 429): the wait it asked for before
+	 * another lookup (not redemption), or `0` when it named none.
+	 */
 	retryAfterMs?: number;
 	credentialId: number;
 	accountId?: string;
@@ -880,6 +888,8 @@ export interface CredentialRotation {
 /** Filter saved reset credits by provider and session. */
 export type ListResetCreditsOptions = {
 	provider?: string;
+	/** Look up only this stored account, sparing the others' share of a throttled endpoint. */
+	credentialId?: number;
 	sessionId?: string;
 	baseUrlResolver?: (provider: string) => string | undefined;
 	signal?: AbortSignal;

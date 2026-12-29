@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `resets.list()` accepts `credentialId` to look up a single stored account ([#24868](https://github.com/can1357/oh-my-pi/issues/24868)).
+
+### Fixed
+
+- A saved-reset lookup refused with HTTP 429 now says so in the account's `error`, and `resets.redeem()` returns `retryAfterMs` when its lookup is throttled ([#24868](https://github.com/can1357/oh-my-pi/issues/24868)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
