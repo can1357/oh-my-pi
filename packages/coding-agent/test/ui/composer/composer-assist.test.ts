@@ -27,6 +27,28 @@ function glowing(settings: Settings, animate?: () => boolean): Composer {
 	return composer;
 }
 
+test("a notice covering a prediction defers its first exposure until the ghost appears", () =>
+	inTerminal(mount => {
+		const composer = new Composer();
+		const shown = mock(() => {});
+		composer.setNotice("recording");
+		composer.setPredictions({ choices: () => ["run tests"], shown, accepted: () => {} });
+		const term = mount(composer);
+		expect(term.screen().join("\n")).toContain("recording");
+		expect(shown).not.toHaveBeenCalled();
+		composer.setNotice(undefined);
+		term.render();
+		expect(term.screen().join("\n")).toContain("run tests");
+		expect(shown).toHaveBeenCalledTimes(1);
+		composer.setText("run");
+		composer.setCaretGlyph("M");
+		shown.mockClear();
+		term.render();
+		expect(term.screen().join("\n")).toContain("runM tests");
+		expect(term.cursor()).toBeNull();
+		expect(shown).toHaveBeenCalled();
+	}));
+
 describe("magic keyword glow", () => {
 	test("paints an enabled keyword with its gradient, moving on the terminal clock", () =>
 		inTerminal(mount => {
