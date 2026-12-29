@@ -1,9 +1,10 @@
 /**
  * A shell visualization presentation as terminal rows: one row per
- * presentation row, its gutter (`▶` running, `×` failed, `›` selected), the
- * nesting indent and effect glyphs, then the segments colored by their
- * semantic tokens (dimmed while another leaf runs), with a hanging indent
- * when the text wraps. Split presentations draw both panes.
+ * presentation row, its nesting indent, then the segments colored by their
+ * semantic tokens (dimmed while another leaf runs), followed on the right by
+ * timing/exit metadata, variable annotations, effect glyphs and row status
+ * (`▶` running, `×` failed, `◀` selected), with a hanging indent when the text
+ * wraps. Split presentations draw both panes.
  */
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -55,7 +56,7 @@ function segmentText(
 	return segment.active && presentation.running ? bold(styled) : styled;
 }
 
-/** A row's lead (gutter, indent, effects) and its wrappable text. */
+/** A row's lead (nesting indent) and its wrappable text with trailing metadata and icons. */
 function rowParts(
 	row: ShellVizRow,
 	presentation: ShellVizPresentation,
@@ -70,17 +71,19 @@ function rowParts(
 	const muted = presentation.running === true && !row.active;
 	const failedStatement =
 		row.state === "fail" && !failedInSegments && row.role !== "head" && row.role !== "mid" && row.role !== "tail";
-	const gutter = failedStatement
-		? theme.fg("error", "×")
+	const status = failedStatement
+		? muted
+			? faint(theme.fg("error", "×"))
+			: theme.fg("error", "×")
 		: presentation.running && row.segments.some(segment => segment.active)
 			? theme.fg("accent", "▶")
 			: selected
-				? theme.fg("accent", "›")
-				: " ";
+				? theme.fg("accent", "◀")
+				: "";
 	const effects = presentation.preferences.layers.effects
 		? row.effects.map(item => shellVizText(item.glyph)).join("")
 		: "";
-	const effect = muted ? faint(effects) : effects;
+	const effect = effects ? (muted ? faint(theme.fg("muted", effects)) : theme.fg("muted", effects)) : "";
 	const indent = "  ".repeat(Math.min(row.depth, Math.max(0, Math.floor(width / 4))));
 	const failures = new Set<string>();
 	let body = "";
@@ -91,7 +94,8 @@ function rowParts(
 		const mark = failed ? theme.fg("error", "× ") : "";
 		body += `${muted ? faint(mark) : mark}${segmentText(segment, row, presentation, theme)}`;
 	}
-	const meta = row.meta ? `  ${theme.fg(row.state === "fail" ? "error" : "dim", shellVizText(row.meta))}` : "";
+	const trailing: string[] = [];
+	if (row.meta) trailing.push(theme.fg(row.state === "fail" ? "error" : "dim", shellVizText(row.meta)));
 	const annotations = (row.annotations ?? [])
 		.map(variable => {
 			const shortened =
@@ -102,10 +106,11 @@ function rowParts(
 			return muted ? faint(annotation) : annotation;
 		})
 		.join(theme.fg("muted", " · "));
-	return {
-		lead: `${gutter} ${indent}${effect ? `${effect} ` : ""}`,
-		body: `${body}${meta}${annotations ? `  ${theme.fg("muted", "‹")} ${annotations} ${theme.fg("muted", "›")}` : ""}`,
-	};
+	if (annotations) trailing.push(`${theme.fg("muted", "‹")} ${annotations} ${theme.fg("muted", "›")}`);
+	const icons = [effect, status].filter(Boolean).join(" ");
+	if (icons) trailing.push(icons);
+	const suffix = trailing.length > 0 ? `${body ? "  " : ""}${trailing.join("  ")}` : "";
+	return { lead: indent, body: `${body}${suffix}` };
 }
 
 function rowLines(row: ShellVizRow, presentation: ShellVizPresentation, theme: Theme, width: number): string[] {

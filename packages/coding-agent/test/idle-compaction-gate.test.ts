@@ -189,6 +189,28 @@ describe("idle compaction gate", () => {
 		).toEqual({ shouldRun: false, reason: "no-eligible-methods" });
 	});
 
+	it("lets a warm entry veto a switch back only while the context added since stays under the threshold", () => {
+		const back = { ...resume, promptCacheStatus: warm, modelSwitched: true };
+		expect(evaluateIdleCompactionGate({ ...back, contextTokens: 199 })).toEqual({
+			shouldRun: false,
+			reason: "cache-warm",
+		});
+		expect(evaluateIdleCompactionGate({ ...back, contextTokens: 200 })).toMatchObject({
+			shouldRun: true,
+			coldReason: "model-switch",
+		});
+		// The target's own lower trigger sets the limit when its threshold pass would compact anyway.
+		expect(evaluateIdleCompactionGate({ ...back, contextTokens: 150, compactionTriggerTokens: 50 })).toMatchObject({
+			shouldRun: true,
+			coldReason: "model-switch",
+		});
+		// Without a switch the entry is the conversation's own, so it keeps the resume warm.
+		expect(evaluateIdleCompactionGate({ ...back, modelSwitched: false, contextTokens: 200 })).toEqual({
+			shouldRun: false,
+			reason: "cache-warm",
+		});
+	});
+
 	const modelSwitch: PromptCacheStatus = { ...warm, state: "cold", reason: { kind: "model", from: "old", to: "new" } };
 	for (const promptCacheStatus of [modelSwitch, undefined]) {
 		it(`${promptCacheStatus ? "a stale model cache mismatch" : "an unknown cache status"} alone requires a full idle interval`, () => {
