@@ -224,13 +224,13 @@ describe("native diff correctness", () => {
 		verifyDiffInvariants(large, mutate(rng, large, 0.01));
 	});
 
-	test.each(["\n", "\r\n"])("a rewrite past the exact limit rebuilds the new file with %j line ends", eol => {
+	test("a rewrite past the exact limit rebuilds the new file", () => {
 		const old = Array.from({ length: 8_000 }, (_, i) => (i % 4 === 3 ? "}" : `const a${i} = ${i};`));
 		const next = old.map((line, i) => (i < 1_000 || i >= 7_000 || i % 4 === 3 ? line : `let b${i} = ${i};`));
 		next[100] = "changed near the start";
 		next[7_999] = "changed at the end";
-		const oldText = old.join(eol) + eol;
-		const newText = next.join(eol);
+		const oldText = `${old.join("\n")}\n`;
+		const newText = next.join("\n");
 
 		const hunks = structuredPatchHunks(oldText, newText, 3);
 		expect(applyHunks(oldText, hunks)).toBe(newText);

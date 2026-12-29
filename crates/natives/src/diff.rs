@@ -583,14 +583,36 @@ const MAX_EXACT_EDITS: usize = 5_120;
 /// time quadratic in the edits, so larger ones use a Myers diff with cost
 /// limits like git's.
 fn line_runs(old: &[&[u16]], new: &[&[u16]]) -> Vec<Run> {
-	stencil_diff::diff_line_tokens_bounded(old, new, MAX_EXACT_EDITS)
-		.unwrap_or_else(|| cost_limited_runs(old, new))
-}
-
-fn cost_limited_runs(old: &[&[u16]], new: &[&[u16]]) -> Vec<Run> {
 	let mut input = InternedInput::default();
 	input.update_before(old.iter().copied());
 	input.update_after(new.iter().copied());
+	// Most large rewrites are known to be past the limit without the exact diff.
+	if min_edits(&input) <= MAX_EXACT_EDITS
+		&& let Some(runs) =
+			stencil_diff::diff_line_tokens_bounded(&input.before, &input.after, MAX_EXACT_EDITS)
+	{
+		return runs;
+	}
+	cost_limited_runs(&input)
+}
+
+/// A lower bound on the added plus removed lines of any diff: how often each
+/// line occurs more on one side than on the other.
+fn min_edits(input: &InternedInput<&[u16]>) -> usize {
+	let mut surplus = vec![0_i32; input.interner.num_tokens() as usize];
+	for token in &input.before {
+		surplus[token.0 as usize] += 1;
+	}
+	for token in &input.after {
+		surplus[token.0 as usize] -= 1;
+	}
+	surplus
+		.iter()
+		.map(|count| count.unsigned_abs() as usize)
+		.sum()
+}
+
+fn cost_limited_runs(input: &InternedInput<&[u16]>) -> Vec<Run> {
 	let mut runs = Vec::new();
 	let mut push = |count: u32, added, removed| {
 		if count > 0 {
@@ -598,13 +620,13 @@ fn cost_limited_runs(old: &[&[u16]], new: &[&[u16]]) -> Vec<Run> {
 		}
 	};
 	let mut old_pos = 0;
-	for hunk in Diff::compute(Algorithm::Myers, &input).hunks() {
+	for hunk in Diff::compute(Algorithm::Myers, input).hunks() {
 		push(hunk.before.start - old_pos, false, false);
 		push(hunk.before.end - hunk.before.start, false, true);
 		push(hunk.after.end - hunk.after.start, true, false);
 		old_pos = hunk.before.end;
 	}
-	push(old.len() as u32 - old_pos, false, false);
+	push(input.before.len() as u32 - old_pos, false, false);
 	runs
 }
 
@@ -741,6 +763,12 @@ mod tests {
 
 	#[test]
 	fn line_runs_are_exact_up_to_the_edit_limit() {
+		let limited = |old: &[&[u16]], new: &[&[u16]]| {
+			let mut input = InternedInput::default();
+			input.update_before(old.iter().copied());
+			input.update_after(new.iter().copied());
+			cost_limited_runs(&input)
+		};
 		let lines: Vec<Vec<u16>> = (0..9_000).map(|i| u16s(&format!("line {i}\n"))).collect();
 		// The two diffs align reordered lines differently.
 		let old: Vec<&[u16]> = lines[..400].iter().map(Vec::as_slice).collect();
@@ -754,13 +782,12 @@ mod tests {
 		let added = MAX_EXACT_EDITS - reordered as usize;
 		new.extend(lines[400..400 + added].iter().map(Vec::as_slice));
 		let exact = diff_line_tokens(&old, &new);
-		assert_ne!(exact, cost_limited_runs(&old, &new));
+		assert_ne!(exact, limited(&old, &new));
 		assert_eq!(line_runs(&old, &new), exact);
 
 		new.push(&lines[400 + added]);
-		let limited = cost_limited_runs(&old, &new);
-		assert_ne!(diff_line_tokens(&old, &new), limited);
-		assert_eq!(line_runs(&old, &new), limited);
+		assert_ne!(diff_line_tokens(&old, &new), limited(&old, &new));
+		assert_eq!(line_runs(&old, &new), limited(&old, &new));
 	}
 
 	#[test]
