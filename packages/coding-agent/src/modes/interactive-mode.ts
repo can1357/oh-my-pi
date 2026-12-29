@@ -4249,9 +4249,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		const viewing = this.#viewingLineage();
 		const tangent = untrack(this.#tangents.focused);
 		const working = this.#working.kind;
-		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
+		const view = this.viewSession;
+		// During a run every new branch leaf can invalidate the trim plan. Preview only once the view is idle.
+		const pendingCompaction = hasOpenRun(view) ? undefined : view.getPendingColdCompaction?.();
 		// The preview may have started a Spotlight access probe; its answer can change the chip's method.
-		const probe = this.viewSession.spotlightAccessProbe?.();
+		const probe = view.spotlightAccessProbe?.();
 		if (probe && probe !== this.#watchedSpotlightProbe) {
 			this.#watchedSpotlightProbe = probe;
 			void probe.then(() => this.syncComposerState());
