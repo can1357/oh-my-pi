@@ -384,10 +384,10 @@ test("native password input keeps its masked cursor at the caret across keystrok
 	ui.type("a");
 	expect(field().p).toMatchObject({ text: "•", cursor: 1 });
 	ui.type("b");
-	expect(field().p).toMatchObject({ text: "••", cursor: 2 });
+	const at = 2;
+	expect(field().p).toMatchObject({ text: "••", cursor: at });
 
 	// A native edit (e.g. IME commit) inserts at the reported masked cursor, including astral characters.
-	const at = field().p.cursor as number;
 	ui.send({ ev: "edit", sf: ui.sf, id: field().id, from: at, to: at, len: 2, text: "🔑", cursor: at + "🔑".length });
 	expect(field().p).toMatchObject({ text: "•••", cursor: 3 });
 
