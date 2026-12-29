@@ -52,6 +52,22 @@ export const GALLERY_PROMPT_CACHE = {
 		reason: { kind: "model", from: "Claude Opus 4.5", to: "Claude Sonnet 4.5" },
 		warming: undefined,
 	},
+	// A provider whose lifetime omp does not track (logged-in Codex): only its replies say what it read.
+	persistentHit: {
+		...PROMPT_CACHE_WARM,
+		ttlMs: undefined,
+		expiresAt: undefined,
+		lastReply: { cachedTokens: 309_000, promptTokens: 316_000 },
+		warming: undefined,
+	},
+	persistentMiss: {
+		...PROMPT_CACHE_WARM,
+		ttlMs: undefined,
+		expiresAt: undefined,
+		lastReply: { cachedTokens: 0, promptTokens: 316_000 },
+		warming: undefined,
+	},
+	persistentUnverified: { ...PROMPT_CACHE_WARM, ttlMs: undefined, expiresAt: undefined, warming: undefined },
 } satisfies Record<string, PromptCacheStatus>;
 
 /** The gallery's fixed wall clock (the `time` segment). */

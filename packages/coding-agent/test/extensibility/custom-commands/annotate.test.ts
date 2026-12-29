@@ -46,7 +46,7 @@ import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
 
 const ENTER = "\r";
 const UP = "\x1b[A";
-const RIGHT = "\x1b[C";
+const TAB = "\t";
 const CTRL_E = "\x05";
 
 /** Raw input of the keys these tests press, as key ids. */
@@ -465,7 +465,7 @@ describe("/annotate contracts", () => {
 		const assistant = entry();
 		const { ctx, pasted, pickedSelections } = createContext({
 			branch: [userEntry("u", "go"), assistant],
-			customKeys: [RIGHT, ENTER],
+			customKeys: [TAB, ENTER],
 		});
 		const generateTextReviewContextSummary = noSummary();
 		const result = await runAnnotateCommand(API, "session", ctx, {

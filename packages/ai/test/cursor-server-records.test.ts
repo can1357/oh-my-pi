@@ -1,5 +1,5 @@
-import { describe, expect, it } from "bun:test";
-import * as http2 from "node:http2";
+import { describe, expect, it, vi } from "bun:test";
+import http2 from "node:http2";
 import { type CursorOptions, buildGrpcRequest, streamCursor } from "@oh-my-pi/pi-ai/providers/cursor";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Message, Model, SimpleStreamOptions, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
@@ -702,15 +702,35 @@ describe("Cursor server records", () => {
 
 	it("digests the result a server-owned tool's host stores once it settles", async () => {
 		let stored: ToolResultMessage | undefined;
-		const assistant = await streamTurn([readTodos], "composer-2.5", {
-			// The native todo path does not await the host's async store; a real
-			// delay because nothing observable sits between transport end and capture.
-			onToolResult: async result => {
-				await Bun.sleep(5);
-				stored = result;
-				return result;
-			},
-		});
+		// The native todo path does not await the host's async store. Hold the store until the client has read the
+		// end of the response and its handlers ran: by then, a turn that did not wait for it has ended.
+		const responseEnded = Promise.withResolvers<void>();
+		const connect = http2.connect;
+		const connectSpy = vi.spyOn(http2, "connect").mockImplementation(((
+			authority: string,
+			options: http2.ClientSessionOptions,
+		) => {
+			const session = connect(authority, options);
+			const request = session.request.bind(session);
+			session.request = (headers, requestOptions) => {
+				const stream = request(headers, requestOptions);
+				stream.once("end", () => setImmediate(responseEnded.resolve));
+				return stream;
+			};
+			return session;
+		}) as typeof http2.connect);
+		let assistant: AssistantMessage;
+		try {
+			assistant = await streamTurn([readTodos], "composer-2.5", {
+				onToolResult: async result => {
+					await responseEnded.promise;
+					stored = result;
+					return result;
+				},
+			});
+		} finally {
+			connectSpy.mockRestore();
+		}
 		if (!stored) throw new Error("expected the host to store the todo result before the turn ended");
 		const { ids } = await buildRequest(model("composer-2.5"), [firstUser, assistant, stored, secondUser]);
 

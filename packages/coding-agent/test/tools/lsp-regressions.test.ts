@@ -1334,6 +1334,15 @@ describe("lsp regressions", () => {
 		const references = await runLsp({ action: "references", file: filePath, line, symbol: "freezeCoupon" });
 		expect(references).toContain("Found 1 reference(s)");
 		expect(references).toContain("Example.java:5");
+
+		const missing = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "references",
+			file: filePath,
+			line,
+			symbol: "absent",
+		});
+		expect(textResult(missing)).toContain('Symbol "absent" not found');
+		expect(missing.isError).toBe(true);
 	});
 
 	it("filters and deduplicates workspace symbols by query", () => {
@@ -1901,7 +1910,24 @@ describe("lsp regressions", () => {
 		expect(output).toContain("unverified: untouched.ts");
 	});
 
-	it("reports failure when every applicable diagnostics server fails (#8377)", async () => {
+	it("reports failure only when no server handles any file to diagnose", async () => {
+		await initTheme();
+		await Bun.write(path.join(cwd, "first.ts"), "export {};\n");
+		useServers({
+			lint: { ...FAKE_TS, createClient: () => ({ format: async (_file, text) => text, lint: async () => [] }) },
+		});
+		const lsp = new LspTool(makeLspSession(cwd));
+
+		const unhandled = await lsp.execute("lsp", { action: "diagnostics", file: "notes.unhandled" });
+		expect(textResult(unhandled)).toContain("No language server handles .unhandled files");
+		expect(unhandled.isError).toBe(true);
+
+		const mixed = await lsp.execute("lsp", { action: "diagnostics", file: "notes.unhandled;first.ts" });
+		expect(textResult(mixed)).toContain("first.ts: no issues");
+		expect(mixed.isError).not.toBe(true);
+	});
+
+	it("reports failure when every server fails to diagnose (#8377), reload or list capabilities", async () => {
 		await initTheme();
 		const target = path.join(cwd, "target.ts");
 		await Bun.write(target, "export const target = 1;\n");
@@ -1912,8 +1938,17 @@ describe("lsp regressions", () => {
 
 		// A total server failure must not masquerade as a clean file.
 		expect(result.details?.success).toBe(false);
+		expect(result.isError).toBe(true);
 		expect(textResult(result)).toContain("all language servers failed");
 		expect(textResult(result)).toContain("broken");
+
+		const reload = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
+		expect(textResult(reload)).toContain("Failed to reload broken");
+		expect(reload.isError).toBe(true);
+
+		const capabilities = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "capabilities" });
+		expect(textResult(capabilities)).toContain("broken: failed to start (server exited with code 7)");
+		expect(capabilities.isError).toBe(true);
 	});
 
 	/** Workspace-symbol search over servers (keyed by name) that each throw or answer with symbols. */
@@ -1962,6 +1997,7 @@ describe("lsp regressions", () => {
 		);
 
 		expect(result.details).toMatchObject({ success: true, serverName: "healthy" });
+		expect(result.isError).not.toBe(true);
 		const output = textResult(result);
 		expect(output).toContain("TargetSymbol");
 		expect(output).toContain("Server failures:");
@@ -3342,6 +3378,16 @@ describe("lsp regressions", () => {
 		expect(first).toContain("Fix fix-5");
 		expect(first).not.toContain("stale-40");
 
+		const unmatched = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "code_actions",
+			file: filePath,
+			line: 5,
+			query: "Remove unused import",
+			apply: true,
+		});
+		expect(textResult(unmatched)).toContain('No code action matches "Remove unused import"');
+		expect(unmatched.isError).toBe(true);
+
 		const applied = await runLsp({ action: "code_actions", file: filePath, line: 5, apply: true });
 		expect(applied).toContain('Applied "Fix fix-5"');
 		expect((await Bun.file(filePath).text()).split("\n")[4]).toBe("const good5 = 1;");
@@ -3983,6 +4029,18 @@ describe("lsp regressions", () => {
 		);
 		expect(output).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
 		expect(output).toContain("Reloaded fake-lsp");
+	});
+
+	it("workspace reload succeeds when it only stops a server the config no longer has", async () => {
+		const server = fakeServer();
+		await startClient();
+		useServers({});
+
+		const result = await new LspTool(makeLspSession(cwd)).execute("lsp", { action: "reload" });
+
+		expect(server.messages("shutdown")).toHaveLength(1);
+		expect(textResult(result)).toContain("Stopped 1 server(s) with superseded configuration: fake-lsp");
+		expect(result.isError).not.toBe(true);
 	});
 
 	it("file reload switches from a removed local binary to PATH without stopping another checkout's server", async () => {

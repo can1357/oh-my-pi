@@ -101,7 +101,8 @@ function reasoningModel(id: string, efforts: readonly Effort[]) {
 const failure = (result: { error?: string; stderr: string; output: string }) =>
 	`${result.error ?? ""}${result.stderr}${result.output}`;
 
-const POINTER = "Call list_models for the models you may pass as `model`; do not substitute another model.";
+const POINTER =
+	"Call list_models for the models you may pass as `model`. If the one you need cannot run, stop and tell the user instead of dropping `model` or substituting another model.";
 
 /** A registry that lists `models` only once background discovery settles, so preflight defers to the executor. */
 function coldRegistry(models: Model[]) {

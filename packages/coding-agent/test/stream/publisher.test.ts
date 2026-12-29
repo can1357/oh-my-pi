@@ -1,11 +1,11 @@
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { afterAll, afterEach, expect, it } from "bun:test";
+import { afterAll, afterEach, expect, it, vi } from "bun:test";
 import { type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import type { PresentedFrame } from "@oh-my-pi/pi-tui";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import type { StreamFrameSource } from "../../src/stream/paint-encoder";
+import { STREAM_FLUSH_INTERVAL_MS, type StreamFrameSource } from "../../src/stream/paint-encoder";
 import { streamSocketEndpoint } from "../../src/stream/paths";
 import { STREAM_LOCAL_PROTO, type StreamSessionFrame } from "../../src/stream/protocol";
 import { StreamPublisher } from "../../src/stream/publisher";
@@ -25,6 +25,7 @@ async function fakeStreamer(prefix: string) {
 	const frames: StreamSessionFrame[] = [];
 	const waiters: Array<{ count: number; resolve: () => void }> = [];
 	let peer: IpcConnection | undefined;
+	const closed = Promise.withResolvers<void>();
 	const server = await IpcServer.listen(await streamSocketEndpoint(cwd), { framing: "lines" }, conn => {
 		peer = conn;
 		conn.start(
@@ -39,7 +40,7 @@ async function fakeStreamer(prefix: string) {
 					waiter.resolve();
 				}
 			},
-			() => {},
+			() => closed.resolve(),
 		);
 	});
 	cleanup.push(async () => {
@@ -54,7 +55,7 @@ async function fakeStreamer(prefix: string) {
 		waiters.push({ count, resolve: waiter.resolve });
 		return waiter.promise;
 	};
-	return { cwd, frames, received, closePeer: () => peer?.destroy() };
+	return { cwd, frames, received, closed: closed.promise, closePeer: () => peer?.destroy() };
 }
 
 it("StreamPublisher publishes viewport deltas and ordered resets, then detaches when the streamer closes", async () => {
@@ -119,18 +120,25 @@ it("StreamPublisher under Tern publishes only its hello when the renderer presen
 		current: () => undefined,
 		onFrame: () => () => {},
 	};
-	const publisher = await StreamPublisher.connect({
-		cwd: streamer.cwd,
-		sessionId: "session-native",
-		title: "native",
-		frames: native,
-		redactor: await StreamRedactor.load(streamer.cwd, []),
-		onStatus: () => {},
-	});
-	cleanup.push(async () => publisher?.dispose());
-	expect(publisher).not.toBeNull();
-	await streamer.received(1);
-	// Give a stray paint time to arrive; none should.
-	await Bun.sleep(50);
+	const redactor = await StreamRedactor.load(streamer.cwd, []);
+	vi.useFakeTimers();
+	try {
+		const publisher = await StreamPublisher.connect({
+			cwd: streamer.cwd,
+			sessionId: "session-native",
+			title: "native",
+			frames: native,
+			redactor,
+			onStatus: () => {},
+		});
+		cleanup.push(async () => publisher?.dispose());
+		expect(publisher).not.toBeNull();
+		// A stray paint would be flushed now, ahead of the graceful close that ends the ordered socket.
+		vi.advanceTimersByTime(STREAM_FLUSH_INTERVAL_MS);
+		publisher?.dispose();
+	} finally {
+		vi.useRealTimers();
+	}
+	await streamer.closed;
 	expect(streamer.frames.map(frame => frame.t)).toEqual(["hello"]);
 });

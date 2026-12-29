@@ -28,6 +28,7 @@ import type { Settings } from "../config/settings";
 import { isProviderEnabled } from "../capability";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { CustomTool } from "../extensibility/custom-tools/types";
+import { inheritableSkills } from "../extensibility/skills";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { registerArtifactsDir } from "../internal-urls/registry-helpers";
 import { MCPManager } from "../mcp/manager";
@@ -440,12 +441,12 @@ function preflightPerCallModel(
 	const requested = JSON.stringify(selector);
 	if (hasModelOverride) {
 		fail(
-			`Per-call model ${requested} conflicts with task.agentModelOverrides for agent "${agent.name}". Omit model to use the configured override. ${LIST_MODELS_POINTER}`,
+			`Per-call model ${requested} conflicts with task.agentModelOverrides for agent "${agent.name}". Omit model to use the configured override.`,
 		);
 	}
 	if (userTaggedEffort) {
 		fail(
-			`Per-call model ${requested} conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort. ${LIST_MODELS_POINTER}`,
+			`Per-call model ${requested} conflicts with the user's \`^model:level\` tag for agent "${agent.name}". Omit model to use the tagged model and effort.`,
 		);
 	}
 	const selectorProblem = invalidModelSelectorReason(selector, "The call", {
@@ -474,7 +475,7 @@ function preflightPerCallModel(
 		const reason = unmatchedPerCallModelReason(perCallModel, available, modelRegistry.getAll(), settings);
 		throw new StructuredSubagentError(
 			"preflight",
-			`No available model matches \`model\` ${JSON.stringify(perCallModel)}: ${reason}. Do not drop \`model\`. ${LIST_MODELS_POINTER}`,
+			`No available model matches \`model\` ${JSON.stringify(perCallModel)}: ${reason}. ${LIST_MODELS_POINTER}`,
 		);
 	}
 	if (modelKind(model) !== "chat") {
@@ -800,11 +801,7 @@ async function refreshSkillsForAutoload(session: ToolSession, agent: AgentDefini
 }
 
 function resolveAutoloadSkills(session: ToolSession, agent: AgentDefinition) {
-	// Skills an extension hid from this session's listing stay hidden (still loadable) in the child's.
-	const hidden = session.hiddenSkillNames;
-	const skills = (session.skills ?? []).map(skill =>
-		hidden?.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill,
-	);
+	const skills = inheritableSkills(session.skills ?? [], session.hiddenSkillNames);
 	const autoloadSkills = agent.autoloadSkills?.length
 		? agent.autoloadSkills.map(name => skills.find(skill => skill.name === name)).filter(skill => skill !== undefined)
 		: [];

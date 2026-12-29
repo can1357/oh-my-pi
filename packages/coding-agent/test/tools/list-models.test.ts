@@ -143,6 +143,18 @@ describe("list_models registration", () => {
 		expect(plan.names.includes("list_models")).toBe(offered);
 		expect(plan.isAllowed("list_models")).toBe(offered);
 	});
+
+	it.each<[string, string[], Partial<ToolSession>, boolean]>([
+		["task", ["read", "task"], {}, true],
+		["eval that may spawn", ["read", "eval"], { getSessionSpawns: () => "*" }, true],
+		["eval that may not spawn", ["read", "eval"], { getSessionSpawns: () => "" }, false],
+		["no way to spawn", ["read"], {}, false],
+		["task in a restricted session", ["read", "task"], { restrictToolNames: true }, false],
+	])("follows an explicit tool list with %s", async (_name, tools, session, offered) => {
+		const settings = Settings.isolated({ "task.perCallModel": "on" });
+		const plan = await resolveBuiltinToolPlan(toolSession({ settings, ...session }), tools);
+		expect(plan.names.includes("list_models")).toBe(offered);
+	});
 });
 
 describe("list_models", () => {
