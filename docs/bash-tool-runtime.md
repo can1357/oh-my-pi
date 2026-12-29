@@ -144,6 +144,8 @@ The interactive `services` namespace reaches the same project-scoped registry as
 - `o2ctl services stop <name>` stops the service and its process tree. For an adopted service, the daemon signals the tree rather than assuming the process leads a group.
 - `o2ctl services detach <name>` removes an adopted service from the registry without signalling its process. It does not change the original shell's lifetime rules and is not the `detached` hold mode.
 
+On Unix, the shell sends every process it runs one `SIGTERM`, `nohup` programs included, and exits once they and the scripts' `TERM` and `EXIT` traps are done. The daemon allows up to **5 seconds** for `o2ctl services stop` and **2 seconds** for restart, replacement, eviction, idle stop and daemon exit. A daemon that starts after a crash allows a leftover service half a second. At the deadline it sends `SIGKILL` to remaining processes. Sending `SIGTERM` directly to the shell starts no deadline. The sender decides whether to escalate.
+
 #### `o2ctl mcp`
 
 The `mcp` namespace (`src/o2ctl/mcp.ts`) mounts MCP servers on the session's shared MCP manager for this process only; nothing is written to any `mcp.json`. See [Mounting servers at runtime](mcp-runtime-lifecycle.md#mounting-servers-at-runtime).
