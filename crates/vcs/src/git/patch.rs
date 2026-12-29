@@ -211,9 +211,10 @@ impl GitRepo {
 				.collect();
 			let reverse = ApplyOptions { reverse: true, ..options };
 			// Lines staged on top of a new file do not matter here, so its
-			// reverse is tested as an edit: a deletion would refuse them.
+			// reverse is tested as an edit: a deletion would refuse them. A new
+			// gitlink has no lines, and no old commit an edit could go back to.
 			let mut staged = patch.clone();
-			if staged.old_path.is_none() {
+			if staged.old_path.is_none() && staged.new_mode != Some(Mode::COMMIT) {
 				staged.old_path.clone_from(&staged.new_path);
 			}
 			// Only the outcome counts: keep the blobs it makes out of the
@@ -1247,24 +1248,41 @@ fn apply_patches_to_map(
 			Some(entry) => blob_bytes(repo, entry.id)?,
 			None => Vec::new(),
 		};
+		let refuse_deletion = |reason: &str| Error::PatchFailed {
+			message: format!("cannot delete {}: {reason}", source_path.unwrap_or_default()),
+		};
 		let direct = apply_file_bytes(patch, &source_bytes, options.reverse);
 		let bytes = match direct {
 			Ok(bytes) => bytes,
-			Err(ApplyFailure::Context(_)) if options.three_way => {
-				merge_patch_bytes(repo, patch, source.as_ref(), options.reverse)?
+			Err(ApplyFailure::Context(reason)) if options.three_way => {
+				merge_patch_bytes(repo, patch, source.as_ref(), options.reverse).map_err(
+					|err| match (target_path, err) {
+						(None, err @ (Error::PatchFailed { .. } | Error::Conflict { .. })) => {
+							refuse_deletion(&format!("{reason}; three-way merge: {err}"))
+						},
+						(None, Error::Backend { context, message }) => Error::backend(
+							context,
+							format!("{}: {message}", source_path.unwrap_or_default()),
+						),
+						(_, err) => err,
+					},
+				)?
+			},
+			Err(ApplyFailure::Context(reason) | ApplyFailure::Invalid(reason))
+				if target_path.is_none() =>
+			{
+				return Err(refuse_deletion(&reason));
 			},
 			Err(err) => return Err(err.into_error()),
 		};
 		if target_path.is_none()
-			&& !bytes.is_empty()
-			&& !deletes_named_blob(patch, source.as_ref(), options.reverse)
+			&& !deletes_whole_file(patch, source.as_ref(), &bytes, options.reverse)
 		{
-			return Err(Error::PatchFailed {
-				message: format!(
-					"cannot delete {}: it has content the patch does not remove",
-					source_path.unwrap_or_default()
-				),
-			});
+			return Err(refuse_deletion(if bytes.is_empty() {
+				"it is not the file the patch names"
+			} else {
+				"it has content the patch does not remove"
+			}));
 		}
 		if let Some(path) = target_path {
 			validate_repo_path(path).map_err(ApplyFailure::into_error)?;
@@ -1325,22 +1343,28 @@ fn reject_file_directory_conflicts(
 	Ok(())
 }
 
-/// Whether a deletion that carries no content, as in `Binary files a/x and
-/// /dev/null differ`, names `source` on its `index` line.
-fn deletes_named_blob(patch: &FilePatch, source: Option<&FileEntry>, reverse: bool) -> bool {
+/// Whether a deletion that leaves `rest` of `source` removes all of it. One
+/// that carries no content, as in `Binary files a/x and /dev/null differ`,
+/// leaves everything, so `source` must be the blob its `index` line names, even
+/// when it is empty by now.
+fn deletes_whole_file(
+	patch: &FilePatch,
+	source: Option<&FileEntry>,
+	rest: &[u8],
+	reverse: bool,
+) -> bool {
 	let preimage = if reverse {
-		&patch.new_oid
+		patch.new_oid.as_deref()
 	} else {
-		&patch.old_oid
+		patch.old_oid.as_deref()
 	};
-	patch.hunks.is_empty()
-		&& patch.binary.is_empty()
-		&& preimage
-			.as_ref()
-			.zip(source)
-			.is_some_and(|(preimage, entry)| {
-				preimage.len() >= 7 && entry.id.to_string().starts_with(preimage.as_str())
-			})
+	match (preimage, source) {
+		(Some(preimage), Some(entry)) if patch.hunks.is_empty() && patch.binary.is_empty() => {
+			// An id shorter than git's default is too weak to give up content.
+			(rest.is_empty() || preimage.len() >= 7) && entry.id.to_string().starts_with(preimage)
+		},
+		_ => rest.is_empty(),
+	}
 }
 
 fn gitlink_id(patch: &FilePatch, kind: u8) -> Result<gix::ObjectId> {
