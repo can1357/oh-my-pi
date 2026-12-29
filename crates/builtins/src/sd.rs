@@ -30,7 +30,7 @@ use std::{
 };
 
 use clap::Parser;
-use omp_diff::{HunkLine, diff_line_tokens, line_tokens_str, structured_patch_hunk_rows};
+use stencil_diff::{HunkLine, diff_line_tokens, line_tokens, structured_patch_hunk_rows};
 use regex::bytes::{NoExpand, Regex, RegexBuilder};
 
 use crate::{
@@ -486,8 +486,8 @@ fn write_patch(
 	let (Some(old), Some(new)) = (text(before), text(after)) else {
 		return writeln!(out, "Binary file {label} changed");
 	};
-	let old = line_tokens_str(old);
-	let new = line_tokens_str(new);
+	let old = line_tokens(old);
+	let new = line_tokens(new);
 	let runs = diff_line_tokens(&old, &new);
 	// The shared hunk builder uses twice the context for joining hunks;
 	// limit it to the available lines even on 32-bit targets.

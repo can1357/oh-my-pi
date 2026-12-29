@@ -2,8 +2,8 @@
 
 use std::sync::{Arc, OnceLock};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use stencil_encoding::base64::{Engine, STANDARD};
 
 use crate::bash::{
 	ids::ModeId,

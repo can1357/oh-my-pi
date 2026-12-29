@@ -1,7 +1,50 @@
-import { $ } from "bun";
+import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { loadNative } from "./loader-state.js";
+
+/**
+ * Run a child process off the event loop, capturing its output as bytes. A
+ * non-zero exit resolves, and a signal death resolves to `128 + signal` like a
+ * shell; rejects only when the process could not be started.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ cwd?: string; env?: Record<string, string | undefined> }} [options]
+ * @returns {Promise<{ exitCode: number; stdout: Buffer; stderr: Buffer }>}
+ */
+function runCommand(command, args, options = {}) {
+	const { promise, resolve, reject } = Promise.withResolvers();
+	const child = childProcess.spawn(command, args, {
+		cwd: options.cwd,
+		env: options.env,
+		stdio: ["ignore", "pipe", "pipe"],
+	});
+	const stdout = [];
+	const stderr = [];
+	child.stdout?.on("data", chunk => stdout.push(chunk));
+	child.stderr?.on("data", chunk => stderr.push(chunk));
+	child.once("error", reject);
+	child.once("close", (code, signal) => {
+		resolve({
+			exitCode: code ?? 128 + os.constants.signals[signal],
+			stdout: Buffer.concat(stdout),
+			stderr: Buffer.concat(stderr),
+		});
+	});
+	return promise;
+}
+
+/**
+ * Run a child process and decode its stdout as UTF-8 text.
+ * @param {string} command
+ * @param {string[]} args
+ * @param {{ cwd?: string }} [options]
+ * @returns {Promise<string>}
+ */
+async function runCommandText(command, args, options = {}) {
+	return (await runCommand(command, args, options)).stdout.toString("utf-8");
+}
 
 let native;
 function api() {
@@ -156,16 +199,14 @@ export async function copyGitObjects(isolationRoot, sourceRoot) {
 export async function runPostCheckoutHook(worktreeRoot, head) {
 	const nullOid = "0".repeat(head.length);
 	if (await gitPredatesHookRun()) return runPostCheckoutHookFile(worktreeRoot, nullOid, head);
-	const result = await $`git hook run --ignore-missing post-checkout -- ${nullOid} ${head} 1`
-		.cwd(worktreeRoot)
-		.quiet()
-		.nothrow();
-	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+	return runCommand("git", ["hook", "run", "--ignore-missing", "post-checkout", "--", nullOid, head, "1"], {
+		cwd: worktreeRoot,
+	});
 }
 
 /** True when the `git` on PATH predates the `git hook run` subcommand (Git 2.36). */
 async function gitPredatesHookRun() {
-	const match = /\d+\.\d+/.exec(await $`git --version`.quiet().nothrow().text());
+	const match = /\d+\.\d+/.exec(await runCommandText("git", ["--version"]));
 	if (!match) return false;
 	const [major, minor] = match[0].split(".").map(Number);
 	return major < 2 || (major === 2 && minor < 36);
@@ -183,8 +224,12 @@ async function gitPredatesHookRun() {
  * and output.
  */
 async function runPostCheckoutHookFile(worktreeRoot, nullOid, head) {
-	const configured = (await $`git config --path --get core.hooksPath`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
-	const commonDir = (await $`git rev-parse --git-common-dir`.cwd(worktreeRoot).quiet().nothrow().text()).trim();
+	const configured = (
+		await runCommandText("git", ["config", "--path", "--get", "core.hooksPath"], { cwd: worktreeRoot })
+	).trim();
+	const commonDir = (
+		await runCommandText("git", ["rev-parse", "--git-common-dir"], { cwd: worktreeRoot })
+	).trim();
 	const hooksDir = configured || path.join(commonDir || ".git", "hooks");
 	const file = path.resolve(worktreeRoot, hooksDir, "post-checkout");
 	const executable = await fs.promises.access(file, fs.constants.X_OK).then(
@@ -192,18 +237,16 @@ async function runPostCheckoutHookFile(worktreeRoot, nullOid, head) {
 		() => false,
 	);
 	if (!executable) return { exitCode: 0, stdout: new Uint8Array(), stderr: new Uint8Array() };
-	const execPath = (await $`git --exec-path`.quiet().nothrow().text()).trim();
-	const result = await $`${file} ${nullOid} ${head} 1 < /dev/null`
-		.cwd(worktreeRoot)
-		.env({
+	const execPath = (await runCommandText("git", ["--exec-path"])).trim();
+	return runCommand(file, [nullOid, head, "1"], {
+		cwd: worktreeRoot,
+		env: {
 			...process.env,
 			GIT_EXEC_PATH: execPath,
 			GIT_PREFIX: "",
 			PATH: execPath ? `${execPath}:${process.env.PATH}` : process.env.PATH,
-		})
-		.quiet()
-		.nothrow();
-	return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr };
+		},
+	});
 }
 
 /** Join patch fragments, preserving each part's trailing newline. */

@@ -1,0 +1,64 @@
+/* Front page: the box the wall and its margin rail share, on a column eighteen tiles wide. */
+
+/* The site's column (`site/column.css`) is eighteen tiles: the library's wall and section band are told so here. */
+@media (min-width: 1080px) {
+   .oh-home .wall {
+      grid-template-columns: repeat(18, var(--u));
+      width: calc(18 * var(--u));
+   }
+
+   .oh-home .section-band {
+      --tile-cols: 18;
+   }
+}
+
+/* The margin rail needs a whole tile of bare wall to the left of the column. */
+@media (max-width: 1599px) {
+   .oh-home .rail {
+      display: none;
+   }
+}
+
+/* Its own stacking context: the page's sky sits behind everything in it, and above the wall. */
+.oh-home {
+   position: relative;
+   isolation: isolate;
+   width: calc(18 * var(--u));
+   margin: 0 auto;
+}
+
+/* Lettering set straight on the wall stands over the sky once it has left the hero: it keeps a
+   ground of wall, whole on the lit face and dimmed on the dark one, where the sky may show through. */
+.oh-home .section-band {
+   background: var(--wall);
+}
+
+[data-theme='dark'] .oh-home .section-band {
+   background: color-mix(in srgb, var(--wall) 78%, transparent);
+}
+
+/* Anchored plates stop clear of the floating bar. */
+.oh-home [id] {
+   scroll-margin-top: var(--u);
+}
+
+/* One bare row of tiles for the floating bar. */
+.oh-home-clear {
+   min-height: 0;
+   pointer-events: none;
+}
+
+@media (max-width: 1079px) {
+   .oh-home {
+      width: 100%;
+   }
+
+   .oh-home [id] {
+      scroll-margin-top: 4.75rem;
+   }
+
+   /* The compact wall has no tile row to leave bare, so the spacer clears the bar itself. */
+   .oh-home-clear {
+      height: 4.5rem;
+   }
+}
