@@ -12,7 +12,7 @@
 
 ### Fixed
 
-- Fixed `setValue()` on Windows reporting a failure for text, number and slider controls in Chrome, Edge and other Chromium apps whose value it had set.
+- Fixed `setValue()` on Windows reporting a failure for text, number and slider controls in Chrome, Edge and other Chromium apps whose value it had set ([#24962](https://github.com/can1357/oh-my-pi/pull/24962) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.8.16] - 2026-12-29
 
