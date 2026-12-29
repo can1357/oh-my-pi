@@ -360,7 +360,9 @@ Final stored summary is merged as:
 5. Optionally inject extension hook context and active memory-backend compaction context as `<additional-context>` entries.
 6. Execute summarization prompt with `SUMMARIZATION_SYSTEM_PROMPT`.
 
-Oversized local-summary input is folded through budgeted conversation windows, carrying each summary into the next update. Provider context-overflow rejections halve and re-plan the rejected window down to a minimum input budget; other failures surface normally. A single message too large for one window is never cut: the summary fails and suggests `/compact shake` or `/compact spotlight`, and automatic compaction moves on to the next model or method.
+Oversized local-summary input is folded through conversation windows, carrying each summary into the next update. If the provider rejects a multi-message window for context overflow, compaction halves the input budget and retries down to a minimum budget. Other failures surface normally.
+
+A single message is sent whole even when it exceeds the planned budget. If the message alone exceeds the model's declared context window or the provider rejects the single-message request for context overflow, compaction suggests `/compact shake` or `/compact spotlight`. Automatic compaction tries the next model or method.
 
 Prompt selection:
 

@@ -959,9 +959,10 @@ function summaryInputBudgetTokens(model: Model, maxTokens: number): number {
  * can trim it; `/shake` is not one of them, it leaves plain text alone.
  * Flagged as an overflow so auto-compaction moves on instead of retrying.
  */
-function oversizedMessageError(model: Model, tokens: number): Error {
+function oversizedMessageError(model: Model, tokens: number, cause?: unknown): Error {
 	const error = new Error(
-		`Summarization failed: one message is about ${formatNumber(tokens)} tokens, too large for ${model.id} to summarize whole (run /compact shake or /compact spotlight instead)`,
+		`Summarization failed: ${model.id} cannot fit a whole message of about ${formatNumber(tokens)} tokens in this summary request (run /compact shake or /compact spotlight instead)`,
+		{ cause },
 	);
 	return AIError.attach(error, AIError.create(AIError.Flag.ContextOverflow));
 }
@@ -1026,11 +1027,12 @@ export async function generateSummary(
 		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
 		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
 		const { text, budget, end } = nextWindow(budgetTokens);
-		if (!budget.fits) {
-			// Only a single message can exceed its window. One within the smallest
-			// window worth planning goes out whole: the provider decides.
-			const tokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
-			if (tokens > Math.max(budgetTokens, minSummaryInputTokens(model))) throw oversizedMessageError(model, tokens);
+		// The margin and a halved retry budget guide packing. Neither proves
+		// that the provider cannot accept one message on its own.
+		const windowTokens = () => (budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict"));
+		if (!budget.fits && model.contextWindow && model.contextWindow > 0) {
+			const tokens = windowTokens();
+			if (tokens > model.contextWindow) throw oversizedMessageError(model, tokens);
 		}
 		try {
 			carriedSummary = await summarizeConversationWindow(
@@ -1044,6 +1046,10 @@ export async function generateSummary(
 				options,
 			);
 		} catch (error) {
+			if (!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow)) throw error;
+			// A smaller budget would resend the same indivisible message.
+			const sentTokens = windowTokens();
+			if (end === start + 1) throw oversizedMessageError(model, sentTokens, error);
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
 			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
@@ -1054,14 +1060,8 @@ export async function generateSummary(
 			// cap must not spend a call per level of an imaginary ladder. The cheap
 			// fit path never counted this window, so pay for the exact size here —
 			// one tokenization is nothing against the provider round trip already lost.
-			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
 			const sent = Math.min(budgetTokens, sentTokens);
-			if (
-				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				sent <= minSummaryInputTokens(model)
-			) {
-				throw error;
-			}
+			if (sent <= minSummaryInputTokens(model)) throw error;
 			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
 			continue;
 		}

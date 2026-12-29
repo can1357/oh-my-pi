@@ -152,6 +152,28 @@ describe("summarization input budget", () => {
 		expect(accepted.at(-1)).toContain("turn 59");
 	});
 
+	test("retries a rejected pair without dropping a message larger than the halved budget", async () => {
+		// Each " work" is one token here. The 170k pair exceeds the provider's
+		// 160k limit, but both messages fit alone, including the 110k second one.
+		const first = `FIRST${" work".repeat(60_000)} END FIRST`;
+		const second = `SECOND${" work".repeat(110_000)} END SECOND`;
+		const messages: AgentMessage[] = [
+			{ role: "user", content: first, timestamp: 1 },
+			{ role: "user", content: second, timestamp: 2 },
+		];
+		let call = 0;
+		const { accepted, rejected } = spyProviderCap(160_000 * 5, () => `summary ${++call}`);
+
+		const summary = await generateSummary(messages, model(1_000_000), 16_384, "test-key");
+
+		expect(rejected).toHaveLength(1);
+		expect(accepted).toHaveLength(2);
+		expect(accepted[0].includes(first)).toBe(true);
+		expect(accepted[1].includes(second)).toBe(true);
+		expect(accepted[1]).toContain("<previous-summary>\nsummary 1\n</previous-summary>");
+		expect(summary).toBe("summary 2");
+	});
+
 	test("keeps the window floor inside a small model's context", async () => {
 		// An absolute 16,384-token floor plus reserves would exceed a 40k window outright; the floor
 		// scales with the window, so a small-context model still folds.
@@ -199,6 +221,7 @@ describe("summarization input budget", () => {
 	});
 
 	test.each([
+		["only the planning margin would exclude it", model(200_000), 150_000],
 		["the output allowance leaves the window no room", model(16_000), 1_500],
 		// Gemini 4 budgets are checked in bytes, several times the token count.
 		[
