@@ -4,6 +4,7 @@
 
 ### Added
 
+- RPC `get_state` and collab guests now see the saved model presets and which one is active ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz))
 - With `dev.perfSampling` on, `dev.perfPush.endpoint` and `dev.perfPush.token` send a digest of omp's own CPU hotspots and stalls to a service of yours every 12 hours. It leaves out extension, project and evaluated code, and nothing is sent unless both are set.
 
 ### Changed

@@ -16,6 +16,7 @@ import type {
 	ThinkingContent,
 	ToolExample,
 } from "@oh-my-pi/pi-ai";
+import type { ModelPresetsState } from "@oh-my-pi/pi-wire";
 import type { BashResult } from "../../exec/bash-executor";
 import type { ContextUsage } from "../../extensibility/extensions/types";
 import type { AdvisorStatusOverviewEntry, AgentSessionEvent, SessionStats } from "../../session/agent-session";
@@ -265,6 +266,8 @@ export interface RpcSessionState {
 	dumpTools?: Array<{ name: string; description: string; parameters: unknown; examples?: readonly ToolExample[] }>;
 	/** Current context window usage. */
 	contextUsage?: ContextUsage;
+	/** Saved model presets (sorted, project-layer ones included) and the session's active preset. */
+	modelPresets: ModelPresetsState;
 	/** Current goal-mode state; `null` when the session has no goal. */
 	goal: GoalModeState | null;
 	/** Current loop-mode state; `null` when loop mode is off. */

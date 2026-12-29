@@ -720,6 +720,13 @@ class AdvisorInfo:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class ModelPresetsState:
+    """Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own."""
+    names: tuple[str, ...]
+    active: str | None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class SessionState:
     session_id: str
     model: ModelInfo | None = None
@@ -775,6 +782,8 @@ class SessionState:
     """System prompt sections, for session dumps."""
     dump_tools: tuple[ToolDescriptor, ...] = ()
     context_usage: ContextUsage | None = None
+    model_presets: ModelPresetsState = field(default_factory=lambda: parse_model_presets_state({"names": [], "active": None}, "modelPresets"))
+    """Saved model presets and the active one; `active` is `null` when none."""
     goal: GoalModeState | None = None
     """Current goal mode; null when the session has no goal."""
     loop: LoopState | None = None
@@ -2381,6 +2390,14 @@ def parse_advisor_info(value: object, path: str = "AdvisorInfo") -> AdvisorInfo:
     )
 
 
+def parse_model_presets_state(value: object, path: str = "ModelPresetsState") -> ModelPresetsState:
+    payload = expect_object(value, path)
+    return ModelPresetsState(
+        names=required(payload, "names", array(decode_str), path),
+        active=required(payload, "active", nullable(decode_str), path),
+    )
+
+
 def parse_session_state(value: object, path: str = "SessionState") -> SessionState:
     payload = expect_object(value, path)
     return SessionState(
@@ -2421,6 +2438,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         system_prompt=defaulted(payload, "systemPrompt", scalar_or_array(decode_str), path, ()),
         dump_tools=defaulted(payload, "dumpTools", array(parse_tool_descriptor), path, ()),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
+        model_presets=defaulted(payload, "modelPresets", parse_model_presets_state, path, parse_model_presets_state({"names": [], "active": None}, path)),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
         loop=defaulted(payload, "loop", nullable(parse_loop_state), path, None),
     )
@@ -4752,6 +4770,7 @@ __all__ = [
     "ModelPickerResult",
     "ModelPickerRole",
     "ModelPickerRow",
+    "ModelPresetsState",
     "NavigateTreeResult",
     "NegotiateProtocolResult",
     "NoticeEvent",
@@ -4960,6 +4979,7 @@ __all__ = [
     "parse_model_picker_result",
     "parse_model_picker_role",
     "parse_model_picker_row",
+    "parse_model_presets_state",
     "parse_navigate_tree_result",
     "parse_negotiate_protocol_result",
     "parse_notice_event",
