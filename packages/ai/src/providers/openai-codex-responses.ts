@@ -369,6 +369,11 @@ const CODEX_WHITESPACE_TOOL_CALL_ARGUMENT_DELTA_EVENT_LIMIT = 256;
 const CODEX_WHITESPACE_TOOL_CALL_ARGUMENT_DELTA_CHAR_LIMIT = 16 * 1024;
 const CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT = 2;
 const CODEX_DEGENERATE_TOOL_CALL_RETRY_DELAY_MS = 250;
+/**
+ * Reasoning items without any text that may follow each other before the response counts as stuck.
+ * Models without a reasoning summary send such items too, but put text or a tool call between them.
+ */
+const CODEX_EMPTY_REASONING_ITEM_LIMIT = 64;
 
 export type CodexTransport = "sse" | "websocket";
 type CodexEventItem =
@@ -850,6 +855,8 @@ class CodexStreamRuntime {
 	canSafelyReplayWebsocketOverSse = true;
 	toolInputGuard?: CodexToolInputGuard;
 	degenerateToolCallRetries = 0;
+	/** Reasoning items without text since the last text, tool call or reasoning text. */
+	emptyReasoningItems = 0;
 
 	constructor(initial: {
 		eventStream: AsyncGenerator<Record<string, unknown>>;
@@ -879,6 +886,7 @@ class CodexStreamRuntime {
 		this.nativeOutputEntries.length = 0;
 		this.pendingSummaryDeltas.clear();
 		this.cutoffSummaries = createSequentialCutoffSummaryState();
+		this.emptyReasoningItems = 0;
 	}
 
 	finalizeNativeOutputItems(): Array<Record<string, unknown>> {
@@ -2368,6 +2376,7 @@ class CodexStreamProcessor {
 			this.runtime.toolInputGuard = undefined;
 			if (!firstTokenTime) firstTokenTime = performance.now();
 			const item = rawEvent.item as CodexEventItem;
+			if (item.type !== "reasoning") this.runtime.emptyReasoningItems = 0;
 			this.runtime.currentItem = item;
 			this.runtime.currentBlock = createOutputBlockForItem(item);
 			let contentIndex = -1;
@@ -2512,7 +2521,7 @@ class CodexStreamProcessor {
 			const interruption = this.runtime.handleToolInputDelta(rawEvent, itemType, stream, output, this.tools);
 			if (interruption) {
 				this.runtime.websocketState?.connection?.close("degenerate-tool-call");
-				throw new CodexDegenerateToolCallError(interruption.message);
+				throw new CodexDegenerateOutputError(interruption.message);
 			}
 			return firstTokenTime;
 		}
@@ -2694,6 +2703,14 @@ class CodexStreamProcessor {
 				partial: output,
 			});
 			runtime.closeOpenItem(entry);
+			runtime.emptyReasoningItems = block.thinking.trim() ? 0 : runtime.emptyReasoningItems + 1;
+			if (runtime.emptyReasoningItems >= CODEX_EMPTY_REASONING_ITEM_LIMIT) {
+				runtime.websocketState?.connection?.close("degenerate-reasoning");
+				this.#dropTrailingEmptyThinking();
+				throw new CodexDegenerateOutputError(
+					`Interrupted OpenAI Codex response after ${runtime.emptyReasoningItems} reasoning items in a row without text or a tool call.`,
+				);
+			}
 			return;
 		}
 
@@ -2964,7 +2981,7 @@ class CodexStreamProcessor {
 		if (await this.#tryDropRejectedAccessPrograms(error)) {
 			return true;
 		}
-		if (await this.#tryRecoverDegenerateToolCall(error)) {
+		if (await this.#tryRecoverDegenerateOutput(error)) {
 			return true;
 		}
 		if (await this.#tryReconnectWebSocketOnConnectionLimit(error)) {
@@ -2986,9 +3003,9 @@ class CodexStreamProcessor {
 	}
 
 	/**
-	 * Recover from a degenerate tool-call input loop ({@link CodexDegenerateToolCallError}):
-	 * whitespace-only deltas or a repeating block of lines. The interrupted call has
-	 * no usable input, so drop the partial turn and replay the request from
+	 * Recover from a degenerate loop ({@link CodexDegenerateOutputError}): tool-call
+	 * input of whitespace-only deltas or a repeating block of lines, or a run of empty
+	 * reasoning items. The interrupted output is of no use, so drop the partial turn and replay the request from
 	 * scratch — bounded by {@link CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT}. Sampling
 	 * nondeterminism usually breaks the loop on a fresh attempt; once the budget is
 	 * exhausted the original error is surfaced (now without the junk tool call
@@ -2997,8 +3014,8 @@ class CodexStreamProcessor {
 	 * or any streamed text/commentary block still in `output.content` after the degenerate
 	 * tool call is dropped — because replaying re-emits already-streamed deltas.
 	 */
-	async #tryRecoverDegenerateToolCall(error: unknown): Promise<boolean> {
-		if (!(error instanceof CodexDegenerateToolCallError)) {
+	async #tryRecoverDegenerateOutput(error: unknown): Promise<boolean> {
+		if (!(error instanceof CodexDegenerateOutputError)) {
 			return false;
 		}
 		// Drop the half-built degenerate tool call whether or not we retry, so it
@@ -3021,7 +3038,7 @@ class CodexStreamProcessor {
 		}
 
 		CODEX_DEBUG &&
-			logger.debug("[codex] retrying codex turn after a degenerate tool-call input loop", {
+			logger.debug("[codex] retrying codex turn after a degenerate output loop", {
 				retry: this.runtime.degenerateToolCallRetries,
 				retryBudget: CODEX_DEGENERATE_TOOL_CALL_RETRY_LIMIT,
 				transport: this.runtime.transport,
@@ -3043,6 +3060,14 @@ class CodexStreamProcessor {
 
 		await this.#reopenSseStream(websocketState);
 		return true;
+	}
+
+	/** Pop the run of empty reasoning blocks, so a turn that gives up does not keep them. */
+	#dropTrailingEmptyThinking(): void {
+		const { content } = this.output;
+		for (let last = content.at(-1); last?.type === "thinking" && !last.thinking.trim(); last = content.at(-1)) {
+			content.pop();
+		}
 	}
 
 	/**
@@ -4923,10 +4948,10 @@ class CodexSteerCommitError extends Error {
 	}
 }
 /** A tool call's input stopped making progress (whitespace flood or repeating lines); the call is unusable. */
-class CodexDegenerateToolCallError extends Error {
+class CodexDegenerateOutputError extends Error {
 	constructor(message: string) {
 		super(message);
-		this.name = "CodexDegenerateToolCallError";
+		this.name = "CodexDegenerateOutputError";
 	}
 }
 
