@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
+- Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
+
+### Fixed
+
+- Reading a file inside an archive under `local://` and other file-backed URLs (`local://bundle.zip:notes.txt`) now returns the member instead of "file not found" ([#23671](https://github.com/can1357/oh-my-pi/issues/23671), [#23969](https://github.com/can1357/oh-my-pi/pull/23969) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
@@ -121,10 +130,6 @@
 ### Added
 
 - Nix users can install prebuilt stable releases on Linux and macOS with `nix profile add github:can1357/oh-my-pi/nix-release` ([#23399](https://github.com/can1357/oh-my-pi/pull/23399) by [@CherkaSSH](https://github.com/CherkaSSH)).
-
-### Fixed
-
-- Reading a file inside an archive under `local://` and other file-backed URLs (`local://bundle.zip:notes.txt`) now returns the member instead of "file not found" ([#23671](https://github.com/can1357/oh-my-pi/issues/23671), [#23969](https://github.com/can1357/oh-my-pi/pull/23969) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.8.13] - 2026-12-24
 
