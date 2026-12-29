@@ -505,8 +505,8 @@ describe("runSubprocess", () => {
 		});
 
 		await validYieldEmitted.promise;
-		// Real delay: the executor must stay unsettled while abort cleanup is pending.
-		await Bun.sleep(20);
+		// A whole second run, started later, settles first only because this one waits for its abort cleanup.
+		await run(yieldingSession(), { id: "subagent-2" });
 		expect(aborts).toBe(1);
 		expect(settled).toBe(false);
 

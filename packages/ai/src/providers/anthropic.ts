@@ -4259,6 +4259,25 @@ function planAnthropicThinking(
 	return { thinking: undefined, effort: undefined };
 }
 
+/** Property names Claude accepts at the top level of `input_schema`; it does not check nested ones. */
+const CLAUDE_PROPERTY_NAME = /^[a-zA-Z0-9_.-]{1,64}$/;
+
+/** Verdicts by parameter schema, so each tool is checked, and its omission logged, once. */
+const claudeServesParameters = new WeakMap<object, boolean>();
+
+/** Whether Claude serves `tool`; one parameter name it refuses would fail the whole request. */
+function claudeServesTool(tool: Tool): boolean {
+	let served = claudeServesParameters.get(tool.parameters);
+	if (served === undefined) {
+		const { properties } = foldAnthropicRootCombinators(toolWireSchema(tool));
+		const refused = Object.keys(properties ?? {}).find(name => !CLAUDE_PROPERTY_NAME.test(name));
+		served = refused === undefined;
+		claudeServesParameters.set(tool.parameters, served);
+		if (!served) logger.warn("Tool left out: Claude refuses its parameter name", { tool: tool.name, refused });
+	}
+	return served;
+}
+
 function buildParams(
 	model: Model<"anthropic-messages">,
 	context: Context,
@@ -4284,6 +4303,14 @@ function buildParams(
 		effectiveBaseUrl,
 		claudeCodeTurn,
 	} = buildOptions;
+	// Other hosts of this API set their own name rules, so only Claude models lose the tool.
+	if (model.identity.class === "anthropic") {
+		context = {
+			...context,
+			tools: context.tools?.filter(claudeServesTool),
+			inactiveTools: context.inactiveTools?.filter(claudeServesTool),
+		};
+	}
 	// A session-learned unsigned-thinking demotion, without mutating the shared model.
 	const effectiveModel =
 		forceDemoteUnsignedThinking && model.compat.replayUnsignedThinking
