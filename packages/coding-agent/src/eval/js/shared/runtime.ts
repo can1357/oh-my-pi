@@ -15,12 +15,7 @@ import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import type { EvalTableColumn } from "../../../tools/details/eval";
 import { type EvalDisplayOutput, evalImageMetadata } from "../../types";
 import { indexPreludeSnippets, samePreludeSnippet } from "../../prelude-sync";
-import {
-	RUN_GONE_MESSAGE,
-	RUN_INTERRUPTED_MESSAGE,
-	type EvalPreludeSource,
-	type RunTouchLog,
-} from "../worker-protocol";
+import { RunToolRefusedError, type EvalPreludeSource, type RunTouchLog } from "../worker-protocol";
 import { createHelpers, type HelperBundle } from "./helpers";
 import { awaitMaybePromise, indirectEval } from "./indirect-eval";
 import { LocalModuleLoader } from "./local-module-loader";
@@ -277,13 +272,9 @@ export class JsRuntime {
 					try {
 						await hooks.callTool("__write__", { path: filePath, content: text });
 					} catch (error) {
-						// The host answers a call that arrives after its cell ended (or was interrupted)
-						// with an error instead of writing; write in place rather than lose the write,
-						// mirroring the Python prelude.
-						if (
-							error instanceof Error &&
-							(error.message.includes(RUN_GONE_MESSAGE) || error.message.includes(RUN_INTERRUPTED_MESSAGE))
-						) {
+						// Only fall back when the host refused the call because this run already finished
+						// normally; cancelled runs, shutdowns, and write-handler errors must propagate.
+						if (error instanceof RunToolRefusedError && error.refusal === "run-finished") {
 							await Bun.write(filePath, text);
 						} else {
 							throw error;

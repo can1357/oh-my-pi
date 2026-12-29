@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
@@ -7,11 +8,14 @@ import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import type { EvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
 import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { RUN_GONE_MESSAGE, RUN_INTERRUPTED_MESSAGE } from "@oh-my-pi/pi-coding-agent/eval/js/worker-protocol";
 import { disposeAllKernelSessions, executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { normalizeModelContextMessages } from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { cleanupTempDirs, initRepo, tempDir } from "../helpers/tcodingagen38";
+import { trackedFilesPrefix } from "../helpers/tracked-files";
 
 const IMAGE_DATA = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString("base64");
 
@@ -133,6 +137,165 @@ except RuntimeError as error:
 		expect(settled.output).toContain("a task left running after its cell cannot call tools");
 		expect(await Bun.file(dir.join("late.txt")).text()).toBe("late");
 	});
+
+	it("lets a JS task that outlived its cell write(), and says why it cannot call a tool", async () => {
+		await using dir = await TempDir.create("eval-js-leftover-task-");
+		const toolSession = { ...session(() => []), cwd: dir.path() };
+		const options = { sessionId: `js-leftover-task-${crypto.randomUUID()}`, cwd: dir.path(), session: toolSession };
+		const first = await executeJs(
+			`let release;
+const gate = new Promise(resolve => { release = resolve; });
+async function late_write() { await gate; await write("late.txt", "late"); }
+async function late_call() { await gate; await tool.read({ path: "late.txt" }); }
+var writing = late_write();
+var calling = late_call();`,
+			options,
+		);
+		expect(first.exitCode).toBe(0);
+		const settled = await executeJs(
+			`release();
+await writing;
+try { await calling; } catch (error) { print(error.message); }`,
+			options,
+		);
+		expect(settled.exitCode).toBe(0);
+		expect(settled.output).toContain("a task left running after its cell cannot call tools");
+		expect(await Bun.file(dir.join("late.txt")).text()).toBe("late");
+	});
+
+	it("refuses a JS write() during cancellation drain without writing locally", async () => {
+		await using dir = await TempDir.create("eval-js-cancel-drain-");
+		const entered = Promise.withResolvers<void>();
+		const releaseHold = Promise.withResolvers<void>();
+		const holdFinished = Promise.withResolvers<void>();
+		const hold: AgentTool = {
+			name: "hold",
+			label: "Hold",
+			description: "Keeps the cancelled run pending until released",
+			parameters: { type: "object", properties: {} },
+			async execute() {
+				entered.resolve();
+				await releaseHold.promise;
+				holdFinished.resolve();
+				return { content: [{ type: "text", text: "done" }], details: {} };
+			},
+		};
+		const toolSession = {
+			...session(() => []),
+			cwd: dir.path(),
+			getToolByName: (name: string) => (name === hold.name ? hold : undefined),
+		};
+		const controller = new AbortController();
+		try {
+			const run = executeJs(
+				`try {
+	await tool.hold({});
+} finally {
+	try {
+		await write("drain.txt", "nope");
+		console.log("wrote");
+	} catch (error) {
+		console.log(error.message);
+	}
+}`,
+				{
+					sessionId: `js-cancel-drain-${crypto.randomUUID()}`,
+					cwd: dir.path(),
+					session: toolSession,
+					signal: controller.signal,
+				},
+			);
+			await entered.promise;
+			controller.abort(new Error("stop"));
+			const first = await run;
+			expect(first.cancelled).toBe(true);
+			expect(first.output).toContain(RUN_INTERRUPTED_MESSAGE);
+			expect(first.output).not.toContain("wrote");
+			expect(await Bun.file(dir.join("drain.txt")).exists()).toBe(false);
+		} finally {
+			releaseHold.resolve();
+			await holdFinished.promise;
+		}
+	});
+
+	it("refuses a JS task's write() after a cancelled cell unwinds with its worker kept", async () => {
+		await using dir = await TempDir.create("eval-js-cancel-after-");
+		const entered = Promise.withResolvers<void>();
+		const block: AgentTool = {
+			name: "block",
+			label: "Block",
+			description: "Waits until aborted",
+			parameters: { type: "object", properties: {} },
+			async execute(_id, _args, signal) {
+				entered.resolve();
+				const stopped = Promise.withResolvers<void>();
+				signal?.addEventListener("abort", () => stopped.resolve(), { once: true });
+				await stopped.promise;
+				throw signal?.reason ?? new Error("aborted");
+			},
+		};
+		const toolSession = {
+			...session(() => []),
+			cwd: dir.path(),
+			getToolByName: (name: string) => (name === block.name ? block : undefined),
+		};
+		const options = { sessionId: `js-cancel-after-${crypto.randomUUID()}`, cwd: dir.path(), session: toolSession };
+		const controller = new AbortController();
+		const run = executeJs(
+			`let release;
+const gate = new Promise(resolve => { release = resolve; });
+async function late_write() { await gate; await write("cancelled.txt", "nope"); }
+var writing = late_write();
+await tool.block({});`,
+			{ ...options, signal: controller.signal },
+		);
+		await entered.promise;
+		controller.abort(new Error("stop"));
+		const first = await run;
+		expect(first.cancelled).toBe(true);
+		expect(first.output).toContain("JS state kept");
+
+		const settled = await executeJs(
+			`release();
+try { await writing; print("wrote"); } catch (error) { print(error.message); }`,
+			options,
+		);
+		expect(settled.exitCode).toBe(0);
+		expect(settled.output).toContain(RUN_GONE_MESSAGE);
+		expect(settled.output).not.toContain("wrote");
+		expect(await Bun.file(dir.join("cancelled.txt")).exists()).toBe(false);
+	});
+
+	for (const message of [RUN_GONE_MESSAGE, RUN_INTERRUPTED_MESSAGE]) {
+		it(`propagates a host write() error matching ${JSON.stringify(message.slice(0, 20))} without retrying`, async () => {
+			const root = await tempDir(trackedFilesPrefix("omp-eval-write-error-"));
+			try {
+				await initRepo(root);
+				const target = `${root}/note.txt`;
+				let callbacks = 0;
+				const toolSession: ToolSession = {
+					...session(() => []),
+					cwd: root,
+					recordFileChange: () => {
+						callbacks++;
+						fs.writeFileSync(target, "sentinel");
+						throw new Error(message);
+					},
+				};
+				const result = await executeJs(`await write(${JSON.stringify(target)}, "attempt");`, {
+					sessionId: `js-write-error-${crypto.randomUUID()}`,
+					cwd: root,
+					session: toolSession,
+				});
+				expect(callbacks).toBe(1);
+				expect(result.exitCode).toBe(1);
+				expect(result.output).toContain(message);
+				expect(await Bun.file(target).text()).toBe("sentinel");
+			} finally {
+				await cleanupTempDirs();
+			}
+		});
+	}
 
 	for (const language of ["js", "py"] satisfies ("js" | "py")[]) {
 		it(`preserves native frame pixels through ${language} bridge, print, Eval and provider normalization`, async () => {

@@ -3,7 +3,7 @@ import { isRecord } from "@oh-my-pi/pi-utils";
 import { JsRuntime, type RuntimeHooks } from "./shared/runtime";
 import { trackRun } from "./shared/file-tracking";
 import {
-	errorFromRunPayload,
+	errorFromToolReply,
 	evalErrorPayload,
 	type SessionSnapshot,
 	type RunTouchLog,
@@ -497,7 +497,7 @@ export class WorkerCore {
 		if (!pending) return;
 		this.#pendingTools.delete(id);
 		if (reply.ok) pending.resolve(reply.value);
-		else pending.reject(errorFromRunPayload(reply.error));
+		else pending.reject(errorFromToolReply(reply));
 	}
 
 	/** Fails pending tool calls, forgets runs, and disposes the runtime: what closing and disposing share. */

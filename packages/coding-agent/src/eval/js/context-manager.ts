@@ -171,8 +171,27 @@ interface JsSession {
 	state: "alive" | "dead";
 	stateSessions: Set<ToolSession>;
 	pending: Map<string, PendingRun>;
+	completedRuns: Set<string>;
 	ownerIds: Set<string>;
 	hasFallbackOwner: boolean;
+}
+
+/** Finished runs whose leftover `write()` calls may fall back to a local write (never cancelled or dead runs). */
+const COMPLETED_RUNS_MAX = 256;
+
+function rememberCompletedRun(session: JsSession, runId: string): void {
+	session.completedRuns.add(runId);
+	if (session.completedRuns.size > COMPLETED_RUNS_MAX) {
+		const oldest = session.completedRuns.values().next().value;
+		if (oldest !== undefined) session.completedRuns.delete(oldest);
+	}
+}
+
+function deletePendingRun(session: JsSession, pending: PendingRun): void {
+	session.pending.delete(pending.runId);
+	if (pending.settled && !pending.aborted && session.state === "alive") {
+		rememberCompletedRun(session, pending.runId);
+	}
 }
 
 interface StartingJsSession extends SessionOwners {
@@ -319,7 +338,7 @@ export async function invokeJsTool(
 		return { ok: false, error: error instanceof Error ? error.message : String(error) };
 	} finally {
 		options.signal?.removeEventListener("abort", onAbort);
-		session.pending.delete(runId);
+		deletePendingRun(session, pending);
 	}
 
 	if (!isRecord(envelope) || envelope.ok !== true) {
@@ -434,6 +453,7 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 		state: "alive",
 		stateSessions: new Set(),
 		pending: new Map(),
+		completedRuns: new Set(),
 		ownerIds: new Set(),
 		hasFallbackOwner: false,
 	};
@@ -640,7 +660,7 @@ async function runOnce(
 		return await promise;
 	} finally {
 		options.runState.signal?.removeEventListener("abort", onAbort);
-		session.pending.delete(runId);
+		deletePendingRun(session, pending);
 	}
 }
 
@@ -686,6 +706,7 @@ async function acquireSession(
 			state: "alive",
 			stateSessions: new Set(),
 			pending: new Map(),
+			completedRuns: new Set(),
 			ownerIds: new Set(),
 			hasFallbackOwner: false,
 		};
@@ -851,10 +872,11 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 	// A dead session is only handing over what its runtime sent before it stopped; never start host
 	// work for a runtime that is gone.
 	if (!pending || session.state === "dead") {
+		const refusal = session.state === "alive" && session.completedRuns.has(msg.runId) ? "run-finished" : "run-gone";
 		safeSend(session, {
 			type: "tool-reply",
 			id: msg.id,
-			reply: { ok: false, error: { message: RUN_GONE_MESSAGE } },
+			reply: { ok: false, error: { message: RUN_GONE_MESSAGE }, refusal },
 		});
 		return;
 	}
@@ -862,7 +884,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		safeSend(session, {
 			type: "tool-reply",
 			id: msg.id,
-			reply: { ok: false, error: { message: RUN_INTERRUPTED_MESSAGE } },
+			reply: { ok: false, error: { message: RUN_INTERRUPTED_MESSAGE }, refusal: "run-interrupted" },
 		});
 		return;
 	}
@@ -1010,6 +1032,7 @@ async function killSession(session: JsSession, error: Error, options: { force: b
 		pending.reject(error);
 	}
 	session.pending.clear();
+	session.completedRuns.clear();
 }
 
 function markJsSessionAlive(session: JsSession, toolSession: ToolSession, environment: string | undefined): void {

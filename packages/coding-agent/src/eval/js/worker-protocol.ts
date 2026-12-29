@@ -37,17 +37,34 @@ export function evalErrorPayload(error: unknown): RunErrorPayload {
 	return error instanceof Error ? toWorkerErrorPayload(error) : { message: String(error) };
 }
 
-export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload };
+/**
+ * Why the host refused a tool call before starting it. Carried beside (never inside)
+ * {@link RunErrorPayload} so errors thrown by a tool or write handler can never forge it.
+ */
+export type ToolCallRefusal = "run-finished" | "run-gone" | "run-interrupted";
+
+export type ToolReply = { ok: true; value: unknown } | { ok: false; error: RunErrorPayload; refusal?: ToolCallRefusal };
 
 /**
- * Why the host refuses a tool call for a run it no longer tracks: the cell ended (or its session
- * stopped) before the call arrived. The wording tells a task left running after its cell why its
- * tool calls fail, and the worker-side `write()` falls back to a direct write on it.
+ * Diagnostic text when the host refuses a tool call for a run it no longer tracks: the cell ended
+ * (or its session stopped) before the call arrived. Display-only; `write()` checks the typed
+ * {@link ToolCallRefusal} on {@link ToolReply}, never this wording.
  */
 export const RUN_GONE_MESSAGE =
 	"Run no longer active: helper and tool calls must settle inside the cell that started them (a task left running after its cell cannot call tools)";
-/** Why the host refuses a tool call for a cell that was interrupted before the call arrived. */
+/** Diagnostic text when the host refuses a tool call for a cell that was interrupted before the call arrived. */
 export const RUN_INTERRUPTED_MESSAGE = "Run was interrupted";
+
+/** Error rebuilt in the worker when the host refused a tool call before running it. */
+export class RunToolRefusedError extends Error {
+	constructor(
+		readonly refusal: ToolCallRefusal,
+		message: string,
+	) {
+		super(message);
+		this.name = "RunToolRefusedError";
+	}
+}
 
 /** Rebuilds a {@link RunErrorPayload} as a thrown error on the receiving side: a {@link ToolError} when flagged, else an Error. */
 export function errorFromRunPayload(payload: RunErrorPayload): Error {
@@ -55,6 +72,14 @@ export function errorFromRunPayload(payload: RunErrorPayload): Error {
 	const error = new ctor(payload.message);
 	if (payload.name) error.name = payload.name;
 	if (payload.stack) error.stack = payload.stack;
+	return error;
+}
+
+/** Rebuilds a failed {@link ToolReply}, keeping its host refusal tag when the call never ran. */
+export function errorFromToolReply(reply: Extract<ToolReply, { ok: false }>): Error {
+	if (!reply.refusal) return errorFromRunPayload(reply.error);
+	const error = new RunToolRefusedError(reply.refusal, reply.error.message);
+	if (reply.error.stack) error.stack = reply.error.stack;
 	return error;
 }
 
