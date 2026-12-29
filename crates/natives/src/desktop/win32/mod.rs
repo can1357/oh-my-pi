@@ -865,25 +865,68 @@ mod tests {
 		assert_eq!(Windows::text(windows.user), USER);
 	}
 
+	/// An empty file open in Notepad, whose launcher may hand it to a Notepad
+	/// that was already running and exit. Dropping it saves and closes the
+	/// file's tab, so nothing is left in that Notepad, and deletes the file.
+	struct NotepadFile {
+		name:     String,
+		path:     std::path::PathBuf,
+		launcher: Child,
+	}
+
+	impl NotepadFile {
+		fn open() -> Self {
+			let name = format!("omp-takeover-typing-{}.txt", std::process::id());
+			let path = std::env::temp_dir().join(&name);
+			std::fs::write(&path, "").unwrap();
+			let launcher = Command::new("notepad.exe").arg(&path).spawn().unwrap();
+			Self { name, path, launcher }
+		}
+
+		/// The Notepad window showing this file, not another tab.
+		fn window(&self, backend: &mut Win32Backend) -> Option<String> {
+			let windows = backend.windows().ok()?;
+			let window = windows
+				.into_iter()
+				.find(|window| window.title.contains(&self.name))?;
+			Some(window.id)
+		}
+	}
+
+	impl Drop for NotepadFile {
+		fn drop(&mut self) {
+			let mut backend = Win32Backend::new(DisplaySelector::Active).unwrap();
+			for key in ['s', 'w'] {
+				if let Some(id) = self.window(&mut backend) {
+					let _ = backend.key_chord(
+						&Target::Window(id),
+						&[KeyName::Ctrl, KeyName::Char(key)],
+						DeliveryMode::ForegroundReturnFocus,
+						&CancellationSource::default().token(),
+					);
+					std::thread::sleep(Duration::from_millis(500));
+				}
+			}
+			let _ = self.launcher.kill();
+			let _ = self.launcher.wait();
+			let _ = std::fs::remove_file(&self.path);
+		}
+	}
+
 	#[test]
 	#[ignore = "opens Windows 11 Notepad and types into it; run with --ignored in a signed-in \
 	            desktop session"]
 	fn takeover_typing_into_notepad_arrives_whole() {
 		let mut backend = Win32Backend::new(DisplaySelector::Active).unwrap();
-		let name = format!("omp-takeover-typing-{}.txt", std::process::id());
-		let path = std::env::temp_dir().join(&name);
-		std::fs::write(&path, "").unwrap();
-		// The launcher may hand the file to a running Notepad and exit.
-		let mut launcher = Command::new("notepad.exe").arg(&path).spawn().unwrap();
+		let file = NotepadFile::open();
 		let (id, editor) = (0..100)
 			.find_map(|_| {
 				std::thread::sleep(Duration::from_millis(200));
-				let listed = backend.windows().unwrap();
-				let window = listed.iter().find(|window| window.title.contains(&name))?;
-				let root = window.id.parse::<usize>().unwrap() as HWND;
-				window::focused_descendant(root).map(|editor| (window.id.clone(), editor))
+				let id = file.window(&mut backend)?;
+				let editor = window::focused_descendant(id.parse::<usize>().unwrap() as HWND)?;
+				(window::class_name(editor) == "RichEditD2DPT").then_some((id, editor))
 			})
-			.expect("Notepad opened the file");
+			.expect("Notepad opened the file with the keyboard in its RichEditD2DPT editor");
 		let text = format!("{}\nlast line", long_text());
 		control::take_text_unconfirmed();
 		backend
@@ -901,9 +944,6 @@ mod tests {
 				.replace('\r', "\n"),
 			text
 		);
-		let _ = launcher.kill();
-		let _ = launcher.wait();
-		let _ = std::fs::remove_file(&path);
 	}
 
 	fn type_with_return_moving_foreground(text: &str) -> Option<String> {
