@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `!` and `$` runs started while the agent works move into the transcript when the turn ends or pauses, instead of staying pinned above the editor until your next message ([#24872](https://github.com/can1357/oh-my-pi/issues/24872)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
