@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import { $env, $flag } from "@oh-my-pi/pi-utils";
 import { awsSharedFilePaths, hasConfiguredAwsProfile } from "../utils/aws-profile";
 import { AUTHENTICATED_SENTINEL } from "./types";
@@ -43,6 +44,20 @@ function isEc2Host(): boolean {
 	return cachedEc2Host;
 }
 
+/**
+ * How long one stat of the shared AWS files stays current. Every model
+ * availability pass asks both Bedrock providers several times (each session
+ * start and each model request runs several passes), and on a slow filesystem
+ * a stat of a missing file blocks the event loop for milliseconds. So while
+ * the paths stay the same, the files are stat-ed again once this much time has
+ * passed since the last stat began, or before an environment change makes the
+ * profile be read again: a profile that `aws configure` or `aws sso login`
+ * writes is seen by checks made this long or longer after the write.
+ */
+const AWS_SHARED_FILE_CHECK_INTERVAL_MS = 2_000;
+
+/** Change stamps of both shared files, and when they were taken (`performance.now`, a monotonic clock). */
+let awsFileStamps: { paths: string; checkedAt: number; stamps: string } | undefined;
 let awsProfileProbe: { key: string; value: boolean } | undefined;
 
 /**
@@ -61,26 +76,67 @@ function awsFileStamp(filePath: string): string {
 }
 
 /**
+ * The current directory, or undefined once it is removed: `process.cwd()`
+ * throws then, while a relative path such as `../credentials` can still name a
+ * file.
+ */
+function currentDirectory(): string | undefined {
+	try {
+		return process.cwd();
+	} catch {
+		return undefined;
+	}
+}
+
+function statAwsSharedFiles(paths: string, credentialsPath: string, configPath: string): string {
+	// Taken before the stats, so a slow stat does not move the next one later.
+	const checkedAt = performance.now();
+	const stamps = `${awsFileStamp(credentialsPath)}\u0000${awsFileStamp(configPath)}`;
+	awsFileStamps = { paths, checkedAt, stamps };
+	return stamps;
+}
+
+/**
  * `hasConfiguredAwsProfile` re-reads and re-parses both shared INI files, and
- * availability checks run per request. The result is reused while every
- * environment input and both files' stat stamps are unchanged, so edits from
- * `aws configure` / `aws sso login` are seen on the next call.
+ * availability checks run several times per request. The result is reused
+ * while every environment input and both files' stamps are unchanged: an
+ * environment change is seen on the next call, a file edit from
+ * `aws configure` / `aws sso login` by checks made
+ * {@link AWS_SHARED_FILE_CHECK_INTERVAL_MS} or more after it.
  */
 function hasCachedAwsProfile(): boolean {
 	const { credentialsPath, configPath } = awsSharedFilePaths();
-	const key = [
+	// The paths stay as given, as the profile reader opens them: the filesystem
+	// resolves a `..` after a symlink. A relative path names a file under the
+	// current directory, which can change, so the directory is part of the key;
+	// with no directory to name, the stamps are never reused.
+	const relative = !path.isAbsolute(credentialsPath) || !path.isAbsolute(configPath);
+	const directory = relative ? currentDirectory() : "";
+	const paths = [credentialsPath, configPath, directory ?? ""].join("\u0000");
+	const inputs = [
 		$env.AWS_PROFILE,
 		$env.AWS_SDK_LOAD_CONFIG,
 		// `credential_source` profiles resolve against these.
 		!!($env.AWS_ACCESS_KEY_ID && $env.AWS_SECRET_ACCESS_KEY),
 		!!($env.AWS_CONTAINER_CREDENTIALS_RELATIVE_URI || $env.AWS_CONTAINER_CREDENTIALS_FULL_URI),
 		$env.AWS_EC2_METADATA_DISABLED?.toLowerCase() === "true",
-		credentialsPath,
-		awsFileStamp(credentialsPath),
-		configPath,
-		awsFileStamp(configPath),
+		paths,
 	].join("\u0000");
+	const cached = awsFileStamps;
+	const reuse =
+		directory !== undefined &&
+		cached !== undefined &&
+		cached.paths === paths &&
+		performance.now() - cached.checkedAt < AWS_SHARED_FILE_CHECK_INTERVAL_MS;
+	let key = `${inputs}\u0000${reuse ? cached.stamps : statAwsSharedFiles(paths, credentialsPath, configPath)}`;
 	if (awsProfileProbe?.key === key) return awsProfileProbe.value;
+	if (reuse) {
+		// The files are read below. Reused stamps can predate an edit; stored with an
+		// answer read after it, they would match again once the edit is undone (same
+		// mtime and size) and keep that answer. So the read is keyed by fresh stamps.
+		key = `${inputs}\u0000${statAwsSharedFiles(paths, credentialsPath, configPath)}`;
+		if (awsProfileProbe?.key === key) return awsProfileProbe.value;
+	}
 	const value = hasConfiguredAwsProfile();
 	awsProfileProbe = { key, value };
 	return value;
