@@ -3,7 +3,6 @@ import * as path from "node:path";
 import { isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 import { PARENT_WATCHDOG_WORKER_ARG } from "../src/cli/worker-selectors";
 import { TestDaemon, until } from "./fixtures/daemon-proc-harness";
-import type { GenericWrite } from "./fixtures/delayed-process-name";
 
 const HELPER_NAME = "omp daemon";
 const HELPER_NAME_WAIT_MS = 15_000;
@@ -30,11 +29,11 @@ function markerEnv(marker: string): Record<string, string> {
 	};
 }
 
-async function readMarker(marker: string): Promise<GenericWrite> {
-	return until(
+async function readMarker(marker: string): Promise<unknown> {
+	return until<unknown>(
 		async () => {
 			try {
-				return (await Bun.file(marker).json()) as GenericWrite;
+				return await Bun.file(marker).json();
 			} catch (err) {
 				if (!isEnoent(err)) throw err;
 				return undefined;
@@ -45,7 +44,7 @@ async function readMarker(marker: string): Promise<GenericWrite> {
 	);
 }
 
-async function daemonNames(marker?: string): Promise<{ generic?: GenericWrite; atReady: string; later: string }> {
+async function daemonNames(marker?: string): Promise<{ generic?: unknown; atReady: string; later: string }> {
 	const env = marker ? { BUN_OPTIONS: `--preload=${PRELOAD}`, ...markerEnv(marker) } : { BUN_OPTIONS: "" };
 	const { daemon } = await TestDaemon.start({ env });
 	try {
@@ -60,13 +59,7 @@ async function daemonNames(marker?: string): Promise<{ generic?: GenericWrite; a
 	}
 }
 
-interface WatchdogReport {
-	generic: GenericWrite;
-	comm: string;
-	title: string;
-}
-
-async function watchdogNames(): Promise<WatchdogReport> {
+async function watchdogNames(): Promise<unknown> {
 	using tempDir = TempDir.createSync("omp-watchdog-name-");
 	const marker = path.join(tempDir.path(), "generic-name-written");
 	const cli = path.join(import.meta.dir, "..", "src", "cli.ts");
@@ -108,7 +101,7 @@ async function watchdogNames(): Promise<WatchdogReport> {
 	if (child.signalCode === "SIGKILL")
 		throw new Error(`The watchdog probe timed out after ${WATCHDOG_PROBE_TIMEOUT_MS} ms`);
 	if (exitCode !== 0) throw new Error(stderr);
-	return JSON.parse(stdout) as WatchdogReport;
+	return JSON.parse(stdout);
 }
 
 const skipReason = await procfsSkipReason();
@@ -122,28 +115,27 @@ describe.skipIf(Boolean(skipReason))(suiteName, () => {
 		`keeps the daemon name when the dispatcher applies the generic name later${resolverSkip}`,
 		async () => {
 			using tempDir = TempDir.createSync("omp-daemon-name-");
-			const { generic, atReady, later } = await daemonNames(path.join(tempDir.path(), "generic-name-written"));
-			expect(generic).toMatchObject({ waited: "named", name: "omp" });
-			expect({ atReady, later, writingThread: generic?.thread }).toEqual({
+			expect(await daemonNames(path.join(tempDir.path(), "generic-name-written"))).toEqual({
+				generic: { waited: "named", name: "omp", thread: HELPER_NAME },
 				atReady: HELPER_NAME,
 				later: HELPER_NAME,
-				writingThread: HELPER_NAME,
 			});
 		},
 		60_000,
 	);
 
 	it("keeps the daemon name after ordinary startup from source", async () => {
-		const { atReady, later } = await daemonNames();
-		expect({ atReady, later }).toEqual({ atReady: HELPER_NAME, later: HELPER_NAME });
+		expect(await daemonNames()).toEqual({ atReady: HELPER_NAME, later: HELPER_NAME });
 	}, 60_000);
 
 	itWithResolver(
 		`names the parent-watchdog thread and preserves the host's name${resolverSkip}`,
 		async () => {
-			const { generic, comm, title } = await watchdogNames();
-			expect(generic).toMatchObject({ waited: "named", name: "omp", thread: "omp" });
-			expect({ comm, title }).toEqual({ comm: HELPER_NAME, title: HELPER_NAME });
+			expect(await watchdogNames()).toEqual({
+				generic: { waited: "named", name: "omp", thread: "omp" },
+				comm: HELPER_NAME,
+				title: HELPER_NAME,
+			});
 		},
 		30_000,
 	);

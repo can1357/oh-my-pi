@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { withTimeout } from "../../src/async";
 import { setDefaultProcessName, setProcessName } from "../../src/process-name";
 
-export interface WorkerNameReport {
+interface WorkerNameReport {
 	comm: string;
 	title: string;
 	thread: string;

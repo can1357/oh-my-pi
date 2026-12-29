@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import { setDefaultProcessName as applyDefaultName } from "../../../utils/src/process-name";
 
-export interface GenericWrite {
+interface GenericWrite {
 	waited: "named" | "timeout";
 	name: string;
 	thread: string;

@@ -1,6 +1,5 @@
 import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import type { WorkerNameReport } from "./fixtures/process-name-worker-probe";
 
 /**
  * Contract (issue #6815): `setProcessName` must make the kernel-visible process
@@ -13,12 +12,7 @@ import type { WorkerNameReport } from "./fixtures/process-name-worker-probe";
 const MODULE = path.resolve(import.meta.dir, "../src/process-name.ts");
 const WORKER_PROBE = path.resolve(import.meta.dir, "fixtures/process-name-worker-probe.ts");
 
-interface ProcessNames {
-	comm: string;
-	title: string;
-}
-
-async function runProbe<T extends ProcessNames>(args: string[], timeoutMs = 3_000): Promise<T> {
+async function runProbe(args: string[], timeoutMs = 3_000): Promise<unknown> {
 	const child = Bun.spawn([process.execPath, ...args], {
 		stdout: "pipe",
 		stderr: "pipe",
@@ -32,7 +26,7 @@ async function runProbe<T extends ProcessNames>(args: string[], timeoutMs = 3_00
 	]);
 	if (child.signalCode === "SIGKILL") throw new Error(`The process-name probe timed out after ${timeoutMs} ms`);
 	if (exitCode !== 0) throw new Error(stderr);
-	return JSON.parse(stdout) as T;
+	return JSON.parse(stdout);
 }
 
 async function procfsSkipReason(): Promise<string | undefined> {
@@ -59,15 +53,13 @@ describe.skipIf(Boolean(skipReason))(`setProcessName${suiteSuffix}`, () => {
 			`process.stdout.write(JSON.stringify({ comm, title: process.title }));`,
 		].join("\n");
 
-		const report = await runProbe(["-e", probe]);
 		// TASK_COMM_LEN caps comm at 15 chars; "omp-probe" fits whole.
-		expect(report.comm).toBe("omp-probe");
-		expect(report.title).toBe("omp-probe");
+		expect(await runProbe(["-e", probe])).toEqual({ comm: "omp-probe", title: "omp-probe" });
 	});
 });
 
 describe.skipIf(Boolean(skipReason))(`setDefaultProcessName${suiteSuffix}`, () => {
-	function namesAfter(calls: string): Promise<ProcessNames> {
+	function namesAfter(calls: string): Promise<unknown> {
 		const probe = [
 			`import { setDefaultProcessName, setProcessName } from ${JSON.stringify(MODULE)};`,
 			`import * as fs from "node:fs";`,
@@ -100,7 +92,7 @@ describe.skipIf(Boolean(skipReason))(`setDefaultProcessName${suiteSuffix}`, () =
 	});
 
 	it("names the worker thread and preserves the host's name", async () => {
-		expect(await runProbe<WorkerNameReport>([WORKER_PROBE], 12_000)).toEqual({
+		expect(await runProbe([WORKER_PROBE], 12_000)).toEqual({
 			comm: "omp daemon",
 			title: "omp daemon",
 			thread: "omp worker",
