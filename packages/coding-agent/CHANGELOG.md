@@ -9,6 +9,7 @@
 - The `perl` builtin runs programs that call `fork`, or that `use threads` or `use B`, on the system `perl`; where it cannot, `fork` dies instead of returning undef
 - `Getopt::Long` in the `perl` builtin collects `name=s@` and `name=s%` options into an array or hash when the destination is a scalar reference
 - `Exporter::export_tags` and `export_ok_tags` work in the `perl` builtin, so `use Text::Balanced qw(...)` loads
+- When a page opened by a click in Chromium takes over 8 seconds to answer, the click's error now says that it was sent and may have taken effect, so agents repeat orders less often ([#24961](https://github.com/can1357/oh-my-pi/pull/24961) by [@will-bogusz](https://github.com/will-bogusz))
 
 ### Breaking Changes
 
@@ -49,7 +50,6 @@
 - `/git` no longer fails on files of several hundred thousand lines, and says in the diff pane why a file cannot be shown ([#24843](https://github.com/can1357/oh-my-pi/pull/24843) by [@Xytronix](https://github.com/Xytronix))
 - `/git` no longer hangs on large files with many thousands of changed lines. Past 5,120 added plus removed lines, files with moved or repeated blocks can show more changed lines ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix))
 - A changed line with a carriage return, U+2028 or U+2029 before `diff --git ` no longer shows up as an extra file in reviews, PR diffs, `omp git` or the merged changes of isolated agents ([#24842](https://github.com/can1357/oh-my-pi/pull/24842) by [@Xytronix](https://github.com/Xytronix))
-- When a page opened by a click in Chromium takes over 8 seconds to answer, the click's error now says that it was sent and may have taken effect, so agents repeat orders less often.
 
 ## [19.8.16] - 2026-12-29
 
