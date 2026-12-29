@@ -17,24 +17,42 @@
  * would overwrite that pane's tab title, so Windows skips it entirely.
  */
 import * as os from "node:os";
+import { isMainThread } from "node:worker_threads";
 import { ffi } from "./bun/builtin";
 
 /** `prctl(2)` option that sets the calling thread's `comm` name. */
 const PR_SET_NAME = 15;
 
+// Each worker has its own module state, just as Linux gives each thread its own `comm` name.
+let hasExplicitName = false;
+
 /**
- * Set the JS `process.title` (except on Windows, see above) and — on Linux —
- * the kernel `comm` name.
+ * Set the JS `process.title` on the main thread (except on Windows) and the
+ * calling thread's kernel `comm` name on Linux.
  *
  * Never throws: `bun:ffi` unavailability or a failed syscall degrades silently
  * to the `process.title`-only behavior, so it is safe to call at startup.
  */
 export function setProcessName(name: string): void {
+	hasExplicitName = true;
+	applyProcessName(name);
+}
+
+/** Apply a default until the calling thread has explicitly named itself with {@link setProcessName}. */
+export function setDefaultProcessName(name: string): void {
+	if (hasExplicitName) return;
+	applyProcessName(name);
+}
+
+function applyProcessName(name: string): void {
 	const platform = os.platform();
 	if (platform === "win32") return;
-	try {
-		process.title = name;
-	} catch {}
+	// A worker can change its own `comm`, but `process.title` is shared by the whole process.
+	if (isMainThread) {
+		try {
+			process.title = name;
+		} catch {}
+	}
 
 	if (platform !== "linux" || !ffi.isAvailable) return;
 

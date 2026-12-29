@@ -6,6 +6,11 @@
 
 - ACP clients can rename sessions with `ClientSideConnection.setSessionTitle` and its request and response types ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
 - ACP agents can report an unknown session with `RequestError.sessionNotFound`, which carries the `sessionId` the protocol recommends ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
+- Added `setDefaultProcessName()` so a generic name never overwrites a name set with `setProcessName()` ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- `setProcessName()` preserves the host process title when called from a worker thread and still names the calling thread on Linux ([#24958](https://github.com/can1357/oh-my-pi/pull/24958) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.8.16] - 2026-12-29
 

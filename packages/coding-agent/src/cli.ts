@@ -84,7 +84,8 @@ if (Bun.semver.order(Bun.version, MIN_BUN_VERSION) < 0) {
 
 // On Windows `process.title` is the shared console title, not a process name
 // (see `setProcessName`): every omp child would retitle the pane's tab.
-if (process.platform !== "win32") {
+// Worker threads also enter here and share their host's process title.
+if (process.platform !== "win32" && Bun.isMainThread) {
 	try {
 		process.title = APP_NAME;
 	} catch {}
@@ -101,8 +102,7 @@ const supervised = isProcessEntry && Bun.isMainThread && attachRestartSupervisor
 
 /**
  * Worker inboxes must attach before this entry module reaches its first await,
- * so this branch uses Bun's synchronous CommonJS bridge. Ordinary CLI startup
- * never evaluates `node:worker_threads`.
+ * so the worker path reads `parentPort` through Bun's synchronous CommonJS bridge.
  */
 function getWorkerParentPort(): MessagePort | null {
 	const workerThreads: typeof WorkerThreads = require("node:worker_threads");
@@ -129,8 +129,8 @@ async function beginPrepaint(argv: readonly string[]): Promise<boolean> {
 /** Complete the OS-visible process-name setup after speculative first paint. */
 async function setFullProcessName(): Promise<void> {
 	// Latency boundary: bun:ffi/node:os are unnecessary before the first frame.
-	const { setProcessName } = await import("@oh-my-pi/pi-utils/process-name");
-	setProcessName(APP_NAME);
+	const { setDefaultProcessName } = await import("@oh-my-pi/pi-utils/process-name");
+	setDefaultProcessName(APP_NAME);
 }
 
 /** Install PI_PROXY handling before any command implementation can make a provider request. */

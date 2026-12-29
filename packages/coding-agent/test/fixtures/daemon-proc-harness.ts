@@ -12,6 +12,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { IpcConnection, ipcEndpoint, Process, processOutputFiles } from "@oh-my-pi/pi-natives";
+import { withTimeout } from "@oh-my-pi/pi-utils/async";
 import { isSameProcess, processStartTime } from "../../src/daemon/children";
 import {
 	DAEMON_DIR_ENV,
@@ -33,6 +34,9 @@ const PACKAGE_ROOT = path.resolve(import.meta.dir, "..", "..");
 const CLI_ENTRY = path.join(PACKAGE_ROOT, "src", "cli.ts");
 const START_TIMEOUT_MS = 20_000;
 const HELLO_TIMEOUT_MS = 5_000;
+const DISPOSE_REQUEST_TIMEOUT_MS = 5_000;
+const DISPOSE_EXIT_GRACE_MS = 5_000;
+const REAP_TIMEOUT_MS = 5_000;
 
 /** Poll `probe` until it returns a value other than undefined, or fail after `timeoutMs`. */
 export async function until<T>(
@@ -223,8 +227,7 @@ export class TestDaemon {
 			const conn = await daemon.spawn();
 			return { daemon, conn };
 		} catch (error) {
-			await daemon.dispose();
-			throw error;
+			return daemon.#disposeAfterFailedStart(error);
 		}
 	}
 
@@ -240,8 +243,7 @@ export class TestDaemon {
 			);
 			return { daemon, raw };
 		} catch (error) {
-			await daemon.dispose();
-			throw error;
+			return daemon.#disposeAfterFailedStart(error);
 		}
 	}
 
@@ -325,32 +327,85 @@ export class TestDaemon {
 		const proc = this.#proc;
 		if (!proc || !this.running) return;
 		proc.kill("SIGKILL");
-		await proc.exited;
+		await withTimeout(proc.exited, REAP_TIMEOUT_MS, `Test daemon ${proc.pid} did not exit after SIGKILL`);
 		await Promise.all([...this.#conns].map(conn => conn.closed));
 	}
 
 	async dispose(): Promise<void> {
-		await Promise.all([...this.#conns].map(conn => conn.close()));
-		if (this.running) {
+		try {
+			await this.#shutdown();
+			const proc = this.#proc;
+			if (proc) await withTimeout(proc.exited, DISPOSE_EXIT_GRACE_MS, "Test daemon did not exit after shutdown");
+		} finally {
 			try {
-				const conn = await this.connect();
-				const { units } = await conn.request({ op: "list" });
-				for (const unit of units) {
-					if (unit.state === "exited" || unit.state === "failed") continue;
-					await conn.request({ op: "stop", unit: unit.id, timeoutMs: 1_000 }).catch(() => undefined);
-				}
-				await conn.request({ op: "shutdown" }).catch(() => undefined);
-				await conn.close();
-			} catch {
-				// Unreachable: killed below.
-			}
-			const proc = this.#proc!;
-			await Promise.race([proc.exited, Bun.sleep(5_000)]);
-			if (this.running) {
-				proc.kill("SIGKILL");
-				await proc.exited;
+				await this.#reap();
+			} finally {
+				await fs.rm(this.root, { recursive: true, force: true });
 			}
 		}
+	}
+
+	async #disposeAfterFailedStart(error: unknown): Promise<never> {
+		try {
+			await this.dispose();
+		} catch (cleanupError) {
+			throw new AggregateError([error, cleanupError], "Test daemon startup and cleanup both failed");
+		}
+		throw error;
+	}
+
+	async #reap(): Promise<void> {
+		try {
+			const proc = this.#proc;
+			if (!proc || !this.running) return;
+			// Detached units can start before their PID is reported. Keep stable
+			// child identities before killing the daemon and losing that ancestry.
+			const children = Process.fromPid(proc.pid)?.children() ?? [];
+			proc.kill("SIGKILL");
+			for (const child of children) child.killTree();
+			await Promise.all([
+				withTimeout(proc.exited, REAP_TIMEOUT_MS, `Test daemon ${proc.pid} did not exit after SIGKILL`),
+				...children.map(async child => {
+					if (!(await child.waitForExit({ timeoutMs: REAP_TIMEOUT_MS }))) {
+						throw new Error(`Test daemon child ${child.pid} did not exit after SIGKILL`);
+					}
+				}),
+			]);
+		} finally {
+			await this.#retireUnits();
+		}
+	}
+
+	async #shutdown(): Promise<void> {
+		await withTimeout(
+			Promise.all([...this.#conns].map(conn => conn.close())),
+			DISPOSE_REQUEST_TIMEOUT_MS,
+			"Timed out closing test daemon connections",
+		);
+		if (!this.running) return;
+		const conn = await this.connect();
+		try {
+			const { units } = await withTimeout(
+				conn.request({ op: "list" }),
+				DISPOSE_REQUEST_TIMEOUT_MS,
+				"Timed out waiting for test daemon list reply",
+			);
+			for (const unit of units) {
+				if (unit.state === "exited" || unit.state === "failed") continue;
+				const stop = conn.request({ op: "stop", unit: unit.id, timeoutMs: 1_000 }).catch(() => undefined);
+				await withTimeout(stop, DISPOSE_REQUEST_TIMEOUT_MS, `Timed out stopping test daemon unit ${unit.id}`);
+			}
+			await withTimeout(
+				conn.request({ op: "shutdown" }),
+				DISPOSE_REQUEST_TIMEOUT_MS,
+				"Timed out waiting for test daemon shutdown reply",
+			);
+		} finally {
+			void conn.close();
+		}
+	}
+
+	async #retireUnits(): Promise<void> {
 		for (const [pid, startedAt] of this.#pids) {
 			if (!isSameProcess(pid, startedAt)) continue;
 			try {
@@ -385,7 +440,6 @@ export class TestDaemon {
 				return found ? undefined : true;
 			}, "fixture processes to release their working directories and logs");
 		}
-		await fs.rm(this.root, { recursive: true, force: true });
 	}
 
 	#track(result: unknown): void {
