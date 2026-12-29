@@ -9,7 +9,7 @@
 
 ### Fixed
 
-- Generating an agent in `/agents` no longer stops subagents from messaging the main agent, or parked subagents from being resumed, until omp is restarted
+- Generating an agent in `/agents` no longer stops subagents from messaging the main agent, or parked subagents from being resumed, until omp is restarted ([#24908](https://github.com/can1357/oh-my-pi/pull/24908) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.8.16] - 2026-12-29
 
