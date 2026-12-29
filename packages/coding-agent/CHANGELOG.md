@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `browser.open` now honors `headed: false` when you pass a Chromium executable path and refuses to reuse a browser in the opposite window mode ([#24627](https://github.com/can1357/oh-my-pi/pull/24627) by [@wolfiesch](https://github.com/wolfiesch))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
