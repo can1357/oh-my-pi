@@ -247,6 +247,8 @@ behavior {
 	// sarvam-105b#conversational-variant): too small for a coding session's
 	// system prompt and tools.
 	exclude-models provider="sarvam" exact="sarvam-105b-conversations"
+	// Laya answers a fixed task and takes no tools, so an agent cannot use it.
+	exclude-models provider="boundless" exact="convaiinnovations/laya" exact="laya"
 	// SuperGrok's roster interleaves media models the chat picker cannot
 	// serve; the dedicated tool surfaces route them instead.
 	exclude-models provider="xai-oauth" exact="grok-imagine-image-quality" exact="grok-imagine-image-2.0" \

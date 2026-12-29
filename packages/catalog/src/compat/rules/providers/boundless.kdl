@@ -138,6 +138,9 @@ provider "boundless" {
 	// The gateway takes `reasoning_effort` on every lineage, never a native
 	// switch such as Qwen's `enable_thinking`.
 	thinking-mode "effort"
+	// `/v1/models` names no default effort. `high` starts every lineage there instead
+	// of at the lowest listed tier; GLM and Kimi keep their class default.
+	thinking-default-level "high"
 	supports-store #false
 	supports-developer-role #false
 	class "qwen" {

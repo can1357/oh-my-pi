@@ -7,7 +7,7 @@ import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { boundlessModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import type { FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 
 const BASE_URL = "https://api.inference.boundless.network/v1";
 const DEEPSEEK = "deepseek/deepseek-v4.1-flash-1017";
@@ -94,6 +94,7 @@ describe("Boundless provider support", () => {
 		expect(byId.get(DEEPSEEK)?.compat?.reasoningDisableMode).toBe("none-effort");
 		expect(byId.get(GLM)?.thinking).toMatchObject({
 			efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.Max],
+			defaultLevel: Effort.Max,
 			requiresEffort: true,
 		});
 		const inkling = byId.get("thinkingmachines/inkling-2-mini");
@@ -101,11 +102,40 @@ describe("Boundless provider support", () => {
 		expect(inkling?.compat?.reasoningDisableMode).not.toBe("none-effort");
 	});
 
+	test("the default effort is the catalog's, not the lowest listed tier", async () => {
+		const values = ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+		const ids = [...getBundledModels("boundless").map(model => model.id), "acme/new"];
+		const models = await discover(
+			gatewayFetch(
+				ids.map(id => row(id, values)),
+				404,
+			),
+		);
+		const max = models.filter(model => model.thinking?.defaultLevel === Effort.Max).map(model => model.id);
+		expect(max.sort()).toEqual(["moonshotai/kimi-k3.1-pro", GLM, "z-ai/glm-5.3-flash"]);
+		const rest = models.filter(model => !max.includes(model.id));
+		expect(new Set(rest.map(model => model.thinking?.defaultLevel))).toEqual(new Set([Effort.High]));
+	});
+
+	test("a row that lists no effort gets no effort control", async () => {
+		const models = await discover(gatewayFetch([row("acme/plain"), row("acme/off", ["none"])], 404));
+		expect(models).toHaveLength(2);
+		for (const model of models) {
+			expect(model.reasoning).toBe(false);
+			expect(model.thinking).toBeUndefined();
+		}
+	});
+
+	test("Laya stays out when model info is unavailable", async () => {
+		const models = await discover(gatewayFetch([row(GLM), row("convaiinnovations/laya"), row("laya")], 404));
+		expect(models.map(model => model.id)).toEqual([GLM]);
+	});
+
 	test("bare duplicates and tool-less rows are dropped, bare private ids stay", async () => {
 		const models = await discover(
 			gatewayFetch(
-				[row("glm-5.3"), row(GLM), row("team-model"), row("convaiinnovations/laya")],
-				[info("convaiinnovations/laya", false, false)],
+				[row("glm-5.3"), row(GLM), row("team-model"), row("acme/no-tools")],
+				[info("acme/no-tools", false, false)],
 			),
 		);
 		expect(models.map(model => model.id).sort()).toEqual(["team-model", GLM]);
@@ -113,7 +143,7 @@ describe("Boundless provider support", () => {
 
 	test("Qwen takes reasoning_effort instead of enable_thinking", () => {
 		const { compat: _compat, ...qwen } = getBundledModels("boundless").find(model => model.id === QWEN)!;
-		expect(buildModel(qwen as Parameters<typeof buildModel>[0]).compat).toMatchObject({
+		expect(buildModel(qwen as ModelSpec<"openai-completions">).compat).toMatchObject({
 			thinkingFormat: "openai",
 			reasoningDisableMode: "none-effort",
 			supportsStore: false,

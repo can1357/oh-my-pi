@@ -6018,11 +6018,14 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 	});
 }
 
-/** Boundless `/v1/models` reasoning block: `{ values, always_reasons }`; `none` is the off switch, not a tier. */
-function extractBoundlessReasoning(value: unknown): AdvertisedReasoning | undefined {
-	if (!isRecord(value)) return undefined;
-	const efforts = knownEffortLadder(value.values);
-	if (!efforts) return undefined;
+/**
+ * Boundless `/v1/models` reasoning block: `{ values, always_reasons }`; `none` is the off switch, not a tier.
+ * The gateway publishes the block only on rows that reason and rejects any effort it does not list, so a row
+ * without a usable ladder gets no effort control.
+ */
+function extractBoundlessReasoning(value: unknown): AdvertisedReasoning {
+	const efforts = isRecord(value) ? knownEffortLadder(value.values) : undefined;
+	if (!isRecord(value) || !efforts) return { kind: "none" };
 	const alwaysReasons = value.always_reasons === true;
 	return {
 		kind: "ladder",
@@ -6030,20 +6033,19 @@ function extractBoundlessReasoning(value: unknown): AdvertisedReasoning | undefi
 		// Inkling accepts `none` but runs it as `low`, so an always-reasoning row has no off switch.
 		acceptsNone: !alwaysReasons && Array.isArray(value.values) && value.values.includes("none"),
 		requiresEffort: alwaysReasons,
-		...(efforts.includes(Effort.High) ? { defaultLevel: Effort.High } : {}),
 	};
 }
 
 /** `/v1/model/info` rows by id. Best effort: without them rows keep what `/v1/models` and the seed say. */
 async function fetchBoundlessModelInfo(
 	baseUrl: string,
-	config: SimpleProviderConfig | undefined,
+	config: ProviderConfig | undefined,
 ): Promise<Map<string, Record<string, unknown>>> {
 	const rows = new Map<string, Record<string, unknown>>();
 	try {
 		const payload = await withOpenAICompatibleDiscoveryTimeout(10_000, async signal => {
 			const response = await (config?.fetch ?? fetch)(`${baseUrl.replace(/\/+$/, "")}/model/info`, {
-				headers: { ...config?.headers, Accept: "application/json", Authorization: `Bearer ${config?.apiKey}` },
+				headers: { Accept: "application/json", Authorization: `Bearer ${config?.apiKey}` },
 				signal,
 			});
 			return response.ok ? ((await response.json()) as unknown) : undefined;
@@ -6061,7 +6063,7 @@ async function fetchBoundlessModelInfo(
 }
 
 /** Boundless: `/v1/models` is the key's whole roster; `/v1/model/info` adds vision, tools and the cached price. */
-export function boundlessModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+export function boundlessModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("boundless")!;
 	const baseUrl = config?.baseUrl ?? defaultBaseUrl;
 	const { fetchDynamicModels, ...options } = createOpenAICompatibleModelManagerOptions({
@@ -6075,13 +6077,17 @@ export function boundlessModelManagerOptions(config?: SimpleProviderConfig): Mod
 		dynamicInputAuthoritative: true,
 		requireApiKey: true,
 		skipPublishedEffortLadders: true,
+		filterModel: (_entry, model) => !isExcludedModel("boundless", model.id),
 		mapModel: (entry, defaults, reference) => {
 			const model = mapWithBundledReference(entry, defaults, reference);
 			const pricing = isRecord(entry.pricing) ? entry.pricing : {};
 			const contextWindow = model.contextWindow;
+			const reasoning = extractBoundlessReasoning(entry.reasoning);
 			return withAdvertisedEfforts(
 				{
 					...model,
+					// An id with no seed row needs this to pick up the provider's default effort.
+					reasoning: reasoning.kind === "ladder",
 					maxTokens: reference?.maxTokens ?? Math.min(contextWindow ?? 128_000, 128_000),
 					cost: {
 						...model.cost,
@@ -6089,7 +6095,7 @@ export function boundlessModelManagerOptions(config?: SimpleProviderConfig): Mod
 						output: toPositiveNumber(pricing.output, model.cost.output),
 					},
 				},
-				extractBoundlessReasoning(entry.reasoning),
+				reasoning,
 				false,
 			) as ModelSpec<"openai-completions">;
 		},
@@ -6106,7 +6112,7 @@ export function boundlessModelManagerOptions(config?: SimpleProviderConfig): Mod
 					if (!model.id.includes("/") && canonical.has(model.id)) return [];
 					const row = info.get(model.id);
 					if (!row) return [model];
-					// Laya answers a fixed task and takes no tools, so an agent cannot use it.
+					// An agent cannot use a row that takes no tools.
 					if (row.supports_function_calling === false) return [];
 					const cacheRead = toNumber(row.cache_read_input_token_cost);
 					return [
