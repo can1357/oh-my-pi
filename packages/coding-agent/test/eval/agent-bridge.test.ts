@@ -43,12 +43,12 @@ function createResult(output: number, overrides: Partial<SingleResult> = {}): Si
 	};
 }
 
-function createBudgetSession(sessionManager: SessionManager): ToolSession {
+function createBudgetSession(sessionManager: SessionManager, config?: Record<string, unknown>): ToolSession {
 	const asyncJobManager = new AsyncJobManager({});
 	managers.add(asyncJobManager);
 	return {
 		cwd: "/tmp",
-		settings: Settings.isolated(),
+		settings: Settings.isolated(config),
 		asyncJobManager,
 		getSessionSpawns: () => "*",
 		getSessionFile: () => null,
@@ -117,21 +117,15 @@ describe("runEvalAgent turn budget", () => {
 		expect(sessionManager.getTurnBudget()).toEqual({ total: 100_000, spent, hard: true });
 	});
 
-	it("resolves an explicit serviceTier above agent settings and passes it to worker execution", async () => {
+	it("gates per-spawn serviceTier on task.perCallServiceTier and respects operator pins", async () => {
 		const sessionManager = SessionManager.inMemory();
-		const session = createBudgetSession(sessionManager);
-		vi.spyOn(taskDiscovery, "discoverAgents").mockResolvedValue({
-			agents: [
-				{
-					name: "task",
-					description: "Task agent",
-					systemPrompt: "Handle task",
-					source: "bundled",
-					serviceTier: "flex",
-				},
-			],
-			projectAgentsDir: null,
-		});
+		const disabledSession = createBudgetSession(sessionManager);
+		await expect(
+			runEvalAgent({ prompt: "do work", agent: "task", serviceTier: "ultrafast" }, { session: disabledSession }),
+		).rejects.toThrow(/task\.perCallServiceTier: off/);
+
+		const session = createBudgetSession(sessionManager, { "task.perCallServiceTier": "eval" });
+		mockTaskAgent();
 		const tiers: Array<unknown> = [];
 		vi.spyOn(taskExecutor, "runSubprocess").mockImplementation(async options => {
 			tiers.push(options.serviceTierOverride);
@@ -146,23 +140,34 @@ describe("runEvalAgent turn budget", () => {
 		const [omittedSnap] = (await runEvalWait({ items: [{ kind: "agent", id: omitted.id }] }, { session })).items;
 		expect(omittedSnap?.status).toBe("completed");
 
-		expect(tiers).toEqual(["ultrafast", "flex"]);
+		expect(tiers).toEqual(["ultrafast", undefined]);
+
+		const pinnedSession = createBudgetSession(sessionManager, {
+			"task.perCallServiceTier": "eval",
+			"task.agentServiceTierOverrides": { task: "flex" },
+		});
+		await expect(
+			runEvalAgent({ prompt: "do work", agent: "task", serviceTier: "ultrafast" }, { session: pinnedSession }),
+		).rejects.toThrow(/task\.agentServiceTierOverrides/);
 	});
 
-	it.each(["turbo", "", 123, { tier: "priority" }])("rejects invalid serviceTier %j before spawning", async value => {
-		const session = createBudgetSession(SessionManager.inMemory());
-		const discover = vi.spyOn(taskDiscovery, "discoverAgents");
-		const run = vi.spyOn(taskExecutor, "runSubprocess");
+	it.each(["turbo", "", 123, { tier: "priority" }])(
+		"rejects invalid serviceTier %j before spawning when enabled",
+		async value => {
+			const session = createBudgetSession(SessionManager.inMemory(), { "task.perCallServiceTier": "eval" });
+			const discover = vi.spyOn(taskDiscovery, "discoverAgents");
+			const run = vi.spyOn(taskExecutor, "runSubprocess");
 
-		await expect(runEvalAgent({ prompt: "do work", serviceTier: value }, { session })).rejects.toBeInstanceOf(
-			ToolError,
-		);
-		await expect(runEvalAgent({ prompt: "do work", serviceTier: value }, { session })).rejects.toThrow(
-			SERVICE_TIER_INHERIT_SETTING_VALUES.join(", "),
-		);
-		expect(discover).not.toHaveBeenCalled();
-		expect(run).not.toHaveBeenCalled();
-	});
+			await expect(runEvalAgent({ prompt: "do work", serviceTier: value }, { session })).rejects.toBeInstanceOf(
+				ToolError,
+			);
+			await expect(runEvalAgent({ prompt: "do work", serviceTier: value }, { session })).rejects.toThrow(
+				SERVICE_TIER_INHERIT_SETTING_VALUES.join(", "),
+			);
+			expect(discover).not.toHaveBeenCalled();
+			expect(run).not.toHaveBeenCalled();
+		},
+	);
 
 	it("blocks agent() once the Goal Mode budget budget() reports as hard is exhausted", async () => {
 		const discover = vi.spyOn(taskDiscovery, "discoverAgents");

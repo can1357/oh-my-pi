@@ -58,6 +58,7 @@ import { renderStepsBrief } from "./steps";
 import { repairTaskParams } from "./repair-args";
 import {
 	invalidModelSelectorReason,
+	invalidServiceTierReason,
 	normalizeModelSelector,
 	renderSubagentUserPrompt,
 	resolveEffectiveSubagentPolicy,
@@ -84,9 +85,10 @@ import {
 	cfgTaskSteps,
 	cfgTaskStructured,
 	perCallModelEnabled,
+	perCallServiceTierEnabled,
 } from "./settings";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { isServiceTierInheritSettingValue, SERVICE_TIER_INHERIT_SETTING_VALUES } from "../config/service-tier";
+import { isServiceTierInheritSettingValue } from "../config/service-tier";
 import { TASK_EFFORTS, type TaskEffort } from "../thinking/levels";
 
 function createUsageTotals(): Usage {
@@ -153,6 +155,7 @@ interface TaskDescriptionOptions {
 	batchEnabled: boolean;
 	effortEnabled: boolean;
 	perCallModelEnabled: boolean;
+	perCallServiceTierEnabled: boolean;
 	perCallModelAdvertisement?: PerCallModelAdvertisement;
 	evalToolsEnabled: boolean;
 	structured: boolean;
@@ -214,6 +217,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		batchEnabled: options.batchEnabled,
 		effortEnabled: options.effortEnabled,
 		perCallModelEnabled: options.perCallModelEnabled,
+		perCallServiceTierEnabled: options.perCallServiceTierEnabled,
 		perCallModelAdvertisement: options.perCallModelAdvertisement,
 		evalToolsEnabled: options.evalToolsEnabled,
 		structured: options.structured,
@@ -329,10 +333,8 @@ function validateWake(wake: TaskParams["wake"], label: string): string | undefin
 	return `${label} has an invalid \`wake\` value ${JSON.stringify(wake)}. Use "each" or "all".`;
 }
 
-/** Reject an invalid per-spawn service tier on calls that bypass the wire schema. */
-function validateServiceTier(serviceTier: unknown, label: string): string | undefined {
-	if (serviceTier === undefined || isServiceTierInheritSettingValue(serviceTier)) return undefined;
-	return `${label} has an invalid \`serviceTier\` value ${JSON.stringify(serviceTier)}. Expected one of: ${SERVICE_TIER_INHERIT_SETTING_VALUES.join(", ")}.`;
+function validateServiceTier(serviceTier: unknown, label: string, settings: Settings): string | undefined {
+	return invalidServiceTierReason(serviceTier, label, { settings, invocationKind: "task" });
 }
 
 /**
@@ -393,7 +395,7 @@ function validateSpawnParams(
 			if (modelError) return modelError;
 			const wakeError = validateWake(item.wake, label);
 			if (wakeError) return wakeError;
-			const serviceTierError = validateServiceTier(item.serviceTier, label);
+			const serviceTierError = validateServiceTier(item.serviceTier, label, settings);
 			if (serviceTierError) return serviceTierError;
 		}
 		const seen = new Map<string, string>();
@@ -418,7 +420,7 @@ function validateSpawnParams(
 	return (
 		validateTaskInput(params, "The call", stepsEnabled) ??
 		validateEffort(params.effort, "The call") ??
-		validateServiceTier(params.serviceTier, "The call") ??
+		validateServiceTier(params.serviceTier, "The call", settings) ??
 		validateModel(params, "The call", settings)
 	);
 }
@@ -937,6 +939,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			structured: this.#isStructured(),
 			steps: cfgTaskSteps.get(this.session.settings),
 			perCallModel: perCallModelEnabled(this.session.settings, "task"),
+			perCallServiceTier: perCallServiceTierEnabled(this.session.settings, "task"),
 			defaultAgent: this.#defaultAgent(),
 		});
 	}
@@ -976,6 +979,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			batchEnabled: this.#isBatchEnabled(),
 			effortEnabled: cfgTaskEnableEffort.get(this.session.settings),
 			perCallModelEnabled: perCallModel,
+			perCallServiceTierEnabled: perCallServiceTierEnabled(this.session.settings, "task"),
 			perCallModelAdvertisement,
 			evalToolsEnabled: evalToolsEnabled(this.session),
 			structured: this.#isStructured(),

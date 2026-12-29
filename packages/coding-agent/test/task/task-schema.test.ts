@@ -127,11 +127,14 @@ describe("task schema per-call model field", () => {
 describe("task schema serviceTier field", () => {
 	afterEach(() => vi.restoreAllMocks());
 
-	it("accepts every inherit-capable tier at top level and per batch item across schema shapes", () => {
+	it("advertises serviceTier only when perCallServiceTier is enabled and accepts every inherit-capable tier", () => {
 		for (const batchEnabled of [false, true]) {
 			for (const isolationEnabled of [false, true]) {
 				for (const perCallModel of [false, true]) {
-					const schema = getTaskSchema({ batchEnabled, isolationEnabled, perCallModel });
+					const disabledSchema = getTaskSchema({ batchEnabled, isolationEnabled, perCallModel });
+					expect(JSON.stringify(disabledSchema.toJsonSchema())).not.toContain('"serviceTier"');
+
+					const schema = getTaskSchema({ batchEnabled, isolationEnabled, perCallModel, perCallServiceTier: true });
 					for (const serviceTier of SERVICE_TIER_INHERIT_SETTING_VALUES) {
 						const item = { task: "Inspect.", solutionSpace: "c", serviceTier };
 						const input = batchEnabled ? { context: "shared", tasks: [item] } : item;
@@ -139,14 +142,28 @@ describe("task schema serviceTier field", () => {
 						if (parsed instanceof type.errors) throw new Error(parsed.summary);
 						expect(parsed).toMatchObject(batchEnabled ? { tasks: [item] } : item);
 					}
-					const wire = JSON.stringify(schema.toJsonSchema());
-					expect(wire).toContain('"serviceTier"');
+					expect(JSON.stringify(schema.toJsonSchema())).toContain('"serviceTier"');
 				}
 			}
 		}
 	});
 
-	it("refuses invalid serviceTier values in task execution with the valid list", async () => {
+	it("refuses serviceTier when task.perCallServiceTier does not admit task calls", async () => {
+		for (const mode of ["off", "eval"] as const) {
+			mockDiscovery([]);
+			const tool = await TaskTool.create(createSession({ "task.perCallServiceTier": mode }));
+			expect(tool.description).not.toContain("`serviceTier`");
+			const result = await tool.execute("call-disabled-tier", {
+				task: "Inspect.",
+				solutionSpace: "c",
+				serviceTier: "ultrafast",
+			});
+			const text = result.content.find(part => part.type === "text")?.text ?? "";
+			expect(text).toContain(`task.perCallServiceTier: ${mode}`);
+		}
+	});
+
+	it("refuses invalid serviceTier values in task execution with the valid list when enabled", async () => {
 		for (const serviceTier of ["turbo", 42]) {
 			const text = await executeTextHelper({ task: "Inspect.", solutionSpace: "c", serviceTier });
 			expect(text).toContain("serviceTier");
@@ -156,7 +173,7 @@ describe("task schema serviceTier field", () => {
 
 	it("rejects top-level serviceTier in batch shape", async () => {
 		mockDiscovery([]);
-		const batchTool = await TaskTool.create(createSession({ "task.batch": true }));
+		const batchTool = await TaskTool.create(createSession({ "task.batch": true, "task.perCallServiceTier": "on" }));
 		const result = await batchTool.execute("call-batch-top-tier", {
 			context: "shared",
 			serviceTier: "ultrafast",
@@ -166,7 +183,7 @@ describe("task schema serviceTier field", () => {
 		expect(text).toContain("Top-level `serviceTier` is not part of the batch shape");
 	});
 
-	it("forwards flat and batch item serviceTier into spawn execution", async () => {
+	it("forwards flat and batch item serviceTier into spawn execution when enabled", async () => {
 		mockDiscovery([
 			{ name: "scout", description: "Scout", systemPrompt: "Look.", source: "bundled", blocking: true },
 		]);
@@ -176,7 +193,8 @@ describe("task schema serviceTier field", () => {
 			throw new Error("stop after preflight");
 		});
 
-		const flatTool = await TaskTool.create(createSession({ "task.agentServiceTierOverrides": { scout: "flex" } }));
+		const flatTool = await TaskTool.create(createSession({ "task.perCallServiceTier": "on" }));
+		expect(flatTool.description).toContain("`serviceTier`");
 		await flatTool.execute("call-flat-tier", {
 			agent: "scout",
 			task: "Inspect.",
@@ -184,7 +202,7 @@ describe("task schema serviceTier field", () => {
 			serviceTier: "priority",
 		});
 
-		const batchTool = await TaskTool.create(createSession({ "task.batch": true }));
+		const batchTool = await TaskTool.create(createSession({ "task.batch": true, "task.perCallServiceTier": "on" }));
 		await batchTool.execute("call-batch-tier", {
 			context: "shared",
 			tasks: [{ agent: "scout", task: "Inspect.", solutionSpace: "c", serviceTier: "ultrafast" }],
@@ -195,7 +213,7 @@ describe("task schema serviceTier field", () => {
 
 	async function executeTextHelper(params: unknown): Promise<string> {
 		mockDiscovery([]);
-		const tool = await TaskTool.create(createSession());
+		const tool = await TaskTool.create(createSession({ "task.perCallServiceTier": "on" }));
 		const result = await tool.execute("tool-call-service-tier", params);
 		return result.content.find(part => part.type === "text")?.text ?? "";
 	}

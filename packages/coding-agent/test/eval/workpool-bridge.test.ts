@@ -87,9 +87,9 @@ describe("runEvalWorkpool", () => {
 });
 
 describe("workpool model validation", () => {
-	it("passes an explicit serviceTier to pool workers above overrides and agent tiers, and rejects invalid ones", async () => {
+	it("gates workpool serviceTier on task.perCallServiceTier, refuses operator pin conflicts, and rejects invalid ones", async () => {
 		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({
-			agents: [{ ...SCOUT, serviceTier: "none" }],
+			agents: [SCOUT],
 			projectAgentsDir: null,
 		});
 		const requested = Promise.withResolvers<{ serviceTier: unknown }>();
@@ -97,7 +97,28 @@ describe("workpool model validation", () => {
 			requested.resolve({ serviceTier: request.serviceTier });
 			throw new Error("stop after dispatch");
 		});
-		const session = makeSession({ "task.agentServiceTierOverrides": { scout: "flex" } });
+		const offSession = makeSession();
+		await expect(
+			runEvalWorkpool(
+				{ op: "create", name: "off-tier", agent: "scout", serviceTier: "ultrafast" },
+				{ session: offSession },
+			),
+		).rejects.toThrow(/task\.perCallServiceTier: off/);
+		expect(WorkPoolRegistry.global().get("Main", "off-tier")).toBeUndefined();
+
+		const pinnedSession = makeSession({
+			"task.perCallServiceTier": "eval",
+			"task.agentServiceTierOverrides": { scout: "flex" },
+		});
+		await expect(
+			runEvalWorkpool(
+				{ op: "create", name: "pin-tier", agent: "scout", serviceTier: "ultrafast" },
+				{ session: pinnedSession },
+			),
+		).rejects.toThrow(/task\.agentServiceTierOverrides/);
+		expect(WorkPoolRegistry.global().get("Main", "pin-tier")).toBeUndefined();
+
+		const session = makeSession({ "task.perCallServiceTier": "eval" });
 		await runEvalWorkpool({ op: "create", name: "tiered", agent: "scout", serviceTier: "ultrafast" }, { session });
 		await runEvalWorkpool({ op: "push", name: "tiered", items: ["one"] }, { session });
 		expect(await requested.promise).toEqual({ serviceTier: "ultrafast" });

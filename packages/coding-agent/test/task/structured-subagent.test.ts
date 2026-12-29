@@ -395,27 +395,64 @@ describe("structured subagent policy", () => {
 });
 
 describe("structured subagent serviceTier", () => {
-	it("prefers explicit serviceTier over agent.serviceTier and task.agentServiceTierOverrides", async () => {
-		mockDiscovery({ ...AGENT, serviceTier: "flex" });
-		const policy = await resolveEffectiveSubagentPolicy(
-			request({
-				serviceTier: "priority",
-				session: session({ config: { "task.agentServiceTierOverrides": { worker: "ultrafast" } } }),
-			}),
-		);
-		expect(policy.serviceTierOverride).toBe("priority");
+	it("is disabled by default and obeys task.perCallServiceTier modes (off, eval, on)", async () => {
+		mockDiscovery(AGENT);
+		for (const [mode, kind, allowed] of [
+			["off", "task", false],
+			["off", "eval", false],
+			["eval", "task", false],
+			["eval", "eval", true],
+			["on", "task", true],
+			["on", "eval", true],
+		] as const) {
+			const req = request({
+				invocationKind: kind,
+				serviceTier: "ultrafast",
+				session: session({ config: { "task.perCallServiceTier": mode } }),
+			});
+			if (allowed) {
+				expect((await resolveEffectiveSubagentPolicy(req)).serviceTierOverride).toBe("ultrafast");
+			} else {
+				const error = await resolveEffectiveSubagentPolicy(req).then(
+					() => undefined,
+					(caught: unknown) => caught,
+				);
+				expect(error).toBeInstanceOf(StructuredSubagentError);
+				expect((error as StructuredSubagentError).kind).toBe("preflight");
+				expect((error as Error).message).toContain("task.perCallServiceTier");
+			}
+		}
 	});
 
-	it("prefers explicit serviceTier over a user-tagged session agent's serviceTier", async () => {
+	it("refuses per-call serviceTier when it conflicts with task.agentServiceTierOverrides or a user-tagged tier", async () => {
 		mockDiscovery(AGENT);
-		const taggedAgent: AgentDefinition = { ...AGENT, serviceTier: "flex" };
-		const policy = await resolveEffectiveSubagentPolicy(
+		const overrideErr = await resolveEffectiveSubagentPolicy(
 			request({
-				serviceTier: "ultrafast",
-				session: session({ sessionAgents: [taggedAgent] }),
+				serviceTier: "priority",
+				session: session({
+					config: { "task.perCallServiceTier": "on", "task.agentServiceTierOverrides": { worker: "ultrafast" } },
+				}),
 			}),
+		).then(
+			() => undefined,
+			(caught: unknown) => caught,
 		);
-		expect(policy.serviceTierOverride).toBe("ultrafast");
+		expect(overrideErr).toBeInstanceOf(StructuredSubagentError);
+		expect((overrideErr as Error).message).toContain("task.agentServiceTierOverrides");
+
+		const taggedAgent: AgentDefinition = { ...AGENT, name: "m1", serviceTier: "flex" };
+		const taggedErr = await resolveEffectiveSubagentPolicy(
+			request({
+				agent: "m1",
+				serviceTier: "ultrafast",
+				session: session({ config: { "task.perCallServiceTier": "on" }, sessionAgents: [taggedAgent] }),
+			}),
+		).then(
+			() => undefined,
+			(caught: unknown) => caught,
+		);
+		expect(taggedErr).toBeInstanceOf(StructuredSubagentError);
+		expect((taggedErr as Error).message).toContain("tagged service tier");
 	});
 
 	it("falls back to agent.serviceTier, then task.agentServiceTierOverrides, then undefined (tier.subagent)", async () => {
@@ -432,10 +469,13 @@ describe("structured subagent serviceTier", () => {
 		expect((await resolveEffectiveSubagentPolicy(request())).serviceTierOverride).toBeUndefined();
 	});
 
-	it.each(["turbo", "", "Priority"])("rejects invalid serviceTier %j at preflight", async serviceTier => {
+	it.each(["turbo", "", "Priority"])("rejects invalid serviceTier %j at preflight when enabled", async serviceTier => {
 		mockDiscovery();
 		const error = await resolveEffectiveSubagentPolicy(
-			request({ serviceTier: serviceTier as unknown as ServiceTierInheritSettingValue }),
+			request({
+				serviceTier: serviceTier as unknown as ServiceTierInheritSettingValue,
+				session: session({ config: { "task.perCallServiceTier": "on" } }),
+			}),
 		).then(
 			() => undefined,
 			(caught: unknown) => caught,
@@ -447,11 +487,14 @@ describe("structured subagent serviceTier", () => {
 		}
 	});
 
-	it("rejects non-string serviceTier values at preflight", async () => {
+	it("rejects non-string serviceTier values at preflight when enabled", async () => {
 		mockDiscovery();
 		for (const value of [42, true, ["priority"], { tier: "priority" }]) {
 			const error = await resolveEffectiveSubagentPolicy(
-				request({ serviceTier: value as unknown as ServiceTierInheritSettingValue }),
+				request({
+					serviceTier: value as unknown as ServiceTierInheritSettingValue,
+					session: session({ config: { "task.perCallServiceTier": "on" } }),
+				}),
 			).then(
 				() => undefined,
 				(caught: unknown) => caught,
@@ -462,12 +505,12 @@ describe("structured subagent serviceTier", () => {
 		}
 	});
 
-	it("passes an explicit serviceTier through runStructuredSubagent to the executor", async () => {
-		mockDiscovery({ ...AGENT, serviceTier: "none" });
+	it("passes an opt-in per-spawn serviceTier through runStructuredSubagent to the executor", async () => {
+		mockDiscovery(AGENT);
 		const dispatched = captureDispatch();
 		await settle({
 			serviceTier: "ultrafast",
-			session: session({ config: { "task.agentServiceTierOverrides": { worker: "flex" } } }),
+			session: session({ config: { "task.perCallServiceTier": "on" } }),
 		});
 		expect(dispatched).toHaveLength(1);
 		expect(dispatched[0]?.serviceTierOverride).toBe("ultrafast");

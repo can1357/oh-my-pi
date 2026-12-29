@@ -34,6 +34,8 @@ export interface EvalToolDescriptionOptions {
 	autoProvision?: boolean;
 	/** `task.perCallModel` accepts `model` for eval: advertise it on `agent()`/`workpool()`. Default: false. */
 	perCallModel?: boolean;
+	/** `task.perCallServiceTier` accepts `serviceTier` for eval: advertise it on `agent()`/`workpool()`. Default: false. */
+	perCallServiceTier?: boolean;
 	/** Operator-owned role selectors and narrowing allowlist; bare values use the current model registry. */
 	perCallModelAdvertisement?: PerCallModelAdvertisement;
 	/** Canonical and wire names currently accepted by the session tool bridge. */
@@ -57,6 +59,7 @@ export function evalTemplateContext(options: EvalToolDescriptionOptions) {
 		spawnAllowedAgentsText: spawnPolicy.allowedPromptText,
 		autoProvision: options.autoProvision ?? true,
 		perCallModel: options.perCallModel ?? false,
+		perCallServiceTier: options.perCallServiceTier ?? false,
 		perCallModelAdvertisement: options.perCallModelAdvertisement,
 		timeoutDefault,
 		timeoutRaisable: clampTimeout("eval", TOOL_TIMEOUTS.eval.max, options.maxTimeout) > timeoutDefault,

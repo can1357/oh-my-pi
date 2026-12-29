@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import type { Model } from "@oh-my-pi/pi-ai";
+import type { Model, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
+import type { ServiceTierInheritSettingValue } from "@oh-my-pi/pi-coding-agent/config/service-tier";
 import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
@@ -31,7 +32,9 @@ let runs = 0;
 /** Runs a bundled `worker` on `perCallModel` through the real executor, with `model` as the only registry entry. */
 async function runWorker(options: {
 	model: Model;
-	perCallModel: string;
+	perCallModel?: string;
+	serviceTier?: ServiceTierInheritSettingValue;
+	parentServiceTier?: ServiceTierByFamily;
 	effort?: TaskEffort;
 	spawnHookModel?: string;
 	settings?: Settings;
@@ -52,17 +55,23 @@ async function runWorker(options: {
 		authStorage.close();
 		await dir.remove();
 	});
-	authStorage.keys.setRuntime("mock", "test-key");
+	authStorage.keys.setRuntime(model.provider, "test-key");
 	registerMockApi(sourceId);
 	const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));
 	const find = modelRegistry.find.bind(modelRegistry);
 	vi.spyOn(modelRegistry, "find").mockImplementation((provider, id) =>
-		provider === "mock" && id === model.id ? model : find(provider, id),
+		provider === model.provider && id === model.id ? model : find(provider, id),
 	);
 	vi.spyOn(modelRegistry, "getAvailable").mockImplementation(() => [model]);
 	vi.spyOn(modelRegistry, "getAll").mockImplementation(() => [model]);
 	options.setup?.(modelRegistry);
-	mockDiscovery([{ ...testAgent("worker"), tools: ["read"] }]);
+	mockDiscovery([
+		{
+			...testAgent("worker"),
+			...(options.perCallModel === undefined ? { model: [`${model.provider}/${model.id}`] } : {}),
+			tools: ["read"],
+		},
+	]);
 	const session = taskSession(undefined, {
 		cwd,
 		settings: options.settings ?? perCallSettings(model),
@@ -73,6 +82,7 @@ async function runWorker(options: {
 		enableLsp: false,
 		enableIrc: false,
 		getSessionAgents: () => [],
+		...(options.parentServiceTier ? { getServiceTier: () => options.parentServiceTier as ServiceTierByFamily } : {}),
 		emitBeforeSubagentSpawn: options.spawnHookModel ? async () => ({ model: options.spawnHookModel }) : undefined,
 	});
 	const execution = await runStructuredSubagent({
@@ -80,7 +90,8 @@ async function runWorker(options: {
 		invocationKind: "task",
 		assignment: options.assignment ?? "Answer the question.",
 		agent: "worker",
-		perCallModel: options.perCallModel,
+		...(options.perCallModel !== undefined ? { perCallModel: options.perCallModel } : {}),
+		...(options.serviceTier !== undefined ? { serviceTier: options.serviceTier } : {}),
 		effort: options.effort,
 		structured: false,
 		identity: { id: agentId },
@@ -233,5 +244,49 @@ describe("per-call exact selection after background discovery", () => {
 			perCallModelIdentity: identity,
 			perCallThinkingLevel: level,
 		});
+	});
+
+	it("delivers per-spawn serviceTier on the spawned child's outbound model request", async () => {
+		const ultrafastModel = createMockModel({
+			provider: "openai",
+			id: "gpt-test-ultrafast",
+			handler: () => ({ content: ["Fast reply."] }),
+		});
+		const fastResult = await runWorker({
+			model: ultrafastModel,
+			serviceTier: "ultrafast",
+			settings: Settings.isolated({
+				"task.maxRecursionDepth": 2,
+				"task.perCallServiceTier": "on",
+				"task.isolation.enabled": false,
+				"compaction.enabled": false,
+				"tier.openai": "none",
+			}),
+		});
+		expect(fastResult.exitCode).toBe(0);
+		expect(ultrafastModel.calls).toHaveLength(1);
+		expect(ultrafastModel.calls[0]?.options?.serviceTier).toBe("ultrafast");
+
+		const standardModel = createMockModel({
+			provider: "openai",
+			id: "gpt-test-standard",
+			handler: () => ({ content: ["Standard reply."] }),
+		});
+		const standardResult = await runWorker({
+			model: standardModel,
+			serviceTier: "none",
+			parentServiceTier: { openai: "priority" },
+			settings: Settings.isolated({
+				"task.maxRecursionDepth": 2,
+				"task.perCallServiceTier": "on",
+				"task.isolation.enabled": false,
+				"compaction.enabled": false,
+				"tier.openai": "priority",
+				"tier.subagent": "inherit",
+			}),
+		});
+		expect(standardResult.exitCode).toBe(0);
+		expect(standardModel.calls).toHaveLength(1);
+		expect(standardModel.calls[0]?.options?.serviceTier).toBeUndefined();
 	});
 });

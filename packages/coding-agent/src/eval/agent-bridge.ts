@@ -3,17 +3,14 @@
  */
 import { type } from "@oh-my-pi/omptype";
 import type { AsyncJob, AsyncJobManagerApi } from "../async";
-import {
-	isServiceTierInheritSettingValue,
-	SERVICE_TIER_INHERIT_SETTING_VALUES,
-	type ServiceTierInheritSettingValue,
-} from "../config/service-tier";
+import type { ServiceTierInheritSettingValue } from "../config/service-tier";
 import type { Settings } from "../config/settings";
 import { MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createEvalCustomTools, describeEvalTools } from "../task/eval-tools";
 import {
 	buildStructuredSubagentRecoveryHint,
 	invalidModelSelectorReason,
+	invalidServiceTierReason,
 	normalizeModelSelector,
 	reserveStructuredSubagentId,
 	resolveEffectiveSubagentPolicy,
@@ -191,13 +188,12 @@ function parseAgentArgs(args: unknown, settings: Settings): EvalAgentArgs {
 	const model = normalizeModelSelector(result.model);
 	const selectorProblem = invalidModelSelectorReason(model, "agent()", { settings, invocationKind: "eval" });
 	if (selectorProblem) throw new ToolError(selectorProblem);
-	const serviceTier = result.serviceTier;
-	if (serviceTier !== undefined && !isServiceTierInheritSettingValue(serviceTier)) {
-		const received = typeof serviceTier === "string" ? JSON.stringify(serviceTier) : String(serviceTier);
-		throw new ToolError(
-			`Invalid \`serviceTier\` value ${received} for agent(). Expected one of: ${SERVICE_TIER_INHERIT_SETTING_VALUES.join(", ")}.`,
-		);
-	}
+	const serviceTierProblem = invalidServiceTierReason(result.serviceTier, "agent()", {
+		settings,
+		invocationKind: "eval",
+	});
+	if (serviceTierProblem) throw new ToolError(serviceTierProblem);
+	const serviceTier = result.serviceTier as ServiceTierInheritSettingValue | undefined;
 	return { ...result, model, serviceTier };
 }
 

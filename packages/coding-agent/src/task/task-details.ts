@@ -83,7 +83,7 @@ export interface TaskItem {
 	agent?: string;
 	/** One exact per-call model, gated by `task.perCallModel`. */
 	model?: string;
-	/** Per-spawn service tier override; outranks the agent's tagged tier and `task.agentServiceTierOverrides`. */
+	/** Per-spawn service tier, gated by `task.perCallServiceTier`; conflicts with user-tagged tiers and `task.agentServiceTierOverrides`. */
 	serviceTier?: ServiceTierInheritSettingValue;
 	/** Inline instructions; exactly one of task or steps is required. */
 	task?: string;

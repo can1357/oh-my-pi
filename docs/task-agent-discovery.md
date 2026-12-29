@@ -252,11 +252,11 @@ A call's per-call `model` (task item / flat call, eval `agent()` / `workpool()`;
 
 `task.perCallModel` decides where a model-facing call may pick its model:
 
-| Value           | Behavior                                                                                                                                                                                                    |
-| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Value           | Behavior                                                                                                                                                                                                                     |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `off` (default) | A task item, flat call, `agent()` or `workpool()` that passes `model` fails preflight. The task schema does not advertise the field, but a sent one still reaches preflight; an empty task `model` (`""`) counts as omitted. |
-| `eval`          | Accepted by eval `agent()` and `workpool()` only; task items behave as `off`. Use it to route a specialist (e.g. a pinned `reviewer`) from a script while ordinary delegation keeps its configured routing. |
-| `on`            | Accepted everywhere.                                                                                                                                                                                        |
+| `eval`          | Accepted by eval `agent()` and `workpool()` only; task items behave as `off`. Use it to route a specialist (e.g. a pinned `reviewer`) from a script while ordinary delegation keeps its configured routing.                  |
+| `on`            | Accepted everywhere.                                                                                                                                                                                                         |
 
 Only the operator's layers can turn it on: a project's `task.perCallModel` can lower the mode (`on` → `eval` → `off`) but never raise it.
 
@@ -311,11 +311,15 @@ and the bundled scout/sonic ceiling, so it can raise a budget the global setting
 disables that agent's guard, and `null` clears an entry from a lower settings layer. Agents without an
 entry keep the global setting capped by their bundled ceiling. See [task](./tools/task.md#limits--caps).
 
-Service-tier precedence is independent of model selection: an explicit per-spawn `serviceTier`
-(`task` item `serviceTier`, `eval` `agent(..., serviceTier)` / `service_tier`, or `workpool(..., serviceTier)` / `service_tier`)
-outranks a user-tagged model agent's `serviceTier`, which outranks an exact, case-sensitive
-`task.agentServiceTierOverrides[agentName]` entry, which overrides `tier.subagent`; omitting all of
-them preserves `tier.subagent`. `inherit` snapshots the parent session's live per-family tiers
+Service-tier precedence is independent of model selection: a user-tagged model agent's `serviceTier`
+outranks an exact, case-sensitive `task.agentServiceTierOverrides[agentName]` entry, which overrides
+`tier.subagent`; omitting both preserves `tier.subagent`. When `task.perCallServiceTier` (`"off"`
+default, `"eval"`, or `"on"`; operator-controlled so project settings can only turn it off) allows
+the calling surface, a per-spawn `serviceTier` (`task` item `serviceTier`, `eval`
+`agent(..., serviceTier)` / `service_tier`, or `workpool(..., serviceTier)` / `service_tier`) sets
+the child's tier in place of `tier.subagent`; passing it for an agent that already has a user-tagged
+tier or a `task.agentServiceTierOverrides[agentName]` entry fails preflight as a conflict. `inherit`
+snapshots the parent session's live per-family tiers
 (including `/fast` changes) for the next spawn. The child session resolves a concrete value against
 the model it finally settles on — after auth fallback and after patterns only the session can
 resolve, such as extension-registered models — and populates only that model's provider family when
