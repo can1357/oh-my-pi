@@ -303,6 +303,13 @@ describe("pr:// protocol handler", () => {
 		},
 	);
 
+	it.each(["pr://owner/repo%2Fsub/123", "pr://ghe%2Fowner/repo/123", "pr://123/diff/2/3"])(
+		"rejects %s instead of reading another repository",
+		async url => {
+			await expect(InternalUrlRouter.instance().resolve(url)).rejects.toThrow(/Invalid pr:\/\/ URL/);
+		},
+	);
+
 	it.each(["ghe.example.com", "ghe"])("routes a host prefix to %s regardless of dots", async host => {
 		const spy = mockPr(77);
 		const resource = await InternalUrlRouter.instance().resolve(`pr://${host}/owner/example/77`);

@@ -29,7 +29,13 @@ async function writeInstall(temp: TempDir, nested: boolean, withCodingAgent: boo
 			path.join(dir, "package.json"),
 			JSON.stringify({
 				name: `@oh-my-pi/${npmDir}`,
-				exports: { ".": "./src/index.ts", "./oauth": "./src/oauth.ts", "./sub/*": "./src/sub/*.ts" },
+				exports: {
+					".": "./src/index.ts",
+					"./oauth": "./src/oauth.ts",
+					"./sub/*": "./src/sub/*.ts",
+					// Never written, like the natives `.wasm` in a checkout that did not build it.
+					"./addon.wasm": "./native/addon.wasm",
+				},
 			}),
 		);
 		// A top-level assignment survives tree shaking.
