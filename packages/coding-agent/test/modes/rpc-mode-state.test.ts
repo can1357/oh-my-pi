@@ -59,6 +59,20 @@ it("get_state reports dictation as available offline when a dictation model matc
 	}
 }, 30_000);
 
+it("get_state follows a model preset switch", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-preset-");
+	const client = clientFor(dir.path(), ["model-preset"]);
+	try {
+		await client.start();
+		expect((await client.getState()).modelPresets).toEqual({ names: ["alpha"], active: null });
+
+		await client.promptAndWait("/modelpreset switch alpha");
+		expect((await client.getState()).modelPresets).toEqual({ names: ["alpha"], active: "alpha" });
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
 it("get_state reports every mode off when settings leave them off", async () => {
 	using dir = TempDir.createSync("omp-rpc-mode-state-off-");
 	const client = clientFor(dir.path());

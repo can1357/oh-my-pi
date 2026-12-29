@@ -32,7 +32,6 @@ function diffFile(
 		...extra,
 	};
 }
-const H = "@@ -1,9 +1,10 @@";
 const TEXT: TextReviewSource = {
 	id: "t",
 	kind: "message",

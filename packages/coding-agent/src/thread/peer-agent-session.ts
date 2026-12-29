@@ -21,6 +21,7 @@ import type {
 	AgentSessionHandle,
 	AgentSessionLoopHandle,
 	AgentSessionManagerHandle,
+	InheritedContext,
 } from "../session/agent-session-handle";
 import type { AgentSessionEvent, AgentSessionEventListener } from "../session/agent-session-events";
 import type {
@@ -241,6 +242,10 @@ export class PeerAgentSession implements AgentSessionHandle {
 
 	reloadContext(keepCache?: boolean): Promise<HeadReload> {
 		return mainBridge().remote.call("reloadContext", this, keepCache);
+	}
+
+	inheritableContext(): Promise<InheritedContext> {
+		return mainBridge().remote.call("inheritableContext", this);
 	}
 
 	async renderTranscript(options: TranscriptViewOptions): Promise<string | null> {

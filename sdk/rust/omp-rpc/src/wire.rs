@@ -764,6 +764,8 @@ pub struct Usage {
 	pub aiu: Option<Map<String, Value>>,
 	/// The model reports AI credits and this call's billing frame never arrived.
 	pub aiu_missing: Option<bool>,
+	/// The provider omitted the cache-read count. Zero is not an observed miss.
+	pub cache_read_missing: Option<bool>,
 	/// The provider reported no token counts: they and `cost` are unknown, not zero.
 	pub tokens_missing: Option<bool>,
 	/// Every key not decoded into a declared field.
@@ -818,6 +820,9 @@ impl Serialize for Usage {
 		if let Some(value) = &self.aiu_missing {
 			map.serialize_entry("aiuMissing", value)?;
 		}
+		if let Some(value) = &self.cache_read_missing {
+			map.serialize_entry("cacheReadMissing", value)?;
+		}
 		if let Some(value) = &self.tokens_missing {
 			map.serialize_entry("tokensMissing", value)?;
 		}
@@ -838,6 +843,7 @@ impl Serialize for Usage {
 				"credits" if self.credits.is_some() => continue,
 				"aiu" if self.aiu.is_some() => continue,
 				"aiuMissing" if self.aiu_missing.is_some() => continue,
+				"cacheReadMissing" if self.cache_read_missing.is_some() => continue,
 				"tokensMissing" if self.tokens_missing.is_some() => continue,
 				_ => {}
 			}
@@ -866,6 +872,7 @@ impl<'de> Deserialize<'de> for Usage {
 			credits: take(&mut extra, "credits"),
 			aiu: take(&mut extra, "aiu"),
 			aiu_missing: take(&mut extra, "aiuMissing"),
+			cache_read_missing: take(&mut extra, "cacheReadMissing"),
 			tokens_missing: take(&mut extra, "tokensMissing"),
 			extra,
 		})

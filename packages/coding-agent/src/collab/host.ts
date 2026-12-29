@@ -22,8 +22,7 @@ import type {
 	AgentEvent as WireAgentEvent,
 	SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
-import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
-import type { Settings } from "../config/settings";
+import { modelPresetsState } from "../config/model-presets";
 import { cfgContinueShortcuts } from "../modes/settings";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
@@ -663,18 +662,9 @@ export class CollabHost {
 			}
 		}
 		this.#registryUnsubscribe = AgentRegistry.global().onChange(() => this.#scheduleAgentsBroadcast());
-		// Config edits (a saved preset deleted, a project preset reloaded) change the
-		// state frame's preset list or active preset without a session entry. Layer
-		// rebuilds cover reloads that change preset ownership or validity without
-		// changing any effective setting value.
-		const onSettingsChange = () => this.#scheduleStateBroadcast();
-		const settingsUnsubscribers: (() => void)[] = [this.#ctx.settings.onAnyEffectiveChange(onSettingsChange)];
-		for (let settings: Settings | undefined = this.#ctx.settings; settings; settings = settings.overlayParent()) {
-			settingsUnsubscribers.push(settings.onLayersChange(onSettingsChange));
-		}
-		this.#settingsUnsubscribe = () => {
-			for (const unsubscribe of settingsUnsubscribers) unsubscribe();
-		};
+		// Not `onAnyEffectiveChange`: a project preset can shadow or invalidate the active one
+		// without changing any effective value.
+		this.#settingsUnsubscribe = this.#ctx.settings.onLayersChange(() => this.#scheduleStateBroadcast());
 		this.#ctx.sessionManager.onEntryAppended = entry => {
 			if (isWireSessionEntry(entry) && this.#broadcastAllowed()) {
 				const bounded = serializeReplicatedEntry(
@@ -1482,10 +1472,7 @@ export class CollabHost {
 				contextWindow: context.window,
 				percent: context.window > 0 ? (context.tokens / context.window) * 100 : 0,
 			},
-			modelPresets: {
-				names: getModelPresetNames(this.#ctx.settings),
-				active: findActiveModelPreset(this.#ctx.settings) ?? null,
-			},
+			modelPresets: modelPresetsState(this.#ctx.settings),
 			participants: this.participants,
 			continueShortcuts: [...cfgContinueShortcuts.get(this.#ctx.settings)],
 		};

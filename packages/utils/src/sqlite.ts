@@ -1,9 +1,10 @@
 /** Shared SQLite opening, error attribution, and result-code classification for persistent stores. */
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
+import { sqlite } from "./bun/builtin";
 import { getDbBusyTimeoutMs } from "./env";
 import { withFileLockSync } from "./file-lock";
 import { isEnoent } from "./fs-error";
@@ -13,6 +14,10 @@ import * as logger from "./logger";
 const BUSY_MAX_ATTEMPTS = 4;
 const BUSY_BASE_DELAY_MS = 100;
 const SQLITE_STORE_SUFFIXES = ["-wal", "-shm", "-journal", ""];
+
+function openBunDatabase(filename: string, options?: Record<string, unknown>): Database {
+	return new sqlite.Database(filename, options) as unknown as Database;
+}
 
 let sqliteLockShimInstalled: boolean | undefined;
 
@@ -198,7 +203,7 @@ async function openWithBusyRetries<T>(
 		const identity = sqliteFileIdentity(dbPath);
 		try {
 			ensureSqliteLockShim();
-			db = new Database(dbPath);
+			db = openBunDatabase(dbPath);
 			// WAL recovery can bypass the busy handler; both it and retries are needed (#2421).
 			db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
 			return await initialize(db);
@@ -222,7 +227,7 @@ function openOnce<T>(dbPath: string, initialize: (db: Database) => T, options: S
 	const identity = sqliteFileIdentity(dbPath);
 	try {
 		ensureSqliteLockShim();
-		db = new Database(dbPath);
+		db = openBunDatabase(dbPath);
 		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
 		return initialize(db);
 	} catch (caught) {
@@ -461,10 +466,10 @@ export interface SqliteReaderOptions {
  */
 export function openSqliteReader(filePath: string, { queryOnly = true }: SqliteReaderOptions = {}): Database {
 	const openReadWrite = () =>
-		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
+		configureSqliteReader(openBunDatabase(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
 	if (walSidecarsMissing(filePath)) return openReadWrite();
 	try {
-		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
+		return configureSqliteReader(openBunDatabase(filePath, { readonly: true, strict: true }), queryOnly);
 	} catch (error) {
 		if (!isSqliteCantOpenError(error)) throw error;
 	}
@@ -598,7 +603,7 @@ export function openQuarantinedStoreForSalvage(backupPath: string): SalvageSourc
 			if (!isEnoent(error)) throw error;
 		}
 		const probe = (): Database => {
-			const opened = new Database(copyPath);
+			const opened = openBunDatabase(copyPath);
 			try {
 				opened.query("SELECT count(*) FROM sqlite_master").get();
 				return opened;

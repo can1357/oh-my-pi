@@ -233,8 +233,8 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
  * Classify a model into the service-tier family whose knob governs it, or
  * `undefined` when the model exposes no serving-priority control.
  *
- * OpenRouter models are classified by id namespace (`anthropic/`, `google/`,
- * `openai/`); Claude on Bedrock/Vertex (api `anthropic-messages`) is the
+ * OpenRouter and Stencil models are classified by id namespace (`anthropic/`,
+ * `google/`, `openai/`); Claude on Bedrock/Vertex (api `anthropic-messages`) is the
  * anthropic family even though its provider is `amazon-bedrock`/`google-vertex`.
  * Custom OpenAI-compatible relays that serve OpenAI model ids are OpenAI family
  * too unless the provider owns a separate tier control (Fireworks) or rejects
@@ -248,7 +248,7 @@ export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | 
 			: undefined;
 	}
 	const provider = model.provider;
-	if (provider === "openrouter") {
+	if (provider === "openrouter" || provider === "stencil") {
 		if (model.identity.class === "anthropic") return "anthropic";
 		if (model.identity.class === "gemini") return "google";
 		if (model.identity.class === "openai") return "openai";
@@ -1869,6 +1869,11 @@ export interface ContextSnapshot {
 	 */
 	compactionEpoch?: number;
 	lastMessageTimestamp?: number;
+	/**
+	 * Snapcompact archive frames the request carried once every image limit had applied, never overstated. Absent when
+	 * its archive had none to send, or when that was not recorded.
+	 */
+	archiveFrames?: number;
 }
 
 /** A received Anthropic frame or SDK event. Only structural metadata is retained. */

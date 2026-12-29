@@ -62,7 +62,6 @@ async function reloadPlugins(
 		session,
 		sessionManager,
 		settings,
-		refreshSkillState: vi.fn(async () => {}),
 		refreshSlashCommandState,
 		showStatus,
 		showError,
