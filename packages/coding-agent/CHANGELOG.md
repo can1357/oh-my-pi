@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A side turn that reads the prompt cache is now counted even when the main session appends an entry while it is in flight, so the cache indicator keeps the entry warm and head reconciliation does not treat a live prefix as cold ([#24835](https://github.com/can1357/oh-my-pi/pull/24835) by [@eggpeat](https://github.com/eggpeat)).
+- `/review pr://<N>` now reviews that PR in the checkout's repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
+- In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
+- An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
+- Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
+- In Chromium, links that don’t open a page, such as downloads and `mailto:` links, no longer delay the next browser call while the current page is loading. Click and `tab.check()` timeouts for hidden checkboxes and radio buttons now suggest a label selector when one uniquely identifies the label ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz), [#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz)).
+- The Codex cache indicator, its tooltip, and `/session` now show actual cache usage for the last reply rather than predicting a hit on the next request ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Breaking Changes
@@ -42,16 +52,6 @@
 - Automatic compaction shortens long tool output before removing images when Spotlight or `shake` cannot free enough context. When resuming with an expired prompt cache, idle Shake and Spotlight run and appear on the context meter only if they free at least 20% of the context ([#24869](https://github.com/can1357/oh-my-pi/pull/24869) by [@Xytronix](https://github.com/Xytronix)).
 - `/git` no longer fails or hangs on very large files or diffs and explains when a file cannot be shown. Diffs with more than 5,120 added and removed lines combined may mark more lines as changed when blocks are moved or repeated ([#24843](https://github.com/can1357/oh-my-pi/pull/24843) by [@Xytronix](https://github.com/Xytronix), [#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 - Diffs no longer mistake an embedded `diff --git` string after a carriage return or Unicode line separator for a new file in reviews, PR diffs, `omp git`, or merged changes from isolated agents ([#24842](https://github.com/can1357/oh-my-pi/pull/24842) by [@Xytronix](https://github.com/Xytronix)).
-
-### Fixed
-
-- A side turn that reads the prompt cache is now counted even when the main session appends an entry while it is in flight, so the cache indicator keeps the entry warm and head reconciliation does not treat a live prefix as cold ([#24835](https://github.com/can1357/oh-my-pi/pull/24835) by [@eggpeat](https://github.com/eggpeat)).
-- `/review pr://<N>` now reviews that PR in the checkout's repository, and `/review` accepts `pr://` references on GitHub Enterprise hosts ([#24054](https://github.com/can1357/oh-my-pi/pull/24054) by [@pwagland](https://github.com/pwagland)).
-- In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
-- An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
-- Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
-- In Chromium, links that don’t open a page, such as downloads and `mailto:` links, no longer delay the next browser call while the current page is loading. Click and `tab.check()` timeouts for hidden checkboxes and radio buttons now suggest a label selector when one uniquely identifies the label ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz), [#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz)).
-- The Codex cache indicator, its tooltip, and `/session` now show actual cache usage for the last reply rather than predicting a hit on the next request ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.16] - 2026-12-29
 
