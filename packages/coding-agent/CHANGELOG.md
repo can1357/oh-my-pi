@@ -5,6 +5,7 @@
 ### Fixed
 
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
+- Reading a SQLite database with a trailing `:raw` or line-range selector (for example `file.db?q=SELECT * FROM items LIMIT 4:raw`) now works instead of failing with a SQLite syntax error ([#23791](https://github.com/can1357/oh-my-pi/pull/23791) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.9.0] - 2026-12-29
 
@@ -46,10 +47,6 @@
 - Automatic compaction shortens long tool output before removing images when Spotlight or `shake` cannot free enough context. When resuming with an expired prompt cache, idle Shake and Spotlight run and appear on the context meter only if they free at least 20% of the context ([#24869](https://github.com/can1357/oh-my-pi/pull/24869) by [@Xytronix](https://github.com/Xytronix)).
 - `/git` no longer fails or hangs on very large files or diffs and explains when a file cannot be shown. Diffs with more than 5,120 added and removed lines combined may mark more lines as changed when blocks are moved or repeated ([#24843](https://github.com/can1357/oh-my-pi/pull/24843) by [@Xytronix](https://github.com/Xytronix), [#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 - Diffs no longer mistake an embedded `diff --git` string after a carriage return or Unicode line separator for a new file in reviews, PR diffs, `omp git`, or merged changes from isolated agents ([#24842](https://github.com/can1357/oh-my-pi/pull/24842) by [@Xytronix](https://github.com/Xytronix)).
-
-### Fixed
-
-- Reading a SQLite database with a trailing `:raw` or line-range selector (for example `file.db?q=SELECT * FROM items LIMIT 4:raw`) now works instead of failing with a SQLite syntax error ([#23791](https://github.com/can1357/oh-my-pi/pull/23791) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.16] - 2026-12-29
 
