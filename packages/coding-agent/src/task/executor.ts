@@ -750,8 +750,6 @@ export interface ExecutorOptions {
 	 * passes its own `getAgentId()`).
 	 */
 	parentAgentId?: string;
-	/** Registry id of the agent `parentAgentId` belongs to, when that names an advisor (`AgentRef.parentOwnerId`). */
-	parentOwnerId?: string;
 	/** Runtime identity of the spawning session; names alone can collide across roots. */
 	parentSessionKey?: string;
 	/**
@@ -6250,7 +6248,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					parentTaskPrefix: id,
 					asyncJobManager: options.asyncJobManager,
 					parentAgentId: options.parentAgentId,
-					parentOwnerId: options.parentOwnerId,
 					parentSessionKey: options.parentSessionKey,
 					// The child's own spawns join the same main session's tree; a warm revive builds from this spec too.
 					rootSessionId: options.rootSessionId,

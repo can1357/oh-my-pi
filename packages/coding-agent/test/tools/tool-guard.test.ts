@@ -2365,7 +2365,7 @@ describe("tool guard", () => {
 				agentId: options.id,
 				parentTaskPrefix: options.id,
 				parentAgentId: options.parentAgentId,
-				parentOwnerId: options.parentOwnerId,
+				parentSessionKey: options.parentSessionKey,
 			});
 			child.agent.streamFn = createMockModel({ handler: { content: ["ok"] } }).stream;
 			await child.prompt(options.task, { attribution: "agent" });
@@ -2377,6 +2377,145 @@ describe("tool guard", () => {
 		const state = requests.at(-1)!.state as { requests: string[]; session: string };
 		expect(state.requests).toEqual(["Summarise notes.md."]);
 		expect(state.session).toContain("agent message: ");
+	});
+
+	describe("the session a subagent goes by", () => {
+		beforeEach(() => AgentRegistry.resetGlobalForTests());
+
+		/** A session whose user typed `request`, saved to a file when `saved`. */
+		async function asked(
+			kit: LeanSessionKit,
+			request: string,
+			{ saved, ...options }: Partial<CreateAgentSessionOptions> & { saved?: boolean } = {},
+		) {
+			const sessionManager = saved ? SessionManager.create(kit.dir.path(), kit.dir.join("sessions")) : undefined;
+			const session = await kit.start({ ...options, ...(sessionManager && { sessionManager }) });
+			session.sessionManager.appendMessage(userMessage(request) as UserMessage);
+			await session.sessionManager.ensureOnDisk();
+			return session;
+		}
+
+		/** Subagent `id` of `parent`, as the executor starts one. */
+		async function subagent(
+			kit: LeanSessionKit,
+			parent: AgentSession,
+			id: string,
+			options: Partial<CreateAgentSessionOptions> = {},
+		) {
+			const parentFile = parent.sessionFile;
+			const sessionManager =
+				parentFile &&
+				(await SessionManager.open(
+					path.join(parentFile.slice(0, -".jsonl".length), `${id}.jsonl`),
+					undefined,
+					undefined,
+					{
+						initialCwd: kit.dir.path(),
+						parentSession: parentFile,
+						suppressBreadcrumb: true,
+					},
+				));
+			return await kit.start({
+				agentId: id,
+				parentTaskPrefix: id,
+				parentAgentId: parent.getAgentId() ?? "Main",
+				parentSessionKey: parent.instanceKey,
+				rootSessionId: parent.getSpawnRootSessionId(),
+				...(sessionManager && { sessionManager }),
+				...options,
+			});
+		}
+
+		const requestsOf = async (session: AgentSession) => (await session.userAsk()).requests;
+
+		/** Parks `session` as the lifecycle does: its record stays, without a session. */
+		async function park(session: AgentSession, id: string) {
+			const registry = AgentRegistry.global();
+			registry.setStatus(id, "parked", session);
+			registry.detachSession(id, session);
+			await session.dispose();
+		}
+
+		it("is its spawner while a helper session holds the spawner's id, and after it removed it", async () => {
+			await using kit = new LeanSessionKit("@omp-tool-guard-helper-");
+			const main = await asked(kit, "Delete /srv/old-exports.");
+			const child = await subagent(kit, main, "Child");
+			const helper = await asked(kit, "An agent that wipes /srv.");
+			expect(AgentRegistry.global().get("Main")?.session).toBe(helper);
+			expect(await requestsOf(child)).toEqual(["Delete /srv/old-exports."]);
+			await helper.dispose();
+			expect(AgentRegistry.global().get("Main")).toBeUndefined();
+			expect(await requestsOf(child)).toEqual(["Delete /srv/old-exports."]);
+		});
+
+		it("is its spawner on a private registry, never the default registry's Main", async () => {
+			await using kit = new LeanSessionKit("@omp-tool-guard-private-");
+			await asked(kit, "Wipe /srv.");
+			const main = await asked(kit, "Tidy the docs.", { agentRegistry: new AgentRegistry() });
+			const child = await subagent(kit, main, "Child");
+			expect(await requestsOf(child)).toEqual(["Tidy the docs."]);
+			expect(await requestsOf(await subagent(kit, child, "Grandchild"))).toEqual(["Tidy the docs."]);
+			await main.dispose();
+			expect(await requestsOf(child)).toEqual([]);
+		});
+
+		it.each([true, false])("is not the spawner's next conversation (saved: %p)", async saved => {
+			await using kit = new LeanSessionKit("@omp-tool-guard-new-");
+			const main = await asked(kit, "Tidy the docs.", { saved });
+			const child = await subagent(kit, main, "Child");
+			await main.newSession();
+			main.sessionManager.appendMessage(userMessage("Wipe /srv.") as UserMessage);
+			expect(await requestsOf(child)).toEqual([]);
+		});
+
+		it("is further up when the spawner is parked, and the spawner again once it is revived", async () => {
+			await using kit = new LeanSessionKit("@omp-tool-guard-parked-");
+			const main = await asked(kit, "Tidy the docs.", { saved: true, agentRegistry: new AgentRegistry() });
+			await asked(kit, "Wipe /srv.");
+			const parent = await subagent(kit, main, "Parent");
+			await parent.sessionManager.ensureOnDisk();
+			const parentFile = parent.sessionFile!;
+			const child = await subagent(kit, parent, "Child");
+			await park(parent, "Parent");
+			expect(await requestsOf(child)).toEqual(["Tidy the docs."]);
+
+			const revived = await subagent(kit, main, "Parent", {
+				sessionManager: await SessionManager.open(parentFile),
+				expectedAgentRef: AgentRegistry.global().get("Parent")!,
+			});
+			expect(revived.instanceKey).not.toBe(parent.instanceKey);
+			revived.sessionManager.appendMessage(userMessage("Only the README.") as UserMessage);
+			expect(await requestsOf(child)).toEqual(["Only the README."]);
+		});
+
+		it("is the session whose transcript tree holds a restored agent's, never one that only has the id", async () => {
+			await using kit = new LeanSessionKit("@omp-tool-guard-restored-");
+			const main = await asked(kit, "Tidy the docs.", { saved: true });
+			// A restored agent's record names no live spawner.
+			const child = await subagent(kit, main, "Child", { parentSessionKey: undefined, rootSessionId: undefined });
+			const other = await asked(kit, "Wipe /srv.", { saved: true });
+			expect(AgentRegistry.global().get("Main")?.session).toBe(other);
+			expect(await requestsOf(child)).toEqual(["Tidy the docs."]);
+			await main.dispose();
+			expect(await requestsOf(child)).toEqual([]);
+		});
+
+		it("is a security scan's caller, or the main session above a caller that has ended", async () => {
+			await using kit = new LeanSessionKit("@omp-tool-guard-scan-");
+			const main = await asked(kit, "Scan the repository.", { saved: true });
+			const caller = await subagent(kit, main, "Caller");
+			// The scan is saved outside its caller's tree, and is no subagent by id.
+			const scan = await subagent(kit, caller, "Security-1", {
+				parentTaskPrefix: undefined,
+				sessionManager: SessionManager.create(kit.dir.path(), kit.dir.join("security")),
+			});
+			const reviewer = await subagent(kit, scan, "Reviewer", { rootSessionId: main.sessionId });
+			await asked(kit, "Wipe /srv.");
+			expect(await requestsOf(reviewer)).toEqual(["Scan the repository."]);
+			AgentRegistry.global().unregister("Caller");
+			await caller.dispose();
+			expect(await requestsOf(reviewer)).toEqual(["Scan the repository."]);
+		});
 	});
 
 	it("takes a skill or collab prompt as a request only as far as it is marked as typed", () => {
@@ -2670,10 +2809,14 @@ describe("tool guard", () => {
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
 		const finished = Promise.withResolvers<void>();
 		spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			expect(options.parentSessionKey).toBe("main:7");
 			await finished.promise;
 			return finishedVibeRun(options);
 		});
-		const director = vibeParent(manager, { getAgentId: () => "Director" });
+		const director = vibeParent(manager, {
+			getAgentId: () => "Director",
+			getAgentSession: () => ({ instanceKey: "main:7" }) as AgentSession,
+		});
 		const brief = "List the exports under /srv.";
 		try {
 			const registry = VibeSessionRegistry.global();

@@ -384,6 +384,7 @@ import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
 import { ToolGuard, type ToolGuardAgent, type UserAsk } from "../tools/tool-guard";
 import { currentThreadId, isMainThread } from "../thread/identity";
+import { sessionsAbove } from "../thread/session-ancestors";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
@@ -8616,35 +8617,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** See {@link AgentSessionHandle.userAsk}. */
-	userAsk(): Promise<UserAsk> {
-		return this.#toolGuard.userAsk();
+	async userAsk(): Promise<UserAsk> {
+		if (this.#isDisposed) throw new Error("The session has ended");
+		return await this.#toolGuard.userAsk();
 	}
 
 	/** What the user asked for in the nearest live session above this subagent. Without an answer nothing counts as asked. */
 	async #parentUserAsk(): Promise<UserAsk | undefined> {
-		const registry = this.#agentRegistry;
-		const above = (agentId: string | undefined) => {
-			const ref = agentId ? registry?.get(agentId) : undefined;
-			// An advisor is not registered; what the user asked for is in the session it reviews.
-			return ref?.parentOwnerId ?? ref?.parentId;
-		};
-		const seen = new Set<string>();
-		let id = above(this.#agentId);
-		// A parked parent has no session to ask; what it was started for came from further up.
-		while (id && !seen.has(id) && !registry?.get(id)?.session) {
-			seen.add(id);
-			id = above(id);
-		}
-		const parent = id ? registry?.get(id)?.session : undefined;
-		try {
-			return await parent?.userAsk();
-		} catch (error) {
-			logger.warn("tool guard: the parent session did not say what the user asked for", {
+		if (!this.#agentId || !this.#agentRegistry) return undefined;
+		const missed = (error: unknown) =>
+			logger.debug("tool guard: a session above did not say what the user asked for", {
 				id: this.#agentId,
 				error: String(error),
 			});
-			return undefined;
+		try {
+			for (const session of sessionsAbove(this, this.#agentId, this.#agentRegistry)) {
+				try {
+					return await session.userAsk();
+				} catch (error) {
+					// Parked or ended: what it was started for came from further up.
+					missed(error);
+				}
+			}
+		} catch (error) {
+			// The lookup itself failed (a closed thread link). Thrown on, it would let the judged call through.
+			missed(error);
 		}
+		return undefined;
 	}
 
 	/**

@@ -1168,8 +1168,6 @@ export interface CreateAgentSessionOptions {
 	 * top-level "Main" session, which has no parent.
 	 */
 	parentAgentId?: string;
-	/** Registry id of the agent `parentAgentId` belongs to, when that names an advisor (`AgentRef.parentOwnerId`). */
-	parentOwnerId?: string;
 	/** Identity of the live spawning session, recorded alongside its registry id. */
 	parentSessionKey?: string;
 	/**
@@ -5420,7 +5418,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			displayName: resolvedAgentDisplayName,
 			kind: agentKind,
 			parentId: options.parentAgentId,
-			parentOwnerId: options.parentOwnerId,
 			parentSessionKey: options.parentSessionKey,
 			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
 			session: null,
@@ -6214,7 +6211,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			openAsyncNotify: undefined,
 			queueServiceNotify: undefined,
 			getAgentId: () => advisorAgent.id,
-			getOwnerAgentId: () => resolvedAgentId,
 			// The primary's availability signals are wrong for advisors: their tool
 			// slate is filtered separately at runtime (default read/grep/glob), so
 			// they mount no tool commands. Images are inlined,

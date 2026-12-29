@@ -50,7 +50,6 @@ export interface AgentsProbeOpenOptions {
 	gated?: boolean;
 	monitored?: boolean;
 	parentId?: string;
-	parentOwnerId?: string;
 	parentSessionKey?: string;
 }
 
@@ -207,7 +206,6 @@ const probe: AgentsProbe = {
 			displayName: id,
 			kind: "sub",
 			parentId: options.parentId,
-			parentOwnerId: options.parentOwnerId,
 			parentSessionKey: options.parentSessionKey,
 			session,
 			sessionFile: options.sessionFile ?? session.sessionFile ?? null,

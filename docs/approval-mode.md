@@ -174,7 +174,7 @@ A message counts as your request only when the way it reached omp says that you 
 
 The judge still sees a plain message that does not count, labelled as not known to be typed by you.
 
-After `/clear`, only what you ask for and answer from then on counts. A subagent goes by what counts in the session above it; one an advisor started, by what counts in the session the advisor reviews. The plan you approved last still counts, since `/clear` keeps it in force and omp gives it to the agent again; approve another plan or type a request that changes it to replace it.
+After `/clear`, only what you ask for and answer from then on counts. A subagent goes by what counts in the session above it; one an advisor started, by what counts in the session the advisor reviews. Once that session has moved on to another conversation (`/new`, `/resume`), what you ask for there does not count for the subagents of the old one. The plan you approved last still counts, since `/clear` keeps it in force and omp gives it to the agent again; approve another plan or type a request that changes it to replace it.
 
 What you say in a `/live` call does not count as asking, and neither does a steer or follow-up the voice server sends; the judge is shown neither: the agent gets the request in the voice model's words, and the call's saved transcript is no proof of yours, since an extension can write such an entry and a project's `live.endpoint` picks the server that transcribes. A risky call you asked for only aloud can therefore be refused, and a spoken request does not restart the refusal counts. Type the request, during the call or after it, or answer the agent's `ask` form.
 

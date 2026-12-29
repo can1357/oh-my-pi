@@ -89,8 +89,6 @@ export interface AgentRef {
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
-	/** Registry id of the agent `parentId` belongs to, when that names an advisor: no live advisor is registered. */
-	parentOwnerId?: string;
 	/** Identity of the live spawner, independent of its registry name. */
 	parentSessionKey?: string;
 	status: AgentStatus;
@@ -167,8 +165,6 @@ export interface RegisterInput {
 	displayName: string;
 	kind: AgentKind;
 	parentId?: string;
-	/** See {@link AgentRef.parentOwnerId}. */
-	parentOwnerId?: string;
 	/** Live identity of the session that spawned this agent. */
 	parentSessionKey?: string;
 	session: AgentSessionHandle | null;
@@ -296,7 +292,6 @@ export class AgentRegistry implements AgentRegistryApi {
 			displayName: input.displayName,
 			kind: input.kind,
 			parentId: input.parentId,
-			parentOwnerId: input.parentOwnerId,
 			parentSessionKey: input.parentSessionKey,
 			status: input.status ?? "running",
 			session: input.session,
@@ -360,7 +355,6 @@ export class AgentRegistry implements AgentRegistryApi {
 			displayName: current.displayName,
 			kind: current.kind,
 			parentId: current.parentId,
-			parentOwnerId: current.parentOwnerId,
 			parentSessionKey: current.parentSessionKey,
 			session: null,
 			sessionFile: current.sessionFile,

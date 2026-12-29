@@ -10,7 +10,7 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import type { AiuTotals } from "../../src/session/aiu-billing";
 import { AuthStorage } from "../../src/session/auth-storage";
@@ -52,7 +52,11 @@ function liveRef(id: string): AgentRef {
 	return ref;
 }
 
-async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promise<AgentSession> {
+async function mainSession(
+	id: string,
+	sessionAgents?: AgentDefinition[],
+	agentRegistry?: AgentRegistryApi,
+): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
@@ -71,6 +75,7 @@ async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promi
 		modelRegistry: new ModelRegistry(authStorage),
 		inheritedSessionAgents: sessionAgents,
 		agentId: id,
+		agentRegistry,
 	});
 	cleanups.push(async () => {
 		await session.dispose();
@@ -282,9 +287,29 @@ describe("agent bridging across subagent workers", () => {
 		await remote.prompt("Delete /srv/old.", { typedRequest: true });
 		expect((await remote.userAsk()).requests).toEqual(["Delete /srv/old."]);
 
-		// An advisor of Main started it, and no advisor is registered.
-		await probe.open("W2", { parentId: "advisor", parentOwnerId: "Main" });
+		// An advisor of Main started it: no advisor is registered, and the key is Main's.
+		await probe.open("W2", { parentId: "advisor", parentSessionKey: main.instanceKey });
 		expect((await mirrorOf(liveRef("W2").session).userAsk()).requests).toEqual(["Summarise notes.md."]);
+
+		// Another session holds the parent's id: the one that spawned the agent answers, on either thread.
+		const hidden = await mainSession("Main");
+		await hidden.prompt("Tidy the docs.", { typedRequest: true });
+		await probe.open("W3", { parentId: "Main", parentSessionKey: hidden.instanceKey });
+		expect((await mirrorOf(liveRef("W3").session).userAsk()).requests).toEqual(["Tidy the docs."]);
+		const child = await mainSession("Child", undefined, AgentRegistry.global());
+		AgentRegistry.global().register({
+			id: "Child",
+			displayName: "Child",
+			kind: "sub",
+			parentId: "Main",
+			parentSessionKey: remote.instanceKey,
+			session: child,
+		});
+		expect((await child.userAsk()).requests).toEqual(["Delete /srv/old."]);
+
+		// The spawner has ended, and nothing says the session that holds its id is an ancestor.
+		await hidden.dispose();
+		expect((await mirrorOf(liveRef("W3").session).userAsk()).requests).toEqual([]);
 	});
 
 	it("switches a worker-homed child to a granted model and applies viable effort on its next request", async () => {
