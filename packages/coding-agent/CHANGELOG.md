@@ -47,7 +47,7 @@
 - On Linux and macOS, the browser profiles omp keeps for each project and each `app` browser now hold at most about 100 MB of downloaded pages and 100 MB of compiled scripts; logins and site data are not touched. Windows keeps Chromium's own limits ([#24581](https://github.com/can1357/oh-my-pi/pull/24581) by [@will-bogusz](https://github.com/will-bogusz))
 - Spotlight now keeps the `== a.ts` or `==> a.log <==` line a command printed above each section when shortening `bash` output other than test logs, instead of leaving lines under the previous section's label ([#24432](https://github.com/can1357/oh-my-pi/pull/24432) by [@will-bogusz](https://github.com/will-bogusz))
 - Returning to a long session within minutes of a recap or composer prediction no longer compacts a prompt the provider still has cached ([#24502](https://github.com/can1357/oh-my-pi/pull/24502) by [@will-bogusz](https://github.com/will-bogusz))
-- `find` now reports an error when an explicitly named file cannot be read instead of reporting no hits ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- `find` now reports an error when an explicitly named file cannot be read instead of reporting no hits ([#24853](https://github.com/can1357/oh-my-pi/pull/24853) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.8.15] - 2026-12-27
 
