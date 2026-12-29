@@ -42,6 +42,17 @@ async function tempDir() {
 	return root;
 }
 
+/** SIGKILL is synchronous, but the status can still read Running for a moment under load. */
+async function runningAfter(pid: number, ms: number): Promise<boolean> {
+	const deadline = Date.now() + ms;
+	let status = Process.fromPid(pid)?.status();
+	while (status === ProcessStatus.Running && Date.now() < deadline) {
+		await Bun.sleep(10);
+		status = Process.fromPid(pid)?.status();
+	}
+	return status === ProcessStatus.Running;
+}
+
 async function makeNodeModules(packages: Record<string, { manifest: Record<string, unknown>; files: string[] }>) {
 	const root = await tempDir();
 	const nodeModules = path.join(root, "node_modules");
@@ -275,8 +286,8 @@ test("terminates descendant processes before returning on timeout", async () => 
 	expect(result.timedOut).toBe(true);
 	const childPid = Number(await Bun.file(pidFile).text());
 	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
-	// Until something reaps the killed process, signal 0 still finds its PID.
-	expect(Process.fromPid(childPid)?.status()).not.toBe(ProcessStatus.Running);
+	// Under load the kill can still be pending when runAsBun returns. Poll for the exit like the ptree tests.
+	expect(await runningAfter(childPid, 2_000)).toBe(false);
 });
 
 test("terminates a running install's tree when the process quits", async () => {
@@ -306,7 +317,7 @@ test("terminates a running install's tree when the process quits", async () => {
 	expect(await child.exited).toBe(0);
 	const childPid = Number(await Bun.file(pidFile).text());
 	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
-	expect(Process.fromPid(childPid)?.status()).not.toBe(ProcessStatus.Running);
+	expect(await runningAfter(childPid, 2_000)).toBe(false);
 });
 
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.
