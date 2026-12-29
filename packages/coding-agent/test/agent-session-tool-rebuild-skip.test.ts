@@ -949,7 +949,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			// What `sdk.ts` does once the judge role rejects the account under `find.enabled: auto`.
 			reconcileSettingsGatedTools: async () => {
 				const removed = findAllowed || !toolRegistry.delete("find") ? [] : ["find"];
-				return { added: [], removed, toolCommands: undefined };
+				return { added: [], removed, replaced: false, toolCommands: undefined };
 			},
 		});
 		const glob = new GlobTool({
@@ -990,6 +990,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			reconcileSettingsGatedTools: async () => ({
 				added: [],
 				removed: toolRegistry.delete("find") ? ["find"] : [],
+				replaced: false,
 				toolCommands: undefined,
 			}),
 		});
@@ -1251,7 +1252,12 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			responses: 3,
 			extraTools: [editTool],
 			rebuild: (toolNames, tools) => `tools:${toolNames.join(",")}|${tools.get("edit")?.description ?? ""}`,
-			reconcileSettingsGatedTools: async () => ({ added: [], removed: [], toolCommands: undefined }),
+			reconcileSettingsGatedTools: async () => ({
+				added: [],
+				removed: [],
+				replaced: false,
+				toolCommands: undefined,
+			}),
 		});
 
 		await session.setActiveToolsByName(session.getActiveToolNames());
@@ -1282,7 +1288,7 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			extraTools: [basicTool("find", "Find")],
 			reconcileSettingsGatedTools: async () => {
 				const removed = findAllowed || !toolRegistry.delete("find") ? [] : ["find"];
-				return { added: [], removed, toolCommands: undefined };
+				return { added: [], removed, replaced: false, toolCommands: undefined };
 			},
 		});
 
