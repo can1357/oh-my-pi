@@ -89,7 +89,8 @@ export function leftWave(job: AsyncJob): Promise<unknown> {
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
  * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
  * and currently watched results are excluded, as are wave members their wave
- * still holds (see {@link AsyncJob.deliveryGroup}).
+ * still holds (see {@link AsyncJob.deliveryGroup}), and `/tan` jobs (`request` set), whose completion
+ * reaches the owner through its own tangent delivery rather than a `wait` report.
  */
 export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
 	const now = Date.now();
@@ -97,6 +98,7 @@ export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | u
 		.getAllJobs({ ownerId })
 		.filter(
 			job =>
+				job.request === undefined &&
 				(job.status === "completed" ||
 					job.status === "failed" ||
 					(job.origin === "shellChild" && job.status === "cancelled" && job.endTime !== undefined)) &&

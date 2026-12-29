@@ -55,6 +55,17 @@ function runningJob(manager: AsyncJobManager, name = "build") {
 	return { id, resolve: run.resolve };
 }
 
+/** Registers a running `/tan` job owned by `Main`, as `TanCommandController` does; `resolve` settles it. */
+function runningTanJob(manager: AsyncJobManager) {
+	const run = Promise.withResolvers<string>();
+	const id = manager.register("task", "/tan inspect deployment", async () => run.promise, {
+		ownerId: "Main",
+		agentId: "InspectDeployment",
+		request: "inspect deployment",
+	});
+	return { id, resolve: run.resolve };
+}
+
 /** Registers a running `task` job owned by `Main` in the `wake: "all"` wave `wave:1`; `resolve` settles it. */
 function waveJob(manager: AsyncJobManager, name: string) {
 	const run = Promise.withResolvers<string>();
@@ -285,6 +296,95 @@ describe("wait", () => {
 		expect(report(result)).toContain("Delivery: delivered by this wait — it finished while you were waiting.");
 		expect(report(result)).not.toContain("with the rest of its wave");
 		expect(report(result)).not.toContain("not auto-delivered");
+	});
+
+	test("a running /tan job's completion reaches the owner's delivery sink instead of the wait", async () => {
+		const manager = quietManager();
+		const delivered: Array<{ id: string; text: string }> = [];
+		manager.registerDeliverySink("Main", (jobId, text) => {
+			delivered.push({ id: jobId, text });
+		});
+		const tan = runningTanJob(manager);
+		const build = runningJob(manager);
+		try {
+			const waiting = new WaitTool(session(manager)).execute("call-1", {});
+			await flushMicrotasks();
+			expect(manager.isDeliverySuppressed(build.id)).toBe(true);
+			tan.resolve("tangent report: deployment is green");
+			await flushMicrotasks();
+			// The tangent was the user's side work, not the caller's: its completion leaves the wait blocking.
+			expect(await stillPending(waiting)).toBe(true);
+			build.resolve("build complete");
+			const result = await waiting;
+			expect(result.details?.jobs?.map(job => job.id)).toEqual([build.id]);
+			expect(report(result)).toContain("build complete");
+			expect(report(result)).not.toContain("tangent report: deployment is green");
+
+			expect(await manager.drainDeliveries({ filter: { ownerId: "Main" }, timeoutMs: 1_000 })).toBe(true);
+			expect(delivered).toEqual([{ id: tan.id, text: "tangent report: deployment is green" }]);
+			expect(manager.isDeliverySuperseded(tan.id)).toBe(false);
+		} finally {
+			tan.resolve("cleanup");
+			build.resolve("cleanup");
+			await manager.dispose();
+		}
+	});
+
+	test("a settled /tan job with a pending delivery is left to its sink rather than returned by wait", async () => {
+		const manager = quietManager();
+		const entered = Promise.withResolvers<void>();
+		const releaseTan = Promise.withResolvers<void>();
+		const deliveredTexts: string[] = [];
+		manager.registerDeliverySink("Main", async (_jobId, text) => {
+			deliveredTexts.push(text);
+			entered.resolve();
+			// Park the receipt like a queued async-result awaiting injection.
+			await releaseTan.promise;
+		});
+		const tan = runningTanJob(manager);
+		const build = runningJob(manager);
+		try {
+			tan.resolve("tangent report before wait");
+			await entered.promise;
+			const waiting = new WaitTool(session(manager)).execute("call-1", {});
+			await flushMicrotasks();
+			expect(await stillPending(waiting)).toBe(true);
+			build.resolve("build complete");
+			const result = await waiting;
+			expect(result.details?.jobs?.map(job => job.id)).toEqual([build.id]);
+			expect(report(result)).not.toContain("tangent report before wait");
+
+			releaseTan.resolve();
+			expect(await manager.drainDeliveries({ filter: { ownerId: "Main" }, timeoutMs: 1_000 })).toBe(true);
+			expect(deliveredTexts).toEqual(["tangent report before wait"]);
+			expect(manager.isDeliverySuperseded(tan.id)).toBe(false);
+		} finally {
+			releaseTan.resolve();
+			tan.resolve("cleanup");
+			build.resolve("cleanup");
+			await manager.dispose();
+		}
+	});
+
+	test("a job that does not hold its owner's run is still waitable", async () => {
+		const manager = quietManager();
+		const run = Promise.withResolvers<string>();
+		const id = manager.register("bash", "observed build", async () => run.promise, {
+			ownerId: "Main",
+			holdsRun: false,
+		});
+		try {
+			const waiting = new WaitTool(session(manager)).execute("call-1", {});
+			await flushMicrotasks();
+			expect(manager.isDeliverySuppressed(id)).toBe(true);
+			run.resolve("observed build done");
+			const result = await waiting;
+			expect(result.details?.jobs?.map(job => job.id)).toEqual([id]);
+			expect(report(result)).toContain("observed build done");
+		} finally {
+			run.resolve("cleanup");
+			await manager.dispose();
+		}
 	});
 
 	test("a wait issued from inside a job neither waits on nor watches it, so the job keeps holding the run", async () => {
