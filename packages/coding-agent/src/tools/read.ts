@@ -3653,6 +3653,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							resolvedPath: absolutePath,
 							suffixResolution,
 							raw: rawSelector || undefined,
+							beyondEof: true,
 						};
 						const notice = `Line ${requestedStart + 1} is beyond end of file (${totalFileLines} lines total). ${suggestion}`;
 						return toolResult(boundsDetails)
