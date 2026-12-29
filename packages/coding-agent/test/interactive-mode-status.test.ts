@@ -174,7 +174,13 @@ describe("InteractiveMode.showStatus", () => {
 	});
 
 	test("a collab guest clears its reconnecting notice once the host snapshot is restored", async () => {
-		const { ctx: hostCtx } = createHarness({ session: { emitNotice: () => {} } });
+		// The welcome's state lists the host's queued messages, so the host's session has to answer for them.
+		const { ctx: hostCtx } = createHarness({
+			session: {
+				emitNotice: () => {},
+				getQueuedMessageTexts: () => ({ steering: [], followUp: [], liveSteered: 0 }),
+			},
+		});
 		const { ctx: guestCtx } = createHarness({
 			session: {
 				switchSession: async () => true,
