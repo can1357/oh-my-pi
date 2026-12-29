@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added support for serving-priority service tiers on Stencil models that expose them
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

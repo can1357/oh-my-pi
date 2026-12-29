@@ -198,6 +198,8 @@ export interface AgentLifecycleApi {
 	ensureLive(id: string): Promise<AgentSessionHandle>;
 	/** Dispose if live and drop timers; `tombstone` keeps a terminal `aborted` row. */
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean>;
+	/** Release the adopted agents under `rootId`, for a helper session that ends before its host. */
+	releaseDescendants(rootId: string): Promise<void>;
 	/** Tear down every adopted agent. */
 	dispose(deadlineAt?: number): Promise<void>;
 }
@@ -825,10 +827,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#disposed = true;
 		this.#unsubscribe = undefined;
 		const ids = [...new Set([...this.#adopted.keys(), ...this.#parks.keys()])];
-		// A turn still running (a revived or woken agent) is cut off by this
-		// teardown, not stopped: its session records a process exit, so
-		// `omp --restore` goes on with it.
-		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
 		// Several disposes (two hosts closing at once): the holds go at the latest deadline any of
 		// them asked for, when that dispose's own deadline fires. The waits below end on the same
 		// signal, so the holds drop in the dispatch that ends them.
@@ -841,6 +839,28 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			},
 			{ once: true },
 		);
+		await this.#releaseAll(ids, deadlineAt, deadline);
+		this.#revivals.clear();
+		this.#parks.clear();
+		this.#persistedReviverFactory = undefined;
+		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
+	}
+
+	async releaseDescendants(rootId: string): Promise<void> {
+		const ids = [...new Set([...this.#adopted.keys(), ...this.#parks.keys()])].filter(id => {
+			let parent = this.#registry.get(id)?.parentId;
+			while (parent !== undefined && parent !== rootId) parent = this.#registry.get(parent)?.parentId;
+			return parent === rootId;
+		});
+		await this.#releaseAll(ids, Date.now() + AGENT_RELEASE_GRACE_MS, AbortSignal.timeout(AGENT_RELEASE_GRACE_MS));
+	}
+
+	/** Releases `ids`, waiting no longer than `deadline`, which fires at `deadlineAt`. */
+	async #releaseAll(ids: readonly string[], deadlineAt: number, deadline: AbortSignal): Promise<void> {
+		// A turn still running (a revived or woken agent) is cut off by this
+		// teardown, not stopped: its session records a process exit, so
+		// `omp --restore` goes on with it.
+		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
 		await Promise.all(
 			ids.map(async id => {
 				const running = this.#registry.get(id)?.status === "running";
@@ -858,10 +878,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				}
 			}),
 		);
-		this.#revivals.clear();
-		this.#parks.clear();
-		this.#persistedReviverFactory = undefined;
-		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
 	}
 
 	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {
