@@ -111,6 +111,48 @@ describe("ast_edit tool", () => {
 		expect(await read(second)).toBe("modernWrap(c, d)\n");
 	});
 
+	it("rewrites a file once when several paths cover it", async () => {
+		const files = ["a/x/one.ts", "a/x/y/two.ts", "a/x/y/two.js", "b/three.ts"];
+		await Bun.write(path.join(tempDir, "keep.ts"), "foo(1);\n");
+		const wrap = [{ pat: "foo($A)", out: "foo(wrap($A))" }];
+		for (const [paths, changed] of [
+			[["a/x", "b", "a/x/y"], files],
+			[["a/x/y", "b", "a/x"], files],
+			[["a/x/y/two.ts", "b", "a/x"], files],
+			// Neither glob finds every file of the other.
+			[["a/x/**/*.ts", "b", "a/x/y/*.js"], files],
+			[["a/x/y/*.js", "b", "a/x/*.ts"], files.filter(file => file !== "a/x/y/two.ts")],
+		]) {
+			for (const file of files) await Bun.write(path.join(tempDir, file), "foo(1);\n");
+			const { preview, apply } = await astEdit();
+			const shown = await preview(paths, wrap);
+			const applied = await apply();
+			expect(applied.isError).toBeUndefined();
+			const texts = await Promise.all(files.map(file => read(path.join(tempDir, file))));
+			expect([paths, texts]).toEqual([
+				paths,
+				files.map(file => (changed.includes(file) ? "foo(wrap(1));\n" : "foo(1);\n")),
+			]);
+			expect(shown.details.fileReplacements!.map(({ path: file, count }) => [file, count]).sort()).toEqual(
+				changed.map(file => [file, 1]).sort(),
+			);
+			expect(shown.details.totalReplacements).toBe(changed.length);
+			expect(sourceTotal(applied)).toBe(changed.length);
+		}
+		expect(await read(path.join(tempDir, "keep.ts"))).toBe("foo(1);\n");
+	});
+
+	it("rewrites a file once when a path reaches it through a link", async () => {
+		await Bun.write(path.join(tempDir, "a", "one.ts"), "foo(1);\n");
+		await Bun.write(path.join(tempDir, "b", "two.ts"), "foo(1);\n");
+		await fs.symlink("a", path.join(tempDir, "alias"), "junction");
+		const { preview, apply } = await astEdit();
+		const { details } = await preview(["a", "b", "alias"], [{ pat: "foo($A)", out: "foo(wrap($A))" }]);
+		expect((await apply()).isError).toBeUndefined();
+		expect(await read(path.join(tempDir, "a", "one.ts"))).toBe("foo(wrap(1));\n");
+		expect(details.totalReplacements).toBe(2);
+	});
+
 	it("fails stale pending apply when preview no longer matches", async () => {
 		const filePath = path.join(tempDir, "legacy.ts");
 		await Bun.write(filePath, "legacyWrap(x, value)\n");

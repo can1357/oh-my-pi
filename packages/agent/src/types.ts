@@ -1288,12 +1288,20 @@ export interface AgentTool<
 	 * moved file, say), so no prefilter can rule it out. `paths` are the names a
 	 * gate matches the section by instead of `path`; it does not follow a link
 	 * among them, since the call may move the link itself, and takes an absolute one
-	 * as where the file is, never expanded like typed text. Returns `undefined` (or
-	 * empty) when the whole payload is about one file and holds all it writes.
+	 * as where the file is, never expanded like typed text. `texts` are the pieces
+	 * of source that `text` holds escaped; a gate's prefilter also matches each as
+	 * it is. Returns `undefined` (or empty) when the whole payload is about one
+	 * file and holds all it writes.
 	 */
-	matcherSections?: (
-		args: unknown,
-	) => readonly { path: string; text: string; partial?: boolean; paths?: readonly string[] }[] | undefined;
+	matcherSections?: (args: unknown) =>
+		| readonly {
+				path: string;
+				text: string;
+				texts?: readonly string[];
+				partial?: boolean;
+				paths?: readonly string[];
+		  }[]
+		| undefined;
 
 	/** Capability tier declaration used by approval gates. Omitted means "exec". */
 	approval?: ToolApproval;

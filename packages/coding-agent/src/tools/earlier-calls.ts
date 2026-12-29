@@ -72,6 +72,8 @@ export function findsTargets(tool: unknown): tool is TargetFindingTool {
 export interface ChangedFile {
 	path: string;
 	text?: readonly string[];
+	/** The text the call takes out; unset when it cannot tell, and then no rule's `condition` rules the file out. */
+	removed?: readonly string[];
 	/** The entry itself is moved, replaced or deleted: a link then stands for itself, not for the file it leads to. */
 	moved?: boolean;
 	/** The file or entry that changes, links followed as they lead when it does; unset when that cannot be told. */

@@ -61,7 +61,7 @@ interface MatcherHookResults {
 	matcherPaths: readonly string[] | undefined;
 	matcherDigest: string | undefined;
 	matcherEntries: MatcherEntries | undefined;
-	matcherSections: readonly { path: string; text: string; partial?: boolean; paths?: readonly string[] }[] | undefined;
+	matcherSections: ReturnType<NonNullable<AgentTool["matcherSections"]>>;
 }
 type MatcherHookResult<H extends TtsrMatcherHook> = MatcherHookResults[H];
 
@@ -377,6 +377,7 @@ export class TtsrToolInspector {
 						...this.perFileContext(context, section.path, !findsTargets(tool)),
 						...(section.paths && this.#namedPaths(section.paths, false, true)),
 						partial: section.partial,
+						texts: section.texts,
 					},
 					subject: `\`${toolCall.name}\` call on \`${section.path}\``,
 				});
