@@ -229,6 +229,28 @@ describe("ApprovalBroker", () => {
 		expect(ui.notify).toHaveBeenCalledWith("Approval for probe answered by extension", "info");
 	});
 
+	it("keeps an untyped extension's answer when its reason is not a string", async () => {
+		const broker = newBroker();
+		const { ui, opened } = dialog();
+		const outcome = broker.request(ui, buildPrompt, { subject: subject("r"), answerable: true });
+		await opened;
+		expect(broker.resolve("r", "deny", { reason: new Error("no") as unknown as string })).toBe(true);
+		expect(await outcome).toEqual({ answer: "deny", by: "extension" });
+	});
+
+	it("keeps the call's input when a listing of it is changed", async () => {
+		const broker = newBroker();
+		const { ui, opened, answer } = dialog();
+		const input = { command: "ls", env: { A: "1" } };
+		const outcome = broker.request(ui, buildPrompt, { subject: { ...subject("i"), input }, answerable: true });
+		await opened;
+		(broker.list()[0]!.input as typeof input).env.A = "changed";
+		expect(broker.list()[0]!.input).toEqual({ command: "ls", env: { A: "1" } });
+		expect(input.env.A).toBe("1");
+		answer.resolve("deny");
+		await outcome;
+	});
+
 	it("aborting rejects the request, closes the dialog and turns a late answer away", async () => {
 		const broker = newBroker();
 		const { ui, opened } = dialog();
