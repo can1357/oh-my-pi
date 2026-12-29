@@ -2893,6 +2893,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					})),
 					contextUsage: session.getContextUsage(),
 					modelPresets: modelPresetsState(session.settings),
+					compactionBoundaries: session.compactionBoundaries,
 					goal: session.getGoalModeState() ?? null,
 					loop: loopController.state,
 				};

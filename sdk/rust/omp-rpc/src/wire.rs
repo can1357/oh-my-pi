@@ -3080,6 +3080,17 @@ pub struct ContextUsage {
 	pub percent: f64,
 }
 
+/// Automatic compaction positions, in percent (0-100) of the context window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionBoundaries {
+	/// Where automatic compaction runs.
+	#[serde(rename = "thresholdPercent")]
+	pub threshold_percent: f64,
+	/// Where omp starts preparing the summary in the background; null when it prepares none.
+	#[serde(rename = "speculationPercent", deserialize_with = "Deserialize::deserialize")]
+	pub speculation_percent: Option<f64>,
+}
+
 /// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedMessagesState {
@@ -3437,6 +3448,9 @@ pub struct SessionState {
 	/// Saved model presets and the active one; `active` is `null` when none.
 	#[serde(rename = "modelPresets", default = "default_session_state_model_presets")]
 	pub model_presets: ModelPresetsState,
+	/// Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.
+	#[serde(rename = "compactionBoundaries", default = "default_session_state_compaction_boundaries")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	/// Current goal mode; null when the session has no goal.
 	#[serde(default = "default_session_state_goal")]
 	pub goal: Option<GoalModeState>,
@@ -3921,6 +3935,9 @@ pub struct SubagentSnapshot {
 	/// Raw `AgentProgress` record.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub progress: Option<Map<String, Value>>,
+	/// Latest positions from the subagent's progress frames; absent until its session reports.
+	#[serde(rename = "compactionBoundaries", default, skip_serializing_if = "Option::is_none")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
 	pub parent_tool_call_id: Option<String>,
 }
@@ -4801,6 +4818,9 @@ pub struct SubagentProgressPayload {
 	pub parent_tool_call_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub assignment: Option<String>,
+	/// Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports.
+	#[serde(rename = "compactionBoundaries", default, skip_serializing_if = "Option::is_none")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6879,6 +6899,10 @@ fn default_session_state_dump_tools() -> Vec<ToolDescriptor> {
 
 fn default_session_state_model_presets() -> ModelPresetsState {
 	serde_json::from_str("{\"names\":[],\"active\":null}").expect("valid wire default")
+}
+
+fn default_session_state_compaction_boundaries() -> Option<CompactionBoundaries> {
+	serde_json::from_str("null").expect("valid wire default")
 }
 
 fn default_session_state_goal() -> Option<GoalModeState> {

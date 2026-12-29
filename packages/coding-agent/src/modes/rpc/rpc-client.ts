@@ -905,6 +905,7 @@ export class RpcClient {
 			advisorEnabled: state.advisorEnabled === true,
 			advisors: state.advisors ?? [],
 			modelPresets: state.modelPresets ?? { names: [], active: null },
+			compactionBoundaries: state.compactionBoundaries ?? null,
 			goal: state.goal ?? null,
 			tokensPerSecond:
 				typeof state.tokensPerSecond === "number" && Number.isFinite(state.tokensPerSecond)

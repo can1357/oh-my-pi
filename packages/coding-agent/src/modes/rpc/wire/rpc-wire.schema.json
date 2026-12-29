@@ -2537,6 +2537,31 @@
 				"percent"
 			]
 		},
+		"CompactionBoundaries": {
+			"type": "object",
+			"properties": {
+				"thresholdPercent": {
+					"type": "number",
+					"description": "Where automatic compaction runs."
+				},
+				"speculationPercent": {
+					"anyOf": [
+						{
+							"type": "number"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where omp starts preparing the summary in the background; null when it prepares none."
+				}
+			},
+			"required": [
+				"thresholdPercent",
+				"speculationPercent"
+			],
+			"description": "Automatic compaction positions, in percent (0-100) of the context window."
+		},
 		"QueuedMessagesState": {
 			"type": "object",
 			"properties": {
@@ -3097,6 +3122,18 @@
 						"names": [],
 						"active": null
 					}
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.",
+					"default": null
 				},
 				"goal": {
 					"anyOf": [
@@ -4044,6 +4081,17 @@
 					"properties": {},
 					"additionalProperties": {},
 					"description": "Raw `AgentProgress` record."
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Latest positions from the subagent's progress frames; absent until its session reports."
 				},
 				"parentToolCallId": {
 					"type": "string"
@@ -5498,6 +5546,17 @@
 				},
 				"assignment": {
 					"type": "string"
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports."
 				},
 				"sessionFile": {
 					"type": "string"

@@ -249,7 +249,7 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 ### Session
 
 - `{ id?, type: "get_session_stats" }`
-- `{ id?, type: "get_context_breakdown" }` → `data: { contextWindow, usedTokens, autoCompactBufferTokens, freeTokens, thresholdTokens?, categories: { id, label, tokens }[] }`: what fills the context window, by the categories of the `/context` panel in display order. Category estimates are scaled to add up to `usedTokens`. `thresholdTokens` is the configured compaction threshold, absent when compaction is off. Counts every message, so request it when you show it instead of polling. Fails when no model is selected or its context window is unknown.
+- `{ id?, type: "get_context_breakdown" }` → `data: { contextWindow, usedTokens, autoCompactBufferTokens, freeTokens, thresholdTokens?, categories: { id, label, tokens }[] }`: what fills the context window, by the categories of the `/context` panel in display order. Category estimates are scaled to add up to `usedTokens`. `thresholdTokens` is the configured compaction threshold, absent when compaction is off; `compactionBoundaries` in `get_state` says whether a compaction would run. Counts every message, so request it when you show it instead of polling. Fails when no model is selected or its context window is unknown.
 - `{ id?, type: "get_session_lease", sessionIds: string[] }` → `data: { held: string[], unknown: string[] }`: which sessions a running omp (this process included) owns, probed without taking their ownership leases. Ids in neither list are free; `unknown` ids could not be probed. `omp session lease --json -- <id>...` answers the same without an RPC child (`--` keeps ids starting with `-` from parsing as options).
 - `{ id?, type: "export_html", outputPath?: string }`
 - `{ id?, type: "switch_session", sessionPath?: string, sessionId?: string, provider?: string, modelId?: string }` — give exactly one of `sessionPath` (the session file) or `sessionId`. An id resolves as `--resume <id>` does: this session's directory first, then every project's, and a conversation that went on in another file opens there. An unknown id fails with `Session "<id>" not found` before any session change.
@@ -624,9 +624,15 @@ changes; re-read `get_state`.
 		"names": ["alpha", "team"],
 		"active": "team"
 	},
+	"compactionBoundaries": {
+		"thresholdPercent": 85,
+		"speculationPercent": 74.375
+	},
 	"goal": null
 }
 ```
+
+`compactionBoundaries` reports, in percent (0-100) of the active model's context window, where omp compacts (`thresholdPercent`) and where it starts preparing the summary in the background (`speculationPercent`, `null` when it prepares none). The whole field is `null` when no automatic compaction would run: it is off, no configured method works with the active model, the system prompt and tools alone fill the space, or the window is unknown. Unlike `autoCompactionEnabled`, which only reads the settings, it applies the checks of a real compaction. With `contextPromotion.enabled`, omp may switch to a larger model at the threshold instead.
 
 Fields whose values are `undefined` are omitted from JSON, including an unset
 model/thinking level, session name/file, or unavailable `contextUsage`.
@@ -1178,6 +1184,10 @@ Subagent forwarding defaults to `"off"`. `set_subagent_subscription` selects:
 - `"off"`: no forwarded subagent frames
 - `"progress"`: lifecycle and progress frames
 - `"events"`: lifecycle, progress, and full subagent event frames
+
+`compactionBoundaries`, next to `progress` in `subagent_progress` payloads and in
+`get_subagents`, is the `get_state` field for the subagent's own model; absent
+until its session reports.
 
 `get_subagents` returns the registry snapshot sorted by subagent index and id.
 `get_subagent_messages` selects a transcript by `subagentId` or a registered

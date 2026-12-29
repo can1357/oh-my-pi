@@ -59,6 +59,23 @@ it("get_state reports dictation as available offline when a dictation model matc
 	}
 }, 30_000);
 
+it("get_state reports where the session compacts, and nothing once automatic compaction is turned off", async () => {
+	using dir = TempDir.createSync("omp-rpc-mode-state-compaction-");
+	const client = clientFor(dir.path(), ["compaction"]);
+	try {
+		await client.start();
+		expect((await client.getState()).compactionBoundaries).toEqual({
+			thresholdPercent: 50,
+			speculationPercent: 43.75,
+		});
+
+		await client.setAutoCompaction(false);
+		expect((await client.getState()).compactionBoundaries).toBeNull();
+	} finally {
+		await client.stop();
+	}
+}, 30_000);
+
 it("get_state follows a model preset switch", async () => {
 	using dir = TempDir.createSync("omp-rpc-mode-state-preset-");
 	const client = clientFor(dir.path(), ["model-preset"]);

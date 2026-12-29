@@ -76,6 +76,7 @@ import type {
 	ContextCategoryId,
 	ContextCategoryUsage,
 } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
+import type { CompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { UsageLimitState } from "@oh-my-pi/pi-coding-agent/session/usage-limit";
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
@@ -274,6 +275,7 @@ export type State = Assert<
 		advisorStatuses: Same<AdvisorRuntimeStatus, Wire.AdvisorStatus>;
 		contextUsage: Outbound<ContextUsage, Wire.ContextUsage>;
 		modelPresets: Outbound<RpcSessionState["modelPresets"], Wire.ModelPresetsState>;
+		compactionBoundaries: Outbound<CompactionBoundaries, Wire.CompactionBoundaries>;
 		todoPhase: Outbound<TodoPhase, Wire.TodoPhase>;
 		todoItem: Outbound<TodoItem, Wire.TodoItem>;
 		todoPhaseInbound: Inbound<Wire.TodoPhase, TodoPhase>;

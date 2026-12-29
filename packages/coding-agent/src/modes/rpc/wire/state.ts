@@ -38,6 +38,16 @@ export const stateDefs = {
 	},
 	TodoPhase: { name: "string", tasks: "TodoItem[]" },
 	ContextUsage: { tokens: "number.integer", contextWindow: "number.integer", percent: "number" },
+	CompactionBoundaries: doc(
+		{
+			thresholdPercent: doc("number", "Where automatic compaction runs."),
+			speculationPercent: doc(
+				"number | null",
+				"Where omp starts preparing the summary in the background; null when it prepares none.",
+			),
+		},
+		"Automatic compaction positions, in percent (0-100) of the context window.",
+	),
 	QueuedMessagesState: doc(
 		{
 			steering: "string[]",
@@ -227,6 +237,13 @@ export const stateDefs = {
 		modelPresets: absentAs(
 			doc("ModelPresetsState", "Saved model presets and the active one; `active` is `null` when none."),
 			{ names: [], active: null },
+		),
+		compactionBoundaries: absentAs(
+			doc(
+				"CompactionBoundaries | null",
+				"Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.",
+			),
+			null,
 		),
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 		loop: absentAs(doc("LoopState | null", "Loop mode; null when off. `/loop` switches it."), null),
@@ -489,6 +506,10 @@ export const stateDefs = {
 		"sessionFile?": "string",
 		lastUpdate: "number.integer",
 		"progress?": doc(JSON_OBJECT, "Raw `AgentProgress` record."),
+		"compactionBoundaries?": doc(
+			"CompactionBoundaries | null",
+			"Latest positions from the subagent's progress frames; absent until its session reports.",
+		),
 		"parentToolCallId?": "string",
 	},
 	SubagentMessages: doc(
