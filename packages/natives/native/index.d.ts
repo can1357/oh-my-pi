@@ -4901,8 +4901,9 @@ export interface ProcessTerminateOptions {
   /** Also signal the process group when supported by the platform. */
   group?: boolean
   /**
-   * With `group` on Unix, let the group leader forward TERM to its
-   * descendants. A hard kill still reaches the entire group.
+   * On Unix, send TERM to this process alone: it forwards the signal and
+   * exits once what it runs is gone. A hard kill still reaches the group and
+   * all descendants.
    */
   rootForwardsTerm?: boolean
   /**

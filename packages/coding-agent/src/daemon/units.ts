@@ -477,7 +477,7 @@ async function terminateAdopted(target: Process, timeoutMs: number): Promise<voi
 	killProcessFamily([target.pid]);
 }
 
-/** A shell worker relays TERM itself, including when a new daemon cleans up after a crash. */
+/** Stop a launched unit's tree. A shell worker owns its polite stop: it signals each process it runs once. */
 async function terminateUnitProcess(
 	entry: UnitEntry,
 	target: Process,

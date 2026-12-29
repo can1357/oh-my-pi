@@ -22,8 +22,9 @@ use crate::{js::into_string, task};
 pub struct ProcessTerminateOptions<'env> {
 	/// Also signal the process group when supported by the platform.
 	pub group:              Option<bool>,
-	/// With `group` on Unix, let the group leader forward TERM to its
-	/// descendants. A hard kill still reaches the entire group.
+	/// On Unix, send TERM to this process alone: it forwards the signal and
+	/// exits once what it runs is gone. A hard kill still reaches the group and
+	/// all descendants.
 	pub root_forwards_term: Option<bool>,
 	/// Milliseconds to wait after polite termination before hard-killing.
 	/// Omit to use the default grace period. Pass a negative value to skip the
@@ -160,13 +161,7 @@ impl Process {
 		let process = self.inner.clone();
 		task::future(env, "process.terminate", async move {
 			process
-				.terminate_tree_with_forwarding(
-					group,
-					root_forwards_term,
-					graceful_ms,
-					timeout_ms,
-					ct.into_core(),
-				)
+				.terminate_tree(group, root_forwards_term, graceful_ms, timeout_ms, ct.into_core())
 				.await
 				.map_err(|err| napi::Error::from_reason(err.to_string()))
 		})

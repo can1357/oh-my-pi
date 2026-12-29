@@ -183,6 +183,9 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		["attached", false],
 		["nohup", false],
 		["nohup", true],
+		["wrapped", false],
+		["wrapped", true],
+		["timeout", false],
 	] as const)(
 		"stopping a named service sends its %s program one TERM and waits for cleanup (pty: %s)",
 		async (mode, pty) => {
@@ -191,9 +194,17 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			const tool = new BashTool(bashSession([], { settings }));
 			const handler = path.join(import.meta.dir, "fixtures", "service-term-handler.ts");
 			const program = quotePosixArgv([process.execPath, handler, "2000"]);
+			const commands = {
+				attached: program,
+				nohup: `nohup ${program}`,
+				// The wrapper ends at its TERM, long before the program's cleanup.
+				// `timeout` ends at once too, and must not kill what the stop still waits for.
+				timeout: `trap "echo stopping" TERM; timeout 60 ${program}`,
+				wrapped: quotePosixArgv(["/bin/sh", "-c", `${program}; true`]),
+			};
 			const launched = await tool.execute("test-launch", {
 				name: "cleanup",
-				command: mode === "nohup" ? `nohup ${program}` : program,
+				command: commands[mode],
 				pty,
 				ready: { log: "^ready$", timeout: 5 },
 			});

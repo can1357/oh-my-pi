@@ -182,14 +182,15 @@ describe("shell process on pipes", () => {
 	);
 
 	it.skipIf(process.platform === "win32").each([
-		["SIGHUP", 129],
-		["SIGTERM then SIGHUP", 143],
+		// The shell and its sleep both ignore TERM and HUP. Killing only
+		// the shell leaves the sleep running after its worker exits.
+		["SIGHUP", 129, `/bin/sh -c 'trap "" TERM HUP; sleep 30 & echo $!; wait'`],
+		["SIGTERM then SIGHUP", 143, `/bin/sh -c 'trap "" TERM HUP; sleep 30 & echo $!; wait'`],
+		// The outer shell ends at TERM and leaves the program without a parent.
+		["SIGTERM then SIGHUP", 143, `/bin/sh -c '/bin/sh -c "trap \\"\\" TERM HUP; echo \\$\\$; exec sleep 30"; true'`],
 	] as const)(
-		"%s ends the worker and a program ignoring both signals",
-		async (signals, status) => {
-			// The shell and its sleep both ignore TERM and HUP. Killing only
-			// the shell leaves the sleep running after its worker exits.
-			const command = `/bin/sh -c 'trap "" TERM HUP; sleep 30 & echo $!; wait'`;
+		"%s ends the worker (%d) and a program ignoring both signals: %s",
+		async (signals, status, command) => {
 			const { application, args } = shellProcessCommand({ command });
 			const worker = Bun.spawn([application, ...args], { stdout: "pipe" });
 			let program: Process | null = null;
@@ -434,6 +435,16 @@ describe.skipIf(process.platform === "win32")("shell process on a pseudo-termina
 
 		expect(await shell.done).toBe(3);
 		expect(shell.output()).toBe("stdio-tty\nvia-dev-tty\n");
+	}, 60_000);
+
+	it("passes an interrupt to a foreground nohup program", async () => {
+		// Only the terminal sends it: the program has to stay in the foreground group.
+		const shell = onTerminal("nohup /bin/sh -c 'echo started; exec sleep 60'", os.tmpdir());
+		await shell.seen("started");
+
+		shell.session.write("\x03");
+
+		expect(await shell.done).toBe(130);
 	}, 60_000);
 
 	it("stops at an interrupt that kills its foreground program", async () => {

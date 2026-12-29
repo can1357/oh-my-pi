@@ -2892,26 +2892,31 @@ impl Shell {
 		self.k.units.values().any(|u| u.token == token)
 	}
 
-	/// Transfer this run's attached programs to the process shell before
-	/// cancellation unwinds their frames. Dropping a running handle here
-	/// would arm the spawner's independent TERM-to-KILL timer.
+	/// Take over everything this run started, before its process shell stops:
+	/// hand out the running programs, so that cancellation unwinding their
+	/// frames does not arm the spawner's independent TERM-to-KILL timer, and
+	/// attach the `nohup` trees, which have no shell left to outlive.
 	pub(crate) fn take_run_externals(&mut self, run: RunId) -> Vec<Box<dyn ExtProc>> {
-		self
-			.procs
-			.iter_mut()
-			.filter(|p| p.lineage.run() == run && !p.lineage.detached && p.lineage.unit.is_none())
-			.flat_map(|p| &mut p.frames)
-			.filter_map(|frame| {
-				let live = &mut frame.scratch.as_mut()?.live;
-				match std::mem::take(live) {
-					Live::Ext(child) => Some(child),
-					other => {
-						*live = other;
-						None
+		let mut programs = Vec::new();
+		for p in &mut self.procs {
+			if p.lineage.run() != run || p.lineage.unit.is_some() {
+				continue;
+			}
+			if p.lineage.detached {
+				let attached = crate::bash::Lineage { detached: false, ..*p.lineage };
+				p.lineage.set(attached, run);
+			}
+			for scratch in p.frames.iter_mut().filter_map(|f| f.scratch.as_mut()) {
+				match std::mem::take(&mut scratch.live) {
+					Live::Ext(mut child) => {
+						child.take_custody();
+						programs.push(child);
 					},
+					other => scratch.live = other,
 				}
-			})
-			.collect()
+			}
+		}
+		programs
 	}
 
 	/// A queued root result can precede the cancel request or a nested
