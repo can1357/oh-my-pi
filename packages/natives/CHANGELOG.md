@@ -9,6 +9,10 @@
 
 - `structuredPatchHunks()` and `DiffStream` are much faster past 5,120 added plus removed lines; files with moved or repeated blocks can show more changed lines there ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 
+### Fixed
+
+- Addresses the `computer` tool types into Helium's address bar on macOS now open when Enter is pressed.
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
