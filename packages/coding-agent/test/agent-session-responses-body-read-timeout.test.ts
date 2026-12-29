@@ -10,6 +10,7 @@ import type { Context, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as unexpectedStopClassifier from "@oh-my-pi/pi-coding-agent/session/unexpected-stop-classifier";
 import { assistantMessage, stubTool, useSessionHarness } from "./helpers/agent-session-9";
 
 const NATIVE_REPLAY_BULK = "NATIVE_REPLAY_BULK_SENTINEL ".repeat(1000);
@@ -213,6 +214,18 @@ describe("AgentSession Responses request-body timeout recovery", () => {
 		const harness = await createHarness({ settings: { "retry.maxRetries": 2 }, replies: ERROR_THEN_408 });
 		await harness.prompt();
 		expect(shaken(harness)).toEqual([false, false, true]);
+		expectRecovered(harness);
+	});
+
+	it("keeps the early-stop reminder in the shaken request", async () => {
+		const harness = await createHarness({
+			settings: { "features.unexpectedStopDetection": "smart" },
+			replies: [turnResponse("resp_early_stop", { text: "I will check the log next." }), "timeout"],
+		});
+		vi.spyOn(unexpectedStopClassifier, "classifyUnexpectedStop").mockResolvedValueOnce(true).mockResolvedValue(false);
+		await harness.prompt();
+		expect(shaken(harness)).toEqual([false, false, true]);
+		expect(harness.requests[2]).toContain("You said you would continue");
 		expectRecovered(harness);
 	});
 

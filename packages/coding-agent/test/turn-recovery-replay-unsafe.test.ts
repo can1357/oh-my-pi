@@ -170,6 +170,14 @@ function createHost(current: Model = model, options: HostOptions = {}): TurnReco
 		scheduleAgentContinue: () => {},
 		waitForSessionMessagePersistence: async () => {},
 		appendSessionMessage: () => {},
+		appendReminder: text => {
+			state.messages.push({
+				role: "developer",
+				content: [{ type: "text", text }],
+				attribution: "agent",
+				timestamp: Date.now(),
+			});
+		},
 		sessionMessageAlreadyPersisted: () => false,
 		setModelWithProviderSessionReset: async () => {},
 		resolveActiveEditMode: () => "hashline",

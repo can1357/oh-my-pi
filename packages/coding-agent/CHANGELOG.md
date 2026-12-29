@@ -29,6 +29,7 @@
 - `/git` no longer fails on files of several hundred thousand lines, and says in the diff pane why a file cannot be shown ([#24843](https://github.com/can1357/oh-my-pi/pull/24843) by [@Xytronix](https://github.com/Xytronix))
 - `/git` no longer hangs on large files with many thousands of changed lines. Past 5,120 added plus removed lines, files with moved or repeated blocks can show more changed lines ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix))
 - A changed line with a carriage return, U+2028 or U+2029 before `diff --git ` no longer shows up as an extra file in reviews, PR diffs, `omp git` or the merged changes of isolated agents ([#24842](https://github.com/can1357/oh-my-pi/pull/24842) by [@Xytronix](https://github.com/Xytronix))
+- omp no longer ends a run without an answer when it compacts, shakes or switches models before the model has replied to a reminder to continue. `omp -p` could exit 0 when this happened ([#24949](https://github.com/can1357/oh-my-pi/pull/24949) by [@saulcapital](https://github.com/saulcapital)).
 
 ## [19.8.16] - 2026-12-29
 

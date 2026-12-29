@@ -637,6 +637,8 @@ export interface SessionMaintenanceHost {
 	memoryBackendSession(): MemoryBackendOperationContext["session"];
 	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
+	/** Adds a hidden instruction for the next model call to active context and the session branch. */
+	appendReminder(text: string): void;
 	scheduleAgentContinue(options: {
 		source: string;
 		delayMs?: number;
@@ -4860,21 +4862,13 @@ export class SessionMaintenance {
 					// same context re-runs the same plan into the same cap, so tell the
 					// model what happened and to act in smaller steps.
 					if (assistantMessage.usage.output > 0) {
-						this.#host.agent.appendMessage({
-							role: "developer",
-							content: [
-								{
-									type: "text",
-									text: prompt.render(lengthStopRetryTemplate, {
-										outputTokens: assistantMessage.usage.output,
-										retryCount: this.#incompleteRecoveryAttempts,
-										maxRetries: INCOMPLETE_RECOVERY_MAX_RETRIES,
-									}),
-								},
-							],
-							attribution: "agent",
-							timestamp: Date.now(),
-						});
+						this.#host.appendReminder(
+							prompt.render(lengthStopRetryTemplate, {
+								outputTokens: assistantMessage.usage.output,
+								retryCount: this.#incompleteRecoveryAttempts,
+								maxRetries: INCOMPLETE_RECOVERY_MAX_RETRIES,
+							}),
+						);
 					}
 					logger.debug("Retrying response.incomplete without compaction (below threshold)", {
 						model: `${assistantMessage.provider}/${assistantMessage.model}`,
