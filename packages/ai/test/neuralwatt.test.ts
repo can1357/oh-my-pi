@@ -91,6 +91,13 @@ describe("neuralwatt", () => {
 		]);
 	});
 
+	it("keeps unknown period text out of the usage heading", async () => {
+		const { report } = usage(() =>
+			Response.json({ key: { allowance: { limit_usd: 20, period: "x\n\u001b[31mfake", spent_usd: 1 } } }),
+		);
+		expect((await report)?.limits.map(limit => limit.label)).toEqual(["Key allowance"]);
+	});
+
 	it("shows the last recorded use of each day for this key only, and the monthly meter", async () => {
 		const day = 86_400_000;
 		const reset = (Math.floor(Date.now() / day) + 1) * day;

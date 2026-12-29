@@ -6,6 +6,8 @@ import { buildUsageAmount, DAY_MS, parseIsoTimestamp, throwOnUsageAuthFailure, u
 
 const provider = "neuralwatt";
 
+const ALLOWANCE_PERIODS: readonly unknown[] = ["daily", "weekly", "monthly"];
+
 function quotaLimit(
 	id: string,
 	label: string,
@@ -126,7 +128,7 @@ export const neuralwattUsageProvider: UsageProvider = {
 		}
 		if (isRecord(key) && isRecord(key.allowance)) {
 			const { limit_usd, period, spent_usd, remaining_usd, blocked, reset_at } = key.allowance;
-			const label = typeof period === "string" ? `Key allowance (${period})` : "Key allowance";
+			const label = ALLOWANCE_PERIODS.includes(period) ? `Key allowance (${period})` : "Key allowance";
 			const row = quotaLimit(
 				"key-allowance",
 				label,
