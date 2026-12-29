@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added the Boundless provider with open-weight, Claude and GPT models. Sign in with `/login boundless` or set `BOUNDLESS_API_KEY`.
+- Added the Boundless provider with open-weight, Claude and GPT models. Sign in with `/login boundless` or set `BOUNDLESS_API_KEY`. ([#24928](https://github.com/can1357/oh-my-pi/pull/24928) by [@emilianobonassi](https://github.com/emilianobonassi))
 
 ## [19.8.16] - 2026-12-29
 
