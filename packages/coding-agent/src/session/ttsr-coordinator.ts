@@ -61,6 +61,8 @@ const JUDGED_SETTLE_TIMEOUT_MS = 5_000;
  * starved the event loop on large edits.
  */
 const PARTIAL_TOOL_CHECK_INTERVAL_MS = 250;
+/** How long a gate rule that is ready to be judged waits for others, so that rules ready together share one request. */
+const GATE_GROUP_WAIT_MS = 50;
 
 /** Partial-check pacing of one streaming tool call. */
 interface ToolStreamPace {
@@ -847,8 +849,9 @@ export class TtsrCoordinator {
 	/**
 	 * Undefined when no gate rule covers `output`; else the first gate rule that refuses it, or no rule
 	 * when every one allows it. Rules whose `astCondition` or file names must be found first are judged apart
-	 * from the others, so waiting for a grammar download never uses up the others' time; one still undecided
-	 * at `deadline` is left to its `onJudgeError`. Tool scopes also match `toolAliases`; `recovered` looks up the files
+	 * from the others and in groups as they settle, so a grammar download or a slow lookup never uses up the time of
+	 * a rule that does not need it; one still undecided at `deadline` is left to its `onJudgeError`. Of several
+	 * refusals the one asked about first counts. Tool scopes also match `toolAliases`; `recovered` looks up the files
 	 * the call opens in place of missing ones.
 	 */
 	async #gateOutput(
@@ -870,29 +873,48 @@ export class TtsrCoordinator {
 		for (const candidate of manager.gateCandidates(output.content, output.context, toolAliases, lookups)) {
 			(candidate.astMatch ? waiting : ready).push(candidate);
 		}
+		const { promise, resolve, reject } = Promise.withResolvers<OutputVerdict | undefined>();
 		let refused = false;
-		// One output has one language, so these wait for the same grammar; one request then asks about them all.
-		const judgeWaiting = async (): Promise<OutputVerdict | undefined> => {
-			const matches = await Promise.all(
-				waiting.map(({ astMatch }) => astMatch && untilAborted(deadline, astMatch).catch(() => true)),
-			);
-			if (refused) return undefined;
-			return this.#judgeCandidates(
-				waiting.filter((_, index) => matches[index]),
-				shown,
-				signal,
-				deadline,
-			);
+		let verdict: Promise<OutputVerdict | undefined> = Promise.resolve(undefined);
+		const ask = (candidates: readonly GateCandidate[]) => {
+			const earlier = verdict;
+			const asked = this.#judgeCandidates(candidates, shown, signal, deadline);
+			// Awaited below, unless an earlier request refuses the call or the call is aborted.
+			asked.catch(() => {});
+			verdict = earlier.then(async first => (first?.rule ? first : ((await asked) ?? first)));
+			verdict.then(found => {
+				if (!found?.rule) return;
+				refused = true;
+				resolve(found);
+			}, reject);
 		};
-		const later = judgeWaiting();
-		// Awaited below, unless the rules judged first refuse the call or the call is aborted.
-		later.catch(() => {});
-		const verdict = await this.#judgeCandidates(ready, shown, signal, deadline);
-		if (verdict?.rule) {
-			refused = true;
-			return verdict;
+		ask(ready);
+		if (waiting.length === 0) verdict.then(resolve, reject);
+
+		const settled = new Set<GateCandidate>();
+		let open = waiting.length;
+		let timer: NodeJS.Timeout | undefined;
+		const askSettled = () => {
+			clearTimeout(timer);
+			timer = undefined;
+			if (settled.size > 0 && !refused) ask(waiting.filter(candidate => settled.has(candidate)));
+			settled.clear();
+		};
+		for (const candidate of waiting) {
+			// At the deadline all that are left settle at once.
+			const passes = untilAborted(deadline, Promise.resolve(candidate.astMatch)).catch(() => true);
+			void passes.then(passed => {
+				open--;
+				if (passed) settled.add(candidate);
+				if (open === 0) {
+					askSettled();
+					verdict.then(resolve, reject);
+				} else if (settled.size > 0) {
+					timer ??= setTimeout(askSettled, GATE_GROUP_WAIT_MS);
+				}
+			});
 		}
-		return (await later) ?? verdict;
+		return promise;
 	}
 
 	/**

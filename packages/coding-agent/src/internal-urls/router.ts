@@ -464,10 +464,11 @@ export class InternalUrlRouter {
 				if (seen.has(name)) continue;
 				seen.add(name);
 				const end = handler.otherNamesEnd?.(url);
+				const possible = handler.possibleNames?.(url);
 				let found: Promise<string[] | undefined> | undefined;
 				const load = () => (found ??= (async () => handler.otherNames?.(url, context))());
 				const prefixes = new Set([scheme, ...names.map(other => other.split("://", 1)[0])]);
-				for (const prefix of prefixes) lookups.push({ prefix: `${prefix}://`, end, load });
+				for (const prefix of prefixes) lookups.push({ prefix: `${prefix}://`, end, names: possible, load });
 			} catch {
 				// The tool refuses the URL with this error: no file is opened.
 			}

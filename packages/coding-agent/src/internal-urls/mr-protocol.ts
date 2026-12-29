@@ -313,6 +313,12 @@ export class MrProtocolHandler implements ProtocolHandler {
 		return forgeNameEnd(forgeTarget(parseMrUrl(url)));
 	}
 
+	/** A URL that names its project can only gain the name without one. */
+	possibleNames(url: InternalUrl): string[] | undefined {
+		const parsed = parseMrUrl(url);
+		return parsed.project ? forgeNames("mr", [""], forgeTarget(parsed)) : undefined;
+	}
+
 	promptDoc(): string | undefined {
 		return gitlab.available() ? mrDoc.trim() : undefined;
 	}

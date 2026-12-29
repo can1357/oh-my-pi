@@ -515,6 +515,8 @@ export interface ProtocolHandler {
 	otherNames?(url: InternalUrl, context?: ResolveContext): Promise<string[] | undefined>;
 	/** The last segment that every name {@link otherNames} finds for `url` has; undefined when it can differ. */
 	otherNamesEnd?(url: InternalUrl): string | undefined;
+	/** All names {@link otherNames} can find for `url`, when they are known without the lookup; it tells which are true. */
+	possibleNames?(url: InternalUrl): string[] | undefined;
 	/** Mirror-edit hooks: present exactly when `spec.write.edits` is set (the router enforces this at registration). */
 	readonly edit?: RemoteEditHooks;
 	/**

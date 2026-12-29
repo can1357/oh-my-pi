@@ -15,11 +15,13 @@ export interface TtsrToolScope {
 
 /**
  * Names of a call's file that are not known yet: all start with `prefix` and have the last segment `end`, when that is
- * known. An empty `prefix` stands for local files. `load` answers undefined when it cannot find them.
+ * known, and are among `names` when those are. An empty `prefix` stands for local files. `load` answers undefined when
+ * it cannot find them.
  */
 export interface NameLookup {
 	prefix: string;
 	end?: string;
+	names?: string[];
 	load(): Promise<string[] | undefined>;
 }
 
@@ -32,7 +34,8 @@ export function mayMatchNames(pattern: string, lookups: readonly NameLookup[]): 
 	// Within braces that `/` ends no segment (`{a/b,c}`), and a negated or escaped glob is not read here.
 	const whole = !/^!|\\/.test(glob) && tail.split("{").length === tail.split("}").length;
 	const last = whole ? new Bun.Glob(tail) : undefined;
-	return lookups.some(({ prefix, end }) => {
+	return lookups.some(({ prefix, end, names }) => {
+		if (names) return matchesRulePathGlob(new Bun.Glob(glob), names);
 		if (end !== undefined && last?.match(end) === false) return false;
 		if (slash === -1) return true;
 		// No path of a local file holds `://`.

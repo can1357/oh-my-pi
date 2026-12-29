@@ -574,6 +574,40 @@ describe("a gate on the file an internal URL opens", () => {
 		}
 	});
 
+	it("[gate-223] holds no rule on another repository while the default repository is still looked up", async () => {
+		const hangs = () => Promise.withResolvers<never>().promise;
+		const gh = vi.spyOn(github, "text").mockImplementation(hangs);
+		const glab = vi.spyOn(gitlab, "json").mockImplementation(hangs);
+		// The gate's time is over at once: a rule that waits for a lookup is left to onJudgeError.
+		vi.spyOn(AbortSignal, "timeout").mockReturnValue(AbortSignal.abort());
+		const held: string[] = [];
+		for (const [path, ...globs] of [
+			["issue://acme/other/7", "issue://acme/widget/7", "pr://acme/widget/7", "issue://acme/widget/*"],
+			["pr://acme/other/7", "pr://acme/widget/7", "issue://acme/widget/7", "pr://acme/widget/**"],
+			["pr://acme/other/7/diff/2", "pr://acme/widget/7/diff/2"],
+			["pr://acme/other", "pr://acme/widget"],
+			["mr://gitlab.com/acme/other/7", "mr://gitlab.com/acme/widget/7", "mr://gitlab.com/acme/widget/**"],
+		]) {
+			for (const glob of globs) {
+				if ((await gate({ globs: [glob] }, { args: { path } })).covered) held.push(`${path} under ${glob}`);
+			}
+		}
+		expect(held).toEqual([]);
+		// None of them has a name to wait for.
+		expect(gh).not.toHaveBeenCalled();
+		expect(glab).not.toHaveBeenCalled();
+
+		// The short form is still open, so a rule on it stays with onJudgeError.
+		for (const [path, glob] of [
+			["issue://acme/other/7", "issue://7"],
+			["issue://acme/other/7", "pr://7"],
+			["pr://acme/other/7/diff/2", "pr://7/diff/2"],
+			["mr://gitlab.com/acme/other/7", "mr://7"],
+		]) {
+			expect([path, (await gate({ globs: [glob] }, { args: { path } })).covered]).toEqual([path, true]);
+		}
+	});
+
 	it("[gate-103] names an agent by its registered id in any case", async () => {
 		const agentRegistry = new AgentRegistry();
 		agentRegistry.register({ id: "AuthLoader", displayName: "AuthLoader", kind: "sub", session: null });

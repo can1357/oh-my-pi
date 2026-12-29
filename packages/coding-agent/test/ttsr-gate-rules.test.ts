@@ -1240,6 +1240,206 @@ describe("TTSR gate rules", () => {
 		expect(verdict).toEqual({ covered: true });
 	});
 
+	describe("with rules that wait for file names", () => {
+		/** A gate under the test's control: `find` ends the lookup of `<name>/`, `answer` the judge's request about it. */
+		const controlled = (rules: Rule[], controller?: AbortController) => {
+			vi.useFakeTimers();
+			const deadline = new AbortController();
+			vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline.signal);
+			const found = new Map(rules.map(({ name }) => [name, Promise.withResolvers<string[] | undefined>()]));
+			const write = {
+				...bash,
+				name: "write",
+				approval: "write",
+				nameLookups: () =>
+					Array.from(found, ([name, { promise }]) => ({ prefix: `${name}/`, load: () => promise })),
+			} as AgentTool;
+			const asked: string[][] = [];
+			const answers = new Map<string, (probability: number) => void>();
+			const judge = {
+				label: "controlled",
+				judge: async ({ questions }: JudgmentRequest) => {
+					const names = Object.values(questions).map(question => question.instructions as string);
+					asked.push(names);
+					const pending = names.map(async name => {
+						const { promise, resolve } = Promise.withResolvers<number>();
+						answers.set(name, resolve);
+						return { type: "noul", noul: await promise } as NoulAnswer;
+					});
+					const given = await Promise.all(pending);
+					const answered = Object.fromEntries(Object.keys(questions).map((id, index) => [id, given[index]]));
+					return { api: "fake", provider: "fake", model: "fake", answers: answered, usage: {} };
+				},
+			} as unknown as Judge;
+			const { coordinator, events } = setup(rules, judge, Settings.isolated());
+			let outcome: GateVerdict | "rejected" | undefined;
+			const call = { tool: write, args: { path: "/work/a.ts", content: "dropAll();" }, toolCallId: "call-1" };
+			coordinator.gateToolCall(call, controller?.signal).then(
+				verdict => (outcome = verdict),
+				() => (outcome = "rejected"),
+			);
+			// Everything left to wait for is a promise the test settles, so microtasks are enough.
+			const settle = async () => {
+				for (let i = 0; i < 200; i++) await Promise.resolve();
+			};
+			return {
+				asked,
+				events,
+				outcome: () => outcome,
+				settle,
+				find: async (...names: string[]) => {
+					for (const name of names) found.get(name)?.resolve([`${name}/a.ts`]);
+					await settle();
+				},
+				pass: async (ms: number) => {
+					vi.advanceTimersByTime(ms);
+					await settle();
+				},
+				answer: async (name: string, probability: number) => {
+					answers.get(name)?.(probability);
+					await settle();
+				},
+				expire: async () => {
+					deadline.abort();
+					await settle();
+				},
+			};
+		};
+		const named = (name: string, fields: Partial<Rule> = {}) =>
+			gateRule(name, { scope: ["tool:write"], question: name, globs: [`${name}/**`], ...fields });
+		const refusedBy = (name: string) => ({ covered: true, refusal: expect.stringContaining(`${name} guidance`) });
+
+		afterEach(() => {
+			vi.useRealTimers();
+		});
+
+		describe.each(["allow", "block"] as const)("and onJudgeError: %s", onJudgeError => {
+			it.each(["lookup", "grammar"])("[gate-224] judges a found rule beside a %s that never ends", async stuck => {
+				vi.spyOn(grammars, "ensureGrammar").mockImplementation(() => Promise.withResolvers<never>().promise);
+				const slow =
+					stuck === "lookup"
+						? named("slow")
+						: named("slow", { globs: undefined, astCondition: ["dropAll()"] });
+
+				const yes = controlled([slow, named("fast", { onJudgeError })]);
+				await yes.settle();
+				await yes.find("fast");
+				await yes.pass(50);
+				expect(yes.asked).toEqual([["fast"]]);
+				await yes.answer("fast", 0.9);
+				expect(yes.outcome()).toEqual(refusedBy("fast"));
+				vi.restoreAllMocks();
+
+				vi.spyOn(grammars, "ensureGrammar").mockImplementation(() => Promise.withResolvers<never>().promise);
+				const no = controlled([slow, named("fast", { onJudgeError })]);
+				await no.settle();
+				await no.find("fast");
+				await no.pass(50);
+				await no.answer("fast", 0);
+				expect(no.outcome()).toBeUndefined();
+				await no.expire();
+				// The judge allowed the found rule, so only the stuck one is left to its onJudgeError.
+				expect(no.outcome()).toEqual({ covered: true });
+			});
+		});
+
+		it("[gate-225] leaves a rule that is still waiting at the timeout to its own onJudgeError", async () => {
+			const run = controlled([named("slow", { onJudgeError: "block" }), named("fast")]);
+			await run.settle();
+			await run.find("fast");
+			await run.pass(50);
+			await run.answer("fast", 0);
+			await run.expire();
+			expect(run.outcome()).toEqual(refusedBy("slow"));
+			expect(run.asked).toEqual([["fast"]]);
+		});
+
+		it("[gate-226] asks once about rules that get ready together, and at once when none is left", async () => {
+			const together = controlled([named("a"), named("b"), named("c")]);
+			await together.settle();
+			await together.find("c");
+			await together.pass(49);
+			await together.find("a");
+			expect(together.asked).toEqual([]);
+			await together.find("b");
+			// No timer has to fire once the last rule is ready.
+			expect(together.asked).toEqual([["a", "b", "c"]]);
+			await together.pass(1000);
+			expect(together.asked).toHaveLength(1);
+			vi.restoreAllMocks();
+
+			const apart = controlled([named("a"), named("b"), named("c"), named("now", { globs: undefined })]);
+			await apart.settle();
+			await apart.find("b", "c");
+			await apart.pass(50);
+			await apart.find("a");
+			expect(apart.asked).toEqual([["now"], ["b", "c"], ["a"]]);
+		});
+
+		it("[gate-227] refuses whichever answer comes first, and names the rule asked about first", async () => {
+			const start = async () => {
+				const run = controlled([named("a"), named("b"), named("now", { globs: undefined })]);
+				await run.settle();
+				await run.find("b");
+				await run.pass(50);
+				await run.find("a");
+				expect(run.asked).toEqual([["now"], ["b"], ["a"]]);
+				return run;
+			};
+			for (const [refusing, reported] of [
+				[["a"], "a"],
+				[["b"], "b"],
+				[["now"], "now"],
+				[["a", "b"], "b"],
+				[["a", "b", "now"], "now"],
+			] as const) {
+				for (const order of [
+					["a", "b", "now"],
+					["now", "b", "a"],
+					["b", "now", "a"],
+				]) {
+					const run = await start();
+					for (const name of order) await run.answer(name, (refusing as readonly string[]).includes(name) ? 0.9 : 0);
+					expect([order, run.outcome()]).toEqual([order, refusedBy(reported)]);
+					expect(run.events.filter(event => event.type === "ttsr_triggered")).toHaveLength(1);
+					vi.restoreAllMocks();
+				}
+			}
+			// A refusal is not lost when an earlier request gets no answer.
+			const run = await start();
+			await run.answer("a", 0.9);
+			await run.expire();
+			expect(run.outcome()).toEqual(refusedBy("a"));
+		});
+
+		it("[gate-228] asks nothing more after a refusal", async () => {
+			const run = controlled([named("a"), named("b"), named("now", { globs: undefined })]);
+			await run.settle();
+			await run.find("b");
+			await run.answer("now", 0.9);
+			expect(run.outcome()).toEqual(refusedBy("now"));
+			await run.pass(50);
+			await run.find("a");
+			expect(run.asked).toEqual([["now"]]);
+		});
+
+		it.each(["waiting to be asked about", "asked about"])(
+			"[gate-229] rejects an aborted call while a rule is %s",
+			async state => {
+				const controller = new AbortController();
+				const run = controlled([named("a", { onJudgeError: "block" }), named("b")], controller);
+				await run.settle();
+				await run.find("b");
+				if (state === "asked about") await run.pass(50);
+				controller.abort();
+				await run.settle();
+				expect(run.outcome()).toBe("rejected");
+				await run.pass(1000);
+				expect(run.events).toEqual([]);
+			},
+		);
+	});
+
 	it("[gate-31] shows the judge masked secrets while matching the arguments that run", async () => {
 		const { judge, requests } = fakeJudge({ [DELETES]: 0.9 });
 		const settings = Settings.isolated({ "tools.approvalMode": "yolo" });

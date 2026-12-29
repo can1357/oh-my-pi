@@ -331,6 +331,12 @@ async function otherNames(
 	return namesIn(scheme, repoSpellings(parsed.repo ? undefined : repo), parsed);
 }
 
+/** A URL that names its repository can only gain the names without one. */
+function possibleNames(url: InternalUrl, scheme: Scheme): string[] | undefined {
+	const parsed = parseUrl(url, scheme);
+	return parsed.repo ? namesIn(scheme, [""], parsed) : undefined;
+}
+
 async function resolveListRepo(
 	scheme: Scheme,
 	parsedRepo: string | undefined,
@@ -553,6 +559,8 @@ export class IssueProtocolHandler implements ProtocolHandler {
 
 	readonly otherNamesEnd = (url: InternalUrl) => forgeNameEnd(forgeTarget(parseUrl(url, "issue")));
 
+	readonly possibleNames = (url: InternalUrl) => possibleNames(url, "issue");
+
 	/** Advertised when `gh` is on PATH; the entry documents `pr://` too. */
 	promptDoc(): string | undefined {
 		return github.available() ? issueDoc.trim() : undefined;
@@ -620,6 +628,8 @@ export class PrProtocolHandler implements ProtocolHandler {
 	}
 
 	readonly otherNamesEnd = (url: InternalUrl) => forgeNameEnd(forgeTarget(parseUrl(url, "pr")));
+
+	readonly possibleNames = (url: InternalUrl) => possibleNames(url, "pr");
 
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
 		if (context?.signal?.aborted) {
