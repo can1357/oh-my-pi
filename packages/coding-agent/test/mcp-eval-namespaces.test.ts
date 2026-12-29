@@ -39,6 +39,7 @@ describe("groupMCPNamespaces", () => {
 				mcpTool("github", "import"),
 				mcpTool("fetch", "get"),
 				mcpTool("browser", "open"),
+				mcpTool("media", "search"),
 				mcpTool("123", "ping"),
 				mcpTool("linear", "list"),
 				mcpTool("foo.bar", "a"),
@@ -59,6 +60,7 @@ describe("groupMCPNamespaces", () => {
 			{ name: "foo_bar", servers: ["foo.bar", "foo_bar"], methods: ["a→mcp__foo_bar_a", "b→mcp__foo_bar_b"] },
 			{ name: "github", servers: ["github"], methods: ["import_→mcp__github_import", "search→mcp__github_search"] },
 			{ name: "linear_mcp", servers: ["linear"], methods: ["list→mcp__linear_list"] },
+			{ name: "media_mcp", servers: ["media"], methods: ["search→mcp__media_search"] },
 		]);
 	});
 });

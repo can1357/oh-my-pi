@@ -6,9 +6,11 @@
 
 - Fixed GitHub Copilot `mai-code-2` failing with HTTP 400 on MCP routing hints and title requests that set a temperature ([#24166](https://github.com/can1357/oh-my-pi/issues/24166), [#24176](https://github.com/can1357/oh-my-pi/pull/24176) by [@koeria](https://github.com/koeria)).
 
+## [19.9.0] - 2026-12-29
+
 ### Added
 
-- The omp pass lists fal's image, speech, and video models as `stencil/fal/…`
+- The omp pass now lists fal’s image, speech, and video models under the `stencil/fal/` prefix.
 
 ## [19.8.16] - 2026-12-29
 

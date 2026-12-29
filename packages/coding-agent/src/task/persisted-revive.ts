@@ -118,6 +118,8 @@ export interface PersistedReviveSpec {
 	 * (a restored agent's, or one spawned before a `/new`), else {@link root}'s.
 	 */
 	readonly rootSessionId: string;
+	/** Owner of the revived ref ({@link AgentRef.ownerKey}); none when it was restored from disk. */
+	readonly ownerKey: string | undefined;
 	readonly costGate: CostGateApi;
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
@@ -235,6 +237,7 @@ export function createPersistedSubagentReviverFactory(
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
+				ownerKey: expectedRef.ownerKey,
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
@@ -521,6 +524,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
+			ownerKey: spec.ownerKey,
 			oauthAccountPools,
 			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.
