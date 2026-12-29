@@ -237,33 +237,39 @@ describe("automatic compaction method chain", () => {
 		expect(state.notices).toEqual([]);
 	});
 
+	const spotlightTimeout = async (): Promise<ShakeResult> => ({
+		mode: "elide",
+		toolResultsDropped: 0,
+		blocksDropped: 0,
+		tokensFreed: 0,
+		usedSpotlight: false,
+		spotlightFallbackCause: "timeout",
+	});
 	it.each([
-		{ name: "shake throws", method: "shake", fail: () => Promise.reject(new Error("disk full")) },
+		{ name: "shake throws", trims: ["shake"], outcomes: [() => Promise.reject(new Error("disk full"))] },
+		{ name: "Spotlight is unreachable", trims: ["spotlight"], outcomes: [spotlightTimeout] },
 		{
-			name: "Spotlight is unreachable",
-			method: "spotlight",
-			fail: async () => ({
-				mode: "elide",
-				toolResultsDropped: 0,
-				blocksDropped: 0,
-				tokensFreed: 0,
-				usedSpotlight: false,
-				spotlightFallbackCause: "timeout",
-			}),
+			name: "Spotlight is unreachable and shake frees too little",
+			trims: ["spotlight", "shake"],
+			outcomes: [
+				spotlightTimeout,
+				async () => ({ mode: "elide", toolResultsDropped: 1, blocksDropped: 0, tokensFreed: 5_000 }),
+			],
 		},
-	] satisfies { name: string; method: CompactionMethod; fail: () => Promise<ShakeResult> }[])(
+	] satisfies { name: string; trims: CompactionMethod[]; outcomes: (() => Promise<ShakeResult>)[] }[])(
 		"shortens text and keeps images after $name",
-		async ({ method, fail }) => {
+		async ({ trims, outcomes }) => {
 			const image: ImageContent = { type: "image", data: "iVBORw0KGgo", mimeType: "image/png" };
 			const responses = [...overTrigger("a", 1).slice(0, 1), { content: ["done"], usage: { input: 1_000 } }];
-			const state = await start([method, "soft"], responses, manager => {
+			const state = await start([...trims, "soft"], responses, manager => {
 				manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
 				manager.appendMessage(assistantMessage("first answer"));
 			});
 			const [tool] = state.session.agent.state.tools;
 			vi.spyOn(tool!, "execute").mockResolvedValue({ content: [{ type: "text", text: words(50_000) }, image] });
 			vi.spyOn(state.session, "isSpotlightCompactionAvailable").mockReturnValue(true);
-			vi.spyOn(state.session, "shake").mockImplementationOnce(fail);
+			const shake = vi.spyOn(state.session, "shake");
+			for (const outcome of outcomes) shake.mockImplementationOnce(outcome);
 
 			await state.session.prompt("one");
 			await state.session.waitForIdle();
@@ -271,7 +277,7 @@ describe("automatic compaction method chain", () => {
 			const sent = JSON.stringify(state.session.messages);
 			expect(sent).toContain(image.data);
 			expect(sent).not.toContain(words(50_000).slice(-200));
-			expect(state.methods).toEqual([method, "context-full"]);
+			expect(state.methods).toEqual([...trims, "context-full"]);
 			expect(state.notices).toEqual([]);
 		},
 	);

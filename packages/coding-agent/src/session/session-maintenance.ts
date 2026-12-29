@@ -7221,8 +7221,8 @@ export class SessionMaintenance {
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
 		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
-		// A shake/spotlight that falls back has already trimmed history, so the rest of
-		// the chain measures against the trigger figure minus what it freed.
+		// The rest of the chain measures against the trigger figure minus what a shake/spotlight that falls back
+		// freed. One that failed trimmed nothing, so a later rescue may still shorten text.
 		const tryNextMethod = (tokensFreed = 0, heldSmolscan = options.heldSmolscan, trimFailed = options.trimFailed) =>
 			this.runAutoCompaction(reason, willRetry, {
 				...options,
