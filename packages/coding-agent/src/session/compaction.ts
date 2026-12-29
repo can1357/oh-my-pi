@@ -16,6 +16,7 @@
 
 export * from "./compaction/handoff";
 export * from "./compaction/idle-gate";
+export * from "./compaction/prepare";
 export * from "./compaction/registry";
 export * from "./compaction/remote";
 export * from "./compaction/shake";

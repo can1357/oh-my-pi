@@ -2,10 +2,10 @@
  * Disk-backed space for the bulky fields of session entries the model's context no longer holds.
  *
  * A session keeps its whole journal in memory, and compaction shrinks the model's context, never the
- * journal: the tool results, diffs, shell traces, custom payloads and mode snapshots of a session that
- * compacted hundreds of times add up to gigabytes. {@link ColdStore.stow} moves one field of an entry
- * (a message's `content`, `details`, `providerPayload`, or an entry's `data`, `content`, `details`) to
- * an append-only spill file and leaves an accessor in its place.
+ * journal: the tool results, diffs, shell traces, custom payloads, mode snapshots and compaction archives
+ * of a session that compacted hundreds of times add up to gigabytes. {@link ColdStore.stow} moves one
+ * field of an entry (a message's `content`, `details`, `providerPayload`, or an entry's `data`,
+ * `content`, `details`, `preserveData`) to an append-only spill file and leaves an accessor in its place.
  * Reading the field loads it back and keeps it, so every reader, and every in-place edit, sees the
  * entry as before; {@link readColdTransiently} lets a whole-journal serializer read stowed fields
  * without keeping them. A field stowed again unchanged reuses its spilled copy.

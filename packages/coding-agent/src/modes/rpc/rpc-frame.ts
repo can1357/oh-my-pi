@@ -1,5 +1,6 @@
 import { escapeJsonLineBreakers, stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
+import { readColdTransiently } from "../../session/cold-store";
 import type { RpcChunkFrame } from "./rpc-types";
 
 /** Maximum UTF-8 size of one newline-delimited RPC frame, including the newline. */
@@ -353,35 +354,37 @@ export class RpcFrameEncoder {
 	 * returned iterable MUST be fully consumed exactly once.
 	 */
 	encodeFrames(frame: object): Iterable<string> {
-		if (isRecord(frame) && frame.type === "agent_start") this.#streamedMessages = [];
-		const json = serializeFrame(frame);
-		let frames: Iterable<string>;
-		let singleFrame: string | undefined;
-		if (this.#protocolVersion === 2 && serializedFrameBytes(json) > MAX_RPC_FRAME_BYTES) {
-			const compacted = compactTerminalFrame(frame, this.#streamedMessages.length, this.#streamedMessages);
-			// Reuse the original serialization when compaction was a no-op.
-			const compactedJson = compacted === frame ? json : stringifyJsonLine(compacted);
-			if (serializedFrameBytes(compactedJson) > MAX_RPC_FRAME_BYTES) {
-				frames = encodeChunkedRpcFrames(compacted, compactedJson, `rpc-${++this.#chunkCounter}`);
+		return readColdTransiently(() => {
+			if (isRecord(frame) && frame.type === "agent_start") this.#streamedMessages = [];
+			const json = serializeFrame(frame);
+			let frames: Iterable<string>;
+			let singleFrame: string | undefined;
+			if (this.#protocolVersion === 2 && serializedFrameBytes(json) > MAX_RPC_FRAME_BYTES) {
+				const compacted = compactTerminalFrame(frame, this.#streamedMessages.length, this.#streamedMessages);
+				// Reuse the original serialization when compaction was a no-op.
+				const compactedJson = compacted === frame ? json : stringifyJsonLine(compacted);
+				if (serializedFrameBytes(compactedJson) > MAX_RPC_FRAME_BYTES) {
+					frames = encodeChunkedRpcFrames(compacted, compactedJson, `rpc-${++this.#chunkCounter}`);
+				} else {
+					singleFrame = `${compactedJson}\n`;
+					frames = [singleFrame];
+				}
 			} else {
-				singleFrame = `${compactedJson}\n`;
+				singleFrame = encodeRpcFrameFromJson(frame, json, this.#streamedMessages.length, this.#streamedMessages);
 				frames = [singleFrame];
 			}
-		} else {
-			singleFrame = encodeRpcFrameFromJson(frame, json, this.#streamedMessages.length, this.#streamedMessages);
-			frames = [singleFrame];
-		}
-		if (!isRecord(frame)) return frames;
-		if (frame.type === "message_end") {
-			const snapshot =
-				this.#protocolVersion === 2 && Object.hasOwn(frame, "message")
-					? (encodedMessageSnapshot(json) ?? { message: jsonSnapshot(frame.message) })
-					: singleFrame !== undefined
-						? encodedMessageSnapshot(singleFrame)
-						: undefined;
-			if (snapshot) this.#streamedMessages.push(snapshot.message);
-		} else if (frame.type === "agent_end" && frame.willContinue !== true) this.#streamedMessages = [];
-		return frames;
+			if (!isRecord(frame)) return frames;
+			if (frame.type === "message_end") {
+				const snapshot =
+					this.#protocolVersion === 2 && Object.hasOwn(frame, "message")
+						? (encodedMessageSnapshot(json) ?? { message: jsonSnapshot(frame.message) })
+						: singleFrame !== undefined
+							? encodedMessageSnapshot(singleFrame)
+							: undefined;
+				if (snapshot) this.#streamedMessages.push(snapshot.message);
+			} else if (frame.type === "agent_end" && frame.willContinue !== true) this.#streamedMessages = [];
+			return frames;
+		});
 	}
 
 	encode(frame: object): string {

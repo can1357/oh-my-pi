@@ -36,7 +36,6 @@ import {
 	ManualCompactionNoOpError,
 	NativeCompactionError,
 	planProgressiveShake,
-	prepareCompaction,
 	promptBudgetTokens,
 	RESCUE_SHAKE_CONFIG,
 	remoteCompactionPolicyModel,
@@ -127,6 +126,7 @@ import {
 	type IdleCompactionGateSkipReason,
 	isCompactionMethodUsable,
 	type PendingColdCompaction,
+	prepareSessionCompaction,
 	rankShakeRegionsWithSpotlight,
 	resolveCompactionMethodOrder,
 	resolveMethodSettings,
@@ -2015,7 +2015,7 @@ export class SessionMaintenance {
 				);
 			}
 			const pathEntries = snapshot?.entries ?? manager.getModelBranch();
-			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
+			const preparation = prepareSessionCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
 			if (!preparation) {
 				// Check why we can't compact
 				const lastEntry = pathEntries[pathEntries.length - 1];
@@ -2434,7 +2434,7 @@ export class SessionMaintenance {
 	): Promise<CompactionResult> {
 		const entries = this.#host.sessionManager.getModelBranch();
 		const settings = this.#compactionSettings;
-		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
+		const preparation = prepareSessionCompaction(entries, settings, model, this.#tokenizer);
 		if (!preparation)
 			throw new ManualCompactionNoOpError("Nothing to compact (session too small or already rolled over)");
 
@@ -2536,7 +2536,7 @@ export class SessionMaintenance {
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
 		const settings = this.#compactionSettings;
 		const branch = this.#host.sessionManager.getModelBranch();
-		const preparation = prepareCompaction(branch, settings, model, this.#tokenizer);
+		const preparation = prepareSessionCompaction(branch, settings, model, this.#tokenizer);
 		if (!preparation) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		const sourceLeafId = branch.at(-1)?.id;
 		const sourceSessionId = this.#host.sessionId();
@@ -3225,7 +3225,7 @@ export class SessionMaintenance {
 		const branch = pendingEntry < 0 ? fullBranch : fullBranch.slice(0, pendingEntry);
 		const snapshotLeafId = branch[branch.length - 1]?.id;
 		if (!snapshotLeafId) return clear();
-		const preparation = prepareCompaction(branch, effectiveSettings, model, this.#tokenizer);
+		const preparation = prepareSessionCompaction(branch, effectiveSettings, model, this.#tokenizer);
 		if (!preparation) return clear();
 		run.snapshotLeafId = snapshotLeafId;
 		run.firstKeptEntryId = preparation.firstKeptEntryId;
@@ -4456,7 +4456,7 @@ export class SessionMaintenance {
 					)
 						return false;
 					if (candidate === "shake" || candidate === "spotlight" || candidate === "smolscan") return true;
-					const preparation = prepareCompaction(
+					const preparation = prepareSessionCompaction(
 						payloadBranch,
 						resolveMethodSettings(payloadCompactionSettings, candidate),
 						payloadModel,
@@ -6483,6 +6483,7 @@ export class SessionMaintenance {
 		for (const file of details?.readFiles ?? []) fileOps.read.add(file);
 		for (const file of details?.modifiedFiles ?? []) fileOps.edited.add(file);
 		const shapeSetting = cfgSnapcompactShape.get(this.#host.settings);
+		const preserveData = readColdTransiently(() => entry.preserveData);
 		return await snapcompact.compact(
 			{
 				firstKeptEntryId: entry.firstKeptEntryId,
@@ -6490,7 +6491,7 @@ export class SessionMaintenance {
 				turnPrefixMessages: [],
 				tokensBefore: entry.tokensBefore,
 				previousSummary: entry.summary,
-				previousPreserveData: entry.preserveData,
+				previousPreserveData: preserveData,
 				fileOps,
 			},
 			{
@@ -6783,7 +6784,7 @@ export class SessionMaintenance {
 		}
 		let view = views.get(key);
 		if (view === undefined) {
-			const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
+			const archive = readColdTransiently(() => snapcompact.getPreservedArchive(entry.preserveData))!;
 			if (keepsFrames(reader, archive)) {
 				views.set(key, null);
 				return undefined;
@@ -6828,7 +6829,8 @@ export class SessionMaintenance {
 	 * render fails, the text-only form without frames is read instead.
 	 */
 	async #renderViewWithoutThinking(entry: CompactionEntry, model: Model): Promise<snapcompact.ArchiveView> {
-		const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
+		const preserveData = readColdTransiently(() => entry.preserveData);
+		const archive = snapcompact.getPreservedArchive(preserveData)!;
 		const details = entry.details as Partial<snapcompact.CompactionDetails> | undefined;
 		// The stored variant, the original when it carries no reasoning, else the
 		// text-only form without frames.
@@ -6853,7 +6855,6 @@ export class SessionMaintenance {
 			});
 			return readableView();
 		}
-		const preserveData = entry.preserveData;
 		const slot = preserveData?.[snapcompact.PRESERVE_KEY];
 		entry.preserveData = {
 			...preserveData,
@@ -6922,7 +6923,8 @@ export class SessionMaintenance {
 		const readerKey = this.#shapedViewKey(model);
 		let view = views.get(readerKey);
 		if (!view) {
-			const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
+			const preserveData = readColdTransiently(() => entry.preserveData);
+			const archive = snapcompact.getPreservedArchive(preserveData)!;
 			// The legend declares reasoning scopes only when the reader keeps them and the archive has them.
 			const includeThinking =
 				snapcompact.readerIncludesThinking(model) && snapcompact.archiveIncludesThinking(entry.summary, archive);
@@ -6930,7 +6932,7 @@ export class SessionMaintenance {
 			// short lost its newest end, which the frames still hold.
 			const source =
 				archive.text && !isPersistenceTruncatedString(archive.text)
-					? snapcompact.renderabilityProbeText("", entry.preserveData, entry.summary, includeThinking)
+					? snapcompact.renderabilityProbeText("", preserveData, entry.summary, includeThinking)
 					: undefined;
 			const shape = source
 				? snapcompact.resolveShapeForText(source, model, cfgSnapcompactShape.get(this.#host.settings))
@@ -7463,7 +7465,12 @@ export class SessionMaintenance {
 			const pathEntries = this.#host.sessionManager.getModelBranch();
 
 			let pathEntriesForCompaction = pathEntries;
-			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
+			let preparation = prepareSessionCompaction(
+				pathEntriesForCompaction,
+				effectiveSettings,
+				this.#model,
+				this.#tokenizer,
+			);
 			if (!preparation) {
 				// prepareCompaction found nothing to summarize because the kept region
 				// is a single oversized recent turn — findCutPoint never cuts inside a
@@ -7517,7 +7524,7 @@ export class SessionMaintenance {
 								// branch has been rewritten either way.
 								rescueRewroteHistory = true;
 								pathEntriesForCompaction = this.#host.sessionManager.getModelBranch();
-								preparation = prepareCompaction(
+								preparation = prepareSessionCompaction(
 									pathEntriesForCompaction,
 									effectiveSettings,
 									this.#model,

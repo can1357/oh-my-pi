@@ -2,7 +2,11 @@ import { afterEach, expect, it, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { AGGRESSIVE_SHAKE_CONFIG, planProgressiveShake } from "@oh-my-pi/pi-agent-core/compaction";
+import {
+	AGGRESSIVE_SHAKE_CONFIG,
+	DEFAULT_COMPACTION_SETTINGS,
+	planProgressiveShake,
+} from "@oh-my-pi/pi-agent-core/compaction";
 import type { Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { buildSessionData, type SessionData } from "@oh-my-pi/pi-coding-agent/export/html";
 import { writeBase64Json } from "@oh-my-pi/pi-coding-agent/export/html/payload";
@@ -12,8 +16,10 @@ import {
 	formatCurrentBranchFullHistory,
 	HistoryProtocolHandler,
 } from "@oh-my-pi/pi-coding-agent/internal-urls/history-protocol";
+import { RpcFrameEncoder } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
+import { prepareSessionCompaction } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { applyShakeImages, SHAKE_DELTA_TYPE, shakePlanDelta } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import {
 	collectToolCalls,
@@ -45,6 +51,7 @@ import {
 	jobResults,
 	lazyJobResults,
 } from "@oh-my-pi/pi-coding-agent/session/transcript/tool-execution";
+import { toWireData } from "@oh-my-pi/pi-coding-agent/thread/session-mirror";
 import { isRecord, TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { COLLECT_DEADLINE_MS, collected } from "../helpers/gc";
@@ -1498,6 +1505,35 @@ it("stows superseded compaction preserveData only when no leaf keeps it in conte
 	expect(isColdStowed(firstEntry, "preserveData")).toBe(true);
 	expect(isColdStowed(manager.getEntry(thirdCompactionId)!, "preserveData")).toBe(false);
 
+	const rpc = new RpcFrameEncoder().encode({
+		type: "response",
+		id: "entries",
+		command: "get_entries",
+		success: true,
+		data: { entries: manager.getEntries(), leafId: manager.getLeafId() },
+	});
+	const rpcFirst = JSON.parse(rpc.trim()).data.entries.find(
+		(entry: { id?: string }) => entry.id === firstCompactionId,
+	);
+	expect(rpcFirst?.preserveData).toEqual(firstPreserveData);
+	const treeRpc = new RpcFrameEncoder().encode({
+		type: "response",
+		id: "tree",
+		command: "get_tree",
+		success: true,
+		data: { tree: manager.getTree(), leafId: manager.getLeafId() },
+	});
+	expect(treeRpc).toContain("first-archive");
+	expect(isColdStowed(firstEntry, "preserveData")).toBe(true);
+
+	const wired = toWireData(manager.getEntries());
+	const wiredFirst = wired.find(entry => entry.id === firstCompactionId);
+	expect(wiredFirst).not.toBe(firstEntry);
+	expect(isColdStowed(firstEntry, "preserveData")).toBe(true);
+	if (wiredFirst?.type !== "compaction") throw new Error("missing wired compaction");
+	expect(wiredFirst.preserveData).toEqual(firstPreserveData);
+	expect(isColdStowed(firstEntry, "preserveData")).toBe(true);
+
 	await manager.rewriteEntries();
 	expect(isColdStowed(firstEntry, "preserveData")).toBe(true);
 
@@ -1513,4 +1549,92 @@ it("stows superseded compaction preserveData only when no leaf keeps it in conte
 	manager.branch(firstCompactionId);
 	expect(isColdStowed(firstEntry, "preserveData")).toBe(false);
 	expect(firstEntry.preserveData).toEqual(firstPreserveData);
+});
+
+function compactionTestModel(provider: string, api: Model["api"], id: string): Model {
+	return {
+		id,
+		name: id,
+		api,
+		provider,
+		baseUrl: "https://example.invalid",
+		reasoning: true,
+		input: ["text"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 16_000,
+	} as Model;
+}
+
+it("keeps pre-reset compaction preserveData stowed through compaction preparation", () => {
+	using dir = TempDir.createSync("omp-cold-history-");
+	const manager = SessionManager.create(dir.path(), dir.path());
+	managers.push(manager);
+
+	manager.appendMessage({ role: "user", content: "before reset", timestamp: 1 });
+	manager.appendMessage(makeAssistantMessage());
+	const keptId = manager.appendMessage({ role: "user", content: "kept", timestamp: 2 });
+	manager.appendMessage(makeAssistantMessage());
+	const compactionId = manager.appendCompaction("before reset", undefined, keptId, 1000, {
+		preserveData: { marker: "reset-archive", blob: "s".repeat(5_000) },
+	});
+	manager.appendResetBoundary();
+	manager.appendMessage({ role: "user", content: "after reset", timestamp: 3 });
+	manager.appendMessage(makeAssistantMessage());
+	manager.appendMessage({ role: "user", content: "next", timestamp: 4 });
+	manager.appendMessage(makeAssistantMessage());
+
+	const compaction = manager.getEntry(compactionId);
+	if (compaction?.type !== "compaction") throw new Error("missing pre-reset compaction");
+	expect(isColdStowed(compaction, "preserveData")).toBe(true);
+
+	const model = compactionTestModel("openai", "openai-responses", "gpt-5");
+	const preparation = prepareSessionCompaction(
+		manager.getModelBranch(),
+		{ ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 },
+		model,
+		new Tokenizer(model),
+	);
+	expect(preparation).toBeDefined();
+	expect(isColdStowed(compaction, "preserveData")).toBe(true);
+});
+
+it("keeps an older readable compaction preserveData stowed through compaction preparation", () => {
+	using dir = TempDir.createSync("omp-cold-history-");
+	const manager = SessionManager.create(dir.path(), dir.path());
+	managers.push(manager);
+
+	manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+	manager.appendMessage(makeAssistantMessage());
+	const keptId = manager.appendMessage({ role: "user", content: "kept", timestamp: 2 });
+	manager.appendMessage(makeAssistantMessage());
+	const firstPreserveData = { marker: "first-archive", blob: "t".repeat(5_000) };
+	const firstId = manager.appendCompaction("local summary", undefined, keptId, 1000, {
+		preserveData: firstPreserveData,
+	});
+	const afterId = manager.appendMessage({ role: "user", content: "later", timestamp: 3 });
+	manager.appendMessage(makeAssistantMessage());
+	manager.appendCompaction("remote summary", undefined, afterId, 2000, {
+		preserveData: {
+			openaiRemoteCompaction: {
+				provider: "openai",
+				replacementHistory: [{ type: "compaction", encrypted_content: "enc-payload" }],
+				compactionItem: { type: "compaction", encrypted_content: "enc-payload" },
+			},
+		},
+	});
+
+	const first = manager.getEntry(firstId);
+	if (first?.type !== "compaction") throw new Error("missing first compaction");
+	expect(isColdStowed(first, "preserveData")).toBe(true);
+
+	const anthropic = compactionTestModel("anthropic", "anthropic-messages", "claude-sonnet-4-5");
+	const preparation = prepareSessionCompaction(
+		manager.getModelBranch(),
+		{ ...DEFAULT_COMPACTION_SETTINGS, keepRecentTokens: 1 },
+		anthropic,
+		new Tokenizer(anthropic),
+	);
+	expect(isColdStowed(first, "preserveData")).toBe(true);
+	expect(preparation?.previousPreserveData).toEqual(firstPreserveData);
 });
