@@ -850,6 +850,50 @@ function omitPatchFiles(patch: string, files: ReadonlySet<string>): string {
 }
 
 /**
+ * The files of `patchText` that only apply on top of the baseline WIP: those of
+ * each section that touches a WIP file and that `--3way` refuses on `parentSha`,
+ * and of the sections that cannot apply apart from one of these.
+ */
+async function threeWayRefusedFiles(
+	repoDir: string,
+	parentSha: string,
+	patchText: string,
+	wipFiles: ReadonlySet<string>,
+): Promise<Set<string>> {
+	const sections = splitPatchSections(patchText).map(patch => ({ patch, files: patchSectionPaths(patch) }));
+	const refused = new Set<string>();
+	const indexPath = path.join(os.tmpdir(), `omp-task-index-${Snowflake.next()}`);
+	const repo = vcs.requireGit(repoDir);
+	try {
+		await repo.readTree(parentSha, indexPath);
+		for (const { patch, files } of sections) {
+			if (!files.some(file => wipFiles.has(file))) continue;
+			let applies: boolean;
+			try {
+				applies = await repo.canApplyPatch(patch, { cached: true, indexPath, threeWay: true });
+			} catch (err) {
+				// The WIP-side blob is not in the object database.
+				if (!vcs.isVcsError(err)) throw err;
+				applies = false;
+			}
+			if (!applies) for (const file of files) refused.add(file);
+		}
+	} finally {
+		await fs.rm(indexPath, { force: true });
+	}
+	// Two sections of one path, or of a file and a directory at one path, only
+	// apply together. The loop also visits the files it adds.
+	for (const file of refused) {
+		for (const { files } of sections) {
+			if (files.some(other => other === file || other.startsWith(`${file}/`) || file.startsWith(`${other}/`))) {
+				for (const other of files) refused.add(other);
+			}
+		}
+	}
+	return refused;
+}
+
+/**
  * Resolve the tree `parentSha + patchText` in `repoDir` through a temporary
  * index — no checkout, so nothing lingers on disk if the process dies.
  *
@@ -859,11 +903,13 @@ function omitPatchFiles(patch: string, files: ReadonlySet<string>): string {
  *      (captureDeltaPatch seeded it while writing the synthetic baseline
  *      tree); the 3-way merge subtracts the WIP.
  *
- * If both fail (untracked WIP files, staged-new WIP files, or overlap that
- * --3way can't resolve — see #4136), replay the WIP first so the delta's
- * context lines match, then rewind WIP-only files to the parent. Files touched
- * by BOTH WIP and delta keep their combined state; merge-back reconciles the
- * WIP side because the cherry-pick refuses to overwrite dirty paths.
+ * If both fail (untracked WIP files, staged-new WIP files, a deleted file with
+ * WIP edits, or overlap that --3way can't resolve — see #4136), replay the WIP
+ * first so the context lines of the sections --3way refuses match, then rewind
+ * every other WIP file to the parent and merge the remaining sections with
+ * --3way. Only files of refused sections keep the combined state of WIP and
+ * delta; merge-back reconciles the WIP side because the cherry-pick refuses to
+ * overwrite dirty paths.
  */
 async function patchTree(
 	repoDir: string,
@@ -900,15 +946,22 @@ async function patchTree(
 	}
 	try {
 		const withWip = await writeSyntheticTree(repoDir, parentSha, wipPatches);
-		const deltaFiles = new Set(patchTouchedFiles(patchText));
-		const wipOnly = new Set(wipPatches.flatMap(patchTouchedFiles).filter(f => !deltaFiles.has(f)));
-		// WIP-only files are untouched by the delta, so their post-delta state
-		// is the WIP state; diffing it back to the parent rewinds them.
+		const wipFiles = new Set(wipPatches.flatMap(patchTouchedFiles));
+		const refused = await threeWayRefusedFiles(repoDir, parentSha, patchText, wipFiles);
+		const wipOnly = new Set([...wipFiles].filter(file => !refused.has(file)));
+		// The refused sections leave these files in the WIP state; diffing it
+		// back to the parent rewinds them.
 		const rewind =
 			wipOnly.size > 0
 				? filterPatchFiles(await diffTreeOrEmpty(vcs.requireGit(repoDir), withWip, parentSha), wipOnly)
 				: "";
-		return await writeSyntheticTree(repoDir, parentSha, [...wipPatches, patchText, rewind]);
+		const replayed = await writeSyntheticTree(repoDir, parentSha, [
+			...wipPatches,
+			filterPatchFiles(patchText, refused),
+			rewind,
+		]);
+		const merged = omitPatchFiles(patchText, refused);
+		return merged ? await writeSyntheticTree(repoDir, replayed, [merged], { threeWay: true }) : replayed;
 	} catch (wipErr) {
 		if (!vcs.isVcsError(wipErr)) throw wipErr;
 		const stderr = wipErr.stderr.slice(0, 2000);

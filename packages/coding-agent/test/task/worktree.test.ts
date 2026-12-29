@@ -997,6 +997,7 @@ describe("commitToBranch preserves agent commits", () => {
 	});
 
 	describe("with baseline WIP overlapping the agent's changes (#4136)", () => {
+		type Files = Record<string, string>;
 		const branchDiff = (branch: string) => runGit(parent, ["show", "--pretty=format:", branch]);
 
 		/** Commit `files` on the parent, then refresh the isolation copy at the new HEAD. */
@@ -1018,6 +1019,48 @@ describe("commitToBranch preserves agent commits", () => {
 			expect(diff).not.toContain("thinkingLevel: medium");
 		});
 
+		// The task's deletion or move only applies on top of the WIP. That must not
+		// pull the WIP lines of `src/foo.py`, which merges without it, into the commit.
+		it.each<{ name: string; seed: Files; wip: Files; remove: string[]; agent?: Files; expected: string[] }>([
+			{
+				name: "deletes a binary file with WIP edits",
+				seed: { "logo.bin": "\0logo\n" },
+				wip: { "logo.bin": "\0logo\nwip\n" },
+				remove: ["logo.bin"],
+				expected: ["D\tlogo.bin", "M\tsrc/foo.py"],
+			},
+			{
+				name: "deletes a text file with WIP edits",
+				seed: { "notes.txt": "notes\n" },
+				wip: { "notes.txt": "notes\nwip\n" },
+				remove: ["notes.txt"],
+				expected: ["D\tnotes.txt", "M\tsrc/foo.py"],
+			},
+			{
+				name: "moves an untracked WIP file over a directory",
+				seed: { "docs/old.txt": "old\n" },
+				wip: { "draft.txt": "draft\n" },
+				remove: ["draft.txt", "docs"],
+				agent: { docs: "draft\n" },
+				expected: ["A\tdocs", "D\tdocs/old.txt", "M\tsrc/foo.py"],
+			},
+		])("keeps WIP lines of other files out when the agent $name", async ({ seed, wip, remove, agent, expected }) => {
+			const file = "src/foo.py";
+			const head = Array.from({ length: 40 }, (_, i) => `# line ${i + 1}`);
+			await seedCommit({ ...seed, [file]: `${head.join("\n")}\n` });
+			const wipLines = head.with(9, "# line 10 USER WIP");
+			await writeBoth({ ...wip, [file]: `${wipLines.join("\n")}\n` });
+			const baseline = await captureBaseline(parent);
+			for (const target of remove) await fs.rm(path.join(isolation, target), { recursive: true });
+			await writeFiles(isolation, { ...agent, [file]: `${wipLines.with(29, "# line 30 TASK").join("\n")}\n` });
+			await runGit(isolation, ["add", "-A"]);
+
+			const branch = await commitTask(baseline, "wip-refused");
+			const status = await runGit(parent, ["diff", "--no-renames", "--name-status", `${branch}^`, branch]);
+			expect(status.split("\n")).toEqual(expected);
+			expect(await runGit(parent, ["show", `${branch}:${file}`])).toBe(head.with(29, "# line 30 TASK").join("\n"));
+		});
+
 		// "wip-commit" (#4140 review): the agent's only commit replays baseline WIP via `git add -A`,
 		// so it filters to empty and the leftover patch still needs the WIP seed.
 		it.each(["untracked", "staged", "wip-commit"])("commits a %s WIP file the agent edits", async mode => {
@@ -1037,7 +1080,6 @@ describe("commitToBranch preserves agent commits", () => {
 			for (const part of ["new file mode", file, "+WIP header", "+agent-edit"]) expect(diff).toContain(part);
 		});
 
-		type Files = Record<string, string>;
 		it.each<{ name: string; seed?: Files; wip: Files; agent: Files; expected: string[] }>([
 			{
 				name: "tracked WIP-only edits",
