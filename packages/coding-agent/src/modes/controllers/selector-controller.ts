@@ -895,11 +895,10 @@ export class SelectorController {
 		}
 	}
 
-	/** What {@link showGit} opens; undefined when there is nothing, the user cancels, or a dialog is open. */
+	/** What {@link showGit} opens; undefined when there is nothing, the user cancels, or a dialog is in the way. */
 	async #gitTarget(): Promise<{ cwd: string; revision?: string } | undefined> {
 		const cwd = getProjectDir();
-		// A dialog can open during the lookup, and the git UI would take the keys from it.
-		const unlessDialog = (folder: string) => (this.#dialogBlocksGit() ? undefined : { cwd: folder });
+		const unlessDialog = this.#gitUnlessDialogOpens();
 		let records: ChangeRecord[];
 		let current: string | undefined;
 		let changes: SessionChanges;
@@ -936,9 +935,7 @@ export class SelectorController {
 			outside > 0 ? `${title}\n${formatCount("file", outside)} changed outside any repository` : title,
 			options,
 		);
-		const target = picked && (await this.#sessionWork(records, picked.root));
-		// A dialog can open while the commits are read, and the git UI would take the keys from it.
-		return target && !this.#dialogBlocksGit() ? target : undefined;
+		return picked && this.#sessionWork(records, picked.root);
 	}
 
 	/** What to open in the picked worktree at `root`, asking when the session left more there than one view shows. */
@@ -946,6 +943,7 @@ export class SelectorController {
 		records: readonly ChangeRecord[],
 		root: string,
 	): Promise<{ cwd: string; revision?: string } | undefined> {
+		const unlessDialog = this.#gitUnlessDialogOpens();
 		let choices: Array<HookSelectorOption & { revision?: string }>;
 		try {
 			const repo = vcs.requireGit(root);
@@ -965,32 +963,44 @@ export class SelectorController {
 			if (choices.length < 2) {
 				// Nobody asked for HEAD itself: without a revision, the git UI shows it and follows new work.
 				const revision = choices[0]?.revision;
-				return { cwd: root, revision: revision === head ? undefined : revision };
+				return unlessDialog(root, revision === head ? undefined : revision);
 			}
 		} catch (error) {
 			logger.warn("Could not read the commits of this session", { root, error: String(error) });
-			return { cwd: root };
+			return unlessDialog(root);
 		}
 		// The selector reads the first line of a title as inline markdown, but not the others.
 		const picked = await this.#pickForGit(`Choose what to open\n${shortenPath(root)}`, choices);
 		return picked && { cwd: root, revision: picked.revision };
 	}
 
-	/** Whether a dialog has the keyboard, which the git UI or its pickers would take; tells the user if so. */
-	#dialogBlocksGit(): boolean {
-		const { dock, overlays } = this.ctx.shell;
-		const focused = this.ctx.shell.focused();
-		const top = overlays.top()?.node;
-		if (
-			this.ctx.editorAreaDialogOpen() ||
-			dock.slot("ask").occupied() ||
-			dock.slot("approval").occupied() ||
-			(top && focused && (focused === top || within(focused, top)))
-		) {
-			this.ctx.showStatus("Answer or close the open dialog first");
-			return true;
-		}
-		return false;
+	/** The open dialogs, questions and approvals the git UI or its picker would take the keyboard from. */
+	#openDialogs(): JSXNode[] {
+		const { shell } = this.ctx;
+		const focused = shell.focused();
+		const top = shell.overlays.top()?.node;
+		return [
+			this.ctx.editorAreaDialogOpen() && shell.home,
+			shell.dock.slot("ask").view(),
+			shell.dock.slot("approval").view(),
+			top && focused && (focused === top || within(focused, top)) && top,
+		].filter(Boolean);
+	}
+
+	/**
+	 * Returns what gives the git UI's target after a lookup, or undefined when a dialog opened since this call:
+	 * the git UI opens over a dialog that already waits, but takes no keys from one that opens meanwhile.
+	 */
+	#gitUnlessDialogOpens(): (cwd: string, revision?: string) => { cwd: string; revision?: string } | undefined {
+		const waiting = this.#openDialogs();
+		return (cwd, revision) => (this.#dialogBlocksGit(waiting) ? undefined : { cwd, revision });
+	}
+
+	/** Whether a dialog other than those in `except` is open; tells the user if so. */
+	#dialogBlocksGit(except: readonly JSXNode[] = []): boolean {
+		if (this.#openDialogs().every(dialog => except.includes(dialog))) return false;
+		this.ctx.showStatus("Answer or close the open dialog first");
+		return true;
 	}
 
 	/** Ask {@link showGit}'s user for one of `options`; undefined when cancelled, replaced, or a dialog is already open. */

@@ -242,11 +242,14 @@ it.each([
 	expect(git).not.toHaveBeenCalled();
 });
 
-it.each([
+const withoutPicker = [
 	["the lookup fails", undefined, false],
 	["no other worktree was changed", 0, false],
 	["the only changed worktree opens from outside a repository", 1, true],
-] as const)("leaves a dialog opened during the worktree lookup as it is when %s", async (_, count, outside) => {
+] as const;
+
+/** Holds the worktree lookup until `reading` resolves; it then finds `count` worktrees, or fails without one. */
+async function holdLookup(count: number | undefined, outside: boolean) {
 	const repo = current;
 	if (outside) vi.spyOn(piUtils, "getProjectDir").mockReturnValue(await tempDir());
 	const git = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
@@ -257,14 +260,106 @@ it.each([
 		const worktree = { root: repo, head: "main", agents: ["Main"], files: 1 };
 		return { worktrees: Array(count).fill(worktree), outside: 0 };
 	});
-	const status = vi.spyOn(h.mode, "showStatus");
+	return { git, read, reading, status: vi.spyOn(h.mode, "showStatus") };
+}
+
+it.each(withoutPicker)("opens over a question that already waits when %s", async (_, count, outside) => {
+	const { git, reading, status } = await holdLookup(count, outside);
+	const controller = new ExtensionUiController(h.mode);
+	const answered = vi.fn();
+	const answer = controller
+		.showAskDialog([{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] }])
+		.then(answered);
+	expect(controller.composerAsk()).toBe("pending");
+	click();
+	reading.resolve();
+	await vi.waitFor(() => expect(git).toHaveBeenCalledTimes(1));
+	expect(status).not.toHaveBeenCalled();
+	expect(answered).not.toHaveBeenCalled();
+	expect(controller.composerAsk()).toBe("pending");
+	controller.cancelAsk();
+	await answer;
+});
+
+it("leaves the next dialog as it is when the waiting one is answered during the worktree lookup", async () => {
+	const { git, read, reading, status } = await holdLookup(0, false);
+	const first = h.mode.showHookSelector("First", ["one", "two"]);
+	const second = h.mode.showHookSelector("Second", ["three", "four"]);
 	click();
 	await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
-	const answer = h.mode.showHookSelector("Pick", ["one", "two"]);
-	await pickerOpen(true);
+	ui.type("\r");
+	expect(await first).toBe("one");
 	reading.resolve();
 	await vi.waitFor(() => expect(status).toHaveBeenCalledTimes(1));
 	ui.type("\r");
-	expect(await answer).toBe("one");
+	expect(await second).toBe("three");
 	expect(git).not.toHaveBeenCalled();
+});
+
+it.each(withoutPicker)(
+	"leaves a dialog opened during the worktree lookup as it is when %s",
+	async (_, count, outside) => {
+		const { git, read, reading, status } = await holdLookup(count, outside);
+		click();
+		await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+		const answer = h.mode.showHookSelector("Pick", ["one", "two"]);
+		await pickerOpen(true);
+		reading.resolve();
+		await vi.waitFor(() => expect(status).toHaveBeenCalledTimes(1));
+		ui.type("\r");
+		expect(await answer).toBe("one");
+		expect(git).not.toHaveBeenCalled();
+	},
+);
+
+/** Puts a question up beside the open picker, then picks the picker's first row with the keyboard back in it. */
+async function pickBesideQuestion() {
+	const picker = h.mode.shell.focused();
+	const controller = new ExtensionUiController(h.mode);
+	const answered = vi.fn();
+	const answer = controller
+		.showAskDialog([{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] }])
+		.then(answered);
+	expect(controller.composerAsk()).toBe("pending");
+	h.mode.shell.focus(picker);
+	ui.type("\r");
+	return {
+		answered,
+		async cancel() {
+			controller.cancelAsk();
+			await answer;
+		},
+	};
+}
+
+it.each([
+	["one commit", ["one"]],
+	["no commits", []],
+	["a failed lookup", undefined],
+] as const)("opens over a question that already waits when the commits are read, with %s", async (_, shas) => {
+	const git = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
+	vi.spyOn(changedWorktrees, "sessionCommits").mockImplementation(async () => {
+		if (!shas) throw new Error("unreadable");
+		const commit = { shortSha: "", authorName: "", date: new Date().toISOString() };
+		return shas.map(sha => ({ ...commit, sha, subject: sha }));
+	});
+	const status = vi.spyOn(h.mode, "showStatus");
+	click();
+	await pickerOpen(true);
+	const question = await pickBesideQuestion();
+	await vi.waitFor(() => expect(git).toHaveBeenCalledTimes(1));
+	expect(status).not.toHaveBeenCalled();
+	expect(question.answered).not.toHaveBeenCalled();
+	await question.cancel();
+});
+
+it("opens the picked commit over a question that came up beside the list", async () => {
+	const git = vi.spyOn(gitTui, "showGitOverlay").mockResolvedValue(undefined);
+	await openCommits();
+	const status = vi.spyOn(h.mode, "showStatus");
+	const question = await pickBesideQuestion();
+	await vi.waitFor(() => expect(git).toHaveBeenCalledTimes(1));
+	expect(status).not.toHaveBeenCalled();
+	expect(question.answered).not.toHaveBeenCalled();
+	await question.cancel();
 });

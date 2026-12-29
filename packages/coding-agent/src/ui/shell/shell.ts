@@ -384,6 +384,11 @@ export class Shell {
 		this.overlays.focus(node ?? this.#home);
 	}
 
+	/** The node {@link setHome} set: the composer's editor, or the dialog in its place. */
+	get home(): UiNode | null {
+		return this.#home;
+	}
+
 	/** Where focus rests when nothing else holds it (the composer's editor). */
 	setHome(node: UiNode | null): void {
 		const wasHome = this.surface.focused() === this.#home;
