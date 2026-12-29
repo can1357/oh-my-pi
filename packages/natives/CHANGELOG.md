@@ -11,7 +11,7 @@
 
 ### Fixed
 
-- Addresses the `computer` tool types into Helium's address bar on macOS now open when Enter is pressed.
+- Addresses the `computer` tool types into Helium's address bar on macOS now open when Enter is pressed ([#24950](https://github.com/can1357/oh-my-pi/pull/24950) by [@krax1337](https://github.com/krax1337)).
 
 ## [19.8.16] - 2026-12-29
 
