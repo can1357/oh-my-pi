@@ -33,6 +33,7 @@ import {
 	parsePositiveDecimalInt,
 	resolveDefaultRepoMemoized,
 } from "../tools/gh";
+import { GITHUB_REPO_SEGMENT_PATTERN } from "../tools/gh-common";
 import { type CacheStatus, formatFreshnessNote } from "../tools/github-cache";
 import { github } from "../utils/github";
 import { renderDiffFamilyResource, resolveCwd, splitInternalUrlSegments } from "./forge-diff";
@@ -71,7 +72,7 @@ interface ParsedList {
 	label: string | undefined;
 }
 
-type Parsed = ParsedSingle | ParsedList | ParsedPrDiff;
+export type ParsedPrUrl = ParsedSingle | ParsedList | ParsedPrDiff;
 
 const LIST_LIMIT_DEFAULT = 30;
 const LIST_LIMIT_MAX = 100;
@@ -126,7 +127,21 @@ function parseListOptions(url: InternalUrl, scheme: Scheme, repo: string | undef
 	};
 }
 
-function parseUrl(url: InternalUrl, scheme: Scheme): Parsed {
+const REPO_HOST_PATTERN = /^[A-Za-z0-9.-]+(?::\d+)?$/;
+
+/** `[HOST/]OWNER/REPO`; an encoded slash in any part would make the joined ref name another repository. */
+function repoFromSegments(scheme: Scheme, host: string | undefined, owner: string, name: string): string {
+	if (
+		(host !== undefined && !REPO_HOST_PATTERN.test(host)) ||
+		!GITHUB_REPO_SEGMENT_PATTERN.test(owner) ||
+		!GITHUB_REPO_SEGMENT_PATTERN.test(name)
+	) {
+		throw new Error(`Invalid ${scheme}:// URL: malformed repository`);
+	}
+	return formatRepoRef(host, `${owner}/${name}`);
+}
+
+function parseUrl(url: InternalUrl, scheme: Scheme): ParsedPrUrl {
 	let host = url.rawHost || url.hostname;
 	let parts = splitInternalUrlSegments(url, scheme);
 
@@ -146,7 +161,9 @@ function parseUrl(url: InternalUrl, scheme: Scheme): Parsed {
 	}
 	const hostPrefixed = dottedHost
 		? parts.length >= 2
-		: parts.length >= 3 && parsePositiveDecimalInt(parts[2]) !== undefined;
+		: parsePositiveDecimalInt(host) === undefined &&
+			parts.length >= 3 &&
+			parsePositiveDecimalInt(parts[2]) !== undefined;
 	if (hostPrefixed) {
 		repoHost = host;
 		host = parts[0] ?? "";
@@ -180,11 +197,11 @@ function parseUrl(url: InternalUrl, scheme: Scheme): Parsed {
 		diffParts = parts;
 	} else if (host && parts.length === 1) {
 		// scheme://owner/repo  → list
-		repo = formatRepoRef(repoHost, `${host}/${parts[0]}`);
+		repo = repoFromSegments(scheme, repoHost, host, parts[0]!);
 		return parseListOptions(url, scheme, repo);
 	} else if (host && parts.length >= 2) {
 		// scheme://owner/repo/N[/diff[/<sub>]]
-		repo = formatRepoRef(repoHost, `${host}/${parts[0]}`);
+		repo = repoFromSegments(scheme, repoHost, host, parts[0]!);
 		numberPart = parts[1];
 		diffParts = parts.slice(2);
 	} else {
@@ -235,6 +252,10 @@ function parseUrl(url: InternalUrl, scheme: Scheme): Parsed {
 		throw new Error(`Invalid pr:// diff sub-path '${sub}'. Use 'all' or a 1-indexed file number.`);
 	}
 	return { kind: "pr-diff", repo, number: num, mode: "slice", index: idx, fetchedAt };
+}
+
+export function parsePrUrl(url: InternalUrl): ParsedPrUrl {
+	return parseUrl(url, "pr");
 }
 
 function parsePinnedDiffGeneration(url: InternalUrl): number | undefined {

@@ -9,7 +9,7 @@ import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oaut
 import { setCodexAttestationProvider } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
-import { OAuthRefreshUnavailableError } from "@oh-my-pi/pi-ai/error";
+import { OAuthRefreshUnavailableError, SealedCredentialError } from "@oh-my-pi/pi-ai/error";
 import { serviceTierOffersByAccount } from "@oh-my-pi/pi-ai/types";
 import { wrapFetchForProxy } from "@oh-my-pi/pi-ai/utils/proxy";
 import type {
@@ -82,6 +82,7 @@ import {
 	getBundledProviders,
 } from "@oh-my-pi/pi-catalog/models";
 import {
+	getDefaultModelDiscoveryBaseUrl,
 	isCredentialScopedModelCacheProvider,
 	kiroModelManagerOptions,
 	MODELS_DEV_CATALOG_PROVIDER_IDS,
@@ -93,10 +94,11 @@ import {
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 	resolvePiNativeModelCacheProviderId,
+	sharedModelCachePrefix,
 } from "@oh-my-pi/pi-catalog/provider-models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
-import { apiServesKind, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
+import { apiServesKind, type InputModality, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
@@ -1659,8 +1661,9 @@ export class ModelRegistry {
 		const now = Date.now();
 		const isAvailable = this.#createProviderAvailabilityCheck();
 		const due: string[] = [];
-		for (const { provider, status, fetchedAt = 0 } of this.#providerDiscoveryStates.values()) {
-			if (status === "idle" || status === "unauthenticated") continue;
+		for (const { provider, status, stale, fetchedAt = 0 } of this.#providerDiscoveryStates.values()) {
+			// Idle and stale: an offline pass found no cached list, so only bundled models show.
+			if (status === "unauthenticated" || (status === "idle" && !stale)) continue;
 			if (status !== "unavailable" && now - fetchedAt < VIEW_REVALIDATE_MS) continue;
 			if (now - (this.#viewRefetchedAt.get(provider) ?? 0) < DISCOVERY_RETRY_INTERVAL_MS) continue;
 			if (isAvailable(provider)) due.push(provider);
@@ -1764,9 +1767,11 @@ export class ModelRegistry {
 
 	/**
 	 * Re-run discovery for providers whose last attempt left them `unavailable`,
-	 * so a long-lived session recovers discovered models (Codex rosters, local
-	 * servers) after a startup failure instead of serving the bundled catalog
-	 * until restart. Views that list models (`^` mentions) call this as they
+	 * and for signed-in ones an offline rebuild found no cached list for, so a
+	 * long-lived session recovers discovered models (Codex rosters, local
+	 * servers) instead of serving the bundled catalog until restart. A registry
+	 * that never refreshed online only retries the former. Views that list
+	 * models (`^` mentions) call this as they
 	 * read the catalog. Single-flight and spaced by
 	 * {@link DISCOVERY_RETRY_INTERVAL_MS}; while the initial background refresh
 	 * runs it stands in for the retry.
@@ -1779,8 +1784,15 @@ export class ModelRegistry {
 		const now = Date.now();
 		if (now - this.#lastDiscoveryRetryAt < DISCOVERY_RETRY_INTERVAL_MS) return undefined;
 		const providers: string[] = [];
-		for (const state of this.#providerDiscoveryStates.values()) {
-			if (state.status === "unavailable") providers.push(state.provider);
+		const refreshedOnline = this.#lastOnlineRefreshAt !== undefined;
+		let isAvailable: ((provider: string) => boolean) | undefined;
+		for (const { provider, status, stale } of this.#providerDiscoveryStates.values()) {
+			if (status === "unavailable") {
+				providers.push(provider);
+			} else if (refreshedOnline && status === "idle" && stale) {
+				isAvailable ??= this.#createProviderAvailabilityCheck();
+				if (isAvailable(provider)) providers.push(provider);
+			}
 		}
 		if (providers.length === 0) return undefined;
 		this.#lastDiscoveryRetryAt = now;
@@ -4374,6 +4386,13 @@ export class ModelRegistry {
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
 		const managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
+		const { cacheProviderId } = managerOptions;
+		const prefix =
+			cacheProviderId && isAuthenticated(apiKey)
+				? sharedModelCachePrefix(descriptor.providerId, cacheProviderId)
+				: undefined;
+		const baseUrl = discoveryConfig.baseUrl ?? getDefaultModelDiscoveryBaseUrl(descriptor.providerId);
+		if (prefix && baseUrl) managerOptions.cacheFallback = { prefix, baseUrl };
 		const modelsDev = managerOptions.modelsDev
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);
@@ -5864,9 +5883,9 @@ export class ModelRegistry {
 
 	/**
 	 * Resolve a provider's credential or the no-auth sentinel, for availability
-	 * checks. A transient OAuth refresh failure resolves `undefined` (like
-	 * `authStorage.keys.get`); request paths use
-	 * {@link getApiKeyWithCredentialForProvider}, which surfaces it.
+	 * checks. A transient OAuth refresh failure or a login that cannot be
+	 * decrypted resolves `undefined` (like `authStorage.keys.get`); request paths
+	 * use {@link getApiKeyWithCredentialForProvider}, which surfaces it.
 	 *
 	 * `options.forceRefresh` re-mints the session-sticky OAuth token even when
 	 * the cached copy still looks valid. `options.signal` is threaded into any
@@ -5880,7 +5899,7 @@ export class ModelRegistry {
 		try {
 			return (await this.getApiKeyWithCredentialForProvider(provider, sessionId, options))?.apiKey;
 		} catch (error) {
-			if (error instanceof OAuthRefreshUnavailableError) return undefined;
+			if (error instanceof OAuthRefreshUnavailableError || error instanceof SealedCredentialError) return undefined;
 			throw error;
 		}
 	}
@@ -5890,7 +5909,8 @@ export class ModelRegistry {
 	 *
 	 * `options.forceRefresh` powers step (b) of the auth-retry policy. Rejects
 	 * with `OAuthRefreshUnavailableError` (transient, retryable) when OAuth
-	 * refresh failed with a retryable error and nothing else can serve.
+	 * refresh failed with a retryable error and nothing else can serve, and with
+	 * `SealedCredentialError` when the only stored login cannot be decrypted.
 	 */
 	async getApiKeyWithCredentialForProvider(
 		provider: string,
@@ -6795,7 +6815,7 @@ export interface ProviderConfigInput {
 		/** Reviewed capability; omitted when request-time discovery should determine support. */
 		reasoning?: boolean;
 		thinking?: ThinkingConfig;
-		input: ("text" | "image" | "audio")[];
+		input: InputModality[];
 		supportsTools?: boolean;
 		/** Snapcompact frame shape, replacing the model line's default (see `Model.snapcompactShape`). */
 		snapcompactShape?: Model<Api>["snapcompactShape"];
