@@ -182,7 +182,12 @@ describe("native security coordinator", () => {
 	});
 
 	test("keeps background reviewers in the caller's main Agent Hub and waits for their results", async () => {
-		const caller = { sessionId: "nested-session", rootSessionId: MAIN.sessionId, agentId: "NestedCaller" };
+		const caller = {
+			sessionId: "nested-session",
+			rootSessionId: MAIN.sessionId,
+			agentId: "NestedCaller",
+			ownerAgentId: "NestedOwner",
+		};
 		const registry = AgentRegistry.global();
 		const { inSession } = createAgentHubRuntime({
 			registry,
@@ -190,10 +195,12 @@ describe("native security coordinator", () => {
 			sessionId: MAIN.sessionId,
 		});
 		let visibleScanKinds: string[] = [];
+		let scanOwner: string | undefined;
 		const unsubscribe = registry.onChange(event => {
 			if (event.type !== "registered" || event.ref.kind !== "sub" || !event.ref.parentId) return;
 			const scan = registry.get(event.ref.parentId);
 			if (scan?.kind !== "main" || scan.parentId !== caller.agentId) return;
+			scanOwner = scan.parentOwnerId;
 			visibleScanKinds = [scan, event.ref].filter(ref => inSession?.(ref)).map(ref => ref.kind);
 		});
 		// The coordinator delegates, ends its turn while the worker runs as a background job, and publishes only once
@@ -224,6 +231,7 @@ describe("native security coordinator", () => {
 			const { terminal } = await runScan(coordinator(mock.model, {}, caller), mock);
 			expect(terminal).toMatchObject({ phase: "completed", findingCount: 1 });
 			expect(visibleScanKinds).toEqual(["main", "sub"]);
+			expect(scanOwner).toBe(caller.ownerAgentId);
 		} finally {
 			unsubscribe();
 		}

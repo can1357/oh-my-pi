@@ -8623,12 +8623,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** What the user asked for in the nearest live session above this subagent. Without an answer nothing counts as asked. */
 	async #parentUserAsk(): Promise<UserAsk | undefined> {
 		const registry = this.#agentRegistry;
+		const above = (agentId: string | undefined) => {
+			const ref = agentId ? registry?.get(agentId) : undefined;
+			// An advisor is not registered; what the user asked for is in the session it reviews.
+			return ref?.parentOwnerId ?? ref?.parentId;
+		};
 		const seen = new Set<string>();
-		let id = this.#agentId && registry?.get(this.#agentId)?.parentId;
+		let id = above(this.#agentId);
 		// A parked parent has no session to ask; what it was started for came from further up.
 		while (id && !seen.has(id) && !registry?.get(id)?.session) {
 			seen.add(id);
-			id = registry?.get(id)?.parentId;
+			id = above(id);
 		}
 		const parent = id ? registry?.get(id)?.session : undefined;
 		try {

@@ -395,6 +395,8 @@ export interface ToolSession {
 	getMnemopiSessionState?: () => MnemopiSessionState | undefined;
 	/** Agent identity used for IRC routing. Returns the registry id (e.g. "Main", "AuthLoader"). */
 	getAgentId?: () => string | null;
+	/** Registry id of the agent this conversation belongs to, when `getAgentId` names an advisor or side turn. */
+	getOwnerAgentId?: () => string;
 	/** Owning session identity for operations that change a live agent's state. */
 	getAgentSession?: () => AgentSessionHandle | undefined;
 	/** Parent cache identity for sibling sharing; the child stores it independently of its initial model, and each request consumes it only when its own model opts in. */

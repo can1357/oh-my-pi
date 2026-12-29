@@ -281,6 +281,10 @@ describe("agent bridging across subagent workers", () => {
 		expect((await remote.userAsk()).requests).toEqual([]);
 		await remote.prompt("Delete /srv/old.", { typedRequest: true });
 		expect((await remote.userAsk()).requests).toEqual(["Delete /srv/old."]);
+
+		// An advisor of Main started it, and no advisor is registered.
+		await probe.open("W2", { parentId: "advisor", parentOwnerId: "Main" });
+		expect((await mirrorOf(liveRef("W2").session).userAsk()).requests).toEqual(["Summarise notes.md."]);
 	});
 
 	it("switches a worker-homed child to a granted model and applies viable effort on its next request", async () => {

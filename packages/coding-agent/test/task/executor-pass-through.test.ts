@@ -139,12 +139,17 @@ describe("runSubprocess parent-discovery pass-through (issue #2190)", () => {
 	});
 
 	it("records the spawning agent as parentAgentId, distinct from the child's own id and prefix", async () => {
-		const { result, forwarded } = await spawnWith({ id: "ChildAgent", parentAgentId: "SpawnerAgent" });
+		const { result, forwarded } = await spawnWith({
+			id: "ChildAgent",
+			parentAgentId: "SpawnerAgent",
+			parentOwnerId: "SpawnerOwner",
+		});
 		// No output schema selected: the legacy result shape carries no structuredOutput key.
 		expect(Object.hasOwn(result, "structuredOutput")).toBe(false);
 
 		// The registry parent is the spawning agent — never the child itself (the self-parent bug).
 		expect(forwarded?.parentAgentId).toBe("SpawnerAgent");
+		expect(forwarded?.parentOwnerId).toBe("SpawnerOwner");
 		expect(forwarded?.agentId).toBe("ChildAgent");
 		expect(forwarded?.parentTaskPrefix).toBe("ChildAgent");
 	});

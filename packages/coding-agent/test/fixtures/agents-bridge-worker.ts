@@ -50,6 +50,7 @@ export interface AgentsProbeOpenOptions {
 	gated?: boolean;
 	monitored?: boolean;
 	parentId?: string;
+	parentOwnerId?: string;
 	parentSessionKey?: string;
 }
 
@@ -172,6 +173,7 @@ async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenO
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: id,
+		agentRegistry: AgentRegistry.global(),
 	});
 	sessions.set(id, session);
 	byKey.set(session.instanceKey, session);
@@ -205,6 +207,7 @@ const probe: AgentsProbe = {
 			displayName: id,
 			kind: "sub",
 			parentId: options.parentId,
+			parentOwnerId: options.parentOwnerId,
 			parentSessionKey: options.parentSessionKey,
 			session,
 			sessionFile: options.sessionFile ?? session.sessionFile ?? null,
