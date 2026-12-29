@@ -7,6 +7,7 @@ import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
 import { InternalUrlFilesystem, isUrlPath } from "../internal-urls/url-filesystem";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import { openStandaloneJudge } from "../judgment/standalone";
 import { standaloneFindSpotlight } from "../spotlight/session";
 import { formatPathRelativeToCwd, resolveSearchResultPath } from "../tools/path-utils";
@@ -141,7 +142,7 @@ export async function runFindCommand(cmd: FindCommandArgs): Promise<void> {
 		} catch (error) {
 			// An explicit file that cannot be judged whole is a refusal, not a miss.
 			if (!(error instanceof ToolError)) throw error;
-			console.error(chalk.red(`Error: ${error.message}`));
+			console.error(chalk.red(`Error: ${sanitizeDisplayLine(error.message)}`));
 			process.exitCode = 1;
 			return;
 		}
