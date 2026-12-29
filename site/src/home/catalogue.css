@@ -1,0 +1,268 @@
+/* What is in the box: compact featured capabilities with icons, quieter secondary rows, and the tool roster. */
+
+.oh-cap-grid {
+   display: grid;
+   grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.oh-cap-grid--more {
+   border-top: 1px solid var(--line-2);
+}
+
+.oh-cap {
+   display: flex;
+   align-items: flex-start;
+   gap: 0.75rem;
+   min-width: 0;
+   border-top: 1px solid var(--line);
+   border-left: 1px solid var(--line);
+   color: var(--ink);
+   outline-offset: -2px;
+   transition:
+      background-color var(--dur-hover) var(--ease),
+      box-shadow var(--dur-hover) var(--ease);
+}
+
+.oh-cap:nth-child(-n + 3) {
+   border-top: 0;
+}
+
+.oh-cap:nth-child(3n + 1) {
+   border-left: 0;
+}
+
+.oh-cap--lead {
+   padding: 0.75rem 0.9375rem;
+}
+
+.oh-cap--more {
+   flex-direction: column;
+   gap: 0.25rem;
+   padding: 0.5625rem 0.9375rem 0.625rem;
+}
+
+.oh-cap:hover {
+   background: var(--tone-wash);
+}
+
+.oh-cap:hover .oh-cap-go {
+   color: var(--tone-ink);
+   transform: translate(1px, -1px);
+}
+
+.oh-cap-glyph {
+   display: grid;
+   flex: none;
+   place-items: center;
+   width: 2rem;
+   height: 2rem;
+   margin-top: 0.0625rem;
+   border: 1px solid var(--tone-edge);
+   border-radius: var(--r-tile);
+   background: var(--tone-wash);
+   color: var(--tone-ink);
+}
+
+.oh-cap-body {
+   display: grid;
+   flex: 1;
+   gap: 0.25rem;
+   min-width: 0;
+}
+
+.oh-cap-head {
+   display: flex;
+   align-items: center;
+   gap: 0.4375rem;
+   width: 100%;
+   min-width: 0;
+}
+
+.oh-cap-pip {
+   flex: none;
+   width: 0.375rem;
+   height: 0.375rem;
+   background: var(--tone);
+   box-shadow: 0 0 var(--glow-r) var(--tone);
+}
+
+.oh-cap-title {
+   margin: 0;
+   font-size: 0.9375rem;
+   font-weight: 600;
+   line-height: 1.25;
+   letter-spacing: -0.015em;
+}
+
+.oh-cap--more .oh-cap-title {
+   color: var(--ink);
+   font-size: var(--t-ui);
+}
+
+.oh-cap-go {
+   flex: none;
+   margin-left: auto;
+   color: var(--ink-4);
+   transition:
+      color var(--dur-hover) var(--ease),
+      transform var(--dur-hover) var(--ease-out);
+}
+
+.oh-cap-line {
+   margin: 0;
+   color: var(--ink-2);
+   font-size: var(--t-sm);
+   line-height: 1.4;
+}
+
+.oh-cap--more .oh-cap-line {
+   color: var(--ink-3);
+}
+
+/* Tool roster: six families on one plate, a square lit for every tool that is on out of the box. */
+.oh-roster-legend,
+.oh-roster-legend span {
+   display: flex;
+   align-items: center;
+   gap: 0.4375rem;
+}
+
+.oh-roster-legend {
+   gap: 1rem;
+}
+
+.oh-roster {
+   display: grid;
+   grid-template-columns: repeat(6, minmax(0, 1fr));
+}
+
+.oh-family {
+   min-width: 0;
+   padding: 0.6875rem 0.875rem 0.8125rem;
+   border-left: 1px solid var(--line);
+}
+
+.oh-family:first-child {
+   border-left: 0;
+}
+
+.oh-family-name {
+   margin: 0 0 0.5625rem;
+   padding-bottom: 0.5rem;
+   border-bottom: 1px solid var(--line);
+   font-size: var(--t-ui);
+   font-weight: 600;
+   letter-spacing: -0.006em;
+}
+
+.oh-family-tools {
+   display: grid;
+   gap: 0.4375rem;
+   margin: 0;
+   padding: 0;
+   list-style: none;
+}
+
+.oh-tool {
+   display: flex;
+   align-items: center;
+   gap: 0.5rem;
+   min-width: 0;
+   font-size: var(--t-ui);
+   line-height: 1;
+}
+
+.oh-tool code {
+   font-family: var(--font-mono);
+}
+
+.oh-tool.is-gated code {
+   color: var(--ink-3);
+}
+
+/* Gated tools say so to a screen reader; the hollow square says it to the eye. */
+.oh-tool-note {
+   position: absolute;
+   width: 1px;
+   height: 1px;
+   overflow: hidden;
+   clip-path: inset(50%);
+   white-space: nowrap;
+}
+
+.oh-tool-led {
+   flex: none;
+   width: 0.375rem;
+   height: 0.375rem;
+   border: 1px solid var(--line-3);
+}
+
+.oh-tool-led.is-on {
+   border-color: var(--blue);
+   background: var(--blue);
+   box-shadow: 0 0 var(--glow-r) var(--blue);
+}
+
+.oh-roster-foot {
+   display: flex;
+   align-items: center;
+   justify-content: space-between;
+   gap: 0.75rem 1rem;
+   padding: 0.5rem 0.875rem;
+   border-top: 1px solid var(--line);
+}
+
+.oh-roster-hint {
+   color: var(--ink-3);
+   font-family: var(--font-sans);
+   font-size: var(--t-xs);
+}
+
+.oh-roster-hint code {
+   color: var(--ink-2);
+   font-family: var(--font-mono);
+}
+
+@media (max-width: 1079px) {
+   .oh-cap-grid {
+      grid-template-columns: 1fr;
+   }
+
+   .oh-cap {
+      border-top: 1px solid var(--line);
+      border-left: 0;
+   }
+
+   .oh-cap:nth-child(-n + 3) {
+      border-top: 1px solid var(--line);
+   }
+
+   .oh-cap:first-child {
+      border-top: 0;
+   }
+
+   .oh-roster {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+   }
+
+   .oh-family {
+      border-top: 1px solid var(--line);
+   }
+
+   .oh-family:nth-child(-n + 2) {
+      border-top: 0;
+   }
+
+   .oh-family:nth-child(odd) {
+      border-left: 0;
+   }
+
+   .oh-roster-legend span:last-child {
+      display: none;
+   }
+
+   .oh-roster-foot {
+      flex-wrap: wrap;
+      gap: 0.5rem;
+   }
+}

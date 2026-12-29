@@ -11,6 +11,7 @@
  * under its tool name, and so does `o2ctl` while the session serves it.
  */
 import { ShellDeadline, type ShellCommandRequest } from "@oh-my-pi/pi-natives";
+import { formatOutputIncompleteNotice } from "../tools/details/bash";
 import { cfgToolsMaxTimeout } from "../tools/settings";
 import { TOOL_TIMEOUTS } from "../tools/tool-timeouts";
 import { shellJobLaunch, shellJobNotice, validateShellJobTimeout } from "../exec/shell-job-controller";
@@ -180,10 +181,12 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	}).finally(() => {
 		returned = true;
 	});
+	// The executor adds this to its final preview, not to the streamed chunks that sh() returns.
+	if (result.outputIncomplete) chunks.unshift(`[${formatOutputIncompleteNotice(result.exitCode)}]\n`);
 	if (truncated) chunks.push(`\n[output truncated: sh() keeps the first ${MAX_OUTPUT_CHARS} characters]\n`);
-	const promoted = result.backgroundJobs?.length
-		? shellJobNotice(result.backgroundJobs, session.backgroundLifecycle === "interactive")
-		: undefined;
+	const jobs = result.backgroundJobs;
+	const promoted = jobs?.length ? shellJobNotice(jobs, session.backgroundLifecycle === "interactive") : undefined;
+	const jobStatus = jobs?.length && options.emitStatus ? { backgroundJobIds: jobs.map(job => job.id) } : undefined;
 	if (promoted) chunks.push("\n\n", promoted);
 	const output = chunks.join("");
 	if (result.timedOut) {
@@ -193,6 +196,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			output: output.slice(0, 500),
 			hasError: true,
 			error: "timed out",
+			...jobStatus,
 		});
 		return { output, timedOut: true };
 	}
@@ -207,6 +211,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 		code: result.exitCode,
 		output: output.slice(0, 500),
 		...(promoted && { shellJobNotice: promoted }),
+		...jobStatus,
 	});
 	return { output, exitCode: result.exitCode };
 }

@@ -15,9 +15,9 @@ use crate::{
 	error::{EditError, Rejection},
 	files::{FileRead, FileSource, persist_new},
 	fuzzy::{
-		ContextLineResult, ContextMatchStrategy, FindMatchOptions, SequenceMatchStrategy,
-		SequenceSearchResult, find_closest_sequence_match, find_context_line, find_match,
-		seek_sequence,
+		ContextLineResult, ContextMatchStrategy, FALLBACK_THRESHOLD, FindMatchOptions,
+		SequenceMatchStrategy, SequenceSearchResult, find_closest_sequence_match, find_context_line,
+		find_match, seek_sequence,
 	},
 	store::EditStore,
 	stream_json::{ArgSnapshot, EditEntry},
@@ -97,9 +97,12 @@ enum HunkVariantKind {
 
 #[derive(Debug, Clone)]
 struct HunkVariant {
-	old_lines: Vec<String>,
-	new_lines: Vec<String>,
-	kind:      HunkVariantKind,
+	old_lines:    Vec<String>,
+	new_lines:    Vec<String>,
+	/// [`DiffHunk::context_rows`]; none once repeated rows were collapsed, as
+	/// the one left may stand for a changed row.
+	context_rows: Vec<(usize, usize)>,
+	kind:         HunkVariantKind,
 }
 
 fn is_blank_line(line: &str) -> bool {
@@ -138,14 +141,29 @@ fn apply_indent_delta(lines: &[String], delta: isize, indent: char) -> Vec<Strin
 		.collect()
 }
 
+/// `new_lines` in the matched file lines' indentation. The rows the patch
+/// leaves unchanged ([`DiffHunk::context_rows`]) keep the file's own text,
+/// however loosely they matched.
 fn adjust_lines_indentation(
 	pattern: &[String],
 	actual: &[String],
 	new_lines: &[String],
+	context_rows: &[(usize, usize)],
 ) -> Vec<String> {
 	if pattern.is_empty() || actual.is_empty() || new_lines.is_empty() || pattern == actual {
 		return new_lines.to_vec();
 	}
+	let mut adjusted = adapt_indentation(pattern, actual, new_lines);
+	for &(old, new) in context_rows {
+		// The JSON matcher can leave the end of the hunk unmatched.
+		if let (Some(matched), Some(line)) = (actual.get(old), adjusted.get_mut(new)) {
+			line.clone_from(matched);
+		}
+	}
+	adjusted
+}
+
+fn adapt_indentation(pattern: &[String], actual: &[String], new_lines: &[String]) -> Vec<String> {
 	if equal_trimmed(pattern, new_lines) {
 		return new_lines.to_vec();
 	}
@@ -355,7 +373,8 @@ fn adjust_lines_indentation(
 }
 
 #[allow(clippy::suspicious_operation_groupings, reason = "paired index bounds are intentional")]
-fn trim_common_context(old: &[String], new: &[String]) -> Option<HunkVariant> {
+fn trim_common_context(hunk: &DiffHunk) -> Option<HunkVariant> {
+	let (old, new) = (&hunk.old_lines, &hunk.new_lines);
 	let mut start = 0;
 	let mut old_end = old.len();
 	let mut new_end = new.len();
@@ -371,9 +390,16 @@ fn trim_common_context(old: &[String], new: &[String]) -> Option<HunkVariant> {
 	}
 	let old_lines = old[start..old_end].to_vec();
 	let new_lines = new[start..new_end].to_vec();
+	let context_rows = hunk
+		.context_rows
+		.iter()
+		.filter(|(old, new)| (start..old_end).contains(old) && (start..new_end).contains(new))
+		.map(|(old, new)| (old - start, new - start))
+		.collect();
 	(!old_lines.is_empty() || !new_lines.is_empty()).then_some(HunkVariant {
 		old_lines,
 		new_lines,
+		context_rows,
 		kind: HunkVariantKind::TrimCommon,
 	})
 }
@@ -395,6 +421,7 @@ fn collapse_consecutive_shared(old: &[String], new: &[String]) -> Option<HunkVar
 	(old_lines.len() != old.len() || new_lines.len() != new.len()).then_some(HunkVariant {
 		old_lines,
 		new_lines,
+		context_rows: Vec::new(),
 		kind: HunkVariantKind::DedupeShared,
 	})
 }
@@ -435,6 +462,7 @@ fn collapse_repeated_blocks(old: &[String], new: &[String]) -> Option<HunkVarian
 	(old_changed || new_changed).then_some(HunkVariant {
 		old_lines,
 		new_lines,
+		context_rows: Vec::new(),
 		kind: HunkVariantKind::CollapseRepeated,
 	})
 }
@@ -451,15 +479,16 @@ fn reduce_single_line(old: &[String], new: &[String]) -> Option<HunkVariant> {
 		.map(|(i, _)| i)
 		.collect::<Vec<_>>();
 	(changed.len() == 1).then(|| HunkVariant {
-		old_lines: vec![old[changed[0]].clone()],
-		new_lines: vec![new[changed[0]].clone()],
-		kind:      HunkVariantKind::SingleLine,
+		old_lines:    vec![old[changed[0]].clone()],
+		new_lines:    vec![new[changed[0]].clone()],
+		context_rows: Vec::new(),
+		kind:         HunkVariantKind::SingleLine,
 	})
 }
 
 fn fallback_variants(hunk: &DiffHunk, aggressive: bool) -> Vec<HunkVariant> {
 	let mut variants = Vec::new();
-	let trimmed = trim_common_context(&hunk.old_lines, &hunk.new_lines);
+	let trimmed = trim_common_context(hunk);
 	if let Some(value) = &trimmed {
 		variants.push(value.clone());
 	}
@@ -1052,6 +1081,7 @@ fn compute_replacements(
 
 		let mut pattern = hunk.old_lines.clone();
 		let mut new_lines = hunk.new_lines.clone();
+		let mut context_rows = &hunk.context_rows;
 		let match_hint = hunk
 			.old_start_line
 			.map(|value| value.saturating_sub(1) as usize)
@@ -1095,6 +1125,7 @@ fn compute_replacements(
 				if candidate.index.is_some() && candidate.match_count.unwrap_or(1) <= 1 {
 					pattern.clone_from(&variant.old_lines);
 					new_lines.clone_from(&variant.new_lines);
+					context_rows = &variant.context_rows;
 					result = candidate;
 					break;
 				}
@@ -1118,6 +1149,7 @@ fn compute_replacements(
 				) {
 					pattern.clone_from(&variant.old_lines);
 					new_lines.clone_from(&variant.new_lines);
+					context_rows = &variant.context_rows;
 					result.index = Some(found);
 					result.confidence = 0.95;
 					break;
@@ -1264,6 +1296,7 @@ fn compute_replacements(
 					.map(|line| (*line).to_owned())
 					.collect::<Vec<_>>(),
 				&new_lines,
+				context_rows,
 			),
 		});
 		line_index = found + pattern.len();
@@ -1330,6 +1363,113 @@ fn seek_apply_patch_sequence(
 	None
 }
 
+/// `line`, or the [`MATCH_PREVIEW_MAX_LEN`] characters around `column` when it
+/// is longer.
+fn mismatch_window(line: &str, column: usize) -> String {
+	let start = if line.chars().nth(MATCH_PREVIEW_MAX_LEN).is_some() {
+		column.saturating_sub(MATCH_PREVIEW_MAX_LEN / 2)
+	} else {
+		0
+	};
+	let mut chars = line.chars().skip(start);
+	let mut preview = String::new();
+	if start > 0 {
+		preview.push('…');
+	}
+	preview.extend(chars.by_ref().take(MATCH_PREVIEW_MAX_LEN));
+	if chars.next().is_some() {
+		preview.push('…');
+	}
+	preview
+}
+
+/// Explains why exact placement missed `hunks[index]`. The closest block only
+/// feeds this message; it never decides placement.
+fn apply_patch_mismatch(
+	lines: &[&str],
+	path: &str,
+	hunks: &[DiffHunk],
+	index: usize,
+	cursor: usize,
+) -> EditError {
+	const MAX_ROWS: usize = 3;
+	/// The scorer compares characters pairwise; this many take about 0.2 s.
+	const MAX_COMPARISONS: usize = 1 << 28;
+
+	let hunk = &hunks[index];
+	let mut message = format!("Failed to find expected lines in {path}");
+	if hunks.len() > 1 {
+		let _ = write!(message, " (hunk {} of {})", index + 1, hunks.len());
+	}
+	message.push(':');
+	if let Some(found) = seek_apply_patch_sequence(lines, &hunk.old_lines, 0, false) {
+		let _ = write!(
+			message,
+			"\nThey match at line {}, before this hunk's search starts (line {}). Hunks must follow \
+			 file order without overlapping, each below its @@ line.",
+			found + 1,
+			cursor + 1
+		);
+		return EditError::apply(message);
+	}
+
+	let expected = hunk
+		.old_lines
+		.iter()
+		.map(String::as_str)
+		.collect::<Vec<_>>();
+	let bytes = |rows: &[&str]| rows.iter().map(|row| row.len() + 1).sum::<usize>();
+	let closest = if bytes(&expected).saturating_mul(bytes(&lines[cursor..])) <= MAX_COMPARISONS {
+		let (closest, score, _) =
+			find_closest_sequence_match(lines, &expected, Some(cursor), hunk.is_end_of_file);
+		closest.filter(|_| score >= FALLBACK_THRESHOLD)
+	} else {
+		None
+	};
+	let Some(closest) = closest else {
+		let _ = write!(message, "\n{}", hunk.old_lines.join("\n"));
+		return EditError::apply(message);
+	};
+
+	let differing = expected
+		.iter()
+		.zip(&lines[closest..])
+		.enumerate()
+		.filter(|(_, (want, have))| js_trim(want) != js_trim(have))
+		.collect::<Vec<_>>();
+	let _ = write!(
+		message,
+		"\nClosest match near line {}, {} of {} lines differ:",
+		closest + 1,
+		differing.len(),
+		expected.len()
+	);
+	for &(row, (want, have)) in differing.iter().take(MAX_ROWS) {
+		let column = want
+			.chars()
+			.zip(have.chars())
+			.take_while(|(a, b)| a == b)
+			.count();
+		let _ = write!(
+			message,
+			"\n  line {}:\n    expected: {}\n    actual:   {}",
+			closest + row + 1,
+			mismatch_window(want, column),
+			mismatch_window(have, column)
+		);
+	}
+	if differing.len() > MAX_ROWS {
+		let _ = write!(
+			message,
+			"\n  … {} more; re-read lines {}-{}",
+			differing.len() - MAX_ROWS,
+			closest + 1,
+			closest + expected.len()
+		);
+	}
+	EditError::apply(message)
+}
+
 fn compute_apply_patch_replacements(
 	lines: &[&str],
 	path: &str,
@@ -1337,7 +1477,7 @@ fn compute_apply_patch_replacements(
 ) -> Result<Vec<Replacement>, EditError> {
 	let mut replacements = Vec::with_capacity(hunks.len());
 	let mut cursor = 0;
-	for hunk in hunks {
+	for (index, hunk) in hunks.iter().enumerate() {
 		if let Some(hint) = hunk.old_start_line.or(hunk.new_start_line) {
 			if hint < 1 || hint as usize > lines.len() + 1 {
 				return Err(EditError::apply(format!("Line hint {hint} is out of range for {path}")));
@@ -1361,14 +1501,8 @@ fn compute_apply_patch_replacements(
 				lines.len()
 			}
 		} else {
-			seek_apply_patch_sequence(lines, &hunk.old_lines, cursor, hunk.is_end_of_file).ok_or_else(
-				|| {
-					EditError::apply(format!(
-						"Failed to find expected lines in {path}:\n{}",
-						hunk.old_lines.join("\n")
-					))
-				},
-			)?
+			seek_apply_patch_sequence(lines, &hunk.old_lines, cursor, hunk.is_end_of_file)
+				.ok_or_else(|| apply_patch_mismatch(lines, path, hunks, index, cursor))?
 		};
 		let matched = &lines[found..found + hunk.old_lines.len()];
 		replacements.push(Replacement {
@@ -1381,6 +1515,7 @@ fn compute_apply_patch_replacements(
 					.map(|line| (*line).to_owned())
 					.collect::<Vec<_>>(),
 				&hunk.new_lines,
+				&hunk.context_rows,
 			),
 		});
 		cursor = found + hunk.old_lines.len();
@@ -1670,7 +1805,7 @@ fn apply_entry(
 				(read.text.clone(), Vec::new())
 			} else {
 				let hunks = if input.first_match {
-					parse_apply_patch_hunks(diff)?
+					parse_apply_patch_hunks(diff, input.path)?
 				} else {
 					parse_diff_hunks(diff)?
 				};
@@ -1927,7 +2062,7 @@ impl ModeEngine for PatchEngine {
 					}
 					let diff = required_diff.expect("presence checked by require_diff above");
 					let hunks = if self.first_match {
-						parse_apply_patch_hunks(diff)?
+						parse_apply_patch_hunks(diff, path)?
 					} else {
 						parse_diff_hunks(diff)?
 					};
@@ -2057,6 +2192,7 @@ mod tests {
 			has_context_lines: false,
 			old_lines:         vec!["one".into()],
 			new_lines:         vec!["two".into()],
+			context_rows:      Vec::new(),
 			is_end_of_file:    false,
 		};
 		assert_eq!(

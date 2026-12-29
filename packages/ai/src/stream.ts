@@ -1067,6 +1067,10 @@ function streamSimpleRequest<TApi extends Api>(
 				initial = await apiKeyResolver({ lastChance: false, error: undefined, signal });
 				lastKey = resolvedApiKeyBearer(initial);
 			} catch (error) {
+				if (error instanceof AIError.SealedCredentialError) {
+					outer.fail(error);
+					return;
+				}
 				// A thrown resolver is a broker/OAuth/network failure, not a missing
 				// key — surface the cause instead of masking it as "No API key".
 				outer.fail(
@@ -1652,6 +1656,7 @@ function mapOptionsForApi<TApi extends Api>(
 		minP: options?.minP,
 		presencePenalty: options?.presencePenalty,
 		repetitionPenalty: options?.repetitionPenalty,
+		doses: options?.doses,
 		stopSequences: options?.stopSequences,
 		frequencyPenalty: options?.frequencyPenalty,
 		// Responses rejects smaller caps, including when selected through OpenRouter.
@@ -1672,6 +1677,7 @@ function mapOptionsForApi<TApi extends Api>(
 		taskBudget: options?.taskBudget,
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
+		cacheAffinitySessionId: options?.cacheAffinitySessionId,
 		streamFirstEventTimeoutMs: options?.streamFirstEventTimeoutMs,
 		streamIdleTimeoutMs: options?.streamIdleTimeoutMs,
 		codexSseMaxAttempts: options?.codexSseMaxAttempts,

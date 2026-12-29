@@ -59,6 +59,7 @@ import { earlierCalls, everyCall, OBSERVED_BY } from "./earlier-calls";
 import { BashRunAccess } from "./bash-access";
 import { type BoardEntry, registerOnBoard } from "../daemon/client";
 import { type BashResult, executeBash, sessionShellEnv } from "../exec/bash-executor";
+import { LiveFrames } from "../exec/live-frames";
 import { BASH_SESSION_ENV, bashSessionTag } from "../exec/session-processes";
 import { shellMounts, shellProcessCommand } from "../exec/shell-process";
 import { backgroundJobToolContext, createToolCommandHandler, toolCommandNames } from "../exec/tool-command-host";
@@ -623,7 +624,7 @@ const NO_PIDS = (): readonly number[] => [];
  */
 const FORK_STATE_LOST_NOTICE = "[shell busy; state not kept]";
 /** Shown when such a call left background jobs running: they stay in the copy. */
-const FORK_JOBS_NOTICE = "[jobs invisible to later calls]";
+const FORK_JOBS_NOTICE = "[jobs invisible to later bash calls' wait, jobs and %N]";
 /**
  * Shown when `exit` or `set -e` ended the call: names the termination path
  * only. It makes no claim about what was left, since a trailing `exit` sets
@@ -699,7 +700,8 @@ const TOOL_COMMAND_LINE_OPERATORS: Record<string, true> = {
 /**
  * Whether every simple command of `command` invokes one of `names`, joined only by `;`, `&&`, `||`,
  * `|` and newlines, with no redirection, expansion or substitution, grouping, comment, backgrounding
- * or assignment prefix. Anything this scan cannot vouch for is not such a line.
+ * or assignment prefix. Quoted or escaped text is a plain argument, whatever characters it holds.
+ * Anything this scan cannot vouch for is not such a line.
  */
 function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean {
 	if (names.size === 0) return false;
@@ -711,7 +713,9 @@ function isToolCommandLine(command: string, names: ReadonlySet<string>): boolean
 			if (/[\n;&|]/u.test(token.raw)) commandStart = true;
 			continue;
 		}
-		if (/[<>`$\r]/u.test(token.raw) || token.raw.startsWith("#")) return false;
+		// The shell drops backslash-newlines before it looks for a comment, and a quote inside a
+		// comment would hide the following lines from the lexer.
+		if (!token.literal || token.raw.includes("\r") || /^(?:\\\n)*#/u.test(token.raw)) return false;
 		if (commandStart) {
 			if (!names.has(token.value)) return false;
 			commands++;
@@ -803,6 +807,23 @@ class VerdictHold {
 	}
 }
 
+/** Tool command calls a card update carries: a loop can make thousands, and each update lays out all it has. */
+const CARD_TOOL_COMMANDS = 10;
+/** Least time between two card updates its tool commands ask for. */
+const TOOL_COMMAND_FRAME_MS = 250;
+
+/** The part of `dispatches` a card update shows: the latest {@link CARD_TOOL_COMMANDS}, the older ones counted. */
+function cardToolCommands(
+	dispatches: readonly ToolCommandDispatch[],
+): Pick<BashToolDetails, "toolCommands" | "toolCommandsOmitted"> {
+	if (dispatches.length === 0) return {};
+	const omitted = Math.max(0, dispatches.length - CARD_TOOL_COMMANDS);
+	return {
+		toolCommands: dispatches.slice(omitted),
+		...(omitted > 0 ? { toolCommandsOmitted: omitted } : {}),
+	};
+}
+
 /** Tool command dispatches of one bash run, in invocation order. */
 class ToolCommandRecorder {
 	#records: Array<ToolCommandDispatch | undefined> = [];
@@ -824,12 +845,6 @@ class ToolCommandRecorder {
 	/** Records so far, in invocation order. */
 	list(): ToolCommandDispatch[] {
 		return this.#records.filter((record): record is ToolCommandDispatch => record !== undefined);
-	}
-
-	/** `details.toolCommands` for a frame or result; empty when nothing was dispatched. */
-	details(): { toolCommands?: ToolCommandDispatch[] } {
-		const toolCommands = this.list();
-		return toolCommands.length > 0 ? { toolCommands } : {};
 	}
 }
 
@@ -1445,7 +1460,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const published = "backgroundJobs" in result ? result.backgroundJobs : undefined;
 		if (published?.length)
 			notices.push(shellJobNotice(published, this.session.backgroundLifecycle === "interactive"));
-		else if (fork?.jobs && !published) notices.push(FORK_JOBS_NOTICE);
+		if (fork?.jobs) notices.push(FORK_JOBS_NOTICE);
 		if (notices.length > 0) outputLines.push("", ...notices);
 		// Shaped output already leads with its exit status.
 		if (failedExit && !shaped?.text?.startsWith("[exit code ")) outputLines.push("", formatExitCodeNotice(exitCode));
@@ -1692,13 +1707,15 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		const access = new BashRunAccess();
 		// The run's live trace; cleared once the result carries the final bounded snapshot.
 		let liveTrace: ShellTrace | undefined;
-		// Every frame of a live run carries its latest trace and its tool command dispatches so far.
+		// Every card update carries the run's latest trace and tool command dispatches; the settled one too,
+		// as only the call's result needs them all.
 		const withLiveDetails = (details: BashProgressDetails): BashProgressDetails => {
 			const withTrace = liveTrace && details.trace === undefined ? { ...details, trace: liveTrace } : details;
+			const dispatches = toolCommandRecorder.list();
 			return {
 				...withTrace,
-				...toolCommandRecorder.details(),
-				...(withTrace.access === undefined ? access.access(toolCommandRecorder.list()) : {}),
+				...cardToolCommands(dispatches),
+				...(withTrace.access === undefined ? access.access(dispatches) : {}),
 			};
 		};
 		// A verdict wait pauses the run's deadline. A prompt only promotes, and a verdict wait only holds, the
@@ -1737,6 +1754,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					});
 					await reported;
 				};
+				const toolCommandFrames = new LiveFrames(() => {
+					void report(latestText, {
+						output: latestText,
+						async: { state: "running", jobId, type: "bash" },
+					});
+				}, TOOL_COMMAND_FRAME_MS);
 				// `#execute` refused the call when this session has no notify channel.
 				const notify = options.notify;
 				const emitNotify =
@@ -1806,12 +1829,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							lifetime: commandSignal,
 							context: toolContext,
 							recorder: toolCommandRecorder,
-							onChange: () => {
-								void report(latestText, {
-									output: latestText,
-									async: { state: "running", jobId, type: "bash" },
-								});
-							},
+							onChange: () => toolCommandFrames.request(),
 						}),
 						allocateArtifact: this.session.allocateOutputArtifact,
 						sanitizeOutput,
@@ -1845,6 +1863,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						},
 					}).finally(() => {
 						commandSignal.end();
+						toolCommandFrames.stop();
 						pids = NO_PIDS;
 						liveTrace = undefined;
 						journal.end();
@@ -2203,6 +2222,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (log) lines.push(log);
 			return {
 				content: [{ type: "text", text: lines.join("\n") }],
+				...(ready !== undefined && daemon.state === "failed" && daemon.readyAt === undefined
+					? { isError: true }
+					: {}),
 				details: {
 					service: {
 						name,
@@ -2218,14 +2240,14 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// A timeout of 0 is an explicit long-running-command contract: the user
 		// must still cancel the call or job, but OMP does not impose a deadline.
 		// A positive `tools.maxTimeout` caps it like any other value (#21164).
-		const requestedTimeoutSec = rawTimeout ?? TOOL_TIMEOUTS.bash.default;
-		const timeoutDisabled = requestedTimeoutSec === 0 && !(maxTimeout > 0);
+		const timeoutDisabled = rawTimeout === 0 && !(maxTimeout > 0);
 		const timeoutSec = timeoutDisabled
 			? undefined
-			: clampTimeout("bash", requestedTimeoutSec === 0 ? maxTimeout : requestedTimeoutSec, maxTimeout);
+			: clampTimeout("bash", rawTimeout === 0 ? maxTimeout : rawTimeout, maxTimeout);
 		const timeoutMs = timeoutSec === undefined ? undefined : timeoutSec * 1000;
-		if (timeoutSec !== undefined && timeoutSec !== requestedTimeoutSec) {
-			pendingNotices.push(formatTimeoutClampNotice(requestedTimeoutSec, timeoutSec));
+		// Only a supplied timeout can be clamped; a capped default is not a request (#24003).
+		if (rawTimeout !== undefined && timeoutSec !== undefined && timeoutSec !== rawTimeout) {
+			pendingNotices.push(formatTimeoutClampNotice(rawTimeout, timeoutSec));
 		}
 
 		// A secret can straddle two chunks, so a redacted run shows only its sanitized result.
@@ -2247,7 +2269,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				commandCwd,
 				timeoutMs,
 				timeoutSec,
-				requestedTimeoutSec,
+				requestedTimeoutSec: rawTimeout,
 				notices: pendingNotices,
 				onUpdate,
 				notify,
@@ -2326,7 +2348,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						? "awaiting approval"
 						: undefined;
 			return this.#buildBackgroundStartResult(job.jobId, job.getLatestText(), timeoutSec, {
-				requestedTimeoutSec,
+				requestedTimeoutSec: rawTimeout,
 				// `job.notices` also carries the notices the run added so far.
 				notices: notifyNotice ? [...job.notices, notifyNotice] : job.notices,
 				reason,
@@ -2349,16 +2371,19 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		let preview = "";
 		let trace: ShellTrace | undefined;
 		const emitFrame = onUpdate
-			? () =>
+			? () => {
+					const dispatches = toolCommandRecorder.list();
 					onUpdate({
 						content: [{ type: "text", text: preview }],
 						details: {
 							...(trace ? { trace } : {}),
-							...toolCommandRecorder.details(),
-							...access.access(toolCommandRecorder.list()),
+							...cardToolCommands(dispatches),
+							...access.access(dispatches),
 						},
-					})
+					});
+				}
 			: undefined;
+		const toolCommandFrames = emitFrame && new LiveFrames(emitFrame, TOOL_COMMAND_FRAME_MS);
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await this.#runOnTerminal(interactiveUi, {
 					command,
@@ -2415,7 +2440,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							awaitingApproval: () => verdictWait(deadline),
 						},
 						recorder: toolCommandRecorder,
-						onChange: emitFrame,
+						onChange: () => toolCommandFrames?.request(),
 					}),
 					allocateArtifact: this.session.allocateOutputArtifact,
 					sanitizeOutput,
@@ -2436,7 +2461,10 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							: undefined,
 					onMinimizedSave: originalText =>
 						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
-				}).finally(commandSignal.end);
+				}).finally(() => {
+					commandSignal.end();
+					toolCommandFrames?.stop();
+				});
 		const wallTimeMs = performance.now() - wallTimeStart;
 		if (result.cancelled) {
 			// A cancelled result is either a timeout (the command's deadline fired)
@@ -2461,7 +2489,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return this.#buildCompletedResult(result, timeoutSec, {
 			command,
 			cwd: commandCwd,
-			requestedTimeoutSec,
+			requestedTimeoutSec: rawTimeout,
 			notices: pendingNotices,
 			wallTimeMs,
 			toolCommands: toolCommandRecorder.list(),

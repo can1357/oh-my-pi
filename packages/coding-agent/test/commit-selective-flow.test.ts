@@ -1347,6 +1347,80 @@ describe("selective commit flow", () => {
 		expect(await repo.git("rev-list", "--count", "HEAD")).toBe("1\n");
 	});
 
+	it("amends only the message on a clean worktree", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "seed.txt": "seed\n" });
+		const parent = await repo.head();
+		await repo.seed({ "note.txt": "note\n" }, "feat: original subject");
+		const head = await repo.head();
+		const tree = await repo.git("rev-parse", "HEAD^{tree}");
+
+		const amended = await repo.commit(await repo.draft(), { subject: "feat: corrected subject", amend: true });
+		expect(amended).toMatchObject({ amended: head, parent, paths: ["note.txt"] });
+		expect(await repo.head()).toBe(amended.sha);
+		expect(amended.sha).not.toBe(head);
+		expect(await repo.git("log", "-1", "--format=%s")).toBe("feat: corrected subject\n");
+		expect(await repo.git("rev-parse", "HEAD^{tree}")).toBe(tree);
+	});
+
+	it("amends only the message without committing another agent's staged or unstaged edits", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "other.txt": "original\n", "staged.txt": "original\n" });
+		const tree = await repo.git("rev-parse", "HEAD^{tree}");
+		await repo.edit({ "other.txt": "unstaged\n", "staged.txt": "staged\n" }, "Other");
+		await repo.git("add", "staged.txt");
+		const index = await repo.git("ls-files", "--stage");
+
+		await repo.commit(await repo.draft(), { subject: "docs: corrected subject", amend: true });
+		expect(await repo.git("log", "-1", "--format=%s")).toBe("docs: corrected subject\n");
+		expect(await repo.git("rev-parse", "HEAD^{tree}")).toBe(tree);
+		expect(await repo.git("ls-files", "--stage")).toBe(index);
+		expect(await repo.read("other.txt")).toBe("unstaged\n");
+		expect(await repo.read("staged.txt")).toBe("staged\n");
+	});
+
+	it("refuses a message-only amend while changes await review, unless an empty selection is allowed", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "lib.rs": "fn a() {}\n" });
+		const tree = await repo.git("rev-parse", "HEAD^{tree}");
+		await repo.write("Main", undefined, "lib.rs", "fn a() { let  x=1; }\n");
+		// A formatter reflows the agent's line, which leaves it for review.
+		await Bun.write(repo.at("lib.rs"), "fn a() {\n    let x = 1;\n}\n");
+		await repo.journal.flush();
+		const head = await repo.head();
+
+		const amend = { subject: "feat: reworded", amend: true };
+		await expect(repo.commit(await repo.draft(), amend)).rejects.toThrow("changes await review");
+		expect(await repo.head()).toBe(head);
+
+		await repo.commit(await repo.draft(), { ...amend, allowEmpty: true });
+		expect(await repo.git("log", "-1", "--format=%s")).toBe("feat: reworded\n");
+		expect(await repo.git("rev-parse", "HEAD^{tree}")).toBe(tree);
+	});
+
+	it("refuses a message-only amend while a draft without a journal leaves changes unattributed", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "a.txt": "a\n" });
+		await repo.edit({ "a.txt": "a\nmore\n" });
+		const head = await repo.head();
+		await expect(
+			repo.commit(await repo.draft({ journal: null }), { subject: "feat: reworded", amend: true }),
+		).rejects.toThrow("changes await review");
+		expect(await repo.head()).toBe(head);
+	});
+
+	it("still lets Git reject a message-only amend that would leave an empty commit", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "seed.txt": "seed\n" });
+		await repo.git("commit", "--allow-empty", "-qm", "ci: empty marker");
+		const head = await repo.head();
+
+		await expect(repo.commit(await repo.draft(), { subject: "ci: corrected marker", amend: true })).rejects.toThrow(
+			"nothing to commit, working tree clean",
+		);
+		expect(await repo.head()).toBe(head);
+	});
+
 	it("amends a commit made outside the flow, but only the one the draft was made on", async () => {
 		const unborn = await emptyRepo();
 		await unborn.edit({ "a.txt": "a\n" });
@@ -1359,10 +1433,11 @@ describe("selective commit flow", () => {
 		const seed = await repo.head();
 		await repo.seed({ "a.txt": "a\n" }, "feat: a");
 		const user = await repo.head();
-		await repo.edit({ "a.txt": "a\nmore\n" });
 		const stale = await repo.draft();
+		await repo.edit({ "a.txt": "a\nmore\n" });
 		const amended = await repo.commit(await repo.draft(), { subject: "feat: a", amend: true });
 		expect(amended).toMatchObject({ amended: user, parent: seed, paths: ["a.txt"] });
+		expect(await repo.git("show", "HEAD:a.txt")).toBe("a\nmore\n");
 		expect(await repo.git("rev-list", "--count", "HEAD")).toBe("2\n");
 		// The stale draft names the replaced commit; amending now would rewrite the amend instead.
 		await expect(repo.commit(stale, { subject: "feat: a", amend: true })).rejects.toThrow(
@@ -1393,6 +1468,37 @@ describe("selective commit flow", () => {
 		expect(draft.summary()).toContain("✓ notes.txt  +1 −1");
 		await repo.commit(draft, "fix: two");
 		expect(await repo.git("show", "HEAD:notes.txt")).toBe("one\n2\nthree\n");
+	});
+
+	it("keeps an agent's lines when HEAD predates the attribute that cleans its line endings", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "notes.txt": "one\r\n" });
+		await Bun.write(repo.at(".gitattributes"), "notes.txt text eol=lf\n");
+		await repo.git("add", ".gitattributes");
+		await repo.git("commit", "-qm", "attributes");
+		await Bun.write(repo.at("notes.txt"), "scratch\n");
+		// Both writes clean to `one\n`; only B's equals HEAD's unnormalized `one\r\n` as written.
+		await repo.edit({ "notes.txt": "one\n" }, "A");
+		await repo.edit({ "notes.txt": "one\r\n" }, "B");
+
+		// Replaying from B's write would show A's `+one` as pre-existing.
+		expect((await repo.draft({ caller: "A" })).show("notes.txt")).toMatch(/ A\n +\+one/);
+	});
+
+	it("keeps the lines written since the last commit in a CRLF checkout", async () => {
+		const repo = await emptyRepo();
+		await repo.git("config", "core.autocrlf", "true");
+		await repo.edit({ "notes.txt": "one\r\n" }, "A");
+		await repo.git("add", "notes.txt");
+		await repo.git("commit", "-qm", "one");
+		expect(await repo.git("show", "HEAD:notes.txt")).toBe("one\n");
+		await repo.edit({ "notes.txt": "one\r\ntwo\r\n" }, "B");
+		await repo.edit({ "notes.txt": "one\r\ntwo\r\nthree\r\n" }, "A");
+
+		const shown = (await repo.draft({ caller: "A" })).show("notes.txt");
+		expect(shown).toMatch(/ B\n +\+two/);
+		expect(shown).toMatch(/ A\n +\+three/);
+		expect(shown).not.toContain("one\r");
 	});
 
 	it("says so when the session keeps no change journal", async () => {

@@ -1055,15 +1055,34 @@ export async function listIndexedSessions(sessionDir: string): Promise<SessionIn
 export async function listAllSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
-	sessionsRoot: string = getSessionsDir(),
+	sessionsRoot?: string,
 ): Promise<PickerListing> {
+	// A custom `--session-dir` acts as its own sessions root: its project buckets
+	// sit beside loose top-level transcripts, and both belong to the listing. The
+	// default store has no loose transcripts, so only the buckets are scanned.
 	let files: string[];
 	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
+		files = await scanBucketFiles(sessionsRoot ?? getSessionsDir(), "*.jsonl");
+		if (sessionsRoot !== undefined) {
+			const loose = new Bun.Glob("*.jsonl").scan({ cwd: sessionsRoot, absolute: true, followSymlinks: true });
+			for await (const file of loose) files.push(file);
+		}
 	} catch {
 		return settledListing([]);
 	}
 	return pickerListing(files, storage, pinnedIds, true);
+}
+
+/**
+ * The sessions root an all-projects listing for a launch with `sessionDir` scans: `undefined`, the
+ * whole default store, without one (in memory, too) or for one inside that store; anything else is a
+ * custom `--session-dir` acting as its own root.
+ */
+export function allProjectsRootFor(sessionDir: string | undefined): string | undefined {
+	if (!sessionDir) return undefined;
+	const dir = path.resolve(sessionDir);
+	const store = path.resolve(getSessionsDir());
+	return dir === store || path.dirname(dir) === store ? undefined : dir;
 }
 
 function settledListing(sessions: SessionInfo[]): PickerListing {
@@ -1757,6 +1776,12 @@ async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
  *
  * Unavailable buckets are skipped individually. Unexpected enumeration errors
  * propagate so callers can distinguish a failed scan from an empty result.
+ *
+ * A directory with a sibling `<name>.jsonl` is an artifact dir, not a bucket:
+ * under a custom sessions root each transcript pairs with `<ts>_<id>/` beside
+ * `<ts>_<id>.jsonl`, and its subagent transcripts (`<AgentId>.jsonl`,
+ * `__advisor.jsonl`) are not resumable sessions. The default store has no such
+ * file/directory pairs, so its buckets never hit this skip.
  */
 async function scanBucketFiles(root: string, pattern: string): Promise<string[]> {
 	let entries: fs.Dirent[];
@@ -1767,11 +1792,15 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 		throw err;
 	}
 	const glob = new Bun.Glob(pattern);
+	// readdir already enumerated the siblings: artifact dirs are found by name,
+	// without one stat per directory.
+	const siblings = new Set(entries.map(entry => entry.name));
 	// Buckets scan concurrently: thousands of project directories listed one
 	// after another dominate every cross-project listing.
 	const buckets = await Promise.all(
 		entries.map(async entry => {
 			if (entry.isSymbolicLink() || !entry.isDirectory()) return [];
+			if (siblings.has(`${entry.name}.jsonl`)) return [];
 			const dir = path.join(root, entry.name);
 			try {
 				return await Array.fromAsync(glob.scan({ cwd: dir, followSymlinks: true }), name => path.join(dir, name));

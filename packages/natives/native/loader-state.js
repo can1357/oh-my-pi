@@ -1,7 +1,10 @@
+import * as childProcess from "node:child_process";
 import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as workerThreads from "node:worker_threads";
+import * as zlib from "node:zlib";
 import packageJson from "../package.json" with { type: "json" };
 import { embeddedAddon } from "./embedded-addon.js";
 import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionStamp } from "./version-sentinel.js";
@@ -243,14 +246,16 @@ export function nativeCacheHolders(dir) {
 	if (process.platform === "darwin") {
 		// lsof walks every process's descriptors: about 1 s per 1,000 processes.
 		// `-b` would skip the stat calls `+D` needs to match the tree.
-		const result = Bun.spawnSync(["/usr/sbin/lsof", "-nP", "-Fp", "+D", dir], { timeout: 5_000 });
-		for (const line of result.stdout.toString().split("\n")) {
+		const result = childProcess.spawnSync("/usr/sbin/lsof", ["-nP", "-Fp", "+D", dir], { timeout: 5_000 });
+		for (const line of (result.stdout?.toString() ?? "").split("\n")) {
 			if (line.startsWith("p")) holders.push(Number(line.slice(1)));
 		}
 		// lsof exits 1 with no output when no process holds a file in the tree.
 		// Failed, killed, or warning probes are incomplete.
 		const complete =
-			result.stderr.length === 0 && (result.exitCode === 0 || (result.exitCode === 1 && holders.length === 0));
+			!result.error &&
+			(result.stderr?.length ?? 0) === 0 &&
+			(result.status === 0 || (result.status === 1 && holders.length === 0));
 		return { holders, complete };
 	}
 	if (process.platform === "linux") {
@@ -377,14 +382,29 @@ function isEmbeddedAddonFileCurrent(targetPath, file) {
 function clearQuarantine(filePath) {
 	if (process.platform !== "darwin") return;
 	try {
-		Bun.spawnSync(["/usr/bin/xattr", "-d", "com.apple.quarantine", filePath], {
-			stdout: "ignore",
-			stderr: "ignore",
+		childProcess.spawnSync("/usr/bin/xattr", ["-d", "com.apple.quarantine", filePath], {
+			stdio: "ignore",
 			timeout: 5_000,
 		});
 	} catch {
 		// Best-effort: the addon's own Developer ID signature covers a failure.
 	}
+}
+
+/**
+ * Decompress an embedded addon's zstd frame with whichever runtime exposes zstd:
+ * Bun's native helper, or Node's `node:zlib` implementation where available.
+ * @param {Uint8Array} data
+ * @returns {Uint8Array}
+ */
+function zstdDecompressSync(data) {
+	const bunDecompress = globalThis.Bun?.zstdDecompressSync;
+	if (typeof bunDecompress === "function") return bunDecompress(data);
+	if (typeof zlib.zstdDecompressSync === "function") return zlib.zstdDecompressSync(data);
+	throw new Error(
+		"Embedded pi_natives addon extraction requires zstd decompression support " +
+			"(Bun's zstdDecompressSync or Node.js >= 22.15 node:zlib.zstdDecompressSync).",
+	);
 }
 
 function writeEmbeddedAddonFile(targetPath, content) {
@@ -430,7 +450,7 @@ export function extractEmbeddedAddon({ file, targetDir }) {
 	}
 	if (isEmbeddedAddonFileCurrent(targetPath, file)) return null;
 	if (prepareError) throw prepareError;
-	const content = Bun.zstdDecompressSync(fs.readFileSync(file.zstdPath));
+	const content = zstdDecompressSync(fs.readFileSync(file.zstdPath));
 	if (content.length !== file.size) {
 		throw new Error(`Embedded addon size mismatch for ${file.filename}: expected ${file.size}, got ${content.length}`);
 	}
@@ -912,11 +932,49 @@ export function openNativeAddon(candidate) {
 	return addonModule.exports;
 }
 
+const WASM_FILENAME = "pi_natives.wasm32-wasip1.wasm";
+
+/**
+ * Load the prebuilt WebAssembly addon synchronously when the caller forces the
+ * WASI target and the artifact sits beside this loader.
+ * @param {{ packageVersion: string }} ctx
+ * @param {string[]} errors
+ * @returns {Record<string, unknown> | null}
+ */
+function maybeLoadWasm(ctx, errors) {
+	const forced = process.env.PI_NATIVES_WASM === "1" || process.env.NAPI_RS_FORCE_WASI === "true";
+	if (!forced) return null;
+	const wasmPath = path.join(import.meta.dir, WASM_FILENAME);
+	if (!fs.existsSync(wasmPath)) return null;
+	try {
+		startupMarker(`native:wasm:${WASM_FILENAME}`);
+		// Resolve lazily with a non-literal filename so Bun client bundles and
+		// compiled `omp` binaries package zero bytes of wasm.js / @emnapi/*.
+		const wasmLoaderPath = path.join(import.meta.dir, ["wasm", "js"].join("."));
+		const { initWasmSync } = createRequire(import.meta.url)(wasmLoaderPath);
+		const bindings = initWasmSync(fs.readFileSync(wasmPath));
+		loadedAddon = {
+			path: "wasm32-wasip1",
+			version: bindingsReleaseVersion(bindings),
+			packageVersion: ctx.packageVersion,
+			stale: false,
+		};
+		startupMarker("native:loadNative:done");
+		return bindings;
+	} catch (err) {
+		const message = err instanceof Error ? err.message : String(err);
+		errors.push(`${wasmPath}: ${message}`);
+		return null;
+	}
+}
+
 export function loadNative() {
 	startupMarker("native:loadNative:start");
 	const ctx = initLoaderContext();
 
 	const errors = [];
+	const wasmBindings = maybeLoadWasm(ctx, errors);
+	if (wasmBindings) return wasmBindings;
 	const embeddedFile = matchingEmbeddedAddonFile(ctx);
 	const embeddedCandidate = maybeExtractEmbeddedAddon(ctx, embeddedFile, errors);
 	const stagedCandidate = embeddedCandidate ? null : maybeStageNodeModulesAddon(ctx, errors);
@@ -940,7 +998,7 @@ export function loadNative() {
 			// still-running session re-enters the older build's loader, whose
 			// "other builds" include the binary now on disk. Workers would also
 			// repeat the in-use probes (an `lsof` spawn per stale version on macOS).
-			if (Bun.isMainThread) {
+			if (workerThreads.isMainThread) {
 				cleanupStaleNativeVersions({ nativesDir: ctx.nativesDir, currentVersion: ctx.packageVersion });
 				if (embeddedFile) pruneStaleEmbeddedAddons({ targetDir: ctx.versionedDir, keepHash: embeddedFile.hash });
 			}

@@ -74,7 +74,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		if (typeof data !== "string") throw new TypeError(`write() to ${path} expects string data`);
 		const res = await globalThis.__omp_call_tool__("write", { path, content: data });
 		// A failed write (an agent that cannot take the message, a read-only scheme) is a result, not a throw.
-		if (res && typeof res === "object" && res.hasError) throw new Error(`write() to ${path} failed: ${res.text}`);
+		if (res && typeof res === "object" && res.isError) throw new Error(`write() to ${path} failed: ${res.text}`);
 		return path;
 	};
 	const env = (key, value) => callHelper("env", key, value);

@@ -9,6 +9,7 @@ import type {
 	ImageContent,
 	Message,
 	MessageAttribution,
+	ModelDoses,
 	ServiceTierByFamily,
 	StopReason,
 	TextContent,
@@ -290,6 +291,11 @@ export interface ModelUsageEntry extends SessionEntryBase {
 	 * the cache lifetime then) and whether it read the cache. Absent on a failed, replaced or outdated refresh.
 	 */
 	cacheRefresh?: { sentAt: number; hit: boolean };
+	/**
+	 * When a side turn that replayed the live conversation was sent. Its prompt extends the conversation's, so a cache
+	 * read of it is a read of the conversation's entry.
+	 */
+	conversationReadAt?: number;
 	/** Wall time of the request in milliseconds. */
 	duration?: number;
 	/** Milliseconds until the first streamed token. */
@@ -345,7 +351,7 @@ export interface ModelChangeEntry extends SessionEntryBase {
 export type SamplingParameter = "temperature" | "topP" | "topK";
 
 /** A snapshot of session sampling overrides; omitted parameters inherit settings. */
-export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>>>;
+export type SamplingOverrides = Readonly<Partial<Record<SamplingParameter, number>> & { doses?: ModelDoses }>;
 
 /** Session-wide sampling state, recorded without moving the conversation leaf. */
 export interface SamplingChangeEntry extends SessionEntryBase {

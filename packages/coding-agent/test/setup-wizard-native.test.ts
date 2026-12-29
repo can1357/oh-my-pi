@@ -248,10 +248,10 @@ describe("the setup page in Tern", () => {
 	it("presents a changed default without splash, outro, or welcome intro, and applies double-click", async () => {
 		await using ui = await nativeShell();
 		const { ctx, settings, events } = setupContext(ui.shell);
-		cfgSteeringTarget.set(settings, "steer");
+		cfgSteeringTarget.set(settings, "aside");
 		const change: DefaultChange = {
 			setting: cfgSteeringTarget,
-			previous: "steer",
+			previous: "aside",
 			text: { about: "About.", before: "Before.", now: "Now.", why: "Why." },
 		};
 		const scenes = await selectDefaultChangeScenes(settings, { isTTY: true }, [change]);
@@ -268,13 +268,13 @@ describe("the setup page in Tern", () => {
 		await settle();
 		expect(ui.node("col", "new").p.tone).toBe("accent");
 		expect(ui.node("col", "keep").p.tone).toBeUndefined();
-		expect(settings.globalValue(cfgSteeringTarget)).toBe("steer");
+		expect(settings.globalValue(cfgSteeringTarget)).toBe("aside");
 
 		ui.click("col", "new", "dblclick");
 		await done;
 		expect(ui.page()).toBeUndefined();
 		expect(settings.globalValue(cfgSteeringTarget)).toBeUndefined();
-		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("aside");
+		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("steer");
 		expect(cfgSetupVersion.get(settings)).toBe(0);
 		expect(events).toEqual([]);
 	});
@@ -282,12 +282,12 @@ describe("the setup page in Tern", () => {
 	it("aborts changed-default prompts on Ctrl+C without marking unseen prompts as seen", async () => {
 		await using ui = await nativeShell();
 		const { ctx, settings, events } = setupContext(ui.shell);
-		cfgSteeringTarget.set(settings, "steer");
+		cfgSteeringTarget.set(settings, "aside");
 		cfgThemeDark.set(settings, "nord");
 		const history: DefaultChange[] = [
 			{
 				setting: cfgSteeringTarget,
-				previous: "steer",
+				previous: "aside",
 				text: { about: "About steering.", before: "Before.", now: "Now.", why: "Why." },
 			},
 			{
@@ -305,7 +305,7 @@ describe("the setup page in Tern", () => {
 		// Confirm scene 1 (Keep) → marks steeringTarget seen and advances to scene 2.
 		ui.type(ENTER);
 		await settle();
-		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("aside");
+		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("steer");
 		expect((await readSeenDefaults(settings))[cfgThemeDark.id]).toBeUndefined();
 
 		// Abort on scene 2 with Ctrl+C → closes immediately without marking theme.dark seen.

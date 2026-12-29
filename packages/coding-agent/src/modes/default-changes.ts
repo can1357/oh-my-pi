@@ -15,6 +15,7 @@
 import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
+import { cfgCompactionMethodOrder } from "../session/context-settings";
 import { cfgSteeringTarget } from "./settings";
 
 /**
@@ -88,11 +89,14 @@ function changed<T>(
 
 /** Every change, oldest first for each setting. */
 export const DEFAULT_CHANGES: readonly DefaultChange[] = [
-	changed(cfgSteeringTarget, "steer", {
+	changed(cfgSteeringTarget, "aside", {
 		about: "What happens to a message you send while omp is working.",
-		before: "Your message goes straight into the running task, and omp takes it from there.",
-		now: "omp answers on the side with an extra request and keeps working. Only instructions reach the task.",
-		why: "You can ask a question mid-task without derailing the work or waiting for it to finish.",
+		before: "omp answers on the side with an extra request and keeps working. Only instructions reach the task.",
+		now: "Your message goes straight into the running task, and omp takes it from there.",
+		why: "Every message reaches the task right away, with no side answer or extra request in between.",
+	}),
+	changed(cfgCompactionMethodOrder, ["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"], {
+		unannounced: "Only swaps two fallback methods; whoever set an order chose it deliberately and keeps it.",
 	}),
 ];
 
