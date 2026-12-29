@@ -460,16 +460,13 @@ describe("ACP event mapper", () => {
 			excludes: [text('{"content":[],"details":{}}')],
 		},
 		{
-			name: "final command text from stored args",
-			event: end("bash", { content: [{ type: "text", text: "done" }] }),
-			options: { getToolArgs: () => ({ command: "npm run check" }) },
-			contains: [text("$ npm run check"), text("done")],
-			excludes: [],
-		},
-		{
-			name: "error fields",
-			event: end("bash", { errorMessage: "command failed" }, true),
-			contains: [text("command failed")],
+			name: "a separate error field alongside structured stdout",
+			event: end(
+				"bash",
+				{ content: [{ type: "text", text: "partial output\n" }], errorMessage: "command failed" },
+				true,
+			),
+			contains: [text("partial output\n"), text("command failed")],
 			excludes: [],
 		},
 		{
@@ -478,11 +475,34 @@ describe("ACP event mapper", () => {
 			contains: [text("command completed")],
 			excludes: [],
 		},
-	] as const)("renders $name", ({ event, contains, excludes, ...rest }) => {
-		const update = one(event, "options" in rest ? rest.options : undefined);
+	] as const)("renders $name", ({ event, contains, excludes }) => {
+		const update = one(event);
 		expect(update.sessionUpdate).toBe("tool_call_update");
 		for (const item of contains) expect(update.content).toContainEqual(item);
 		for (const item of excludes) expect(update.content).not.toContainEqual(item);
+	});
+
+	it("keeps newline-terminated bash output once in progress and completion", () => {
+		const args = { command: "echo hi" };
+		const result = { content: [{ type: "text", text: "hi\n" }] };
+		const expected = [text("$ echo hi"), text("hi\n")];
+		expect(one(progress("bash", args, result)).content).toEqual(expected);
+		expect(one(end("bash", result), { getToolArgs: () => args }).content).toEqual(expected);
+	});
+
+	it("keeps separate structured blocks without appending a joined copy", () => {
+		const result = {
+			content: [
+				{ type: "text", text: "first" },
+				{ type: "text", text: "second" },
+			],
+		};
+		expect(one(end("read", result)).content).toEqual([text("first"), text("second")]);
+	});
+
+	it("retains a readable fallback for untyped content", () => {
+		const result = { content: [{ type: "text", text: "stdout\n" }, { text: "  extra result\n" }] };
+		expect(one(end("bash", result)).content).toEqual([text("stdout\n"), text("extra result")]);
 	});
 
 	it("renders plain string output exactly", () => {
@@ -534,7 +554,7 @@ describe("ACP event mapper", () => {
 				role: "toolResult",
 				toolCallId: "toolu_replay_input",
 				toolName: "bash",
-				content: [{ type: "text", text: "done" }],
+				content: [{ type: "text", text: "hi\n" }],
 				details: {},
 				isError: false,
 				timestamp: Date.now(),
@@ -546,10 +566,7 @@ describe("ACP event mapper", () => {
 			for (const update of updates) expectAcpStructure(arkSessionNotification, update);
 			const find = (kind: string) => updates.find(update => update.update.sessionUpdate === kind)?.update as Update;
 			expect(find("tool_call")).toMatchObject({ rawInput: { command: "echo hi" }, content: [text("$ echo hi")] });
-			const final = find("tool_call_update").content;
-			for (const item of [text("$ echo hi"), text("done")]) {
-				expect(final).toContainEqual(item);
-			}
+			expect(find("tool_call_update").content).toEqual([text("$ echo hi"), text("hi\n")]);
 		} finally {
 			abortController.abort();
 			await fs.promises.rm(root, { recursive: true, force: true });
