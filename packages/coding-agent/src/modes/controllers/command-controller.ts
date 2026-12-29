@@ -2649,6 +2649,7 @@ function formatAccountHeaderRow(
 	limits: UsageLimit[],
 	reports: UsageReport[],
 	peers: readonly UsageReport[],
+	accountOrder: readonly UsageReport[],
 	nowMs: number,
 	columnWidth: number,
 	uiTheme: Theme,
@@ -2656,14 +2657,14 @@ function formatAccountHeaderRow(
 ): string[] {
 	const parts = limits.map((limit, index) => {
 		const reset = formatResetShort(limit, nowMs);
-		const report = reports[index];
-		const active = report !== undefined && limitMatchesActiveAccount(report, limit, activeAccount);
-		const label = formatAccountLabel(limit, report, peers, index);
+		const report = reports[index]!;
+		const active = limitMatchesActiveAccount(report, limit, activeAccount);
+		const label = formatAccountLabel(limit, report, peers, accountOrder.indexOf(report));
 		return {
 			label: active ? `● ${label}` : label,
 			suffix: reset ? `(${reset})` : "",
 			active,
-			daybreak: report?.metadata?.daybreak === true,
+			daybreak: report.metadata?.daybreak === true,
 		};
 	});
 	const maxSuffixWidth = parts.reduce((max, p) => Math.max(max, visibleWidth(p.suffix)), 0);
@@ -3042,6 +3043,9 @@ export function renderUsageReports(
 			// so accounts tied on pressure keep their discovery order.
 			accountRank.set(report, -worst * 1000 + position);
 		});
+		// Unnamed accounts are numbered by this order, not by their place in a row:
+		// a row only some accounts report would otherwise restart at `account 1`.
+		const accountOrder = [...providerReports].sort((a, b) => accountRank.get(a)! - accountRank.get(b)!);
 
 		const renderableGroups = Array.from(limitGroups.values()).map(group => {
 			const entries = group.limits.map((limit, index) => ({
@@ -3082,7 +3086,10 @@ export function renderUsageReports(
 				for (const [index, limit] of sortedLimits.entries()) {
 					const report = sortedReports[index]!;
 					const label = sanitizeText(
-						formatAccountLabel(limit, report, providerReports, index).replace(/[\r\n\t]+/g, " "),
+						formatAccountLabel(limit, report, providerReports, accountOrder.indexOf(report)).replace(
+							/[\r\n\t]+/g,
+							" ",
+						),
 					);
 					const active = limitMatchesActiveAccount(report, limit, activeAccount);
 					const account = truncateToWidth(`${active ? "● " : ""}${label}`, availableWidth - 2);
@@ -3105,6 +3112,7 @@ export function renderUsageReports(
 				sortedLimits,
 				sortedReports,
 				providerReports,
+				accountOrder,
 				nowMs,
 				sectionColumnWidth,
 				uiTheme,

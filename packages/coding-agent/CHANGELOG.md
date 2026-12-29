@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `/usage` no longer shows Neuralwatt's daily free energy as blocked once the subscription's energy is used up ([#24888](https://github.com/can1357/oh-my-pi/pull/24888) by [@wondercrash](https://github.com/wondercrash)).
+- `/usage` now gives accounts without a name the same number in every row, including rows only some of them report ([#24888](https://github.com/can1357/oh-my-pi/pull/24888) by [@wondercrash](https://github.com/wondercrash)).
 ### Changed
 
 - Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right

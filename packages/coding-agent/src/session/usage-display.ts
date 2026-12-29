@@ -243,11 +243,13 @@ function isExhaustedLimit(limit: UsageLimit): boolean {
 	return limit.status === "exhausted" || (resolveUsedFraction(limit) ?? 0) >= 1;
 }
 
-/** Whether `blocker`'s quota gates `limit`: it covers every model and tier `limit` does. */
+/** Whether `blocker`'s quota gates `limit`: it covers every model, tier and pool `limit` does. */
 function coversScope(blocker: UsageLimit, limit: UsageLimit): boolean {
-	const { modelId, tier } = blocker.scope;
+	const { modelId, tier, pool } = blocker.scope;
 	return (
-		(modelId === undefined || modelId === limit.scope.modelId) && (tier === undefined || tier === limit.scope.tier)
+		(modelId === undefined || modelId === limit.scope.modelId) &&
+		(tier === undefined || tier === limit.scope.tier) &&
+		(pool === undefined || pool === limit.scope.pool)
 	);
 }
 

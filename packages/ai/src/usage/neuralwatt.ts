@@ -6,6 +6,8 @@ import { buildUsageAmount, DAY_MS, parseIsoTimestamp, throwOnUsageAuthFailure, u
 
 const provider = "neuralwatt";
 
+const ALLOWANCE_PERIODS: readonly unknown[] = ["daily", "weekly", "monthly"];
+
 function quotaLimit(
 	id: string,
 	label: string,
@@ -26,7 +28,7 @@ function quotaLimit(
 	return {
 		id: `${provider}:${id}`,
 		label,
-		scope: { provider },
+		scope: { provider, pool: id },
 		amount,
 		status: remaining !== undefined && remaining <= 0 ? "exhausted" : usageStatus(amount.usedFraction),
 		...(window && { window }),
@@ -66,9 +68,10 @@ function monthlyMeter(usage: unknown): string | undefined {
 	return parts.length > 0 ? `Metered this month: ${parts.join(" · ")}` : undefined;
 }
 
-/** Daily free energy, subscription energy and API credits from the key's `/quota` endpoint. */
+/** Daily free energy, subscription energy, API credits and the key's spending cap from its `/quota` endpoint. */
 export const neuralwattUsageProvider: UsageProvider = {
 	id: provider,
+	cacheVersion: 1,
 	validatesCredentials: true,
 	supports: params => params.provider === provider && params.credential.type === "api_key",
 	async fetchUsage(params, ctx) {
@@ -86,7 +89,7 @@ export const neuralwattUsageProvider: UsageProvider = {
 		if (!isRecord(data)) return null;
 
 		const limits: UsageLimit[] = [];
-		const { daily_free_energy: daily, subscription, balance } = data;
+		const { daily_free_energy: daily, subscription, balance, key } = data;
 		if (isRecord(daily)) {
 			const row = quotaLimit(
 				"daily-free",
@@ -122,6 +125,29 @@ export const neuralwattUsageProvider: UsageProvider = {
 				remaining: balance.credits_remaining_usd,
 			});
 			if (row) limits.push(row);
+		}
+		if (isRecord(key) && isRecord(key.allowance)) {
+			const { limit_usd, period, spent_usd, remaining_usd, blocked, reset_at } = key.allowance;
+			const label = ALLOWANCE_PERIODS.includes(period) ? `Key allowance (${period})` : "Key allowance";
+			const row = quotaLimit(
+				"key-allowance",
+				label,
+				"usd",
+				{ used: spent_usd, limit: limit_usd, remaining: remaining_usd },
+				// No duration: it would pool a daily cap with the daily free window.
+				{ id: "key", label, resetsAt: parseIsoTimestamp(reset_at) },
+			);
+			if (row) {
+				// No pool: a spent cap stops every request on the key.
+				row.scope = { provider };
+				if (blocked === true) {
+					row.status = "exhausted";
+					// A blocked key can have dollars left on its counters, but none it can spend.
+					row.amount = { ...row.amount, usedFraction: 1, remainingFraction: 0 };
+					row.notes = ["Blocked: Neuralwatt refuses requests on this key"];
+				}
+				limits.push(row);
+			}
 		}
 		const meter = monthlyMeter(data.usage);
 		if (limits.length === 0 && !meter) return null;
