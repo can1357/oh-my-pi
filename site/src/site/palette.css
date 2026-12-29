@@ -1,0 +1,85 @@
+/* omp's own colours, for every screen of the app. The library names its accent
+   family `--blue` and its second family `--purple`; on omp.sh the first is
+   magenta and the second cyan, as the original site had them. Dark is the
+   original: a pure black page under a 2px grain, near-white ink, hairlines at
+   8% and 14% white. The light face keeps the ceramic and darkens both colours
+   until they read on white. */
+
+:root {
+   --phosphor: oklch(0.88 0.08 200);
+   --phosphor-dim: oklch(0.5 0.09 200);
+}
+
+:root,
+.is-light {
+   --blue: #cd1aa5;
+   --blue-ink: #ac0089;
+   --blue-wash: rgba(205, 26, 165, 0.08);
+   --blue-edge: rgba(205, 26, 165, 0.36);
+   --on-blue: #ffffff;
+
+   --purple: #008b96;
+   --purple-ink: #006871;
+   --purple-wash: rgba(0, 139, 150, 0.09);
+   --purple-edge: rgba(0, 139, 150, 0.42);
+}
+
+[data-theme='dark'],
+.is-dark {
+   --wall: #000000;
+   --seam-lo: #000000;
+   --seam-hi: oklch(1 0 0 / 0.08);
+
+   --pane: #0a0a0c;
+   --well: #000000;
+   --raised: #1a1a20;
+
+   --ink: oklch(0.97 0 0);
+   --ink-2: oklch(0.82 0.005 280);
+   --ink-3: oklch(0.66 0.006 280);
+   --ink-4: oklch(0.5 0.008 280);
+   --on-ink: #000000;
+
+   --line: oklch(1 0 0 / 0.08);
+   --line-2: oklch(1 0 0 / 0.14);
+   --line-3: oklch(1 0 0 / 0.26);
+
+   --blue: oklch(0.7 0.24 340);
+   --blue-ink: oklch(0.78 0.16 340);
+   --blue-wash: oklch(0.7 0.24 340 / 0.13);
+   --blue-edge: oklch(0.7 0.24 340 / 0.42);
+   --on-blue: oklch(0.16 0.05 340);
+
+   --purple: oklch(0.81 0.14 200);
+   --purple-ink: oklch(0.88 0.08 200);
+   --purple-wash: oklch(0.81 0.14 200 / 0.12);
+   --purple-edge: oklch(0.81 0.14 200 / 0.42);
+
+   --glass: rgba(18, 18, 22, 0.6);
+   --glass-strong: rgba(18, 18, 22, 0.84);
+   --glass-line: oklch(1 0 0 / 0.14);
+   --glass-hi: oklch(1 0 0 / 0.1);
+
+   --key-top: oklch(1 0 0 / 0.06);
+}
+
+/* The page grain of the original: a 2px checker at 3% white over the black wall. */
+[data-theme='dark'] body {
+   background: conic-gradient(
+         oklch(1 0 0 / 0.03) 90deg,
+         transparent 90deg 180deg,
+         oklch(1 0 0 / 0.03) 180deg 270deg,
+         transparent 270deg
+      )
+      0 0 / 2px 2px;
+}
+
+/* A selection is a magenta tint under the page's own ink; the focus ring is cyan. */
+::selection {
+   background: color-mix(in oklab, var(--blue) 32%, transparent);
+   color: var(--ink);
+}
+
+:focus-visible {
+   outline-color: var(--purple);
+}

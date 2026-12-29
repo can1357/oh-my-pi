@@ -2,6 +2,33 @@
 
 use super::*;
 
+/// Bound on memoized methods (computed names would otherwise accumulate).
+const METHOD_MEMO_LIMIT: usize = 4096;
+
+/// Resolved methods by class, then name. Ordinary lookups first, then those that skip the class (`SUPER::`).
+#[derive(Default)]
+pub(super) struct MethodMemos {
+	tables: [FxHashMap<Rc<str>, FxHashMap<Rc<str>, MethodMemo>>; 2],
+	len: usize,
+}
+
+/// A resolved method, valid while nothing it was resolved through has changed: no symbol, sub or stash
+/// (the two generations), nor the contents of any `@ISA` on the way.
+struct MethodMemo {
+	symbols: u64,
+	methods: u64,
+	isa: Vec<(Gv, Vec<Rc<str>>)>,
+	cv: Option<Cv>,
+}
+
+/// Whether an `@ISA` still names exactly these parents.
+fn names_parents(isa: &Gv, parents: &[Rc<str>]) -> bool {
+	let array = isa.array.borrow();
+	let elems = array.elems();
+	elems.len() == parents.len() && elems.iter().zip(parents).all(|(sv, parent)|
+		matches!(sv.plain_value().as_deref(), Some(Value::Str(name)) if name.bytes == parent.as_bytes()))
+}
+
 fn next_method_sub(interp: &mut Interp<'_>, args: Vec<Sv>, cx: Cx) -> PResult<Ret> { interp.next_method_call(args, "next::method", cx) }
 fn next_can_sub(interp: &mut Interp<'_>, args: Vec<Sv>, cx: Cx) -> PResult<Ret> { interp.next_method_call(args, "next::can", cx) }
 fn maybe_next_method_sub(interp: &mut Interp<'_>, args: Vec<Sv>, cx: Cx) -> PResult<Ret> { interp.next_method_call(args, "maybe::next::method", cx) }
@@ -31,8 +58,9 @@ impl Interp<'_> {
 			Value::Ref(r) => r.blessed().unwrap_or_else(|| Rc::from("main")),
 			v => Rc::from(v.to_pstr().to_string_lossy().as_ref()),
 		};
-		let class = self.normalize_class(&class);
-		self.next_method(invocant, &class, op, args, cx)
+		let class = Self::normalize_class(class);
+		args.insert(0, invocant);
+		self.next_method(&class, op, args, cx)
 	}
 
 	fn parents(&self, class: &str) -> Vec<Rc<str>> {
@@ -104,12 +132,14 @@ impl Interp<'_> {
 		result
 	}
 
-	fn normalize_class(&self, class: &str) -> Rc<str> {
-		let tail = class.strip_prefix("main::").or_else(|| class.strip_prefix("::")).unwrap_or(class);
-		Rc::from(tail.strip_suffix("::").unwrap_or(tail))
+	fn normalize_class(class: Rc<str>) -> Rc<str> {
+		let tail = class.strip_prefix("main::").or_else(|| class.strip_prefix("::")).unwrap_or(&class);
+		let tail = tail.strip_suffix("::").unwrap_or(tail);
+		if tail.len() == class.len() { class } else { Rc::from(tail) }
 	}
 
-	fn next_method(&mut self, invocant: Sv, class: &str, op: &str, mut args: Vec<Sv>, cx: Cx) -> PResult<Ret> {
+	/// `args` starts with the invocant.
+	fn next_method(&mut self, class: &str, op: &str, args: Vec<Sv>, cx: Cx) -> PResult<Ret> {
 		let called_from = self.frames.iter().rev().find_map(|frame| {
 			let name = frame.name();
 			let (package, sub) = name.rsplit_once("::")?;
@@ -131,24 +161,54 @@ impl Interp<'_> {
 		if op == "next::can" {
 			return Ok(Ret::One(next.map_or(Value::Undef, |cv| Value::Ref(Ref::Code(cv)))));
 		}
-		if let Some(next) = next {
-			args.insert(0, invocant);
-			return self.call_sub(&next, args, cx);
-		}
+		if let Some(next) = next { return self.call_sub(&next, args, cx); }
 		if op == "maybe::next::method" { return Ok(Ret::no_value(cx)); }
 		Err(self.die_msg(format!("No next::method '{name}' found for {class}")))
 	}
 
-	fn method_parts<'m>(&self, class: &str, method: &'m str) -> (Rc<str>, &'m str, bool) {
+	fn method_parts<'m>(&self, class: &Rc<str>, method: &'m str) -> (Rc<str>, &'m str, bool) {
 		if let Some((pkg, name)) = method.rsplit_once("::") {
 			if pkg == "SUPER" { (self.package(), name, true) }
 			else if let Some(pkg) = pkg.strip_suffix("::SUPER") { (Rc::from(pkg), name, true) }
 			else { (Rc::from(pkg.strip_prefix("::").unwrap_or(pkg)), name, false) }
-		} else { (Rc::from(class), method, false) }
+		} else { (class.clone(), method, false) }
 	}
 
 	fn method_lookup(&self, class: &str, method: &str, skip: bool) -> Result<Option<Cv>, String> {
-		self.method_search(class, method, skip, |cv| !matches!(*cv.body.borrow(), CodeImpl::Undefined))
+		if let Some(cv) = self.memoized_method(class, method, skip) { return Ok(cv); }
+		let cv = self.method_search(class, method, skip, |cv| !matches!(*cv.body.borrow(), CodeImpl::Undefined))?;
+		self.memoize_method(class, method, skip, &cv);
+		Ok(cv)
+	}
+
+	#[inline]
+	fn memoized_method(&self, class: &str, method: &str, skip: bool) -> Option<Option<Cv>> {
+		let memos = self.methods.borrow();
+		let memo = memos.tables[usize::from(skip)].get(class)?.get(method)?;
+		let current = memo.symbols == self.symbol_generation && memo.methods == self.method_generation
+			&& memo.isa.iter().all(|(isa, parents)| names_parents(isa, parents))
+			&& memo.cv.as_ref().is_none_or(|cv| !matches!(*cv.body.borrow(), CodeImpl::Undefined));
+		current.then(|| memo.cv.clone())
+	}
+
+	fn memoize_method(&self, class: &str, method: &str, skip: bool, cv: &Option<Cv>) {
+		// An exposed stash can be edited as a plain hash, which no generation tells.
+		if !self.exposed_stashes.is_empty() { return; }
+		let mut isa = Vec::new();
+		for root in [class, "UNIVERSAL"] {
+			let Ok(path) = self.linear_isa(root, self.mro_order(root)) else { return; };
+			for package in path {
+				let Some(glob) = self.lookup_glob(&format!("{package}::ISA")) else { continue; };
+				let parents = self.parents(&package);
+				// Entries that are not plain strings (undef, objects) cannot be compared cheaply.
+				if !names_parents(&glob, &parents) { return; }
+				isa.push((glob, parents));
+			}
+		}
+		let mut memos = self.methods.borrow_mut();
+		if memos.len >= METHOD_MEMO_LIMIT { *memos = MethodMemos::default(); }
+		let memo = MethodMemo { symbols: self.symbol_generation, methods: self.method_generation, isa, cv: cv.clone() };
+		if memos.tables[usize::from(skip)].entry(Rc::from(class)).or_default().insert(Rc::from(method), memo).is_none() { memos.len += 1; }
 	}
 
 	/// MRO walk (then UNIVERSAL) for the first code slot `accept`s; `skip` starts after `class` (SUPER::).
@@ -173,7 +233,7 @@ impl Interp<'_> {
 
 	/// Look up a defined method in the class's active MRO, including `UNIVERSAL`.
 	pub fn find_method(&mut self, class: &str, method: &str) -> Option<Cv> {
-		let class = self.normalize_class(class);
+		let class = Self::normalize_class(Rc::from(class));
 		let (start, method, super_) = self.method_parts(&class, method);
 		match self.method_lookup(&start, method, super_) {
 			Ok(c) => c,
@@ -183,8 +243,8 @@ impl Interp<'_> {
 
 	pub(super) fn isa(&mut self, class: &str, parent: &str) -> PResult<bool> {
 		if parent == "UNIVERSAL" || parent == class { return Ok(true); }
-		let class = self.normalize_class(class);
-		let parent = self.normalize_class(parent);
+		let class = Self::normalize_class(Rc::from(class));
+		let parent = Self::normalize_class(Rc::from(parent));
 		if class == parent { return Ok(true); }
 		let lineage = self.linear_isa(&class, self.mro_order(&class)).map_err(|err| self.die_msg(err))?;
 		if lineage.iter().any(|p| p == &parent) { return Ok(true); }
@@ -197,19 +257,21 @@ impl Interp<'_> {
 		self.call_method_aliases(invocant, method, aliases(args), cx)
 	}
 
-	pub(super) fn call_method_aliases(&mut self, invocant: Value, method: &str, args: Vec<Sv>, cx: Cx) -> PResult<Ret> {
-		self.invoke_method(new_sv(invocant), method, args, cx)
+	pub(super) fn call_method_aliases(&mut self, invocant: Value, method: &str, mut args: Vec<Sv>, cx: Cx) -> PResult<Ret> {
+		args.insert(0, new_sv(invocant));
+		self.invoke_method(method, args, cx)
 	}
 
-	pub(super) fn invoke_method(&mut self, mut invocant: Sv, method: &str, mut args: Vec<Sv>, cx: Cx) -> PResult<Ret> {
-		let mut value = self.read_sv(&invocant)?;
+	/// Invoke a method on `args[0]`, passing all of `args`.
+	pub(super) fn invoke_method(&mut self, method: &str, mut args: Vec<Sv>, cx: Cx) -> PResult<Ret> {
+		let mut value = self.read_sv(&args[0])?;
 		// pp_method: a string naming no package but a glob with an IO slot is that filehandle (`STDOUT->autoflush`).
 		if let Value::Str(name) = &value && !name.is_empty() {
 			let name = name.to_string_lossy().into_owned();
 			if !self.has_package(name.strip_prefix("::").unwrap_or(&name))
 				&& let Some(gv) = self.find_glob(&name) && gv.io.borrow().is_some() {
 				value = Value::Ref(Ref::Glob(gv));
-				invocant = new_sv(value.clone());
+				args[0] = new_sv(value.clone());
 			}
 		}
 		let class = match &value {
@@ -223,15 +285,13 @@ impl Interp<'_> {
 				else { Ok(Rc::from(name.to_string_lossy().as_ref())) }
 			}
 		};
-		let class = class.map_err(|msg| self.die_msg(msg))?;
-		let class = self.normalize_class(&class);
+		let class = Self::normalize_class(class.map_err(|msg| self.die_msg(msg))?);
 		if matches!(method, "next::method" | "next::can" | "maybe::next::method") {
-			return self.next_method(invocant, &class, method, args, cx);
+			return self.next_method(&class, method, args, cx);
 		}
 		if matches!(class.as_ref(), "IO::File" | "IO::Handle") { self.require_module(&class)?; }
 		let (start, name, super_) = self.method_parts(&class, method);
 		if let Some(cv) = self.method_lookup(&start, name, super_).map_err(|err| self.die_msg(err))? {
-			args.insert(0, invocant);
 			return self.call_sub(&cv, args, cx);
 		}
 		// gv_fetchmethod: a missing import/unimport is a no-op even when AUTOLOAD exists.
@@ -240,7 +300,6 @@ impl Interp<'_> {
 			&& let Some(cv) = self.method_lookup(&start, "AUTOLOAD", super_).map_err(|err| self.die_msg(err))? {
 			let package = cv.name.borrow().as_deref().and_then(|n| n.rsplit_once("::")).map_or_else(|| cv.pkg.clone(), |(pkg, _)| Rc::from(pkg));
 			self.sv(&format!("{package}::AUTOLOAD")).replace(Value::str(&format!("{start}::{name}")));
-			args.insert(0, invocant);
 			return self.call_sub(&cv, args, cx);
 		}
 		if name == "DESTROY" { return Ok(Ret::no_value(cx)); }
@@ -254,11 +313,29 @@ impl Interp<'_> {
 		self.track_object(r);
 	}
 
+	/// Enroll an object whose class has a destructor. The registry is scanned at every statement, so
+	/// the others stay out of it until `enroll_destructible` finds that their class gained one.
 	fn track_object(&mut self, r: &Ref) {
+		let Some(class) = r.blessed() else { return; };
+		if self.undestroyed.contains(&class) { return; }
 		let addr = r.addr();
 		if self.objects.contains_key(&addr) || self.destroying.contains(&addr) { return; }
-		if let Some(class) = r.blessed() && (!matches!(r, Ref::Regexp(_)) || self.method_lookup(&class, "DESTROY", false).ok().flatten().is_some()) {
-			self.objects.insert(addr, r.clone());
+		if self.destructible(&class) { self.objects.insert(addr, r.clone()); } else { self.undestroyed.insert(class); }
+	}
+
+	fn destructible(&self, class: &str) -> bool {
+		// An invalid hierarchy is reported when the object dies.
+		["DESTROY", "AUTOLOAD"].into_iter().any(|method| !matches!(self.method_lookup(class, method, false), Ok(None)))
+	}
+
+	/// Enroll the live objects of classes that had no destructor when the objects were blessed, but have one now.
+	pub(super) fn enroll_destructible(&mut self) {
+		if self.undestroyed.is_empty() { return; }
+		let gained: Vec<_> = self.undestroyed.iter().filter(|class| self.destructible(class)).cloned().collect();
+		if gained.is_empty() { return; }
+		for class in &gained { self.undestroyed.remove(class); }
+		for r in value::tracked_references() {
+			if r.blessed().is_some_and(|class| gained.contains(&class)) { self.track_object(&r); }
 		}
 	}
 
@@ -345,7 +422,7 @@ fn universal_isa(i: &mut Interp<'_>, args: Vec<Sv>, _: Cx) -> PResult<Ret> {
 		Value::Undef => false,
 		_ => {
 			let class = inv.to_pstr();
-			let class = i.normalize_class(&class.to_string_lossy());
+			let class = Interp::normalize_class(Rc::from(class.to_string_lossy().as_ref()));
 			// sv_derived_from: a name without a stash still derives from UNIVERSAL and its parents.
 			if class.is_empty() { false }
 			else if i.stashes.contains_key(&class) { i.isa(&class, &parent)? }
@@ -390,12 +467,12 @@ fn universal_can(i: &mut Interp<'_>, args: Vec<Sv>, _: Cx) -> PResult<Ret> {
 	if class == Some("IO::File") { i.require_module("IO::File")?; }
 	// gv_fetchmeth: a forward declaration (`sub foo;`) is found too, so can() reports AUTOLOADed methods.
 	// A name without a stash still inherits from UNIVERSAL (universal.c XS_UNIVERSAL_can).
-	let class = class.filter(|c| !c.is_empty()).map(|c| i.normalize_class(c));
+	let class = class.filter(|c| !c.is_empty()).map(|c| Interp::normalize_class(Rc::from(c)));
 	let cv = match class {
 		Some(c) => {
-			let c: &str = if i.stashes.contains_key(&c) { &c } else { "UNIVERSAL" };
+			let c = if i.stashes.contains_key(&c) { c } else { Rc::from("UNIVERSAL") };
 			let method = method.to_string_lossy();
-			let (start, name, super_) = i.method_parts(c, &method);
+			let (start, name, super_) = i.method_parts(&c, &method);
 			i.method_search(&start, name, super_, |_| true).map_err(|msg| i.die_msg(msg))?
 		}
 		None => None,
