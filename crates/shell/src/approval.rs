@@ -1,7 +1,11 @@
 //! Structural AST analysis of Bash 5.3 and Zsh 5.9 commands for `bash` tool
 //! approval.
 
+mod commands;
+
 use alloc::{string::String, vec::Vec};
+
+pub use commands::{CommandLine, CommandPipeline, CommandStage, StageCommand, read_command_line};
 
 use crate::bash::{
 	decode_zsh_dollar_quote,

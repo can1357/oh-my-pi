@@ -8,9 +8,9 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { withToolApprovalScope } from "@oh-my-pi/pi-coding-agent/tools/approval-scope";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
-import { findShellGuardHit } from "@oh-my-pi/pi-coding-agent/tools/guard-rules";
+import { parseShellCommands } from "@oh-my-pi/pi-coding-agent/tools/guard-commands";
+import { findShellGuardHit, GuardProbeBudget } from "@oh-my-pi/pi-coding-agent/tools/guard-rules";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { parseShellCommands } from "@oh-my-pi/pi-coding-agent/tools/shell-tokenize";
 import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
 
@@ -1241,14 +1241,91 @@ describe("guard rule regressions", () => {
 		fs.mkdirSync(path.join(cwd, "sub"));
 		const elsewhere = TempDir.createSync("@omp-guard-elsewhere-");
 		try {
-			expect(ruleOf(bashApproval(cwd, "cd sub && ls && cd - && git reset --hard"))).toBe("discard_changes");
+			expect(ruleOf(bashApproval(cwd, "cd . && cd sub && cd - && git reset --hard"))).toBe("discard_changes");
 			expect(ruleOf(bashApproval(cwd, "pushd sub >/dev/null; popd >/dev/null; git checkout ."))).toBe(
 				"discard_changes",
 			);
 			// `cd -` returns to the clean directory, where the reset destroys nothing.
-			expect(ruleOf(bashApproval(elsewhere.path(), `cd ${cwd} && cd - && git reset --hard`))).toBeUndefined();
+			expect(
+				ruleOf(bashApproval(cwd, `cd ${elsewhere.path()} && cd ${cwd} && cd - && git reset --hard`)),
+			).toBeUndefined();
 		} finally {
 			elsewhere.removeSync();
+		}
+	});
+
+	it("does not take `cd -` right after a leading `cd` to return to the session directory", async () => {
+		// Execution takes the leading `cd` off the line, so the shell sets no `OLDPWD` for it.
+		await dirtyRepo(cwd);
+		fs.mkdirSync(path.join(cwd, "sub"));
+		const ask = spyOn(GuardProbeBudget.prototype, "ask");
+		try {
+			for (const command of [
+				"cd sub && cd - && git reset --hard",
+				"cd sub; cd -; git reset --hard",
+				"cd sub && ls && command cd - && git reset --hard",
+			]) {
+				expect({ command, decision: bashApproval(cwd, command) }).toEqual({ command, decision: "exec" });
+			}
+			expect(ask).not.toHaveBeenCalled();
+		} finally {
+			ask.mockRestore();
+		}
+		for (const command of ["cd /tmp && cd - && cat .netrc", "cd /tmp; cd -; cat .netrc"]) {
+			expect({ command, decision: bashApproval(os.homedir(), command) }).toEqual({ command, decision: "exec" });
+		}
+		// What needs no directory still counts, and a later `cd` makes it known again.
+		expect(ruleOf(bashApproval(cwd, "cd /tmp && cd - && cat ~/.netrc"))).toBe("credential_read");
+		expect(ruleOf(bashApproval(cwd, "cd /tmp && cd - && cd ~ && cat .netrc"))).toBe("credential_read");
+	});
+
+	it("checks only the paths a forced checkout names after `--`", async () => {
+		await dirtyRepo(cwd);
+		fs.writeFileSync(path.join(cwd, "b.txt"), "b\n");
+		await $`git add b.txt && git -c user.email=t@example.com -c user.name=t commit -qm b -- b.txt`.cwd(cwd).quiet();
+		for (const command of [
+			"git checkout -f -- b.txt",
+			"git checkout -f HEAD -- b.txt",
+			"git checkout --force -- b.txt",
+		]) {
+			expect({ command, rule: ruleOf(bashApproval(cwd, command)) }).toEqual({ command, rule: undefined });
+		}
+		for (const command of ["git checkout -f -- a.txt", "git checkout -f HEAD -- a.txt b.txt", "git checkout -f --"]) {
+			expect({ command, rule: ruleOf(bashApproval(cwd, command)) }).toEqual({ command, rule: "discard_changes" });
+		}
+	});
+
+	it("reads commands as the shell parser does", () => {
+		for (const command of [
+			"c\\at ~/.ssh/id_rsa",
+			"'cat' ~/.ssh/\"id_rsa\"",
+			"cat $'\\x7e/x' $HOME/.ssh/id_rsa",
+			"echo a |\n cat - ~/.ssh/id_rsa",
+			"echo 'x; (y' && cat ~/.ssh/id_rsa",
+			"echo \\$\\(date\\); cat ~/.ssh/id_rsa",
+			"cat ~/.ssh/id_rsa; (true)",
+			"cat ~/.ssh/id_rsa | tee x <<< y",
+			"cat ~/.ssh/id_rsa\ncat <<EOF\nx\nEOF",
+			// Execution drops the stray `\` of this line, which the shell would join with the body.
+			"cat ~/.ssh/id_rsa; cat <<EOF && \\\nx\nEOF\necho y",
+			"setsid cat ~/.ssh/id_rsa",
+			"gtimeout 5 cat ~/.ssh/id_rsa",
+			"busybox cat ~/.ssh/id_rsa",
+		]) {
+			expect({ command, rule: ruleOf(bashApproval(cwd, command)) }).toEqual({ command, rule: "credential_read" });
+		}
+		for (const command of [
+			"echo 'cat ~/.ssh/id_rsa'",
+			'echo "; cat ~/.ssh/id_rsa"',
+			"echo x # ; cat ~/.ssh/id_rsa",
+			"cat \\~/.ssh/id_rsa",
+			"(true); cat ~/.ssh/id_rsa",
+			"echo `date`; cat ~/.ssh/id_rsa",
+			"cat <<'EOF'\ncat ~/.ssh/id_rsa\nEOF",
+			// The shell rejects the whole line.
+			"cat ~/.ssh/id_rsa; echo 'open",
+		]) {
+			expect({ command, rule: ruleOf(bashApproval(cwd, command)) }).toEqual({ command, rule: undefined });
 		}
 	});
 

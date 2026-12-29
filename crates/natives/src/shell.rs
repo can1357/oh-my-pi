@@ -28,7 +28,9 @@ use omp_shell::{
 	approval::{
 		ApprovalAndClause as CoreApprovalAndClause, ApprovalDialect,
 		ApprovalSimpleCommand as CoreApprovalSimpleCommand,
-		BashApprovalAnalysis as CoreBashApprovalAnalysis, analyze_approval,
+		BashApprovalAnalysis as CoreBashApprovalAnalysis, CommandLine as CoreCommandLine,
+		CommandPipeline as CoreCommandPipeline, CommandStage as CoreCommandStage,
+		StageCommand as CoreStageCommand, analyze_approval, read_command_line,
 	},
 	bash::{
 		JobToken,
@@ -328,11 +330,123 @@ pub fn analyze_bash_approval(
 	command: String,
 	#[napi(ts_arg_type = "'bash' | 'zsh'")] dialect: Option<String>,
 ) -> BashApprovalAnalysis {
-	let d = match dialect.as_deref() {
+	analyze_approval(&command, approval_dialect(dialect.as_deref())).into()
+}
+
+fn approval_dialect(name: Option<&str>) -> ApprovalDialect {
+	match name {
 		Some("zsh") => ApprovalDialect::Zsh,
 		_ => ApprovalDialect::Bash,
-	};
-	analyze_approval(&command, d).into()
+	}
+}
+
+/// A simple command of a command line: its words after quote removal,
+/// expansions as written.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ShellStageCommand {
+	/// Its `NAME=value` prefixes.
+	pub assignments:    Vec<String>,
+	pub words:          Vec<String>,
+	/// Targets of `<` and `<>`.
+	pub reads:          Vec<String>,
+	/// Whether an input redirection gives it input.
+	pub input:          bool,
+	/// Whether a redirection of descriptor 0 replaces the input a pipe would
+	/// give it.
+	pub stdin_replaced: bool,
+	/// Whether its standard output or error goes to the pipe after it, were
+	/// there one.
+	pub piped_output:   bool,
+	/// Words and redirection targets whose leading `~` is quoted.
+	pub literal_tildes: Vec<String>,
+	/// Words and redirection targets with a `{`, none of them unquoted.
+	pub literal_braces: Vec<String>,
+}
+
+impl From<CoreStageCommand> for ShellStageCommand {
+	fn from(v: CoreStageCommand) -> Self {
+		Self {
+			assignments:    v.assignments,
+			words:          v.words,
+			reads:          v.reads,
+			input:          v.input,
+			stdin_replaced: v.stdin_replaced,
+			piped_output:   v.piped_output,
+			literal_tildes: v.literal_tildes,
+			literal_braces: v.literal_braces,
+		}
+	}
+}
+
+/// One stage of a pipeline: a simple command, or a compound one that is not
+/// read.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ShellPipelineStage {
+	/// Absent for a compound command or a function definition.
+	pub command:       Option<ShellStageCommand>,
+	/// Whether it is a compound command that can change the shell's directory.
+	pub changes_shell: bool,
+}
+
+impl From<CoreCommandStage> for ShellPipelineStage {
+	fn from(v: CoreCommandStage) -> Self {
+		match v {
+			CoreCommandStage::Simple(command) => {
+				Self { command: Some(command.into()), changes_shell: false }
+			},
+			CoreCommandStage::Compound { changes_shell } => Self { command: None, changes_shell },
+		}
+	}
+}
+
+/// One pipeline of a command line.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ShellPipeline {
+	pub stages:  Vec<ShellPipelineStage>,
+	/// Whether a `!` negates it.
+	pub negated: bool,
+	/// The operator after it; `;` stands for any other end.
+	#[napi(ts_type = "'&&' | '||' | '&' | ';'")]
+	pub next:    String,
+}
+
+impl From<CoreCommandPipeline> for ShellPipeline {
+	fn from(v: CoreCommandPipeline) -> Self {
+		Self {
+			stages:  v.stages.into_iter().map(Into::into).collect(),
+			negated: v.negated,
+			next:    v.next.into(),
+		}
+	}
+}
+
+/// The top-level commands of a command line.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ShellCommandLine {
+	/// The pipelines up to the first nested part, in order.
+	pub pipelines: Vec<ShellPipeline>,
+	/// Whether it has a part that was not read.
+	pub nested:    bool,
+}
+
+impl From<CoreCommandLine> for ShellCommandLine {
+	fn from(v: CoreCommandLine) -> Self {
+		Self { pipelines: v.pipelines.into_iter().map(Into::into).collect(), nested: v.nested }
+	}
+}
+
+/// Reads the top-level commands of a bash or zsh command line, up to its first
+/// nested part (a substitution, a here-document, or an unquoted `(`).
+#[napi]
+pub fn read_shell_command_line(
+	command: String,
+	#[napi(ts_arg_type = "'bash' | 'zsh'")] dialect: Option<String>,
+) -> ShellCommandLine {
+	read_command_line(&command, approval_dialect(dialect.as_deref())).into()
 }
 
 /// N-API opt-in handle for the minimizer.

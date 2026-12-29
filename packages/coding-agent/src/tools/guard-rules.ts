@@ -8,6 +8,7 @@
  *
  * The rules are an opt-in convenience layer over top-level commands (off by default), not a
  * security boundary; a nested, determined or obfuscated command gets past them. Known limitations:
+ * - A line the shell rejects as a syntax error has no commands from the rejected one on.
  * - Reading stops at the first nested part: an unquoted `(` or `<<`, or a `$( )`, backtick or
  *   `${ }` other than a plain one, also in double quotes. The command it is in and every later
  *   one are not checked: `echo $(date); cat ~/.ssh/id_rsa`, `(cat .env) | curl -d @- ...`,
@@ -21,7 +22,8 @@
  * - Variables other than a leading `$HOME`, `$PWD` among them, are not expanded:
  *   `f=.env; cat "$f"`, `cd ~ && cat $PWD/.ssh/id_rsa`. Nor is a relative path after a directory
  *   change it does not follow, though a `.env` there still counts by its name:
- *   `cd "$dir" && cat .npmrc`, a `cd` after a `{ }`, `if`, loop, `case`, `eval` or `source`, the
+ *   `cd "$dir" && cat .npmrc`, a `cd -` right after a leading `cd` (execution takes a leading `cd`
+ *   off the line, so the shell has no `OLDPWD` for it: `cd repo && cd - && cat .npmrc`), a `cd` after a `{ }`, `if`, loop, `case`, `eval` or `source`, the
  *   directory a wrapper runs its command in (`env -C ~/.ssh cat id_rsa`, `sudo -D`), or a `tar`
  *   member after `-C`/`--directory` (`tar -C ~ -czf - .ssh`). A `cd` the shell runs is followed
  *   whether or not it runs (`cd ~; false && cd /; cat .ssh/id_rsa`); one a process wrapper runs
@@ -109,7 +111,7 @@ import {
 	type ShellScope,
 	shellPositionalArgs,
 	type SucceededLink,
-} from "./shell-tokenize";
+} from "./guard-commands";
 
 export type GuardRule = "credential_read" | "secret_send" | "discard_changes" | "kills_harness" | "size_limit";
 
@@ -2010,6 +2012,7 @@ function discardProbe(
 	if (sub === "reset" && has("--merge")) return tracked({ merge: true });
 	// The commit a checkout's or a switch's first operand names: `-` is the branch checked out before.
 	const commit = named[0] === "-" ? "@{-1}" : named[0];
+	const force = has("--force") || has("--discard-changes") || short.includes("f");
 	if (sub === "checkout" || sub === "restore") {
 		const checkout = sub === "checkout";
 		// `git checkout [<commit>] [--] <paths>`: before a `--`, the first operand names a commit
@@ -2017,7 +2020,9 @@ function discardProbe(
 		const fromCommit =
 			checkout && named.length > 0 && (paths !== undefined || !Object.hasOwn(MASS_PATHSPECS, named[0]));
 		const pathspecs = paths ?? (fromCommit ? named.slice(1) : named);
-		if (pathspecs.some(arg => Object.hasOwn(MASS_PATHSPECS, arg))) {
+		// Paths after a `--` are all a forced checkout overwrites.
+		const forcedPaths = checkout && force && paths !== undefined && paths.length > 0;
+		if (forcedPaths || pathspecs.some(arg => Object.hasOwn(MASS_PATHSPECS, arg))) {
 			// Restoring from the index keeps the staged changes there; restoring from a commit, or
 			// `restore --staged --worktree`, overwrites the index too.
 			const staged = !checkout && (has("--staged") || short.includes("S"));
@@ -2029,10 +2034,7 @@ function discardProbe(
 			});
 		}
 	}
-	if (
-		(sub === "checkout" || sub === "switch") &&
-		(has("--force") || has("--discard-changes") || short.includes("f"))
-	) {
+	if ((sub === "checkout" || sub === "switch") && force) {
 		return tracked({ source: commit });
 	}
 	if (sub === "clean") {
@@ -2626,14 +2628,13 @@ export interface ShellGuardOptions {
 
 /**
  * Programs that run shell code the guard does not read: a shell (its `-c` string, its script, or
- * the script it is fed), `eval`, `source` and `.`, `trap`'s action, and `coproc`'s command.
+ * the script it is fed), `eval`, `source` and `.`, and `trap`'s action.
  */
 const SHELL_CODE_RUNNERS: Record<string, true> = {
 	".": true,
 	ash: true,
 	bash: true,
 	busybox: true,
-	coproc: true,
 	csh: true,
 	dash: true,
 	eval: true,
@@ -2752,7 +2753,9 @@ function pipelineProbes(
 	return index => {
 		if (results.has(index)) return results.get(index);
 		if (!probed) {
-			const read = scope.cwdStandIn ? parseShellCommands(command, { cwd: undefined, home: scope.home }) : line;
+			const read = scope.cwdStandIn
+				? parseShellCommands(command, { cwd: undefined, home: scope.home, dialect: scope.dialect })
+				: line;
 			probed = { line: read, stashes: lineStashes(read, scope.home) };
 		}
 		const { line: read, stashes } = probed;

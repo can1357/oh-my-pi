@@ -5168,6 +5168,12 @@ export declare function readImageFromClipboard(options?: ClipboardImageOptions |
  */
 export declare function readMacFileUrlsFromClipboard(): Promise<Array<string>>
 
+/**
+ * Reads the top-level commands of a bash or zsh command line, up to its first
+ * nested part (a substitution, a here-document, or an unquoted `(`).
+ */
+export declare function readShellCommandLine(command: string, dialect?: 'bash' | 'zsh'): ShellCommandLine
+
 /** Read plain text off the JS thread. No text is distinct from a failed read. */
 export declare function readTextFromClipboard(): Promise<string | undefined | null>
 
@@ -5353,6 +5359,14 @@ export declare enum ShellAccess {
  * model.
  */
 export declare function shellBuiltins(sessionEnv?: Record<string, string>): Array<string>
+
+/** The top-level commands of a command line. */
+export interface ShellCommandLine {
+  /** The pipelines up to the first nested part, in order. */
+  pipelines: Array<ShellPipeline>
+  /** Whether it has a part that was not read. */
+  nested: boolean
+}
 
 /** One invocation of a host-provided session command in the embedded shell. */
 export interface ShellCommandRequest {
@@ -5820,6 +5834,26 @@ export interface ShellOptions {
   process?: boolean
 }
 
+/** One pipeline of a command line. */
+export interface ShellPipeline {
+  stages: Array<ShellPipelineStage>
+  /** Whether a `!` negates it. */
+  negated: boolean
+  /** The operator after it; `;` stands for any other end. */
+  next: '&&' | '||' | '&' | ';'
+}
+
+/**
+ * One stage of a pipeline: a simple command, or a compound one that is not
+ * read.
+ */
+export interface ShellPipelineStage {
+  /** Absent for a compound command or a function definition. */
+  command?: ShellStageCommand
+  /** Whether it is a compound command that can change the shell's directory. */
+  changesShell: boolean
+}
+
 /**
  * Every name the engine resolves before a session command (reserved words,
  * shell builtins, pi shell tools, in-process utilities, bash/sh/zsh).
@@ -5986,6 +6020,34 @@ export interface ShellSpeechVoice {
   locale: string
   /** A line describing it. */
   sample: string
+}
+
+/**
+ * A simple command of a command line: its words after quote removal,
+ * expansions as written.
+ */
+export interface ShellStageCommand {
+  /** Its `NAME=value` prefixes. */
+  assignments: Array<string>
+  words: Array<string>
+  /** Targets of `<` and `<>`. */
+  reads: Array<string>
+  /** Whether an input redirection gives it input. */
+  input: boolean
+  /**
+   * Whether a redirection of descriptor 0 replaces the input a pipe would
+   * give it.
+   */
+  stdinReplaced: boolean
+  /**
+   * Whether its standard output or error goes to the pipe after it, were
+   * there one.
+   */
+  pipedOutput: boolean
+  /** Words and redirection targets whose leading `~` is quoted. */
+  literalTildes: Array<string>
+  /** Words and redirection targets with a `{`, none of them unquoted. */
+  literalBraces: Array<string>
 }
 
 /** Native non-executing visualization transformations. */

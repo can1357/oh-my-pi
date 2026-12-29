@@ -4,7 +4,8 @@
 
 ### Added
 
-- Added `vcs.discardsWorkSync()` to check, within an optional timeout, whether a git command would discard uncommitted work ([#19902](https://github.com/can1357/oh-my-pi/pull/19902) by [@Xytronix](https://github.com/Xytronix))
+- Added `vcs.discardsWorkSync()` to check, within an optional timeout, whether a git command would discard uncommitted work, and `readShellCommandLine()` to read the top-level commands of a bash or zsh command line ([#19902](https://github.com/can1357/oh-my-pi/pull/19902) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

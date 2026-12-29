@@ -123,7 +123,7 @@ const COMMAND_SPEC_ALIASES: Record<string, string> = {
 	gtar: "tar",
 };
 
-interface LauncherSpec {
+export interface LauncherSpec {
 	valueOpts?: readonly string[];
 	rejectLong?: readonly string[];
 	rejectShort?: string;
@@ -132,7 +132,8 @@ interface LauncherSpec {
 	allowStandaloneDash?: boolean;
 }
 
-const LAUNCHERS: Record<string, LauncherSpec> = {
+/** Commands that run the rest of their arguments as a command, by name. */
+export const LAUNCHERS: Record<string, LauncherSpec> = {
 	"-": {},
 	env: {
 		valueOpts: ["-a", "--argv0", "-u", "--unset", "-C", "--chdir", "-P", "--env0-from"],
@@ -310,7 +311,7 @@ export function bashApprovalDialect(shell: string | undefined): "bash" | "zsh" |
 	return ZSH_SHELL_RE.test(shell) ? "zsh" : "bash";
 }
 
-function commandBasename(executable: string): string {
+export function commandBasename(executable: string): string {
 	const base = executable.slice(Math.max(executable.lastIndexOf("/"), executable.lastIndexOf("\\")) + 1);
 	return base.replace(/\.exe$/i, "");
 }

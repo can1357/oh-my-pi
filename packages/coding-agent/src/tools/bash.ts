@@ -1034,7 +1034,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 	 * ({@link GuardScope.cwdStandIn}).
 	 */
 	#guardScope(command: string): GuardScope {
-		const scope: GuardScope = { cwd: this.session.cwd ?? process.cwd(), home: os.homedir() };
+		const scope: GuardScope = {
+			cwd: this.session.cwd ?? process.cwd(),
+			home: os.homedir(),
+			dialect: bashApprovalDialect(this.session.settings.getShellConfig().shell) ?? "bash",
+		};
 		const cd = extractLeadingCdTarget(command);
 		if (!cd) return scope;
 		try {

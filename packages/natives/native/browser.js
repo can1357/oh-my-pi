@@ -244,6 +244,7 @@ export const processOutputFiles = (...args) => callWasmExport("processOutputFile
 export const rasterizeSvg = (...args) => callWasmExport("rasterizeSvg", args);
 export const readImageFromClipboard = (...args) => callWasmExport("readImageFromClipboard", args);
 export const readMacFileUrlsFromClipboard = (...args) => callWasmExport("readMacFileUrlsFromClipboard", args);
+export const readShellCommandLine = (...args) => callWasmExport("readShellCommandLine", args);
 export const readTextFromClipboard = (...args) => callWasmExport("readTextFromClipboard", args);
 export const reapChild = (...args) => callWasmExport("reapChild", args);
 export const renderHtml = (...args) => callWasmExport("renderHtml", args);
@@ -277,6 +278,7 @@ export const vcsDetachGitDir = (...args) => callWasmExport("vcsDetachGitDir", ar
 export const vcsDiscover = (...args) => callWasmExport("vcsDiscover", args);
 export const vcsDiscoverForDisplay = (...args) => callWasmExport("vcsDiscoverForDisplay", args);
 export const vcsGitClone = (...args) => callWasmExport("vcsGitClone", args);
+export const vcsGitDiscardsWork = (...args) => callWasmExport("vcsGitDiscardsWork", args);
 export const vcsGitDiscover = (...args) => callWasmExport("vcsGitDiscover", args);
 export const vcsGitRepoInfo = (...args) => callWasmExport("vcsGitRepoInfo", args);
 export const vcsIsPureJj = (...args) => callWasmExport("vcsIsPureJj", args);

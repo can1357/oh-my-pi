@@ -163,6 +163,7 @@ export const processOutputFiles = nativeBindings.processOutputFiles ?? missingNa
 export const rasterizeSvg = nativeBindings.rasterizeSvg ?? missingNativeExport("rasterizeSvg");
 export const readImageFromClipboard = nativeBindings.readImageFromClipboard ?? missingNativeExport("readImageFromClipboard");
 export const readMacFileUrlsFromClipboard = nativeBindings.readMacFileUrlsFromClipboard ?? missingNativeExport("readMacFileUrlsFromClipboard");
+export const readShellCommandLine = nativeBindings.readShellCommandLine ?? missingNativeExport("readShellCommandLine");
 export const readTextFromClipboard = nativeBindings.readTextFromClipboard ?? missingNativeExport("readTextFromClipboard");
 export const reapChild = nativeBindings.reapChild ?? missingNativeExport("reapChild");
 export const renderHtml = nativeBindings.renderHtml ?? missingNativeExport("renderHtml");

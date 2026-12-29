@@ -69,7 +69,6 @@ import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
 import { splitTopLevelDelimitedPath, toPathList } from "../utils/render-utils";
-import { isRawSelector } from "./read-selector";
 import { formatCodeFrameLine } from "../utils/render-utils";
 import { snapcompactRecoveryHint } from "../session/snapcompact-recovery";
 import { ToolError } from "./tool-errors";
