@@ -16,13 +16,16 @@ import type {
 	ThinkingContent,
 	ToolExample,
 } from "@oh-my-pi/pi-ai";
+import type { ModelPresetsState } from "@oh-my-pi/pi-wire";
 import type { BashResult } from "../../exec/bash-executor";
 import type { ContextUsage } from "../../extensibility/extensions/types";
 import type { AdvisorStatusOverviewEntry, AgentSessionEvent, SessionStats } from "../../session/agent-session";
 import type { WireSessionEvent } from "../../session/loop-end-wire";
+import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
 import type { RestoredQueuedMessage } from "../../session/agent-session-types";
 import type { CacheWarmingMode } from "../../session/cache-warmer";
+import type { CompactionBoundaries } from "../../session/context-usage";
 import type { FileEntry, SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { UsageLimitState } from "../../session/usage-limit";
 import type { AvailableSlashCommandSource } from "../../slash-commands/available-commands";
@@ -149,6 +152,7 @@ export type RpcCommand =
 
 	// Session
 	| { id?: string; type: "get_session_stats" }
+	| { id?: string; type: "get_context_breakdown" }
 	| { id?: string; type: "get_session_lease"; sessionIds: string[] }
 	| { id?: string; type: "export_html"; outputPath?: string }
 	| {
@@ -265,6 +269,10 @@ export interface RpcSessionState {
 	dumpTools?: Array<{ name: string; description: string; parameters: unknown; examples?: readonly ToolExample[] }>;
 	/** Current context window usage. */
 	contextUsage?: ContextUsage;
+	/** Saved model presets (sorted, project-layer ones included) and the session's active preset. */
+	modelPresets: ModelPresetsState;
+	/** Where automatic compaction runs, in percent of the context window; `null` when no automatic compaction would run or the window is unknown. */
+	compactionBoundaries: CompactionBoundaries | null;
 	/** Current goal-mode state; `null` when the session has no goal. */
 	goal: GoalModeState | null;
 	/** Current loop-mode state; `null` when loop mode is off. */
@@ -474,6 +482,8 @@ export interface RpcSubagentSnapshot {
 	sessionFile?: string;
 	lastUpdate: number;
 	progress?: AgentProgress;
+	/** See {@link SubagentProgressPayload.compactionBoundaries}. */
+	compactionBoundaries?: CompactionBoundaries | null;
 	parentToolCallId?: string;
 }
 
@@ -670,6 +680,13 @@ export type RpcResponse =
 
 	// Session
 	| { id?: string; type: "response"; command: "get_session_stats"; success: true; data: SessionStats }
+	| {
+			id?: string;
+			type: "response";
+			command: "get_context_breakdown";
+			success: true;
+			data: ContextCategoryBreakdown;
+	  }
 	| { id?: string; type: "response"; command: "get_session_lease"; success: true; data: SessionLeaseReport }
 	| { id?: string; type: "response"; command: "export_html"; success: true; data: { path: string } }
 	| { id?: string; type: "response"; command: "switch_session"; success: true; data: { cancelled: boolean } }

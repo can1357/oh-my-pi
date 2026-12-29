@@ -4,8 +4,8 @@ import * as fs from "node:fs/promises";
 import * as Module from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
 import {
-	type BunRunResult,
 	type EnsureRuntimeInstalledOptions,
 	ensureRuntimeInstalled,
 	installRuntimeModuleResolver,
@@ -235,6 +235,13 @@ test("times out an install while the package download is stalled", async () => {
 	}
 });
 
+/** Signal 0 still succeeds for an exited Linux child until its parent reaps it. */
+async function installerChild(pidFile: string): Promise<Process | null> {
+	const pid = Number(await Bun.file(pidFile).text());
+	expect(Number.isInteger(pid) && pid > 0).toBe(true);
+	return Process.fromPid(pid);
+}
+
 test("terminates descendant processes before returning on timeout", async () => {
 	const cwd = await tempDir();
 	const pidFile = path.join(cwd, "child.pid");
@@ -261,20 +268,20 @@ test("terminates descendant processes before returning on timeout", async () => 
 		deadline.resolve(() => callback(...args));
 		return schedule(() => {}, 0);
 	}) as typeof globalThis.setTimeout);
-	let result: BunRunResult;
 	try {
 		const run = runAsBun(["-e", script], { cwd, timeoutMs });
 		const expire = await deadline.promise;
 		while (!(await Bun.file(pidFile).exists())) await Bun.sleep(5);
+		const child = await installerChild(pidFile);
+		const before = child?.status();
 		expire();
-		result = await run;
+		const result = await run;
+		expect(before).toBe(ProcessStatus.Running);
+		expect(result.timedOut).toBe(true);
+		expect(child?.status()).toBe(ProcessStatus.Exited);
 	} finally {
 		setTimeoutSpy.mockRestore();
 	}
-	expect(result.timedOut).toBe(true);
-	const childPid = Number(await Bun.file(pidFile).text());
-	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
-	expect(() => process.kill(childPid, 0)).toThrow();
 });
 
 test("terminates a running install's tree when the process quits", async () => {
@@ -301,10 +308,9 @@ test("terminates a running install's tree when the process quits", async () => {
 	await Bun.write(hostFile, host);
 	const child = Bun.spawn([process.execPath, hostFile], { stdout: "ignore", stderr: "pipe" });
 	await waitForReadyFile(pidFile, child);
+	const descendant = await installerChild(pidFile);
 	expect(await child.exited).toBe(0);
-	const childPid = Number(await Bun.file(pidFile).text());
-	expect(Number.isInteger(childPid) && childPid > 0).toBe(true);
-	expect(() => process.kill(childPid, 0)).toThrow();
+	expect(descendant?.status()).not.toBe(ProcessStatus.Running);
 });
 
 // #10120: process crashes and legacy mkdir locks must not wedge later installs.

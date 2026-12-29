@@ -82,6 +82,7 @@ import {
 	getBundledProviders,
 } from "@oh-my-pi/pi-catalog/models";
 import {
+	getDefaultModelDiscoveryBaseUrl,
 	isCredentialScopedModelCacheProvider,
 	kiroModelManagerOptions,
 	MODELS_DEV_CATALOG_PROVIDER_IDS,
@@ -93,6 +94,7 @@ import {
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 	resolvePiNativeModelCacheProviderId,
+	sharedModelCachePrefix,
 } from "@oh-my-pi/pi-catalog/provider-models";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
 import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability";
@@ -1659,8 +1661,9 @@ export class ModelRegistry {
 		const now = Date.now();
 		const isAvailable = this.#createProviderAvailabilityCheck();
 		const due: string[] = [];
-		for (const { provider, status, fetchedAt = 0 } of this.#providerDiscoveryStates.values()) {
-			if (status === "idle" || status === "unauthenticated") continue;
+		for (const { provider, status, stale, fetchedAt = 0 } of this.#providerDiscoveryStates.values()) {
+			// Idle and stale: an offline pass found no cached list, so only bundled models show.
+			if (status === "unauthenticated" || (status === "idle" && !stale)) continue;
 			if (status !== "unavailable" && now - fetchedAt < VIEW_REVALIDATE_MS) continue;
 			if (now - (this.#viewRefetchedAt.get(provider) ?? 0) < DISCOVERY_RETRY_INTERVAL_MS) continue;
 			if (isAvailable(provider)) due.push(provider);
@@ -1764,9 +1767,11 @@ export class ModelRegistry {
 
 	/**
 	 * Re-run discovery for providers whose last attempt left them `unavailable`,
-	 * so a long-lived session recovers discovered models (Codex rosters, local
-	 * servers) after a startup failure instead of serving the bundled catalog
-	 * until restart. Views that list models (`^` mentions) call this as they
+	 * and for signed-in ones an offline rebuild found no cached list for, so a
+	 * long-lived session recovers discovered models (Codex rosters, local
+	 * servers) instead of serving the bundled catalog until restart. A registry
+	 * that never refreshed online only retries the former. Views that list
+	 * models (`^` mentions) call this as they
 	 * read the catalog. Single-flight and spaced by
 	 * {@link DISCOVERY_RETRY_INTERVAL_MS}; while the initial background refresh
 	 * runs it stands in for the retry.
@@ -1779,8 +1784,15 @@ export class ModelRegistry {
 		const now = Date.now();
 		if (now - this.#lastDiscoveryRetryAt < DISCOVERY_RETRY_INTERVAL_MS) return undefined;
 		const providers: string[] = [];
-		for (const state of this.#providerDiscoveryStates.values()) {
-			if (state.status === "unavailable") providers.push(state.provider);
+		const refreshedOnline = this.#lastOnlineRefreshAt !== undefined;
+		let isAvailable: ((provider: string) => boolean) | undefined;
+		for (const { provider, status, stale } of this.#providerDiscoveryStates.values()) {
+			if (status === "unavailable") {
+				providers.push(provider);
+			} else if (refreshedOnline && status === "idle" && stale) {
+				isAvailable ??= this.#createProviderAvailabilityCheck();
+				if (isAvailable(provider)) providers.push(provider);
+			}
 		}
 		if (providers.length === 0) return undefined;
 		this.#lastDiscoveryRetryAt = now;
@@ -4374,6 +4386,13 @@ export class ModelRegistry {
 		const preparedConfig =
 			getProviderDefinition(descriptor.providerId)?.prepareModelDiscovery?.(discoveryConfig) ?? discoveryConfig;
 		const managerOptions = this.#withRuntimeDiscovery(descriptor.createModelManagerOptions(preparedConfig), apiKey);
+		const { cacheProviderId } = managerOptions;
+		const prefix =
+			cacheProviderId && isAuthenticated(apiKey)
+				? sharedModelCachePrefix(descriptor.providerId, cacheProviderId)
+				: undefined;
+		const baseUrl = discoveryConfig.baseUrl ?? getDefaultModelDiscoveryBaseUrl(descriptor.providerId);
+		if (prefix && baseUrl) managerOptions.cacheFallback = { prefix, baseUrl };
 		const modelsDev = managerOptions.modelsDev
 			? { ...managerOptions.modelsDev, additiveOnly: true }
 			: modelsDevCatalogFallback(descriptor.providerId, this.#fetch);

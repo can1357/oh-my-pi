@@ -12,7 +12,8 @@
  * pass to the process resuming the session. Only roots are reported: a member whose parent is
  * not a member. Their descendants belong to them. A process that detached itself into a session
  * of its own ({@link detachedItself}) only inherited the tag: it and the root above it are left
- * alone.
+ * alone. The shared omp daemon and the units it starts for a bash call never carry it
+ * ({@link withoutBashSession}).
  */
 import {
 	type HeldProcess,
@@ -31,6 +32,17 @@ export const BASH_SESSION_ENV = "OMP_BASH_SESSION";
  */
 export function bashSessionTag(sessionId: string): string {
 	return sessionId ? `${sessionId}@${process.pid}` : "";
+}
+
+/**
+ * `env` without {@link BASH_SESSION_ENV}, for the shared omp daemon and what it starts. A bash call's
+ * environment reaches them, but they serve every session: tagged, they would be reported as leftovers
+ * of the session that asked for them and killed at its end.
+ */
+export function withoutBashSession(env: Record<string, string>): Record<string, string> {
+	if (!(BASH_SESSION_ENV in env)) return env;
+	const { [BASH_SESSION_ENV]: _tag, ...rest } = env;
+	return rest;
 }
 
 /** A leftover root: `nohup` when it ignores SIGHUP, else `&`. */
