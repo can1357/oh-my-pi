@@ -529,7 +529,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 
 	it("submits a loop prompt as the user's request only when the user set it", async () => {
 		const { session, mode, modes } = await tui();
-		const requests = () => guardRequests(session.messages, [], text => text);
+		const requests = () => guardRequests(session.messages, text => text);
 		const iterate = async () => {
 			const input = await mode.getUserInput();
 			await submitInteractiveInput(mode, session, input);
@@ -564,7 +564,7 @@ describe("ctx.sessionModes in the interactive TUI", () => {
 			for (let iteration = 1; iteration <= 2; iteration++) {
 				await submitInteractiveInput(mode, session, await input);
 				await session.waitForIdle();
-				const requests = guardRequests(session.messages, [], text => text);
+				const requests = guardRequests(session.messages, text => text);
 				expect(requests).toHaveLength(iteration);
 				for (const request of requests) expect(request).toContain("then delete /srv/old but never /srv/new");
 				if (iteration === 1) input = mode.getUserInput();

@@ -27,6 +27,7 @@ import type { TokenRateReading } from "../utils/token-rate";
 import type { RequestMonitor } from "./request-trace";
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import type { UserAsk } from "../tools/tool-guard";
 import { currentThreadId } from "../thread/identity";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentSession } from "./agent-session";
@@ -74,6 +75,8 @@ export interface AgentSessionManagerHandle {
 	getCwd(): string;
 	/** Stable session id. */
 	getSessionId(): string;
+	/** Whether this is still the conversation that had `sessionId`, also after a write conflict gave it a new id. */
+	continuesSession(sessionId: string): boolean;
 	/** Transcript path, or undefined when the session is not persisted. */
 	getSessionFile(): string | undefined;
 	/** Artifacts directory, or null when the session is not persisted. */
@@ -206,6 +209,8 @@ export interface AgentSessionHandle {
 	reloadContext(keepCache?: boolean): Promise<HeadReload>;
 	/** What this session would hand a subagent it spawned now. */
 	inheritableContext(): Promise<InheritedContext>;
+	/** What the user asked for in this session, or in the nearest one above it: what a subagent's tool guard goes by. */
+	userAsk(): Promise<UserAsk>;
 	/**
 	 * Render this session's full branch transcript (compacted turns and
 	 * running tool calls included) on its home thread; null when the home is

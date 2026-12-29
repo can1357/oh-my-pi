@@ -1348,7 +1348,7 @@ export class SessionManager {
 
 	#sessionId = "";
 	/** Ids this conversation had before {@link #moveOffSessionFile} gave it a new one; see {@link continuesSession}. */
-	#movedOffSessionIds: string[] = [];
+	#movedOffSessionIds: readonly string[] = [];
 	/**
 	 * Parent-derived sibling family candidate stashed by the Task executor once
 	 * the child session exists. Session-scoped and non-persisted: the header
@@ -1873,7 +1873,7 @@ export class SessionManager {
 		const from = this.#sessionFile as string;
 		const previousSessionId = this.#sessionId;
 		const timestamp = nowIso();
-		this.#movedOffSessionIds.push(previousSessionId);
+		this.#movedOffSessionIds = [...this.#movedOffSessionIds, previousSessionId];
 		this.#sessionId = mintSessionId();
 		this.#taskSiblingCandidate = undefined;
 		const to = path.join(path.dirname(from), `${fileSafeTimestamp(timestamp)}_${this.#sessionId}.jsonl`);
@@ -4419,6 +4419,11 @@ export class SessionManager {
 	 */
 	continuesSession(sessionId: string): boolean {
 		return sessionId === this.#sessionId || this.#movedOffSessionIds.includes(sessionId);
+	}
+
+	/** The earlier ids {@link continuesSession} accepts; a new list whenever they change. */
+	getMovedOffSessionIds(): readonly string[] {
+		return this.#movedOffSessionIds;
 	}
 
 	/**

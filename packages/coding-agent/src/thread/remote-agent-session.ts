@@ -103,6 +103,7 @@ import type { CustomMessage } from "../session/messages";
 import { resolveRoleModelCycle, serviceTierForModel } from "../session/model-controls";
 import { computeOwnerWake, hasOwnerWake } from "../session/owner-wake";
 import type { ServingModel } from "../session/retry-fallback-chains";
+import type { UserAsk } from "../tools/tool-guard";
 import {
 	buildSessionContext,
 	type SessionContext,
@@ -160,6 +161,7 @@ export function emptyMirrorState(): SessionMirrorState {
 		thinkingLevel: undefined,
 		sessionFile: undefined,
 		sessionId: "",
+		movedOffSessionIds: [],
 		cwd: "",
 		artifactsDir: null,
 		usageStatistics: {
@@ -393,6 +395,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.sessionManager = {
 			getCwd: () => this.#state.cwd,
 			getSessionId: () => this.#state.sessionId,
+			continuesSession: sessionId =>
+				sessionId === this.#state.sessionId || this.#state.movedOffSessionIds.includes(sessionId),
 			getSessionFile: () => this.#state.sessionFile,
 			getArtifactsDir: () => this.#state.artifactsDir,
 			getUsageStatistics: () => this.#state.usageStatistics,
@@ -975,6 +979,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	inheritableContext(): Promise<InheritedContext> {
 		return this.#command("inheritableContext");
+	}
+
+	userAsk(): Promise<UserAsk> {
+		return this.#command("userAsk");
 	}
 
 	/**

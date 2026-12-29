@@ -382,8 +382,9 @@ import { supportsExternalThinking } from "../tools/think";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { TodoApplyOutcome, TodoPhase } from "../tools/details/todo";
 import { ToolError } from "../tools/tool-errors";
-import { ToolGuard, type ToolGuardAgent } from "../tools/tool-guard";
+import { ToolGuard, type ToolGuardAgent, type UserAsk } from "../tools/tool-guard";
 import { currentThreadId, isMainThread } from "../thread/identity";
+import { sessionsAbove } from "../thread/session-ancestors";
 import { isRegisteredLocalSession, registerLocalSession } from "../thread/session-directory";
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
@@ -1755,6 +1756,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#continuationOwners = 0;
 	/** Observations whose finish has not returned yet, open or closing; see {@link waitForTurnObservations}. */
 	readonly #unsettledTurnObservations = new Set<Promise<void>>();
+	/** The guard of the session's own agent; it also answers {@link userAsk}. */
+	readonly #toolGuard: ToolGuard;
 	// Agent identity (registry id) used for IRC routing and job ownership.
 	#agentId: string | undefined;
 	/** Registry recording this agent blocked on the user while a {@link waitForUser} dialog is open. */
@@ -3696,14 +3699,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				};
 			},
 		});
-		this.#extensionRunner?.setToolGuard?.(
-			this.createToolGuard({
-				messages: () => this.agent.state.messages,
-				stop: reason => {
-					void this.abort({ reason });
-				},
-			}),
-		);
+		this.#toolGuard = this.createToolGuard({
+			messages: () => this.agent.state.messages,
+			stop: reason => {
+				void this.abort({ reason });
+			},
+		});
+		this.#extensionRunner?.setToolGuard?.(this.#toolGuard);
 		this.agent.setOnBeforeYield(() => this.#ttsr.settleJudgments());
 		this.agent.setOnModelCallSystemPrompt(prompt => {
 			// Captured, not sent: the call may still be transformed, gated or cancelled.
@@ -5173,6 +5175,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						? [entry.data]
 						: [],
 				),
+			parentAsk: () => this.#parentUserAsk(),
 			// The plan review's own record: the message that hands the agent the plan is the harness's. Read past a
 			// `/clear`, which keeps the plan in force: resetSessionContext() has it sent to the agent again.
 			approvedPlan: () => {
@@ -8626,6 +8629,36 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** See {@link AgentSessionHandle.inheritableContext}. */
 	async inheritableContext(): Promise<InheritedContext> {
 		return { ...this.#inheritance?.current(), skills: inheritableSkills(this.skills, this.hiddenSkillNames) };
+	}
+
+	/** See {@link AgentSessionHandle.userAsk}. */
+	async userAsk(): Promise<UserAsk> {
+		if (this.#isDisposed) throw new Error("The session has ended");
+		return await this.#toolGuard.userAsk();
+	}
+
+	/** What the user asked for in the nearest live session above this subagent. Without an answer nothing counts as asked. */
+	async #parentUserAsk(): Promise<UserAsk | undefined> {
+		if (!this.#agentId || !this.#agentRegistry) return undefined;
+		const missed = (error: unknown) =>
+			logger.debug("tool guard: a session above did not say what the user asked for", {
+				id: this.#agentId,
+				error: String(error),
+			});
+		try {
+			for (const session of sessionsAbove(this, this.#agentId, this.#agentRegistry)) {
+				try {
+					return await session.userAsk();
+				} catch (error) {
+					// Parked or ended: what it was started for came from further up.
+					missed(error);
+				}
+			}
+		} catch (error) {
+			// The lookup itself failed (a closed thread link). Thrown on, it would let the judged call through.
+			missed(error);
+		}
+		return undefined;
 	}
 
 	/**

@@ -19,11 +19,10 @@ import {
 } from "../task/structured-subagent";
 import type { AgentProgress, SingleResult, StructuredSubagentSchemaMode } from "../task/task-details";
 import type { NestedRepoPatch } from "../task/task-details";
-import type { ToolSession } from "../tools";
 import { ToolError } from "../tools/tool-errors";
 import { assertEvalSpawnBudget } from "./budget-bridge";
 import { agentSnapshot, type EvalHandleSnapshot } from "./handle-bridge";
-import type { JsStatusEvent } from "./js/shared/types";
+import { type EvalSpawnOptions, guardEvalSpawn } from "./host-call-guard";
 
 /** Synthetic bridge name reserved for the `agent()` helper across both runtimes. */
 export const EVAL_AGENT_BRIDGE_NAME = "__agent__";
@@ -139,11 +138,7 @@ interface EvalAgentArgs {
 	tools?: string[];
 }
 
-export interface EvalAgentBridgeOptions {
-	session: ToolSession;
-	signal?: AbortSignal;
-	emitStatus?: (event: JsStatusEvent) => void;
-}
+export type EvalAgentBridgeOptions = EvalSpawnOptions;
 
 /** Handle returned immediately after an eval subagent job is registered. */
 export interface EvalAgentHandleResult {
@@ -296,6 +291,7 @@ export async function runEvalAgent(args: unknown, options: EvalAgentBridgeOption
 		if (!manager) {
 			throw new ToolError("agent() needs the session's async job manager; unavailable here");
 		}
+		await guardEvalSpawn("agent", "Starts a subagent with `prompt` as its assignment.", { ...parsed }, options);
 		const id = await reserveStructuredSubagentId(options.session, { label: parsed.label });
 		const ownerId = options.session.getAgentId?.() ?? MAIN_AGENT_ID;
 		manager.register(

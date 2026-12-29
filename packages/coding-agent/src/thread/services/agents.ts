@@ -286,6 +286,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		readMessages: (_bridge, session) => toWireData(session.messages),
 		renderTranscript: (_bridge, session, options) => session.renderTranscript(options),
 		hasQueuedIrcFrom: (_bridge, session, from) => session.hasQueuedIrcFrom(from),
+		continuesSession: (_bridge, session, sessionId) => session.sessionManager.continuesSession(sessionId),
 		subscribe: (bridge, session, listener) =>
 			bridge.forward(listener, forward => session.subscribe(event => forward(toWireData(event)))),
 		subscribeRunState: (bridge, session, listener) =>
@@ -300,6 +301,7 @@ function serveBridge(): RpcServe<MainSessionBridge, SessionBridgeProtocol> {
 		setWorkPoolYieldItems: (_bridge, session, items) => session.setWorkPoolYieldItems(items),
 		reloadContext: (_bridge, session, keepCache) => session.reloadContext(keepCache),
 		inheritableContext: (_bridge, session) => session.inheritableContext(),
+		userAsk: (_bridge, session) => session.userAsk(),
 		emitIrcRelayObservation: (_bridge, session, record) => session.emitIrcRelayObservation(record),
 	};
 }

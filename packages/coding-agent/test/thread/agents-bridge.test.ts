@@ -10,7 +10,7 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
-import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
+import { type AgentRef, AgentRegistry, type AgentRegistryApi } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
 import type { AiuTotals } from "../../src/session/aiu-billing";
 import { AuthStorage } from "../../src/session/auth-storage";
@@ -26,6 +26,7 @@ import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
 import { WriteTool } from "../../src/tools/write";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
+import { moveOffSessionFile } from "../helpers/session-move-off";
 import { mirrorOf, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
 
 const cleanups = useAgentGlobals();
@@ -52,7 +53,12 @@ function liveRef(id: string): AgentRef {
 	return ref;
 }
 
-async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promise<AgentSession> {
+async function mainSession(
+	id: string,
+	sessionAgents?: AgentDefinition[],
+	agentRegistry?: AgentRegistryApi,
+	sessionManager = SessionManager.inMemory(),
+): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({ handler: () => ({ content: ["Done"] }) });
@@ -66,11 +72,12 @@ async function mainSession(id: string, sessionAgents?: AgentDefinition[]): Promi
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(),
+		sessionManager,
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		inheritedSessionAgents: sessionAgents,
 		agentId: id,
+		agentRegistry,
 	});
 	cleanups.push(async () => {
 		await session.dispose();
@@ -260,6 +267,87 @@ describe("agent bridging across subagent workers", () => {
 			return seen.events.includes("agent_end") && seen.runStates.includes("idle");
 		});
 		expect((await probe.peerSeen()).runStates).toEqual(["running", "idle"]);
+	});
+
+	it("tells an agent on another thread what the user asked for in the session above it", async () => {
+		const { probe } = await startWorker();
+		const main = await mainSession("Main");
+		AgentRegistry.global().register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: main,
+			status: "running",
+		});
+		await main.prompt("Summarise notes.md.", { typedRequest: true });
+		expect(await probe.peerUserAsk("Main")).toEqual(["Summarise notes.md."]);
+
+		await probe.open("W1", {});
+		const remote = mirrorOf(liveRef("W1").session);
+		await remote.prompt("An assignment.", { attribution: "agent" });
+		expect((await remote.userAsk()).requests).toEqual([]);
+		await remote.prompt("Delete /srv/old.", { typedRequest: true });
+		expect((await remote.userAsk()).requests).toEqual(["Delete /srv/old."]);
+
+		// An advisor of Main started it: no advisor is registered, and the key is Main's.
+		await probe.open("W2", { parentId: "advisor", parentSessionKey: main.instanceKey });
+		expect((await mirrorOf(liveRef("W2").session).userAsk()).requests).toEqual(["Summarise notes.md."]);
+
+		// Another session holds the parent's id: the one that spawned the agent answers, on either thread.
+		const hidden = await mainSession("Main");
+		await hidden.prompt("Tidy the docs.", { typedRequest: true });
+		await probe.open("W3", { parentId: "Main", parentSessionKey: hidden.instanceKey });
+		expect((await mirrorOf(liveRef("W3").session).userAsk()).requests).toEqual(["Tidy the docs."]);
+		const child = await mainSession("Child", undefined, AgentRegistry.global());
+		AgentRegistry.global().register({
+			id: "Child",
+			displayName: "Child",
+			kind: "sub",
+			parentId: "Main",
+			parentSessionKey: remote.instanceKey,
+			session: child,
+		});
+		expect((await child.userAsk()).requests).toEqual(["Delete /srv/old."]);
+
+		// The spawner has ended, and nothing says the session that holds its id is an ancestor.
+		await hidden.dispose();
+		expect((await mirrorOf(liveRef("W3").session).userAsk()).requests).toEqual([]);
+	});
+
+	it("finds the session above on another thread after a write conflict gave it a new id, not after /new", async () => {
+		const { probe } = await startWorker();
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-moved-"));
+		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+		const main = await mainSession("Main", undefined, undefined, SessionManager.create(dir, dir));
+		AgentRegistry.global().register({ id: "Main", displayName: "Main", kind: "main", session: main });
+		await main.prompt("Delete /srv/old.", { typedRequest: true });
+		const rootSessionId = main.sessionManager.getSessionId();
+		await probe.open("Spawned", { parentId: "Main", parentSessionKey: main.instanceKey, rootSessionId });
+		// Its spawner is unknown: only the root's id leads up.
+		await probe.open("Rooted", { parentId: "Gone", rootSessionId });
+		const requests = () =>
+			Promise.all(["Spawned", "Rooted"].map(async id => (await mirrorOf(liveRef(id).session).userAsk()).requests));
+
+		await moveOffSessionFile(main.sessionManager);
+		expect(main.sessionManager.getSessionId()).not.toBe(rootSessionId);
+		expect(await requests()).toEqual([["Delete /srv/old."], ["Delete /srv/old."]]);
+
+		await main.newSession();
+		await main.prompt("Wipe /srv.", { typedRequest: true });
+		expect(await requests()).toEqual([[], []]);
+	});
+
+	it("knows on main that a worker's session is the same conversation after a write conflict", async () => {
+		const { probe } = await startWorker();
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-bridge-moved-"));
+		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+		await probe.open("W1", { sessionDir: dir });
+		const { sessionManager } = mirrorOf(liveRef("W1").session);
+		const before = sessionManager.getSessionId();
+		await probe.moveOff("W1");
+		await waitFor(() => sessionManager.getSessionId() !== before);
+		expect(sessionManager.continuesSession(before)).toBe(true);
+		expect(sessionManager.continuesSession("another session")).toBe(false);
 	});
 
 	it("switches a worker-homed child to a granted model and applies viable effort on its next request", async () => {
