@@ -146,4 +146,11 @@ describe("Codex live voice", () => {
 			/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
 		);
 	});
+
+	test("signaling replaces half an emoji already in the conversation", async () => {
+		const initialItems = buildLiveInitialItems([{ role: "assistant", text: "Done \ud83d [interrupted]" }]);
+		const { signals } = await signalCodex({ initialItems });
+
+		expect(signals[0]?.session.initial_items?.[0]?.content[0].text).toBe("Done \ufffd [interrupted]");
+	});
 });

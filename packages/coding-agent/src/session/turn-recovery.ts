@@ -35,13 +35,26 @@ import {
 	mapEffortToAnthropicAdaptiveEffort,
 	minimumSupportedEffort,
 } from "@oh-my-pi/pi-catalog/model-thinking";
-import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
+import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import {
+	isUnexpectedSocketCloseMessage,
+	logger,
+	prompt,
+	sleepLong,
+	sleepUntil,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
+import type { ExtensionFormDialogResult, ExtensionUIContext } from "../extensibility/extensions";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
+import { cfgAskNotify } from "../modes/settings";
+import { cfgSpeechEnabled } from "../tts/settings";
+import { vocalizer } from "../tts/vocalizer";
+import { cardQuestion, fieldQuestions } from "../tools/html-form/data";
 import { isEvalStateContext } from "../eval/state";
 import emptyStopRetryTemplate from "../prompts/system/empty-stop-retry.md" with { type: "text" };
 import malformedFunctionCallRetryTemplate from "../prompts/system/malformed-function-call-retry.md" with { type: "text" };
@@ -97,16 +110,17 @@ import {
 	parseRetryFallbackSelector,
 	type RetryFallbackChains,
 	type RetryFallbackResolutionContext,
-	type RetryFallbackRevertPolicy,
 	type RetryFallbackSelector,
 	resolveRetryFallbackChainKey,
 	retryFallbackAdmits,
 	type ServingModel,
+	type PreferredModel,
 	validateRetryFallbackChains,
 } from "./retry-fallback-chains";
 import {
 	describeFallbackCause,
 	describeUsageFallback,
+	earliestUsageReset,
 	failedTurnFallbackCause,
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
@@ -115,12 +129,22 @@ import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { journalJudgmentUsage } from "../judgment";
+import { journalJudgmentUsage, judgeGateOpen } from "../judgment";
 import { classifyUnexpectedStop, isUnexpectedStopCandidate } from "./unexpected-stop-classifier";
 import { UsageResetWait } from "./usage-reset-wait";
+import {
+	classifyYieldToAsk,
+	extractYieldAskForm,
+	extractYieldToAskTurn,
+	formatYieldAskAnswer,
+	YIELD_TO_ASK_EXTRACT_TIMEOUT_MS,
+	YIELD_TO_ASK_JUDGE_TIMEOUT_MS,
+	YIELD_TO_ASK_MAX_PER_TURN,
+} from "./yield-to-ask";
 
 import {
 	cfgFeaturesUnexpectedStopDetection,
+	cfgFeaturesYieldToAsk,
 	cfgRetry,
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
@@ -430,12 +454,17 @@ export interface TurnRecoveryHost {
 	/** Run a persisted leaf move, carrying the bash state and the live model preset to where the branch continues. */
 	withBranchTransition<T>(operation: () => T): T;
 	preciseModeEnabled?(): boolean;
+	canPromptYieldAsk?(): boolean;
+	yieldAskUI?(): ExtensionUIContext | undefined;
 	agentKind?(): "main" | "sub";
 	hasQueuedMessages?(): boolean;
 	runEphemeralTurn?(args: EphemeralTurnOptions): Promise<EphemeralTurnResult>;
 	ephemeralMaxTokensPreservesRequest?(): boolean;
 	emitNotice?(level: "info" | "warning" | "error", message: string, source?: string): void;
 }
+
+/** Result of inspecting a text-only turn end for a prose yield that belongs in an interactive `ask` form. */
+export type YieldToAskOutcome = "handled" | "superseded" | "pass";
 
 /** Construction-time retry state restored from model selection. */
 export interface TurnRecoveryOptions {
@@ -538,6 +567,8 @@ export class TurnRecovery {
 	#unexpectedStopRetryCount = 0;
 	#preciseCorrectionCount = 0;
 	#lastPrecisePrediction: string | undefined;
+	#yieldAskCount = 0;
+	#yieldAskAbortController: AbortController | undefined;
 	#malformedFunctionCallRetryCount = 0;
 	#streamStallContinueCount = 0;
 	#acceptTerminalEmptyStopForPrompt = false;
@@ -759,6 +790,7 @@ export class TurnRecovery {
 		this.#unexpectedStopRetryCount = 0;
 		this.#preciseCorrectionCount = 0;
 		this.#lastPrecisePrediction = undefined;
+		this.#yieldAskCount = 0;
 		this.#malformedFunctionCallRetryCount = 0;
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
@@ -908,6 +940,23 @@ export class TurnRecovery {
 	 */
 	handlePreciseModeStop(message: AssistantMessage): Promise<boolean> {
 		return this.#handlePreciseModeStop(message);
+	}
+
+	/** Whether a turn-end yield-to-ask check or dialog is currently active. */
+	get hasPendingYieldAsk(): boolean {
+		return this.#yieldAskAbortController !== undefined;
+	}
+
+	/**
+	 * Synchronously abort any in-flight yield-to-ask classification, extraction,
+	 * or mounted form dialog (e.g., when the operator sends a new prompt or aborts).
+	 */
+	cancelPendingYieldAsk(): boolean {
+		const controller = this.#yieldAskAbortController;
+		if (!controller) return false;
+		this.#yieldAskAbortController = undefined;
+		controller.abort("superseded");
+		return true;
 	}
 
 	/**
@@ -1692,6 +1741,7 @@ export class TurnRecovery {
 								errorMessage: usageMessage.errorMessage,
 								duration: usageMessage.duration,
 								ttft: usageMessage.ttft,
+								conversationReadAt: usageMessage.timestamp,
 								completion,
 							},
 							{ sessionId, parentId: leafId },
@@ -1787,6 +1837,161 @@ export class TurnRecovery {
 			generation,
 		});
 		return true;
+	}
+
+	/**
+	 * Classify a text-only turn end with Jev, extract a succinct `ask` form with
+	 * `@smol`, and present it before the run settles or is marked complete.
+	 */
+	async handleYieldToAskStop(assistantMessage: AssistantMessage): Promise<YieldToAskOutcome> {
+		const mode = cfgFeaturesYieldToAsk.get(this.#host.settings);
+		const model = this.#host.model();
+		if (!judgeGateOpen(mode, this.#host.settings, this.#host.modelRegistry, model)) return "pass";
+		if (this.#host.agentKind?.() === "sub") return "pass";
+		if (!this.#host.canPromptYieldAsk?.()) return "pass";
+		const ui = this.#host.yieldAskUI?.();
+		const formDialog = ui?.formDialog?.bind(ui);
+		if (!formDialog) return "pass";
+		if (assistantMessage.stopReason !== "stop") return "pass";
+		if (assistantMessage.content.some(block => block.type === "toolCall")) return "pass";
+		if (this.#host.hasQueuedMessages?.() || this.#host.abortInProgress() || this.#host.isDisposed()) {
+			return "pass";
+		}
+		if (this.#yieldAskCount >= YIELD_TO_ASK_MAX_PER_TURN) {
+			logger.debug("yield-to-ask: reached consecutive ask cap; letting turn settle", {
+				count: this.#yieldAskCount,
+				max: YIELD_TO_ASK_MAX_PER_TURN,
+			});
+			return "pass";
+		}
+
+		const extractedTurn = extractYieldToAskTurn(this.#host.agent.state.messages, assistantMessage);
+		if (!extractedTurn) return "pass";
+
+		const generation = this.#host.promptGeneration();
+		const sessionSignal = this.#host.unexpectedStopAbortSignal?.();
+		const yieldAskController = new AbortController();
+		this.#yieldAskAbortController = yieldAskController;
+
+		const isSuperseded = (): boolean =>
+			yieldAskController.signal.aborted ||
+			sessionSignal?.aborted === true ||
+			this.#host.abortInProgress() ||
+			this.#host.isDisposed() ||
+			this.#host.promptGeneration() !== generation ||
+			this.#host.hasQueuedMessages?.() === true;
+
+		const askSignal = sessionSignal
+			? AbortSignal.any([sessionSignal, yieldAskController.signal])
+			: yieldAskController.signal;
+
+		try {
+			const judgeBudgetMs = Math.min(this.#unexpectedStopJudgeTimeoutMs, YIELD_TO_ASK_JUDGE_TIMEOUT_MS);
+			const judgeController = new AbortController();
+			const judgeTimeout = setTimeout(() => judgeController.abort(), judgeBudgetMs);
+			const judgeSignal = AbortSignal.any([askSignal, judgeController.signal]);
+			let verdict;
+			try {
+				verdict = await classifyYieldToAsk(extractedTurn, {
+					settings: this.#host.settings,
+					registry: this.#host.modelRegistry,
+					sessionId: this.#host.sessionId(),
+					model,
+					metadataResolver: (provider: string) => this.#host.agent.metadataForProvider(provider),
+					onUsage: journalJudgmentUsage(this.#host.sessionManager),
+					telemetry: this.#host.agent.telemetry,
+					signal: judgeSignal,
+				});
+			} finally {
+				clearTimeout(judgeTimeout);
+			}
+
+			if (isSuperseded()) return "superseded";
+			if (!verdict?.shouldExtract) return "pass";
+
+			const extractBudgetMs = Math.min(this.#unexpectedStopJudgeTimeoutMs, YIELD_TO_ASK_EXTRACT_TIMEOUT_MS);
+			const extractController = new AbortController();
+			const extractTimeout = setTimeout(() => extractController.abort(), extractBudgetMs);
+			const extractSignal = AbortSignal.any([askSignal, extractController.signal]);
+			let extractedForm;
+			try {
+				extractedForm = await extractYieldAskForm(extractedTurn, {
+					settings: this.#host.settings,
+					registry: this.#host.modelRegistry,
+					sessionId: this.#host.sessionId(),
+					activeProvider: model?.provider,
+					usageLedger: this.#host.sessionManager,
+					signal: extractSignal,
+				});
+			} finally {
+				clearTimeout(extractTimeout);
+			}
+
+			if (isSuperseded()) return "superseded";
+			if (!extractedForm) return "pass";
+
+			if (cfgAskNotify.get(this.#host.settings) !== "off") {
+				notifyTerminal({
+					title: "omp",
+					body: "Waiting for input",
+					type: "ask",
+					urgency: "normal",
+					actions: "focus",
+				});
+			}
+			if (cfgSpeechEnabled.get(this.#host.settings)) {
+				const questions = fieldQuestions(extractedForm.form);
+				const namedFields = extractedForm.form.fields.filter(field => field.name);
+				const namedCards = extractedForm.form.cards.filter(card => card.name);
+				const spoken = [
+					...namedFields.map(field => questions.get(field) ?? field.name),
+					...namedCards.map(cardQuestion),
+				]
+					.filter(Boolean)
+					.join("\n");
+				if (spoken) vocalizer.speak(spoken);
+			}
+
+			let answered: ExtensionFormDialogResult | undefined;
+			try {
+				// No auto-submit timeout: a synthetic ask must never auto-approve side effects if the user steps away.
+				answered = await untilAborted(askSignal, () =>
+					formDialog(extractedForm.html, {
+						timeout: undefined,
+						signal: askSignal,
+						acceptImages: true,
+					}),
+				);
+			} catch (error) {
+				if (error instanceof Error && error.name === "AbortError") return "superseded";
+				logger.debug("yield-to-ask: form dialog failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return "pass";
+			}
+
+			if (isSuperseded()) return "superseded";
+			if (!answered) return "pass";
+
+			const formatted = formatYieldAskAnswer(extractedForm.form, answered);
+			if (!formatted) return "pass";
+
+			this.#yieldAskCount++;
+			this.#host.agent.followUp({
+				role: "user",
+				content: [{ type: "text", text: formatted.text }, ...formatted.images],
+				timestamp: Date.now(),
+			});
+			this.#host.scheduleAgentContinue({
+				source: "yield-ask",
+				generation,
+			});
+			return "handled";
+		} finally {
+			if (this.#yieldAskAbortController === yieldAskController) {
+				this.#yieldAskAbortController = undefined;
+			}
+		}
 	}
 
 	removeAssistantMessageFromActiveContext(
@@ -2435,14 +2640,24 @@ export class TurnRecovery {
 		return changed;
 	}
 
-	#getRetryFallbackRevertPolicy(): RetryFallbackRevertPolicy {
-		return getRetryFallbackRevertPolicy(this.#host.settings);
+	#canRestorePrimary(active: ActiveRetryFallbackState): boolean {
+		return (
+			!active.pinned &&
+			getRetryFallbackRevertPolicy(this.#host.settings) === "cooldown-expiry" &&
+			(active.usageResetAt === undefined ||
+				(this.#fallbackRouted && cfgRetryUsageAwareFallback.get(this.#host.settings)))
+		);
 	}
 
 	/** Clears fallback ownership after an explicit model change or a restore. */
 	clearActiveRetryFallback(): void {
 		this.#activeRetryFallback = undefined;
 		this.#fallbackRoutedFor = undefined;
+	}
+
+	/** Ends a usage fallback when a new session starts; a rate-limit fallback still returns after its cooldown. */
+	clearActiveUsageFallback(): void {
+		if (this.#activeRetryFallback?.usageResetAt !== undefined) this.clearActiveRetryFallback();
 	}
 
 	/**
@@ -2558,6 +2773,16 @@ export class TurnRecovery {
 		return candidates.filter(candidate => provider !== undefined && candidate.provider === provider);
 	}
 
+	#modelUsageHealth(model: Model, signal?: AbortSignal): Promise<ModelUsageHealth> {
+		return this.#host.modelRegistry.authStorage.health.model(model.provider, {
+			modelId: model.id,
+			sessionId: this.#host.sessionId(),
+			baseUrl: model.baseUrl,
+			reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
+			signal,
+		});
+	}
+
 	async #maybeApplyUsageAwareFallback(signal: AbortSignal, confirmer?: UsageFallbackConfirmer): Promise<boolean> {
 		if (!cfgRetryUsageAwareFallback.get(this.#host.settings)) return false;
 		const currentModel = this.#host.model();
@@ -2566,13 +2791,7 @@ export class TurnRecovery {
 		const currentSelector = formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel());
 		let health: ModelUsageHealth;
 		try {
-			health = await this.#host.modelRegistry.authStorage.health.model(currentModel.provider, {
-				modelId: currentModel.id,
-				sessionId: this.#host.sessionId(),
-				baseUrl: currentModel.baseUrl,
-				reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
-				signal,
-			});
+			health = await this.#modelUsageHealth(currentModel, signal);
 		} catch (error) {
 			if (signal.aborted || !routedModelsAreEqual(this.#host.model(), currentModel)) return false;
 			logger.debug("Usage-aware runtime preflight failed open", {
@@ -2650,13 +2869,16 @@ export class TurnRecovery {
 			return false;
 		}
 		this.#usageReserveApproval = undefined;
+		// A first hop leaves the model the session returns to; a later hop keeps the original's terms.
+		const returns =
+			!this.#activeRetryFallback && getRetryFallbackRevertPolicy(this.#host.settings) === "cooldown-expiry";
 		return this.applyRetryFallbackCandidate(fallback.role, fallback.selector, currentSelector, {
-			pinFallback: true,
+			usageResetAt: earliestUsageReset(health, Date.now()) ?? null,
 			apiKey: fallback.apiKey,
 			signal,
 			cause: {
 				trigger: "usage-preflight",
-				reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings)),
+				reason: describeUsageFallback(health, cfgRetryUsageReservePct.get(this.#host.settings), returns),
 			},
 		});
 	}
@@ -2700,16 +2922,7 @@ export class TurnRecovery {
 				// never switch onto an oversized request (issue #8065).
 				if (!this.#host.contextFitsModel(candidateModel)) continue;
 				try {
-					const candidateHealth = await this.#host.modelRegistry.authStorage.health.model(
-						candidateModel.provider,
-						{
-							modelId: candidateModel.id,
-							sessionId: this.#host.sessionId(),
-							baseUrl: candidateModel.baseUrl,
-							reserveFraction: cfgRetryUsageReservePct.get(this.#host.settings) / 100,
-							signal,
-						},
-					);
+					const candidateHealth = await this.#modelUsageHealth(candidateModel, signal);
 					if (stale()) return undefined;
 					if (candidateHealth.state === "depleted" || candidateHealth.state === "reserve") continue;
 					if (candidateHealth.state === "healthy") {
@@ -2787,7 +3000,13 @@ export class TurnRecovery {
 		role: string,
 		selector: RetryFallbackSelector,
 		currentSelector: string,
-		options: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; cause: RetryFallbackCause },
+		options: {
+			pinFallback?: boolean;
+			usageResetAt?: number | null;
+			apiKey?: string;
+			signal?: AbortSignal;
+			cause: RetryFallbackCause;
+		},
 	): Promise<boolean> {
 		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
@@ -2859,6 +3078,7 @@ export class TurnRecovery {
 				originalThinkingLevel: currentThinkingLevel,
 				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
 				pinned: options.pinFallback === true,
+				usageResetAt: options.usageResetAt,
 			};
 		} else {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
@@ -3229,9 +3449,7 @@ export class TurnRecovery {
 
 	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
 		const active = this.#activeRetryFallback;
-		if (!active) return false;
-		if (active.pinned) return false;
-		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
+		if (!active || !this.#canRestorePrimary(active)) return false;
 
 		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
@@ -3265,6 +3483,24 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
+		// Quota can return before its reported reset (a redeemed reset, a new account) or stay spent after it
+		// (another window), so only a healthy reading decides. The reading comes from cached usage reports.
+		if (active.usageResetAt !== undefined) {
+			let health: ModelUsageHealth;
+			try {
+				health = await this.#modelUsageHealth(primaryModel, signal);
+			} catch (error) {
+				if (signal?.aborted) throw error;
+				logger.debug("Usage recovery check failed; keeping the fallback", { error: String(error) });
+				return false;
+			}
+			if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel)
+				return false;
+			if (health.state !== "healthy") {
+				active.usageResetAt = earliestUsageReset(health, Date.now()) ?? null;
+				return false;
+			}
+		}
 		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
 		if (!apiKey) return false;
@@ -3288,7 +3524,30 @@ export class TurnRecovery {
 		this.#host.setThinkingLevel(thinkingToApply);
 		// The primary's head is kept while its cache is warm, so a short episode returns to it unchanged.
 		await this.#host.reconcileHead();
+		if (active.usageResetAt !== undefined) {
+			await this.#host.emitSessionEvent({
+				type: "notice",
+				level: "info",
+				message: `Back on ${primarySelector}: its usage recovered.`,
+			});
+		}
 		return true;
+	}
+
+	/**
+	 * The model a usage fallback stands in for while the session runs the fallback, or
+	 * `undefined` when no usage fallback is active.
+	 */
+	get preferredModel(): PreferredModel | undefined {
+		const active = this.#activeRetryFallback;
+		if (active?.usageResetAt === undefined || !this.#fallbackRouted) return undefined;
+		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+		if (!selector) return undefined;
+		return {
+			selector: formatRetryFallbackBaseSelector(selector),
+			returns: this.#canRestorePrimary(active),
+			resetsAt: active.usageResetAt ?? undefined,
+		};
 	}
 
 	#parseRetryAfterMsFromError(errorMessage: string): number | undefined {

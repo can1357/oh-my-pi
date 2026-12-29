@@ -97,7 +97,7 @@ pub fn tapped_pipe(mirror: Arc<dyn PipeMirror>) -> (PipeReader, PipeWriter) {
 impl PipeReader {
 	/// Push `bytes` back ahead of the buffered data (beyond the capacity if
 	/// need be) and wake the waiters
-	/// ([`FdRef::unread`](crate::bash::FdRef::unread)).
+	/// ([`FdRef::end_read_ahead`](crate::bash::FdRef::end_read_ahead)).
 	pub fn unread(&self, bytes: &[u8]) {
 		let mut s = self.0.lock();
 		for &b in bytes.iter().rev() {

@@ -9,6 +9,7 @@ import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
 export {
 	type BtwHistoryRecord,
 	type BtwHistoryTurn,
+	type BtwInjectResolution,
 	formatBtwConversation,
 	getBtwCopyText,
 	getBtwInject,
@@ -16,6 +17,7 @@ export {
 	getBtwRecordInject,
 	getBtwTurns,
 	getBtwTurnKey,
+	resolveBtwInject,
 } from "./btw-history-model";
 
 const imageSchema = type({ type: "'image'", data: "string", mimeType: "string" });

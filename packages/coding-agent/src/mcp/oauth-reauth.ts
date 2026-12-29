@@ -14,7 +14,7 @@
  * shown, and (TUI only) where manual code input comes from.
  */
 import * as path from "node:path";
-import { getMCPConfigPath, getProjectDir, toError } from "@oh-my-pi/pi-utils";
+import { getMCPConfigPath, getProjectDir, isProjectTrusted, toError } from "@oh-my-pi/pi-utils";
 import type { OAuthController } from "@oh-my-pi/pi-ai/oauth/types";
 import { expandEnvVarsDeep } from "../discovery/helpers";
 import { connectToServer, disconnectServer } from "./client";
@@ -242,7 +242,7 @@ export async function findMcpServerForAuth(
 	// `mcp.enableProjectConfig: false` opts the project out of project-scoped
 	// config at startup; the lookup must not resurrect an opted-out entry here
 	// (a reauth would write a credential binding for a server that never loads).
-	const enableProjectConfig = options?.enableProjectConfig ?? true;
+	const enableProjectConfig = (options?.enableProjectConfig ?? true) && isProjectTrusted();
 	const [userConfig, projectConfig] = await Promise.all([
 		readMCPConfigFile(userPath),
 		enableProjectConfig ? readMCPConfigFile(projectPath) : Promise.resolve(null),

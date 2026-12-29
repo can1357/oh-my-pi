@@ -636,16 +636,18 @@ fn startup(invocation: &[OsString], args: &[&[u8]], host: &mut Host) -> Result<i
 			(Rc::downgrade(&io), at)
 		})
 	}));
+	let untouched = || marks.iter().flatten().flatten().all(|(io, at)| {
+		io.upgrade().is_some_and(|io| io.try_borrow_mut().is_ok_and(|mut handle| handle.tell() == *at))
+	});
 	let program = match interp.compile(&source, &file) {
 		Ok(program) => program,
-		Err(error) => {
+		Err(flow) => {
 			interp.flush_outputs();
-			let untouched = marks.iter().flatten().flatten().all(|(io, at)| {
-				io.upgrade().is_some_and(|io| io.try_borrow_mut().is_ok_and(|mut handle| handle.tell() == *at))
-			});
-			if !error.is_empty() && untouched && let Some(status) = defer(interp.host(), invocation, &mut deferrable) {
+			if matches!(flow, Flow::Die(_)) && untouched() && let Some(status) = defer(interp.host(), invocation, &mut deferrable) {
 				return Ok(status);
 			}
+			let error = interp.compile_failed(flow);
+			interp.flush_outputs();
 			if !error.is_empty() {
 				let _ = interp.host().stderr.write_all(&error.bytes);
 			}
@@ -665,6 +667,7 @@ fn startup(invocation: &[OsString], args: &[&[u8]], host: &mut Host) -> Result<i
 			return Ok(255);
 		}
 	}
+	if interp.forks && untouched() && let Some(status) = defer(interp.host(), invocation, &mut deferrable) { return Ok(status); }
 	Ok(interp.run_main(&program))
 }
 

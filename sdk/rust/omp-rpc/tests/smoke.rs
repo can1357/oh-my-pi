@@ -263,7 +263,9 @@ fn smoke_scripted_model() {
 			"fake/fake-model",
 		])
 		.current_dir(&repo)
-		.env("PI_CODING_AGENT_DIR", &agent_dir);
+		.env("PI_CODING_AGENT_DIR", &agent_dir)
+		// The edit mode decides whether a read comes back with line numbers.
+		.env("PI_EDIT_VARIANT", "sloppy");
 	let reads: Arc<Mutex<Vec<String>>> = Arc::default();
 	let writes: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
 	let (seen_reads, seen_writes) = (Arc::clone(&reads), Arc::clone(&writes));
@@ -316,7 +318,7 @@ fn smoke_scripted_model() {
 		.prompt_and_wait(&prompt("please read_uri notes://today"), DEFAULT_PROMPT_TIMEOUT)
 		.unwrap();
 	println!("read_uri: {:?} reads {:?}", turn.assistant_text, reads.lock().unwrap());
-	assert_eq!(turn.assistant_text.as_deref(), Some("tool said: 1:note body"));
+	assert_eq!(turn.assistant_text.as_deref(), Some("tool said: note body"));
 	assert_eq!(*reads.lock().unwrap(), ["notes://today"]);
 
 	let turn = client
@@ -345,7 +347,7 @@ fn smoke_scripted_model() {
 					.iter()
 					.filter_map(|block| match block {
 						UserContent::Text(block) => block.text.clone(),
-						UserContent::Image(_) => None,
+						UserContent::Image(_) | UserContent::Audio(_) => None,
 					})
 					.collect(),
 				None => String::new(),
