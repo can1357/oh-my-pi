@@ -86,6 +86,7 @@ import { shouldInlineToolDescriptors } from "./config/inline-tool-descriptors-mo
 import { type HydrateStartupModelCaches, isAuthenticated, kNoAuth, ModelRegistry } from "./config/model-registry";
 import { usableProviderRegistrations } from "./config/provider-trial";
 import {
+	deferredModelDiscoveryProviders,
 	disabledProviderIds,
 	formatModelString,
 	formatModelStringWithRouting,
@@ -3851,39 +3852,43 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// managers; it resolves instantly when no runtime managers are
 			// registered). `refreshRuntimeProviders()` only covers runtime model
 			// managers, not config-discovery providers (e.g. user-configured
-			// ollama); fall back to a full cache-aware refresh only when the
-			// runtime pass didn't surface a match AND config-discovery providers
-			// exist to fetch from. By then runtime managers short-circuit on the
+			// ollama); fall back to a cache-aware refresh only when the runtime
+			// pass didn't surface a match AND config-discovery providers exist to
+			// fetch from. It covers only the providers the selectors name when no
+			// other provider could supply them, so an unrelated slow endpoint does
+			// not hold up startup. By then runtime managers short-circuit on the
 			// fresh cache written by the awaited pass, closing the double-fetch
 			// window.
 			await logger.time("resolveModelDiscoveryDeferredRetry", startRuntimeDiscovery);
 			const matchPreferences = getModelMatchPreferences(settings);
 			const disabledProviders = new Set(cfgDisabledProviders.get(settings));
-			const runtimeResolved = deferredModelPatterns.some(pattern =>
-				pattern.split(",").some(selector => {
-					const trimmedSelector = selector.trim();
-					if (!trimmedSelector) return false;
-					const resolved = resolveCliModel({
-						cliModel: trimmedSelector,
-						modelRegistry,
-						settings,
-						preferences: matchPreferences,
-					});
-					// Only a concretely resolved model counts as a runtime match. A role
-					// alias that expanded to `configuredPatterns` but resolved no model
-					// (its discoverable provider hasn't been fetched yet) must NOT
-					// short-circuit the fallback refresh below — otherwise `@role`
-					// selectors pointing at discovery-backed models never trigger the
-					// fetch and fail with `Model "@role" not found`. A disabled provider
-					// is unreachable, so a match on one likewise must not count: otherwise
-					// a disabled first selector suppresses the discovery refresh an enabled
-					// later selector still needs.
-					return resolved.model !== undefined && !disabledProviders.has(resolved.model.provider);
-				}),
+			const deferredSelectors = deferredModelPatterns.flatMap(pattern =>
+				pattern.split(",").flatMap(selector => selector.trim() || []),
 			);
+			const runtimeResolved = deferredSelectors.some(cliModel => {
+				const resolved = resolveCliModel({
+					cliModel,
+					modelRegistry,
+					settings,
+					preferences: matchPreferences,
+				});
+				// Only a concretely resolved model counts as a runtime match. A role
+				// alias that expanded to `configuredPatterns` but resolved no model
+				// (its discoverable provider hasn't been fetched yet) must NOT
+				// short-circuit the fallback refresh below — otherwise `@role`
+				// selectors pointing at discovery-backed models never trigger the
+				// fetch and fail with `Model "@role" not found`. A disabled provider
+				// is unreachable, so a match on one likewise must not count: otherwise
+				// a disabled first selector suppresses the discovery refresh an enabled
+				// later selector still needs.
+				return resolved.model !== undefined && !disabledProviders.has(resolved.model.provider);
+			});
 			if (!runtimeResolved && modelRegistry.getDiscoverableProviders().length > 0) {
+				const candidateProviders = deferredModelDiscoveryProviders(modelRegistry, deferredSelectors);
 				await logger.time("resolveModelDiscoveryFallbackNonRuntime", () =>
-					modelRegistry.refresh("online-if-uncached"),
+					candidateProviders
+						? modelRegistry.refreshDiscoverableProviders(candidateProviders, "online-if-uncached")
+						: modelRegistry.refresh("online-if-uncached"),
 				);
 			}
 			const allEnabledModels =
