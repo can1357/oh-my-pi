@@ -1119,23 +1119,14 @@ export class MnemopiSessionState implements MnemopiSessionStateApi {
 	 * (PR #2327 review). Cwd rebinding passes `{ retain: false }` to drain
 	 * existing extractions without capturing a transcript after its cwd changed.
 	 *
-	 * The user-visible `/quit`, `/exit`, and print paths pass `timeoutMs`. When
-	 * it is positive and dispose consolidates, dispose first attempts to set
-	 * each owned bank's SQLite busy timeout to `timeoutMs` (rounded down, at
-	 * least 1 ms) instead of Mnemopi's default 5 s, and logs an attempt that
-	 * fails. The requests go through the store worker, and their time counts
-	 * against `timeoutMs`. When SQLite invokes its busy handler, the timeout
-	 * applies separately to each lock attempt and counts retry sleep time;
-	 * scheduling delays can extend the elapsed wait. A lock wait holds the
-	 * process's store worker, so every later bank call there, each bank's close
-	 * included, waits behind it. The consolidation drain then races the time
-	 * left; synchronous work on the JS thread can delay the race, and
-	 * consolidation can still win after the deadline. When the timer wins, or
-	 * the time is already spent before the race, dispose returns and leaves
-	 * consolidation running in the background. Dispose defers its close
-	 * attempts until the consolidation promise settles, so consolidation's
-	 * writes do not race a closed bank. Process exit can interrupt work that is
-	 * still pending.
+	 * The user-visible `/quit`, `/exit`, and print paths pass `timeoutMs` as a
+	 * best-effort shutdown budget. `dispose` tries to set each owned bank's
+	 * SQLite busy timeout to `timeoutMs`. It uses the time left to wait for
+	 * consolidation. If `dispose` stops waiting early, it returns and tries to
+	 * close the banks once consolidation settles. If the process exits
+	 * during consolidation, it can lose the final transcript write and any
+	 * fact extraction still running. The timeout itself leaves intact the
+	 * turns `maybeRetainOnAgentEnd` already saved.
 	 */
 	async dispose(options: { consolidate?: boolean; timeoutMs?: number; retain?: boolean } = {}): Promise<void> {
 		this.#recallGeneration++;

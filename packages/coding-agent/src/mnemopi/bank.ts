@@ -215,12 +215,15 @@ export class MnemopiBank {
 		return this.#run(bank => bank.retentionCursorRows(sessionId));
 	}
 
-	/** Sets the SQLite busy timeout on the bank's connection, in milliseconds. */
+	/** Sets the SQLite busy timeout on the bank's connection, in milliseconds, rounded down to at least 1 ms. */
 	setBusyTimeout(timeoutMs: number): Promise<void> {
 		return this.#run(bank => bank.setBusyTimeout(timeoutMs));
 	}
 
-	/** The busy timeout set on the bank's connection, in milliseconds, as `PRAGMA busy_timeout` reports it. */
+	/**
+	 * The busy timeout set on the bank's connection, in milliseconds, as `PRAGMA busy_timeout` reports it.
+	 * Only tests call it, to check the bound `dispose` sets: the connection lives on the store worker.
+	 */
 	busyTimeout(): Promise<number> {
 		return this.#run(bank => bank.busyTimeout());
 	}
