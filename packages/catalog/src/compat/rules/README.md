@@ -492,6 +492,9 @@ provider "sakana" {
     env "SAKANA_API_KEY" "FUGU_API_KEY"           // runtime API-key env fallback, in order
     base-url "https://api.sakana.ai/v1" {         // optional managed deployment URL (chat,
         env "SAKANA_BASE_URL"                     // discovery, usages, search); optional override env
+        // Multi-API gateways can add an api-path per transport, e.g.
+        // api-path "anthropic-messages" "/anthropic"
+        // Discovery and models.yml root overrides use the same suffixes.
     }
     reported-cost "total"                       // usage.cost in USD; "credits" adds upstream BYOK spend
     // Add runners=#true to replace non-chat rows too. With isolate-credentials=#true,

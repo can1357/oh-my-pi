@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, test, vi } from "bun:test";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { aptibleModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { discoverById, jsonFetch } from "./helpers/ucatalog2";
 
@@ -21,7 +22,11 @@ test("Aptible enriches only authorized streaming models and keeps the key off pu
 					pricing: { prompt: "0.000002", completion: "0.000010", input_cache_read: "0.00000025" },
 					supported_modes: ["anthropic.responses_stream", "openai.chat_completion_stream"],
 				},
-				{ id: "gpt-5.4", supported_modes: ["openai.responses_stream", "openai.chat_completion_stream"] },
+				{
+					id: "gpt-5.4",
+					context_length: 272000,
+					supported_modes: ["openai.responses_stream", "openai.chat_completion_stream"],
+				},
 				{ id: "kimi-k3", supported_modes: ["openai.chat_completion_stream"] },
 			],
 		};
@@ -42,6 +47,28 @@ test("Aptible enriches only authorized streaming models and keeps the key off pu
 		maxTokens: 32000,
 		cost: { input: 2, output: 10, cacheRead: 0.25 },
 	});
+	// The class-level 1M window would delay compaction past the gateway's input limit.
+	expect(buildModel(models.get("gpt-5.4")!).contextWindow).toBe(272000);
+});
+
+test("stalled public metadata cannot consume the caller's deadline and discard an authorized Aptible model", async () => {
+	const caller = new AbortController();
+	const stalled = Promise.withResolvers<Response>();
+	const { fetch, calls } = jsonFetch(url =>
+		url.endsWith("/metadata/models") ? stalled.promise : { data: [{ id: "claude-sonnet-5" }] },
+	);
+	vi.useFakeTimers();
+	try {
+		const options = aptibleModelManagerOptions({ apiKey: "key-a", fetch });
+		const pending = options.fetchDynamicModels?.(caller.signal);
+		vi.advanceTimersByTime(10_000);
+		expect(calls.find(call => call.url.endsWith("/metadata/models"))?.init?.signal?.aborted).toBe(true);
+		expect(caller.signal.aborted).toBe(false);
+		expect(await pending).toMatchObject([{ id: "claude-sonnet-5", api: "anthropic-messages" }]);
+	} finally {
+		stalled.resolve(Response.json({ data: [] }));
+		vi.useRealTimers();
+	}
 });
 
 test("Aptible never substitutes public models for a rejected or empty key roster", async () => {

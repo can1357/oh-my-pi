@@ -787,6 +787,8 @@ export interface CompiledProvider {
 	baseUrl?: string;
 	/** Env var naming an alternate base URL for that deployment; consumers keep override resolution in code. */
 	baseUrlEnv?: string;
+	/** Per-API suffixes on a managed gateway root or its models.yml override. */
+	apiPaths?: Partial<Record<Api, string>>;
 	/** The runtime creates a model manager even without a valid API key. */
 	allowUnauthenticated?: boolean;
 	/** OpenAI-compatible usage.cost is the full USD charge, or excludes upstream BYOK spend. */

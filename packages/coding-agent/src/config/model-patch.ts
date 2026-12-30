@@ -2,7 +2,12 @@ import type { Api, Model, ModelSpec, RemoteCompactionConfig, ThinkingConfig } fr
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { isVertexExpressOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
-import { isRosterManagedModel, providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import {
+	isRosterManagedModel,
+	providerApiBaseUrl,
+	providerEntry,
+	providerGatewayRoot,
+} from "@oh-my-pi/pi-catalog/compat/providers";
 import { PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models";
 import { openrouterDecisionsBaseUrl } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
@@ -63,7 +68,7 @@ export function resolveProviderBaseUrl<TUrl extends string | undefined>(
 	if (override.baseUrlApis === undefined && model.api === "openrouter-decisions") {
 		return openrouterDecisionsBaseUrl(override.baseUrl);
 	}
-	return override.baseUrl;
+	return providerApiBaseUrl(model.provider, model.api, providerGatewayRoot(model.provider, override.baseUrl));
 }
 
 /**

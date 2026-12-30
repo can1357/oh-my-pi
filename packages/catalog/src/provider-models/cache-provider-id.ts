@@ -1,4 +1,4 @@
-import { providerEntry } from "../compat/providers";
+import { providerEntry, providerGatewayRoot } from "../compat/providers";
 import { CHARM_HYPER_API_BASE_URL, normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
 import { CODEX_BASE_URL, isOfficialCodexApiUrl } from "../wire/codex";
 import { getCodexClientVersion } from "../wire/codex-version";
@@ -185,7 +185,7 @@ function jwtCredentialSubject(apiKey: string): string | undefined {
 }
 
 function keyedModelCacheProviderId(providerId: string, options: ModelCacheProviderIdOptions): string {
-	const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+	const baseUrl = providerGatewayRoot(providerId, options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!);
 	const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
 	return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
 }

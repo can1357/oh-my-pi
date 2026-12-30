@@ -49,6 +49,24 @@ export function providerBaseUrl(provider: string): string | undefined {
 	return rules.providers[provider]?.baseUrl;
 }
 
+/** The registry may pass a previously discovered model's inference URL back to discovery. */
+export function providerGatewayRoot(provider: string, baseUrl: string): string {
+	const paths = providerEntry(provider)?.apiPaths;
+	if (!paths) return baseUrl;
+	const url = baseUrl.trim().replace(/\/+$/, "");
+	const pathname = URL.parse(url)?.pathname;
+	for (const suffix of Object.values(paths)) {
+		if (suffix && pathname?.endsWith(suffix) && url.endsWith(suffix)) return url.slice(0, -suffix.length);
+	}
+	return url;
+}
+
+/** Resolve the model's API namespace on a gateway, retaining any proxy path prefix. */
+export function providerApiBaseUrl(provider: string, api: Api, root: string): string {
+	const suffix = providerEntry(provider)?.apiPaths?.[api];
+	return suffix ? root + suffix : root;
+}
+
 /** The override env var declared on a provider's `base-url` node, if any. */
 export function providerBaseUrlEnv(provider: string): string | undefined {
 	return rules.providers[provider]?.baseUrlEnv;

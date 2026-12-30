@@ -845,6 +845,8 @@ After [Aptible sign-in](providers.md#aptible-llm-gateway), omp lists the models 
 
 For example, `aptible/claude-sonnet-5` sends `claude-sonnet-5` to `/anthropic/v1/messages`. OpenAI-compatible models use `/openai/v1/responses` or `/openai/v1/chat/completions`.
 
+To route through a proxy, set `providers.aptible.baseUrl` in `models.yml` to the gateway root, such as `https://proxy.example/team`. omp appends the discovery and inference paths to that root. If public metadata times out, the models allowed by your key remain available with unknown pricing.
+
 ### Bifrost provider discovery
 
 When `bifrost` has a credential (`BIFROST_API_KEY` or stored `/login bifrost` auth), runtime discovery reads the gateway's `GET /models` roster from the provider `baseUrl` / `models.yml` config, otherwise `BIFROST_BASE_URL`, otherwise `http://localhost:8080/v1`. Model ids keep Bifrost's `<bifrost-provider>/<model>` form. Chat models use `openai-completions`; decision models become `openai-decisions` judges on `POST {baseUrl}/decisions`. The roster is authoritative and cached per key and base URL. Row mapping, decision-model detection, and judge retry guidance are in [Bifrost](provider-quirks.md#bifrost-bifrost).

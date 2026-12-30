@@ -1,4 +1,4 @@
-import { USER_AGENT, getInstallId, untilAborted } from "@oh-my-pi/pi-utils";
+import { USER_AGENT, getInstallId, ptree, untilAborted } from "@oh-my-pi/pi-utils";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { toClinePassPublicModelId } from "../cline-pass-model-id";
 import {
@@ -15,7 +15,14 @@ import { AmbiguousOverlapError } from "../compat/cascade";
 import { xaiResponsesReasoningEffortMap } from "../compat/openai";
 import { hasModelScopedEffortLadder, resolveCatalogAxes, resolveModelPolicy } from "../compat/resolve";
 import { compareRevision, parseRevision, revisionAtLeast } from "../compat/revision";
-import { providerBaseUrl, providerEntries, providerEntry, seedModels } from "../compat/providers";
+import {
+	providerApiBaseUrl,
+	providerBaseUrl,
+	providerEntries,
+	providerEntry,
+	providerGatewayRoot,
+	seedModels,
+} from "../compat/providers";
 import { AmbiguousIdentityError, billingVariantPlain, classifyModel, discoveryVocabulary } from "../compat/taxonomy";
 import {
 	DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
@@ -2913,15 +2920,12 @@ function aptibleStreamingApi(id: string, modes: unknown): Api | undefined {
 /** Aptible's public metadata enriches the key's allowlist but must never expand it. */
 export function aptibleModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
 	const provider = "aptible";
-	// After the first refresh the registry can pass the selected model's inference URL.
-	const root = (config?.baseUrl ?? providerBaseUrl(provider)!)
-		.trim()
-		.replace(/\/+$/, "")
-		.replace(/\/(?:anthropic|openai\/v1)$/, "");
+	const baseUrl = config?.baseUrl ?? providerBaseUrl(provider)!;
+	const root = providerGatewayRoot(provider, baseUrl);
 	const apiKey = config?.apiKey;
 	const options: ModelManagerOptions<Api> = {
 		providerId: provider,
-		cacheProviderId: resolveModelCacheProviderId(provider, { apiKey, baseUrl: root }),
+		cacheProviderId: resolveModelCacheProviderId(provider, { apiKey, baseUrl }),
 		dynamicModelsAuthoritative: true,
 	};
 	if (!apiKey) return options;
@@ -2933,10 +2937,26 @@ export function aptibleModelManagerOptions(config?: ProviderConfig): ModelManage
 				...transport,
 				provider,
 				api: "openai-completions",
-				baseUrl: `${root}/openai/v1`,
+				baseUrl: providerApiBaseUrl(provider, "openai-completions", root),
 				apiKey,
 			}),
-			fetchOpenAICompatibleModelEntries({ ...transport, baseUrl: `${root}/metadata` }),
+			// Optional enrichment must finish before the registry's shared discovery deadline,
+			// even if an injected transport ignores cancellation.
+			withOpenAICompatibleDiscoveryTimeout(3_000, async timeout => {
+				const metadataSignal = ptree.combineSignals(signal, timeout);
+				try {
+					return await untilAborted(metadataSignal, () =>
+						fetchOpenAICompatibleModelEntries({
+							fetch: config?.fetch,
+							signal: metadataSignal,
+							baseUrl: `${root}/metadata`,
+						}),
+					);
+				} catch (error) {
+					if (!metadataSignal?.aborted) throw error;
+					return null;
+				}
+			}),
 		]);
 		if (!allowed) return null;
 		const details = new Map(metadata?.map(row => [row.id, row]));
@@ -2949,7 +2969,7 @@ export function aptibleModelManagerOptions(config?: ProviderConfig): ModelManage
 			models.push({
 				...model,
 				api,
-				baseUrl: api === "anthropic-messages" ? `${root}/anthropic` : model.baseUrl,
+				baseUrl: providerApiBaseUrl(provider, api, root),
 				name: toModelName(row?.normalized_name, model.name),
 				input: reference?.input ?? model.input,
 				reasoning: model.reasoning ?? reference?.reasoning,

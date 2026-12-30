@@ -1,9 +1,27 @@
 import { expect, test } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { offlineFetch, providerIds, useRegistryFixture } from "./helpers/t-model-3";
+import { offlineFetch, providerIds, useRegistryFixture, writeProviders } from "./helpers/t-model-3";
 
 const fx = useRegistryFixture("omp-aptible-");
+
+test("a custom Aptible root keeps the proxy path and the API namespace for each discovered model", async () => {
+	const root = "https://proxy.example/team";
+	const config = await writeProviders(fx.dir.join("models.yml"), {
+		aptible: { baseUrl: `${root}/`, apiKey: "org-a" },
+	});
+	const registry = new ModelRegistry(fx.auth, config, {
+		cacheDbPath: fx.dir.join("models.db"),
+		fetch: async input =>
+			String(input) === `${root}/openai/v1/models`
+				? Response.json({ data: [{ id: "claude-sonnet-5" }, { id: "gpt-5.4" }, { id: "kimi-k3" }] })
+				: new Response(null, { status: 404 }),
+	});
+	await registry.refreshProvider("aptible", "online");
+	expect(registry.find("aptible", "claude-sonnet-5")?.baseUrl).toBe(`${root}/anthropic`);
+	expect(registry.find("aptible", "gpt-5.4")?.baseUrl).toBe(`${root}/openai/v1`);
+	expect(registry.find("aptible", "kimi-k3")?.baseUrl).toBe(`${root}/openai/v1`);
+});
 
 test("refreshing Aptible after listing models still discovers changes at the gateway root", async () => {
 	fx.auth.keys.setRuntime("aptible", "org-a");

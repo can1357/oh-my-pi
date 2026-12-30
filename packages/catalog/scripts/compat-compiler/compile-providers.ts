@@ -171,11 +171,23 @@ function stringList(node: KdlNodeView): string[] {
 	return values;
 }
 
-/** The single optional `env "<NAME>"` override child of a `base-url` node. */
-function parseBaseUrlEnv(node: KdlNodeView): string | undefined {
-	if (!node.children) return undefined;
-	if (node.children.length !== 1 || node.children[0].name !== "env") malformed(node);
-	return singleString(node.children[0]);
+function parseBaseUrl(node: KdlNodeView, provider: CompiledProvider): void {
+	validateProps(node, []);
+	provider.baseUrl = requiredName(node);
+	for (const child of node.children ?? []) {
+		if (child.name === "env") {
+			if (provider.baseUrlEnv !== undefined) malformed(child);
+			provider.baseUrlEnv = singleString(child);
+			continue;
+		}
+		if (child.name !== "api-path") unexpected(child, "base-url");
+		const [name, path] = stringList(child);
+		if (child.args.length !== 2 || !/^\/[A-Za-z0-9_-]+(?:\/[A-Za-z0-9_-]+)*$/.test(path)) malformed(child);
+		const api = validateApi(child, name);
+		const paths = (provider.apiPaths ??= {});
+		if (paths[api] !== undefined) malformed(child);
+		paths[api] = path;
+	}
 }
 
 function parseCost(node: KdlNodeView): TokenCost {
@@ -417,10 +429,7 @@ function parseProvider(node: KdlNodeView): ParsedProvider | undefined {
 				break;
 			case "base-url":
 				if (provider.baseUrl !== undefined) malformed(child);
-				validateProps(child, []);
-				if (child.args.length !== 1 || typeof child.args[0] !== "string" || !child.args[0]) malformed(child);
-				provider.baseUrl = child.args[0];
-				provider.baseUrlEnv = parseBaseUrlEnv(child);
+				parseBaseUrl(child, provider);
 				break;
 			case "allow-unauthenticated":
 				if (provider.allowUnauthenticated !== undefined) malformed(child);

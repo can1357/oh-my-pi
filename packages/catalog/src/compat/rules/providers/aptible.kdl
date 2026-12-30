@@ -2,8 +2,20 @@
 provider "aptible" {
 	default-model "claude-sonnet-5"
 	env "APTIBLE_LLM_KEY" "APTIBLE_API_KEY"
-	base-url "https://llm-gateway.aptible.com"
+	base-url "https://llm-gateway.aptible.com" {
+		api-path "anthropic-messages" "/anthropic"
+		api-path "openai-completions" "/openai/v1"
+		api-path "openai-responses" "/openai/v1"
+	}
 	dynamic-models-authoritative #true isolate-credentials=#true
 	skip-cross-provider-reference-fills #true
 	discovery label="Aptible LLM Gateway"
+
+	// /metadata/models reports 272K for both context_length and max_input_tokens.
+	// Override the OpenAI class's 1M correction even when metadata is unavailable.
+	models "gpt-5.4" priority=1 {
+		limits-patch {
+			context-window 272000
+		}
+	}
 }
