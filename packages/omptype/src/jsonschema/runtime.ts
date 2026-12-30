@@ -66,6 +66,7 @@ export function uniqueItems(items: readonly unknown[]): boolean {
  * a multiple only when `divisor` divides 1 (every integer is a multiple of 0.5).
  */
 export function isMultipleOf(value: number, divisor: number): boolean {
+	if (Number.isInteger(divisor)) return value % divisor === 0;
 	const quotient = value / divisor;
 	if (Number.isInteger(quotient)) return true;
 	if (!Number.isFinite(quotient)) return Number.isInteger(value) && Number.isInteger(1 / divisor);

@@ -46,7 +46,6 @@ function isPrimitiveLiteral(node: IR): node is LiteralIR {
 	return node.k === "lit" && (node.v === null || (typeof node.v !== "object" && typeof node.v !== "function"));
 }
 
-/** Whether `undefined` necessarily fails, allowing property-presence checks to be elided. */
 /** Whether the collect emitters hand object `node` to the interpreter (pattern or symbol keys). */
 function collectsObjectByDelegate(node: ObjectIR): boolean {
 	return (
@@ -54,28 +53,6 @@ function collectsObjectByDelegate(node: ObjectIR): boolean {
 		node.symbolIndex !== undefined ||
 		node.props.some(prop => typeof prop.key === "symbol")
 	);
-}
-
-function rejectsUndefined(node: IR): boolean {
-	switch (node.k) {
-		case "unknown":
-		case "undefined":
-		case "alias":
-		case "sub":
-			return false;
-		case "lit":
-			return node.v !== undefined;
-		case "union":
-			return node.members.every(rejectsUndefined);
-		case "intersection":
-			return node.members.some(rejectsUndefined);
-		case "refine":
-			return rejectsUndefined(node.base);
-		case "morph":
-			return rejectsUndefined(node.input);
-		default:
-			return true;
-	}
 }
 
 class CompiledMorphContext implements MorphContext {
@@ -99,6 +76,7 @@ class CompiledMorphContext implements MorphContext {
 class Builder {
 	#lines: string[] = [];
 	#refs: unknown[] = [];
+	#predicateTemps: string[] = [];
 	#activeAliases: Set<IR> | undefined;
 	#id = 0;
 
@@ -108,6 +86,19 @@ class Builder {
 
 	push(line: string): void {
 		this.#lines.push(line);
+	}
+
+	/** Read a child value once before emitting any checks or output writes for it. */
+	snapshot(v: string): string {
+		if (IDENT.test(v)) return v;
+		const value = this.next("x");
+		this.push(`const ${value}=${v};`);
+		return value;
+	}
+
+	#source(result: string): string {
+		const locals = this.#predicateTemps.length === 0 ? "" : `let ${this.#predicateTemps.join(",")};`;
+		return `return function(v){${locals}${this.#lines.join("")}return ${result}}`;
 	}
 
 	ref(value: unknown): string {
@@ -158,6 +149,13 @@ class Builder {
 
 	/** Pure boolean predicate for a morph-free subtree. */
 	predicate(node: IR, v: string): string {
+		if (!IDENT.test(v)) {
+			// A comma expression snapshots the value at the point the check is
+			// reached, preserving short-circuiting without allocating closures.
+			const value = this.next("x");
+			this.#predicateTemps.push(value);
+			return `((${value}=${v}),(${this.predicate(node, value)}))`;
+		}
 		switch (node.k) {
 			case "unknown":
 				return "true";
@@ -222,17 +220,10 @@ class Builder {
 			case "object": {
 				const checks = [`typeof ${v}==="object"`, `${v}!==null`];
 				for (const p of node.props) {
-					const av = this.access(v, p.key);
 					const present = `${this.lit(p.key)} in ${v}`;
-					const predicate = this.predicate(p.val, av);
+					const predicate = this.predicate(p.val, this.access(v, p.key));
 					checks.push(
-						p.opt || p.hasDefault
-							? rejectsUndefined(p.val)
-								? `((${av}!==undefined&&(${predicate}))||!(${present}))`
-								: `(!(${present})||(${predicate}))`
-							: rejectsUndefined(p.val)
-								? predicate
-								: `((${present})&&(${predicate}))`,
+						p.opt || p.hasDefault ? `(!(${present})||(${predicate}))` : `((${present})&&(${predicate}))`,
 					);
 				}
 				const stringKey = this.next("k");
@@ -385,7 +376,9 @@ class Builder {
 	}
 
 	/** Aggregate every independent failure in a morph-free subtree. */
-	emitCollectCheck(node: IR, v: string, segs: PathSeg[], errors: string, failureData = v): void {
+	emitCollectCheck(node: IR, v: string, segs: PathSeg[], errors: string, failureData?: string): void {
+		v = this.snapshot(v);
+		failureData ??= v;
 		if (node.cfg !== undefined || node.k === "refine") {
 			this.emitCollectDelegate(node, v, segs, errors);
 			return;
@@ -662,8 +655,10 @@ class Builder {
 		out: string,
 		errors: string,
 		brk: string,
-		failureData = v,
+		failureData?: string,
 	): void {
+		v = this.snapshot(v);
+		failureData ??= v;
 		if (node.cfg !== undefined || node.k === "refine") {
 			this.emitCollectDelegate(node, v, segs, errors, brk, out);
 			return;
@@ -858,7 +853,7 @@ class Builder {
 				for (const prop of node.props) {
 					const present = `${this.lit(prop.key)} in ${v}`;
 					const propSegs: PathSeg[] = [...segs, { s: prop.key }];
-					const input = this.access(v, prop.key);
+					const access = this.access(v, prop.key);
 					const output = this.access(object, prop.key);
 					const label = this.next("L");
 					this.push(`if(!(${present})){`);
@@ -868,6 +863,7 @@ class Builder {
 						this.push(this.appendError(errors, this.error(propSegs, expectedOf(prop.val), "M")));
 					}
 					this.push(`}else{${label}:{`);
+					const input = this.snapshot(access);
 					if (hasMorph(prop.val)) {
 						const temporary = this.next("t");
 						this.push(`let ${temporary};`);
@@ -930,7 +926,7 @@ class Builder {
 			ret = "v";
 		}
 		this.push(`if(${errors}!==undefined)return ${errors};`);
-		const src = `return function(v){${this.#lines.join("")}return ${ret}}`;
+		const src = this.#source(ret);
 		const make = new Function("R", "AE", "M", "PF", "UF", "MC", "own", "MD", src) as (
 			refs: unknown[],
 			ae: typeof OmpErrors,
@@ -954,11 +950,12 @@ class Builder {
 	}
 
 	emitAllows(node: IR, v: string): void {
+		v = this.snapshot(v);
 		switch (node.k) {
 			case "array": {
-				const array = this.next("a");
+				const array = v;
 				const index = this.next("i");
-				this.push(`const ${array}=${v};if(!Array.isArray(${array}))return false;`);
+				this.push(`if(!Array.isArray(${array}))return false;`);
 				if (node.min !== undefined) this.push(`if(${array}.length<${node.min})return false;`);
 				if (node.max !== undefined) this.push(`if(${array}.length>${node.max})return false;`);
 				this.push(`for(let ${index}=0;${index}<${array}.length;${index}++){`);
@@ -967,26 +964,14 @@ class Builder {
 				return;
 			}
 			case "object": {
-				const object = this.next("o");
-				this.push(`const ${object}=${v};if(typeof ${object}!=="object"||${object}===null)return false;`);
+				const object = v;
+				this.push(`if(typeof ${object}!=="object"||${object}===null)return false;`);
 				for (const prop of node.props) {
-					const value = this.next("p");
 					const present = `${this.lit(prop.key)} in ${object}`;
-					this.push(`const ${value}=${this.access(object, prop.key)};`);
-					if (prop.opt || prop.hasDefault) {
-						if (rejectsUndefined(prop.val)) {
-							this.push(`if(${value}!==undefined){`);
-							this.emitAllows(prop.val, value);
-							this.push(`}else if(${present})return false;`);
-						} else {
-							this.push(`if(${present}){`);
-							this.emitAllows(prop.val, value);
-							this.push("}");
-						}
-					} else {
-						if (!rejectsUndefined(prop.val)) this.push(`if(!(${present}))return false;`);
-						this.emitAllows(prop.val, value);
-					}
+					if (prop.opt || prop.hasDefault) this.push(`if(${present}){`);
+					else this.push(`if(!(${present}))return false;`);
+					this.emitAllows(prop.val, this.access(object, prop.key));
+					if (prop.opt || prop.hasDefault) this.push("}");
 				}
 				const stringKey = this.next("k");
 				if (node.index !== undefined) {
@@ -1038,7 +1023,7 @@ class Builder {
 
 	buildAllows(ir: IR): (value: unknown) => value is unknown {
 		this.emitAllows(ir, "v");
-		const src = `return function(v){${this.#lines.join("")}return true}`;
+		const src = this.#source("true");
 		const make = new Function("R", "AE", "own", src) as (
 			refs: unknown[],
 			ae: typeof OmpErrors,
