@@ -84,6 +84,10 @@ function readCString(bytes: Uint8Array, ptr: number): string {
 	return new TextDecoder().decode(bytes.subarray(ptr, end));
 }
 
+/** The smallest module the loader accepts: imports `env.memory` and exports stub malloc, free and emnapi hooks. */
+const EMPTY_NAPI_WASM =
+	"AGFzbQEAAAABFARgAX8Bf2ABfwBgAAF/YAJ/fwF/Ag8BA2VudgZtZW1vcnkCAAEDBgUAAQIBAwQEAXAAAAdtBhlfX2luZGlyZWN0X2Z1bmN0aW9uX3RhYmxlAQAGbWFsbG9jAAAEZnJlZQABEWVtbmFwaV9jcmVhdGVfZW52AAIRZW1uYXBpX2RlbGV0ZV9lbnYAAxVuYXBpX3JlZ2lzdGVyX3dhc21fdjEABAoWBQQAQRALAgALBABBIAsCAAsEAEEACw==";
+
 describe("WASI Preview 1 shim", () => {
 	it("exposes every required wasi_snapshot_preview1 import and emnapi hook symbols", () => {
 		const { shim } = createBoundShim();
@@ -250,11 +254,16 @@ describe("browser entrypoint and wasm loader", () => {
 		expect(isWasmLoaded()).toBe(false);
 	});
 
-	it("reads the next source after one fails to load", async () => {
+	it("loads a valid source after one fails to load", async () => {
 		disposeWasm();
-		const missing = new URL(`./missing-${crypto.randomUUID()}.wasm`, import.meta.url);
-		await expect(initWasm(missing)).rejects.toMatchObject({ code: "ENOENT" });
-		await expect(initWasm(new Uint8Array([0, 1, 2, 3]))).rejects.toThrow(WebAssembly.CompileError);
+		try {
+			const missing = new URL(`./missing-${crypto.randomUUID()}.wasm`, import.meta.url);
+			await expect(initWasm(missing)).rejects.toMatchObject({ code: "ENOENT" });
+			const bindings = await initWasm(Buffer.from(EMPTY_NAPI_WASM, "base64"));
+			expect(getWasmBindings()).toBe(bindings);
+		} finally {
+			disposeWasm();
+		}
 	});
 });
 
