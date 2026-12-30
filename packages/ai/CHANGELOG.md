@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed Antigravity CLI killing the live process and conversation when a replay exceeded the byte limit or a request was aborted (they are now kept for the next turn), and a retry hanging or losing its text when agy never answered an aborted request ([#22933](https://github.com/can1357/oh-my-pi/pull/22933) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fixed Antigravity CLI killing the live process and conversation when a replay exceeded the byte limit or a request was aborted (they are now kept for the next turn), and a retry hanging or losing its text when agy never answered an aborted request ([#22791](https://github.com/can1357/oh-my-pi/issues/22791), [#22933](https://github.com/can1357/oh-my-pi/pull/22933) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ## [19.9.0] - 2026-12-29
 
