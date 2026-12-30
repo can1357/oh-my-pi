@@ -12,6 +12,7 @@ mod table;
 use std::ffi::{OsStr, OsString};
 use std::borrow::Cow;
 
+use crate::extras::CommandOption;
 use crate::host::os_bytes_lossy;
 use crate::rsync::{cstr::atol, time::unix_now};
 use crate::rsync::chmod::ChmodRules;
@@ -866,6 +867,21 @@ struct Spec {
 	short: u8,
 	kind: Kind,
 	act: fn(&mut Parser<'_>, Val) -> Step,
+}
+
+/// The options of a client or server command line, one per table row.
+pub(crate) fn command_options() -> Vec<CommandOption> {
+	table::LONG_OPTIONS
+		.iter()
+		.map(|spec| {
+			let short = (spec.short != 0).then(|| format!("-{}", spec.short as char));
+			let long = (!spec.long.is_empty()).then(|| format!("--{}", spec.long));
+			CommandOption {
+				names: short.into_iter().chain(long).collect(),
+				takes_value: spec.kind != Kind::None,
+			}
+		})
+		.collect()
 }
 
 /// Why an option action stopped the scan.

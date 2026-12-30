@@ -301,9 +301,14 @@ pub fn lacks_option(name: &str, argv: Vec<OsString>) -> bool {
 
 /// The options the parser of the extra named `name` declares: none for any
 /// other name, and none but clap's own for an extra that reads its words
-/// itself (`awk`, `rsync`).
+/// itself (`awk`). `rsync`'s come from its own option table, where an alias is
+/// an option of its own.
 #[must_use]
 pub fn command_options(name: &str) -> Vec<CommandOption> {
+	#[cfg(all(feature = "util.rsync", any(unix, windows)))]
+	if name == rsync::Rsync::NAME {
+		return rsync::command_options();
+	}
 	let Some(extra) = find(name) else {
 		return Vec::new();
 	};
@@ -426,6 +431,27 @@ mod tests {
 		assert_eq!(takes_value("cp", "--target-directory"), Some(true));
 		assert_eq!(takes_value("cp", "--backup"), Some(false));
 		assert!(command_options("git").is_empty());
+	}
+
+	/// Failure mode: `rsync`, which hides its words from clap, lists no
+	/// options, so a caller takes the value of one (`--compress-threads 4`)
+	/// for the destination.
+	#[cfg(all(feature = "util.rsync", any(unix, windows)))]
+	#[test]
+	fn command_options_lists_rsyncs_own_option_table() {
+		let options = command_options("rsync");
+		let takes_value = |name: &str| {
+			options
+				.iter()
+				.find(|option| option.names.iter().any(|known| known == name))
+				.map(|option| option.takes_value)
+		};
+		for name in ["-e", "--rsh", "--compress-threads", "--zc"] {
+			assert_eq!(takes_value(name), Some(true), "{name}");
+		}
+		for name in ["-a", "--archive", "-P"] {
+			assert_eq!(takes_value(name), Some(false), "{name}");
+		}
 	}
 
 	/// Failure mode: on macOS, `basename --foo` deferred to BSD `basename`,

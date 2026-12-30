@@ -5411,7 +5411,7 @@ export interface ShellCommandOption {
 /**
  * The options the embedded shell's in-process utility `name` declares; none
  * for a name that is no such utility, and only `--help` and the like for one
- * that reads its words itself (`awk`, `rsync`).
+ * that reads its words itself (`awk`).
  */
 export declare function shellCommandOptions(name: string): Array<ShellCommandOption>
 

@@ -592,8 +592,8 @@ function args(command: ShellCommand): string[] {
  * Commands that put a file's content on their output or in another file. Which options of a command
  * take a value comes from omp's builtin of that name ({@link commandOptions}). The tables below list
  * only what no builtin declares: the options of programs with no builtin (`curl`, `wget`, `scp`), of
- * `awk` and `rsync`, whose builtins read their words themselves, and those only the system's program
- * of a name has, which runs for them, in a PTY and behind a wrapper such as `sudo`.
+ * `awk`, whose builtin reads its words itself, and those only the system's program of a name has,
+ * which runs for them, in a PTY and behind a wrapper such as `sudo`.
  */
 const READERS: Record<string, true> = {
 	cat: true,
@@ -628,78 +628,20 @@ const READERS: Record<string, true> = {
 	mv: true,
 };
 
-/** Options of `scp` and `rsync` that take the next word as their value (`-i key`, `--rsh cmd`). */
+/**
+ * The commands that copy between hosts, each with its options that take a value and no builtin
+ * declares ({@link commandOptions}): all of `scp`'s (`-i key`), none of `rsync`'s.
+ */
 const COPY_VALUE_OPTIONS: Record<string, readonly string[]> = {
 	scp: ["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"],
-	rsync: [
-		"-B",
-		"-e",
-		"-f",
-		"-M",
-		"-T",
-		"-@",
-		"--address",
-		"--backup-dir",
-		"--block-size",
-		"--bwlimit",
-		"--checksum-choice",
-		"--checksum-seed",
-		"--chmod",
-		"--chown",
-		"--compare-dest",
-		"--compress-choice",
-		"--compress-level",
-		"--contimeout",
-		"--copy-as",
-		"--copy-dest",
-		"--debug",
-		"--early-input",
-		"--exclude",
-		"--exclude-from",
-		"--files-from",
-		"--filter",
-		"--groupmap",
-		"--iconv",
-		"--include",
-		"--include-from",
-		"--info",
-		"--link-dest",
-		"--log-file",
-		"--log-file-format",
-		"--max-alloc",
-		"--max-delete",
-		"--max-size",
-		"--min-size",
-		"--modify-window",
-		"--only-write-batch",
-		"--out-format",
-		"--outbuf",
-		"--partial-dir",
-		"--password-file",
-		"--port",
-		"--protocol",
-		"--read-batch",
-		"--remote-option",
-		"--rsh",
-		"--rsync-path",
-		"--skip-compress",
-		"--sockopts",
-		"--stderr",
-		"--stop-after",
-		"--stop-at",
-		"--suffix",
-		"--temp-dir",
-		"--timeout",
-		"--usermap",
-		"--write-batch",
-	],
+	rsync: [],
 };
 /** A remote `scp`/`rsync` operand: `host:path`, `user@host:path`, `host::module`, `scp://`, `rsync://`. */
 const REMOTE_OPERAND_RE = /^[^/]*:/;
 
 /** The operands of a `scp`/`rsync` command, sources first and the destination last; option values are not operands. */
 function copyOperands(command: ShellCommand): string[] {
-	const valued = COPY_VALUE_OPTIONS[command.argv[0]];
+	const known = commandOptions(command.argv[0], COPY_VALUE_OPTIONS[command.argv[0]]);
 	const argv = args(command);
 	const operands: string[] = [];
 	for (let i = 0; i < argv.length; i++) {
@@ -712,12 +654,12 @@ function copyOperands(command: ShellCommand): string[] {
 			break;
 		}
 		if (arg.startsWith("--")) {
-			if (!arg.includes("=") && valued.includes(arg)) i++;
+			if (known.get(arg)?.takesValue) i++;
 		} else if (arg.startsWith("-") && arg.length > 1) {
 			// In a bundle (`-rvi key`, `-ikey`), the first letter that takes a value takes the rest of
 			// the word, or the next word when it ends the bundle.
 			let k = 1;
-			while (k < arg.length && !valued.includes(`-${arg[k]}`)) k++;
+			while (k < arg.length && !known.get(`-${arg[k]}`)?.takesValue) k++;
 			if (k === arg.length - 1) i++;
 		} else {
 			append(operands, shellBraces(command, arg));

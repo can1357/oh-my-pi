@@ -33,6 +33,8 @@ use std::ffi::OsString;
 
 use crate::host::{Host, Utility};
 
+pub(crate) use options::command_options;
+
 mod acl;
 mod backup;
 mod batch;

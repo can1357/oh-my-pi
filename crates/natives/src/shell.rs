@@ -249,7 +249,7 @@ pub struct ShellCommandOption {
 
 /// The options the embedded shell's in-process utility `name` declares; none
 /// for a name that is no such utility, and only `--help` and the like for one
-/// that reads its words itself (`awk`, `rsync`).
+/// that reads its words itself (`awk`).
 #[napi]
 pub fn shell_command_options(name: String) -> Vec<ShellCommandOption> {
 	omp_shell::command_options(&name)
