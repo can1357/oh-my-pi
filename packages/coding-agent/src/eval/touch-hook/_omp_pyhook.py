@@ -65,8 +65,8 @@ _POLICY_FILE = re.compile(r"{0}\.git(?:ignore)?(?:{0})?\Z".format(re.escape(os.s
 # A Windows named pipe or device (`\\.\pipe\x`, `\\server\pipe\x`, `\\.\COM1`), but not a file named
 # through a drive, volume or share (`\\.\C:\file`). `is_windows_device` in crates/vfs decides the same.
 _WINDOWS_DEVICE = re.compile(
-    r"\\\\(?:\.\\(?!(?:[a-z]:|volume\{[^\\]*|(?:globalroot\\device\\)?harddiskvolume[^\\]*"
-    r"|unc\\[^\\]+\\(?!pipe(?:\\|\Z))[^\\]+)(?:\\|\Z))|(?:\?\\UNC\\)?[^\\]+\\pipe\\)",
+    r"\\\\(?:[.?]\\(?!(?:[a-z]:|volume\{[^\\]*|(?:globalroot\\device\\)?harddiskvolume[^\\]*"
+    r"|unc\\[^\\]+\\(?!pipe(?:\\|\Z))[^\\]+)(?:\\|\Z))|[^\\]+\\pipe\\)",
     re.I,
 )
 

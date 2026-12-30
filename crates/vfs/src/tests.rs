@@ -1629,6 +1629,9 @@ fn device_paths_through_a_volume_or_share_are_files() {
 		r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\file",
 		r"\\.\HarddiskVolume3\file",
 		r"\\.\GLOBALROOT\Device\HarddiskVolume3\file",
+		r"\\?\C:\repo\file",
+		r"\\?\unc\server\share\file",
+		r"\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}\file",
 	] {
 		assert!(!is_windows_device(Path::new(file)), "{file}");
 	}
@@ -1638,6 +1641,9 @@ fn device_paths_through_a_volume_or_share_are_files() {
 		r"\\?\UNC\server\pipe\x",
 		r"\\.\UNC\server\pipe\x",
 		r"\\.\GLOBALROOT\Device\NamedPipe\x",
+		r"\\?\COM1",
+		r"\\?\unc\server\pipe\x",
+		r"\\?\GLOBALROOT\Device\NamedPipe\x",
 	] {
 		assert!(is_windows_device(Path::new(device)), "{device}");
 	}

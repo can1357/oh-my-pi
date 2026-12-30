@@ -113,7 +113,8 @@ pub trait ChangeSink: Send + Sync {
 ///
 /// Check before inspecting a path someone else is about to open: on Windows
 /// even a metadata query opens the object, which can take a pipe's only
-/// instance. A `\\.\` path through a drive, volume or share names a file.
+/// instance. A `\\.\` or `\\?\` path through a drive, volume or share names a
+/// file.
 #[cfg(windows)]
 pub fn is_windows_device(path: &Path) -> bool {
 	use std::path::{Component, Prefix};
@@ -122,7 +123,8 @@ pub fn is_windows_device(path: &Path) -> bool {
 		return false;
 	};
 	match prefix.kind() {
-		Prefix::DeviceNS(name) => {
+		// Only an upper-case `\\?\UNC\` parses as `VerbatimUNC`.
+		Prefix::DeviceNS(name) | Prefix::Verbatim(name) => {
 			let mut parts = components.filter_map(|component| match component {
 				Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
 				_ => None,
@@ -139,9 +141,7 @@ pub fn is_windows_device(path: &Path) -> bool {
 				},
 			}
 		},
-		Prefix::Verbatim(name) | Prefix::UNC(_, name) | Prefix::VerbatimUNC(_, name) => {
-			name.eq_ignore_ascii_case("pipe")
-		},
+		Prefix::UNC(_, name) | Prefix::VerbatimUNC(_, name) => name.eq_ignore_ascii_case("pipe"),
 		Prefix::VerbatimDisk(_) | Prefix::Disk(_) => false,
 	}
 }
