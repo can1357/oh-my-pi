@@ -718,10 +718,13 @@ fn nbind_vars<'a, D: DataT>(
     }
     match args.split_first() {
         None => n_item(Ok(Payload::Cv(ctx, cv.1))),
-        Some((Arg::Var(arg), rest)) => n_ok(run_node(*arg, (cv.0.clone(), cv.1.value().clone())), move |y| {
-            let Payload::Val(y) = y else { unreachable!() };
-            nbind_vars(rest, ctx.clone().cons_var(y), cv.clone())
-        }),
+        Some((Arg::Var(arg), rest)) => {
+            let ys = run_node(*arg, (cv.0.clone(), cv.1.value().clone()));
+            n_with_input(ys, (ctx, cv), move |y, (ctx, cv)| {
+                let Payload::Val(y) = y else { unreachable!() };
+                nbind_vars(rest, ctx.cons_var(y), cv)
+            })
+        },
         Some((Arg::Fun(_), _)) => unreachable!(),
     }
 }

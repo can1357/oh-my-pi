@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- The built-in `jq` no longer takes seconds instead of milliseconds on large inputs in `del`, `map_values(select(…))` and `setpath`, or when it iterates a shared array again and again.
 - On Windows, file change tracking no longer opens named pipes and devices that a tracked program or shell command is about to open ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).
 - Pressing Enter now opens URLs typed by the `computer` tool into Helium's address bar on macOS ([#24950](https://github.com/can1357/oh-my-pi/pull/24950) by [@krax1337](https://github.com/krax1337)).
 - The embedded direnv builtin now reads a watch list from direnv releases before 2.32.3, which name the fields `Path`, `Modtime` and `Exists`. An `.envrc` whose `watch_file` ran one of those releases re-executed on every command instead of being reused ([#24972](https://github.com/can1357/oh-my-pi/pull/24972) by [@sjawhar](https://github.com/sjawhar)).

@@ -416,6 +416,13 @@ impl jaq_core::ValT for Val {
 
     fn values(self) -> Box<dyn Iterator<Item = ValR>> {
         match self {
+            // copy the children that are asked for, not the whole container
+            Self::Arr(a) if Rc::strong_count(&a) > 1 => {
+                Box::new((0..a.len()).map(move |i| Ok(a[i].clone())))
+            }
+            Self::Obj(o) if Rc::strong_count(&o) > 1 => {
+                Box::new((0..o.len()).map(move |i| Ok(o[i].clone())))
+            }
             Self::Arr(a) => Box::new(a.into_vec().into_iter().map(Ok)),
             Self::Obj(o) => Box::new(o.into_map().into_iter().map(|(_k, v)| Ok(v))),
             _ => box_once(Err(iter_err(&self))),
@@ -1089,6 +1096,7 @@ impl Val {
                 Ok(Val::Arr(a))
             }
             Val::Obj(mut o) => {
+                let mut del = Vec::with_capacity(keys.len());
                 for k in keys {
                     if !matches!(k, Val::TStr(_) | Val::BStr(_)) {
                         return Err(err(format_args!(
@@ -1096,7 +1104,24 @@ impl Val {
                             msg::kind_name(k)
                         )));
                     }
-                    Rc::make_mut(&mut o).shift_remove(k);
+                    del.extend(o.get_index_of(k));
+                }
+                del.sort_unstable();
+                let o_mut = Rc::make_mut(&mut o);
+                // Removing one key moves the entries after it, so few keys or
+                // keys near the end cost less than a walk over the object.
+                let len = o_mut.len();
+                if del.iter().map(|i| len - i).sum::<usize>() <= len {
+                    del.into_iter().rev().for_each(|i| {
+                        o_mut.shift_remove_index(i);
+                    });
+                } else {
+                    let mut del = del.into_iter().peekable();
+                    let mut i = 0;
+                    o_mut.retain(|_, _| {
+                        i += 1;
+                        del.next_if_eq(&(i - 1)).is_none()
+                    });
                 }
                 Ok(Val::Obj(o))
             }
@@ -1253,7 +1278,7 @@ impl Val {
                         None => return Ok(res),
                         Some(key) => {
                             let parent = stack.last_mut().expect("delpaths stack is never empty");
-                            parent.node = parent.node.clone().set(&key, res)?;
+                            parent.node = core::mem::take(&mut parent.node).set(&key, res)?;
                         }
                     }
                 }
