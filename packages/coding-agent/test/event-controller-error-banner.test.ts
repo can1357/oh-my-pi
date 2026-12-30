@@ -130,6 +130,26 @@ describe("EventController error banner", () => {
 		expect(workingLabel(spec, now)).toBe(`Retrying · attempt 1 of 3 · ${label}`);
 	});
 
+	it("labels model-only Anthropic credits_required without account usage-limit wording or reset", async () => {
+		setSystemTime(new Date("2026-01-05T00:00:00Z"));
+		const errorMessage =
+			'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","exhausted_included_allowance":false,"model":"claude-fable-5-1"}}}';
+		const expected = "Anthropic model requires paid usage credits (included allowance not exhausted)";
+		const { controller, ctx, showPinnedError } = await endedOn(errorReply(errorMessage));
+
+		expect(showPinnedError).toHaveBeenCalledWith(expected);
+		await emit(controller, "auto_retry_start", {
+			attempt: 1,
+			maxAttempts: 3,
+			delayMs: 0,
+			errorMessage,
+		});
+		const showWorking = ctx.showWorking as unknown as { mock: { calls: [string, WorkingSpec][] } };
+		const spec = showWorking.mock.calls.at(-1)![1];
+		expect(spec.variant).toMatchObject({ kind: "retry", reason: expected });
+		expect(spec.variant).not.toHaveProperty("resetAt");
+	});
+
 	it("suppresses a recoverable empty-output error while session continuation starts", async () => {
 		const { controller, showPinnedError, setErrorPinned } = await endedOn(emptyOutputError());
 

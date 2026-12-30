@@ -37,6 +37,20 @@ const CREDITS_EXHAUSTED_PATTERN =
 // in unrelated diagnostics ("Failed to fetch usage credits from billing
 // service"), which must not rotate a healthy credential.
 const ANTHROPIC_CREDITS_REQUIRED_PATTERN = /\busage credits are required\b|\bcredits_required\b/i;
+
+/**
+ * Whether an Anthropic `credits_required` response explicitly reports that the
+ * account's included subscription allowance is NOT exhausted — meaning the wall
+ * is model-specific (paid usage credits required for that model), not
+ * account-wide quota exhaustion. Callers still keep `Flag.UsageLimit`,
+ * billing-cap classification, and sibling credential rotation intact, while
+ * skipping account quota reset redemption and avoiding misleading "account
+ * usage limit reached" labels.
+ */
+export function isAnthropicModelCreditsRequired(message: string | undefined): boolean {
+	if (!message || !ANTHROPIC_CREDITS_REQUIRED_PATTERN.test(message)) return false;
+	return /"?exhausted_included_allowance"?\s*:\s*false\b/i.test(message);
+}
 // Prepaid-balance exhaustion: Cursor ERROR_USAGE_PRICING_REQUIRED (code 44,
 // surfaced as 429) "Your prepaid balance is used up: Add funds or enable auto
 // top-up …". Account-local until topped up, so rotate to a sibling. The `\b`

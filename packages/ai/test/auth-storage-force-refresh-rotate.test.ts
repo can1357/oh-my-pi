@@ -22,6 +22,8 @@ const CYBER_POLICY_MESSAGE =
 	"Codex error event: This content was flagged for possible cybersecurity risk. Join Trusted Access for Cyber. (code=cyber_policy)";
 const XAI_CREDITS_MESSAGE =
 	"403 You have run out of credits or need a Grok subscription. Add credits at https://grok.com/?_s=usage or upgrade at https://grok.com/supergrok. (type=personal-team-blocked:spending-limit)";
+const ANTHROPIC_MODEL_CREDITS_REQUIRED =
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","exhausted_included_allowance":false,"model":"claude-fable-5-1"}}}';
 const CURSOR_PLAN_DENIAL_MESSAGE =
 	'Connect error resource_exhausted: Error [details: {"error":"ERROR_RATE_LIMITED_CHANGEABLE","details":{"title":"Named models unavailable","detail":"Free plans can only use Auto."}}]';
 const CODEX_MODEL_DENIAL = new ProviderHttpError(
@@ -386,6 +388,7 @@ describe("AuthStorage forceRefresh + rotateSessionCredential", () => {
 		["usage limit", "usage", usageLimitError()],
 		["structured quota code", "usage", new ProviderHttpError("Generic failure", 401, { code: "insufficient_quota" })],
 		["xAI credits 403", "usage", statusError(XAI_CREDITS_MESSAGE, 403)],
+		["anthropic model-only credits_required", "usage", statusError(ANTHROPIC_MODEL_CREDITS_REQUIRED, 429)],
 		["bare 429", "usage", statusError("429", 429)],
 		["insufficient_quota payload", "usage", new Error("insufficient_quota")],
 		["usage_limit_exceeded payload", "usage", new Error("usage_limit_exceeded")],

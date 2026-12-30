@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Anthropic `credits_required` responses that report `exhausted_included_allowance: false` are still treated as a usage limit/billing cap and rotate sibling credentials, but no longer go through quota reset redemption or read as account-wide usage exhaustion ([#24895](https://github.com/can1357/oh-my-pi/pull/24895), [#24295](https://github.com/can1357/oh-my-pi/issues/24295)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

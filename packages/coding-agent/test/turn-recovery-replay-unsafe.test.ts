@@ -54,6 +54,10 @@ const MCP = "mcp__databricks_production_execute_sql";
 const MALFORMED = { errorId: AIError.create(AIError.Flag.MalformedFunctionCall) };
 const REFUSAL: Partial<AssistantMessage> = { stopDetails: { type: "refusal" } };
 const QUOTA = "429 usage_limit_reached: You've reached your ChatGPT plan limit. Try again in ~9701 min.";
+const MODEL_CREDITS_REQUIRED =
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","exhausted_included_allowance":false,"model":"claude-fable-5-1"}}}';
+const ACCOUNT_CREDITS_REQUIRED =
+	'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","model":"claude-fable-5"}}}';
 
 function call(id = "call-1", name = "bash", resolved = false): Block {
 	const block: Block = { type: "toolCall", id, name, arguments: { command: "pwd" } };
@@ -516,6 +520,64 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(recovery.isRetryableError(failed)).toBe(false);
 			await recovery.recordUsageLimitOutcome(failed);
 			expect(mark).not.toHaveBeenCalled();
+		});
+	});
+
+	describe("model-only Anthropic credits_required", () => {
+		function creditsHost(current: Model = model) {
+			const host = createHost(current);
+			const delays: (number | undefined)[] = [];
+			const events: string[] = [];
+			const continues: string[] = [];
+			host.emitSessionEvent = async event => {
+				events.push(event.type);
+				if (event.type === "auto_retry_start") delays.push(event.delayMs);
+			};
+			host.scheduleAgentContinue = options => void continues.push(options.source);
+			const recovery = new TurnRecovery(host);
+			const redeem = spyOn(host, "maybeAutoRedeemReset").mockResolvedValue({ restored: false });
+			return { recovery, redeem, delays, events, continues };
+		}
+
+		it("skips reset redemption and does not replay the same credential as a transient 429", async () => {
+			const { recovery, redeem, delays, events, continues } = creditsHost();
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const failed = msg([], { errorStatus: 429, errorMessage: MODEL_CREDITS_REQUIRED });
+
+			await expect(recovery.recordUsageLimitOutcome(failed)).resolves.toBe(false);
+			expect(mark).toHaveBeenCalledTimes(1);
+			await expect(recovery.handleRetryableError(failed)).resolves.toBe(false);
+			expect(redeem).not.toHaveBeenCalled();
+			expect(delays).toEqual([]);
+			expect(events).not.toContain("auto_retry_start");
+			expect(continues).toEqual([]);
+		});
+
+		it("still routes a sibling credential rotation", async () => {
+			const { recovery, redeem, delays, continues } = creditsHost();
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			const failed = msg([], { errorStatus: 429, errorMessage: MODEL_CREDITS_REQUIRED });
+
+			await expect(recovery.recordUsageLimitOutcome(failed)).resolves.toBe(true);
+			expect(mark).toHaveBeenCalledWith(
+				"anthropic",
+				"test-session",
+				expect.objectContaining({ modelScoped: false }),
+			);
+			await expect(recovery.handleRetryableError(failed)).resolves.toBe(true);
+			expect(redeem).not.toHaveBeenCalled();
+			expect(delays).toEqual([0]);
+			expect(continues).toEqual(["automatic-retry"]);
+		});
+
+		it("still redeems a quota reset for account-wide Anthropic credits_required", async () => {
+			const { recovery, redeem } = creditsHost();
+			spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: false });
+			const failed = msg([], { errorStatus: 429, errorMessage: ACCOUNT_CREDITS_REQUIRED });
+
+			await recovery.recordUsageLimitOutcome(failed);
+			await expect(recovery.handleRetryableError(failed)).resolves.toBe(false);
+			expect(redeem).toHaveBeenCalledTimes(1);
 		});
 	});
 
