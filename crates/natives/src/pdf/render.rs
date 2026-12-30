@@ -1,21 +1,13 @@
-//! PDF page rasterization backed by `hayro`, a pure-Rust renderer, so page
-//! images need no `pdftoppm`, `mutool` or browser on the host.
+//! Headless page rasterization using the same PDF interpreter as text
+//! extraction.
 
-use hayro::{
-	RenderCache, RenderSettings,
-	hayro_interpret::{InterpreterSettings, util::TransformExt},
-	hayro_syntax::{LoadPdfError, Pdf},
-	kurbo::Affine,
-	render_into,
-	vello_cpu::{
-		Pixmap, RasterizerSettings, RenderContext, Resources, TargetInit, color::palette::css::WHITE,
-	},
-};
 use napi::{
 	Env, JsValue,
 	bindgen_prelude::{JsObjectValue, Uint8Array},
 };
 use napi_derive::napi;
+use stencil_pdf::{DocumentOptions, PdfError, ViewportParams, get_document};
+use tiny_skia::Pixmap;
 
 use crate::task;
 
@@ -95,18 +87,16 @@ fn render_page(data: Vec<u8>, page: u32, long_side_px: u32) -> Result<PdfPageIma
 			format!("PDF page long side must be between 1 and {MAX_LONG_SIDE_PX} pixels"),
 		));
 	}
-	let pdf = Pdf::new(data).map_err(|error| {
+	let pdf = get_document(data, DocumentOptions::default()).map_err(|error| {
 		RenderError::new(ERR_PDF_LOAD, match error {
-			LoadPdfError::Decryption(_) => "Cannot decrypt the PDF",
-			LoadPdfError::Invalid => "Cannot parse the PDF",
+			PdfError::PasswordRequired
+			| PdfError::InvalidPassword
+			| PdfError::UnsupportedEncryption(_) => "Cannot decrypt the PDF",
+			_ => "Cannot parse the PDF",
 		})
 	})?;
-	let pages = pdf.pages();
-	let page_count = u32::try_from(pages.len()).unwrap_or(u32::MAX);
-	let Some(target) = page
-		.checked_sub(1)
-		.and_then(|index| pages.get(index as usize))
-	else {
+	let page_count = u32::try_from(pdf.num_pages()).unwrap_or(u32::MAX);
+	if !(1..=page_count).contains(&page) {
 		return Err(RenderError::new(
 			ERR_PDF_PAGE_RANGE,
 			format!(
@@ -114,9 +104,15 @@ fn render_page(data: Vec<u8>, page: u32, long_side_px: u32) -> Result<PdfPageIma
 				if page_count == 1 { "" } else { "s" }
 			),
 		));
-	};
+	}
 
-	let (page_width, page_height) = target.render_dimensions();
+	let render_error =
+		|error| RenderError::new(ERR_PDF_RENDER, format!("Cannot render PDF page {page}: {error}"));
+	let target = pdf
+		.page((page - 1) as usize)
+		.map_err(|error| render_error(error.into()))?;
+	let viewport = target.viewport(ViewportParams::default());
+	let (page_width, page_height) = (viewport.width, viewport.height);
 	let long_side = page_width.max(page_height);
 	if !(page_width > 0.0 && page_height > 0.0 && long_side.is_finite()) {
 		return Err(RenderError::new(
@@ -125,38 +121,15 @@ fn render_page(data: Vec<u8>, page: u32, long_side_px: u32) -> Result<PdfPageIma
 		));
 	}
 	let scale = long_side_px as f32 / long_side;
-	// `long_side_px` ≤ 8192 keeps both sides within u16.
-	let width = ((page_width * scale).round() as u16).max(1);
-	let height = ((page_height * scale).round() as u16).max(1);
-
-	let mut ctx = RenderContext::new(width, height);
-	let transform = Affine::scale_non_uniform(
-		f64::from(width) / f64::from(page_width),
-		f64::from(height) / f64::from(page_height),
-	) * target.initial_transform(true).to_kurbo();
-	render_into(
-		target,
-		&RenderCache::new(),
-		&InterpreterSettings::default(),
-		&RenderSettings::default(),
-		&mut ctx,
-		transform,
-	);
-	ctx.flush();
-	let mut pixmap = Pixmap::new(width, height);
-	ctx.render_with(&mut pixmap, &mut Resources::default(), RasterizerSettings {
-		target_init: TargetInit::Clear(WHITE),
-		..Default::default()
-	});
-	let png = pixmap.into_png().map_err(|error| {
+	let width = ((page_width * scale).round() as u32).max(1);
+	let height = ((page_height * scale).round() as u32).max(1);
+	let mut pixmap = Pixmap::new(width, height)
+		.ok_or_else(|| RenderError::new(ERR_PDF_RENDER, "Failed to allocate PDF render surface"))?;
+	stencil_raster::pdf::render(&target, &mut pixmap).map_err(render_error)?;
+	let png = pixmap.encode_png().map_err(|error| {
 		RenderError::new(ERR_PDF_RENDER, format!("Cannot encode PDF page {page} as PNG: {error}"))
 	})?;
-	Ok(PdfPageImage {
-		png: Uint8Array::from(png),
-		width: u32::from(width),
-		height: u32::from(height),
-		page_count,
-	})
+	Ok(PdfPageImage { png: Uint8Array::from(png), width, height, page_count })
 }
 
 #[cfg(test)]

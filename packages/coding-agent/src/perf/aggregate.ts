@@ -8,6 +8,8 @@
  * - `stacks`: self µs per folded stack per day, build and thread, for flame graphs.
  * - `stalls`: every busy stretch of at least `STALL_MIN_MS`, with its dominant stack and innermost
  *   source frame: stutters, and freezes at the long end.
+ * - `app_frames`: the frames that are omp's own code (`PerfWindow.app`), with the last day of each.
+ * - `digest`: one row, the state of the last digest sent from here (`./digest`).
  *
  * Rows older than {@link RETENTION_DAYS} are dropped on every aggregation.
  *
@@ -26,7 +28,7 @@ import { isRecord, logger, parseJsonlLenient } from "@oh-my-pi/pi-utils";
 import type { PerfStall, PerfWindow } from "./protocol";
 import { drainWals, type WalDrain } from "./wal";
 
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 2;
 const RETENTION_DAYS = 30;
 const DAY_MS = 86_400_000;
 
@@ -66,13 +68,14 @@ class PerfDb {
 	readonly #addFrame;
 	readonly #addStack;
 	readonly #insertStall;
+	readonly #addAppFrame;
 
 	constructor(dbPath: string) {
 		const db = new Database(dbPath, { create: true });
 		this.#db = db;
 		db.run("PRAGMA journal_mode = WAL");
 		db.run("PRAGMA busy_timeout = 2000");
-		migrate(db);
+		migratePerfDb(db);
 		this.#insertWindow = db.prepare(
 			"INSERT INTO windows (at, pid, build, thread, wall_ms, busy_ms, max_stall_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
 		);
@@ -86,6 +89,10 @@ class PerfDb {
 		);
 		this.#insertStall = db.prepare(
 			"INSERT INTO stalls (at, pid, build, thread, ms, cause, stack) VALUES (?, ?, ?, ?, ?, ?, ?)",
+		);
+		this.#addAppFrame = db.prepare(
+			`INSERT INTO app_frames (frame, day) VALUES (?, ?)
+			 ON CONFLICT DO UPDATE SET day = excluded.day WHERE day < excluded.day`,
 		);
 	}
 
@@ -140,6 +147,7 @@ class PerfDb {
 			}
 		}
 		for (const [name, { self, total }] of frames) this.#addFrame.run(day, build, thread, name, self, total);
+		for (const frame of window.app ?? []) this.#addAppFrame.run(frame, day);
 	}
 
 	/** Drop rows from before epoch ms `cutoff`. */
@@ -150,6 +158,7 @@ class PerfDb {
 			this.#db.run("DELETE FROM stalls WHERE at < ?", [cutoff]);
 			this.#db.run("DELETE FROM frames WHERE day < ?", [day]);
 			this.#db.run("DELETE FROM stacks WHERE day < ?", [day]);
+			this.#db.run("DELETE FROM app_frames WHERE day < ?", [day]);
 		})();
 	}
 
@@ -158,10 +167,11 @@ class PerfDb {
 	}
 }
 
-function migrate(db: Database): void {
+/** Bring `db` to the current schema. */
+export function migratePerfDb(db: Database): void {
 	const { user_version: version } = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!;
 	if (version >= SCHEMA_VERSION) return;
-	db.transaction(() => {
+	const upgrade = db.transaction(() => {
 		db.run(`CREATE TABLE IF NOT EXISTS windows (
 			at INTEGER NOT NULL, pid INTEGER NOT NULL, build TEXT NOT NULL, thread TEXT NOT NULL,
 			wall_ms REAL NOT NULL, busy_ms REAL NOT NULL, max_stall_ms REAL NOT NULL
@@ -183,8 +193,15 @@ function migrate(db: Database): void {
 		)`);
 		db.run("CREATE INDEX IF NOT EXISTS stalls_at ON stalls (at)");
 		db.run("CREATE INDEX IF NOT EXISTS stalls_ms ON stalls (ms)");
+		db.run("CREATE TABLE IF NOT EXISTS app_frames (frame TEXT PRIMARY KEY, day TEXT NOT NULL) WITHOUT ROWID");
+		db.run(`CREATE TABLE IF NOT EXISTS digest (
+			one INTEGER PRIMARY KEY CHECK (one = 1), id TEXT NOT NULL, pending INTEGER NOT NULL,
+			claimed_at INTEGER NOT NULL, attempted_at INTEGER NOT NULL, through INTEGER NOT NULL
+		)`);
 		db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-	})();
+	});
+	// Immediate: another process upgrading at the same time is waited for instead of failing this one.
+	upgrade.immediate();
 }
 
 function hasNumberValues(record: Record<string, unknown>): boolean {
@@ -217,6 +234,7 @@ function isPerfWindow(value: unknown): value is PerfWindow {
 		isRecord(value.stacks) &&
 		hasNumberValues(value.stacks) &&
 		Array.isArray(value.stalls) &&
-		value.stalls.every(isPerfStall)
+		value.stalls.every(isPerfStall) &&
+		(value.app === undefined || (Array.isArray(value.app) && value.app.every(frame => typeof frame === "string")))
 	);
 }

@@ -3,10 +3,10 @@
 //! generated files are checked against this export by this module's tests,
 //! so the palettes, sheets and trail tables have one source.
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use napi::{Error, Result};
 use napi_derive::napi;
 use serde_json::{Value, json};
+use stencil_encoding::base64::{Engine as _, STANDARD};
 
 use super::{
 	Appearance,
