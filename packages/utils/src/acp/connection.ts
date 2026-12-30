@@ -129,6 +129,17 @@ export class AgentSideConnection {
 	unstable_createElicitation(params: CreateElicitationRequest): Promise<CreateElicitationResponse> {
 		return this.#connection.request("elicitation/create", params);
 	}
+	/**
+	 * Requests an interactive elicitation and returns a handle that can cancel
+	 * the pending wire request (`$/cancel_request`) when the caller times out or
+	 * its abort signal fires.
+	 */
+	unstable_createElicitationWithCancel(params: CreateElicitationRequest): {
+		promise: Promise<CreateElicitationResponse>;
+		cancel(): void;
+	} {
+		return this.#connection.requestCancellable<CreateElicitationResponse>("elicitation/create", params);
+	}
 	/** Notifies a client that URL elicitation completed. */
 	unstable_completeElicitation(params: CompleteElicitationNotification): Promise<void> {
 		return this.#connection.notify("elicitation/complete", params);

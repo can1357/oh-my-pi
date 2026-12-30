@@ -4004,13 +4004,21 @@ describe("ACP elicitation bridge", () => {
 
 	function bridge(response: ElicitationReply, capabilities: ClientCapabilities = FORM_CAPABILITIES) {
 		const calls: CreateElicitationRequest[] = [];
+		const cancellations: CreateElicitationRequest[] = [];
 		const connection = {
 			unstable_createElicitation: async (req: CreateElicitationRequest) => {
 				calls.push(req);
 				return typeof response === "function" ? response(req) : response;
 			},
+			unstable_createElicitationWithCancel: (req: CreateElicitationRequest) => {
+				calls.push(req);
+				return {
+					promise: typeof response === "function" ? response(req) : response,
+					cancel: () => cancellations.push(req),
+				};
+			},
 		} as unknown as AgentSideConnection;
-		return { ctx: createAcpExtensionUiContext(connection, () => "acp-session", capabilities), calls };
+		return { ctx: createAcpExtensionUiContext(connection, () => "acp-session", capabilities), calls, cancellations };
 	}
 
 	function formRequest(calls: CreateElicitationRequest[], index = 0) {
@@ -4437,12 +4445,13 @@ describe("ACP elicitation bridge", () => {
 
 	it("resolves to the stub fallback when dialogOptions.signal aborts mid-flight", async () => {
 		const pendingResponse = Promise.withResolvers<CreateElicitationResponse>();
-		const { ctx, calls } = bridge(() => pendingResponse.promise);
+		const { ctx, calls, cancellations } = bridge(() => pendingResponse.promise);
 		const controller = new AbortController();
 		const pending = ctx.select("X", ["a"], { signal: controller.signal });
 		controller.abort();
 		expect(await pending).toBeUndefined();
 		expect(calls).toHaveLength(1);
+		expect(cancellations).toHaveLength(1);
 		pendingResponse.resolve({ action: "decline" });
 	});
 
@@ -4450,7 +4459,7 @@ describe("ACP elicitation bridge", () => {
 		{ name: "fires onTimeout", throws: false },
 		{ name: "tolerates a throwing onTimeout", throws: true },
 	])("resolves to the stub fallback when dialogOptions.timeout expires and $name", async ({ throws }) => {
-		const { ctx, calls } = bridge(never);
+		const { ctx, calls, cancellations } = bridge(never);
 		let fired = 0;
 		const onTimeout = () => {
 			fired++;
@@ -4459,6 +4468,7 @@ describe("ACP elicitation bridge", () => {
 		expect(await ctx.select("Pick", ["a"], { timeout: 1, onTimeout })).toBeUndefined();
 		expect(fired).toBe(1);
 		expect(calls).toHaveLength(1);
+		expect(cancellations).toHaveLength(1);
 	});
 });
 
