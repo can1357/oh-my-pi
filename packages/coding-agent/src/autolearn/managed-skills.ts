@@ -10,7 +10,7 @@
 import { constants as fsConstants, type Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getAgentDir, isEnoent, parseFrontmatter } from "@oh-my-pi/pi-utils";
+import { getAgentDir, isEnoent, normalizeFrontmatterKeys, parseFrontmatter } from "@oh-my-pi/pi-utils";
 import { YAML } from "bun";
 
 /** Provider id stamped on discovered managed skills (distinguishes them from authored). */
@@ -166,14 +166,23 @@ function nextProvenance(
 }
 
 /**
- * Serialize the `name`/`description` frontmatter block (plus provenance when
- * given) via the repo's YAML helper (round-trips through `parseFrontmatter`).
+ * Serialize managed skill fields via YAML, round-tripping through `parseFrontmatter`.
+ * Only on-disk enablement, visibility flags and managed provenance are carried forward.
  */
-export function toSkillFrontmatter(name: string, description: string, provenance?: ManagedSkillProvenance): string {
+export function toSkillFrontmatter(
+	name: string,
+	description: string,
+	provenance?: ManagedSkillProvenance,
+	prior?: Record<string, unknown>,
+): string {
+	const { enabled, hide, disableModelInvocation } = prior ? normalizeFrontmatterKeys(prior) : {};
 	const frontmatter = YAML.stringify(
 		{
 			name,
 			description: sanitizeManagedDescription(description),
+			...(typeof enabled === "boolean" ? { enabled } : {}),
+			...(typeof hide === "boolean" ? { hide } : {}),
+			...(typeof disableModelInvocation === "boolean" ? { "disable-model-invocation": disableModelInvocation } : {}),
 			...(provenance ? { [MANAGED_SKILL_PROVENANCE_KEY]: provenance } : {}),
 		},
 		null,
@@ -276,9 +285,11 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 	if (!body) {
 		throw new Error(`Managed skill "${name}" needs a non-empty body.`);
 	}
-	const render = (prior: ManagedSkillProvenance | undefined): Buffer => {
-		const provenance = nextProvenance(input.action, prior, input.origin, new Date().toISOString());
-		const content = Buffer.from(`${toSkillFrontmatter(name, description, provenance)}\n${body}\n`, "utf8");
+	const render = (prior?: Record<string, unknown>): Buffer => {
+		const stored = prior && readManagedSkillProvenance(prior);
+		const provenance = nextProvenance(input.action, stored, input.origin, new Date().toISOString());
+		const header = toSkillFrontmatter(name, description, provenance, prior);
+		const content = Buffer.from(`${header}\n${body}\n`, "utf8");
 		// Cap the UTF-8 byte size of the FINAL file (body + description + frontmatter),
 		// not the UTF-16 code-unit length of the body alone.
 		if (content.byteLength > MAX_MANAGED_SKILL_BYTES) {
@@ -290,7 +301,7 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 	};
 	// Fail an oversized create/update before touching the filesystem; an update
 	// re-renders below once the stored provenance is known.
-	render(undefined);
+	render();
 	return serializeSkillMutation(name, async () => {
 		await assertManagedRootSafe();
 		const dir = path.join(getManagedSkillsDir(), name);
@@ -308,7 +319,7 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 			);
 		}
 		if (input.action === "create") {
-			const content = render(undefined);
+			const content = render();
 			await fs.mkdir(dir, { recursive: true });
 			// O_CREAT|O_EXCL ("wx"): atomic create that fails if the file already
 			// exists (closing the check-then-write race) and refuses a symlinked SKILL.md.
@@ -341,13 +352,13 @@ export async function writeManagedSkill(input: WriteManagedSkillInput): Promise<
 		try {
 			const openStat = await handle.stat();
 			assertManagedSkillFileSafeForUpdate(name, openStat);
-			// Carry the stored provenance forward (created date, contributing sessions/projects).
+			// Read settings and provenance from the same handle we will update.
 			const { frontmatter } = parseFrontmatter(await handle.readFile({ encoding: "utf8" }), {
 				source: file,
 				rawKeys: true,
 				level: "off",
 			});
-			const content = render(readManagedSkillProvenance(frontmatter));
+			const content = render(frontmatter);
 			await handle.truncate(0);
 			// Positional writes: the read above advanced the handle's file position.
 			let offset = 0;
