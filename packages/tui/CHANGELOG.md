@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Motty is recognized: desktop notifications for completed turns and pending questions, Kitty inline images and OSC 8 links now work in it, including inside tmux with `allow-passthrough on` ([#25119](https://github.com/can1357/oh-my-pi/pull/25119) by [@docooler](https://github.com/docooler)).
+
+### Changed
+
+- In Kitty, Motty and other OSC 99 terminals, notifications for completed turns, errors and pending questions are no longer shown while you are looking at omp; the terminal shows them only when its window or tab is not focused ([#25119](https://github.com/can1357/oh-my-pi/pull/25119) by [@docooler](https://github.com/docooler)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Fixed

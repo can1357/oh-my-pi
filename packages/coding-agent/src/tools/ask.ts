@@ -527,6 +527,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			type: "ask",
 			urgency: "normal",
 			actions: "focus",
+			when: "unfocused",
 		});
 	}
 

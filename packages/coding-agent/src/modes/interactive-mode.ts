@@ -5299,6 +5299,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				body: "Plan ready for approval",
 				type: "completion",
 				actions: "focus",
+				when: "unfocused",
 			});
 		}
 		return promise;

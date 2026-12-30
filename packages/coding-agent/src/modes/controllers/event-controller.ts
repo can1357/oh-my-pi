@@ -3925,6 +3925,7 @@ export class EventController {
 			body: "Stopped with error",
 			type: "error",
 			actions: "focus",
+			when: "unfocused",
 		});
 	}
 
@@ -3950,6 +3951,7 @@ export class EventController {
 			body: "Complete",
 			type: "completion",
 			actions: "focus",
+			when: "unfocused",
 		});
 	}
 }
