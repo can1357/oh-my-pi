@@ -24,6 +24,8 @@ export interface ComposerStatusContent {
 	readonly content: string;
 	/** Cells of `content`. */
 	readonly width: number;
+	/** Segments that did not fit in `content`, for a second row (box only). */
+	readonly overflow?: string;
 }
 
 /** Where a shape's top chrome carries the status line. */
@@ -115,6 +117,8 @@ export interface ComposerShape {
 	sideWidth(paddingX: number): number;
 	/** Top chrome row, if any. */
 	top?(cx: ComposerChromeContext): string | undefined;
+	/** Second chrome row for the status segments the top row had no room for, if any. */
+	overflow?(cx: ComposerChromeContext): string | undefined;
 	/** A content row in its chrome, with an explicit text position when chrome precedes it. */
 	row(cx: ComposerRowContext): ComposerRowRender;
 	/** Bottom chrome row, if any. */
@@ -222,6 +226,15 @@ const box: ComposerShape = {
 		const content = status.width <= fill ? status.content : truncate(status.content, Math.max(0, fill - 1));
 		const used = status.width <= fill ? status.width : visibleWidth(content);
 		return left + content + cx.border(g.horizontal.repeat(Math.max(0, fill - used))) + right;
+	},
+	overflow(cx) {
+		const { box: g, paddingX, width, status } = cx;
+		if (!status?.overflow) return undefined;
+		const fill = Math.max(0, width - (paddingX + 1) * 2);
+		const content = truncate(status.overflow, fill);
+		const left = cx.border(`${g.vertical}${" ".repeat(paddingX)}`);
+		const right = cx.border(`${" ".repeat(paddingX)}${g.vertical}`);
+		return left + content + " ".repeat(Math.max(0, fill - visibleWidth(content))) + right;
 	},
 	row(cx) {
 		const { box: g, paddingX } = cx;
