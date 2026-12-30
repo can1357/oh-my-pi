@@ -9,6 +9,13 @@ provider "opencode-zen" {
 		supports-forced-tool-choice #false
 	}
 
+	// The proxy is not known to forward inline audio or video, which the Gemini class declares.
+	class "gemini" priority=1 {
+		input-modalities "text" "image"
+		models "gemini-decision-*" {
+			input-modalities "text"
+		}
+	}
 	// Replaces the OpenCode reasoning-model whenThinking fallback object.
 	// Applies to every completions-routed reasoning model, discovered ids
 	// included; the engine drops whenThinking for non-reasoning specs.

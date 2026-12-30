@@ -96,8 +96,19 @@ function prefixLength(messages: readonly Message[], entries: readonly LedgerEntr
 	return index;
 }
 
-/** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
-export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
+/**
+ * Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed.
+ * `recordedLedger` looks up a conversation's ledger, which still vouches for a checkpoint after local elisions
+ * changed the visible messages its digest covers.
+ * `hasConversation` skips checkpoints whose conversation store is no longer available on disk; it is asked
+ * newest candidate first and only until one store answers, so older conversations are never probed needlessly.
+ */
+export function planTurn(
+	messages: readonly Message[],
+	ledger: Ledger | undefined,
+	recordedLedger?: (conversationId: string) => Ledger | undefined,
+	hasConversation?: (conversationId: string) => boolean,
+): TurnPlan {
 	if (ledger) {
 		// Agy holds exactly the ledger: durable entries in order, plus the transient
 		// developers recorded mid-prefix. A rebuilt transcript that drops a recorded
@@ -132,11 +143,15 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	let hash: Bun.CryptoHasher | undefined;
 	let legacy: Bun.CryptoHasher | undefined;
 	let hashed = 0;
-	let latest: AntigravityCliPayload | undefined;
-	let replayStart = 0;
+	const candidates: { payload: AntigravityCliPayload; checkpoint: AntigravityCliCheckpoint; replayStart: number }[] =
+		[];
+	const prefixes = new Map<string, LedgerPrefix>();
+	let durable = 0;
 	for (let index = 0; index < messages.length; index++) {
-		const message = messages[index];
-		if (message?.role !== "assistant") continue;
+		const message = messages[index]!;
+		const durableIndex = durable;
+		if (!transientControl(message)) durable++;
+		if (message.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
 		hash ??= new Bun.CryptoHasher("sha256");
@@ -152,18 +167,44 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		// (pre-transient-marking) included every row. Accept either so old checkpoints still
 		// fork. A legacy match cannot resurrect a dropped or swapped directive: its digest
 		// counted the mode rows as recorded.
-		if (hash.copy().digest("hex") !== payload.digest && legacy?.copy().digest("hex") !== payload.digest) continue;
-		latest = payload;
-		replayStart = hashed;
+		if (hash.copy().digest("hex") !== payload.digest && legacy?.copy().digest("hex") !== payload.digest) {
+			let prefix = prefixes.get(payload.conversationId);
+			if (!prefix) {
+				const recorded = recordedLedger?.(payload.conversationId);
+				prefix = {
+					entries: recorded?.entries ?? [],
+					developers: recorded?.developers ?? [],
+					held: 0,
+					scanned: 0,
+				};
+				prefixes.set(payload.conversationId, prefix);
+			}
+			if (prefix.entries[durableIndex]?.turnDigest !== payload.digest || !holdsThrough(prefix, messages, index)) continue;
+			// Local elision tolerance must not bypass the transient-row check: a dropped plan, vibe,
+			// or prewalk row still reseeds fresh, and a changed or inserted one mismatches.
+			const throughCheckpoint: Ledger = {
+				entries: prefix.entries.slice(0, durableIndex + 1),
+				developers: prefix.developers.filter(row => row.afterIndex <= durableIndex),
+			};
+			if (midPrefixDevelopers(messages, throughCheckpoint) !== "match") continue;
+		}
+		candidates.push({ payload, checkpoint: payload.checkpoint, replayStart: hashed });
 	}
-	if (!latest?.checkpoint) return { kind: "fresh", replay: [...messages] };
-	return {
-		kind: "restore",
-		conversationId: latest.conversationId,
-		digest: latest.digest,
-		checkpoint: latest.checkpoint,
-		replay: messages.slice(replayStart),
-	};
+	// Store availability is probed from the newest transcript-valid checkpoint backwards and stops at the
+	// first store still on disk, so a usable newest checkpoint never lists account directories for every
+	// older conversation.
+	for (let index = candidates.length - 1; index >= 0; index--) {
+		const { payload, checkpoint, replayStart } = candidates[index]!;
+		if (hasConversation && !hasConversation(payload.conversationId)) continue;
+		return {
+			kind: "restore",
+			conversationId: payload.conversationId,
+			digest: payload.digest,
+			checkpoint,
+			replay: messages.slice(replayStart),
+		};
+	}
+	return { kind: "fresh", replay: [...messages] };
 }
 
 function updateTranscriptHash(hash: Bun.SHA256 | Bun.CryptoHasher, message: Message): void {
@@ -320,6 +361,29 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	if (dropped === undefined || dropped === 0) return false;
 	if (current.omitted === "all") return !current.parts.some(part => part.type === "image");
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
+}
+
+/** A recorded ledger and how many of its leading durable entries the visible messages are known to match. */
+interface LedgerPrefix {
+	readonly entries: readonly LedgerEntry[];
+	readonly developers: readonly LedgerDeveloper[];
+	held: number;
+	/** Raw message index up to which the messages matched the entries. */
+	scanned: number;
+}
+
+/** Whether the durable entries through `end` match, checking only those no earlier checkpoint reached. */
+function holdsThrough(prefix: LedgerPrefix, messages: readonly Message[], end: number): boolean {
+	while (prefix.scanned <= end) {
+		const message = messages[prefix.scanned]!;
+		if (!transientControl(message)) {
+			const entry = prefix.entries[prefix.held];
+			if (!entry || !holds(entry, message)) return false;
+			prefix.held++;
+		}
+		prefix.scanned++;
+	}
+	return true;
 }
 
 /**

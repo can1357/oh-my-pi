@@ -36,7 +36,7 @@ mod zsh;
 
 use std::{
 	collections::{HashMap, HashSet, VecDeque},
-	sync::Arc,
+	sync::{Arc, OnceLock},
 	task::Waker,
 };
 
@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 
 /// zsh/newuser's startup check, for the process shell's startup files.
 pub use self::builtins::zsh_mod_newuser::startup_scripts as newuser_startup_scripts;
+pub(crate) use self::probe::path_separator;
 pub use self::{
 	api::ShellApi,
 	arith::Cache as ArithCache,
@@ -73,7 +74,7 @@ use crate::bash::{
 	event::{AssignScope, Event, EventData, EventMask, Origin, OriginChain, OriginLink},
 	fd::{FdOrigin, FdRef, FdTable},
 	fs::File,
-	host::{EnvView, Host, StdFd, Verdict},
+	host::{EnvView, ExtProc, Host, StdFd, Verdict},
 	ids::{CallId, CmdTag, Dialect, JobId, JobToken, ModeId, RunId, ToolRef, UnitId, Vpid},
 	image::Records,
 	ir::{self, Unit},
@@ -560,11 +561,12 @@ pub struct Kernel {
 	/// scheduler after it (`Shell::adopt`); empty between turns, not
 	/// imaged.
 	pub settled:            Vec<(Vpid, u32)>,
-	/// `(OS pid, vproc, job)`: a job's `$!` names a program a vproc other
-	/// than the job's own runs (a background pipeline's last stage), so
-	/// `kill` of that pid signals that vproc, and finds no process once it
-	/// ended though the job runs on. Dropped when the job ends; not imaged
-	/// (a restored shell signals the job's vproc).
+	/// `(pid, vproc, job)`: a background job's `$!` names another vproc than
+	/// the job's own, the last stage of its pipeline: by its program's OS pid,
+	/// or by the job's virtual pid when it runs no program. `kill` of that pid
+	/// signals that vproc, and finds no process once it ended though the job
+	/// runs on. Dropped when the job ends. Only virtual pids are imaged (a
+	/// restored shell lost the programs, and signals the job's vproc).
 	pub pid_owners:         Vec<(u32, Vpid, Vpid)>,
 	/// The math options ([`zsh::arith::math_options`]) last read for a vproc
 	/// without an image (the root), with the [`state::Root::opts_gen`] and mode
@@ -576,6 +578,27 @@ pub struct Kernel {
 	/// Job control of the interactive shell (process groups, the
 	/// terminal, stop events); not imaged.
 	pub jobctl:             jobctl::JobCtl,
+	/// The jobs forks may list ([`Shell::live_jobs`]); not imaged.
+	job_ends:               HashMap<Vpid, JobEnd>,
+}
+
+/// A job that runs in the shell a fork came from, for the fork to follow.
+#[derive(Clone)]
+pub(crate) struct LiveJob {
+	pub vpid: Vpid,
+	/// Its status, once it ended.
+	pub end:  Arc<OnceLock<i32>>,
+}
+
+/// The side of [`LiveJob::end`] the shell that runs the job holds. The job is
+/// lost (status 137) with it.
+#[derive(Default)]
+struct JobEnd(Arc<OnceLock<i32>>);
+
+impl Drop for JobEnd {
+	fn drop(&mut self) {
+		self.0.get_or_init(|| 137);
+	}
 }
 
 struct BackgroundUnit {
@@ -715,6 +738,7 @@ impl Kernel {
 			math_opts: None,
 			deferrals: Vec::new(),
 			jobctl: jobctl::JobCtl::default(),
+			job_ends: HashMap::new(),
 		}
 	}
 
@@ -877,6 +901,9 @@ impl Kernel {
 		status: i32,
 	) {
 		self.pid_owners.retain(|&(.., job)| job != vpid);
+		if let Some(end) = self.job_ends.remove(&vpid) {
+			end.0.get_or_init(|| status);
+		}
 		let rec = Record::Proc { parent, status: Some(status) };
 		self.root.write(store, Change::Put(Key::Proc(vpid), rec));
 	}
@@ -1821,6 +1848,29 @@ impl Shell {
 		}
 	}
 
+	/// The root's own jobs that have not ended.
+	pub(crate) fn live_jobs(&mut self) -> impl Iterator<Item = LiveJob> {
+		let ends = &mut self.k.job_ends;
+		self.procs[0]
+			.jobs
+			.iter()
+			.filter(|j| j.own() && !matches!(j.state, proc::JobState::Done(_)))
+			.map(|j| LiveJob { vpid: j.vpid, end: ends.entry(j.vpid).or_default().0.clone() })
+	}
+
+	/// The job `vpid` ended with `status` in the sibling shell that ran it:
+	/// here it is now a finished job to report and collect.
+	pub(crate) fn source_job_ended(&mut self, store: &mut dyn StateStore, vpid: Vpid, status: i32) {
+		let root = &mut self.procs[0];
+		if let Some(job) = root.jobs.by_vpid_mut(vpid)
+			&& job.in_sibling()
+		{
+			job.state = proc::JobState::Done(status);
+			job.notified = false;
+			self.k.proc_exited(store, vpid, Some(root.vpid), status);
+		}
+	}
+
 	/// Whether root option `opt` is on between runs. A store failure reads as
 	/// off and abandons every script at the next scheduler turn.
 	pub(crate) fn root_option(&mut self, store: &mut dyn StateStore, opt: OptId) -> bool {
@@ -2260,7 +2310,7 @@ impl Shell {
 	fn job_changed(&mut self, cx: &mut Cx<'_>, vpid: Vpid, stop: Option<Signal>) {
 		for p in &mut self.procs {
 			// The owner's entry, not a subshell's copy of it.
-			if p.jobs.by_vpid(vpid).is_none_or(|j| j.inherited) {
+			if p.jobs.by_vpid(vpid).is_none_or(|j| !j.own()) {
 				continue;
 			}
 			if p.jobs.subshell
@@ -2755,6 +2805,12 @@ impl Shell {
 			if self.procs[i].parent.is_none() && zle::signal(&mut self.procs[i], sig, trap.is_some()) {
 				continue;
 			}
+			// `SIGCONT` continues a stopped process even when it is trapped or
+			// ignored.
+			if sig == Signal::Cont && self.procs[i].stopped {
+				set_stopped(&mut self.procs[i], false);
+				changed.push((self.procs[i].vpid, None));
+			}
 			if let Some(ignored) = trap {
 				if !ignored {
 					let process = &mut self.procs[i];
@@ -2841,6 +2897,43 @@ impl Shell {
 
 	pub(crate) fn unit_live(&self, token: JobToken) -> bool {
 		self.k.units.values().any(|u| u.token == token)
+	}
+
+	/// Take over everything this run started, before its process shell stops:
+	/// hand out the running programs, so that cancellation unwinding their
+	/// frames does not arm the spawner's independent TERM-to-KILL timer, and
+	/// attach the `nohup` trees, which have no shell left to outlive.
+	pub(crate) fn take_run_externals(&mut self, run: RunId) -> Vec<Box<dyn ExtProc>> {
+		let mut programs = Vec::new();
+		for p in &mut self.procs {
+			if p.lineage.run() != run || p.lineage.unit.is_some() {
+				continue;
+			}
+			if p.lineage.detached {
+				let attached = crate::bash::Lineage { detached: false, ..*p.lineage };
+				p.lineage.set(attached, run);
+			}
+			for scratch in p.frames.iter_mut().filter_map(|f| f.scratch.as_mut()) {
+				match std::mem::take(&mut scratch.live) {
+					Live::Ext(mut child) => {
+						child.take_custody();
+						programs.push(child);
+					},
+					other => scratch.live = other,
+				}
+			}
+		}
+		programs
+	}
+
+	/// A queued root result can precede the cancel request or a nested
+	/// shell finishing its TERM or EXIT trap. Detached trees outlive it.
+	pub(crate) fn cancellation_pending(&self, run: RunId) -> bool {
+		self.k.ctl.word() & CANCEL != 0
+			|| self
+				.procs
+				.iter()
+				.any(|p| p.trap_frames != 0 && p.lineage.run() == run && !p.lineage.detached)
 	}
 
 	/// Signal one tracked command, even when it has been disowned.
@@ -3313,6 +3406,7 @@ impl Vproc {
 			stopped: false,
 			transient,
 			exit_trap_run: false,
+			reader: false,
 			jobs: proc::JobTable::default(),
 			last_bg: proc::LastBg::default(),
 			getopts: proc::GetoptsState { optind: None, next: None, at: None },

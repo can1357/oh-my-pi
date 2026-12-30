@@ -279,14 +279,14 @@ export function parseLiveServerEvent(payload: unknown): LiveServerEvent | null {
 	}
 }
 
-/** Seed items for earlier conversation turns, oldest first. */
+/** Seed items for earlier conversation turns, oldest first. Codex refuses the call over a lone surrogate. */
 export function buildLiveInitialItems(
 	turns: readonly { role: "user" | "assistant"; text: string }[],
 ): LiveInitialItem[] {
 	return turns.map(({ role, text }) => ({
 		type: "message",
 		role,
-		content: [{ type: role === "assistant" ? "output_text" : "input_text", text }],
+		content: [{ type: role === "assistant" ? "output_text" : "input_text", text: text.toWellFormed() }],
 	}));
 }
 
