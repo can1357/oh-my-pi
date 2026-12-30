@@ -484,11 +484,14 @@ function resolveVertexRequest(input: string | URL | Request): string | URL | Req
 
 	const rewriteUrl = (url: string): string => {
 		let rewritten = url;
-		if (hasVertexUrlTemplate(url)) {
+		if (url.includes("{location}-aiplatform.googleapis.com") || url.includes("%7Blocation%7D-aiplatform.googleapis.com")) {
 			const host = resolveVertexEndpointHost(location);
-			rewritten = url
+			rewritten = rewritten
 				.replace("https://{location}-aiplatform.googleapis.com", `https://${host}`)
-				.replace("https://%7Blocation%7D-aiplatform.googleapis.com", `https://${host}`)
+				.replace("https://%7Blocation%7D-aiplatform.googleapis.com", `https://${host}`);
+		}
+		if (hasVertexUrlTemplate(url)) {
+			rewritten = rewritten
 				.replaceAll("{project}", encodeURIComponent(project))
 				.replaceAll("%7Bproject%7D", encodeURIComponent(project))
 				.replaceAll("{location}", encodeURIComponent(location))
