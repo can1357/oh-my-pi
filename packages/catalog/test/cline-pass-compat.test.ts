@@ -117,7 +117,8 @@ describe("ClinePass catalog", () => {
 			max: "max",
 		});
 		expect(compat.reasoningContentField).toBe("reasoning");
-		expect(compat.requiresReasoningContentForToolCalls).toBe(true);
+		expect(compat.requiresReasoningContentForToolCalls).toBe(false);
+		expect(compat.replayReasoningContent).toBe(true);
 		expect(compat.supportsDeveloperRole).toBe(false);
 		expect(compat.supportsStore).toBe(true);
 		expect(compat.disableReasoningOnForcedToolChoice).toBe(false);

@@ -13,7 +13,7 @@ import { type AgentRef, AgentRegistry, type AgentRegistryApi, MAIN_AGENT_ID } fr
 import { isSessionTreeRef, registerPersistedSubagents } from "../registry/persisted-agents";
 import { type AiuTotals, sessionAiu } from "../session/aiu-billing";
 import type { UsageStatistics } from "../session/session-entries";
-import { normalizeAssistantUsage, parseSessionEntries } from "../session/session-loader";
+import { normalizeAssistantMessage, parseSessionEntries } from "../session/session-loader";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "../session/compaction/labels";
 import { SHAKE_DELTA_TYPE } from "../session/compaction/types";
 import { createCompactionMarker } from "../session/transcript/idle-compaction-marker";
@@ -28,7 +28,7 @@ export const agentTranscriptSource: AgentTranscriptSource = {
 		const entries: AgentTranscriptEntry[] = [];
 		for (const entry of parseSessionEntries(text)) {
 			if (entry.type === "message") {
-				if (entry.message.role === "assistant") normalizeAssistantUsage(entry.message);
+				if (entry.message.role === "assistant") normalizeAssistantMessage(entry.message);
 				entries.push(entry);
 			} else if (
 				entry.type === "compaction" ||
