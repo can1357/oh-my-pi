@@ -39,8 +39,8 @@ export type UiEvent =
 			readonly item: string;
 			readonly value: boolean | number | string | readonly string[] | null;
 	  }
-	/** An `image` node's annotated picture or edited pasted-text content for a paste chip. */
-	| { readonly type: "change"; readonly key: string; readonly value: TspPicture | string }
+	/** An annotated picture, edited pasted-text content, or a committed slider value. */
+	| { readonly type: "change"; readonly key: string; readonly value: TspPicture | string | number }
 	/** An edit over the selection of an `editor`/`input` (see {@link TextEdit}). */
 	| ({ readonly type: "edit"; readonly key: string } & TextEdit)
 	/** Undo the last change to an `editor`/`input`'s text. */
