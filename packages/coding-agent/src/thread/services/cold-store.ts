@@ -80,6 +80,15 @@ export const coldStoreThreadService = {
 		return { files };
 	},
 
+	onWorkerStopped(peer: WorkerPeer): void {
+		workerFiles.get(peer.threadId)?.closeAll();
+		workerFiles.delete(peer.threadId);
+	},
+
+	installWorker(link: WorkerThreadLink): void {
+		link.importClass<RemoteSpillFiles, SpillFilesProtocol>(SPILL_FILES_KIND, remote => new RemoteSpillFiles(remote));
+	},
+
 	boot(globals: unknown): void {
 		if (!isColdStoreGlobals(globals) || !(globals.files instanceof RemoteSpillFiles)) {
 			throw new Error("cold-store service: boot globals lack the main thread's spill files");
