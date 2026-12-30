@@ -883,10 +883,16 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 				},
 			);
 			if (outcome.isError && batch?.flush) {
-				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal, destination =>
+					this.#deferredDiagnostics.begin(destination),
+				);
 			}
 		} catch (error) {
-			if (batch?.flush) await flushLspWritethroughBatch(batch.id, this.session.cwd, signal);
+			if (batch?.flush) {
+				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal, destination =>
+					this.#deferredDiagnostics.begin(destination),
+				);
+			}
 			throw error;
 		} finally {
 			editSession.close();
@@ -1340,7 +1346,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			this.session.bumpFileMutationVersion?.(request.path);
 			const diagnostics =
 				request.flushLsp && request.lspBatchId
-					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal)
+					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal, destination =>
+							this.#deferredDiagnostics.begin(destination),
+						)
 					: undefined;
 			return {
 				written: "",
@@ -1378,7 +1386,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			this.session.bumpFileMutationVersion?.(request.moveTo);
 			const diagnostics =
 				request.flushLsp && request.lspBatchId
-					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal)
+					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal, destination =>
+							this.#deferredDiagnostics.begin(destination),
+						)
 					: undefined;
 			return {
 				written: request.content,
@@ -1428,9 +1438,8 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 					}
 				: undefined,
 			destination => {
-				if (destination !== request.path) return undefined;
-				began = true;
-				return this.#deferredDiagnostics.begin(request.path);
+				if (destination === request.path) began = true;
+				return this.#deferredDiagnostics.begin(destination);
 			},
 		);
 
