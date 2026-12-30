@@ -3744,6 +3744,25 @@ export class Settings {
 			raw.inlineToolDescriptors = raw.inlineToolDescriptors ? "on" : "off";
 		}
 
+		// tools.codemode: boolean -> enum (off | on | only). Early codemode configs
+		// used `true`/`false` before `only` mode existed; preserve the explicit choice.
+		// Handles nested and quoted-dotted sources; an explicit new mode wins.
+		const codemodeToolsObj = isRecord(raw.tools) ? raw.tools : undefined;
+		const legacyCodemode =
+			typeof codemodeToolsObj?.codemode === "boolean"
+				? codemodeToolsObj.codemode
+				: typeof raw["tools.codemode"] === "boolean"
+					? raw["tools.codemode"]
+					: undefined;
+		if (legacyCodemode !== undefined) {
+			if (!isRecord(raw.tools)) raw.tools = {};
+			const target = raw.tools as Record<string, unknown>;
+			const current = target.codemode;
+			const currentIsMode = current === "off" || current === "on" || current === "only";
+			if (!currentIsMode) target.codemode = legacyCodemode ? "on" : "off";
+			delete raw["tools.codemode"];
+		}
+
 		// find.enabled: boolean -> enum (auto | on | off). Preserve an explicit
 		// choice; unset installs get `auto`, which enables `find` only when the
 		// judge role resolves to a native System One model.
