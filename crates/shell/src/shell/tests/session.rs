@@ -536,7 +536,8 @@ fn named_searches_pipe_json_lines_and_vimgrep_records() {
 	std::fs::write(dir.path().join("l"), "foo bar ".repeat(1024) + "\n").expect("write dense line");
 
 	let (result, output) = capture_on_runtime(
-		"rg --json hit h | head -1; grep -n hit h | head -1; rg --vimgrep foo l | wc -c",
+		"rg --json hit h | head -1; grep -n hit h | head -1; rg --vimgrep foo l | wc -c
+		 rg --json foo l | jq 'select(.type == \"match\").data.submatches | length'",
 		Some(dir.path().to_path_buf()),
 		8,
 	)
@@ -549,6 +550,7 @@ fn named_searches_pipe_json_lines_and_vimgrep_records() {
 	assert_eq!(begin["data"]["path"]["text"], "h");
 	assert_eq!(lines.next(), Some("1:hit word"));
 	assert_eq!(lines.next().map(str::trim), Some("8398708"));
+	assert_eq!(lines.next(), Some("1024"), "a record longer than its buffer stays whole");
 }
 
 /// Blocking sorts waiting on their inputs must not starve the search writers.

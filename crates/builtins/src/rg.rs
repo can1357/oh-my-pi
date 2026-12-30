@@ -1575,6 +1575,46 @@ async fn push_all<M: Matcher, S: Sink<Error = io::Error>>(
 	search.finish()
 }
 
+/// Gathers a JSON record before it reaches an output that locks on each write.
+///
+/// The printer writes a record in about ninety fragments. The last is a lone
+/// newline, and no other is, since JSON escapes them inside strings.
+struct JsonRecords<W> {
+	record: Vec<u8>,
+	out:    W,
+}
+
+impl<W: Write> JsonRecords<W> {
+	/// Bytes gathered before a record longer than that is passed on in pieces.
+	const CAPACITY: usize = 8 * 1024;
+
+	fn new(out: W) -> Self {
+		Self { record: Vec::with_capacity(Self::CAPACITY), out }
+	}
+
+	fn pass_on(&mut self) -> io::Result<()> {
+		let passed = self.out.write_all(&self.record);
+		self.record.clear();
+		passed
+	}
+}
+
+impl<W: Write> Write for JsonRecords<W> {
+	#[inline]
+	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+		self.record.extend_from_slice(buf);
+		if matches!(buf, [b'\n']) || self.record.len() >= Self::CAPACITY {
+			self.pass_on()?;
+		}
+		Ok(buf.len())
+	}
+
+	fn flush(&mut self) -> io::Result<()> {
+		self.pass_on()?;
+		self.out.flush()
+	}
+}
+
 /// Searches `input`, appending the output to `out` and returning whether anything matched.
 async fn process_input<M: Matcher, W: Write>(
 	matcher: &M,
@@ -1798,15 +1838,14 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 
 	async fn search_named(&self, output: &SearchOutput, terminator: Option<u8>, block_buffered: bool) -> FileSearch {
 		let display = (self.show_names || self.opts.json).then_some(self.operand.as_encoded_bytes());
-		process_file(
-			self,
-			&mut Scratch::new(&self.searcher),
-			&self.root,
-			display,
-			&mut output.writer(terminator),
-			(!block_buffered).then_some(output),
-		)
-		.await
+		let mut scratch = Scratch::new(&self.searcher);
+		let mut out = output.writer(terminator);
+		let stream = (!block_buffered).then_some(output);
+		if self.opts.json {
+			process_file(self, &mut scratch, &self.root, display, &mut JsonRecords::new(out), stream).await
+		} else {
+			process_file(self, &mut scratch, &self.root, display, &mut out, stream).await
+		}
 	}
 }
 
