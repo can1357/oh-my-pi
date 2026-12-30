@@ -1293,3 +1293,22 @@ test("shows which parts of an oversized dropdown note are offscreen and saves th
 	expect(f.model.notes()).toEqual([expect.objectContaining({ value: "us", text: draft })]);
 	expect(titleRow()).toStartWith("╭─ Ask");
 });
+
+test("decodes HTML5 named entities such as arrows in form prose and option labels", () => {
+	const html = `<form>
+		<p>Built-in push mirroring (GL &rarr; GH) leaves pull (GH &rarr; GL) to this VM.</p>
+		<fieldset>
+			<legend>Sync direction</legend>
+			<label><input type="radio" name="dir" value="one" checked> GitHub &rarr; GitLab only</label>
+			<label><input type="radio" name="dir" value="bi"> Bidirectional (GH &harr; GL)</label>
+		</fieldset>
+	</form>`;
+	using f = formTerm(html, { columns: 100, rows: 16 });
+	const screen = f.text();
+	expect(screen).toContain("(GL → GH)");
+	expect(screen).toContain("(GH → GL)");
+	expect(screen).toContain("GitHub → GitLab only");
+	expect(screen).toContain("Bidirectional (GH ↔ GL)");
+	expect(screen).not.toContain("&rarr;");
+	expect(screen).not.toContain("&harr;");
+});

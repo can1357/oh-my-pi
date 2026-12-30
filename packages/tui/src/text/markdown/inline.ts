@@ -2,6 +2,7 @@
  * Inline Markdown → one styled string (may hold `\n` from hard breaks and
  * soft line breaks; the block renderer wraps it).
  */
+import { decodeEntities } from "@oh-my-pi/pi-utils/dom/parser";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { languageKey } from "../../theme/symbols";
 import { SgrState, sgrParams } from "../ansi";
@@ -42,26 +43,7 @@ export interface InlineEnvironment {
 	readonly inLink?: boolean;
 }
 
-const ENTITY: Readonly<Record<string, string>> = {
-	amp: "&",
-	lt: "<",
-	gt: ">",
-	quot: '"',
-	apos: "'",
-	nbsp: " ",
-};
-
-/** Decode HTML character references (`&amp;`, `&#128512;`, `&#x1F600;`). */
-export function decodeEntities(text: string): string {
-	if (!text.includes("&")) return text;
-	return text.replace(/&(#\d+|#x[\da-f]+|[a-z]+);/gi, (whole, body: string) => {
-		if (body[0] === "#") {
-			const code = body[1] === "x" || body[1] === "X" ? Number.parseInt(body.slice(2), 16) : Number(body.slice(1));
-			return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
-		}
-		return ENTITY[body.toLowerCase()] ?? whole;
-	});
-}
+export { decodeEntities };
 
 /** A hex color written in prose: 6 digits, or 3 digits with at least one letter; not part of a word. */
 const PROSE_HEX = /(^|[^\w#&])(#(?:[\da-f]{6}|(?=[\da-f]{0,2}[a-f])[\da-f]{3}))(?![\w-])/gi;
