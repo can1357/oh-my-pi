@@ -5,6 +5,8 @@
 ### Fixed
 
 - Fixed OpenAI remote compaction rejecting short audio clips as too large by counting input audio as media instead of its base64 text ([#24055](https://github.com/can1357/oh-my-pi/issues/24055), [#24079](https://github.com/can1357/oh-my-pi/pull/24079) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Telemetry cost estimation and usage events for direct Anthropic turns now report the provider's served tier instead of the requested Fast tier when a turn is downgraded or unattested ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
+- Remote compaction no longer splits an emoji or other supplementary character when shortening a kept user message, which made every later request fail with HTTP 400 ([#24857](https://github.com/can1357/oh-my-pi/issues/24857)).
 
 ## [19.8.16] - 2026-12-29
 
