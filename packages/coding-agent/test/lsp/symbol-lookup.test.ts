@@ -28,6 +28,7 @@ test("findSymbolInFile finds the Nth whole-word occurrence when no line is given
 	expect(await findSymbolInFile(file, "target")).toEqual({ line: 2, character: 9 });
 	expect(await findSymbolInFile(file, "target#2")).toEqual({ line: 3, character: 0 });
 	await expect(findSymbolInFile(file, "missing")).rejects.toThrow('Symbol "missing" not found');
+	await expect(findSymbolInFile(file, "targetVal")).rejects.toThrow('only part of "targetValue" on line 1');
 });
 
 test("resolveDiagnosticTargets accepts a ;-separated list of paths and globs", async () => {

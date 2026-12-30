@@ -3,7 +3,7 @@
  *
  * `say` asks the host first: when the session has speech set up — vocalization
  * on, an explicit `speech` role, or the local model already installed — the
- * text is synthesized by the same speech-role chain the `tts` tool uses and
+ * text is synthesized by the same speech-role chain `media.speech.speak` uses and
  * played through the streaming player (or returned as PCM for `say -o`).
  * Otherwise the answer is `configured: false` and `say` uses the system
  * synthesizer; it asks again with `required` when the system has none.
@@ -13,7 +13,7 @@
  * options with no equivalent are ignored.
  */
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
-import { MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { MediaJobUnsettledError, MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { isSpeechApi, speechModelSupportsFormat, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import {
 	type ShellSpeech,
@@ -27,7 +27,7 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { ToolSession } from "../tools";
-import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tools/tts";
+import { resolveSpeechCandidates, XAI_BUILTIN_VOICES } from "../tools/media-speech";
 import { isTtsModelCached } from "./downloader";
 import {
 	DEFAULT_TTS_VOICE,
@@ -185,7 +185,8 @@ export class ShellSpeechHost {
 					try {
 						chunks = await this.#synthesizeCloud(backend.model, backend.registry, request, abort.signal);
 					} catch (error) {
-						if (abort.signal.aborted) throw error;
+						// An unsettled job is billed: another candidate would pay for the speech twice.
+						if (abort.signal.aborted || error instanceof MediaJobUnsettledError) throw error;
 						if (error instanceof MissingApiKeyError || error instanceof ProviderHttpError) {
 							failures.push(`${backend.model.provider}/${backend.model.id}: ${error.message}`);
 							continue;
@@ -247,6 +248,7 @@ export class ShellSpeechHost {
 			model.api === "openai-speech" && typeof request.rate === "number"
 				? Math.min(CLOUD_SPEED_MAX, Math.max(CLOUD_SPEED_MIN, request.rate / SAY_DEFAULT_RATE))
 				: undefined;
+		const sessionId = this.#session.getSessionId?.();
 		const result = await this.#services.synthesizeCloud(
 			model,
 			{
@@ -256,9 +258,10 @@ export class ShellSpeechHost {
 				...(speed !== undefined ? { speed } : {}),
 			},
 			{
-				apiKey: registry.resolver(model, this.#session.getSessionId?.()),
+				apiKey: registry.resolver(model, sessionId),
 				fetch: this.#session.fetch,
 				signal,
+				sessionId,
 			},
 		);
 		const chunk = decodeWav(result.audio);

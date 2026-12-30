@@ -219,7 +219,7 @@ function OpenField(props: {
 			<input
 				sendable={false}
 				text={secret ? mask(answer.text.text) : answer.text.text}
-				cursor={secret ? 0 : answer.text.cursor}
+				cursor={secret ? mask(answer.text.text.slice(0, answer.text.cursor)).length : answer.text.cursor}
 				decor={secret ? undefined : editorDecor(answer.document)}
 				onEdit={edit => model.edit({ kind: "text", field: index }, edit)}
 				placeholder={field.placeholder || undefined}
@@ -475,6 +475,7 @@ function Group(
 function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: number }): JSXNode {
 	const model = props.model;
 	const active = model.active();
+	const progress = model.progress();
 	// Enter on the Submit row presses its picked button: Submit, one of the form's actions, or Cancel.
 	const pressed = active === "submit" ? model.pressed() : undefined;
 	const enterSubmits = (active === "submit" && !pressed) || model.sole;
@@ -494,6 +495,7 @@ function Actions(props: { readonly model: HtmlFormModel; readonly remaining?: nu
 	};
 	return (
 		<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
+			{progress ? <text role="omp.ask.card.progress" spans={[{ s: "muted", t: progress }]} /> : null}
 			{props.remaining !== undefined ? (
 				<text
 					role="omp.ask.summary"
@@ -549,7 +551,6 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 			role="omp.ask.card"
 			gap="md"
 			transition="layout"
-			reveal="start"
 			term={look}
 			onKey={key => {
 				restart();
@@ -564,13 +565,6 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 				model.action(act, event.key);
 			}}
 		>
-			<row key="head" motionKey="head" role="omp.ask.card.head" align="baseline" gap="sm" justify="between">
-				<text role="omp.ask.card.tag" spans={[{ s: "accent", t: "ask" }]} />
-				{() => {
-					const progress = model.progress();
-					return progress ? <text role="omp.ask.card.progress" spans={[{ s: "muted", t: progress }]} /> : null;
-				}}
-			</row>
 			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (props.skipNotice?.() ? "drop" : undefined)}>
 				{() => {
 					const parts = { model, media: props.media?.(), pictureRows: pictureRows() };
