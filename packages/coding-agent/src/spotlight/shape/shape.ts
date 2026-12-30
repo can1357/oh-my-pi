@@ -50,6 +50,7 @@ import {
 	fillSmallGaps,
 	foldDividers,
 	keepCommitHeaders,
+	labelsOf,
 	lineShape,
 	uniformShape,
 	COMMIT,
@@ -142,7 +143,7 @@ const DOC_WHOLE = 6_000;
  * A result of a tool without steps of its own this short, in characters and lines, passes whole (under every size
  * the steps act on) but for runs of lines already seen that pay for their marker ({@link SHORT_SEEN_RUN}).
  */
-const SHORT_CHARS = 3_900;
+export const SHORT_CHARS = 3_900;
 const SHORT_LINES = 40;
 /**
  * Fewest tokens a changed text must save against what the agent gets without it: below this, the gap markers and
@@ -586,6 +587,7 @@ async function shapeSubject(
 	const diff = isDiff(raw);
 	// Renames, mode changes and binary diffs can name files without any unified hunks.
 	const headers = diffHeaders(b.steps.length ? lines : raw, witnessed);
+	const labels = input.tool === "bash" ? labelsOf(lines, witnessed) : undefined;
 	const capLines = !short;
 	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + LINE_MARKER : l.length));
 	let shown = 0;
@@ -683,6 +685,7 @@ async function shapeSubject(
 			tail: 4,
 			table,
 			diff: headers,
+			labels,
 			source: !uniform ? source : undefined,
 			passages: peaks?.length
 				? {
@@ -697,10 +700,10 @@ async function shapeSubject(
 		frame = { chosen, density };
 		why = chosen.why;
 		if (!shapesItself(input.tool) || (input.tool === "read" && !input.read)) keepHeadings(lines, why);
-		if (!input.read) keepCommitHeaders(lines, why);
+		if (!input.read) keepCommitHeaders(lines, why, labels);
 		fillSmallGaps(width, why);
 		// A filled gap can show a commit's lines whose header is still hidden.
-		if (!input.read) keepCommitHeaders(lines, why);
+		if (!input.read) keepCommitHeaders(lines, why, labels);
 		if (spot && !uniform && !folded) foldDividers(chosen, lines);
 	}
 	const show = (i: number) => {
