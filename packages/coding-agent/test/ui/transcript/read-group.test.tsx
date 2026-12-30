@@ -48,7 +48,7 @@ if (!Bun.env.PI_UI_SCREEN_RUNNER) {
 
 	test("streaming a compact read redraws its row in place", () => {
 		const group = new ReadGroup();
-		group.setPresenter(block => ({ compact: { label: block.isPartial ? "Reading" : "Read" } }));
+		group.setPresenter(read => ({ compact: { label: read.status === "pending" ? "Reading" : "Read" } }));
 		const block = mountBlock(group);
 		group.updateArgs({ path: "src/a" }, "a");
 		const row = block().children()[0] as UiNode;

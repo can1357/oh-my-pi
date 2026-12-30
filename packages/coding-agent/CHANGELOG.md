@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Reads that an extension's transcript presenter switches from compact to hidden no longer leave rows behind, and later reads of a group show up while a presenter is on ([#25194](https://github.com/can1357/oh-my-pi/issues/25194)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

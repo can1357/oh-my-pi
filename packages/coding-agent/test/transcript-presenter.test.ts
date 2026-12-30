@@ -460,6 +460,33 @@ describe("extension transcript presenters", () => {
 		expectText(chat(), ["ROW-call2"], ["ROW-call1", "OUTPUT-call1"]);
 	});
 
+	it.each(["one after another", "in parallel"])("draws, then drops, compact reads made %s", async order => {
+		// Regression guard (#25194): a result landing on a drawn group left its rows deaf to later
+		// changes, so a following read never showed and reads hidden at the end of the run stayed.
+		let hidden = false;
+		const { runner } = await installExtensions(
+			presenter(block => (block.type !== "toolCall" ? undefined : hidden ? "hidden" : "compact")),
+		);
+		await startRendered();
+		const group = mode.presentReadGroup();
+		const ids = ["read1", "read2"];
+		if (order === "in parallel") for (const id of ids) group.updateArgs({ path: `${id}.txt` }, id);
+		for (const id of ids) {
+			if (order !== "in parallel") group.updateArgs({ path: `${id}.txt` }, id);
+			await term.settle();
+			group.updateResult({ content: [{ type: "text", text: "body" }], isError: false }, false, id);
+			await term.settle();
+		}
+		group.seal();
+		await term.settle();
+		expectText(screen(), ["read1.txt", "read2.txt"]);
+
+		hidden = true;
+		runner.getUIContext().refreshTranscript(ids);
+		await term.settle();
+		expectText(screen(), [], ["read1.txt", "read2.txt"]);
+	});
+
 	it("draws a collab guest's transcript with stock cards, and the local presenters again after leaving", async () => {
 		// Regression guard: the local session's presenters drawing the host's transcript, whose runs
 		// they never see, or the restored local transcript staying stock after leaving.

@@ -72,16 +72,11 @@ export interface ReadEntry {
 	readonly timestamp: number;
 }
 
-/** How extension presenters draw a read (`undefined`: in full). */
-export type ReadPresenter = (block: {
-	readonly type: "toolCall";
-	readonly id: string;
-	readonly toolName: "read";
-	readonly args: unknown;
-	readonly result: ReadEntry["result"];
-	readonly isError: boolean;
-	readonly isPartial: boolean;
-}) => ToolPresentation | undefined;
+/**
+ * How extension presenters draw a read (`undefined`: in full). Runs inside the group's computeds,
+ * so it must not write a signal: that leaves the running computed stale and its readers deaf.
+ */
+export type ReadPresenter = (entry: ReadEntry) => ToolPresentation | undefined;
 
 /** A read result as the group receives it. */
 export interface ReadResult {
@@ -729,18 +724,7 @@ export class ReadGroup {
 	presentation(entry: ReadEntry): ToolPresentation {
 		this.#presentationEpoch();
 		if (entry.expanded) return "full";
-		const presenter = this.#presenter();
-		return (
-			presenter?.({
-				type: "toolCall",
-				id: entry.id,
-				toolName: "read",
-				args: entry.args,
-				result: entry.result,
-				isError: entry.status === "error",
-				isPartial: entry.status === "pending",
-			}) ?? "full"
-		);
+		return this.#presenter()?.(entry) ?? "full";
 	}
 
 	/** Summary rows of `entries` (merged per file and request). */
