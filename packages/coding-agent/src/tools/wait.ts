@@ -322,18 +322,20 @@ function waitedJobs(jobs: readonly AsyncJob[]): AsyncJob[] {
 }
 
 /**
- * The jobs `ownerId` owns that a wait can wait on: all but the one running the call that issued it
- * (`caller`, the issuing call's `parentToolCallId`: a backgrounded eval cell's bridged `wait`, a command's
- * `wait` tool command). That job settles only once the wait returns, and watching it would suppress its
- * delivery, so it would stop holding its owner's run while it still runs.
+ * The jobs `ownerId` owns that a wait can wait on: all but the user's `/tan` jobs (`request` set), which report
+ * through their own delivery, and the one running the call that issued it (`caller`, the issuing call's
+ * `parentToolCallId`: a backgrounded eval cell's bridged `wait`, a command's `wait` tool command). That job
+ * settles only once the wait returns, and watching it would suppress its delivery, so it would stop holding its
+ * owner's run while it still runs.
  */
 function waitableJobs(
 	manager: AsyncJobManagerApi,
 	ownerId: string | undefined,
 	caller: string | undefined,
 ): AsyncJob[] {
-	const jobs = manager.getAllJobs({ ownerId });
-	return caller === undefined ? jobs : jobs.filter(job => job.toolCallId !== caller);
+	return manager
+		.getAllJobs({ ownerId })
+		.filter(job => job.request === undefined && (caller === undefined || job.toolCallId !== caller));
 }
 
 /** One promise per running job; a wave member's settles once it leaves its wave (see {@link leftWave}). */
