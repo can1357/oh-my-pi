@@ -1878,6 +1878,8 @@ export interface ResponseUsage {
 export declare namespace ResponseUsage {
 	interface InputTokensDetails {
 		cached_tokens: number;
+		/** Prompt tokens written to the cache, when reported. */
+		cache_write_tokens?: number;
 	}
 	interface OutputTokensDetails {
 		reasoning_tokens: number;

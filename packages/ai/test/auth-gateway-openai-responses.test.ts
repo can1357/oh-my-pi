@@ -704,7 +704,7 @@ describe("openai-responses encodeResponse", () => {
 			created_at: 1_700_000_000,
 			usage: {
 				input_tokens: 20,
-				input_tokens_details: { cached_tokens: 4 },
+				input_tokens_details: { cached_tokens: 4, cache_write_tokens: 6 },
 				output_tokens: 20,
 				output_tokens_details: { reasoning_tokens: 5 },
 				total_tokens: 40,

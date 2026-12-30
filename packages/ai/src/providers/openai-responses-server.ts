@@ -51,6 +51,7 @@ import {
 	type OpenAIResponsesTool,
 	openaiResponsesRequestSchema,
 } from "./openai-responses-server-schema";
+import type { ResponseUsage } from "./openai-responses-wire";
 import {
 	coerceNullMessageContentInPlace,
 	encodeTextSignatureV1,
@@ -858,12 +859,12 @@ function buildOutputItems(message: AssistantMessage, streamed?: readonly OutputI
 	return out;
 }
 
-function buildUsage(message: AssistantMessage): Record<string, unknown> {
+function buildUsage(message: AssistantMessage): ResponseUsage {
 	const u = message.usage;
 	const inputTokens = u.input + u.cacheRead + u.cacheWrite;
 	return {
 		input_tokens: inputTokens,
-		input_tokens_details: { cached_tokens: u.cacheRead },
+		input_tokens_details: { cached_tokens: u.cacheRead, cache_write_tokens: u.cacheWrite },
 		output_tokens: u.output,
 		output_tokens_details: { reasoning_tokens: u.reasoningTokens ?? 0 },
 		total_tokens: inputTokens + u.output,
@@ -876,7 +877,7 @@ function buildResponseEnvelope(
 	id: string,
 	status: ResponseStatus,
 	items: OutputItem[] | [],
-	usage: Record<string, unknown> | null,
+	usage: ResponseUsage | null,
 ): Record<string, unknown> {
 	return {
 		id,
