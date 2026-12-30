@@ -374,6 +374,7 @@ async function executeSearch(
 	const activeSettings = options.settings ?? settings;
 	const modelRegistry =
 		options.modelRegistry ?? new ModelRegistry(authStorage, undefined, { settings: activeSettings });
+	using _temporaryRegistry = options.modelRegistry ? undefined : modelRegistry;
 	const pool = webCandidatePool(activeSettings, modelRegistry, authStorage);
 	const selector = options.model || undefined;
 	// A CLI `model` selector wins over `provider`. The argument is honored only while the user opted
