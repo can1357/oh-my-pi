@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
@@ -82,21 +82,33 @@ describe("GlobTool.execute", () => {
 	});
 
 	test("does not finish a timeout until the native scan has stopped", async () => {
+		const timeoutMs = 100;
+		const scanning = Promise.withResolvers<void>();
 		const timeoutObserved = Promise.withResolvers<void>();
 		const release = Promise.withResolvers<void>();
 		let nativeSettled = false;
 		const tool = globTool({
-			timeoutMs: 100,
+			timeoutMs,
 			nativeGlob: async options => {
 				if (!(options.signal instanceof AbortSignal)) throw new Error("Missing native cancellation signal");
 				options.signal.addEventListener("abort", () => timeoutObserved.resolve(), { once: true });
+				scanning.resolve();
 				await timeoutObserved.promise;
 				await release.promise;
 				nativeSettled = true;
 				throw new Error("GenericFailure, Aborted: Timeout");
 			},
 		});
-		const execution = tool.execute("glob-timeout-cleanup", { path: "." });
+		// The stat before the scan is real; on this clock it cannot outlast the timeout.
+		vi.useFakeTimers();
+		let execution: Promise<AgentToolResult<GlobToolDetails>>;
+		try {
+			execution = tool.execute("glob-timeout-cleanup", { path: "." });
+			await scanning.promise;
+			vi.advanceTimersByTime(timeoutMs);
+		} finally {
+			vi.useRealTimers();
+		}
 		const settled = settledFlag(execution);
 		await timeoutObserved.promise;
 		await Bun.sleep(0);

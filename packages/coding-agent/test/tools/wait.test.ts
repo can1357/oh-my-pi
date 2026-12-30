@@ -55,6 +55,17 @@ function runningJob(manager: AsyncJobManager, name = "build") {
 	return { id, resolve: run.resolve };
 }
 
+/** Registers a running `/tan` job owned by `Main`, as `TanCommandController` does; `resolve` settles it. */
+function runningTanJob(manager: AsyncJobManager) {
+	const run = Promise.withResolvers<string>();
+	const id = manager.register("task", "/tan inspect deployment", async () => run.promise, {
+		ownerId: "Main",
+		agentId: "InspectDeployment",
+		request: "inspect deployment",
+	});
+	return { id, resolve: run.resolve };
+}
+
 /** Registers a running `task` job owned by `Main` in the `wake: "all"` wave `wave:1`; `resolve` settles it. */
 function waveJob(manager: AsyncJobManager, name: string) {
 	const run = Promise.withResolvers<string>();
@@ -285,6 +296,74 @@ describe("wait", () => {
 		expect(report(result)).toContain("Delivery: delivered by this wait — it finished while you were waiting.");
 		expect(report(result)).not.toContain("with the rest of its wave");
 		expect(report(result)).not.toContain("not auto-delivered");
+	});
+
+	test("a running /tan job's completion reaches the owner's delivery sink instead of the wait", async () => {
+		const manager = quietManager();
+		const delivered: Array<{ id: string; text: string }> = [];
+		manager.registerDeliverySink("Main", (jobId, text) => {
+			delivered.push({ id: jobId, text });
+		});
+		const tan = runningTanJob(manager);
+		const build = runningJob(manager);
+		try {
+			const waiting = new WaitTool(session(manager)).execute("call-1", {});
+			await flushMicrotasks();
+			expect(manager.isDeliverySuppressed(build.id)).toBe(true);
+			tan.resolve("tangent report: deployment is green");
+			await flushMicrotasks();
+			// The tangent was the user's side work, not the caller's: its completion leaves the wait blocking.
+			expect(await stillPending(waiting)).toBe(true);
+			build.resolve("build complete");
+			const result = await waiting;
+			expect(result.details?.jobs?.map(job => job.id)).toEqual([build.id]);
+			expect(report(result)).toContain("build complete");
+			expect(report(result)).not.toContain("tangent report: deployment is green");
+
+			expect(await manager.drainDeliveries({ filter: { ownerId: "Main" }, timeoutMs: 1_000 })).toBe(true);
+			expect(delivered).toEqual([{ id: tan.id, text: "tangent report: deployment is green" }]);
+			expect(manager.isDeliverySuperseded(tan.id)).toBe(false);
+		} finally {
+			tan.resolve("cleanup");
+			build.resolve("cleanup");
+			await manager.dispose();
+		}
+	});
+
+	test("a settled /tan job with a pending delivery is left to its sink rather than returned by wait", async () => {
+		const manager = quietManager();
+		const entered = Promise.withResolvers<void>();
+		const releaseTan = Promise.withResolvers<void>();
+		const deliveredTexts: string[] = [];
+		manager.registerDeliverySink("Main", async (_jobId, text) => {
+			deliveredTexts.push(text);
+			entered.resolve();
+			// Park the receipt like a queued async-result awaiting injection.
+			await releaseTan.promise;
+		});
+		const tan = runningTanJob(manager);
+		const build = runningJob(manager);
+		try {
+			tan.resolve("tangent report before wait");
+			await entered.promise;
+			const waiting = new WaitTool(session(manager)).execute("call-1", {});
+			await flushMicrotasks();
+			expect(await stillPending(waiting)).toBe(true);
+			build.resolve("build complete");
+			const result = await waiting;
+			expect(result.details?.jobs?.map(job => job.id)).toEqual([build.id]);
+			expect(report(result)).not.toContain("tangent report before wait");
+
+			releaseTan.resolve();
+			expect(await manager.drainDeliveries({ filter: { ownerId: "Main" }, timeoutMs: 1_000 })).toBe(true);
+			expect(deliveredTexts).toEqual(["tangent report before wait"]);
+			expect(manager.isDeliverySuperseded(tan.id)).toBe(false);
+		} finally {
+			releaseTan.resolve();
+			tan.resolve("cleanup");
+			build.resolve("cleanup");
+			await manager.dispose();
+		}
 	});
 
 	test("a wait issued from inside a job neither waits on nor watches it, so the job keeps holding the run", async () => {
@@ -752,6 +831,31 @@ describe("wait", () => {
 		expect(text).toContain("Delivery: not auto-delivered; recovered by this snapshot");
 		expect(text).toMatch(/already finished \d+(ms|\.\ds) before this call/);
 		expect(text).not.toContain("delivered by this wait");
+	});
+
+	// Each read of a worker's row is its own call to main, where the row can expire in between.
+	test("reports a result's images with its text when the row expires after the first read", async () => {
+		const image = { type: "image" as const, mimeType: "image/png", data: "cGl4ZWw=" };
+		const manager = quietManager();
+		const parked = parkDeliveries(manager);
+		const id = manager.register(
+			"eval",
+			"plot",
+			async ({ reportProgress }) => {
+				await reportProgress("plot ready", { images: [image] });
+				return "plot ready";
+			},
+			{ ownerId: "Main" },
+		);
+		await parked.entered;
+		const job = manager.getJob(id)!;
+		const getJob = vi.fn().mockReturnValueOnce({ ...job });
+		const worker = new Proxy(snapshotRows(manager), {
+			get: (rows, key) => (key === "getJob" ? getJob : Reflect.get(rows, key)),
+		});
+		const { content } = buildJobResult(session(worker), worker, "wait", [job], []);
+		expect(content).toEqual([{ type: "text", text: expect.stringContaining("plot ready") }, image]);
+		parked.release();
 	});
 
 	test("finds nothing to wait for in an agent whose only running work is another agent's job on it", async () => {
@@ -1513,10 +1617,10 @@ describe("wait", () => {
 		});
 
 		test.each<["job" | "reply" | "parent", number, number]>([
-			["job", 3_600_000, 1_800_000],
+			["job", 3_600_000, 600_000],
 			["job", 600_000, 540_000],
 			["job", 300_000, 240_000],
-			["reply", 3_600_000, 1_800_000],
+			["reply", 3_600_000, 600_000],
 			["reply", 600_000, 540_000],
 			["parent", 600_000, 540_000],
 		])("a back-to-back %s wait with a cache lifetime of %pms blocks up to %pms", async (kind, ttlMs, topMs) => {
@@ -1533,7 +1637,7 @@ describe("wait", () => {
 		test("the interactive session's first window stretches to the cache lifetime too", async () => {
 			const { manager } = idleJob();
 			const tool = cached(manager, "Main", 3_600_000, { tuiTranscript: true });
-			expect((await elapse(tool, 1_800_000)).useless).toBe(true);
+			expect((await elapse(tool, 600_000)).useless).toBe(true);
 		});
 
 		test("an elapsed wait of the top-level session names the agent blocked on it instead of ending the turn", async () => {

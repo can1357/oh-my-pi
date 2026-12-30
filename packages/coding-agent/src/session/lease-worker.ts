@@ -45,6 +45,11 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 			// not know this connection's listener anyway.
 			awaitRestart: false,
 		});
+		// The host closed the bridge while this connected.
+		if (lost) {
+			daemon?.close();
+			throw new Error("Session lease daemon connection was lost");
+		}
 		if (!daemon) {
 			// A legacy daemon can stay up for hours; don't handshake on every append.
 			nextProbeAt = performance.now() + PROBE_RETRY_MS;
@@ -80,10 +85,9 @@ async function call(request: LeaseRequest): Promise<boolean | boolean[] | null |
 	throw new Error(`Invalid daemon session lease ${request.method} reply`);
 }
 
-async function request(message: LeaseRequest): Promise<void> {
-	let reply: LeaseReply;
+async function answer(message: LeaseRequest): Promise<LeaseReply> {
 	try {
-		reply = { result: await call(message) };
+		return { result: await call(message) };
 	} catch (error) {
 		if (error instanceof DaemonRestartingError) {
 			// The daemon refused this request on its way out (re-exec or shutdown) and granted nothing:
@@ -94,17 +98,24 @@ async function request(message: LeaseRequest): Promise<void> {
 				daemon = undefined;
 				nextProbeAt = performance.now() + PROBE_RETRY_MS;
 			}
-			reply = { result: null };
-		} else {
-			reply = { error: error instanceof Error ? error.message : String(error) };
-			// A refused claim/probe grants nothing; a transport failure can leave
-			// an unanswered claim live until the connection is closed.
-			if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
+			return { result: null };
 		}
+		// A refused claim/probe grants nothing; a transport failure can leave
+		// an unanswered claim live until the connection is closed.
+		if (!(error instanceof DaemonRejectedError) || message.method === "release") disconnect(error);
+		return { error: error instanceof Error ? error.message : String(error) };
 	}
-	replies.postMessage(reply);
+}
+
+// One request at a time: they share the connection and listener the first of them sets up, and
+// the host matches replies to requests by order.
+let queue: Promise<void> = Promise.resolve();
+async function serve(message: Extract<LeaseWorkerInput, { type: "request" }>): Promise<void> {
+	Atomics.store(state, 2, 0);
+	replies.postMessage(await answer(message));
 	Atomics.add(state, 0, 1);
 	Atomics.notify(state, 0);
+	if (message.posted) host.postMessage({ type: "replied" } satisfies LeaseWorkerEvent);
 }
 
 function receive(data: unknown): void {
@@ -118,7 +129,12 @@ function receive(data: unknown): void {
 			else delete process.env[DAEMON_TCP_ENV];
 			return;
 		case "request":
-			void request(message);
+			queue = queue.then(() => serve(message));
+			return;
+		case "close":
+			disconnect(new Error("Session lease bridge closed"));
+			// A request still connecting closes its own socket before it settles.
+			void queue.then(() => host.postMessage({ type: "closed" } satisfies LeaseWorkerEvent));
 			return;
 		case "ack":
 			if (!lost) {

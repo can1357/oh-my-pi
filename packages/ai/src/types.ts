@@ -233,8 +233,8 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
  * Classify a model into the service-tier family whose knob governs it, or
  * `undefined` when the model exposes no serving-priority control.
  *
- * OpenRouter models are classified by id namespace (`anthropic/`, `google/`,
- * `openai/`); Claude on Bedrock/Vertex (api `anthropic-messages`) is the
+ * OpenRouter and Stencil models are classified by id namespace (`anthropic/`,
+ * `google/`, `openai/`); Claude on Bedrock/Vertex (api `anthropic-messages`) is the
  * anthropic family even though its provider is `amazon-bedrock`/`google-vertex`.
  * Custom OpenAI-compatible relays that serve OpenAI model ids are OpenAI family
  * too unless the provider owns a separate tier control (Fireworks) or rejects
@@ -248,7 +248,7 @@ export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | 
 			: undefined;
 	}
 	const provider = model.provider;
-	if (provider === "openrouter") {
+	if (provider === "openrouter" || provider === "stencil") {
 		if (model.identity.class === "anthropic") return "anthropic";
 		if (model.identity.class === "gemini") return "google";
 		if (model.identity.class === "openai") return "openai";
@@ -463,6 +463,23 @@ export function getPremiumServiceTierRequests(
 		provider === "google-vertex"
 		? 1
 		: 0;
+}
+
+/**
+ * Factor by which the tier a turn was served at scales `model`'s standard token
+ * cost. Published prices come from the catalog's `serviceTierCost`; the OpenAI
+ * API otherwise bills Flex at half price and Priority at 2x. Every other tier
+ * stays at 1x rather than an invented multiplier.
+ */
+export function getServiceTierCostMultiplier(
+	model: Pick<Model, "provider" | "serviceTierCost">,
+	servedTier: ServiceTier | undefined,
+): number {
+	if (servedTier !== "flex" && servedTier !== "priority" && servedTier !== "ultrafast") return 1;
+	const published = model.serviceTierCost?.[servedTier];
+	if (published !== undefined) return published;
+	if (model.provider !== "openai") return 1;
+	return servedTier === "flex" ? 0.5 : servedTier === "priority" ? 2 : 1;
 }
 
 /** Parse a provider-reported `service_tier` echo into a known tier, or `undefined` for anything else. */
@@ -1611,11 +1628,14 @@ export interface OpenAIResponsesHistoryPayload {
 /** Anthropic `output_config.effort` level. */
 export type AnthropicOutputEffort = "low" | "medium" | "high" | "xhigh" | "max";
 
-/** One `tool_addition`/`tool_removal` block of an Anthropic mid-conversation system message. */
-export interface AnthropicToolChange {
-	type: "tool_addition" | "tool_removal";
-	name: string;
-}
+/**
+ * One `tool_addition`/`tool_removal` block of an Anthropic mid-conversation system message. An
+ * addition with a `definition` defines the tool by value (`toolRedefinition`), replacing any
+ * earlier definition of the name from that position on; without one it offers a declared tool.
+ */
+export type AnthropicToolChange =
+	| { type: "tool_addition"; name: string; definition?: Tool }
+	| { type: "tool_removal"; name: string };
 
 /** Anthropic-only controls attached to a mid-conversation system message. */
 export interface AnthropicMessagePayload {
@@ -1645,6 +1665,8 @@ export interface AnthropicRequestControls {
 		deferred: string[];
 		/** Tools active at the end of the request, in `context.tools` order. */
 		active: string[];
+		/** Definitions this request sent by value after its history, as sent, so later requests replay them. */
+		redefined?: Tool[];
 	};
 	/** Present when the request kept a stable effort (`supportsPerMessageEffort`); `null` = API default. */
 	effort?: { topLevel: AnthropicOutputEffort | null; tail: AnthropicOutputEffort | null };
@@ -1814,6 +1836,8 @@ export interface ResponsesToolControls {
 	declared: string[];
 	/** Tools this request added in an `additional_tools` item placed right before its response. */
 	added: string[];
+	/** Tools that item defined again, as sent, so later requests replay them. */
+	redefined?: Tool[];
 }
 
 /** How an automatic retry recovered or ultimately settled a failed attempt. */
@@ -1862,6 +1886,11 @@ export interface ContextSnapshot {
 	 */
 	compactionEpoch?: number;
 	lastMessageTimestamp?: number;
+	/**
+	 * Snapcompact archive frames the request carried once every image limit had applied, never overstated. Absent when
+	 * its archive had none to send, or when that was not recorded.
+	 */
+	archiveFrames?: number;
 }
 
 /** A received Anthropic frame or SDK event. Only structural metadata is retained. */
@@ -2421,6 +2450,11 @@ export interface Context {
 	 * or, before any request declared tools, those that may become active later. Only the Anthropic provider reads it.
 	 */
 	inactiveTools?: Tool[];
+	/**
+	 * The definitions the transcript's requests first declared for tools redefined since. A provider that can
+	 * redefine tools (`toolRedefinition`) keeps declaring these and sends the newer definition after the history.
+	 */
+	supersededTools?: Tool[];
 	/**
 	 * Set on the wire copy of a request once the markup its reply is parsed for has been defused
 	 * (`utils/tool-markup-defuse.ts`): no later layer defuses it again, and whoever set it restores the reply.
