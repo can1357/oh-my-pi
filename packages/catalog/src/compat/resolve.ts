@@ -664,7 +664,11 @@ function fixupOpenAICompat(
 		delete extraBody.thinking;
 		compat.extraBody = Object.keys(extraBody).length > 0 ? extraBody : undefined;
 	}
-	if (spec.compat?.reasoningDisableMode === undefined && !("reasoningDisableMode" in axes.wire)) {
+	// A rule-owned mode yields to a user-set dialect (`thinkingFormat`) or pin.
+	if (
+		spec.compat?.reasoningDisableMode === undefined &&
+		(!("reasoningDisableMode" in axes.wire) || spec.compat?.thinkingFormat !== undefined)
+	) {
 		compat.reasoningDisableMode = d.requiresEnabledThinking
 			? "omit"
 			: d.isDirectDeepseekReasoning
@@ -689,10 +693,15 @@ function fixupOpenAICompat(
 	if (whenThinkingPolicy) {
 		const variant: ResolvedOpenAICompat = { ...compat, whenThinking: undefined };
 		applyCompatOverrides(variant, whenThinkingPolicy);
-		if (Reflect.get(whenThinkingPolicy, "reasoningDisableMode") === undefined) {
-			variant.reasoningDisableMode = d.isVenice
-				? "venice-disable-thinking"
-				: resolveReasoningDisableMode(variant.thinkingFormat);
+		// A rule's on-mode yields to a user dialect or pin unless the user wrote this whenThinking variant.
+		const userDialect = spec.compat?.thinkingFormat !== undefined || spec.compat?.reasoningDisableMode !== undefined;
+		if (
+			Reflect.get(whenThinkingPolicy, "reasoningDisableMode") === undefined ||
+			(userDialect && spec.compat?.whenThinking === undefined)
+		) {
+			variant.reasoningDisableMode =
+				spec.compat?.reasoningDisableMode ??
+				(d.isVenice ? "venice-disable-thinking" : resolveReasoningDisableMode(variant.thinkingFormat));
 		}
 		if (Reflect.get(whenThinkingPolicy, "omitReasoningEffort") === undefined && !variant.supportsReasoningEffort) {
 			variant.omitReasoningEffort = true;

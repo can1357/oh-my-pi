@@ -45,7 +45,11 @@ provider "llama.cpp" {
 			thinking-requires-effort #false
 			// Qwen4 accepts off, but llama-server ignores the top-level
 			// `enable_thinking`: only the chat-template kwarg reaches the template.
+			// The same kwarg carries thinking on, so the on-variant keeps the switch.
 			reasoning-disable-mode "qwen-template-false"
+			when-thinking {
+				reasoning-disable-mode "qwen-template-false"
+			}
 		}
 	}
 }

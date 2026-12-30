@@ -194,12 +194,19 @@ describe("llama.cpp Qwen4 thinking switch", () => {
 		expect(body.reasoning_effort).toBeUndefined();
 	});
 
-	it("keeps the top-level switch and effort when thinking is on", async () => {
+	it("switches the template on with the effort when thinking is on", async () => {
 		expectFields(await send({ reasoning: Effort.High }), {
-			enable_thinking: true,
-			reasoning_effort: "high",
-			chat_template_kwargs: { preserve_thinking: true, reasoning_effort: "high" },
+			enable_thinking: undefined,
+			reasoning_effort: undefined,
+			chat_template_kwargs: { preserve_thinking: true, enable_thinking: true, reasoning_effort: "high" },
 		});
+	});
+
+	it("keeps a nested whenThinking pin on the top-level switch when thinking is on", async () => {
+		expectFields(
+			await send({ reasoning: Effort.High }, { whenThinking: { reasoningDisableMode: "qwen-enable-thinking-false" } }),
+			{ enable_thinking: true, chat_template_kwargs: { preserve_thinking: true, reasoning_effort: "high" } },
+		);
 	});
 
 	it("leaves a user-pinned template switch on the template when thinking is on", async () => {

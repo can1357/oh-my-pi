@@ -1070,8 +1070,6 @@ export interface OpenAICompatPolicy {
 		disableReason?: OpenAIReasoningDisableReason;
 		dialect: ResolvedOpenAISharedCompat["thinkingFormat"];
 		disableMode: OpenAIReasoningDisableMode;
-		/** Encoding for a thinking-on request; differs from `disableMode` when only the off switch is special. */
-		enableMode: OpenAIReasoningDisableMode;
 		omitReasoningEffort: boolean;
 		includeEncryptedReasoning: boolean;
 		filterReasoningHistory: boolean;
@@ -1242,14 +1240,6 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 			reasoningContentField: compat.reasoningContentField,
 			requiresThinkingAsText: compat.requiresThinkingAsText,
 			disableMode,
-			// A catalog rule may move only the off switch of a `qwen` host onto
-			// template kwargs; a user-pinned mode still governs both directions.
-			enableMode:
-				disableMode === "qwen-template-false" &&
-				compat.thinkingFormat === "qwen" &&
-				!(model.compatConfig && "reasoningDisableMode" in model.compatConfig)
-					? "qwen-enable-thinking-false"
-					: disableMode,
 			omitReasoningEffort,
 			includeEncryptedReasoning: options.includeEncryptedReasoning ?? compat.includeEncryptedReasoning,
 			filterReasoningHistory: options.filterReasoningHistory ?? compat.filterReasoningHistory,
@@ -1360,7 +1350,7 @@ export function applyChatCompletionsCompatPolicy(params: OpenAICompletionsParams
 	const reasoning = policy.reasoning;
 	if ((!reasoning.modelSupported && !reasoning.disabled) || !reasoning.supportsParams) return;
 	if (reasoning.enabled) {
-		switch (reasoning.enableMode) {
+		switch (reasoning.disableMode) {
 			case "zai-thinking-disabled":
 				if (reasoning.wireEffort === "none") {
 					encodeChatCompletionsDisabledReasoning(params, reasoning.disableMode);
