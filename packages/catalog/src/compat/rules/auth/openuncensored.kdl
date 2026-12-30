@@ -1,0 +1,12 @@
+auth "openuncensored" {
+	name "OpenUncensored"
+	login "api-key" {
+		auth-url "https://openuncensored.com/credits"
+		instructions "Buy credits to get an API key, or copy an existing one (no account needed)"
+		prompt "Paste your OpenUncensored API key" placeholder="ou-..."
+		normalize "strip-bearer"
+		// Not `/v1/models`: it is public and answers 200 with any key. `/v1/credits`
+		// is a free GET that answers 401 without a valid key (verified 2026-12-23).
+		validate "models-endpoint" label="OpenUncensored" url="https://api.openuncensored.com/v1/credits"
+	}
+}

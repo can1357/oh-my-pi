@@ -32,6 +32,7 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"stencil",
 	// KDL seeds served at runtime (they gain rows at the next regen).
 	"refuseless",
+	"openuncensored",
 	"cloudflare-workers-ai",
 	// User-configured models.yml provider: the NousResearch inference API.
 	"nous",

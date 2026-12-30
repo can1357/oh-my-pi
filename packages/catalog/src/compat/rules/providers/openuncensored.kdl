@@ -1,0 +1,93 @@
+// OpenUncensored (openuncensored.com): a router for uncensored and abliterated
+// open-weight models behind an OpenAI-compatible API.
+// Docs: https://openuncensored.com/docs.md
+
+provider "openuncensored" {
+	default-model "deepseek-v4.1-flash-1214-uncensored"
+	env "OPENUNCENSORED_API_KEY" "OU_API_KEY"
+	base-url "https://api.openuncensored.com/v1"
+	// Which upstream host answers sets the price, so list rates are estimates;
+	// `usage.cost` is the USD taken from the key's balance.
+	reported-cost "total"
+	// `/v1/models` is public and lists every text model the router serves.
+	dynamic-models-authoritative #true
+	skip-cross-provider-reference-fills #true
+	discovery label="OpenUncensored" allow-unauthenticated=#true
+
+	// Usable before discovery runs. `/v1/models` publishes no cache-read rate or
+	// output cap; the rates are the first-party host's from `/v1/models/{id}`
+	// (2026-12-24).
+	seed api="openai-completions" base-url="https://api.openuncensored.com/v1" bundle="fallback" {
+		model "deepseek-v4.1-flash-1214-uncensored" name="DeepSeek V4.1 Flash 1214 Uncensored" {
+			reasoning #false
+			input "text" "image"
+			cost input=0.33 output=1.32 cache-read=0.015 cache-write=0
+			limits context=1000000
+		}
+		model "deepseek-v4.1-flash-1214-uncensored-thinking" name="DeepSeek V4.1 Flash 1214 Uncensored Thinking" {
+			reasoning #true
+			input "text" "image"
+			cost input=0.33 output=1.32 cache-read=0.015 cache-write=0
+			limits context=1000000
+		}
+		model "kimi-k3.1-pro-uncensored" name="Kimi K3.1 Pro Uncensored" {
+			reasoning #true
+			input "text" "image"
+			cost input=2.25 output=4.5 cache-read=0.225 cache-write=0
+			limits context=1000000
+		}
+	}
+
+	// `/v1/models` carries no reasoning metadata. A `-thinking` id collapses with
+	// its bare twin into one model whose thinking toggle picks the wire id. The
+	// router answers 200 to any `reasoning_effort`, even an unknown one, so the
+	// ladders below list only tiers that changed the thinking length live
+	// (2026-12-30); lineages where no tier did get a single on tier.
+	models "*-thinking" {
+		thinking-efforts "high"
+	}
+	class "qwen" {
+		models "*-thinking" {
+			thinking-efforts "low" "high"
+		}
+	}
+	// These two think even at `none`, so off sends the lowest tier.
+	models "muse-glimmer-1.5-30b-uncensored" "muse-glimmer-1.5-30b-uncensored-thinking" \
+		"nemochonk-nano-95b-a7b-uncensored" "nemochonk-nano-95b-a7b-uncensored-thinking" {
+		thinking-efforts "low" "medium" "high"
+		thinking-requires-effort #true
+	}
+
+	// Ids without a `-thinking` twin that reason at `high` and stop at `none`,
+	// verified live 2026-12-30. Most reason by default, so they need the off switch;
+	// the GLM 5.3 Flash and Kimi K3.1 lineages would otherwise inherit mandatory reasoning.
+	// Both GLMs still think for a line at times when off.
+	models "glm-5.3-uncensored" "glm-5.3-flash-uncensored" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "high" "max"
+		thinking-requires-effort #false
+	}
+	models "kimi-k3.1-pro-uncensored" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "max"
+		thinking-requires-effort #false
+	}
+	models "abliterated-large-flash" "abliterated-large-v2" "abliterated-model" "aion-labs-aion-3-0" \
+		"aion-labs-aion-3-0-mini" "cyberheabsy" "gemma-4-26b-a4b-uncensored" "gemma-4-uncensored" "hermes-4-405b" \
+		"hy4-uncensored" "inkling-2-mini-uncensored" "inkling-2-small-uncensored" "l3.1-euryale-70b" \
+		"ling-3.1-flash-uncensored" "magnum-v4-72b" "mimo-v2.6-flash-abliterated" "olafangensan-glm-4.7-flash-heretic" \
+		"qwen3.6-35b-a3b-uncensored" "qwen3.8-27b-uncensored-fast" "remm-slerp-l2-13b" "weaver" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "high"
+	}
+
+	models "*" {
+		// The documented control, for every lineage (no `enable_thinking`).
+		thinking-format "openai"
+		// Bare ids reason by default on most lineages; `none` is the documented off.
+		reasoning-disable-mode "none-effort"
+		// Modified weights classify as the lineage they derive from, but their
+		// reasoning is not carried to or from it.
+		portable-reasoning #false
+	}
+}

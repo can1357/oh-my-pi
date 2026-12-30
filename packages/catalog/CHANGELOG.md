@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added OpenUncensored (`openuncensored`) with uncensored and abliterated open-weight models, live model discovery, and billed cost from the API. Sign in with `/login openuncensored` or set `OPENUNCENSORED_API_KEY` ([#24105](https://github.com/can1357/oh-my-pi/pull/24105) by [@PierrunoYT](https://github.com/PierrunoYT)).
+
 ### Fixed
 
 - Muse Ember 1.1 and MiniMax M4 on Command Code now accept image attachments, expose thinking levels, and show their published prices without model overrides ([#24900](https://github.com/can1357/oh-my-pi/issues/24900)).

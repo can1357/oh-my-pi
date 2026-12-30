@@ -2622,6 +2622,25 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
   - `gemma4`: reasons only when an effort is set (low/high/max); `none` keeps it off. `/v2/models` publishes no `reasoning` block for it, so `thinking-upgrade-neutral` keeps a bare discovered row reasoning-capable.
 - Runtime manager: `sarvamModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
 
+## OpenUncensored (`openuncensored`)
+
+### Special casings
+- Chat uses `openai-completions` at `https://api.openuncensored.com/v1`, a router over several hosts. `/v1/models` is public and authoritative; rows with `available: false` are dropped. The cache namespace follows the configured endpoint only.
+- The host that answers sets the price, so list prices are estimates. `usage.cost` is the exact charge and is used for session costs (`reported-cost "total"`).
+- The model list publishes no cache rate or output cap. Seeded rows carry the first-party host's cache rate; other rows estimate cached tokens at the input rate.
+
+### Auth & usage
+- Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/openuncensored.kdl`. Environment keys: `OPENUNCENSORED_API_KEY`, then `OU_API_KEY`. `/v1/models` answers 200 with any key, so login validates against `/v1/credits`, which bills nothing and answers 401 to a bad key.
+
+### Catalog model handling
+- **Provider entry (`openuncensored`)**: default model `deepseek-v4.1-flash-1214-uncensored`.
+- **Thinking controls**: the list has no reasoning flag. Each `-thinking` id collapses with its base id into one model: a tier calls the `-thinking` id with `reasoning_effort`, and off calls the base id with `reasoning_effort: "none"`, because most base ids think by default. Other ids get thinking controls only where live requests showed that `high` thinks and `none` stops it; they are listed in `openuncensored.kdl`.
+- **Tiers**: the router answers 200 to any `reasoning_effort`, so only tiers that changed the thinking length live (2026-12-30) are offered: low/high for Qwen pairs, low/medium/high for Muse Glimmer and NemoChonk, low/high/max for GLM 5.3 and 5.3 Flash, low/max for Kimi K3.1 Pro, and a single `high` tier elsewhere.
+- **Always thinking**: Muse Glimmer and NemoChonk think even at `none`, so off sends the lowest tier. GLM 5.3 and 5.3 Flash still think for a line at times when off.
+- `abliterated-large-flash` and `abliterated-large-v2` classify as DeepSeek V4.1 Flash and GLM 5.3, the `base_model` the list gives them.
+- Reasoning is not carried between these modified weights and the models they derive from (`portable-reasoning #false`).
+- Runtime manager: `openUncensoredModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
+
 ## SingularityAPI (`singularityapi-dev`)
 
 ### Special casings

@@ -4,6 +4,7 @@
 
 ### Added
 
+- Connect OpenUncensored models with `/login openuncensored` or `OPENUNCENSORED_API_KEY` ([#24105](https://github.com/can1357/oh-my-pi/pull/24105) by [@PierrunoYT](https://github.com/PierrunoYT)).
 - `omp auth-gateway serve --session-memory=<MB>` sets how much memory the gateway uses for conversations kept between turns, for running it on small devices ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
 - `models.yml` now documents and checks `compat.supportsObfuscationOptOut`; `false` stops omp sending `stream_options` on Responses requests, for proxies that reject it.
 
