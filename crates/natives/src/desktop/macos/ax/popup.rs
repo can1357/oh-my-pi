@@ -13,12 +13,13 @@ use std::{
 	time::{Duration, Instant},
 };
 
-use objc2_application_services::AXUIElement;
+use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::CFRetained;
 
 use super::{
-	super::capture, CoreResult, DesktopError, ErrorCode, control, copy_bool, copy_elements_optional,
-	copy_string, copy_strings_from_action_names, element_pid, open_menu, perform_action,
+	super::capture, CoreResult, DesktopError, ErrorCode, ax_result, control, copy_attribute_result,
+	copy_bool, copy_elements_optional, copy_string, copy_strings_from_action_names, element_pid,
+	open_menu, perform_action, send_action,
 };
 
 /// How long a popup has to publish its menu items after the open action.
@@ -209,47 +210,93 @@ fn await_menu<T>(
 }
 
 /// Opens a closed popup's menu with the control's own action and returns its
-/// items once the app has built them. `AXPress` is what a click does;
-/// `AXShowMenu` is the fallback for popups the first leaves without options.
+/// items once the app has built them ([`open_with`]).
 fn open_menu(
 	popup: &AXUIElement,
 	windows: Option<(libc::pid_t, &[u32])>,
 	closed: usize,
 ) -> CoreResult<Vec<CFRetained<AXUIElement>>> {
-	let actions = copy_strings_from_action_names(popup)?;
+	open_with(
+		&copy_strings_from_action_names(popup)?,
+		|action| send_action(popup, action),
+		|| {
+			await_menu(MENU_OPEN_WAIT, closed, || {
+				if let Some(menu) = open_menu_element(popup) {
+					let items = copy_elements_optional(&menu, "AXChildren").unwrap_or_default();
+					if !items.is_empty() {
+						return (true, items);
+					}
+				}
+				(false, menu_items(popup))
+			})
+		},
+		|| !matches!(copy_attribute_result(popup, "AXChildren"), Err(AXError::CannotComplete)),
+		|| close_menu(popup, windows, false),
+	)
+}
+
+/// Sends the first of the popup's `actions` that opens its menu and returns
+/// the items `published`. `AXPress` is what a click does; `AXShowMenu` is the
+/// fallback for popups the first leaves without options. A run cancelled
+/// before either sends nothing more; the menu of a request already sent can
+/// still open, so once the app `answers` it is waited for again and
+/// `close`d.
+fn open_with<T>(
+	actions: &[String],
+	mut send: impl FnMut(&str) -> AXError,
+	mut published: impl FnMut() -> Option<Vec<T>>,
+	answers: impl FnOnce() -> bool,
+	mut close: impl FnMut() -> bool,
+) -> CoreResult<Vec<T>> {
 	let mut attempts = Vec::new();
 	let mut left_open = false;
+	let mut asked = false;
+	let mut stop = None;
 	for action in ["AXPress", "AXShowMenu"] {
 		if !actions.iter().any(|name| name == action) {
 			continue;
 		}
-		// The probes before can block; an app the user used meanwhile is left
-		// to them ([`control::intervention::check_press`]).
+		// The reads and the attempt before can block; an app the user used
+		// meanwhile is left to them ([`control::intervention::check_press`]).
+		stop = control::check().err();
+		if stop.is_some() {
+			break;
+		}
 		control::intervention::check_press()?;
-		if let Err(error) = perform_action(popup, action) {
+		let error = send(action);
+		asked |= matches!(error, AXError::Success | AXError::CannotComplete);
+		if let Err(error) = ax_result(error, format!("AX action '{action}' failed")) {
 			attempts.push(error.message);
 			continue;
 		}
-		let published = await_menu(MENU_OPEN_WAIT, closed, || {
-			if let Some(menu) = open_menu_element(popup) {
-				let items = copy_elements_optional(&menu, "AXChildren").unwrap_or_default();
-				if !items.is_empty() {
-					return (true, items);
-				}
-			}
-			(false, menu_items(popup))
-		});
-		if let Some(items) = published {
+		if let Some(items) = published() {
 			return Ok(items);
 		}
 		attempts
 			.push(format!("{action} published no options within {} ms", MENU_OPEN_WAIT.as_millis()));
 		// Close an empty menu so the next action opens it instead of toggling it
 		// shut; a menu that stays open ends the attempts.
-		if !close_menu(popup, windows, false) {
+		if !close() {
 			left_open = true;
 			break;
 		}
+	}
+	if let Some(mut stop) = stop.or_else(|| control::check().err()) {
+		if asked {
+			if !answers() {
+				stop.message.push_str(
+					"; the app is not answering, and the popup menu it was asked to open may still open",
+				);
+				return Err(stop);
+			}
+			let _ = published();
+			left_open = !close();
+		}
+		return Err(if left_open {
+			menu_left_open(stop)
+		} else {
+			stop
+		});
 	}
 	if attempts.is_empty() {
 		return Err(DesktopError::ax_failed(format!(
@@ -287,6 +334,7 @@ fn press_option(
 		title,
 		CHOICE_SETTLE_WAIT,
 		|| {
+			control::check()?;
 			control::intervention::check_press()?;
 			perform_action(item, "AXPress")
 		},
@@ -379,9 +427,13 @@ pub(super) fn poll<T>(wait: Duration, mut probe: impl FnMut() -> Option<T>) -> O
 mod tests {
 	use std::{cell::RefCell, time::Duration};
 
+	use objc2_application_services::AXError;
+
 	use super::{
-		Refusal, await_menu, choose_option, option_list, option_title, settle_choice, unopened,
+		Refusal, await_menu, choose_option, open_with, option_list, option_title, settle_choice,
+		unopened,
 	};
+	use crate::desktop::{control, error::ErrorCode};
 
 	fn titles(names: &[&str]) -> Vec<String> {
 		names.iter().map(ToString::to_string).collect()
@@ -436,6 +488,34 @@ mod tests {
 		// Read before the close, the menu would still be fading with the
 		// keyboard.
 		assert_eq!(*log.borrow(), ["press", "close", "value"]);
+	}
+
+	#[test]
+	fn a_run_cancelled_while_its_popup_opens_only_closes_that_menu() {
+		let source = control::CancellationSource::default();
+		let token = source.token();
+		let log = RefCell::new(Vec::new());
+		let opened = control::with_token_for_test(&token, || {
+			open_with(
+				&["AXPress", "AXShowMenu"].map(String::from),
+				|action| {
+					log.borrow_mut().push(action.to_owned());
+					source.cancel();
+					AXError::CannotComplete
+				},
+				|| {
+					log.borrow_mut().push("menu shown".to_owned());
+					Some(titles(&["Large"]))
+				},
+				|| true,
+				|| {
+					log.borrow_mut().push("close".to_owned());
+					true
+				},
+			)
+		});
+		assert_eq!(opened.unwrap_err().code, ErrorCode::Cancelled);
+		assert_eq!(*log.borrow(), ["AXPress", "menu shown", "close"]);
 	}
 
 	#[test]

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
+import type { BtwAsideStage, BtwSpanMessage } from "@oh-my-pi/pi-coding-agent/modes/controllers/btw-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { createInputContext, submitDraft } from "../../helpers/tcodingagen16";
 
@@ -84,6 +84,94 @@ describe("Enter while main works", () => {
 		t.session.isStreaming = false;
 		await sent;
 		expect(t.askBtwWhileWorking).not.toHaveBeenCalled();
+		expect(t.session.prompt).toHaveBeenCalledTimes(1);
+	});
+
+	it("stages an optimistic aside immediately on Enter and cancels it without committing on double-Enter", async () => {
+		const staged = Promise.withResolvers<void>();
+		const cancel = vi.fn();
+		const commit = vi.fn(async () => true);
+		const stageBtwAside = vi.fn((_message: BtwSpanMessage): BtwAsideStage => {
+			staged.resolve();
+			return {
+				runEnded: Promise.withResolvers<"finished" | "stopped">().promise,
+				cancel,
+				commit,
+			};
+		});
+		const t = createInputContext({
+			ctx: { settings: Settings.isolated({ steeringTarget: "aside" }), stageBtwAside },
+			session: { isStreaming: true },
+		});
+		new InputController(t.ctx).setupEditorSubmitHandler();
+
+		const first = submitDraft(t.editor, "also add new arrivals");
+		await staged.promise;
+		// Staged immediately before the double-Enter window elapses.
+		expect(stageBtwAside).toHaveBeenCalledTimes(1);
+		expect(commit).not.toHaveBeenCalled();
+
+		await submitDraft(t.editor, "");
+		await first;
+		expect(cancel).toHaveBeenCalledTimes(1);
+		expect(commit).not.toHaveBeenCalled();
+		expect(t.session.prompt).toHaveBeenCalledTimes(1);
+		expect(t.session.prompt.mock.calls[0]![0]).toBe("also add new arrivals");
+	});
+
+	it("cancels a staged aside and restores the draft when the run stops during the double-Enter window", async () => {
+		const runEnded = Promise.withResolvers<"finished" | "stopped">();
+		const cancel = vi.fn();
+		const commit = vi.fn(async () => true);
+		const stageBtwAside = vi.fn((_message: BtwSpanMessage): BtwAsideStage => ({
+			runEnded: runEnded.promise,
+			cancel,
+			commit,
+		}));
+		const t = createInputContext({
+			ctx: { settings: Settings.isolated({ steeringTarget: "aside" }), stageBtwAside },
+			session: { isStreaming: true },
+		});
+		new InputController(t.ctx).setupEditorSubmitHandler();
+
+		const first = submitDraft(t.editor, "also add new arrivals");
+		await Promise.resolve();
+		runEnded.resolve("stopped");
+		await first;
+		expect(cancel).toHaveBeenCalledTimes(1);
+		expect(commit).not.toHaveBeenCalled();
+		expect(t.session.prompt).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("also add new arrivals");
+	});
+
+	it("wakes immediately and prompts main when the run finishes during the double-Enter window", async () => {
+		const staged = Promise.withResolvers<void>();
+		const runEnded = Promise.withResolvers<"finished" | "stopped">();
+		const cancel = vi.fn();
+		const commit = vi.fn(async () => true);
+		const stageBtwAside = vi.fn((_message: BtwSpanMessage): BtwAsideStage => {
+			staged.resolve();
+			return {
+				runEnded: runEnded.promise,
+				cancel,
+				commit,
+			};
+		});
+		const t = createInputContext({
+			ctx: { settings: Settings.isolated({ steeringTarget: "aside" }), stageBtwAside },
+			session: { isStreaming: true },
+		});
+		new InputController(t.ctx).setupEditorSubmitHandler();
+
+		const start = Date.now();
+		const first = submitDraft(t.editor, "also add new arrivals");
+		await staged.promise;
+		t.session.isStreaming = false;
+		runEnded.resolve("finished");
+		await first;
+		expect(Date.now() - start).toBeLessThan(250);
+		expect(cancel).toHaveBeenCalledTimes(1);
+		expect(commit).not.toHaveBeenCalled();
 		expect(t.session.prompt).toHaveBeenCalledTimes(1);
 	});
 });

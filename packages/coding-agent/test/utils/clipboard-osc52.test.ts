@@ -7,21 +7,18 @@ import { Buffer } from "node:buffer";
 import { copyToClipboard } from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import * as natives from "@oh-my-pi/pi-natives/clipboard";
 import { type ActiveTerminalHarness, startActiveTerminal } from "../helpers/active-terminal";
-import { usePlatformEnv } from "../helpers/ucodingagen14";
 
 const osc52 = (text: string) => `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
-const setPlatform = usePlatformEnv();
 
 describe("copyToClipboard OSC 52 routing", () => {
 	let harness: ActiveTerminalHarness | undefined;
 	beforeEach(() => {
-		// Linux keeps macOS runs off the real pbcopy; the native write is stubbed.
-		setPlatform("linux");
 		vi.spyOn(natives, "copyToClipboard").mockImplementation(() => {});
 	});
 	afterEach(() => {
 		harness?.dispose();
 		harness = undefined;
+		vi.restoreAllMocks();
 	});
 
 	it("writes OSC 52 through the active terminal, never straight to stdout", async () => {
