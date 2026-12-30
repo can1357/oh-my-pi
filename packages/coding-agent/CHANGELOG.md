@@ -287,6 +287,10 @@
 - `grep` now tells you when an invalid regex was searched as literal text ([#24096](https://github.com/can1357/oh-my-pi/pull/24096) by [@alphastorm](https://github.com/alphastorm)).
 - Printing a commit draft in eval now shows only its summary. `d.commit(subject, amend=True)` can reword HEAD with nothing selected; pass `allow_empty=True` if changes are awaiting review ([#24097](https://github.com/can1357/oh-my-pi/pull/24097) by [@alphastorm](https://github.com/alphastorm), [#24098](https://github.com/can1357/oh-my-pi/pull/24098) by [@alphastorm](https://github.com/alphastorm)).
 
+### Fixed
+
+- Running tool calls now show an animated spinner when `display.toolActivity` is `concise`, instead of a still icon ([#23875](https://github.com/can1357/oh-my-pi/pull/23875) by [@ben-xiao-io](https://github.com/ben-xiao-io)).
+
 ## [19.8.12] - 2026-12-23
 
 ### Breaking Changes
