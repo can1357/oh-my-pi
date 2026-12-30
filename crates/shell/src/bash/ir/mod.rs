@@ -47,8 +47,8 @@
 //! | `LoopExit` | – | – | pop the loop record, `$?` = its status, emit `LoopEnd` |
 //! | `Redir` | `redirs` index | pc after the matching `PopRedir` | apply a compound command's redirections (staged), saving the previous fds; on failure `$?` = 1 and jump to `b` |
 //! | `PopRedir` | – | – | restore the fds saved by the matching `Redir` |
-//! | `Spawn` | `spawns` index | – | subshell, pipeline or background job (flag [`Op::DISOWN`]: zsh `&!`/`&|`, not in the job table): start child vprocs at the stage entries; `Subshell`/`Pipeline` wait and set `$?`/`PIPESTATUS`; then jump to the entry's `end` |
-//! | `SubExit` | – | – | end of a child's code: the vproc exits with `$?` |
+//! | `Spawn` | `spawns` index | – | subshell, pipeline or background job (flags [`Op::DISOWN`]: zsh `&!`/`&|`, not in the job table; [`Op::WHOLE`]: all of a job): start child vprocs at the stage entries; `Subshell`/`Pipeline` wait and set `$?`/`PIPESTATUS`; then jump to the entry's `end` |
+//! | `SubExit` | – | – | end of a child's code: the vproc exits with `$?`; after a `( … )` run in place ([`Op::WHOLE`]), pc+1 |
 //! | `CaseWord` | `words` index | – | expand the `case` subject (no splitting) and push it |
 //! | `CaseArm` | `pats` index | next-arm pc | match the subject against the patterns; no match: jump to `b` |
 //! | `CaseEnd` | – | – | pop the `case` subject |
@@ -96,7 +96,7 @@ use crate::bash::{
 };
 
 /// IR version; part of the frames header.
-pub const IR_VERSION: u32 = 17;
+pub const IR_VERSION: u32 = 18;
 
 /// Opcodes.
 #[derive(
@@ -239,6 +239,11 @@ impl Op {
 	/// is defined traced (`PM_TAGGED_LOCAL`). Shares its bit with the
 	/// `ForIn`-only [`Self::MULTI`].
 	pub const TRACED: u8 = 1 << 6;
+	/// Flag on the `Spawn` of a pipeline that is all of a background job: `$!`
+	/// names its last stage. Also of a `( … )` that is all of a job, such a
+	/// stage, a coprocess or another such `( … )`: it runs in that vproc, as
+	/// bash forks once. Shares its bit with the `Exec`-only [`Self::CAT`].
+	pub const WHOLE: u8 = 1 << 4;
 }
 
 /// A compiled command.
