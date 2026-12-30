@@ -113,7 +113,7 @@ function callView(args: CodemodeArgs, state: ToolViewState): ToolView {
 		head: codemodeHead(undefined),
 		body: (
 			<RunBox nodeKey="codemode">
-				{code.trim().length > 0 && <RunInput source={code} role="omp.tool.codemode.input" lang="js" wrap={false} />}
+				{code.trim().length > 0 && <RunInput source={code} role="omp.tool.codemode.input" lang="js" wrap />}
 				{foot && <RunFoot {...foot} />}
 			</RunBox>
 		),
@@ -152,7 +152,7 @@ function resultView(result: ToolResult<CodemodeToolDetails>, state: ToolViewStat
 				nodeKey="codemode"
 				tone={stateWord === "failed" ? "error" : stateWord === "timed-out" ? "warning" : undefined}
 			>
-				{code.trim().length > 0 && <RunInput source={code} role="omp.tool.codemode.input" lang="js" wrap={false} />}
+				{code.trim().length > 0 && <RunInput source={code} role="omp.tool.codemode.input" lang="js" wrap />}
 				{calls.length > 0 && (
 					<col key="calls" role="omp.tool.codemode.calls" gap="none">
 						{hiddenCalls > 0 && (
