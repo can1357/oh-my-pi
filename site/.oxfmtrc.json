@@ -28,7 +28,8 @@
 		"dist/**",
 		".wrangler/**",
 		"public/**",
-		"src/gen/**",
+		"vendor/**",
+		"src/home/casts/session.gen.ts",
 		"bun.lock",
 		"**/*.mdx"
 	]

@@ -80,6 +80,10 @@ export const frameDefs = {
 		"parentToolCallId?": "string",
 		"assignment?": "string",
 		progress: doc(JSON_OBJECT, "Raw `AgentProgress` record."),
+		"compactionBoundaries?": doc(
+			"CompactionBoundaries | null",
+			"Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports.",
+		),
 		"sessionFile?": "string",
 		"detached?": "boolean",
 	},

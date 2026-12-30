@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [19.9.1] - 2026-12-30
+
+### Added
+
+- ACP clients can rename sessions with `ClientSideConnection.setSessionTitle` and its request and response types ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
+- ACP agents can report an unknown session with `RequestError.sessionNotFound`, which carries the `sessionId` the protocol recommends ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
+
+### Fixed
+
+- Fixed `ssh://` host listings rejecting read selectors such as `ssh://:raw` or `ssh://:1-10` ([#24969](https://github.com/can1357/oh-my-pi/pull/24969) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.16] - 2026-12-29
+
+### Changed
+
+- `isUnexpectedSocketCloseMessage` now recognizes “connection lost after …, no response received” errors as unexpected socket closures ([#19513](https://github.com/can1357/oh-my-pi/pull/19513) by [@will-bogusz](https://github.com/will-bogusz)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added

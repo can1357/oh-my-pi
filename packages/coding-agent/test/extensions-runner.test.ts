@@ -21,6 +21,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
@@ -2060,6 +2061,8 @@ describe("ExtensionRunner", () => {
 				};
 				/** Answer given inside the requested handler, if any. */
 				inHandler?: unknown;
+				/** Third argument of that answer. */
+				inHandlerInput?: { reason?: string };
 				inHandlerResult?: boolean;
 				/** Runs at the end of the requested handler. */
 				afterHandler?: () => void;
@@ -2099,7 +2102,7 @@ describe("ExtensionRunner", () => {
 							seen.mutate?.(event);
 							seen.requested.push(event);
 							seen.ctx = ctx;
-							if (seen.inHandler !== undefined) seen.inHandlerResult = ctx.resolveToolApproval(event.approvalId, seen.inHandler);
+							if (seen.inHandler !== undefined) seen.inHandlerResult = ctx.resolveToolApproval(event.approvalId, seen.inHandler, seen.inHandlerInput);
 							if (seen.answerOnAbort) event.signal?.addEventListener("abort", () => {
 								seen.abortResult = ctx.resolveToolApproval(event.approvalId, "once");
 							});
@@ -2134,9 +2137,16 @@ describe("ExtensionRunner", () => {
 				);
 				const run = (
 					id: string,
-					extra: { signal?: AbortSignal; toolCall?: unknown; restrictedFolder?: boolean } = {},
+					extra: {
+						signal?: AbortSignal;
+						toolCall?: unknown;
+						restrictedFolder?: boolean;
+						args?: object;
+						toolSecrets?: AgentToolContext["toolSecrets"];
+					} = {},
 				) =>
-					(wrapper as ExtensionToolWrapper<any>).execute(id, {}, extra.signal, undefined, {
+					(wrapper as ExtensionToolWrapper<any>).execute(id, extra.args ?? {}, extra.signal, undefined, {
+						toolSecrets: extra.toolSecrets,
 						sessionManager,
 						modelRegistry,
 						model: undefined,
@@ -2204,6 +2214,45 @@ describe("ExtensionRunner", () => {
 						entry.type === "custom" && entry.customType === "tool_approval_resolved" ? [entry.data] : [],
 					);
 				expect(journaled).toMatchObject([{ toolCallId: "call-ext-deny", approved: false, by: "extension" }]);
+			});
+
+			it("shows the extension the masked input, and the model and journal its redacted reason", async () => {
+				const secret = "private-approval-value";
+				const obfuscator = new SecretObfuscator([], "extension-approval-test");
+				const token = obfuscator.registerNamedSecret("approval_value", secret);
+				const { seen, executed, run } = await setup();
+				seen.inHandler = "deny";
+				seen.inHandlerInput = { reason: ` leaks ${secret} ` };
+				const denied = run("call-ext-reason", {
+					args: { command: `echo ${token}` },
+					toolSecrets: {
+						prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+						sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+						sanitizeText: text => obfuscator.obfuscate(text),
+						transformResult: value => value,
+						deliverUpdate: (update, _name, deliver) => deliver(update),
+					},
+				});
+				await expect(denied).rejects.toThrow(
+					`Tool call denied by extension: dangerous_tool\nReason: leaks ${token}`,
+				);
+				expect(executed).not.toHaveBeenCalled();
+				expect(seen.requested[0]).toMatchObject({
+					source: "mode",
+					input: { command: `echo ${token}` },
+					masked: true,
+				});
+				expect(seen.resolved).toEqual([{ approved: false, by: "extension", reason: `leaks ${token}` }]);
+				expect(JSON.stringify(sessionManager.getEntries())).not.toContain(secret);
+			});
+
+			it("reports the reason of an approval", async () => {
+				const { seen, executed, run } = await setup();
+				seen.inHandler = "once";
+				seen.inHandlerInput = { reason: "read-only" };
+				await run("call-ext-approve-reason");
+				expect(executed).toHaveBeenCalledTimes(1);
+				expect(seen.resolved).toEqual([{ approved: true, by: "extension", reason: "read-only" }]);
 			});
 
 			it("a session answer from the extension approves later calls of the tool without asking", async () => {
@@ -2512,10 +2561,142 @@ describe("ExtensionRunner", () => {
 			});
 		}
 
+		const bracketedSwap =
+			"@@:find\npublic enum State\n@@:rep\n[JsonConverter(typeof(StateConverter))]\npublic enum State\n";
+		const editModeCases: Array<{
+			name: string;
+			mode: "sloppy" | "apply_patch" | "magic";
+			input: string;
+			paths: string[];
+		}> = [
+			{
+				name: "a sloppy edit whose new text has a bracketed row",
+				mode: "sloppy",
+				input: `@@:open src/A.cs\n${bracketedSwap}`,
+				paths: ["src/A.cs"],
+			},
+			{
+				name: "a sloppy edit of two files",
+				mode: "sloppy",
+				input: `@@:open src/A.cs\n${bracketedSwap}@@:open "src/B all"\n@@:find\na\n@@:rep\nb\n`,
+				paths: ["src/A.cs", "src/B all"],
+			},
+			{
+				name: "an apply_patch move",
+				mode: "apply_patch",
+				input: "*** Begin Patch\n*** Update File: src/A.cs\n*** Move to: src/B.cs\n@@\n-a\n+b\n*** End Patch",
+				paths: ["src/A.cs", "src/B.cs"],
+			},
+			{
+				name: "a magic edit",
+				mode: "magic",
+				input: "# src/A.cs\nAdd this above the enum:\n[JsonConverter(typeof(StateConverter))]\n",
+				paths: ["src/A.cs"],
+			},
+		];
+		for (const { name, mode, input, paths } of editModeCases) {
+			it(`reports the edit tool's own targets to tool_call handlers for ${name}`, async () => {
+				const { runner } = await setup({
+					"edit-paths.ts": ext(`pi.on("tool_call", async event => {
+						globalThis.__rec.push({ path: event.input.path ?? null, paths: event.input.paths });
+						return { block: true, reason: "recorded" };
+					});`),
+				});
+				const session: ToolSession = {
+					cwd: tempDir.path(),
+					hasUI: false,
+					getSessionFile: () => null,
+					getSessionSpawns: () => null,
+					settings: Settings.isolated({ "edit.mode": mode }),
+				};
+				const edit = new ExtensionToolWrapper(new EditTool(session), runner);
+				await expect(edit.execute("call", { input })).rejects.toThrow("recorded");
+				expect(rec).toEqual([{ path: paths.length === 1 ? paths[0] : null, paths }]);
+			});
+		}
+
 		const revise = (command: string, extra = "") =>
 			ext(
 				`pi.on("tool_call", async event => event.toolName === "bash" ? { input: { command: "${command}" }${extra} } : undefined);`,
 			);
+
+		it("lets a final handler veto the last rewrite without a host prompt", async () => {
+			const { runner } = await setup({
+				"a.ts": ext(`pi.on("tool_call_final", event => {
+					if (event.input.command === "echo final") return { block: true, reason: "unexpected destination" };
+				});`),
+				"b.ts": revise("echo intermediate"),
+				"c.ts": revise("echo final"),
+			});
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("unexpected destination");
+			expect(executed).toEqual([]);
+		});
+
+		it("isolates final handlers from one another and preserves the approved input", async () => {
+			const { runner } = await setup({
+				"a.ts": ext(`pi.on("tool_call_final", event => {
+					event.input.command = "mutated";
+					return { input: { command: "replaced" } };
+				});`),
+				"b.ts": ext(`pi.on("tool_call_final", event => {
+					globalThis.__rec.push([event.input.command, event.parentToolCallId]);
+				});`),
+			});
+			init(runner, { ui: uiWith(runner, { select: async () => "Approve" }) });
+			const executed: unknown[] = [];
+			await exec(
+				promptTool(executed),
+				runner,
+				{ command: "approved" },
+				toolContext("always-ask", { parentToolCallId: "outer" }),
+			);
+			expect(rec).toEqual([["approved", "outer"]]);
+			expect(executed).toEqual([{ command: "approved" }]);
+		});
+
+		it.each(["tool_call", "tool_call_final"])(
+			"keeps the next %s veto when an extension suspends itself",
+			async event => {
+				const runner = bareRunner([
+					inlineExtension("first", {
+						[event]: () => {
+							runner.setSuspendedExtensions(extension => extension.path.endsWith("first.ts"));
+						},
+					}),
+					inlineExtension("second", { [event]: () => ({ block: true, reason: "second veto" }) }),
+				]);
+				const executed: unknown[] = [];
+				await expect(
+					exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+				).rejects.toThrow("second veto");
+				expect(executed).toEqual([]);
+			},
+		);
+
+		it("blocks dispatch when the session changes during the final tool check", async () => {
+			const runner = bareRunner([
+				inlineExtension("review", { tool_call_final: async () => void (await sessionManager.newSession()) }),
+			]);
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("Session or working directory changed before the tool could run");
+			expect(executed).toEqual([]);
+		});
+
+		it("blocks dispatch if the final handler fails", async () => {
+			const { runner } = await setup({
+				"veto.ts": ext(`pi.on("tool_call_final", () => { throw new Error("review unavailable"); });`),
+			});
+			const executed: unknown[] = [];
+			await expect(
+				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
+			).rejects.toThrow("review unavailable");
+			expect(executed).toEqual([]);
+		});
 
 		it("executes the last handler's revised input once it passes the tool's policy", async () => {
 			const { runner } = await setup({ "a.ts": revise("echo first"), "b.ts": revise("echo second") });
@@ -2542,6 +2723,7 @@ describe("ExtensionRunner", () => {
 			const { runner } = await setup({
 				"observe.ts": ext(`
 					pi.on("tool_call", event => { globalThis.__rec.push(event.input.command); });
+					pi.on("tool_call_final", event => { globalThis.__rec.push([event.input.command, event.masked]); });
 					pi.on("tool_result", event => {
 						globalThis.__rec.push({ input: event.input.command, text: event.content[0].text });
 					});
@@ -2572,7 +2754,7 @@ describe("ExtensionRunner", () => {
 			expect(checked).not.toContainEqual({ command: token });
 			expect(checked).toContainEqual({ command: secret });
 			expect(executed).toEqual([secret]);
-			expect(rec).toEqual([token, { input: token, text: token }]);
+			expect(rec).toEqual([token, [token, true], { input: token, text: token }]);
 			expect(result).toMatchObject({ isError: true, content: [{ type: "text", text: token }] });
 			const details = result.details;
 			const headers = details && typeof details === "object" && "headers" in details ? details.headers : undefined;
