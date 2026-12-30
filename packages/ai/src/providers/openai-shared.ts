@@ -59,6 +59,7 @@ import {
 	type ReasoningSummary,
 	OPENAI_MAX_OUTPUT_TOKENS,
 	getPremiumServiceTierRequests,
+	getServiceTierCostMultiplier,
 	parseServiceTier,
 	type ServiceTier,
 	type StopReason,
@@ -445,34 +446,7 @@ export function applyOpenAIServiceTier(
 	params.service_tier = serviceTier;
 }
 
-/**
- * Standard OpenAI Responses service-tier cost multipliers. The non-Codex
- * Responses path bills the tier it was served (or requested): Flex processing is
- * half price; Priority (Fast mode) is a 2x premium. Codex bills the same tiers
- * with its own table (Fast is 2.5x, or 2x on GPT-6.2) and applies that separately.
- * `ultrafast` has no API-generic default — only models with a published
- * ultrafast price carry a `serviceTierCost.ultrafast` entry (GPT-6 Astra and
- * GPT-6.1 Sol at 6x, GPT-6.2 at 3x) and everything else stays at 1x rather than
- * an invented multiplier.
- */
-function getOpenAIResponsesServiceTierCostMultiplier(
-	model: Pick<Model, "serviceTierCost">,
-	tier: string | null | undefined,
-): number {
-	const resolvedMultiplier =
-		tier === "flex" || tier === "priority" || tier === "ultrafast" ? model.serviceTierCost?.[tier] : undefined;
-	if (resolvedMultiplier !== undefined) return resolvedMultiplier;
-	switch (tier) {
-		case "flex":
-			return 0.5;
-		case "priority":
-			return 2;
-		default:
-			return 1;
-	}
-}
-
-/** Multiplies every cost component by `multiplier` and re-totals them; shared by the Codex and standard service-tier pricing. */
+/** Multiplies every cost component by `multiplier` and re-totals them. */
 export function scaleUsageCost(usage: Usage, multiplier: number): void {
 	usage.cost.input *= multiplier;
 	usage.cost.output *= multiplier;
@@ -509,7 +483,7 @@ export function applyOpenAIResponsesServiceTierCost(
 	// requested tier when the response omits the echo entirely.
 	const served = parseServiceTier(responseServiceTier) ?? requestServiceTier ?? undefined;
 	usage.premiumRequests ??= getPremiumServiceTierRequests(served, model);
-	const multiplier = getOpenAIResponsesServiceTierCostMultiplier(model, served);
+	const multiplier = getServiceTierCostMultiplier(model, served);
 	if (multiplier === 1) return served;
 	scaleUsageCost(usage, multiplier);
 	return served;
