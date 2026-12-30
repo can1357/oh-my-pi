@@ -36,6 +36,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-coding-agen
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSettingsAwareStreamFn } from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import {
 	applied,
@@ -412,6 +413,14 @@ describe("AgentSession retry delay cap", () => {
 
 	it.each<FailFastCase>([
 		{
+			name: "a stored block that outlasts the provider hint",
+			usage: { weekly: { limited: true, resetInMs: 7_200_000 } },
+			error: () => "429 Weekly usage limit reached. type=GoUsageLimitError retry-after-ms=60000",
+			settings: { ...CAP, "retry.modelFallback": false },
+			finalError: ["Retry requires", "exceeds retry.maxDelayMs"],
+			lastError: "Weekly usage limit reached",
+		},
+		{
 			name: "a retry-after past retry.maxDelayMs (#607)",
 			// 11.18M ms == ~3.1 hours, matching the report on the original incident.
 			error: () => `${RATE_LIMIT_ERROR} retry-after=11180.0005`,
@@ -659,84 +668,170 @@ describe("AgentSession retry delay cap", () => {
 		expect(session.isRetrying).toBe(false);
 	});
 
+	it.each(["timeout", "untracked"] as const)(
+		"counts elapsed bookkeeping against a hintless quota backoff (%s)",
+		async mode => {
+			const timeout = new AbortController();
+			const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+			vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => (ms === 3_000 ? timeout.signal : realTimeout(ms)));
+			let now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+			vi.spyOn(authStorage.limits, "markReached").mockImplementation(async (_provider, _session, options) => {
+				now += 3_000;
+				if (mode === "timeout") {
+					timeout.abort();
+					options?.signal?.throwIfAborted();
+				}
+				return { switched: false };
+			});
+			const { requested, events } = await run({
+				replies: [{ throw: QUOTA_ERROR }],
+				settings: WAIT_FOR_RESET,
+			});
+			expect(requested).toEqual([SONNET]);
+			expect(events("auto_retry_start")).toEqual([]);
+			expect(events("auto_retry_end")).toMatchObject([
+				{ success: false, finalError: expect.stringContaining("Retry requires 1797000ms wait") },
+			]);
+		},
+	);
+
+	it("reports the original provider wait when a saved-reset lookup shortens the remaining delay", async () => {
+		const provider = "openai-codex";
+		const sessionId = "codex-wait-origin";
+		const storage = await isolatedStorage({
+			usageProviderResolver: () => undefined,
+			usageFetch: asGlobalFetch(async () => {
+				await scheduler.wait(200);
+				return Response.json({ credits: [] });
+			}),
+		});
+		await storage.credentials.set(provider, {
+			type: "oauth",
+			access: "test-access",
+			refresh: "test-refresh",
+			expires: Date.now() + DAY,
+			accountId: "test",
+		});
+		const { requested, events, waits } = await run({
+			model: CODEX,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			pool: sessionId,
+			settings: { ...CAP, "retry.modelFallback": false, "retry.maxDelayMs": 300_000 },
+			replies: [{ throw: "429 usage_limit_reached retry-after-ms=3600000" }],
+		});
+		expect(waits()).toContain(200);
+		expect(requested).toEqual([CODEX]);
+		expect(events("auto_retry_start")).toEqual([]);
+		expect(events("auto_retry_end")).toMatchObject([
+			{
+				success: false,
+				finalError: expect.stringContaining(
+					"Provider requested 3600000ms wait, exceeds retry.maxDelayMs (300000ms)",
+				),
+			},
+		]);
+	});
+
 	it.each([
 		{ hint: "future", optedIn: true },
 		{ hint: "future", optedIn: false },
+		{ hint: "during lookup", optedIn: true },
+		{ hint: "during lookup", optedIn: true, fallback: true },
 		{ hint: "missing", optedIn: true },
 		{ hint: "expired", optedIn: true },
 		{ hint: "malformed", optedIn: true },
-	] as const)(
-		"handles a $hint Codex stream reset with 99% cached usage (opt-in: $optedIn)",
-		async ({ hint, optedIn }) => {
-			const provider = "openai-codex";
-			const sessionId = "codex-stream-reset";
-			const reset = Math.floor(Date.now() / 1000) + 3600;
-			const usageProvider = { ...openaiCodexUsageProvider, fetchUsage: async () => null };
-			const storage = await isolatedStorage({
-				usageProviderResolver: id => (id === provider ? usageProvider : undefined),
-			});
-			await storage.credentials.set(provider, [
+	] as const)("handles a Codex stream reset with 99% cached usage: %o", async scenario => {
+		const { hint, optedIn } = scenario;
+		const fallback = "fallback" in scenario;
+		const provider = "openai-codex";
+		const sessionId = "codex-stream-reset";
+		const reset = Math.floor(Date.now() / 1000) + (hint === "during lookup" ? 5 : 3600);
+		const usageProvider = { ...openaiCodexUsageProvider, fetchUsage: async () => null };
+		const storage = await isolatedStorage({
+			usageProviderResolver: id => (id === provider ? usageProvider : undefined),
+			usageFetch: asGlobalFetch(async () => {
+				// Advance the scheduler clock while checking saved resets, without making a live request.
+				await scheduler.wait(10_000);
+				return Response.json({ credits: [] });
+			}),
+		});
+		await storage.credentials.set(provider, [
+			{
+				type: "oauth",
+				access: "test-access",
+				refresh: "test-refresh",
+				expires: Date.now() + DAY,
+				accountId: "test",
+			},
+		]);
+		await storage.keys.get(provider, sessionId);
+		expect(
+			storage.usage.ingestHeaders(
+				provider,
 				{
-					type: "oauth",
-					access: "test-access",
-					refresh: "test-refresh",
-					expires: Date.now() + DAY,
-					accountId: "test",
+					"x-codex-primary-used-percent": "99",
+					"x-codex-primary-window-minutes": "300",
+					"x-codex-primary-reset-at": String(reset),
 				},
-			]);
-			await storage.keys.get(provider, sessionId);
-			expect(
-				storage.usage.ingestHeaders(
-					provider,
-					{
-						"x-codex-primary-used-percent": "99",
-						"x-codex-primary-window-minutes": "300",
-						"x-codex-primary-reset-at": String(reset),
+				{ sessionId, responseStatus: 200 },
+			),
+		).toBe(true);
+
+		if (fallback) storage.keys.setRuntime("anthropic", "anthropic-test-key");
+		const stamps = { future: reset, "during lookup": reset, expired: reset - 7200, malformed: "later" };
+		const { session, requested, times, events } = await run({
+			model: CODEX,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			pool: sessionId,
+			settings: {
+				...WAIT_FOR_RESET,
+				"retry.maxDelayMs": 300_000,
+				"retry.waitForUsageReset": optedIn,
+				...(fallback && { "retry.modelFallback": true, "retry.fallbackChains": { default: [SONNET] } }),
+			},
+			replies: async ({ model, n }) => {
+				if (n > 1) return { content: ["resumed"] };
+				const error = createCodexProviderStreamError({
+					type: "error",
+					status: 429,
+					error: {
+						type: "usage_limit_reached",
+						message: "The usage limit has been reached",
+						...(hint === "missing" ? {} : { resets_at: stamps[hint] }),
 					},
-					{ sessionId, responseStatus: 200 },
-				),
-			).toBe(true);
+				});
+				const failure = await AIError.finalize(error, { api: model.api, provider, model: model.id });
+				return finalizedErrorStream(model, failure);
+			},
+		});
 
-			const stamps = { future: reset, expired: reset - 7200, malformed: "later" };
-			const { session, requested, times, events } = await run({
-				model: CODEX,
-				registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
-				pool: sessionId,
-				settings: { ...WAIT_FOR_RESET, "retry.maxDelayMs": 300_000, "retry.waitForUsageReset": optedIn },
-				replies: async ({ model, n }) => {
-					if (n > 1) return { content: ["resumed"] };
-					const error = createCodexProviderStreamError({
-						type: "error",
-						status: 429,
-						error: {
-							type: "usage_limit_reached",
-							message: "The usage limit has been reached",
-							...(hint === "missing" ? {} : { resets_at: stamps[hint] }),
-						},
-					});
-					const failure = await AIError.finalize(error, { api: model.api, provider, model: model.id });
-					return finalizedErrorStream(model, failure);
-				},
-			});
+		if (fallback) {
+			expect(requested).toEqual([CODEX, SONNET]);
+			await turn(session, "Return to the recovered primary");
+			expect(requested).toEqual([CODEX, SONNET, CODEX]);
+			return;
+		}
 
-			if (!optedIn || hint !== "future") {
-				expect(requested).toEqual([CODEX]);
-				expect(events("auto_retry_start")).toEqual([]);
-				expect(events("auto_retry_end")).toEqual([
-					expect.objectContaining({
-						success: false,
-						finalError: expect.stringContaining("exceeds retry.maxDelayMs"),
-					}),
-				]);
-				return;
-			}
-			expect(events("auto_retry_start")).toHaveLength(1);
-			expect(requested).toEqual([CODEX, CODEX]);
-			expect(times[1]).toBeGreaterThanOrEqual(reset * 1000);
-			expect(times[1]).toBeLessThan(reset * 1000 + 10_000);
-			expect(lastAssistant(session).content).toEqual([{ type: "text", text: "resumed" }]);
-		},
-	);
+		if (!optedIn || (hint !== "future" && hint !== "during lookup")) {
+			expect(requested).toEqual([CODEX]);
+			expect(events("auto_retry_start")).toEqual([]);
+			expect(events("auto_retry_end")).toEqual([
+				expect.objectContaining({
+					success: false,
+					finalError: expect.stringContaining("exceeds retry.maxDelayMs"),
+				}),
+			]);
+			return;
+		}
+		expect(events("auto_retry_start")).toHaveLength(1);
+		expect(requested).toEqual([CODEX, CODEX]);
+		expect(times[1]).toBeGreaterThanOrEqual(reset * 1000);
+		expect(times[1]).toBeLessThan(reset * 1000 + 10_000);
+		if (hint === "during lookup")
+			expect(events("auto_retry_start")[0].delayMs).toBeLessThanOrEqual(CAP["retry.baseDelayMs"]);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "resumed" }]);
+	});
 
 	it.each([
 		{ name: "waits for an in-cap reset", maxDelayMs: 3_000_000, outcome: "wait" },
@@ -845,7 +940,10 @@ describe("AgentSession retry delay cap", () => {
 			expires: Date.now() + 30 * DAY,
 			accountId: name,
 		});
-		const options: AuthStorageOptions = { usageProviderResolver: () => undefined };
+		const options: AuthStorageOptions = {
+			usageProviderResolver: () => undefined,
+			usageFetch: asGlobalFetch(() => Response.json({ credits: [] })),
+		};
 		const storage = await isolatedStorage(options, new SqliteAuthCredentialStore(new Database(dbPath)));
 		await storage.credentials.set(provider, [oauth("spent")]);
 		// A second connection to the same database, as another omp process holds.
