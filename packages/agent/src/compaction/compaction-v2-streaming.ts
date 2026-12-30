@@ -39,6 +39,7 @@ import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
 import { isBedrockOpenAIUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { applyCodexRequestHeaders, CODEX_BASE_URL, OPENAI_HEADER_VALUES } from "@oh-my-pi/pi-catalog/wire/codex";
 import { $env, isUnexpectedSocketCloseMessage, logger, ptree, stringifyJson, toError } from "@oh-my-pi/pi-utils";
+import { insideSurrogatePair } from "@oh-my-pi/pi-utils/regex/alphabet";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 
@@ -971,18 +972,14 @@ function truncateTextToTokenBudget(text: string, maxTokens: number): string {
 	const omittedTokens = Math.max(1, approxTokenCount(text) - maxTokens);
 	const marker = `…${omittedTokens} tokens truncated…`;
 	if (maxChars <= marker.length + 2) {
-		return text.slice(0, splitsSurrogatePair(text, maxChars) ? maxChars - 1 : maxChars);
+		return text.slice(0, insideSurrogatePair(text, maxChars) ? maxChars - 1 : maxChars);
 	}
 	const sideChars = Math.max(1, Math.floor((maxChars - marker.length) / 2));
-	const headEnd = splitsSurrogatePair(text, sideChars) ? sideChars - 1 : sideChars;
+	// Half a surrogate pair is rejected by providers on every replay.
+	const headEnd = insideSurrogatePair(text, sideChars) ? sideChars - 1 : sideChars;
 	const tailCut = text.length - sideChars;
-	const tailStart = splitsSurrogatePair(text, tailCut) ? tailCut + 1 : tailCut;
+	const tailStart = insideSurrogatePair(text, tailCut) ? tailCut + 1 : tailCut;
 	return `${text.slice(0, headEnd)}${marker}${text.slice(tailStart)}`;
-}
-
-/** Whether cutting `text` at `index` leaves half a surrogate pair on each side, which providers reject. */
-function splitsSurrogatePair(text: string, index: number): boolean {
-	return (text.charCodeAt(index - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(index) & 0xfc00) === 0xdc00;
 }
 
 function approxTokenCount(text: string): number {
