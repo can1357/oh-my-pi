@@ -18,6 +18,12 @@ provider "stencil" {
 	}
 	// The manager adds System One judges only for accounts with a pass.
 	dynamic-models-authoritative #true runners=#true
+	// `GET /v1/media/models` lists these kinds; each runs on the wire named here.
+	kind-apis {
+		image "openai-images"
+		tts "openai-speech"
+		video "openrouter-video"
+	}
 	// The roster's `listPrice` is the only list price for the pass; no same-id fills.
 	skip-cross-provider-reference-fills #true
 	// Pass models show struck-through list prices. Discovery reports the pool per row.
@@ -363,6 +369,12 @@ provider "stencil" {
 
 	models "xai/grok-imagine-image-2.0" "xai/grok-imagine-image" {
 		kind "image"
+	}
+
+	// Cloud resumes a Gemini reply past the vendor's 65,536-token request limit, up to 128k.
+	models "google/gemini-4-*" {
+		clamp-output-to-model-max #true
+		max-tokens-ceiling 131072
 	}
 
 	models "jev-*" {

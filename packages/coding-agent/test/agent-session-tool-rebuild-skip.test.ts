@@ -1251,7 +1251,11 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 			responses: 3,
 			extraTools: [editTool],
 			rebuild: (toolNames, tools) => `tools:${toolNames.join(",")}|${tools.get("edit")?.description ?? ""}`,
-			reconcileSettingsGatedTools: async () => ({ added: [], removed: [], toolCommands: undefined }),
+			reconcileSettingsGatedTools: async () => ({
+				added: [],
+				removed: [],
+				toolCommands: undefined,
+			}),
 		});
 
 		await session.setActiveToolsByName(session.getActiveToolNames());

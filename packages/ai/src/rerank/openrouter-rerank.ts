@@ -3,8 +3,8 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { type ApiKey, NO_AUTH_SENTINEL, withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { modelHeaders } from "../images/shared";
 import { mergeHeaders } from "../providers/anthropic-headers";
+import { modelHeaders } from "../utils/media-request";
 import type { RerankRequest, RerankResult } from "./types";
 
 export interface RerankOptions {
