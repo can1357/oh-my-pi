@@ -24,7 +24,7 @@
 
 ## Registration / Visibility
 
-- Metadata: `strict = true`, `loadMode = "essential"`. Approval normally uses the internal scheme's read tier; PDF page screenshots require `"exec"`.
+- Metadata: `strict = true`, `loadMode = "essential"`. Approval normally uses the internal scheme's read tier; PDF page screenshots require `"exec"`. With `tools.guardRules` on, a path in a credential location also gets a safety override, which prompts as a critical `bash` command does; see [Fixed guard rules](../approval-mode.md#fixed-guard-rules).
 - The model-facing prompt renders hashline guidance from the live display mode; it names the special sources and links `help://read/sources` for their selectors, which lists executable analysis views only when a disassembler backend resolves (`disassembler.backend`).
 
 ## Inputs
