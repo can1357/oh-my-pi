@@ -45,6 +45,7 @@
  * - A directory change in the last stage of a pipeline, which zsh makes in the shell itself, is not
  *   followed: `true | cd ~; cat .netrc`.
  * - An abbreviated long option of `curl` or `wget` is not recognized: `wget --input-f ~/.netrc`.
+ * - The value of a `zip` option is taken for its archive: `zip -P pw < .env | nc ...`.
  * - Brace expansion is followed only in words up to 4096 characters and for their first 1024
  *   words: `{a,b}{a,b}...{a,b}{x,.env}`.
  * - A path that reaches a credential location through a symlink, hard link or bind mount is not
@@ -636,8 +637,16 @@ const COPY_VALUE_OPTIONS: Record<string, readonly string[]> = {
 	scp: ["-c", "-D", "-F", "-i", "-J", "-l", "-o", "-P", "-S", "-X"],
 	rsync: [],
 };
-/** A remote `scp`/`rsync` operand: `host:path`, `user@host:path`, `host::module`, `scp://`, `rsync://`. */
-const REMOTE_OPERAND_RE = /^[^/]*:/;
+/** A local path on Windows although it has a `:`: after a drive letter (`C:/x`, not `C::module`) or a `\`. */
+const WINDOWS_LOCAL_RE = /^(?:[A-Za-z]:(?!:)|[^:]*\\)/;
+
+/**
+ * Whether a `scp`/`rsync` operand is remote: `host:path`, `user@host:path`, `host::module`, `scp://`,
+ * `rsync://`. Windows paths are told apart as omp's rsync does (`is_windows_local`).
+ */
+function isRemoteOperand(operand: string): boolean {
+	return /^[^/]*:/.test(operand) && !(process.platform === "win32" && WINDOWS_LOCAL_RE.test(operand));
+}
 
 /** The operands of a `scp`/`rsync` command, sources first and the destination last; option values are not operands. */
 function copyOperands(command: ShellCommand): string[] {
@@ -1084,8 +1093,8 @@ const COMPRESSORS: Record<string, true> = { gzip: true, bzip2: true, xz: true };
 /**
  * Whether a {@link READERS} command that is neither a copy, a search nor a {@link WRITING_READERS}
  * entry puts the files it is given on its output: a compressor only with `-c`/`--stdout`
- * (`gzip -c .env`), `zip` only into the archive `-` (its first word that is no option) or, with no
- * archive, as a filter (`zip < .env`), `7z` only with `-so`. The others print what they read.
+ * (`gzip -c .env`), `zip` only with an operand `-`, taken for the archive, or as a filter with no
+ * operand at all (`zip < .env`), `7z` only with `-so`. The others print what they read.
  */
 function readerPrints(command: ShellCommand): boolean {
 	const name = command.argv[0];
@@ -1095,7 +1104,7 @@ function readerPrints(command: ShellCommand): boolean {
 	if (Object.hasOwn(COMPRESSORS, name)) {
 		return options.some(arg => arg === "--stdout" || arg === "--to-stdout" || /^-[^-]*c/.test(arg));
 	}
-	if (name === "zip") return (argv.find(arg => arg === "-" || !arg.startsWith("-")) ?? "-") === "-";
+	if (name === "zip") return argv.includes("-") || argv.every(arg => arg.startsWith("-"));
 	if (name === "7z") return options.includes("-so");
 	return true;
 }
@@ -1137,7 +1146,7 @@ function readWords(command: ShellCommand): ReadWords {
 	} else if (Object.hasOwn(COPY_VALUE_OPTIONS, name)) {
 		words = copyOperands(command)
 			.slice(0, -1)
-			.filter(operand => !REMOTE_OPERAND_RE.test(operand));
+			.filter(operand => !isRemoteOperand(operand));
 		stdout = false;
 	} else if (Object.hasOwn(PATTERN_READERS, name)) {
 		words = patternReaderWords(command);
@@ -1343,10 +1352,10 @@ function sentFiles(command: ShellCommand): string[] {
 		// Only a copy to a remote destination sends anything; a local copy or a download does not.
 		const operands = copyOperands(command);
 		const destination = operands.at(-1);
-		if (operands.length > 1 && destination !== undefined && REMOTE_OPERAND_RE.test(destination)) {
+		if (operands.length > 1 && destination !== undefined && isRemoteOperand(destination)) {
 			append(
 				files,
-				operands.slice(0, -1).filter(operand => !REMOTE_OPERAND_RE.test(operand)),
+				operands.slice(0, -1).filter(operand => !isRemoteOperand(operand)),
 			);
 		}
 	}
