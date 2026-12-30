@@ -646,7 +646,10 @@ function Overview(props: { readonly model: UsageDashboardModel }): JSXNode {
 	];
 }
 
-/** Account name of a report in Details: email, account, project, else `account N`, with its org. */
+/**
+ * Account name of a report in Details: email, account, project, else `account N`, with its org unless
+ * the org only repeats that name (Anthropic's default is `<email>'s Organization`).
+ */
 function accountLabel(report: UsageReport, projectId: string | undefined, index: number): string {
 	const metadata = report.metadata;
 	const pick = (value: unknown) => (typeof value === "string" && value ? value : undefined);
@@ -657,12 +660,13 @@ function accountLabel(report: UsageReport, projectId: string | undefined, index:
 		pick(projectId) ??
 		`account ${index + 1}`;
 	const org = pick(metadata?.orgName);
-	return sanitizeDisplayLine(org && org !== identity ? `${identity} (${org})` : identity);
+	return sanitizeDisplayLine(org && !org.includes(identity) ? `${identity} (${org})` : identity);
 }
 
 const LIMIT_COLUMNS: TspTableColumn[] = [
 	{ id: "limit", head: "Limit", grow: 1, priority: 4 },
-	{ id: "account", head: "Account", truncate: "middle", priority: 1 },
+	// `grow` makes Tern shorten a long account name; a fixed column that does not fit is hidden.
+	{ id: "account", head: "Account", truncate: "middle", grow: 1, priority: 1 },
 	{ id: "left", head: "Left", align: "end", priority: 3 },
 	{ id: "reset", head: "Resets", align: "end", priority: 2 },
 ];

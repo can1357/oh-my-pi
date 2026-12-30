@@ -6,6 +6,7 @@ import { createConnection, type Socket } from "node:net";
 import * as path from "node:path";
 import { createInterface } from "node:readline";
 import { type } from "@oh-my-pi/omptype";
+import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { $which, isEnoent, TempDir } from "@oh-my-pi/pi-utils";
 import { quotePosixArgv } from "../src/utils/shell-quote";
 
@@ -44,6 +45,7 @@ async function waitForClose(ctl: TernHarness["ctl"], selector: string, timeout: 
 async function withTern(
 	run: (harness: TernHarness) => Promise<void>,
 	session?: (cwd: string) => readonly unknown[],
+	extension?: string,
 ): Promise<void> {
 	if (!tern || !available) throw new Error("test:tern requires Tern with `serve` and `ctl` on PATH and a POSIX shell");
 	await using dir = await TempDir.create("omp-tern-");
@@ -80,6 +82,7 @@ async function withTern(
 			},
 		}),
 	);
+	if (extension) await Bun.write(path.join(agent, "extensions", "fixture.ts"), extension);
 	const sessionPath = dir.join("fixture.jsonl");
 	const entries = session?.(dir.path());
 	if (entries) await Bun.write(sessionPath, entries.map(entry => JSON.stringify(entry)).join("\n") + "\n");
@@ -386,6 +389,50 @@ test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
 				}
 			}, annotationSession);
 		}
+	},
+	100_000,
+);
+
+test.skipIf(!available && Bun.env.OMP_REQUIRE_TERN !== "1")(
+	"`/usage` Details keeps the Account column when an account's name is too long to fit",
+	async () => {
+		const email = "firstname.lastname@example.test";
+		const report: UsageReport = {
+			provider: "smoke",
+			fetchedAt: Date.now(),
+			metadata: { email, orgName: "Example Research Organization for Long Account Names" },
+			limits: [
+				{
+					id: "smoke:7d",
+					label: "7 days",
+					scope: { provider: "smoke", windowId: "7d" },
+					window: { id: "7d", label: "7d", resetsAt: Date.now() + 86_400_000 },
+					amount: { usedFraction: 0.4, unit: "percent" },
+					status: "ok",
+				},
+			],
+		};
+		const viewport = [1200, 800] as const;
+		await withTern(
+			async ({ ctl, visible, enterText }) => {
+				await enterText("/usage");
+				await visible(".sf-editor", node => node.text === "/usage", "composer draft");
+				await ctl("key", "Enter");
+				await visible('[data-role="omp.usage.provider.name"]', () => true, "usage overview");
+				await ctl("key", "Tab");
+				// Match the cell, not its head: Tern lays out a spare copy of the heads to measure them.
+				await visible(
+					'[data-role="omp.usage.limits"] *',
+					node => node.text?.startsWith(email.slice(0, 8)) === true,
+					"account name in the quota table",
+					viewport,
+				);
+			},
+			undefined,
+			`export default pi => pi.registerProvider("smoke", {
+				usage: { id: "smoke", fetchUsage: async () => (${JSON.stringify(report)}) },
+			});`,
+		);
 	},
 	100_000,
 );
