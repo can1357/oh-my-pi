@@ -3565,7 +3565,9 @@ export class TurnRecovery {
 	 * is the recovery (`fireworksFastFallback`, `hardErrorFallback`): then a
 	 * successful model switch retries immediately, and a failed switch surfaces
 	 * the error without a same-model backoff retry.
-	 * @returns true if retry was initiated, false if max retries exceeded or disabled
+	 * @returns true if a retry was initiated, or a later turn's failure took over this
+	 * one's wait: the saga is then that turn's, and the caller must not settle it.
+	 * False if max retries exceeded or disabled.
 	 */
 	async #handleRetryableError(message: AssistantMessage, options?: RetryPolicyOptions): Promise<boolean> {
 		try {
@@ -3765,7 +3767,7 @@ export class TurnRecovery {
 					}
 				} catch (error) {
 					if (!resetAbortController.signal.aborted) throw error;
-					if (this.#retryAbortController !== resetAbortController) return false;
+					if (this.#retryAbortController !== resetAbortController) return true;
 					return this.#endCancelledRetry();
 				} finally {
 					if (this.#retryAbortController === resetAbortController) this.#retryAbortController = undefined;
@@ -3884,7 +3886,7 @@ export class TurnRecovery {
 				switchedCredential &&= rotationsRemaining > 0;
 			} catch (error) {
 				if (!rotateAbortController.signal.aborted) throw error;
-				if (this.#retryAbortController !== rotateAbortController) return false;
+				if (this.#retryAbortController !== rotateAbortController) return true;
 				return this.#endCancelledRetry();
 			} finally {
 				if (this.#retryAbortController === rotateAbortController) this.#retryAbortController = undefined;
@@ -4279,9 +4281,7 @@ export class TurnRecovery {
 				await sleepLong(delayMs, retryAbortController.signal);
 			}
 		} catch {
-			if (this.#retryAbortController !== retryAbortController) {
-				return false;
-			}
+			if (this.#retryAbortController !== retryAbortController) return true;
 			// Aborted during sleep - emit end event so UI can clean up
 			return this.#endCancelledRetry();
 		}

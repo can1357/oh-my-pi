@@ -895,6 +895,70 @@ describe("AgentSession retry delay cap", () => {
 		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "continued" }]);
 	});
 
+	it.each([
+		{ name: "background results and peer messages", typed: false, attempt: 1 },
+		{ name: "a typed prompt that hits the same limit", typed: true, attempt: 2 },
+	])("resumes a delivery-started turn at the usage reset after $name during the wait", async ({ typed, attempt }) => {
+		let resetAtMs = Number.POSITIVE_INFINITY;
+		const { session, times, events } = retrySession({
+			settings: WAIT_FOR_RESET,
+			clock: false,
+			replies: ({ n }) => {
+				if (n === 1) return { content: ["started a job"] };
+				if (n === 2) resetAtMs = Date.now() + 15 * 60_000;
+				const remainingMs = resetAtMs - Date.now();
+				return remainingMs > 0
+					? { throw: `429 Usage limit reached. retry-after-ms=${remainingMs}` }
+					: { content: ["resumed"] };
+			},
+		});
+		const notify = (id: string) =>
+			session.queueServiceNotify({
+				id,
+				type: "bash",
+				command: "make watch",
+				pattern: "error",
+				running: () => true,
+				lines: [`${id} finished`],
+				omitted: 0,
+				stopped: false,
+			});
+		await turn(session, "Go");
+
+		const peer = { id: "msg-c", from: "Peer", to: "Main", body: "peer-c finished", ts: Date.now() };
+		let typedTurn: Promise<boolean> | undefined;
+		// More deliveries than the retry budget of two.
+		const landing: Array<() => unknown> = typed
+			? [
+					() => {
+						typedTurn = session.prompt("typed finished");
+					},
+				]
+			: [() => notify("job-b"), () => session.deliverIrcMessage(peer), () => notify("job-d"), () => notify("job-e")];
+		const texts = typed ? ["job-a", "typed"] : ["job-a", "job-b", "peer-c", "job-d", "job-e"];
+		const waitSpy = mockSchedulerWaitWithClock();
+		const advanceClock = waitSpy.getMockImplementation()!;
+		let polls = 0;
+		waitSpy.mockImplementation(async (delayMs, options) => {
+			await advanceClock(delayMs, options);
+			// Let a delivery's window and the turn it might start run before the wait goes on.
+			await Bun.sleep(1);
+			if (session.isRetrying && ++polls % 20 === 0) await landing.shift()?.();
+		});
+		notify("job-a");
+		while (events("auto_retry_end").length === 0) await Bun.sleep(1);
+		await typedTurn;
+		await session.waitForRunEnd();
+
+		expect(landing).toEqual([]);
+		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true, attempt })]);
+		// The first prompt, then one refused request per retry attempt.
+		expect(times.filter(time => time < resetAtMs)).toHaveLength(1 + attempt);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "resumed" }]);
+		const transcript = JSON.stringify(session.messages);
+		for (const text of texts) expect(transcript).toContain(`${text} finished`);
+	});
+
 	it("keeps a fallback chain off its primary until the reported usage reset", async () => {
 		// Returning on the 30-minute heuristic would hit a still-exhausted primary and switch models twice.
 		const startMs = Date.now();

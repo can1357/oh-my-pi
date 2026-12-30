@@ -2441,13 +2441,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * deliveries along; without any, or when the wake starts no turn, the yield queue's idle
 	 * flush starts it. Input admitted meanwhile goes first instead: its prompt takes everything
 	 * along ({@link #foldIdleDeliveriesIntoPrompt}), and what it leaves is delivered once it settles.
+	 * An open retry goes first too: a turn started during its wait would only hit the same limit
+	 * and spend an attempt.
 	 */
 	async #closeIdleDeliveryWindow(): Promise<void> {
 		const flushYield = this.#idleYieldFlush;
 		this.#idleYieldFlush = undefined;
-		if (this.hasAdmittedSubmission) {
+		const goesFirst = this.hasAdmittedSubmission ? this.waitForAdmittedSubmissions() : this.#recovery.retryPromise;
+		if (goesFirst) {
 			if (flushYield) this.yieldQueue.cancelIdleFlushScheduling();
-			void this.waitForAdmittedSubmissions().then(() => {
+			void goesFirst.then(() => {
 				this.#resumeStrandedIrcAsides();
 				this.yieldQueue.requestIdleFlush();
 			});
