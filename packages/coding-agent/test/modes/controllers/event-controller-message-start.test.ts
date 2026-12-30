@@ -121,6 +121,29 @@ describe("EventController message_start (optimistic submission on InteractiveMod
 	});
 });
 
+describe("EventController message_start (custom role)", () => {
+	const fixture = useInteractiveMode({ streaming: true });
+
+	it("draws distinct same-type messages in the same millisecond, including identical sends", async () => {
+		const messages = ["CARD-1", "CARD-2", "CARD-2"].map((content): CustomMessage => ({
+			role: "custom",
+			customType: "status",
+			content,
+			display: true,
+			timestamp: 1,
+		}));
+		for (const message of messages) {
+			await fixture.send({ type: "message_start", message }, { type: "message_end", message });
+		}
+		await fixture.send({ type: "message_start", message: messages[0] });
+
+		const cards = fixture.mode.shell.transcript
+			.blocks()
+			.flatMap(block => blockText(block, 80).match(/CARD-\d/g) ?? []);
+		expect(cards).toEqual(["CARD-1", "CARD-2", "CARD-2"]);
+	});
+});
+
 describe("EventController IRC expiry", () => {
 	const irc = (timestamp: number): CustomMessage<{ from: string; message: string }> => ({
 		role: "custom",
@@ -144,8 +167,14 @@ describe("EventController IRC expiry", () => {
 
 	it("renders IRC messages immediately and removes live-region cards after the TTL, once per duplicate", async () => {
 		const { ctx, blocks, controller } = setup();
-		const message = irc(1);
-		await feed(controller, { type: "irc_message", message }, { type: "irc_message", message });
+		const incoming = irc(1);
+		const message = { ...incoming, details: { ...incoming.details, id: "notice-1" } };
+		await feed(
+			controller,
+			{ type: "irc_message", message },
+			{ type: "irc_message", message },
+			{ type: "message_start", message: { ...message, timestamp: 2 } },
+		);
 		expect(ctx.addMessageToChat).toHaveBeenCalledTimes(1);
 		expect(blocks()).toHaveLength(2);
 		vi.advanceTimersByTime(9_999);
