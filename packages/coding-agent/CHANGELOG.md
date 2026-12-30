@@ -4,7 +4,7 @@
 
 ### Added
 
-- Set `providers.<id>.name` in `models.yml` to display and search for a friendly provider name without changing model selectors
+- Set `providers.<id>.name` in `models.yml` to display and search for a friendly provider name without changing model selectors ([#25008](https://github.com/can1357/oh-my-pi/pull/25008) by [@iamfat](https://github.com/iamfat))
 
 ### Fixed
 

@@ -4,7 +4,7 @@
 
 ### Added
 
-- Provider display labels can follow the active session's configuration without changing provider IDs or sign-in policies
+- Provider display labels can follow the active session's configuration without changing provider IDs or sign-in policies ([#25008](https://github.com/can1357/oh-my-pi/pull/25008) by [@iamfat](https://github.com/iamfat))
 
 ## [19.9.0] - 2026-12-29
 
