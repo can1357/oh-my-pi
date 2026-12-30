@@ -95,6 +95,7 @@ const OP_ICONS: Readonly<Record<string, string>> = {
 	dsm: "cmd.stethoscope",
 	browser: "cmd.globe",
 	computer: "cmd.computer",
+	media: "icon.camera",
 	archive: "cmd.history",
 	ratchet: "cmd.shield",
 	edit: "tool.edit",

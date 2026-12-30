@@ -11,6 +11,8 @@ struct Validator<'a, 'h, 'p> {
 	hints: Hints,
 	diagnostics: PStr,
 	depth: u32,
+	/// Whether anything so far needs the innermost scope (see [`ScopeFacts`]).
+	binds: bool,
 	pending_captures: Vec<(usize, usize, FxHashSet<(Sigil, Rc<str>)>)>,
 	captures: FxHashMap<usize, FxHashSet<(Sigil, Rc<str>)>>,
 }
@@ -21,7 +23,7 @@ impl Interp<'_> {
 			self.scopes[self.scope_base..].iter().flat_map(|scope| &scope.pad).map(|(id, _)| self.lexicals.spelling(*id).clone()).collect()
 		} else { Vec::new() };
 		let mut validator = Validator { interp: self, package: p.package.clone(), bindings, declarations: Vec::new(), hints, diagnostics: PStr::default(),
-			depth: 0, operands: Vec::new(), pending_captures: Vec::new(), captures: FxHashMap::default() };
+			depth: 0, binds: false, operands: Vec::new(), pending_captures: Vec::new(), captures: FxHashMap::default() };
 		validator.statements(&p.body);
 		if validator.diagnostics.is_empty() {
 			// Install operands only for live, successfully validated code. In particular,
@@ -58,6 +60,12 @@ fn constant_truth(e: &Expr) -> Option<bool> {
 	}
 }
 
+/// `open(FH, "-|")` and `open(FH, "|-")`: a pipe to a fork of the program itself.
+fn opens_self(open: &Call) -> bool {
+	matches!(open.args.as_deref().map(|e| &ungroup(e).kind), Some(ExprKind::List(args)) if matches!(args.as_slice(),
+		[_, mode] if matches!(&ungroup(mode).kind, ExprKind::String(s) if matches!(s.bytes.as_slice(), b"-|" | b"|-"))))
+}
+
 impl<'p> Validator<'_, '_, 'p> {
 	fn complain(&mut self, loc: &Location, message: &str) {
 		self.diagnostics.push(&PStr::from_str(&format!("{message} at {} line {}.\n", loc.file, loc.line)));
@@ -68,7 +76,9 @@ impl<'p> Validator<'_, '_, 'p> {
 		let hints = self.hints.clone();
 		let bindings = self.bindings.len();
 		let outside = std::mem::take(&mut self.declarations);
+		let binds = std::mem::take(&mut self.binds);
 		f(self);
+		self.binds = binds;
 		self.declarations = outside;
 		self.package = package;
 		self.hints = hints;
@@ -78,7 +88,19 @@ impl<'p> Validator<'_, '_, 'p> {
 	fn commit_declarations(&mut self) { self.bindings.append(&mut self.declarations); }
 
 	fn statements(&mut self, block: &'p Block) {
+		let head = std::mem::take(&mut self.binds);
 		for stmt in &block.stmts { self.stmt(stmt); }
+		block.scope.body_free.set(!self.binds);
+		self.binds |= head;
+	}
+
+	/// A condition guarding `body`.
+	fn head(&mut self, e: &'p Expr, body: &Block) {
+		let outside = std::mem::take(&mut self.binds);
+		self.expr(e);
+		self.commit_declarations();
+		body.scope.head_free.set(!self.binds);
+		self.binds |= outside;
 	}
 
 	fn block(&mut self, block: &'p Block) { self.scope(|this| this.statements(block)); }
@@ -121,12 +143,11 @@ impl<'p> Validator<'_, '_, 'p> {
 				if let Some(cont) = cont { this.block(cont); }
 			}),
 			StmtKind::If(branches, otherwise) => self.scope(|this| {
-				for (e, _, body) in branches { this.expr(e); this.commit_declarations(); this.block(body); }
+				for (e, _, body) in branches { this.head(e, body); this.block(body); }
 				if let Some(body) = otherwise { this.block(body); }
 			}),
 			StmtKind::While(e, _, body, cont) => self.scope(|this| {
-				this.expr(e);
-				this.commit_declarations();
+				this.head(e, body);
 				this.statements(body);
 				if let Some(cont) = cont { this.block(cont); }
 			}),
@@ -153,9 +174,10 @@ impl<'p> Validator<'_, '_, 'p> {
 			StmtKind::Sub(sub) => self.sub(sub),
 			StmtKind::Package(package) => {
 				if let Some(body) = &package.block { self.scope(|this| { this.package = package.name.clone(); this.statements(body); }); }
-				else { self.package = package.name.clone(); }
+				else { self.binds = true; self.package = package.name.clone(); }
 			}
 			StmtKind::Use(use_) => {
+				self.binds = true;
 				if let Some(hints) = self.interp.use_hints.get(&(Rc::as_ptr(use_) as usize)) { self.hints = Hints::clone(hints); }
 			}
 			StmtKind::Phase(_, body) => self.capture(body, |this| this.block(body)),
@@ -173,6 +195,7 @@ impl<'p> Validator<'_, '_, 'p> {
 
 	fn sub(&mut self, sub: &'p Subroutine) {
 		if let Some(name) = &sub.name && matches!(sub.scope, Some(DeclKind::My | DeclKind::State | DeclKind::Our)) {
+			self.binds = true;
 			self.bindings.push((Sigil::Code, name.clone()));
 		}
 		let Some(block) = &sub.body else { return; };
@@ -243,8 +266,8 @@ impl<'p> Validator<'_, '_, 'p> {
 				self.expr(key);
 			}
 			ExprKind::List(list) => for e in list { self.expr(e); },
-			ExprKind::Declare(DeclKind::Local, _, target, _) => self.expr(target),
-			ExprKind::Declare(kind, _, target, _) => self.bind(target, *kind == DeclKind::Our),
+			ExprKind::Declare(DeclKind::Local, _, target, _) => { self.binds = true; self.expr(target); }
+			ExprKind::Declare(kind, _, target, _) => { self.binds = true; self.bind(target, *kind == DeclKind::Our); }
 			ExprKind::Binary(Binary::Assign, left, right) if matches!(&ungroup(left).kind,
 				ExprKind::Call(Call { target: CallTarget::Builtin(Builtin::Chomp | Builtin::Chop, _), .. })) => {
 				if let ExprKind::Call(call) = &ungroup(left).kind && let CallTarget::Builtin(b, _) = call.target {
@@ -296,6 +319,7 @@ impl<'p> Validator<'_, '_, 'p> {
 						captured.extend(self.bindings[..*start].iter().map(|(sigil, name)| (*sigil, name.clone())));
 					}
 				}
+				self.interp.forks |= *b == Builtin::Fork || *b == Builtin::Open && opens_self(c);
 				Some(*b)
 			}
 			CallTarget::Named(name, _) => { self.operands.push((Sigil::Code, name, e)); self.record_capture(Sigil::Code, name); None }
