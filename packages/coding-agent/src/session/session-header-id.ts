@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { jsonContainerEnd, peekFile, peekFileSync, tryParseJson } from "@oh-my-pi/pi-utils";
 import type { FileEntry, SessionHeader } from "./session-entries";
 import { parseTitleSlotLine } from "./session-title-slot";
@@ -9,6 +10,19 @@ const HEADER_INCOMPLETE = Symbol("header-incomplete");
 
 function isValidSessionHeader(entry: FileEntry | undefined): entry is SessionHeader {
 	return entry?.type === "session" && typeof entry.id === "string";
+}
+
+/**
+ * The creation time (epoch milliseconds) and session id a generated
+ * `<file-safe timestamp>_<id>.jsonl` name records
+ * (`2026-10-26T18-29-27-740Z_…`, the ISO time with `:` and `.` replaced);
+ * `undefined` for any other name.
+ */
+export function parseSessionFileName(file: string): { createdAt: number; id: string } | undefined {
+	const match = /^(\d{4}-\d{2}-\d{2}T\d{2})-(\d{2})-(\d{2})-(\d{3})Z_(.+)\.jsonl$/.exec(path.basename(file));
+	if (!match) return undefined;
+	const createdAt = Date.parse(`${match[1]}:${match[2]}:${match[3]}.${match[4]}Z`);
+	return Number.isFinite(createdAt) ? { createdAt, id: match[5] } : undefined;
 }
 
 /** Header and byte range of its JSON object, excluding the title slot and trailing newline. */
