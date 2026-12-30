@@ -195,7 +195,16 @@ function composerFor(view: AgentViewSession, focusedAgentId: string) {
 		composer: editor,
 		settings: Settings.isolated(),
 		isGuidedGoalInterviewActive: () => false,
-		session: { isStreaming: false, isCompacting: false, extensionRunner: undefined, queuedMessageCount: 0 },
+		session: {
+			isStreaming: false,
+			isCompacting: false,
+			extensionRunner: undefined,
+			queuedMessageCount: 0,
+			customCommands: [],
+			promptTemplates: [],
+		},
+		fileSlashCommands: new Set<string>(),
+		skillCommands: new Map(),
 		viewSession: view,
 		focusedAgentId,
 		compactionQueuedMessages: [],
@@ -244,10 +253,11 @@ describe("focused view of a worker-homed agent session", () => {
 		expect(textOf(remote.agent.state.streamMessage)).toBe("Hel");
 
 		const composer = composerFor(remote, "W1");
-		await composer.submit("steer from the composer");
+		const file = "/path/to/file.c:77-120";
+		await composer.submit(file);
 		expect(composer.showError).not.toHaveBeenCalled();
-		expect((await probe.report("W1")).steering).toEqual(["steer from the composer"]);
-		await waitFor(() => remote.getQueuedMessages().steering.includes("steer from the composer"));
+		expect((await probe.report("W1")).steering).toEqual([file]);
+		await waitFor(() => remote.getQueuedMessages().steering.includes(file));
 
 		await probe.release();
 		await running;
@@ -261,11 +271,11 @@ describe("focused view of a worker-homed agent session", () => {
 		const types = view.events.map(event => event.type);
 		expect(types.indexOf("message_start")).toBeLessThan(types.indexOf("message_update"));
 		expect(types.lastIndexOf("message_end")).toBeLessThan(types.lastIndexOf("agent_end"));
-		expect((await probe.report("W1")).userTexts).toContain("steer from the composer");
+		expect((await probe.report("W1")).userTexts).toContain(file);
 		await waitFor(() => remote.getQueuedMessages().steering.length === 0);
 		const transcript = remote.buildTranscriptSessionContext().messages.map(message => textOf(message));
 		expect(transcript).toContain("Hello");
-		expect(transcript).toContain("steer from the composer");
+		expect(transcript).toContain(file);
 	});
 
 	it("refocuses with the entries the worker appended while unwatched, without re-sending the earlier ones", async () => {

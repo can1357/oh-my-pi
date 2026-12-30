@@ -554,16 +554,20 @@ describe("interactive native input ingress", () => {
 				focusedAgentId: { value: "focused-task" },
 				viewSession: { value: { isStreaming: true, prompt: focusedPrompt } },
 			});
-			for (const text of ["focused chat", "/clear", "!echo blocked", "$ print('blocked')"]) {
+			const path = "/path/to/file.c:77-120";
+			h.editor.setText(path);
+			await h.pressSubmit(key);
+			for (const text of ["/clear", "!echo blocked", "$ print('blocked')"]) {
 				h.editor.setText(text);
 				await h.pressSubmit(key);
+				expect(h.editor.expandedText()).toBe(text);
 			}
 			expect(focusedPrompt.mock.calls).toEqual([
 				[
-					"focused chat",
+					path,
 					expect.objectContaining({
 						streamingBehavior: key === ENTER ? "steer" : "followUp",
-						richText: ["focused chat"],
+						richText: [path],
 					}),
 				],
 			]);

@@ -1802,10 +1802,8 @@ export class InputController {
 				return;
 			}
 
-			// Focused subagent session: the editor is a plain chat box for it.
-			// Everything below (slash/bash/python, loop,
-			// compaction queueing) is main-session-only. A tool-approval dialog
-			// owning the composer is the main session's, so its draft steers main.
+			// A focused subagent has its own chat and command dispatch. A tool-approval
+			// dialog owning the composer is the main session's, so its draft steers main.
 			if (this.ctx.focusedAgentId && !this.ctx.approvalOwnsComposer) {
 				await this.#submitToAgent(this.ctx.focusedAgentId, text, "steer", richText, inputImages, inputImageLinks);
 				return;
@@ -2261,13 +2259,17 @@ export class InputController {
 
 	/** Whether `token` names a skill, file, extension, custom, or prompt-template command. */
 	#isKnownNonBuiltinSlashCommandToken(token: string): boolean {
+		return this.ctx.skillCommands.has(token) || this.#hasRegisteredSlashCommand(token);
+	}
+
+	/** Whether `name` matches a non-builtin command that uses the literal command name. */
+	#hasRegisteredSlashCommand(name: string): boolean {
 		const session = this.ctx.session;
 		return (
-			this.ctx.skillCommands.has(token) ||
-			this.ctx.fileSlashCommands.has(token) ||
-			session.extensionRunner?.getCommand(token) !== undefined ||
-			session.customCommands.some(loaded => loaded.command.name === token) ||
-			session.promptTemplates.some(template => template.name === token)
+			this.ctx.fileSlashCommands.has(name) ||
+			session.extensionRunner?.getCommand(name) !== undefined ||
+			session.customCommands.some(loaded => loaded.command.name === name) ||
+			session.promptTemplates.some(template => template.name === name)
 		);
 	}
 
@@ -2367,7 +2369,7 @@ export class InputController {
 		}
 	}
 
-	/** Submit editor text to the focused subagent `id` (chat and continue shortcuts only). */
+	/** Dispatch a focused submission as chat, a view-scoped command, or a continue shortcut. */
 	async #submitToAgent(
 		id: string,
 		text: string,
@@ -2406,11 +2408,12 @@ export class InputController {
 				}
 			}
 		}
-		// Builtins keep precedence over side file commands, matching the main
-		// dispatch; non-viewer builtins fall through to the "return first" gate.
+		const matchesBuiltin = this.#matchesBuiltinSlashCommand(text);
+		const invocation = parseFileSlashInvocation(text);
+		// Builtins keep precedence over side file commands, matching the main dispatch.
 		if (
-			text &&
-			!this.#matchesBuiltinSlashCommand(text) &&
+			invocation &&
+			!matchesBuiltin &&
 			(await this.#runSideFileCommand(text, {
 				detach: () => this.#detachSideSubmission(draftText, images),
 				restore: () => restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks),
@@ -2418,10 +2421,17 @@ export class InputController {
 		) {
 			return;
 		}
-		if (text && (text.startsWith("/") || isCommandDraft(text, richText))) {
+		if (
+			matchesBuiltin ||
+			(invocation && this.#hasRegisteredSlashCommand(invocation.name)) ||
+			(this.ctx.skillCommands.size > 0 && isKnownSkillCommand(this.ctx, text, richText)) ||
+			isCommandDraft(text, richText)
+		) {
 			this.#showMainSessionRequired();
-			// Enter took the draft; give it back so the user can return to main and send it there.
-			restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			// Enter took the draft; Ctrl+Enter still has it in the composer.
+			if (streamingBehavior === "steer") {
+				restoreDetachedDraft(this.ctx.composer, richText ?? text, images, imageLinks);
+			}
 			return;
 		}
 		const resume = streamingBehavior === "steer" && !images && isContinueShortcut(this.ctx.settings, text, false);

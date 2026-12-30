@@ -76,6 +76,22 @@ afterEach(() => {
 });
 
 describe("focused subagent view slash commands", () => {
+	it.each([
+		["/path/to/file.c:77-120", "/path/to/file.c:77-120"],
+		[" /path/to/file.c\n```c\nint x;\n```", "/path/to/file.c\n```c\nint x;\n```"],
+		["/unknown discuss this", "/unknown discuss this"],
+		["/clear is the name of a directory", "/clear is the name of a directory"],
+		["/skill:unregistered", "/skill:unregistered"],
+	])("sends slash-leading prose %p to the focused agent", async (draft, text) => {
+		const t = await submitFocused(draft);
+		expect(t.view.prompt).toHaveBeenCalledWith(
+			text,
+			expect.objectContaining({ streamingBehavior: "steer", richText: [text] }),
+		);
+		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+		expect(t.editor.text()).toBe("");
+	});
+
 	it("resumes the focused session for . and c", async () => {
 		for (const shortcut of [".", "c"]) {
 			const t = await submitFocused(shortcut);
@@ -201,7 +217,32 @@ describe("focused subagent view slash commands", () => {
 		expect(main.cycleRoleModels).not.toHaveBeenCalled();
 	});
 
-	it.each(["/compact", "/usage reset", "/usage reset anthropic/active", "/jobs kill all", "/jobs kill job-1"])(
+	it.each(["/plugin:note hello", "/custom hello", "/skill:review hello", "/plan-file hello", "/template hi"])(
+		"keeps registered non-builtin command %p out of focused chat and preserves the draft",
+		async text => {
+			const t = createFocused(
+				{},
+				{
+					skillCommands: new Map([["skill:review", { name: "review" }]]),
+					fileSlashCommands: new Set(["plan-file"]),
+				},
+				{
+					extensionRunner: { getCommand: (name: string) => (name === "plugin:note" ? { name } : undefined) },
+					customCommands: [{ command: { name: "custom" } }],
+					promptTemplates: [{ name: "template" }],
+					slashCommands: [{ name: "plan-file", content: "Plan the work", source: "via OMP User" }],
+				},
+			);
+			await t.submit(text);
+			expect(t.ctx.showError).not.toHaveBeenCalled();
+			expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("return first"), expect.anything());
+			expect(t.editor.text()).toBe(text);
+			expect(t.view.prompt).not.toHaveBeenCalled();
+			expect(t.session.prompt).not.toHaveBeenCalled();
+		},
+	);
+
+	it.each(["/compact", "/q", "/usage reset", "/usage reset anthropic/active", "/jobs kill all", "/jobs kill job-1"])(
 		"keeps %p gated to the main session, draft intact",
 		async text => {
 			const t = await submitFocused(text);
