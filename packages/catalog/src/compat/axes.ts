@@ -514,7 +514,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 		key: "webSearch",
 		set: "catalog",
 		shape: "scalar",
-		values: ["gemini", "anthropic", "codex", "xai", "openrouter", "openai"],
+		values: ["gemini", "anthropic", "codex", "xai", "openrouter", "openai", false],
 	},
 	"web-search-model": { key: "webSearchModel", set: "catalog", shape: "scalar" },
 	/**

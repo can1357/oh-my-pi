@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added Claude Sonnet 5.5 and Haiku 5.5, GPT-5.2, GPT-5.4, and the GPT-5.6 through GPT-6.3 models to Snowflake Cortex. Snowflake enables GPT-5.6 and later per account; if it reports that your account is not eligible, contact Snowflake Support.
+
+### Fixed
+
+- Claude models on Snowflake Cortex can now write replies longer than 16,384 tokens, up to 64,000 or 128,000 depending on the model.
+- Web search no longer starts with a failing request to Snowflake Cortex when a Snowflake Claude model is active.
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed
