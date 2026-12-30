@@ -330,6 +330,31 @@ describe("antigravity-cli planTurn", () => {
 		expect(plan).toEqual({ kind: "fresh", replay: rebuilt });
 	});
 
+	it("restores a clean pre-vibe checkpoint after the mode exits, replaying only the suffix", () => {
+		const vibe: DeveloperMessage = {
+			role: "developer",
+			content: "vibe mode directive",
+			timestamp: 0,
+			[kTransientControl]: "vibe",
+		};
+		// A long history checkpointed just before Vibe was entered; replaying it whole would exceed the replay limit.
+		const history: Message[] = [user("x".repeat(200_000))];
+		const checkpoint = recordCheckpoint(history, "pre-vibe");
+		// The Vibe row and the director turn were recorded after the checkpoint, then dropped on exit.
+		const during: Message[] = [...history, vibe, user("director")];
+		const ledger = { entries: ledgerEntries(during), developers: ledgerDevelopers(during) };
+		const rebuilt: Message[] = [...history, user("next")];
+		const plan = planTurn(rebuilt, ledger);
+		expect(plan).toEqual({
+			kind: "restore",
+			conversationId: checkpoint.conversationId,
+			digest: checkpoint.digest,
+			checkpoint: checkpoint.checkpoint,
+			replay: [rebuilt[rebuilt.length - 1]!],
+		});
+		expect(() => replayPrompt(plan.replay)).not.toThrow();
+	});
+
 	it("reseeds fresh when another transient row replaces a recorded plan directive mid-prefix", () => {
 		const plan: DeveloperMessage = {
 			role: "developer",
