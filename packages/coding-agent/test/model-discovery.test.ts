@@ -872,9 +872,19 @@ describe("ModelRegistry runtime discovery", () => {
 			const before = fetch.to(CODEX_MODELS).length;
 			expect(before).toBeGreaterThan(0);
 
+			// A live registry on the same storage hears of the added account after the disposed one would, so once it
+			// has tagged that account a discovery by the disposed one would have fetched too.
+			const live = newRegistry(codexRoutes());
+			await live.refreshProvider("openai-codex", "online");
+			const discovered = Promise.withResolvers<void>();
+			const follower = live.subscribeMirror(() => {
+				if (live.find("openai-codex", "gpt-6.1-sol")?.accountAccess?.["acct-second"]) discovered.resolve();
+			});
+
 			registry.dispose();
 			await authStorage.credentials.set("openai-codex", [login("acct-first"), login("acct-second")]);
-			await Bun.sleep(20);
+			await discovered.promise;
+			follower.unsubscribe();
 			expect(fetch.to(CODEX_MODELS)).toHaveLength(before);
 		});
 	});

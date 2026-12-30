@@ -107,9 +107,15 @@ export function createSettingsHost(): SettingsHost {
 		set: (path, value) => {
 			const setting = resolve(path);
 			setting.set(settings, value);
+			// A session override (e.g. `/extended-context`) would otherwise shadow the saved value.
+			setting.clearOverride(settings);
 			void acknowledgeDefaultIfTracked(settings, setting);
 		},
-		unset: path => resolve(path).unset(settings),
+		unset: path => {
+			const setting = resolve(path);
+			setting.unset(settings);
+			setting.clearOverride(settings);
+		},
 		normalizeProviderLimits: normalizeProviderMaxInFlightRequests,
 		validateProviderLimits: validateProviderMaxInFlightRequests,
 	};

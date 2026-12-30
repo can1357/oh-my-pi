@@ -64,9 +64,11 @@ const MAX_FLUSH_RUNS = 100_000;
 
 const kAccessor = Symbol("jsx.accessor");
 
+type Observers = Computation<unknown> | Set<Computation<unknown>> | null;
+
 interface Observable {
-	/** Insertion-ordered, so a write marks (and flushes) observers in the order they subscribed; O(1) to leave. */
-	observers: Set<Computation<unknown>> | null;
+	/** Inline single observer; promotes to an insertion-ordered Set on the second distinct observer. */
+	observers: Observers;
 	/** Scratch mark: the run that last tracked it, or the resubscribe pass that last visited it. */
 	stamp: number;
 }
@@ -92,12 +94,12 @@ export class Owner {
 	/** Dispose owned scopes and run cleanups (latest first), keeping the owner usable. */
 	reset(): void {
 		const owned = this.owned;
-		if (owned) {
+		if (owned !== null) {
 			this.owned = null;
 			for (let i = owned.length - 1; i >= 0; i--) owned[i]!.dispose();
 		}
 		const cleanups = this.cleanups;
-		if (cleanups) {
+		if (cleanups !== null) {
 			this.cleanups = null;
 			for (let i = cleanups.length - 1; i >= 0; i--) cleanups[i]!();
 		}
@@ -109,6 +111,9 @@ export class Owner {
 		this.reset();
 	}
 }
+
+/** Sentinel for an initial run before its first tracked read; never mutated or stored on a computation. */
+const EMPTY_SOURCES: Source[] = [];
 
 let currentOwner: Owner | null = null;
 /** Reuse the last run's sources until the first different read. Null disables tracking. */
@@ -122,6 +127,42 @@ let currentRun = 0;
 let batchDepth = 0;
 const pendingEffects: Computation<unknown>[] = [];
 
+function addObserver(source: Source, observer: Computation<unknown>): void {
+	const observers = source.observers;
+	if (observers === null) {
+		source.observers = observer;
+	} else if (observers instanceof Set) {
+		observers.add(observer);
+	} else if (observers !== observer) {
+		const set = new Set<Computation<unknown>>();
+		set.add(observers);
+		set.add(observer);
+		source.observers = set;
+	}
+}
+
+function removeObserver(source: Source, observer: Computation<unknown>): void {
+	const observers = source.observers;
+	if (observers === observer) {
+		source.observers = null;
+	} else if (observers instanceof Set) {
+		observers.delete(observer);
+		if (observers.size === 0) source.observers = null;
+	}
+}
+
+function trackDiverge(source: Source): void {
+	// Keep the subscribed list intact until the run ends, including during writes and disposal.
+	if (matched === 0) {
+		currentSources = [source];
+	} else {
+		const next = currentSources!.slice(0, matched);
+		next.push(source);
+		currentSources = next;
+	}
+	matched = -1;
+}
+
 function track(source: Source): void {
 	if (currentSources === null || source.stamp === currentRun) return;
 	source.stamp = currentRun;
@@ -130,9 +171,8 @@ function track(source: Source): void {
 			matched++;
 			return;
 		}
-		// Keep the subscribed list intact until the run ends, including during writes and disposal.
-		currentSources = currentSources.slice(0, matched);
-		matched = -1;
+		trackDiverge(source);
+		return;
 	}
 	// A nested run may have restamped a source already read; `#resubscribe` drops repeats.
 	currentSources.push(source);
@@ -143,13 +183,23 @@ function markStale(node: Computation<unknown>, state: State): void {
 	if (node.state === CLEAN && node.isEffect) pendingEffects.push(node);
 	node.state = state;
 	const observers = node.observers;
-	if (observers) for (const observer of observers) markStale(observer, CHECK);
+	if (observers !== null) {
+		if (observers instanceof Set) {
+			for (const observer of observers) markStale(observer, CHECK);
+		} else {
+			markStale(observers, CHECK);
+		}
+	}
 }
 
 function notify(source: Source): void {
 	const observers = source.observers;
-	if (!observers) return;
-	for (const observer of observers) markStale(observer, DIRTY);
+	if (observers === null) return;
+	if (observers instanceof Set) {
+		for (const observer of observers) markStale(observer, DIRTY);
+	} else {
+		markStale(observers, DIRTY);
+	}
 	if (batchDepth === 0) flush();
 }
 
@@ -182,7 +232,7 @@ function flush(): void {
 }
 
 class SignalNode<T> implements Observable {
-	observers: Set<Computation<unknown>> | null = null;
+	observers: Observers = null;
 	stamp = 0;
 	value: T;
 	readonly equals: Equals<T> | false;
@@ -205,7 +255,7 @@ class SignalNode<T> implements Observable {
 }
 
 class Computation<T> extends Owner implements Observable {
-	observers: Set<Computation<unknown>> | null = null;
+	observers: Observers = null;
 	sources: Source[] | null = null;
 	stamp = 0;
 	state: State = DIRTY;
@@ -232,7 +282,8 @@ class Computation<T> extends Owner implements Observable {
 	read(): T {
 		if (this.disposed) return this.value as T;
 		if (this.state !== CLEAN) this.refresh();
-		track(this);
+		// A settled/failed computation with no sources can never become stale, so observers need not subscribe.
+		if (this.sources !== null || (!this.#settled && this.#failure === null)) track(this);
 		if (this.#failure) throw this.#failure.error;
 		return this.value as T;
 	}
@@ -241,13 +292,17 @@ class Computation<T> extends Owner implements Observable {
 		// Disposed while stale: an observer still holding it pulls the last value, never a new run.
 		if (this.state === CLEAN || this.disposed) return;
 		if (this.state === CHECK) {
-			for (const source of this.sources ?? []) {
-				if (!source.state) continue;
-				source.refresh();
-				// A source refresh may dispose this (an owner pulling it removes an entry): stop checking
-				// the stale source list and never run a dead computation.
-				if (this.disposed) return;
-				if ((this.state as State) === DIRTY) break;
+			const sources = this.sources;
+			if (sources !== null) {
+				for (let i = 0, n = sources.length; i < n; i++) {
+					const source = sources[i]!;
+					if (!source.state) continue;
+					source.refresh();
+					// A source refresh may dispose this (an owner pulling it removes an entry): stop checking
+					// the stale source list and never run a dead computation.
+					if (this.disposed) return;
+					if ((this.state as State) === DIRTY) break;
+				}
 			}
 			if (this.state === CHECK) {
 				this.state = CLEAN;
@@ -260,17 +315,18 @@ class Computation<T> extends Owner implements Observable {
 	}
 
 	#run(): void {
-		this.reset();
+		if (this.owned !== null || this.cleanups !== null) this.reset();
 		// A cleanup or an owned scope's disposal may have disposed this (a root disposing itself on rerun).
 		if (this.disposed) return;
 		const prevOwner = currentOwner;
 		const prevSources = currentSources;
 		const prevMatched = matched;
 		const prevRun = currentRun;
+		const runId = ++stampClock;
 		currentOwner = this;
-		currentSources = this.sources ?? [];
-		matched = this.sources ? 0 : -1;
-		currentRun = ++stampClock;
+		currentSources = this.sources ?? EMPTY_SOURCES;
+		matched = 0;
+		currentRun = runId;
 		let next = this.value as T;
 		let failure: { error: unknown } | null = null;
 		try {
@@ -292,11 +348,14 @@ class Computation<T> extends Owner implements Observable {
 			// Disposed during its own run: `dispose` already left every source, so what the run read must not
 			// rejoin them, and what it created after the dispose is torn down now.
 			if (this.disposed) this.reset();
+			else if (prefix === 0) this.#unsubscribe();
 			else if (sources !== this.sources || prefix !== sources.length) {
-				// A shorter run may end without a mismatching read. A reentrant run may replace `this.sources`.
-				this.#resubscribe(prefix < 0 ? sources : sources.slice(0, prefix));
+				// A shorter run may end without a mismatching read. An outer reentrant run may
+				// still be matching the old list, so never shorten it in place.
+				this.#resubscribe(prefix < 0 ? sources : sources.slice(0, prefix), runId);
 			}
 		}
+		if (this.isEffect) return;
 		// Failing, or recovering from a failure, changes what a reader sees whatever the values compare as.
 		const changed =
 			failure !== null ||
@@ -310,8 +369,13 @@ class Computation<T> extends Owner implements Observable {
 			this.value = next;
 		}
 		// Observers mid-check rerun; a clean observer is the one pulling this value right now.
-		if (changed && this.observers) {
-			for (const observer of this.observers) if (observer.state === CHECK) observer.state = DIRTY;
+		const observers = this.observers;
+		if (changed && observers !== null) {
+			if (observers instanceof Set) {
+				for (const observer of observers) if (observer.state === CHECK) observer.state = DIRTY;
+			} else if (observers.state === CHECK) {
+				observers.state = DIRTY;
+			}
 		}
 	}
 
@@ -320,9 +384,15 @@ class Computation<T> extends Owner implements Observable {
 	 * one pass over each list: previous sources are marked, then `next` is walked (deduplicated in
 	 * place, first read kept, so the CHECK walk keeps read order), then unmarked previous ones leave.
 	 */
-	#resubscribe(next: Source[]): void {
+	#resubscribe(next: Source[], runId: number): void {
 		const self = this as Computation<unknown>;
 		const previous = this.sources;
+		// With no nested run, track's stamps already removed every duplicate.
+		if (!previous && (stampClock === runId || next.length === 1)) {
+			for (const source of next) addObserver(source, self);
+			this.sources = next;
+			return;
+		}
 		const kept = ++stampClock;
 		if (previous) for (const source of previous) source.stamp = kept;
 		const seen = ++stampClock;
@@ -330,17 +400,21 @@ class Computation<T> extends Owner implements Observable {
 		for (const source of next) {
 			const stamp = source.stamp;
 			if (stamp === seen) continue;
-			if (stamp !== kept) (source.observers ??= new Set()).add(self);
+			if (stamp !== kept) addObserver(source, self);
 			source.stamp = seen;
 			next[length++] = source;
 		}
 		next.length = length;
 		if (previous) {
-			for (const source of previous) {
-				if (source.stamp !== seen) source.observers?.delete(self);
-			}
+			for (const source of previous) if (source.stamp !== seen) removeObserver(source, self);
 		}
 		this.sources = next;
+	}
+
+	#unsubscribe(): void {
+		if (!this.sources) return;
+		for (const source of this.sources) removeObserver(source, this as Computation<unknown>);
+		this.sources = null;
 	}
 
 	override dispose(): void {
@@ -351,8 +425,7 @@ class Computation<T> extends Owner implements Observable {
 		try {
 			super.dispose();
 		} finally {
-			for (const source of this.sources ?? []) source.observers?.delete(this as Computation<unknown>);
-			this.sources = null;
+			this.#unsubscribe();
 		}
 	}
 }
@@ -421,7 +494,7 @@ export function structuralEffect(fn: () => void): void {
 export function createRoot<T>(fn: (dispose: () => void) => T, epoch?: Accessor<number>): T {
 	const root = new Owner(currentOwner);
 	if (epoch) root.epoch = epoch;
-	return runIn(root, () => fn(() => root.dispose()));
+	return runWithOwner(root, () => fn(() => root.dispose()));
 }
 
 /** Register `fn` to run when the current owner reruns or is disposed. */
@@ -456,19 +529,18 @@ export function getOwner(): Owner | null {
 	return currentOwner;
 }
 
-function runIn<T>(owner: Owner | null, fn: () => T): T {
-	const prevOwner = currentOwner;
-	currentOwner = owner;
-	try {
-		return untrack(fn);
-	} finally {
-		currentOwner = prevOwner;
-	}
-}
-
 /** Run `fn` (untracked) as if created under `owner`: for callbacks that build reactive state later. */
 export function runWithOwner<T>(owner: Owner | null, fn: () => T): T {
-	return runIn(owner, fn);
+	const prevOwner = currentOwner;
+	const prevSources = currentSources;
+	currentOwner = owner;
+	currentSources = null;
+	try {
+		return fn();
+	} finally {
+		currentOwner = prevOwner;
+		currentSources = prevSources;
+	}
 }
 
 /** A typed context slot resolved through the owner chain. */
@@ -484,8 +556,10 @@ export function createContext<T>(defaultValue: T, name = "context"): Context<T> 
 
 /** The nearest provided value of `context`, else its default. */
 export function useContext<T>(context: Context<T>): T {
+	const id = context.id;
 	for (let owner = currentOwner; owner; owner = owner.owner) {
-		if (owner.context?.has(context.id)) return owner.context.get(context.id) as T;
+		const ctx = owner.context;
+		if (ctx !== null && ctx.has(id)) return ctx.get(id) as T;
 	}
 	return context.defaultValue;
 }

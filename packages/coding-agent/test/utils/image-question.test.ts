@@ -9,7 +9,7 @@ import { CostCapError, CostGate } from "@oh-my-pi/pi-coding-agent/session/cost-g
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	askImageQuestion,
-	type ResolvedImageQuestionModel,
+	type ResolvedMediaModel,
 	resolveImageQuestionModel,
 } from "@oh-my-pi/pi-coding-agent/utils/image-question";
 import { rejectionOf } from "../helpers/rejection";
@@ -101,7 +101,7 @@ describe("askImageQuestion", () => {
 				resolver: () => async () => "test-key",
 			},
 		} as unknown as ToolSession;
-		const resolved = { model, selectedPattern: "myproxy/vision" } as ResolvedImageQuestionModel;
+		const resolved = { model, selectedPattern: "myproxy/vision" } as ResolvedMediaModel;
 		return askImageQuestion(session, resolved, image, "what?", undefined, completeImpl);
 	}
 

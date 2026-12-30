@@ -6,7 +6,14 @@
  * - compare a tool capability tier against the active approval mode,
  * - format the generic approval prompt body.
  */
-import { isRecord, prompt, relativePathWithinNormalizedRoot, sanitizeText, toError } from "@oh-my-pi/pi-utils";
+import {
+	isRecord,
+	prompt,
+	relativePathWithinNormalizedRoot,
+	sanitizeText,
+	structuredCloneJSON,
+	toError,
+} from "@oh-my-pi/pi-utils";
 import { AbortError, untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
@@ -1017,11 +1024,15 @@ export interface ApprovalRequestOptions {
 	sanitizeText?: (text: string) => string;
 	/** Runs right before the host's dialog opens; not when an extension answered first. */
 	onDialog?: () => void;
+	/** Runs on an approving answer before it is reported; throwing rejects the request and reports it unapproved. */
+	checkApproved?: () => void;
 }
 
 export interface ApprovalOutcome {
 	answer: ExtensionApprovalAnswer;
 	by: ApprovalAnswerer;
+	/** Why an extension answered so, with named secrets redacted. */
+	reason?: string;
 }
 
 /** Where a broker reports its approvals: the runner's event handlers and the session journal. */
@@ -1054,7 +1065,8 @@ export class ApprovalBroker {
 	/**
 	 * Ask for the prompt `buildPrompt` renders. It is rendered only for a reader, the dialog on `ui` or approval
 	 * handlers. The journal's requested record is written first, so every request gets exactly one resolved
-	 * record, also when the prompt throws or the call aborts while it renders. Then `tool_approval_requested`
+	 * record, also when the prompt throws or the call aborts while it renders; only a request whose session was
+	 * replaced meanwhile gets none, as its journal is no longer open. Then `tool_approval_requested`
 	 * handlers run (one may answer at once), and the dialog opens unless something answered; `tool_approval_resolved`
 	 * follows only a request that was announced. Without `ui` nobody but an extension could answer, and none may:
 	 * the request settles `deny`. Rejects when the call is aborted, also when an answer lands in the same tick as
@@ -1070,7 +1082,8 @@ export class ApprovalBroker {
 		const requestedHandlers = reporting.hasHandlers("tool_approval_requested");
 		const resolvedHandlers = reporting.hasHandlers("tool_approval_resolved");
 		if (signal?.aborted) throw new AbortError(signal);
-		await recordToolApprovalRequested(reporting.records(), {
+		const records = reporting.records();
+		const ownerSessionId = await recordToolApprovalRequested(records, {
 			toolCallId: subject.toolCallId,
 			...(subject.parentToolCallId !== undefined && { parentToolCallId: subject.parentToolCallId }),
 			toolName: subject.toolName,
@@ -1080,7 +1093,7 @@ export class ApprovalBroker {
 		let announced = false;
 		const reportResolved = async (approved: boolean, by: ApprovalAnswerer, rawReason?: string): Promise<void> => {
 			const reason = rawReason === undefined ? undefined : (options.sanitizeText?.(rawReason) ?? rawReason);
-			await recordToolApprovalResolved(reporting.records(), {
+			await recordToolApprovalResolved(records, ownerSessionId, {
 				toolCallId: subject.toolCallId,
 				toolName: subject.toolName,
 				approved,
@@ -1117,6 +1130,7 @@ export class ApprovalBroker {
 				if (signal?.aborted) throw new AbortError(signal);
 				announced = true;
 				outcome = await this.#settle(ui, prompt, options, requestedHandlers);
+				if (outcome.answer !== "deny") options.checkApproved?.();
 			} else {
 				// No prompt means nobody could read it: no UI and no approval handlers, so the call is refused.
 				outcome = { answer: "deny", by: "local" };
@@ -1129,7 +1143,7 @@ export class ApprovalBroker {
 		const deniedBy = !ui
 			? "no interactive UI available"
 			: `denied by ${outcome.by === "extension" ? "extension" : "user"}`;
-		await reportResolved(approved, outcome.by, approved ? undefined : deniedBy);
+		await reportResolved(approved, outcome.by, outcome.reason ?? (approved ? undefined : deniedBy));
 		if (signal?.aborted) throw new AbortError(signal);
 		return outcome;
 	}
@@ -1162,8 +1176,8 @@ export class ApprovalBroker {
 				subject: { ...subject },
 				prompt,
 				signal,
-				settle: outcome => {
-					finish(outcome);
+				settle: ({ reason, ...outcome }) => {
+					finish({ ...outcome, ...(reason && { reason: options.sanitizeText?.(reason) ?? reason }) });
 					ui.notify?.(`Approval for ${subject.toolName} answered by extension`, "info");
 				},
 			});
@@ -1185,12 +1199,14 @@ export class ApprovalBroker {
 	}
 
 	/** Answer an open approval as its dialog would ({@link acceptedApprovalAnswer}); false when it is not open or the prompt does not offer `answer`. */
-	resolve(approvalId: string, answer: unknown): boolean {
+	resolve(approvalId: string, answer: unknown, input?: { reason?: string }): boolean {
 		const open = this.#open.get(approvalId);
 		if (!open) return false;
 		const accepted = acceptedApprovalAnswer(open.prompt, answer);
 		if (accepted === undefined) return false;
-		open.settle({ answer: accepted, by: "extension" });
+		// Extensions may be untyped: a reason that is no string is dropped, never the answer.
+		const reason = typeof input?.reason === "string" ? input.reason.trim() : undefined;
+		open.settle({ answer: accepted, by: "extension", reason });
 		return true;
 	}
 
@@ -1209,6 +1225,7 @@ function openEvent(
 	return {
 		type: "tool_approval_requested",
 		...subject,
+		...("input" in subject && { input: structuredCloneJSON(subject.input) }),
 		prompt: structuredClone(prompt),
 		answerable,
 		...(signal ? { signal } : {}),

@@ -2,14 +2,31 @@
 
 ## [Unreleased]
 
-### Added
-
-- Added `transformSideProviderContext`, a provider-context transform for requests built outside the loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
-- Context estimates count the audio and video a model is sent ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+## [19.9.1] - 2026-12-30
 
 ### Fixed
 
-- Soft compaction rejects blank history or turn summaries before they can replace the original conversation ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
+- Telemetry cost estimation and usage events for direct Anthropic turns now report the provider's served tier instead of the requested Fast tier when a turn is downgraded or unattested ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
+- Remote compaction no longer splits an emoji or other supplementary character when shortening a kept user message, which made every later request fail with HTTP 400 ([#24857](https://github.com/can1357/oh-my-pi/issues/24857)).
+
+## [19.8.16] - 2026-12-29
+
+### Fixed
+
+- Cancelling conversation compaction no longer triggers a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.15] - 2026-12-27
+
+### Added
+
+- `Agent.carryWireTools()` can now redefine declared tools on supported providers. The original tool definitions remain available in `WireTools.superseded`.
+- Added `transformSideProviderContext` to customize provider context for requests made outside the main agent loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix)).
+- Context usage estimates now include audio and video sent to the model ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715)).
+
+### Fixed
+
+- Soft compaction now preserves the original conversation when a history or turn summary is blank ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
+- Shake and tool-output pruning presets now preserve answered `ask` calls and their results ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
 
 ## [19.8.13] - 2026-12-24
 
