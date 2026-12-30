@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ToolCallLoopGuard.recordCall()` and the `ToolCallResult` type let a caller report a tool call made outside a model turn, such as a cell's `tool.<name>()` call, to the loop guard ([#20415](https://github.com/can1357/oh-my-pi/pull/20415) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

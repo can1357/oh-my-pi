@@ -13,7 +13,7 @@ import type { Settings } from "../config/settings";
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
-import { SettingsToolCallLoopGuard } from "./settings-tool-call-loop-guard";
+import { SettingsToolCallLoopGuard, toolCallLoopGuardOptions } from "./settings-tool-call-loop-guard";
 import {
 	renderToolCallLoopRedirect,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
@@ -223,12 +223,21 @@ export class LoopGuards {
 		this.#turnActive = false;
 		const cellDetection = this.#cellCallDetection;
 		this.#cellCallDetection = undefined;
-		// A final answer ends the run, and with it the streak of its cells' calls.
+		// A turn that does not continue the run ends it, and with it the streak of its cells' calls. A paused or cut-off
+		// reply continues the run, so its streak carries across that turn.
 		const message = context?.message;
-		if (message?.role === "assistant" && !message.content.some(part => part.type === "toolCall")) {
+		if (
+			message?.role === "assistant" &&
+			!message.content.some(part => part.type === "toolCall") &&
+			!context?.willContinue
+		) {
 			this.resetCellCalls();
 		}
-		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context) ?? cellDetection;
+		// Switched off mid-run: the direct guard reports nothing, so the cell streak and its latched detection are dropped too.
+		const enabled = toolCallLoopGuardOptions(this.#host.settings) !== undefined;
+		if (!enabled) this.resetCellCalls();
+		const detection =
+			this.#toolCallLoopGuard.recordTurn(this.#host.settings, context) ?? (enabled ? cellDetection : undefined);
 		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
 	}
 
@@ -248,6 +257,8 @@ export class LoopGuards {
 	takePendingCellRedirect(): CustomMessage | null {
 		const redirectMessage = this.#pendingCellRedirect ?? null;
 		this.#pendingCellRedirect = undefined;
+		// Switched off since the cell reached the threshold: dropped, as the direct guard's repeats are.
+		if (toolCallLoopGuardOptions(this.#host.settings) === undefined) return null;
 		return redirectMessage;
 	}
 
