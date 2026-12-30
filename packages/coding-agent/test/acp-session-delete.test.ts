@@ -5,6 +5,8 @@ import * as path from "node:path";
 import { getAgentDir, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { getTerminalSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { daemonEndpoint } from "@oh-my-pi/pi-coding-agent/daemon/paths";
+import { DAEMON_DIR_ENV, DAEMON_TCP_ENV } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
 import { createAcpConnection, type AcpSessionFactory } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-mode";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-index";
@@ -279,6 +281,43 @@ describe("ACP session/delete (#19864)", () => {
 			await owner.exited;
 		}
 	});
+
+	it("session/delete keeps a stored transcript while the lease daemon does not answer", async () => {
+		const { cwd } = await prepareAgentDir();
+		const { session } = createTestSession({ sessionManager: "persisted" });
+		const stored = await SessionManager.create(cwd);
+		await stored.ensureOnDisk();
+		await stored.appendMessage({ role: "user", content: "hello", timestamp: Date.now() } as never);
+		await stored.flush();
+		const transcript = stored.getSessionFile()!;
+		const sessionId = (stored.getHeader() as { id: string }).id;
+		// An open manager holds its own claim on the session, which makes the session look local; closing releases it.
+		await stored.close();
+		// A daemon whose socket accepts connections and never answers: every lease request runs into its reply timeout.
+		const runtimeDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-dmn-"));
+		cleanupRoots.push(runtimeDir);
+		const previousDir = process.env[DAEMON_DIR_ENV];
+		const previousTcp = process.env[DAEMON_TCP_ENV];
+		process.env[DAEMON_DIR_ENV] = runtimeDir;
+		delete process.env[DAEMON_TCP_ENV];
+		const silentDaemon = Bun.listen({
+			unix: daemonEndpoint(),
+			socket: { open() {}, data() {}, close() {}, error() {} },
+		});
+		const peer = await connectRawPeer(async () => session);
+		try {
+			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+			const deleted = await peer.request("session/delete", { sessionId });
+			expect(deleted.error?.code).toBe(-32003);
+			expect(fs.existsSync(transcript)).toBe(true);
+		} finally {
+			await peer.close();
+			silentDaemon.stop(true);
+			if (previousDir === undefined) delete process.env[DAEMON_DIR_ENV];
+			else process.env[DAEMON_DIR_ENV] = previousDir;
+			if (previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = previousTcp;
+		}
+	}, 60_000);
 
 	it("session/delete of a handle an extension moved deletes the session it now maps to", async () => {
 		const { cwd } = await prepareAgentDir();
