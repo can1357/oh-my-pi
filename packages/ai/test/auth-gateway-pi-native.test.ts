@@ -6,11 +6,11 @@ import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
-	AssistantMessageEventStream,
 	Context,
 	FetchImpl,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getAppName } from "@oh-my-pi/pi-utils";
@@ -366,6 +366,114 @@ describe("pi-native encodeStream", () => {
 		expect(rest).toBe(
 			`data: ${JSON.stringify({ type: "done", reason: "stop", message: final })}\n\ndata: [DONE]\n\n`,
 		);
+	});
+
+	describe("with a reader slower than the provider", () => {
+		const reply = () => {
+			const block = { type: "text" as const, text: "" };
+			const partial = assistant([block]);
+			const events = new AssistantMessageEventStream();
+			const say = (delta: string) => {
+				block.text += delta;
+				events.push({ type: "text_delta", contentIndex: 0, delta, partial });
+			};
+			return { partial, events, say };
+		};
+
+		it("sends the deltas that waited as one frame instead of a full snapshot each", async () => {
+			const { partial, events, say } = reply();
+			events.push({ type: "text_start", contentIndex: 0, partial });
+			for (let i = 0; i < 200; i++) say(`${i},`);
+			const text = Array.from({ length: 200 }, (_, i) => `${i},`).join("");
+			events.push({ type: "text_end", contentIndex: 0, content: text, partial });
+			events.push({ type: "done", reason: "stop", message: partial });
+
+			expect(await wire(events)).toMatchObject([
+				{ type: "text_start" },
+				{ type: "text_delta", contentIndex: 0, delta: text, partial: { content: [{ text }] } },
+				{ type: "text_end", content: text },
+				{ type: "done" },
+				"[DONE]",
+			]);
+		});
+
+		it("never merges deltas across blocks or event types, and keeps their order", async () => {
+			const { partial, events } = reply();
+			const push = (type: "text_delta" | "thinking_delta" | "toolcall_delta", contentIndex: number, delta: string) =>
+				events.push({ type, contentIndex, delta, partial });
+			push("thinking_delta", 0, "a");
+			push("thinking_delta", 0, "b");
+			push("text_delta", 0, "c");
+			push("text_delta", 1, "d");
+			push("text_delta", 1, "e");
+			push("toolcall_delta", 2, "{");
+			push("toolcall_delta", 2, "}");
+			push("toolcall_delta", 3, "[]");
+			events.push({ type: "done", reason: "stop", message: partial });
+
+			expect(await wire(events)).toMatchObject([
+				{ type: "thinking_delta", contentIndex: 0, delta: "ab" },
+				{ type: "text_delta", contentIndex: 0, delta: "c" },
+				{ type: "text_delta", contentIndex: 1, delta: "de" },
+				{ type: "toolcall_delta", contentIndex: 2, delta: "{}" },
+				{ type: "toolcall_delta", contentIndex: 3, delta: "[]" },
+				{ type: "done" },
+				"[DONE]",
+			]);
+		});
+
+		it("delivers waiting text before the error envelope when the provider fails", async () => {
+			const { events, say } = reply();
+			say("so ");
+			say("far");
+			events.fail(new Error("connection reset"));
+			expect(await wire(events)).toMatchObject([
+				{ type: "text_delta", delta: "so far" },
+				{ type: "error", errorMessage: "connection reset" },
+				"[DONE]",
+			]);
+		});
+
+		it("cancels upstream and closes the source while the reader is stalled", async () => {
+			const { promise: closed, resolve: markClosed } = Promise.withResolvers<string>();
+			const source = (async function* () {
+				try {
+					for (;;) {
+						yield { type: "text_delta", contentIndex: 0, delta: "x", partial: assistant() } as const;
+					}
+				} finally {
+					markClosed("closed");
+				}
+			})();
+			const reasons: unknown[] = [];
+			const reader = encodeStream(rawStream(source, assistant()), undefined, undefined, {
+				onCancel: reason => reasons.push(reason),
+			}).getReader();
+			await reader.read();
+			await reader.read();
+			await reader.cancel("client gone");
+			expect(reasons).toEqual(["client gone"]);
+			expect(await closed).toBe("closed");
+		});
+
+		it("keeps a silent connection alive without queueing keepalives nobody reads", async () => {
+			vi.useFakeTimers();
+			try {
+				const { partial, events } = reply();
+				const reader = encodeStream(events).getReader();
+				const read = async () => new TextDecoder().decode((await reader.read()).value);
+				// Unread: the opening keepalive is still waiting, so no more join it.
+				vi.advanceTimersByTime(60_000);
+				expect(await read()).toBe(": keepalive\n\n");
+				const next = read();
+				vi.advanceTimersByTime(15_000);
+				expect(await next).toBe(": keepalive\n\n");
+				events.push({ type: "done", reason: "stop", message: partial });
+				expect(await read()).toStartWith('data: {"type":"done"');
+			} finally {
+				vi.useRealTimers();
+			}
+		});
 	});
 
 	it("error envelope emits { error: { type, message } } with the given status", async () => {

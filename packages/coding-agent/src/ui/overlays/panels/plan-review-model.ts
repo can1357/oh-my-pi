@@ -14,6 +14,7 @@ import type { Accessor, TextEdit } from "@oh-my-pi/pi-tui";
 import { signal, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
 import type {
 	PlanReviewAnnotationState,
 	PlanReviewOverlayChoice,
@@ -43,6 +44,9 @@ export interface PlanReviewSlider {
 	readonly segments: readonly { readonly label: string; readonly detail?: string }[];
 	onChange?(index: number): void;
 }
+
+/** How long the notice about an approval that came too early stays up. */
+const EARLY_APPROVAL_NOTICE_MS = 3_000;
 
 /** What the review reports to its owner. */
 export interface PlanReviewCallbacks {
@@ -175,8 +179,8 @@ export class PlanReviewModel {
 	hovered: number | undefined;
 	committed = false;
 	committedLabel: string | undefined;
-	/** The last successful local export, shown above the terminal review's key hints. */
-	saveNotice: string | undefined;
+	/** One line above the key hints: the last successful local export, or an approval that came too early. */
+	notice: { readonly tone: "success" | "warning"; readonly text: string } | undefined;
 	/** The note editor (open while annotating). */
 	annotating = false;
 	draft = { text: "", cursor: 0 };
@@ -192,6 +196,7 @@ export class PlanReviewModel {
 	#undo: UndoEntry[] = [];
 	/** A delete or undo moves the body to the Contents cursor's section once, when next drawn. */
 	#pendingScrub = false;
+	readonly #openedAt = Date.now();
 	#seq = 0;
 	#rev = 0;
 
@@ -224,7 +229,7 @@ export class PlanReviewModel {
 
 	/** Report a completed export while the terminal review obscures the transcript. */
 	setSaveNotice(message: string): void {
-		this.saveNotice = message;
+		this.notice = { tone: "success", text: message };
 		this.touch();
 	}
 
@@ -757,17 +762,34 @@ export class PlanReviewModel {
 		return { label: entry.kind === "refine" ? entry.label : "Save" };
 	}
 
+	/** Commit an approval from a key or button, unless the review opened too recently for it to be meant. */
+	#approve(choice: PlanReviewOverlayChoice): void {
+		if (Date.now() - this.#openedAt >= APPROVE_ARM_MS) return this.#commit(choice.id, choice.label);
+		const notice = {
+			tone: "warning",
+			text: "Not approved: the plan had just opened. Press again to approve.",
+		} as const;
+		this.notice = notice;
+		this.touch();
+		setTimeout(() => {
+			if (this.notice !== notice) return;
+			this.notice = undefined;
+			this.touch();
+		}, EARLY_APPROVAL_NOTICE_MS).unref();
+	}
+
 	#commit(id: string, label: string): void {
 		this.committed = true;
 		this.committedLabel = label;
 		this.callbacks.onPick(id);
 	}
 
-	#runEntry(index: number): void {
+	#runEntry(index: number, options?: { fromKey?: boolean }): void {
 		const entry = this.entries()[index];
 		if (!entry || this.isDisabled(index)) return;
 		if (entry.kind === "save") this.callbacks.onSave?.(this.content());
 		else if (entry.kind === "refine") this.#commit(entry.id, entry.label);
+		else if (options?.fromKey) this.#approve(entry.choice);
 		else this.#commit(entry.choice.id, entry.choice.label);
 	}
 
@@ -777,7 +799,7 @@ export class PlanReviewModel {
 			return;
 		}
 		const choice = this.choices.find(candidate => candidate.disabled === undefined);
-		if (choice) this.#commit(choice.id, choice.label);
+		if (choice) this.#approve(choice);
 	}
 
 	#cancel(): void {
@@ -955,7 +977,7 @@ export class PlanReviewModel {
 			return;
 		}
 		if (isDownKey(id, text)) return this.#moveSelection(1);
-		if (id === "enter") return this.#runEntry(this.selected);
+		if (id === "enter") return this.#runEntry(this.selected, { fromKey: true });
 		this.#scrollKey(id, text);
 	}
 
@@ -1322,7 +1344,7 @@ export class PlanReviewModel {
 			if (Number.isInteger(i) && i >= 0) this.#moveSlider(i - this.sliderIndex);
 		} else if (act === "approve") {
 			const choice = this.choices.find(candidate => candidate.disabled === undefined);
-			if (choice) this.#commit(choice.id, choice.label);
+			if (choice) this.#approve(choice);
 		} else if (act === "refine") {
 			if (this.hasFeedback && this.refine) this.#commit(this.refine.id, this.refine.label);
 		} else if (act === "save") this.callbacks.onSave?.(this.content());
