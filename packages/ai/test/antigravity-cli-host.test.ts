@@ -1347,9 +1347,9 @@ it("keeps a parked tool call when a fresh replay of a diverged transcript is ove
 				checkpoint: { steps: 1, generations: 1, executions: 1 },
 			},
 		};
-		await expect(
-			harness.step([oversized, forged, user("latest request")], host, [READ_TOOL]),
-		).rejects.toThrow(/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/);
+		await expect(harness.step([oversized, forged, user("latest request")], host, [READ_TOOL])).rejects.toThrow(
+			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
+		);
 		await new Promise(resolve => setTimeout(resolve, 0));
 		expect(settledEarly).toBeUndefined();
 		expect(cancelled).toBe(false);
