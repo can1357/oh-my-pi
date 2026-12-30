@@ -1,22 +1,23 @@
 /**
- * Contract: a session larger than the send budget is still shareable, and what
- * a welcome snapshot is charged for is what the queue will hold.
+ * Contract: a session larger than the send budget is still shareable, whatever
+ * the queue holds when a guest says hello.
  *
- * The budget admits an entry with nothing ahead of it whatever it costs, which
- * is the only reason an oversized snapshot ships at all. That exception is
- * worthless if the host puts something ahead of it itself, so the welcome and
- * the chunks built with it are one queue entry; and the traffic the same hello
- * generates has to be droppable, or the join notice ends sharing over the
- * snapshot it just admitted. A join whose welcome the queue refused must
- * register nothing: no participant, no notice, no pending ask.
+ * Live traffic ahead of a welcome does not keep it out of the queue. Another
+ * guest's welcome ahead of it does, because only one oversized snapshot may be
+ * held at a time: the join then waits, registering nothing (no participant, no
+ * notice, no pending ask), and is answered once that welcome leaves the queue.
  */
-import { afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it, spyOn, vi } from "bun:test";
+import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
 import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { cleanupCollab, drainUntil, hostFixture, startHost } from "../helpers/ucodingagen12";
+import { cleanupCollab, drainUntil, hostFixture, startHost, type TestGuest } from "../helpers/ucodingagen12";
 import { installInMemoryRelay } from "./helpers/in-memory-relay";
 import { HIGH_WATER_MARK, instrumentRelay, waitFor } from "./helpers/throttled-host";
 
-afterEach(cleanupCollab);
+afterEach(async () => {
+	await cleanupCollab();
+	vi.restoreAllMocks();
+});
 
 const message = (id: string, bytes: number): SessionEntry => ({
 	type: "message",
@@ -26,58 +27,120 @@ const message = (id: string, bytes: number): SessionEntry => ({
 	message: { role: "user", content: "x".repeat(bytes), timestamp: 0 },
 });
 
-it("registers nothing for a join whose welcome the queue refused", async () => {
+// 34 x 512 KiB is ~17 MiB: past `MAX_PENDING_SEND_BYTES` on its own.
+const ENTRY_IDS = Array.from({ length: 34 }, (_, i) => `big-${i}`);
+
+/** A throttled host sharing a session over the send budget. */
+async function shareLargeSession() {
 	const probe = instrumentRelay(installInMemoryRelay(), { throttle: true });
-	// 34 x 512 KiB is ~17 MiB: past `MAX_PENDING_SEND_BYTES`, so nothing but the
-	// empty-queue exception can admit it.
-	const { ctx, seen, append } = hostFixture({
+	const fixture = hostFixture({
 		header: { type: "session", id: "sess-large", timestamp: "2026-09-09T00:00:00Z", cwd: "/tmp" },
-		entries: Array.from({ length: 34 }, (_, i) => message(`big-${i}`, 512 * 1024)),
+		entries: ENTRY_IDS.map(id => message(id, 512 * 1024)),
 	});
-	const { host, join } = await startHost(ctx);
-	const hostWs = probe.hostSocket();
+	const started = await startHost(fixture.ctx);
+	const sendBatch = spyOn(CollabSocket.prototype, "sendBatch");
+	/** Resolves once the host has answered `count` hellos with a welcome, admitted or refused. */
+	const helloCount = (count: number) =>
+		waitFor(() => sendBatch.mock.calls.length >= count, `the host never handled hello ${count}`);
+	return { ...fixture, ...started, hostWs: probe.hostSocket(), helloCount };
+}
 
-	// A guest that does join, so there is a writable peer to hold an ask.
+const welcomed = (guest: TestGuest) => guest.frames.some(frame => frame.t === "welcome");
+const complete = (guest: TestGuest) => guest.frames.some(frame => frame.t === "snapshot-chunk" && frame.final);
+const entryIds = (guest: TestGuest) =>
+	guest.frames.flatMap(frame => (frame.t === "snapshot-chunk" ? frame.entries.map(entry => entry.id) : []));
+
+it("welcomes a guest behind live traffic that is still queued", async () => {
+	const { join, append, hostWs, helloCount } = await shareLargeSession();
 	const resident = join("resident", true);
-	await drainUntil(
-		hostWs,
-		() => resident.frames.some(frame => frame.t === "snapshot-chunk" && frame.final),
-		"the resident never received a complete snapshot",
-		20_000,
-	);
-	const settledDrain = Date.now() + 200;
-	await drainUntil(hostWs, () => Date.now() > settledDrain, "unreachable");
+	await drainUntil(hostWs, () => complete(resident), "the resident never received a complete snapshot", 20_000);
 
-	const ask = host.requestGuestUi({ kind: "select", title: "pick one", options: [{ label: "yes" }] });
-	if (!ask) throw new Error("the host had no writable peer to ask");
-	let settled: unknown;
-	void ask.then(result => {
-		settled = result;
-	});
-
-	// One replica-bearing broadcast, admitted while the transport is already past
-	// its high-water mark so it stays queued rather than being handed straight to
-	// the socket. It cannot be shed and it cannot be dropped, so it keeps the
-	// empty-queue floor out of reach and the next oversized welcome has nowhere to go.
+	// Admitted past the high-water mark, so it stays queued ahead of the join.
 	hostWs.bufferedAmount = HIGH_WATER_MARK;
 	append(message("live", 200 * 1024));
-	await Bun.sleep(50);
+	const joiner = join("joiner", true);
+	await helloCount(2);
+	expect(welcomed(joiner)).toBe(false);
 
-	const refused = join("refused", true);
-	await Bun.sleep(200);
+	await drainUntil(hostWs, () => complete(joiner), "the joiner never received a complete snapshot", 20_000);
+	expect(entryIds(joiner)).toEqual(ENTRY_IDS);
+}, 60_000);
 
-	// No welcome, so no join, and it was never handed the pending ask.
-	expect(refused.frames.filter(frame => frame.t === "welcome" || frame.t === "ui-request")).toEqual([]);
-	expect(seen.notices.filter(notice => notice.includes("refused joined"))).toEqual([]);
+it("holds a join behind another guest's welcome, registering nothing until its turn", async () => {
+	const { host, join, seen, hostWs, helloCount } = await shareLargeSession();
+	const ahead = join("ahead", true);
+	await waitFor(() => welcomed(ahead), "the guest ahead was never welcomed");
+	const ask = host.requestGuestUi({ kind: "select", title: "pick one", options: [{ label: "yes" }] });
+	if (!ask) throw new Error("the host had no writable peer to ask");
+
+	const waiting = join("waiting", true);
+	await helloCount(2);
+	expect(complete(ahead)).toBe(false);
+	expect(waiting.frames.filter(frame => frame.t === "welcome" || frame.t === "ui-request")).toEqual([]);
+	expect(seen.notices.filter(notice => notice.includes("waiting joined"))).toEqual([]);
 	expect(seen.participantCounts.filter(count => count > 2)).toEqual([]);
 
-	// The one guest that could answer leaves, which returns the ask to the retained
-	// state for whichever writer joins next rather than settling it.
-	resident.socket.close();
-	await waitFor(() => seen.notices.some(notice => notice.includes("resident left")), "resident never left", 8_000);
-	await Bun.sleep(100);
-	expect(settled).toBeUndefined();
-	await host.stop("test done");
-	await waitFor(() => settled !== undefined, "stopping the host never settled the retained ask");
-	expect(settled).toEqual({ kind: "unavailable" });
-}, 120_000);
+	const request = () => waiting.frames.find(frame => frame.t === "ui-request");
+	await drainUntil(hostWs, () => request() !== undefined, "the waiting guest was never welcomed", 20_000);
+	expect(entryIds(waiting)).toEqual(ENTRY_IDS);
+	expect(seen.notices.filter(notice => notice.includes("waiting joined"))).toHaveLength(1);
+
+	// It joined as a writer: its answer settles the ask it was handed with the welcome.
+	const frame = request();
+	if (frame?.t !== "ui-request") throw new Error("unreachable");
+	waiting.socket.send({ t: "ui-response", reqId: frame.request.reqId, value: "yes" });
+	expect(await ask).toEqual({ kind: "answered", value: "yes" });
+}, 60_000);
+
+it("welcomes waiting guests in turn after the one ahead leaves, skipping one that left too", async () => {
+	const { join, seen, hostWs, helloCount } = await shareLargeSession();
+	const ahead = join("ahead", true);
+	await waitFor(() => welcomed(ahead), "the guest ahead was never welcomed");
+	const waiting: TestGuest[] = [];
+	for (const name of ["gone", "second", "third"]) {
+		waiting.push(join(name, true));
+		await helloCount(1 + waiting.length);
+	}
+	const [gone, second, third] = waiting as [TestGuest, TestGuest, TestGuest];
+	gone.socket.close();
+	ahead.socket.close();
+
+	await drainUntil(hostWs, () => complete(second), "the second guest was never welcomed", 20_000);
+	await drainUntil(hostWs, () => complete(third), "the third guest was never welcomed", 20_000);
+	expect(entryIds(second)).toEqual(ENTRY_IDS);
+	expect(entryIds(third)).toEqual(ENTRY_IDS);
+	expect(seen.notices.filter(notice => notice.includes("joined"))).toEqual([
+		expect.stringContaining("ahead"),
+		expect.stringContaining("second"),
+		expect.stringContaining("third"),
+	]);
+}, 60_000);
+
+it("keeps a join waiting through a session transition that rolls back", async () => {
+	const { ctx, join, hostWs, helloCount } = await shareLargeSession();
+	const ahead = join("ahead", true);
+	await waitFor(() => welcomed(ahead), "the guest ahead was never welcomed");
+	const waiting = join("waiting", true);
+	await helloCount(2);
+
+	const transition = Promise.withResolvers<void>();
+	let transitioning = true;
+	let held = false;
+	Object.defineProperty(ctx.session, "isSessionTransitioning", { get: () => transitioning });
+	ctx.session.waitForSessionTransition = () => {
+		held = true;
+		return transition.promise;
+	};
+	await drainUntil(
+		hostWs,
+		() => held && complete(ahead),
+		"the host never held the waiting join for the transition",
+		20_000,
+	);
+	expect(waiting.frames.filter(frame => frame.t === "welcome" || frame.t === "error")).toEqual([]);
+
+	transitioning = false;
+	transition.resolve();
+	await drainUntil(hostWs, () => complete(waiting), "the waiting guest was never welcomed", 20_000);
+	expect(entryIds(waiting)).toEqual(ENTRY_IDS);
+}, 60_000);
