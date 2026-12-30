@@ -242,14 +242,18 @@ function Body(props: { readonly app: GitAppModel; readonly media: () => boolean 
 		return (
 			<col key="empty" gap="xs" role="omp.app.git.empty">
 				<text spans={[{ s: "strong", t: pane.emptyMessage }]} />
-				<text
-					spans={[
-						{
-							s: "muted",
-							t: app.model.clean ? "The working tree is clean." : "Pick a file on the right to see its changes.",
-						},
-					]}
-				/>
+				{file ? null : (
+					<text
+						spans={[
+							{
+								s: "muted",
+								t: app.model.clean
+									? "The working tree is clean."
+									: "Pick a file on the right to see its changes.",
+							},
+						]}
+					/>
+				)}
 			</col>
 		);
 	};
