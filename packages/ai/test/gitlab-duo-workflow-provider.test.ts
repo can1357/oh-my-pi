@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -1606,16 +1606,32 @@ describe("GitLab Duo Workflow WebSocket state machine", () => {
 			unhandled.push(reason);
 		};
 		process.on("unhandledRejection", onUnhandled);
+		const mkdirFailed = Promise.withResolvers<void>();
+		const mkdir = fs.mkdir;
+		// Reports the failure from inside the call: a handler on the returned promise would hide a missing catch.
+		const mkdirSpy = vi.spyOn(fs, "mkdir").mockImplementation((async (...args: Parameters<typeof mkdir>) => {
+			try {
+				return await mkdir(...args);
+			} catch (error) {
+				mkdirFailed.resolve();
+				throw error;
+			}
+		}) as typeof mkdir);
 		try {
 			await withEnv(
 				{ GITLAB_DUO_WORKFLOW_TRACE: "1", GITLAB_DUO_WORKFLOW_TRACE_FILE: path.join(parentFile, "trace.jsonl") },
 				async () => {
 					traceGitLabDuoWorkflow("test.event", { message: "safe" });
-					await Bun.sleep(20);
+					await mkdirFailed.promise;
 				},
 			);
+			// Unhandled rejections are reported once the microtask queue drains, before the next immediate.
+			const reported = Promise.withResolvers<void>();
+			setImmediate(reported.resolve);
+			await reported.promise;
 			expect(unhandled).toEqual([]);
 		} finally {
+			mkdirSpy.mockRestore();
 			process.off("unhandledRejection", onUnhandled);
 			await fs.rm(tempDir, { recursive: true, force: true });
 		}

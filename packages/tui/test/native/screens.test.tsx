@@ -4,7 +4,7 @@
  * what the terminal's focus names, and who sees the keys and events.
  */
 import { afterEach, describe, expect, it } from "bun:test";
-import { createSurface, type Surface, type SurfaceTemplate, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { createSurface, settle, type Surface, type SurfaceTemplate, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import { NativeSurfaces } from "@oh-my-pi/pi-tui/native/screens";
 import { FakeTern, type FakeTernOptions, ManualClock } from "./fake-tern";
@@ -112,6 +112,44 @@ describe("pages", () => {
 		expect(h.open("screen")).toEqual([]);
 		expect(h.tern.doc(inline).shape("main")).toEqual(history);
 		expect(h.tern.frames.slice(initialFrames).filter(frame => frame.sf === inline)).toEqual([]);
+		expect(h.tern.errors).toEqual([]);
+	});
+
+	it("gives a covered transcript back the rows the terminal evicted meanwhile, but not ones evicted in sight", async () => {
+		const away = signal(false);
+		const h = await mount(
+			() => {
+				const main = [<text key="old" ref={settle} text="Old" />, <text key="last" ref={settle} text="Last" />];
+				const worker = <text key="worker" text="Worker history" />;
+				return {
+					coverInline: away,
+					main: () => (away() ? worker : main),
+					dock: <editor key="input" />,
+				};
+			},
+			{ features: ["blobs", "settle", "adopt", "scroll", "inline"] },
+		);
+		const inline = h.open("inline")[0]!.id;
+		const history = h.tern.doc(inline).shape("main");
+		const evictOldest = (): void => {
+			expect(h.tern.doc(inline).apply([["del", "main/old"]])).toEqual([]);
+			h.tern.event({ ev: "gone", sf: inline, ids: ["main/old"] });
+			h.settle();
+		};
+		const visitWorker = (whileAway?: () => void): void => {
+			away.set(true);
+			h.settle();
+			whileAway?.();
+			away.set(false);
+			h.settle();
+		};
+		visitWorker(evictOldest);
+		expect(h.tern.doc(inline).shape("main")).toEqual(history);
+		expect(h.tern.doc(inline).settled.has("main/old")).toBe(true);
+
+		evictOldest();
+		visitWorker();
+		expect(h.tern.doc(inline).shape("main")).toEqual([{ k: "text", p: { text: "Last" } }]);
 		expect(h.tern.errors).toEqual([]);
 	});
 

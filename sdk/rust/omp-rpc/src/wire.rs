@@ -764,6 +764,8 @@ pub struct Usage {
 	pub aiu: Option<Map<String, Value>>,
 	/// The model reports AI credits and this call's billing frame never arrived.
 	pub aiu_missing: Option<bool>,
+	/// The provider omitted the cache-read count. Zero is not an observed miss.
+	pub cache_read_missing: Option<bool>,
 	/// The provider reported no token counts: they and `cost` are unknown, not zero.
 	pub tokens_missing: Option<bool>,
 	/// Every key not decoded into a declared field.
@@ -818,6 +820,9 @@ impl Serialize for Usage {
 		if let Some(value) = &self.aiu_missing {
 			map.serialize_entry("aiuMissing", value)?;
 		}
+		if let Some(value) = &self.cache_read_missing {
+			map.serialize_entry("cacheReadMissing", value)?;
+		}
 		if let Some(value) = &self.tokens_missing {
 			map.serialize_entry("tokensMissing", value)?;
 		}
@@ -838,6 +843,7 @@ impl Serialize for Usage {
 				"credits" if self.credits.is_some() => continue,
 				"aiu" if self.aiu.is_some() => continue,
 				"aiuMissing" if self.aiu_missing.is_some() => continue,
+				"cacheReadMissing" if self.cache_read_missing.is_some() => continue,
 				"tokensMissing" if self.tokens_missing.is_some() => continue,
 				_ => {}
 			}
@@ -866,6 +872,7 @@ impl<'de> Deserialize<'de> for Usage {
 			credits: take(&mut extra, "credits"),
 			aiu: take(&mut extra, "aiu"),
 			aiu_missing: take(&mut extra, "aiuMissing"),
+			cache_read_missing: take(&mut extra, "cacheReadMissing"),
 			tokens_missing: take(&mut extra, "tokensMissing"),
 			extra,
 		})
@@ -3073,6 +3080,17 @@ pub struct ContextUsage {
 	pub percent: f64,
 }
 
+/// Automatic compaction positions, in percent (0-100) of the context window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionBoundaries {
+	/// Where automatic compaction runs.
+	#[serde(rename = "thresholdPercent")]
+	pub threshold_percent: f64,
+	/// Where omp starts preparing the summary in the background; null when it prepares none.
+	#[serde(rename = "speculationPercent", deserialize_with = "Deserialize::deserialize")]
+	pub speculation_percent: Option<f64>,
+}
+
 /// Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueuedMessagesState {
@@ -3326,6 +3344,14 @@ pub struct AdvisorInfo {
 	pub model: Option<AdvisorModel>,
 }
 
+/// Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ModelPresetsState {
+	pub names: Vec<String>,
+	#[serde(deserialize_with = "Deserialize::deserialize")]
+	pub active: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
 	#[serde(rename = "sessionId")]
@@ -3419,6 +3445,12 @@ pub struct SessionState {
 	pub dump_tools: Vec<ToolDescriptor>,
 	#[serde(rename = "contextUsage", default, skip_serializing_if = "Option::is_none")]
 	pub context_usage: Option<ContextUsage>,
+	/// Saved model presets and the active one; `active` is `null` when none.
+	#[serde(rename = "modelPresets", default = "default_session_state_model_presets")]
+	pub model_presets: ModelPresetsState,
+	/// Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.
+	#[serde(rename = "compactionBoundaries", default = "default_session_state_compaction_boundaries")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	/// Current goal mode; null when the session has no goal.
 	#[serde(default = "default_session_state_goal")]
 	pub goal: Option<GoalModeState>,
@@ -3758,6 +3790,75 @@ pub struct SessionStats {
 	pub context_usage: Option<ContextUsage>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ContextCategory {
+	#[serde(rename = "system-prompt")]
+	SystemPrompt,
+	#[serde(rename = "instruction-files")]
+	InstructionFiles,
+	#[serde(rename = "skills")]
+	Skills,
+	#[serde(rename = "built-in-tools")]
+	BuiltInTools,
+	#[serde(rename = "custom-tools")]
+	CustomTools,
+	#[serde(rename = "user-messages")]
+	UserMessages,
+	#[serde(rename = "assistant-messages")]
+	AssistantMessages,
+	#[serde(rename = "assistant-thinking")]
+	AssistantThinking,
+	#[serde(rename = "tool-calls")]
+	ToolCalls,
+	#[serde(rename = "tool-output")]
+	ToolOutput,
+}
+
+impl ContextCategory {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::SystemPrompt => "system-prompt",
+			Self::InstructionFiles => "instruction-files",
+			Self::Skills => "skills",
+			Self::BuiltInTools => "built-in-tools",
+			Self::CustomTools => "custom-tools",
+			Self::UserMessages => "user-messages",
+			Self::AssistantMessages => "assistant-messages",
+			Self::AssistantThinking => "assistant-thinking",
+			Self::ToolCalls => "tool-calls",
+			Self::ToolOutput => "tool-output",
+		}
+	}
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextCategoryUsage {
+	pub id: ContextCategory,
+	pub label: String,
+	pub tokens: i64,
+}
+
+/// Context usage by the categories of the `/context` panel.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContextCategoryBreakdown {
+	#[serde(rename = "contextWindow")]
+	pub context_window: i64,
+	#[serde(rename = "usedTokens")]
+	pub used_tokens: i64,
+	/// Tokens kept free above the configured compaction threshold.
+	#[serde(rename = "autoCompactBufferTokens")]
+	pub auto_compact_buffer_tokens: i64,
+	/// What is left of the window after the used tokens and the buffer.
+	#[serde(rename = "freeTokens")]
+	pub free_tokens: i64,
+	/// Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`.
+	pub categories: Vec<ContextCategoryUsage>,
+	/// The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover.
+	#[serde(rename = "thresholdTokens", default, skip_serializing_if = "Option::is_none")]
+	pub threshold_tokens: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessagesPage {
 	pub messages: Vec<AgentMessage>,
@@ -3834,6 +3935,9 @@ pub struct SubagentSnapshot {
 	/// Raw `AgentProgress` record.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub progress: Option<Map<String, Value>>,
+	/// Latest positions from the subagent's progress frames; absent until its session reports.
+	#[serde(rename = "compactionBoundaries", default, skip_serializing_if = "Option::is_none")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	#[serde(rename = "parentToolCallId", default, skip_serializing_if = "Option::is_none")]
 	pub parent_tool_call_id: Option<String>,
 }
@@ -4714,6 +4818,9 @@ pub struct SubagentProgressPayload {
 	pub parent_tool_call_id: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub assignment: Option<String>,
+	/// Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports.
+	#[serde(rename = "compactionBoundaries", default, skip_serializing_if = "Option::is_none")]
+	pub compaction_boundaries: Option<CompactionBoundaries>,
 	#[serde(rename = "sessionFile", default, skip_serializing_if = "Option::is_none")]
 	pub session_file: Option<String>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6790,6 +6897,14 @@ fn default_session_state_dump_tools() -> Vec<ToolDescriptor> {
 	serde_json::from_str("[]").expect("valid wire default")
 }
 
+fn default_session_state_model_presets() -> ModelPresetsState {
+	serde_json::from_str("{\"names\":[],\"active\":null}").expect("valid wire default")
+}
+
+fn default_session_state_compaction_boundaries() -> Option<CompactionBoundaries> {
+	serde_json::from_str("null").expect("valid wire default")
+}
+
 fn default_session_state_goal() -> Option<GoalModeState> {
 	serde_json::from_str("null").expect("valid wire default")
 }
@@ -7750,6 +7865,20 @@ impl Command for GetSessionStatsCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<SessionStats>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetContextBreakdownCommand {}
+
+impl Command for GetContextBreakdownCommand {
+	const NAME: &'static str = "get_context_breakdown";
+	const TIMEOUT_MS: Option<u64> = None;
+	type Output = ContextCategoryBreakdown;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ContextCategoryBreakdown>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 
