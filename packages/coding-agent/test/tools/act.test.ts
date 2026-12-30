@@ -113,6 +113,31 @@ describe("tab.act candidates", () => {
 		const candidates = snapshotCandidates(ORDERS);
 		expect(shortlistCandidates(candidates, "Order again on the Starbucks St. Julians card", 2)[0]?.ref).toBe("e14");
 	});
+
+	it("keeps a button named only by a symbol the intent quotes", () => {
+		const filters = Array.from({ length: 4 }, (_, i) => `- button "Filter ${i}" [ref=e${i}]`).join("\n");
+		const candidates = snapshotCandidates(`${filters}
+- button "−" [ref=e10]
+- button "+" [ref=e11]`);
+		expect(shortlistCandidates(candidates, 'press the "+" button', 2)[0]?.ref).toBe("e11");
+	});
+
+	it("cuts a symbol label that is only part of the one the intent quotes, with or without its spaces", () => {
+		const candidates = snapshotCandidates(`- button "+" [ref=e1]
+- button "++" [ref=e2]
+- button "+ / −" [ref=e3]`);
+		const first = (intent: string) => shortlistCandidates(candidates, intent, 1).map(candidate => candidate.ref);
+		expect(first('press the "++" button')).toEqual(["e2"]);
+		expect(first('press the "+ / −" button')).toEqual(["e3"]);
+		expect(first('press the "+/−" button')).toEqual(["e3"]);
+	});
+
+	it("keeps the named control when more buttons than fit share a symbol the intent uses as punctuation", () => {
+		const rows = Array.from({ length: 4 }, (_, i) => `- button "-" [ref=e${i}]`).join("\n");
+		const candidates = snapshotCandidates(`${rows}
+- button "Proceed to checkout" [ref=e10]`);
+		expect(shortlistCandidates(candidates, "the checkout button - bottom right", 2)[0]?.ref).toBe("e10");
+	});
 });
 
 describe("tab.act look-alikes", () => {
@@ -124,6 +149,25 @@ describe("tab.act look-alikes", () => {
 			"e9",
 		]);
 		expect(unresolvedLookAlikes(pick, candidates, "Order again on the Starbucks card")).toEqual([]);
+	});
+
+	it("tells buttons named only by symbols apart by the symbol", () => {
+		const candidates = snapshotCandidates(`- group "Milk" [ref=e1]:
+  - button "−" [ref=e2]
+  - button "+" [ref=e3]
+- group "Bread" [ref=e4]:
+  - button "+" [ref=e5]`);
+		const pick = byRef(candidates, "e3");
+		expect(unresolvedLookAlikes(pick, candidates, "the + button").map(candidate => candidate.ref)).toEqual(["e5"]);
+		expect(unresolvedLookAlikes(pick, candidates, "the + button for Milk")).toEqual([]);
+	});
+
+	it("keeps buttons named only by icon font glyphs as look-alikes", () => {
+		const candidates = snapshotCandidates(`- button "\uE001" [ref=e1]
+- button "\uE002" [ref=e2]`);
+		expect(
+			unresolvedLookAlikes(byRef(candidates, "e1"), candidates, "settings").map(candidate => candidate.ref),
+		).toEqual(["e2"]);
 	});
 
 	it("tells a section's edit link apart by the heading the intent names in full", () => {
