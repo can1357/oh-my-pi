@@ -1297,6 +1297,20 @@ describe("lsp regressions", () => {
 			"run#2",
 			'Symbol "run" not found on line 1; nearest: line 3',
 		],
+		[
+			"part of a longer name on the line",
+			"def test_real_packet_counts():\n",
+			1,
+			"test_real",
+			'Symbol "test_real" not found on line 1; only part of "test_real_packet_counts" on line 1, pass the whole name',
+		],
+		[
+			"part of longer names on other lines",
+			"rerun();\n\n\nTestRunner();\n",
+			3,
+			"run",
+			'Symbol "run" not found on line 3; only part of "TestRunner" on line 4, pass the whole name',
+		],
 	])("suggests nearest symbol lines for %s", async (_name, contents, line, spec, message) => {
 		const filePath = path.join(cwd, "nearest.ts");
 		await Bun.write(filePath, contents);
