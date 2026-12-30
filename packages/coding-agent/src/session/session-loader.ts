@@ -759,14 +759,26 @@ async function resolveBlobRefs(values: readonly unknown[], blobStore: BlobStore)
 	);
 }
 
-/** The non-header entries, with legacy truncated snapcompact frames repaired before their blobs resolve. */
+/** Drop media damaged by legacy persistence, keeping the mention's path and text. */
+function dropTruncatedFileMentionMedia(entry: FileEntry): void {
+	if (entry.type !== "message" || entry.message.role !== "fileMention") return;
+	for (const file of entry.message.files) {
+		if (isPersistenceTruncatedString(file.audio?.data)) delete file.audio;
+		if (isPersistenceTruncatedString(file.image?.data)) delete file.image;
+	}
+}
+
+/** Repair legacy truncated media before resolving blobs in non-header entries. */
 function entriesForBlobResolution(entries: FileEntry[]): FileEntry[] {
 	const sessionEntries = entries.filter(entry => entry.type !== "session");
-	for (const entry of sessionEntries) repairTruncatedSnapcompactFrames(entry);
+	for (const entry of sessionEntries) {
+		repairTruncatedSnapcompactFrames(entry);
+		dropTruncatedFileMentionMedia(entry);
+	}
 	return sessionEntries;
 }
 
-/** Restore the image data that persistence externalized to the blob store, in place. */
+/** Restore media data that persistence externalized to the blob store, in place. */
 export async function resolveBlobRefsInEntries(entries: FileEntry[], blobStore: BlobStore): Promise<void> {
 	await resolveBlobRefs(entriesForBlobResolution(entries), blobStore);
 }

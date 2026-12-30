@@ -91,10 +91,10 @@ export function isImageDataPayload(value: unknown): value is { data: string; mim
 /**
  * True when an image or audio payload sits in a persistence position whose base64 is
  * externalized to the blob store instead of truncated as a generic string: a
- * `content` image/audio block, a `VideoContent.preview` block, an `images[]`/`audios[]`
- * entry, or a snapcompact frame under `frames[]`. The eager load path uses the same
- * position check but deliberately leaves snapcompact frames as references for lazy
- * context rebuilding.
+ * `content` image/audio block, an `image`/`audio` file mention, a `VideoContent.preview`
+ * block, an `images[]`/`audios[]` entry, or a snapcompact frame under `frames[]`.
+ * The eager load path uses the same position check but deliberately leaves
+ * snapcompact frames as references for lazy context rebuilding.
  */
 export function isExternalizableImagePosition(
 	value: unknown,
@@ -103,7 +103,8 @@ export function isExternalizableImagePosition(
 	if (!isImageDataPayload(value)) return false;
 	return (
 		(key === TEXT_CONTENT_KEY && (isImageBlock(value) || isAudioBlock(value))) ||
-		(key === "preview" && isImageBlock(value)) ||
+		((key === "image" || key === "preview") && isImageBlock(value)) ||
+		(key === "audio" && isAudioBlock(value)) ||
 		key === "images" ||
 		key === "audios" ||
 		key === SNAPCOMPACT_FRAMES_KEY
