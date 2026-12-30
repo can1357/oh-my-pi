@@ -3575,6 +3575,8 @@ export class ModelRegistry {
 		for (const provider of new Set(discovery.models.map(model => model.provider))) {
 			if (
 				this.#providerDiscoveryStates.get(provider)?.source !== "cache" ||
+				// Fetched by this pass; a lazy cache read since then may have rewritten the state.
+				discovery.replaceRuntimeProviders.has(provider) ||
 				!STARTUP_MODEL_CACHE_PROVIDER_IDS_LOOKUP.has(provider) ||
 				isCredentialScopedModelCacheProvider(provider) ||
 				this.#runtimeModelManagers.has(provider) ||
