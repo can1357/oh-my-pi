@@ -390,9 +390,9 @@ describe("strict tool schema — prototype-safe question ids", () => {
 
 	it.each([
 		[
-			"keeps strict mode for question ids named like keywords",
+			"drops the tool when a question id holds `$`, which Claude refuses as a parameter name",
 			'{"type":"object","properties":{"allOf":{"type":"string"},"$ref":{"type":"string"}},"required":["allOf","$ref"]}',
-			true,
+			"dropped",
 		],
 		[
 			"drops strict mode when a property schema uses `allOf`",
@@ -419,6 +419,10 @@ describe("strict tool schema — prototype-safe question ids", () => {
 			streamAnthropic(model, context, { ...observer, apiKey: "sk-ant-api-test", isOAuth: false }),
 		);
 		const tool = payload.tools.find(entry => entry.name === "submit_judgment_answers");
+		if (strict === "dropped") {
+			expect(tool).toBeUndefined();
+			return;
+		}
 		if (!tool) throw new Error("No submit_judgment_answers tool sent");
 		expect(tool.strict).toBe(strict);
 	});
