@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Chat Completions handoffs on DS4 and SGLang now keep tool definitions in the rendered prompt so the server can reuse the cached conversation.
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

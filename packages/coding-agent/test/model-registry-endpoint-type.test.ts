@@ -32,11 +32,16 @@ describe("provider endpoint type (models.yml `type`)", () => {
 			provider: "hosted-deepseek",
 			providerType: "sglang",
 			api: "openai-completions",
-			compat: { thinkingFormat: "chat-template", reasoningDisableMode: "chat-template-thinking-false" },
+			compat: {
+				thinkingFormat: "chat-template",
+				reasoningDisableMode: "chat-template-thinking-false",
+				handoffToolChoice: "omit",
+			},
 		});
 		const untyped = registry.find("untyped-deepseek", DEEPSEEK);
 		expect(untyped?.providerType).toBeUndefined();
 		expect(untyped?.compat).toMatchObject({ thinkingFormat: "openai" });
+		expect(untyped?.compat).not.toMatchObject({ handoffToolChoice: "omit" });
 	});
 
 	test.each([
@@ -247,6 +252,31 @@ describe("provider endpoint type detection", () => {
 		});
 		await reopened.refresh("online-if-uncached");
 		expect(offline.requests).toEqual([]);
+	});
+
+	test("DS4 detection preserves handoff schemas unless the model opts back into none", async () => {
+		const listing = { object: "list", data: [{ id: DEEPSEEK, object: "model", owned_by: "ds4.c" }] };
+		const server = serve(url =>
+			url === `${HOST}/v1/models` ? Response.json(listing) : new Response("not found", { status: 404 }),
+		);
+		const registry = await open(
+			{
+				"gpu-box": untyped({
+					models: [{ id: DEEPSEEK }, { id: "other", compat: { handoffToolChoice: "none" } }],
+				}),
+			},
+			server.fetch,
+		);
+		expect(registry.find("gpu-box", DEEPSEEK)?.compat).not.toMatchObject({ handoffToolChoice: "omit" });
+		await registry.refresh("online-if-uncached");
+		expect(registry.find("gpu-box", DEEPSEEK)).toMatchObject({
+			providerType: "ds4.c",
+			compat: { handoffToolChoice: "omit" },
+		});
+		expect(registry.find("gpu-box", "other")).toMatchObject({
+			providerType: "ds4.c",
+			compat: { handoffToolChoice: "none" },
+		});
 	});
 
 	test("an explicit type is never probed", async () => {

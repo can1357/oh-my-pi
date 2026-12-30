@@ -65,7 +65,7 @@ Tool definitions stay in the request. The handoff never dispatches a returned to
 Cursor can resolve a tool call and finish the document in the same response. The handoff checks the final response, not the initial streaming events: a streamed MCP call starts unmarked, and Cursor marks it resolved when its execution channel handles the call. A call left for an external executor remains unresolved. One resolved call does not excuse another pending call.
 
 - Isolated requests start with `toolChoice: "none"` by default. If the provider explicitly rejects it because only automatic tool choice is supported, retry once with `"auto"`.
-- Some Chat Completions servers remove tool definitions from the rendered prompt under `"none"`, invalidating the cached prefix. With `compat.handoffToolChoice: omit` in [models.yml](models.md), an isolated Chat Completions handoff without a custom transport omits `tool_choice` instead. If a tool request interrupts it, retry once with `"none"` if tools are present and the API accepts tool choice.
+- Some Chat Completions servers remove tool definitions from the rendered prompt under `"none"`, invalidating the cached prefix. When the engine rules or [models.yml](models.md) select `compat.handoffToolChoice: omit`, an isolated Chat Completions handoff without a custom transport omits `tool_choice` instead. If a tool request interrupts it, retry once with `"none"` if tools are present and the API accepts tool choice.
 - These fallbacks never chain. A live-session handoff requests `"none"` and is never resent.
 
 Isolated requests also use the shared transient oneshot retry policy (three attempts, 500ms base backoff, honoring provider retry timing). This is separate from the session's `auto_retry_*` lifecycle.
