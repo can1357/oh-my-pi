@@ -319,9 +319,14 @@ describe("ClaudeSessionStore", () => {
 			const projects = path.join(claudeRoot, "projects");
 			await fs.mkdir(projects, { recursive: true });
 			await fs.chmod(projects, 0o000);
+			const warn = vi.spyOn(logger, "warn");
 			try {
 				const sessions = await new ClaudeSessionStore(claudeRoot).list();
 				expect(sessions.map(session => session.id)).toEqual([id]);
+				expect(warn).toHaveBeenCalledWith(
+					"Failed to read Claude projects directory",
+					expect.objectContaining({ path: projects }),
+				);
 			} finally {
 				await fs.chmod(projects, 0o755);
 			}
