@@ -27,7 +27,7 @@ import type {
 import { type ComposerBarItem, DEFAULT_COMPOSER_BAR, type StatusLineSegmentId } from "../../config/status-line-schema";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
-import { promptCacheBrief } from "../../modes/view-model/status-line/prompt-cache";
+import { promptCacheBrief, promptCacheLook } from "../../modes/view-model/status-line/prompt-cache";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { compactionLabel } from "../../session/compaction/labels";
 import {
@@ -149,7 +149,10 @@ function cacheFactProps(
 			k: "col",
 			p: { role: "omp.composer.cache.card" },
 			c: [
-				{ k: "text", p: cache.state === "cold" ? { spans: [{ t: head, s: "warning" }] } : { text: head } },
+				{
+					k: "text",
+					p: promptCacheLook(cache) === "uncached" ? { spans: [{ t: head, s: "warning" }] } : { text: head },
+				},
 				{ k: "text", p: { spans: [{ t: next, s: "muted" }] } },
 			],
 		},

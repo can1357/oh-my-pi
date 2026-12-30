@@ -198,7 +198,7 @@ mod background {
 				CS_DBLCLKS, GCL_STYLE, GetClassLongW, IsChild, IsWindow, PostMessageW,
 				SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
 				WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP,
-				WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONDBLCLK,
+				WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NULL, WM_RBUTTONDBLCLK,
 				WM_RBUTTONDOWN, WM_RBUTTONUP,
 			},
 		},
@@ -216,7 +216,7 @@ mod background {
 			non_client_drag_region, posts_double_click, text_input_unsupported, text_units,
 			would_be_silently_dropped,
 		},
-		window,
+		value_write, window,
 	};
 
 	include!("../gesture/windows.rs");
@@ -623,26 +623,28 @@ mod background {
 			KeyName::F22 => (VK_F22, 0),
 			KeyName::F23 => (VK_F23, 0),
 			KeyName::F24 => (VK_F24, 0),
-			KeyName::Char(character) => {
-				let mut units = [0; char::MAX_LEN_UTF16];
-				let encoded = character.encode_utf16(&mut units);
-				if encoded.len() != 1 {
-					return Err(DesktopError::input_failed(format!(
-						"{character:?} has no Win32 virtual key"
-					)));
-				}
-				// SAFETY: VkKeyScanExW is a scalar lookup on this layout.
-				let mapped = unsafe { VkKeyScanExW(units[0], layout) };
-				if mapped == -1 {
-					return Err(DesktopError::input_failed(format!(
-						"{character:?} is absent from the receiving keyboard layout"
-					)));
-				}
-				let bytes = mapped.to_ne_bytes();
-				(u16::from(bytes[0]), bytes[1])
-			},
+			KeyName::Char(character) => layout_key(character, layout)?,
 		};
 		Ok(value)
+	}
+
+	/// The virtual key `layout` types `character` with, and the modifiers it
+	/// needs (`VkKeyScanExW`'s high byte).
+	pub(super) fn layout_key(character: char, layout: super::HKL) -> CoreResult<(u16, u8)> {
+		let mut units = [0; char::MAX_LEN_UTF16];
+		let encoded = character.encode_utf16(&mut units);
+		if encoded.len() != 1 {
+			return Err(DesktopError::input_failed(format!("{character:?} has no Win32 virtual key")));
+		}
+		// SAFETY: VkKeyScanExW is a scalar lookup on this layout.
+		let mapped = unsafe { VkKeyScanExW(units[0], layout) };
+		if mapped == -1 {
+			return Err(DesktopError::input_failed(format!(
+				"{character:?} is absent from the receiving keyboard layout"
+			)));
+		}
+		let bytes = mapped.to_ne_bytes();
+		Ok((u16::from(bytes[0]), bytes[1]))
 	}
 
 	/// Keys whose hardware scan code carries the `E0` extended prefix.
@@ -756,8 +758,9 @@ mod background {
 	}
 
 	/// Refuses background input holding a modifier before anything is posted:
-	/// see [`super::super::keyboard::posted_keys_dropped`]. Every key was
-	/// already resolved.
+	/// see [`super::super::keyboard::posted_keys_dropped`]. Runs before the keys
+	/// are resolved, so a shortcut whose letter the layout lacks still reaches
+	/// takeover.
 	fn ensure_unmodified(
 		hwnd: HWND,
 		layout: super::HKL,
@@ -784,9 +787,6 @@ mod background {
 		operation: impl FnOnce() -> CoreResult<()>,
 	) -> CoreResult<()> {
 		let mut emitter = KeyEmitter { hwnd, layout: super::keyboard_layout(Some(hwnd)) };
-		for &key in keys {
-			virtual_key(key, emitter.layout)?;
-		}
 		if !keys.is_empty() {
 			let class = window::class_name(hwnd);
 			let kind = if keys.len() > 1 || keys.iter().any(|key| key.is_modifier()) {
@@ -804,6 +804,9 @@ mod background {
 			}
 		}
 		ensure_unmodified(hwnd, emitter.layout, keys.iter().copied())?;
+		for &key in keys {
+			virtual_key(key, emitter.layout)?;
+		}
 		with_held_keys(
 			&mut emitter,
 			keys.iter().copied(),
@@ -852,10 +855,10 @@ mod background {
 			EventKind::Keystroke
 		};
 		let mut emitter = KeyEmitter::to(id, root, element, kind)?;
+		ensure_unmodified(emitter.hwnd, emitter.layout, keys.iter().copied())?;
 		for &key in keys {
 			virtual_key(key, emitter.layout)?;
 		}
-		ensure_unmodified(emitter.hwnd, emitter.layout, keys.iter().copied())?;
 		with_held_keys(
 			&mut emitter,
 			keys.iter().copied(),
@@ -868,7 +871,9 @@ mod background {
 	/// Types `text` into window `id`: into `element`, one of its control
 	/// windows, when given, else into its focused control. Once the last
 	/// unit is out the waits after it settle: a cancel then stops the next
-	/// call, not this one.
+	/// call, not this one. When the text may still be unread by then
+	/// ([`maybe_unread`]), the call succeeds with the reason recorded by
+	/// [`control::report_text_unconfirmed`].
 	pub(super) fn type_text(id: &str, text: &str, element: Option<HWND>) -> CoreResult<()> {
 		control::check()?;
 		let root = hwnd(id)?;
@@ -899,11 +904,45 @@ mod background {
 				}
 			}
 		}
+		if !text.is_empty()
+			&& let Some(reason) = maybe_unread(id, emitter.hwnd)
+		{
+			control::report_text_unconfirmed(reason);
+		}
 		Ok(())
+	}
+
+	/// Why text just posted to `hwnd` of window `id` may still be unread, or
+	/// `None` once its thread answered an empty message. A thread reading
+	/// messages answers at once, ahead of the text; one Windows reports as hung
+	/// is not waited for. Near the run's deadline there is no time to ask, which
+	/// says nothing about the window. An answer shows only that the thread
+	/// handles sent messages: one blocked in a wait that pumps them (.NET's
+	/// `Thread.Join`) answers with the text still queued. A window found gone is
+	/// not reported.
+	fn maybe_unread(id: &str, hwnd: HWND) -> Option<String> {
+		// A cancelled run does not wait for the answer either.
+		let wait_ms = control::check().map_or(0, |()| value_write::operation_wait_ms());
+		let reason = if wait_ms == 0 {
+			format!("the run was about to end, so omp did not check that window {id} read it")
+		} else if matches!(
+			value_write::send_message_within(hwnd, WM_NULL, 0, 0, false, wait_ms),
+			Err(value_write::Unanswered::NoAnswer)
+		) {
+			format!("window {id} has not answered since")
+		} else {
+			return None;
+		};
+		Some(format!(
+			"{reason}; some or all of the text may still be queued and may arrive later, so check \
+			 the window before typing it again"
+		))
 	}
 
 	#[cfg(test)]
 	mod tests {
+		use std::{sync::mpsc, time::Instant};
+
 		use windows_sys::Win32::{
 			Graphics::Gdi::ClientToScreen,
 			UI::{
@@ -975,6 +1014,41 @@ mod background {
 				hold_keys(id, &[KeyName::Enter], Duration::from_millis(200), field)
 			})
 			.unwrap_err();
+		}
+
+		#[test]
+		fn typed_text_is_unconfirmed_unless_its_window_answered() {
+			let fixture = ButtonThread::new();
+			let (parent, field) = fixture.run(|| {
+				let parent = button_parent();
+				(parent as usize, button(parent, "STATIC", 0) as usize)
+			});
+			let type_with = |time_left: Duration| {
+				let source = control::CancellationSource::default();
+				source.set_deadline(Some(Instant::now() + control::DEADLINE_MARGIN + time_left));
+				control::with_token_for_test(&source.token(), || {
+					type_text(&parent.to_string(), "hi", Some(field as HWND)).unwrap();
+				});
+				control::take_text_unconfirmed()
+			};
+			assert_eq!(type_with(Duration::from_secs(60)), None);
+			// The window is fine, but there is no time left to ask it.
+			let unasked = type_with(Duration::ZERO).expect("nothing saw the text read");
+			assert!(unasked.contains("the run was about to end"), "{unasked}");
+			std::thread::scope(|scope| {
+				let (stalled, stall) = mpsc::channel();
+				let (_wake, asleep) = mpsc::channel::<()>();
+				let fixture = &fixture;
+				scope.spawn(move || {
+					fixture.run(move || {
+						stalled.send(()).unwrap();
+						let _ = asleep.recv();
+					});
+				});
+				stall.recv().unwrap();
+				let unanswered = type_with(Duration::from_secs(1)).expect("the thread is stalled");
+				assert!(unanswered.contains("has not answered"), "{unanswered}");
+			});
 		}
 
 		#[test]
@@ -1151,6 +1225,9 @@ mod foreground {
 		previous: HWND,
 		target:   HWND,
 		settle:   Duration,
+		/// The user's newest input and the target application's windows when the
+		/// takeover began sending.
+		began:    Option<(Option<Duration>, window::AppWindows)>,
 		armed:    bool,
 	}
 
@@ -1170,7 +1247,7 @@ mod foreground {
 					"cannot save the current foreground window; no input was sent",
 				));
 			}
-			let mut guard = Self { previous, target, settle, armed: true };
+			let mut guard = Self { previous, target, settle, began: None, armed: true };
 			let activation = activity::activated(|| {
 				if previous != target {
 					let _ = window::activate(target)?;
@@ -1193,15 +1270,41 @@ mod foreground {
 			let result = control::check()
 				.and_then(|()| ensure_foreground(self.target))
 				.and_then(|()| {
-					let _watch = UserWatch::enter(activity::last_input()?);
+					let baseline = activity::last_input()?;
+					self.began = window::AppWindows::of(self.target).map(|app| (baseline, app));
+					let _watch = UserWatch::enter(baseline);
 					operation(self.target)
 				});
 			// Preserve the target's consumption window after any delivery, even
 			// a partial one; a cancel during it leaves sent input reported sent.
 			control::settle(self.settle);
-			let restored = self.restore();
+			let mut restored = self.restore();
 			self.report(restored.is_ok());
+			if result.is_ok()
+				&& let Err(error) = &mut restored
+			{
+				error.message.insert_str(0, "the input was sent, but ");
+			}
 			super::completed(result, restored)
+		}
+
+		/// Whether the input, not the user, moved the foreground to `front`: the
+		/// target's process opened that window since the takeover began sending,
+		/// or the input closed the target the user already had in front. The
+		/// user's input since then rules it out, but Windows dates input in
+		/// ticks, so the user's within a tick of OMP's reads as OMP's: its
+		/// absence never clears a window that was there before. A window the
+		/// user opens in the target within such a tick, or asked for before the
+		/// takeover, still reads as the input's, and so does another Store
+		/// app's: their frames share one process.
+		fn moved_by_input(&self, front: HWND) -> bool {
+			let Some((baseline, app)) = &self.began else {
+				return false;
+			};
+			// SAFETY: IsWindow validates the previously observed handle.
+			let closed = self.previous == self.target && unsafe { IsWindow(self.target) } == 0;
+			(closed || app.opened_since(front))
+				&& activity::last_input().is_ok_and(|newest| newest == *baseline)
 		}
 
 		/// Records for the host where the takeover left the foreground, read
@@ -1236,10 +1339,15 @@ mod foreground {
 				// SAFETY: GetAncestor validates the observed handle, including
 				// null.
 				let owner = unsafe { GetAncestor(current, GA_ROOTOWNER) };
-				if current != self.target && owner != self.target {
+				if current != self.target && owner != self.target && !self.moved_by_input(current) {
 					return Err(DesktopError::input_failed(
 						"foreground changed during takeover; left the newly active window untouched",
 					));
+				}
+				// The user was already in the target, so there is no other window
+				// to hand back; the one in front now, its dialog included, stays.
+				if self.previous == self.target {
+					return Ok(());
 				}
 				// SAFETY: IsWindow validates the previously observed handle.
 				if unsafe { IsWindow(self.previous) } == 0 {
@@ -1744,9 +1852,19 @@ mod foreground {
 		let receiver = window::focused_descendant(receiver).unwrap_or(receiver);
 		let layout = super::keyboard_layout(Some(receiver));
 		let mut virtual_keys = Vec::with_capacity(keys.len().saturating_mul(2));
+		let shortcut = keys
+			.iter()
+			.any(|key| matches!(key, KeyName::Ctrl | KeyName::Alt | KeyName::Meta));
 		for &key in keys {
 			control::check()?;
-			let (vk, implicit) = background::virtual_key(key, layout)?;
+			let (vk, implicit) = match key {
+				KeyName::Char(character) if shortcut => {
+					super::super::keyboard::shortcut_key(character, |character| {
+						background::layout_key(character, layout)
+					})?
+				},
+				_ => background::virtual_key(key, layout)?,
+			};
 			if implicit & 1 != 0 {
 				virtual_keys.push(background::virtual_key(KeyName::Shift, layout)?.0);
 			}
@@ -1988,7 +2106,8 @@ mod foreground {
 			let target = unsafe { GetDesktopWindow() };
 			assert_ne!(previous, target);
 			let called = Cell::new(false);
-			let guard = ForegroundGuard { previous, target, settle: Duration::ZERO, armed: true };
+			let guard =
+				ForegroundGuard { previous, target, settle: Duration::ZERO, began: None, armed: true };
 			let result = guard.run(|_| {
 				called.set(true);
 				Ok(())
