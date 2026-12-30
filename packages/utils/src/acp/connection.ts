@@ -249,6 +249,7 @@ export class ClientSideConnection {
 	/** Deletes a session and its transcript. */
 	deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
 		return this.#connection.request("session/delete", params);
+	}
 	/** Sets a session title. */
 	setSessionTitle(params: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
 		return this.#connection.request("session/set_title", params);
