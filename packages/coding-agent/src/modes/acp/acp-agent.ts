@@ -54,6 +54,8 @@ import {
 	type SetSessionConfigOptionResponse,
 	type SetSessionModeRequest,
 	type SetSessionModeResponse,
+	type SetSessionTitleRequest,
+	type SetSessionTitleResponse,
 	type Usage,
 } from "@oh-my-pi/pi-utils/acp";
 import { disableProvider, enableProvider } from "../../capability";
@@ -91,6 +93,7 @@ import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
+import { titleFitsSessionSlot } from "../../session/session-title-slot";
 import { executeAcpBuiltinSlashCommand } from "../../slash-commands/acp-builtins";
 import { buildAvailableSlashCommands, toAcpAvailableCommands } from "../../slash-commands/available-commands";
 import type { SlashCommandHostFeature } from "../../slash-commands/types";
@@ -191,10 +194,8 @@ const ACP_ASYNC_DELIVERY_DRAIN_TIMEOUT_MS = 250;
 const ACP_ASYNC_DELIVERY_DRAIN_MAX_PASSES = 3;
 
 /**
- * `<agentDir>/acp-session-handles.json` maps ACP handles whose durable session an
- * extension replaced (`ctx.newSession`) to the session id now behind them, so
- * `session/load` and `session/resume` by the handle reopen the conversation that
- * continued under it after the agent restarts.
+ * `<agentDir>/acp-session-handles.json`, written before session headers recorded their thread (`threadId`):
+ * maps an ACP session ID to the session an extension replaced it with. Read only, for threads from then.
  */
 const ACP_SESSION_HANDLES_FILE = "acp-session-handles.json";
 
@@ -205,6 +206,11 @@ async function readAcpSessionHandles(): Promise<Record<string, string>> {
 		if (!isEnoent(error)) logger.warn("Ignoring unreadable ACP session handle map", { error: String(error) });
 		return {};
 	}
+}
+
+/** Whether `session` was started after `other`; IDs settle equal times. They cannot decide alone: a caller may supply any UUID. */
+function startedAfter(session: StoredSessionInfo, other: StoredSessionInfo): boolean {
+	return (session.created.getTime() - other.created.getTime() || (session.id > other.id ? 1 : -1)) > 0;
 }
 
 type AgentImageContent = {
@@ -449,6 +455,8 @@ type ManagedSessionRecord = {
 	// Capture at registration, independently of prompt turns. Delivery opens
 	// after the bootstrap guard or a client prompt proves the session is known.
 	lifetimeUnsubscribe: (() => void) | undefined;
+	/** The title this client was last sent: `undefined` while it has none from us, `null` once it must be sent again. */
+	publishedTitle: string | null | undefined;
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
@@ -1075,8 +1083,8 @@ export class AcpAgent implements Agent {
 	#initialSession: AgentSession | undefined;
 	#createSession: CreateAcpSession;
 	#sessions = new Map<string, ManagedSessionRecord>();
-	/** Serializes writes of the handle map ({@link readAcpSessionHandles}). */
-	#handleWrites: Promise<void> = Promise.resolve();
+	/** Tail of the queued operations per lock key ({@link AcpAgent.#serialize}). */
+	#operations = new Map<string, Promise<void>>();
 	#disposePromise: Promise<void> | undefined;
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
@@ -1135,6 +1143,7 @@ export class AcpAgent implements Agent {
 					fork: {},
 					resume: {},
 					close: {},
+					title: {},
 				},
 			},
 			// Top-level `_meta` (sibling of `agentCapabilities`) is where
@@ -1192,7 +1201,7 @@ export class AcpAgent implements Agent {
 			await record.session.sessionManager.flush();
 		}
 		// An unprompted session/new stub is not history; load by id still finds it.
-		const sessions = (await this.#listStoredSessions(params.cwd ?? undefined)).filter(
+		const sessions = (await this.#asThreads(await this.#listStoredSessions(params.cwd ?? undefined))).filter(
 			session => !isEmptySession(session),
 		);
 		const offset = this.#parseCursor(params.cursor ?? undefined);
@@ -1206,7 +1215,7 @@ export class AcpAgent implements Agent {
 
 	async resumeSession(params: ResumeSessionRequest): Promise<ResumeSessionResponse> {
 		this.#assertAbsoluteCwd(params.cwd);
-		const record = await this.#resumeManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
+		const record = await this.#loadManagedSession(params.sessionId, params.cwd, params.mcpServers ?? []);
 		await record.session.modelRegistry.awaitBackgroundRefresh();
 		const response: ResumeSessionResponse = {
 			configOptions: this.#buildConfigOptions(record.session),
@@ -1239,6 +1248,48 @@ export class AcpAgent implements Agent {
 		record.session.sessionManager.dropOnCloseIfEmpty();
 		await this.#closeManagedSession(params.sessionId, record);
 		return {};
+	}
+
+	async setSessionTitle(params: SetSessionTitleRequest): Promise<SetSessionTitleResponse> {
+		if (typeof params?.sessionId !== "string") {
+			throw RequestError.invalidParams(undefined, "Session ID must be a string.");
+		}
+		if (typeof params.title !== "string") {
+			throw RequestError.invalidParams(undefined, "Title must be a string.");
+		}
+		const title = SessionManager.normalizeSessionTitle(params.title);
+		if (!title) throw RequestError.invalidParams(undefined, "Title must not be empty.");
+		if (!titleFitsSessionSlot(title, "user", new Date().toISOString())) {
+			throw RequestError.invalidParams(undefined, "Title is too long to store in session metadata.");
+		}
+
+		const { sessionId } = params;
+		const open = this.#sessions.get(sessionId);
+		if (open && !open.closedError) return await this.#setOpenSessionTitle(open, title);
+		return await this.#withStoredSession(sessionId, undefined, async stored => {
+			// Any record still registered owns the session's writer, even one waiting to close.
+			const writer =
+				this.#sessions.get(sessionId) ??
+				Array.from(this.#sessions.values()).find(record => record.session.sessionId === stored.id);
+			if (writer) return await this.#setOpenSessionTitle(writer, title);
+			const renamed = await SessionManager.renameSessionTitle(stored.path, title, { cwd: stored.cwd });
+			if (renamed === null) throw RequestError.internalError(undefined, "Session title could not be safely saved.");
+			return { title: renamed };
+		});
+	}
+
+	async #setOpenSessionTitle(record: ManagedSessionRecord, title: string): Promise<SetSessionTitleResponse> {
+		const manager = record.session.sessionManager;
+		if (manager.isOwnedElsewhere()) {
+			throw RequestError.internalError(undefined, "Another omp process has this session open.");
+		}
+		// A conversation an extension just started may have no file yet.
+		await manager.ensureOnDisk();
+		this.#activateLifetimeUpdates(record);
+		if (!manager.isSessionConfirmedOnDisk() || !(await manager.setSessionName(title, "user"))) {
+			throw RequestError.internalError(undefined, "Session title could not be safely saved.");
+		}
+		return { title };
 	}
 
 	async setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
@@ -1558,18 +1609,6 @@ export class AcpAgent implements Agent {
 				// path below.
 				await this.#waitForPromptEventHandlers(promptTurn);
 			},
-			notifyTitleChanged: async () => {
-				await this.#trackCommandDelivery(promptTurn, () =>
-					this.#connection.sessionUpdate({
-						sessionId: record.protocolSessionId,
-						update: {
-							sessionUpdate: "session_info_update",
-							title: record.session.sessionName,
-							updatedAt: new Date().toISOString(),
-						},
-					}),
-				);
-			},
 			notifyConfigChanged: async options => {
 				// Once lifetime delivery is ready, model/thinking events already
 				// push the config update. Keep the pre-bootstrap explicit path.
@@ -1769,7 +1808,7 @@ export class AcpAgent implements Agent {
 	): Promise<void> {
 		const { promise: timeout, reject } = Promise.withResolvers<never>();
 		const timer = setTimeout(
-			() => reject(RequestError.resourceNotFound(record.protocolSessionId)),
+			() => reject(RequestError.sessionNotFound(record.protocolSessionId)),
 			this.#cancelCleanupTimeoutMs,
 		);
 		try {
@@ -1794,7 +1833,7 @@ export class AcpAgent implements Agent {
 				return buildAcpSpeechModelsCatalog();
 			case "_omp/sessions/listAll": {
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(5000, params.limit as number)) : 1000;
-				const sessions = await SessionManager.listAll();
+				const sessions = await this.#asThreads(await SessionManager.listAll());
 				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
 				return {
 					sessions: sorted.map(s => this.#toSessionInfo(s)),
@@ -1802,7 +1841,7 @@ export class AcpAgent implements Agent {
 				};
 			}
 			case "_omp/projects/list": {
-				const sessions = await SessionManager.listAll();
+				const sessions = await this.#asThreads(await SessionManager.listAll());
 				const buckets = new Map<
 					string,
 					{ cwd: string; sessionCount: number; lastActivityAt: number; lastTitle: string }
@@ -1833,7 +1872,7 @@ export class AcpAgent implements Agent {
 				const cwd = typeof params.cwd === "string" ? (params.cwd as string) : undefined;
 				if (!cwd) throw new Error("cwd required");
 				const limit = typeof params.limit === "number" ? Math.max(1, Math.min(500, params.limit as number)) : 100;
-				const sessions = await SessionManager.list(cwd);
+				const sessions = await this.#asThreads(await SessionManager.list(cwd));
 				const sorted = sessions.sort((l, r) => r.modified.getTime() - l.modified.getTime()).slice(0, limit);
 				return { sessions: sorted.map(s => this.#toSessionInfo(s)) };
 			}
@@ -1992,52 +2031,104 @@ export class AcpAgent implements Agent {
 
 	async #loadManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
 		const existing = this.#sessions.get(sessionId);
-		if (existing) {
+		if (existing && !existing.closedError) {
 			this.#assertMatchingCwd(existing.session, cwd);
 			await this.#configureMcpServers(existing, mcpServers);
 			return existing;
 		}
 
-		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
+		return await this.#withStoredSession(sessionId, cwd, async stored => {
+			const loaded = this.#sessions.get(sessionId);
+			if (loaded && !loaded.closedError) {
+				this.#assertMatchingCwd(loaded.session, cwd);
+				await this.#configureMcpServers(loaded, mcpServers);
+				return loaded;
+			}
+			return await this.#openStoredSession(stored.path, cwd, mcpServers, sessionId);
+		});
 	}
 
-	async #resumeManagedSession(sessionId: string, cwd: string, mcpServers: McpServer[]): Promise<ManagedSessionRecord> {
-		const existing = this.#sessions.get(sessionId);
-		if (existing) {
-			this.#assertMatchingCwd(existing.session, cwd);
-			await this.#configureMcpServers(existing, mcpServers);
-			return existing;
+	/**
+	 * Run an open or offline rename of the session `sessionId` opens. The thread's lock settles which session that
+	 * is; the session's own lock keeps it to one writer, since another ID can open the same session.
+	 */
+	async #withStoredSession<T>(
+		sessionId: string,
+		cwd: string | undefined,
+		operation: (stored: StoredSessionInfo) => Promise<T>,
+	): Promise<T> {
+		return await this.#serialize(`thread:${sessionId}`, async () => {
+			const stored = await this.#findStoredSession(sessionId, cwd);
+			return await this.#serialize(`session:${stored.id}`, () => operation(stored));
+		});
+	}
+
+	/** Run `operation` after every earlier one with the same `key`. Take a thread's lock before a session's. */
+	async #serialize<T>(key: string, operation: () => Promise<T>): Promise<T> {
+		const previous = this.#operations.get(key);
+		const done = Promise.withResolvers<void>();
+		this.#operations.set(key, done.promise);
+		try {
+			if (previous) await previous;
+			return await operation();
+		} finally {
+			done.resolve();
+			if (this.#operations.get(key) === done.promise) this.#operations.delete(key);
 		}
-
-		const storedSession = await this.#findHandleSession(sessionId, cwd);
-		return await this.#openStoredSession(storedSession.path, cwd, mcpServers, sessionId);
 	}
 
-	/** The stored session behind `handle`: the session an extension moved it to, else the handle's own. */
-	async #findHandleSession(handle: string, cwd: string): Promise<StoredSessionInfo> {
-		await this.#handleWrites;
-		const moved = (await readAcpSessionHandles())[handle];
+	/**
+	 * The current session of each thread among `sessions`, keyed by the ID clients know the thread by: the one
+	 * started last, passing over a new session nothing was said in yet. File times do not count: renaming an
+	 * earlier session of the thread must not bring it back.
+	 */
+	async #currentSessions(sessions: StoredSessionInfo[]): Promise<Map<string, StoredSessionInfo>> {
+		const byId = new Map(sessions.map(session => [session.id, session]));
+		const recorded = new Map<string, string>();
+		for (const [thread, id] of Object.entries(await readAcpSessionHandles())) {
+			const first = byId.get(thread);
+			const target = byId.get(id);
+			// A target older than its thread was not started in it.
+			if (!first || !target || startedAfter(target, first)) recorded.set(id, thread);
+		}
+		const current = new Map<string, StoredSessionInfo>();
+		for (const session of sessions) {
+			const thread = session.threadId ?? recorded.get(session.id) ?? session.id;
+			const best = current.get(thread);
+			const newer =
+				!best ||
+				(isEmptySession(best) === isEmptySession(session) ? startedAfter(session, best) : isEmptySession(best));
+			if (newer) current.set(thread, session);
+		}
+		return current;
+	}
+
+	/** `sessions` as clients see them: one per thread, under the thread's ID, in the given order. */
+	async #asThreads(sessions: StoredSessionInfo[]): Promise<StoredSessionInfo[]> {
+		const threads = new Map<StoredSessionInfo, string>();
+		for (const [id, session] of await this.#currentSessions(sessions)) threads.set(session, id);
+		return sessions.flatMap(session => {
+			const id = threads.get(session);
+			return id === undefined ? [] : [{ ...session, id }];
+		});
+	}
+
+	/** The stored session a client's ID opens. An ID that names no thread names one session within a thread. */
+	async #findStoredSession(sessionId: string, cwd?: string): Promise<StoredSessionInfo> {
+		if (cwd !== undefined) {
+			const scoped = (await this.#currentSessions(await this.#listStoredSessions(cwd))).get(sessionId);
+			if (scoped) return scoped;
+		}
+		// The cwd-derived directory only covers sessions stored under the current
+		// naming scheme. Sessions written under a legacy/hashed project directory
+		// (the 17.2.5+ scheme reverted in #7656) live elsewhere, so fall back to a
+		// global by-id scan: the session id is globally unique, and
+		// #openStoredSession reopens the file with the request cwd. See #7779.
+		const sessions = await this.#listStoredSessions();
 		const stored =
-			(moved ? await this.#findStoredSession(moved, cwd) : undefined) ??
-			(await this.#findStoredSession(handle, cwd));
-		if (!stored) throw new Error(`ACP session not found: ${handle}`);
+			(await this.#currentSessions(sessions)).get(sessionId) ?? sessions.find(session => session.id === sessionId);
+		if (!stored) throw RequestError.sessionNotFound(sessionId);
 		return stored;
-	}
-
-	/** Persist which durable session `record`'s handle now stands for. */
-	#rememberHandleSession(record: ManagedSessionRecord): void {
-		const handle = record.protocolSessionId;
-		const sessionId = record.session.sessionId;
-		this.#handleWrites = this.#handleWrites
-			.then(async () => {
-				const handles = await readAcpSessionHandles();
-				if (sessionId === handle ? !(handle in handles) : handles[handle] === sessionId) return;
-				if (sessionId === handle) delete handles[handle];
-				else handles[handle] = sessionId;
-				await Bun.write(path.join(getAgentDir(), ACP_SESSION_HANDLES_FILE), JSON.stringify(handles));
-			})
-			.catch(error => logger.warn("Failed to record ACP session handle", { handle, sessionId, error }));
 	}
 
 	async #forkManagedSession(params: ForkSessionRequest): Promise<ManagedSessionRecord> {
@@ -2076,6 +2167,8 @@ export class AcpAgent implements Agent {
 			}),
 		);
 		try {
+			// Opening can already move the conversation to a new file, when another process writes this one.
+			session.sessionManager.joinThread(protocolSessionId);
 			const success = await session.switchSession(sessionPath);
 			if (!success) {
 				throw new Error(`ACP session load was cancelled: ${protocolSessionId}`);
@@ -2096,7 +2189,9 @@ export class AcpAgent implements Agent {
 	): Promise<ManagedSessionRecord> {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
-		session.registerSessionChangeCallback(() => this.#rememberHandleSession(record));
+		session.sessionManager.joinThread(protocolSessionId);
+		const unsubscribeSessionChange = session.registerSessionChangeCallback(() => this.#publishTitle(record));
+		const unsubscribeTitle = session.sessionManager.onSessionNameChanged(() => this.#publishTitle(record));
 		record.displayTerminals = AcpDisplayTerminals.create(this.#clientCapabilities, update => {
 			this.#connection.sessionUpdate({ sessionId: record.protocolSessionId, update }).catch((error: unknown) => {
 				logger.warn("ACP terminal output update failed", { toolCallId: update.toolCallId, error });
@@ -2129,7 +2224,11 @@ export class AcpAgent implements Agent {
 			const unsubscribeEvents = session.subscribe(event => {
 				this.#handleLifetimeEvent(record, event);
 			});
-			record.lifetimeUnsubscribe = unsubscribeEvents;
+			record.lifetimeUnsubscribe = () => {
+				unsubscribeTitle();
+				unsubscribeSessionChange();
+				unsubscribeEvents();
+			};
 			await this.#configureExtensions(record);
 			await this.#configureMcpServers(record, mcpServers);
 			this.#sessions.set(record.protocolSessionId, record);
@@ -2166,6 +2265,7 @@ export class AcpAgent implements Agent {
 			pendingPromptDispatches: [],
 			extensionUserMessageTasks: new Set(),
 			lifetimeUnsubscribe: undefined,
+			publishedTitle: undefined,
 			commandMetadataUnsubscribe: undefined,
 			lifetimeUpdatesReady: false,
 			pendingLifetimeNotifications: undefined,
@@ -2266,8 +2366,9 @@ export class AcpAgent implements Agent {
 	#getSessionRecord(sessionId: string): ManagedSessionRecord {
 		const record = this.#sessions.get(sessionId);
 		if (!record) {
-			throw RequestError.resourceNotFound(sessionId);
+			throw RequestError.sessionNotFound(sessionId);
 		}
+		if (record.closedError) throw record.closedError;
 		return record;
 	}
 
@@ -2294,11 +2395,7 @@ export class AcpAgent implements Agent {
 			return sessionPath;
 		}
 
-		const storedSession = await this.#findStoredSessionById(sessionId);
-		if (!storedSession) {
-			throw new Error(`ACP session not found: ${sessionId}`);
-		}
-		return storedSession.path;
+		return (await this.#findStoredSession(sessionId)).path;
 	}
 
 	async #handlePromptEvent(
@@ -3142,6 +3239,10 @@ export class AcpAgent implements Agent {
 		// this guard are represented in the response's snapshot. Buffer compaction
 		// and retry transitions so the client can observe them once it knows the session.
 		// A prompt can open delivery sooner: it proves the client knows the id.
+		//
+		// A client loading an open session rebuilds its view, so the title is sent again.
+		const opened = this.#sessions.get(sessionId);
+		if (opened?.publishedTitle !== undefined) opened.publishedTitle = null;
 		setTimeout(() => {
 			if (this.#connection.signal.aborted) {
 				return;
@@ -3194,14 +3295,23 @@ export class AcpAgent implements Agent {
 				availableCommands: await this.#buildAvailableCommands(record.session),
 			},
 		});
-		await this.#connection.sessionUpdate({
-			sessionId,
-			update: {
-				sessionUpdate: "session_info_update",
-				title: record.session.sessionName,
-				updatedAt: record.session.sessionManager.getHeader()?.timestamp,
-			},
-		});
+		this.#publishTitle(record);
+	}
+
+	/** Send the session's title if this client has not seen it. `null` clears a title it was sent earlier. */
+	#publishTitle(record: ManagedSessionRecord): void {
+		if (!record.lifetimeUpdatesReady || record.closedError) return;
+		const title = record.session.sessionName;
+		if (title === record.publishedTitle) return;
+		record.publishedTitle = title;
+		this.#trackLifetimeDelivery(
+			record,
+			"session_info_update",
+			this.#connection.sessionUpdate({
+				sessionId: record.protocolSessionId,
+				update: { sessionUpdate: "session_info_update", title: title ?? null },
+			}),
+		);
 	}
 
 	async #emitAvailableCommandsUpdate(record: ManagedSessionRecord): Promise<void> {
@@ -3237,7 +3347,6 @@ export class AcpAgent implements Agent {
 			sessionId,
 			update: {
 				sessionUpdate: "session_info_update",
-				title: record.session.sessionName,
 				updatedAt: new Date().toISOString(),
 			},
 		});
@@ -3302,25 +3411,6 @@ export class AcpAgent implements Agent {
 	async #listStoredSessions(cwd?: string): Promise<StoredSessionInfo[]> {
 		const sessions = cwd ? await SessionManager.list(cwd) : await SessionManager.listAll();
 		return sessions.sort((left, right) => right.modified.getTime() - left.modified.getTime());
-	}
-
-	async #findStoredSession(sessionId: string, cwd: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions(cwd);
-		const scoped = sessions.find(session => session.id === sessionId);
-		if (scoped) {
-			return scoped;
-		}
-		// The cwd-derived directory only covers sessions stored under the current
-		// naming scheme. Sessions written under a legacy/hashed project directory
-		// (the 17.2.5+ scheme reverted in #7656) live elsewhere, so fall back to a
-		// global by-id scan: the session id is globally unique, and
-		// #openStoredSession reopens the file with the request cwd. See #7779.
-		return this.#findStoredSessionById(sessionId);
-	}
-
-	async #findStoredSessionById(sessionId: string): Promise<StoredSessionInfo | undefined> {
-		const sessions = await this.#listStoredSessions();
-		return sessions.find(session => session.id === sessionId);
 	}
 
 	#parseCursor(cursor: string | undefined): number {
@@ -3806,10 +3896,15 @@ export class AcpAgent implements Agent {
 	}
 
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
-		record.closedError ??= RequestError.resourceNotFound(sessionId);
-		this.#sessions.delete(sessionId);
-		await this.#cancelPromptForClose(record);
-		await this.#disposeSessionRecord(record);
+		record.closedError ??= RequestError.sessionNotFound(sessionId);
+		await this.#serialize(`thread:${sessionId}`, () =>
+			this.#serialize(`session:${record.session.sessionId}`, async () => {
+				if (this.#sessions.get(sessionId) !== record) return;
+				this.#sessions.delete(sessionId);
+				await this.#cancelPromptForClose(record);
+				await this.#disposeSessionRecord(record);
+			}),
+		);
 	}
 
 	async #cancelPromptForClose(record: ManagedSessionRecord, reason: string = USER_INTERRUPT_LABEL): Promise<void> {
@@ -3868,7 +3963,7 @@ export class AcpAgent implements Agent {
 			await Promise.all(
 				records.map(async ([sessionId, record]) => {
 					try {
-						record.closedError ??= RequestError.resourceNotFound(sessionId);
+						record.closedError ??= RequestError.sessionNotFound(sessionId);
 						await this.#cancelPromptForClose(record, abortReason);
 						await this.#disposeSessionRecord(record, reason);
 					} catch (error) {

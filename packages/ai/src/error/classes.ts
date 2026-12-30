@@ -31,6 +31,24 @@ export class ProviderHttpError extends Error {
 	}
 }
 
+/**
+ * A media request whose job may still run, and be billed, although the answer is an error. Sending the
+ * request again, to this model or another, would pay twice.
+ */
+export class MediaJobUnsettledError extends ProviderHttpError {
+	override readonly name = "MediaJobUnsettledError";
+
+	constructor(
+		message: string,
+		status: number,
+		/** Provider id of the running job; absent when the provider could not confirm one. */
+		readonly jobId: string | undefined,
+		options?: ProviderHttpErrorOptions,
+	) {
+		super(message, status, options);
+	}
+}
+
 /** Non-2xx response from an OpenAI-wire endpoint, with the decoded body attached. */
 export class OpenAIHttpError extends ProviderHttpError {
 	readonly captured: CapturedHttpErrorResponse;
@@ -213,19 +231,36 @@ export class AnthropicApiError extends ProviderHttpError {
 
 /** How far a request got before its connection was lost. */
 export interface RequestUploadProgress {
-	/** Request body size on the wire. */
-	bodyBytes: number;
-	/** Whether the socket had taken the whole body; the OS may still hold some of it unsent. */
-	bodySent: boolean;
+	/** Request body size on the wire; `undefined` when only reading the body would tell. */
+	bodyBytes: number | undefined;
+	/**
+	 * Whether the socket had taken the whole body; the OS may still hold some of it unsent.
+	 * `undefined` on Bun's `fetch`, which does not report it.
+	 */
+	bodySent: boolean | undefined;
 	/** Time since the request started. */
 	elapsedMs: number;
+}
+
+/**
+ * Wording for a transport that does not report upload progress. Retry
+ * classification reads this text (`isUnexpectedSocketCloseMessage`) and takes
+ * any 4xx or 5xx figure in it for an HTTP status, so "503ms" is written "0.5s"
+ * and "401.0KB" "0.4MB"; "403MB" is no figure of its own. A body under 0.1MB is too small to matter and is left out.
+ */
+function unansweredRequestText(bodyBytes: number | undefined, elapsedMs: number): string {
+	const elapsed = elapsedMs < 1000 ? `${(elapsedMs / 1000).toFixed(1)}s` : formatDuration(elapsedMs);
+	const megabytes = (bodyBytes ?? 0) / 1024 ** 2;
+	const size = megabytes < 0.1 ? "" : `, ${megabytes.toFixed(megabytes < 100 ? 1 : 0)}MB request body`;
+	return `connection lost after ${elapsed}${size}, no response received`;
 }
 
 /**
  * An established connection that failed before any response headers arrived,
  * naming how far the request body got. While part of the body is still queued
  * in the process, it is "uploading"; once the socket has taken all of it, it was
- * "written to the socket", which does not say the server received it.
+ * "written to the socket", which does not say the server received it. A
+ * transport that reports neither names only the body's size.
  */
 export class ConnectionLostBeforeResponseError extends Error {
 	constructor(cause: unknown, { bodyBytes, bodySent, elapsedMs }: RequestUploadProgress) {
@@ -235,11 +270,13 @@ export class ConnectionLostBeforeResponseError extends Error {
 				? ` (${cause.code})`
 				: "";
 		const progress =
-			bodyBytes === 0
-				? `${after}, before any response${code}`
-				: bodySent
-					? `${after}, after the ${formatBytes(bodyBytes)} request body was written to the socket, before any response${code}`
-					: `${after} while uploading the ${formatBytes(bodyBytes)} request body; no response received${code}`;
+			bodySent === undefined
+				? `${unansweredRequestText(bodyBytes, elapsedMs)}${code}`
+				: !bodyBytes
+					? `${after}, before any response${code}`
+					: bodySent
+						? `${after}, after the ${formatBytes(bodyBytes)} request body was written to the socket, before any response${code}`
+						: `${after} while uploading the ${formatBytes(bodyBytes)} request body; no response received${code}`;
 		super(progress, { cause });
 		this.name = "ConnectionLostBeforeResponseError";
 	}

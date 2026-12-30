@@ -1,4 +1,5 @@
 /** React tool cards and session traces included by the hosted export viewer generator. */
+import "@oh-my-pi/pi-utils/bun/polyfill";
 import "./tool-render/standalone";
 import "./trace-render/standalone";
 import { compactionEntryLabel } from "../../coding-agent/src/session/compaction/transcript-label";
