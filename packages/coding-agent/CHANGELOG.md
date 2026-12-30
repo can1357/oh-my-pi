@@ -2,31 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
-- Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
-
-### Added
-
-- ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
-
-## [19.9.0] - 2026-12-29
-
-### Breaking Changes
-
-- Media generation now requires eval. Replace the `generate_image` and `tts` tools with `media.image.gen`, `media.image.edit`, and `media.speech.speak`, and update approval rules to use `media`.
-- Replace `generate_image.enabled` and `speechgen.enabled` with `media.enabled`, which defaults to `true`.
-- Removed the public exports `imageGenTool`, `imageGenSchema`, `getImageGenTools`, `getImageGenToolsWithRegistry`, and `ttsTool`.
-
-### Added
-
-- RPC `get_state` and collaboration guests now show saved model presets and the active preset ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz)).
-- RPC hosts can use `get_context_breakdown` to show token usage by `/context` category and read `compactionBoundaries` from `get_state` and subagent progress to show where automatic compaction is prepared and run ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95), [#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95)).
-- Eval cells support image, speech, audio, video, and 3D mesh workflows, with examples at `help://eval/media` and file outputs you can pass directly to another action. Image and speech calls use configured model roles unless you specify a `model`; `media.speech.transcribe` accepts recordings and speech files. Speech output uses the returned audio format’s file extension and goes to a temporary directory if no path is specified. Mention `@media` to direct the agent to these capabilities or enable them for the current session without changing your config.
-- Discover hosted media models and their options with `media.job.models` and `media.job.schema`. Use `media.job.run` to wait for results, or `media.job.submit` to start a job you can collect with `media.job.get` or stop with `media.job.cancel`. Hosted requests report any adjustments made to fit the model’s supported options. Tern previews audio, video, and 3D outputs inline, including results collected later.
-- Opt in to sending a summary of omp’s CPU hotspots and stalls to your own service every 12 hours. Reporting requires `dev.perfSampling`, `dev.perfPush.endpoint`, and `dev.perfPush.token`, and excludes extension, project, and eval code.
-
 ### Changed
 
 - `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
@@ -38,6 +13,8 @@
 
 ### Fixed
 
+- An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
 - Reloading a symlinked extension follows the link to its new target, as after a NixOS or home-manager switch
 - `/reload tree`, and `/reload` in a subagent's view, give running subagents their parent's current rules, skills and context files instead of leaving them on those of their start
 - When a multi-line edit does not match, the suggested retry now corrects every line instead of replacing them all with one, which could duplicate code ([#24199](https://github.com/can1357/oh-my-pi/pull/24199) by [@eggpeat](https://github.com/eggpeat))
@@ -61,6 +38,31 @@
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 - Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
 - Questions in Tern rise out of the composer like approvals and secret prompts, with the answer count beside Cancel and Submit, instead of a card at the end of the chat.
+
+### Added
+
+- ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+
+## [19.9.0] - 2026-12-29
+
+### Breaking Changes
+
+- Media generation now requires eval. Replace the `generate_image` and `tts` tools with `media.image.gen`, `media.image.edit`, and `media.speech.speak`, and update approval rules to use `media`.
+- Replace `generate_image.enabled` and `speechgen.enabled` with `media.enabled`, which defaults to `true`.
+- Removed the public exports `imageGenTool`, `imageGenSchema`, `getImageGenTools`, `getImageGenToolsWithRegistry`, and `ttsTool`.
+
+### Added
+
+- RPC `get_state` and collaboration guests now show saved model presets and the active preset ([#23161](https://github.com/can1357/oh-my-pi/pull/23161) by [@mttzzz](https://github.com/mttzzz)).
+- RPC hosts can use `get_context_breakdown` to show token usage by `/context` category and read `compactionBoundaries` from `get_state` and subagent progress to show where automatic compaction is prepared and run ([#24731](https://github.com/can1357/oh-my-pi/pull/24731) by [@pasquale95](https://github.com/pasquale95), [#24733](https://github.com/can1357/oh-my-pi/pull/24733) by [@pasquale95](https://github.com/pasquale95)).
+- Eval cells support image, speech, audio, video, and 3D mesh workflows, with examples at `help://eval/media` and file outputs you can pass directly to another action. Image and speech calls use configured model roles unless you specify a `model`; `media.speech.transcribe` accepts recordings and speech files. Speech output uses the returned audio format’s file extension and goes to a temporary directory if no path is specified. Mention `@media` to direct the agent to these capabilities or enable them for the current session without changing your config.
+- Discover hosted media models and their options with `media.job.models` and `media.job.schema`. Use `media.job.run` to wait for results, or `media.job.submit` to start a job you can collect with `media.job.get` or stop with `media.job.cancel`. Hosted requests report any adjustments made to fit the model’s supported options. Tern previews audio, video, and 3D outputs inline, including results collected later.
+- Opt in to sending a summary of omp’s CPU hotspots and stalls to your own service every 12 hours. Reporting requires `dev.perfSampling`, `dev.perfPush.endpoint`, and `dev.perfPush.token`, and excludes extension, project, and eval code.
+
+### Changed
+
+### Fixed
+
 - OpenAI headline-only reasoning summaries appear as one flowing paragraph in the terminal, with the current headline highlighted while the model thinks.
 - Shell activity rows are left-aligned, with timing, annotations, status, and the selection marker on the right. Effect indicators are dimmed while another step runs.
 - Pastes over `paste.autoFileThreshold` (2,000 lines by default) now open a menu with “Attach as local file” selected instead of writing to a `local://` file without confirmation.
