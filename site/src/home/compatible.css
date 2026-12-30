@@ -1,0 +1,134 @@
+/* Compatible with: a full-width belt of provider marks over the bare wall, under a centred label. */
+
+.oh-band {
+   display: grid;
+   align-content: center;
+   gap: 0.75rem;
+   min-width: 0;
+   height: calc(2 * var(--u));
+   margin: 0 calc((18 * var(--u) - 100vw) / 2);
+   background: transparent;
+   color: var(--ink);
+}
+
+.oh-band-label {
+   margin: 0;
+   text-align: center;
+}
+
+/* The belt's window. It spans the full width, but the marks are gone by the edges of the page's
+   column: they fade over the column's outer three tiles and reach nothing at its edge, so none
+   passes under the margin rail, its signs or its lettering. */
+.oh-band-run {
+   --fade-from: calc(50% - 9 * var(--u));
+   --fade-to: calc(50% - 6 * var(--u));
+   position: relative;
+   width: 100%;
+   min-width: 0;
+   height: 2.5rem;
+   overflow: hidden;
+   -webkit-mask-image: linear-gradient(
+      to right,
+      transparent var(--fade-from),
+      #000 var(--fade-to),
+      #000 calc(100% - var(--fade-to)),
+      transparent calc(100% - var(--fade-from))
+   );
+   mask-image: linear-gradient(
+      to right,
+      transparent var(--fade-from),
+      #000 var(--fade-to),
+      #000 calc(100% - var(--fade-to)),
+      transparent calc(100% - var(--fade-from))
+   );
+}
+
+.oh-band-belt {
+   display: flex;
+   width: max-content;
+   height: 100%;
+}
+
+/* The same belt in the accent, over the first and in step with it, seen only through the middle of the
+   window. The mask sits on a holder that stays put: on the belt itself it would travel with it. */
+.oh-band-lit {
+   position: absolute;
+   inset: 0;
+   -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 30%,
+      #000 46%,
+      #000 54%,
+      transparent 70%
+   );
+   mask-image: linear-gradient(to right, transparent 30%, #000 46%, #000 54%, transparent 70%);
+}
+
+.oh-band-set {
+   display: flex;
+   flex: none;
+   margin: 0;
+   padding: 0;
+   list-style: none;
+}
+
+.oh-band-mark {
+   display: grid;
+   flex: none;
+   place-items: center;
+   width: 5rem;
+}
+
+/* The logo is a mask, so whatever colours the file carries it prints in one ink. */
+.oh-band-glyph {
+   width: 1.625rem;
+   height: 1.625rem;
+   background: var(--ink-3);
+   -webkit-mask: var(--logo) center / contain no-repeat;
+   mask: var(--logo) center / contain no-repeat;
+}
+
+.oh-band-lit .oh-band-glyph {
+   background: var(--blue);
+}
+
+.oh-band-name {
+   position: absolute;
+   width: 1px;
+   height: 1px;
+   overflow: hidden;
+   clip-path: inset(50%);
+   white-space: nowrap;
+}
+
+
+/* Two copies end to end: one copy's length of travel brings the belt back to where it began. */
+@media (prefers-reduced-motion: no-preference) {
+   .oh-band-belt {
+      animation: oh-band-drift 60s linear infinite;
+   }
+}
+
+@keyframes oh-band-drift {
+   to {
+      transform: translateX(-50%);
+   }
+}
+
+@media (max-width: 1079px) {
+   .oh-band {
+      height: auto;
+      margin: 0;
+      padding: 1.25rem 0;
+   }
+
+   /* The compact wall has no margins and no rail: the belt fades at the window's own edges. */
+   .oh-band-run {
+      --fade-from: 0%;
+      --fade-to: 14%;
+   }
+
+   .oh-band-mark {
+      width: 4.5rem;
+   }
+}

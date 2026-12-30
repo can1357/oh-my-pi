@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { customToolInput, wireGrammarDefinition } from "@oh-my-pi/pi-ai/providers/grammar";
-import type { CustomToolFormat, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
+import type { CustomToolFormat, ProviderSessionState, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import { completionsModel, deltaStream, runStream, userContext, type WirePayload } from "./helpers/tai8";
 
 /** A format that never spells the closer: the wire grammar admits it, the input loses it. */
 const FREE: CustomToolFormat = { syntax: "lark", definition: "start: ROW+\nROW: /[^\\n]*\\n/" };
@@ -94,5 +95,44 @@ describe("validateToolArguments with a custom-format tool", () => {
 
 	it("leaves a custom call to its provider, which already read it through the format", () => {
 		expect(validateToolArguments(tool, call("edit"))).toEqual({ input: `${EDIT}*** End Patch` });
+	});
+});
+
+describe("argument grammars on chat completions", () => {
+	const edit: Tool = {
+		name: "edit",
+		description: "Edits files.",
+		parameters: type({ input: type("string").describe("The patch.") }),
+		customFormat: { syntax: "lark", definition: "// rows\nstart: ROW+\nROW: /[^\\n]*\\n/" },
+	};
+	const context = userContext("hello", { tools: [edit] });
+	const muse = (provider: string) =>
+		completionsModel({ id: "meta/muse-glimmer-1.5", provider, baseUrl: "https://example.test/v1" });
+	const input = (body: WirePayload) =>
+		(body.tools![0].function.parameters!.properties as Record<string, Record<string, unknown>>).input;
+	const answer = () => deltaStream([{ content: "ok" }]);
+
+	it("sends a tool's grammar on its input to our engines, and to no other host of the model", async () => {
+		const ours = await runStream(muse("stencil"), context, [answer]);
+		expect(input(ours.fetch.bodies[0])).toMatchObject({
+			type: "string",
+			"x-grammar": { syntax: "lark", definition: "start: ROW+\nROW: /[^\\n]*\\n/" },
+		});
+		const other = await runStream(muse("openrouter"), context, [answer]);
+		expect(input(other.fetch.bodies[0])).not.toHaveProperty("x-grammar");
+	});
+
+	it("resends without the grammar when a host refuses it, and leaves it out of later turns", async () => {
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const refusal = () =>
+			Response.json(
+				{ error: { type: "invalid_request_error", message: "Unrecognized keyword: x-grammar" } },
+				{ status: 400 },
+			);
+		const first = await runStream(muse("stencil"), context, [refusal, answer], { providerSessionState });
+		expect(first.result.stopReason).toBe("stop");
+		expect(first.fetch.bodies.map(body => "x-grammar" in input(body))).toEqual([true, false]);
+		const next = await runStream(muse("stencil"), context, [answer], { providerSessionState });
+		expect(next.fetch.bodies.map(body => "x-grammar" in input(body))).toEqual([false]);
 	});
 });
