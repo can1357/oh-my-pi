@@ -1983,6 +1983,27 @@ describe("openai-codex streaming", () => {
 		});
 	});
 
+	it("keeps an isolated compaction inside the fallback cooldown on SSE", async () => {
+		const ws = installScriptedWebSocket(undefined, { onConnect: failOnConnect });
+		const fetchMock = captureFetch();
+		using options = wsSession("ws-isolated-cooldown-session", { fetch: fetchMock });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		await runCodex(model, createCodexTestContext(), options);
+		expect(ws.sockets).toHaveLength(1);
+
+		const events = await openCodexCompactionEventStream(
+			model,
+			{ model: model.id, input: [{ type: "compaction_trigger" }] },
+			{ ...options, isolateCompactionTransport: true, responsesLite: false },
+		);
+		for await (const _event of events) {
+			// drain the compaction stream
+		}
+
+		expect(ws.sockets).toHaveLength(1);
+		expect(fetchMock.requests).toHaveLength(2);
+	});
+
 	const midTurnCompaction = (operationId: string): CodexCompactionRequestContext => ({
 		...COMPACTION_TURN,
 		operationId,
