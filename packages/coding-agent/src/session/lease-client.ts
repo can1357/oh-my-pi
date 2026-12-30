@@ -468,13 +468,18 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	if (!ids.length) return report;
 	let remote: boolean[] | undefined;
 	let failed = false;
+	const target = daemonTarget();
 	// A daemon that just left a request unanswered may hold any of them.
-	if (stalled(daemonTarget().endpoint)) failed = true;
+	if (stalled(target.endpoint)) failed = true;
 	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
-			const client = enrolledBridge();
-			const result = client?.request({ method: "probe", params: { profile, ids } });
-			if (Array.isArray(result)) remote = result;
+			const client = enrolledBridge(target);
+			// Enrollment that timed out closes the bridge and stalls the endpoint; the daemon never answered.
+			if (!client && stalled(target.endpoint)) failed = true;
+			else {
+				const result = client?.request({ method: "probe", params: { profile, ids } });
+				if (Array.isArray(result)) remote = result;
+			}
 		} catch {
 			failed = true;
 		}
