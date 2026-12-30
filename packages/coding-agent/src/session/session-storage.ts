@@ -1142,6 +1142,22 @@ export class FileSessionStorage implements SessionStorage {
 	}
 
 	/**
+	 * Run `operation` while this realm holds the lease on session `sessionId`, from the claim until the operation settles.
+	 * Returns false, without running `operation`, while another process owns the session, so a deletion cannot race that
+	 * process's writer between its ownership check and its unlink. This realm's own writers share the lease.
+	 */
+	async withSessionLease(sessionId: string, operation: () => Promise<void>): Promise<boolean> {
+		const lease = claimLease(this.profile ?? getSessionsDir(), `session:${sessionId}`, { share: true });
+		if (!lease) return false;
+		try {
+			await operation();
+			return true;
+		} finally {
+			lease.release();
+		}
+	}
+
+	/**
 	 * Conditionally delete under the same cross-process lock used by the first
 	 * durable append to a draft-only session.
 	 */

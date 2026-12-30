@@ -4,7 +4,7 @@
 
 ### Added
 
-- ACP clients can delete a session with `session/delete`, which closes it and removes its transcript; the agent advertises this as `sessionCapabilities.delete` ([#19864](https://github.com/can1357/oh-my-pi/issues/19864) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- ACP clients can delete a session with `session/delete`, which closes it and removes its transcript; the agent advertises this as `sessionCapabilities.delete` ([#19864](https://github.com/can1357/oh-my-pi/issues/19864), [#21532](https://github.com/can1357/oh-my-pi/pull/21532) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
 ### Fixed
 

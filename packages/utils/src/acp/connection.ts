@@ -244,6 +244,10 @@ export class ClientSideConnection {
 	closeSession(params: CloseSessionRequest): Promise<CloseSessionResponse> {
 		return this.#connection.request("session/close", params);
 	}
+	/** Deletes a session and its transcript. */
+	deleteSession(params: DeleteSessionRequest): Promise<DeleteSessionResponse> {
+		return this.#connection.request("session/delete", params);
+	}
 	/** Sets a session mode. */
 	setSessionMode(params: SetSessionModeRequest): Promise<SetSessionModeResponse> {
 		return this.#connection.request("session/set_mode", params);

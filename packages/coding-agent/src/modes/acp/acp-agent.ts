@@ -147,6 +147,13 @@ import { cfgPlanEnabled } from "../../plan-mode/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
 
+/** The session is open in another omp process, so deleting its transcript would cut that process's writes. */
+function sessionOwnedElsewhere(): RequestError {
+	return RequestError.sessionBusy("Session is open in another omp process", {
+		reason: "session_owned_elsewhere",
+	});
+}
+
 const ACP_DEFAULT_MODE_ID = "default";
 const ACP_PLAN_MODE_ID = "plan";
 /** `/plan` drives the session mode; ACP runs no loop or goal controller. */
@@ -3847,17 +3854,29 @@ export class AcpAgent implements Agent {
 		const record =
 			this.#sessions.get(sessionId) ??
 			Array.from(this.#sessions.values()).find(
-				candidate => candidate.session.sessionId === sessionId || candidate.session.sessionId === moved,
+				candidate =>
+					candidate.session.sessionManager.getSessionId() === sessionId ||
+					candidate.session.sessionManager.getSessionId() === moved,
 			);
 		if (record) {
-			const durableId = record.session.sessionId;
+			// The id the transcript is named by. `session.sessionId` is the provider id, which a fresh session re-keys.
+			const durableId = record.session.sessionManager.getSessionId();
 			const manager = record.session.sessionManager;
 			const sessionPath = manager.getSessionFile();
 			// A moved handle and a separate load can both write this file; none may outlive it.
 			for (const [handle, writer] of Array.from(this.#sessions)) {
-				if (writer.session.sessionId === durableId) await this.#closeManagedSession(handle, writer);
+				if (writer.session.sessionManager.getSessionId() === durableId) {
+					await this.#closeManagedSession(handle, writer);
+				}
 			}
-			if (sessionPath) await manager.dropSession(sessionPath);
+			if (sessionPath) {
+				// The closed writers released their leases. The lease is claimed again and held through the unlink, so a
+				// process that opens the transcript meanwhile is refused instead of keeping a writer open on a deleted file.
+				const owned = await new FileSessionStorage().withSessionLease(durableId, () =>
+					manager.dropSession(sessionPath),
+				);
+				if (!owned) throw sessionOwnedElsewhere();
+			}
 			// Deleting a moved handle removes another file, so the handle's own transcript remains.
 			if (durableId !== sessionId) await this.#markHandleDeleted(sessionId);
 			return {};
@@ -3867,16 +3886,15 @@ export class AcpAgent implements Agent {
 			(await this.#findStoredSessionById(sessionId));
 		if (!stored) throw RequestError.resourceNotFound(sessionId);
 		const storage = new FileSessionStorage();
-		if (storage.isSessionOwnedElsewhere(stored.path)) {
-			throw RequestError.sessionBusy("Session is open in another omp process", {
-				reason: "session_owned_elsewhere",
-			});
-		}
-		try {
-			await storage.deleteSessionWithArtifacts(stored.path);
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-		}
+		// Held from the lease claim through the unlink, so another process cannot open the transcript between them.
+		const owned = await storage.withSessionLease(stored.id, async () => {
+			try {
+				await storage.deleteSessionWithArtifacts(stored.path);
+			} catch (error) {
+				if (!isEnoent(error)) throw error;
+			}
+		});
+		if (!owned) throw sessionOwnedElsewhere();
 		if (stored.id !== sessionId) await this.#markHandleDeleted(sessionId);
 		return {};
 	}
