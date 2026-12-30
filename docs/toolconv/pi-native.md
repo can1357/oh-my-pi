@@ -130,8 +130,9 @@ rather than trying to serialize the client's `providerSessionState` map.
 
 ## Streaming response
 
-Each canonical `AssistantMessageEvent` is JSON-serialized without reshaping
-and SSE-framed:
+Canonical `AssistantMessageEvent`s are JSON-serialized and SSE-framed as the
+reader takes them. Adjacent deltas of the same type and `contentIndex` that
+are already waiting for a slow reader are merged into one event:
 
 ```text
 data: {"type":"start",...}
