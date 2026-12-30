@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The auth gateway's `/v1/responses` now returns a 400 naming the tool when `tool_choice` requires a hosted tool such as `web_search`, instead of answering without it. Hosted tools that are only declared are still ignored, now with a warning in the gateway log ([#25050](https://github.com/can1357/oh-my-pi/issues/25050)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

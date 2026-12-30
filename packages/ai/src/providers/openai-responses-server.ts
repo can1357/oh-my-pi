@@ -10,7 +10,7 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
-import { isRecord, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import {
 	isOpenAIReasoningEffort,
 	isOpenAIServiceTier,
@@ -230,10 +230,44 @@ function mapToolChoice(value: ParsedToolChoice | undefined): ParsedRequest["opti
 	if ("type" in value) {
 		if (value.type === "function" || value.type === "custom") return { name: value.name };
 		if (value.type === "computer") return { type: "computer" };
-		// Other hosted tools + allowed_tools are not surfaced to pi-ai.
+		// allowed_tools is not surfaced to pi-ai; forced hosted tools were rejected by `forcedHostedTools`.
 		return "auto";
 	}
 	return undefined;
+}
+
+/** Tool types that are not provider-hosted: the client runs them, or (`computer`) the gateway bridges them. */
+const NON_HOSTED_TOOL_TYPES: Record<string, true> = { function: true, custom: true, namespace: true, computer: true };
+
+/** The types in `tools` when every one is provider-hosted, else `undefined`. */
+function onlyHostedTools(tools: ReadonlyArray<{ type: string }> | undefined): string[] | undefined {
+	if (!tools?.length || tools.some(tool => tool.type in NON_HOSTED_TOOL_TYPES)) return undefined;
+	return [...new Set(tools.map(tool => tool.type))];
+}
+
+/**
+ * Hosted tool types the request requires the model to call, or `undefined` when a
+ * bridged tool (or no tool) can satisfy `choice`. The gateway cannot run hosted
+ * tools, so such a request has to be rejected rather than answered without them.
+ */
+function forcedHostedTools(
+	choice: ParsedToolChoice | undefined,
+	declared: ReadonlyArray<{ type: string }> | undefined,
+	hasAdditionalTools: boolean,
+): string[] | undefined {
+	if (choice === undefined || choice === "auto" || choice === "none") return undefined;
+	// `additional_tools` items reach the upstream natively and may satisfy the constraint.
+	if (choice === "required") return hasAdditionalTools ? undefined : onlyHostedTools(declared);
+	if (choice.type === "allowed_tools") return choice.mode === "required" ? onlyHostedTools(choice.tools) : undefined;
+	return onlyHostedTools([choice]);
+}
+
+// Clients such as Codex declare hosted tools on every request, so warn once per type per process.
+const WARNED_DROPPED_TOOL_TYPES = new Set<string>();
+function warnDroppedTool(toolType: string): void {
+	if (WARNED_DROPPED_TOOL_TYPES.has(toolType)) return;
+	WARNED_DROPPED_TOOL_TYPES.add(toolType);
+	logger.warn("openai-responses: declared tool dropped; the gateway does not forward this tool type", { toolType });
 }
 
 function buildTools(tools: Array<OpenAIResponsesTool | { type: string }> | undefined): Tool[] | undefined {
@@ -250,7 +284,10 @@ function buildTools(tools: Array<OpenAIResponsesTool | { type: string }> | undef
 			continue;
 		}
 		// Skip non-function tools (web_search, file_search, …).
-		if (t.type !== "function") continue;
+		if (t.type !== "function") {
+			warnDroppedTool(t.type);
+			continue;
+		}
 		const fn = t as Extract<OpenAIResponsesTool, { type: "function" }>;
 		const tool: Tool = {
 			name: fn.name,
@@ -574,6 +611,14 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 		}
 	}
 
+	const requestedToolChoice = data.tool_choice as ParsedToolChoice | undefined;
+	const hasAdditionalTools = Array.isArray(data.input) && data.input.some(item => item.type === "additional_tools");
+	const forcedHosted = forcedHostedTools(requestedToolChoice, data.tools, hasAdditionalTools);
+	if (forcedHosted) {
+		throw new AIError.ValidationError(
+			`openai-responses: tool_choice requires a hosted tool this auth-gateway route cannot run: ${forcedHosted.join(", ")}`,
+		);
+	}
 	const tools = buildTools(data.tools);
 	const context: Context = {
 		...(systemPrompt.length > 0 ? { systemPrompt } : {}),
@@ -588,7 +633,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (data.stop !== undefined && data.stop !== null) {
 		options.stopSequences = typeof data.stop === "string" ? [data.stop] : data.stop;
 	}
-	const toolChoice = mapToolChoice(data.tool_choice as ParsedToolChoice | undefined);
+	const toolChoice = mapToolChoice(requestedToolChoice);
 	if (toolChoice !== undefined) options.toolChoice = toolChoice;
 	const effort = data.reasoning?.effort;
 	if (effort === "none" || effort === "off") {
