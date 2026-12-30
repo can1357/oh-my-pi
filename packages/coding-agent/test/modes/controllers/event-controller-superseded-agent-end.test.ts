@@ -1,7 +1,9 @@
 import { beforeEach, describe, expect, it, vi } from "bun:test";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
-import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
+import { ExecRun } from "../../../src/ui/transcript/exec-run";
+import { createInteractiveModeContext, renderTranscript } from "../../helpers/interactive-mode-context";
 import { AGENT_START, agentEnd, agentPause, assistantMessage, useControllerEnv } from "../../helpers/ucodingagen14";
 
 useControllerEnv();
@@ -84,5 +86,38 @@ describe("EventController agent_end teardown", () => {
 		await controller.handleEvent(agentPause(true));
 		expect(ctx.flushPendingModelSwitch).toHaveBeenCalled();
 		expect(ctx.flushPendingCommandOutput).toHaveBeenCalled();
+	});
+
+	/** A `!` run started mid-turn that finished before the turn did. */
+	async function finishRunMidTurn(ctx: InteractiveModeContext, controller: EventController): Promise<() => string> {
+		await controller.handleEvent(AGENT_START);
+		const run = new ExecRun({ kind: "bash", source: "echo mid-turn" });
+		ctx.presentExecRun(run, { deferred: true });
+		run.setComplete(0, false, { output: "RUN-OUT" });
+		const transcript = () => renderTranscript(ctx).join("\n");
+		expect(transcript()).not.toContain("RUN-OUT");
+		return transcript;
+	}
+
+	it.each([
+		["the run's end", DONE_END],
+		["a pause the run continues from", agentPause(false)],
+	])("moves a finished `!` run into the transcript at %s, without another prompt", async (_at, settle) => {
+		const { ctx, controller } = createContext({ viewSessionIsMain: true });
+		const transcript = await finishRunMidTurn(ctx, controller);
+		await controller.handleEvent(settle);
+		expect(transcript()).toContain("RUN-OUT");
+	});
+
+	it("keeps a `!` run waiting when a focused worker ends while the main run goes on", async () => {
+		const { ctx, state, controller } = createContext();
+		const transcript = await finishRunMidTurn(ctx, controller);
+		state.mainRunActive = true;
+		await controller.handleEvent(DONE_END);
+		expect(transcript()).not.toContain("RUN-OUT");
+
+		state.mainRunActive = false;
+		await controller.handleEvent(DONE_END);
+		expect(transcript()).toContain("RUN-OUT");
 	});
 });
