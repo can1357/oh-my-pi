@@ -59,6 +59,7 @@
 ### Added
 
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- Reading a video range such as `clip.mp4:10-15` now includes the matching soundtrack with the preview on models that accept images and audio ([#23695](https://github.com/can1357/oh-my-pi/pull/23695) by [@Frexxis](https://github.com/Frexxis)).
 
 ## [19.9.0] - 2026-12-29
 
