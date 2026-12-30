@@ -3347,9 +3347,12 @@ export class EventController {
 		// The plan-mode reconciler queues a model switch to apply once the current
 		// stream ends; the continuation must not run on the old model.
 		await this.ctx.flushPendingModelSwitch();
-		// Nothing streams now, so a command issued from here mounts immediately;
-		// earlier queued panels would otherwise render out of order much later.
-		this.ctx.flushPendingCommandOutput();
+		// Nothing streams now, so a command or `!` run issued from here mounts immediately;
+		// earlier queued ones would otherwise render out of order much later.
+		// A focused subagent's pause leaves the main run's `!` runs waiting for the main transcript.
+		const withRuns = this.ctx.viewSession === this.ctx.session || !this.ctx.session.isRunActive;
+		this.ctx.flushPendingCommandOutput(withRuns);
+		if (withRuns) this.ctx.flushPendingExecRuns();
 	}
 
 	async #handleAgentEnd(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
@@ -3530,7 +3533,10 @@ export class EventController {
 		// final history — seal it instead of letting its spinner tick while idle.
 		this.#resolveDisplaceablePoll();
 		this.#resolveDisplaceableTodo();
-		if (!options?.focusedWorkerEnd) this.ctx.flushPendingCommandOutput();
+		if (!options?.focusedWorkerEnd) {
+			this.ctx.flushPendingCommandOutput(true);
+			this.ctx.flushPendingExecRuns();
+		}
 		this.#lastAssistantComponent = undefined;
 		// When the interrupted/failed turn died on a tool call, this replaces the
 		// torn-down "Working…" row with the "F5 to Retry" affordance.

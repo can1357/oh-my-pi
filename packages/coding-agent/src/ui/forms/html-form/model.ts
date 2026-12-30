@@ -367,7 +367,7 @@ export class HtmlFormModel {
 		const active = this.#activeBox();
 		if (!active || boxKey(box) !== boxKey(active)) return;
 		const field = box.kind === "text" ? this.field(box.field) : undefined;
-		const apply = field?.kind === "text" && field.type === "password" ? applyMaskedEdit : applyEdit;
+		const secret = field?.kind === "text" && field.type === "password";
 		const line = this.#line(box);
 		const document = this.#document(box);
 		if (document) {
@@ -375,8 +375,11 @@ export class HtmlFormModel {
 			if (edit.from === edit.to && !edit.text) this.#editBox(box, { document, cursor: edit.cursor });
 			else this.#splice(box, edit.from, edit.to, edit.text, edit.cursor);
 		} else {
-			const next = apply(line, edit);
-			if (next) this.#editBox(box, next);
+			const next = secret ? applyMaskedEdit(line, edit) : applyEdit(line, edit);
+			if (!next) return;
+			// A masked edit counts its cursor in bullets, one per code point.
+			const cursor = secret ? [...next.text].slice(0, next.cursor).join("").length : next.cursor;
+			this.#editBox(box, { text: next.text, cursor });
 		}
 	}
 
