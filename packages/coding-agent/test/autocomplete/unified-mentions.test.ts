@@ -450,13 +450,19 @@ describe("IntegrationsMentionSource & SshMentionSource", () => {
 		};
 		const source = new IntegrationsMentionSource({ manager: () => manager as never });
 		const sync = source.querySync(ask("@int:"));
-		expect(inserts(sync)).toEqual(["help://eval/computer", "help://eval/browser", "mcp://test://notes/today"]);
+		expect(inserts(sync)).toEqual([
+			"help://eval/computer",
+			"help://eval/browser",
+			"help://eval/media",
+			"mcp://test://notes/today",
+		]);
 		expect(sync.loading).toBe(true);
 		const final = await source.queryAsync(ask("@int:"), signal(), () => {});
 		expect(ensured).toEqual(["ibkr"]);
 		expect(inserts(final)).toEqual([
 			"help://eval/computer",
 			"help://eval/browser",
+			"help://eval/media",
 			"mcp://test://notes/today",
 			"mcp://ibkr://portfolio/positions",
 		]);
