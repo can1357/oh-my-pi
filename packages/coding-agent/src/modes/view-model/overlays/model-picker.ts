@@ -5,6 +5,7 @@ import { type KeyId } from "../../../config/keybindings/key-id";
 import type { ModelSpeed } from "../../../config/service-tier";
 import { AUTO_THINKING, canTurnThinkingOff } from "../../../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
+import type { PreferredModel } from "../../../session/retry-fallback-chains";
 import type { ScopedModelItem } from "./model-hub";
 
 /** Configured role resolved to a concrete model. */
@@ -53,6 +54,8 @@ export interface ModelPickerOptions {
 	currentContextTokens?: number;
 	/** `provider/id` of the session's active model; highlighted and preselected. */
 	currentSelector?: string;
+	/** The model a usage fallback on the current model stands in for; the head names it. */
+	preferred?: PreferredModel;
 	/** Resolved role models in the same order used by the ctrl+p quick-role cycle. */
 	quickRoles?: ReadonlyArray<ResolvedRoleModel>;
 	/** Complete ctrl+p order, including unavailable roles, to preserve segment colors. */

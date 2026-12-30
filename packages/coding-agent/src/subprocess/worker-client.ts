@@ -8,6 +8,7 @@ import {
 	getSafeProjectCwd,
 	isBunTestRuntime,
 	isCompiledBinary,
+	isProjectTrusted,
 	isExecutable,
 	isFullyQualifiedPath,
 	logger,
@@ -199,6 +200,7 @@ function runningImageReplaced(): boolean {
  * IPC handles more reliably under `bun test`. A compiled binary refuses to
  * start in a deleted working directory, so once this process's cwd is gone
  * (e.g. a removed worktree) the hosted branches pin {@link getSafeProjectCwd}.
+ * An untrusted project is never the cwd: Bun would run its `bunfig.toml` preload.
  *
  * `sameBuild` keeps a worker that runs host-sent code (JS eval preludes) on
  * this process's build: after an in-place upgrade the on-disk binary is a
@@ -219,7 +221,7 @@ export function resolveWorkerSpawnCmd(workerArg: string, options?: { sameBuild?:
 	if (isCompiledBinary()) return { cmd: [executable, workerArg], cwd };
 	const hostEntry = workerHostEntry();
 	if (hostEntry) {
-		return { cmd: [executable, hostEntry, workerArg], cwd };
+		return { cmd: [executable, hostEntry, workerArg], cwd: isProjectTrusted() ? cwd : path.dirname(executable) };
 	}
 	const packageRoot = path.resolve(import.meta.dir, "..", "..");
 	return { cmd: [executable, "src/cli.ts", workerArg], cwd: packageRoot };
