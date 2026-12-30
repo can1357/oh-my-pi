@@ -219,7 +219,7 @@ function OpenField(props: {
 			<input
 				sendable={false}
 				text={secret ? mask(answer.text.text) : answer.text.text}
-				cursor={secret ? 0 : answer.text.cursor}
+				cursor={secret ? mask(answer.text.text.slice(0, answer.text.cursor)).length : answer.text.cursor}
 				decor={secret ? undefined : editorDecor(answer.document)}
 				onEdit={edit => model.edit({ kind: "text", field: index }, edit)}
 				placeholder={field.placeholder || undefined}

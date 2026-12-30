@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from "bun:test";
+import * as compaction from "@oh-my-pi/pi-agent-core/compaction";
+import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { type AssistantMessage, Effort } from "@oh-my-pi/pi-ai";
 import type { TranscriptEvent } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import { submitInteractiveInput } from "@oh-my-pi/pi-coding-agent/main";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
 import {
 	cfgCompactionIdleEnabled,
 	cfgCompactionIdleMethodOrder,
@@ -17,12 +20,13 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { withTimeout } from "@oh-my-pi/pi-utils";
 
-import { appendTrimmableTurn } from "../helpers/agent-session-8";
+import { appendTrimmableTurn, assistantMessage, stubTool, toolCallResponse } from "../helpers/agent-session-8";
+import { createModeTerminal } from "../helpers/mode-terminal";
 import { nativeShell } from "../helpers/native-shell";
 import { toolEnd } from "../helpers/tcodingagen17";
-import { useModeHarness } from "../helpers/tcodingagen19";
-import { createModeTerminal } from "../helpers/mode-terminal";
+import { createModeHarness, useModeHarness } from "../helpers/tcodingagen19";
 
 const USAGE = {
 	input: 0,
@@ -59,6 +63,89 @@ const reminder: TranscriptEvent = {
 	attempt: 1,
 	maxAttempts: 3,
 };
+
+it("only plans a cold-resume preview after the run settles", async () => {
+	const usage = { ...USAGE, input: 12_000, totalTokens: 12_000 };
+	const mock = createMockModel({
+		provider: "anthropic",
+		id: "claude-sonnet-4-5",
+		responses: [
+			{ ...toolCallResponse("pause", {}, "pause-1"), usage },
+			{ ...toolCallResponse("pause", {}, "pause-2"), usage },
+			{ content: ["done"], usage },
+		],
+	});
+	const live = await createModeHarness({
+		agent: { streamFn: mock.stream },
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		session: () => ({
+			autoTitle: false,
+			cacheWarmer: new CacheWarmer({
+				stream: mock.stream,
+				getMode: () => "off",
+				getPromptTokens: () => 0,
+			}),
+		}),
+	});
+	try {
+		const { mode, session } = live;
+		const timestamp = Date.now() - 86_400_000;
+		appendTrimmableTurn(session.sessionManager, timestamp);
+		session.sessionManager.appendMessage(
+			assistantMessage("Previous cache hit", {
+				timestamp,
+				usage: { ...USAGE, cacheRead: 4_000, totalTokens: 4_000 },
+			}),
+		);
+		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);
+		cfgCompactionIdleEnabled.set(session.settings, true);
+		cfgCompactionIdleMethodOrder.set(session.settings, ["shake"]);
+		cfgCompactionIdleThresholdTokens.set(session.settings, 8_000);
+		cfgCompactionSpotlightTargetTokens.set(session.settings, 1_000);
+
+		const steps = Array.from({ length: 2 }, () => ({
+			started: Promise.withResolvers<void>(),
+			release: Promise.withResolvers<void>(),
+		}));
+		let next = 0;
+		session.agent.setTools([
+			stubTool("pause", async () => {
+				const step = steps[next++]!;
+				step.started.resolve();
+				await step.release.promise;
+				return { content: [{ type: "text", text: "released" }], details: {} };
+			}),
+		]);
+		mode.eventController.subscribeToAgent();
+		mode.syncComposerState();
+		await using ui = await nativeShell(mode.shell);
+		const mark = expect.objectContaining({ act: "compaction.cancel" });
+		const marks = () => ui.node("meter", "context").p.marks ?? [];
+		expect(session.getPromptCacheStatus()?.reason?.kind).toBe("expired");
+		expect(marks()).not.toContainEqual(mark);
+
+		const planner = vi.spyOn(compaction, "planProgressiveShake");
+		const run = session.prompt("continue the old task");
+		try {
+			const previews = [];
+			for (const step of steps) {
+				await withTimeout(step.started.promise, 2_000, "tool did not start");
+				mode.syncComposerState();
+				previews.push(marks());
+				step.release.resolve();
+			}
+			expect(planner).not.toHaveBeenCalled();
+			for (const marks of previews) expect(marks).not.toContainEqual(mark);
+		} finally {
+			for (const step of steps) step.release.resolve();
+			await run;
+		}
+		await session.waitForIdle();
+		expect(marks()).toContainEqual(mark);
+	} finally {
+		await live.dispose();
+	}
+});
 
 describe("turn states", () => {
 	const harness = useModeHarness({
