@@ -395,6 +395,12 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 
 	const timeout = AbortSignal.timeout(APPLY_TIMEOUT_MS);
 	const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+	const abortError = () =>
+		new ToolError(
+			timeout.aborted
+				? `The edit timed out after ${APPLY_TIMEOUT_MS / 1000}s waiting on ${name}; the file is unchanged.`
+				: "The edit was aborted; the file is unchanged.",
+		);
 	const ceiling = Math.min(model.maxTokens ?? COMPLETION_MAX_TOKENS, COMPLETION_MAX_TOKENS);
 	const complete = async (messages: Message[], tools: Tool[], section: SectionSession): Promise<AssistantMessage> => {
 		const journal = journalCompletion(session.sessionManager, {
@@ -429,17 +435,18 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 				return attempt;
 			},
 			{ signal: combined, provider: model.provider },
-		);
+		).catch(error => {
+			// Backoff rejects with the abort reason instead of returning an aborted reply.
+			// Only the local deadline becomes a per-file timeout; caller cancellation stays distinct.
+			if (timeout.aborted && !signal?.aborted) throw abortError();
+			throw error;
+		});
 		if (response.stopReason === "error") {
 			throw new ToolError(`${name} failed while writing the edit: ${response.errorMessage ?? "unknown error"}`);
 		}
 		// An abort resolves with empty content rather than rejecting.
 		if (response.stopReason === "aborted") {
-			throw new ToolError(
-				timeout.aborted
-					? `The edit timed out after ${APPLY_TIMEOUT_MS / 1000}s waiting on ${name}; the file is unchanged.`
-					: "The edit was aborted; the file is unchanged.",
-			);
+			throw abortError();
 		}
 		return response;
 	};
