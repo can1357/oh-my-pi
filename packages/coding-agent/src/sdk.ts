@@ -1257,6 +1257,8 @@ export interface CreateAgentSessionOptions {
 	 * Default: false.
 	 */
 	printMode?: boolean;
+	/** Whether to tell the model to emit reader-facing inline attachment reference tokens. Defaults off for print and subagents. */
+	inlineReferences?: boolean;
 	/** Foreground-window policy inherited from the root host. */
 	timedPromotion?: boolean;
 	/**
@@ -5240,6 +5242,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				resolvedAppendSystemPrompt: appendPrompt,
 				skillsSettings: cfgSkills.get(settings),
 				inlineToolDescriptors,
+				inlineReferences: options.inlineReferences ?? (options.printMode !== true && agentKind !== "sub"),
 				nativeTools,
 				intentField: intentTracingActive(settings) ? INTENT_FIELD : undefined,
 				// Spotlight ranks output against the call's intent: experiment sessions ask what each call's output is for.

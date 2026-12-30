@@ -542,6 +542,8 @@ export interface BuildSystemPromptOptions {
 	resolvedAppendSystemPrompt?: string;
 	/** Inline full tool descriptors in the system prompt. Default: false */
 	inlineToolDescriptors?: boolean;
+	/** Include reader-facing inline attachment reference instructions. Default: true. */
+	inlineReferences?: boolean;
 	/**
 	 * Whether provider-native tool calling is active (no owned/in-band syntax).
 	 * When true and `inlineToolDescriptors` is false, the inventory renders as a
@@ -738,6 +740,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		tools,
 		appendSystemPrompt,
 		inlineToolDescriptors: providedInlineToolDescriptors,
+		inlineReferences = true,
 		resolvedAppendSystemPrompt: providedResolvedAppendPrompt,
 		nativeTools = true,
 		skillsSettings,
@@ -1140,6 +1143,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		toolInfo,
 		toolInventory,
 		inlineToolDescriptors,
+		inlineReferences,
 		toolListMode,
 		toolRefs,
 		environment,
