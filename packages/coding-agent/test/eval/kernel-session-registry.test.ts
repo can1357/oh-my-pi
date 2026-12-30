@@ -440,6 +440,8 @@ describe("kernel restart notice claim", () => {
 		using _clock = vi.spyOn(Date, "now").mockImplementation(() => now);
 		expect(await fake.cell("no ttl", { kernelIdleTtlMs: 0 })).toBe("none");
 		now += 70_000;
+		// Yield to the event loop: a 0 ms expiry armed by the ttl-0 caller would fire here.
+		await Bun.sleep(10);
 		expect(fake.kernels[0]?.shutdowns).toBe(0);
 		// A ttl far beyond any real wait: the clock is driven, so the proactive timer never races the test.
 		const ttl = { kernelIdleTtlMs: 60_000 };
