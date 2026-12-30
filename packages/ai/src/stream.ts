@@ -691,6 +691,7 @@ function streamDispatch<TApi extends Api>(
 		typeof apiKey === "string" &&
 		apiKey.trim() !== "" &&
 		apiKey !== AUTHENTICATED_SENTINEL &&
+		apiKey !== NO_AUTH_SENTINEL &&
 		apiKey !== "vertex-adc";
 	const explicitAuthorization =
 		providerModel.api === "openai-responses" &&

@@ -515,6 +515,44 @@ describe("google-vertex env auth", () => {
 		});
 	});
 
+	it("uses ADC for the keyless auth sentinel on Vertex publisher Responses (#21548)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const { headers } = await captureVertexRequest(model, hello, { apiKey: "N/A" });
+			expect(headers.get("authorization")).toBe("Bearer vertex-token");
+		});
+	});
+
+	it("uses ADC when apiKey is omitted on Vertex publisher Responses (#21548)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const { headers } = await captureVertexRequest(model, hello, { apiKey: undefined });
+			expect(headers.get("authorization")).toBe("Bearer vertex-token");
+		});
+	});
+
 	it("keeps an explicit apiKey on Vertex publisher Responses instead of ADC (#21548)", async () => {
 		const model = buildModel({
 			id: "muse-spark-1.3",
