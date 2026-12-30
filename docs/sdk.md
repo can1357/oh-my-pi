@@ -329,6 +329,12 @@ Only after work capable of appending session entries has settled does disposal c
 - In a restricted session, SDK-supplied `customTools` are excluded unless
   `allowRestrictedCustomTools: true` and their names also appear in
   `toolNames`.
+- Restricted task subagents never exceed the session's enabled tools. A tool
+  the subagent's definition names or adds (for example `web_search`, or `task`
+  and `bash` added by `spawns` and `exec`) is dropped silently when the session
+  has not enabled it. A subagent definition with no `tools` list gets the
+  session's enabled tools only when `allowRestrictedExtensionTools: true`;
+  otherwise it gets none of the restricted tools.
 - Hidden tools (for example `yield`) are opt-in unless required by options.
 
 ```ts

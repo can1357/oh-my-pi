@@ -5711,9 +5711,15 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 	}
 	// A restricted child never exceeds the parent's ceiling, including the `task`
 	// and `exec` expansions above. `yield` is the child's own required tool.
-	if (restrictToolNames && toolNames && options.parentToolCeiling) {
+	if (restrictToolNames && options.parentToolCeiling) {
 		const ceiling = new Set(options.parentToolCeiling);
-		toolNames = toolNames.filter(name => name === "yield" || ceiling.has(name));
+		if (toolNames) {
+			toolNames = toolNames.filter(name => name === "yield" || ceiling.has(name));
+		} else if (options.allowRestrictedExtensionTools) {
+			// No list: the child would take every extension tool the host registered, which the
+			// parent may not have. Its active tools are the ceiling itself.
+			toolNames = [...ceiling];
+		}
 	}
 	// Agents that can start background work (`task`, `bash`) need `wait` to block on it;
 	// without it they `sleep`. Runs after `exec` expansion and the max-depth `task` strip.
