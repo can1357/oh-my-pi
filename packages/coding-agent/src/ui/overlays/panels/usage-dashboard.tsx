@@ -111,11 +111,16 @@ function StatTile(props: {
 	readonly title?: string;
 	readonly chart?: JSXNode;
 }): JSXNode {
+	const value = props.chart ? (
+		<text role="omp.usage.stat.value" spans={props.value as TspSpan[]} shrink={0} wrap="none" />
+	) : (
+		<text role="omp.usage.stat.value" spans={props.value as TspSpan[]} truncate="end" />
+	);
 	return (
 		<col key={props.id} role="omp.usage.stat" gap="xs" title={props.title}>
 			<text role="omp.usage.stat.label" spans={[{ t: props.label }]} truncate="end" />
-			<row key="figure" gap="md" align="end">
-				<text role="omp.usage.stat.value" spans={props.value as TspSpan[]} truncate="end" />
+			<row key="figure" gap="md" align="end" wrap={props.chart !== undefined}>
+				{value}
 				{props.chart}
 			</row>
 			<text role="omp.usage.stat.sub" spans={props.sub as TspSpan[]} truncate="end" />
@@ -234,12 +239,19 @@ function Stats(props: {
 	];
 	const counted = (requests: number) =>
 		figures.priced ? requestsText(requests) : `request${requests === 1 ? "" : "s"}`;
+	const statTitle = (cost: number, requests: number, date?: Date) => {
+		const exactRequests = `${requests.toLocaleString("en-US")} request${requests === 1 ? "" : "s"}`;
+		const parts = figures.priced ? [formatCost(cost), exactRequests] : [exactRequests];
+		if (date) parts.push(shortDate(date));
+		return parts.join(" · ");
+	};
 	const spark =
 		figures.monthCost > 0 || figures.monthRequests > 0 ? (
 			<chart
 				key="spark"
 				kind="spark"
 				token="accent"
+				shrink={1}
 				series={figures.month.map(day => ({
 					value: figures.priced ? day.cost : day.requests,
 					title: `${shortDate(day.date)} · ${formatCost(day.cost)} · ${requestsText(day.requests)}`,
@@ -255,12 +267,14 @@ function Stats(props: {
 				label="Past year"
 				value={amount(calendar.totalCost, calendar.totalRequests)}
 				sub={dim(counted(calendar.totalRequests))}
+				title={statTitle(calendar.totalCost, calendar.totalRequests)}
 			/>
 			<StatTile
 				id="month"
 				label="Last 30 days"
 				value={amount(figures.monthCost, figures.monthRequests)}
 				sub={dim(counted(figures.monthRequests))}
+				title={statTitle(figures.monthCost, figures.monthRequests)}
 				chart={spark}
 			/>
 			{busiest ? (
@@ -273,6 +287,7 @@ function Stats(props: {
 							? `${shortDate(busiest.date)} · ${requestsText(busiest.requests)}`
 							: `requests · ${shortDate(busiest.date)}`,
 					)}
+					title={statTitle(busiest.cost, busiest.requests, busiest.date)}
 				/>
 			) : (
 				<StatTile id="busiest" label="Busiest day" value={dim("—")} sub={dim("No activity yet")} />
