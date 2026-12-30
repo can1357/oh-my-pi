@@ -190,25 +190,25 @@ describe("Stencil Cloud model discovery", () => {
 		test("every page of each kind becomes a pass-included runner on that kind's wire", async () => {
 			const pages: Record<string, { data: object[]; next_cursor: string | null }> = {
 				"image:": {
-					data: [{ id: "fal/fal-ai/flux-2", name: "FLUX.2", kind: "image", category: "text-to-image" }],
+					data: [{ id: "fal/flux-2", name: "FLUX.2", kind: "image", category: "text-to-image" }],
 					next_cursor: "p2",
 				},
 				"image:p2": { data: [{ id: "fal/openai/gpt-image-2", name: "", kind: "image" }], next_cursor: null },
-				"tts:": { data: [{ id: "fal/fal-ai/gemini-tts", name: "Gemini TTS", kind: "tts" }], next_cursor: null },
+				"tts:": { data: [{ id: "fal/gemini-tts", name: "Gemini TTS", kind: "tts" }], next_cursor: null },
 				"video:": {
 					data: [
-						{ id: "fal/fal-ai/veo3.1", name: "Veo 3.1", kind: "video" },
-						{ id: "fal/fal-ai/hunyuan3d-v3/image-to-3d", name: "Hunyuan3D", kind: "3d" },
+						{ id: "fal/veo3.1", name: "Veo 3.1", kind: "video" },
+						{ id: "fal/hunyuan3d-v3/image-to-3d", name: "Hunyuan3D", kind: "3d" },
 					],
 					next_cursor: null,
 				},
 			};
 			const byId = await discover((kind, cursor) => Response.json(pages[`${kind}:${cursor ?? ""}`]));
 			const expected = [
-				["fal/fal-ai/flux-2", "FLUX.2", "image", "openai-images"],
+				["fal/flux-2", "FLUX.2", "image", "openai-images"],
 				["fal/openai/gpt-image-2", "fal/openai/gpt-image-2", "image", "openai-images"],
-				["fal/fal-ai/gemini-tts", "Gemini TTS", "tts", "openai-speech"],
-				["fal/fal-ai/veo3.1", "Veo 3.1", "video", "openrouter-video"],
+				["fal/gemini-tts", "Gemini TTS", "tts", "openai-speech"],
+				["fal/veo3.1", "Veo 3.1", "video", "openrouter-video"],
 			] as const;
 			for (const [id, name, kind, api] of expected) {
 				const model = byId.get(id);

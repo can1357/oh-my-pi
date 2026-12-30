@@ -31,12 +31,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgExternalThinking } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgTaskMaxRecursionDepth } from "@oh-my-pi/pi-coding-agent/task/settings";
-import {
-	cfgFindEnabled,
-	cfgSecurityEnabled,
-	cfgGenerateMediaEnabled,
-	cfgToolsCommands,
-} from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { cfgFindEnabled, cfgSecurityEnabled, cfgToolsCommands } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { VIBE_TOOL_NAMES } from "@oh-my-pi/pi-coding-agent/tools/vibe";
 import { resetYieldTurnState } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { logger, removeSyncWithRetries, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
@@ -1146,7 +1141,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const configuredSettings = () =>
 			Settings.isolated({
 				modelRoles: { image: "openai/gpt-image-1" },
-				"generate_media.enabled": true,
 				"memory.backend": "hindsight",
 				"autolearn.enabled": true,
 			});
@@ -1173,21 +1167,13 @@ describe("createAgentSession defaultInactive tool activation", () => {
 			settings: configuredSettings(),
 			extensions: [toolActivationExtension],
 			customTools: [sdkCustomTool],
-			toolNames: ["read", "generate_media"],
+			toolNames: ["read"],
 			requireYieldTool: true,
 			restrictToolNames: false,
 		});
 		// Without bash, ambient custom and extension capabilities present top-level.
 		expect(normal.getActiveToolNames()).toEqual(
-			expect.arrayContaining([
-				"read",
-				"yield",
-				"generate_media",
-				"learn",
-				"manage_skill",
-				"default_active_tool",
-				"sdk_custom_tool",
-			]),
+			expect.arrayContaining(["read", "yield", "learn", "manage_skill", "default_active_tool", "sdk_custom_tool"]),
 		);
 		expect(normal.getActiveToolNames()).not.toContain("write");
 		expect(normal.getToolCommandEntries()).toEqual([]);
@@ -1473,18 +1459,6 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await settleSettingListeners(selected);
 		expect(selected.getActiveToolNames()).toContain("security_scan");
 		expect(promptText(selected)).toContain("security://");
-	});
-
-	it("rebuilds the mounted command catalog when generate_media.enabled disables mounted generate_media", async () => {
-		const settings = Settings.isolated({ "tools.commands": true, "generate_media.enabled": true });
-		const session = await open({ settings });
-		expect(mountedNames(session)).toContain("generate_media");
-		expect(promptText(session)).toContain("`generate_media`");
-
-		cfgGenerateMediaEnabled.override(settings, false);
-		await session.reconcileBuiltinTools();
-		expect(mountedNames(session)).not.toContain("generate_media");
-		expect(promptText(session)).not.toContain("`generate_media`");
 	});
 
 	it("rebuilds auto-learn prompt guidance when autolearn.enabled disables inactive built-in tools", async () => {
