@@ -624,7 +624,20 @@ async function runPhase2(options: MemoryStartupOptions): Promise<void> {
 		const outputs = listStage1OutputsForGlobal(db, config.maxRawMemoriesForGlobal, cwd);
 		const newWatermark = computeCompletionWatermark(claim.inputWatermark, outputs);
 
-		await syncPhase2Artifacts(memoryRoot, outputs);
+		try {
+			await syncPhase2Artifacts(memoryRoot, outputs);
+		} catch (error) {
+			if (!isMemoryStartupActive(options)) return;
+			markPhase2FailureWithFallback(db, {
+				claim,
+				retryDelaySeconds: config.phase2RetryDelaySeconds,
+				reason: String(error),
+				memoryRoot,
+				cwd,
+				error,
+			});
+			return;
+		}
 		if (!isMemoryStartupActive(options)) return;
 		if (outputs.length === 0) {
 			await cleanupConsolidatedArtifacts(memoryRoot);
