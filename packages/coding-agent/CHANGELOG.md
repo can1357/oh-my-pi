@@ -5,6 +5,7 @@
 ### Added
 
 - The `todo` tool takes `quiet: true` on mutations to return only the changed tasks and an `Overall` counter instead of the full list; errors and `view` still print the full list ([#21246](https://github.com/can1357/oh-my-pi/issues/21246), [#21561](https://github.com/can1357/oh-my-pi/pull/21561) by [@JamieJ5926](https://github.com/JamieJ5926)).
+
 ### Fixed
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
