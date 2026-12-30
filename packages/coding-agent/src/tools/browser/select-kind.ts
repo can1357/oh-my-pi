@@ -68,6 +68,9 @@ export function selectBrowserKind(
 				: args;
 		return { kind: "spawned", path: exe, args: normalizeAppArgs(exe, required, session.cwd) };
 	}
+	if (params.argv?.length) {
+		throw new ToolError("argv needs `app` to be a browser executable path; no other app takes CLI args.");
+	}
 	const relayUrl = cfgBrowserRelayUrl.get(session.settings);
 	switch (app) {
 		case "relay": {
@@ -93,11 +96,6 @@ export function selectBrowserKind(
 			);
 		}
 		case "chromium":
-			if (params.argv?.length) {
-				throw new ToolError(
-					'app: "chromium" uses omp\'s managed browser and does not accept argv. Pass a Chromium executable path in app to supply CLI args.',
-				);
-			}
 			return chromiumKind(params, session);
 		case "own":
 			return ownBrowserKind(params, session, env);

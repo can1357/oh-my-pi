@@ -105,18 +105,18 @@ describe("browser open options CDP helpers", () => {
 		}
 	});
 
-	it("rejects argv for managed Chromium instead of silently ignoring it", async () => {
+	it.each(["chromium", "own", undefined])("rejects argv it would ignore for app %p", async app => {
 		const { invoke } = browserHost();
 		const error = await rejectionOf(
 			invoke({
 				action: "open",
 				name: "managed-argv",
-				app: "chromium",
+				app,
 				argv: ["--user-data-dir=/tmp/should-not-be-ignored"],
 			}),
 		);
 		expect(error).toMatchObject({
-			message: expect.stringContaining('app: "chromium" uses omp\'s managed browser and does not accept argv'),
+			message: expect.stringContaining("argv needs `app` to be a browser executable path"),
 		});
 	});
 
