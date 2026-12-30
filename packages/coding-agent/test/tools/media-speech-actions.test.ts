@@ -663,6 +663,8 @@ async function run(
 	settings: Settings,
 	fetchImpl: FetchImpl,
 ): Promise<{ outcome?: MediaActionOutcome; error?: string }> {
+	// MediaClient resolves a login before reaching the fixture's fetch, even on a schema-cache hit.
+	if (available.kinds.length > 0) await withCredential("stencil", "sk-omp-test");
 	try {
 		const outcome = await runMediaSpeechAction(
 			action,
