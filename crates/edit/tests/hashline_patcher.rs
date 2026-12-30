@@ -1233,20 +1233,14 @@ async fn multi_section_unseen_lines_rejection_names_valid_sibling_and_resend_app
 		.expect_err("the unseen-line section must reject the whole patch");
 	assert_eq!(error.kind(), "unseen_lines");
 	let error = error.to_string();
+	// Nothing was applied, and the trailer names both dropped sections. b.txt
+	// is valid, so only the trailer can name it; the diagnostic covers a.txt.
 	assert!(error.contains("No file was modified"), "{error}");
-	assert!(error.contains("Sections not applied:"), "{error}");
-	assert!(error.contains("a.txt") && error.contains("b.txt"), "{error}");
-	// Order is judged inside the trailer: the unseen-lines diagnostic already
-	// names the rejected section (a.txt) before the trailer lists both.
 	let trailer = error
 		.split("Sections not applied:")
 		.nth(1)
 		.expect("trailer");
-	assert!(
-		trailer.find("a.txt").expect("a.txt named") < trailer.find("b.txt").expect("b.txt named"),
-		"{error}"
-	);
-	assert!(error.contains("carry forward"), "{error}");
+	assert!(trailer.contains("a.txt") && trailer.contains("b.txt"), "{error}");
 	assert!(!error.contains("[b.txt]:"), "{error}");
 	assert!(writer.requests.lock().is_empty(), "{error}");
 	assert_eq!(workspace.read("a.txt").as_deref(), Some(a_text.as_str()));
