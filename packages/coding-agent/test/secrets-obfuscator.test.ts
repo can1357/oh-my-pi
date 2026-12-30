@@ -1590,7 +1590,7 @@ describe("SecretObfuscator placeholder identity", () => {
 	});
 
 	it("strips a forged prefix that spells part of a longer known secret on obfuscate", () => {
-		// The prefix spells the head of a longer secret that the owner does not share; obfuscate() strips it to bare.
+		// The suffix is arbitrary here; the prefix spells part of the configured secret, so obfuscate() strips it to bare.
 		const obfuscator = new SecretObfuscator([plain("github_pat_ABC123xyz789QWERTY")], KEY);
 		const out = obfuscator.obfuscate("out $$GITHUBPATABC123_8L4AJ1NLKRHZ:M$$");
 		expect(out).not.toContain("GITHUBPATABC123");
