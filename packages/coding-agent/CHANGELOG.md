@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- Gemini web search with `GOOGLE_CLOUD_API_KEY` now offers its google models in `/model` → Roles → Web, and refuses a Vertex location that is not a region name instead of sending the key to another host
+
 - Gemini web search accepts `GOOGLE_CLOUD_API_KEY` for a `google/<model>` that `modelRoles.web` names, when the `google` provider has no Developer API key; the search goes to the Vertex endpoint, and the automatic web chain does not pick a Google model on that key alone ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.9.1] - 2026-12-30

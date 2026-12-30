@@ -36,12 +36,14 @@ import {
 	buildSessionModelScope,
 	CHAT_MODEL_ROLE_IDS,
 	ModelSearchIndex,
+	buildBrowserItems,
 	type ModelBrowserItem,
 	type ModelRoleLookup,
 	type ResolvedModelRoleValue,
 	type RoleAssignments,
 	scopedRolePool,
 } from "../../../modes/view-model/overlays/model-browser";
+import { geminiModelAvailable } from "../../../web/search/providers/gemini-availability";
 import { type FrontierChart, frontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import type {
 	ModelHubCallbacks,
@@ -911,11 +913,32 @@ export class ModelHubState {
 		const chatFallback = assigning?.kind === "fallback" || assigning?.kind === "fallbackKey";
 		this.#candidateItems =
 			role !== undefined
-				? items.filter(item => this.source.getRoleInfo(role).accepts(item.model))
+				? [...items, ...(role === "web" ? this.#webSearchOnlyItems() : [])].filter(item =>
+						this.source.getRoleInfo(role).accepts(item.model),
+					)
 				: chatFallback
 					? items.filter(item => this.#acceptedByChatSectionRole(item.model))
 					: [...items];
 		this.#applyModelKind();
+	}
+
+	/**
+	 * Google models Gemini web search takes on GOOGLE_CLOUD_API_KEY alone. The registry lists `google` only with a
+	 * Developer API key, so the Web role's rows add these, as webCandidatePool (web/search/index.ts) does. Chat roles
+	 * never see them.
+	 */
+	#webSearchOnlyItems(): ModelBrowserItem[] {
+		const listed = new Set(this.#availableItems.map(item => item.selector));
+		const models = this.registry
+			.getAll("all")
+			.filter(
+				model =>
+					model.provider === "google" &&
+					!this.source.disabledProviders.includes(model.provider) &&
+					!listed.has(`${model.provider}/${model.id}`) &&
+					geminiModelAvailable(this.registry.authStorage, model),
+			);
+		return buildBrowserItems(models);
 	}
 
 	/** True when any chat-section role accepts `model` (chat or tiny kinds today). */
