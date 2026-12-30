@@ -1011,6 +1011,15 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 
 	async markCredentialSuspect(credentialId: number, opts: { signal?: AbortSignal } = {}): Promise<void> {
 		this.#noteActivity();
+		// The broker can only refresh OAuth. Asking it to refresh a static key
+		// throws before rotation can try a sibling. Leave unknown ids to the broker.
+		const entry = this.#snapshot.credentials.find(candidate => candidate.id === credentialId);
+		if (entry?.credential.type === "api_key") {
+			if (opts.signal?.aborted) {
+				throw new AIError.AuthBrokerError("Auth broker request aborted", { cause: opts.signal.reason });
+			}
+			return;
+		}
 		await this.#refreshThroughBroker(credentialId, opts.signal, "auth-recovery");
 		this.#maybeRefreshSnapshot("suspect credential refresh");
 	}

@@ -423,6 +423,8 @@
 				},
 			});
 		}
+		// The name other browser tools give this look, and what some models call before they have read the guide.
+		Object.defineProperty(tab, "snapshot", { value: tab.ariaSnapshot });
 		tab.id = id => makeElement(name, "id", encodeArgs("tab helper argument", [id]));
 		tab.ref = id => makeElement(name, "ref", encodeArgs("tab helper argument", [id]));
 		tab.frame = selector => makeFrame(name, selector);
