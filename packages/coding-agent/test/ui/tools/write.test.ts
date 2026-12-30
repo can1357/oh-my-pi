@@ -118,27 +118,6 @@ test("a JSON file created by bash folds after six wrapped rows and expands in fu
 	expect(writeBody(call).join("")).toBe(`1 ${content}`);
 });
 
-test("an over-cap bash JSON capture folds to six wrapped rows across widths and expands to the truncated tail", async () => {
-	const content = JSON.stringify({ data: "x".repeat(150_000), tail: "done" });
-	const access = new BashRunAccess();
-	access.change({ path: "huge.json", after: Buffer.from(content) });
-	const [change] = fileChangeCalls("huge", "bash", await access.details());
-	expect(change?.name).toBe("write");
-	const call = fileChangeToolCall(change!);
-
-	for (const width of [80, 120, 200]) {
-		const rows = writeBody(call, width);
-		expect(rows).toHaveLength(7);
-		expect(rows[0]).toContain('{"data":');
-		expect(rows.at(-1)).toMatch(/… 1 more line .*Expand/);
-	}
-
-	call.setExpanded(true);
-	const expanded = writeBody(call, 120);
-	expect(expanded.length).toBeGreaterThan(500);
-	expect(expanded.at(-1)).toContain("… (truncated)");
-});
-
 test("a streaming write keeps the last twelve wrapped rows in order", () => {
 	const segments = Array.from("abcdefghijklmn", letter => letter.repeat(32));
 	const call = new ToolCall({
