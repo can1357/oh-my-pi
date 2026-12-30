@@ -130,6 +130,27 @@ async fn appeared(file: &Path) {
 	}
 }
 
+// Failure mode: a script that starts with `exec > >(tee log)` ends `tee`
+// before it has read what the script wrote: the log stays empty.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scripts_output_reaches_its_tee() {
+	const LINES: &str = "for i in 1 2 3; do echo \"line $i\"; done";
+	let dir = tempfile::tempdir().unwrap();
+	let script = format!("exec > >(tee log >/dev/null; : >read) 2>&1\n{LINES}\n");
+	std::fs::write(dir.path().join("run.sh"), script).unwrap();
+	let mut s = engine_session(dir.path());
+	for command in ["bash run.sh", &format!("( {LINES} > >(tee log >/dev/null; : >read) )")] {
+		assert_eq!(out(&mut s, command).await, "");
+		// As in bash, nothing waits for `tee`.
+		appeared(&dir.path().join("read")).await;
+		assert_eq!(
+			out(&mut s, "cat log; rm log read").await,
+			"line 1\nline 2\nline 3\n",
+			"{command}"
+		);
+	}
+}
+
 /// `$0`, the argument count and the arguments.
 const ARGS: &str = "echo \"$0:$#:$*\"\n";
 
