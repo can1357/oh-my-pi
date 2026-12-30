@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ssh://` host listings rejecting read selectors such as `ssh://:raw` or `ssh://:1-10` ([#24969](https://github.com/can1357/oh-my-pi/pull/24969) by [@eggpeat](https://github.com/eggpeat)).
+
 ### Added
 
 - Added cancellable ACP elicitation requests and an abort signal for client form handlers ([#24992](https://github.com/can1357/oh-my-pi/issues/24992), [#25096](https://github.com/can1357/oh-my-pi/pull/25096) by [@koeria](https://github.com/koeria)).
