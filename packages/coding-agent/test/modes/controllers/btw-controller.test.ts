@@ -52,6 +52,7 @@ interface TurnArgs {
 	promptText: string;
 	promptImages?: ImageContent[];
 	onTextDelta?: (delta: string) => void;
+	onThinkingDelta?: (delta: string) => void;
 	signal?: AbortSignal;
 }
 interface TurnResult {
@@ -521,6 +522,20 @@ describe("BtwController", () => {
 			expect(text).not.toContain("paste.png");
 		}
 	});
+
+	for (const native of [true, false]) {
+		it(`streams thinking ${native ? "into the Tern note" : "into the inline panel"} and keeps it above the answer`, async () => {
+			const { pending, turn } = held();
+			const { ctx } = await ask({ turn, native });
+			const shown = () => (native ? noteIn(ctx.shell).text() : inlineText(ctx.shell, 120));
+			turn.mock.calls[0]?.[0].onThinkingDelta?.("Weighing ");
+			turn.mock.calls[0]?.[0].onThinkingDelta?.("options.");
+			expect(shown()).toContain("Weighing options.");
+			pending.resolve(reply("Because."));
+			await drain();
+			expect(shown()).toMatch(/Weighing options\.[^]*Because\./);
+		});
+	}
 
 	it("in Tern answers in a transcript note; a click points the composer at it, Esc points it back without cancelling", async () => {
 		const { pending, turn } = held();
@@ -1193,6 +1208,24 @@ describe("BtwController while working", () => {
 		expect(prompt).toHaveBeenCalledTimes(1);
 	});
 
+	it("shows every thinking delta in an aside card, also those of one millisecond", async () => {
+		vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+		const pending = Promise.withResolvers<TurnResult>();
+		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		setNative(ctx.shell, true);
+		const controller = track(new BtwController(ctx));
+		expect(await controller.askWhileWorking(said("how's it going?"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		const args = turn.mock.calls[0]![0] as TurnArgs;
+		args.onThinkingDelta?.("Weighing ");
+		args.onThinkingDelta?.("options.");
+		expect(noteIn(ctx.shell).text()).toContain("Weighing options.");
+		pending.resolve(reply("Fine."));
+		await drain();
+	});
+
 	it("carries the run's earlier side turns whole, lookups included, at the tail of the next one's context", async () => {
 		const first = Promise.withResolvers<TurnResult>();
 		const turn = vi
@@ -1446,6 +1479,7 @@ describe("BtwController while working", () => {
 		expect(isSettled(card.node)).toBe(false);
 
 		consumeQueued(session);
+		await drain();
 		expect(isSettled(card.node)).toBe(true);
 		expect(nodeText(card.node)).not.toContain("Back in the editor");
 	});
@@ -1801,6 +1835,42 @@ describe("BtwController while working", () => {
 		focus(ctx, focusedSession(answering()));
 		await controller.placeNotes();
 		expect(ctx.shell.transcript.blocks()).toHaveLength(0);
+	});
+
+	it("keeps an aside sent after a /btw follow-up on its topic when a rebuild restores the cards (#24926)", async () => {
+		const turn = vi
+			.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Next answer.")))
+			.mockImplementationOnce(() => Promise.resolve(reply("First answer.")))
+			.mockImplementationOnce(() => Promise.resolve(reply("Follow-up answer.")))
+			.mockImplementationOnce(() => Promise.resolve(reply("Second answer.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		Object.assign(ctx.sessionManager, { getBranch: () => [{ id: "leaf-1", type: "custom" }] });
+		setNative(ctx.shell, true);
+		const controller = track(new BtwController(ctx));
+		const settle = async (calls: number) => {
+			await until(() => turn.mock.calls.length === calls);
+			await controller.flush();
+			await drain();
+		};
+
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await settle(1);
+		notesIn(ctx.shell)[0]!.press("btw-reply");
+		expect(await controller.submitFollowUp("follow-up question")).toBe(true);
+		await settle(2);
+		expect(await controller.askWhileWorking(said("second question"))).toBe(true);
+		await settle(3);
+
+		await controller.placeNotes();
+		expect(cardText(ctx, "second question")).toContain("Second answer.");
+
+		// The next run's topic replaces the aside's request; the finished /btw one is still behind the stored topic.
+		controller.endWorkingSpan("finished");
+		expect(await controller.askWhileWorking(said("next run"))).toBe(true);
+		await settle(4);
+		await controller.placeNotes();
+		expect(transcriptCards(ctx, "second question")).toHaveLength(1);
 	});
 
 	it("folds the newest open side card with each Tab, then leaves Tab to the composer", async () => {

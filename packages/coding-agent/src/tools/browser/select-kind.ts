@@ -47,6 +47,10 @@ export function selectBrowserKind(
 	env: Record<string, string | undefined> = process.env,
 ): BrowserKind {
 	const app = params.app;
+	const executable = app && !URL_SCHEME.test(app) && !APP_KEYWORDS.includes(app) ? app : undefined;
+	if (params.argv?.length && !executable) {
+		throw new ToolError("argv needs `app` to be a browser executable path; no other app takes CLI args.");
+	}
 	if (isRelayOnly(env)) {
 		if (app !== undefined && app !== "relay") {
 			throw new ToolError(
@@ -59,8 +63,8 @@ export function selectBrowserKind(
 	if (app !== undefined && URL_SCHEME.test(app)) {
 		return { kind: "connected", cdpUrl: app.replace(/\/+$/, "") };
 	}
-	if (app && !APP_KEYWORDS.includes(app)) {
-		const exe = resolveToCwd(app, session.cwd);
+	if (executable) {
+		const exe = resolveToCwd(executable, session.cwd);
 		const args = params.argv ?? [];
 		const required =
 			params.insecure && !args.includes("--ignore-certificate-errors")
