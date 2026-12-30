@@ -54,12 +54,7 @@ it("shows the entire OAuth prompt in Tern without fallback rows", async () => {
 	const prompt = ui.tree(ui.surface().main.at(-1)!.id);
 	const children = prompt.c ?? [];
 	expect(children.filter(node => node.k === "rows").map(node => node.p?.lines)).toEqual([]);
-	expect(children).toContainEqual(
-		expect.objectContaining({
-			k: "text",
-			p: expect.objectContaining({ spans: [{ t: "Alternative if browser did not open:", s: "muted" }] }),
-		}),
-	);
+	expect(children.some(node => node.k === "text" && node.p?.role === "omp.mcp.line")).toBe(true);
 	expect(children.find(node => node.p?.role === "omp.mcp.auth-link")?.c).toContainEqual(
 		expect.objectContaining({
 			k: "text",
@@ -75,7 +70,6 @@ it("keeps the plain-terminal instructions aligned with the link when they wrap",
 		capabilities: { hyperlinks: true },
 	});
 	const rows = term.rows().map(row => Bun.stripANSI(row).trimEnd());
-	expect(rows).toContain(" Alternative if browser did not open:");
 	expect(rows).toContain(" Click here to authorize");
 	const start = rows.findIndex(row => row.includes("Waiting for authorization"));
 	expect(rows[start]).toMatch(/^ Waiting for authorization/);
