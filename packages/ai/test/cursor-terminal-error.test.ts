@@ -232,11 +232,35 @@ describe("Cursor terminal lifecycle after turnEnded", () => {
 		);
 		const storedText = result.content
 			.filter(block => block.type === "text")
-			.map(block => (block as { text: string }).text)
+			.map(block => block.text)
 			.join("");
 		expect(storedText).not.toContain("<|open|>toolscall");
 		expect(storedText).not.toContain("sleep 10");
 		expect(eventTypes).not.toContain("done");
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("tool-call markup");
+	});
+
+	it("reports the refused marker when the stream ends cleanly after stepCompleted", async () => {
+		const { result } = await run(serve([textDelta(TOOL_CALL_MARKUP_TEXT), stepCompleted()]));
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("tool-call markup");
+	});
+
+	it.each([
+		["in one delta", [textDelta(`Lint passed. ${TOOL_CALL_MARKUP_TEXT}`)]],
+		[
+			"split across deltas",
+			[textDelta(`Lint passed. ${TOOL_CALL_MARKUP_TEXT.slice(0, 4)}`), textDelta(TOOL_CALL_MARKUP_TEXT.slice(4))],
+		],
+	])("keeps the text before the refused marker when it arrives %s (issue 8495)", async (_, deltas) => {
+		const { result } = await run(serve([...deltas, stepCompleted(), turnEnded()]));
+		const storedText = result.content
+			.filter(block => block.type === "text")
+			.map(block => block.text)
+			.join("");
+		expect(storedText.startsWith("Lint passed. ")).toBe(true);
+		expect(storedText).not.toContain("toolscall tool=");
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("tool-call markup");
 	});
