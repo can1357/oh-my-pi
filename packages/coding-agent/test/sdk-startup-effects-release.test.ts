@@ -112,20 +112,30 @@ describe("createAgentSession process-state holds", () => {
 		expect(isSharedLspEnabled()).toBe(false);
 	});
 
-	it("a disposed helper session releases its own subagents and keeps the host's", async () => {
-		const host = topLevel();
-		await kit.start({ settings: host });
-		const helper = await startHelper(host, "Scan");
+	// Without an id of its own, the helper is registered as "Main", like its host.
+	it.each(["Scan", undefined])("a disposed helper session (id %p) releases only its own subagents", async agentId => {
+		const settings = topLevel();
+		const host = await kit.start({ settings });
 		const registry = AgentRegistry.global();
-		const parents = { Worker: MAIN_AGENT_ID, Reviewer: "Scan", Nested: "Reviewer" };
-		for (const [id, parentId] of Object.entries(parents)) {
-			registry.register({ id, displayName: id, kind: "sub", parentId, session: null, status: "parked" });
+		const spawn = (id: string, parentId: string, ownerKey: string) => {
+			registry.register({
+				id,
+				displayName: id,
+				kind: "sub",
+				parentId,
+				ownerKey,
+				session: null,
+				status: "parked",
+			});
 			AgentLifecycleManager.global().adopt(id, { idleTtlMs: 0 });
-		}
+		};
+		spawn("Worker", MAIN_AGENT_ID, host.instanceKey);
+		const helper = await startHelper(settings, agentId);
+		spawn("Reviewer", agentId ?? MAIN_AGENT_ID, helper.instanceKey);
 
 		await helper.dispose();
 
-		expect(Object.keys(parents).filter(id => registry.get(id))).toEqual(["Worker"]);
+		expect(["Worker", "Reviewer"].filter(id => registry.get(id))).toEqual(["Worker"]);
 		expect(AgentLifecycleManager.global().has("Worker")).toBe(true);
 	});
 
