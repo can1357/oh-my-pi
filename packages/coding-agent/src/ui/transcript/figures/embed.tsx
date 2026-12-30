@@ -139,6 +139,41 @@ type Loaded =
 	| { readonly status: "svg"; readonly source: string; readonly blob: string }
 	| { readonly status: "failed"; readonly error: string };
 
+/** The largest image an embed loads; a reply's `<img>` or Markdown image must not exhaust memory. */
+const MAX_EMBED_BYTES = 32 * 1024 * 1024;
+
+/** A local file's bytes: only a regular file, and only up to {@link MAX_EMBED_BYTES}. */
+async function readLocalFile(file: string, signal: AbortSignal): Promise<Uint8Array> {
+	const handle = await fs.open(file, "r");
+	try {
+		const stat = await handle.stat();
+		if (!stat.isFile()) throw new Error("not a regular file");
+		if (stat.size > MAX_EMBED_BYTES) throw new Error(`larger than ${MAX_EMBED_BYTES / (1024 * 1024)} MiB`);
+		return await handle.readFile({ signal });
+	} finally {
+		await handle.close();
+	}
+}
+
+/** A response body's bytes, cancelled once it passes {@link MAX_EMBED_BYTES}. */
+async function readResponseBody(response: Response): Promise<Uint8Array> {
+	const declared = Number(response.headers.get("content-length"));
+	if (declared > MAX_EMBED_BYTES) throw new Error(`larger than ${MAX_EMBED_BYTES / (1024 * 1024)} MiB`);
+	if (!response.body) return new Uint8Array();
+	const reader = response.body.getReader();
+	const chunks: Uint8Array[] = [];
+	let size = 0;
+	for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+		size += chunk.value.byteLength;
+		if (size > MAX_EMBED_BYTES) {
+			await reader.cancel();
+			throw new Error(`larger than ${MAX_EMBED_BYTES / (1024 * 1024)} MiB`);
+		}
+		chunks.push(chunk.value);
+	}
+	return Buffer.concat(chunks);
+}
+
 /** The bytes and type `src` names. */
 async function fetchSource(
 	src: string,
@@ -151,11 +186,11 @@ async function fetchSource(
 		return { bytes: body, mime: data[1] || undefined };
 	}
 	if (!link) throw new Error("not a web address or file");
-	if ("file" in link) return { bytes: await fs.readFile(link.file, { signal }) };
+	if ("file" in link) return { bytes: await readLocalFile(link.file, signal) };
 	const response = await fetch(link.url, { signal });
 	if (!response.ok) throw new Error(`HTTP ${response.status}`);
 	return {
-		bytes: new Uint8Array(await response.arrayBuffer()),
+		bytes: await readResponseBody(response),
 		mime: response.headers.get("content-type") ?? undefined,
 	};
 }

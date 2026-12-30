@@ -429,6 +429,28 @@ test("assistant embeds draw their image and page still, but do not load when ima
 	}
 });
 
+test("a standalone Markdown image draws between the prose on SIXEL, and stays prose when embeds are off", async () => {
+	const renderEmbeds = signal(true);
+	const message = assistant(
+		[{ type: "text", text: `Before\n\n![Markdown fixture](data:image/png;base64,${PNG_1X1})\n\nAfter` }],
+		2,
+	);
+	const view = mountSixel(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds }} />);
+	view.paint();
+	view.settle();
+	await figureWorkSettled();
+	view.paint();
+	await view.images.whenEncoded();
+	const rows = view.paint();
+	expect(rows).toMatch(/Before[\s\S]*\x1bP[\d;]*q[\s\S]*After/);
+	expect(rows).not.toContain("![Markdown fixture]");
+
+	renderEmbeds.set(false);
+	const prose = view.paint();
+	expect(prose).toMatch(/Before[\s\S]*Markdown fixture[\s\S]*After/);
+	expect(prose).not.toContain("\x1bP");
+});
+
 test("embeds at a reply's edges keep their image rows in the transcript block", async () => {
 	const text = [img("Lead"), "", "Between", "", img("Tail")].join("\n");
 	const view = mountSixel(() => (

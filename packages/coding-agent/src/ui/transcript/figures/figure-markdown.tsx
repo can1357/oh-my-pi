@@ -13,6 +13,7 @@
  */
 import { computed, effect, For, type JSXNode, type Reactive, read, Show, untrack } from "@oh-my-pi/pi-tui";
 import { lexMarkdown, linkDefinitions, type Token } from "@oh-my-pi/pi-tui/text/markdown/lexer";
+import { decodeEntities } from "@oh-my-pi/pi-tui/text/markdown/inline";
 import { type EmbedHost, EmbedFigure, parseEmbed } from "./embed";
 import { fenced, type FigureOptions, RasterImage, SvgRaster } from "./svg-figure";
 import type { FigureTerm } from "./svg-figure";
@@ -48,7 +49,9 @@ export function mightHaveFigures(text: string, svg: boolean, embeds: boolean): b
 /** The `<img>` an inline token stands for: an HTML tag as written, a Markdown image as its `<img>` twin. */
 function embedHtml(token: Token): string | undefined {
 	if (token.type === "html") return EMBED_LINE.test(token.raw) ? token.raw : undefined;
-	if (token.type === "image") return `<img src="${attributeValue(token.href)}" alt="${attributeValue(token.text)}">`;
+	// CommonMark decodes character references in a destination and label; the HTML escape below adds its own layer.
+	if (token.type === "image")
+		return `<img src="${attributeValue(decodeEntities(token.href))}" alt="${attributeValue(decodeEntities(token.text))}">`;
 	return undefined;
 }
 
