@@ -722,6 +722,7 @@ async function runGuardedHandleAction<T>(
 	signal: AbortSignal,
 	action: () => Promise<T>,
 	invalidate?: () => Promise<void>,
+	options?: { handlesAbort?: boolean },
 ): Promise<T> {
 	if (state.invalidatedBy) {
 		throw new ToolError(
@@ -732,6 +733,7 @@ async function runGuardedHandleAction<T>(
 	throwIfAborted(signal);
 	const pending = action();
 	try {
+		if (options?.handlesAbort) return await pending;
 		return await untilAborted(signal, () => pending);
 	} catch (error) {
 		if (!signal.aborted) throw error;
@@ -760,7 +762,7 @@ async function runGuardedHandleAction<T>(
 
 /**
  * How an actionable handle uploads files: the route check and `prepare` each run under their own action deadline,
- * delivery under `deliverGuard`.
+ * apart from the bounded post-click chooser grace; delivery runs under `deliverGuard`.
  */
 export interface HandleUploads {
 	/** How the browser takes files; see {@link UploadStaging.route}. */
@@ -782,6 +784,8 @@ async function uploadThroughHandle(
 	const label = "handle.uploadFile()";
 	// Its own deadline, as for `tab.uploadFile`: the first upload's check must not eat into the action's.
 	const route = await guard(`${label} checking how the browser takes files`, signal => uploads.route(signal));
+	// Preparation observes the action signal itself: the click keeps its deadline, while the post-click chooser
+	// probe gets bounded grace without invalidating a handle whose click already succeeded.
 	const prepared = await guard(label, signal =>
 		runGuardedHandleAction(
 			handle,
@@ -790,6 +794,7 @@ async function uploadThroughHandle(
 			signal,
 			() => uploads.prepare(filePaths, label, route, signal),
 			invalidate,
+			{ handlesAbort: true },
 		),
 	);
 	try {
@@ -3444,6 +3449,7 @@ export class WorkerCore {
 							route,
 							this.#requireUploads(),
 							sig,
+							signal,
 						),
 					deliverGuard: (label, fn) => op(label, budgetBound, fn),
 				},
@@ -3769,7 +3775,7 @@ export class WorkerCore {
 						const prepared = await act(
 							label,
 							actionOpMs,
-							sig => this.#prepareTabUpload(selector, filePaths, label, route, actionOpMs, sig, session),
+							sig => this.#prepareTabUpload(selector, filePaths, label, route, actionOpMs, sig, signal, session),
 							{ selector, zeroMatchAfterMs: ZERO_MATCH_FAIL_FAST_MS },
 						);
 						try {
@@ -4585,6 +4591,7 @@ export class WorkerCore {
 		route: UploadRoute,
 		timeoutMs: number,
 		signal: AbortSignal,
+		cellSignal: AbortSignal,
 		session: SessionSnapshot,
 	): Promise<PreparedUpload> {
 		const page = this.#requirePage();
@@ -4601,6 +4608,7 @@ export class WorkerCore {
 						route,
 						this.#requireUploads(),
 						signal,
+						cellSignal,
 					);
 					return {
 						...prepared,

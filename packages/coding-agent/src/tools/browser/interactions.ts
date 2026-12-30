@@ -2437,6 +2437,7 @@ async function catchChooserInput(
 	handle: ElementHandle,
 	label: string,
 	signal: AbortSignal | undefined,
+	cellSignal: AbortSignal | undefined,
 ): Promise<ElementHandle | null> {
 	let timer: NodeJS.Timeout | undefined;
 	const creating = page.createCDPSession();
@@ -2451,10 +2452,11 @@ async function catchChooserInput(
 		await untilAborted(signal, () => session.send("Page.enable"));
 		await untilAborted(signal, () => session.send("Page.setInterceptFileChooserDialog", { enabled: true }));
 		await clickElement(handle, label, signal);
-		// Starts after the click, which alone can outlast it on a busy page. Awaited without the op
-		// signal, so a click that used up most of the deadline still falls back to the drop zone.
+		// Starts after the click, which alone can outlast it on a busy page. The action deadline does not
+		// cut this probe short, so a click that used most of it still falls back to the drop zone; cell
+		// cancellation still cleans up the chooser session.
 		timer = setTimeout(() => resolve(null), FILE_CHOOSER_WAIT_MS);
-		const chooser = await opened;
+		const chooser = await untilAborted(cellSignal, () => opened);
 		if (!chooser) return null;
 		if (chooser.backendNodeId === undefined) {
 			throw new ToolError(
@@ -2481,7 +2483,9 @@ async function catchChooserInput(
 
 /**
  * Find what takes an upload through `handle`: the file input itself, the chooser its click opens, or else the element
- * as a drop zone. `route` is how the browser gets the files; see {@link UploadStaging.route}.
+ * as a drop zone. `route` is how the browser gets the files; see {@link UploadStaging.route}. The post-click chooser
+ * probe ignores an action deadline in `signal` but remains cancellable through `cellSignal`, which defaults to
+ * `signal`, and bounded by the chooser wait.
  */
 export async function prepareElementUpload(
 	page: Page,
@@ -2491,6 +2495,7 @@ export async function prepareElementUpload(
 	route: UploadRoute,
 	staging: UploadStaging,
 	signal?: AbortSignal,
+	cellSignal: AbortSignal | undefined = signal,
 ): Promise<PreparedUpload> {
 	const inputType = (await untilAborted(signal, () =>
 		handle.evaluate(el => {
@@ -2509,7 +2514,7 @@ export async function prepareElementUpload(
 	}
 	pagesAwaitingChooser.add(page);
 	try {
-		const input = await catchChooserInput(page, handle, label, signal);
+		const input = await catchChooserInput(page, handle, label, signal, cellSignal);
 		if (input) {
 			// A page learns a chooser closed from `change` or `cancel`; one that got neither would wait on a pick
 			// forever, so a refused or failed upload cancels the chooser as the browser would.
