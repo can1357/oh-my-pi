@@ -16,23 +16,13 @@ use super::{ApprovalDialect, SimpleArg, dialect_features, partition_simple_args}
 use crate::bash::{
 	decode_zsh_dollar_quote,
 	syntax::{
-		AndOrOp, Assign, AssignValue, Command, CommandKind, Cond, CondExpr, Features, NO_ALIASES,
-		Param, Parser, Part, Redir, RedirFd, RedirOp, RedirTarget, Simple, Word, WordPart,
-		ansi_decode_all, one_part_text,
+		Assign, AssignValue, Command, CommandKind, Cond, CondExpr, Features, NO_ALIASES, Param,
+		Parser, Part, Redir, RedirFd, RedirOp, RedirTarget, Simple, Word, WordPart, ansi_decode_all,
+		one_part_text,
 		tree::{At, K, NONE},
 		zsh::tok,
 	},
 };
-
-/// One pipeline of a command line.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommandPipeline {
-	pub stages:  Vec<CommandStage>,
-	/// `! cmd`.
-	pub negated: bool,
-	/// The operator before it: `&&`, `||`, or `;` for any other start.
-	pub after:   &'static str,
-}
 
 /// One stage of a pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,8 +40,6 @@ pub enum CommandStage {
 /// Words have their quotes removed; expansions stay as written (`$HOME/x`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StageCommand {
-	/// Its `NAME=value` prefixes.
-	pub assignments:    Vec<String>,
 	pub words:          Vec<String>,
 	/// Targets of `<` and `<>`.
 	pub reads:          Vec<String>,
@@ -71,7 +59,7 @@ pub struct StageCommand {
 /// The top-level commands of `command` up to its first nested part, or the
 /// first one the shell rejects, by pipeline, in order.
 #[must_use]
-pub fn read_command_line(command: &str, dialect: ApprovalDialect) -> Vec<CommandPipeline> {
+pub fn read_command_line(command: &str, dialect: ApprovalDialect) -> Vec<Vec<CommandStage>> {
 	// A CRLF line end is one: its carriage return is in no word.
 	let source = if command.contains("\r\n") {
 		Cow::Owned(command.replace("\r\n", "\n"))
@@ -104,12 +92,7 @@ pub fn read_command_line(command: &str, dialect: ApprovalDialect) -> Vec<Command
 					stages.push(CommandStage::read(command, &source));
 				}
 				if !stages.is_empty() {
-					let after = match pipeline.connector() {
-						Some(AndOrOp::And) => "&&",
-						Some(AndOrOp::Or) => "||",
-						None => ";",
-					};
-					pipelines.push(CommandPipeline { stages, negated: pipeline.bang(), after });
+					pipelines.push(stages);
 				}
 				if nested {
 					return pipelines;
@@ -138,10 +121,7 @@ impl StageCommand {
 	fn read(command: Command<'_>, simple: Simple<'_>, src: &str) -> Self {
 		let mut out = Self::default();
 		let mut literals = Literals::default();
-		let (leading, args) = partition_simple_args(simple);
-		for assign in leading {
-			out.assignments.push(assignment_text(assign, src));
-		}
+		let (_, args) = partition_simple_args(simple);
 		for arg in args {
 			out.words.push(match arg {
 				SimpleArg::Word(word) => literals.note(WordText::of(word)),
@@ -534,12 +514,11 @@ mod tests {
 	const DIALECTS: [ApprovalDialect; 2] = [ApprovalDialect::Bash, ApprovalDialect::Zsh];
 
 	/// The words of each stage by pipeline, `<compound>` for a compound one.
-	fn words(pipelines: &[CommandPipeline]) -> Vec<Vec<String>> {
+	fn words(pipelines: &[Vec<CommandStage>]) -> Vec<Vec<String>> {
 		pipelines
 			.iter()
 			.map(|pipeline| {
 				pipeline
-					.stages
 					.iter()
 					.map(|stage| match stage {
 						CommandStage::Simple(command) => command.words.join(" "),
@@ -552,7 +531,7 @@ mod tests {
 
 	fn only(command: &str, dialect: ApprovalDialect) -> StageCommand {
 		let line = read_command_line(command, dialect);
-		match &line[0].stages[0] {
+		match &line[0][0] {
 			CommandStage::Simple(simple) => simple.clone(),
 			CommandStage::Compound { .. } => panic!("{command}: compound"),
 		}
@@ -587,7 +566,7 @@ mod tests {
 	}
 
 	#[test]
-	fn splits_pipelines_and_names_the_operator_before_each() {
+	fn splits_pipelines() {
 		for dialect in DIALECTS {
 			let line = read_command_line(
 				"a | b |& c && ! d ||\n e & f; time g\r\nA=1 B+=2 h '|' x=3",
@@ -605,13 +584,6 @@ mod tests {
 				],
 				"{dialect:?}"
 			);
-			let after: Vec<_> = line.iter().map(|pipeline| pipeline.after).collect();
-			assert_eq!(after, [";", "&&", "||", ";", ";", ";"], "{dialect:?}");
-			assert!(line[1].negated);
-			let CommandStage::Simple(last) = &line[5].stages[0] else {
-				panic!("compound");
-			};
-			assert_eq!(last.assignments, ["A=1", "B+=2"]);
 		}
 	}
 
@@ -657,7 +629,7 @@ mod tests {
 			] {
 				let line = read_command_line(&alloc::format!("cat x; {compound}; cat z"), dialect);
 				assert_eq!(words(&line), [["cat x"], ["<compound>"], ["cat z"]], "{compound}");
-				assert_eq!(line[1].stages, [CommandStage::Compound { changes_shell: changes }]);
+				assert_eq!(line[1], [CommandStage::Compound { changes_shell: changes }]);
 			}
 		}
 	}
@@ -683,8 +655,8 @@ mod tests {
 				assert_eq!(only(command, dialect).piped_output, piped, "{dialect:?} {command}");
 			}
 			let line = read_command_line("a > f |& b", dialect);
-			assert_eq!(line[0].stages.len(), 2);
-			let CommandStage::Simple(first) = &line[0].stages[0] else {
+			assert_eq!(line[0].len(), 2);
+			let CommandStage::Simple(first) = &line[0][0] else {
 				panic!("compound");
 			};
 			assert!(!first.piped_output);

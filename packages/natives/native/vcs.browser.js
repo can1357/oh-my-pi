@@ -46,11 +46,6 @@ export function gitInfo() {
 	vcsUnavailable("gitInfo");
 }
 
-/** The check for work a Git command would discard is unavailable in browser environments. */
-export function discardsWorkSync() {
-	vcsUnavailable("discardsWorkSync");
-}
-
 /** Native Jujutsu workspace discovery is unavailable in browser environments. */
 export function jj() {
 	vcsUnavailable("jj");

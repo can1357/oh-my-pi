@@ -78,7 +78,7 @@ import { resolveCliEntryCmd } from "../subprocess/worker-client";
 import { quotePosixArgument } from "../utils/shell-quote";
 import type { ToolSession } from ".";
 import { owningSessionId } from "./session-id";
-import { canToolAllowAvoidPrompt, resolveApprovalFromContext, truncateForPrompt } from "./approval";
+import { canToolAllowAvoidPrompt, truncateForPrompt } from "./approval";
 import type { BashInteractiveResult } from "./bash-interactive";
 import type { ShellTrace } from "@oh-my-pi/pi-wire";
 import { applyPatchShellInput } from "./bash-apply-patch";
@@ -108,16 +108,8 @@ import {
 	tokenizeShellSegments,
 	withoutLeadingEnvironmentAssignments,
 } from "./shell-tokenize";
-import {
-	bindGuardProbeScope,
-	callProbeBudget,
-	findPipelineGuardHits,
-	findShellGuardHit,
-	type GuardHit,
-	type GuardScope,
-	inGuardProbeScope,
-	type ShellGuardOptions,
-} from "./guard-rules";
+import { findPipelineGuardHits, findShellGuardHit, type GuardHit } from "./guard-rules";
+import type { ShellScope } from "./guard-commands";
 import { ToolAbortError } from "./tool-errors";
 import { ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
@@ -879,35 +871,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		return isToolCommandLine(command, new Set(toolCommandNames(this.session)));
 	}
 
-	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision =>
-		this.#decide(args, ctx, query, this.#probeCanChangeDecision(ctx));
-
-	/** The extension wrapper's binding before its final gate: the gate and the prompt rows share a probe budget. */
-	readonly bindApprovalTargets = (): void => bindGuardProbeScope();
-
-	/**
-	 * Whether a `discard_changes`/`kills_harness` probe can change how this call resolves. A lookup
-	 * with no call context outside the call's own approval (the agent loop's scheduling lookup) only
-	 * reads the tier, which no probe changes. Under `yolo` a bare safety override is ignored, so a
-	 * hit only matters when the user set a `tools.approval.bash` policy (a hit then replaces a
-	 * `bash.patterns` allow). The mode is the one `resolveApproval` resolves this call under, which a
-	 * caller can choose apart from the settings (the ACP permission gate asks under `always-ask` when
-	 * `yolo` is only the schema default); a direct call resolves it the way the extension wrapper
-	 * does: from the call context, else the session settings.
-	 */
-	#probeCanChangeDecision(ctx: AgentToolContext | undefined): boolean {
-		if (!ctx && !inGuardProbeScope()) return false;
-		const { approvalMode, userPolicies } =
-			ctx?.approvalResolution ?? resolveApprovalFromContext(ctx ?? { settings: this.session.settings });
-		return approvalMode !== "yolo" || Object.hasOwn(userPolicies, this.name);
-	}
-
-	#decide(
-		args: unknown,
-		ctx: AgentToolContext | undefined,
-		query: ToolApprovalQuery | undefined,
-		probe: boolean,
-	): ToolApprovalDecision {
+	readonly approval = (args: unknown, ctx?: AgentToolContext, query?: ToolApprovalQuery): ToolApprovalDecision => {
 		const input = (args ?? {}) as Partial<BashToolInput>;
 		const rawCommand = input.command;
 		const command = typeof rawCommand === "string" ? rawCommand : "";
@@ -1006,35 +970,30 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 			}
 		}
-		const guardHit = this.#guardHit(command, {
-			probe,
-			budget: probe ? callProbeBudget(command, ctx?.toolCall) : undefined,
-		});
+		const guardHit = this.#guardHit(command);
 		if (guardHit) return { tier: "exec", override: true, reason: guardHit.reason };
 		if (decision.kind === "allow") return { tier: "write", policy: "allow" };
 		return "exec";
-	}
+	};
 	/**
 	 * The fixed guard rule (`tools.guardRules`) `command` breaks over its top-level commands, or
 	 * `undefined`, as always with the setting off. The critical patterns are not among the rules:
 	 * they match the raw command line either way. The rules see the call start in the session cwd
 	 * and follow a leading `cd` that execution hoists as part of the command.
 	 */
-	#guardHit(command: string, options: ShellGuardOptions): GuardHit | undefined {
+	#guardHit(command: string): GuardHit | undefined {
 		return cfgToolsGuardRules.get(this.session.settings)
-			? findShellGuardHit(command, this.#guardScope(command), options)
+			? findShellGuardHit(command, this.#guardScope(command))
 			: undefined;
 	}
 	/**
 	 * Where the fixed guard rules see `command` start: the session cwd, and after a leading `cd` that
 	 * execution hoists (`cd ... &&`, or `cd ...;` onto an existing directory), the directory execution
-	 * resolves its target to ({@link GuardScope.hoistedCwd}). A `cd ... &&` onto a target with no host
-	 * directory the guard can place (an internal URL such as `local://notes`, or one execution cannot
-	 * resolve, such as `@local://notes`) leaves the probing rules an unknown starting directory
-	 * ({@link GuardScope.cwdStandIn}).
+	 * resolves its target to ({@link ShellScope.hoistedCwd}). A target with no host directory (an
+	 * internal URL, or one execution cannot resolve) is followed as the shell would take it.
 	 */
-	#guardScope(command: string): GuardScope {
-		const scope: GuardScope = {
+	#guardScope(command: string): ShellScope {
+		const scope: ShellScope = {
 			cwd: this.session.cwd ?? process.cwd(),
 			home: os.homedir(),
 			dialect: bashApprovalDialect(this.session.settings.getShellConfig().shell) ?? "bash",
@@ -1046,7 +1005,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			if (cd.separator === ";" && !fs.statSync(hoistedCwd, { throwIfNoEntry: false })?.isDirectory()) return scope;
 			return { ...scope, hoistedCwd };
 		} catch {
-			return cd.separator === "&&" ? { ...scope, cwdStandIn: true } : scope;
+			return scope;
 		}
 	}
 	/**
@@ -1116,18 +1075,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			!segmentCritical.some(Boolean);
 		if (wholeChainOnlyCritical) return null;
 		// Each clause is one pipeline of the guard's parse of the whole chain, checked from the directory
-		// the clauses before it leave, after the commands known to have succeeded before it. A hit no
-		// clause can carry (`size_limit`), or a parse with more pipelines than clauses, leaves the chain
-		// to the plain command row. The rows are checks for this call: their probes share the budget of
-		// the call's approval paths, so they ask nothing the gate already asked.
-		const budget = callProbeBudget(command);
+		// the clauses before it leave. A hit no clause can carry (`size_limit`), or a parse with more
+		// pipelines than clauses, leaves the chain to the plain command row.
 		const segmentGuards = cfgToolsGuardRules.get(this.session.settings)
-			? findPipelineGuardHits(command, this.#guardScope(command), { budget })
+			? findPipelineGuardHits(command, this.#guardScope(command))
 			: [];
-		if (
-			segmentGuards.length > clauses.length ||
-			(!segmentGuards.some(Boolean) && this.#guardHit(command, { budget }))
-		) {
+		if (segmentGuards.length > clauses.length || (!segmentGuards.some(Boolean) && this.#guardHit(command))) {
 			return null;
 		}
 
@@ -2232,9 +2185,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 		// tier this command was approved at. A URL cwd stays a URL: only that
 		// filesystem can enter it, so a service's or pty command's shell process
 		// starts on the host and enters it.
-		// The call is already approved, so no guard probe runs here: a probe hit
-		// could only raise the tier this lookup grants.
-		const approval = this.#decide({ command: rawCommand }, undefined, { prompts: false }, false);
+		const approval = this.approval({ command: rawCommand }, undefined, { prompts: false });
 		const approvalTier = typeof approval === "string" ? approval : approval.tier;
 		const router = InternalUrlRouter.instance();
 		const virtualCwd = cwd && router.canHandle(cwd) ? router.normalize(cwd) : undefined;

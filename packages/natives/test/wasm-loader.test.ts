@@ -310,7 +310,6 @@ describe("browser subpath shims", () => {
 		expect(vcs.isVcsError(new Error("plain"))).toBe(false);
 		expect(() => vcs.repo("/tmp")).toThrow(/browser environments/i);
 		expect(() => vcs.git("/tmp")).toThrow(/browser environments/i);
-		expect(() => vcs.discardsWorkSync("/tmp")).toThrow(/browser environments/i);
 		expect(() => vcs.joinPatches([])).toThrow(/browser environments/i);
 		await expect(vcs.copyGitObjects("/a", "/b")).rejects.toThrow(/browser environments/i);
 		await expect(vcs.runPostCheckoutHook("/tmp", "abc")).rejects.toThrow(/browser environments/i);

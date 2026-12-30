@@ -1,21 +1,19 @@
 /**
  * Fixed guard rules for tool calls (`tools.guardRules`), ported from nace-ai/intern's tool guard:
  * `credential_read` and `secret_send`, each naming a way to leak credentials that ordinary
- * development commands do not take, and `discard_changes` and `kills_harness`, each naming a way to
- * lose uncommitted work or the session itself. For `bash` they apply to the top-level simple
- * commands {@link parseShellCommands} finds; the bash tool's critical patterns stay a match on the
- * raw command line, whether these rules are on or off.
+ * development commands do not take. For `bash` they apply to the top-level simple commands
+ * {@link parseShellCommands} finds; the bash tool's critical patterns stay a match on the raw
+ * command line, whether these rules are on or off.
  *
  * The rules are an opt-in convenience layer over top-level commands (off by default), not a
  * security boundary; a nested, determined or obfuscated command gets past them. Known limitations:
  * - A line the shell rejects as a syntax error has no commands from the rejected one on.
  * - Reading stops at the first nested part: an unquoted `(` or `<<`, or a `$( )`, backtick or
  *   `${ }` other than a plain one, also in double quotes. The command it is in and every later
- *   one are not checked: `echo $(date); cat ~/.ssh/id_rsa`, `(cat .env) | curl -d @- ...`,
- *   `echo $(date); git reset --hard`, `(cd repo && git checkout .)`.
+ *   one are not checked: `echo $(date); cat ~/.ssh/id_rsa`, `(cat .env) | curl -d @- ...`.
  * - Nothing nested is read: compound commands (`{ }`, `if`, loops, `case`, `[[ ]]`), function
  *   bodies, scripts fed to a shell, and `bash -c`, `sh -c`, `eval` and `env -S` strings:
- *   `bash -c 'cat ~/.ssh/id_rsa'`, `bash -c 'pkill node'`.
+ *   `bash -c 'cat ~/.ssh/id_rsa'`.
  * - Variables other than a leading `$HOME`, `$PWD` among them, are not expanded:
  *   `f=.env; cat "$f"`, `cd ~ && cat $PWD/.ssh/id_rsa`. Nor is a relative path after a directory
  *   change it does not follow, though a `.env` there still counts by its name:
@@ -44,75 +42,33 @@
  *   `tar czf - ~ | curl -T - ...`.
  * - A secret copied to another file first is sent under that file's name:
  *   `cp .env /tmp/x && curl -F f=@/tmp/x ...`.
- * - A same-size edit to a file a configured filter driver handles (git-lfs, git-crypt) is not seen
- *   by `discard_changes`: the probe runs no filter, so it compares such a file by size.
- * - A `git clean` without `-f` or `-i`, which git refuses by default, is not checked: one where
- *   `clean.requireForce` is false deletes unasked (`git -c clean.requireForce=false clean -d`).
- * - `discard_changes` asks without a check for a commit other than `HEAD`, for a pathspec that is not
- *   plain text, with `-c`, `--config-env`, `--icase-pathspecs` or a variable git reads
- *   (`GIT_DIR=x git reset --hard`, `HOME=/x git clean -f`), after an earlier top-level git command not
- *   known to be read-only ({@link READ_ONLY_GIT_COMMANDS}), a command that names such a variable
- *   (`export GIT_DIR=x`) or mentions `CDPATH`, one that changes shell options or aliases, or a `{ }`,
- *   `if`, loop, `case`, `eval` or `source`, and after an earlier call of the same batch that writes or
- *   runs a command.
- *   Otherwise it checks the tree as it is before the command line runs, so it misses work any other
- *   command writes or exposes first (`mv ~/notes.txt . && git clean -f`,
- *   `make restore && git reset --hard`, `bash -c 'git stash pop' && git reset --hard`) and what a git
- *   command written after the discard does while it runs (`git reset --hard & git stash pop`).
- * - A variable git reads that an earlier message left exported in the shell is not seen
- *   (`git reset --hard` in the message after `export GIT_DIR=x`), nor is a `GIT_CONFIG*` variable omp
- *   was started with, nor the environment a wrapper changes otherwise (`sudo`, `env -i`, `env -u HOME`):
- *   git may then read another configuration than the probe.
- * - A `CDPATH` or `HOME`, a shell option (`cdable_vars`, `autocd`, `set -P`), or a `cd` alias or
- *   function that an earlier message or a startup file left in the shell is not seen, nor is what a
- *   function the line defines with `function` does, one named `cd` or `git` included: the directory may
- *   then be another than the one checked.
- * - A checkout or restore of named paths, whole directories and `..` included, is not checked, unless
- *   one of them is `.` or not plain text or `-f` forces it: `git restore ..`, `git checkout -- src`.
  * - A directory change in the last stage of a pipeline, which zsh makes in the shell itself, is not
- *   followed (`true | cd ~; cat .netrc`); a discard after it asks.
- * - A git alias (or `-c alias.*`) that expands to a discarding command is not resolved:
- *   `git -c alias.x='reset --hard' x`.
+ *   followed: `true | cd ~; cat .netrc`.
  * - An abbreviated long option of `cp`, `mv`, `sort`, `curl` or `wget` is not recognized:
  *   `cd ~ && cp --target /tmp .netrc`.
- * - `discard_changes` always asks where it does not know the directory, repository or work tree for
- *   certain, or it does not exist yet. `kills_harness` does not check a relative `killall` path where
- *   the directory is unknown (see above). A leading `cd` onto an internal URL, or onto a directory
- *   that does not resolve, makes the starting directory unknown to both.
- * - The probes of one call on one input share {@link PROBE_BUDGET_MS}; in a command that asks more
- *   than fit, such as many distinct `pkill` patterns, the ones left without time count as no match.
  * - Brace expansion is followed only in words up to 4096 characters and for their first 1024
  *   words: `{a,b}{a,b}...{a,b}{x,.env}`.
  * - A path that reaches a credential location through a symlink, hard link or bind mount is not
  *   recognized: `ln -s ~/.ssh k && cat k/id_rsa`. Nor do bare wildcards for every component of
- *   `~/Library/Keychains` name it: `cat ~/???????/?????????/login.keychain-db`.
+ *   `~/Library/Keychains` name it: `cat ~/???????/?????????/login.keychain-db`. A `..` is resolved
+ *   by name too, so after a symlink it can lead elsewhere than the guard takes it to; a `cd ..` does
+ *   so in a `pty` or named service call that a leading `cd` started in a symlinked directory.
  * - A missing path the `read` tool finds by a unique match deeper under its directory is checked
  *   as written: `read id_rsa` from `~` opens `~/.ssh/id_rsa`.
  *
- * `discard_changes` and `kills_harness` confirm a match with a read-only probe (the
- * `@oh-my-pi/pi-natives/vcs` discard check, `pgrep`) and fire only when the probe shows something
- * would be lost, except where `discard_changes` cannot check and asks. A probe that fails, times out,
- * or cannot run counts as no match.
- *
- * The `credential_read`, `secret_send`, `discard_changes`, and `kills_harness` rules are derived
- * from `src/intern/guard.py` of nace-ai/intern (https://github.com/nace-ai/intern, v0.30.1, commit
- * e1bbd096f9), Copyright Nace AI, licensed under the Apache License, Version 2.0
- * (http://www.apache.org/licenses/LICENSE-2.0). Modified for omp: rewritten in TypeScript; a hit
- * returns an approval override instead of refusing the call; credential locations include omp's own
- * stores; the git probe runs through the native VCS helper without repository-configured programs;
- * a discard after a git command not known to be read-only always asks. See
+ * The `credential_read` and `secret_send` rules are derived from `src/intern/guard.py` of
+ * nace-ai/intern (https://github.com/nace-ai/intern, v0.30.1, commit e1bbd096f9), Copyright Nace AI,
+ * licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+ * Modified for omp: rewritten in TypeScript; a hit returns an approval override instead of refusing
+ * the call; credential locations include omp's own stores. See
  * packages/coding-agent/THIRD-PARTY-NOTICES.txt.
  */
-import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Process, type VcsDiscardCheck } from "@oh-my-pi/pi-natives";
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import type { ToolApprovalDecision, ToolCallContext, ToolTier } from "@oh-my-pi/pi-agent-core";
+import type { ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 import { getAuthBrokerTokenFilePath } from "@oh-my-pi/pi-ai/auth-broker/discover";
 import { getAgentDbPath, getAuthBrokerSnapshotCachePath, getConfigRootDir, splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls/router";
-import { toolApprovalScopeToken } from "./approval-scope";
 import { resolveToCwd } from "./path-utils";
 import { isReadableUrlPath } from "./details/read";
 import { parseSqlitePathCandidates } from "./sqlite-reader";
@@ -120,31 +76,19 @@ import {
 	append,
 	attachedValue,
 	parseShellCommands,
-	resolveCommandWordPath,
 	resolveShellWordPath,
 	type ShellCommand,
 	type ShellScope,
 	shellPositionalArgs,
 } from "./guard-commands";
 
-export type GuardRule = "credential_read" | "secret_send" | "discard_changes" | "kills_harness" | "size_limit";
+export type GuardRule = "credential_read" | "secret_send" | "size_limit";
 
 /** A fixed rule a call breaks. */
 export interface GuardHit {
 	rule: GuardRule;
 	/** Approval-prompt reason: `<rule>: <why>`. */
 	reason: string;
-}
-
-/** Where a call runs: its working directory and the home directory `~` names. */
-export interface GuardScope extends ShellScope {
-	cwd: string;
-	/**
-	 * Set when `cwd` only stands in for a directory the guard cannot place, such as the target of a
-	 * leading bash `cd` that is an internal URL or does not resolve: the probing rules then start from
-	 * an unknown directory ({@link pipelineProbes}), so that none probes a directory guessed from `cwd`.
-	 */
-	cwdStandIn?: boolean;
 }
 
 function hit(rule: GuardRule, why: string): GuardHit {
@@ -1632,804 +1576,7 @@ function secretSend(
 	return found ? hit("secret_send", `it sends ${found} over the network (\`${command.argv[0]}\`)`) : undefined;
 }
 
-// -- probes ------------------------------------------------------------------------------------------
-
-/**
- * How long the probes of one bash call may take together, across its approval paths and the rows
- * of its prompt. Each probe gets what is left as its timeout; a probe that finds nothing left does
- * not run and counts as no match, as one that times out does.
- */
-const PROBE_BUDGET_MS = 3_000;
-
-type ProbeAnswer = string | boolean | undefined;
-
-/**
- * The probes of the checks one tool call makes on one input: its approval paths (the ACP permission
- * gate, the extension wrapper before and after `tool_call` hooks) and the rows of its prompt (the
- * segments of a compound command, each one pipeline of the whole chain's parse). Together their
- * probes take at most {@link PROBE_BUDGET_MS}, each probe is asked once among them, and a pipeline
- * checked again gets what its first check found. A `tool_call` hook that rewrites the input gives
- * the rewritten one its own budget, so probes of the input it replaced cannot use up the time of the
- * one that runs. Never shared across calls: an earlier call of the same batch may change the tree
- * before a later call's gate.
- */
-export class GuardProbeBudget {
-	/**
-	 * Whether an earlier call of the same batch writes or runs a command. The calls of a batch are
-	 * gated as they start together, so such a call may change the tree after this one's gate and
-	 * before it runs: a discard asks unchecked. A bash line of tool commands counts too: its own tier
-	 * is `read`, whatever its commands do.
-	 */
-	readonly followsChange: boolean;
-	#left = PROBE_BUDGET_MS;
-	readonly #answers = new Map<string, ProbeAnswer>();
-	/** What the probing rules found in each pipeline checked: by scope and command line, then by pipeline. */
-	readonly results = new Map<string, Map<number, GuardHit | undefined>>();
-
-	constructor(toolCall?: ToolCallContext) {
-		this.followsChange =
-			toolCall?.earlierSettled?.(call => call.effect !== "read" || call.name === "bash") !== undefined;
-	}
-
-	/**
-	 * The answer to the probe `key`: a kept one, else `run`'s, which gets the probe time left as its
-	 * timeout and uses up what it takes. With none left it does not run and answers `undefined`. A
-	 * probe that throws answers `undefined`.
-	 */
-	ask(key: string, run: (timeoutMs: number) => ProbeAnswer): ProbeAnswer {
-		if (this.#answers.has(key)) return this.#answers.get(key);
-		if (this.#left <= 0) return undefined;
-		const start = performance.now();
-		let answer: ProbeAnswer;
-		try {
-			answer = run(Math.ceil(this.#left));
-		} catch {
-			answer = undefined;
-		}
-		this.#left -= performance.now() - start;
-		this.#answers.set(key, answer);
-		return answer;
-	}
-}
-
-/** Each tool call's probe budgets, by its loop context, then by input ({@link callProbeBudget}). */
-const toolCallBudgets = new WeakMap<ToolCallContext, Map<string, GuardProbeBudget>>();
-/**
- * Each tool call's probe budgets, by the approval scope ({@link toolApprovalScopeToken}) the
- * extension wrapper approves that call in and shows its prompt from, then by input.
- */
-const scopeBudgets = new WeakMap<object, Map<string, GuardProbeBudget>>();
-
-/**
- * Marks the current approval scope as one tool call's own: the extension wrapper binds it (through
- * the tool's `bindApprovalTargets`) before its final gate and prompt. Only such a scope keys a probe
- * budget; a scope the call merely runs inside, such as that of the `task` call that started a
- * subagent, is shared with other calls.
- */
-export function bindGuardProbeScope(): void {
-	const scope = toolApprovalScopeToken();
-	if (scope && !scopeBudgets.has(scope)) scopeBudgets.set(scope, new Map());
-}
-
-/** Whether the current approval scope is a tool call's own ({@link bindGuardProbeScope}). */
-export function inGuardProbeScope(): boolean {
-	const scope = toolApprovalScopeToken();
-	return scope !== undefined && scopeBudgets.has(scope);
-}
-
-/**
- * The probe budget of the tool call being approved on `input` (the checked input, as the caller
- * keys it), shared by its approval paths and the rows of its prompt: found by its loop context
- * `toolCall`, or by the call's own approval scope ({@link bindGuardProbeScope}), which the prompt
- * rows have without a context. A new one when neither knows one for `input`.
- */
-export function callProbeBudget(input: string, toolCall?: ToolCallContext): GuardProbeBudget {
-	const token = toolApprovalScopeToken();
-	const scoped = token ? scopeBudgets.get(token) : undefined;
-	let called = toolCall ? toolCallBudgets.get(toolCall) : undefined;
-	if (toolCall && !called) {
-		called = new Map();
-		toolCallBudgets.set(toolCall, called);
-	}
-	const budget = called?.get(input) ?? scoped?.get(input) ?? new GuardProbeBudget(toolCall);
-	called?.set(input, budget);
-	scoped?.set(input, budget);
-	return budget;
-}
-
-// -- discard_changes ---------------------------------------------------------------------------------
-
-const GIT_VALUE_OPTIONS: Record<string, true> = {
-	"-C": true,
-	"-c": true,
-	"--namespace": true,
-	"--config-env": true,
-	"--attr-source": true,
-};
-/** Pathspecs of the whole directory. */
-const MASS_PATHSPECS: Record<string, true> = { ".": true, "./": true };
-/**
- * A pathspec or exclude pattern that is not plain text: a glob, an expansion, a brace list or `:`
- * magic, which the shell and git each match in their own way.
- */
-const PATTERN_RE = /[*?[\\{$^#]|^[:~]/;
-/**
- * git's own options that print something and exit before any subcommand runs (`--exec-path` only
- * bare; `--exec-path=<dir>` sets the directory). `--list-cmds=<kind>` exits too.
- */
-const GIT_EXITING_OPTIONS: Record<string, true> = {
-	"-h": true,
-	"--help": true,
-	"-v": true,
-	"--version": true,
-	"--html-path": true,
-	"--man-path": true,
-	"--info-path": true,
-	"--exec-path": true,
-};
-
-/** git's own options that change what a subcommand selects, which the probe does not pass on. */
-const GIT_CONFIGURING_OPTIONS: Record<string, true> = { "-c": true, "--config-env": true, "--icase-pathspecs": true };
-
-/**
- * Where a git command works: the directory it runs in after its `-C`s, and the repository and work
- * tree it names with `--git-dir` and `--work-tree`, resolved against that directory as git does.
- */
-interface GitTarget {
-	where: string;
-	gitDir?: string;
-	workTree?: string;
-}
-
-/** A git command's subcommand and its arguments, and the words that say where it works ({@link gitTarget}). */
-interface GitInvocation {
-	sub: string;
-	rest: string[];
-	/** The directories its `-C`s name, in order. */
-	dirs: string[];
-	gitDir?: string;
-	workTree?: string;
-	/** One of git's own options ({@link GIT_EXITING_OPTIONS}) makes git exit before the subcommand runs. */
-	exits: boolean;
-	/** It has one of {@link GIT_CONFIGURING_OPTIONS}. */
-	configured: boolean;
-}
-
-function gitInvocation(argv: readonly string[]): GitInvocation {
-	const invocation: GitInvocation = { sub: "", rest: [], dirs: [], exits: false, configured: false };
-	let i = 1;
-	while (i < argv.length && argv[i].startsWith("-")) {
-		const arg = argv[i];
-		if (Object.hasOwn(GIT_EXITING_OPTIONS, arg) || arg.startsWith("--list-cmds=")) invocation.exits = true;
-		const eq = arg.indexOf("=");
-		const option = eq > 0 ? arg.slice(0, eq) : arg;
-		if (Object.hasOwn(GIT_CONFIGURING_OPTIONS, option)) invocation.configured = true;
-		if (option === "--git-dir" || option === "--work-tree") {
-			invocation[option === "--git-dir" ? "gitDir" : "workTree"] = eq > 0 ? arg.slice(eq + 1) : argv[++i];
-		} else if (Object.hasOwn(GIT_VALUE_OPTIONS, arg)) {
-			i++;
-			if (arg === "-C" && i < argv.length) invocation.dirs.push(argv[i]);
-		}
-		i++;
-	}
-	invocation.sub = argv[i] ?? "";
-	invocation.rest = argv.slice(i + 1);
-	return invocation;
-}
-
-/** A path with a `..` after a name, which leads elsewhere when that name is a symlink (`link/..`). */
-const PARENT_OF_NAME_RE = /[^./][^/]*\/+\.\.(?:\/|$)/;
-
-/**
- * Where the git `command` works, or `undefined` when a directory it names does not exist or the guard
- * cannot tell which one it is.
- */
-function gitTarget(command: ShellCommand, invocation: GitInvocation, home: string): GitTarget | undefined {
-	const existing = (word: string, from: string | undefined): string | undefined => {
-		const resolved = PARENT_OF_NAME_RE.test(word) ? undefined : resolveCommandWordPath(command, word, from, home);
-		try {
-			return resolved && fs.realpathSync(resolved);
-		} catch {
-			return undefined;
-		}
-	};
-	// Each `-C` is relative to the directory the one before it left; an absolute one needs none.
-	let where = existing(".", command.certainCwd);
-	for (const dir of invocation.dirs) where = existing(dir, where);
-	if (where === undefined) return undefined;
-	const target: GitTarget = { where };
-	for (const key of ["gitDir", "workTree"] as const) {
-		const word = invocation[key];
-		if (word === undefined) continue;
-		target[key] = existing(word, where);
-		if (target[key] === undefined) return undefined;
-	}
-	return target;
-}
-
-/** Whether `arg` is the long option `name` or an abbreviation git expands to it (`--har` for `--hard`). */
-function isLongOption(arg: string, name: string): boolean {
-	const flag = arg.split("=", 1)[0];
-	return flag.length > 2 && name.startsWith(flag);
-}
-
-/**
- * Whether a git subcommand's options, before a `--`, end with `--recurse-submodules` (or an
- * abbreviation of it) rather than `--no-recurse-submodules`.
- */
-function recursesSubmodules(rest: readonly string[]): boolean {
-	let recurses = false;
-	for (const arg of rest) {
-		if (arg === "--") break;
-		if (!arg.startsWith("--")) continue;
-		if (isLongOption(arg, "--recurse-submodules")) recurses = true;
-		else if (isLongOption(arg, "--no-recurse-submodules")) recurses = false;
-	}
-	return recurses;
-}
-
-/**
- * The `git clean` a command runs, as a dry-run discard check, or `undefined` for a dry run, and for
- * one without `-f` or `-i`, which git refuses unless `clean.requireForce` is false (not read here).
- * `-q` and `-i` do not change what is deleted; a second `-f` adds untracked nested repositories.
- */
-function cleanCheck(
-	rest: readonly string[],
-): (VcsDiscardCheck & { excludes: string[]; pathspecs: string[] }) | undefined {
-	let force = 0;
-	let interactive = false;
-	let directories = false;
-	let includeIgnored = false;
-	let ignoredOnly = false;
-	const excludes: string[] = [];
-	const pathspecs: string[] = [];
-	for (let i = 0; i < rest.length; i++) {
-		const arg = rest[i];
-		if (arg === "--") {
-			pathspecs.push(...rest.slice(i + 1));
-			break;
-		}
-		if (arg.startsWith("--") && arg.length > 2) {
-			if (isLongOption(arg, "--dry-run")) return undefined;
-			if (isLongOption(arg, "--force")) {
-				force++;
-			} else if (isLongOption(arg, "--interactive")) {
-				interactive = true;
-			} else if (isLongOption(arg, "--exclude")) {
-				const value = arg.includes("=") ? arg.slice(arg.indexOf("=") + 1) : rest[++i];
-				if (value !== undefined) excludes.push(value);
-			}
-		} else if (arg.startsWith("-") && arg.length > 1) {
-			for (let k = 1; k < arg.length; k++) {
-				const letter = arg[k];
-				if (letter === "n") return undefined;
-				if (letter === "f") force++;
-				else if (letter === "i") interactive = true;
-				else if (letter === "d") directories = true;
-				else if (letter === "x") includeIgnored = true;
-				else if (letter === "X") ignoredOnly = true;
-				else if (letter === "e") {
-					// `-e` takes the rest of the bundle, or the next word.
-					const value = k + 1 < arg.length ? arg.slice(k + 1) : rest[++i];
-					if (value !== undefined) excludes.push(value);
-					break;
-				}
-			}
-		} else {
-			pathspecs.push(arg);
-		}
-	}
-	if (force === 0 && !interactive) return undefined;
-
-	return {
-		clean: true,
-		directories,
-		includeIgnored,
-		ignoredOnly,
-		nestedRepositories: force > 1,
-		excludes,
-		pathspecs,
-	};
-}
-
-/**
- * Options of the discarding git subcommands that take the next word as their value: long ones
- * unless `=` gives it, short ones at the end of their bundle.
- */
-const NEXT_WORD_OPTIONS: Record<string, { long: readonly string[]; short: string }> = {
-	checkout: { long: ["--orphan", "--conflict", "--pathspec-from-file"], short: "bB" },
-	switch: { long: ["--create", "--force-create", "--orphan", "--conflict"], short: "cC" },
-	restore: { long: ["--source", "--conflict", "--pathspec-from-file"], short: "s" },
-	clean: { long: ["--exclude"], short: "e" },
-};
-/**
- * Short options of the discarding git subcommands that take a value: the rest of their bundle,
- * when there is one, is that value (`-bfix` names a branch, it does not force).
- */
-const SHORT_VALUE_LETTERS: Record<string, string> = { checkout: "bBt", switch: "cCt", restore: "s", clean: "e" };
-
-/**
- * The operands of a git `sub`command (`checkout`, `switch`, `restore`, `reset`, `clean`), without
- * its options and their values: `named` before a `--`, `paths` after it, the tree-ish `git restore`
- * names with `--source` or `-s`, and whether an option asks for the usage (`-h`, `--help`,
- * `--help-all`), which a pathspec after `--` or an option's value (`git checkout -- --help`,
- * `git clean -e --help`) does not.
- */
-function gitOperands(
-	sub: string,
-	rest: readonly string[],
-): { named: string[]; paths: string[] | undefined; source: string | undefined; help: boolean } {
-	const options = Object.hasOwn(NEXT_WORD_OPTIONS, sub) ? NEXT_WORD_OPTIONS[sub] : { long: [], short: "" };
-	const stuck = Object.hasOwn(SHORT_VALUE_LETTERS, sub) ? SHORT_VALUE_LETTERS[sub] : "";
-	const restore = sub === "restore";
-	const named: string[] = [];
-	let source: string | undefined;
-	let help = false;
-	for (let i = 0; i < rest.length; i++) {
-		const arg = rest[i];
-		if (arg === "--") return { named, paths: rest.slice(i + 1), source, help };
-		if (arg.startsWith("--")) {
-			const eq = arg.indexOf("=");
-			help ||= arg === "--help" || arg === "--help-all";
-			// `--force` is an option of its own, not short for `git switch --force-create`.
-			const next = arg !== "--force" && options.long.some(name => isLongOption(arg, name));
-			const value = eq > 0 ? arg.slice(eq + 1) : next ? rest[++i] : undefined;
-			if (restore && isLongOption(arg, "--source")) source = value;
-		} else if (arg.startsWith("-") && arg !== "-") {
-			for (let k = 1; k < arg.length; k++) {
-				const letter = arg[k];
-				help ||= letter === "h";
-				if (!stuck.includes(letter)) continue;
-				const value =
-					k + 1 < arg.length ? arg.slice(k + 1) : options.short.includes(letter) ? rest[++i] : undefined;
-				if (restore && letter === "s") source = value;
-				break;
-			}
-		} else {
-			named.push(arg);
-		}
-	}
-	return { named, paths: undefined, source, help };
-}
-
-/** The short option letters `rest` gives a git subcommand, without the values stuck to them. */
-function shortOptionLetters(sub: string, rest: readonly string[]): string {
-	const valueLetters = Object.hasOwn(SHORT_VALUE_LETTERS, sub) ? SHORT_VALUE_LETTERS[sub] : "";
-	let letters = "";
-	for (const arg of rest) {
-		if (arg === "--") break;
-		if (!/^-[A-Za-z]/.test(arg)) continue;
-		for (const letter of arg.slice(1)) {
-			letters += letter;
-			if (valueLetters.includes(letter)) break;
-		}
-	}
-	return letters;
-}
-
-/**
- * What a git command discards: the reason to ask, with the check that says whether there is work to
- * lose, or without one where the guard asks unchecked: for a commit other than `HEAD`, whose files it
- * does not compare with the work tree's, and for a pathspec that is not plain text
- * ({@link PATTERN_RE}). `undefined` when it discards nothing.
- */
-function discardProbe(sub: string, rest: readonly string[]): { check?: VcsDiscardCheck; what: string } | undefined {
-	const has = (name: string) => rest.some(arg => arg.startsWith("--") && isLongOption(arg, name));
-	const short = shortOptionLetters(sub, rest);
-	const { named, paths, source, help } = gitOperands(sub, rest);
-	// `-h` and `--help` print the usage and run nothing.
-	if (help) return undefined;
-	const unclearPaths = {
-		what: `the guard cannot tell which files \`git ${sub}\` selects here, so it cannot check what it discards; name them in plain text`,
-	};
-	const tracked = (commit: string | undefined, check: VcsDiscardCheck) =>
-		commit === undefined || commit === "HEAD"
-			? { check, what: `\`git ${sub}\` would discard uncommitted changes; commit or otherwise save them first` }
-			: {
-					what: `\`git ${sub}\` may overwrite your work with files of another commit, which the guard does not check`,
-				};
-	// `--merge` reverts only staged changes; `--hard` loses every change.
-	if (sub === "reset" && has("--hard")) return tracked(named[0], {});
-	if (sub === "reset" && has("--merge")) return tracked(named[0], { merge: true });
-	const force = has("--force") || has("--discard-changes") || short.includes("f");
-	if (sub === "checkout" || sub === "restore") {
-		const checkout = sub === "checkout";
-		// `git checkout [<commit>] [--] <paths>`: before a `--`, the first operand names a commit unless
-		// it can only be a pathspec. `git restore` names its commit with `--source`.
-		const [first = "."] = named;
-		const isPathspec =
-			Object.hasOwn(MASS_PATHSPECS, first) || (/[*?[\\{$]|^[:~]/.test(first) && !first.includes("@{"));
-		const fromCommit = checkout && named.length > 0 && (paths !== undefined || !isPathspec);
-		const commit = checkout ? (fromCommit ? first : undefined) : source;
-		const pathspecs = paths ?? (fromCommit ? named.slice(1) : named);
-		const unclear = has("--pathspec-from-file") || pathspecs.some(word => PATTERN_RE.test(word));
-		// Paths after a `--` are all a forced checkout overwrites.
-		const forcedPaths = checkout && force && paths !== undefined && paths.length > 0;
-		if (unclear || forcedPaths || pathspecs.some(word => Object.hasOwn(MASS_PATHSPECS, word))) {
-			const staged = !checkout && (has("--staged") || short.includes("S"));
-			if (staged && !has("--worktree") && !short.includes("W")) return undefined;
-			// Restoring from the index keeps the staged changes there; restoring from `HEAD`, or
-			// `restore --staged --worktree`, can overwrite them or a file only the index dropped.
-			return unclear ? unclearPaths : tracked(commit, { worktreeOnly: commit === undefined && !staged, pathspecs });
-		}
-	}
-	if ((sub === "checkout" || sub === "switch") && force) return tracked(named[0], {});
-	const check = sub === "clean" ? cleanCheck(rest) : undefined;
-	if (!check) return undefined;
-	if ([...check.pathspecs, ...check.excludes].some(word => PATTERN_RE.test(word))) return unclearPaths;
-	return {
-		check,
-		what: "`git clean` would delete untracked files that exist nowhere else; delete specific files instead",
-	};
-}
-
-/**
- * The git subcommands known to change neither the index, `HEAD`, a ref nor the work tree. After any
- * other one, an alias or an unknown one included, a check of the tree as it is now does not tell
- * what a discard loses. git ignores an alias named like one of its own commands.
- */
-const READ_ONLY_GIT_COMMANDS: Record<string, true> = {
-	blame: true,
-	"cat-file": true,
-	describe: true,
-	diff: true,
-	"for-each-ref": true,
-	grep: true,
-	log: true,
-	"ls-files": true,
-	"ls-tree": true,
-	"merge-base": true,
-	"rev-list": true,
-	"rev-parse": true,
-	shortlog: true,
-	show: true,
-	"show-ref": true,
-	status: true,
-};
-
-/**
- * A variable that can change which repository or configuration git uses, by name or assigned: any
- * `GIT_*` one, and those git finds its global configuration by.
- */
-const GIT_VARIABLE_RE = /^(?:GIT_\w+|HOME|XDG_CONFIG_HOME)(?:\+?=|$)/;
-
-/** `CDPATH`, or zsh's `cdpath`, anywhere in a word: a relative `cd` searches the directories it lists. */
-const CDPATH_RE = /cdpath/i;
-
-/** Builtins that can change what a `cd` after them does: an alias, a shell option or a disabled builtin. */
-const SHELL_CONFIGURERS: Record<string, true> = {
-	alias: true,
-	disable: true,
-	emulate: true,
-	enable: true,
-	setopt: true,
-	shopt: true,
-	unsetopt: true,
-};
-/** The `set` arguments that leave `cd` alone (`set -euo pipefail`); others may not (`set -P`). */
-const PLAIN_SET_ARGUMENT_RE = /^(?:[-+][euxo]+|pipefail|errexit|nounset|xtrace)$/;
-
-/**
- * Whether a command may change what a discard after it loses or where it works: a git command not
- * known to be read-only, one that mentions {@link CDPATH_RE}, one that changes how the shell works
- * ({@link SHELL_CONFIGURERS}), or one that names a {@link GIT_VARIABLE_RE} variable, which it may set
- * for the rest of the line (`export GIT_DIR=x`, `GIT_DIR=x` alone; not `GIT_DIR=x make`, which sets it
- * for `make`).
- */
-function mayAffectDiscard({ argv, assignments }: ShellCommand): boolean {
-	if ((argv.length === 0 ? assignments : argv).some(word => GIT_VARIABLE_RE.test(word))) return true;
-	if (argv.some(word => CDPATH_RE.test(word)) || assignments.some(word => CDPATH_RE.test(word))) return true;
-	if (argv.length === 0) return false;
-	if (Object.hasOwn(SHELL_CONFIGURERS, argv[0])) return true;
-	if (argv[0] === "set") return !argv.slice(1).every(word => PLAIN_SET_ARGUMENT_RE.test(word));
-	if (argv[0] !== "git") return false;
-	const { sub, exits } = gitInvocation(argv);
-	return !exits && !Object.hasOwn(READ_ONLY_GIT_COMMANDS, sub);
-}
-
-/**
- * `changed`: whether a command earlier in the command line may have changed the repository or which
- * one git uses ({@link mayAffectDiscard}). So may one the guard does not read
- * ({@link ShellCommand.followsUnread}), or an earlier call of the batch may
- * ({@link GuardProbeBudget.followsChange}). A discard then asks unchecked, as the probe sees only the
- * state before either runs.
- */
-function discardChanges(
-	command: ShellCommand,
-	scope: GuardScope,
-	probes: GuardProbeBudget,
-	changed: boolean,
-): GuardHit | undefined {
-	if (command.argv[0] !== "git") return undefined;
-	const invocation = gitInvocation(command.argv);
-	const { sub, rest, exits } = invocation;
-	const probe = exits ? undefined : discardProbe(sub, rest);
-	if (!probe) return undefined;
-	if (!probe.check) return hit("discard_changes", probe.what);
-	const changedInLine = changed || command.followsUnread;
-	if (changedInLine || probes.followsChange) {
-		return hit(
-			"discard_changes",
-			`an earlier ${changedInLine ? "command in this line" : "tool call in the same message"} may change what \`git ${sub}\` discards or where it works, so the guard cannot check it; run it on its own`,
-		);
-	}
-	if (invocation.configured || command.assignments.some(word => GIT_VARIABLE_RE.test(word))) {
-		return hit(
-			"discard_changes",
-			`\`git ${sub}\` runs with its own git options or variables, which the guard does not apply, so it cannot check what it discards; run it without them`,
-		);
-	}
-	const target = gitTarget(command, invocation, scope.home);
-	if (!target) {
-		return hit(
-			"discard_changes",
-			`the guard cannot tell where \`git ${sub}\` works, so it cannot check what it discards; run it in a separate call that starts in an existing directory`,
-		);
-	}
-	// The probe leaves submodules out, but with `--recurse-submodules` the command also resets
-	// their work trees, whose changes it would discard.
-	if (sub !== "clean" && recursesSubmodules(rest)) {
-		return hit(
-			"discard_changes",
-			`\`git ${sub} --recurse-submodules\` also discards changes in submodules, which the guard cannot check`,
-		);
-	}
-	const { where, ...repository } = target;
-	const check: VcsDiscardCheck = { ...probe.check, ...repository };
-	const answer = probes.ask(`git\0${where}\0${JSON.stringify(check)}`, timeoutMs =>
-		vcs.discardsWorkSync(where, check, timeoutMs),
-	);
-	return answer === true ? hit("discard_changes", probe.what) : undefined;
-}
-
-// -- kills_harness -----------------------------------------------------------------------------------
-
-/**
- * This process and its ancestors below init. The process itself always counts, PID 1 included: omp
- * is PID 1 when it is a container's entrypoint.
- */
-function harnessLineage(): number[] {
-	const pids = [process.pid];
-	let pid = Process.fromPid(process.pid)?.ppid ?? null;
-	while (pid !== null && pid > 1 && !pids.includes(pid) && pids.length < 32) {
-		pids.push(pid);
-		pid = Process.fromPid(pid)?.ppid ?? null;
-	}
-	return pids;
-}
-
-/** Signal names `kill -l` lists, without their `SIG` prefix. */
-const SIGNAL_NAMES: ReadonlySet<string> = new Set(Object.keys(os.constants.signals).map(name => name.slice(3)));
-/** Linux keeps a process's name in 15 characters; psmisc `killall` matches a longer name whole. */
-const COMM_LENGTH = 15;
-/** psmisc `killall` short options that take a value: the rest of their bundle, or the next word. */
-const KILLALL_VALUE_LETTERS = "uoynZs";
-/** psmisc `killall` long options that take a value: after `=`, or the next word. */
-const KILLALL_VALUE_OPTIONS = ["--user", "--older-than", "--younger-than", "--ns", "--context"];
-
-/**
- * One question that lists what a `pkill`/`killall` would signal: a `pgrep` with the same
- * selection, or for a `killall` name that is a path, the processes running that executable.
- */
-interface KillProbe {
-	/** The cache key. */
-	key: string;
-	/** The PIDs it lists, one per line, or `undefined` when it fails or takes longer than `timeoutMs`. */
-	run(timeoutMs: number): string | undefined;
-}
-
-/** A probe running `pgrep` with `argv`. */
-function pgrepProbe(argv: string[]): KillProbe {
-	const run = (timeoutMs: number) => {
-		const result = Bun.spawnSync(argv, {
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "ignore",
-			timeout: timeoutMs,
-		});
-		return result.success ? result.stdout.toString() : undefined;
-	};
-	return { key: argv.join("\0"), run };
-}
-
-/**
- * The signal an option word of `pkill` or `killall` gives, without its dash, or `undefined` for an
- * option that is no signal: a number (`-9`, `-0`), or a signal name in either case, with or without
- * `SIG` (`-KILL`, `-kill`, `-SIGTERM`). `EXIT` is no signal `kill -l` lists, but `pkill` takes it.
- */
-function signalOption(word: string): string | undefined {
-	const value = word.slice(1);
-	if (!word.startsWith("-") || value.length === 0) return undefined;
-	if (/^\d+$/.test(value)) return value;
-	const name = value.toUpperCase().replace(/^SIG/, "");
-	return SIGNAL_NAMES.has(name) || name === "EXIT" ? value : undefined;
-}
-
-/** procps `pkill` short options that take a value: the rest of their bundle, or the next word. */
-const PKILL_VALUE_LETTERS = "gGPstuUFrOq";
-/**
- * procps `pkill` long options `pgrep` lacks or answers differently, each with the shortest
- * abbreviation getopt takes for it (`--co`, as `--c` could also be `--cgroup`).
- */
-const PKILL_DROPPED_OPTIONS = [
-	{ long: "--count", shortest: "--co" },
-	{ long: "--echo", shortest: "--ec" },
-] as const;
-/** procps `pkill`'s `--queue`, which takes a value and which `pgrep` lacks. */
-const PKILL_QUEUE_OPTION = { long: "--queue", shortest: "--q" };
-
-/**
- * The selection a `pkill` gives `pgrep`: its options without the ones `pgrep` lacks or answers
- * differently. `-c` and `--count` (a count, not PIDs), `-e` and `--echo`, and `-H` go; `-q` and
- * `--queue` go with the value they take, a long one also when abbreviated (`--cou`, `--qu 5`).
- * Every other option selects what `pkill` does, and one that takes a value keeps it whole, stuck
- * on (`-ucoolify`, `--parent=1`) or the next word.
- */
-function pgrepSelection(kept: readonly string[]): string[] {
-	const out: string[] = [];
-	for (let i = 0; i < kept.length; i++) {
-		const arg = kept[i];
-		if (arg === "--") {
-			out.push(...kept.slice(i));
-			break;
-		}
-		if (arg.startsWith("--")) {
-			const eq = arg.indexOf("=");
-			const flag = eq < 0 ? arg : arg.slice(0, eq);
-			const names = (option: { long: string; shortest: string }) =>
-				flag.length >= option.shortest.length && option.long.startsWith(flag);
-			if (names(PKILL_QUEUE_OPTION)) {
-				if (eq < 0) i++;
-			} else if (!PKILL_DROPPED_OPTIONS.some(names)) {
-				out.push(arg);
-			}
-		} else if (arg.startsWith("-") && arg.length > 1) {
-			let letters = "";
-			for (let k = 1; k < arg.length; k++) {
-				const letter = arg[k];
-				if (PKILL_VALUE_LETTERS.includes(letter)) {
-					const stuck = arg.slice(k + 1);
-					const value = stuck === "" ? kept[++i] : undefined;
-					if (letter !== "q") letters += letter + stuck;
-					if (letters.length > 0) out.push(`-${letters}`);
-					if (letter !== "q" && value !== undefined) out.push(value);
-					letters = "";
-					break;
-				}
-				if (!"cHe".includes(letter)) letters += letter;
-			}
-			if (letters.length > 0) out.push(`-${letters}`);
-		} else out.push(arg);
-	}
-	return out;
-}
-
-/**
- * The probes that list what a `pkill`/`killall` would signal. A zero signal sends nothing, so it
- * needs none. `pkill` takes `pgrep`'s selection options, without the ones `pgrep` lacks or answers
- * differently (see {@link pgrepSelection}). psmisc `killall` selects processes by exact name (`-r` a
- * regular expression, `-I` ignoring case), by the executable a name that contains a `/` resolves to,
- * and by owner (`-u`, every process of that user when it names none). A name of 15 or more characters
- * is probed by its first 15, the name the kernel keeps for the process. On the BSDs both spare their
- * ancestors, so omp, unless given `-a`; BSD `killall` has no path names, and its `pgrep` gets `-a`:
- * the probe is a child of omp, so without it omp is never listed.
- */
-function killMatchProbes(command: ShellCommand, scope: GuardScope): KillProbe[] {
-	const name = command.argv[0];
-	const kept: string[] = [];
-	let signal: string | undefined;
-	const argv = args(command);
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i];
-		const option = signalOption(arg);
-		if (name === "pkill" ? arg === "--signal" : arg === "-s" || arg === "--signal") signal = argv[++i];
-		else if (arg.startsWith("--signal=")) signal = arg.slice("--signal=".length);
-		else if (name === "killall" && /^-s./.test(arg)) signal = arg.slice(2);
-		else if (option !== undefined) signal = option;
-		else kept.push(arg);
-	}
-	if (signal !== undefined && (/^0+$/.test(signal) || /^(SIG)?EXIT$/i.test(signal))) return [];
-	if (name === "pkill") {
-		// `pgrep` refuses a selection with no criterion in it, as `pkill` does.
-		const selection = pgrepSelection(kept);
-		return selection.length > 0 ? [pgrepProbe(["pgrep", ...selection])] : [];
-	}
-	const names: string[] = [];
-	let user: string | undefined;
-	let ignoreCase = false;
-	let regexp = false;
-	for (let i = 0; i < kept.length; i++) {
-		const arg = kept[i];
-		if (arg === "--") {
-			names.push(...kept.slice(i + 1));
-			break;
-		}
-		if (arg.startsWith("--")) {
-			const eq = arg.indexOf("=");
-			const valueOption = KILLALL_VALUE_OPTIONS.find(option => isLongOption(arg, option));
-			const value = eq > 0 ? arg.slice(eq + 1) : valueOption ? kept[++i] : undefined;
-			if (valueOption === "--user") user = value;
-			else if (isLongOption(arg, "--ignore-case")) ignoreCase = true;
-			else if (isLongOption(arg, "--regexp")) regexp = true;
-		} else if (arg.startsWith("-") && arg.length > 1) {
-			for (let k = 1; k < arg.length; k++) {
-				const letter = arg[k];
-				if (letter === "I") ignoreCase = true;
-				else if (letter === "r") regexp = true;
-				else if (KILLALL_VALUE_LETTERS.includes(letter)) {
-					const value = k + 1 < arg.length ? arg.slice(k + 1) : kept[++i];
-					if (letter === "u") user = value;
-					break;
-				}
-			}
-		} else {
-			names.push(arg);
-		}
-	}
-	const bsd = process.platform === "darwin" || process.platform === "freebsd";
-	const select = [...(bsd ? ["-a"] : []), ...(user === undefined ? [] : ["-u", user])];
-	if (names.length === 0) return user === undefined ? [] : [pgrepProbe(["pgrep", ...select])];
-	const match = [...(ignoreCase ? ["-i"] : []), ...(regexp ? [] : ["-x"])];
-	return names.flatMap(processName => {
-		if (bsd || regexp || !processName.includes("/")) {
-			const probe =
-				!bsd && !regexp && processName.length >= COMM_LENGTH ? processName.slice(0, COMM_LENGTH) : processName;
-			return pgrepProbe(["pgrep", ...select, ...match, "--", probe]);
-		}
-		const executable = resolveCommandWordPath(command, processName, command.cwd, scope.home);
-		if (executable === undefined) return [];
-		const run = () =>
-			Process.fromPath(fs.realpathSync(executable))
-				.map(found => found.pid)
-				.join("\n");
-		return [{ key: `executable\0${executable}`, run }];
-	});
-}
-
-/**
- * The embedded shell runs `pkill` as its own builtin, which refuses to signal this process or its
- * ancestors, so that builtin cannot reach omp. The rule still asks: a PTY runs the system
- * `pkill`, and so does a `pkill` behind a wrapper such as `sudo` or `xargs`.
- */
-function killsHarness(command: ShellCommand, scope: GuardScope, budget: GuardProbeBudget): GuardHit | undefined {
-	const name = command.argv[0];
-	if (name !== "pkill" && name !== "killall") return undefined;
-	const probes = killMatchProbes(command, scope);
-	if (probes.length === 0) return undefined;
-	const lineage = harnessLineage();
-	for (const probe of probes) {
-		const output = budget.ask(probe.key, probe.run);
-		if (typeof output !== "string") continue;
-		const matched = output
-			.split("\n")
-			.map(line => Number.parseInt(line.trim(), 10))
-			.filter(pid => lineage.includes(pid));
-		if (matched.length > 0) {
-			return hit(
-				"kills_harness",
-				`\`${name}\` would also kill the omp process running this session or a parent of it (PID ${matched.join(", ")}); stop only what you started, by PID or with a pattern that matches nothing else`,
-			);
-		}
-	}
-	return undefined;
-}
-
 // -- entry points ------------------------------------------------------------------------------------
-
-/** Options for {@link findShellGuardHit} and {@link findPipelineGuardHits}. */
-export interface ShellGuardOptions {
-	/**
-	 * Whether `discard_changes` and `kills_harness` may run their probes. Without probes those
-	 * rules never fire; callers turn them off when the answer cannot change the decision.
-	 */
-	probe?: boolean;
-	/**
-	 * The probe budget of the tool call this check is for ({@link callProbeBudget}): its probes
-	 * share the call's time and answers, and a pipeline checked again for the call gets what its
-	 * first check found. Without one the check has its own {@link PROBE_BUDGET_MS}.
-	 */
-	budget?: GuardProbeBudget;
-}
 
 /**
  * The first fixed rule each of `pipelines` breaks, `undefined` for one that breaks none:
@@ -2465,89 +1612,23 @@ function fixedPipelineHits(pipelines: readonly ShellCommand[][], home: string): 
 }
 
 /**
- * What the probing rules `discard_changes` and `kills_harness` find in each of `pipelines`, the
- * parse of `command` from `scope`, asked by the pipeline's index: the first simple command in it
- * that breaks one. A pipeline is probed once for the call: what it found is kept in the call's
- * budget ({@link GuardProbeBudget.results}). From a stand-in directory ({@link GuardScope.cwdStandIn})
- * the line is read again from an unknown one, so that no probe runs in a directory derived from it.
+ * The first rule each pipeline of a shell command line breaks, `undefined` for one that breaks none,
+ * one entry per pipeline {@link parseShellCommands} finds, in order ({@link fixedPipelineHits}). Each
+ * pipeline is checked from the directory the ones before it leave. That the line's brace lists expand
+ * past {@link MAX_BRACE_TEXT} is no pipeline's hit, only the line's ({@link findShellGuardHit}).
  */
-function pipelineProbes(
-	command: string,
-	pipelines: readonly ShellCommand[][],
-	scope: GuardScope,
-	options: ShellGuardOptions,
-): (index: number) => GuardHit | undefined {
-	const budget = options.budget ?? new GuardProbeBudget();
-	const key = `${scope.cwd}\0${scope.hoistedCwd ?? ""}\0${scope.cwdStandIn === true}\0${scope.home}\0${command}`;
-	let kept = budget.results.get(key);
-	if (!kept) {
-		kept = new Map();
-		budget.results.set(key, kept);
-	}
-	const results = kept;
-	let probed: { pipelines: readonly ShellCommand[][]; firstChange: number } | undefined;
-	return index => {
-		if (results.has(index)) return results.get(index);
-		if (!probed) {
-			const read = scope.cwdStandIn
-				? parseShellCommands(command, { cwd: undefined, home: scope.home, dialect: scope.dialect })
-				: pipelines;
-			const firstChange = read.findIndex(stages => stages.some(mayAffectDiscard));
-			probed = { pipelines: read, firstChange };
-		}
-		let changed = probed.firstChange >= 0 && probed.firstChange < index;
-		let found: GuardHit | undefined;
-		for (const simple of probed.pipelines[index]) {
-			found = discardChanges(simple, scope, budget, changed) ?? killsHarness(simple, scope, budget);
-			if (found) break;
-			changed ||= mayAffectDiscard(simple);
-		}
-		results.set(index, found);
-		return found;
-	};
+export function findPipelineGuardHits(command: string, scope: ShellScope): (GuardHit | undefined)[] {
+	return fixedPipelineHits(parseShellCommands(command, scope), scope.home);
 }
 
 /**
- * The rule each pipeline of a shell command line breaks, `undefined` for one that breaks none, one
- * entry per pipeline {@link parseShellCommands} finds, in order: its first fixed rule
- * ({@link fixedPipelineHits}), else its first probing rule ({@link pipelineProbes}). Each pipeline
- * is checked from the directory the ones before it leave. A line whose brace lists expand past
- * {@link MAX_BRACE_TEXT} is not probed: it fails closed as a whole ({@link findShellGuardHit}).
+ * The first rule a shell command line breaks, or `undefined`: a rule of any pipeline
+ * ({@link findPipelineGuardHits}), else `size_limit` for a line whose brace lists expand past
+ * {@link MAX_BRACE_TEXT}.
  */
-export function findPipelineGuardHits(
-	command: string,
-	scope: GuardScope,
-	options: ShellGuardOptions = {},
-): (GuardHit | undefined)[] {
-	const pipelines = parseShellCommands(command, scope);
-	const hits = fixedPipelineHits(pipelines, scope.home);
-	if (braceTextLeft < 0 || options.probe === false) return hits;
-	const probe = pipelineProbes(command, pipelines, scope, options);
-	return hits.map((found, index) => found ?? probe(index));
-}
-
-/**
- * The first rule a shell command line breaks, or `undefined`: a fixed rule of any pipeline
- * ({@link fixedPipelineHits}) first, then `size_limit` for a line whose brace lists expand past
- * {@link MAX_BRACE_TEXT}, then the probing rules ({@link pipelineProbes}), which run only after
- * every other rule has passed and stop at the first pipeline that breaks one.
- */
-export function findShellGuardHit(
-	command: string,
-	scope: GuardScope,
-	options: ShellGuardOptions = {},
-): GuardHit | undefined {
-	const pipelines = parseShellCommands(command, scope);
-	const found = fixedPipelineHits(pipelines, scope.home).find(pipelineHit => pipelineHit !== undefined);
-	if (found) return found;
-	if (braceTextLeft < 0) return SIZE_LIMIT_HIT;
-	if (options.probe === false) return undefined;
-	const probe = pipelineProbes(command, pipelines, scope, options);
-	for (let index = 0; index < pipelines.length; index++) {
-		const probed = probe(index);
-		if (probed) return probed;
-	}
-	return undefined;
+export function findShellGuardHit(command: string, scope: ShellScope): GuardHit | undefined {
+	const found = findPipelineGuardHits(command, scope).find(pipelineHit => pipelineHit !== undefined);
+	return found ?? (braceTextLeft < 0 ? SIZE_LIMIT_HIT : undefined);
 }
 
 /**

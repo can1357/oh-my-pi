@@ -278,7 +278,6 @@ export const vcsDetachGitDir = (...args) => callWasmExport("vcsDetachGitDir", ar
 export const vcsDiscover = (...args) => callWasmExport("vcsDiscover", args);
 export const vcsDiscoverForDisplay = (...args) => callWasmExport("vcsDiscoverForDisplay", args);
 export const vcsGitClone = (...args) => callWasmExport("vcsGitClone", args);
-export const vcsGitDiscardsWork = (...args) => callWasmExport("vcsGitDiscardsWork", args);
 export const vcsGitDiscover = (...args) => callWasmExport("vcsGitDiscover", args);
 export const vcsGitRepoInfo = (...args) => callWasmExport("vcsGitRepoInfo", args);
 export const vcsIsPureJj = (...args) => callWasmExport("vcsIsPureJj", args);

@@ -103,9 +103,8 @@ License.
 nace-ai/intern 0.30.1 (packages/coding-agent/src/tools/guard-rules.ts,
 packages/coding-agent/src/tools/guard-commands.ts)
 
-The fixed guard rules (credential_read, secret_send, discard_changes,
-kills_harness) and the reading of a command line's top-level commands
-(parseShellCommands) are derived from src/intern/guard.py of Intern
+The fixed guard rules (credential_read, secret_send) and the reading of a
+command line's top-level commands (parseShellCommands) are derived from src/intern/guard.py of Intern
 (https://github.com/nace-ai/intern, commit
 e1bbd096f97d434b22851d525ea0cf9e029107d1), used under the Apache License 2.0,
 whose text is reproduced below.
@@ -116,13 +115,8 @@ whose text is reproduced below.
 Modified for omp: rewritten in TypeScript; a rule hit returns an approval
 override instead of refusing the call, and the rules are opt-in
 (tools.guardRules); credential locations include omp's own credential stores;
-discard_changes and kills_harness fire only when a read-only probe (a git
-working-tree check through @oh-my-pi/pi-natives/vcs that runs no
-repository-configured program, or pgrep) shows that uncommitted work would be
-lost or omp itself signalled, except that a discard the probe cannot judge,
-such as one after a git command not known to be read-only, always asks; omp's
-own shell parser splits the line, of which only top-level commands up to the
-first nested part or heredoc are read, with cd tracked.
+omp's own shell parser splits the line, of which only top-level commands up to
+the first nested part or heredoc are read, with cd tracked.
 
 BUNDLED NPM PACKAGES
 ====================

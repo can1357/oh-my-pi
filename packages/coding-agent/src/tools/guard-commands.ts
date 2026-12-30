@@ -31,12 +31,10 @@ function boundedDirectory(dir: string | undefined): string | undefined {
 export interface ShellCommand {
 	/**
 	 * Arguments after quote removal and wrapper unwrapping; `argv[0]` is the program's basename, without
-	 * `.exe`. Empty for a command that is only redirections or assignments (`< file`, `a=1`) and for one whose
-	 * program the guard does not read (`env -S '...'`).
+	 * `.exe`. Empty for a command that is only redirections (`< file`) and for one whose program the
+	 * guard does not read (`env -S '...'`).
 	 */
 	argv: string[];
-	/** Variable assignments the command runs with: its `NAME=value` prefixes and those `env` and `sudo` set, in order. */
-	assignments: string[];
 	/** Targets of `<` and `<>` input redirections. */
 	reads: string[];
 	/** Whether an earlier stage of its pipeline, or an input redirection (`<`, `<>`, `<&`), gives it input. */
@@ -57,17 +55,6 @@ export interface ShellCommand {
 	 * option (`env -C`, `sudo -D`) moves the program, so relative paths are not resolved.
 	 */
 	cwd: string | undefined;
-	/**
-	 * `cwd` where the guard knows it for certain, `undefined` anywhere else: `cwd` takes every `cd`
-	 * to succeed, while this counts one only for the commands that `&&` runs after it, and only one
-	 * written in a plain form ({@link plainDirectoryOperand}).
-	 */
-	certainCwd: string | undefined;
-	/**
-	 * Whether code the guard does not read (a `{ }`, `if`, loop or `case`, `eval`, `source`) ran in the
-	 * shell before it, where it can set any variable, option or function.
-	 */
-	followsUnread: boolean;
 	/**
 	 * Directory the shell is in when it runs the command, where it opens its redirections: `cwd`
 	 * without the wrapper's directory option.
@@ -92,12 +79,9 @@ export interface ShellCommand {
 	literalBraces: ReadonlySet<string>;
 }
 
-/**
- * Where a command line runs: its starting directory, `undefined` when the guard cannot place it,
- * and the home `~` and `$HOME` expand to.
- */
+/** Where a command line runs: its starting directory and the home `~` and `$HOME` expand to. */
 export interface ShellScope {
-	cwd: string | undefined;
+	cwd: string;
 	home: string;
 	/**
 	 * Where the line's leading `cd` leads, set when execution takes that `cd` off the line and resolves
@@ -130,7 +114,7 @@ export function resolveShellWordPath(word: string, cwd: string | undefined, home
  * The absolute path a word of `command` names, as {@link resolveShellWordPath} resolves it, except
  * that a leading `~` the source quoted ({@link ShellCommand.literalTildes}) stays a plain character.
  */
-export function resolveCommandWordPath(
+function resolveCommandWordPath(
 	command: ShellCommand,
 	word: string,
 	cwd: string | undefined,
@@ -219,7 +203,6 @@ interface UnwrappedCommand {
 	argv: string[];
 	moved: boolean;
 	spawned: boolean;
-	assignments: string[];
 }
 
 /**
@@ -242,17 +225,14 @@ function launcherSpec(name: string): LauncherSpec | undefined {
 
 /**
  * The command a wrapper chain runs in `words` (`sudo env X=1 timeout 5 rm ...` runs `rm ...`), whether
- * a wrapper's directory option ({@link SHELL_WRAPPER_CHDIRS}) moves it to another directory, whether a
- * process wrapper ran it ({@link ShellCommand.spawned}), and the variable assignments it runs with,
- * the shell's own `prefixes` and those env and sudo set ({@link WRAPPER_ASSIGNMENT_RE}), in order. A
- * long option may be abbreviated, as getopt allows (`--us root`); in a bundle of short options (`-nu
- * root`), the first that takes a value takes the rest of the word, or the next word when it ends the
- * bundle. `undefined` when env runs the command an `env -S` string holds, which the guard does not
- * split.
+ * a wrapper's directory option ({@link SHELL_WRAPPER_CHDIRS}) moves it to another directory, and
+ * whether a process wrapper ran it ({@link ShellCommand.spawned}). A long option may be abbreviated,
+ * as getopt allows (`--us root`); in a bundle of short options (`-nu root`), the first that takes a
+ * value takes the rest of the word, or the next word when it ends the bundle. `undefined` when env
+ * runs the command an `env -S` string holds, which the guard does not split.
  */
-function unwrapShellCommand(words: readonly string[], prefixes: readonly string[]): UnwrappedCommand | undefined {
+function unwrapShellCommand(words: readonly string[]): UnwrappedCommand | undefined {
 	let i = 0;
-	const assignments = [...prefixes];
 	let moved = false;
 	let wrapper: string | undefined;
 	let spawned = false;
@@ -271,7 +251,7 @@ function unwrapShellCommand(words: readonly string[], prefixes: readonly string[
 			if (options && arg === "--") {
 				options = false;
 			} else if (spec.skipAssignments && WRAPPER_ASSIGNMENT_RE.test(arg)) {
-				assignments.push(arg);
+				// A variable for the command it runs.
 			} else if (options && name === "env" && arg === "-") {
 				// `env -`, the same as `env -i`.
 			} else if (options && arg.startsWith("--")) {
@@ -304,7 +284,7 @@ function unwrapShellCommand(words: readonly string[], prefixes: readonly string[
 	const argv = words.slice(i);
 	// `env` alone prints the environment.
 	if (argv.length === 0 && wrapper !== undefined) argv.push(wrapper);
-	return { argv, moved, spawned, assignments };
+	return { argv, moved, spawned };
 }
 
 /** Directories `pushd` saved, the one `popd` returns to first; what is below them is unknown. */
@@ -363,48 +343,27 @@ function changeDirectory(command: ShellCommand, dirs: ShellDirectories, home: st
 	return rest.includes("-n") ? { ...dirs, stack: undefined } : moveTo(undefined, undefined);
 }
 
-/** A path the shell takes as written but for a leading `~` or `$HOME`: no option, stack entry, URL or other expansion. */
-const PLAIN_PATH_RE = /^(?![-+]|.*:\/\/)(?:(?:~|\$HOME|\$\{HOME\})(?=\/|$))?[\p{L}\p{N}_./\\@%+,: -]*$/u;
-
-/**
- * The directory `command`, run as `words`, changes to when it has the one form whose target is
- * certain: `cd`, `chdir` or `pushd`, not written with a path, with no assignment and exactly one
- * argument, a plain path. In any other form the target may depend on what the guard does not see.
- */
-function plainDirectoryOperand(command: ShellCommand, words: readonly string[]): string | undefined {
-	const { argv, assignments } = command;
-	if (argv.length !== 2 || assignments.length > 0 || !PLAIN_PATH_RE.test(argv[1])) return undefined;
-	return /^(?:cd|chdir|pushd)$/.test(words[words.length - 2]) ? argv[1] : undefined;
-}
-
 /**
  * The simple command `stage` runs from `cwd`, as `unwrapped` unwraps it, or `undefined` when it
- * runs, reads and assigns nothing; `certainCwd` and `followsUnread` as in {@link ShellCommand}, `piped` when an
- * earlier pipeline stage feeds it. The program runs in an unknown directory when a wrapper's
- * directory option moves it (`env -C`).
+ * runs and reads nothing; `piped` when an earlier pipeline stage feeds it. The program runs in an
+ * unknown directory when a wrapper's directory option moves it (`env -C`).
  */
 function shellCommand(
 	stage: ShellStageCommand,
 	unwrapped: UnwrappedCommand | undefined,
 	cwd: string | undefined,
-	certainCwd: string | undefined,
-	followsUnread: boolean,
 	piped: boolean,
 ): ShellCommand | undefined {
 	const argv = unwrapped?.argv ?? [];
-	const assignments = unwrapped?.assignments ?? [];
-	if (argv.length === 0 && stage.reads.length === 0 && assignments.length === 0) return undefined;
+	if (argv.length === 0 && stage.reads.length === 0) return undefined;
 	if (argv.length > 0) argv[0] = commandBasename(argv[0]);
 	return {
 		argv,
-		assignments,
 		reads: stage.reads,
 		fedInput: piped || stage.input,
 		pipedInput: piped && !stage.stdinReplaced,
 		pipedOutput: stage.pipedOutput,
 		cwd: unwrapped?.moved ? undefined : cwd,
-		certainCwd: unwrapped?.moved ? undefined : certainCwd,
-		followsUnread,
 		shellCwd: cwd,
 		spawned: unwrapped?.spawned === true,
 		literalTildes: new Set(stage.literalTildes),
@@ -421,59 +380,30 @@ function shellCommand(
  * `sudo -D` runs the command in unknown), and `cd`, `cd -`, `pushd` and `popd` between commands are
  * followed, only when the shell itself runs them (bare, or behind `command` or `builtin`; a `cd`
  * behind `sudo`, `env` or `timeout` does not move it). After a `{ }`, `if`, loop or `case`, or an
- * `eval` or `source`, each of which can change the directory, the directory is unknown. A pipeline
- * that ends in one of these or in a directory builtin leaves it uncertain
- * ({@link ShellCommand.certainCwd}): zsh, and bash with `lastpipe` on, run the last stage in the
- * shell itself. Variables other than a leading `$HOME`, aliases, and calls to functions are not
- * followed.
+ * `eval` or `source`, each of which can change the directory, the directory is unknown. Variables
+ * other than a leading `$HOME`, aliases, and calls to functions are not followed.
  */
 export function parseShellCommands(command: string, scope: ShellScope): ShellCommand[][] {
 	const pipelines: ShellCommand[][] = [];
 	let dirs: ShellDirectories = { cwd: boundedDirectory(scope.cwd), previous: undefined, stack: undefined };
-	let certain = dirs.cwd;
-	// Whether `certain` holds only while `&&` continues the list.
-	let conditional = false;
-	let followsUnread = false;
-	for (const { stages, negated, after } of readShellCommandLine(command, scope.dialect)) {
-		if (conditional && after !== "&&") {
-			certain = undefined;
-			conditional = false;
-		}
+	for (const stages of readShellCommandLine(command, scope.dialect)) {
 		const pipeline: ShellCommand[] = [];
-		let last: ShellCommand | undefined;
 		for (const [index, stage] of stages.entries()) {
-			last = undefined;
 			if (!stage.command) continue;
-			const unwrapped = unwrapShellCommand(stage.command.words, stage.command.assignments);
-			last = shellCommand(stage.command, unwrapped, dirs.cwd, certain, followsUnread, index > 0);
-			if (last) pipeline.push(last);
+			const simple = shellCommand(stage.command, unwrapShellCommand(stage.command.words), dirs.cwd, index > 0);
+			if (simple) pipeline.push(simple);
 		}
 		pipelines.push(pipeline);
-		const changesDirectory = last !== undefined && !last.spawned && Object.hasOwn(DIRECTORY_CHANGERS, last.argv[0]);
-		const runsUnread =
-			stages[stages.length - 1].changesShell ||
-			(last !== undefined && Object.hasOwn(SHELL_EVALUATORS, last.argv[0]));
-		followsUnread ||= runsUnread;
-		if (stages.length !== 1) {
-			if (changesDirectory || runsUnread) certain = undefined;
-			continue;
-		}
+		if (stages.length !== 1) continue;
+		const only: ShellCommand | undefined = pipeline[0];
 		if (pipelines.length === 1 && scope.hoistedCwd !== undefined) {
 			// Execution takes this `cd` off the line, so the shell sets no `OLDPWD` for it: a `cd -` after
 			// it goes where an earlier call left `OLDPWD`, or fails.
 			dirs = { cwd: boundedDirectory(scope.hoistedCwd), previous: undefined, stack: undefined };
-			certain = dirs.cwd;
-		} else if (last && changesDirectory) {
-			dirs = changeDirectory(last, dirs, scope.home);
-			const operand = plainDirectoryOperand(last, stages[0].command?.words ?? []);
-			certain =
-				operand === undefined || negated || after === "||"
-					? undefined
-					: boundedDirectory(resolveCommandWordPath(last, operand, certain, scope.home));
-			conditional = true;
-		} else if (runsUnread) {
+		} else if (only && !only.spawned && Object.hasOwn(DIRECTORY_CHANGERS, only.argv[0])) {
+			dirs = changeDirectory(only, dirs, scope.home);
+		} else if (stages[0].changesShell || (only && Object.hasOwn(SHELL_EVALUATORS, only.argv[0]))) {
 			dirs = UNKNOWN_DIRECTORIES;
-			certain = undefined;
 		}
 	}
 	return pipelines;
