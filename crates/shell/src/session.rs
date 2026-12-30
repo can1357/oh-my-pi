@@ -53,8 +53,9 @@
 //! **Subshell jobs.** Unlike bash, a subshell's background jobs that run
 //! in-engine work (builtins, loops) end when the subshell exits
 //! ([`EngineConfig::end_orphan_jobs`]): no process stands for them, so
-//! nothing could reach them afterwards. A job that is just an external runs
-//! on as its own process, as in bash.
+//! nothing could reach them afterwards. So does what a job was waiting for
+//! (`cd d && ( … ) &`) when a signal to its pid ends it. A job that is just
+//! an external runs on as its own process, as in bash.
 //!
 //! **Tools.** `timeout`, `nohup` and (with `PI_SMART_GIT`/`PI_GIT_GUARD`)
 //! `git` are host callouts: the driver hands them to its
@@ -1748,6 +1749,106 @@ mod tests {
 			assert!(result.outcome.units.is_empty(), "{command}");
 		}
 		assert!(rx.try_recv().is_err());
+	}
+
+	/// Shell functions for jobs that `beat` by writing a file, and to `watch`
+	/// whether anything still does.
+	const BEATING: &str = r"beat() { while :; do : >beat; sleep 0.01; done; }
+watch() {
+	local n; rm -f beat
+	for ((n = 0; n < $1; n++)); do sleep 0.01; [[ -e beat ]] && return; done
+	return 1
+}";
+
+	// Failure mode: a signal to a job's pid ends only the shell that waits for
+	// a `( … )`, a pipeline or a `$( … )`; that runs on, with no job, unit or
+	// process left to name it.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_killed_job_leaves_no_loop_running() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		sh(&mut s, &format!("cd '{}'\n{BEATING}", dir.path().display())).await;
+		for job in [
+			"true && ( beat )",
+			"{ ( beat ); }",
+			"( ( beat ); true )",
+			"{ yes | while read -r _; do : >beat; sleep 0.01; done; true; }",
+			"{ x=$(beat); }",
+			"bash -c 'while :; do : >beat; sleep 0.01; done; true'",
+		] {
+			let result = capture(
+				&mut s,
+				observed(format!(
+					"{job} & p=$!; watch 1000 || echo never ran; kill $p; wait $p; echo st=$?; watch \
+					 10 && echo runs on"
+				)),
+			)
+			.await;
+			assert_eq!(result.stdout, "st=143\n", "{job}");
+			assert!(result.outcome.units.is_empty(), "{job}");
+		}
+	}
+
+	// Failure mode: a job the session still lists ends with what the job that
+	// started it left behind.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_tracked_job_outlives_the_killed_job_that_started_it() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		sh(&mut s, &format!("cd '{}'\n{BEATING}", dir.path().display())).await;
+		let result = capture(
+			&mut s,
+			observed(
+				"true && ( beat & disown; while :; do :; done ) & p=$!; watch 1000 || echo never ran; \
+				 kill $p; wait $p; watch 1000 && echo beats",
+			),
+		)
+		.await;
+		assert_eq!(result.stdout, "beats\n");
+		assert_eq!(result.outcome.units.len(), 1);
+	}
+
+	// Failure mode: a signal to the whole job ends its shell first, and then the
+	// `( … )` that shell waited for before its trap for the signal has run.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_killed_jobs_subshell_finishes_its_trap() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		sh(&mut s, &format!("cd '{}'\n{BEATING}", dir.path().display())).await;
+		let result = capture(
+			&mut s,
+			observed(
+				"{ ( trap 'sleep 0.05; echo cleaned >log' TERM; beat ); true; } & p=$!; watch 1000 || \
+				 echo never ran; kill %1; wait $p; echo st=$?; for ((n = 0; n < 1000; n++)); do [[ -s \
+				 log ]] && break; sleep 0.01; done; cat log; watch 10 && echo runs on",
+			),
+		)
+		.await;
+		assert_eq!(result.stdout, "st=143\ncleaned\n");
+	}
+
+	// Failure mode: a job that ends takes the readers it started with it, and
+	// what they have not read yet is lost.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_finished_jobs_readers_read_on() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		sh(&mut s, &format!("cd '{}'", dir.path().display())).await;
+		let reader = "(while read -r l; do sleep 0.02; echo \"got $l\"; done >out; : >done)";
+		for job in [
+			format!("( exec > >{reader}; echo a; echo b )"),
+			format!("{{ coproc {reader}; {{ echo a; echo b; }} >&${{COPROC[1]}}; }}"),
+		] {
+			let result = capture(
+				&mut s,
+				observed(format!(
+					"rm -f out done; {job} & wait $!; for _ in {{1..1000}}; do [[ -e done ]] && break; \
+					 sleep 0.01; done; cat out"
+				)),
+			)
+			.await;
+			assert_eq!(result.stdout, "got a\ngot b\n", "{job}");
+		}
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

@@ -1,5 +1,5 @@
-//! Orphaned jobs ([`EngineConfig::end_orphan_jobs`]): a subshell that exits
-//! takes the in-engine work of its background jobs with it.
+//! Orphaned jobs ([`EngineConfig::end_orphan_jobs`]): a subshell or a job
+//! that ends takes the in-engine work it leaves behind with it.
 //!
 //! A child whose parent subshell is gone is an orphan: the root of an
 //! orphaned job tree (the vprocs [`Shell::in_job`] counts as its job,
@@ -13,6 +13,11 @@
 //! &)`) gets there. A detached tree (`nohup`) is never ended, and a vproc
 //! of a detached lineage never counts.
 //!
+//! A job the host still tracks is neither an orphan nor part of one. Nor is a
+//! reader (`>( … )`, a coprocess): it still has to read what the shell wrote,
+//! and ends with that input. An orphan with a trap due or running is judged
+//! after it.
+//!
 //! The judgement is derived from the vprocs alone, so nothing of it is
 //! externalized: a restored shell finds its orphans again
 //! ([`Shell::seed_orphans`]).
@@ -25,7 +30,7 @@ use super::{
 };
 use crate::bash::{
 	ids::{IntrinsicId, Vpid},
-	signal::Signal,
+	signal::{SigSet, Signal},
 };
 
 impl Shell {
@@ -70,16 +75,20 @@ impl Shell {
 			let found: Vec<Vpid> = self
 				.procs
 				.iter()
-				.filter(|p| p.parent == Some(parent) && !p.lineage.detached && p.lineage.unit.is_none())
+				.filter(|p| {
+					p.parent == Some(parent)
+						&& !p.lineage.detached
+						&& !p.reader
+						&& p.lineage.unit.is_none_or(|unit| !self.unit_live(unit))
+				})
 				.map(|p| p.vpid)
 				.filter(|v| !self.orphans.contains(v))
 				.collect();
 			for job in found {
+				self.orphans.push(job);
 				if self.tree_in_engine(job) {
 					// Ending it may orphan its nested jobs: `gone` again.
 					self.end_job(cx, job);
-				} else {
-					self.orphans.push(job);
 				}
 			}
 		}
@@ -96,7 +105,11 @@ impl Shell {
 			if self.orphans.contains(&vpid) {
 				return Some(vpid);
 			}
-			let parent = self.procs.iter().find(|p| p.vpid == vpid)?.parent?;
+			let p = self.procs.iter().find(|p| p.vpid == vpid)?;
+			if p.reader || self.k.units.contains_key(&vpid) {
+				return None;
+			}
+			let parent = p.parent?;
 			let process = self.procs.iter().find(|p| p.vpid == parent)?;
 			if process.jobs.by_vpid(vpid).is_some() {
 				return None;
@@ -105,21 +118,25 @@ impl Shell {
 		}
 	}
 
-	/// Whether a vproc of the job tree rooted at `job` runs in-engine work.
+	/// Whether a vproc of the job tree rooted at the orphan `job` runs
+	/// in-engine work.
 	fn tree_in_engine(&self, job: Vpid) -> bool {
 		self
 			.procs
 			.iter()
-			.any(|p| !p.lineage.detached && in_engine(p) && self.in_job(p.vpid, job))
+			.any(|p| !p.lineage.detached && in_engine(p) && self.orphan_root(p.vpid) == Some(job))
 	}
 
-	/// End the job tree rooted at `job` as an untrapped `TERM` does, sparing
-	/// its detached vprocs. The children of the vprocs it removes are
-	/// judged next ([`Self::reaped`] lists them as gone).
+	/// End the job tree rooted at the orphan `job` as an untrapped `TERM`
+	/// does, sparing its detached vprocs. The children of the vprocs it
+	/// removes are judged next ([`Self::reaped`] lists them as gone).
 	fn end_job(&mut self, cx: &mut Cx<'_>, job: Vpid) {
 		let status = Signal::Term.exit_status(self.k.engine.config().platform);
 		let hits: Vec<usize> = (0..self.procs.len())
-			.filter(|&i| !self.procs[i].lineage.detached && self.in_job(self.procs[i].vpid, job))
+			.filter(|&i| {
+				let p = &self.procs[i];
+				!p.lineage.detached && self.orphan_root(p.vpid) == Some(job)
+			})
 			.collect();
 		for &i in hits.iter().rev() {
 			self.kill(cx, i, Signal::Term, status);
@@ -146,8 +163,11 @@ impl Shell {
 
 /// Whether `p` runs in-engine work that may not end on its own: it is in a
 /// shell loop (a zsh `always` block is none), runs a native task, or waits
-/// for its children (`wait`).
+/// for its children (`wait`). A trap, due or running, finishes first.
 fn in_engine(p: &Vproc) -> bool {
+	if p.trap_frames != 0 || p.pending_traps != SigSet::EMPTY {
+		return false;
+	}
 	p.frames.iter().any(|f| {
 		let looping = f
 			.loops
