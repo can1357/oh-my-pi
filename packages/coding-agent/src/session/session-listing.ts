@@ -76,6 +76,8 @@ export interface SessionInfo {
 	lastReply?: string;
 	/** Id of the session whose conversation this one continues in a new file (header `continuationOf`). */
 	continuationOf?: string;
+	/** Client thread the session belongs to when it is not its own (header `threadId`). */
+	threadId?: string;
 	created: Date;
 	modified: Date;
 	messageCount: number;
@@ -150,7 +152,10 @@ function createSessionScanCache(): SessionScanCache {
 			let chars = key.length;
 			if (info) {
 				chars += info.path.length + info.id.length + info.cwd.length + (info.title?.length ?? 0);
-				chars += (info.parentSessionPath?.length ?? 0) + (info.continuationOf?.length ?? 0);
+				chars +=
+					(info.parentSessionPath?.length ?? 0) +
+					(info.continuationOf?.length ?? 0) +
+					(info.threadId?.length ?? 0);
 				chars += info.firstMessage.length + (info.lastPrompt?.length ?? 0) + (info.lastReply?.length ?? 0);
 				if (info.allMessagesText !== info.firstMessage) chars += info.allMessagesText.length;
 			}
@@ -538,6 +543,7 @@ interface SessionListHeader {
 	forkTrigger?: SessionForkTrigger;
 	branchOf?: string;
 	continuationOf?: string;
+	threadId?: string;
 	timestamp?: string;
 }
 
@@ -564,6 +570,7 @@ function sessionListHeaderFromRecord(
 		forkTrigger: parseSessionForkTrigger(record.forkTrigger),
 		branchOf: typeof record.branchOf === "string" ? record.branchOf : undefined,
 		continuationOf: typeof record.continuationOf === "string" ? record.continuationOf : undefined,
+		threadId: typeof record.threadId === "string" ? record.threadId : undefined,
 		timestamp: typeof record.timestamp === "string" ? record.timestamp : undefined,
 	};
 }
@@ -582,6 +589,7 @@ function parseSessionListHeaderLine(line: string, titleOverride?: string | null)
 		forkTrigger: parseSessionForkTrigger(extractStringProperty(line, "forkTrigger")),
 		branchOf: extractStringProperty(line, "branchOf"),
 		continuationOf: extractStringProperty(line, "continuationOf"),
+		threadId: extractStringProperty(line, "threadId"),
 		timestamp: extractStringProperty(line, "timestamp"),
 	};
 }
@@ -783,6 +791,7 @@ async function scanSessionFile(
 			forkTrigger: header.forkTrigger,
 			branchOf: header.branchOf,
 			continuationOf: header.continuationOf,
+			threadId: header.threadId,
 			created: new Date(header.timestamp ?? ""),
 			modified: mtime,
 			messageCount,
