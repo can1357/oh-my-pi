@@ -3349,8 +3349,10 @@ export class EventController {
 		await this.ctx.flushPendingModelSwitch();
 		// Nothing streams now, so a command or `!` run issued from here mounts immediately;
 		// earlier queued ones would otherwise render out of order much later.
-		this.ctx.flushPendingExecRuns();
-		this.ctx.flushPendingCommandOutput();
+		// A focused subagent's pause leaves the main run's `!` runs waiting for the main transcript.
+		const withRuns = this.ctx.viewSession === this.ctx.session || !this.ctx.session.isRunActive;
+		this.ctx.flushPendingCommandOutput(withRuns);
+		if (withRuns) this.ctx.flushPendingExecRuns();
 	}
 
 	async #handleAgentEnd(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
@@ -3532,8 +3534,8 @@ export class EventController {
 		this.#resolveDisplaceablePoll();
 		this.#resolveDisplaceableTodo();
 		if (!options?.focusedWorkerEnd) {
+			this.ctx.flushPendingCommandOutput(true);
 			this.ctx.flushPendingExecRuns();
-			this.ctx.flushPendingCommandOutput();
 		}
 		this.#lastAssistantComponent = undefined;
 		// When the interrupted/failed turn died on a tool call, this replaces the

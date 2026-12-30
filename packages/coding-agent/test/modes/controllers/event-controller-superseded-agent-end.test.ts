@@ -109,11 +109,14 @@ describe("EventController agent_end teardown", () => {
 		expect(transcript()).toContain("RUN-OUT");
 	});
 
-	it("keeps a `!` run waiting when a focused worker ends while the main run goes on", async () => {
+	it.each([
+		["ends", DONE_END],
+		["pauses", agentPause(false)],
+	])("keeps a `!` run waiting when a focused worker %s while the main run goes on", async (_what, settle) => {
 		const { ctx, state, controller } = createContext();
 		const transcript = await finishRunMidTurn(ctx, controller);
 		state.mainRunActive = true;
-		await controller.handleEvent(DONE_END);
+		await controller.handleEvent(settle);
 		expect(transcript()).not.toContain("RUN-OUT");
 
 		state.mainRunActive = false;

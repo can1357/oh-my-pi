@@ -1457,7 +1457,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	#recorderStarting = false;
 
 	/** Command output held while a turn streams (also previewed in the `deferredCommand` slot). */
-	#pendingCommandOutput: { factory: () => JSXNode; options?: BlockOptions & { readonly live?: boolean } }[] = [];
+	#pendingCommandOutput: {
+		factory: () => JSXNode;
+		options?: BlockOptions & { readonly live?: boolean };
+		/** Deferred `!` runs issued before it, which mount above it. */
+		runsBefore: number;
+	}[] = [];
 	#pendingCommandOutputSessionId: string | undefined;
 	/** Commands (not components) shown in the preview, for the deferral hint. */
 	#pendingCommandOutputCommands = 0;
@@ -7307,7 +7312,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const sessionId = this.sessionManager.getSessionId();
 		if (this.#pendingCommandOutputSessionId !== sessionId) this.#resetPendingCommandOutput();
 		this.#pendingCommandOutputSessionId = sessionId;
-		this.#pendingCommandOutput.push(options ? { factory, options } : { factory });
+		this.#pendingCommandOutput.push({ factory, options, runsBefore: this.#presenter.pendingExecRunCount });
 		this.#pendingCommandOutputCommands += 1;
 		this.#syncDeferredCommandPreview();
 	}
@@ -7339,15 +7344,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
-	/** Mount every command panel queued for the current session while the agent was streaming. */
-	flushPendingCommandOutput(): void {
+	/**
+	 * Mount every command panel queued for the current session while the agent was streaming. `withRuns` also
+	 * mounts the deferred `!` runs issued before each, in order; {@link flushPendingExecRuns} mounts the rest.
+	 */
+	flushPendingCommandOutput(withRuns = false): void {
 		if (this.#pendingCommandOutput.length === 0) return;
 		const pending = this.#pendingCommandOutput;
 		const pendingSessionId = this.#pendingCommandOutputSessionId;
 		this.#resetPendingCommandOutput();
 		this.#syncDeferredCommandPreview();
 		if (pendingSessionId !== this.sessionManager.getSessionId()) return;
-		for (const item of pending) this.present(item.factory, item.options);
+		let mounted = 0;
+		for (const item of pending) {
+			if (withRuns) {
+				this.#presenter.flushPendingExecRuns(Math.max(0, item.runsBefore - mounted));
+				mounted = item.runsBefore;
+			}
+			this.present(item.factory, item.options);
+		}
 	}
 
 	/** The Spotlight sheet of a shaped tool result: the original beside the text the model saw (or would have). */
