@@ -125,6 +125,7 @@ import {
 	type RetryFallbackCause,
 } from "./retry-fallback-reason";
 import { demotedReasoningRefusals } from "./provider-refusal";
+import type { ResetAutoRedeemMode } from "./settings";
 import { type CustomMessageEntry, EPHEMERAL_MODEL_CHANGE_ROLE, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
@@ -433,8 +434,13 @@ export interface TurnRecoveryHost {
 	 * Spend an eligible saved reset for the blocked provider pool.
 	 * `activeBlockUnblockAtMs` is the absolute unblock time parsed from the live
 	 * usage-limit error and never substitutes for live grant eligibility.
+	 * `preflight` marks a pass with no failed request behind it, for quota the
+	 * usage reports show as used up. Aborting it stops the wait and any spend
+	 * not yet sent.
 	 */
-	maybeAutoRedeemReset(activeBlockUnblockAtMs?: number): Promise<ResetRecoveryResult>;
+	maybeAutoRedeemReset(activeBlockUnblockAtMs?: number, preflight?: AbortSignal): Promise<ResetRecoveryResult>;
+	/** How a saved reset would restore `model` once its quota is used up. Never lists, spends or asks. */
+	savedResetOutlook(model: Model, health: ModelUsageHealth, signal: AbortSignal): Promise<ResetAutoRedeemMode>;
 	runAutoCompaction(
 		reason: "overflow" | "threshold" | "idle" | "incomplete",
 		willRetry: boolean,
@@ -2820,7 +2826,15 @@ export class TurnRecovery {
 		if (health.state !== "reserve") this.#usageReserveApproval = undefined;
 
 		const reservePolicy = cfgRetryUsageReservePolicy.get(this.#host.settings);
+		const stale = () =>
+			signal.aborted ||
+			this.#host.sessionManager.getSessionId() !== sessionId ||
+			!routedModelsAreEqual(this.#host.model(), currentModel);
 		if (reservePolicy === "fail-closed") {
+			if (health.state === "depleted") {
+				const { restored } = await this.#host.maybeAutoRedeemReset(undefined, signal);
+				if (restored || stale()) return false;
+			}
 			const condition = health.state === "reserve" ? "reserve reached" : "usage depleted";
 			throw new Error(
 				`${USAGE_PREFLIGHT_BLOCKED_PREFIX} ${condition} for ${currentSelector}; reserve policy is fail-closed.`,
@@ -2835,9 +2849,18 @@ export class TurnRecovery {
 			return false;
 		}
 		if (!cfgRetryModelFallback.get(this.#host.settings) || this.#host.modelFallbackDisabled?.()) return false;
+		if (health.state === "reserve") {
+			// The reset takes over when this quota runs out, so the session needs no other model.
+			const outlook = await this.#host.savedResetOutlook(currentModel, health, signal);
+			if (outlook === "yes" || stale()) return false;
+		}
 
 		const fallback = await this.#findKeyedRetryFallback(currentSelector, currentModel, signal);
 		if (!fallback) return false;
+		if (health.state === "depleted") {
+			const { restored } = await this.#host.maybeAutoRedeemReset(undefined, signal);
+			if (restored || stale()) return false;
+		}
 
 		let shouldFallback = health.state === "depleted" || reservePolicy === "auto" || !confirmer;
 		if (!shouldFallback && health.state === "reserve" && confirmer) {
@@ -2856,12 +2879,7 @@ export class TurnRecovery {
 				},
 				signal,
 			);
-			if (
-				signal.aborted ||
-				this.#host.sessionManager.getSessionId() !== sessionId ||
-				!routedModelsAreEqual(this.#host.model(), currentModel)
-			)
-				return false;
+			if (stale()) return false;
 		}
 		if (!shouldFallback) {
 			// Auto thinking changes effort between turns, not the coding-plan quota.
