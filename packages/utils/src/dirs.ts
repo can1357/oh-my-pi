@@ -1087,6 +1087,17 @@ export function getAuthBrokerSnapshotCachePath(): string {
 	return dirs.rootSubdir(path.join("cache", "auth-broker-snapshot.enc"), "cache");
 }
 
+/**
+ * Every path the auth-broker snapshot cache can be at for the active and the default profile, in the
+ * legacy and the XDG layout: {@link getAuthBrokerSnapshotCachePath} first, then those a relocated
+ * cache or another profile leaves in place.
+ */
+export function getAuthBrokerSnapshotCachePaths(): string[] {
+	const file = path.join("cache", "auth-broker-snapshot.enc");
+	const roots = [dirs.rootDirs.cache, dirs.configRoot, dirs.baseRootDirs.cache, getBaseConfigRoot()];
+	return [...new Set([getAuthBrokerSnapshotCachePath(), ...roots.map(root => path.join(root, file))])];
+}
+
 /** Get the auth-gateway bearer token path (~/.omp/auth-gateway.token). Created by `omp auth-gateway token`. */
 export function getAuthGatewayTokenPath(): string {
 	return path.join(getConfigRootDir(), "auth-gateway.token");
@@ -1177,6 +1188,20 @@ export function getSecurityProjectDir(projectKey: string): string {
 /** Get the path to agent.db (SQLite database for settings and auth storage). */
 export function getAgentDbPath(agentDir?: string): string {
 	return dirs.agentSubdir(agentDir, "agent.db", "data");
+}
+
+/**
+ * Every path agent.db can be at for the active and the default profile, in the legacy and the XDG
+ * layout: {@link getAgentDbPath} first, then those another agent directory or a named profile
+ * leaves in place, a relocated default agent directory included.
+ */
+export function getAgentDbPaths(): string[] {
+	const base = getBaseConfigRoot();
+	const agentDirs = [path.join(dirs.configRoot, "agent"), path.join(base, "agent")];
+	// XDG has no `agent/` level; without XDG this is the config root, which holds no database.
+	if (dirs.baseRootDirs.data !== base) agentDirs.push(dirs.baseRootDirs.data);
+	if (preProfileAgentDirEnv) agentDirs.push(path.resolve(preProfileAgentDirEnv));
+	return [...new Set([getAgentDbPath(), ...agentDirs.map(dir => path.join(dir, "agent.db"))])];
 }
 
 /** Get the last-seen-changelog-version marker file (~/.omp/agent/last-changelog-version). */

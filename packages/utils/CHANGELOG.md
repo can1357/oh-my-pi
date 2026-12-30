@@ -7,6 +7,7 @@
 - ACP clients can rename sessions with `ClientSideConnection.setSessionTitle` and its request and response types ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
 - ACP agents can report an unknown session with `RequestError.sessionNotFound`, which carries the `sessionId` the protocol recommends ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
 - Added `getAuthGatewayTokenPath()` to get the path of the auth-gateway bearer token ([#19902](https://github.com/can1357/oh-my-pi/pull/19902) by [@Xytronix](https://github.com/Xytronix)).
+- Added `getAgentDbPaths()` and `getAuthBrokerSnapshotCachePaths()` to list where the active and the default profile can keep `agent.db` and the auth-broker snapshot ([#19902](https://github.com/can1357/oh-my-pi/pull/19902) by [@Xytronix](https://github.com/Xytronix)).
 
 ## [19.8.16] - 2026-12-29
 

@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolContext, ToolApprovalDecision } from "@oh-my-pi/pi-agent-core";
@@ -7,7 +8,16 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { getAgentDir, getConfigRootDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
+import {
+	__saveDirsForTests,
+	getAgentDir,
+	getBaseConfigRoot,
+	getConfigRootDir,
+	setAgentDir,
+	setProfile,
+	TempDir,
+} from "@oh-my-pi/pi-utils";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 function createSession(cwd: string, settings: Record<string, unknown> = {}): ToolSession {
 	return {
@@ -211,6 +221,66 @@ describe("credential_read for file tools", () => {
 			setAgentDir(previousAgentDir);
 		}
 	});
+
+	it("covers the default profile's credential stores while a named profile is active", () => {
+		const root = getBaseConfigRoot();
+		const relocated = path.join(temp.path(), "custom-agent");
+		const defaultDb = path.join(root, "agent", "agent.db");
+		const restore = __saveDirsForTests();
+		try {
+			setAgentDir(relocated);
+			setProfile("guard-test");
+			const read = new ReadTool(createSession(temp.path()));
+			for (const file of [
+				defaultDb,
+				`${defaultDb}-wal`,
+				path.join(relocated, "agent.db"),
+				path.join(root, "auth-broker.token"),
+				path.join(root, "auth-gateway.token"),
+				path.join(root, "cache", "auth-broker-snapshot.enc"),
+				path.join(root, "profiles", "guard-test", "auth-broker.token"),
+			]) {
+				expect({ file, rule: ruleOf(read.approval({ path: file })) }).toEqual({ file, rule: "credential_read" });
+				const command = `cat '${file}'`;
+				expect({ command, rule: ruleOf(bashApproval(temp.path(), command)) }).toEqual({
+					command,
+					rule: "credential_read",
+				});
+			}
+			expect(ruleOf(read.approval({ path: `${defaultDb}:auth_credentials` }))).toBe("credential_read");
+		} finally {
+			restore();
+		}
+	});
+
+	it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
+		"covers the default stores in the XDG directories under another agent dir",
+		async () => {
+			const data = path.join(temp.path(), "data");
+			const cache = path.join(temp.path(), "cache");
+			for (const dir of [data, cache]) fs.mkdirSync(path.join(dir, "omp"), { recursive: true });
+			const restore = __saveDirsForTests();
+			try {
+				await withEnv({ XDG_DATA_HOME: data, XDG_CACHE_HOME: cache }, async () => {
+					setAgentDir(path.join(temp.path(), "custom-agent"));
+					const read = new ReadTool(createSession(temp.path()));
+					for (const file of [
+						path.join(data, "omp", "agent.db"),
+						path.join(data, "omp", "agent.db-wal"),
+						path.join(cache, "omp", "cache", "auth-broker-snapshot.enc"),
+						path.join(getBaseConfigRoot(), "agent", "agent.db"),
+					]) {
+						expect({ file, rule: ruleOf(read.approval({ path: file })) }).toEqual({
+							file,
+							rule: "credential_read",
+						});
+					}
+				});
+			} finally {
+				restore();
+			}
+		},
+	);
 });
 
 describe("tools.guardRules", () => {
