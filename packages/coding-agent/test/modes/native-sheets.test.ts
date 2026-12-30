@@ -19,6 +19,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { withTimeout } from "@oh-my-pi/pi-utils";
 import { createDashboardController } from "../../src/autoresearch/dashboard";
 import { createExperimentState } from "../../src/autoresearch/state";
+import { APPROVE_ARM_MS } from "../../src/modes/view-model/overlays/approval-dialog";
 import type { AutoresearchDashboardRuntime } from "../../src/ui/apps/autoresearch";
 import { presentFullscreen } from "../../src/ui/apps/fullscreen";
 import { GitHelp, gitHelpSheet } from "../../src/ui/apps/git";
@@ -245,7 +246,12 @@ describe("sheets Tern draws", () => {
 			{ id: "apply", label: "Approve" },
 		]);
 		expect(sheetOf(ui).props.head).toBe("Plan review");
-		ui.type(ENTER);
+		const now = vi.spyOn(Date, "now").mockReturnValue(Date.now() + APPROVE_ARM_MS);
+		try {
+			ui.type(ENTER);
+		} finally {
+			now.mockRestore();
+		}
 		expect(await choice).toBe("apply");
 	});
 
