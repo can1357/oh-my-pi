@@ -7,6 +7,10 @@
 - Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 
+### Fixed
+
+- Beyond-EOF `read` notices from shrunk files no longer replace earlier in-bounds read results in context, while mixed multi-range reads that still return source lines continue to supersede them ([#24894](https://github.com/can1357/oh-my-pi/pull/24894), [#23834](https://github.com/can1357/oh-my-pi/issues/23834)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

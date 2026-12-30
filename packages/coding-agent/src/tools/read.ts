@@ -2521,6 +2521,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (notices.length > 0) {
 			const notice = notices.join("\n");
 			const allRangesSkipped = skippedRanges === ranges.length;
+			if (allRangesSkipped) details.beyondEof = true;
 			outputText = appendReadBoundsNotice(outputText, notice, details, allRangesSkipped && fileSize > 0);
 		}
 		return { outputText, columnCut: cuts.cut, details };

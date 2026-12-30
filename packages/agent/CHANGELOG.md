@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Tool-output pruning no longer lets notice-only beyond-EOF reads supersede earlier in-bounds reads, while mixed multi-range reads that still deliver source lines remain eligible ([#24894](https://github.com/can1357/oh-my-pi/pull/24894), [#23834](https://github.com/can1357/oh-my-pi/issues/23834)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Fixed
