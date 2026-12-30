@@ -4190,11 +4190,16 @@ export function processInteractionUpdate(
 		const delta = value.text || "";
 		if (state.toolCallMarkupRefusal) return;
 		// The marker can straddle two deltas, so check the stored tail plus this delta before anything is stored.
-		const seam = (state.currentTextBlock?.text.slice(-(TOOL_CALL_MARKUP_LEAK.length - 1)) ?? "") + delta;
+		const tail = state.currentTextBlock?.text.slice(-(TOOL_CALL_MARKUP_LEAK.length - 1)) ?? "";
+		const seam = tail + delta;
+		let visible = delta;
 		if (seam.includes(TOOL_CALL_MARKUP_LEAK)) {
 			state.toolCallMarkupRefusal =
 				"Cursor emitted tool-call markup as text instead of a native tool call; the call did not run.";
-			return;
+			// Text this delta carries before the marker is kept, as it is when the marker arrives in a later delta.
+			const markerAt = seam.indexOf(TOOL_CALL_MARKUP_LEAK);
+			visible = markerAt > tail.length ? delta.slice(0, markerAt - tail.length) : "";
+			if (visible === "") return;
 		}
 		let block = state.currentTextBlock;
 		if (!block) {
@@ -4203,8 +4208,13 @@ export function processInteractionUpdate(
 			state.setTextBlock(block);
 			stream.push({ type: "text_start", contentIndex: output.content.length - 1, partial: output });
 		}
-		block.text += delta;
-		stream.push({ type: "text_delta", contentIndex: streamedBlockIndex(output, block), delta, partial: output });
+		block.text += visible;
+		stream.push({
+			type: "text_delta",
+			contentIndex: streamedBlockIndex(output, block),
+			delta: visible,
+			partial: output,
+		});
 	} else if (updateCase === "thinkingDelta") {
 		state.setFirstTokenTime();
 		let block = state.currentThinkingBlock;
