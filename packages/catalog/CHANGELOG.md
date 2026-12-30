@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Chat Completions handoffs on DS4 and SGLang now keep tool definitions in the rendered prompt so the server can reuse the cached conversation.
+- Chat Completions handoffs on DS4 and SGLang now keep tool definitions in the rendered prompt so the server can reuse the cached conversation ([#25187](https://github.com/can1357/oh-my-pi/pull/25187) by [@ultravioletcatastrophe](https://github.com/ultravioletcatastrophe)).
 
 ## [19.9.1] - 2026-12-30
 
