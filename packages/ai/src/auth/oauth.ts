@@ -19,6 +19,7 @@ import type {
 	OAuthAccessResolution,
 	OAuthAccountIdentity,
 	OAuthAccountSummary,
+	OAuthAdoption,
 	OAuthApi,
 	OAuthCredential,
 	OAuthLoginController,
@@ -26,6 +27,7 @@ import type {
 	OAuthRefreshByIdOptions,
 	OAuthSignOutOptions,
 	OAuthSignOutResult,
+	OAuthSourceLease,
 	StoredOAuthRefreshOptions,
 	StoredOAuthRefreshResult,
 } from "./types";
@@ -406,6 +408,11 @@ export class OAuthAccounts implements OAuthApi {
 	/** Force-refresh one stored credential by its durable row id. */
 	refresh(id: number, signal?: AbortSignal, options?: OAuthRefreshByIdOptions): Promise<AuthCredentialSnapshotEntry> {
 		return this.#deps.refresher.refreshById(id, signal, options);
+	}
+
+	/** Take a login over from another store. */
+	adopt(provider: string, credential: OAuthCredential, sourceLease: OAuthSourceLease): Promise<OAuthAdoption> {
+		return this.#deps.refresher.adopt(provider, credential, sourceLease);
 	}
 
 	/** Refresh one stored OAuth credential through the durable ownership path. */

@@ -294,8 +294,9 @@ export declare class DesktopSession {
 }
 
 /**
- * Incrementally ingests old/new text and computes an exact line diff on a
- * worker thread once both sides finish.
+ * Incrementally ingests old/new text and computes a line diff on a worker
+ * thread once both sides finish, with the limits of
+ * [`structured_patch_hunks`].
  *
  * Complete lines are observable during ingestion. Only equal leading lines
  * are declared stable before EOF; future input can change Myers alignment
@@ -326,7 +327,7 @@ export declare class DiffStream {
    * and back into the differ.
    */
   openFile(side: DiffSide, path: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<DiffStreamProgress>
-  /** Compute exact Myers runs and unified hunks off the JavaScript thread. */
+  /** Compute line runs and unified hunks off the JavaScript thread. */
   finish(context?: number | undefined | null): Promise<DiffStreamResult>
 }
 
@@ -1046,8 +1047,10 @@ export declare class RunTrace {
    * A null `unitIndices` replaces all units and the script; otherwise
    * retain the script and replace/append just the indexed `snapshot.units`.
    * All remaining `snapshot` fields replace their previous values.
+   * Serialized off the JS thread: a busy run can replace the whole journal
+   * between two polls.
    */
-  snapshotSince(since: number): string
+  snapshotSince(since: number): Promise<string>
   /**
    * Render directly over the borrowed native state; no snapshot or syntax
    * roundtrip.
@@ -1096,6 +1099,15 @@ export declare class Shell {
    * timed out.
    */
   run(options: ShellRunOptions, onChunk?: ((error: Error | null, chunk: string) => void) | undefined | null): Promise<ShellRunResult>
+  /**
+   * Run in this session with separate raw stdout and stderr buffers.
+   * Rejects before execution when the shell was created with `process: true`.
+   * Callbacks consume bytes synchronously, in order within each stream.
+   * Shell redirections apply before capture. Bypasses text minimization.
+   * Check `outputIncomplete` before trusting the bytes: a callback that
+   * blocks for over a second after the command exits can lose the rest.
+   */
+  runStreams(options: ShellRunOptions, onStdout: (error: Error | null, chunk: Buffer) => void, onStderr: (error: Error | null, chunk: Buffer) => void): Promise<ShellRunResult>
   /**
    * Abort all running commands for this shell session.
    *
@@ -2228,12 +2240,21 @@ export interface ChromiumProcess {
  */
 export declare function chromiumProcesses(executable: string, binaryName: string): Array<ChromiumProcess>
 
-/** Clipboard image payload encoded as PNG bytes. */
+/** Encoded clipboard picture and the MIME type of its bytes. */
 export interface ClipboardImage {
-  /** PNG-encoded image bytes. */
+  /** Encoded picture data. */
   data: Uint8Array
-  /** MIME type for the encoded image payload. */
+  /** Image MIME type, PNG unless the caller requests the original encoding. */
   mimeType: string
+}
+
+/** Controls whether clipboard reads can return the copied encoding. */
+export interface ClipboardImageOptions {
+  /**
+   * Keep a supported original image, including animations, instead of
+   * flattening to PNG.
+   */
+  preserveEncoding: boolean
 }
 
 /**
@@ -2268,13 +2289,11 @@ export interface ContextLine {
 }
 
 /**
- * Copy plain text to the system clipboard.
- *
- * # Parameters
- * - `text`: UTF-8 text to place on the clipboard.
+ * Copy plain text synchronously so writes stay in invocation order.
  *
  * # Errors
- * Returns an error if clipboard access fails.
+ * Returns a native error when the clipboard is unavailable or rejects the
+ * write.
  */
 export declare function copyToClipboard(text: string): void
 
@@ -2739,9 +2758,11 @@ export interface DesktopSessionOptions {
 /** What a typing call did. */
 export interface DesktopTypeResult {
   /**
-   * Why the text was sent but the target was not seen reading it before
-   * focus went back; absent when it was, or the backend does not wait for
-   * it (only Windows takeover typing does).
+   * Why the text was sent but the target may not have read it: Windows
+   * takeover typing did not see it read before focus went back, or the
+   * target of Windows background typing did not answer, or could not be
+   * asked before the run ended. Absent otherwise, and on backends that
+   * check neither.
    */
   unconfirmed?: string
   /**
@@ -2894,7 +2915,7 @@ export interface DiffStreamProgress {
   tooLarge: boolean
 }
 
-/** Exact line-diff output produced when a [`DiffStream`] finishes. */
+/** Line-diff output produced when a [`DiffStream`] finishes. */
 export interface DiffStreamResult {
   /** Line-token Myers runs used to align the complete files. */
   runs: Array<DiffRun>
@@ -3186,7 +3207,7 @@ export interface EnclosingBoundaryOptions {
  * (not resampled when it already has them), then partial alpha is composited
  * against `background_rgb` (packed `0xRRGGBB`). Fully transparent pixels
  * remain transparent. Encoding uses whole 6-pixel bands: a partial last band
- * is dropped, see [`band_rows`]. Prefer
+ * is dropped unless the entire image is shorter than one band. Prefer
  * [`encode_sixel_async`] unless the caller cannot wait: the decode, resize
  * and dither block the JS thread.
  *
@@ -4883,6 +4904,12 @@ export interface ProcessTerminateOptions {
   /** Also signal the process group when supported by the platform. */
   group?: boolean
   /**
+   * On Unix, send TERM to this process alone: it forwards the signal and
+   * exits once what it runs is gone. A hard kill still reaches the group and
+   * all descendants.
+   */
+  rootForwardsTerm?: boolean
+  /**
    * Milliseconds to wait after polite termination before hard-killing.
    * Omit to use the default grace period. Pass a negative value to skip the
    * graceful phase and hard-kill immediately.
@@ -5148,24 +5175,18 @@ export interface ReaderStep {
 }
 
 /**
- * Read an image from the system clipboard.
- *
- * Returns `Ok(None)` when no image data is available.
- *
- * # Errors
- * Returns an error if clipboard access fails or image encoding fails.
+ * Read a clipboard picture as PNG by default. A missing picture resolves
+ * empty; a failed transfer or undecodable bitmap rejects the promise.
  */
-export declare function readImageFromClipboard(): Promise<ClipboardImage | undefined | null>
+export declare function readImageFromClipboard(options?: ClipboardImageOptions | undefined | null): Promise<ClipboardImage | undefined | null>
 
 /**
- * Read plain text from the system clipboard.
- *
- * Returns `Ok(None)` when the clipboard holds no text, so callers can tell
- * "empty" from "unreadable" without spawning a shell bridge.
- *
- * # Errors
- * Returns an error if clipboard access fails.
+ * Read POSIX paths from macOS file-URL pasteboard items, in selection order.
+ * Other systems have no Finder selection.
  */
+export declare function readMacFileUrlsFromClipboard(): Promise<Array<string>>
+
+/** Read plain text off the JS thread. No text is distinct from a failed read. */
 export declare function readTextFromClipboard(): Promise<string | undefined | null>
 
 /** waitpid for a direct child (also one inherited across execReplace). */
@@ -5841,6 +5862,11 @@ export interface ShellRunOptions {
   /** Abort signal for cancelling the operation. */
   signal?: unknown
   /**
+   * Unix process shells only. Forward TERM without starting a deadline.
+   * The normal abort signal still bounds cleanup on a subsequent hangup.
+   */
+  termSignal?: AbortSignal
+  /**
    * Filesystem for this run and the background jobs it leaves, replacing
    * the session's; later runs see the session's filesystem again.
    */
@@ -5910,6 +5936,10 @@ export interface ShellRunResult {
    * output ended: a forward stalled past the per-chunk deadline or the
    * callback failed, and later output was discarded so the child could not
    * wedge. The exit status is still the command's own.
+   *
+   * With `runStreams`, also set when a stream was cut off before its end:
+   * by a read error, a cancel or timeout, or because a background job still
+   * held it open when the command exited.
    */
   outputIncomplete: boolean
   /**
@@ -6125,6 +6155,11 @@ export declare function startConsoleInputReader(callback: (err: null | Error, ch
  * Unified-diff hunks with jsdiff
  * `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`
  * semantics. `context` defaults to 4 like jsdiff.
+ *
+ * Past 5,120 added plus removed lines, the hunks still turn the old text into
+ * the new one, but they can differ from jsdiff's. Files with moved or repeated
+ * blocks can then show noticeably more changed lines, and distant edits in
+ * them can end up in one hunk.
  */
 export declare function structuredPatchHunks(oldText: string, newText: string, context?: number | undefined | null): Array<PatchHunk>
 
