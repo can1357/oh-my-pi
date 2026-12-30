@@ -1738,6 +1738,11 @@ export class BtwController {
 	#showHistory(store: BtwHistoryStore): BtwHistoryModel {
 		if (this.#historyOverlay && this.#historyPanel) {
 			this.#refreshHistory();
+			// If there's an active request for this store, select its record
+			const active = this.#activeRequest;
+			if (active && active.store === store && this.#isActiveRequest(active)) {
+				this.#historyPanel.showRecord(active.record.id);
+			}
 			return this.#historyPanel;
 		}
 		this.#hideInline();
