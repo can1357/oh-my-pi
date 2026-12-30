@@ -38,6 +38,7 @@ import {
 	toRequest,
 	wholeBlock,
 } from "./helpers/tai10-anthropic";
+import { captureFetch } from "./helpers/uai9";
 
 const umansModel: Model<"anthropic-messages"> = buildModel({
 	id: "umans-kimi-k2.7",
@@ -168,6 +169,34 @@ afterEach(() => {
 });
 
 withOfficialAnthropicEndpoint();
+describe("discovered Messages roots", () => {
+	const root = "https://gateway.example/v3/compat";
+	const reply = () => new Response(textFrames("ok").join(""), { headers: { "content-type": "text/event-stream" } });
+	const gatewayModel = (suffix: string, advertised: boolean | "other") =>
+		withCompat(
+			{},
+			{
+				id: "gateway-model",
+				provider: "custom-gateway",
+				baseUrl: root + suffix,
+				advertisedChatApis: advertised
+					? [advertised === "other" ? "openai-responses" : "anthropic-messages"]
+					: undefined,
+			},
+		);
+
+	it.each([
+		[false, false, "/v1/messages"],
+		["other", false, "/v1/messages"],
+		[true, true, "/messages?beta=true"],
+	] as const)("routes advertised=%s and OAuth=%s", async (advertised, isOAuth, expected) => {
+		const { fetch, requests } = captureFetch(reply);
+		const { result } = await run({ apiKey: "test-key", isOAuth, fetch }, gatewayModel("/", advertised));
+		expect(result.stopReason).toBe("stop");
+		expect(requests.map(request => request.url)).toEqual([root + expected]);
+		expect(requests[0].headers.get("authorization")).toBe("Bearer test-key");
+	});
+});
 
 describe("Anthropic refusal timeline", () => {
 	it("retains every observed SSE frame through refusal, with UTF-16 lengths but no payloads", async () => {

@@ -200,16 +200,18 @@ export interface AnthropicMessagesClientLike {
 export class AnthropicMessagesClient implements AnthropicMessagesClientLike {
 	readonly messages: AnthropicMessages;
 	readonly beta: { readonly messages: AnthropicMessages };
+	readonly messagesPath: "/messages" | "/v1/messages";
 	#http: AnthropicHttpClient;
 	/** Endpoint shared with the HTTP transport. */
 	get baseURL(): string {
 		return this.#http.baseURL;
 	}
 
-	constructor(options: AnthropicClientOptions) {
+	constructor(options: AnthropicClientOptions, messagesPath: "/messages" | "/v1/messages" = "/v1/messages") {
 		this.#http = new AnthropicHttpClient(options);
-		this.messages = new AnthropicMessages(this, "/v1/messages");
-		this.beta = { messages: new AnthropicMessages(this, "/v1/messages?beta=true") };
+		this.messagesPath = messagesPath;
+		this.messages = new AnthropicMessages(this, this.messagesPath);
+		this.beta = { messages: new AnthropicMessages(this, `${this.messagesPath}?beta=true`) };
 	}
 
 	request(path: string, params: MessageCreateParams, options?: AnthropicRequestOptions): AnthropicApiRequest {

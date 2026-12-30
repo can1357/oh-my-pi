@@ -6,7 +6,11 @@ import * as AIError from "../error";
 import type { Api, Model } from "../types";
 import { isFoundryEnabled } from "../utils/foundry";
 import type { AnthropicFetchOptions } from "./anthropic-client";
-import { normalizeAnthropicBaseUrl, resolveDirectAnthropicBaseUrl } from "./anthropic-state";
+import {
+	normalizeAnthropicBaseUrl,
+	resolveDirectAnthropicBaseUrl,
+	usesAdvertisedMessagesRoot,
+} from "./anthropic-state";
 import { resolveGitHubCopilotBaseUrl } from "./github-copilot-headers";
 import { isAnthropicMessagesModel } from "./transform-messages";
 
@@ -45,11 +49,12 @@ function foundryTlsOptionsCacheKey(): string {
 }
 
 export function resolveAnthropicBaseUrl(model: Model<"anthropic-messages">, apiKey?: string): string | undefined {
+	const preserveV1 = usesAdvertisedMessagesRoot(model);
 	if (model.provider === "github-copilot") {
-		return normalizeAnthropicBaseUrl(resolveGitHubCopilotBaseUrl(model.baseUrl, apiKey) ?? model.baseUrl);
+		return normalizeAnthropicBaseUrl(resolveGitHubCopilotBaseUrl(model.baseUrl, apiKey) ?? model.baseUrl, preserveV1);
 	}
 	if (model.compat.firstPartyProvider) return resolveDirectAnthropicBaseUrl(model);
-	return normalizeAnthropicBaseUrl(model.baseUrl);
+	return normalizeAnthropicBaseUrl(model.baseUrl, preserveV1);
 }
 
 function looksLikeFilePath(value: string): boolean {

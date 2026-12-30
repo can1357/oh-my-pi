@@ -259,6 +259,7 @@ import {
 	clearAnthropicFastModeFallback,
 	isAnthropicFastModeFallbackDisabled,
 	normalizeAnthropicBaseUrl,
+	usesAdvertisedMessagesRoot,
 } from "./anthropic-state";
 
 export {
@@ -1904,7 +1905,7 @@ const streamAnthropicOnce = (
 				api: output.api,
 				model: model.id,
 				method: "POST",
-				url: `${baseUrl}/v1/messages${isOAuthToken ? "?beta=true" : ""}`,
+				url: `${client.baseURL ?? baseUrl}${client instanceof AnthropicMessagesClient ? client.messagesPath : "/v1/messages"}${isOAuthToken ? "?beta=true" : ""}`,
 				body,
 			});
 			const preparedImages = await prepareAnthropicImageContext(
@@ -2380,7 +2381,7 @@ const streamAnthropicOnce = (
 							providerSessionState?.keepaliveSessions.set(keepaliveSession, requestId);
 							armClaudeCacheKeepalive(keepaliveSession, requestId, signal =>
 								touchClient.post(
-									CACHE_TOUCH_PATH,
+									touchClient.messagesPath === "/messages" ? "/messages/cache_touch" : CACHE_TOUCH_PATH,
 									{ request_id: requestId },
 									{ headers: { "anthropic-beta": cacheTouchBetas }, signal, maxRetries: 0 },
 								),
@@ -3557,7 +3558,10 @@ function createClient(
 	args: AnthropicClientOptionsArgs,
 ): { client: AnthropicMessagesClient; isOAuthToken: boolean; defaultHeaders?: Record<string, string> } {
 	const { isOAuthToken: oauthToken, ...clientOptions } = buildAnthropicClientOptions({ ...args, model });
-	const client = new AnthropicMessagesClient(clientOptions);
+	const client = new AnthropicMessagesClient(
+		clientOptions,
+		usesAdvertisedMessagesRoot(model) ? "/messages" : "/v1/messages",
+	);
 	return { client, isOAuthToken: oauthToken, defaultHeaders: clientOptions.defaultHeaders };
 }
 

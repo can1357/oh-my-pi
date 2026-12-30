@@ -11,23 +11,30 @@ export const ANTHROPIC_PROVIDER_SESSION_STATE_KEY = "anthropic-messages";
 /** Caller-map anchor for session-scoped opaque injected clients. */
 export const ANTHROPIC_OPAQUE_CLIENT_ANCHOR_KEY = "anthropic-opaque-clients";
 
-/** Normalize an Anthropic base URL to its origin path without `/v1`. */
-export function normalizeAnthropicBaseUrl(baseUrl?: string): string | undefined {
+export function usesAdvertisedMessagesRoot(model: Pick<Model<Api>, "advertisedChatApis">): boolean {
+	return model.advertisedChatApis?.includes("anthropic-messages") ?? false;
+}
+
+/** Normalize an Anthropic base URL, removing `/v1` unless it is part of the request root. */
+export function normalizeAnthropicBaseUrl(baseUrl?: string, preserveV1 = false): string | undefined {
 	const trimmed = baseUrl?.trim();
 	if (!trimmed) return undefined;
 	const withoutTrailingSlashes = trimmed.replace(/\/+$/, "");
-	return withoutTrailingSlashes.endsWith("/v1") ? withoutTrailingSlashes.slice(0, -3) : withoutTrailingSlashes;
+	return !preserveV1 && withoutTrailingSlashes.endsWith("/v1")
+		? withoutTrailingSlashes.slice(0, -3)
+		: withoutTrailingSlashes;
 }
 
 /** Resolve the endpoint for a first-party Anthropic model without loading its provider implementation. */
 export function resolveDirectAnthropicBaseUrl(model: Model<Api>): string {
+	const preserveV1 = isAnthropicMessagesModel(model) && usesAdvertisedMessagesRoot(model);
 	if (isFoundryEnabled()) {
-		const foundryBaseUrl = normalizeAnthropicBaseUrl($env.FOUNDRY_BASE_URL);
+		const foundryBaseUrl = normalizeAnthropicBaseUrl($env.FOUNDRY_BASE_URL, preserveV1);
 		if (foundryBaseUrl) return foundryBaseUrl;
 	}
-	const configured = normalizeAnthropicBaseUrl(model.baseUrl);
+	const configured = normalizeAnthropicBaseUrl(model.baseUrl, preserveV1);
 	if (configured && !isOfficialAnthropicApiUrl(configured)) return configured;
-	return normalizeAnthropicBaseUrl($env.ANTHROPIC_BASE_URL) ?? configured ?? "https://api.anthropic.com";
+	return normalizeAnthropicBaseUrl($env.ANTHROPIC_BASE_URL, preserveV1) ?? configured ?? "https://api.anthropic.com";
 }
 
 /**
@@ -100,7 +107,7 @@ export function isAnthropicFastModeFallbackDisabled(
 	if (!providerSessionState || !isAnthropicMessagesModel(model)) return false;
 	const baseUrl = model.compat.firstPartyProvider
 		? resolveDirectAnthropicBaseUrl(model)
-		: (normalizeAnthropicBaseUrl(model.baseUrl) ?? "https://api.anthropic.com");
+		: (normalizeAnthropicBaseUrl(model.baseUrl, usesAdvertisedMessagesRoot(model)) ?? "https://api.anthropic.com");
 	const key = anthropicProviderSessionStateKey(baseUrl, model.id);
 	const state = providerSessionState.get(key);
 	return state !== undefined && "fastModeDisabled" in state && state.fastModeDisabled === true;

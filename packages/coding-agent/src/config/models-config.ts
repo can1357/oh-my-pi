@@ -235,7 +235,13 @@ function validateProviderHasSettings(
 }
 
 function validateDiscoveryApi(providerName: string, config: ProviderValidationConfig, mode: ProviderValidationMode) {
-	if (mode !== "models-config" || !config.discovery || config.discovery.type === "proxy") return;
+	if (
+		mode !== "models-config" ||
+		!config.discovery ||
+		config.discovery.type === "proxy" ||
+		config.discovery.type === "openai-models-list"
+	)
+		return;
 	if (resolveProviderApi(config)) return;
 	throw new Error(
 		`Provider ${providerName}: "api" or "type" is required when discovery is enabled at provider level.`,
