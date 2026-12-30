@@ -46,6 +46,14 @@ export function assistantHasVisibleContent(message: AssistantAgentMessage): bool
 	);
 }
 
+/** Snapshot the displayed content, keeping a selector's wire payload lazy for extension renderers. */
+export function copyAssistantForDisplay(message: AssistantAgentMessage): AssistantAgentMessage {
+	const copy = { ...message };
+	const payload = Object.getOwnPropertyDescriptor(message, "providerPayload");
+	if (payload?.enumerable === false) Object.defineProperty(copy, "providerPayload", payload);
+	return copy;
+}
+
 /**
  * Split mixed assistant turns into visible text before tool execution and
  * visible text segments that must render immediately after the preceding tool.
@@ -68,13 +76,14 @@ export function splitAssistantMessageToolTimeline(message: AssistantAgentMessage
 	let lastToolCallId: string | undefined;
 	let sawToolCall = false;
 
-	const displaySegment = (content: AssistantAgentMessage["content"]): AssistantAgentMessage => ({
-		...message,
-		content,
-		stopReason: "stop",
-		errorMessage: undefined,
-		retryRecovery: undefined,
-	});
+	const displaySegment = (content: AssistantAgentMessage["content"]): AssistantAgentMessage => {
+		const segment = copyAssistantForDisplay(message);
+		segment.content = content;
+		segment.stopReason = "stop";
+		segment.errorMessage = undefined;
+		segment.retryRecovery = undefined;
+		return segment;
+	};
 
 	const flushPendingAfterTool = () => {
 		if (!lastToolCallId || pendingAfterTool.length === 0) return;
