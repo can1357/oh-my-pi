@@ -103,6 +103,37 @@ print(json.dumps([success.isError, failure["isError"], failure.isError]))`;
 		});
 	}
 
+	it("lets a Python task that outlived its cell write(), and says why it cannot call a tool", async () => {
+		await using dir = await TempDir.create("eval-leftover-task-");
+		const toolSession = { ...session(() => []), cwd: dir.path() };
+		const options = { sessionId: "leftover-task", cwd: dir.path(), toolSession };
+		await executePython(
+			`import asyncio
+gate = asyncio.Event()
+async def late_write():
+    await gate.wait()
+    write("late.txt", "late")
+async def late_call():
+    await gate.wait()
+    await tool.read(path="late.txt")
+writing = asyncio.create_task(late_write())
+calling = asyncio.create_task(late_call())`,
+			options,
+		);
+		const settled = await executePython(
+			`gate.set()
+await writing
+try:
+    await calling
+except RuntimeError as error:
+    print(error)`,
+			options,
+		);
+		expect(settled.exitCode).toBe(0);
+		expect(settled.output).toContain("a task left running after its cell cannot call tools");
+		expect(await Bun.file(dir.join("late.txt")).text()).toBe("late");
+	});
+
 	for (const language of ["js", "py"] satisfies ("js" | "py")[]) {
 		it(`preserves native frame pixels through ${language} bridge, print, Eval and provider normalization`, async () => {
 			const seed = Buffer.from(
