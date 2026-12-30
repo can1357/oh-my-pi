@@ -81,41 +81,32 @@ export class SessionAtomRefs {
 		this.#nextAudio = 0;
 		this.#nextAttachment = 0;
 		for (const entry of entries) {
-			if (entry.type !== "message") continue;
-			this.#observeMessage(entry.message);
+			if (entry.type === "message") this.#observeMessage(entry.message);
+			// Skill prompts and attachment notices are saved as their own entry type.
+			else if (entry.type === "custom_message") this.#observeCustomMessage(entry);
 		}
 	}
 
 	/** Observe a queued or appended message so live counters stay ahead of pending messages. */
 	#observeMessage(message: AgentMessage): void {
-		if (message.role === "custom") {
-			if (
-				(message.customType === IMAGE_ATTACHMENT_TYPE ||
-					message.customType === VIDEO_ATTACHMENT_TYPE ||
-					message.customType === AUDIO_ATTACHMENT_TYPE) &&
-				isRecord(message.details)
-			) {
-				const ref = typeof message.details.ref === "number" ? message.details.ref : undefined;
-				if (ref && Number.isSafeInteger(ref) && ref > 0) {
-					if (message.customType === VIDEO_ATTACHMENT_TYPE) {
-						if (ref > this.#nextVideo) this.#nextVideo = ref;
-					} else if (message.customType === AUDIO_ATTACHMENT_TYPE) {
-						if (ref > this.#nextAudio) this.#nextAudio = ref;
-					} else if (ref > this.#nextImage) {
-						this.#nextImage = ref;
-					}
-				}
-				return;
-			}
-			if (message.customType === SKILL_PROMPT_TYPE && isRecord(message.details)) {
-				if (Array.isArray(message.details.richText)) this.#observeRichText(message.details.richText);
-				if (Array.isArray(message.details.argsRichText)) this.#observeRichText(message.details.argsRichText);
-				return;
-			}
-		}
+		if (message.role === "custom") this.#observeCustomMessage(message);
 		if (message.role === "user" && message.richText) {
 			this.#observeRichText(message.richText);
 		}
+	}
+
+	#observeCustomMessage({ customType, details }: { readonly customType: string; readonly details?: unknown }): void {
+		if (!isRecord(details)) return;
+		if (customType === SKILL_PROMPT_TYPE) {
+			if (Array.isArray(details.richText)) this.#observeRichText(details.richText);
+			if (Array.isArray(details.argsRichText)) this.#observeRichText(details.argsRichText);
+			return;
+		}
+		const ref = details.ref;
+		if (typeof ref !== "number" || !Number.isSafeInteger(ref)) return;
+		if (customType === VIDEO_ATTACHMENT_TYPE) this.#nextVideo = Math.max(this.#nextVideo, ref);
+		else if (customType === AUDIO_ATTACHMENT_TYPE) this.#nextAudio = Math.max(this.#nextAudio, ref);
+		else if (customType === IMAGE_ATTACHMENT_TYPE) this.#nextImage = Math.max(this.#nextImage, ref);
 	}
 
 	#observeRichText(rich: RichText): void {

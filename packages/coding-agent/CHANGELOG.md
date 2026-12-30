@@ -6,6 +6,7 @@
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
+- Videos attached to a `/skill:` prompt are sent as videos to models that take video input instead of as a contact sheet, and its pasted images and videos come with their file paths ([#24420](https://github.com/can1357/oh-my-pi/pull/24420) by [@camjac251](https://github.com/camjac251))
 
 ### Added
 

@@ -6,6 +6,7 @@ import { type BuiltSkillPromptMessage, getSkillSlashCommandName, parseSkillInvoc
 import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
 import type { AgentSession } from "../session/agent-session";
 import type { DroppedPrompt } from "../session/agent-session-types";
+import { imageAttachmentSource } from "../utils/image-source";
 import type { InteractiveModeContext } from "./types";
 
 type SkillCommandHost = Pick<
@@ -81,7 +82,8 @@ export function createSkillPromptMessage(built: BuiltSkillPromptMessage, images?
 			if (slots.has(n)) continue;
 			richText ??= [...details.richText];
 			if (richText.length) richText.push(" ");
-			richText.push({ type: "image", n });
+			const video = imageAttachmentSource(images[n - 1]!)?.kind === "video";
+			richText.push({ type: video ? "video" : "image", n });
 		}
 		if (richText) details = { ...details, richText };
 	}
