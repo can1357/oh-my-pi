@@ -35,6 +35,7 @@ use crate::bre;
 use crate::host::{AsyncUtility, Host, StdoutFile, StreamWriter, strip_errno};
 use crate::locale;
 use crate::root_guard;
+use crate::search_output::SearchOutput;
 use crate::stdio;
 
 /// `grep`'s spelling of the [`root_guard`] escape hatch; it has no depth cap.
@@ -1439,13 +1440,21 @@ impl Input {
 	}
 }
 
-/// A scan's input, with a host only when output can be delivered immediately.
+/// Where a scan delivers matches between reads, if it streams its output.
+#[derive(Clone, Copy)]
+enum ScanDelivery<'a> {
+	Buffered,
+	Host(&'a Host),
+	Worker(&'a SearchOutput),
+}
+
+/// A scan's input and the destination it can drain before the next read.
 enum ScanInput<'a> {
 	Stdin(&'a mut Host),
 	File {
-		input: &'a mut Input,
-		halt: &'a Halt,
-		host: Option<&'a mut Host>,
+		input:    &'a mut Input,
+		halt:     &'a Halt,
+		delivery: ScanDelivery<'a>,
 	},
 }
 
@@ -1462,10 +1471,10 @@ impl ScanInput<'_> {
 		}
 	}
 
-	fn host(&self) -> Option<&Host> {
+	fn delivery(&self) -> ScanDelivery<'_> {
 		match self {
-			Self::Stdin(host) => Some(host),
-			Self::File { host, .. } => host.as_deref(),
+			Self::Stdin(host) => ScanDelivery::Host(host),
+			Self::File { delivery, .. } => *delivery,
 		}
 	}
 }
@@ -1487,7 +1496,7 @@ async fn scan<M: Matcher, W: Write>(
 ) -> (SearchResult, io::Result<()>) {
 	let binary = AtomicBool::new(false);
 	let first_group = opts.separate_inputs.then_some(grouped);
-	if opts.line_buffered {
+	if opts.line_buffered && matches!(input.delivery(), ScanDelivery::Host(_)) {
 		let pending = parking_lot::Mutex::new(Records::default());
 		let mut writer = RecordWriter(&pending);
 		let mut sink = GrepSink {
@@ -1533,7 +1542,7 @@ async fn scan_into<M: Matcher, W: Write, D: Write>(
 		// input once its first read returns, and never runs the matcher.
 		input.read(buf).await?;
 		sink.write_path_record()?;
-		return deliver_scan_output(input.host(), delivery.as_mut()).await;
+		return deliver_scan_output(input.delivery(), delivery.as_mut()).await;
 	}
 	let terminator = bound_terminator(searcher, sink.matcher);
 	let binary = sink.binary;
@@ -1561,26 +1570,27 @@ async fn scan_into<M: Matcher, W: Write, D: Write>(
 		}
 		check_run(terminator, &mut run, chunk)?;
 		let more = search.push(chunk)?;
-		deliver_scan_output(input.host(), delivery.as_mut()).await?;
+		deliver_scan_output(input.delivery(), delivery.as_mut()).await?;
 		if !more {
 			break;
 		}
 	}
 	search.finish()?;
-	deliver_scan_output(input.host(), delivery.as_mut()).await
+	deliver_scan_output(input.delivery(), delivery.as_mut()).await
 }
 
 /// Drains queued records individually, or delivers a plain stdout batch.
 async fn deliver_scan_output<W: Write>(
-	host: Option<&Host>,
+	target: ScanDelivery<'_>,
 	delivery: Option<&mut RecordDelivery<'_, W>>,
 ) -> io::Result<()> {
-	let Some(host) = host else {
-		return Ok(());
-	};
-	match delivery {
-		Some(delivery) => delivery.drain(host).await,
-		None => host.flush_output().await,
+	match target {
+		ScanDelivery::Buffered => Ok(()),
+		ScanDelivery::Worker(output) => output.deliver().await,
+		ScanDelivery::Host(host) => match delivery {
+			Some(delivery) => delivery.drain(host).await,
+			None => host.flush_output().await,
+		},
 	}
 }
 
@@ -1599,6 +1609,13 @@ impl Worker {
 struct Listed {
 	layer: omp_xfs::Fs,
 	files: walk::Collection,
+}
+
+/// Output is ordered by the directory consumer or streamed by the active file.
+enum FileOutput<'a> {
+	Buffered,
+	Host(&'a Host, &'a mut StreamWriter),
+	Worker(&'a SearchOutput),
 }
 
 /// Everything the concurrent per-file searches of one directory operand share.
@@ -1678,7 +1695,7 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 		&self,
 		worker: &mut Worker,
 		index: usize,
-		stream: Option<(&mut Host, &mut StreamWriter)>,
+		stream: FileOutput<'_>,
 		grouped: bool,
 	) -> FileSearch {
 		let listed = self.listed.as_ref().expect("a directory search lists its files");
@@ -1695,15 +1712,16 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 		found
 	}
 
-	async fn search(
-		&self,
-		worker: &mut Worker,
-		path: &Path,
-		stream: Option<(&mut Host, &mut StreamWriter)>,
-		grouped: bool,
-	) -> FileSearch {
-		let display_path = display_path_for_operand(&self.operand, &self.resolved, path);
-		self.search_at(worker, path, &display_path, stream, grouped).await
+	async fn search_named(&self, output: &SearchOutput, grouped: bool) -> FileSearch {
+		let display = display_path_for_operand(&self.operand, &self.resolved, &self.resolved);
+		self.search_at(
+			&mut self.worker(),
+			&self.resolved,
+			&display,
+			FileOutput::Worker(output),
+			grouped,
+		)
+		.await
 	}
 
 	/// The search of a file that is also the file stdout lands in, refused
@@ -1741,7 +1759,7 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 		worker: &mut Worker,
 		path: &Path,
 		display_path: &Path,
-		stream: Option<(&mut Host, &mut StreamWriter)>,
+		stream: FileOutput<'_>,
 		grouped: bool,
 	) -> FileSearch {
 		match self.open(worker, path).await {
@@ -1751,16 +1769,18 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 				}
 				let display = display_path.as_os_str().as_encoded_bytes();
 				let Worker { searcher, buf, out, .. } = worker;
-				let searched = match stream {
-					Some((host, output)) => {
-						let mut input = ScanInput::File { input: &mut input, halt: &self.halt, host: Some(host) };
-						scan(&mut input, searcher, &self.matcher, &self.opts, display, buf, output, grouped).await
-					},
-					None => {
-						let mut input = ScanInput::File { input: &mut input, halt: &self.halt, host: None };
-						scan(&mut input, searcher, &self.matcher, &self.opts, display, buf, out, grouped).await
+				let mut writer;
+				let (delivery, mut output): (_, &mut (dyn Write + Send)) = match stream {
+					FileOutput::Buffered => (ScanDelivery::Buffered, out),
+					FileOutput::Host(host, out) => (ScanDelivery::Host(host), out),
+					FileOutput::Worker(target) => {
+						writer = target.writer(None);
+						(ScanDelivery::Worker(target), &mut writer)
 					},
 				};
+				let mut input = ScanInput::File { input: &mut input, halt: &self.halt, delivery };
+				let searched =
+					scan(&mut input, searcher, &self.matcher, &self.opts, display, buf, &mut output, grouped).await;
 				self.finish(display_path, searched, worker.take_out())
 			},
 			Err(error) => {
@@ -1844,7 +1864,7 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 	if opts.line_buffered {
 		let mut worker = shared.worker();
 		for index in 0..count {
-			let found = shared.search_listed(&mut worker, index, Some((host, out)), *grouped).await;
+			let found = shared.search_listed(&mut worker, index, FileOutput::Host(host, out), *grouped).await;
 			any |= found.publish(host, out, had_error, grouped, opts)?;
 			host.sync_output().await?;
 			if opts.quiet && any {
@@ -1861,7 +1881,7 @@ async fn search_dir<M: Matcher + Clone + Send + Sync + 'static>(
 		move |mut worker: Worker, index: usize| {
 			let shared = Arc::clone(&shared);
 			async move {
-				let found = shared.search_listed(&mut worker, index, None, false).await;
+				let found = shared.search_listed(&mut worker, index, FileOutput::Buffered, false).await;
 				(worker, found)
 			}
 		}
@@ -2264,19 +2284,16 @@ async fn execute_search<M: Matcher + Clone + Send + Sync + 'static>(
 					opts:     opts.clone(),
 					stdout:   host.stdout_file(),
 				};
-				let found = if opts.line_buffered {
-					shared.search(&mut shared.worker(), &resolved, Some((host, &mut out)), grouped).await
-				} else {
-					// Dropping this body raises the halt flag the search checks between reads.
-					match tokio::spawn(async move {
-						let mut worker = shared.worker();
-						shared.search(&mut worker, &resolved, None, grouped).await
-					})
-					.await
-					{
-						Ok(found) => found,
-						Err(join) => std::panic::resume_unwind(join.into_panic()),
-					}
+				let found = match SearchOutput::run(host, async move |output| shared.search_named(output, grouped).await).await {
+					Ok(found) => found,
+					Err(error) if error.kind() == io::ErrorKind::BrokenPipe => return crate::host::SIGPIPE_EXIT_CODE,
+					Err(error) => {
+						had_error = true;
+						if !opts.no_messages {
+							let _ = writeln!(host.stderr, "grep: {}: {}", operand.display(), strip_errno(&error));
+						}
+						continue;
+					},
 				};
 				match found.publish(host, &mut out, &mut had_error, &mut grouped, opts) {
 					Ok(matched) => any_match |= matched,

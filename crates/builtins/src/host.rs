@@ -1062,6 +1062,12 @@ impl Host {
 		}
 	}
 
+	/// Shares an async utility's stdout buffer with its dedicated search worker.
+	#[cfg(feature = "util.grep")]
+	pub(crate) fn async_stdout(&self) -> AsyncOut {
+		self.async_out.as_ref().expect("async search host").stdout.clone()
+	}
+
 	/// Delivers pending output of stdout and stderr: everything for non-file destinations, regular-file output once 64 KiB is pending; returns at once when nothing is due.
 	///
 	/// Output of an async utility sits in memory until this runs; the adapter

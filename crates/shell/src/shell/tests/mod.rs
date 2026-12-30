@@ -478,7 +478,6 @@ fn capture_on_single_worker(command: &'static str) -> (ShellExecuteResult, Strin
 /// five seconds. The deadline lives on the calling thread, so it still
 /// fires when a builtin blocks the runtime's only worker, and starts once
 /// this thread holds [`shell_test_lock`].
-#[cfg(unix)]
 fn capture_on_runtime(
 	command: &'static str,
 	cwd: Option<std::path::PathBuf>,

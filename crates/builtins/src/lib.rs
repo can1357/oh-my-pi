@@ -169,6 +169,8 @@ mod fold;
 mod fswatch;
 #[cfg(feature = "util.grep")]
 mod grep;
+#[cfg(feature = "util.grep")]
+mod search_output;
 #[cfg(feature = "util.head")]
 mod head;
 #[cfg(feature = "util.hostname")]
