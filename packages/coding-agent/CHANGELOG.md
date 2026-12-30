@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- OTLP metrics from concurrent `omp` processes no longer land on the same series: each process exports its own `service.instance.id`, and usage metrics no longer carry the per-spawn `omp.gen_ai.agent.id` label, so dashboards that group by that label must change ([#10840](https://github.com/can1357/oh-my-pi/issues/10840), [#19961](https://github.com/can1357/oh-my-pi/pull/19961) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ### Changed
 
 - Automatic forked side turns (`title-fork`, subagent completion probes, speculative/bridge/idle `handoff`, composer and precise predictions, and idle recaps) now respect each model's `side-turn-cache` capability, avoiding cold full-transcript replays on stateful transports such as `antigravity-acp` ([#23932](https://github.com/can1357/oh-my-pi/issues/23932), [#21841](https://github.com/can1357/oh-my-pi/issues/21841)).
@@ -9,7 +13,6 @@
 ### Fixed
 
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
-- Fixed OTLP metrics from concurrent `omp` processes landing on the same series: each process exports its own `service.instance.id`, and usage metrics no longer carry the per-spawn `omp.gen_ai.agent.id` label ([#10840](https://github.com/can1357/oh-my-pi/issues/10840), [#19961](https://github.com/can1357/oh-my-pi/pull/19961) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.8.10] - 2026-12-22
 
