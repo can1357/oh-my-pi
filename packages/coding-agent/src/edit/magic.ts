@@ -436,9 +436,10 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 			},
 			{ signal: combined, provider: model.provider },
 		).catch(error => {
-			// Backoff rejects with the abort reason instead of returning an aborted reply.
-			// Only the local deadline becomes a per-file timeout; caller cancellation stays distinct.
-			if (timeout.aborted && !signal?.aborted) throw abortError();
+			// Backoff rejects with the combined signal's reason instead of returning an aborted reply.
+			// Only the deadline's own reason becomes a per-file timeout: any other rejection (a cost-cap
+			// refusal raised after the deadline fired) keeps propagating, and caller cancellation stays distinct.
+			if (timeout.aborted && error === timeout.reason && !signal?.aborted) throw abortError();
 			throw error;
 		});
 		if (response.stopReason === "error") {
