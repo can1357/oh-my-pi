@@ -97,6 +97,7 @@ import {
 	cfgToolsCommands,
 } from "./settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
+import { cfgEditMode } from "../edit/settings";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
@@ -841,6 +842,8 @@ async function buildBuiltinToolPlan(
 			}
 		}
 	}
+	// Keep edit and its bash fallback consistent with this plan's names throughout reconciliation.
+	const editMode = cfgEditMode.get(session.settings);
 	const isToolAllowed = (name: string) => {
 		// Never in the default set. Explicitly activatable while goal.enabled and
 		// no goal record exists yet — /guided-goal enables it so the agent can
@@ -862,7 +865,7 @@ async function buildBuiltinToolPlan(
 		) {
 			return false;
 		}
-		return isBuiltinToolEnabled(session, name, allowEval);
+		return isBuiltinToolEnabled(session, name, allowEval, editMode);
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {
 		requestedTools.push("yield");

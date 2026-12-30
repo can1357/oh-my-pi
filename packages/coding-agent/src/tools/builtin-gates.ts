@@ -1,3 +1,4 @@
+import type { EditModeSetting } from "../edit/settings";
 import { cfgTaskMaxRecursionDepth } from "../task/settings";
 import { canSpawnAtDepth } from "../task/types";
 import { resolveAdvertisedEvalBackends } from "./eval-backends";
@@ -17,6 +18,7 @@ export function isBuiltinToolEnabled(
 	session: Pick<ToolSession, "settings" | "cwd" | "taskDepth" | "enableLsp" | "modelRegistry" | "getActiveModel">,
 	name: string,
 	allowEval?: boolean,
+	editMode?: EditModeSetting,
 ): boolean {
 	if (name === "find") return isFindEnabled(session);
 	if (name === "task") return canUseTaskTool(session);
@@ -26,5 +28,5 @@ export function isBuiltinToolEnabled(
 		const backends = resolveAdvertisedEvalBackends(session);
 		return backends.js || backends.python;
 	}
-	return settingsAllowTool(session.settings, name);
+	return settingsAllowTool(session.settings, name, editMode);
 }

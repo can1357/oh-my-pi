@@ -4,7 +4,7 @@ import { combine, register, type ScopeLike } from "../config/registry";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
 import { cfgBashEnabled } from "../exec/settings";
-import { cfgEditMode } from "../edit/settings";
+import { cfgEditMode, type EditModeSetting } from "../edit/settings";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { cfgEvalJs, cfgEvalPy } from "../eval/settings";
 import { cfgLspEnabled } from "../lsp/settings";
@@ -1558,11 +1558,13 @@ export const cfgDevAutoqaConsent = register({
 });
 
 /** Settings gates shared by tool registration and the grants shown in the task description. */
-export function settingsAllowTool(scope: ScopeLike, name: string): boolean {
+export function settingsAllowTool(scope: ScopeLike, name: string, editMode?: EditModeSetting): boolean {
 	if (name === "lsp") return cfgLspEnabled.get(scope);
-	if (name === "edit") return cfgEditMode.get(scope) !== "none";
-	// Without an edit tool, bash is the remaining way to modify existing files.
-	if (name === "bash") return cfgEditMode.get(scope) === "none" || cfgBashEnabled.get(scope);
+	if (name === "edit" || name === "bash") {
+		// Without an edit tool, bash is the remaining way to modify existing files.
+		const editDisabled = (editMode ?? cfgEditMode.get(scope)) === "none";
+		return name === "edit" ? !editDisabled : editDisabled || cfgBashEnabled.get(scope);
+	}
 	if (name === "debug") return cfgDebugEnabled.get(scope);
 	if (name === "todo") return cfgTodoEnabled.get(scope);
 	if (name === "glob") return cfgGlobEnabled.get(scope);
