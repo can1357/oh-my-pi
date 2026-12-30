@@ -6,6 +6,7 @@
 
 - `omp auth-gateway serve --session-memory=<MB>` sets how much memory the gateway uses for conversations kept between turns, for running it on small devices ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
 - `models.yml` now documents and checks `compat.supportsObfuscationOptOut`; `false` stops omp sending `stream_options` on Responses requests, for proxies that reject it.
+- Set `composer.predictionModel` to a model or role to get suggestions without switching your conversation model ([#16287](https://github.com/can1357/oh-my-pi/issues/16287)) ([#24030](https://github.com/can1357/oh-my-pi/pull/24030) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Changed
 

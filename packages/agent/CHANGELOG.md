@@ -5,6 +5,7 @@
 ### Fixed
 
 - Remote compaction no longer splits an emoji or other supplementary character when shortening a kept user message, which made every later request fail with HTTP 400 ([#24857](https://github.com/can1357/oh-my-pi/issues/24857)).
+- Fitting a request to a nearly full context window no longer raises an output cap below 1,024 tokens ([#24030](https://github.com/can1357/oh-my-pi/pull/24030) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.8.16] - 2026-12-29
 
