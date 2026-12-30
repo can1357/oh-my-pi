@@ -693,6 +693,32 @@ export interface StoredOAuthRefreshOptions<T extends OAuthCredential = OAuthCred
 	disabledCause?: (error: unknown) => string;
 }
 
+/** The refresh lease a store holds on the login it hands over. */
+export interface OAuthSourceLease {
+	credentialId: number;
+	owner: string;
+}
+
+/**
+ * How taking a login over from another store ended. Only `adopted` moves
+ * ownership; after any other outcome the source keeps its login.
+ *
+ * - `adopted`: this store refreshed the login and keeps it; the source's refresh token is spent.
+ * - `held`: this store already has another login for the same account, or an API key for the provider.
+ * - `same-store`: the source is this very store.
+ * - `rejected`: the provider refused the refresh token.
+ * - `unserved`: this store does not serve the provider.
+ * - `failed`: the refresh failed for another reason; nothing new was kept.
+ */
+export type OAuthAdoptionOutcome = "adopted" | "held" | "same-store" | "rejected" | "unserved" | "failed";
+
+/** Answer to {@link OAuthApi.adopt}. */
+export interface OAuthAdoption {
+	outcome: OAuthAdoptionOutcome;
+	/** Why the outcome is not `adopted`, where there is more to say. */
+	reason?: string;
+}
+
 /** Result of a stored OAuth refresh attempt. */
 export interface StoredOAuthRefreshResult<T extends OAuthCredential = OAuthCredential> {
 	credential: T | undefined;
@@ -1320,6 +1346,11 @@ export interface OAuthApi {
 	 * {@link OAuthRefreshByIdOptions.reason} `"auth-recovery"` returns its recent mint.
 	 */
 	refresh(id: number, signal?: AbortSignal, options?: OAuthRefreshByIdOptions): Promise<AuthCredentialSnapshotEntry>;
+	/**
+	 * Take a login over from another store, for the auth-broker `POST
+	 * /v1/credential/adopt` route. See {@link OAuthAdoptionOutcome}.
+	 */
+	adopt(provider: string, credential: OAuthCredential, sourceLease: OAuthSourceLease): Promise<OAuthAdoption>;
 	/**
 	 * Refresh one stored OAuth credential under durable row ownership.
 	 */
