@@ -345,12 +345,8 @@ async fn required_approval_watches_the_input_and_its_marker() {
 	assert_eq!(code, 1);
 }
 
-/// An approved `.envrc` can add a watch with any direnv on the host: the
-/// standard library's `watch_file` runs `"$direnv" watch bash`, and `direnv`
-/// is a shell variable the script may point anywhere. Releases before 2.33
-/// marshal the Go field names (`Path`, `Modtime`, `Exists`), so reading only
-/// the lower-case names left an entry with an empty path and no timestamp,
-/// and an unchanged file read as changed on every load.
+/// Read with lower-case names only, such an entry has no path or timestamp, so
+/// an unchanged file reads as changed on every load.
 #[tokio::test]
 async fn watch_list_imports_pre_2_33_field_names() {
 	let tree = Sandbox::new();

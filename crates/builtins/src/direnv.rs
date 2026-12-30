@@ -350,11 +350,8 @@ impl FileTimes {
 			Value::Null => {},
 			Value::Array(items) => {
 				for item in &items {
-					// direnv before 2.33 marshals Go field names (`Path`,
-					// `Modtime`, `Exists`); later releases use lower-case json
-					// tags. An approved `.envrc` reaches either, because
-					// `watch_file` runs `"$direnv" watch bash` and `direnv`
-					// is a shell variable the script may point anywhere.
+					// A host direnv before 2.33 wrote Go field names (`Path`,
+					// `Modtime`, `Exists`); later ones use lower case.
 					let field = |lower: &str, upper: &str| {
 						let value = &item[lower];
 						if value.is_null() { &item[upper] } else { value }
