@@ -1297,10 +1297,56 @@ describe("lsp regressions", () => {
 			"run#2",
 			'Symbol "run" not found on line 1; nearest: line 3',
 		],
+		[
+			"part of a longer name on the line",
+			"def test_real_packet_counts():\n",
+			1,
+			"test_real",
+			'Symbol "test_real" not found on line 1; only part of "test_real_packet_counts" on line 1',
+		],
+		[
+			"part of longer names on other lines",
+			"rerun();\n\n\nTestRunner();\n",
+			3,
+			"run",
+			'Symbol "run" not found on line 3; only part of "TestRunner" on line 4',
+		],
+		[
+			"part of a name with other letters than ASCII",
+			"const café = 1;\n",
+			1,
+			"ca",
+			'Symbol "ca" not found on line 1; only part of "café" on line 1',
+		],
+		[
+			"part of a long run of data, then of a name",
+			`const key = "${"abcdef01".repeat(1000)}";\nundefine();\n`,
+			1,
+			"def",
+			'Symbol "def" not found on line 1; only part of "undefine" on line 2',
+		],
 	])("suggests nearest symbol lines for %s", async (_name, contents, line, spec, message) => {
 		const filePath = path.join(cwd, "nearest.ts");
 		await Bun.write(filePath, contents);
 		expect(await rejectionOf(resolveSymbolColumn(filePath, line, spec))).toHaveProperty("message", message);
+	});
+
+	it("names the longer name when code actions get part of one", async () => {
+		const filePath = path.join(cwd, "counts.ts");
+		await Bun.write(filePath, "function test_real_packet_counts() {}\n");
+		fakeServer({ codeActionProvider: true });
+		useServers({ "fake-lsp": FAKE_TS });
+
+		const result = await new LspTool(makeLspSession(cwd)).execute("lsp", {
+			action: "code_actions",
+			file: filePath,
+			line: 1,
+			symbol: "test_real",
+		});
+		expect(textResult(result)).toContain(
+			'Symbol "test_real" not found on line 1; only part of "test_real_packet_counts" on line 1',
+		);
+		expect(result.isError).toBe(true);
 	});
 
 	it("feeds document symbol identifier lines into references after Javadoc and annotations", async () => {

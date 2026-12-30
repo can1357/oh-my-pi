@@ -230,6 +230,16 @@ describe("running task progress in wait and jobs rows", () => {
 		);
 	});
 
+	test("a running task row whose job id is not its agent's names the agent's agent:// handle before its progress", async () => {
+		// A workpool batch job (`LintPool-1-b1`) runs on subagent `LintPool-1`; `agent://LintPool-1-b1` reaches no agent.
+		const jobId = await running("task", "LintPool-1-b1", [{ id: "LintPool-1", requests: 3 }], {
+			id: "LintPool-1-b1",
+			agentId: "LintPool-1",
+		});
+		expect(jobId).toBe("LintPool-1-b1");
+		expect(rowOf(jobId)).toMatch(/^- `LintPool-1-b1` \[task\] — LintPool-1-b1 — agent:\/\/LintPool-1 — \S+ · 3 req$/);
+	});
+
 	test("a task row without progress is exactly the id, type and label; a bash row adds its liveness", async () => {
 		const bashId = await running("bash", "bun test");
 		const taskId = await running("task", "Quiet");
