@@ -93,6 +93,11 @@ export function selectBrowserKind(
 			);
 		}
 		case "chromium":
+			if (params.argv?.length) {
+				throw new ToolError(
+					'app: "chromium" uses omp\'s managed browser and does not accept argv. Pass a Chromium executable path in app to supply CLI args.',
+				);
+			}
 			return chromiumKind(params, session);
 		case "own":
 			return ownBrowserKind(params, session, env);

@@ -105,6 +105,21 @@ describe("browser open options CDP helpers", () => {
 		}
 	});
 
+	it("rejects argv for managed Chromium instead of silently ignoring it", async () => {
+		const { invoke } = browserHost();
+		const error = await rejectionOf(
+			invoke({
+				action: "open",
+				name: "managed-argv",
+				app: "chromium",
+				argv: ["--user-data-dir=/tmp/should-not-be-ignored"],
+			}),
+		);
+		expect(error).toMatchObject({
+			message: expect.stringContaining('app: "chromium" uses omp\'s managed browser and does not accept argv'),
+		});
+	});
+
 	it("rejects insecure and a downloads folder on the relay before opening a tab", async () => {
 		// No relay listens here, so an option refused only after connecting fails differently, and no test reaches a real one.
 		const port = await findFreeCdpPort();
