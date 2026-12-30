@@ -129,6 +129,16 @@ describe("cut-short patch cards", () => {
 		expect(text).toContain("+1 more file changed");
 	});
 
+	it("does not call a patch cut short when its only extra change has no card", async () => {
+		const changes = {
+			...Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`/w/f${i}.ts`, update])),
+			"/w/future.ts": { type: "future" },
+		};
+		const text = await importedPatchCard(changes);
+		expect(text).not.toContain("Diff preview omitted");
+		expect(text).not.toContain("more file");
+	});
+
 	it("names an addition too large to preview when it is the first change of an imported patch", async () => {
 		const text = await importedPatchCard({
 			"/w/big.ts": { type: "add", content: "x\n".repeat(200_000) },
