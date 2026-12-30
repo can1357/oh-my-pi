@@ -205,6 +205,56 @@ afterEach(() => {
 	clearGitLabDuoDirectAccessCache();
 });
 
+describe("custom Responses Persistent reasoning", () => {
+	const spec = {
+		id: "gpt-6.3-astra",
+		name: "Custom GPT",
+		input: ["text" as const],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 128_000,
+		maxTokens: 8_192,
+		provider: "custom",
+		api: "openai-responses" as const,
+		baseUrl: "https://api.example.invalid/v1",
+		reasoning: true,
+	};
+
+	it("sends disabled only for an explicit Persistent selection", async () => {
+		const model = buildModel({ ...spec, supportsPersistentThinking: true });
+		const turn: Context = {
+			messages: [
+				...context.messages,
+				{ role: "developer", synthetic: true, userInitiated: true, content: "Continue", timestamp: 1 },
+				{
+					role: "developer",
+					synthetic: true,
+					persistentControl: true,
+					content: "Task deadline: 12:00",
+					timestamp: 2,
+				},
+				{ role: "developer", synthetic: true, content: "Time reminder", timestamp: 3 },
+			],
+		};
+		const { fetch, requests } = captureFetch(() => responsesSse("sent"));
+		for (const reasoning of [Effort.High, Effort.Persistent, Effort.Max]) {
+			const result = await streamSimple(model, turn, { apiKey: "test", reasoning, fetch }).result();
+			expect(result.stopReason).toBe("stop");
+			expect(requests.at(-1)?.body).toMatchObject({
+				reasoning: { effort: reasoning === Effort.Persistent ? "disabled" : reasoning },
+				input: [{ role: "user" }, { role: "user" }, { role: "developer" }, { role: "user" }],
+			});
+		}
+	});
+
+	it("rejects Persistent before sending to a default Responses endpoint", () => {
+		const { fetch, requests } = captureFetch(() => responsesSse("sent"));
+		expect(() =>
+			streamSimple(buildModel(spec), context, { apiKey: "test", reasoning: Effort.Persistent, fetch }),
+		).toThrow(/persistent/i);
+		expect(requests).toHaveLength(0);
+	});
+});
+
 describe("GitLab Duo unused persistent reasoning", () => {
 	it("sends the chat when thinking is off instead of rejecting after the token fetch", async () => {
 		clearGitLabDuoDirectAccessCache();

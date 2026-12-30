@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Custom Responses models can explicitly advertise Codex-style Persistent thinking independently of their standard effort levels ([#25103](https://github.com/can1357/oh-my-pi/pull/25103) by [@wlndysky](https://github.com/wlndysky)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

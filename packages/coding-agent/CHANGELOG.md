@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Custom OpenAI Responses models can opt into Persistent mode with `supportsPersistentThinking: true` when the endpoint accepts Codex-style turn controls and the `disabled` effort ([#25103](https://github.com/can1357/oh-my-pi/pull/25103) by [@wlndysky](https://github.com/wlndysky)).
+
 ### Fixed
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))

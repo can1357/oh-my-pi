@@ -91,6 +91,7 @@ export function buildCustomModelOverlay(
 		name: modelDef.name,
 		kind: modelDef.kind ?? runnerApiKind(api),
 		reasoning: modelDef.reasoning,
+		supportsPersistentThinking: modelDef.supportsPersistentThinking,
 		thinking: modelDef.thinking,
 		input: modelDef.input,
 		imageInputDecoder: modelDef.imageInputDecoder,
@@ -161,6 +162,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 		providerType: resolvedModel.providerType,
 		baseUrl: resolvedModel.baseUrl,
 		reasoning: resolvedModel.reasoning ?? reference?.reasoning,
+		supportsPersistentThinking: resolvedModel.supportsPersistentThinking,
 		thinking: inheritReferenceThinking(
 			resolvedModel.thinking,
 			reference,

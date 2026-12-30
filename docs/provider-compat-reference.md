@@ -173,6 +173,13 @@ The ordinary reasoning depths are `minimal`, `low`, `medium`, `high`, `xhigh`, `
 `persistent` is a separate, opt-in mode. On supported Codex models it maps to wire effort
 `disabled`, not `none`. Neither automatic selection nor a request for the greatest depth activates it.
 
+For a custom `openai-responses` model, set `supportsPersistentThinking: true` on the
+model entry or its `modelOverrides` entry in `models.yml` only if the endpoint accepts
+`reasoning.effort: "disabled"` and developer messages with Persistent turn controls.
+For an unrecognized model ID or alias, also set `reasoning: true` on the model.
+Select `--thinking persistent` explicitly. A matching model name or an inherited list
+of efforts does not enable this mode.
+
 Per-model capabilities live in `ThinkingConfig` (`packages/catalog/src/types.ts`), resolved at build time by `resolveModelPolicy` (`packages/catalog/src/compat/resolve.ts`). Explicit spec metadata wins; KDL rules and identity/API fallbacks fill absent fields:
 
 - `mode` — transport mechanism: `effort` (OpenAI-style), `budget` (token budget), `google-level` (enum levels), `anthropic-adaptive`, `anthropic-budget-effort`

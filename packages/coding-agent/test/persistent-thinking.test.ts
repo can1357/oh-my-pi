@@ -67,6 +67,8 @@ describe("Persistent turn controls", () => {
 		const initial = mode.transform(first, model, persistent, start, start);
 		const off = mode.transform(extended, model, ordinary, start, start + hour);
 		expect(off.messages.map(message => message.role)).toEqual(["user", "developer", "user", "developer"]);
+		expect(off.messages[1]).toMatchObject({ persistentControl: true });
+		expect(off.messages[3]).toMatchObject({ persistentControl: true });
 		expect(times(off)).toEqual(times(initial));
 		expect(mode.transform(extended, model, ordinary, start, start + 2 * hour)).toEqual(off);
 		expect(mode.transform(first, model, { ...ordinary, sessionId: "other" }, start, start)).toBe(first);
@@ -100,6 +102,10 @@ describe("Persistent turn controls", () => {
 		const switched: Context = { messages: [first.messages[0]!, user(start + 7_000), user(start + 8_000)] };
 		const side = mode.replaySideTurn(switched, 2, model, "root");
 		expect(side.messages.slice(0, 2)).toEqual([first.messages[0]!, sent.messages[1]!]);
+		expect(side.messages.at(-2)).toMatchObject({
+			persistentControl: true,
+			content: expect.stringContaining("Persistent mode is disabled"),
+		});
 
 		// A cut fork keeps the controls its remaining history still anchors.
 		const cut = new PersistentThinking({ root: true });

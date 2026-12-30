@@ -902,19 +902,24 @@ const streamOpenAIResponsesOnce = (
 				| undefined;
 			let activeReasoningEffortFallbackKey: string | undefined;
 			let activeRequestParams: OpenAIResponsesSamplingParams | undefined;
-			const applyReasoningEffortFallbackForRequest = (requestParams: OpenAIResponsesSamplingParams): string => {
-				const fallbackKey = createOpenAIReasoningEffortFallbackKey(
+			const reasoningEffortFallbackKey = (requestParams: OpenAIResponsesSamplingParams): string | undefined => {
+				// Persistent needs its exact wire effort; an ordinary tier would change reasoning modes.
+				if (options?.reasoning === "persistent") return undefined;
+				return createOpenAIReasoningEffortFallbackKey(
 					"responses",
 					resolvedBaseUrl,
 					typeof requestParams.model === "string" ? requestParams.model : model.id,
 				);
+			};
+			const applyReasoningEffortFallbackForRequest = (requestParams: OpenAIResponsesSamplingParams): void => {
+				const fallbackKey = reasoningEffortFallbackKey(requestParams);
+				if (fallbackKey === undefined) return;
 				const requestReasoningEffortFallback = requestReasoningEffortFallbacks.has(fallbackKey)
 					? requestReasoningEffortFallbacks.get(fallbackKey)
 					: getOpenAIReasoningEffortFallback(providerSessionState, fallbackKey);
 				if (requestReasoningEffortFallback !== undefined) {
 					applyOpenAIReasoningEffortFallback(requestParams, requestReasoningEffortFallback);
 				}
-				return fallbackKey;
 			};
 			let pendingLiveRoot: Readonly<Record<string, unknown>> | undefined;
 			const capturePendingLiveRoot = (payload: OpenAIResponsesSamplingParams): void => {
@@ -1035,11 +1040,7 @@ const streamOpenAIResponsesOnce = (
 			const openResponsesStream = async (
 				requestParams: OpenAIResponsesSamplingParams,
 			): Promise<AsyncIterable<ResponseStreamEvent>> => {
-				activeReasoningEffortFallbackKey = createOpenAIReasoningEffortFallbackKey(
-					"responses",
-					resolvedBaseUrl,
-					typeof requestParams.model === "string" ? requestParams.model : model.id,
-				);
+				activeReasoningEffortFallbackKey = reasoningEffortFallbackKey(requestParams);
 				activeRequestParams = requestParams;
 				sentInput = requestParams.input;
 				lastSubmittedRequestWasFullReplay = requestParams.previous_response_id === undefined;
@@ -2187,10 +2188,13 @@ function applyResponsesStableEffort(
 	providerSessionState: OpenAIResponsesProviderSessionState | undefined,
 ): void {
 	if (!model.compat.supportsConfigurationUpdate || model.reasoningMode === "pro" || !providerSessionState) return;
+	// If the dialect cannot express Persistent as an update, use request-level effort from
+	// the first turn. Switching modes must not drop or override already-sent controls.
+	if (model.supportsPersistentThinking && !isResponsesStableEffort(mapResponsesEffort(model, "persistent"))) return;
 	const reasoning = params.reasoning;
 	if (!reasoning || !("effort" in reasoning)) return;
 	const effort = reasoning.effort;
-	if (effort === undefined || effort === null || effort === "none") return;
+	if (!effort || !isResponsesStableEffort(effort)) return;
 	const sessionId = getOpenAIResponsesRoutingSessionId(options);
 	if (!sessionId) return;
 	const fallbackBaseUrl = (model.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");

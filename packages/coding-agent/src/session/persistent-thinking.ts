@@ -96,7 +96,7 @@ export class PersistentThinking {
 				timestamp: anchor.timestamp,
 				active,
 				deadline,
-				message: { role: "developer", content, synthetic: true, timestamp: now },
+				message: { role: "developer", content, synthetic: true, persistentControl: true, timestamp: now },
 			});
 		}
 
@@ -142,6 +142,7 @@ export class PersistentThinking {
 			projected.push({
 				role: "developer",
 				content: prompt.render(persistentTemplate, { active: false }).trim(),
+				persistentControl: true,
 				synthetic: true,
 				timestamp: messages[historyEnd]!.timestamp,
 			});

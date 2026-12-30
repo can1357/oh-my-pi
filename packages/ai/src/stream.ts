@@ -1137,7 +1137,9 @@ function streamSimpleRequest<TApi extends Api>(
 			requestOptions = { ...requestOptions, reasoning: undefined };
 		} else {
 			requireSupportedEffort(model, requestOptions.reasoning);
-			if (model.api !== "openai-codex-responses") standardEffort(requestOptions.reasoning);
+			if (model.api !== "openai-codex-responses" && model.api !== "openai-responses") {
+				standardEffort(requestOptions.reasoning);
+			}
 		}
 	}
 	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
@@ -1951,7 +1953,7 @@ function mapOptionsForApi<TApi extends Api>(
 		case "openai-responses":
 			return castApi<"openai-responses">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
+				reasoning: resolveMappedReasoningEffort(model, options),
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
 				reasoningSummary,

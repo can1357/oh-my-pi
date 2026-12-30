@@ -1174,7 +1174,12 @@ export function resolveOpenAICompatPolicy<TApi extends Api>(
 ): OpenAICompatPolicy {
 	const baseCompat = (options.compat ?? model.compat) as OpenAICompatPolicyCompat;
 	const requestedEffort = options.reasoning;
-	if (requestedEffort === "persistent") {
+	if (
+		requestedEffort === "persistent" &&
+		(model.api !== "openai-responses" ||
+			model.supportsPersistentThinking !== true ||
+			model.thinking?.effortMap?.persistent === undefined)
+	) {
 		throw new Error(`Thinking effort persistent is not supported by ${model.provider}/${model.id}`);
 	}
 	const modelSupported = Boolean(model.reasoning);
@@ -2744,7 +2749,12 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					? msg.content.toWellFormed()
 					: undefined;
 			messages.push({
-				role: "user",
+				role:
+					msg.role === "developer" &&
+					msg.persistentControl &&
+					options.model.thinking?.effortMap?.persistent !== undefined
+						? "developer"
+						: "user",
 				content:
 					developerText !== undefined
 						? escapeControlTokens

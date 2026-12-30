@@ -2055,7 +2055,7 @@ export interface Model<TApi extends Api = Api> {
 	 * Informational: omp's turns and compaction both use full Responses unless `PI_CODEX_RESPONSES_LITE` opts in.
 	 */
 	useResponsesLite?: boolean;
-	/** Explicit Codex `supported_reasoning_levels` evidence. Absent lists defer to the bundled policy. */
+	/** Codex discovery evidence or explicit opt-in to Codex persistent controls on a Responses endpoint. */
 	supportsPersistentThinking?: boolean;
 	/** Codex turn budget for a user-selected persistent turn, in seconds. */
 	persistentTurnBudget?: { budgetSeconds: number; refreshIntervalSeconds?: number };
