@@ -4,6 +4,7 @@ import { $env } from "@oh-my-pi/pi-utils";
 import type { Model, ReasoningSummary } from "../../types";
 import { stripOpenAIResponsesInternalMetadataForReplay } from "../../utils";
 import {
+	insertInterruptedToolOutputs,
 	mapOpenAIReasoningEffort,
 	type ResponsesToolCallKind,
 	responsesToolCallKind,
@@ -210,9 +211,6 @@ function filterInput(input: InputItem[] | undefined): InputItem[] | undefined {
 }
 
 const CODEX_ORPHAN_OUTPUT_LIMIT = 16_000;
-/** Placeholder output for a tool call whose result never landed in the input. */
-const CODEX_INTERRUPTED_TOOL_OUTPUT =
-	"[No tool output recorded: the tool call was interrupted before it produced a result.]";
 
 function orphanFunctionOutputToMessage(item: InputItem, callId: string): InputItem {
 	const itemRecord = item as unknown as Record<string, unknown>;
@@ -233,21 +231,6 @@ function orphanFunctionOutputToMessage(item: InputItem, callId: string): InputIt
 		content: `[Previous ${toolName} result; call_id=${callId}]: ${text}`,
 	} as InputItem;
 }
-
-/**
- * Repair both halves of unpaired tool exchanges so the Responses input grammar
- * stays valid — the API rejects either orphan with a 400:
- *
- * - `function_call_output` / `custom_tool_call_output` with no matching call →
- *   folded into an assistant message (`400 No tool call found for … output`).
- *   Regression of #472 / #1351.
- * - `function_call` / `custom_tool_call` with no matching `*_output` → a
- *   placeholder output is synthesized immediately after the call
- *   (`400 No tool output found for function call …`). Hit when the user
- *   branches/navigates the session tree to a node that ends on a tool call (the
- *   tool-result child is dropped from the reconstructed history) or when a turn
- *   is aborted/crashes after the call streamed but before its result persisted.
- */
 
 /**
  * Sanitize an OpenAI Responses/Codex tool call ID to <= 64 characters and valid charset.
@@ -282,6 +265,21 @@ export function sanitizeInputCallIds(input: InputItem[]): void {
 	}
 }
 
+/**
+ * Repair both halves of unpaired tool exchanges so the Responses input grammar
+ * stays valid — the API rejects either orphan with a 400:
+ *
+ * - `function_call_output` / `custom_tool_call_output` with no matching call →
+ *   folded into an assistant message (`400 No tool call found for … output`).
+ *   Regression of #472 / #1351.
+ * - `function_call` / `custom_tool_call` with no matching `*_output` → a
+ *   placeholder output is synthesized after the call's batch
+ *   (`400 No tool output found for function call …`), see
+ *   {@link insertInterruptedToolOutputs}. Hit when the user branches/navigates
+ *   the session tree to a node that ends on a tool call (the tool-result child
+ *   is dropped from the reconstructed history) or when a turn is aborted/crashes
+ *   after the call streamed but before its result persisted.
+ */
 function repairToolCallPairs(input: InputItem[]): InputItem[] {
 	const callKinds = new Map<string, ResponsesToolCallKind>();
 	const outputKinds = new Map<string, ResponsesToolCallKind>();
@@ -294,54 +292,18 @@ function repairToolCallPairs(input: InputItem[]): InputItem[] {
 		if (outputKind) outputKinds.set(callId, outputKind);
 	}
 
-	const repaired: InputItem[] = [];
-	for (const item of input) {
+	const orphanCalls = new Set<number>();
+	const withRepairedOutputs = input.map((item, index) => {
 		const callId = typeof item.call_id === "string" ? item.call_id : undefined;
-		const callKind = responsesToolCallKind(item.type);
+		if (callId === undefined) return item;
 		const outputKind = responsesToolOutputKind(item.type);
-
-		if (outputKind && callId !== undefined && callKinds.get(callId) !== outputKind) {
-			repaired.push(orphanFunctionOutputToMessage(item, callId));
-			continue;
-		}
-		if (callKind && callId !== undefined && outputKinds.get(callId) !== callKind) {
-			if (callKind === "computer") {
-				repaired.push({
-					type: "message",
-					role: "assistant",
-					content: `[Computer call interrupted before a screenshot was recorded; call_id=${callId}]`,
-				});
-				continue;
-			}
-			if (callKind === "video_metadata") {
-				repaired.push(item, {
-					type: "video_metadata_call_output",
-					execution: "client",
-					call_id: callId,
-					output: CODEX_INTERRUPTED_TOOL_OUTPUT,
-				});
-				continue;
-			}
-			if (callKind === "video_read") {
-				repaired.push(item, {
-					type: "video_read_call_output",
-					execution: "client",
-					call_id: callId,
-					status: "completed",
-					output: CODEX_INTERRUPTED_TOOL_OUTPUT,
-				});
-				continue;
-			}
-			repaired.push(item, {
-				type: callKind === "custom" ? "custom_tool_call_output" : "function_call_output",
-				call_id: callId,
-				output: CODEX_INTERRUPTED_TOOL_OUTPUT,
-			});
-			continue;
-		}
-		repaired.push(item);
-	}
-	return repaired;
+		if (outputKind && callKinds.get(callId) !== outputKind) return orphanFunctionOutputToMessage(item, callId);
+		const callKind = responsesToolCallKind(item.type);
+		if (callKind && outputKinds.get(callId) !== callKind) orphanCalls.add(index);
+		return item;
+	});
+	if (orphanCalls.size === 0) return withRepairedOutputs;
+	return insertInterruptedToolOutputs(withRepairedOutputs, orphanCalls);
 }
 
 /**

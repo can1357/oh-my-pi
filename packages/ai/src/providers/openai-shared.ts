@@ -1869,6 +1869,97 @@ export function repairOrphanResponsesToolOutputs(input: ResponseInput): Response
 const ORPHAN_TOOL_CALL_PLACEHOLDER =
 	"[No tool output recorded: the tool call was interrupted before it produced a result.]";
 
+/** Item standing in for the result of an interrupted call, or for an interrupted computer call itself. */
+interface InterruptedToolItem {
+	type: string;
+	role?: "assistant";
+	content?: string;
+	call_id?: string;
+	execution?: "client";
+	status?: "completed";
+	output?: string;
+}
+
+/**
+ * Give every call at `orphanIndexes` a placeholder output, placed after the last
+ * call of its parallel batch. An output between two calls of one batch makes
+ * strict Responses backends read the batch as two assistant turns, the first
+ * with unanswered calls (#25176).
+ *
+ * A batch is a run of calls. While one of its calls still awaits a recorded
+ * output, assistant messages and reasoning streamed among the calls belong to it
+ * too. An interrupted computer call becomes an assistant note, since no
+ * placeholder can stand in for a screenshot. `wrapToolResultJson` wraps function
+ * and custom placeholders like the results they stand in for.
+ */
+export function insertInterruptedToolOutputs<T extends object>(
+	items: readonly T[],
+	orphanIndexes: ReadonlySet<number>,
+	wrapToolResultJson = false,
+): Array<T | InterruptedToolItem> {
+	const result: Array<T | InterruptedToolItem> = [];
+	let placeholders: InterruptedToolItem[] = [];
+	const awaitingOutput = new Set<string>();
+	for (let index = 0; index < items.length; index++) {
+		const item = items[index];
+		const type = "type" in item ? item.type : undefined;
+		const callId = "call_id" in item && typeof item.call_id === "string" ? item.call_id : undefined;
+		const kind = responsesToolCallKind(type);
+		if (kind === undefined) {
+			const isOutput = responsesToolOutputKind(type) !== undefined;
+			const isClientTurn = "role" in item && item.role !== undefined && item.role !== "assistant";
+			if (placeholders.length > 0 && (isOutput || isClientTurn || awaitingOutput.size === 0)) {
+				result.push(...placeholders);
+				placeholders = [];
+			}
+			if (isOutput && callId) awaitingOutput.delete(callId);
+			else if (isClientTurn) awaitingOutput.clear();
+			result.push(item);
+			continue;
+		}
+		if (!callId || !orphanIndexes.has(index)) {
+			if (callId) awaitingOutput.add(callId);
+			result.push(item);
+			continue;
+		}
+		if (kind === "computer") {
+			result.push({
+				type: "message",
+				role: "assistant",
+				content: `[Computer call interrupted before a screenshot was recorded; call_id=${callId}]`,
+			});
+			continue;
+		}
+		result.push(item);
+		if (kind === "video_metadata") {
+			placeholders.push({
+				type: "video_metadata_call_output",
+				execution: "client",
+				call_id: callId,
+				output: ORPHAN_TOOL_CALL_PLACEHOLDER,
+			});
+		} else if (kind === "video_read") {
+			placeholders.push({
+				type: "video_read_call_output",
+				execution: "client",
+				call_id: callId,
+				status: "completed",
+				output: ORPHAN_TOOL_CALL_PLACEHOLDER,
+			});
+		} else {
+			placeholders.push({
+				type: kind === "custom" ? "custom_tool_call_output" : "function_call_output",
+				call_id: callId,
+				output: wrapToolResultJson
+					? wrapToolResultAsJson(ORPHAN_TOOL_CALL_PLACEHOLDER, false)
+					: ORPHAN_TOOL_CALL_PLACEHOLDER,
+			});
+		}
+	}
+	result.push(...placeholders);
+	return result;
+}
+
 /**
  * Synthesize a placeholder `function_call_output` / `custom_tool_call_output`
  * for every `function_call` / `custom_tool_call` whose `call_id` has no matching
@@ -1880,8 +1971,8 @@ const ORPHAN_TOOL_CALL_PLACEHOLDER =
  * reconstructed history) or when a turn is aborted/crashes after the call
  * streamed but before its result persisted. Dropping the call would erase the
  * assistant's action; a placeholder output keeps the call visible so the model
- * can recover (e.g. re-issue the call). Symmetric to
- * {@link repairOrphanResponsesToolOutputs}.
+ * can recover (e.g. re-issue the call). Placement: {@link insertInterruptedToolOutputs}.
+ * Symmetric to {@link repairOrphanResponsesToolOutputs}.
  */
 export function repairOrphanResponsesToolCalls(input: ResponseInput, wrapToolResultJson = false): ResponseInput {
 	const laterOutputs = new Set<string>();
@@ -1896,59 +1987,7 @@ export function repairOrphanResponsesToolCalls(input: ResponseInput, wrapToolRes
 		if (callKind && callId && !laterOutputs.has(`${callKind}\0${callId}`)) orphanIndexes.add(index);
 	}
 	if (orphanIndexes.size === 0) return input;
-
-	const repaired: ResponseInput = [];
-	for (let index = 0; index < input.length; index++) {
-		const item = input[index];
-		if (!orphanIndexes.has(index)) {
-			repaired.push(item);
-			continue;
-		}
-		const kind = responsesToolCallKind(item.type);
-		const callId = responseInputCallId(item);
-		if (!kind || !callId) {
-			repaired.push(item);
-			continue;
-		}
-		if (kind === "computer") {
-			repaired.push({
-				type: "message",
-				role: "assistant",
-				content: `[Computer call interrupted before a screenshot was recorded; call_id=${callId}]`,
-			} as ResponseInput[number]);
-			continue;
-		}
-		if (kind === "video_metadata") {
-			repaired.push(item);
-			repaired.push({
-				type: "video_metadata_call_output",
-				execution: "client",
-				call_id: callId,
-				output: ORPHAN_TOOL_CALL_PLACEHOLDER,
-			} as ResponseInput[number]);
-			continue;
-		}
-		if (kind === "video_read") {
-			repaired.push(item);
-			repaired.push({
-				type: "video_read_call_output",
-				execution: "client",
-				call_id: callId,
-				status: "completed",
-				output: ORPHAN_TOOL_CALL_PLACEHOLDER,
-			} as ResponseInput[number]);
-			continue;
-		}
-		repaired.push(item);
-		repaired.push({
-			type: kind === "custom" ? "custom_tool_call_output" : "function_call_output",
-			call_id: callId,
-			output: wrapToolResultJson
-				? wrapToolResultAsJson(ORPHAN_TOOL_CALL_PLACEHOLDER, false)
-				: ORPHAN_TOOL_CALL_PLACEHOLDER,
-		} as ResponseInput[number]);
-	}
-	return repaired;
+	return insertInterruptedToolOutputs(input, orphanIndexes, wrapToolResultJson) as ResponseInput;
 }
 
 type ResponsesBatchItemKind = "call" | "output" | "assistant-message" | "other";

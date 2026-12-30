@@ -21,6 +21,42 @@ describe("orphan repair", () => {
 		expect(repaired).toEqual([call("call_a"), interrupted("call_a"), user]);
 	});
 
+	it("keeps a partly answered parallel batch contiguous (#25176)", () => {
+		const [a, b, c, a1] = [call("call_a"), call("call_b"), call("call_c"), output("call_a", "ok")];
+		expect(repairOrphanResponsesToolCalls([a, b, c, a1] as ResponseInput)).toEqual([
+			a,
+			b,
+			c,
+			interrupted("call_b"),
+			interrupted("call_c"),
+			a1,
+		]);
+	});
+
+	it("keeps a batch contiguous across reasoning streamed between its calls", () => {
+		const reasoning = { type: "reasoning", id: "rs_1", summary: [] };
+		const [a, b, c] = [call("call_a"), call("call_b"), call("call_c")];
+		const outputs = [output("call_a", "ok"), output("call_c", "ok")];
+		expect(repairOrphanResponsesToolCalls([a, b, reasoning, c, ...outputs] as ResponseInput)).toEqual([
+			a,
+			b,
+			reasoning,
+			c,
+			interrupted("call_b"),
+			...outputs,
+		]);
+	});
+
+	it("answers an interrupted round before the next round starts", () => {
+		const reasoning = { type: "reasoning", id: "rs_1", summary: [] };
+		const next = [reasoning, call("call_b"), output("call_b", "ok")];
+		expect(repairOrphanResponsesToolCalls([call("call_a"), ...next] as ResponseInput)).toEqual([
+			call("call_a"),
+			interrupted("call_a"),
+			...next,
+		]);
+	});
+
 	it("uses custom_tool_call_output for an orphan custom_tool_call", () => {
 		const custom = { type: "custom_tool_call", call_id: "call_c", name: "apply_patch", input: "patch" };
 		const repaired = repairOrphanResponsesToolCalls([custom] as ResponseInput);
