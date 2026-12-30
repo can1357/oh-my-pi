@@ -16,7 +16,9 @@ import {
 	type UsageResponse,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { snapshotResponseSchema } from "@oh-my-pi/pi-ai/auth-broker/wire-schemas";
+import { withAuth } from "@oh-my-pi/pi-ai/auth-retry";
 import { serializeCredential } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
+import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
 import type {
 	UsageAmount,
@@ -266,6 +268,95 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		expect(overrideCalls).toBe(1);
 		// The local oauth refresh helper was used exactly once — by the broker server.
 		expect(refreshSpy).toHaveBeenCalledTimes(1);
+	});
+
+	test.each([
+		{ status: 401, removed: false },
+		{ status: 403, removed: false },
+		{ status: 401, removed: true },
+	])("retries a sibling API key after $status (removed: $removed)", async ({ status, removed }) => {
+		await serverStorage.credentials.set("custom-host", [
+			{ type: "api_key", key: "key-a", source: "login" },
+			{ type: "api_key", key: "key-b", source: "login" },
+		]);
+		// Keep the client's original snapshot even if a peer removes the key during the request.
+		const { store, storage } = await brokerStorage({ streamSnapshots: false, backgroundIdleMs: 0 });
+		const refresh = vi.spyOn(store.client, "refreshCredential");
+		const block = vi.spyOn(store.client, "upsertCredentialBlock");
+		const resolver = storage.keys.resolver("custom-host", { sessionId: "session" });
+		const first = await storage.keys.getWithCredential("custom-host", "session");
+		if (first?.credentialId === undefined) throw new Error("expected stored API key");
+		const id = first.credentialId;
+		const attempts: string[] = [];
+		const result = await withAuth(resolver, async key => {
+			attempts.push(key);
+			if (key !== first.apiKey) return "ok";
+			if (removed) expect(await serverStorage.credentials.removeById("custom-host", id)).toBe(true);
+			throw new ProviderHttpError("authentication_error", status);
+		});
+
+		expect(result).toBe("ok");
+		expect(attempts).toEqual([first.apiKey, first.apiKey === "key-a" ? "key-b" : "key-a"]);
+		expect(refresh).not.toHaveBeenCalled();
+		const write = block.mock.results[0]!.value;
+		if (removed) {
+			await expect(write).rejects.toMatchObject({ status: 404 });
+		} else {
+			await write;
+			expect(serverStore.getCredentialBlock(id, "custom-host:api_key", "auth")).toBeGreaterThan(Date.now());
+		}
+	});
+
+	test("a rejected API key with no sibling surfaces the provider error without an OAuth refresh", async () => {
+		await serverStorage.credentials.set("custom-host", { type: "api_key", key: "only", source: "login" });
+		const { store, storage } = await brokerStorage();
+		const refresh = vi.spyOn(store.client, "refreshCredential");
+		const [row] = store.listAuthCredentials("custom-host");
+		const refused = new ProviderHttpError("authentication_error", 401);
+		const attempt = vi.fn(async () => {
+			throw refused;
+		});
+		await expect(withAuth(storage.keys.resolver("custom-host"), attempt)).rejects.toBe(refused);
+		expect(attempt).toHaveBeenCalledTimes(1);
+		expect(refresh).not.toHaveBeenCalled();
+		expect(store.getCredentialBlock(row!.id, "custom-host:api_key", "auth")).toBeGreaterThan(Date.now());
+	});
+
+	test("invalidating a broker-backed API key blocks it without asking for an OAuth refresh", async () => {
+		await serverStorage.credentials.set("custom-host", { type: "api_key", key: "rejected" });
+		const updated = Promise.withResolvers<SnapshotResponse>();
+		const { store, storage } = await brokerStorage({
+			streamSnapshots: false,
+			backgroundIdleMs: 0,
+			onSnapshot: updated.resolve,
+		});
+		const [row] = store.listAuthCredentials("custom-host");
+		const refresh = vi.spyOn(store.client, "refreshCredential");
+		const block = vi.spyOn(store.client, "upsertCredentialBlock");
+		const snapshot = vi.spyOn(store.client, "fetchSnapshot");
+
+		expect(await storage.limits.invalidateMatching("custom-host", "rejected")).toBe(true);
+		await block.mock.results[0]!.value;
+		const current = (await updated.promise).credentials.find(item => item.id === row!.id);
+		expect(current?.blocks).toContainEqual(expect.objectContaining({ blockScope: "auth" }));
+		expect(refresh).not.toHaveBeenCalled();
+		expect(snapshot).toHaveBeenCalledTimes(1);
+	});
+
+	test("a cancelled suspect API key still reports the caller's abort", async () => {
+		await serverStorage.credentials.set("custom-host", { type: "api_key", key: "rejected" });
+		const { store } = await brokerStore();
+		const [row] = store.listAuthCredentials("custom-host");
+		const signal = AbortSignal.abort(new Error("cancelled"));
+		await expect(store.markCredentialSuspect(row!.id, { signal })).rejects.toMatchObject({
+			name: "AuthBrokerError",
+			cause: signal.reason,
+		});
+	});
+
+	test("the broker still reports a missing suspect credential", async () => {
+		const { store } = await brokerStore();
+		await expect(store.markCredentialSuspect(999_999)).rejects.toMatchObject({ status: 404 });
 	});
 
 	test("suspect credential refresh updates the client snapshot from the broker response", async () => {
