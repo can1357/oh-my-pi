@@ -651,6 +651,24 @@ describe("native reconciler", () => {
 		expect([...h.doc().settled].sort()).toEqual(["main/a", "main/b", "main/c"]);
 	});
 
+	it("settles rows that left their live wrapper for main, so they never block eviction", async () => {
+		let wrapper!: UiNode;
+		const block = (
+			<card key="welcome" ref={node => (wrapper = node)}>
+				<text key="a" text="a" />
+				<text key="b" text="b" />
+			</card>
+		);
+		const inline = signal(false);
+		const h = await mount(() => ({ main: () => (inline() ? wrapper.children() : block) }));
+		h.run(() => inline.set(true));
+		expect([...h.doc().settled]).toEqual([]);
+		h.run(() => {
+			for (const row of wrapper.children()) settle(row);
+		});
+		expect([...h.doc().settled].sort()).toEqual(["main/welcome/a", "main/welcome/b"]);
+	});
+
 	it("leaves a moved block unsettled when a live one takes its place in the same frame", async () => {
 		const live = signal(false);
 		const row = (key: string, done = true) => <text key={key} ref={done ? settle : undefined} text={key} />;

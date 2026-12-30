@@ -22,6 +22,8 @@ export interface CloudSpeechStreamOptions {
 	/** Candidates in attempt order: cloud speech models, optionally followed by local ones. */
 	chain: readonly Model<Api>[];
 	resolveApiKey(model: Model<Api>): ApiKeyResolver;
+	/** Session the utterance belongs to. */
+	sessionId?: string;
 	/** Voice and speed for a local candidate. */
 	localVoice: string;
 	localSpeed: number;
@@ -39,11 +41,18 @@ class UndecodableSpeechError extends Error {
 const TRANSIENT_CLIENT_STATUSES = new Set([408, 425, 429]);
 
 /**
- * Missing key, undecodable audio, or a non-transient 4xx. A `ValidationError`
+ * Missing key, undecodable audio, a non-transient 4xx, or a job that outlived its
+ * request: a model too slow to speak bills every segment it never delivers. A `ValidationError`
  * is not permanent: it can come from one segment (a length limit), not the model.
  */
 function isPermanentSpeechFailure(error: unknown): boolean {
-	if (error instanceof AIError.MissingApiKeyError || error instanceof UndecodableSpeechError) return true;
+	if (
+		error instanceof AIError.MissingApiKeyError ||
+		error instanceof AIError.MediaJobUnsettledError ||
+		error instanceof UndecodableSpeechError
+	) {
+		return true;
+	}
 	if (!(error instanceof AIError.ProviderHttpError)) return false;
 	return error.status >= 400 && error.status < 500 && !TRANSIENT_CLIENT_STATUSES.has(error.status);
 }
@@ -76,7 +85,7 @@ export function createCloudSpeechStream(options: CloudSpeechStreamOptions): TtsS
 		const { audio } = await synthesizeSpeech(
 			model,
 			{ text, format: "wav" },
-			{ apiKey: options.resolveApiKey(model), signal },
+			{ apiKey: options.resolveApiKey(model), signal, sessionId: options.sessionId },
 		);
 		try {
 			return decodeWav(audio);

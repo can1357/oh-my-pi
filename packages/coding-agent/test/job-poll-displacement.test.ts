@@ -358,6 +358,7 @@ describe("wait and todo displacement", () => {
 			expect(term.backend.retired(todo.block.node)).toBe(false);
 		}
 		vi.advanceTimersByTime(2_000);
+		await Promise.resolve(); // The card settles a microtask after its strike ends.
 		term.render();
 		expect(term.history().join("\n")).toContain("~plan~");
 	});
