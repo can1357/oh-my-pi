@@ -1937,6 +1937,7 @@ export class TurnRecovery {
 					type: "ask",
 					urgency: "normal",
 					actions: "focus",
+					when: "unfocused",
 				});
 			}
 			if (cfgSpeechEnabled.get(this.#host.settings)) {

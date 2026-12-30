@@ -96,6 +96,23 @@ describe("notification formatting", () => {
 		);
 	});
 
+	it("asks the terminal to show OSC 99 only while it is unfocused", () => {
+		// A user looking at omp already sees what it says; the terminal knows focus.
+		expect(
+			formatNotification({ title: "omp", body: "Waiting for input", id: "ask-1", when: "unfocused" }, "osc99", true),
+		).toBe("\x1b]99;i=ask-1:f=b21w:o=unfocused:d=0;omp\x1b\\\x1b]99;i=ask-1:p=body;Waiting for input\x1b\\");
+		expect(formatNotification({ title: "omp", id: "ask-2", when: "invisible" }, "osc99", true)).toBe(
+			"\x1b]99;i=ask-2:f=b21w:o=invisible;omp\x1b\\",
+		);
+		// Inside tmux there is no probe, so the plain line carries it.
+		expect(formatNotification({ title: "omp", body: "Complete", when: "unfocused" }, "osc99", false)).toBe(
+			"\x1b]99;o=unfocused;omp: Complete\x1b\\",
+		);
+		expect(formatNotification({ title: "omp", body: "Complete", when: "unfocused" }, "osc9", false)).toBe(
+			"\x1b]9;omp: Complete\x1b\\",
+		);
+	});
+
 	it("base64-encodes unsafe OSC 99 payload controls", () => {
 		expect(formatNotification({ title: "Line 1\nLine 2", id: "unsafe" }, "osc99", true)).toBe(
 			"\x1b]99;i=unsafe:f=b21w:e=1;TGluZSAxCkxpbmUgMg==\x1b\\",

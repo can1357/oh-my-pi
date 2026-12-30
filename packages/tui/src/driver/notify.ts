@@ -30,6 +30,11 @@ export interface TerminalNotification {
 	sound?: "silent" | "system" | "info" | "warning" | "error" | "question";
 	actions?: "focus" | "report" | "focus-report" | "none";
 	expiresMs?: number;
+	/**
+	 * OSC 99 `o`: show it only while the terminal is unfocused, or also not
+	 * visible. The terminal knows focus and visibility; unset shows it always.
+	 */
+	when?: "unfocused" | "invisible";
 }
 
 /** Where a notification goes: the terminal's protocol and the ordered output path. */
@@ -64,6 +69,9 @@ export function formatNotification(
 	if (protocol === "osc99" && rich) return formatOsc99(message);
 	const line =
 		message.title && message.body ? `${message.title}: ${message.body}` : (message.title ?? message.body ?? "");
+	// `o` rides on the plain line too (inside tmux omp does not probe); a terminal
+	// that does not know the key ignores it.
+	if (protocol === "osc99" && message.when) return `\x1b]99;o=${message.when};${line}\x1b\\`;
 	return `${PROTOCOL_PREFIX[protocol]}${line}\x1b\\`;
 }
 
@@ -167,6 +175,7 @@ function formatOsc99(n: TerminalNotification): string {
 	const id = osc99Id(n.id);
 	const meta = [`i=${id}`, `f=${base64(OSC99_APP_NAME)}`];
 	if (n.actions) meta.push(`a=${OSC99_ACTIONS[n.actions]}`);
+	if (n.when) meta.push(`o=${n.when}`);
 	if (n.urgency) meta.push(`u=${OSC99_URGENCY[n.urgency]}`);
 	for (const type of n.type === undefined ? [] : [n.type].flat()) meta.push(`t=${base64(type)}`);
 	if (n.iconName) meta.push(`n=${base64(n.iconName)}`);

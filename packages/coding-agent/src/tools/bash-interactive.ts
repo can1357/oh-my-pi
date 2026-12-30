@@ -83,6 +83,7 @@ function watchInputWait(command: string, settings: Settings, session: PtySession
 			type: "console",
 			urgency: "normal",
 			actions: "focus",
+			when: "unfocused",
 		});
 	}, INPUT_POLL_MS);
 	return {
