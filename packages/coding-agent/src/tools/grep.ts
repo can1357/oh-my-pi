@@ -44,6 +44,7 @@ import {
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
 	isLineInRanges,
+	normalizePathLikeInput,
 	parseSearchPath,
 	probeLiteralPathExists,
 	relativeSearchResultPath,
@@ -436,11 +437,10 @@ async function recordSnapshotTags(store: EditStore, snapshotPaths: readonly stri
  * keeps the scaled global budget inside the native layer's u32 bounds; a
  * range past that many matched lines is not fetched.
  */
-function lineRangeFetchCap(pathSpecs: readonly GrepPathSpec[], perFileKeep: number): number {
+function lineRangeFetchCap(rangesByAbsPath: ReadonlyMap<string, LineRange[]>, perFileKeep: number): number {
 	let cap = 0;
-	for (const spec of pathSpecs) {
-		if (!spec.ranges) continue;
-		for (const range of spec.ranges) {
+	for (const ranges of rangesByAbsPath.values()) {
+		for (const range of ranges) {
 			cap = Math.max(cap, range.endLine ?? range.startLine - 1 + perFileKeep);
 		}
 	}
@@ -630,16 +630,26 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					missingPathHint: paths => snapcompactRecoveryHint(this.session, paths),
 				});
 				const { searchPath, isDirectory, multiTargets, exactFilePaths, missingPaths, globFilter } = scope;
+				const router = InternalUrlRouter.instance();
+				// Scope resolution already identified missing entries. Match its normalized
+				// input spellings without reinterpreting literal glob-shaped filenames.
+				const pathKey = (value: string): string => {
+					const normalized = normalizePathLikeInput(value);
+					const url = router.normalize(normalized);
+					return router.canHandle(url) ? url : normalized;
+				};
+				const missingPathKeys = new Set(missingPaths.map(pathKey));
 				// Build the per-file line-range filter after URL materialization has run:
 				// archive entries are keyed by scratch path, external URL entries by read-cache
 				// content path, internal URLs by their URL, and ordinary files by their resolved path.
-				const router = InternalUrlRouter.instance();
 				for (let idx = 0; idx < pathSpecs.length; idx++) {
 					const spec = pathSpecs[idx];
 					if (!spec.ranges) continue;
 					const resolved = resolvedPaths[idx];
 					if (!resolved) continue;
 					const urlFile = scope.urlFiles.get(spec.clean);
+					const rangePath = urlFile ?? resolved;
+					if (missingPathKeys.has(pathKey(rangePath))) continue;
 					if (urlFile) {
 						mergeRangesInto(rangesByAbsPath, urlFile, spec.ranges);
 						continue;
@@ -690,9 +700,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				// that filtering can still yield `perFileMatchCap` in-range hits, and
 				// scale the global safety ceiling by the same amplification so ranged
 				// searches keep the baseline file coverage while staying finite.
-				const hasLineRangeFilters = pathSpecs.some(spec => spec.ranges);
+				const hasLineRangeFilters = rangesByAbsPath.size > 0;
 				const nativeMaxCountPerFile = hasLineRangeFilters
-					? Math.max(perFileMatchCap + 1, lineRangeFetchCap(pathSpecs, perFileMatchCap + 1))
+					? Math.max(perFileMatchCap + 1, lineRangeFetchCap(rangesByAbsPath, perFileMatchCap + 1))
 					: perFileMatchCap + 1;
 				const nativeMaxCount = hasLineRangeFilters
 					? Math.ceil(INTERNAL_TOTAL_CAP / (perFileMatchCap + 1)) * nativeMaxCountPerFile
