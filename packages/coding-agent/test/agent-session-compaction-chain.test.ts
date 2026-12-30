@@ -32,6 +32,7 @@ describe("automatic compaction method chain", () => {
 		seed?: (m: SessionManager) => void,
 		hookSummarizes = true,
 		idle = false,
+		extra?: { systemPrompt?: string[]; settings?: Record<string, unknown> },
 	) {
 		harness.authStorage.keys.setRuntime("mock", "test-key");
 		const mock = createMockModel({ contextWindow: 400_000, responses });
@@ -52,7 +53,12 @@ describe("automatic compaction method chain", () => {
 			tools,
 			agent: {
 				convertToLlm,
-				initialState: { model: mock, tools, messages: sessionManager.buildSessionContext().messages },
+				initialState: {
+					model: mock,
+					...(extra?.systemPrompt ? { systemPrompt: extra.systemPrompt } : {}),
+					tools,
+					messages: sessionManager.buildSessionContext().messages,
+				},
 			},
 			config: { extensionRunner },
 			settings: {
@@ -64,6 +70,7 @@ describe("automatic compaction method chain", () => {
 				"compaction.autoContinue": false,
 				"todo.enabled": false,
 				modelRoles: { smol: "anthropic/claude-haiku-4-5" },
+				...extra?.settings,
 			},
 		});
 		const state = {
@@ -235,6 +242,79 @@ describe("automatic compaction method chain", () => {
 		// The rescue moved the large result out of context, so the pass succeeded.
 		expect(JSON.stringify(state.session.messages)).not.toContain(words(50_000).slice(-200));
 		expect(state.notices).toEqual([]);
+	});
+
+	/**
+	 * Fixed context (~7.5k tokens) plus two plain-text turns (~3.4k total, ~3k in the last)
+	 * under a 10k trigger and 1k reserve: smolscan alone stays over the recovery band and holds,
+	 * while the whole history fits the summarizer's keep-recent budget so `prepareCompaction`
+	 * finds nothing to cut.
+	 */
+	async function startNoCutChain() {
+		const smol = vi.spyOn(ai, "completeSimple").mockResolvedValue(assistantMessage("nothing to keep"));
+		const state = await start(
+			["smolscan", "soft"],
+			// A plain error turn ends the prompt after the pre-prompt pass without another threshold check.
+			[{ stopReason: "error", errorMessage: "mock turn ended", usage: { input: 5_000 } }],
+			manager => {
+				const now = Date.now();
+				manager.appendMessage({ role: "user", content: words(60), timestamp: now });
+				manager.appendMessage(assistantMessage(words(60)));
+				manager.appendMessage({ role: "user", content: words(680), timestamp: now });
+				manager.appendMessage(assistantMessage(words(680)));
+			},
+			false,
+			false,
+			{
+				systemPrompt: [words(3_200)],
+				settings: {
+					"compaction.asyncEnabled": false,
+					"compaction.thresholdTokens": 10_000,
+					"compaction.reserveTokens": 1_000,
+				},
+			},
+		);
+		return { ...state, smol };
+	}
+
+	it("commits the held smolscan result when the next summarizer has nothing to cut", async () => {
+		const state = await startNoCutChain();
+		const ends: string[] = [];
+		state.session.subscribe(event => {
+			if (event.type === "auto_compaction_end") {
+				ends.push(`${event.action}:${event.skipped ? "skipped" : event.result ? "committed" : "failed"}`);
+			}
+		});
+
+		await state.session.prompt(words(60), { throwOnDrop: true });
+		await state.session.waitForIdle();
+
+		// smolscan holds its result, the summarizer is skipped with no cut, then the held result commits.
+		expect(ends).toEqual(["smolscan:skipped", "context-full:skipped", "smolscan:committed"]);
+		expect(state.methods).toEqual(["smolscan", "context-full", "smolscan"]);
+		expect(state.smol).toHaveBeenCalledTimes(1);
+		expect(state.sessionManager.getLatestCompaction()?.method).toBe("smolscan");
+		expect(state.sessionManager.getEntries().filter(entry => entry.type === "compaction")).toHaveLength(1);
+	});
+
+	it("does not advance the chain or commit held smolscan when aborted during the skipped summarizer's end event", async () => {
+		const state = await startNoCutChain();
+		let aborts = 0;
+		state.session.subscribe(event => {
+			if (event.type === "auto_compaction_end" && event.action === "context-full" && event.skipped) {
+				aborts++;
+				state.session.abortCompaction();
+			}
+		});
+
+		await state.session.prompt(words(60), { throwOnDrop: true });
+		await state.session.waitForIdle();
+
+		expect(aborts).toBe(1);
+		expect(state.methods).toEqual(["smolscan", "context-full"]);
+		expect(state.smol).toHaveBeenCalledTimes(1);
+		expect(state.sessionManager.getLatestCompaction()).toBeNull();
+		expect(state.sessionManager.getEntries().some(entry => entry.type === "compaction")).toBe(false);
 	});
 
 	it("shortens text before it removes images when shake frees too little", async () => {

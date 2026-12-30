@@ -7620,6 +7620,13 @@ export class SessionMaintenance {
 						options.detachPostCommit === true,
 					);
 					if (chainContinues) {
+						// A subscriber can abort this pass during auto_compaction_end; advancing
+						// would install a fresh controller and commit despite the cancellation.
+						if (autoCompactionSignal.aborted) {
+							return rescueRewroteHistory
+								? { ...COMPACTION_CHECK_NONE, historyRewritten: true }
+								: COMPACTION_CHECK_NONE;
+						}
 						// The rest of the chain builds on whatever the rescue rewrote; that rewrite
 						// still counts for the caller's rollback decision.
 						const chained = await tryNextMethod();
