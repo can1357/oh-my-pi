@@ -111,16 +111,13 @@ function StatTile(props: {
 	readonly title?: string;
 	readonly chart?: JSXNode;
 }): JSXNode {
-	const value = props.chart ? (
-		<text role="omp.usage.stat.value" spans={props.value as TspSpan[]} shrink={0} wrap="none" />
-	) : (
-		<text role="omp.usage.stat.value" spans={props.value as TspSpan[]} truncate="end" />
-	);
+	// Beside a chart the value keeps its full width and the chart wraps below it.
+	const fit = props.chart ? ({ shrink: 0, wrap: "none" } as const) : ({ truncate: "end" } as const);
 	return (
 		<col key={props.id} role="omp.usage.stat" gap="xs" title={props.title}>
 			<text role="omp.usage.stat.label" spans={[{ t: props.label }]} truncate="end" />
 			<row key="figure" gap="md" align="end" wrap={props.chart !== undefined}>
-				{value}
+				<text role="omp.usage.stat.value" spans={props.value as TspSpan[]} {...fit} />
 				{props.chart}
 			</row>
 			<text role="omp.usage.stat.sub" spans={props.sub as TspSpan[]} truncate="end" />
