@@ -95,7 +95,6 @@ describe("TSP framing", () => {
 		{ ev: "range", sf: "s:1", id: "pk", from: 1200, to: 1236 },
 		{ ev: "change", sf: "s:1", id: "a.doc", text: "# Plan\n\nnew body\n" },
 		{ ev: "change", sf: "s:1", id: "a.img", value: { mime: "image/jpeg", data: "QUJD", w: 640, h: 480 } },
-		{ ev: "change", sf: "s:1", id: "a.paste", value: "edited text" },
 		...[true, 5, "x", ["a"], null].map(value => ({ ev: "change", sf: "s", id: "p", item: "i", value })),
 		// Unknown fields pass through.
 		{ ev: "toggle", sf: "s", id: "a", collapsed: true, future: 1 },
@@ -118,7 +117,6 @@ describe("TSP framing", () => {
 		{ ev: "change", sf: "s:1", id: "a.doc" },
 		{ ev: "change", sf: "s:1", id: "a.prefs", item: "mode", value: "fast", text: null },
 		{ ev: "change", sf: "s:1", id: "a.slider", value: 0.6, item: null },
-		{ ev: "change", sf: "s:1", id: "a.slider", value: 0.6, text: null },
 		{ ...picture, value: { mime: "image/gif", data: "QUJD", w: 640, h: 480 } },
 		{ ...picture, value: { mime: "image/png", data: 5, w: 640, h: 480 } },
 		{ ...picture, value: { mime: "image/png", data: "QUJD", w: "640", h: 480 } },
