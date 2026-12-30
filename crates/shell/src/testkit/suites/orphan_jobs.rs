@@ -254,6 +254,56 @@ fn a_reader_reads_on_after_its_shell_exits() {
 	}
 }
 
+// Failure mode: a loop that never reads runs on, with nothing left to name it,
+// because it was started as a reader.
+#[test]
+fn a_reader_that_never_reads_ends_with_its_shell() {
+	for shell in [
+		"( coproc { while :; do :; done; } )",
+		"( : > >(while :; do :; done) )",
+		"emulate zsh\n( : > >(while :; do :; done) )",
+	] {
+		for restored in [false, true] {
+			let mut r = rig(true, &Signals::default());
+			assert_eq!(run(&mut r, shell), 0, "{shell}");
+			if restored {
+				r.snapshot();
+			}
+			assert_eq!(settle(&mut r, 1_000), Settled::Idle, "{shell}, restored: {restored}");
+		}
+	}
+}
+
+// Failure mode: a reader that got nothing or already took the last line, also
+// one whose loop reads something else meanwhile, counts as one that never
+// reads and is cut short.
+#[test]
+fn a_reader_with_no_input_left_finishes() {
+	for (writer, reader, expected) in [
+		(
+			"delay",
+			"while read -r l; do :; done; for n in 1 2 3; do delay; done; echo end >/out",
+			"end",
+		),
+		(
+			"echo one",
+			"while read -r l; do { delay; read -r m; } </two; echo $l$m; done >/out",
+			"onetwo",
+		),
+	] {
+		for steps in 0..60 {
+			let mut r = rig(true, &Signals::default());
+			assert_eq!(run(&mut r, "echo two >/two"), 0);
+			assert_eq!(run(&mut r, &format!("( {writer} > >({reader}) )")), 0, "{reader}");
+			settle(&mut r, steps);
+			r.snapshot();
+			assert_eq!(settle(&mut r, 1_000), Settled::Idle, "{reader}");
+			let read = run(&mut r, &format!("[[ $(</out) == {expected} ]]"));
+			assert_eq!(read, 0, "{reader}, restored after {steps} steps");
+		}
+	}
+}
+
 // Failure mode: a program that writes to a `>( … )` (`(server > >(tee log) &)`)
 // is ended with its subshell, because the reader counts as its in-engine work.
 #[test]

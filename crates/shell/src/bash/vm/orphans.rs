@@ -16,7 +16,12 @@
 //! A job the host tracks is neither an orphan nor part of one, and an orphan
 //! left in such a job is judged when that job ends. Nor is a reader (`>( … )`,
 //! a coprocess) one: it still has to read what the shell wrote, and ends with
-//! that input. A vproc with a trap due or running is spared until it is done.
+//! that input. Only one in a loop that never tried to read an input that is
+//! over without a byte left is leftover work like any other. A program started
+//! on that input counts as a read, and only the reader's own loops count, not
+//! those of its children. A vproc with a trap due or running is spared until
+//! it is done. Any other reader that loops on after its input, and a trap that
+//! never ends, run on, as in bash.
 //!
 //! The judgement is derived from the vprocs alone, so nothing of it is
 //! externalized: a restored shell finds its orphans again
@@ -30,6 +35,7 @@ use super::{
 };
 use crate::bash::{
 	ids::{IntrinsicId, Vpid},
+	mem::MemFile,
 	signal::{SigSet, Signal},
 };
 
@@ -76,7 +82,7 @@ impl Shell {
 			let found: Vec<Vpid> = self
 				.procs
 				.iter()
-				.filter(|p| p.parent == Some(parent) && !p.lineage.detached && !p.reader)
+				.filter(|p| p.parent == Some(parent) && !p.lineage.detached)
 				.map(|p| p.vpid)
 				.filter(|v| !self.orphans.contains(v))
 				.collect();
@@ -109,11 +115,14 @@ impl Shell {
 	/// The orphan whose job tree `vpid` belongs to, if any.
 	fn orphan_root(&self, mut vpid: Vpid) -> Option<Vpid> {
 		loop {
+			let p = self.procs.iter().find(|p| p.vpid == vpid)?;
+			if reads_on(p) {
+				return None;
+			}
 			if self.orphans.contains(&vpid) {
 				return Some(vpid);
 			}
-			let p = self.procs.iter().find(|p| p.vpid == vpid)?;
-			if p.reader || self.k.units.contains_key(&vpid) {
+			if self.k.units.contains_key(&vpid) {
 				return None;
 			}
 			let parent = p.parent?;
@@ -173,30 +182,46 @@ fn in_trap(p: &Vproc) -> bool {
 	p.trap_frames != 0 || p.pending_traps != SigSet::EMPTY
 }
 
+/// Whether `p` is in a shell loop (a zsh `always` block is none).
+fn looping(p: &Vproc) -> bool {
+	p.frames
+		.iter()
+		.flat_map(|f| &f.loops)
+		.any(|l| !matches!(l.kind, LoopKind::Try { .. }))
+}
+
+/// Whether `p` is a reader that may still have to read: any but one that loops
+/// without ever having looked at its input, now over.
+fn reads_on(p: &Vproc) -> bool {
+	p.reader
+		&& !(looping(p)
+			&& p.fds.get(0).is_some_and(|fd| {
+				fd.with_mem(|m| matches!(m, MemFile::PipeRead(r) if r.ended_unread())) == Some(true)
+			}))
+}
+
 /// Whether `p` runs in-engine work that may not end on its own: it is in a
-/// shell loop (a zsh `always` block is none), runs a native task, or waits
-/// for its children (`wait`). A trap finishes first.
+/// shell loop, runs a native task, or waits for its children (`wait`). A trap
+/// finishes first.
 fn in_engine(p: &Vproc) -> bool {
 	if in_trap(p) {
 		return false;
 	}
-	p.frames.iter().any(|f| {
-		let looping = f
-			.loops
+	looping(p)
+		|| p
+			.frames
 			.iter()
-			.any(|l| !matches!(l.kind, LoopKind::Try { .. }));
-		let busy = f.scratch.as_ref().is_some_and(|sc| {
-			// The `wait` builtin; a nested shell or a hook parks on its child
-			// as `Jobs` too, and is judged by that child.
-			let waits = sc.exec.as_ref().is_some_and(|e| {
-				e.target == Some(Target::Intrinsic(IntrinsicId::Wait))
-					&& matches!(
-						e.waiting,
-						Some(Awaited::Jobs { .. } | Awaited::AllJobs | Awaited::AnyJob)
-					)
-			});
-			waits || matches!(sc.live, Live::Task(_))
-		});
-		looping || busy
-	})
+			.filter_map(|f| f.scratch.as_ref())
+			.any(|sc| {
+				// The `wait` builtin; a nested shell or a hook parks on its child
+				// as `Jobs` too, and is judged by that child.
+				let waits = sc.exec.as_ref().is_some_and(|e| {
+					e.target == Some(Target::Intrinsic(IntrinsicId::Wait))
+						&& matches!(
+							e.waiting,
+							Some(Awaited::Jobs { .. } | Awaited::AllJobs | Awaited::AnyJob)
+						)
+				});
+				waits || matches!(sc.live, Live::Task(_))
+			})
 }

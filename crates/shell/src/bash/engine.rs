@@ -45,8 +45,9 @@ pub struct EngineConfig {
 	/// `wait`; its own background jobs are judged the same way in turn. A
 	/// job that is just its external program (`(server >log &)`, also after
 	/// builtins such as `cd` on the way to it) and a detached (`nohup`) tree
-	/// run on, and so do a coprocess and the reader of a `>( … )`, which end
-	/// with their input.
+	/// run on. So do a coprocess and the reader of a `>( … )`, which end with
+	/// their input, unless they loop without ever having read and that input
+	/// is over; and a trap, until it is done.
 	pub end_orphan_jobs:  bool,
 	/// The most bytes one read keeps (`$(<file)`, `. /dev/stdin`, `read`,
 	/// `mapfile`; default 256 MiB). A read of more fails, so input that never

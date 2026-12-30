@@ -55,7 +55,8 @@
 //! ([`EngineConfig::end_orphan_jobs`]): no process stands for them, so
 //! nothing could reach them afterwards. So does what a job was waiting for
 //! (`cd d && ( … ) &`) when a signal to its pid ends it. A job that is just
-//! an external runs on as its own process, as in bash.
+//! an external runs on as its own process, as in bash. So does the reader of
+//! a `>( … )` or a coprocess, to read what is left, and a trap, to its end.
 //!
 //! **Tools.** `timeout`, `nohup` and (with `PI_SMART_GIT`/`PI_GIT_GUARD`)
 //! `git` are host callouts: the driver hands them to its
@@ -1788,6 +1789,21 @@ watch() {
 			.await;
 			assert_eq!(result.stdout, "st=143\n", "{job}");
 			assert!(result.outcome.units.is_empty(), "{job}");
+		}
+	}
+
+	// Failure mode: a loop that never reads outlives its subshell because it was
+	// started as a coprocess or a `>( … )`.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_reader_that_never_reads_leaves_no_loop_running() {
+		let dir = tempfile::tempdir().unwrap();
+		let mut s = session();
+		sh(&mut s, &format!("cd '{}'\n{BEATING}", dir.path().display())).await;
+		for command in ["( coproc { beat; } )", "( : > >(beat) )"] {
+			let result =
+				capture(&mut s, observed(format!("{command}; sleep 0.1; watch 10 && echo runs on")))
+					.await;
+			assert_eq!(result.stdout, "", "{command}");
 		}
 	}
 
