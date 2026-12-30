@@ -204,7 +204,8 @@ async function startServer(): Promise<BridgeServer> {
 /** Starts the bridge server lazily and returns its connection info. */
 export async function ensurePyToolBridge(): Promise<PyToolBridgeInfo> {
 	if (!serverPromise) {
-		serverPromise = startServer();
+		// Process-wide: requests run in the context the server started in, whichever session made them.
+		serverPromise = logger.withoutContext(startServer);
 	}
 	try {
 		const server = await serverPromise;
