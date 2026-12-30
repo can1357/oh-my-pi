@@ -4,7 +4,7 @@ import type { DiffStreamProgress, DiffStreamResult } from "@oh-my-pi/pi-natives"
 export const DIFF_CONTEXT_LINES = 3;
 
 /** Change classification shown beside a file path. */
-export type ChangeKind = "modified" | "added" | "deleted" | "renamed" | "untracked" | "conflicted";
+export type ChangeKind = "modified" | "added" | "deleted" | "renamed" | "copied" | "untracked" | "conflicted";
 
 /** Repository area represented by a file list. */
 export type ChangeArea = "unstaged" | "staged" | "commit";

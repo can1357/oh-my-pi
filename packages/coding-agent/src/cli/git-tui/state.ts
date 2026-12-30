@@ -195,8 +195,9 @@ function kindFromLetter(letter: string): ChangeKind {
 		case "D":
 			return "deleted";
 		case "R":
-		case "C":
 			return "renamed";
+		case "C":
+			return "copied";
 		case "U":
 			return "conflicted";
 		default:
@@ -707,7 +708,8 @@ export class GitModel {
 	 * Throw away the given files' changes. Unstaged entries revert the
 	 * worktree to the index (untracked files are deleted); staged entries
 	 * reset both index and worktree to HEAD, which also drops any unstaged
-	 * edits on the same path. Conflicted entries are skipped.
+	 * edits on the same path. A rename also resets its original path; a copy
+	 * leaves its source alone. Conflicted entries are skipped.
 	 */
 	async discard(files: readonly ChangedFile[]): Promise<void> {
 		const worktree: string[] = [];
@@ -720,9 +722,9 @@ export class GitModel {
 				(file.kind === "untracked" ? untracked : worktree).push(file.path);
 			} else if (file.area === "staged") {
 				staged.push(file.path);
-				if (file.origPath) staged.push(file.origPath);
+				if (file.kind === "renamed" && file.origPath) staged.push(file.origPath);
 				// Paths absent from HEAD stay on disk after the index reset; clean them like untracked files.
-				if (file.kind === "added" || file.kind === "renamed") stagedNew.push(file.path);
+				if (file.kind === "added" || file.kind === "renamed" || file.kind === "copied") stagedNew.push(file.path);
 			}
 		}
 		if (worktree.length > 0) await this.#repo.restore({ files: worktree, worktree: true });

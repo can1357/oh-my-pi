@@ -24,6 +24,7 @@ export const KIND_LETTER: Readonly<Record<ChangedFile["kind"], string>> = {
 	added: "A",
 	deleted: "D",
 	renamed: "R",
+	copied: "C",
 	untracked: "?",
 	conflicted: "U",
 };
@@ -34,6 +35,7 @@ export const KIND_TONE: Readonly<Record<ChangedFile["kind"], "warning" | "succes
 	added: "success",
 	deleted: "error",
 	renamed: "accent",
+	copied: "accent",
 	untracked: "muted",
 	conflicted: "error",
 };
