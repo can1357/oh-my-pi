@@ -199,7 +199,8 @@ export async function resolveLocalDraft(rich: RichText, session: LocalDraftSessi
 	const carried = carriedPlaceholders(obfuscator, masked);
 	const maskOutput = (value: string): string => {
 		let out = value;
-		for (const [secret, placeholder] of carried) out = out.replaceAll(secret, placeholder);
+		// A replacer function: a string replacement would read the `$$` delimiters of the placeholder as `$`.
+		for (const [secret, placeholder] of carried) out = out.replaceAll(secret, () => placeholder);
 		return mask(out);
 	};
 	return {
