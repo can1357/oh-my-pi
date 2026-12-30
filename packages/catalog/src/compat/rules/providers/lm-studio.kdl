@@ -12,4 +12,8 @@ provider "lm-studio" {
 	supports-named-tool-choice #false
 	// Model load and prompt prefill stream nothing for minutes: no first-event deadline.
 	stream-first-event-timeout-ms 0
+	on-api "openai-completions" {
+		// LM Studio 0.4.32 build 3 discards the schemas before applying the chat template under "none".
+		handoff-tool-choice "omit"
+	}
 }
