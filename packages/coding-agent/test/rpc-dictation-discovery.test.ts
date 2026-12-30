@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
-import * as fs from "node:fs";
+import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as transcription from "@oh-my-pi/pi-ai/transcription";
@@ -56,9 +56,9 @@ async function discoveryHarness(
 		sessionProvider?: string;
 	} = {},
 ): Promise<DiscoveryHarness> {
-	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-rpc-dictation-discovery-"));
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-dictation-discovery-"));
 	const modelsPath = path.join(dir, "models.json");
-	fs.writeFileSync(
+	await Bun.write(
 		modelsPath,
 		JSON.stringify({
 			providers: {
@@ -129,7 +129,7 @@ async function discoveryHarness(
 			gate.resolve();
 			controller.dispose();
 			authStorage.close();
-			fs.rmSync(dir, { recursive: true, force: true });
+			await fs.rm(dir, { recursive: true, force: true });
 		},
 	};
 }
@@ -142,7 +142,7 @@ function spyLocalFallback() {
 	return {
 		isCached: vi.spyOn(downloader, "isSttModelCached").mockResolvedValue(true),
 		download: vi.spyOn(downloader, "downloadSttModel").mockResolvedValue(),
-		startStream: vi.spyOn(asr.sttClient, "startStream"),
+		startStream: vi.spyOn(asr.sttClient, "startStream").mockReturnValue(LOCAL_STREAM),
 	};
 }
 
@@ -273,7 +273,7 @@ describe("rpc dictation discovery wait", () => {
 	test("does not wait indefinitely when no background discovery ever starts for a supplied registry", async () => {
 		// SDK-hosted: no `refreshInBackground` pass runs, so there is nothing to wait for;
 		// the stale qualified selector must fall back at once.
-		await using h = await discoveryHarness({ startRefresh: false, dictationRole: "local/not-in-the-catalog" });
+		await using h = await discoveryHarness({ startRefresh: false, dictationRole: "gw/whisper-gw" });
 		const { isCached, download, startStream } = spyLocalFallback();
 		let stream: asr.SttStreamOptions | undefined;
 		startStream.mockImplementation((_key, options) => {
@@ -311,6 +311,22 @@ describe("rpc dictation discovery wait", () => {
 			text: "",
 			error: "No dictation model matches the active session provider in offline mode.",
 		});
+	});
+
+	test("an offline refusal is not delayed by a gateway miss the session provider cannot use", async () => {
+		// `gw/whisper-gw` is unresolved while `gw` discovery is still held. Offline mode keeps only the
+		// session provider's models, so that miss can never win and must not hold the start.
+		await using h = await discoveryHarness({
+			dictationRole: "gw/whisper-gw",
+			offline: true,
+			sessionProvider: "anthropic",
+		});
+		const { startStream } = spyLocalFallback();
+		expect(h.isBackgroundRefreshPending()).toBe(true);
+		await expect(h.bridge.start("offline-foreign")).rejects.toThrow(
+			"No dictation model matches the active session provider in offline mode.",
+		);
+		expect(startStream).not.toHaveBeenCalled();
 	});
 
 	test("control: a selector settled before the start uses the gateway model without waiting", async () => {
