@@ -110,7 +110,7 @@ impl Interp<'_> {
 			(RefPlace::Glob(glob, Sigil::Scalar), Slot::Scalar(sv)) => { glob.scalar.replace(sv); }
 			(RefPlace::Glob(glob, Sigil::Array), Slot::Array(av)) => { glob.array.replace(av); }
 			(RefPlace::Glob(glob, Sigil::Hash), Slot::Hash(hv)) => { glob.hash.replace(hv); }
-			(RefPlace::Glob(glob, Sigil::Code), Slot::Code(cv)) => { glob.code.replace(Some(cv)); self.mark_package_changed(&glob.pkg); }
+			(RefPlace::Glob(glob, Sigil::Code), Slot::Code(cv)) => { glob.code.replace(Some(cv)); self.code_changed(&glob); }
 			(RefPlace::Array(av, index), Slot::Scalar(sv)) => {
 				if let Some(place) = av.elems_mut().get_mut(index) { *place = sv; }
 			}

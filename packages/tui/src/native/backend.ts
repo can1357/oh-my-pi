@@ -499,12 +499,13 @@ export class NativeBackend {
 	#forget(ids: readonly string[]): void {
 		const pending = this.#pending;
 		const reconciler = this.#reconciler!;
+		const covered = this.#options.active?.() === false;
 		if (!pending) {
-			reconciler.forget(ids);
+			reconciler.forget(ids, { covered });
 			return;
 		}
 		const gone = new Map<string, string | null>();
-		reconciler.forget(ids, gone);
+		reconciler.forget(ids, { covered, gone });
 		// An evicted id the reconciler still holds (a changed settled block queued
 		// as del + add) keeps its ops so the add recreates it; drop the rest.
 		for (const id of ids) if (!gone.has(id) && !reconciler.resolve({ id })) gone.set(id, null);
