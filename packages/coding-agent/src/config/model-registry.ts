@@ -101,7 +101,7 @@ import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability
 import { apiServesKind, type InputModality, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
-import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import { $env, getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
@@ -5700,6 +5700,8 @@ export class ModelRegistry {
 	 * A provider the disabledProviders setting lists stays out.
 	 */
 	getWebSearchOnly(): Model<Api>[] {
+		// Without a Google credential no model here is available: skip composing the catalog.
+		if (!$env.GOOGLE_CLOUD_API_KEY && this.authStorage.keys.source("google") === undefined) return [];
 		const disabled = getDisabledProviderIdsFromSettings(this.#settings);
 		const listed = new Set(this.getAvailable("all").map(model => `${model.provider}/${model.id}`));
 		return this.getAll("all").filter(
