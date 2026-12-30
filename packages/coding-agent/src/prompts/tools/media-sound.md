@@ -32,7 +32,7 @@ await media.sound.extend(intro, "The quiet harbor; then a ship's horn far away",
 ```
 
 ## Notes
-- **Speech:** find a voice first. Spoken words go in `text`, directions in brackets. Always give lines `start` and `end`: a clip with untimed lines cannot be extended. For murmurs or laughter, use `transcriptMode: "description"` and write prose.
+- **Speech:** find a voice first: speech is refused without one. Spoken words go in `text`, directions in brackets. Always give lines `start` and `end`: a clip with untimed lines cannot be extended. Allow only the time the words take, about 15 characters a second: spare time gets filled with made-up words. For murmurs or laughter, use `transcriptMode: "description"` and write prose.
 - **`sections`:** `[{ description, label?, start?, end? }]` gives parts of the clip different content.
 - **`sampling`:** only when the user asks or a take needs tuning: `{ steps?, guidance?, noise?, transcript? }`. `guidance` is 0 to 5 or `[{ until, scale }]`, `transcript` is `[{ until, keep }]`; `until` must increase and end at `steps`.
 - **Levels vary:** check the peak with ffmpeg `volumedetect` and raise a copy. An edited file cannot be extended. To hear a clip, `read` it.
