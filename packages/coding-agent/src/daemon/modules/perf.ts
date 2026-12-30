@@ -25,7 +25,12 @@ import { DAEMON_DIR_ENV } from "../protocol";
 /** Module kind and `caps` key. */
 export const PERF_KIND = "perf";
 /** Bumped on incompatible changes to {@link PERF_PING_METHOD}'s params. */
-export const PERF_VERSION = 1;
+export const PERF_VERSION = 2;
+/**
+ * The version before pings carried a `push` target: `{ dir }` only. Still spoken to a daemon whose upgrade
+ * is deferred while busy, so WAL aggregation keeps working until it restarts.
+ */
+const PERF_VERSION_DIR_ONLY = 1;
 /** Call method: params `{ dir, push? }`, the WAL directory to drain and where its digest goes; result `{}`. */
 export const PERF_PING_METHOD = "ping";
 /** How long after a ping the pinged directories are drained. */
@@ -123,6 +128,8 @@ export const perfModule: DaemonModule = {
  */
 export async function pingPerfDaemon(dir: string, push?: PerfPush): Promise<void> {
 	const daemon = await daemonClient();
-	if (daemon.welcome.caps[PERF_KIND] !== PERF_VERSION) return;
-	await daemon.call(PERF_KIND, PERF_PING_METHOD, push ? { dir, push } : { dir });
+	const version = daemon.welcome.caps[PERF_KIND];
+	// An older daemon rejects `push` outright, which would also lose the ping's `dir`.
+	if (version !== PERF_VERSION_DIR_ONLY && version !== PERF_VERSION) return;
+	await daemon.call(PERF_KIND, PERF_PING_METHOD, push && version === PERF_VERSION ? { dir, push } : { dir });
 }
