@@ -501,6 +501,8 @@ export interface OpenAICompat {
 	 * `"required"` when this is false. Default: true.
 	 */
 	supportsNamedToolChoice?: boolean;
+	/** Isolated Chat Completions handoffs only. Omit `tool_choice` to keep schemas on engines that strip them under `none`. */
+	handoffToolChoice?: "none" | "omit";
 	/**
 	 * Drop reasoning fields (`reasoning_effort`, OpenRouter `reasoning`) for
 	 * the request when `tool_choice` forces a tool call. Mirrors the Anthropic
@@ -1234,6 +1236,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "supportsToolChoice"
 			| "supportsForcedToolChoice"
 			| "supportsNamedToolChoice"
+			| "handoffToolChoice"
 			| "reasoningContentField"
 			| "mistralReasoningContentParts"
 			| "requiresReasoningContentForToolCalls"
@@ -1289,6 +1292,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 	> & {
 		/** Present when true (`model-router #true`); unset for non-router models to keep bundled rows unchanged. */
 		modelRouter?: boolean;
+		handoffToolChoice?: OpenAICompat["handoffToolChoice"];
 		vercelGatewayRouting?: OpenAICompat["vercelGatewayRouting"];
 		extraBody?: OpenAICompat["extraBody"];
 		cacheControlFormat?: OpenAICompat["cacheControlFormat"];

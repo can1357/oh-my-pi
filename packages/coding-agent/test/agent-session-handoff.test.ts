@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import { Agent, type AgentOptions, type StreamFn } from "@oh-my-pi/pi-agent-core";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, Message, Model } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, type Message, type Model, streamSimple } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockModel, type MockModelOptions } from "@oh-my-pi/pi-ai/providers/mock";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -33,6 +33,7 @@ import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { deltaStream } from "../../ai/test/helpers/tai8";
 import { fileToolSession } from "./helpers/Ucodingagen24";
 
 const HANDOFF_SECRET = "HANDOFF_SECRET_TOKEN_12345";
@@ -867,6 +868,62 @@ describe("AgentSession handoff", () => {
 		expect(spy).toHaveBeenCalledTimes(1);
 		expect(hasCompaction()).toBe(false);
 		expect(session.isBackgroundCompacting).toBe(false);
+	});
+
+	it("models.yml omission keeps schemas and preserves history when both attempts call tools", async () => {
+		const file = tempDir.join("models.yml");
+		await Bun.write(
+			file,
+			`providers:
+  custom:
+    api: openai-completions
+    baseUrl: https://custom.example.invalid/v1
+    apiKey: sk-test
+    models:
+      - id: local
+        reasoning: false
+        compat:
+          handoffToolChoice: omit
+`,
+		);
+		const registry = new ModelRegistry(authStorage, file);
+		const configured = registry.find("custom", "local");
+		if (!configured) throw new Error("Expected the configured handoff model");
+		const bodies: Record<string, unknown>[] = [];
+		const sideStreamFn: StreamFn = (requestModel, context, options) =>
+			streamSimple(requestModel, context, {
+				...options,
+				fetch: async (_url, init) => {
+					bodies.push(JSON.parse(String(init?.body)));
+					return deltaStream(
+						[
+							{ content: "## Goal\nLet me check first." },
+							{
+								tool_calls: [
+									{ index: 0, id: "read-1", type: "function", function: { name: "read", arguments: "{}" } },
+								],
+							},
+						],
+						"tool_calls",
+					);
+				},
+			});
+		await rebuild({
+			agent: {
+				initialState: {
+					model: configured,
+					tools: [new ReadTool(fileToolSession(tempDir.path(), Settings.isolated()))],
+				},
+			},
+			config: { sideStreamFn, modelRegistry: registry },
+		});
+		const before = sessionManager.buildSessionContext().messages;
+		await expect(session.compact(undefined, { mode: "handoff" })).rejects.toThrow("tool call");
+		expect(bodies[0]).not.toHaveProperty("tool_choice");
+		expect(bodies[0]?.tools).toMatchObject([{ type: "function", function: { name: "read" } }]);
+		expect(bodies.map(body => body.tool_choice)).toEqual([undefined, "none"]);
+		expect(hasCompaction()).toBe(false);
+		expect(sessionManager.buildSessionContext().messages).toEqual(before);
 	});
 
 	it("falls through to soft after an oversized cross-provider handoff without sending it", async () => {
