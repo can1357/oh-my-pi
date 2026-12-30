@@ -2,7 +2,6 @@
 //! before the command is approved.
 
 use std::{
-	collections::BTreeSet,
 	ffi::OsStr,
 	path::{Path, PathBuf},
 	time::{Duration, Instant},
@@ -20,10 +19,9 @@ use crate::{
 ///
 /// That is uncommitted changes to tracked files under the check's pathspecs
 /// (`git status --porcelain --untracked-files=no`; with `worktree_only`, only
-/// those the work tree holds beyond the index), and with a `source`, the
-/// untracked files that are not ignored and that checking the files out of
-/// it overwrites; or the untracked files `git clean` with the check's options
-/// would delete (`git clean --dry-run`), with pathspecs relative to `dir`, in
+/// those the work tree holds beyond the index); or the untracked files `git
+/// clean` with the check's options would delete (`git clean --dry-run`), with
+/// pathspecs relative to `dir`, in the repository and work tree the command
 /// the repository and work tree the command names in `repository`
 /// (`--git-dir`, `--work-tree`), or else the ones git discovers from `dir`.
 /// `false` outside a repository. `timeout` bounds the whole check, every git
@@ -62,12 +60,7 @@ pub fn discards_work(
 		DiscardCheck::Tracked(tracked) if tracked.merge => {
 			loses_staged_changes(&git, dir, tracked, deadline)
 		},
-		DiscardCheck::Tracked(tracked) => {
-			if loses_tracked_changes(&git, dir, tracked, deadline)? {
-				return Ok(true);
-			}
-			overwrites_untracked_files(&git, dir, tracked, deadline)
-		},
+		DiscardCheck::Tracked(tracked) => loses_tracked_changes(&git, dir, tracked, deadline),
 		DiscardCheck::Clean(clean) => deletes_untracked_files(&git, dir, clean, deadline),
 	}
 }
@@ -125,7 +118,7 @@ fn loses_tracked_changes(
 	if !unsure.is_empty() && changed_behind_filters(git, dir, &unsure, deadline)? {
 		return Ok(true);
 	}
-	changed_assumed_unchanged(git, dir, &check.pathspecs, deadline)
+	changed_unseen_by_status(git, dir, &check.pathspecs, deadline)
 }
 
 /// The top of the work tree and the index: one with no entries when there is
@@ -158,12 +151,14 @@ fn work_tree_index(
 }
 
 /// Whether a regular file `pathspecs` select (all of them when empty) that
-/// the index marks assume-unchanged (`git update-index --assume-unchanged`)
-/// differs from its index entry. `git status` trusts the mark and never
-/// compares such a file, but a reset or a restore overwrites it all the same.
-/// A marked file that is gone or no longer a regular file, a marked symlink,
-/// and an unreadable index count as a change.
-fn changed_assumed_unchanged(
+/// the index marks assume-unchanged or skip-worktree (`git update-index`)
+/// differs from its index entry. `git status` trusts the marks and never
+/// compares such a file. A discard overwrites an assume-unchanged one all the
+/// same, and a skip-worktree one under some sparse-checkout settings and
+/// options. A marked file that is no longer a regular file, a marked symlink,
+/// an assume-unchanged file that is gone, and an unreadable index count as a
+/// change; a skip-worktree file that is not there was left out on purpose.
+fn changed_unseen_by_status(
 	git: &cli::InertGit,
 	dir: &Path,
 	pathspecs: &[String],
@@ -173,17 +168,23 @@ fn changed_assumed_unchanged(
 	let Some(index) = index else {
 		return Ok(true);
 	};
+	let marks = gix::index::entry::Flags::ASSUME_VALID | gix::index::entry::Flags::SKIP_WORKTREE;
 	if !index
 		.entries()
 		.iter()
-		.any(|entry| entry.flags.contains(gix::index::entry::Flags::ASSUME_VALID))
+		.any(|entry| entry.flags.intersects(marks))
 	{
 		return Ok(false);
 	}
-	// `<tag> <path>`, the tag lowercase for an assume-unchanged entry.
+	// `<tag> <path>`, the tag lowercase for an assume-unchanged entry, and an
+	// `S` for a skip-worktree one.
 	let mut args: Vec<String> = ["ls-files", "-v", "-z", "--full-name", "--"]
 		.map(str::to_owned)
 		.to_vec();
+	if pathspecs.is_empty() {
+		// Without one it lists only the directory it runs in.
+		args.push(":/".to_owned());
+	}
 	args.extend(pathspecs.iter().cloned());
 	let listing = run_checked(git, dir, &args, &[], deadline)?;
 	if cli::is_truncated(&listing) {
@@ -195,7 +196,10 @@ fn changed_assumed_unchanged(
 		let Some((tag, path)) = entry.split_once(' ') else {
 			continue;
 		};
-		if !tag.bytes().all(|byte| byte.is_ascii_lowercase()) {
+		let skipped = tag.eq_ignore_ascii_case("S");
+		if !skipped && tag.bytes().any(|byte| !byte.is_ascii_lowercase())
+			|| skipped && std::fs::symlink_metadata(top.join(path)).is_err()
+		{
 			continue;
 		}
 		let Some(entry) = index.entry_by_path(path.as_bytes().as_bstr()) else {
@@ -241,12 +245,11 @@ fn tracked_status(
 	run_checked(git, dir, &args, &[], deadline)
 }
 
-/// Whether `git reset --merge` would lose a staged change. Git refuses, and
-/// loses nothing, while a path has a staged change and a work-tree
-/// modification it would keep (`MM`, `AM`, `RM`, `MT`); otherwise it reverts
-/// the staged changes, which are then gone. That includes a staged path
-/// deleted in the work tree (`MD`, `AD`) and an unmerged one (`UU`, `AA`,
-/// `DU`, ...), whose conflict resolution in the work tree it overwrites.
+/// Whether `git reset --merge` may lose a staged change: whether there is
+/// one. It reverts them, that of a path deleted in the work tree (`MD`, `AD`)
+/// and an unmerged path (`UU`, `AA`, `DU`, ...) with its conflict resolution
+/// included. Git may refuse while a path has both a staged and an unstaged
+/// change (`MM`), but such a path counts too.
 fn loses_staged_changes(
 	git: &cli::InertGit,
 	dir: &Path,
@@ -257,24 +260,18 @@ fn loses_staged_changes(
 	if cli::is_truncated(&status) {
 		return Ok(true);
 	}
-	let mut staged = false;
 	let mut fields = status.split('\0');
 	while let Some(entry) = fields.next() {
-		let (Some(&index), Some(&worktree)) = (entry.as_bytes().first(), entry.as_bytes().get(1))
-		else {
-			continue;
-		};
-		if matches!(index, b'R' | b'C') {
-			fields.next();
+		match entry.as_bytes() {
+			// A work-tree rename carries its source path in the next field.
+			[b' ', b'R' | b'C', ..] => {
+				fields.next();
+			},
+			[] | [b' ', ..] => {},
+			_ => return Ok(true),
 		}
-		// No unmerged entry (`UU`, `AA`, `DU`, ...) has `M` or `T` in its second
-		// column.
-		if index != b' ' && matches!(worktree, b'M' | b'T') {
-			return Ok(false);
-		}
-		staged |= index != b' ';
 	}
-	Ok(staged)
+	Ok(false)
 }
 
 /// Whether any of `paths` (relative to the top of the work tree), which git
@@ -346,117 +343,6 @@ fn has_index_mode(mode: gix::index::entry::Mode, meta: &std::fs::Metadata) -> bo
 		} else {
 			mode == gix::index::entry::Mode::FILE_EXECUTABLE && executable
 		}
-}
-
-/// Whether checking the files `check` names out of its `source` would
-/// overwrite an untracked file that is not ignored (git overwrites ignored
-/// files even without `--force`): one the source tracks, one where it tracks
-/// a directory, or one under a path it tracks as a file or a submodule. Only
-/// tree objects are read, so a partial clone needs no blob it lacks.
-fn overwrites_untracked_files(
-	git: &cli::InertGit,
-	dir: &Path,
-	check: &TrackedCheck,
-	deadline: Instant,
-) -> Result<bool> {
-	let Some(source) = &check.source else {
-		return Ok(false);
-	};
-	let mut args: Vec<String> =
-		["ls-files", "-z", "--others", "--exclude-standard", "--full-name", "--"]
-			.map(str::to_owned)
-			.to_vec();
-	if check.pathspecs.is_empty() {
-		// A checkout without pathspecs covers the whole work tree, wherever
-		// it runs.
-		args.push(":/".to_owned());
-	} else {
-		args.extend(check.pathspecs.iter().cloned());
-	}
-	let listed = run_checked(git, dir, &args, &[], deadline)?;
-	if cli::is_truncated(&listed) {
-		return Ok(true);
-	}
-	// An untracked nested repository is listed as its directory, with a
-	// trailing slash.
-	let untracked: Vec<&str> = listed
-		.split('\0')
-		.filter(|path| !path.is_empty())
-		.map(|path| path.trim_end_matches('/'))
-		.collect();
-	if untracked.is_empty() {
-		return Ok(false);
-	}
-	for tree in source_trees(git, dir, source, deadline)? {
-		let args: Vec<String> = ["ls-tree", "-r", "-z", "--name-only", "--full-tree", tree.as_str()]
-			.map(str::to_owned)
-			.to_vec();
-		let listing = run_checked(git, dir, &args, &[], deadline)?;
-		if cli::is_truncated(&listing) {
-			return Ok(true);
-		}
-		let tracked: BTreeSet<&str> = listing
-			.split('\0')
-			.filter(|path| !path.is_empty())
-			.collect();
-		if untracked.iter().any(|path| is_in_the_way(path, &tracked)) {
-			return Ok(true);
-		}
-	}
-	Ok(false)
-}
-
-/// Whether a checkout of a tree that tracks the files `tracked` writes over
-/// `path`: it tracks `path`, a file under it, or a file at a directory above
-/// it.
-fn is_in_the_way(path: &str, tracked: &BTreeSet<&str>) -> bool {
-	let below = format!("{path}/");
-	tracked.contains(path)
-		|| tracked
-			.range::<&str, _>(below.as_str()..)
-			.next()
-			.is_some_and(|next| next.starts_with(&below))
-		|| path
-			.match_indices('/')
-			.any(|(at, _)| tracked.contains(&path[..at]))
-}
-
-/// The trees a checkout of `source` takes the files from: the one `source`
-/// names, or else, as `git switch` and `git checkout` guess a new branch from
-/// a remote-tracking branch of that name, the trees of those (git refuses
-/// when several remotes have one, unless configured to pick one of them).
-fn source_trees(
-	git: &cli::InertGit,
-	dir: &Path,
-	source: &str,
-	deadline: Instant,
-) -> Result<Vec<String>> {
-	// `cat-file` reads the name from its input, where it cannot be taken for
-	// an option; a name with a line break in it would be two names there.
-	if !source.contains('\n') {
-		let args: Vec<String> = ["cat-file", "--batch-check=%(objectname)"]
-			.map(str::to_owned)
-			.to_vec();
-		let query = format!("{source}^{{tree}}\n");
-		let output = run_checked(git, dir, &args, query.as_bytes(), deadline)?;
-		// A name that resolves to no tree comes back as `<name> missing`.
-		let tree = output.trim_end_matches('\n');
-		if !tree.is_empty() && tree.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-			return Ok(vec![tree.to_owned()]);
-		}
-	}
-	// `%(tree)` for a commit, `%(*tree)` for an annotated tag.
-	let args = [
-		"for-each-ref".to_owned(),
-		"--format=%(tree)%(*tree)".to_owned(),
-		format!("refs/remotes/*/{source}"),
-	];
-	let output = run_checked(git, dir, &args, &[], deadline)?;
-	Ok(output
-		.lines()
-		.filter(|tree| !tree.is_empty())
-		.map(str::to_owned)
-		.collect())
 }
 
 /// The arguments of the `git clean` dry run `check` describes.
@@ -553,7 +439,6 @@ mod tests {
 		worktree_only: false,
 		pathspecs:     Vec::new(),
 		merge:         false,
-		source:        None,
 	});
 
 	/// Sets `path`'s modification time a minute ahead without changing its
@@ -665,26 +550,43 @@ mod tests {
 		Ok(())
 	}
 
-	/// A fresh repository with only fetched refs has no index file: it tracks
-	/// nothing a reset could lose, but untracked files can be in the way.
+	/// A reset covers the whole work tree wherever it runs, so an edit to an
+	/// assume-unchanged file above the directory counts too.
+	#[test]
+	fn compares_assumed_unchanged_files_above_the_directory() -> TestResult {
+		let dir = repo()?;
+		let root = dir.path();
+		let sub = root.join("sub");
+		fs::create_dir(&sub)?;
+		git(root, &["update-index", "--assume-unchanged", "a.txt"])?;
+		assert!(!discards_work(&sub, &DISCOVERED, &HARD_RESET)?, "the file is as committed");
+		fs::write(root.join("a.txt"), "two\n")?;
+		assert!(discards_work(&sub, &DISCOVERED, &HARD_RESET)?);
+		Ok(())
+	}
+
+	/// Git keeps an edit to a skip-worktree file only under some settings and
+	/// options, so one counts; a file a sparse checkout left out does not.
+	#[test]
+	fn counts_edited_skip_worktree_files() -> TestResult {
+		let dir = repo()?;
+		let root = dir.path();
+		git(root, &["config", "core.sparseCheckout", "true"])?;
+		git(root, &["config", "sparse.expectFilesOutsideOfPatterns", "true"])?;
+		git(root, &["update-index", "--skip-worktree", "a.txt"])?;
+		assert!(!discards_work(root, &DISCOVERED, &HARD_RESET)?, "the file is as committed");
+		fs::write(root.join("a.txt"), "two\n")?;
+		assert!(discards_work(root, &DISCOVERED, &HARD_RESET)?);
+		fs::remove_file(root.join("a.txt"))?;
+		assert!(!discards_work(root, &DISCOVERED, &HARD_RESET)?, "a file left out");
+		Ok(())
+	}
+
 	#[test]
 	fn a_repository_without_an_index_has_no_tracked_changes() -> TestResult {
-		let origin = repo()?;
 		let dir = tempfile::tempdir()?;
-		let root = dir.path();
-		git(root, &["init", "-q", "-b", "main"])?;
-		git(root, &["remote", "add", "origin", &origin.path().to_string_lossy()])?;
-		git(root, &["fetch", "-q", "origin"])?;
-		assert!(!root.join(".git").join("index").exists());
-		let to_origin = DiscardCheck::Tracked(TrackedCheck {
-			source: Some("origin/main".to_owned()),
-			..TrackedCheck::default()
-		});
-		assert!(!discards_work(root, &DISCOVERED, &HARD_RESET)?);
-		assert!(!discards_work(root, &DISCOVERED, &to_origin)?);
-
-		fs::write(root.join("a.txt"), "mine\n")?;
-		assert!(discards_work(root, &DISCOVERED, &to_origin)?, "origin/main tracks a.txt");
+		git(dir.path(), &["init", "-q", "-b", "main"])?;
+		assert!(!discards_work(dir.path(), &DISCOVERED, &HARD_RESET)?);
 		Ok(())
 	}
 
@@ -740,70 +642,6 @@ mod tests {
 		fs::write(root.join("a.txt"), "changed\n")?;
 		assert!(discards_work(root, &DISCOVERED, &HARD_RESET)?);
 		assert!(!marker.exists(), "a repository-configured program ran");
-		Ok(())
-	}
-
-	/// `git reset --hard <commit>` and `git checkout -f <branch>` overwrite
-	/// the untracked files the commit tracks, those where it tracks a
-	/// directory, and those under a path it tracks as a file; ignored files
-	/// count for none, as git overwrites them without `--force`. A branch
-	/// name only a remote has is looked up there, as `git switch` guesses it.
-	#[test]
-	fn a_checkout_of_another_commit_overwrites_the_untracked_files_it_tracks() -> TestResult {
-		let identity = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
-		let dir = repo()?;
-		let root = dir.path();
-		git(root, &["checkout", "-qb", "other"])?;
-		fs::create_dir(root.join("d"))?;
-		fs::write(root.join("notes.txt"), "theirs\n")?;
-		fs::write(root.join("d").join("f"), "theirs\n")?;
-		fs::write(root.join("e"), "theirs\n")?;
-		git(root, &["add", "notes.txt", "d", "e"])?;
-		git(root, &[&identity[..], &["commit", "-qm", "other"]].concat())?;
-		git(root, &["checkout", "-q", "main"])?;
-		git(root, &["update-ref", "refs/remotes/origin/remote-only", "other"])?;
-		let checkout = |source: &str| {
-			DiscardCheck::Tracked(TrackedCheck {
-				source: Some(source.to_owned()),
-				..TrackedCheck::default()
-			})
-		};
-		let clear = |root: &Path| -> TestResult {
-			for path in ["notes.txt", "d", "e"] {
-				let path = root.join(path);
-				if path.is_dir() {
-					fs::remove_dir_all(path)?;
-				} else if path.exists() {
-					fs::remove_file(path)?;
-				}
-			}
-			Ok(())
-		};
-
-		fs::write(root.join("notes.txt"), "mine\n")?;
-		assert!(!discards_work(root, &DISCOVERED, &HARD_RESET)?, "HEAD tracks no notes.txt");
-		assert!(discards_work(root, &DISCOVERED, &checkout("other"))?);
-		assert!(discards_work(root, &DISCOVERED, &checkout("remote-only"))?);
-		assert!(!discards_work(root, &DISCOVERED, &checkout("main"))?);
-		assert!(!discards_work(root, &DISCOVERED, &checkout("no-such-branch"))?);
-		fs::create_dir_all(root.join(".git").join("info"))?;
-		fs::write(root.join(".git").join("info").join("exclude"), "notes.txt\n")?;
-		assert!(!discards_work(root, &DISCOVERED, &checkout("other"))?, "ignored");
-		fs::remove_file(root.join(".git").join("info").join("exclude"))?;
-		clear(root)?;
-
-		// A file where it tracks a directory, a directory where it tracks a file.
-		fs::write(root.join("d"), "mine\n")?;
-		assert!(discards_work(root, &DISCOVERED, &checkout("other"))?);
-		clear(root)?;
-		fs::create_dir(root.join("e"))?;
-		fs::write(root.join("e").join("x"), "mine\n")?;
-		assert!(discards_work(root, &DISCOVERED, &checkout("other"))?);
-		clear(root)?;
-
-		// A tracked change counts too.
-		fs::write(root.join("a.txt"), "changed\n")?;
-		assert!(discards_work(root, &DISCOVERED, &checkout("other"))?);
 		Ok(())
 	}
 
@@ -940,9 +778,8 @@ mod tests {
 		Ok(())
 	}
 
-	/// `git reset --merge` reverts the staged changes, and refuses while a path
-	/// has changes both staged and in the work tree, losing nothing. Unstaged
-	/// changes alone survive it.
+	/// `git reset --merge` reverts the staged changes; unstaged changes alone
+	/// survive it.
 	#[test]
 	fn reset_merge_counts_only_the_staged_changes() -> TestResult {
 		let dir = repo()?;
@@ -953,14 +790,10 @@ mod tests {
 		git(root, &["add", "a.txt"])?;
 		assert!(discards_work(root, &DISCOVERED, &merge)?, "a staged change is reverted");
 		fs::write(root.join("a.txt"), "three\n")?;
-		assert!(
-			!discards_work(root, &DISCOVERED, &merge)?,
-			"a path changed both ways makes git refuse"
-		);
+		assert!(discards_work(root, &DISCOVERED, &merge)?, "a path changed both ways counts too");
 		Ok(())
 	}
 
-	/// Git refuses only for a path whose work-tree change it would keep, so
 	/// `git reset --merge` overwrites the resolution of an unmerged path (`UU`)
 	/// and restores a staged path deleted from the work tree (`MD`).
 	#[test]

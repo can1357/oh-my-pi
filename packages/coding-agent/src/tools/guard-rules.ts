@@ -48,12 +48,16 @@
  *   by `discard_changes`: the probe runs no filter, so it compares such a file by size.
  * - A `git clean` without `-f` or `-i`, which git refuses by default, is not checked: one where
  *   `clean.requireForce` is false deletes unasked (`git -c clean.requireForce=false clean -d`).
- * - `discard_changes` always asks after an earlier top-level git command not known to be read-only
- *   ({@link READ_ONLY_GIT_COMMANDS}). Otherwise it checks the tree as it is before the command line
- *   runs, so it misses work any other command writes or exposes first
+ * - `discard_changes` asks without a check for a commit other than `HEAD`, for a pathspec that is not
+ *   plain text, with a git location variable (`GIT_DIR=x git reset --hard`), and after an earlier
+ *   top-level git command not known to be read-only ({@link READ_ONLY_GIT_COMMANDS}) or a command that
+ *   names such a variable (`export GIT_DIR=x`). Otherwise it checks the tree as it is before the
+ *   command line runs, so it misses work any other command writes or exposes first
  *   (`mv ~/notes.txt . && git clean -f`, `make restore && git reset --hard`,
  *   `bash -c 'git stash pop' && git reset --hard`) and what a git command written after the discard
  *   does while it runs (`git reset --hard & git stash pop`).
+ * - A git location variable an earlier call left exported in the shell is not seen: `git reset --hard`
+ *   in the call after `export GIT_DIR=x`.
  * - A git alias (or `-c alias.*`) that expands to a discarding command is not resolved:
  *   `git -c alias.x='reset --hard' x`.
  * - An abbreviated long option of `cp`, `mv`, `sort`, `curl` or `wget` is not recognized:
@@ -618,7 +622,11 @@ function args(command: ShellCommand): string[] {
 	return command.argv.slice(1);
 }
 
-/** Commands that put a file's content on their output or in another file. */
+/**
+ * Commands that put a file's content on their output or in another file. The option tables below
+ * describe the system's programs, not omp's builtins of the same name: a PTY or a wrapper such as
+ * `sudo` runs those, and curl and wget have no builtin.
+ */
 const READERS: Record<string, true> = {
 	cat: true,
 	less: true,
@@ -1713,15 +1721,13 @@ const GIT_VALUE_OPTIONS: Record<string, true> = {
 	"--config-env": true,
 	"--attr-source": true,
 };
-/** Pathspecs of the whole directory: `./*` is the shell's expansion of every entry in it, as `*` is. */
-const MASS_PATHSPECS: Record<string, true> = {
-	".": true,
-	":/": true,
-	"*": true,
-	"./*": true,
-	":(top)": true,
-	"./": true,
-};
+/** Pathspecs of the whole directory. */
+const MASS_PATHSPECS: Record<string, true> = { ".": true, "./": true };
+/**
+ * A pathspec or exclude pattern that is not plain text: a glob, an expansion, a brace list or `:`
+ * magic, which the shell and git each match in their own way.
+ */
+const PATTERN_RE = /[*?[\\{$^#]|^[:~]/;
 /**
  * git's own options that print something and exit before any subcommand runs (`--exec-path` only
  * bare; `--exec-path=<dir>` sets the directory). `--list-cmds=<kind>` exits too.
@@ -1739,8 +1745,7 @@ const GIT_EXITING_OPTIONS: Record<string, true> = {
 
 /**
  * Where a git command works: the directory it runs in after its `-C`s, and the repository and work
- * tree it names with `--git-dir` and `--work-tree` (or `GIT_DIR=` and `GIT_WORK_TREE=` it runs
- * with), resolved against that directory as git does.
+ * tree it names with `--git-dir` and `--work-tree`, resolved against that directory as git does.
  */
 interface GitTarget {
 	where: string;
@@ -1748,60 +1753,67 @@ interface GitTarget {
 	workTree?: string;
 }
 
-/** A git command's subcommand and its arguments. */
+/** A git command's subcommand and its arguments, and the words that say where it works ({@link gitTarget}). */
 interface GitInvocation {
 	sub: string;
 	rest: string[];
-	/** Where it works; none when a directory it names is a word the guard cannot resolve. */
-	target?: GitTarget;
+	/** The directories its `-C`s name, in order. */
+	dirs: string[];
+	gitDir?: string;
+	workTree?: string;
 	/** One of git's own options ({@link GIT_EXITING_OPTIONS}) makes git exit before the subcommand runs. */
 	exits: boolean;
 }
 
-function gitInvocation(command: ShellCommand, home: string): GitInvocation {
-	const argv = args(command);
-	let where = command.certainCwd;
-	let exits = false;
-	const named: { gitDir?: string; workTree?: string } = {};
-	for (const assignment of command.assignments) {
-		const eq = assignment.indexOf("=");
-		const name = assignment.slice(0, eq);
-		if (name === "GIT_DIR") named.gitDir = assignment.slice(eq + 1);
-		else if (name === "GIT_WORK_TREE") named.workTree = assignment.slice(eq + 1);
-	}
-	let i = 0;
+function gitInvocation(argv: readonly string[]): GitInvocation {
+	const invocation: GitInvocation = { sub: "", rest: [], dirs: [], exits: false };
+	let i = 1;
 	while (i < argv.length && argv[i].startsWith("-")) {
 		const arg = argv[i];
-		if (Object.hasOwn(GIT_EXITING_OPTIONS, arg) || arg.startsWith("--list-cmds=")) exits = true;
+		if (Object.hasOwn(GIT_EXITING_OPTIONS, arg) || arg.startsWith("--list-cmds=")) invocation.exits = true;
 		const eq = arg.indexOf("=");
 		const option = eq > 0 ? arg.slice(0, eq) : arg;
 		if (option === "--git-dir" || option === "--work-tree") {
-			const value = eq > 0 ? arg.slice(eq + 1) : argv[++i];
-			if (option === "--git-dir") named.gitDir = value;
-			else named.workTree = value;
-			i++;
+			invocation[option === "--git-dir" ? "gitDir" : "workTree"] = eq > 0 ? arg.slice(eq + 1) : argv[++i];
 		} else if (Object.hasOwn(GIT_VALUE_OPTIONS, arg)) {
-			// Each `-C` is relative to the directory the one before it left; an absolute one needs none.
-			if (arg === "-C" && i + 1 < argv.length) {
-				where = resolveCommandWordPath(command, argv[i + 1], where, home);
-			}
-			i += 2;
-		} else {
 			i++;
+			if (arg === "-C" && i < argv.length) invocation.dirs.push(argv[i]);
 		}
+		i++;
 	}
-	const sub = i < argv.length ? argv[i] : "";
-	const rest = argv.slice(i + 1);
-	if (where === undefined) return { sub, rest, exits };
+	invocation.sub = argv[i] ?? "";
+	invocation.rest = argv.slice(i + 1);
+	return invocation;
+}
+
+/** A path with a `..` after a name, which leads elsewhere when that name is a symlink (`link/..`). */
+const PARENT_OF_NAME_RE = /[^./][^/]*\/+\.\.(?:\/|$)/;
+
+/**
+ * Where the git `command` works, or `undefined` when a directory it names does not exist or the guard
+ * cannot tell which one it is.
+ */
+function gitTarget(command: ShellCommand, invocation: GitInvocation, home: string): GitTarget | undefined {
+	const existing = (word: string, from: string | undefined): string | undefined => {
+		const resolved = PARENT_OF_NAME_RE.test(word) ? undefined : resolveCommandWordPath(command, word, from, home);
+		try {
+			return resolved && fs.realpathSync(resolved);
+		} catch {
+			return undefined;
+		}
+	};
+	// Each `-C` is relative to the directory the one before it left; an absolute one needs none.
+	let where = existing(".", command.certainCwd);
+	for (const dir of invocation.dirs) where = existing(dir, where);
+	if (where === undefined) return undefined;
 	const target: GitTarget = { where };
 	for (const key of ["gitDir", "workTree"] as const) {
-		const word = named[key];
+		const word = invocation[key];
 		if (word === undefined) continue;
-		const resolved = resolveCommandWordPath(command, word, where, home);
-		if (resolved === undefined) return { sub, rest, exits };
-		target[key] = resolved;
+		target[key] = existing(word, where);
+		if (target[key] === undefined) return undefined;
 	}
-	return { sub, rest, target, exits };
+	return target;
 }
 
 /** Whether `arg` is the long option `name` or an abbreviation git expands to it (`--har` for `--hard`). */
@@ -1825,43 +1837,14 @@ function recursesSubmodules(rest: readonly string[]): boolean {
 	return recurses;
 }
 
-/** A word the shell expands before git sees it: one with a variable, or a leading `~`. */
-const SHELL_EXPANDED_RE = /\$|^~/;
-/** A brace group with no brace inside, matched in time linear in the word. */
-const BRACE_GROUP_RE = /\{[^{}]*\}/g;
-/**
- * Whether `word` holds a brace expansion, which can make one word several (`{build,dist}`,
- * `out{1..3}`). One the source quoted counts too, which only widens the check.
- */
-function hasBraceExpansion(word: string): boolean {
-	for (const [group] of word.matchAll(BRACE_GROUP_RE)) {
-		if (group.includes(",") || group.includes("..")) return true;
-	}
-	return false;
-}
-
-/**
- * `words`, pathspecs a git command names, as git sees them: a word the shell expands is resolved
- * like a path (`~/repo`, `$HOME/repo`). Empty (git's default scope, which covers them all) when one
- * cannot be: another variable (`"$PWD"` among them), a brace expansion.
- */
-function resolvePathspecs(words: readonly string[], command: ShellCommand, scope: GuardScope): string[] {
-	const resolved = words.map(word => {
-		if (hasBraceExpansion(word)) return undefined;
-		if (!SHELL_EXPANDED_RE.test(word)) return word;
-		return resolveCommandWordPath(command, word, command.cwd, scope.home);
-	});
-	return resolved.every((word): word is string => word !== undefined) ? resolved : [];
-}
-
 /**
  * The `git clean` a command runs, as a dry-run discard check, or `undefined` for a dry run, and for
  * one without `-f` or `-i`, which git refuses unless `clean.requireForce` is false (not read here).
  * `-q` and `-i` do not change what is deleted; a second `-f` adds untracked nested repositories.
- * Pathspecs are resolved by {@link resolvePathspecs}; without any, the whole directory is
- * previewed. An exclude the shell expands is dropped, which only widens the preview.
  */
-function cleanCheck(rest: readonly string[], command: ShellCommand, scope: GuardScope): VcsDiscardCheck | undefined {
+function cleanCheck(
+	rest: readonly string[],
+): (VcsDiscardCheck & { excludes: string[]; pathspecs: string[] }) | undefined {
 	let force = 0;
 	let interactive = false;
 	let directories = false;
@@ -1913,8 +1896,8 @@ function cleanCheck(rest: readonly string[], command: ShellCommand, scope: Guard
 		includeIgnored,
 		ignoredOnly,
 		nestedRepositories: force > 1,
-		excludes: excludes.filter(word => !SHELL_EXPANDED_RE.test(word) && !hasBraceExpansion(word)),
-		pathspecs: resolvePathspecs(pathspecs, command, scope),
+		excludes,
+		pathspecs,
 	};
 }
 
@@ -1994,66 +1977,59 @@ function shortOptionLetters(sub: string, rest: readonly string[]): string {
 }
 
 /**
- * The discard check for a git command, with the rule's reason, or `undefined` when it discards
- * nothing. A command that checks files out of another commit names it as the check's `source`: it
- * also overwrites the untracked files that commit tracks.
+ * What a git command discards: the reason to ask, with the check that says whether there is work to
+ * lose, or without one where the guard asks unchecked: for a commit other than `HEAD`, whose files it
+ * does not compare with the work tree's, and for a pathspec that is not plain text
+ * ({@link PATTERN_RE}). `undefined` when it discards nothing.
  */
-function discardProbe(
-	command: ShellCommand,
-	scope: GuardScope,
-	sub: string,
-	rest: readonly string[],
-): { check: VcsDiscardCheck; what: string } | undefined {
+function discardProbe(sub: string, rest: readonly string[]): { check?: VcsDiscardCheck; what: string } | undefined {
 	const has = (name: string) => rest.some(arg => arg.startsWith("--") && isLongOption(arg, name));
 	const short = shortOptionLetters(sub, rest);
 	const { named, paths, source, help } = gitOperands(sub, rest);
 	// `-h` and `--help` print the usage and run nothing.
 	if (help) return undefined;
-	const tracked = (check: VcsDiscardCheck) => ({
-		check,
-		what: `\`git ${sub}\` would discard uncommitted changes; commit or otherwise save them first`,
-	});
-	// `--merge` reverts only staged changes (refusing while a path has both, or an untracked file is
-	// in the way); `--hard` loses every change, and to another commit, untracked files it tracks.
-	if (sub === "reset" && has("--hard")) return tracked({ source: named[0] });
-	if (sub === "reset" && has("--merge")) return tracked({ merge: true });
-	// The commit a checkout's or a switch's first operand names: `-` is the branch checked out before.
-	const commit = named[0] === "-" ? "@{-1}" : named[0];
+	const unclearPaths = {
+		what: `the guard cannot tell which files \`git ${sub}\` selects here, so it cannot check what it discards; name them in plain text`,
+	};
+	const tracked = (commit: string | undefined, check: VcsDiscardCheck) =>
+		commit === undefined || commit === "HEAD"
+			? { check, what: `\`git ${sub}\` would discard uncommitted changes; commit or otherwise save them first` }
+			: {
+					what: `\`git ${sub}\` may overwrite your work with files of another commit, which the guard does not check`,
+				};
+	// `--merge` reverts only staged changes; `--hard` loses every change.
+	if (sub === "reset" && has("--hard")) return tracked(named[0], {});
+	if (sub === "reset" && has("--merge")) return tracked(named[0], { merge: true });
 	const force = has("--force") || has("--discard-changes") || short.includes("f");
 	if (sub === "checkout" || sub === "restore") {
 		const checkout = sub === "checkout";
-		// `git checkout [<commit>] [--] <paths>`: before a `--`, the first operand names a commit
-		// unless it is a whole-tree pathspec. `git restore` names its commit with `--source`.
-		const fromCommit =
-			checkout && named.length > 0 && (paths !== undefined || !Object.hasOwn(MASS_PATHSPECS, named[0]));
+		// `git checkout [<commit>] [--] <paths>`: before a `--`, the first operand names a commit unless
+		// it can only be a pathspec. `git restore` names its commit with `--source`.
+		const [first = "."] = named;
+		const isPathspec =
+			Object.hasOwn(MASS_PATHSPECS, first) || (/[*?[\\{$]|^[:~]/.test(first) && !first.includes("@{"));
+		const fromCommit = checkout && named.length > 0 && (paths !== undefined || !isPathspec);
+		const commit = checkout ? (fromCommit ? first : undefined) : source;
 		const pathspecs = paths ?? (fromCommit ? named.slice(1) : named);
+		const unclear = has("--pathspec-from-file") || pathspecs.some(word => PATTERN_RE.test(word));
 		// Paths after a `--` are all a forced checkout overwrites.
 		const forcedPaths = checkout && force && paths !== undefined && paths.length > 0;
-		if (forcedPaths || pathspecs.some(arg => Object.hasOwn(MASS_PATHSPECS, arg))) {
-			// Restoring from the index keeps the staged changes there; restoring from a commit, or
-			// `restore --staged --worktree`, overwrites the index too.
+		if (unclear || forcedPaths || pathspecs.some(word => Object.hasOwn(MASS_PATHSPECS, word))) {
 			const staged = !checkout && (has("--staged") || short.includes("S"));
 			if (staged && !has("--worktree") && !short.includes("W")) return undefined;
-			return tracked({
-				worktreeOnly: checkout ? !fromCommit : !staged,
-				pathspecs: resolvePathspecs(pathspecs, command, scope),
-				source: checkout ? (fromCommit ? commit : undefined) : source,
-			});
+			// Restoring from the index keeps the staged changes there; restoring from `HEAD`, or
+			// `restore --staged --worktree`, can overwrite them or a file only the index dropped.
+			return unclear ? unclearPaths : tracked(commit, { worktreeOnly: commit === undefined && !staged, pathspecs });
 		}
 	}
-	if ((sub === "checkout" || sub === "switch") && force) {
-		return tracked({ source: commit });
-	}
-	if (sub === "clean") {
-		const check = cleanCheck(rest, command, scope);
-		return (
-			check && {
-				check,
-				what: "`git clean` would delete untracked files that exist nowhere else; delete specific files instead",
-			}
-		);
-	}
-	return undefined;
+	if ((sub === "checkout" || sub === "switch") && force) return tracked(named[0], {});
+	const check = sub === "clean" ? cleanCheck(rest) : undefined;
+	if (!check) return undefined;
+	if ([...check.pathspecs, ...check.excludes].some(word => PATTERN_RE.test(word))) return unclearPaths;
+	return {
+		check,
+		what: "`git clean` would delete untracked files that exist nowhere else; delete specific files instead",
+	};
 }
 
 /**
@@ -2080,17 +2056,26 @@ const READ_ONLY_GIT_COMMANDS: Record<string, true> = {
 	status: true,
 };
 
-/** Whether `command` is a git command that may change what a discard after it loses. */
-function mayChangeRepository(command: ShellCommand, home: string): boolean {
-	if (command.argv[0] !== "git") return false;
-	const { sub, exits } = gitInvocation(command, home);
+/** A variable that tells git where its repository, work tree, index or objects are, by name or assigned. */
+const GIT_LOCATION_RE =
+	/^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)(?:\+?=|$)/;
+
+/**
+ * Whether a command may change what a discard after it loses: a git command not known to be
+ * read-only, or one that names a {@link GIT_LOCATION_RE} variable, which it may set for the rest of
+ * the line (`export GIT_DIR=x`, `GIT_DIR=x` alone; not `GIT_DIR=x make`, which sets it for `make`).
+ */
+function mayAffectDiscard({ argv, assignments }: ShellCommand): boolean {
+	if ((argv.length === 0 ? assignments : argv).some(word => GIT_LOCATION_RE.test(word))) return true;
+	if (argv[0] !== "git") return false;
+	const { sub, exits } = gitInvocation(argv);
 	return !exits && !Object.hasOwn(READ_ONLY_GIT_COMMANDS, sub);
 }
 
 /**
- * `changed`: whether a git command earlier in the command line may have changed the repository
- * ({@link mayChangeRepository}). A discard then asks unchecked, as the probe sees only the state
- * before the line runs.
+ * `changed`: whether a command earlier in the command line may have changed the repository or which
+ * one git uses ({@link mayAffectDiscard}). A discard then asks unchecked, as the probe sees only the
+ * state before the line runs.
  */
 function discardChanges(
 	command: ShellCommand,
@@ -2099,30 +2084,23 @@ function discardChanges(
 	changed: boolean,
 ): GuardHit | undefined {
 	if (command.argv[0] !== "git") return undefined;
-	const { sub, rest, target, exits } = gitInvocation(command, scope.home);
-	const probe = discardProbe(command, scope, sub, rest);
-	if (!probe || exits) return undefined;
+	const invocation = gitInvocation(command.argv);
+	const { sub, rest, exits } = invocation;
+	const probe = exits ? undefined : discardProbe(sub, rest);
+	if (!probe) return undefined;
+	if (!probe.check) return hit("discard_changes", probe.what);
 	if (changed) {
 		return hit(
 			"discard_changes",
-			`an earlier git command in this line may change what \`git ${sub}\` discards, so the guard cannot check it; run it in a separate call`,
+			`an earlier command in this line may change what \`git ${sub}\` discards or where it works, so the guard cannot check it; run it in a separate call`,
 		);
 	}
-	if (
-		!target ||
-		[target.where, target.gitDir, target.workTree].some(dir => dir !== undefined && !fs.existsSync(dir))
-	) {
+	const relocated = command.assignments.some(word => GIT_LOCATION_RE.test(word));
+	const target = relocated ? undefined : gitTarget(command, invocation, scope.home);
+	if (!target) {
 		return hit(
 			"discard_changes",
-			`the guard cannot tell where \`git ${sub}\` runs, so it cannot check what it discards; run it in a separate call that starts in an existing directory`,
-		);
-	}
-	// The probe reads the repository's own index; one `GIT_INDEX_FILE` names instead can hold
-	// staged files the default index lacks, which the command would delete.
-	if (command.assignments.some(assignment => assignment.startsWith("GIT_INDEX_FILE="))) {
-		return hit(
-			"discard_changes",
-			`\`git ${sub}\` runs with another index (\`GIT_INDEX_FILE\`), whose changes the guard cannot check`,
+			`the guard cannot tell where \`git ${sub}\` works, so it cannot check what it discards; run it in a separate call that starts in an existing directory, with no variable such as \`GIT_DIR\``,
 		);
 	}
 	// The probe leaves submodules out, but with `--recurse-submodules` the command also resets
@@ -2133,8 +2111,8 @@ function discardChanges(
 			`\`git ${sub} --recurse-submodules\` also discards changes in submodules, which the guard cannot check`,
 		);
 	}
-	const check: VcsDiscardCheck = { ...probe.check, gitDir: target.gitDir, workTree: target.workTree };
-	const { where } = target;
+	const { where, ...repository } = target;
+	const check: VcsDiscardCheck = { ...probe.check, ...repository };
 	const answer = probes.ask(`git\0${where}\0${JSON.stringify(check)}`, timeoutMs =>
 		vcs.discardsWorkSync(where, check, timeoutMs),
 	);
@@ -2451,7 +2429,7 @@ function pipelineProbes(
 			const read = scope.cwdStandIn
 				? parseShellCommands(command, { cwd: undefined, home: scope.home, dialect: scope.dialect })
 				: pipelines;
-			const firstChange = read.findIndex(stages => stages.some(stage => mayChangeRepository(stage, scope.home)));
+			const firstChange = read.findIndex(stages => stages.some(mayAffectDiscard));
 			probed = { pipelines: read, firstChange };
 		}
 		let changed = probed.firstChange >= 0 && probed.firstChange < index;
@@ -2459,7 +2437,7 @@ function pipelineProbes(
 		for (const simple of probed.pipelines[index]) {
 			found = discardChanges(simple, scope, budget, changed) ?? killsHarness(simple, scope, budget);
 			if (found) break;
-			changed ||= mayChangeRepository(simple, scope.home);
+			changed ||= mayAffectDiscard(simple);
 		}
 		results.set(index, found);
 		return found;

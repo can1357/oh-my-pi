@@ -373,13 +373,6 @@ pub struct VcsDiscardCheck {
 	/// `git reset --merge`: count the staged changes it reverts (see
 	/// `TrackedCheck`), not the work tree's.
 	pub merge:               Option<bool>,
-	/// Tracked changes: the tree-ish the command checks the files out of
-	/// when it is neither the index nor `HEAD` (`git reset --hard <commit>`,
-	/// `git checkout -f <branch>`): also count the untracked, not ignored
-	/// files it overwrites. A name that resolves to nothing is looked up
-	/// among the remote-tracking branches, as `git switch` guesses a new
-	/// branch.
-	pub source:              Option<String>,
 	/// `--git-dir`: the repository, as an absolute path.
 	pub git_dir:             Option<String>,
 	/// `--work-tree`: the work tree, as an absolute path.
@@ -621,7 +614,6 @@ impl From<VcsDiscardCheck> for core::DiscardCheck {
 				worktree_only: v.worktree_only.unwrap_or(false),
 				pathspecs:     v.pathspecs.unwrap_or_default(),
 				merge:         v.merge.unwrap_or(false),
-				source:        v.source,
 			});
 		}
 		Self::Clean(core::CleanCheck {

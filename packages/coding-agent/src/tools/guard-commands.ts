@@ -31,8 +31,8 @@ function boundedDirectory(dir: string | undefined): string | undefined {
 export interface ShellCommand {
 	/**
 	 * Arguments after quote removal and wrapper unwrapping; `argv[0]` is the program's basename.
-	 * Empty for a command that is only redirections (`< file`) and for one whose program the guard
-	 * does not read (`env -S '...'`).
+	 * Empty for a command that is only redirections or assignments (`< file`, `a=1`) and for one whose
+	 * program the guard does not read (`env -S '...'`).
 	 */
 	argv: string[];
 	/** Variable assignments the command runs with: its `NAME=value` prefixes and those `env` and `sudo` set, in order. */
@@ -60,7 +60,7 @@ export interface ShellCommand {
 	/**
 	 * `cwd` where the guard knows it for certain, `undefined` anywhere else: `cwd` takes every `cd`
 	 * to succeed, while this counts one only for the commands that `&&` runs after it, and follows no
-	 * `cd -` or `popd`.
+	 * `cd -` or `popd`, nor a `cd` with an option (`cd -P ..`).
 	 */
 	certainCwd: string | undefined;
 	/**
@@ -359,7 +359,7 @@ function changeDirectory(command: ShellCommand, dirs: ShellDirectories, home: st
 
 /**
  * The simple command `stage` runs from `cwd`, as `unwrapped` unwraps it, or `undefined` when it
- * runs none that reads anything; `certainCwd` as in {@link ShellCommand.certainCwd}, `piped` when an
+ * runs, reads and assigns nothing; `certainCwd` as in {@link ShellCommand.certainCwd}, `piped` when an
  * earlier pipeline stage feeds it. The program runs in an unknown directory when a wrapper's
  * directory option moves it (`env -C`).
  */
@@ -371,11 +371,12 @@ function shellCommand(
 	piped: boolean,
 ): ShellCommand | undefined {
 	const argv = unwrapped?.argv ?? [];
-	if (argv.length === 0 && stage.reads.length === 0) return undefined;
+	const assignments = unwrapped?.assignments ?? [];
+	if (argv.length === 0 && stage.reads.length === 0 && assignments.length === 0) return undefined;
 	if (argv.length > 0 && argv[0].includes("/")) argv[0] = path.posix.basename(argv[0]);
 	return {
 		argv,
-		assignments: unwrapped?.assignments ?? [],
+		assignments,
 		reads: stage.reads,
 		fedInput: piped || stage.input,
 		pipedInput: piped && !stage.stdinReplaced,
@@ -431,7 +432,7 @@ export function parseShellCommands(command: string, scope: ShellScope): ShellCom
 		} else if (last && !last.spawned && Object.hasOwn(DIRECTORY_CHANGERS, last.argv[0])) {
 			dirs = changeDirectory(last, dirs, scope.home);
 			certain =
-				negated || after === "||"
+				negated || after === "||" || last.argv.length > 2
 					? undefined
 					: changeDirectory(last, { ...UNKNOWN_DIRECTORIES, cwd: certain }, scope.home).cwd;
 			conditional = true;

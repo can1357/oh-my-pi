@@ -6774,15 +6774,6 @@ export interface VcsDiscardCheck {
    * `TrackedCheck`), not the work tree's.
    */
   merge?: boolean
-  /**
-   * Tracked changes: the tree-ish the command checks the files out of
-   * when it is neither the index nor `HEAD` (`git reset --hard <commit>`,
-   * `git checkout -f <branch>`): also count the untracked, not ignored
-   * files it overwrites. A name that resolves to nothing is looked up
-   * among the remote-tracking branches, as `git switch` guesses a new
-   * branch.
-   */
-  source?: string
   /** `--git-dir`: the repository, as an absolute path. */
   gitDir?: string
   /** `--work-tree`: the work tree, as an absolute path. */

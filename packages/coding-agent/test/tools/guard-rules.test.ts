@@ -187,9 +187,9 @@ describe("discard_changes", () => {
 	const discarding = [
 		"git reset --hard",
 		"git checkout .",
-		"git checkout -f main",
+		"git checkout -f",
 		"git restore .",
-		"git switch -f main",
+		"git switch -f -c fresh",
 	];
 
 	it("passes discarding commands on a clean tree", () => {
@@ -255,7 +255,7 @@ describe("discard_changes", () => {
 			"git status && git reset --hard",
 			"git diff --stat; git checkout .",
 			"git --no-pager log -1 | cat && git restore .",
-			"git --version && git switch -f main",
+			"git --version && git checkout -f",
 		];
 		for (const command of commands) {
 			expect({ command, decision: bashApproval(repo, command) }).toEqual({ command, decision: "exec" });
@@ -344,6 +344,129 @@ describe("discard_changes", () => {
 		}
 	});
 
+	it("always asks for a discard that names another commit, also on a clean tree", async () => {
+		await $`git branch other && git tag other`.cwd(repo).quiet();
+		for (const command of [
+			"git reset --hard other",
+			"git reset --hard HEAD~1",
+			"git reset --merge HEAD~1",
+			"git checkout -f other",
+			"git checkout -f -",
+			"git switch -f other",
+			"git switch --discard-changes origin/other",
+			"git checkout other .",
+			"git checkout other -- .",
+			"git checkout main... .",
+			"git checkout :/init .",
+			"git restore --source=other .",
+			"git restore -s @ --staged --worktree .",
+			'git reset --hard "$B"',
+		]) {
+			expect({ command, rule: ruleOf(bashApproval(repo, command)) }).toEqual({ command, rule: "discard_changes" });
+		}
+		const fromHead = [
+			"git reset --hard HEAD",
+			"git reset --merge HEAD",
+			"git checkout -f HEAD",
+			"git checkout HEAD .",
+			"git restore --source=HEAD .",
+		];
+		for (const command of [...fromHead, "git checkout other", "git switch other", "git checkout HEAD~1 a.txt"]) {
+			expect({ command, decision: bashApproval(repo, command) }).toEqual({ command, decision: "exec" });
+		}
+		fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+		await $`git add a.txt`.cwd(repo).quiet();
+		for (const command of fromHead) {
+			expect({ command, rule: ruleOf(bashApproval(repo, command)) }).toEqual({ command, rule: "discard_changes" });
+		}
+	});
+
+	it("always asks for a pathspec or exclude pattern that is not plain text, also on a clean tree", () => {
+		for (const command of [
+			"git clean -fd packages/*/dist",
+			"git clean -fd 'out?'",
+			"git clean -fd {build,dist}",
+			'git clean -fd "$PWD"',
+			"git clean -fd ~/repo",
+			"git clean -fd ':/'",
+			"git clean -fdx -e *.log",
+			"git clean -fdx --exclude='[ab].log'",
+			"git clean -fde {a,b}.log",
+			"git checkout -f -- src/*",
+			"git checkout -- '*.ts'",
+			"git checkout ./*",
+			"git checkout :/",
+			"git checkout HEAD $FILES",
+			"git checkout $FILES",
+			"git restore *",
+			"git restore ':(top)'",
+			"git restore --staged --worktree src/**",
+			"git restore --pathspec-from-file=list",
+		]) {
+			expect({ command, rule: ruleOf(bashApproval(repo, command)) }).toEqual({ command, rule: "discard_changes" });
+		}
+		// A dry run and an unstaging lose nothing.
+		for (const command of ["git clean -nd *", "git restore --staged *"]) {
+			expect({ command, decision: bashApproval(repo, command) }).toEqual({ command, decision: "exec" });
+		}
+		fs.writeFileSync(path.join(repo, "scratch.txt"), "x\n");
+		for (const command of ["git clean -f missing.txt", "git clean -f -e scratch.txt", "git checkout -f -- a.txt"]) {
+			expect({ command, decision: bashApproval(repo, command) }).toEqual({ command, decision: "exec" });
+		}
+		expect(ruleOf(bashApproval(repo, "git clean -f scratch.txt"))).toBe("discard_changes");
+	});
+
+	it.skipIf(process.platform === "win32")("checks the repository git reaches through a symlink", async () => {
+		const clean = TempDir.createSync("@omp-guard-link-");
+		try {
+			fs.mkdirSync(path.join(repo, "pkg"));
+			fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+			await $`git init -q`.cwd(clean.path()).quiet();
+			fs.symlinkSync(path.join(repo, "pkg"), path.join(clean.path(), "link"));
+			for (const command of [
+				"git -C link reset --hard",
+				"git -C link/.. reset --hard",
+				"git -C link -C .. reset --hard",
+				"cd link && git -C .. reset --hard",
+				"git --git-dir=link/../.git --work-tree=link/.. reset --hard",
+			]) {
+				expect({ command, rule: ruleOf(bashApproval(clean.path(), command)) }).toEqual({
+					command,
+					rule: "discard_changes",
+				});
+			}
+			// The shell's own `cd ..` goes back to the directory the link is in.
+			expect(bashApproval(clean.path(), "cd link && cd .. && git reset --hard")).toBe("exec");
+		} finally {
+			clean.removeSync();
+		}
+	});
+
+	it("asks for a merge reset while a path has both staged and unstaged changes", async () => {
+		fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+		await $`git add a.txt`.cwd(repo).quiet();
+		fs.writeFileSync(path.join(repo, "a.txt"), "three\n");
+		expect(ruleOf(bashApproval(repo, "git reset --merge"))).toBe("discard_changes");
+	});
+
+	it("counts edits `git status` does not show", async () => {
+		fs.mkdirSync(path.join(repo, "sub"));
+		for (const mark of ["assume-unchanged", "skip-worktree"]) {
+			await $`git update-index --${mark} a.txt`.cwd(repo).quiet();
+			fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
+			expect(bashApproval(repo, "cd sub && git reset --hard")).toBe("exec");
+			fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+			for (const command of ["cd sub && git reset --hard", "git checkout --ignore-skip-worktree-bits ."]) {
+				expect({ mark, command, rule: ruleOf(bashApproval(repo, command)) }).toEqual({
+					mark,
+					command,
+					rule: "discard_changes",
+				});
+			}
+			await $`git update-index --no-${mark} a.txt`.cwd(repo).quiet();
+		}
+	});
+
 	it("asks without a probe where it does not know the directory for certain, also on a clean tree", () => {
 		fs.mkdirSync(path.join(repo, "sub"));
 		const commands = [
@@ -374,6 +497,11 @@ describe("discard_changes", () => {
 			"git --git-dir=missing.git --work-tree=. reset --hard",
 			"git --work-tree=missing reset --hard",
 			"GIT_WORK_TREE=$DOT git reset --hard",
+			"GIT_INDEX_FILE=/tmp/alt git reset --hard",
+			"env GIT_DIR=.git git checkout -- .",
+			"export GIT_DIR=/w/.git GIT_WORK_TREE=/w; git reset --hard",
+			"GIT_DIR=/w/.git; git clean -fd",
+			"ls && cd -P sub && git reset --hard",
 		];
 		const ask = spyOn(GuardProbeBudget.prototype, "ask");
 		try {
