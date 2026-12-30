@@ -183,7 +183,9 @@ export async function resolveLocalDraft(rich: RichText, session: LocalDraftSessi
 	const mask = (value: string) => obfuscator.withOutputRedaction(() => obfuscator.obfuscate(value));
 	const masked = mask(text);
 	if (restored.length === 0 && masked === text) return { kind: "plain" };
-	if (restored.some(value => mask(value) === value)) {
+	// Output is masked with no context, and a replace-mode match leaves only a one-way marker that output cannot be checked against. So a replace-mode match its own value does not mask is refused, fail closed. This over-refuses by design: a command is refused even when no output would show the value.
+	const draftValues = [...restored, ...obfuscator.replaceRegexMatchValues(text)];
+	if (draftValues.some(value => mask(value) === value)) {
 		return { kind: "refused", reason: "Nothing ran: a hidden value in this command cannot be masked." };
 	}
 	// Output is masked as it streams, with only INPUT_MASK_CONTEXT_CHARS of released context: a lookbehind reading further cannot be checked.

@@ -1116,6 +1116,19 @@ export class SecretObfuscator {
 	}
 
 	/**
+	 * The text each replace-mode regex entry matches in `text`. A replace-mode match
+	 * leaves only a one-way marker, so output from a command that ran with `text` cannot
+	 * be checked for these values without the context they matched in.
+	 */
+	replaceRegexMatchValues(text: string): string[] {
+		const values: string[] = [];
+		for (const match of this.#regexMatches(text)) {
+			if (this.#regexEntries[match.entry]!.mode === "replace") values.push(text.slice(match.start, match.end));
+		}
+		return values;
+	}
+
+	/**
 	 * Obfuscate all secrets in text. Bidirectional placeholders for obfuscate mode, one-way for replace.
 	 * Reuse batch and large standalone results while the registry and shared values are unchanged.
 	 */
