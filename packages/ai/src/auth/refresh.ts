@@ -2,13 +2,18 @@ import { scheduler } from "node:timers/promises";
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { isSqliteBusyError, logger, postmortem } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
-import { normalizeOAuthCredentialExpiry, refreshProviderOAuthToken } from "../registry/oauth";
+import { normalizeOAuthCredentialExpiry, providerPauseReason, refreshProviderOAuthToken } from "../registry/oauth";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import { raceSignal } from "./abort";
 import type { CredentialBlocks } from "./blocks";
 import { authCredentialEquals, type CredentialPool, credentialDisabledEvent, redactCredentialForWire } from "./pool";
-import { resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
+import {
+	isSameOAuthAccount,
+	matchesReplacementCredential,
+	resolveCredentialIdentityKey,
+	serializeCredential,
+} from "./sqlite-credential-store";
 import {
 	type AuthCredentialStore,
 	type CredentialRefreshLeaseHolder,
@@ -18,9 +23,11 @@ import {
 import {
 	type AuthCredentialSnapshotEntry,
 	type AuthStorageOptions,
+	type OAuthAdoption,
 	type OAuthCredential,
 	type OAuthRefreshByIdOptions,
 	type OAuthRefreshReason,
+	type OAuthSourceLease,
 	type StoredAuthCredential,
 	type StoredOAuthRefreshOptions,
 	type StoredOAuthRefreshResult,
@@ -88,7 +95,7 @@ const OAUTH_REFRESH_PERSIST_RETRY_MAX_MS = 1_000;
  * How long after another refresher's lease lapsed that refresher may still be
  * saving a token it exchanged: its exchange backstop plus its save window.
  */
-const OAUTH_REFRESH_STALLED_OWNER_MS = OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS + OAUTH_REFRESH_PERSIST_TIMEOUT_MS;
+export const OAUTH_REFRESH_STALLED_OWNER_MS = OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS + OAUTH_REFRESH_PERSIST_TIMEOUT_MS;
 /**
  * How long process exit waits for refreshes still in flight: an exchange up to
  * its backstop, then the save window, plus slack for the last save attempt. A
@@ -96,6 +103,14 @@ const OAUTH_REFRESH_STALLED_OWNER_MS = OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS + OAUT
  * shared store with a spent refresh token.
  */
 const OAUTH_REFRESH_SHUTDOWN_WAIT_MS = OAUTH_REFRESH_STALLED_OWNER_MS + 5_000;
+
+/** How long a store remembers which login it adopted, so a source that missed the answer can ask again. */
+const OAUTH_ADOPTION_RECEIPT_TTL_S = 365 * 24 * 60 * 60;
+
+/** Whether two credentials hold the very same tokens, i.e. one is an unrefreshed copy of the other. */
+function holdsSameTokens(a: OAuthCredential, b: OAuthCredential): boolean {
+	return a.refresh === b.refresh && a.access === b.access;
+}
 
 /** Short non-secret fingerprint so logs can tell which process minted which token. */
 function tokenFingerprint(token: unknown): string {
@@ -165,6 +180,8 @@ export interface OAuthRefresherDeps {
 export class OAuthRefresher {
 	readonly #deps: OAuthRefresherDeps;
 	#oauthRefreshInFlight: Map<number, Promise<AuthCredentialSnapshotEntry>> = new Map();
+	/** Adoptions under way by receipt key, so a source that asks again joins the first request. */
+	#adoptionsInFlight: Map<string, Promise<OAuthAdoption>> = new Map();
 	#oauthCredentialRefreshInFlight: Map<number, Promise<OAuthCredentials>> = new Map();
 	/** Access token this process last minted per credential id. */
 	#recentMints = new Map<number, { provider: string; access: string; at: number }>();
@@ -1199,6 +1216,132 @@ export class OAuthRefresher {
 			clearTimeout(timeout);
 			if (signal && onAbort) signal.removeEventListener("abort", onAbort);
 		}
+	}
+
+	/**
+	 * Take `credential` over from the store that holds `sourceLease`. Refreshing
+	 * it here proves this store can keep the login alive, and makes this store
+	 * the only one with a working refresh token. Unlike {@link refreshById}, this
+	 * waits until the exchange has ended, so the answer is final. Asking again
+	 * with the same credential is safe, also after a restart: a login already
+	 * adopted answers `adopted` without another exchange. Throws only when the
+	 * outcome is unknown, in which case the source should ask again.
+	 */
+	async adopt(provider: string, credential: OAuthCredential, sourceLease: OAuthSourceLease): Promise<OAuthAdoption> {
+		if (this.#shuttingDown) throw new AIError.AbortError("OAuth refresh stopped during shutdown");
+		const hash = new Bun.CryptoHasher("sha256").update(
+			JSON.stringify([provider, credential.refresh, credential.access]),
+		);
+		const receiptKey = `oauth-adopted:${hash.digest("hex")}`;
+		const existing = this.#adoptionsInFlight.get(receiptKey);
+		if (existing) return existing;
+		const adoption = this.#adoptUnshared(provider, credential, sourceLease, receiptKey).finally(() => {
+			this.#adoptionsInFlight.delete(receiptKey);
+		});
+		this.#adoptionsInFlight.set(receiptKey, this.#track(adoption));
+		return adoption;
+	}
+
+	async #adoptUnshared(
+		provider: string,
+		credential: OAuthCredential,
+		sourceLease: OAuthSourceLease,
+		receiptKey: string,
+	): Promise<OAuthAdoption> {
+		const { store, pool } = this.#deps;
+		// Lease owners are unique, so finding the source's lease here means both stores are one database.
+		if (
+			hasRefreshLeases(store, sourceLease.credentialId) &&
+			store.getCredentialRefreshLeaseHolder?.(sourceLease.credentialId)?.owner === sourceLease.owner
+		) {
+			return { outcome: "same-store" };
+		}
+		const pauseReason = providerPauseReason(provider);
+		if (pauseReason !== undefined) return { outcome: "unserved", reason: pauseReason };
+
+		const oauthRows = (): Array<{ id: number; credential: OAuthCredential }> =>
+			store
+				.listAuthCredentials(provider)
+				.flatMap(({ id, credential: stored }) => (stored.type === "oauth" ? [{ id, credential: stored }] : []));
+		let rows = oauthRows();
+		// `<row id>:created` when an adoption stored the row, `<row id>:found` when it was there before.
+		const [receiptId, receiptOrigin] = store.getCache(receiptKey)?.split(":") ?? [];
+		const received = rows.find(row => String(row.id) === receiptId);
+		if (received && !holdsSameTokens(received.credential, credential)) return { outcome: "adopted" };
+
+		// A copy that was stored but never refreshed: an adoption cut short, or an upload by an older omp.
+		let row = received ?? rows.find(entry => holdsSameTokens(entry.credential, credential));
+		const created = row === undefined || (row === received && receiptOrigin === "created");
+		if (!row) {
+			// Storing a login disables the provider's API keys, which a failed adoption could not undo.
+			if (store.listAuthCredentials(provider).some(entry => entry.credential.type === "api_key")) {
+				return { outcome: "held", reason: `an API key for ${provider}` };
+			}
+			const held = rows.some(
+				entry =>
+					matchesReplacementCredential(
+						provider,
+						entry.credential,
+						resolveCredentialIdentityKey(provider, entry.credential),
+						credential,
+					) || isSameOAuthAccount(entry.credential, credential),
+			);
+			if (held) return { outcome: "held" };
+			await pool.upsert(provider, credential);
+			rows = oauthRows();
+			row = rows.find(entry => holdsSameTokens(entry.credential, credential));
+			if (!row) throw new AIError.ConfigurationError(`Adopted login for ${provider} was not stored`);
+		}
+		const { id, credential: stored } = row;
+		// Written before the exchange: once the token is spent, only this links it to its successor.
+		const receipt = `${id}:${created ? "created" : "found"}`;
+		store.setCache(receiptKey, receipt, Math.floor(Date.now() / 1000) + OAUTH_ADOPTION_RECEIPT_TTL_S);
+		// Cache writes fail silently; without the receipt a lost answer could not be settled, so keep the token unspent.
+		if (store.getCache(receiptKey) !== receipt) {
+			if (created) pool.disableIfMatches(provider, id, stored, "replaced by the copy its source kept");
+			throw new AIError.ConfigurationError(`Adoption of the ${provider} login could not be recorded`);
+		}
+
+		let exchangeError: unknown;
+		let result: StoredOAuthRefreshResult;
+		try {
+			result = await this.refreshStored(provider, {
+				credentialId: id,
+				observedCredential: stored,
+				credentialFromRow: current => current,
+				forceRefresh: true,
+				// Outlasts the exchange backstop and the save window, so no exchange is still running when this ends.
+				refreshTimeoutMs: OAUTH_REFRESH_STALLED_OWNER_MS + OAUTH_REFRESH_LEASE_TTL_MS,
+				refresh: async (current, signal) => {
+					try {
+						return await this.#requestOAuthCredentialRefresh(provider, current, id, signal, undefined, undefined);
+					} catch (error) {
+						exchangeError = error;
+						throw error;
+					}
+				},
+				isDefinitiveFailure: AIError.isDefinitiveOAuthFailure,
+				disabledCause: error => `oauth refresh failed: ${String(error)}`,
+			});
+		} catch (error) {
+			// Another refresher of this row, e.g. the sweep, may still be exchanging or have saved already.
+			// So may one that stalled, e.g. a broker being replaced: a rejection that did not
+			// disable the row means it took the token first, and its save needs the row.
+			if (exchangeError === undefined || AIError.isDefinitiveOAuthFailure(exchangeError)) throw error;
+			if (created && !pool.disableIfMatches(provider, id, stored, "replaced by the copy its source kept")) {
+				throw error;
+			}
+			return { outcome: "failed", reason: error instanceof Error ? error.message : String(error) };
+		}
+		if (result.credential && (result.refreshed || !holdsSameTokens(result.credential, credential))) {
+			return { outcome: "adopted" };
+		}
+		if (result.removed) return { outcome: "rejected" };
+		// The row was taken over meanwhile: the sweep refreshed it at the same time, or someone logged it out.
+		throw new AIError.OAuthError(`Adopted login for ${provider} changed while it was refreshed`, {
+			kind: "token-refresh",
+			provider,
+		});
 	}
 
 	/**

@@ -466,6 +466,10 @@ pub struct ShellRunOptions<'env> {
 	pub deadline:     Option<ClassInstance<'env, ShellDeadline>>,
 	/// Abort signal for cancelling the operation.
 	pub signal:       Option<Unknown<'env>>,
+	/// Unix process shells only. Forward TERM without starting a deadline.
+	/// The normal abort signal still bounds cleanup on a subsequent hangup.
+	#[napi(ts_type = "AbortSignal")]
+	pub term_signal:  Option<Unknown<'env>>,
 	/// Filesystem for this run and the background jobs it leaves, replacing
 	/// the session's; later runs see the session's filesystem again.
 	pub filesystem:   Option<ShellFilesystem>,
@@ -1361,6 +1365,9 @@ impl ShellRunOptions<'_> {
 			None => task::CancelToken::new(self.timeout_ms, self.signal),
 		};
 		let run_options = CoreShellRunOptions {
+			term_signal:  self
+				.term_signal
+				.map(|s| task::CancelToken::new(None, Some(s)).into_core()),
 			command:      self.command,
 			cwd:          self.cwd,
 			env:          self.env,
@@ -1823,6 +1830,7 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
+						term_signal:  None,
 						command:      "/bin/sh -c 'printf \"%d\\n\" \"$$\"; sleep 0.5'".to_string(),
 						cwd:          None,
 						env:          None,
@@ -1877,6 +1885,7 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
+						term_signal:  None,
 						command:      "/bin/sh -c 'sleep 30 & wait'".to_string(),
 						cwd:          None,
 						env:          None,
@@ -1919,6 +1928,7 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
+						term_signal:  None,
 						command:      "{ printf 'x\\nx\\nx\\nx\\nx\\n'; sleep 30; } | { for _ in 1 2 3 \
 						               4 5; do IFS= read -r line; printf '%s\\n' \"$line\"; done; \
 						               printf 'READY\\n' >&2; read -r; }"
