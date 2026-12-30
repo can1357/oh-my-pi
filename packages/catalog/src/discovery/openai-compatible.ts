@@ -138,15 +138,10 @@ export interface FetchOpenAICompatibleModelsOptions<TApi extends Api> {
 	) => ModelSpec<TApi> | null;
 }
 
-/**
- * Fetches and normalizes an OpenAI-compatible `/models` catalog.
- *
- * Returns `null` on transport/protocol failures unless `throwOnError` is set.
- * Returns `[]` only when the endpoint responds successfully with no usable models.
- */
-export async function fetchOpenAICompatibleModels<TApi extends Api>(
-	options: FetchOpenAICompatibleModelsOptions<TApi>,
-): Promise<ModelSpec<TApi>[] | null> {
+/** Fetch validated records before normalization, for gateways with a separate metadata list. */
+export async function fetchOpenAICompatibleModelEntries(
+	options: Omit<FetchOpenAICompatibleModelsOptions<Api>, "api" | "provider" | "mapModel" | "filterModel">,
+): Promise<(OpenAICompatibleModelRecord & { id: string })[] | null> {
 	const baseUrl = normalizeBaseUrl(options.baseUrl);
 	const fail = (message: string, cause?: unknown): null => {
 		if (options.throwOnError) {
@@ -225,6 +220,21 @@ export async function fetchOpenAICompatibleModels<TApi extends Api>(
 		return fail("GET /models returned no model list");
 	}
 
+	return entries;
+}
+
+/**
+ * Fetches and normalizes an OpenAI-compatible `/models` catalog.
+ *
+ * Returns `null` on transport/protocol failures unless `throwOnError` is set.
+ * Returns `[]` only when the endpoint responds successfully with no usable models.
+ */
+export async function fetchOpenAICompatibleModels<TApi extends Api>(
+	options: FetchOpenAICompatibleModelsOptions<TApi>,
+): Promise<ModelSpec<TApi>[] | null> {
+	const entries = await fetchOpenAICompatibleModelEntries(options);
+	if (entries === null) return null;
+	const baseUrl = normalizeBaseUrl(options.baseUrl);
 	const context: OpenAICompatibleModelMapperContext<TApi> = {
 		api: options.api,
 		provider: options.provider,

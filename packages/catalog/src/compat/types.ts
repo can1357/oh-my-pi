@@ -795,6 +795,8 @@ export interface CompiledProvider {
 	dynamicModelsAuthoritative?: boolean;
 	/** The roster also covers non-chat runners, so unlisted runners are unavailable. */
 	dynamicRunnersAuthoritative?: boolean;
+	/** Keep discovered rows out of the bundle and never fall back to another key's cache. */
+	isolateModelCredentials?: boolean;
 	/** Generator backfills never copy reasoning/input/limits from same-id rows on other hosts. */
 	skipCrossProviderReferenceFills?: boolean;
 	/** Runtime discovery keeps a bundled row's display name instead of the live one. */

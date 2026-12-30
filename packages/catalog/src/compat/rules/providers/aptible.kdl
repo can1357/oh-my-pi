@@ -1,0 +1,9 @@
+// Only the authenticated roster reflects the organization's Model Access Policy.
+provider "aptible" {
+	default-model "claude-sonnet-5"
+	env "APTIBLE_LLM_KEY" "APTIBLE_API_KEY"
+	base-url "https://llm-gateway.aptible.com"
+	dynamic-models-authoritative #true isolate-credentials=#true
+	skip-cross-provider-reference-fills #true
+	discovery label="Aptible LLM Gateway"
+}

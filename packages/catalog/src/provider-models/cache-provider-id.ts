@@ -102,17 +102,21 @@ export function resolvePiNativeModelCacheProviderId(
 
 /**
  * The part of a credential-scoped namespace every credential of the provider shares;
- * `undefined` when `cacheProviderId` is not scoped by credential.
+ * `undefined` when the cache is unscoped or cross-credential fallback is forbidden.
  */
 export function sharedModelCachePrefix(providerId: string, cacheProviderId: string): string | undefined {
-	if (!isCredentialScopedModelCacheProvider(providerId)) return undefined;
+	if (!isCredentialScopedModelCacheProvider(providerId) || providerEntry(providerId)?.isolateModelCredentials)
+		return undefined;
 	const end = cacheProviderId.lastIndexOf(":");
 	return end === -1 ? undefined : cacheProviderId.slice(0, end + 1);
 }
 
 /** Whether a provider's model-cache namespace requires its resolved credential. */
 export function isCredentialScopedModelCacheProvider(providerId: string): boolean {
-	return CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS[providerId] === true;
+	return (
+		CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS[providerId] === true ||
+		providerEntry(providerId)?.isolateModelCredentials === true
+	);
 }
 
 export function getDefaultModelDiscoveryBaseUrl(providerId: string): string | undefined {
@@ -180,8 +184,15 @@ function jwtCredentialSubject(apiKey: string): string | undefined {
 	}
 }
 
+function keyedModelCacheProviderId(providerId: string, options: ModelCacheProviderIdOptions): string {
+	const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
+	const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
+	return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
+}
+
 /** Resolve the cache namespace used by a provider's model-manager options without constructing those options. */
 export function resolveModelCacheProviderId(providerId: string, options: ModelCacheProviderIdOptions = {}): string {
+	if (providerEntry(providerId)?.isolateModelCredentials) return keyedModelCacheProviderId(providerId, options);
 	switch (providerId) {
 		case "openai-codex": {
 			// The backend filters the roster by client version. A Codex-compatible
@@ -281,11 +292,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "bifrost":
 		case "refuseless":
 		case "verda":
-		case "fireworks-nexus": {
-			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
-			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
-			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
-		}
+		case "fireworks-nexus":
+			return keyedModelCacheProviderId(providerId, options);
 		case "singularityapi-dev":
 		case "singularityapi-tech": {
 			// Both products issue their roster per key, and a configured proxy

@@ -439,7 +439,11 @@ function parseProvider(node: KdlNodeView): ParsedProvider | undefined {
 			}
 			case "dynamic-models-authoritative":
 				if (provider.dynamicModelsAuthoritative !== undefined) malformed(child);
-				provider.dynamicModelsAuthoritative = singleBoolean(child, ["runners"]);
+				provider.dynamicModelsAuthoritative = singleBoolean(child, ["runners", "isolate-credentials"]);
+				if (propBool(child, "isolate-credentials")) {
+					if (!provider.dynamicModelsAuthoritative) malformed(child);
+					provider.isolateModelCredentials = true;
+				}
 				if (propBool(child, "runners")) {
 					if (!provider.dynamicModelsAuthoritative) malformed(child);
 					provider.dynamicRunnersAuthoritative = true;

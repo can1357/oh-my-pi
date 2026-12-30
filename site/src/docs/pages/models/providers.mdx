@@ -431,7 +431,7 @@ Run `omp models` after signing in for the live roster on your machine. Every bui
 | Git-hosted assistants | `gitlab-duo`, `gitlab-duo-agent` | `/login <provider>` or `GITLAB_TOKEN` |
 | Hosted inference APIs | `abliteration`, `aimlapi`, `arkanecloud`, `baseten`, `cerebras`, `charm-hyper`, `chutes`, `coralbricks`, `coreweave`, `deepinfra`, `fireworks`, `gmi-cloud`, `helmcode`, `huggingface`, `inception`, `meta`, `minimax`, `modal`, `modular`, `moonshot`, `nanogpt`, `novita`, `nvidia`, `otari`, `qianfan`, `refuseless`, `sakana`, `sambanova`, `scaleway`, `siliconflow`, `siliconflow-cn`, `singularityapi-dev`, `singularityapi-tech`, `snowflake`, `stepfun`, `synthetic`, `together`, `venice`, `verda`, `wafer-serverless`, `yolo-auto` | Provider API key; most also support guided `/login <provider>` |
 | Decision (judge) providers | `cloudflare-workers-ai`, `liquid`, `nace`, `typesafe` | `/login <provider>` or API key; assign a model to the `judge` role |
-| Gateways and aggregators | `bifrost`, `cloudflare-ai-gateway`, `kilo`, `litellm`, `opencode-go`, `opencode-zen`, `vercel-ai-gateway`, `zenmux` | Gateway key plus any required base URL or account/gateway ID |
+| Gateways and aggregators | `aptible`, `bifrost`, `cloudflare-ai-gateway`, `kilo`, `litellm`, `opencode-go`, `opencode-zen`, `vercel-ai-gateway`, `zenmux` | Gateway key plus any required base URL or account/gateway ID |
 | Cloud identity routes | `amazon-bedrock`, `bedrock-mantle`, `azure`, `google-vertex` | Cloud credentials plus region, project, or endpoint variables |
 | Local and on-device | `apple`, `llama.cpp`, `lm-studio`, `ollama`, `vllm` | Start the local runtime (or opt in to `apple/on-device` on macOS arm64) |
 
@@ -441,6 +441,7 @@ Exact environment-variable names for every provider are listed in [Environment v
 
 | Provider or family | What to know |
 |---|---|
+| Aptible LLM Gateway | Run `/login aptible` with an [Aptible LLM Key](https://app.aptible.com/llm-gateway) or set `APTIBLE_LLM_KEY`. Pick an allowed model such as `aptible/claude-sonnet-5` in `/model`. |
 | Kimi / Moonshot | Three separate routes with separate keys: `kimi-code-global` (Kimi Code global, `KIMI_CODE_GLOBAL_API_KEY` or device login), `kimi-code` (mainland China, `KIMI_API_KEY` or device login), and `moonshot` (Moonshot API, `MOONSHOT_API_KEY`). All three appear under **Kimi** in `/login`. |
 | Kiro | `/login kiro` supports AWS IAM Identity Center (including GovCloud), AWS Builder ID, Google/GitHub device sign-in (works over SSH), and `ksk_…` API keys (`KIRO_API_KEY`). Set `KIRO_API_REGION` if an API key cannot auto-resolve to one region. Models are discovered per account; default selector is `kiro/auto`. |
 | Devin | `/login` groups browser sign-in (`devin`), CLI credentials (`devin-cli`), and Windsurf Enterprise (`devin-windsurf`). Each organization counts as a separate account. |

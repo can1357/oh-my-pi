@@ -19,6 +19,7 @@ import { providerBaseUrl, providerEntries, providerEntry, seedModels } from "../
 import { AmbiguousIdentityError, billingVariantPlain, classifyModel, discoveryVocabulary } from "../compat/taxonomy";
 import {
 	DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
+	fetchOpenAICompatibleModelEntries,
 	fetchOpenAICompatibleModels,
 	type FetchOpenAICompatibleModelsOptions,
 	type OpenAICompatibleModelRecord,
@@ -2895,6 +2896,73 @@ export function alibabaTokenPlanModelManagerOptions(
 			return { ...enriched, reasoning: true, thinking: { mode: "effort", efforts: [Effort.High, Effort.Max] } };
 		},
 	});
+}
+
+/** Aptible calls its Messages streaming mode `anthropic.responses_stream` in /metadata/models. */
+function aptibleStreamingApi(id: string, modes: unknown): Api | undefined {
+	const route = routedApi("aptible", id, ["anthropic-messages", "openai-responses", "openai-completions"]);
+	if (!Array.isArray(modes)) return isExcludedModel("aptible", id) ? undefined : route;
+	if (route === "anthropic-messages" && modes.includes("anthropic.responses_stream")) return route;
+	if (route === "openai-responses" && modes.includes("openai.responses_stream")) return route;
+	if (modes.includes("openai.chat_completion_stream")) return "openai-completions";
+	if (modes.includes("openai.responses_stream")) return "openai-responses";
+	if (modes.includes("anthropic.responses_stream")) return "anthropic-messages";
+	return undefined;
+}
+
+/** Aptible's public metadata enriches the key's allowlist but must never expand it. */
+export function aptibleModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<Api> {
+	const provider = "aptible";
+	// After the first refresh the registry can pass the selected model's inference URL.
+	const root = (config?.baseUrl ?? providerBaseUrl(provider)!)
+		.trim()
+		.replace(/\/+$/, "")
+		.replace(/\/(?:anthropic|openai\/v1)$/, "");
+	const apiKey = config?.apiKey;
+	const options: ModelManagerOptions<Api> = {
+		providerId: provider,
+		cacheProviderId: resolveModelCacheProviderId(provider, { apiKey, baseUrl: root }),
+		dynamicModelsAuthoritative: true,
+	};
+	if (!apiKey) return options;
+	const referenceFor = createReferenceResolver<Api>(new Map());
+	options.fetchDynamicModels = async signal => {
+		const transport = { fetch: config?.fetch, signal };
+		const [allowed, metadata] = await Promise.all([
+			fetchOpenAICompatibleModels({
+				...transport,
+				provider,
+				api: "openai-completions",
+				baseUrl: `${root}/openai/v1`,
+				apiKey,
+			}),
+			fetchOpenAICompatibleModelEntries({ ...transport, baseUrl: `${root}/metadata` }),
+		]);
+		if (!allowed) return null;
+		const details = new Map(metadata?.map(row => [row.id, row]));
+		const models: ModelSpec<Api>[] = [];
+		for (const model of allowed) {
+			const row = details.get(model.id);
+			const api = aptibleStreamingApi(model.id, row?.supported_modes);
+			if (!api) continue;
+			const reference = referenceFor(model.id);
+			models.push({
+				...model,
+				api,
+				baseUrl: api === "anthropic-messages" ? `${root}/anthropic` : model.baseUrl,
+				name: toModelName(row?.normalized_name, model.name),
+				input: reference?.input ?? model.input,
+				reasoning: model.reasoning ?? reference?.reasoning,
+				supportsTools: reference?.supportsTools,
+				contextWindow: toPositiveNumber(row?.context_length, reference?.contextWindow ?? null),
+				maxTokens: toPositiveNumber(row?.max_output_tokens, reference?.maxTokens ?? null),
+				cost: perTokenPricingCost(row?.pricing),
+				...(!row?.pricing && { pricingStatus: "unknown" }),
+			});
+		}
+		return models;
+	};
+	return options;
 }
 
 export function vercelAiGatewayModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"anthropic-messages"> {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Aptible LLM Gateway now lists chat models allowed by your key, with gateway prices and token limits.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

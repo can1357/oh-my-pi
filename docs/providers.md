@@ -160,6 +160,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `novita`                         | `NOVITA_API_KEY`                                                                    |
 | `venice`                         | `VENICE_API_KEY`                                                                    |
 | `vercel-ai-gateway`              | `AI_GATEWAY_API_KEY` (also `VERCEL_AI_GATEWAY_API_KEY` for catalog discovery)       |
+| `aptible`                        | `APTIBLE_LLM_KEY`, then `APTIBLE_API_KEY`                                          |
 | `cloudflare-ai-gateway`          | `CLOUDFLARE_AI_GATEWAY_API_KEY` + `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_GATEWAY_ID` |
 | `cloudflare-workers-ai`          | `CLOUDFLARE_API_TOKEN`, then `CLOUDFLARE_AUTH_TOKEN`, + `CLOUDFLARE_ACCOUNT_ID`     |
 | `liquid`                         | `LIQUID_API_KEY`                                                                    |
@@ -240,6 +241,12 @@ For Mistral, set `MISTRAL_API_KEY` to a key created on the Mistral console, or r
 OAuth-backed providers such as `anthropic`, `openai-codex`, `github-copilot`, `cursor`, `muse-code`, `ollama-cloud`, `qwen-portal`, `kimi-code-global` (Kimi Code, kimi.ai), `kimi-code` (Kimi Code mainland China, kimi.com), `xai-oauth`, `wafer-serverless`, `devin`, and the GitLab providers (`gitlab-duo`, `gitlab-duo-agent`) are normally reached through `/login` rather than an environment variable; the two Kimi Code providers additionally accept API-key auth via `KIMI_API_KEY` (`kimi-code`) or `KIMI_CODE_GLOBAL_API_KEY` (`kimi-code-global`). Interactive API-key logins exist too: `/login baseten`, `/login coreweave`, `/login modal`, `/login sakana`, `/login singularityapi-dev`, and `/login singularityapi-tech` prompt for a dashboard/API key (`coreweave` additionally requires `COREWEAVE_PROJECT` for the `OpenAI-Project` header). See [Environment variables](./environment-variables.md) for search-tool and configuration variables not listed here.
 
 `/login kiro` signs in with AWS IAM Identity Center, a Builder ID, a `ksk_…` API key, or a Google or GitHub account. Google and GitHub use Kiro's device sign-in, which shows a link to `app.kiro.dev` and a one-time code, so it also works over SSH. See [Kiro](./kiro.md) for details.
+
+### Aptible LLM Gateway
+
+Create an [Aptible LLM Key](https://app.aptible.com/llm-gateway) and paste its token into `/login aptible`, or set `APTIBLE_LLM_KEY` in your shell. Login checks the key by listing models without sending a prompt.
+
+Run `omp models` to see the models your organization allows. Pick an `aptible/` model in `/model` or start a session with `omp --model aptible/claude-sonnet-5` if your key allows it. The provider uses [Aptible's Anthropic and OpenAI APIs](https://www.aptible.com/docs/llm-gateway/supported-apis) directly. You can keep your Anthropic and OpenAI credentials unchanged.
 
 ### `.env` discovery and precedence
 
