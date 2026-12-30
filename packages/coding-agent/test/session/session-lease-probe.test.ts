@@ -18,6 +18,9 @@ import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 const STORAGE = path.join(import.meta.dir, "../../src/session/session-storage.ts");
 const CLI = path.join(import.meta.dir, "../../src/cli.ts");
 const NATIVES = Bun.resolveSync("@oh-my-pi/pi-natives", import.meta.dir);
+const LEASE_CLIENT = path.join(import.meta.dir, "../../src/session/lease-client.ts");
+const NATIVE_LOADER = path.join(path.dirname(NATIVES), "loader-state.js");
+const WORKER_HOST = Bun.resolveSync("@oh-my-pi/pi-utils/worker-host", import.meta.dir);
 
 /** A separate realm holding a draft claim, with no journal on disk, until stdin closes or it crashes. */
 async function owner(id: string, dir: TempDir) {
@@ -159,6 +162,90 @@ await lines.next();`,
 }
 
 describe("session lease bridge", () => {
+	it.each([
+		{ failure: "close", attempts: [1, 1, 2, 2, 3, 4] },
+		{ failure: "disk-stale", attempts: [1, 1, 2, 2, 3, 4] },
+		{ failure: "process-stale", attempts: [1, 1, 1, 1, 1, 1] },
+	])(
+		"limits idle worker restarts after $failure",
+		async ({ failure, attempts }) => {
+			await using _daemon = await IsolatedDaemon.create();
+			using dir = TempDir.createSync("omp-lease-worker-crash-");
+			const entry = dir.join("cli.ts");
+			const candidate = dir.join("pi_natives.node");
+			await Bun.write(candidate, `PI_NATIVES_VERSION_STAMP:${failure === "disk-stale" ? "1.0.0" : "2.0.0"}\0`);
+
+			const replacement =
+				failure === "close"
+					? "process.exit(0);"
+					: `
+import { validateLoadedBindings } from ${JSON.stringify(NATIVE_LOADER)};
+validateLoadedBindings(
+	{ isWorkspaceLoad: false, packageVersion: "2.0.0" },
+	{ __piNativesBuildVersion: () => "1.0.0" },
+	${JSON.stringify(candidate)},
+);`;
+			await Bun.write(
+				entry,
+				`
+import { writeFileSync } from "node:fs";
+import { tryAcquireSessionLease, probeSessionLeases } from ${JSON.stringify(LEASE_CLIENT)};
+import { declareWorkerHostEntry } from ${JSON.stringify(WORKER_HOST)};
+const setInterval = globalThis.setInterval;
+let enroll;
+globalThis.setInterval = (run, ms, ...args) =>
+	ms === 500 ? ((enroll = run), setInterval(() => {}, 60_000)) : setInterval(run, ms, ...args);
+const lease = tryAcquireSessionLease("local");
+if (!lease || !enroll) throw new Error(\`Expected offline claim (held: \${!!lease}, timer: \${!!enroll})\`);
+
+// Model an install replacing the entry a live process uses to launch workers.
+declareWorkerHostEntry();
+writeFileSync(Bun.main, ${JSON.stringify(replacement)});
+let now = Date.now();
+Date.now = () => now;
+const BunWorker = globalThis.Worker;
+let count = 0;
+let exited;
+globalThis.Worker = class extends BunWorker {
+	constructor(...args) {
+		super(...args);
+		count++;
+		const { promise, resolve } = Promise.withResolvers();
+		this.addEventListener("close", resolve, { once: true });
+		exited = promise;
+	}
+	unref() {} // Keep the child alive until the observed worker exits.
+};
+const attempts = [];
+for (const advance of [0, 500, 500, 1_000, 1_000, 60_001]) {
+	now += advance;
+	enroll();
+	await exited;
+	attempts.push(count);
+}
+lease.assertHeld();
+const report = count === 1 ? probeSessionLeases(["local", "remote"]) : undefined;
+lease.release();
+process.stdout.write(JSON.stringify({ attempts, report }));`,
+			);
+
+			const exiting = await exitingDaemon("drop");
+			const child = Bun.spawn([process.execPath, entry], { env: process.env, stdout: "pipe", stderr: "pipe" });
+			try {
+				const [output, error, status] = await Promise.all([child.stdout.text(), child.stderr.text(), child.exited]);
+				if (status !== 0 || !output) throw new Error(`Lease worker repro exited ${status}: ${error}`);
+				expect(JSON.parse(output)).toEqual({
+					attempts,
+					...(failure === "process-stale" ? { report: { held: ["local"], unknown: ["remote"] } } : {}),
+				});
+			} finally {
+				child.kill();
+				exiting.kill("SIGKILL");
+				await Promise.all([child.exited, exiting.exited]);
+			}
+		},
+		15_000,
+	);
 	it.each(["request", "hello", "drop"] as const)(
 		"opens a session offline at once while its daemon refuses (%s) on the way out, then enrolls it with the successor",
 		async refuse => {
