@@ -39,6 +39,8 @@ export interface ShellJobLaunch {
 	openAsyncNotify?: ToolSession["openAsyncNotify"];
 	sanitize?: (text: string) => string;
 	parentJobId?: string;
+	/** See {@link ToolSession.trackCommits}. */
+	trackCommits?: ToolSession["trackCommits"];
 	/** Saves a settled child's full output as a session artifact (`local://<id>.log`), returning its id. */
 	saveArtifact?: (text: string) => Promise<string | undefined>;
 }
@@ -69,6 +71,7 @@ export function shellJobLaunch(
 		...context,
 		manager,
 		ownerId: session.getAgentId?.() ?? undefined,
+		trackCommits: session.trackCommits?.bind(session),
 		startedAt: Date.now(),
 		intent: session.getToolCallIntent?.(options.toolCallId),
 		timeout:
@@ -295,6 +298,7 @@ export class ShellJobController {
 			async ({ jobId, signal }) => {
 				if (signal.aborted) cancel();
 				else signal.addEventListener("abort", cancel, { once: true });
+				const endCommits = launch.trackCommits?.(launch.cwd);
 				try {
 					const event = await settled.promise;
 					const row = manager.getJob(jobId);
@@ -375,6 +379,7 @@ export class ShellJobController {
 					if (timedOut || exit.kind !== "exited" || exit.status !== 0) throw new AsyncJobError(text);
 					return text;
 				} finally {
+					endCommits?.();
 					signal.removeEventListener("abort", cancel);
 					clearTimeout(timer);
 					notifier?.stop();

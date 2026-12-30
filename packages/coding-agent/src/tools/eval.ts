@@ -660,6 +660,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const startTime = Date.now();
 			let result: ExecutorBackendResult;
+			const endCommits = session.trackCommits?.(session.cwd);
 			try {
 				result = await backend.execute(cell.code, {
 					cwd: session.cwd,
@@ -694,6 +695,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					},
 				});
 			} finally {
+				endCommits?.();
 				idle?.dispose();
 				// Publish the cell's last live state before its final output replaces it.
 				flushUpdate();

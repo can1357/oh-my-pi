@@ -3,8 +3,9 @@
  *
  * The journal lives beside the session artifacts (`<artifacts>/changes.jsonl`, large payloads under
  * `<artifacts>/blobs/`). Subagents adopt the root's artifact manager, so one journal covers the
- * whole agent tree. Edit tools append a {@link ChangeRecord} per write. Nothing else is recorded: what
- * other programs, formatters, and processes change shows up only as the difference between recorded writes.
+ * whole agent tree. Edit tools append a {@link ChangeRecord} per write, and `commit-records.ts` a
+ * {@link CommitRecord} per commit an agent's run made. Nothing else is recorded: what other programs,
+ * formatters, and processes change shows up only as the difference between recorded writes.
  *
  * The embedded shell reports what its own builtins and redirections wrote ({@link shellChangeSnapshots}),
  * so `sed -i`, `mv`, `rm` and `cat > file` are recorded like an edit tool's write, and so is what
@@ -82,6 +83,22 @@ export interface ChangeRecord extends JournalAgent {
 	/** Hash of the content after the write, checked on replay. */
 	sum?: string;
 }
+
+/** A commit an agent's run made in a worktree. */
+export interface CommitRecord extends Partial<JournalAgent> {
+	type: "commit";
+	/** Epoch ms when the commit was recorded. */
+	at: number;
+	/** Root of the worktree. */
+	root: string;
+	/** Absent on the first record of a worktree: from `at` on, the session's commits there are recorded. */
+	sha?: string;
+	/** Its {@link authorship} if the run made it anew: finds it after a rewrite. Absent on copies of commits. */
+	authorship?: string;
+}
+
+/** Author and author date (epoch ms) of a commit, which amending and rebasing keep. */
+export const authorship = (name: string, date: number) => `${date} ${name}`;
 
 /** Content snapshot passed to {@link ChangeJournal.recordChange}; `null` = file absent. */
 export interface ChangeInput extends JournalAgent {
@@ -249,25 +266,54 @@ export class ChangeJournal {
 		});
 	}
 
+	/** Append the records `find` returns, in call order with the writes. Failures are logged, never thrown. */
+	recordCommits(find: () => Promise<CommitRecord[]>): void {
+		this.#enqueue(async () => {
+			for (const record of await find()) await this.#append(record);
+		});
+	}
+
 	/** Resolve once every queued record is on disk. */
 	flush(): Promise<void> {
 		return this.#queue;
 	}
 
-	/** Every record, oldest first. Waits for queued appends. */
+	/** Worktrees with commit records on disk, found without parsing the writes. */
+	async commitRoots(): Promise<Set<string>> {
+		const text = await fs.readFile(path.join(this.dir, CHANGE_JOURNAL_FILE));
+		const roots = new Set<string>();
+		for (let at = 0; (at = text.indexOf('{"type":"commit"', at)) >= 0; at++) {
+			if (at > 0 && text[at - 1] !== 10) continue;
+			const end = text.indexOf("\n", at);
+			for (const { root } of parseJsonlLenient<CommitRecord>(text.toString("utf8", at, end < 0 ? undefined : end)))
+				if (root) roots.add(root);
+		}
+		return roots;
+	}
+
+	/** Every write, oldest first. Waits for queued appends. */
 	async read(): Promise<ChangeRecord[]> {
+		return (await this.readAll()).changes;
+	}
+
+	/** Every write and commit, oldest first. Waits for queued appends. */
+	async readAll(): Promise<{ changes: ChangeRecord[]; commits: CommitRecord[] }> {
 		await this.flush();
 		let text: string;
 		try {
 			text = await Bun.file(path.join(this.dir, CHANGE_JOURNAL_FILE)).text();
 		} catch (error) {
-			if (isEnoent(error)) return [];
+			if (isEnoent(error)) return { changes: [], commits: [] };
 			throw error;
 		}
-		// Skip torn lines and the commit records written by older versions.
-		return parseJsonlLenient<ChangeRecord | null>(text).filter(
-			(record): record is ChangeRecord => record?.type === "change",
-		);
+		const changes: ChangeRecord[] = [];
+		const commits: CommitRecord[] = [];
+		// Skip torn lines and the commit records older versions wrote, which name no worktree.
+		for (const record of parseJsonlLenient<ChangeRecord | CommitRecord | null>(text)) {
+			if (record?.type === "change") changes.push(record);
+			else if (record?.type === "commit" && record.root) commits.push(record);
+		}
+		return { changes, commits };
 	}
 
 	/**
@@ -335,7 +381,7 @@ export class ChangeJournal {
 		});
 	}
 
-	async #append(record: ChangeRecord): Promise<void> {
+	async #append(record: ChangeRecord | CommitRecord): Promise<void> {
 		await this.#ensureDir();
 		await fs.appendFile(path.join(this.dir, CHANGE_JOURNAL_FILE), `${JSON.stringify(record)}\n`);
 	}

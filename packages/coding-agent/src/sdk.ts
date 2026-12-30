@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { CommitWatch } from "./commit/selective/commit-records";
 import { ChangeJournal } from "./commit/selective/journal";
 import { createCommitPrelude } from "./commit/selective/prelude-definition";
 import { cfgDisasmBackend } from "./disasm/active";
@@ -3214,6 +3215,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					before: change.before,
 					after: change.after,
 				});
+				CommitWatch.at(journal).wrote(change.path, change.started);
+			},
+			trackCommits: (cwd, agent = journalAgent) => {
+				const journal = changeJournal();
+				return journal ? CommitWatch.at(journal).run(agent, cwd) : () => {};
 			},
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),

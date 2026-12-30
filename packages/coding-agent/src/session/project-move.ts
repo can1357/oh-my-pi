@@ -674,17 +674,19 @@ export async function moveProject(
 			let changed = false;
 			const lines = text.split("\n").map(line => {
 				if (!line.trim()) return line;
-				let record: { type?: unknown; path?: unknown };
+				let record: Record<string, unknown> | null;
 				try {
 					record = JSON.parse(line);
 				} catch {
 					return line;
 				}
-				if (record?.type !== "change" || typeof record.path !== "string") return line;
-				const mapped = rebase(record.path);
-				if (mapped === record.path) return line;
+				const key = record?.type === "change" ? "path" : record?.type === "commit" ? "root" : undefined;
+				const place = key && record?.[key];
+				if (!key || typeof place !== "string") return line;
+				const mapped = rebase(place);
+				if (mapped === place) return line;
 				changed = true;
-				return JSON.stringify({ ...record, path: mapped });
+				return JSON.stringify({ ...record, [key]: mapped });
 			});
 			if (changed)
 				edits.push(

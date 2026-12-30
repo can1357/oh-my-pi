@@ -1163,16 +1163,23 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 			!result.error &&
 			!result.aborted
 		) {
+			const { repoRoot } = isolationContext;
+			// Branch mode picks the subagent's commits onto this worktree.
+			const parentAgentId = request.session.getAgentId?.() ?? MAIN_AGENT_ID;
+			const owner = { agent: result.id, parent: parentAgentId };
+			const track = (dir: string) => request.session.trackCommits?.(dir, owner);
+			const endCommits = track(repoRoot);
 			const outcome = await mergeIsolatedChanges({
 				result,
-				repoRoot: isolationContext.repoRoot,
+				repoRoot,
 				mergeMode: policy.mergeMode,
 				recordFileChange: change => request.session.recordFileChange?.(change),
-				parentAgentId: request.session.getAgentId?.() ?? MAIN_AGENT_ID,
-			});
+				parentAgentId,
+			}).finally(() => endCommits?.());
 			mergeSummary = outcome.summary;
 			changesApplied = outcome.changesApplied;
 			if (outcome.changesApplied !== false) {
+				const ends = result.nestedPatches?.map(({ relativePath }) => track(path.join(repoRoot, relativePath)));
 				const nestedPatchSummary = await applyEligibleNestedPatches({
 					result,
 					repoRoot: isolationContext.repoRoot,
@@ -1180,7 +1187,7 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 					changesApplied: outcome.changesApplied,
 					mergedBranchForNestedPatches: outcome.mergedBranchForNestedPatches,
 					commitMessage: makeIsolationCommitMessage(request.session)(),
-				});
+				}).finally(() => ends?.forEach(end => end?.()));
 				mergeSummary += nestedPatchSummary;
 				requiresRecoveryArtifacts ||=
 					nestedPatchSummary.includes("<system-notification>") && (result.nestedPatches?.length ?? 0) > 0;

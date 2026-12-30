@@ -332,7 +332,7 @@ describe("changedWorktrees", () => {
 
 describe("sessionCommits", () => {
 	const subjects = async (repo: string) =>
-		(await sessionCommits(await journal.read(), repo)).map(commit => commit.subject);
+		(await sessionCommits(await journal.read(), repo, [])).map(commit => commit.subject);
 	/** Commit everything in `repo` as if authored `age` ms ago. */
 	async function commit(repo: string, message: string, age = 0): Promise<void> {
 		await git(repo, ["add", "-A"]);

@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as changedWorktrees from "@oh-my-pi/pi-coding-agent/commit/selective/changed-worktrees";
+import { CommitWatch } from "@oh-my-pi/pi-coding-agent/commit/selective/commit-records";
 import { ChangeJournal } from "@oh-my-pi/pi-coding-agent/commit/selective/journal";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { HistoryStorage } from "@oh-my-pi/pi-coding-agent/session/history-storage";
@@ -12,7 +13,7 @@ import * as gitTui from "../../src/cli/git-tui";
 import * as hookSelector from "../../src/ui/overlays/pickers/hook-selector";
 import { type NativeNode, nativeShell } from "../helpers/native-shell";
 import { useModeHarness } from "../helpers/tcodingagen19";
-import { cleanupTempDirs, commitFiles, initRepo, tempDir } from "../helpers/tcodingagen38";
+import { cleanupTempDirs, commitFiles, git as runGit, initRepo, tempDir } from "../helpers/tcodingagen38";
 
 interface NativeUi extends AsyncDisposable {
 	readonly sf: string;
@@ -170,6 +171,17 @@ it("does not hold back later questions when another menu replaces it", async () 
 	expect(await answer).toBe("one");
 });
 
+/** Pick the current repository, and wait for the list of what to open in it. */
+async function pickCurrent() {
+	const select = vi.spyOn(hookSelector, "HookSelector");
+	click();
+	await pickerOpen(true);
+	ui.type("\r");
+	await vi.waitFor(() => expect(select).toHaveBeenCalledTimes(2));
+	await pickerOpen(true);
+	return select;
+}
+
 /** Have the session commit twice in the current repository, and open the list of its commits. */
 async function openCommits(): Promise<void> {
 	for (const text of ["one\n", "two\n"]) {
@@ -182,15 +194,34 @@ async function openCommits(): Promise<void> {
 		});
 		await commitFiles(current, { "a.ts": text }, text);
 	}
-	const select = vi.spyOn(hookSelector, "HookSelector");
-	click();
-	await pickerOpen(true);
-	ui.type("\r");
-	await vi.waitFor(() => expect(select).toHaveBeenCalledTimes(2));
-	await pickerOpen(true);
+	const select = await pickCurrent();
 	click();
 	expect(select).toHaveBeenCalledTimes(2);
 }
+
+it("offers a recorded commit of a file nobody journaled, and not a pulled one of a session file", async () => {
+	// Git dates have whole seconds: the first commit must not seem to follow the session's write.
+	await runGit(current, ["commit", "-q", "--amend", "--no-edit", "--date", "2020-01-01T00:00:00Z"]);
+	const journal = ChangeJournal.at(h.session.sessionManager.getArtifactsDir()!);
+	const watch = CommitWatch.at(journal);
+	const file = path.join(current, "a.ts");
+	await Bun.write(file, "mine\n");
+	journal.recordChange({ agent: "Main", tool: "write", path: file, before: "a\n", after: "mine\n" });
+	watch.wrote(file);
+	const end = watch.run({ agent: "Main" }, current);
+	await Bun.write(path.join(current, "VERSION"), "2\n");
+	await runGit(current, ["add", "VERSION"]);
+	await runGit(current, ["commit", "-qm", "release"]);
+	end();
+	await runGit(current, ["commit", "-qam", "pulled", "--author", "Else <else@example.com>"]);
+	await Bun.write(file, "uncommitted\n");
+
+	const select = await pickCurrent();
+	expect(select.mock.calls[1]![0].options).toEqual([
+		{ label: "Uncommitted changes" },
+		expect.objectContaining({ label: expect.stringMatching(/^[0-9a-f]+ release$/) }),
+	]);
+});
 
 it("names the picked worktree's folder as it is above its commits", async () => {
 	await openCommits();

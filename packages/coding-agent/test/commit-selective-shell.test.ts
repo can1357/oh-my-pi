@@ -153,7 +153,7 @@ describe.skipIf(process.platform === "win32")("selective commit of shell changes
 		expect((await bash.execute("call", { command })).isError).not.toBe(true);
 		await recorded.promise;
 
-		const commits = await sessionCommits(await journal.read(), root);
+		const commits = await sessionCommits(await journal.read(), root, []);
 		expect(commits.map(commit => commit.subject)).toContain("in the command");
 	});
 

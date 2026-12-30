@@ -135,6 +135,9 @@ describe("eval write() journaling", () => {
 
 				const committed = await $`git show --name-only --format=%s HEAD`.cwd(root).text();
 				expect(committed.split("\n").filter(Boolean)).toEqual(["chore: cell writes", "keep.txt", "new.txt"]);
+				const head = (await $`git rev-parse HEAD`.cwd(root).text()).trim();
+				const { commits } = await journal.readAll();
+				expect(commits.filter(({ sha }) => sha)).toMatchObject([{ sha: head, agent: "Main" }]);
 				const draft = await createDraft({ cwd: root, journal, caller: "Main" });
 				expect(draft.selection().map(change => change.path)).toEqual(["keep.txt"]);
 				expect(draft.summary()).not.toContain("Unrecorded");
@@ -169,7 +172,7 @@ describe("eval write() journaling", () => {
 		].join("\n");
 		expect((await executeJs(code, { cwd: root, sessionId, session })).exitCode).toBe(0);
 
-		const commits = await sessionCommits(await journal.read(), root);
+		const commits = await sessionCommits(await journal.read(), root, []);
 		expect(commits.map(commit => commit.subject)).toContain("in the cell");
 	});
 

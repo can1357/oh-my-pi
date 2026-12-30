@@ -11,7 +11,7 @@ import type { VcsLogEntry } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import { isBareRepository, shallowCommits } from "../../utils/git-config";
-import type { ChangeRecord } from "./journal";
+import { authorship, type ChangeRecord, type CommitRecord } from "./journal";
 
 /** Paths passed to one git command, in characters; Windows caps a command line at 32K. */
 const PATHS_LENGTH = 16_000;
@@ -158,14 +158,25 @@ export async function changedWorktrees(records: readonly ChangeRecord[], current
 	return { worktrees, outside: outside.size };
 }
 
+/** A name or email to compare, without what Git can leave out of it in a commit: `<doe@example.com>`, `Doe <Jr>.` */
+const identity = (value: string) => value.replace(/^[\s.,:;<>"\\']+|[\s.,:;<>"\\']+$|[<>\n]/g, "");
+
 /**
- * The commits in the worktree at `root` that match the session, latest first: those reachable from HEAD,
- * authored no earlier than its first write there, that change a file it wrote there. Git does not tell which
- * session made a commit, so others' can match too. A cell or shell run counts from its start, since it can
- * commit what it wrote before the write is recorded. Amending and rebasing keep the author date. Merges are
- * left out; the commits they bring in are judged on their own.
+ * The commits in the worktree at `root` that match the session, latest first, of those reachable from HEAD.
+ *
+ * A commit in `commits` is the session's, as is what amending or rebasing made of one its agents made anew,
+ * unless that changed its author name or date, as `git rebase --reset-author-date` does.
+ * Any other has to change a file the session wrote there and be authored no earlier than the first of those
+ * writes; once commits are recorded there, its author also has to be the user, who can commit those files too,
+ * unless Git's configuration does not tell who that is.
+ * A cell or shell run counts from its start, since it can commit what it wrote before the write is recorded.
+ * Merges are left out; the commits they bring in are judged on their own.
  */
-export async function sessionCommits(records: readonly ChangeRecord[], root: string): Promise<VcsLogEntry[]> {
+export async function sessionCommits(
+	records: readonly ChangeRecord[],
+	root: string,
+	commits: readonly CommitRecord[],
+): Promise<VcsLogEntry[]> {
 	const repo = vcs.requireGit(root);
 	const files = new Set<string>();
 	let since = Number.POSITIVE_INFINITY;
@@ -177,21 +188,48 @@ export async function sessionCommits(records: readonly ChangeRecord[], root: str
 		files.add(gitPath(root, file));
 		since = Math.min(since, started);
 	}
-	if (files.size === 0) return [];
+	/** Authorship of each recorded commit, by id. */
+	const recorded = new Map<string, string | undefined>();
+	let recordedFrom = Number.POSITIVE_INFINITY;
+	for (const commit of commits) {
+		const here = commit.root === root;
+		// Those of other worktrees arrive here by a fast-forward. Only by id: what they copied can be here too.
+		if (commit.sha) recorded.set(commit.sha, (here ? commit.authorship : undefined) ?? recorded.get(commit.sha));
+		else if (here) recordedFrom = Math.min(recordedFrom, commit.at);
+	}
+	if (files.size === 0 && recorded.size === 0) return [];
 	// Git dates have whole seconds.
 	since = Math.floor(since / 1000) * 1000;
+	recordedFrom = Math.floor(recordedFrom / 1000) * 1000;
 	// What a commit at the boundary of a shallow clone changed is unknown: its parent was not fetched.
 	const shallow = await shallowCommits(repo);
-	const recent = (await repo.logCommits({ limit: MAX_COMMITS })).filter(
-		({ sha, date }) => Date.parse(date) >= since && !shallow.has(sha),
-	);
+	const recent = await repo.logCommits({ limit: MAX_COMMITS });
+	const reached = new Set(recent.map(({ sha }) => sha));
+	const rewritten = new Set<string>();
+	for (const [sha, author] of recorded) if (author && !reached.has(sha)) rewritten.add(author);
+	// Each starts with its date, which tells the few commits to look at closer.
+	const rewrittenDates = new Set(Array.from(rewritten, author => Number.parseInt(author, 10)));
+	const user = async (key: string) => (await repo.configGet(`author.${key}`)) ?? (await repo.configGet(`user.${key}`));
+	// Not needed without a start record; a reftable repository, which never has one, would start git for each.
+	const [email, name] = recordedFrom < Infinity ? await Promise.all([user("email"), user("name")]) : [];
 	// Compared here, since as pathspecs the files could exceed the command line and would match folders too.
 	const written = async (base: string | undefined, head: string) =>
 		(await repo.changedFiles({ base, head })).some(file => files.has(file));
 	const own = await Promise.all(
-		recent.map(async ({ sha }) => {
-			const { parents } = await repo.commitDetails(sha);
+		recent.map(async ({ sha, date }) => {
+			if (recorded.has(sha)) return true;
+			// Not a number for a date that cannot be read, as some old commits have.
+			const authored = Date.parse(date);
+			const recentEnough = authored >= since;
+			if (!recentEnough && !rewrittenDates.has(authored)) return false;
+			const { parents, author } = await repo.commitDetails(sha);
 			if (parents.length > 1) return false;
+			// The name as recorded: Git's encoding settings can change the one in the log.
+			if (rewritten.has(authorship(author.name, authored))) return true;
+			if (!recentEnough || shallow.has(sha)) return false;
+			const byOther =
+				email && (identity(author.email) !== identity(email) || (name && identity(author.name) !== identity(name)));
+			if (authored >= recordedFrom && byOther) return false;
 			const parent = parents[0];
 			// A rename is listed by its new path only, so its old path takes the reverse comparison.
 			return (await written(parent, sha)) || (parent !== undefined && (await written(sha, parent)));

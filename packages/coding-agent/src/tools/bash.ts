@@ -1318,11 +1318,12 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			signal: AbortSignal | undefined;
 			sanitizeOutput?: (text: string) => string;
 			/** `urlmap` commands for the session's URL paths ({@link shellMounts}). */
-			mounts: string;
+			mounts: Promise<string>;
 		},
 	): Promise<BashInteractiveResult> {
+		const mounts = await run.mounts;
 		const seed = await this.#sessionSeed(run.sessionId, run.hostCwd, run.signal);
-		const script = run.mounts + seed.script;
+		const script = mounts + seed.script;
 		const source = script ? path.join(os.tmpdir(), `omp-shell-seed-${crypto.randomUUID()}.sh`) : undefined;
 		// Set from the pty's start callback; a holder keeps the type from narrowing to `undefined`.
 		const board: { entry?: BoardEntry } = {};
@@ -1789,6 +1790,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
 				const commandSignal = toolCommandSignal(runSignal);
 				const wallTimeStart = performance.now();
+				const endCommits = this.session.trackCommits?.(options.commandCwd);
 				try {
 					const result = await executeBash(options.command, {
 						cwd: options.commandCwd,
@@ -1863,6 +1865,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							pids = probe;
 						},
 					}).finally(() => {
+						endCommits?.();
 						commandSignal.end();
 						toolCommandFrames.stop();
 						pids = NO_PIDS;
@@ -2385,6 +2388,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 			: undefined;
 		const toolCommandFrames = emitFrame && new LiveFrames(emitFrame, TOOL_COMMAND_FRAME_MS);
+		const endCommits = this.session.trackCommits?.(commandCwd);
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await this.#runOnTerminal(interactiveUi, {
 					command,
@@ -2394,9 +2398,9 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					sessionEnv,
 					timeoutMs,
 					signal,
-					mounts: await shellMounts(sessionResolveContext(this.session, { signal }), approvalTier),
+					mounts: shellMounts(sessionResolveContext(this.session, { signal }), approvalTier),
 					sanitizeOutput,
-				})
+				}).finally(() => endCommits?.())
 			: // executeBash runs its OWN direnv preflight internally — pass the RAW
 				// command here so the unset prefix is not applied twice.
 				await executeBash(command, {
@@ -2463,6 +2467,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					onMinimizedSave: originalText =>
 						saveOutputArtifact(this.session, sanitizeOutput?.(originalText) ?? originalText),
 				}).finally(() => {
+					endCommits?.();
 					commandSignal.end();
 					toolCommandFrames?.stop();
 				});

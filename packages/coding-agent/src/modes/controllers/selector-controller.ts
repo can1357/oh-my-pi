@@ -41,7 +41,7 @@ import {
 	sessionCommits,
 	type SessionChanges,
 } from "../../commit/selective/changed-worktrees";
-import { type ChangeRecord, ChangeJournal } from "../../commit/selective/journal";
+import { type ChangeRecord, ChangeJournal, type CommitRecord } from "../../commit/selective/journal";
 import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
 	acquireModelRoleMutation,
@@ -899,12 +899,13 @@ export class SelectorController {
 	async #gitTarget(): Promise<{ cwd: string; revision?: string } | undefined> {
 		const cwd = getProjectDir();
 		const unlessDialog = this.#gitUnlessDialogOpens();
-		let records: ChangeRecord[];
+		let records: ChangeRecord[] = [];
+		let commits: CommitRecord[] = [];
 		let current: string | undefined;
 		let changes: SessionChanges;
 		try {
 			const dir = this.ctx.sessionManager.getArtifactsDir();
-			records = dir ? await ChangeJournal.at(dir).read() : [];
+			if (dir) ({ changes: records, commits } = await ChangeJournal.at(dir).readAll());
 			if (records.length === 0) return { cwd };
 			current = repositoryRoot(resolveEquivalentPath(cwd));
 			if (current && (await isBare(current))) current = undefined;
@@ -935,12 +936,13 @@ export class SelectorController {
 			outside > 0 ? `${title}\n${formatCount("file", outside)} changed outside any repository` : title,
 			options,
 		);
-		return picked && this.#sessionWork(records, picked.root);
+		return picked && this.#sessionWork(records, commits, picked.root);
 	}
 
 	/** What to open in the picked worktree at `root`, asking when the session left more there than one view shows. */
 	async #sessionWork(
 		records: readonly ChangeRecord[],
+		recorded: readonly CommitRecord[],
 		root: string,
 	): Promise<{ cwd: string; revision?: string } | undefined> {
 		const unlessDialog = this.#gitUnlessDialogOpens();
@@ -948,7 +950,7 @@ export class SelectorController {
 		try {
 			const repo = vcs.requireGit(root);
 			const [commits, dirty, head] = await Promise.all([
-				sessionCommits(records, root),
+				sessionCommits(records, root, recorded),
 				repo.isDirty(),
 				repo.headSha(),
 			]);

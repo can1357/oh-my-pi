@@ -625,6 +625,11 @@ export interface ToolSession {
 	 * Never throws.
 	 */
 	recordFileChange?(change: FileChangeReport): void;
+	/**
+	 * Journal the commits of a run that starts in `cwd`; call the result at its end. `agent` is whose work it
+	 * is when not this agent's. Neither call throws or waits.
+	 */
+	trackCommits?(cwd: string, agent?: { agent: string; parent?: string }): () => void;
 	/** Get the active OpenTelemetry config so subagent dispatch can forward
 	 *  the parent's tracer/hooks with the subagent's own identity stamped. */
 	getTelemetry?: () => AgentTelemetryConfig | undefined;

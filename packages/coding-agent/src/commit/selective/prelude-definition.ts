@@ -14,6 +14,7 @@ import { owningSessionId } from "../../tools/session-id";
 import { cfgCommitEnabled } from "../../tools/settings";
 import { commitSelection } from "./apply";
 import { createDraft, type Draft, type ScopeSpec } from "./draft";
+import { CommitWatch } from "./commit-records";
 import { ChangeJournal } from "./journal";
 import commitJavascript from "./prelude.js" with { type: "text" };
 import commitPython from "./prelude.py" with { type: "text" };
@@ -209,6 +210,11 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 						signal,
 					},
 				);
+				const { artifactsDir, agent } = context();
+				if (artifactsDir) {
+					const watch = CommitWatch.at(ChangeJournal.at(artifactsDir));
+					watch.committed({ agent }, draft.root, outcome.sha, !outcome.amended);
+				}
 				drafts.delete(draft.id);
 				const remaining = await draftFor(context(signal, draft.root), scope);
 				remember(remaining, scope);

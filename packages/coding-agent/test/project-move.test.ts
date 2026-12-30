@@ -112,7 +112,7 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 	await Bun.write(artifact, witness);
 	await Bun.write(
 		path.join(journal.slice(0, -6), "changes.jsonl"),
-		`${JSON.stringify({ type: "change", path: path.join(cwd, "keep.txt") })}\n`,
+		`${JSON.stringify({ type: "change", path: path.join(cwd, "keep.txt") })}\n${JSON.stringify({ type: "commit", root: source, sha: "1" })}\n`,
 	);
 	const fork = sessionFile(root, crypto.randomUUID());
 	await Bun.write(
@@ -164,7 +164,7 @@ test("moves nested session buckets, sidecars and history without rewriting conve
 		additionalDirectories: [newCwd],
 	});
 	expect(await Bun.file(path.join(artifactRoot, "changes.jsonl")).text()).toBe(
-		`${JSON.stringify({ type: "change", path: path.join(newCwd, "keep.txt") })}\n`,
+		`${JSON.stringify({ type: "change", path: path.join(newCwd, "keep.txt") })}\n${JSON.stringify({ type: "commit", root: destination, sha: "1" })}\n`,
 	);
 	expect((await readSessionHeaderPrefix(path.join(artifactRoot, "nested", "subagent.jsonl")))?.header.cwd).toBe(
 		destination,
