@@ -20,6 +20,20 @@ provider "web" {
 			limits
 			supports-tools #false
 		}
+		model "stencil-parallel" name="Stencil Parallel" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "parallel-api" name="Parallel API" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 		model "perplexity" name="Perplexity" {
 			reasoning #false
 			input "text"
@@ -188,6 +202,10 @@ provider "web" {
 	on-api "web-search" {
 		models "*" {
 			kind "search"
+		}
+		// Account-based search has no token rate. Do not advertise it as free.
+		models "stencil-parallel" "parallel-api" {
+			pricing-status "unknown"
 		}
 	}
 }

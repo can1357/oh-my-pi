@@ -11,6 +11,8 @@
  */
 export const SEARCH_PROVIDER_LABELS = {
 	parallel: "Parallel",
+	"stencil-parallel": "Stencil Parallel",
+	"parallel-api": "Parallel API",
 	perplexity: "Perplexity",
 	gemini: "Gemini",
 	anthropic: "Anthropic",
