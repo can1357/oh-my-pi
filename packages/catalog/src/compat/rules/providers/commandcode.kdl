@@ -1047,6 +1047,28 @@ provider "commandcode" {
 			cache-write 0
 		}
 	}
+	// The Command Code client catalog (8b7e791c) lists low through max for both paid SKUs.
+	models "meta/muse-ember-1.1" "minimax/minimax-m4" {
+		input-modalities "text" "image"
+		supports-reasoning-effort #true
+		thinking-efforts "low" "medium" "high" "xhigh" "max"
+	}
+	models "meta/muse-ember-1.1" {
+		cost-patch {
+			input 0.07
+			output 0.35
+			cache-read 0.002
+			cache-write 0
+		}
+	}
+	models "minimax/minimax-m4" {
+		cost-patch {
+			input 0.8
+			output 3.1
+			cache-read 0.05
+			cache-write 0
+		}
+	}
 	models "Qwen/Qwen4-Max" {
 		cost-patch {
 			input 1.5
