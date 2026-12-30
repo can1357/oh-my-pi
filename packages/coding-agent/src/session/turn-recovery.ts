@@ -179,9 +179,15 @@ function hasNonWhitespace(value: string): boolean {
 
 /** The stop reason and how many blocks of each delivered class arrived, for the capped empty-stop error. */
 function describeDeliveredShape(message: AssistantMessage): string {
-	const types = message.content.map(block => block.type);
-	const count = (...matches: string[]): number => types.filter(type => matches.includes(type)).length;
-	return `stopReason=${message.stopReason}, delivered: text=${count("text")} toolCalls=${count("toolCall")} reasoning=${count("thinking", "redactedThinking")}`;
+	let text = 0;
+	let toolCalls = 0;
+	let reasoning = 0;
+	for (const block of message.content) {
+		if (block.type === "text") text++;
+		else if (block.type === "toolCall") toolCalls++;
+		else if (block.type === "thinking" || block.type === "redactedThinking") reasoning++;
+	}
+	return `stopReason=${message.stopReason}, delivered: text=${text} toolCalls=${toolCalls} reasoning=${reasoning}`;
 }
 
 /**
@@ -1431,7 +1437,7 @@ export class TurnRecovery {
 			const attempts = this.#emptyStopRetryCount - 1;
 			this.#emptyStopRetryCount = 0;
 			const outputTokens = assistantMessage.usage.output;
-			const deliveredShape = describeDeliveredShape(assistantMessage);
+			const deliveredShape = providerEmptyOutput ? "" : describeDeliveredShape(assistantMessage);
 			const outputTokensExcludingKnownReasoning = Math.max(
 				0,
 				outputTokens - (assistantMessage.usage.reasoningTokens ?? 0),

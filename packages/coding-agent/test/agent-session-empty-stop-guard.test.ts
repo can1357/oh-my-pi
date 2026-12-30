@@ -67,6 +67,14 @@ const reportedOutputToolUseStop = (): MockResponse => ({
 	stopReason: "toolUse",
 	usage: { output: 192, cacheRead: 100 },
 });
+const whitespaceTextToolUseStop = (): MockResponse => ({
+	content: [
+		{ type: "text", text: "   " },
+		{ type: "thinking", thinking: "I should call a tool next." },
+	],
+	stopReason: "toolUse",
+	usage: { output: 1, cacheRead: 100 },
+});
 const emptyProviderResponse = (): MockResponse => ({
 	content: [{ type: "thinking", thinking: "I finished reasoning but omitted the final answer." }],
 	stopReason: "error",
@@ -310,6 +318,11 @@ describe("AgentSession empty stop guard", () => {
 			"that reports output tokens",
 			reportedOutputToolUseStop,
 			"stopReason=toolUse, delivered: text=0 toolCalls=0 reasoning=0; provider reported 192 output tokens",
+		],
+		[
+			"with a whitespace-only text block",
+			whitespaceTextToolUseStop,
+			"stopReason=toolUse, delivered: text=1 toolCalls=0 reasoning=1",
 		],
 	] as const)(
 		"names the stop reason and delivered block counts when a toolUse stop %s exhausts the retry cap",
