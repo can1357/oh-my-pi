@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Prompt cache lifetime estimates now cover OpenAI GPT-5.5, Azure GPT-5.6+, Cerebras, Together, Groq, and DeepSeek. The status line, idle compaction and `wait` use the same estimates ([#24578](https://github.com/can1357/oh-my-pi/pull/24578) by [@ultravioletcatastrophe](https://github.com/ultravioletcatastrophe)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

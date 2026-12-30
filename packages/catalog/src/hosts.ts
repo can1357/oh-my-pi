@@ -165,6 +165,17 @@ function includesAsciiCaseInsensitive(value: string, lowerNeedle: string): boole
 
 // --- Endpoint-shape predicates (URL path/verb shapes, not vendor hosts) ---
 
+/** Azure Responses resolves its per-resource endpoint at request time; bundled rows have no URL. */
+export function resolveAzureOpenAIBaseUrl(
+	modelBaseUrl: string,
+	options?: { azureBaseUrl?: string; azureResourceName?: string },
+): string {
+	const baseUrl = options?.azureBaseUrl?.trim() || $env.AZURE_OPENAI_BASE_URL?.trim();
+	if (baseUrl) return baseUrl;
+	const resourceName = options?.azureResourceName || $env.AZURE_OPENAI_RESOURCE_NAME;
+	return resourceName ? `https://${resourceName}.openai.azure.com/openai/v1` : modelBaseUrl;
+}
+
 /**
  * Hostname for a Vertex AI GenerateContent / rawPredict / OpenAI-compat
  * request for the given location.

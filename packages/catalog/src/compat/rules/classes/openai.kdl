@@ -85,7 +85,8 @@ class "openai" {
 	// `long` retention can give the system prompt head 12 hours; conversation
 	// writes keep the 30-minute lifetime, so both tiers declare it.
 	// https://developers.openai.com/api/docs/guides/prompt-caching#cache-lifetime
-	on "openai" "stencil" {
+	// https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/prompt-caching
+	on "openai" "stencil" "azure" {
 		revision ">=5.6" {
 			prompt-cache {
 				short 1800

@@ -9,7 +9,7 @@ import {
 	DEFAULT_IDLE_COMPACTION_METHOD_ORDER,
 	resolveIdleCompactionPlan,
 } from "@oh-my-pi/pi-coding-agent/session/compaction";
-import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
+import { cfgCompaction, cfgCompactionIdleModelOverrides } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { IdleMaintenance } from "@oh-my-pi/pi-coding-agent/session/idle-maintenance";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { SHAKE_DELTA_TYPE } from "@oh-my-pi/pi-coding-agent/session/shake-delta";
@@ -21,7 +21,13 @@ import * as spotlightAccess from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { type SpotlightSessionAccess, spotlightSessionAccess } from "@oh-my-pi/pi-coding-agent/spotlight/access";
 import { SpotlightClient } from "@oh-my-pi/pi-coding-agent/spotlight/client";
 import { withTimeout } from "@oh-my-pi/pi-utils";
-import { appendTrimmableTurn, assistantMessage, useSessionHarness, userMessage } from "./helpers/agent-session-8";
+import {
+	appendTrimmableTurn,
+	assistantMessage,
+	sonnet,
+	useSessionHarness,
+	userMessage,
+} from "./helpers/agent-session-8";
 
 const IDLE_TIMEOUT_MS = 60_000;
 function flushSettlingCheck(): Promise<void> {
@@ -322,11 +328,13 @@ describe("prefix-aware idle compaction routing", () => {
 	});
 
 	it.each([
-		{ managed: true, source: "server", tokens: 500, pending: false },
-		{ managed: true, source: "server", tokens: 25_000, pending: true },
-		{ managed: true, source: "estimate", tokens: 500, pending: true },
-		{ managed: false, source: "server", tokens: 500, pending: true },
-	] as const)("checks idle pressure on cache expiry: %o", async ({ managed, source, tokens, pending }) => {
+		{ managed: true, source: "server", tokens: 500, local: false, pending: false },
+		{ managed: true, source: "server", tokens: 25_000, local: false, pending: true },
+		{ managed: true, source: "estimate", tokens: 500, local: false, pending: true },
+		{ managed: false, source: "server", tokens: 500, local: false, pending: true },
+		// A local proxy does not make the bundled Anthropic model a self-hosted engine.
+		{ managed: false, source: "server", tokens: 500, local: true, pending: true },
+	] as const)("checks idle pressure on cache expiry: %o", async ({ managed, source, tokens, local, pending }) => {
 		const sessionManager = SessionManager.inMemory(harness.cwd);
 		const timestamp = Date.now() - 86_400_000;
 		sessionManager.appendMessage({ ...userMessage("old task"), timestamp });
@@ -349,6 +357,7 @@ describe("prefix-aware idle compaction routing", () => {
 		answer.usage.contextTokensSource = source;
 		sessionManager.appendMessage(answer);
 		const { session } = harness.create({
+			model: local ? { ...sonnet(), baseUrl: "http://localhost:8000" } : undefined,
 			sessionManager,
 			settings: {
 				"compaction.idleEnabled": true,
@@ -853,11 +862,12 @@ describe("prefix-aware idle compaction routing", () => {
 		expect(spotlightSessionAccess(waitlistedSettings, undefined, "anthropic", entitledEnv)).toBe("granted");
 	});
 
-	it("arms the idle timer for the next warm-prefix method when spotlight is 1st pref but unavailable", async () => {
+	it("re-arms the idle timer when the provider is opted back in during inactivity", async () => {
 		const { session } = harness.create({
 			settings: {
 				"compaction.idleEnabled": true,
 				"compaction.idleMethodOrder": ["spotlight", "soft"],
+				"compaction.idleModelOverrides": { "anthropic/*": false },
 				"compaction.idleThresholdTokens": 1,
 				"compaction.idleTimeoutSeconds": IDLE_TIMEOUT_MS / 1000,
 			},
@@ -873,6 +883,11 @@ describe("prefix-aware idle compaction routing", () => {
 		try {
 			vi.useFakeTimers();
 			session.agent.emitExternalEvent({ type: "agent_end", messages: [] });
+			await flushSettlingCheck();
+			vi.advanceTimersByTime(IDLE_TIMEOUT_MS);
+			expect(runIdle).not.toHaveBeenCalled();
+
+			cfgCompactionIdleModelOverrides.override(session.settings, { "anthropic/*": true });
 			await flushSettlingCheck();
 			vi.advanceTimersByTime(IDLE_TIMEOUT_MS);
 			expect(runIdle).toHaveBeenCalledTimes(1);

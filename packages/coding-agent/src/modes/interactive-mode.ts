@@ -454,6 +454,7 @@ import {
 	cfgCompactionEnabled,
 	cfgCompactionIdleEnabled,
 	cfgCompactionIdleMethodOrder,
+	cfgCompactionIdleModelOverrides,
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
@@ -569,6 +570,7 @@ const cfgLiveUiSettings = combine({
 	"compaction.idleEnabled": cfgCompactionIdleEnabled,
 	"compaction.idleThresholdTokens": cfgCompactionIdleThresholdTokens,
 	"compaction.idleMethodOrder": cfgCompactionIdleMethodOrder,
+	"compaction.idleModelOverrides": cfgCompactionIdleModelOverrides,
 	"compaction.idleTimeoutSeconds": cfgCompactionIdleTimeoutSeconds,
 	"compaction.spotlightTargetTokens": cfgCompactionSpotlightTargetTokens,
 	"recap.enabled": cfgRecapEnabled,
@@ -3944,6 +3946,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				"compaction.idleEnabled",
 				"compaction.idleThresholdTokens",
 				"compaction.idleMethodOrder",
+				"compaction.idleModelOverrides",
 				"compaction.spotlightTargetTokens",
 				// The model's own trigger lowers the idle threshold for a pending switch.
 				"compaction.enabled",

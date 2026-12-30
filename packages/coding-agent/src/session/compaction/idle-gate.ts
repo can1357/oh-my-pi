@@ -1,7 +1,11 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { isPromptCachePersistent } from "@oh-my-pi/pi-catalog/compat/prompt-cache-persistent";
+import { promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
+import { endpointTypes, providerEntry } from "@oh-my-pi/pi-catalog/compat/providers";
+import { hasLocalLoopbackBaseUrl, resolveAzureOpenAIBaseUrl } from "@oh-my-pi/pi-catalog/hosts";
+import { matchModelSelectorKey } from "../../config/model-selector";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
-import { getCacheWarmingDelayMs, type PromptCacheEntry } from "../cache-warmer";
+import { getCacheWarmingDelayMs, type PromptCacheEntry, promptCacheTtlMs } from "../cache-warmer";
 import type { CompactionSettings } from "../context-settings";
 import { resolveIdleCompactionPlan } from "./registry";
 import type { CompactionMethod } from "./types";
@@ -10,7 +14,7 @@ import type { CompactionMethod } from "./types";
 export const IDLE_COMPACTION_MIN_SECONDS = 60;
 /** Longest configured idle interval. */
 export const IDLE_COMPACTION_MAX_SECONDS = 3600;
-/** Start warm-prefix compaction this far ahead of the scheduled cache refresh. */
+/** Start warm-prefix compaction this far ahead of the refresh or, without one, expiry. */
 export const IDLE_COMPACTION_CACHE_LEAD_MS = 5_000;
 
 /** Session facts needed to schedule a timer or check a returning user turn. */
@@ -19,7 +23,7 @@ export type IdleCompactionGateInput = {
 	settings: CompactionSettings;
 	contextTokens: number;
 	nowMs?: number;
-	spotlightAvailable?: boolean;
+	spotlightAvailable?: () => boolean;
 } & (
 	| { mode: "idle-timer"; promptCacheEntry?: PromptCacheEntry }
 	| {
@@ -48,6 +52,7 @@ export type IdleCompactionGateSkipReason =
 	| "disabled"
 	| "invalid-threshold"
 	| "persistent-cache"
+	| "local-endpoint"
 	| "below-threshold"
 	| "no-eligible-methods"
 	| "not-user-turn"
@@ -65,23 +70,37 @@ export type IdleCompactionGateDecision =
 			| { mode: "cold-resume"; coldReason: ColdReason }
 	  ));
 
-function idleTimeoutMs(seconds: number): number {
+function idleTimeoutMs(seconds: number, model: Model | undefined): number {
+	if (seconds === 0) return promptCacheTtlMs(model, "short");
 	return Math.max(IDLE_COMPACTION_MIN_SECONDS, Math.min(IDLE_COMPACTION_MAX_SECONDS, seconds)) * 1000;
 }
 
-/** Aim ahead of a live long-tier entry's next refresh; short or expired entries use the configured idle delay. */
+/** Automatic follows either live tier's last touch. A manual delay overrides short-tier timing only. */
 export function computeIdleCompactionDelayMs(
 	promptCacheEntry: PromptCacheEntry | undefined,
 	timeoutSeconds: number,
 	nowMs = Date.now(),
+	model?: Model,
 ): number {
-	if (promptCacheEntry?.tier === "long" && promptCacheEntry.touchedAt + promptCacheEntry.ttlMs > nowMs) {
-		const refreshDelayMs = getCacheWarmingDelayMs(promptCacheEntry.ttlMs);
-		if (refreshDelayMs !== undefined) {
-			return Math.max(0, promptCacheEntry.touchedAt + refreshDelayMs - IDLE_COMPACTION_CACHE_LEAD_MS - nowMs);
-		}
+	if (
+		promptCacheEntry &&
+		(timeoutSeconds === 0 || promptCacheEntry.tier === "long") &&
+		promptCacheEntry.touchedAt + promptCacheEntry.ttlMs > nowMs
+	) {
+		const { touchedAt, ttlMs } = promptCacheEntry;
+		const refreshMs = model && promptCacheRefresh(model) ? getCacheWarmingDelayMs(ttlMs) : undefined;
+		return Math.max(0, touchedAt + (refreshMs ?? ttlMs) - IDLE_COMPACTION_CACHE_LEAD_MS - nowMs);
 	}
-	return idleTimeoutMs(timeoutSeconds);
+	return idleTimeoutMs(timeoutSeconds, model);
+}
+
+/** A local address may be a proxy. Only infer the backend from its URL for an unknown provider. */
+function isLocalInference(model: Model): boolean {
+	const kind = endpointTypes()[model.providerType ?? model.provider];
+	if (kind !== undefined) return kind === "engine";
+	if (providerEntry(model.provider)) return false;
+	const baseUrl = model.api === "azure-openai-responses" ? resolveAzureOpenAIBaseUrl(model.baseUrl) : model.baseUrl;
+	return hasLocalLoopbackBaseUrl(baseUrl);
 }
 
 /** Determine whether idle compaction should be armed now or run on this returning user turn. */
@@ -91,14 +110,22 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 	if (!settings.idleEnabled) return { shouldRun: false, reason: "disabled" };
 	if (thresholdTokens <= 0) return { shouldRun: false, reason: "invalid-threshold" };
 	const switched = input.mode === "cold-resume" && input.isUserTurn && input.modelSwitched === true;
-	// Persistent entries do not expire, but an entry for the old model does not warm the new one.
-	if (!switched && model !== undefined && isPromptCachePersistent(model))
-		return { shouldRun: false, reason: "persistent-cache" };
 	const trigger = switched && input.mode === "cold-resume" ? input.compactionTriggerTokens : undefined;
+	if (model) {
+		const overrides = settings.idleModelOverrides;
+		const key = matchModelSelectorKey(overrides, model);
+		const override = key === undefined ? undefined : overrides[key];
+		if (override === false) return { shouldRun: false, reason: "disabled" };
+		// An entry for the old model does not warm the destination. Only a confirmed hit there vetoes a switch.
+		if (!switched && override !== true) {
+			if (isPromptCachePersistent(model)) return { shouldRun: false, reason: "persistent-cache" };
+			if (isLocalInference(model)) return { shouldRun: false, reason: "local-endpoint" };
+		}
+	}
 	const runAtTokens = trigger === undefined ? thresholdTokens : Math.min(thresholdTokens, trigger);
 	if (contextTokens < runAtTokens) return { shouldRun: false, reason: "below-threshold" };
 
-	const plan = resolveIdleCompactionPlan(model, settings, { spotlightAvailable });
+	const plan = resolveIdleCompactionPlan(model, settings, { spotlightAvailable: spotlightAvailable?.() });
 	if (input.mode === "idle-timer") {
 		if (!plan.armsIdleTimer || plan.warmPrefixMethods.length === 0)
 			return { shouldRun: false, reason: "no-eligible-methods" };
@@ -106,7 +133,7 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 			shouldRun: true,
 			mode: input.mode,
 			methods: plan.warmPrefixMethods,
-			delayMs: computeIdleCompactionDelayMs(input.promptCacheEntry, settings.idleTimeoutSeconds, input.nowMs),
+			delayMs: computeIdleCompactionDelayMs(input.promptCacheEntry, settings.idleTimeoutSeconds, input.nowMs, model),
 			contextTokens,
 			thresholdTokens: runAtTokens,
 		};
@@ -129,7 +156,7 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 		coldReason = kind;
 	} else if (
 		input.lastAssistantTimestamp !== undefined &&
-		(input.nowMs ?? Date.now()) - input.lastAssistantTimestamp >= idleTimeoutMs(settings.idleTimeoutSeconds)
+		(input.nowMs ?? Date.now()) - input.lastAssistantTimestamp >= idleTimeoutMs(settings.idleTimeoutSeconds, model)
 	) {
 		coldReason = "idle-timeout";
 	} else {
