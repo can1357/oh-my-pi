@@ -81,6 +81,8 @@ describe("text-mode command reports on a real terminal core", () => {
 		[40, "clips its top rows"],
 	])("draws a docked report under the transcript rows that still fit (%i transcript rows: %s)", async rows => {
 		const last = await mountTranscript(rows);
+		// The status line fills in its context figure late. Take the baseline after that.
+		await h.term.waitFor(screen => shows(screen, "0.0%"));
 		const before = h.term.screen();
 		const scrolled = h.term.scrollback().length;
 		await runCommand("/ssh help", "SSH Host Management");
