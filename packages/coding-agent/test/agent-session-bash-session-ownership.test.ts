@@ -651,12 +651,13 @@ describe("AgentSession bash session ownership", () => {
 
 		const bashPromise = session.executeBash("old-branch-command");
 		await session.navigateTree(firstUserEntry.id);
-		expect(session.sessionManager.getLeafId()).toBe(firstUserEntry.parentId);
+		const rewoundLeafId = session.sessionManager.getLeafId()!;
+		expect(session.sessionManager.getEntry(rewoundLeafId)?.parentId).toBe(firstUserEntry.parentId);
 		completion.resolve({ result: bashResult });
 		await bashPromise;
 
 		expect(findBashEntry(session.sessionManager.getEntries(), "old-branch-command")?.parentId).toBe(originalLeafId);
-		expect(session.sessionManager.getLeafId()).toBe(firstUserEntry.parentId);
+		expect(session.sessionManager.getLeafId()).toBe(rewoundLeafId);
 		expect(hasBashMessage("old-branch-command")).toBe(false);
 	});
 });

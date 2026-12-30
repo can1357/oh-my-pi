@@ -123,7 +123,10 @@ it("adds no snapshot entries when the tree revisits a node", async () => {
 		await live.session.navigateTree(evalResult.id);
 	}
 	expect(snapshotEntries()).toHaveLength(before);
-	expect(snapshotEntries().map(entry => entry.id)).toContain(live.manager.getLeafId() ?? "");
+	const activeSnapshot = live.manager
+		.getBranch()
+		.findLast(entry => entry.type === "custom_message" && entry.customType === "eval-state-context");
+	expect(snapshotEntries().map(entry => entry.id)).toContain(activeSnapshot?.id ?? "");
 });
 
 /** A switch that rolls back must leave the target session's journal as it found it. */

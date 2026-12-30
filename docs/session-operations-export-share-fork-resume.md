@@ -517,7 +517,9 @@ lifecycle teardown does for a revived agent's turn.
 
 Nothing is continued when the last turn finished, failed, or the user interrupted
 it, or when a normal exit was recorded after it (the user quit with it
-interrupted). `--restore` is interactive only, takes no prompt, and cannot be
+interrupted). A turn you navigated back into is not an interrupted turn;
+`--restore` only considers work started after that move. `--restore` is
+interactive only, takes no prompt, and cannot be
 combined with `--continue`, `--fork`, imports, `--goal` or `--no-session`.
 `/restart` drops a launch `--restore` like the other one-shot selectors and adds
 its own for the current session.

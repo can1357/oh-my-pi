@@ -37,6 +37,7 @@ import {
 	runDeferred,
 	sessionHeader,
 } from "../helpers/tcodingagen21";
+import { assistantMsg, createTestSession, userMsg } from "../utilities";
 import { FakeWebSocket, installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 const WEB_URL = "https://collab.example";
@@ -318,6 +319,46 @@ describe("collab host guest asks", () => {
 			}
 		},
 	);
+
+	it("gives live and newly joined guests the rewound branch before another message", async () => {
+		const { session, sessionManager, cleanup } = await createTestSession({ inMemory: true });
+		const mirror = async () => {
+			const manager = SessionManager.inMemory();
+			const guest = await joinWelcomed(host!.link, {
+				onFrame: frame => {
+					if (frame.t === "entry") manager.ingestReplicatedEntry(frame.entry);
+					if (frame.t === "snapshot-chunk") {
+						for (const entry of frame.entries) manager.ingestReplicatedEntry(entry);
+					}
+				},
+			});
+			return {
+				async messages() {
+					guest.barrier();
+					await guest.until("error");
+					return manager.buildSessionContext().messages;
+				},
+			};
+		};
+		try {
+			const retained = [userMsg("one"), assistantMsg("reply one")];
+			for (const message of retained) sessionManager.appendMessage(message);
+			const abandoned = sessionManager.appendMessage(userMsg("two"));
+			const abandonedReply = assistantMsg("reply two");
+			sessionManager.appendMessage(abandonedReply);
+			await start(hostContext({ session, sessionManager }));
+			const live = await mirror();
+			expect((await live.messages()).at(-1)).toEqual(abandonedReply);
+
+			await session.navigateTree(abandoned);
+
+			expect(await live.messages()).toEqual(retained);
+			expect(await (await mirror()).messages()).toEqual(retained);
+		} finally {
+			await host?.stop("test cleanup");
+			await cleanup();
+		}
+	});
 
 	it.each(["rollback", "commit", "stop", "writer-left", "relay-reconnect"] as const)(
 		"handles an old-room answer during provisional suspension followed by %s",

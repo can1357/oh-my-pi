@@ -145,12 +145,12 @@ Assistant messages that contain only tool calls (no canonical text) are hidden i
 
 ## Selection outcomes (important)
 
-`navigateTree` computes new leaf behavior from selected entry type:
+`navigateTree` computes where the branch continues from the selected entry type. The move is saved even if you leave without sending another prompt. The saved navigation record adds no conversation content.
 
 ### Selecting `user` message
 
-- New leaf becomes the selected entry’s `parentId`
-- Root user message resets leaf to root
+- The branch resumes before the selected prompt and any preludes owned by it
+- Selecting the first prompt can return to an empty conversation without deleting the old branch
 - Text and image attachments are reconstructed as an editable draft
 - The draft replaces the editor text
 
@@ -169,7 +169,7 @@ Assistant messages that contain only tool calls (no canonical text) are hidden i
 
 ### Selecting other nodes
 
-- New leaf becomes the selected node, extended through the batch's recorded tool results on the active branch (up to the active leaf), or through the newest recorded results when off the active branch, without crossing reset, compaction, or branch-summary boundaries
+- The branch resumes at the selected node, extended through the batch's recorded tool results on the active branch (up to the active leaf), or through the newest recorded results when off the active branch, without crossing reset, compaction, branch-summary, or navigation boundaries
 - Editor is not prefilled
 
 ### Selecting current leaf

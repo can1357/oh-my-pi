@@ -429,6 +429,16 @@ export interface LabelEntry extends SessionEntryBase {
 	label: string | undefined;
 }
 
+/** Metadata-only leaf that records a completed tree move and ends interrupted-turn recovery. */
+export const TREE_NAVIGATION_CUSTOM_TYPE = "tree_navigation";
+
+/** Whether this journal entry records a tree move rather than conversation content. */
+export function isTreeNavigationEntry(
+	entry: SessionEntry | undefined,
+): entry is CustomEntry & { customType: typeof TREE_NAVIGATION_CUSTOM_TYPE } {
+	return entry?.type === "custom" && entry.customType === TREE_NAVIGATION_CUSTOM_TYPE;
+}
+
 /** Append-only audit entry recording a session title change. */
 export interface TitleChangeEntry extends SessionEntryBase {
 	type: typeof TITLE_CHANGE_ENTRY_TYPE;

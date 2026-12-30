@@ -55,7 +55,9 @@ it.each([
 		expect(result.cancelled).toBe(false);
 		expect(result.editorText).toBe(editorText);
 		const userTurn = attribution === "user";
-		expect(sessionManager.getLeafId()).toBe(userTurn ? u1 : skillId);
+		expect(
+			sessionManager.getBranch().findLast(entry => entry.type === "message" || entry.type === "custom_message")?.id,
+		).toBe(userTurn ? u1 : skillId);
 		expect(sessionManager.getBranch().some(e => e.id === skillId)).toBe(!userTurn);
 	} finally {
 		await ctx.cleanup();

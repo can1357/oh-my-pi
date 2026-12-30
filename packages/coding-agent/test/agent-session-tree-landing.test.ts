@@ -19,7 +19,12 @@ it("keeps a picked notice on the branch without drafting its text", async () => 
 		const result = await session.navigateTree(notice);
 
 		expect(result).toMatchObject({ cancelled: false, editorText: undefined });
-		expect(sessionManager.getLeafId()).toBe(notice);
+		expect(
+			sessionManager
+				.getBranch()
+				.filter(entry => entry.type !== "custom")
+				.at(-1)?.id,
+		).toBe(notice);
 	} finally {
 		await ctx.cleanup();
 	}
@@ -52,7 +57,7 @@ it("lands a picked tool-call message past the results its batch recorded", async
 
 		expect(await session.navigateTree(batch)).toMatchObject({ cancelled: false });
 
-		expect(sessionManager.getLeafId()).toBe(lastResult);
+		expect(sessionManager.getBranch().findLast(entry => entry.type === "message")?.id).toBe(lastResult);
 		expect(session.messages.at(-1)).toMatchObject({ role: "toolResult", toolCallId: "call-b" });
 	} finally {
 		await ctx.cleanup();
@@ -87,7 +92,7 @@ it("lands an off-branch tool-call pick on the newest answer when sibling results
 
 		expect(await session.navigateTree(batch)).toMatchObject({ cancelled: false });
 
-		expect(sessionManager.getLeafId()).toBe(newest);
+		expect(sessionManager.getBranch().findLast(entry => entry.type === "message")?.id).toBe(newest);
 	} finally {
 		await ctx.cleanup();
 	}
