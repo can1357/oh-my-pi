@@ -1775,6 +1775,8 @@ watch() {
 			"{ yes | while read -r _; do : >beat; sleep 0.01; done; true; }",
 			"{ x=$(beat); }",
 			"bash -c 'while :; do : >beat; sleep 0.01; done; true'",
+			// The shell that started the loop is gone before the job is.
+			"{ ( : < <(beat) ); while :; do sleep 0.01; done; }",
 		] {
 			let result = capture(
 				&mut s,
@@ -1808,23 +1810,38 @@ watch() {
 		assert_eq!(result.outcome.units.len(), 1);
 	}
 
-	// Failure mode: a signal to the whole job ends its shell first, and then the
-	// `( … )` that shell waited for before its trap for the signal has run.
+	// Failure mode: a trap that is due or running when the job's shell ends is
+	// cut short, because its process, or another one beside it, is in a loop.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_killed_jobs_subshell_finishes_its_trap() {
 		let dir = tempfile::tempdir().unwrap();
 		let mut s = session();
 		sh(&mut s, &format!("cd '{}'\n{BEATING}", dir.path().display())).await;
-		let result = capture(
-			&mut s,
-			observed(
-				"{ ( trap 'sleep 0.05; echo cleaned >log' TERM; beat ); true; } & p=$!; watch 1000 || \
-				 echo never ran; kill %1; wait $p; echo st=$?; for ((n = 0; n < 1000; n++)); do [[ -s \
-				 log ]] && break; sleep 0.01; done; cat log; watch 10 && echo runs on",
+		for (job, kill) in [
+			("{ ( trap 'sleep 0.05; echo cleaned >log' TERM; beat ); true; }", "kill %1"),
+			(
+				"{ ( { trap 'sleep 0.3; echo cleaned >log' USR1; kill -USR1 $BASHPID; } | beat ); \
+				 true; }",
+				"kill $p",
 			),
-		)
-		.await;
-		assert_eq!(result.stdout, "st=143\ncleaned\n");
+			// The shell waiting for that process goes on after it.
+			(
+				"{ ( ( trap 'for n in {1..30}; do : >beat; sleep 0.01; done; exit' USR1; kill -USR1 \
+				 $BASHPID ); echo cleaned >log ); true; }",
+				"kill $p",
+			),
+		] {
+			let result = capture(
+				&mut s,
+				observed(format!(
+					"rm -f log; {job} & p=$!; watch 1000 || echo never ran; {kill}; wait $p; echo \
+					 st=$?; for ((n = 0; n < 1000; n++)); do [[ -s log ]] && break; sleep 0.01; done; \
+					 cat log; watch 10 && echo runs on"
+				)),
+			)
+			.await;
+			assert_eq!(result.stdout, "st=143\ncleaned\n", "{job}");
+		}
 	}
 
 	// Failure mode: a job that ends takes the readers it started with it, and

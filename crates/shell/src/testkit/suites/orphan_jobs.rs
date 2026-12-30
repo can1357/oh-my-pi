@@ -274,6 +274,24 @@ fn a_process_substitution_that_writes_ends_with_its_shell() {
 	assert_eq!(settle(&mut r, 1_000), Settled::Idle);
 }
 
+// Failure mode: what a shell in a tracked job left running ends before that
+// job, or is forgotten and outlives it.
+#[test]
+fn an_orphan_in_a_tracked_job_ends_with_the_job() {
+	let signals = Signals::default();
+	let mut r = rig(true, &signals);
+	r.host.tracks = true;
+	let job = "{ ( delay < <(while :; do /fake/sleeper; done) ); hold; } &";
+	assert_eq!(run(&mut r, job), 0);
+	assert_eq!(settle(&mut r, 500), Settled::Busy);
+	assert_eq!(r.host.live_externals(), 1);
+	assert!(signals.lock().is_empty(), "the loop ended before the job");
+	assert_eq!(run(&mut r, "kill $!"), 0);
+	// At once, not when the next event wakes the loop.
+	assert_eq!(*signals.lock(), [Signal::Term]);
+	assert_eq!(settle(&mut r, 1_000), Settled::Idle);
+}
+
 // Failure mode: the default engine (bash's behavior, obash) ends orphaned
 // jobs.
 #[test]

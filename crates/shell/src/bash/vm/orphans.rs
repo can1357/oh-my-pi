@@ -13,10 +13,10 @@
 //! &)`) gets there. A detached tree (`nohup`) is never ended, and a vproc
 //! of a detached lineage never counts.
 //!
-//! A job the host still tracks is neither an orphan nor part of one. Nor is a
-//! reader (`>( … )`, a coprocess): it still has to read what the shell wrote,
-//! and ends with that input. An orphan with a trap due or running is judged
-//! after it.
+//! A job the host tracks is neither an orphan nor part of one, and an orphan
+//! left in such a job is judged when that job ends. Nor is a reader (`>( … )`,
+//! a coprocess) one: it still has to read what the shell wrote, and ends with
+//! that input. A vproc with a trap due or running is spared until it is done.
 //!
 //! The judgement is derived from the vprocs alone, so nothing of it is
 //! externalized: a restored shell finds its orphans again
@@ -46,6 +46,7 @@ impl Shell {
 		self.judge_gone(cx);
 		if let Some(ran) = ran
 			&& let Some(job) = self.orphan_root(ran)
+			&& self.abandoned(job)
 			&& self
 				.procs
 				.iter()
@@ -56,10 +57,10 @@ impl Shell {
 		}
 	}
 
-	/// Judge the children of the vprocs gone since the last call: a job
-	/// tree already running in-engine work ends at once, any other is
-	/// watched ([`Self::orphans`]). Orphans that ended meanwhile are
-	/// forgotten.
+	/// Judge the children of the vprocs gone since the last call, and the
+	/// orphans left in a tracked job that ended with one: a job tree already
+	/// running in-engine work ends at once, any other is watched
+	/// ([`Self::orphans`]). Orphans that ended meanwhile are forgotten.
 	fn judge_gone(&mut self, cx: &mut Cx<'_>) {
 		// A watched orphan that ended is gone too: nothing to forget either.
 		if self.gone.is_empty() {
@@ -75,18 +76,14 @@ impl Shell {
 			let found: Vec<Vpid> = self
 				.procs
 				.iter()
-				.filter(|p| {
-					p.parent == Some(parent)
-						&& !p.lineage.detached
-						&& !p.reader
-						&& p.lineage.unit.is_none_or(|unit| !self.unit_live(unit))
-				})
+				.filter(|p| p.parent == Some(parent) && !p.lineage.detached && !p.reader)
 				.map(|p| p.vpid)
 				.filter(|v| !self.orphans.contains(v))
 				.collect();
-			for job in found {
-				self.orphans.push(job);
-				if self.tree_in_engine(job) {
+			self.orphans.extend(found);
+			for i in 0..self.orphans.len() {
+				let job = self.orphans[i];
+				if self.abandoned(job) && self.tree_in_engine(job) {
 					// Ending it may orphan its nested jobs: `gone` again.
 					self.end_job(cx, job);
 				}
@@ -97,6 +94,16 @@ impl Shell {
 		self
 			.orphans
 			.retain(|&job| procs.iter().any(|p| p.vpid == job));
+	}
+
+	/// Whether the orphan `job` still runs, and no tracked job that it is or
+	/// was started in.
+	fn abandoned(&self, job: Vpid) -> bool {
+		self
+			.procs
+			.iter()
+			.find(|p| p.vpid == job)
+			.is_some_and(|p| p.lineage.unit.is_none_or(|unit| !self.unit_live(unit)))
 	}
 
 	/// The orphan whose job tree `vpid` belongs to, if any.
@@ -128,20 +135,20 @@ impl Shell {
 	}
 
 	/// End the job tree rooted at the orphan `job` as an untrapped `TERM`
-	/// does, sparing its detached vprocs. The children of the vprocs it
-	/// removes are judged next ([`Self::reaped`] lists them as gone).
+	/// does, sparing its detached vprocs and those with a trap to finish. The
+	/// children of the vprocs it removes are judged next ([`Self::reaped`]
+	/// lists them as gone).
 	fn end_job(&mut self, cx: &mut Cx<'_>, job: Vpid) {
 		let status = Signal::Term.exit_status(self.k.engine.config().platform);
 		let hits: Vec<usize> = (0..self.procs.len())
 			.filter(|&i| {
 				let p = &self.procs[i];
-				!p.lineage.detached && self.orphan_root(p.vpid) == Some(job)
+				!p.lineage.detached && !in_trap(p) && self.orphan_root(p.vpid) == Some(job)
 			})
 			.collect();
 		for &i in hits.iter().rev() {
 			self.kill(cx, i, Signal::Term, status);
 		}
-		self.orphans.retain(|&v| v != job);
 	}
 
 	/// After a restore: the vprocs whose parent is gone are orphans again,
@@ -161,11 +168,16 @@ impl Shell {
 	}
 }
 
+/// Whether `p` has a trap due or running.
+fn in_trap(p: &Vproc) -> bool {
+	p.trap_frames != 0 || p.pending_traps != SigSet::EMPTY
+}
+
 /// Whether `p` runs in-engine work that may not end on its own: it is in a
 /// shell loop (a zsh `always` block is none), runs a native task, or waits
-/// for its children (`wait`). A trap, due or running, finishes first.
+/// for its children (`wait`). A trap finishes first.
 fn in_engine(p: &Vproc) -> bool {
-	if p.trap_frames != 0 || p.pending_traps != SigSet::EMPTY {
+	if in_trap(p) {
 		return false;
 	}
 	p.frames.iter().any(|f| {
