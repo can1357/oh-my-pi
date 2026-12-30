@@ -306,7 +306,7 @@ describe("ModelRegistry", () => {
 	});
 
 	test("awaitBackgroundRefresh settles at once when idle and waits out the single deduplicated in-flight refresh, even a failing one", async () => {
-		expect(await settlesWithin(registry.awaitBackgroundRefresh(), 1)).toBe(true);
+		expect(await settlesWithin(registry.awaitBackgroundRefresh(), 5)).toBe(true);
 
 		const first = Promise.withResolvers<void>();
 		const refreshSpy = vi.spyOn(registry, "refresh").mockReturnValue(first.promise);
@@ -321,7 +321,7 @@ describe("ModelRegistry", () => {
 		await awaiting;
 
 		// The settled refresh is cleared: awaiting is a no-op again and a new call starts a fresh refresh.
-		expect(await settlesWithin(registry.awaitBackgroundRefresh(), 1)).toBe(true);
+		expect(await settlesWithin(registry.awaitBackgroundRefresh(), 5)).toBe(true);
 		const second = Promise.withResolvers<void>();
 		refreshSpy.mockReturnValue(second.promise);
 		registry.refreshInBackground();

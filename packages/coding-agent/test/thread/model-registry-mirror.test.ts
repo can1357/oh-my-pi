@@ -387,6 +387,21 @@ describe("worker model registry mirror", () => {
 		expect(second).toBe(mainProviderModels(DYNAMIC_PROVIDER));
 	});
 
+	it("adopts a models.yml edit on main and on the mirror when the worker asks", async () => {
+		expect(await probe.providerModels(registry, "added")).toBe("[]");
+		const modelsPath = path.join(dir, "models.yml");
+		const editedAt = new Date(fs.statSync(modelsPath).mtimeMs + 1_000);
+		fs.writeFileSync(
+			modelsPath,
+			"providers:\n  added:\n    baseUrl: http://127.0.0.1:9/v1\n    api: openai-completions\n    apiKey: added-key\n    models:\n      - id: added-model\n",
+		);
+		fs.utimesSync(modelsPath, editedAt, editedAt);
+
+		await probe.syncModelsConfig(registry);
+		expect(registry.find("added", "added-model")).toBeDefined();
+		expect(await probe.available(registry, "added", "added-model")).toBe(true);
+	});
+
 	it("makes only the requested credential-scoped roster visible on a worker mirror", async () => {
 		const id = "worker-cache-only";
 		for (const [provider, baseUrl] of [

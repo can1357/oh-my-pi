@@ -109,6 +109,8 @@ type RpcFrame = Record<string, unknown>;
  * they cannot steal another command's correlation slot.
  */
 interface RpcServer {
+	/** The child's agent directory, where it reads `models.yml`. */
+	readonly agentDir: string;
 	send(frame: object): void;
 	sendRaw(line: string): void;
 	next(): Promise<RpcFrame>;
@@ -163,6 +165,7 @@ async function startRpcServer(sessionArgs: string[] = ["--no-session"]): Promise
 		void child.stdin.flush();
 	};
 	return {
+		agentDir: temp.join("agent"),
 		send: frame => sendRaw(JSON.stringify(frame)),
 		sendRaw,
 		next: async () => {
@@ -398,5 +401,21 @@ describe("RPC Pi-compatible primitives (live server)", () => {
 				accepted: true,
 			}),
 		).toMatchObject(failed("fb-bad", "predict_word_feedback"));
+	}, 60000);
+
+	// Last: it moves the shared session to another model.
+	test("lists and selects a provider added to models.yml while the session runs", async () => {
+		const added = { provider: "added", id: "added-model" };
+		await Bun.write(
+			path.join(server.agentDir, "models.yml"),
+			"providers:\n  added:\n    baseUrl: http://127.0.0.1:9/v1\n    api: openai-completions\n    auth: none\n    models:\n      - id: added-model\n",
+		);
+		expect(
+			await request({ type: "set_model", id: "set-added", provider: "added", modelId: "added-model" }),
+		).toMatchObject({ id: "set-added", success: true, data: added });
+		expect(await request({ type: "get_available_models", id: "list-added" })).toMatchObject({
+			success: true,
+			data: { models: expect.arrayContaining([expect.objectContaining(added)]) },
+		});
 	}, 60000);
 });

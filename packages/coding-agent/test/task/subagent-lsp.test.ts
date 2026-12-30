@@ -57,6 +57,7 @@ function createSession(
 	const modelRegistry = {
 		authStorage: undefined,
 		refresh: async () => {},
+		syncModelsConfig: async () => {},
 		getAvailable: () => [],
 		getApiKey: async () => null,
 	} as unknown as ModelRegistry;

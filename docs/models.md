@@ -1188,6 +1188,8 @@ String entries apply everywhere. Scoped entries apply when the current working d
 
 Both surfaces keep provider-prefixed concrete models visible and selectable.
 
+A running session picks up `models.yml` edits the next time it resolves or lists models: a model picker, `/model <selector>`, `/switch <selector>`, a subagent spawn, or an RPC or ACP model request. Outside the pickers, an edit that does not load is skipped and the session keeps its current catalog until the file is fixed.
+
 - `/model` / `/models` opens the model hub with role assignments and provider catalogs; the session-only picker changes the active model without saving a role assignment.
 - `omp models` (default `ls` action) prints provider-grouped tables of available **chat** models; `--kind <kind>` selects another catalog kind and `--kind all` includes every kind.
 - `omp models find <substring>` filters by provider, id, or name; `omp models refresh` forces an online catalog re-fetch ignoring the model cache TTL; a provider name doubles as an `ls` filter (e.g. `omp models openai-codex`).

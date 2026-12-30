@@ -436,6 +436,7 @@ export type ModelRegistryProtocol = {
 	refreshInBackground: RpcMethod<[strategy: ModelRefreshStrategy], void>;
 	/** Sync. */
 	isBackgroundRefreshPending: RpcMethod<[], boolean>;
+	syncModelsConfig: RpcMethod<[], void>;
 	awaitBackgroundRefresh: RpcMethod<[], void>;
 	refreshIfStale: RpcMethod<[], boolean>;
 	awaitInitialBackgroundRefresh: RpcMethod<[signal?: AbortSignal], void>;
