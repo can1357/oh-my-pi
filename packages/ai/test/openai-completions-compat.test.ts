@@ -9,7 +9,16 @@ import {
 	streamOpenAICompletions,
 } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Api, AssistantMessage, Context, Model, ModelSpec, OpenAICompat, Tool } from "@oh-my-pi/pi-ai/types";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Message,
+	Model,
+	ModelSpec,
+	OpenAICompat,
+	Tool,
+} from "@oh-my-pi/pi-ai/types";
 import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { withDefusedToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
@@ -116,6 +125,39 @@ describe("openai-completions compatibility", () => {
 	it("still sends temperature to Mistral Small", async () => {
 		const model = buildModel({ ...mistralSmallLatest, compat: mistralSmallLatest.compatConfig });
 		expect(await capturePayload(model, undefined, { temperature: 0 })).toHaveProperty("temperature", 0);
+	});
+
+	describe("assistant bridge after tool results", () => {
+		const compat = { ...mistralSmallLatest.compat, requiresAssistantAfterToolResult: true };
+		const turnOrigin = {
+			provider: mistralSmallLatest.provider,
+			model: mistralSmallLatest.id,
+			api: mistralSmallLatest.api,
+		};
+		const toolExchange: Message[] = [
+			user("hello"),
+			assistantMessage([{ type: "toolCall", id: "abc123def", name: "lookup", arguments: {} }], turnOrigin),
+			toolResult("abc123def", "sunny", { toolName: "lookup" }),
+		];
+		const convert = (afterToolResult: Message[]) =>
+			convertMessages(mistralSmallLatest, { messages: [...toolExchange, ...afterToolResult] }, compat);
+
+		const emptyMessages: Array<[string, Message]> = [
+			["empty developer parts", { role: "developer", content: [], timestamp: 2 }],
+			["whitespace-only user string", { role: "user", content: "  \n\t ", timestamp: 2 }],
+		];
+
+		it.each(emptyMessages)("emits nothing after a tool result when %s trails it", (_name, empty) => {
+			const wire = convert([empty]);
+			expect(wire.map(message => message.role)).toEqual(["user", "assistant", "tool"]);
+			expect(wire.at(-1)).toMatchObject({ role: "tool", tool_call_id: "abc123def" });
+		});
+
+		it.each(emptyMessages)("emits one bridge when %s precedes a real user turn", (_name, empty) => {
+			const wire = convert([empty, { role: "user", content: "continue", timestamp: 3 }]);
+			expect(wire.map(message => message.role)).toEqual(["user", "assistant", "tool", "assistant", "user"]);
+			expect(wire.at(-1)).toEqual({ role: "user", content: "continue" });
+		});
 	});
 
 	// Adjacent text blocks keep their byte sequence; the demoted-thinking separator is
@@ -1196,83 +1238,52 @@ const toolProps = (payload: WirePayload, name: string) => {
 	return { params, properties: params.properties as Record<string, Record<string, unknown> | boolean> };
 };
 
-// MCP tools (e.g. Grafana's update_dashboard) declare JSON Schema type arrays; Copilot's
-// Gemini backend answers them with a blank 400.
-describe("GitHub Copilot Gemini tool schemas (issue #20198)", () => {
-	const mcpTool: Tool = {
-		name: "mcp__grafana_update_dashboard",
-		description: "update a dashboard",
-		parameters: {
-			type: "object",
-			properties: {
-				value: { type: ["string", "number", "integer", "boolean", "object", "array", "null"] },
-				folder: { type: ["string", "null"] },
-			},
+// MCP tools (e.g. Grafana's update_dashboard) declare JSON Schema type arrays. Copilot's Gemini
+// backend answers them with a blank 400 (#20198); Venice's Gemini 3.8 Flash route answers with
+// `Unknown name "type" at 'tools[0].function_declarations[6]...'` (#12269). Both take Google's dialect.
+const mcpTool: Tool = {
+	name: "mcp__grafana_update_dashboard",
+	description: "update a dashboard",
+	parameters: {
+		type: "object",
+		properties: {
+			value: { type: ["string", "number", "integer", "boolean", "object", "array", "null"] },
+			folder: { type: ["string", "null"] },
 		},
-	};
+	},
+};
+
+describe.each([
+	{
+		name: "GitHub Copilot (issue #20198)",
+		provider: "github-copilot",
+		baseUrl: "https://api.enterprise.githubcopilot.com",
+		gemini: "gemini-4-hydrogen",
+		nonGemini: "gpt-5.5",
+	},
+	{
+		name: "Venice (issue #12269)",
+		provider: "venice",
+		baseUrl: "https://api.venice.ai/api/v1",
+		gemini: "gemini-3.8-flash",
+		nonGemini: "llama-3.3-70b",
+	},
+])("$name Gemini tool schemas", ({ provider, baseUrl, gemini, nonGemini }) => {
 	const wireProperties = async (id: string) =>
 		toolProps(
-			await capturePayload(
-				fromGpt4oMini({
-					provider: "github-copilot",
-					baseUrl: "https://api.enterprise.githubcopilot.com",
-					id,
-					name: id,
-				}),
-				userContext("go", { tools: [mcpTool] }),
-			),
+			await capturePayload(fromGpt4oMini({ provider, baseUrl, id, name: id }), userContext("go", { tools: [mcpTool] })),
 			mcpTool.name,
 		).properties;
 
 	it("scalarizes type arrays for Gemini models", async () => {
-		const properties = await wireProperties("gemini-4-hydrogen");
+		const properties = await wireProperties(gemini);
 		expect(JSON.stringify(properties)).not.toContain('"type":[');
 		expect(properties.folder).toEqual({ type: "string", nullable: true });
 		expect(properties.value).toMatchObject({ nullable: true, anyOf: expect.arrayContaining([{ type: "integer" }]) });
 	});
 
-	it("keeps standard JSON Schema for non-Gemini Copilot models", async () => {
-		expect((await wireProperties("gpt-5.5")).folder).toEqual({ type: ["string", "null"] });
-	});
-});
-
-describe("Venice Gemini tool schemas (issue #12269)", () => {
-	// Gemini 3.8 Flash on Venice 400s on a JSON Schema `type` array:
-	// `Unknown name "type" at 'tools[0].function_declarations[6]...': Proto field is not repeating`.
-	const mcpTool: Tool = {
-		name: "mcp__grafana_update_dashboard",
-		description: "update a dashboard",
-		parameters: {
-			type: "object",
-			properties: {
-				value: { type: ["string", "number", "integer", "boolean", "object", "array", "null"] },
-				folder: { type: ["string", "null"] },
-			},
-		},
-	};
-
-	const wireProperties = async (id: string) =>
-		toolProps(
-			await capturePayload(
-				fromGpt4oMini({
-					provider: "venice",
-					baseUrl: "https://api.venice.ai/api/v1",
-					id,
-					name: id,
-				}),
-				userContext("go", { tools: [mcpTool] }),
-			),
-			mcpTool.name,
-		).properties;
-
-	it("scalarizes type arrays for Gemini models", async () => {
-		const properties = await wireProperties("gemini-3.8-flash");
-		expect(JSON.stringify(properties)).not.toContain('"type":[');
-		expect(properties.folder).toEqual({ type: "string", nullable: true });
-	});
-
-	it("keeps standard JSON Schema for non-Gemini Venice models", async () => {
-		expect((await wireProperties("llama-3.3-70b")).folder).toEqual({ type: ["string", "null"] });
+	it("keeps standard JSON Schema for non-Gemini models", async () => {
+		expect((await wireProperties(nonGemini)).folder).toEqual({ type: ["string", "null"] });
 	});
 });
 
