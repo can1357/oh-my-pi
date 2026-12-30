@@ -662,6 +662,8 @@ function codexPatchDetails(changes: unknown): EditToolDetails | undefined {
 		editedPaths.push(...paths);
 		if (paths.length > 0) cardable++;
 		if (budgetFull) continue;
+		// An entry with no card (an unrecognised kind) is skipped before the budget is consulted, as before.
+		if (paths.length === 0) continue;
 		// Refused before any conversion: a full budget, or an addition too long to fit, is never split or prefixed.
 		if (budget.full) {
 			budgetFull = true;
