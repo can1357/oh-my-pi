@@ -7564,7 +7564,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					type: "tool_call",
 					toolName: ctx.tool.name,
 					toolCallId: ctx.toolCall.id,
-					input: normalizeToolEventInput(ctx.tool.name, resolveToolEventInput(ctx.tool, eventArgs)),
+					input: normalizeToolEventInput(ctx.tool, resolveToolEventInput(ctx.tool, eventArgs)),
 				},
 				signal,
 			);
