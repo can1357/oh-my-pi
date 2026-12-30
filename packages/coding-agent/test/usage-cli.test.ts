@@ -448,8 +448,43 @@ describe("usage policy diagnostics", () => {
 		expect(text).toContain("policy: priority 0 · reserve 10% (global) · reserve unknown");
 	});
 
+	const codex = { provider: "openai-codex", shared: true };
+	const spentCap = makeLimit("openai-codex:spend-cap", 1, {
+		...codex,
+		label: "Spend cap",
+		tier: "credits",
+		status: "exhausted",
+	});
+	it("shows the Codex spend cap without counting it against included weekly usage", () => {
+		const weekly = makeLimit("openai-codex:primary", 0.28, { ...codex, window: "7d" });
+		const report = makeReport(codex.provider, "account@example.test", [weekly, spentCap]);
+		const options = policyOptions(10, {});
+		const [result] = annotateUsagePolicy([report], [], [], options).reports;
+		expect(result.policy).toEqual({ ...globalReserve(10), state: "eligible", remainingPct: 72 });
+		expect(result.limits).toContainEqual(spentCap);
+		const text = breakdown([report], [], { policy: options });
+		expect(text).toContain("eligible · 72.0% left");
+		expect(text).toContain("Spend cap");
+	});
+
 	const spark = { label: "5 Hour (Spark)", provider: "openai-codex", tier: "spark", modelId: "Spark", shared: true };
 	it.each<[string, UsageLimit[], number, PolicyFields, Record<string, unknown>, string | undefined]>([
+		[
+			"keeps a spent Codex cap binding when the seat has no plan windows",
+			[spentCap],
+			10,
+			{},
+			{ ...globalReserve(10), state: "exhausted", remainingPct: 0 },
+			"exhausted · 0.0% left",
+		],
+		[
+			"still reports exhausted Codex weekly usage alongside a cap",
+			[spentCap, makeLimit("openai-codex:secondary", 1, { ...codex, window: "7d" })],
+			10,
+			{},
+			{ ...globalReserve(10), state: "exhausted", remainingPct: 0 },
+			"exhausted · 0.0% left",
+		],
 		[
 			"reports a provider-flagged exhausted window as exhausted despite fractional quota, with reclaimAbovePct",
 			[makeLimit("5h", 0.995, { status: "exhausted", shared: true })],

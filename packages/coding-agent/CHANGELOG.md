@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp usage` no longer marks a Codex account as exhausted when it reaches its credit cap but still has included usage left ([#25184](https://github.com/can1357/oh-my-pi/pull/25184) by [@AmateurWizrd](https://github.com/AmateurWizrd)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
