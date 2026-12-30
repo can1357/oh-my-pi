@@ -5,6 +5,7 @@
 ### Fixed
 
 - On Windows, file change tracking no longer opens named pipes and devices that a tracked program or shell command is about to open ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).
+- Pressing Enter now opens URLs typed by the `computer` tool into Helium's address bar on macOS ([#24950](https://github.com/can1357/oh-my-pi/pull/24950) by [@krax1337](https://github.com/krax1337)).
 
 ## [19.9.0] - 2026-12-29
 
