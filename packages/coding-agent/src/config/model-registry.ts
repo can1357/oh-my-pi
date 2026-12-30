@@ -5698,10 +5698,11 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Canonical id of a configured, extension-backed or pi-native gateway discovery provider. A pi-native
-	 * provider's roster is its gateway's (the roster sources in refresh), so it counts before it loads.
+	 * Canonical id of a configured or extension-backed discovery provider. With `includePiNativeGateway`, a
+	 * pi-native gateway counts too: its roster is a discovery source (the roster sources in refresh), so it is
+	 * discovery-backed before that roster loads.
 	 */
-	getDiscoveryProviderId(requestedId: string): string | undefined {
+	getDiscoveryProviderId(requestedId: string, options?: { includePiNativeGateway?: boolean }): string | undefined {
 		const normalized = requestedId.toLowerCase();
 		for (const { provider } of this.#discoverableProviders) {
 			if (provider.toLowerCase() === normalized) return provider;
@@ -5709,8 +5710,13 @@ export class ModelRegistry {
 		for (const provider of this.#runtimeModelManagers.keys()) {
 			if (provider.toLowerCase() === normalized) return provider;
 		}
-		for (const provider of new Set([...this.#providerOverrides.keys(), ...this.#runtimeProviderOverrides.keys()])) {
-			if (provider.toLowerCase() === normalized && this.#piNativeGateway(provider) !== undefined) return provider;
+		if (options?.includePiNativeGateway) {
+			for (const provider of new Set([
+				...this.#providerOverrides.keys(),
+				...this.#runtimeProviderOverrides.keys(),
+			])) {
+				if (provider.toLowerCase() === normalized && this.#piNativeGateway(provider) !== undefined) return provider;
+			}
 		}
 		return undefined;
 	}

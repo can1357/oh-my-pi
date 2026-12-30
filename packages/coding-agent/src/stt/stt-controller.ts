@@ -75,7 +75,7 @@ interface SttRegistry extends ModelBrowserRegistry {
 	 * Canonical id of a discovery-backed provider, or undefined for a bundled or static one. Absent: every
 	 * provider is taken to be discovery-backed, so a skipped gateway miss waits for its pass.
 	 */
-	getDiscoveryProviderId?(requestedId: string): string | undefined;
+	getDiscoveryProviderId?(requestedId: string, options?: { includePiNativeGateway?: boolean }): string | undefined;
 }
 
 export interface STTControllerDependencies {
@@ -254,7 +254,7 @@ export class STTController {
 		const requested = pattern.slice(0, slash).trim();
 		if (!requested) return false;
 		const provider = this.#registry.getDiscoveryProviderId
-			? this.#registry.getDiscoveryProviderId(requested)
+			? this.#registry.getDiscoveryProviderId(requested, { includePiNativeGateway: true })
 			: requested;
 		if (provider === undefined) return false;
 		return !offline || provider === sessionProvider;
