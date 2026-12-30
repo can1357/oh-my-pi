@@ -10,12 +10,15 @@ import { cfgExtensionAssistantTextRenderers } from "@oh-my-pi/pi-coding-agent/ex
 import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { ColdStore, isCold } from "@oh-my-pi/pi-coding-agent/session/cold-store";
+import { isTranscriptEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { initTheme } from "../src/ui/theme/service";
 import { createModeTerminal, type ModeTerminal, transcriptText } from "./helpers/mode-terminal";
+import { blockText } from "./helpers/transcript-text";
 
 describe("interactive extension suspension", () => {
 	let tempDir: TempDir;
@@ -91,6 +94,73 @@ describe("interactive extension suspension", () => {
 	}
 
 	const chat = () => transcriptText(mode.shell);
+
+	it("gives text renderers the same provider data on both sides of a stowed tool call", async () => {
+		cfgExtensionAssistantTextRenderers.set(mode.settings, true);
+		const { runner } = await startExtensions([
+			pi =>
+				pi.registerAssistantTextRenderer(({ text, message }) => {
+					const payload = message.providerPayload;
+					if (payload?.type !== "openaiResponsesHistory") return undefined;
+					const label = payload.provider;
+					payload.provider = "edited";
+					return `${text} via ${label}`;
+				}),
+		]);
+		const reply = createAssistantMessage("Before");
+		reply.content.push(
+			{ type: "toolCall", id: "call", name: "bash", arguments: { command: "echo ok\n".repeat(300) } },
+			{ type: "text", text: "After" },
+		);
+		reply.providerPayload = {
+			type: "openaiResponsesHistory",
+			provider: "archive",
+			items: [{ id: "x".repeat(2100) }],
+		};
+		session.sessionManager.appendMessage(reply);
+		session.sessionManager.appendMessage({
+			role: "toolResult",
+			toolCallId: "call",
+			toolName: "bash",
+			content: [{ type: "text", text: "ok" }],
+			isError: false,
+			timestamp: reply.timestamp + 1,
+		});
+		const entries = session.sessionManager.getBranch().filter(isTranscriptEntry);
+		const replay = () => {
+			const replica = mode.createTranscriptReplica(entries, false);
+			try {
+				return replica
+					.blocks()
+					.map(block => blockText(block))
+					.join("\n");
+			} finally {
+				replica.dispose();
+			}
+		};
+		const resident = replay();
+		expect(resident).toContain("Before via archive");
+		expect(resident).toContain("After via archive");
+
+		const store = ColdStore.open(tempDir.path())!;
+		store.stow(reply, "content");
+		store.stow(reply, "providerPayload");
+		const load = Object.getOwnPropertyDescriptor(reply, "providerPayload")!.get!;
+		let reads = 0;
+		Object.defineProperty(reply, "providerPayload", {
+			get() {
+				reads++;
+				return load.call(reply);
+			},
+		});
+		runner.setSuspendedExtensions(() => true);
+		expect(replay()).not.toContain("via archive");
+		expect(reads).toBe(0);
+		runner.setSuspendedExtensions(() => false);
+		expect(replay()).toBe(resident);
+		expect(isCold(reply, "providerPayload")).toBe(true);
+		expect(isCold(reply, "content")).toBe(true);
+	});
 
 	it("hides only the suspended extension's widgets and restores them on resume", async () => {
 		let lateUpdate: (() => void) | undefined;

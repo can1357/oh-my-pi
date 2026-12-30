@@ -59,6 +59,12 @@ function recordOf(holder: object): ColdRecord {
 	return record;
 }
 
+/** Whether reading this field would load it from the spill file. A loaded field still has a slot. */
+export function isCold(holder: object, key: string): boolean {
+	const record = (holder as ColdHolder)[kCold];
+	return record?.slots.some(slot => slot.key === key) === true && !!Object.getOwnPropertyDescriptor(holder, key)?.get;
+}
+
 /** Nesting depth of {@link readColdTransiently}: while positive, loads leave fields stowed. */
 let transientReads = 0;
 
