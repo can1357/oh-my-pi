@@ -49,15 +49,28 @@
  * - A `git clean` without `-f` or `-i`, which git refuses by default, is not checked: one where
  *   `clean.requireForce` is false deletes unasked (`git -c clean.requireForce=false clean -d`).
  * - `discard_changes` asks without a check for a commit other than `HEAD`, for a pathspec that is not
- *   plain text, with a git location variable (`GIT_DIR=x git reset --hard`), and after an earlier
- *   top-level git command not known to be read-only ({@link READ_ONLY_GIT_COMMANDS}) or a command that
- *   names such a variable (`export GIT_DIR=x`). Otherwise it checks the tree as it is before the
- *   command line runs, so it misses work any other command writes or exposes first
- *   (`mv ~/notes.txt . && git clean -f`, `make restore && git reset --hard`,
- *   `bash -c 'git stash pop' && git reset --hard`) and what a git command written after the discard
- *   does while it runs (`git reset --hard & git stash pop`).
- * - A git location variable an earlier call left exported in the shell is not seen: `git reset --hard`
- *   in the call after `export GIT_DIR=x`.
+ *   plain text, with `-c`, `--config-env`, `--icase-pathspecs` or a variable git reads
+ *   (`GIT_DIR=x git reset --hard`, `HOME=/x git clean -f`), after an earlier top-level git command not
+ *   known to be read-only ({@link READ_ONLY_GIT_COMMANDS}), a command that names such a variable
+ *   (`export GIT_DIR=x`) or mentions `CDPATH`, one that changes shell options or aliases, or a `{ }`,
+ *   `if`, loop, `case`, `eval` or `source`, and after an earlier call of the same batch that writes or
+ *   runs a command.
+ *   Otherwise it checks the tree as it is before the command line runs, so it misses work any other
+ *   command writes or exposes first (`mv ~/notes.txt . && git clean -f`,
+ *   `make restore && git reset --hard`, `bash -c 'git stash pop' && git reset --hard`) and what a git
+ *   command written after the discard does while it runs (`git reset --hard & git stash pop`).
+ * - A variable git reads that an earlier message left exported in the shell is not seen
+ *   (`git reset --hard` in the message after `export GIT_DIR=x`), nor is a `GIT_CONFIG*` variable omp
+ *   was started with, nor the environment a wrapper changes otherwise (`sudo`, `env -i`, `env -u HOME`):
+ *   git may then read another configuration than the probe.
+ * - A `CDPATH` or `HOME`, a shell option (`cdable_vars`, `autocd`, `set -P`), or a `cd` alias or
+ *   function that an earlier message or a startup file left in the shell is not seen, nor is what a
+ *   function the line defines with `function` does, one named `cd` or `git` included: the directory may
+ *   then be another than the one checked.
+ * - A checkout or restore of named paths, whole directories and `..` included, is not checked, unless
+ *   one of them is `.` or not plain text or `-f` forces it: `git restore ..`, `git checkout -- src`.
+ * - A directory change in the last stage of a pipeline, which zsh makes in the shell itself, is not
+ *   followed (`true | cd ~; cat .netrc`); a discard after it asks.
  * - A git alias (or `-c alias.*`) that expands to a discarding command is not resolved:
  *   `git -c alias.x='reset --hard' x`.
  * - An abbreviated long option of `cp`, `mv`, `sort`, `curl` or `wget` is not recognized:
@@ -1641,10 +1654,22 @@ type ProbeAnswer = string | boolean | undefined;
  * before a later call's gate.
  */
 export class GuardProbeBudget {
+	/**
+	 * Whether an earlier call of the same batch writes or runs a command. The calls of a batch are
+	 * gated as they start together, so such a call may change the tree after this one's gate and
+	 * before it runs: a discard asks unchecked. A bash line of tool commands counts too: its own tier
+	 * is `read`, whatever its commands do.
+	 */
+	readonly followsChange: boolean;
 	#left = PROBE_BUDGET_MS;
 	readonly #answers = new Map<string, ProbeAnswer>();
 	/** What the probing rules found in each pipeline checked: by scope and command line, then by pipeline. */
 	readonly results = new Map<string, Map<number, GuardHit | undefined>>();
+
+	constructor(toolCall?: ToolCallContext) {
+		this.followsChange =
+			toolCall?.earlierSettled?.(call => call.effect !== "read" || call.name === "bash") !== undefined;
+	}
 
 	/**
 	 * The answer to the probe `key`: a kept one, else `run`'s, which gets the probe time left as its
@@ -1706,7 +1731,7 @@ export function callProbeBudget(input: string, toolCall?: ToolCallContext): Guar
 		called = new Map();
 		toolCallBudgets.set(toolCall, called);
 	}
-	const budget = called?.get(input) ?? scoped?.get(input) ?? new GuardProbeBudget();
+	const budget = called?.get(input) ?? scoped?.get(input) ?? new GuardProbeBudget(toolCall);
 	called?.set(input, budget);
 	scoped?.set(input, budget);
 	return budget;
@@ -1743,6 +1768,9 @@ const GIT_EXITING_OPTIONS: Record<string, true> = {
 	"--exec-path": true,
 };
 
+/** git's own options that change what a subcommand selects, which the probe does not pass on. */
+const GIT_CONFIGURING_OPTIONS: Record<string, true> = { "-c": true, "--config-env": true, "--icase-pathspecs": true };
+
 /**
  * Where a git command works: the directory it runs in after its `-C`s, and the repository and work
  * tree it names with `--git-dir` and `--work-tree`, resolved against that directory as git does.
@@ -1763,16 +1791,19 @@ interface GitInvocation {
 	workTree?: string;
 	/** One of git's own options ({@link GIT_EXITING_OPTIONS}) makes git exit before the subcommand runs. */
 	exits: boolean;
+	/** It has one of {@link GIT_CONFIGURING_OPTIONS}. */
+	configured: boolean;
 }
 
 function gitInvocation(argv: readonly string[]): GitInvocation {
-	const invocation: GitInvocation = { sub: "", rest: [], dirs: [], exits: false };
+	const invocation: GitInvocation = { sub: "", rest: [], dirs: [], exits: false, configured: false };
 	let i = 1;
 	while (i < argv.length && argv[i].startsWith("-")) {
 		const arg = argv[i];
 		if (Object.hasOwn(GIT_EXITING_OPTIONS, arg) || arg.startsWith("--list-cmds=")) invocation.exits = true;
 		const eq = arg.indexOf("=");
 		const option = eq > 0 ? arg.slice(0, eq) : arg;
+		if (Object.hasOwn(GIT_CONFIGURING_OPTIONS, option)) invocation.configured = true;
 		if (option === "--git-dir" || option === "--work-tree") {
 			invocation[option === "--git-dir" ? "gitDir" : "workTree"] = eq > 0 ? arg.slice(eq + 1) : argv[++i];
 		} else if (Object.hasOwn(GIT_VALUE_OPTIONS, arg)) {
@@ -2056,17 +2087,41 @@ const READ_ONLY_GIT_COMMANDS: Record<string, true> = {
 	status: true,
 };
 
-/** A variable that tells git where its repository, work tree, index or objects are, by name or assigned. */
-const GIT_LOCATION_RE =
-	/^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES)(?:\+?=|$)/;
+/**
+ * A variable that can change which repository or configuration git uses, by name or assigned: any
+ * `GIT_*` one, and those git finds its global configuration by.
+ */
+const GIT_VARIABLE_RE = /^(?:GIT_\w+|HOME|XDG_CONFIG_HOME)(?:\+?=|$)/;
+
+/** `CDPATH`, or zsh's `cdpath`, anywhere in a word: a relative `cd` searches the directories it lists. */
+const CDPATH_RE = /cdpath/i;
+
+/** Builtins that can change what a `cd` after them does: an alias, a shell option or a disabled builtin. */
+const SHELL_CONFIGURERS: Record<string, true> = {
+	alias: true,
+	disable: true,
+	emulate: true,
+	enable: true,
+	setopt: true,
+	shopt: true,
+	unsetopt: true,
+};
+/** The `set` arguments that leave `cd` alone (`set -euo pipefail`); others may not (`set -P`). */
+const PLAIN_SET_ARGUMENT_RE = /^(?:[-+][euxo]+|pipefail|errexit|nounset|xtrace)$/;
 
 /**
- * Whether a command may change what a discard after it loses: a git command not known to be
- * read-only, or one that names a {@link GIT_LOCATION_RE} variable, which it may set for the rest of
- * the line (`export GIT_DIR=x`, `GIT_DIR=x` alone; not `GIT_DIR=x make`, which sets it for `make`).
+ * Whether a command may change what a discard after it loses or where it works: a git command not
+ * known to be read-only, one that mentions {@link CDPATH_RE}, one that changes how the shell works
+ * ({@link SHELL_CONFIGURERS}), or one that names a {@link GIT_VARIABLE_RE} variable, which it may set
+ * for the rest of the line (`export GIT_DIR=x`, `GIT_DIR=x` alone; not `GIT_DIR=x make`, which sets it
+ * for `make`).
  */
 function mayAffectDiscard({ argv, assignments }: ShellCommand): boolean {
-	if ((argv.length === 0 ? assignments : argv).some(word => GIT_LOCATION_RE.test(word))) return true;
+	if ((argv.length === 0 ? assignments : argv).some(word => GIT_VARIABLE_RE.test(word))) return true;
+	if (argv.some(word => CDPATH_RE.test(word)) || assignments.some(word => CDPATH_RE.test(word))) return true;
+	if (argv.length === 0) return false;
+	if (Object.hasOwn(SHELL_CONFIGURERS, argv[0])) return true;
+	if (argv[0] === "set") return !argv.slice(1).every(word => PLAIN_SET_ARGUMENT_RE.test(word));
 	if (argv[0] !== "git") return false;
 	const { sub, exits } = gitInvocation(argv);
 	return !exits && !Object.hasOwn(READ_ONLY_GIT_COMMANDS, sub);
@@ -2074,8 +2129,10 @@ function mayAffectDiscard({ argv, assignments }: ShellCommand): boolean {
 
 /**
  * `changed`: whether a command earlier in the command line may have changed the repository or which
- * one git uses ({@link mayAffectDiscard}). A discard then asks unchecked, as the probe sees only the
- * state before the line runs.
+ * one git uses ({@link mayAffectDiscard}). So may one the guard does not read
+ * ({@link ShellCommand.followsUnread}), or an earlier call of the batch may
+ * ({@link GuardProbeBudget.followsChange}). A discard then asks unchecked, as the probe sees only the
+ * state before either runs.
  */
 function discardChanges(
 	command: ShellCommand,
@@ -2089,18 +2146,24 @@ function discardChanges(
 	const probe = exits ? undefined : discardProbe(sub, rest);
 	if (!probe) return undefined;
 	if (!probe.check) return hit("discard_changes", probe.what);
-	if (changed) {
+	const changedInLine = changed || command.followsUnread;
+	if (changedInLine || probes.followsChange) {
 		return hit(
 			"discard_changes",
-			`an earlier command in this line may change what \`git ${sub}\` discards or where it works, so the guard cannot check it; run it in a separate call`,
+			`an earlier ${changedInLine ? "command in this line" : "tool call in the same message"} may change what \`git ${sub}\` discards or where it works, so the guard cannot check it; run it on its own`,
 		);
 	}
-	const relocated = command.assignments.some(word => GIT_LOCATION_RE.test(word));
-	const target = relocated ? undefined : gitTarget(command, invocation, scope.home);
+	if (invocation.configured || command.assignments.some(word => GIT_VARIABLE_RE.test(word))) {
+		return hit(
+			"discard_changes",
+			`\`git ${sub}\` runs with its own git options or variables, which the guard does not apply, so it cannot check what it discards; run it without them`,
+		);
+	}
+	const target = gitTarget(command, invocation, scope.home);
 	if (!target) {
 		return hit(
 			"discard_changes",
-			`the guard cannot tell where \`git ${sub}\` works, so it cannot check what it discards; run it in a separate call that starts in an existing directory, with no variable such as \`GIT_DIR\``,
+			`the guard cannot tell where \`git ${sub}\` works, so it cannot check what it discards; run it in a separate call that starts in an existing directory`,
 		);
 	}
 	// The probe leaves submodules out, but with `--recurse-submodules` the command also resets

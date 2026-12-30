@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AgentToolContext, ToolApprovalDecision, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, EarlierToolCall, ToolApprovalDecision, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { withToolApprovalScope } from "@oh-my-pi/pi-coding-agent/tools/approval-scope";
@@ -1260,6 +1260,79 @@ describe("guard rule review regressions", () => {
 		// An earlier call of the batch edits a tracked file.
 		fs.writeFileSync(path.join(cwd, "a.txt"), "edited\n");
 		expect(ruleOf(approval(command, callContext()))).toBe("discard_changes");
+	});
+
+	it("asks for a discard while an earlier call of the batch may still change the tree", async () => {
+		fs.writeFileSync(path.join(cwd, "a.txt"), "one\n");
+		await $`git init -q && git add a.txt && git -c user.email=t@example.com -c user.name=t commit -qm init`
+			.cwd(cwd)
+			.quiet();
+		const tool = new BashTool(
+			createSession(cwd, {
+				"tools.approvalMode": "write",
+				"bash.allowCompoundCommands": true,
+				"bash.patterns": [{ match: "git *", approval: "allow" }],
+			}),
+		);
+		const approval = tool.approval as (args: unknown, ctx?: AgentToolContext) => ToolApprovalDecision;
+		const pending = Promise.withResolvers<void>();
+		/** The context of a call after one of the tool `name` doing `effect` that has not finished. */
+		const after = (name: string, effect: EarlierToolCall["effect"]): AgentToolContext => {
+			const earlier: EarlierToolCall = { id: "1", name, tool: undefined, args: {}, effect };
+			const toolCall: ToolCallContext = {
+				batchId: "batch",
+				index: 1,
+				total: 2,
+				toolCalls: [],
+				earlierSettled: matches => (matches(earlier) ? pending.promise : undefined),
+			};
+			return { toolCall } as AgentToolContext;
+		};
+		const allowed: ToolApprovalDecision = { tier: "write", policy: "allow" };
+		const command = "git status && git reset --hard";
+		expect(approval({ command }, after("read", "read"))).toEqual(allowed);
+		// A bash line of tool commands only has the `read` tier, though it may apply an edit.
+		for (const [name, effect] of [
+			["edit", "write"],
+			["eval", "exec"],
+			["bash", "read"],
+		] as const) {
+			withToolApprovalScope(() => {
+				tool.bindApprovalTargets();
+				expect(ruleOf(approval({ command }, after(name, effect)))).toBe("discard_changes");
+				expect(tool.formatApprovalDetails({ command })).toContain("  ? git reset --hard (discard_changes)");
+			});
+		}
+		expect(approval({ command: "git status" }, after("edit", "write"))).toEqual(allowed);
+	});
+
+	it("asks for a discard that runs under git options or variables the probe does not apply", async () => {
+		await $`git init -q && git config core.excludesFile .git/ignored`.cwd(cwd).quiet();
+		fs.writeFileSync(path.join(cwd, ".git", "ignored"), "notes.txt\n");
+		fs.writeFileSync(path.join(cwd, "notes.txt"), "x\n");
+		// Under the repository's own configuration the file is ignored, so nothing is deleted.
+		expect(bashApproval(cwd, "git clean -fd")).toBe("exec");
+		for (const command of [
+			"git -c core.excludesFile=/dev/null clean -fd",
+			"git --config-env=core.excludesFile=NONE clean -fd",
+			"git --config-env core.excludesFile=NONE clean -fd",
+			"git --icase-pathspecs clean -fd NOTES.TXT",
+			"GIT_CONFIG_GLOBAL=/dev/null git clean -fd",
+			"env GIT_CONFIG_COUNT=0 git clean -fd",
+			"HOME=/nonexistent git clean -fd",
+			"export GIT_CONFIG_GLOBAL=/dev/null; git clean -fd",
+			"XDG_CONFIG_HOME=/nonexistent; git clean -fd",
+		]) {
+			expect({ command, rule: ruleOf(bashApproval(cwd, command)) }).toEqual({ command, rule: "discard_changes" });
+		}
+		// Neither a command that discards nothing nor a variable set for another command asks.
+		for (const command of [
+			"git -c core.excludesFile=/dev/null clean -nd",
+			"git -c core.pager=cat log && git clean -fd",
+			"GIT_CONFIG_GLOBAL=/dev/null make && git clean -fd",
+		]) {
+			expect({ command, decision: bashApproval(cwd, command) }).toEqual({ command, decision: "exec" });
+		}
 	});
 
 	it("skips git's `--attr-source` value to the subcommand", async () => {
