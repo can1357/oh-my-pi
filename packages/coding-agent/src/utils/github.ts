@@ -29,7 +29,15 @@ const GH_SPEC: ForgeCliSpec = {
 
 function formatGhFailure(args: readonly string[], stdout: string, stderr: string, options?: GhCommandOptions): string {
 	const message = (stderr || stdout).trim();
-	if (message.includes("gh auth login") || message.includes("not logged into any GitHub hosts")) {
+	// This message suggests `gh auth login` too, but signing in does not help a checkout hosted elsewhere.
+	if (message.includes("none of the git remotes")) {
+		return "No Git remote of this checkout is on a GitHub host that gh knows. For GitHub Enterprise, run `gh auth login --hostname <host>`.";
+	}
+	if (
+		message.includes("gh auth login") ||
+		message.includes("not logged into any GitHub hosts") ||
+		message.includes("set the GH_TOKEN environment variable")
+	) {
 		return "GitHub CLI is not authenticated. Run `gh auth login`.";
 	}
 	if (

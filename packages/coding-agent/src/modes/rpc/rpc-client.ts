@@ -20,6 +20,7 @@ import type { WireSessionEvent } from "../../session/loop-end-wire";
 import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
 import type { ContextCategoryBreakdown } from "../../session/context-view-model";
 import type { SessionLeaseReport } from "../../session/session-storage";
+import type { ForgeItemFilter, ForgeItemList } from "../../tools/forge-items";
 import { MAX_RPC_FRAME_BYTES, MAX_RPC_REASSEMBLED_BYTES, RpcFrameDecoder, type RpcProtocolVersion } from "./rpc-frame";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { RpcModelPickerResult } from "./rpc-model-picker";
@@ -1234,6 +1235,17 @@ export class RpcClient {
 	 */
 	async getContextBreakdown(): Promise<ContextCategoryBreakdown> {
 		const response = await this.#send({ type: "get_context_breakdown" });
+		return this.#getData(response);
+	}
+
+	/**
+	 * Issues and pull (or merge) requests of the session's repository, listed live through `gh` or `glab`.
+	 * Rejects with code `no_repository`, `cli_missing` or `signed_out` when there is nothing to list from.
+	 */
+	async getForgeItems(
+		options: { query?: string; state?: ForgeItemFilter; limit?: number } = {},
+	): Promise<ForgeItemList> {
+		const response = await this.#send({ type: "get_forge_items", ...options }, 75_000);
 		return this.#getData(response);
 	}
 

@@ -3684,6 +3684,152 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type ForgeItemFilter string
+
+const (
+	ForgeItemFilterOpen ForgeItemFilter = "open"
+	ForgeItemFilterAll  ForgeItemFilter = "all"
+)
+
+func (v *ForgeItemFilter) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ForgeItemFilter")
+	if err != nil {
+		return err
+	}
+	switch value := ForgeItemFilter(s); value {
+	case ForgeItemFilterOpen, ForgeItemFilterAll:
+		*v = value
+		return nil
+	}
+	return unknownValue("ForgeItemFilter", s)
+}
+
+// `pr` on GitHub, `mr` on GitLab, `issue` on both.
+type ForgeItemKind string
+
+const (
+	ForgeItemKindPr    ForgeItemKind = "pr"
+	ForgeItemKindMr    ForgeItemKind = "mr"
+	ForgeItemKindIssue ForgeItemKind = "issue"
+)
+
+func (v *ForgeItemKind) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ForgeItemKind")
+	if err != nil {
+		return err
+	}
+	switch value := ForgeItemKind(s); value {
+	case ForgeItemKindPr, ForgeItemKindMr, ForgeItemKindIssue:
+		*v = value
+		return nil
+	}
+	return unknownValue("ForgeItemKind", s)
+}
+
+type ForgeItemState string
+
+const (
+	ForgeItemStateOpen   ForgeItemState = "open"
+	ForgeItemStateClosed ForgeItemState = "closed"
+	ForgeItemStateMerged ForgeItemState = "merged"
+)
+
+func (v *ForgeItemState) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ForgeItemState")
+	if err != nil {
+		return err
+	}
+	switch value := ForgeItemState(s); value {
+	case ForgeItemStateOpen, ForgeItemStateClosed, ForgeItemStateMerged:
+		*v = value
+		return nil
+	}
+	return unknownValue("ForgeItemState", s)
+}
+
+type Forge string
+
+const (
+	ForgeGithub Forge = "github"
+	ForgeGitlab Forge = "gitlab"
+)
+
+func (v *Forge) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "Forge")
+	if err != nil {
+		return err
+	}
+	switch value := Forge(s); value {
+	case ForgeGithub, ForgeGitlab:
+		*v = value
+		return nil
+	}
+	return unknownValue("Forge", s)
+}
+
+// One issue, pull request or merge request.
+type ForgeItem struct {
+	Kind    ForgeItemKind  `json:"kind"`
+	Number  int64          `json:"number"`
+	Title   string         `json:"title"`
+	State   ForgeItemState `json:"state"`
+	IsDraft bool           `json:"isDraft"`
+	// ISO 8601 time of the last update.
+	UpdatedAt string `json:"updatedAt"`
+	// Web page of the item.
+	URL string `json:"url"`
+	// Login of the author; absent when the forge names none.
+	Author *string `json:"author,omitempty"`
+}
+
+func (v *ForgeItem) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ForgeItem", v.decodeFrom)
+}
+
+func (v *ForgeItem) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ForgeItem
+	d := fieldDecoder{raw: raw, owner: "ForgeItem"}
+	d.required("kind", &out.Kind)
+	d.required("number", &out.Number)
+	d.required("title", &out.Title)
+	d.required("state", &out.State)
+	d.required("isDraft", &out.IsDraft)
+	d.required("updatedAt", &out.UpdatedAt)
+	d.required("url", &out.URL)
+	d.optional("author", &out.Author)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Issues and pull (or merge) requests of the session's repository.
+type ForgeItemList struct {
+	Forge Forge `json:"forge"`
+	// `[HOST/]OWNER/REPO` on GitHub, `HOST/GROUP/PROJECT` on GitLab: the form `pr://`, `issue://` and `mr://` addresses take.
+	Repo string `json:"repo"`
+	// Newest update first.
+	Items []ForgeItem `json:"items"`
+}
+
+func (v *ForgeItemList) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ForgeItemList", v.decodeFrom)
+}
+
+func (v *ForgeItemList) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ForgeItemList
+	d := fieldDecoder{raw: raw, owner: "ForgeItemList"}
+	d.required("forge", &out.Forge)
+	d.required("repo", &out.Repo)
+	d.required("items", &out.Items)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type ContextCategory string
 
 const (
@@ -9397,6 +9543,23 @@ func (c Commands) GetSessionStats(ctx context.Context) (SessionStats, error) {
 func (c Commands) GetContextBreakdown(ctx context.Context) (ContextCategoryBreakdown, error) {
 	var out ContextCategoryBreakdown
 	err := c.call(ctx, "get_context_breakdown", nil, 0, &out)
+	return out, err
+}
+
+// GetForgeItemsCommand holds the parameters of "get_forge_items".
+type GetForgeItemsCommand struct {
+	// Search text in the forge's own syntax; blank lists without searching.
+	Query *string `json:"query,omitempty"`
+	// Default `open`.
+	State *ForgeItemFilter `json:"state,omitempty"`
+	// Most items of each kind, 1 to 1000; default 50.
+	Limit *int64 `json:"limit,omitempty"`
+}
+
+// GetForgeItems sends "get_forge_items": Issues and pull (or merge) requests of the session's repository, listed live through `gh` or `glab`. Fails with code `no_repository`, `cli_missing` or `signed_out` when there is nothing to list from. Runs in the background and records nothing in the session.
+func (c Commands) GetForgeItems(ctx context.Context, p GetForgeItemsCommand) (ForgeItemList, error) {
+	var out ForgeItemList
+	err := c.call(ctx, "get_forge_items", p, 75*time.Second, &out)
 	return out, err
 }
 

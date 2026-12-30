@@ -78,6 +78,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/session/context-view-model";
 import type { CompactionBoundaries } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import type { UsageLimitState } from "@oh-my-pi/pi-coding-agent/session/usage-limit";
+import type { ForgeItem, ForgeItemFilter, ForgeItemList } from "@oh-my-pi/pi-coding-agent/tools/forge-items";
 import type { ContextUsage } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/types";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
 import type { Goal } from "@oh-my-pi/pi-coding-agent/tools/details/goal";
@@ -300,6 +301,9 @@ export type State = Assert<
 		contextBreakdown: Outbound<ContextCategoryBreakdown, Wire.ContextCategoryBreakdown>;
 		contextCategoryUsage: Outbound<ContextCategoryUsage, Wire.ContextCategoryUsage>;
 		contextCategories: Same<ContextCategoryId, Wire.ContextCategory>;
+		forgeItemList: Outbound<ForgeItemList, Wire.ForgeItemList>;
+		forgeItem: Outbound<ForgeItem, Wire.ForgeItem>;
+		forgeItemFilter: Same<ForgeItemFilter, Wire.ForgeItemFilter>;
 		messagesPage: Outbound<RpcMessagesPage, Wire.MessagesPage>;
 		openSession: Outbound<RpcOpenSessionResult, Wire.OpenSessionResult>;
 		abortAndRestoreQueue: Outbound<RpcAbortAndRestoreQueueResult, Wire.AbortAndRestoreQueueResult>;

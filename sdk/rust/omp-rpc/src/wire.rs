@@ -3798,6 +3798,114 @@ pub struct SessionStats {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ForgeItemFilter {
+	#[serde(rename = "open")]
+	Open,
+	#[serde(rename = "all")]
+	All,
+}
+
+impl ForgeItemFilter {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Open => "open",
+			Self::All => "all",
+		}
+	}
+}
+
+/// `pr` on GitHub, `mr` on GitLab, `issue` on both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ForgeItemKind {
+	#[serde(rename = "pr")]
+	Pr,
+	#[serde(rename = "mr")]
+	Mr,
+	#[serde(rename = "issue")]
+	Issue,
+}
+
+impl ForgeItemKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Pr => "pr",
+			Self::Mr => "mr",
+			Self::Issue => "issue",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ForgeItemState {
+	#[serde(rename = "open")]
+	Open,
+	#[serde(rename = "closed")]
+	Closed,
+	#[serde(rename = "merged")]
+	Merged,
+}
+
+impl ForgeItemState {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Open => "open",
+			Self::Closed => "closed",
+			Self::Merged => "merged",
+		}
+	}
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum Forge {
+	#[serde(rename = "github")]
+	Github,
+	#[serde(rename = "gitlab")]
+	Gitlab,
+}
+
+impl Forge {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Github => "github",
+			Self::Gitlab => "gitlab",
+		}
+	}
+}
+
+/// One issue, pull request or merge request.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgeItem {
+	pub kind: ForgeItemKind,
+	pub number: i64,
+	pub title: String,
+	pub state: ForgeItemState,
+	#[serde(rename = "isDraft")]
+	pub is_draft: bool,
+	/// ISO 8601 time of the last update.
+	#[serde(rename = "updatedAt")]
+	pub updated_at: String,
+	/// Web page of the item.
+	pub url: String,
+	/// Login of the author; absent when the forge names none.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub author: Option<String>,
+}
+
+/// Issues and pull (or merge) requests of the session's repository.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ForgeItemList {
+	pub forge: Forge,
+	/// `[HOST/]OWNER/REPO` on GitHub, `HOST/GROUP/PROJECT` on GitLab: the form `pr://`, `issue://` and `mr://` addresses take.
+	pub repo: String,
+	/// Newest update first.
+	pub items: Vec<ForgeItem>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ContextCategory {
 	#[serde(rename = "system-prompt")]
 	SystemPrompt,
@@ -6215,6 +6323,19 @@ pub struct BashParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GetForgeItemsParams {
+	/// Search text in the forge's own syntax; blank lists without searching.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub query: Option<String>,
+	/// Default `open`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub state: Option<ForgeItemFilter>,
+	/// Most items of each kind, 1 to 1000; default 50.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GetSessionLeaseParams {
 	#[serde(rename = "sessionIds")]
 	pub session_ids: Vec<String>,
@@ -7886,6 +8007,30 @@ impl Command for GetContextBreakdownCommand {
 
 	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
 		serde_json::from_value::<ContextCategoryBreakdown>(data.unwrap_or_else(|| Value::Object(Map::new())))
+	}
+}
+
+/// Issues and pull (or merge) requests of the session's repository, listed live through `gh` or `glab`. Fails with code `no_repository`, `cli_missing` or `signed_out` when there is nothing to list from. Runs in the background and records nothing in the session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct GetForgeItemsCommand {
+	/// Search text in the forge's own syntax; blank lists without searching.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub query: Option<String>,
+	/// Default `open`.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub state: Option<ForgeItemFilter>,
+	/// Most items of each kind, 1 to 1000; default 50.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub limit: Option<i64>,
+}
+
+impl Command for GetForgeItemsCommand {
+	const NAME: &'static str = "get_forge_items";
+	const TIMEOUT_MS: Option<u64> = Some(75000);
+	type Output = ForgeItemList;
+
+	fn decode(data: Option<Value>) -> Result<Self::Output, serde_json::Error> {
+		serde_json::from_value::<ForgeItemList>(data.unwrap_or_else(|| Value::Object(Map::new())))
 	}
 }
 

@@ -250,6 +250,7 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 
 - `{ id?, type: "get_session_stats" }`
 - `{ id?, type: "get_context_breakdown" }` → `data: { contextWindow, usedTokens, autoCompactBufferTokens, freeTokens, thresholdTokens?, categories: { id, label, tokens }[] }`: what fills the context window, by the categories of the `/context` panel in display order. Category estimates are scaled to add up to `usedTokens`. `thresholdTokens` is the configured compaction threshold, absent when compaction is off; `compactionBoundaries` in `get_state` says whether a compaction would run. Counts every message, so request it when you show it instead of polling. Fails when no model is selected or its context window is unknown.
+- `{ id?, type: "get_forge_items", query?: string, state?: "open" | "all", limit?: number }` → `data: { forge: "github" | "gitlab", repo, items: { kind: "pr" | "mr" | "issue", number, title, state: "open" | "closed" | "merged", isDraft, author?, updatedAt, url }[] }`: issues and pull (or merge) requests of the session's repository, see [Forge items](#forge-items)
 - `{ id?, type: "get_session_lease", sessionIds: string[] }` → `data: { held: string[], unknown: string[] }`: which sessions a running omp (this process included) owns, probed without taking their ownership leases. Ids in neither list are free; `unknown` ids could not be probed. `omp session lease --json -- <id>...` answers the same without an RPC child (`--` keeps ids starting with `-` from parsing as options).
 - `{ id?, type: "export_html", outputPath?: string }`
 - `{ id?, type: "switch_session", sessionPath?: string, sessionId?: string, provider?: string, modelId?: string }` — give exactly one of `sessionPath` (the session file) or `sessionId`. An id resolves as `--resume <id>` does: this session's directory first, then every project's, and a conversation that went on in another file opens there. An unknown id fails with `Session "<id>" not found` before any session change.
@@ -262,6 +263,24 @@ correlate it via `id`. Ordering across concurrent commands is not guaranteed
 - `{ id?, type: "get_last_assistant_text" }`
 - `{ id?, type: "set_session_name", name: string }`
 - `{ id?, type: "handoff", customInstructions?: string, local?: boolean }`
+
+#### Forge items
+
+`get_forge_items` lists live through `gh`, or through `glab` when no remote is on a GitHub host, and records nothing in the session. It returns `open` items by default, at most `limit` (1 to 1000, default 50) of each kind, newest update first. Without a `query`, when a kind has more than `limit`, GitHub keeps the newest created and GitLab the newest updated. `query` searches with the forge's own syntax; to find closed items with it, also pass `state: "all"`. A kind the repository has turned off is left out.
+
+`repo` is in the form omp's addresses take: `pr://<repo>/<number>` and `issue://<repo>/<number>` on GitHub, `mr://<repo>/<number>` on GitLab. GitLab issues have no such address, so use their `url`.
+
+When there is nothing to list from, the error has one of these codes, and its message says what to do:
+
+| `code`          | Meaning                                                           |
+| --------------- | ----------------------------------------------------------------- |
+| `no_repository` | No Git repository with a remote on a host that `gh` or `glab` knows |
+| `cli_missing`   | `gh` or `glab` is not installed, and the other cannot list the repository |
+| `signed_out`    | The CLI for the repository is not signed in                       |
+
+The command runs concurrently like `bash`, so the server keeps reading other commands while it waits for the forge.
+
+#### Session commands
 
 The model `handoff` fails while a response is streaming; on success its payload is `{ savedPath? }`, or `null` when no handoff was produced. `local: true` runs `/handoff --local` instead: without calling a model it saves a continuation brief of the active branch as it stands, even mid-stream, leaves the session unchanged, and returns `{ savedPath }`, or `null` when the session has no recorded task. It refuses non-empty `customInstructions`. Session transitions (`new_session`, `switch_session`, `branch`, `fork`, `open_session`) report cancellation when an extension prevents the transition.
 
