@@ -30,6 +30,7 @@ import {
 	getClientForFile,
 	getOrCreateClient,
 	isRustAnalyzerClient,
+	lacksRustCrate,
 	type LspServerStatus,
 	openEditedDocuments,
 	realPathOf,
@@ -426,6 +427,12 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		// Diagnostics, hovers and renames see the files as the batch's earlier calls left them.
 		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
+		const result = await this.#run(params, signal);
+		if (result.details?.success === false) result.isError = true;
+		return result;
+	}
+
+	async #run(params: LspParams, signal?: AbortSignal): Promise<AgentToolResult<LspToolDetails>> {
 		const { action, file, line, symbol, query, new_name, apply, timeout } = params;
 		if (this.session.lspReadOnly && !LSP_READONLY_ACTIONS.has(action)) {
 			throw new ToolError(`LSP action ${action} is disabled in this read-only session`);
@@ -584,6 +591,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			const allServerNames = new Set<string>();
 			let totalServerAttempts = 0;
 			let totalServerFailures = 0;
+			let targetsWithoutServer = 0;
 			if (truncatedGlobTargets) {
 				results.push(
 					`${statusSymbol("warning")} Pattern matched more than ${MAX_GLOB_DIAGNOSTIC_TARGETS} files; showing first ${MAX_GLOB_DIAGNOSTIC_TARGETS}. Narrow the glob or use workspace diagnostics.`,
@@ -601,6 +609,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const resolved = resolveToCwd(target, this.session.cwd);
 				const servers = getServersForFile(config, resolved);
 				if (servers.length === 0) {
+					targetsWithoutServer++;
 					results.push(`${statusSymbol("error")} ${target}: ${describeMissingServers(config, resolved)}`);
 					continue;
 				}
@@ -768,9 +777,15 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 
 			const allServersFailed = totalServerAttempts > 0 && totalServerFailures === totalServerAttempts;
+			// No attempts alone is not a failure: the deadline can expire before the first target.
+			const nothingToCheckWith = targetsWithoutServer === targets.length;
 			return {
 				content: [{ type: "text", text: results.join("\n") }],
-				details: { action, serverName: Array.from(allServerNames).join(", "), success: !allServersFailed },
+				details: {
+					action,
+					serverName: Array.from(allServerNames).join(", "),
+					success: !allServersFailed && !nothingToCheckWith,
+				},
 			};
 		}
 
@@ -1221,7 +1236,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				details: {
 					action,
 					serverName: Array.from(respondingServers).join(", "),
-					success: true,
+					success: respondingServers.size > 0,
 					request: params,
 				},
 			};
@@ -1475,13 +1490,15 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 		}
 		if (stopped && !resolvedFile) {
 			const servers = getLspServers(config);
-			if (servers.length === 0) {
+			if (servers.length === 0 && stopped.length === 0) {
 				return {
 					content: [{ type: "text", text: "No language server found for this action" }],
 					details: { action, success: false, request: params },
 				};
 			}
 			const outputs: string[] = [];
+			// With no server left in the config, stopping the old ones was the whole reload.
+			let reloaded = servers.length === 0;
 			if (stopped.length > 0) {
 				outputs.push(`Stopped ${stopped.length} server(s) with superseded configuration: ${stopped.join(", ")}`);
 			}
@@ -1496,6 +1513,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						signal,
 					);
 					outputs.push(await reloadServer(workspaceClient, workspaceServerName, signal));
+					reloaded = true;
 				} catch (err) {
 					if (err instanceof ToolAbortError || signal?.aborted) {
 						throw err;
@@ -1506,7 +1524,12 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 			return {
 				content: [{ type: "text", text: outputs.join("\n") }],
-				details: { action, serverName: servers.map(([name]) => name).join(", "), success: true, request: params },
+				details: {
+					action,
+					serverName: servers.map(([name]) => name).join(", "),
+					success: reloaded,
+					request: params,
+				},
 			};
 		}
 
@@ -1602,6 +1625,10 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			// it. Clean diagnostics runs are NOT useless — they are verification
 			// evidence.
 			let useless = false;
+			// A symbol lookup found nothing, whether or not a note explains it.
+			let emptyLookup = false;
+			// Cleared when a requested code action was not applied.
+			let success = true;
 
 			if (needsProjectIndex && !isRustAnalyzerServer) {
 				await waitForProjectLoaded(client, signal);
@@ -1638,7 +1665,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (locations.length === 0) {
 						output = "No definition found";
-						useless = true;
+						useless = emptyLookup = true;
 					} else {
 						answer = locations;
 						const lines = await Promise.all(
@@ -1665,7 +1692,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (locations.length === 0) {
 						output = "No type definition found";
-						useless = true;
+						useless = emptyLookup = true;
 					} else {
 						answer = locations;
 						const lines = await Promise.all(
@@ -1691,7 +1718,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (locations.length === 0) {
 						output = "No implementation found";
-						useless = true;
+						useless = emptyLookup = true;
 					} else {
 						answer = locations;
 						const lines = await Promise.all(
@@ -1730,6 +1757,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (!result || result.length === 0) {
 						output = "No references found";
+						emptyLookup = true;
 						const missing = symbolName
 							? await missingOccurrencesNote(symbolName, client, targetFile!, [], this.session.cwd, signal)
 							: undefined;
@@ -1851,6 +1879,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 					if (result.length === 0) {
 						output = "No code actions available";
+						success = apply !== true;
 						break;
 					}
 
@@ -1879,6 +1908,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 									? "apply=true needs query (an action's title or index) to choose among"
 									: `No code action matches "${normalizedQuery}". Available actions:`;
 							output = `${reason}\n${actionLines.join("\n")}`;
+							success = false;
 							break;
 						}
 
@@ -1906,6 +1936,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 
 						if (!appliedAction) {
 							output = `Action "${selectedAction.title}" has no workspace edit or command to apply`;
+							success = false;
 							break;
 						}
 
@@ -2043,6 +2074,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			if (located) output = `${symbol} at line ${located.line}:\n${output}`;
 			if (isCrossFile && client.activeProgressTokens.size > 0) {
 				output += `\nnote: ${serverName} is still indexing; results may be incomplete`;
+			} else if (isRustAnalyzerServer && emptyLookup) {
+				if (await lacksRustCrate(client, uri, signal)) {
+					output +=
+						"\nnote: rust-analyzer loaded no crate that contains this file, so it cannot resolve its symbols; check `cargo metadata` in its checkout and whether a `mod` declares the file";
+					useless = false;
+				}
+				// The call's own deadline only costs the note: the lookup is already done.
+				throwIfAborted(callerSignal);
 			}
 			if (targetFile && isCrossFile) {
 				const checkout = await unservedCheckout(client, targetFile);
@@ -2052,7 +2091,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 			}
 			return {
 				content: [{ type: "text", text: output }],
-				details: { serverName, action, success: true, request: params },
+				details: { serverName, action, success, request: params },
 				...(useless ? { useless: true } : {}),
 			};
 		} catch (err) {

@@ -48,7 +48,7 @@ it("counts sloppy edit operations and files without mistaking raw body rows for 
 
 it("summarizes colon edits by decoded file and action, not lookalikes in raw source", () => {
 	const input = [
-		"@@:open \"main\\u0020file.ts\"",
+		'@@:open "main\\u0020file.ts"',
 		"@@:find",
 		"*** Edit File: ghost.ts",
 		"*** ReplaceN",
@@ -80,7 +80,7 @@ it("summarizes colon edits by decoded file and action, not lookalikes in raw sou
 
 const image = { data: "aW1hZ2U=", mimeType: "image/png" };
 const art = {
-	tool: "generate_image",
+	tool: "generate_media",
 	mode: "execute",
 	exitCode: 0,
 	args: { subject: "alpine lake" },
@@ -92,7 +92,7 @@ it("renders execute records as separate bash child cards, but prints a help reco
 	const resolve = { tool: "resolve", mode: "execute", exitCode: 0, inner: { ...proposal, action: "apply" } };
 	const help = { tool: "propose", mode: "help", exitCode: 0 };
 	const html = render("bash", { result: result({ toolCommands: [art, resolve, help] }) });
-	for (const name of ["bash", "generate_image", "resolve"]) expect(html).toContain(`class="tv-name">${name}<`);
+	for (const name of ["bash", "generate_media", "resolve"]) expect(html).toContain(`class="tv-name">${name}<`);
 	expect(html).toContain("alpine lake");
 	expect(html).toContain("tv-badge--ok");
 	expect(html).toContain("propose --help");
@@ -106,15 +106,18 @@ it("ignores stray command records on non-bash cards", () => {
 	});
 	expect(html).toContain('class="tv-name">write<');
 	expect(html).toContain("src/out.ts");
-	expect(html).not.toContain("generate_image");
+	expect(html).not.toContain("generate_media");
 	expect(html).not.toContain("alpine lake");
 	expect(html).not.toContain("data:image/png;base64");
 });
 
-it("renders a generate_image record's inline image and a propose record's plan path", () => {
-	const artHtml = render(art.tool, { args: art.args, result: result(art.inner) });
-	expect(artHtml).toContain("alpine lake");
-	expect(artHtml).toContain('src="data:image/png;base64,aW1hZ2U="');
+it("renders image records, a saved generate_image one included, and a propose record's plan path", () => {
+	for (const tool of [art.tool, "generate_image"]) {
+		const artHtml = render(tool, { args: art.args, result: result(art.inner) });
+		expect(artHtml).toContain("alpine lake");
+		expect(artHtml).toContain('src="data:image/png;base64,aW1hZ2U="');
+	}
+	expect(render(art.tool, { args: { op: "run", model: "fal/veo" } })).toContain("fal/veo");
 
 	const plan = { planFilePath: "local://ship-it-plan.md", title: "ship it", planExists: true };
 	const planHtml = render("propose", { result: result(plan) });

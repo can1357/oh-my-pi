@@ -32,6 +32,7 @@ describe("auto-compaction row", () => {
 				"compaction.idleMethodOrder": ["shake"],
 				"compaction.idleThresholdTokens": 500,
 				"compaction.idleTimeoutSeconds": 300,
+				"compaction.spotlightTargetTokens": 200,
 			},
 		});
 		session.agent.replaceMessages(session.buildDisplaySessionContext().messages);

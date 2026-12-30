@@ -109,7 +109,7 @@ export function runnerApiKind(api: Api): ModelKind | undefined {
 export const SPEECH_FORMATS = ["mp3", "wav", "pcm", "opus", "aac", "flac"] as const;
 export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
 
-/** Catalog APIs `generate_image` runs through a pi-ai image client; the hosted Responses pair needs a carrier model. */
+/** Catalog APIs media generation runs through a pi-ai image client; the hosted Responses pair needs a carrier model. */
 export const IMAGE_GENERATION_APIS = [
 	"openai-images",
 	"openrouter-images",
@@ -125,7 +125,7 @@ const IMAGE_CHAT_TRANSPORT_KINDS: readonly ModelKind[] = ["chat", "tiny", "image
 
 /**
  * Kinds a model on `api` may declare: a runner api serves its own kind; a chat
- * transport serves `chat` and `tiny`, plus `image` when `generate_image` runs it
+ * transport serves `chat` and `tiny`, plus `image` when media generation runs it
  * (hosted Responses image tool and Gemini image models). `undefined` for
  * `local-inference`, which hosts several kinds chosen by the model itself.
  */
@@ -242,6 +242,8 @@ export interface Usage {
 	output: number;
 	/** Conversation tokens read from the prompt cache. */
 	cacheRead: number;
+	/** The provider omitted its cache counter; `cacheRead` is zero for accounting, not an observed miss. */
+	cacheReadMissing?: boolean;
 	/** Conversation tokens written to the prompt cache (cache creation). */
 	cacheWrite: number;
 	/** Sum of input + output + cacheRead + cacheWrite plus provider-side orchestration tokens when reported. */
@@ -582,13 +584,18 @@ export interface OpenAICompat {
 	 * keywords) for Gemini models behind an OpenAI-compatible host (GitHub
 	 * Copilot), which 400s on JSON Schema `type` arrays.
 	 *
+	 * `"typed-root"` declares `type: "object"` on a root that omits it (a bare
+	 * `anyOf` of objects) and sends that tool non-strict, because Stencil's DeepSeek
+	 * route 400s with `schema must be a JSON Schema of 'type: "object"'` (issue #24278).
+	 * Chat completions only. xAI must not use it: it rejects a typed root union.
+	 *
 	 * Default: auto-detected — `"moonshot-mfjs"` on Moonshot native hosts
 	 * (api.moonshot.ai / api.kimi.com) and Kimi-family model ids on any host,
 	 * since proxies (OpenRouter, custom gateways) forward schemas to Moonshot
 	 * verbatim; `"grammar"` on local OpenAI-compatible backends. Set `"none"`
 	 * to opt a host out.
 	 */
-	toolSchemaFlavor?: "moonshot-mfjs" | "grammar" | "google" | "none";
+	toolSchemaFlavor?: "moonshot-mfjs" | "grammar" | "google" | "typed-root" | "none";
 	/**
 	 * Stream-watchdog first-event timeout in ms.
 	 * Set to `0` to allow unbounded prompt processing. Default: auto-detected
@@ -673,6 +680,12 @@ export interface OpenAICompat {
 	 * guard) nor parses them as token IDs. Rule-owned: the DeepSeek class.
 	 */
 	neutralizeDeepseekSpecialTokens?: boolean;
+	/**
+	 * The host holds a tool's string argument to the grammar in its schema's `x-grammar`
+	 * (`{ syntax: "lark" | "regex", definition }`) and hides it from the model. Chat completions
+	 * only: Responses has custom tools for this. Default: false.
+	 */
+	supportsArgumentGrammars?: boolean;
 	/** Drop assistant thinking blocks from replayed chat-completions history. Default: false. */
 	stripThinkingHistory?: boolean;
 	/** Heal leaked chat-template/tool-call/thinking markup from visible content deltas. Default: auto-detected. */
@@ -1234,6 +1247,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "requiresAssistantAfterToolResult"
 			| "requiresAssistantContentForToolCalls"
 			| "stripThinkingHistory"
+			| "supportsArgumentGrammars"
 			| "streamMarkupHealingPattern"
 			| "reasoningDeltasMayBeCumulative"
 			| "emptyLengthFinishIsContextError"
@@ -1278,6 +1292,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 		thinkingKeep?: OpenAICompat["thinkingKeep"];
 		streamIdleTimeoutMs?: number;
 		stripThinkingHistory?: boolean;
+		supportsArgumentGrammars?: boolean;
 		dosePresets?: OpenAICompat["dosePresets"];
 		/** The configured `baseUrl` is the official OpenAI API (provider `openai`); unset otherwise. */
 		officialEndpoint?: boolean;
