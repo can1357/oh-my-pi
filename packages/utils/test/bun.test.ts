@@ -815,6 +815,48 @@ name = "Nail"
 		expect(() => file("/vfs/a.txt")).not.toThrow();
 	});
 
+	test("registerFileSystem slices fresh handles with promise-returning stat", async () => {
+		const adapter: BrowserFileSystemAdapter = {
+			readFile(p) {
+				if (p !== "/vfs/note.txt") throw new Error(`ENOENT: ${p}`);
+				return "hello";
+			},
+			async stat(p) {
+				if (p !== "/vfs/note.txt") return null;
+				return { size: 5, mtimeMs: 1234, isFile: true, isDirectory: false };
+			},
+		};
+		const previous = registerFileSystem(adapter);
+		try {
+			expect(await file("/vfs/note.txt").slice(1, 4).text()).toBe("ell");
+			expect(await file("/vfs/note.txt").slice(-3).text()).toBe("llo");
+			expect(await file("/vfs/note.txt").slice(1, 4).slice(-2).text()).toBe("ll");
+			expect(await fallbackReadableStreamToText(file("/vfs/note.txt").slice(1, 4).stream())).toBe("ell");
+			expect(await fallbackReadableStreamToText(file("/vfs/note.txt").slice(-3).stream())).toBe("llo");
+		} finally {
+			registerFileSystem(previous);
+		}
+	});
+
+	test("registerFileSystem slices fresh handles when stat is omitted", async () => {
+		const adapter: BrowserFileSystemAdapter = {
+			readFile(p) {
+				if (p !== "/vfs/note.txt") throw new Error(`ENOENT: ${p}`);
+				return "hello";
+			},
+		};
+		const previous = registerFileSystem(adapter);
+		try {
+			expect(await file("/vfs/note.txt").slice(1, 4).text()).toBe("ell");
+			expect(await file("/vfs/note.txt").slice(-3).text()).toBe("llo");
+			expect(await file("/vfs/note.txt").slice(1, 4).slice(-2).text()).toBe("ll");
+			expect(await fallbackReadableStreamToText(file("/vfs/note.txt").slice(1, 4).stream())).toBe("ell");
+			expect(await fallbackReadableStreamToText(file("/vfs/note.txt").slice(-3).stream())).toBe("llo");
+		} finally {
+			registerFileSystem(previous);
+		}
+	});
+
 	test("registerSqlite provides an adapter-backed database", () => {
 		const opened: string[] = [];
 		const statement: SqliteStatement = {
