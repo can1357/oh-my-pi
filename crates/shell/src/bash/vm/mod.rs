@@ -561,11 +561,12 @@ pub struct Kernel {
 	/// scheduler after it (`Shell::adopt`); empty between turns, not
 	/// imaged.
 	pub settled:            Vec<(Vpid, u32)>,
-	/// `(OS pid, vproc, job)`: a job's `$!` names a program a vproc other
-	/// than the job's own runs (a background pipeline's last stage), so
-	/// `kill` of that pid signals that vproc, and finds no process once it
-	/// ended though the job runs on. Dropped when the job ends; not imaged
-	/// (a restored shell signals the job's vproc).
+	/// `(pid, vproc, job)`: a background job's `$!` names another vproc than
+	/// the job's own, the last stage of its pipeline: by its program's OS pid,
+	/// or by the job's virtual pid when it runs no program. `kill` of that pid
+	/// signals that vproc, and finds no process once it ended though the job
+	/// runs on. Dropped when the job ends. Only virtual pids are imaged (a
+	/// restored shell lost the programs, and signals the job's vproc).
 	pub pid_owners:         Vec<(u32, Vpid, Vpid)>,
 	/// The math options ([`zsh::arith::math_options`]) last read for a vproc
 	/// without an image (the root), with the [`state::Root::opts_gen`] and mode
@@ -2804,6 +2805,12 @@ impl Shell {
 			if self.procs[i].parent.is_none() && zle::signal(&mut self.procs[i], sig, trap.is_some()) {
 				continue;
 			}
+			// `SIGCONT` continues a stopped process even when it is trapped or
+			// ignored.
+			if sig == Signal::Cont && self.procs[i].stopped {
+				set_stopped(&mut self.procs[i], false);
+				changed.push((self.procs[i].vpid, None));
+			}
 			if let Some(ignored) = trap {
 				if !ignored {
 					let process = &mut self.procs[i];
@@ -3399,6 +3406,7 @@ impl Vproc {
 			stopped: false,
 			transient,
 			exit_trap_run: false,
+			reader: false,
 			jobs: proc::JobTable::default(),
 			last_bg: proc::LastBg::default(),
 			getopts: proc::GetoptsState { optind: None, next: None, at: None },
