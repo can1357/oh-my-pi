@@ -228,6 +228,156 @@ describe("auth-broker migrate", () => {
 		expect(await localRefreshTokens("anthropic")).toEqual(["relogin"]);
 	});
 
+	describe("with a broker that lacks the adopt route", () => {
+		beforeEach(() => {
+			vi.spyOn(AuthBrokerClient.prototype, "adoptCredential").mockRejectedValue(
+				new AuthBrokerError("Auth broker is too old to take over logins; update it", {
+					status: 404,
+					body: JSON.stringify({ error: "No route: POST /v1/credential/adopt" }),
+				}),
+			);
+		});
+
+		/** Uploads reach the broker, but their answers and every later request are lost. */
+		function loseBrokerAfterUpload(): () => void {
+			const upload = AuthBrokerClient.prototype.uploadCredential;
+			const snapshot = AuthBrokerClient.prototype.fetchSnapshot;
+			let lost = false;
+			const spies = [
+				vi.spyOn(AuthBrokerClient.prototype, "uploadCredential").mockImplementation(async function (
+					this: AuthBrokerClient,
+					...args
+				) {
+					await upload.apply(this, args);
+					lost = true;
+					throw new AuthBrokerError("connection reset");
+				}),
+				vi.spyOn(AuthBrokerClient.prototype, "fetchSnapshot").mockImplementation(async function (
+					this: AuthBrokerClient,
+					...args
+				) {
+					if (lost) throw new AuthBrokerError("connection refused");
+					return snapshot.apply(this, args);
+				}),
+			];
+			return () => {
+				for (const spy of spies) spy.mockRestore();
+			};
+		}
+
+		test("refreshes the login here, uploads it and retires the local copy", async () => {
+			await seedLocal("anthropic", { email: "a@example.com", refresh: "local" });
+			expect(await migrate()).toContain("uploaded");
+			expect(spent).toEqual(["local"]);
+			expect(refreshTokens(broker.store, "anthropic")).toEqual(["local+"]);
+			expect(await localRefreshTokens("anthropic")).toEqual([]);
+		});
+
+		test.each([
+			["is rejected", "invalid_grant: refresh token is expired or revoked", "no longer works"],
+			["fails for another reason", "provider unavailable", "provider unavailable"],
+		])("uploads nothing when the refresh %s", async (_case, error, message) => {
+			refreshError = error;
+			await seedLocal("anthropic", { email: "a@example.com", refresh: "local" });
+			expect(await migrate()).toContain(message);
+			expect(process.exitCode).toBe(1);
+			expect(refreshTokens(broker.store, "anthropic")).toEqual([]);
+			expect(await localRefreshTokens("anthropic")).toEqual(["local"]);
+		});
+
+		test("a rerun finishes a move whose answer was lost, though both rows have the same id", async () => {
+			await seedLocal("anthropic", { refresh: "local" });
+			const restore = loseBrokerAfterUpload();
+			expect(await migrate()).toContain("Run migrate again to finish");
+			expect(await localRefreshTokens("anthropic")).toEqual(["local+"]);
+			const localIds = await withLocal(store => store.listAuthCredentials("anthropic").map(row => row.id));
+			expect(broker.store.listAuthCredentials("anthropic").map(row => row.id)).toEqual(localIds);
+
+			restore();
+			expect(await migrate()).toContain("uploaded");
+			// The rerun replaces the copy the first run left, so the broker ends with one working login.
+			expect(refreshTokens(broker.store, "anthropic")).toEqual(["local++"]);
+			expect(await localRefreshTokens("anthropic")).toEqual([]);
+		});
+
+		test("replaces an unrefreshed copy that an older omp left on the broker", async () => {
+			const login = oauth({ email: "a@example.com", refresh: "local" });
+			await withLocal(store => store.upsertAuthCredential("anthropic", login));
+			await broker.storage.credentials.upsert("anthropic", login);
+			expect(await migrate()).toContain("uploaded");
+			expect(refreshTokens(broker.store, "anthropic")).toEqual(["local+"]);
+			expect(await localRefreshTokens("anthropic")).toEqual([]);
+		});
+
+		test("does not upload over a copy the broker refreshed first", async () => {
+			const login = oauth({ email: "a@example.com", refresh: "local" });
+			await withLocal(store => store.upsertAuthCredential("anthropic", login));
+			await broker.storage.credentials.upsert("anthropic", login);
+			const snapshot = AuthBrokerClient.prototype.fetchSnapshot;
+			let reads = 0;
+			vi.spyOn(AuthBrokerClient.prototype, "fetchSnapshot").mockImplementation(async function (
+				this: AuthBrokerClient,
+				...args
+			) {
+				const result = await snapshot.apply(this, args);
+				// The first read plans; the broker's sweep lands right after the second, which looks for a copy.
+				if (++reads === 2) {
+					await broker.storage.oauth.refresh(broker.store.listAuthCredentials("anthropic")[0]!.id);
+				}
+				return result;
+			});
+			expect(await migrate()).toContain("unless an earlier run already gave this login to the broker");
+			expect(refreshTokens(broker.store, "anthropic")).toEqual(["local+"]);
+			expect(await localRefreshTokens("anthropic")).toEqual(["local"]);
+		});
+
+		test("retires the local login when the broker refreshes the upload before it is confirmed", async () => {
+			await seedLocal("anthropic", { email: "a@example.com", refresh: "local" });
+			const upload = AuthBrokerClient.prototype.uploadCredential;
+			vi.spyOn(AuthBrokerClient.prototype, "uploadCredential").mockImplementation(async function (
+				this: AuthBrokerClient,
+				...args
+			) {
+				const response = await upload.apply(this, args);
+				await broker.storage.oauth.refresh(response.entries[0]!.id);
+				return response;
+			});
+			expect(await migrate()).toContain("uploaded");
+			expect(refreshTokens(broker.store, "anthropic")).toEqual(["local++"]);
+			expect(await localRefreshTokens("anthropic")).toEqual([]);
+		});
+
+		test("keeps a login this machine has no provider for, without calling it dead", async () => {
+			await seedLocal("not-loaded-here", { email: "a@example.com", refresh: "local" });
+			const output = await migrate();
+			expect(output).toContain("could not refresh this login");
+			expect(output).not.toContain("no longer works");
+			expect(await localRefreshTokens("not-loaded-here")).toEqual(["local"]);
+		});
+
+		test("leaves a login alone when the broker serves the same database", async () => {
+			await seedLocal("anthropic", { refresh: "shared" });
+			await using shared = await startTestBroker(getAgentDbPath(), TOKEN);
+			process.env.OMP_AUTH_BROKER_URL = shared.url;
+			expect(await migrate()).toContain("serves this same database");
+			expect(process.exitCode).toBe(0);
+			expect(await localRefreshTokens("anthropic")).toEqual(["shared+"]);
+		});
+
+		test("spends no token when the broker has its own login or an API key", async () => {
+			await seedBroker("anthropic", { email: "a@example.com", refresh: "broker" });
+			await broker.storage.credentials.upsert("openai-codex", { type: "api_key", key: "sk-broker" });
+			await seedLocal("anthropic", { email: "a@example.com", refresh: "local-a" });
+			await seedLocal("openai-codex", { email: "b@example.com", refresh: "local-b" });
+			const output = await migrate();
+			expect(output).toContain("already has a login for this account");
+			expect(output).toContain("Remove that key on the broker");
+			expect(spent).toEqual([]);
+			expect(refreshTokens(broker.store, "anthropic")).toEqual(["broker"]);
+			expect(broker.store.listAuthCredentials("openai-codex").map(row => row.credential.type)).toEqual(["api_key"]);
+		});
+	});
+
 	test("moves openai-codex accounts that only share a workspace id with an account on the broker", async () => {
 		const workspace = { accountId: "ws-team-2222", orgId: "ws-team-2222" };
 		await seedBroker("openai-codex", { email: "carol@example.com", refresh: "carol", ...workspace });
