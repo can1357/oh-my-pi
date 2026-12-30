@@ -399,7 +399,7 @@ describe("InputController.handleImagePathPaste unreachable and non-image paths",
 		expect(t.status().length).toBeLessThan(hostile.length);
 	});
 
-	it("locally: attaches the clipboard image for a stale transient path (Win+Shift+S) or an undecodable file", async () => {
+	it("keeps clipboard recovery for transient paths off macOS and rejects unrelated macOS clipboard bytes", async () => {
 		const nonImage = path.join(os.tmpdir(), `omp-not-png-${Math.random().toString(36).slice(2)}.png`);
 		await Bun.write(nonImage, "not really a png");
 		const stale =
@@ -408,9 +408,14 @@ describe("InputController.handleImagePathPaste unreachable and non-image paths",
 			for (const pasted of [stale, nonImage]) {
 				const t = createContext(PNG_CLIPBOARD);
 				await t.controller.handleImagePathPaste(pasted);
-				expect(t.insertText).not.toHaveBeenCalled();
-				expect(t.ctx.showStatus).not.toHaveBeenCalled();
-				expect(t.editor.pendingImages.map(image => image.mimeType)).toEqual(["image/png"]);
+				if (process.platform === "darwin") {
+					expect(t.editor.pendingImages).toHaveLength(0);
+					expect(t.status()).toMatch(/not found|not a supported image|failed to read/i);
+				} else {
+					expect(t.insertText).not.toHaveBeenCalled();
+					expect(t.ctx.showStatus).not.toHaveBeenCalled();
+					expect(t.editor.pendingImages.map(image => image.mimeType)).toEqual(["image/png"]);
+				}
 			}
 		} finally {
 			await Bun.file(nonImage).delete();

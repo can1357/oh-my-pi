@@ -3793,7 +3793,8 @@ export class InputController {
 	}
 
 	async #tryPasteClipboardImage(sink: ImagePasteSink, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
-		if (!this.#clipboardIsTerminalLocal()) return false;
+		// macOS drops use a separate drag pasteboard. The general clipboard may contain an unrelated image.
+		if (process.platform === "darwin" || !this.#clipboardIsTerminalLocal()) return false;
 		try {
 			const image = await clipboard.readImage();
 			if (!image) return false;

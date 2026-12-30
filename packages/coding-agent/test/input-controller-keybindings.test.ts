@@ -705,7 +705,7 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		expect(text.editor.text()).toBe("");
 	});
 
-	it("recovers the clipboard bitmap for a vanished path and reports a missing one like the main editor (#2375)", async () => {
+	it("uses the main editor's clipboard policy for vanished paths in image prompts (#2375)", async () => {
 		const t = createPrompt({ acceptImages: true });
 		let clipboardImage: { data: Uint8Array; mimeType: string } | null = { data: PNG_BYTES, mimeType: "image/png" };
 		const controller = new InputController(t.ctx, {
@@ -718,7 +718,8 @@ describe("InputController image paste into an image-accepting prompt", () => {
 		clipboardImage = null;
 		await controller.handleImagePathPaste(tempDir.join("missing.png"));
 
-		expect(t.attachedSource()).toMatch(/^local:\/\/pasted-image-[0-9a-f]+\.png$/);
+		if (process.platform === "darwin") expect(t.attachImage).not.toHaveBeenCalled();
+		else expect(t.attachedSource()).toMatch(/^local:\/\/pasted-image-[0-9a-f]+\.png$/);
 		// The missing path is never pasted as text.
 		expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringMatching(/^Image not found at /));
 		expect(t.fn.shell.paste).not.toHaveBeenCalled();

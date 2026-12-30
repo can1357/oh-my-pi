@@ -290,4 +290,33 @@ describe("path-pasted image source path (#12244)", () => {
 			expect(session.agent.peekFollowUpQueue()).toEqual([]);
 		});
 	}
+
+	it("attaches lowercase macOS screenshot names with a narrow no-break space when pasted with an ASCII space", async () => {
+		const storedPath = path.join(tmpDir, "Screenshot 2026-12-30 at 10.32.21\u202Fpm.png");
+		const pastedPath = storedPath.replace("\u202F", " ");
+		await Bun.write(storedPath, png());
+
+		const { ctx, editor } = createPasteContext(SessionManager.inMemory(tmpDir));
+		const controller = new InputController(ctx);
+		await controller.handleImagePathPaste(pastedPath);
+
+		expect(editor.pendingImages).toHaveLength(1);
+		expect(editor.pendingImageLinks[0]).toBe(storedPath);
+		expect(imageAttachmentSource(editor.pendingImages[0]!)?.path).toBe(storedPath);
+	});
+
+	it("preserves a literal Unicode-space filename when an ASCII-space sibling also exists (#12805)", async () => {
+		const unicodePath = path.join(tmpDir, "shot\u00A0name.png");
+		const asciiPath = path.join(tmpDir, "shot name.png");
+		await Bun.write(unicodePath, png());
+		await Bun.write(asciiPath, png());
+
+		const { ctx, editor } = createPasteContext(SessionManager.inMemory(tmpDir));
+		const controller = new InputController(ctx);
+		await controller.handleImagePathPaste(unicodePath);
+
+		expect(editor.pendingImages).toHaveLength(1);
+		expect(editor.pendingImageLinks[0]).toBe(unicodePath);
+		expect(imageAttachmentSource(editor.pendingImages[0]!)?.path).toBe(unicodePath);
+	});
 });
