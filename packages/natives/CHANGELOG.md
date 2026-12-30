@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling or timing out a built-in `sed` script that loops without reading a line, such as `sed ':a;ba'`, now stops it instead of leaving a core busy until omp restarts ([#25084](https://github.com/can1357/oh-my-pi/issues/25084)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

@@ -8840,6 +8840,11 @@ fn process_file(
 
 		// Loop over script commands.
 		while let Some(command_rc) = current.take() {
+			// `b`, `t` and `D` can loop without reading a line. This fails
+			// instead of ending the cycle, so that `-i` keeps the original file.
+			if host.is_cancelled() {
+				return Err(omp_vfs::cancelled().into());
+			}
 			let mut command = command_rc.borrow_mut();
 
 			if !applies(&mut command, reader, &pattern, context)? {
@@ -11646,6 +11651,52 @@ mod tests {
 			let out = std::fs::read_to_string(dir.path().join("out")).unwrap();
 			assert_eq!(out.len(), written.len(), "{args:?}");
 			assert_eq!(out, written, "{args:?}");
+		}
+	}
+
+	/// A script that branches without reading a line still ends when the shell
+	/// cancels it, and an in-place edit cut short there leaves its file alone.
+	#[test]
+	fn a_branch_loop_ends_when_cancelled() {
+		use std::{
+			io::Read as _,
+			sync::{atomic::Ordering, mpsc},
+			time::Duration,
+		};
+
+		use crate::openfile::OpenFile;
+
+		// Each script prints once it runs, so the cancel arrives inside the loop.
+		for args in [
+			&["-n", "w /dev/stdout\n:a;ba", "in"][..],
+			&["-n", "w /dev/stdout\n:a;s/a/a/;ta", "in"],
+			&["-n", "w /dev/stdout\nG;D", "in"],
+			&["-i", "w /dev/stdout\n:a;s/a/a/;ta", "in"],
+		] {
+			let dir = tempfile::tempdir().unwrap();
+			std::fs::write(dir.path().join("in"), "a\nb\n").unwrap();
+			let (mut started, stdout) = std::io::pipe().unwrap();
+			let (flag_tx, flag) = mpsc::channel();
+			let (code_tx, code) = mpsc::channel();
+			let cwd = dir.path().to_path_buf();
+			std::thread::spawn(move || {
+				let (mut host, _) = Host::for_test("sed", "", cwd);
+				host.set_test_stdout(OpenFile::from(stdout));
+				flag_tx.send(host.cancel_flag_for_test()).unwrap();
+				let argv = std::iter::once("sed").chain(args.iter().copied());
+				let parsed = <Sed as clap::Parser>::try_parse_from(argv).unwrap();
+				let _ = code_tx.send(crate::host::run_caught::<Sed>(parsed, &mut host));
+			});
+			started.read_exact(&mut [0]).unwrap();
+			// Keep reading, so that a full pipe never blocks the script.
+			std::thread::spawn(move || std::io::copy(&mut started, &mut std::io::sink()));
+			flag.recv().unwrap().store(true, Ordering::Relaxed);
+			let code = code.recv_timeout(Duration::from_secs(10));
+			assert!(code.is_ok_and(|code| code != 0), "{args:?} went on after the cancel");
+			let left: Vec<_> =
+				std::fs::read_dir(dir.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+			assert_eq!(left, ["in"], "{args:?}");
+			assert_eq!(std::fs::read_to_string(dir.path().join("in")).unwrap(), "a\nb\n", "{args:?}");
 		}
 	}
 
