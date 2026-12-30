@@ -189,6 +189,19 @@ describe("MCP elicitation through the session UI", () => {
 		expect(forms[0]).not.toContain("&amp;amp;");
 	});
 
+	it("keeps HTML entities literal inside Markdown code spans while decoding prose entities", async () => {
+		const { dialog, forms } = host(() => ({ data: { approve: "true" } }));
+		await ask(
+			{
+				message: "Sync GH &rarr; GL using `&rarr;` and `&amp;`.",
+				requestedSchema: { type: "object", properties: { approve: { type: "boolean" } } },
+			} as MCPElicitRequest,
+			{ declinableFormDialog: dialog },
+		);
+
+		expect(forms[0]).toContain("Sync GH → GL using <code>&amp;rarr;</code> and <code>&amp;amp;</code>.");
+	});
+
 	it.each<{ name: string; field: object; bad?: string | string[]; good: string | string[]; problem?: string }>([
 		{ name: "a missing required choice", field: { type: "boolean" }, good: "false", problem: "Required" },
 		{

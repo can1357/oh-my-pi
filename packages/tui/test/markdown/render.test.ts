@@ -94,6 +94,15 @@ const PLAIN: [source: string, width: number, rows: string[], options?: Partial<M
 	["Before\n\n<!-- -->\n\nAfter", 40, ["Before", "", "After"]],
 	["<span></span><text>▃</text>", 40, ["▃"]],
 	["<span>&lt;▃&gt;</span> &amp; &quot;t&quot; &#128512; &#x1F600;", 40, ['<▃> & "t" 😀 😀']],
+	["GH &rarr; GL &harr; &mdash; &le; &RARR; &toString;", 60, ["GH → GL ↔ — ≤ &RARR; &toString;"]],
+	["use `&rarr;` or `&amp;` or `&copy;`", 60, ["use &rarr; or &amp; or &copy;"]],
+	["a&Tab;b and a&#9;b and <code>x&Tab;y</code>", 60, ["a   b and a   b and x   y"]],
+	[
+		"| A | B |\n| --- | --- |\n| x&Tab;y | z |",
+		40,
+		["┌───────┬───┐", "│ A     │ B │", "├───────┼───┤", "│ x   y │ z │", "└───────┴───┘"],
+	],
+	["aaaa&nbsp;bbbb cc", 6, ["aaaa\u00a0b", "bbb cc"]],
 	["<ol><li>First</li><li>Second</li></ol>", 40, ["1. First", "2. Second"]],
 	["<ul>\n  <li>First</li>\n  <li>Second</li>\n</ul>", 40, ["• First", "• Second"]],
 	[

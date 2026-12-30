@@ -125,6 +125,16 @@ describe("DOM scraper compatibility", () => {
 		expect(div.cloneNode(true).outerHTML).toBe(div.outerHTML);
 	});
 
+	test("decodes WHATWG HTML5 named entities case-sensitively and ignores prototype keys", () => {
+		const { document } = parseHTML(
+			"<p>&rarr; &harr; &larr; &rArr; &Rarr; &hArr; &le; &ge; &ne; &alpha; &Alpha; &AMP; &bne; &Afr;</p>" +
+				"<p>&RARR; &Harr; &notanentity; &constructor; &toString; &__proto__;</p>",
+		);
+		const [decoded, untouched] = document.querySelectorAll("p").map(p => p.textContent);
+		expect(decoded).toBe("→ ↔ ← ⇒ ↠ ⇔ ≤ ≥ ≠ α Α & =\u20e5 𝔄");
+		expect(untouched).toBe("&RARR; &Harr; &notanentity; &constructor; &toString; &__proto__;");
+	});
+
 	test("reads HTML textarea and title as RCDATA but keeps SVG title as elements", () => {
 		const { document } = parseHTML(
 			"<title>A <b> &amp; B</title><textarea>x <t> &lt;y&gt;</textarea><p>after</p><svg><title><tspan>s</tspan></title></svg>",
