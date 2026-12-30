@@ -58,7 +58,7 @@ use crate::bash::{
 /// Version of the [`Image`] layout; part of the header and the build id.
 /// Also bumped when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains a
 /// variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 32;
+pub const FRAMES_VERSION: u32 = 33;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -253,6 +253,8 @@ struct ProcImage {
 	/// This vproc's EXIT trap has already been started (a forked subshell
 	/// has no `Run` to keep the flag on).
 	exit_trap_run: bool,
+	/// This vproc runs a `>( … )` or a coprocess.
+	reader:        bool,
 	procsubs:      Vec<(u32, i32)>,
 	coprocs:       Vec<super::proc::Coproc>,
 	restore_opts:  Vec<BString>,
@@ -623,6 +625,7 @@ impl Shell {
 				stopped: p.stopped,
 				transient: p.transient,
 				exit_trap_run: p.exit_trap_run,
+				reader: p.reader,
 				procsubs: p.procsubs.clone(),
 				coprocs: p.coprocs.clone(),
 				restore_opts: p.restore_opts.clone(),
@@ -860,6 +863,7 @@ impl Shell {
 			vp.pending_traps = p.pending_traps;
 			vp.stopped = p.stopped;
 			vp.exit_trap_run = p.exit_trap_run;
+			vp.reader = p.reader;
 			vp.procsubs = p.procsubs;
 			vp.coprocs = p.coprocs;
 			vp.restore_opts = p.restore_opts;

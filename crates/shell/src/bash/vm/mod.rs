@@ -3399,6 +3399,7 @@ impl Vproc {
 			stopped: false,
 			transient,
 			exit_trap_run: false,
+			reader: false,
 			jobs: proc::JobTable::default(),
 			last_bg: proc::LastBg::default(),
 			getopts: proc::GetoptsState { optind: None, next: None, at: None },
