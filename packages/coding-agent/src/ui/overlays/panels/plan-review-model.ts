@@ -80,8 +80,6 @@ export interface PlanReviewOptions {
 	readonly cancelKey?: string;
 	/** Key id that opens the external editor (none by default). */
 	readonly externalEditorKey?: string;
-	/** Clock (ms), for the arming delay. */
-	readonly now?: () => number;
 }
 
 /** The terminal the review is drawn on. */
@@ -195,8 +193,7 @@ export class PlanReviewModel {
 	#undo: UndoEntry[] = [];
 	/** A delete or undo moves the body to the Contents cursor's section once, when next drawn. */
 	#pendingScrub = false;
-	#now: () => number;
-	#openedAt: number;
+	readonly #openedAt = Date.now();
 	#seq = 0;
 	#rev = 0;
 
@@ -206,8 +203,6 @@ export class PlanReviewModel {
 		readonly callbacks: PlanReviewCallbacks,
 		readonly terminal: PlanReviewTerminal,
 	) {
-		this.#now = options.now ?? (() => Date.now());
-		this.#openedAt = this.#now();
 		this.choices = options.options;
 		this.refine = options.refine;
 		this.promptTitle = options.promptTitle;
@@ -766,7 +761,7 @@ export class PlanReviewModel {
 
 	/** Whether the opening guard has elapsed so Enter or Approve may commit an approval choice. */
 	#armed(): boolean {
-		return this.#now() - this.#openedAt >= APPROVE_ARM_MS;
+		return Date.now() - this.#openedAt >= APPROVE_ARM_MS;
 	}
 
 	#commit(id: string, label: string): void {
