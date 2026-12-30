@@ -1355,7 +1355,9 @@ it("keeps a parked tool call when the restore fallback replay is oversized", asy
 		expect(cancelled).toBe(false);
 		expect(harness.transports[0]!.closed).toBe(false);
 		// The caller's original transcript resumes the same live session with the tool result.
-		const resumed = await harness.step([...messages, parked.output, readResult(parked.output, "A")], host, [READ_TOOL]);
+		const resumed = await harness.step([...messages, parked.output, readResult(parked.output, "A")], host, [
+			READ_TOOL,
+		]);
 		expect(resumed.output.stopReason).toBe("stop");
 		expect(harness.sessions).toHaveLength(1);
 		expect(host.conversationId).toBe(conversationId);
