@@ -32,6 +32,10 @@ export type LeaseWorkerEvent =
 /** How long the daemon may take to answer before its endpoint counts as {@link stalled}. */
 const REPLY_TIMEOUT_MS = 10_000;
 
+// Bun formats startup exceptions with a code frame. Match the thrown loader diagnostic, not its source lines.
+const NATIVE_RESTART_DIAGNOSTIC =
+	/^(?:(?:error: )?Loaded |- .+: Loaded ).+ addon is still resident in this process\. Disk is already consistent — restart omp\b/m;
+
 // Storage is synchronous. Only this worker runs the asynchronous daemon client; its
 // dedicated reply port and futex do not pump user code inside a storage mutation.
 class LeaseBridge {
@@ -67,8 +71,8 @@ class LeaseBridge {
 			else if (message.type === "replied") this.#drain();
 			else this.#controls = this.#controls.then(() => this.#apply(message.id, message.control));
 		});
-		this.#worker.addEventListener("close", () => this.close());
-		this.#worker.addEventListener("error", () => this.close());
+		this.#worker.addEventListener("close", () => this.#workerFailed());
+		this.#worker.addEventListener("error", event => this.#workerFailed(event.message));
 		this.#worker.postMessage(
 			{ type: "init", replies: port2, state: this.#state, dir, tcp } satisfies LeaseWorkerInput,
 			[port2],
@@ -150,7 +154,31 @@ class LeaseBridge {
 		return this.#offline(request);
 	}
 
-	/** Close the bridge to a daemon that did not answer in time and hold back the next one; returns for how long. */
+	/** Distinguish a worker crash from a live worker reporting a daemon disconnect. */
+	#workerFailed(error?: string): void {
+		// Bun only forwards the formatted message for startup exceptions. The native loader
+		// emits this diagnosis only when the file on disk is current but the resident addon is not.
+		if (!workerRestartRequired && error && NATIVE_RESTART_DIAGNOSTIC.test(error)) {
+			workerRestartRequired = true;
+			offline.clear();
+			stopEmptyRetry();
+			logger.warn(
+				"Session lease worker cannot restart after an omp upgrade; restart omp to reconnect to the daemon",
+				{
+					error,
+				},
+			);
+		}
+		if (this.#closed) return; // Normal shutdown, or both error and close for the same crash.
+		if (workerRestartRequired) {
+			this.close();
+			return;
+		}
+		const retryInMs = this.#stall();
+		logger.warn("Session lease worker stopped unexpectedly; continuing without the daemon", { error, retryInMs });
+	}
+
+	/** Close the failed bridge and hold back the next one; returns for how long. */
 	#stall(): number {
 		// A claim the daemon still grants on this connection stays this process's to take back.
 		this.close();
@@ -273,10 +301,12 @@ function waitPast(state: Int32Array, seen: number, timeoutMs: number): boolean {
 const bridges = new Map<string, LeaseBridge>();
 const STALL_MIN_MS = 1_000;
 const STALL_MAX_MS = 60_000;
-/** Endpoints whose daemon did not answer in time, and when a bridge may talk to each again. */
+/** Endpoints where a worker crashed or the daemon did not answer in time. */
 const stalls = new Map<string, { retryAt: number; delayMs: number }>();
+/** A new worker cannot use the addon already loaded into this process. */
+let workerRestartRequired = false;
 
-/** Whether `endpoint`'s daemon recently left a request unanswered; until it may be asked again, claims stay offline. */
+/** Whether an endpoint is cooling down after a failed bridge. */
 function stalled(endpoint: string): boolean {
 	return Date.now() < (stalls.get(endpoint)?.retryAt ?? 0);
 }
@@ -294,6 +324,7 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 	// A lost bridge stays registered until the host handles its worker's `lost` event; a request
 	// before then would fail (and fence offline enrollment) on a connection that is already gone.
 	existing?.close();
+	if (workerRestartRequired) return undefined;
 	// The test runner must never reach the user's daemon, only one a test isolated via the env.
 	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
@@ -352,6 +383,7 @@ function enrolledBridge(target = daemonTarget()): LeaseBridge | undefined {
 }
 
 function watchOffline(lease: HeldLease, endpoint: string): void {
+	if (workerRestartRequired) return;
 	offline.set(lease, endpoint);
 	// A CLI can start its daemon lazily, after a draft has already opened.
 	// Idle drafts have no later append on which to notice that transition.
@@ -474,8 +506,8 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
 			const client = enrolledBridge(target);
-			// Enrollment that timed out closes the bridge and stalls the endpoint; the daemon never answered.
-			if (!client && stalled(target.endpoint)) failed = true;
+			// A stalled or disabled worker cannot tell us whether the daemon holds a lease.
+			if (!client && (workerRestartRequired || stalled(target.endpoint))) failed = true;
 			else {
 				const result = client?.request({ method: "probe", params: { profile, ids } });
 				if (Array.isArray(result)) remote = result;
