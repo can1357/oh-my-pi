@@ -1881,6 +1881,44 @@ describe("agentLoop with AgentMessage", () => {
 			await expect(asidesAfterFirstTool([aside]).stream.result()).rejects.toThrow("commit boom");
 		});
 
+		it("discards only the failing aside and its tail after ordinary steering", async () => {
+			const reason = new Error("commit boom");
+			const events: string[] = [];
+			const aside = (text: string, onCommit?: () => void) =>
+				hookedAside(text, {
+					commit: () => {
+						events.push(`commit ${text}`);
+						onCommit?.();
+					},
+					discard: () => events.push(`discard ${text}`),
+				});
+			const batch = [
+				aside("first"),
+				aside("failing", () => {
+					throw reason;
+				}),
+				aside("last"),
+			];
+			let atStop = false;
+			let delivered = false;
+			await expect(
+				runLoop({
+					prompt: "hi",
+					responses: [DONE, { content: ["unused"] }],
+					onBeforeYield: () => {
+						atStop = true;
+					},
+					getSteeringMessages: async () => (atStop && !delivered ? [createUserMessage("ordinary steering")] : []),
+					getAsideMessages: async boundary => {
+						if (boundary !== "stop" || delivered) return [];
+						delivered = true;
+						return batch;
+					},
+				}),
+			).rejects.toBe(reason);
+			expect(events).toEqual(["commit first", "commit failing", "discard failing", "discard last"]);
+		});
+
 		it("isolates discard hooks when a later aside thunk fails", async () => {
 			let discarded: Error | undefined;
 			const throwingAside = hookedAside("throwing completion", {
