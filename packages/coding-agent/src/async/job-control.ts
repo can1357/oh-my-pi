@@ -89,7 +89,8 @@ export function leftWave(job: AsyncJob): Promise<unknown> {
  * reached the owner yet: delivery queued or awaiting yield-queue injection,
  * dead-lettered, or skipped while a `wait` watched it. Consumed, acknowledged,
  * and currently watched results are excluded, as are wave members their wave
- * still holds (see {@link AsyncJob.deliveryGroup}).
+ * still holds (see {@link AsyncJob.deliveryGroup}), and `/tan` jobs (`request` set), whose completion
+ * reaches the owner through its own tangent delivery rather than a `wait` report.
  */
 export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | undefined): AsyncJob[] {
 	const now = Date.now();
@@ -97,6 +98,7 @@ export function undeliveredJobs(manager: AsyncJobManagerApi, ownerId: string | u
 		.getAllJobs({ ownerId })
 		.filter(
 			job =>
+				job.request === undefined &&
 				(job.status === "completed" ||
 					job.status === "failed" ||
 					(job.origin === "shellChild" && job.status === "cancelled" && job.endTime !== undefined)) &&
@@ -372,6 +374,16 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 	return ` — ${parts.join(" · ")}`;
 }
 
+/**
+ * ` — agent://<agentId>` for a running task row whose job id is not its agent's
+ * id, such as a workpool batch (`<agentId>-b<turn>`): `agent://<jobId>` reaches
+ * no agent, and {@link runningAgentsOutsideJobs} leaves out agents a job covers.
+ */
+export function runningTaskAgentSuffix(job: Pick<JobSnapshot, "id" | "type" | "status" | "agentUrlId">): string {
+	if (job.type !== "task" || job.status !== "running" || !job.agentUrlId || job.agentUrlId === job.id) return "";
+	return ` — agent://${job.agentUrlId}`;
+}
+
 /** Ids of `ownerId`'s jobs that have already settled — a call's entry state. */
 export function settledJobIds(manager: AsyncJobManagerApi, ownerId: string | undefined): Set<string> {
 	return new Set(
@@ -635,7 +647,7 @@ export function buildJobResult(
 						suffix += job?.outputs ? "; last output time unavailable" : "; no output since launch";
 				}
 			}
-			lines.push(`- \`${j.id}\` [${j.type}] — ${intent}${j.label}${suffix}`);
+			lines.push(`- \`${j.id}\` [${j.type}] — ${intent}${j.label}${runningTaskAgentSuffix(j)}${suffix}`);
 			if (tail?.block) lines.push(tail.block);
 			if (tail?.quietText) lines.push(tail.quietText);
 			if (tail?.alsoNew) lines.push(tail.alsoNew);
