@@ -293,10 +293,14 @@ describe("InputController keybinding setup", () => {
 
 	it("keeps every separator of a pasted Windows path whose component starts with a shell metacharacter", async () => {
 		// Win+Shift+S puts `…\ScreenClip\{GUID}.png` on the clipboard and Windows Terminal pastes it as text.
-		for (const path of [
-			"C:\\Users\\me\\AppData\\Local\\Packages\\MicrosoftWindows.Client.Core_cw5n1h2txyewy\\TempState\\ScreenClip\\{1E235524-FEE4-4754-BDFB-140A3026D598}.png",
-			"\\\\server\\share\\(1)\\[draft]\\$shot.png",
-			'"C:\\My Pictures\\(2026)\\shot 1.png"',
+		const screenshot =
+			"C:\\Users\\me\\AppData\\Local\\Packages\\MicrosoftWindows.Client.Core_cw5n1h2txyewy\\TempState\\ScreenClip\\{1E235524-FEE4-4754-BDFB-140A3026D598}.png";
+		for (const [pastedPath, attachedPath] of [
+			[screenshot, screenshot],
+			["\\\\server\\share\\(1)\\[draft]\\$shot.png", "\\\\server\\share\\(1)\\[draft]\\$shot.png"],
+			['"C:\\My Pictures\\(2026)\\shot 1.png"', "C:\\My Pictures\\(2026)\\shot 1.png"],
+			// An escaped space is still an escape.
+			["C:\\My\\ Pics\\(1)\\a.png", "C:\\My Pics\\(1)\\a.png"],
 		]) {
 			const t = createContext();
 			deliverPastesToComposer(t);
@@ -305,9 +309,9 @@ describe("InputController keybinding setup", () => {
 			const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
 			controller.setupKeyHandlers();
 
-			enhancedTextPaste(t, path);
+			enhancedTextPaste(t, pastedPath);
 			await pasted;
-			expect(attach).toHaveBeenCalledWith(path.replace(/^"|"$/g, ""));
+			expect(attach).toHaveBeenCalledWith(attachedPath);
 			expect(t.editor.text()).toBe("");
 		}
 	});

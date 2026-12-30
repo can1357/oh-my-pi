@@ -13,7 +13,8 @@ const FILE_URI_REGEX = /^file:\/\//i;
 /**
  * Drive-letter (`C:\`) and UNC (`\\server\`) paths. Their `\` are separators:
  * cmd, PowerShell and Windows Terminal quote a path, they do not
- * backslash-escape it. `C:/…` is left out: there a `\` can still be an escape.
+ * backslash-escape it. `C:/…` and relative paths (`.\shots\{x}.png`) are left
+ * out: without a drive or server prefix a `\` can still be an escape.
  */
 const WINDOWS_BACKSLASH_PATH_REGEX = /^(?:[A-Za-z]:\\|\\\\)/;
 
