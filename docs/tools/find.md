@@ -84,7 +84,7 @@ Without Spotlight, or if Spotlight fails, `find` falls back to the 3-wave judge 
 ## Errors
 
 - `ToolError` for an empty `query`, a `path` that does not exist (`Path not found: …`) or is neither a file nor a directory, a URL `:start-end` selector, or a session without a model registry.
-- `ToolError` for a named file that cannot be judged in full (`find cannot judge the whole explicit file: …`): the file is over the 320 KB whole-file budget, holds more than 40 passages, or has a line over the 8 KB passage limit. The CLI prints the message and exits 1.
+- `ToolError` for a named file that cannot be judged in full (`find cannot judge the whole explicit file: …`): the file is over the 320 KB whole-file budget, holds more than 40 passages, has a line over the 8 KB passage limit, or fails to read (for example `EACCES`). The CLI prints the sanitized message and exits 1.
 - Judge failures are not thrown: a failed request leaves its entries unjudged (filename and verification) or routes them onward as unknown (sketch scoring, so an outage never prunes). Failures are listed in the footer; the result becomes an error only when every request failed.
 - If the overall deadline expires during the initial scan, the tool reports an error. If it expires after the scan but before verification starts, the result names the interrupted phase and lists any literal matches from files already read. Caller cancellation always stops the search.
 

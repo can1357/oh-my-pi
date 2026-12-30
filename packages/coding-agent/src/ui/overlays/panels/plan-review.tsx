@@ -46,6 +46,7 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 	};
 
 	const sidebar = computed(() => (rev(), model.sidebarShown()));
+	const notice = computed(() => (rev(), model.notice));
 	const footerMode = computed(() => {
 		rev();
 		if (model.committed) return "committed";
@@ -331,7 +332,16 @@ export function PlanReview(props: { readonly model: PlanReviewModel }): JSXNode 
 					case "note":
 						return [dock(), feedback()];
 					default:
-						return [dock(), <KeycapHints nodeKey="hints" hints={hints} />];
+						return [
+							dock(),
+							() => {
+								const shown = notice();
+								return shown ? (
+									<text key="notice" wrap="word" spans={[{ s: shown.tone, t: shown.text }]} />
+								) : null;
+							},
+							<KeycapHints nodeKey="hints" hints={hints} />,
+						];
 				}
 			}}
 		</col>

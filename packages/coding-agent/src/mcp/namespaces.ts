@@ -186,7 +186,7 @@ export const RESERVED_NAMESPACES: ReadonlySet<string> = new Set([
 	),
 	// Built-in eval preludes (SDK `getEvalPreludes`), reserved while disabled too, so a
 	// namespace keeps its name across toggles.
-	..."archive browser commit computer dsm ratchet".split(" "),
+	..."archive browser commit computer dsm media ratchet".split(" "),
 ]);
 
 /** `<namespace>.<name>(args)` runs registry tool `tool`. */

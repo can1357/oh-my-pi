@@ -867,28 +867,9 @@ impl Process {
 		self.inner.status()
 	}
 
-	/// Gracefully terminate this process and its descendants.
-	///
-	/// Sends `TERM_SIGNAL` to the optional process group, every live descendant,
-	/// and the root, then optionally waits up to `graceful_ms` for the tree to
-	/// exit before escalating to `KILL_SIGNAL`. Pass `graceful_ms < 0` to skip
-	/// the wait entirely (the polite signal is still emitted). Returns `true`
-	/// when the tree has exited by the end of the hard wave's wait window.
-	pub async fn terminate_tree(
-		&self,
-		group: bool,
-		graceful_ms: i32,
-		timeout_ms: u32,
-		ct: CancelToken,
-	) -> Result<bool> {
-		self
-			.terminate_tree_impl(group, graceful_ms, timeout_ms, ct)
-			.await
-	}
-
 	/// Wait until this process exits, optionally bounded by `timeout`.
 	pub async fn wait_for_exit(&self, timeout: Option<Duration>, ct: CancelToken) -> Result<bool> {
-		wait_for_exit(self, &[], timeout, ct).await
+		wait_for_exit(self, &[], false, timeout, ct).await
 	}
 }
 
@@ -966,9 +947,22 @@ impl Process {
 			.collect()
 	}
 
-	async fn terminate_tree_impl(
+	/// Gracefully terminate this process and its descendants.
+	///
+	/// Sends `TERM_SIGNAL` to the optional process group, every live descendant,
+	/// and the root, then optionally waits up to `graceful_ms` for the tree to
+	/// exit before escalating to `KILL_SIGNAL`. Pass `graceful_ms < 0` to skip
+	/// the wait entirely (the polite signal is still emitted). Returns `true`
+	/// when the tree has exited by the end of the hard wave's wait window.
+	///
+	/// With `root_forwards_term` (Unix) the root owns the polite stop: it alone
+	/// gets `TERM_SIGNAL`, signals what it runs, and exits once that is gone. A
+	/// second `TERM` from here would cut a cleanup handler short. The wait and
+	/// the hard wave still cover the whole tree.
+	pub async fn terminate_tree(
 		&self,
 		group: bool,
+		root_forwards_term: bool,
 		graceful_ms: i32,
 		timeout_ms: u32,
 		ct: CancelToken,
@@ -977,7 +971,11 @@ impl Process {
 			return Ok(true);
 		}
 
+		// Elsewhere TERM ends the root at once, before it could forward it.
+		let forwarded = root_forwards_term && cfg!(unix);
 		let process_group = if group { self.group_id() } else { None };
+		// A cleanup handler can leave a helper behind in the group.
+		let await_group = forwarded && process_group == Some(self.pid());
 		let protected = host_protected_pids();
 
 		// Capture descendants before any signal. A group SIGTERM can end the root
@@ -987,11 +985,13 @@ impl Process {
 
 		// Polite wave: SIGTERM the group, every captured descendant, then the
 		// root.
-		if let Some(pgid) = process_group {
-			let _ = kill_process_group(pgid, TERM_SIGNAL);
-		}
-		for child in &descendants {
-			let _ = child.inner.kill(TERM_SIGNAL);
+		if !forwarded {
+			if let Some(pgid) = process_group {
+				let _ = kill_process_group(pgid, TERM_SIGNAL);
+			}
+			for child in &descendants {
+				let _ = child.inner.kill(TERM_SIGNAL);
+			}
 		}
 		if !protected.contains(&self.pid()) {
 			let _ = self.inner.kill(TERM_SIGNAL);
@@ -1001,14 +1001,8 @@ impl Process {
 		// (we still emit the polite signal so cleanup handlers can run before
 		// KILL).
 		if graceful_ms >= 0 {
-			let exited = wait_for_exit(
-				self,
-				&descendants,
-				Some(Duration::from_millis(graceful_ms as u64)),
-				ct.clone(),
-			)
-			.await?;
-			if exited {
+			let grace = Duration::from_millis(graceful_ms as u64);
+			if wait_for_exit(self, &descendants, await_group, Some(grace), ct.clone()).await? {
 				return Ok(true);
 			}
 		}
@@ -1017,7 +1011,10 @@ impl Process {
 		// session that ignored SIGTERM is outside the group and, once the root
 		// exits, no longer under it. Add anything spawned or re-parented to the
 		// root since.
-		if let Some(pgid) = process_group {
+		#[cfg(unix)]
+		if await_group && self.status() != ProcessStatus::Running {
+			crate::sys::proc::signal_each(&self.group_members(), KILL_SIGNAL);
+		} else if let Some(pgid) = process_group {
 			let _ = kill_process_group(pgid, KILL_SIGNAL);
 		}
 		for fresh in self.signalable_descendants(&protected) {
@@ -1035,8 +1032,37 @@ impl Process {
 			let _ = self.inner.kill(KILL_SIGNAL);
 		}
 
-		wait_for_exit(self, &descendants, Some(Duration::from_millis(u64::from(timeout_ms))), ct)
-			.await
+		let limit = Duration::from_millis(u64::from(timeout_ms));
+		wait_for_exit(self, &descendants, await_group, Some(limit), ct).await
+	}
+
+	/// Whether the group this process led still has live members.
+	#[cfg(unix)]
+	fn group_outlives(&self) -> bool {
+		!self.group_members().is_empty()
+	}
+
+	#[cfg(not(unix))]
+	#[allow(clippy::unused_self, clippy::missing_const_for_fn, reason = "matches the Unix method")]
+	fn group_outlives(&self) -> bool {
+		false
+	}
+
+	/// The live members of the group this process leads or led: a group can
+	/// outlive its leader. A live leader after this process exited means the
+	/// group id was reused.
+	#[cfg(unix)]
+	fn group_members(&self) -> Vec<crate::sys::proc::ProcInfo> {
+		let pgid = self.pid();
+		if !kill_process_group(pgid, 0) {
+			return Vec::new();
+		}
+		let mut members = crate::sys::proc::group_members(pgid).unwrap_or_default();
+		members.retain(|p| p.state != crate::sys::proc::ProcState::Zombie);
+		if members.iter().any(|p| p.pid == pgid) && self.status() != ProcessStatus::Running {
+			members.clear();
+		}
+		members
 	}
 }
 
@@ -1084,52 +1110,45 @@ fn pid_in_protected_subtree(
 	false
 }
 
+/// Waits until `root`, every one of `descendants` and, with `group`, every
+/// member of the group `root` leads are gone; `Ok(false)` when `timeout`
+/// elapsed first.
 async fn wait_for_exit(
 	root: &Process,
 	descendants: &[Process],
+	group: bool,
 	timeout: Option<Duration>,
 	ct: CancelToken,
 ) -> Result<bool> {
 	ct.heartbeat()?;
-	if root.status() != ProcessStatus::Running
-		&& descendants
-			.iter()
-			.all(|process| process.status() != ProcessStatus::Running)
+	let started = tokio::time::Instant::now();
+	// The root is awaited through the OS exit notification. Polling woke every
+	// waiter 20 times a second, and IPC workers wait on their parent for their
+	// whole life. Only what outlives it is polled: a group's membership changes.
+	if root.status() == ProcessStatus::Running
+		&& let Some(exited) = wait_for_root_exit(root, timeout, &ct).await
+		&& !exited?
 	{
-		return Ok(true);
+		return Ok(false);
 	}
 
-	// A lone process is awaited through the OS exit notification. Polling woke
-	// every waiter 20 times a second, and IPC workers wait on their parent for
-	// their whole life. Trees still poll: their membership changes.
-	if descendants.is_empty()
-		&& let Some(result) = wait_for_root_exit(root, timeout, &ct).await
-	{
-		return result;
-	}
-
+	let running = |p: &Process| p.status() == ProcessStatus::Running;
 	let poll_interval = Duration::from_millis(50);
-	let mut elapsed = Duration::ZERO;
-	while timeout.is_none_or(|limit| elapsed < limit) {
-		let sleep_for =
-			timeout.map_or(poll_interval, |limit| limit.saturating_sub(elapsed).min(poll_interval));
+	loop {
+		let left =
+			running(root) || descendants.iter().any(running) || (group && root.group_outlives());
+		if !left {
+			return Ok(true);
+		}
+		// Account for the process-table walks as well as the sleeps.
+		let sleep_for = timeout
+			.map_or(poll_interval, |limit| limit.saturating_sub(started.elapsed()).min(poll_interval));
 		if sleep_for.is_zero() {
-			break;
+			return Ok(false);
 		}
 		ct.heartbeat()?;
 		tokio::time::sleep(sleep_for).await;
-		elapsed += sleep_for;
-
-		if root.status() != ProcessStatus::Running
-			&& descendants
-				.iter()
-				.all(|process| process.status() != ProcessStatus::Running)
-		{
-			return Ok(true);
-		}
 	}
-
-	Ok(false)
 }
 
 /// Waits for `root` to exit through the platform's exit notification:
@@ -1609,6 +1628,43 @@ mod tests {
 			.expect("wait result");
 		assert!(exited, "exit resolves the wait");
 		let _ = child.wait();
+	}
+
+	/// A service's cleanup can start a helper after the descendant snapshot.
+	/// The group still needs the hard signal if the service exits first.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn service_stop_reaps_a_helper_started_by_the_term_handler() {
+		use std::{
+			io::{BufRead, BufReader},
+			os::unix::process::CommandExt,
+			process::{Command, Stdio},
+		};
+
+		let mut child = Command::new("/bin/sh")
+			.args([
+				"-c",
+				"trap 'sleep 30 >/dev/null & echo $!; exit 0' TERM; echo ready; read -r input",
+			])
+			.process_group(0)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+		assert_eq!(lines.next().unwrap().unwrap(), "ready");
+		let leader = Process::from_pid(i32::try_from(child.id()).unwrap()).unwrap();
+		let stopped = leader
+			.terminate_tree(true, true, 300, 2_000, CancelToken::default())
+			.await
+			.unwrap();
+		let helper = lines.next().unwrap().unwrap().parse().unwrap();
+		let survivor = Process::from_pid(helper).filter(|p| p.group_id() == Some(leader.pid()));
+		if let Some(p) = &survivor {
+			let _ = p.signal(KILL_SIGNAL);
+		}
+		let _ = child.wait();
+		assert!(stopped && survivor.is_none(), "helper {helper} outlived the stop");
 	}
 
 	/// Starts `sh`, which runs a `sleep 30` and waits for it, then `exec`s a

@@ -265,6 +265,7 @@ fn is_chromium_bundle(bundle: &str) -> bool {
 		"company.thebrowser.Browser",
 		"com.vivaldi.Vivaldi",
 		"com.operasoftware.Opera",
+		"net.imput.helium",
 	]
 	.iter()
 	.any(|base| {
