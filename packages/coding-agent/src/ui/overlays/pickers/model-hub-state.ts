@@ -739,7 +739,7 @@ export class ModelHubState {
 		this.browser.setRoles(this.#roles);
 		this.browser.setMruOrder(mruOrder);
 		this.browser.setPerfStats(this.source.modelPerf);
-		const bySelector = new Map(this.#availableItems.map(item => [item.selector, item]));
+		const bySelector = new Map(this.availableItems.map(item => [item.selector, item]));
 		this.#recentItems = [];
 		for (const key of mruOrder) {
 			const item = bySelector.get(key);
@@ -1010,7 +1010,7 @@ export class ModelHubState {
 		let total = 0;
 		const counts = new Map<string, number>();
 		let recent = 0;
-		for (const item of this.#availableItems) {
+		for (const item of this.availableItems) {
 			if (!this.#searchIndex.match(item, prepared).matches) continue;
 			total++;
 			counts.set(item.provider, (counts.get(item.provider) ?? 0) + 1);
