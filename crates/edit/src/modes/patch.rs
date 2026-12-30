@@ -1,7 +1,12 @@
 //! `patch` mode: JSON `edits[]` of `{op, rename?, diff?}` hunks against one
 //! path. Port of `packages/coding-agent/src/edit/modes/patch.ts`.
 
-use std::{cell::OnceCell, collections::HashSet, fmt::Write, sync::Arc};
+use std::{
+	cell::OnceCell,
+	collections::{HashMap, HashSet},
+	fmt::Write,
+	sync::Arc,
+};
 
 use crate::{
 	diff_string::{
@@ -1383,6 +1388,26 @@ fn mismatch_window(line: &str, column: usize) -> String {
 	preview
 }
 
+/// The rows of `expected` that `lines` has exactly once from `cursor` on, each
+/// with where `expected` would start if that row were in place. Punctuation
+/// alone names no place.
+fn unique_rows(lines: &[&str], expected: &[&str], cursor: usize) -> Vec<(usize, usize)> {
+	let mut places = HashMap::<&str, Option<usize>>::new();
+	for (at, line) in lines.iter().enumerate().skip(cursor) {
+		places
+			.entry(js_trim(line))
+			.and_modify(|place| *place = None)
+			.or_insert(Some(at));
+	}
+	expected
+		.iter()
+		.enumerate()
+		.filter(|(_, want)| want.chars().any(char::is_alphanumeric))
+		.filter_map(|(row, want)| Some((row, places.get(js_trim(want)).copied()??.checked_sub(row)?)))
+		.filter(|&(_, start)| start >= cursor && start + expected.len() <= lines.len())
+		.collect()
+}
+
 /// Explains why exact placement missed `hunks[index]`. The closest block only
 /// feeds this message; it never decides placement.
 fn apply_patch_mismatch(
@@ -1426,17 +1451,37 @@ fn apply_patch_mismatch(
 	} else {
 		None
 	};
-	let Some(closest) = closest else {
+	let Some(mut closest) = closest else {
 		let _ = write!(message, "\n{}", hunk.old_lines.join("\n"));
 		return EditError::apply(message);
 	};
 
-	let differing = expected
+	let differing_at = |start: usize| {
+		expected
+			.iter()
+			.zip(&lines[start..])
+			.enumerate()
+			.filter(|(_, (want, have))| js_trim(want) != js_trim(have))
+			.collect::<Vec<_>>()
+	};
+	let mut differing = differing_at(closest);
+	// Records with the same keys score alike. When the rows this block gets
+	// wrong are exactly the lines of the hunk that the file has once, it is a
+	// neighbour of the record they name. A row the file does not have is a slip
+	// instead.
+	let named = unique_rows(lines, &expected, cursor);
+	if named
 		.iter()
-		.zip(&lines[closest..])
-		.enumerate()
-		.filter(|(_, (want, have))| js_trim(want) != js_trim(have))
-		.collect::<Vec<_>>();
+		.map(|&(row, _)| row)
+		.eq(differing.iter().map(|&(row, _)| row))
+		&& let Some((start, rows)) = named
+			.into_iter()
+			.map(|(_, start)| (start, differing_at(start)))
+			.min_by_key(|(_, rows)| rows.len())
+		&& rows.len() <= differing.len()
+	{
+		(closest, differing) = (start, rows);
+	}
 	let _ = write!(
 		message,
 		"\nClosest match near line {}, {} of {} lines differ:",

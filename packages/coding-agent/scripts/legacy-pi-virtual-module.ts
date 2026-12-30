@@ -36,42 +36,40 @@ interface BundledPackage {
 	readonly dir: string;
 	/** Directory of the package under the `@oh-my-pi` scope in an npm install (`agent` ships as `pi-agent-core`). */
 	readonly npmDir: string;
-	readonly identifier: string;
 	readonly rootShim: string | null;
 	readonly rootWildcard: RootWildcard;
 }
 
 const BUNDLED_PACKAGES: readonly BundledPackage[] = [
-	{ dir: "agent", npmDir: "pi-agent-core", identifier: "PiAgentCore", rootShim: null, rootWildcard: null },
-	{ dir: "ai", npmDir: "pi-ai", identifier: "PiAi", rootShim: "legacy-pi-ai-shim.ts", rootWildcard: null },
-	{ dir: "catalog", npmDir: "pi-catalog", identifier: "PiCatalog", rootShim: null, rootWildcard: "flat" },
+	{ dir: "agent", npmDir: "pi-agent-core", rootShim: null, rootWildcard: null },
+	{ dir: "ai", npmDir: "pi-ai", rootShim: "legacy-pi-ai-shim.ts", rootWildcard: null },
+	{ dir: "catalog", npmDir: "pi-catalog", rootShim: null, rootWildcard: "flat" },
 	{
 		dir: "coding-agent",
 		npmDir: "pi-coding-agent",
-		identifier: "PiCodingAgent",
 		rootShim: "legacy-pi-coding-agent-shim.ts",
 		rootWildcard: null,
 	},
-	{ dir: "natives", npmDir: "pi-natives", identifier: "PiNatives", rootShim: null, rootWildcard: null },
+	{ dir: "natives", npmDir: "pi-natives", rootShim: null, rootWildcard: null },
 	// pi-tui keeps the reactive runtime, the current theme and painter registries
 	// in root-level and nested modules; extension nodes must share the host's.
-	{ dir: "ui", npmDir: "pi-tui", identifier: "PiUi", rootShim: null, rootWildcard: "nested" },
-	{ dir: "utils", npmDir: "pi-utils", identifier: "PiUtils", rootShim: null, rootWildcard: "flat" },
+	{ dir: "ui", npmDir: "pi-tui", rootShim: null, rootWildcard: "nested" },
+	{ dir: "utils", npmDir: "pi-utils", rootShim: null, rootWildcard: "flat" },
 	// Extensions import omptype for schema builders; they must share the host's lazy JIT
 	// runtime, and resolving it from the host keeps them off the install cache.
-	{ dir: "omptype", npmDir: "omptype", identifier: "OmpType", rootShim: null, rootWildcard: "flat" },
+	{ dir: "omptype", npmDir: "omptype", rootShim: null, rootWildcard: "flat" },
 ];
 
 const TYPEBOX_MODULE_KEY = "typebox";
 const TYPEBOX_COMPAT_MODULE = "legacy-typebox.ts";
 const MAIN_THREAD_UNSAFE_WILDCARD_BASENAMES = new Set(["worker-entry"]);
+/** Export targets extensions can import as a module namespace; assets such as `.wasm` or notices are not. */
+const MODULE_TARGET = /\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/;
 
 /** One namespace module the binary must retain for legacy extension imports. */
 export interface BundledPiEntry {
 	/** Canonical import key exposed to extensions. */
 	readonly key: string;
-	/** Unique identifier used by the virtual module's generated import. */
-	readonly binding: string;
 	/** Package or absolute source specifier compiled into the binary. */
 	readonly importSpecifier: string;
 }
@@ -81,20 +79,6 @@ interface WildcardPattern {
 	readonly exportSuffix: string;
 	readonly sourcePrefix: string;
 	readonly sourceSuffix: string;
-}
-
-function bindingForSubpath(identifier: string, subpath: string): string {
-	const segments = subpath
-		.split("/")
-		.filter(Boolean)
-		.map(segment =>
-			segment
-				.split(/[^a-zA-Z0-9]+/)
-				.filter(Boolean)
-				.map(part => part.charAt(0).toUpperCase() + part.slice(1))
-				.join(""),
-		);
-	return `bundled${identifier}${segments.join("")}`;
 }
 
 function isSafeWildcardBasename(basename: string): boolean {
@@ -183,19 +167,16 @@ async function resolvePackageRoot(
  * Derive the bundled legacy Pi module surface from current package exports.
  * Named wildcard exports are expanded from source, including `x/index`
  * spellings; root catch-alls only per {@link BundledPackage.rootWildcard}.
+ * Asset exports stay out: a binary would embed them, and one that is only
+ * built for some releases (the natives `.wasm`) would fail the bundle.
  */
 export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_LAYOUT): Promise<BundledPiEntry[]> {
 	const entries: BundledPiEntry[] = [];
 	const seenKeys = new Set<string>();
-	const seenBindings = new Set<string>();
-	function addEntry(key: string, binding: string, importSpecifier: string): void {
+	function addEntry(key: string, importSpecifier = key): void {
 		if (seenKeys.has(key)) return;
-		if (seenBindings.has(binding)) {
-			throw new Error(`Duplicate bundled Pi binding ${binding} for ${key}`);
-		}
 		seenKeys.add(key);
-		seenBindings.add(binding);
-		entries.push({ key, binding, importSpecifier });
+		entries.push({ key, importSpecifier });
 	}
 
 	for (const pkg of BUNDLED_PACKAGES) {
@@ -206,13 +187,13 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 		}
 		const exportsField = isRecord(manifest.exports) ? manifest.exports : {};
 		const rootSpecifier = pkg.rootShim ? shimSpecifier(pkg.rootShim, layout) : manifest.name;
-		addEntry(manifest.name, `bundled${pkg.identifier}`, rootSpecifier);
+		addEntry(manifest.name, rootSpecifier);
 
 		for (const exportKey in exportsField) {
 			if (!exportKey.startsWith("./") || exportKey === "." || exportKey.includes("*")) continue;
-			const subpath = exportKey.slice(2);
-			const key = `${manifest.name}/${subpath}`;
-			addEntry(key, bindingForSubpath(pkg.identifier, subpath), key);
+			const target = exportImportTarget(exportsField[exportKey]);
+			if (target && !MODULE_TARGET.test(target)) continue;
+			addEntry(`${manifest.name}/${exportKey.slice(2)}`);
 		}
 
 		for (const exportKey in exportsField) {
@@ -220,7 +201,7 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 			const sourcePattern = exportImportTarget(exportsField[exportKey]);
 			if (!sourcePattern) continue;
 			const pattern = parseWildcardPattern(exportKey, sourcePattern);
-			if (!pattern || !/\.(ts|tsx|mts|cts|js|mjs|cjs|jsx)$/.test(pattern.sourceSuffix)) continue;
+			if (!pattern || !MODULE_TARGET.test(pattern.sourceSuffix)) continue;
 			const rootWildcard = pattern.exportPrefix === "" || pattern.exportPrefix === "/";
 			if (rootWildcard && !pkg.rootWildcard) continue;
 
@@ -237,8 +218,7 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 				const glob = new Bun.Glob(pattern.sourceSuffix === ".js" ? "**/*.{ts,tsx}" : `**/*${pattern.sourceSuffix}`);
 				const matches: string[] = [];
 				for await (const match of glob.scan({ cwd: sourceDir, onlyFiles: true })) {
-					// Bun.Glob yields host separators; the export keys and generated
-					// identifiers below are `/`-shaped. Same normalization as
+					// Bun.Glob yields host separators; export keys use `/`. Same normalization as
 					// `generate-docs-index.ts`.
 					matches.push(match.split(path.sep).join("/"));
 				}
@@ -254,8 +234,7 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 					if (segments.some(segment => segment.startsWith(".") || segment.startsWith("_"))) continue;
 					if (!isSafeWildcardBasename(segments.at(-1) ?? "")) continue;
 					const subpath = `${pattern.exportPrefix}${basename}${pattern.exportSuffix}`;
-					const key = `${manifest.name}/${subpath}`;
-					addEntry(key, bindingForSubpath(pkg.identifier, subpath), key);
+					addEntry(`${manifest.name}/${subpath}`);
 				}
 			} catch (error) {
 				if (!isEnoent(error)) throw error;
@@ -263,17 +242,19 @@ export async function collectBundledPiEntries(layout: LegacyPiLayout = DEFAULT_L
 		}
 	}
 
-	addEntry(TYPEBOX_MODULE_KEY, "bundledTypeBoxShim", shimSpecifier(TYPEBOX_COMPAT_MODULE, layout));
+	addEntry(TYPEBOX_MODULE_KEY, shimSpecifier(TYPEBOX_COMPAT_MODULE, layout));
 	return entries;
 }
 
 /** Render the lazy loader registry; exported so tests can execute the generated module. */
 export function __renderLegacyPiVirtualModule(entries: readonly BundledPiEntry[]): string {
-	const loaders = entries.map(
-		entry => `const ${entry.binding} = () => import(${JSON.stringify(entry.importSpecifier)});`,
-	);
-	const modules = entries.map(entry => `\t${JSON.stringify(entry.key)}: ${entry.binding},`);
-	return [...loaders, "", "export const BUNDLED_PI_MODULE_LOADERS = {", ...modules, "};", ""].join("\n");
+	// A specifier is already unique. Flattening it to an identifier conflates `media-image` and `media/image`.
+	const lines = ["export const BUNDLED_PI_MODULE_LOADERS = {"];
+	for (const { key, importSpecifier } of entries) {
+		lines.push(`\t${JSON.stringify(key)}: () => import(${JSON.stringify(importSpecifier)}),`);
+	}
+	lines.push("};", "");
+	return lines.join("\n");
 }
 
 /**
