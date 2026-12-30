@@ -13,6 +13,7 @@ import type {
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
@@ -23,7 +24,12 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/registry";
 import { VideoReadTool } from "@oh-my-pi/pi-coding-agent/tools/video-read";
 import { formatAtomChip } from "@oh-my-pi/pi-coding-agent/atoms";
 import { buildAtomHovercard } from "@oh-my-pi/pi-coding-agent/ui/transcript/atom-hovercard";
-import { AUDIO_WAVEFORM_BINS, AudioError, prepareAudioContent } from "@oh-my-pi/pi-coding-agent/utils/audio";
+import {
+	AUDIO_WAVEFORM_BINS,
+	AudioError,
+	measureAudio,
+	prepareAudioContent,
+} from "@oh-my-pi/pi-coding-agent/utils/audio";
 import { generateFileMentionMessages } from "@oh-my-pi/pi-coding-agent/utils/file-mentions";
 import { presetSymbols } from "@oh-my-pi/pi-tui/theme/symbols";
 import { persistSessionMediaFile, resolveSessionMediaPath } from "@oh-my-pi/pi-coding-agent/utils/media-file";
@@ -79,7 +85,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		wavAudioPath = path.join(tmpDir, "tone.wav");
 		flacAudioPath = path.join(tmpDir, "tone.flac");
 
-		// 4s color-switch video (320x240, 10 fps) + 440Hz sine audio track.
+		// Silent red for two seconds, then blue with a 440 Hz tone.
 		await runFfmpeg([
 			"-y",
 			"-f",
@@ -93,7 +99,7 @@ describeMedia("client-side video_read and native audio understanding", () => {
 			"-f",
 			"lavfi",
 			"-i",
-			"sine=frequency=440:duration=4",
+			"sine=frequency=440:duration=2,adelay=2000",
 			"-filter_complex",
 			"[0:v][1:v]concat=n=2:v=1:a=0",
 			"-c:v",
@@ -397,6 +403,36 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		const videoFallback = await makeTool(nonMediaModel).execute("r4", { path: avVideoPath });
 		expect(videoFallback.content.some(b => b.type === "video")).toBe(false);
 		expect(videoFallback.content.some(b => b.type === "image")).toBe(true);
+	});
+
+	test("Codex gets the selected video interval's sound alongside the preview", async () => {
+		const codex = getBundledModel("openai-codex", "gpt-6.3-astra");
+		const tool = new ReadTool(toolSession(tmpDir, { getActiveModel: () => codex }));
+		const result = await tool.execute("clip", { path: `${avVideoPath}:3-6` });
+		expect(result.content.map(block => block.type)).toEqual(["text", "image", "audio"]);
+		const sound = result.content.find(block => block.type === "audio");
+		if (!sound) throw new Error("Missing soundtrack");
+		// The clip is clamped to the last second. The first second would be silent.
+		const file = path.join(tmpDir, "interval.mp3");
+		await Bun.write(file, Buffer.from(sound.data, "base64"));
+		const { durationSec, peakDb } = await measureAudio(file, undefined, undefined);
+		expect(durationSec).toBeCloseTo(1, 0);
+		expect(peakDb ?? -Infinity).toBeGreaterThan(-40);
+		expect(sound.sourcePath).toBeUndefined();
+	});
+
+	test("bare previews, stills, silent clips and image-only models stay visual", async () => {
+		const codex = getBundledModel("openai-codex", "gpt-6.3-astra");
+		for (const [target, model] of [
+			[avVideoPath, codex],
+			[`${avVideoPath}:1s`, codex],
+			[`${silentVideoPath}:0-1`, codex],
+			[`${avVideoPath}:1-3`, nonMediaModel],
+		] as const) {
+			const tool = new ReadTool(toolSession(tmpDir, { getActiveModel: () => model }));
+			const result = await tool.execute("preview", { path: target });
+			expect(result.content.map(block => block.type)).toEqual(["text", "image"]);
+		}
 	});
 
 	const astraVision = { modelRoles: { vision: "openai/gpt-6.3-astra" } };

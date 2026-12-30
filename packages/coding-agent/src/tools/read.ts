@@ -11,7 +11,13 @@ import type {
 	ReadTarget,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
+import {
+	completeSimple,
+	type AudioContent,
+	type ImageContent,
+	type TextContent,
+	type UserContentBlock,
+} from "@oh-my-pi/pi-ai";
 import {
 	countNewlines,
 	BINARY_SNIFF_BYTES,
@@ -2037,9 +2043,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				.sourcePath(sourceFile)
 				.done();
 		}
-		// Neither the preview nor the metadata carries the soundtrack.
+		const withAudio =
+			range &&
+			meta.audioCodec !== undefined &&
+			activeModel?.input.includes("image") &&
+			activeModel.input.includes("audio");
 		const speech =
-			frame === null && meta.audioCodec !== undefined && (!url || isVideoPath(filePath))
+			!withAudio && frame === null && meta.audioCodec !== undefined && (!url || isVideoPath(filePath))
 				? transcriptHint(this.session, resolvedDisplayPath)
 				: "";
 		if (!(activeModel?.input.includes("image") ?? true)) {
@@ -2095,6 +2105,17 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				`Video preview too large: ${formatBytes(previewBytes)} exceeds ${formatBytes(MAX_IMAGE_SIZE)} limit.`,
 			);
 		}
+		// The preview already uses the trimmed MP4. Do not seek by the original offset again.
+		let audio: AudioContent | undefined;
+		if (withAudio) {
+			try {
+				audio = (await prepareAudioContent(absolutePath, { signal })).audio;
+				label += " + audio";
+			} catch (error) {
+				if (!(error instanceof AudioError)) throw error;
+				label += "\nAudio unavailable for this clip.";
+			}
+		}
 		const text = applySuffix(
 			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${dimensionNote ? `\n${dimensionNote}` : ""}${frame ? "" : sizeNote}${speech}`,
 		);
@@ -2104,7 +2125,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			fileSize,
 			suffixResolution,
 		})
-			.content([{ type: "text", text }, image])
+			.content([{ type: "text", text }, image, ...(audio ? [audio] : [])])
 			.sourcePath(sourceFile)
 			.done();
 	}
