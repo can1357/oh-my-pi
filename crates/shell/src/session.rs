@@ -1702,6 +1702,305 @@ mod tests {
 		assert!(result.outcome.status > 128);
 	}
 
+	/// `Observed::pgid` feeds `Stopping::term`: a descendant in the program's
+	/// own group is left to the program's signal, while one in another group
+	/// still gets its own TERM. The spy withholds the group signal on purpose so
+	/// only the per-PID pass can deliver TERM to a descendant.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn stopping_leaves_same_group_descendants_to_group_and_signals_other_groups() {
+		use std::{
+			io,
+			os::unix::fs::PermissionsExt,
+			path::Path,
+			sync::atomic::{AtomicUsize, Ordering},
+			task::Poll,
+		};
+
+		use crate::{
+			bash::{
+				CmdTag, EnvView, ExitStatus, JobId, PgroupSpec, ProcEvent, SigSet, SpawnSpec,
+				StdioSpec, Vpid,
+			},
+			host::{PiHost, SpawnObserver},
+		};
+
+		struct NoopObserver;
+		impl SpawnObserver for NoopObserver {
+			fn spawned(&self, _: u32, _: Lineage) {}
+
+			fn released(&self, _: u32) {}
+		}
+
+		struct GroupOnlySpy {
+			inner: Box<dyn ExtProc>,
+			terms: Arc<AtomicUsize>,
+		}
+		impl ExtProc for GroupOnlySpy {
+			fn pid(&self) -> u32 {
+				self.inner.pid()
+			}
+
+			fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<ExitStatus> {
+				self.inner.poll_wait(cx)
+			}
+
+			fn poll_event(&mut self, cx: &mut Context<'_>) -> Poll<ProcEvent> {
+				self.inner.poll_event(cx)
+			}
+
+			fn pgid(&self) -> Option<u32> {
+				self.inner.pgid()
+			}
+
+			fn signal(&mut self, sig: Signal) -> io::Result<()> {
+				if sig == Signal::Term {
+					self.terms.fetch_add(1, Ordering::SeqCst);
+					return Ok(());
+				}
+				self.inner.signal(sig)
+			}
+
+			fn stop(&mut self) -> io::Result<()> {
+				Ok(())
+			}
+
+			fn cont(&mut self) -> io::Result<()> {
+				Ok(())
+			}
+		}
+
+		struct KillOnDrop(Vec<i32>);
+		impl Drop for KillOnDrop {
+			fn drop(&mut self) {
+				for &pid in &self.0 {
+					// SAFETY: plain signal syscalls on numeric pids and group ids.
+					unsafe {
+						libc::killpg(pid, libc::SIGKILL);
+						libc::kill(pid, libc::SIGKILL);
+					}
+				}
+			}
+		}
+
+		let dir = tempfile::tempdir().unwrap();
+		let write_child = |name: &str| {
+			let script = dir.path().join(format!("{name}.sh"));
+			let term_log = dir.path().join(format!("{name}.term"));
+			let pid_file = dir.path().join(format!("{name}.pid"));
+			let ready = dir.path().join(format!("{name}.ready"));
+			std::fs::write(
+				&script,
+				format!(
+					"#!/bin/sh\ntrap 'echo term > {} ; exit 0' TERM\necho $$ > {}\ntouch {}\nwhile :; \
+					 do sleep 0.05; done\n",
+					term_log.display(),
+					pid_file.display(),
+					ready.display(),
+				),
+			)
+			.unwrap();
+			std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+			(script.display().to_string(), term_log, pid_file, ready)
+		};
+
+		let (same_script, same_term, same_pid_file, same_ready) = write_child("same");
+		let (other_script, other_term, other_pid_file, other_ready) = write_child("other");
+		let setsid = ["/usr/bin/setsid", "/bin/setsid"]
+			.into_iter()
+			.find(|p| Path::new(p).exists())
+			.unwrap();
+
+		let mut host = PiHost::with_sessions(
+			Box::new(StdFs::default()),
+			tokio::runtime::Handle::current(),
+			Sessions::Detach,
+		);
+		host.set_spawn_observer(Arc::new(NoopObserver));
+		let script = format!("'{same_script}' & '{setsid}' '{other_script}' & wait");
+		let argv = vec![BString::from("/bin/sh"), BString::from("-c"), BString::from(script)];
+		let env = EnvView::new(Vec::new());
+		let spec = SpawnSpec {
+			path:        b"/bin/sh".as_bstr(),
+			argv:        &argv,
+			env:         &env,
+			cwd:         b"/".as_bstr(),
+			stdio:       [StdioSpec::Null, StdioSpec::Null, StdioSpec::Null],
+			extra_fds:   Vec::new(),
+			pgroup:      PgroupSpec::New(JobId(1)),
+			tag:         CmdTag { run: RunId(1), vpid: Vpid(Vpid::BASE), seq: 1 },
+			vpid:        Vpid(Vpid::BASE),
+			umask:       0o022,
+			sigmask_ign: SigSet::EMPTY,
+			rlimits:     &[],
+			lineage:     Lineage::default(),
+			redirs:      None,
+			ctty:        None,
+		};
+		// Spawned through the host's launcher, so the handle is an `Observed`.
+		let program = crate::bash::Host::spawn(&mut host, spec).await.unwrap();
+		let leader_pid = i32::try_from(program.pid()).unwrap();
+		let mut guard = KillOnDrop(vec![leader_pid]);
+
+		tokio::time::timeout(Duration::from_secs(10), async {
+			while !same_ready.exists() || !other_ready.exists() {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.unwrap();
+		let same_pid: i32 = std::fs::read_to_string(&same_pid_file)
+			.unwrap()
+			.trim()
+			.parse()
+			.unwrap();
+		let other_pid: i32 = std::fs::read_to_string(&other_pid_file)
+			.unwrap()
+			.trim()
+			.parse()
+			.unwrap();
+		guard.0.extend([same_pid, other_pid]);
+		// SAFETY: getpgid reads process metadata for a numeric pid.
+		let same_pgid = unsafe { libc::getpgid(same_pid) };
+		// SAFETY: as above.
+		let other_pgid = unsafe { libc::getpgid(other_pid) };
+		assert_eq!(same_pgid, leader_pid);
+		assert_ne!(other_pgid, leader_pid);
+
+		let terms = Arc::new(AtomicUsize::new(0));
+		let mut stopping = Stopping::default();
+		stopping.term(vec![Box::new(GroupOnlySpy { inner: program, terms: Arc::clone(&terms) })]);
+		assert_eq!(terms.load(Ordering::SeqCst), 1);
+
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while !other_term.exists() {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.unwrap();
+		assert_eq!(std::fs::read_to_string(&other_term).unwrap(), "term\n");
+
+		let deadline = Instant::now() + Duration::from_millis(300);
+		while Instant::now() < deadline {
+			assert!(
+				!same_term.exists(),
+				"same-group descendant received a per-PID TERM on top of its group's"
+			);
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		assert!(alive(same_pid));
+
+		for pid in [leader_pid, same_pid, other_pid] {
+			// SAFETY: plain signal syscalls on numeric pids and group ids.
+			unsafe {
+				libc::killpg(pid, libc::SIGKILL);
+				libc::kill(pid, libc::SIGKILL);
+			}
+		}
+		let mut cx = Context::from_waker(Waker::noop());
+		let deadline = Instant::now() + Duration::from_secs(2);
+		while !stopping.is_empty() && Instant::now() < deadline {
+			stopping.poll(&mut cx);
+			if !stopping.is_empty() {
+				tokio::time::sleep(Duration::from_millis(10)).await;
+			}
+		}
+		stopping.poll(&mut cx);
+		guard.0.clear();
+	}
+
+	/// A file-tracked (`PI_TOUCH_ID` + change collector) disowned `nohup` unit
+	/// must still die after TERM-to-KILL escalation when it ignores TERM: unit
+	/// settlement alone is not enough, because dropping an unreclaimed
+	/// `UnixProc` lets the detached OS process run on.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn cancel_tracked_nohup_ignoring_term_exits_after_escalation() {
+		use std::{
+			os::unix::fs::PermissionsExt,
+			path::{Path, PathBuf},
+			sync::atomic::{AtomicUsize, Ordering},
+		};
+
+		use crate::vfs::VfsFs;
+
+		struct NoChanges;
+		impl omp_vfs::ChangeSink for NoChanges {
+			fn wants(&self, _: &Path) -> bool {
+				false
+			}
+
+			fn changed(&self, _: PathBuf, _: Option<Vec<u8>>, _: Option<Vec<u8>>) {}
+		}
+
+		struct KillChild(i32);
+		impl Drop for KillChild {
+			fn drop(&mut self) {
+				// SAFETY: plain signal syscall on a numeric pid.
+				unsafe { libc::kill(self.0, libc::SIGKILL) };
+			}
+		}
+
+		static ROUTES: AtomicUsize = AtomicUsize::new(0);
+		let route =
+			format!("touch-nohup-{}-{}", std::process::id(), ROUTES.fetch_add(1, Ordering::SeqCst));
+		let dir = tempfile::tempdir().unwrap();
+		let script = dir.path().join("ignore-term.sh");
+		let ready = dir.path().join("ready");
+		std::fs::write(
+			&script,
+			format!("#!/bin/sh\ntrap '' TERM\ntouch {}\nexec /bin/sleep 60\n", ready.display()),
+		)
+		.unwrap();
+		std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+		let fs = omp_vfs::Fs::native().with_change_sink(Arc::new(NoChanges));
+		let slot = VfsFs::new(fs.clone(), tokio::runtime::Handle::current());
+		let env = std::env::vars_os()
+			.map(|(k, v)| (BString::from(k.as_bytes()), BString::from(v.as_bytes())))
+			.collect();
+		let cwd = std::env::current_dir().unwrap();
+		let mut s = Session::new(SessionConfig {
+			env,
+			cwd: BString::from(cwd.as_os_str().as_bytes()),
+			fs: Box::new(slot.clone()),
+			vfs: Some(slot),
+			runtime: tokio::runtime::Handle::current(),
+			extras: None,
+			output_decoding: None,
+		})
+		.unwrap();
+		let u = s.units();
+		let rx = listener(&u);
+		let mut options =
+			observed(format!("export PI_TOUCH_ID={route}; nohup '{}' & disown", script.display()));
+		options.filesystem = Some(fs);
+		let result = capture(&mut s, options).await;
+		let [removed]: [UnitInfo; 1] = result.outcome.units.try_into().unwrap();
+		assert!(removed.detached);
+		let pid = i32::try_from(removed.pid.unwrap()).unwrap();
+		let guard = KillChild(pid);
+
+		tokio::time::timeout(Duration::from_secs(5), async {
+			while !ready.exists() {
+				tokio::time::sleep(Duration::from_millis(5)).await;
+			}
+		})
+		.await
+		.unwrap();
+
+		assert!(u.cancel(removed.token));
+		let process = Process::from_pid(pid).unwrap();
+		let exited = process
+			.wait_for_exit(Some(Duration::from_secs(5)), CancelToken::default())
+			.await
+			.unwrap();
+		assert!(exited, "tracked nohup process ignoring TERM must die after escalation");
+		std::mem::forget(guard);
+		let (token, exit, _) = settled(&rx).await;
+		assert_eq!(token, removed.token);
+		assert_eq!(exit.kind, crate::units::UnitExitKind::Cancelled);
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn cancelled_root_stops_nohup_without_publishing() {
 		let mut s = session();

@@ -1,4 +1,6 @@
 import { expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import { Process, RunTrace, Shell, type ShellJobEvent, type ShellJobInfo } from "@oh-my-pi/pi-natives";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
@@ -72,6 +74,65 @@ it("cancels a disowned nohup unit during another native run without disturbing i
 		await dir.remove();
 	}
 });
+
+it.skipIf(process.platform === "win32")(
+	"cancels a touch-tracked disowned nohup unit that ignores TERM until its OS process exits",
+	async () => {
+		const dir = TempDir.createSync("omp-unit-touch-nohup-");
+		const shell = new Shell();
+		const script = path.join(dir.path(), "ignore-term.sh");
+		const ready = path.join(dir.path(), "ready");
+		let child: Process | null = null;
+		let pid: number | undefined;
+		try {
+			await fs.writeFile(script, `#!/bin/sh\ntrap '' TERM\ntouch ${ready}\nexec /bin/sleep 60\n`, {
+				mode: 0o755,
+			});
+			const routeId = `touch-job-${process.pid}-${Date.now()}`;
+			const result = await shell.run({
+				cwd: dir.path(),
+				observeJobs: true,
+				env: { PI_TOUCH_ID: routeId },
+				filesystem: {
+					nativeLocalPaths: true,
+					handler: async () => {
+						throw new Error("native paths must not call the filesystem handler");
+					},
+					onFileChange: () => {},
+				},
+				command: `export PI_TOUCH_ID=${routeId}; nohup ${script} & disown`,
+			});
+			expect(result.exitCode).toBe(0);
+			const target = result.jobs.find(job => job.detached);
+			if (!target?.pid) throw new Error(`missing tracked nohup job: ${JSON.stringify(result.jobs)}`);
+			pid = target.pid;
+			child = Process.fromPid(pid);
+			if (!child) throw new Error("tracked nohup process is not running");
+
+			for (let waited = 0; !(await Bun.file(ready).exists()); waited += 10) {
+				if (waited >= 5_000) throw new Error("tracked nohup process did not report ready");
+				await Bun.sleep(10);
+			}
+
+			expect(shell.cancelJob(target.token)).toBe(true);
+			// The unit settles at TERM because its shell side unwinds; the OS process
+			// itself must still die when TERM is ignored and escalation runs.
+			expect(await child.waitForExit({ timeoutMs: 5_000 })).toBe(true);
+			const deadline = Date.now() + 5_000;
+			while (!shell.jobExit(target.token) && Date.now() < deadline) await Bun.sleep(20);
+			expect(shell.jobExit(target.token)?.kind).toBe("cancelled");
+		} finally {
+			if (pid !== undefined) {
+				try {
+					process.kill(pid, "SIGKILL");
+				} catch {}
+			}
+			shell.onJobEvent(null);
+			await dir.remove();
+		}
+	},
+	20_000,
+);
 
 it.skipIf(process.platform === "win32")(
 	"host exit leaves externalHost children alive but stops interactive children",

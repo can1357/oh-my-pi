@@ -2960,15 +2960,17 @@ impl Shell {
 	/// Signal one unit only. Session control queues each nested unit with its
 	/// own KILL deadline, so escalation survives a parent's earlier exit.
 	pub(crate) fn signal_unit(&mut self, token: JobToken, sig: Signal) -> bool {
-		let Some(job) = self
+		let job = self
 			.k
 			.units
 			.values()
 			.find(|u| u.token == token)
-			.map(|u| u.job)
-		else {
-			return false;
-		};
+			.map(|u| u.job);
+		// A unit's vproc can be reaped out of `k.units` while a leftover frame (a
+		// nested `nohup` subshell) still holds its `Live::Ext`: the virtual job
+		// signal no longer reaches that handle, so signal it directly or KILL
+		// escalation after an ignored TERM would never be delivered.
+		let mut leftover = 0usize;
 		for p in self
 			.procs
 			.iter_mut()
@@ -2978,11 +2980,19 @@ impl Shell {
 			for frame in &mut p.frames {
 				if let Some(Live::Ext(ext)) = frame.scratch.as_mut().map(|s| &mut s.live) {
 					ext.take_custody();
+					if job.is_none() {
+						let _ = ext.signal(sig);
+						leftover += 1;
+					}
 				}
 			}
 		}
-		self.control().signal(SigTarget::Job(job), sig);
-		true
+		if let Some(job) = job {
+			self.control().signal(SigTarget::Job(job), sig);
+			true
+		} else {
+			leftover > 0
+		}
 	}
 
 	/// Whether root run `run` (a [`VprocSel::Root`] script) ended through
