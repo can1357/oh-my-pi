@@ -261,7 +261,7 @@ impl AtSpiAx {
 		let action = Self::action(&self.connection, option)
 			.await
 			.map_err(failure)?;
-		let names = action_names(&action).await.map_err(failure)?;
+		let names = action_names(&action, None).await.map_err(failure)?;
 		let Some(index) = choose_action(names.iter().map(String::as_str)) else {
 			return Ok(None);
 		};

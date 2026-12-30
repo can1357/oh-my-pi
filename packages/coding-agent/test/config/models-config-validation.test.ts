@@ -48,6 +48,7 @@ describe("ModelsConfigSchema compat overrides", () => {
 		["supportsThinkingBindingControls", "bedrock-converse-stream", "model"],
 		["statefulResponses", "openai-responses", "provider"],
 		["supportsConfigurationUpdate", "openai-responses", "provider"],
+		["supportsObfuscationOptOut", "openai-responses", "provider"],
 		["stripImageInput", "openai-completions", "model"],
 		["neutralizeDeepseekSpecialTokens", "openai-completions", "model"],
 		["encryptedReasoningTrace", "openai-completions", "model"],
@@ -102,7 +103,7 @@ describe("model kind must match its api", () => {
 	const validate = (config: Omit<ProviderValidationConfig, "baseUrl">) => () =>
 		validateProviderConfiguration("gateway", { baseUrl, apiKey: "key", ...config }, "models-config");
 
-	test("accepts kinds an api serves, including image on generate_image chat transports, and rejects others", () => {
+	test("accepts kinds an api serves, including image on chat transports that generate images, and rejects others", () => {
 		const accepted: [string, string, string][] = [
 			["img", "openai-images", "image"],
 			["gpt-image-2", "openai-responses", "image"],

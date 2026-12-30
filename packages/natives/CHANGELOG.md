@@ -2,10 +2,72 @@
 
 ## [Unreleased]
 
+## [19.9.1] - 2026-12-30
+
+### Breaking Changes
+
+- `RunTrace.snapshotSince()` now returns a promise and serializes the update off the JS thread.
+
 ### Fixed
 
-- Fixed `Shell` builtins on Linux losing piped or here-document input they share with a running external program, as in `gen | cmp - <(gzip -dc f)` or a `read` loop that starts background programs ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- Fixed ending a process group whose id is 1 signalling every process you may signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
+- On Windows, file change tracking no longer opens named pipes and devices that a tracked program or shell command is about to open ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).
+- Pressing Enter now opens URLs typed by the `computer` tool into Helium's address bar on macOS ([#24950](https://github.com/can1357/oh-my-pi/pull/24950) by [@krax1337](https://github.com/krax1337)).
+- The embedded direnv builtin now reads a watch list from direnv releases before 2.32.3, which name the fields `Path`, `Modtime` and `Exists`. An `.envrc` whose `watch_file` ran one of those releases re-executed on every command instead of being reused ([#24972](https://github.com/can1357/oh-my-pi/pull/24972) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed async WASM initialization staying stuck on the first error, so a later call can retry with a different source ([#24825](https://github.com/can1357/oh-my-pi/pull/24825) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.9.0] - 2026-12-29
+
+### Added
+
+- On Unix, use `Shell.run({ termSignal })` to forward `SIGTERM` and `Process.terminate({ group: true, rootForwardsTerm: true })` to enforce the shutdown deadline for the process group ([#24644](https://github.com/can1357/oh-my-pi/issues/24644), [#24944](https://github.com/can1357/oh-my-pi/pull/24944) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Added `Shell.runStreams()` to read stdout and stderr as separate byte streams while preserving shell session state ([#24340](https://github.com/can1357/oh-my-pi/pull/24340) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
+
+### Changed
+
+- `structuredPatchHunks()` and `DiffStream` are significantly faster for diffs with more than 5,120 additions and deletions combined. These large diffs may report more changed lines in files with moved or repeated blocks ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
+
+## [19.8.16] - 2026-12-29
+
+### Added
+
+- Read Finder file selections from the macOS clipboard with `readMacFileUrlsFromClipboard()`, and preserve original clipboard image formats on Linux with `readImageFromClipboard({ preserveEncoding: true })`.
+
+### Changed
+
+- SVG and PDF previews now render text even when no fonts are installed. PDF extraction also recognizes headings, lists, and tables from the page layout.
+- Linux accessibility queries with `ax()` and `find()` now read Chrome windows about 15% faster and gedit windows about 8% faster ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Fixed letter shortcuts such as `ctrl+c` in `computer` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
+- PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error if they are cancelled or time out before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
+- Built-in `pgrep` now includes the calling host process if it matches and ancestor processes are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.15] - 2026-12-27
+
+### Changed
+
+- The `computer` tool’s `find()` is about one-third faster in macOS windows with long lists ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Fixed `computer.ax()` incorrectly reporting elements in macOS Contacts rows as unreadable ([#24512](https://github.com/can1357/oh-my-pi/pull/24512) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed macOS takeover clicks and mouse holds being ignored in Blender and other apps that rely on the last pointer position ([#24509](https://github.com/can1357/oh-my-pi/pull/24509) by [@will-bogusz](https://github.com/will-bogusz)).
+- The embedded shell’s `env NAME=VALUE command` now preserves non-UTF-8 bytes in environment values passed to the command ([#24638](https://github.com/can1357/oh-my-pi/issues/24638)).
+- Improved Windows accessibility performance: `ax()` and `find()` took less than half as long in tests across six built-in apps ([#24447](https://github.com/can1357/oh-my-pi/pull/24447) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed false Windows input failures when background `type` or `press` closes a dialog with Return, or when takeover input opens or closes a window ([#24496](https://github.com/can1357/oh-my-pi/pull/24496) by [@will-bogusz](https://github.com/will-bogusz), [#24489](https://github.com/can1357/oh-my-pi/pull/24489) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed shell builtins losing piped or here-document input shared with a running external program ([#23555](https://github.com/can1357/oh-my-pi/issues/23555), [#24225](https://github.com/can1357/oh-my-pi/pull/24225) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Fixed terminating process group 1 incorrectly sending the signal to every process the caller could signal ([#24034](https://github.com/can1357/oh-my-pi/issues/24034), [#24060](https://github.com/can1357/oh-my-pi/pull/24060) by [@koeria](https://github.com/koeria)).
+- macOS installations via npm and Bun now receive the same Developer ID–signed and notarized native addon as the standalone binary.
+- Fixed background clicks on macOS 27 unexpectedly stretching resizable windows and background drags pressing controls twice ([#24508](https://github.com/can1357/oh-my-pi/pull/24508) by [@will-bogusz](https://github.com/will-bogusz)).
+- On macOS, `press()`, `perform()`, and `raise()` now throw `AxUnconfirmed` when the action’s outcome cannot be verified instead of reporting a definite failure ([#24510](https://github.com/can1357/oh-my-pi/pull/24510) by [@will-bogusz](https://github.com/will-bogusz)).
+- Sped up `computer` screenshots, zoom operations, and window lookups on macOS ([#24511](https://github.com/can1357/oh-my-pi/pull/24511) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed `computer` shortcuts sending the wrong keys or failing under some Windows and X11 keyboard layouts. On X11, `press("a")` now sends lowercase `a` even with Caps Lock on ([#24475](https://github.com/can1357/oh-my-pi/pull/24475) by [@will-bogusz](https://github.com/will-bogusz), [#24477](https://github.com/can1357/oh-my-pi/pull/24477) by [@will-bogusz](https://github.com/will-bogusz)).
+- On Windows, background typing now warns when text may still be queued in an unresponsive app instead of reporting it as delivered, helping avoid duplicate input on retry ([#24518](https://github.com/can1357/oh-my-pi/pull/24518) by [@will-bogusz](https://github.com/will-bogusz)).
+- On macOS, `computer.apps.open()` now selects the running copy when an app name or ID matches multiple installations and only one is running ([#24395](https://github.com/can1357/oh-my-pi/pull/24395) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed macOS `setValue` incorrectly throwing `AxFailed` after successfully writing to a password field ([#24381](https://github.com/can1357/oh-my-pi/pull/24381) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed cancelled or timed-out macOS computer calls still pressing controls, raising windows, or writing values after a slow app responded ([#24382](https://github.com/can1357/oh-my-pi/pull/24382) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed macOS `el.press()` reporting success without activating controls in Electron 35–44 apps. `el.click()` now scrolls offscreen Chromium controls into view before clicking them ([#24426](https://github.com/can1357/oh-my-pi/pull/24426) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.8.13] - 2026-12-24
 
@@ -2289,97 +2351,4 @@
 
 - Fixed background bash jobs pinning the JS main thread at ~200% CPU when the child process emits output in many tiny writes (printf-style progress, llama-cli token streams). `pi_shell`'s pipe reader forwarded every chunk through a separate `ThreadsafeFunction::call` per kernel `read(2)`, so a chatty child produced millions of cross-thread napi callbacks that the JS main thread had to drain serially — even after the child exited, the queue kept the process saturated for seconds. The bridge now greedily coalesces every chunk already in the mpsc queue into a single batched call (capped at 64 KiB) before crossing into JS, collapsing 1-byte writes into one napi dispatch and bringing the steady-state callback rate back to the JS event-loop's throughput.
 
-## [15.5.9] - 2026-05-28
-
-### Changed
-
-- Changed native addon extraction to skip re-extracting cached `.node` files when their size already matches embedded archive metadata
-- Changed standalone binaries to embed native addons as a compressed tarball and unpack them into the versioned native cache on first run instead of embedding each `.node` file uncompressed.
-
-### Fixed
-
-- Fixed CI native addon builds retaining ELF debug and symbol sections in release artifacts; stripped builds are now verified to reject `.debug_*`, `.zdebug_*`, `.symtab`, and `.strtab` sections.
-
-### Security
-
-- Hardened embedded addon archive extraction by rejecting unsafe entry names and non-file archive entries before writing binaries to disk
-
-## [15.5.4] - 2026-05-27
-
-### Added
-
-- Added `Hashline` class with methods to format headers, parse/apply hashline edits, split inputs, compute diffs, generate previews, and recover from stale hashes
-- Added `HashlineChunker` class to stream UTF-8 text into numbered hashline chunks incrementally
-- Added `HashlineCursorKind`, `HashlineEditKind`, and `HashlineTokenKind` exports for hashline cursor/edit/token discrimination
-- Added `unfoldUntilLines` and `unfoldLimitLines` options to `SummaryOptions` to control BFS unfold visibility with an optional hard cap
-
-## [15.5.0] - 2026-05-26
-
-### Fixed
-
-- Fixed bash heredocs (`<<`) and here-strings (`<<<`) deadlocking the shell on Windows past ~4 KiB and on macOS past 16-64 KiB. `brush_core::interp::setup_open_file_with_contents` wrote the entire body into an anonymous pipe synchronously before handing the reader to the next command; once the body exceeded the OS pipe buffer the writer blocked forever and the `bash` tool timed out at the hard 305 s ceiling without ever launching the consumer. The Linux fast path still uses `F_SETPIPE_SZ` to grow the pipe in-place; every other OS-threaded platform (and Linux bodies above `pipe-max-size`) now decouples the write onto a fire-and-forget thread that terminates naturally on drain or `BrokenPipe`; no-thread targets keep the upstream synchronous path so heredocs do not fail at thread spawn.
-
-## [15.3.2] - 2026-05-25
-
-### Fixed
-
-- Fixed `matchesKey` claiming `ctrl+m`/`ctrl+j`/`ctrl+i`/`ctrl+h`/`ctrl+[` for the single bytes terminals emit for Enter/Tab/Backspace/Escape in legacy mode. Pressing Enter no longer triggers a `ctrl+m` binding; the named keys now own those bytes and the colliding `ctrl+<letter>` combinations only match when the terminal disambiguates via the Kitty keyboard protocol or `modifyOtherKeys`. The same gate now also applies to `ctrl+alt+<letter>` legacy `ESC + <ctrl-char>` sequences (e.g. `\x1b\r` is Alt+Enter, not Ctrl+Alt+M). ([#1354](https://github.com/can1357/oh-my-pi/issues/1354))
-
-## [15.0.2] - 2026-05-15
-
-### Added
-
-- Added a per-release version sentinel napi export (`__piNativesV{major}_{minor}_{patch}`). The Rust `js_name` is bumped in lock-step with the package version by `scripts/release.ts`; the JS loader computes the expected name from `package.json#version` and throws an actionable error when the on-disk `.node` doesn't expose it. This converts the silent `<sym> is not a function` crash from a stale addon into a load-time failure pointing at the real fix.
-- Added `applyBashFixups(command)` — a synchronous brush-parser-driven rewrite that strips trailing `| head|tail …`, redundant `2>&1`, and the `|&` shorthand from top-level pipelines, returning `{ command, stripped }`. Replaces the hand-rolled top-level mask scanner in `pi-coding-agent`; tokenization, quoting, heredocs, command substitution, and nested compound commands are now handled by the real shell AST instead of regex/character-walking. Lives in `pi_shell::fixup` on the Rust side.
-
-### Fixed
-
-- Fixed `<sym> is not a function` crashes on Windows after `bun install -g @oh-my-pi/pi-coding-agent` updates while an `omp` process was running. Bun cannot overwrite a locked `node_modules/@oh-my-pi/pi-natives/native/pi_natives.win32-x64.node` and silently keeps the old binary alongside the new ESM wrapper, so the next launch loads mismatched code. The loader now mirrors the addon into `~/.omp/natives/<version>/` on Windows npm installs and prefers that copy at load time — each version gets its own filesystem path, so future updates land in `node_modules` unchallenged. The new version sentinel detects any remaining drift up front.
-- Fixed `$env:NAME` PowerShell references being collapsed to `:NAME` when brush forwarded a command to a PowerShell (or any) subprocess. `pi-shell` now defines `env=$env` as a non-exported global on every brush session so the bash parameter expansion of `$env` yields the literal `$env`, leaving `$env:NAME` intact. User-driven assignments (`env=prod`) push their own command-scope binding and shadow the fallback, preserving the bash POSIX contract. ([#1079](https://github.com/can1357/oh-my-pi/issues/1079))
-
-## [15.0.1] - 2026-05-14
-
-### Breaking Changes
-
-- Raised the minimum required Bun runtime version to >=1.3.14
-- Removed `PhotonImage` class, `ImageFormat` enum, and `SamplingFilter` enum from native exports. General-purpose image decode/resize/encode now uses [`Bun.Image`](https://bun.com/docs/runtime/image), which ships in Bun 1.3.14+ with statically-linked libjpeg-turbo, libspng, and libwebp plus SIMD geometry kernels — same operations, zero native-addon footprint. `encodeSixel` stays (no Bun equivalent for the SIXEL terminal protocol).
-- Removed `webp` Rust workspace dependency along with `PhotonImage`'s WebP encoder.
-
-## [14.9.9] - 2026-05-12
-
-### Breaking Changes
-
-- Removed `projfsOverlayProbe`, `projfsOverlayStart`, and `projfsOverlayStop` overlays APIs and `ProjfsOverlayProbeResult` type from the public natives interface
-
-### Added
-
-- Added unified isolation APIs `isoBackend`, `isoProbe`, `isoResolve`, `isoStart`, `isoStop`, `isoDiff`, and `isoIsUnavailableError` for selecting, probing, resolving, starting, stopping, and diffing isolated filesystems
-- Added `IsoBackendKind`, `IsoChangeKind`, `IsoDiff`, `IsoFileChange`, `IsoProbeResult`, and `IsoResolveResult` type exports to describe isolation backend capabilities and diff outcomes
-
-### Changed
-
-- Changed `native` exports to remove the platform-specific ProjFS-only overlay surface in favor of generic isolation controls
-
-## [14.9.5] - 2026-05-12
-
-### Fixed
-
-- Fixed shell cancellation occasionally killing the harness. The `pi_shell` descendant tracker harvested every descendant's `pgid` into the kill set, so any subprocess that inherited the harness's pgid (any helper spawned via APIs that do not call `setpgid` — sibling LSP/MCP processes, etc.) dragged `harness.pgid` into the list and the follow-up `kill(-harness.pgid, SIGTERM)` terminated the harness alongside the targets. The classifier now only adopts a `pgid` when its leader is itself one of the new descendants, and `kill_process_group` refuses the harness's own process group as a last-line defense.
-- Fixed macOS process-tree termination silently doing nothing. The descendant walk relied on `proc_listchildpids`, which on recent darwin kernels (25.4+) returns no entries when a process queries its own children, so `Process::descendants` came back empty and tree-kill cleanup never reached grandchildren. The walk now builds a one-shot `ppid → [pid]` map from `proc_listallpids` + `proc_pidinfo`, matching the approach already used by `find_by_path` and the Windows Toolhelp path.
-
-### Changed
-
-- Removed the 20 Hz background descendant tracker that scanned the harness's process tree for the entire lifetime of every shell command. Cancellation now does a small rescan-and-signal loop on demand (up to three waves — SIGTERM, then SIGKILL, then SIGKILL — with early exit as soon as no descendants remain). The previous tracker existed to pin process identities against PID reuse races, but `Process::from_pid` already pins identity by kernel start time / pidfd, so the constant scanning paid for nothing and added meaningful syscall load on macOS where each scan now does `proc_listallpids` + `proc_pidinfo` per pid.
-
-## [14.9.3] - 2026-05-10
-
-### Added
-
-- Added `idle`, `system`, and `user` options to `MacOSPowerAssertion` so callers can request specific macOS sleep-prevention modes (`caffeinate -i`, `-s`, and `-u`) in addition to the existing `display` option
-- Added support for combining multiple macOS power assertion flags in a single `MacOSPowerAssertion` handle
-
-### Changed
-
-- Changed `MacOSPowerAssertion.stop()` documentation to indicate it releases all held assertions and is safe to call repeatedly as a no-op
-
-Older entries are archived in [packages/natives/CHANGELOG.md@c8c16c38bce7](https://github.com/can1357/oh-my-pi/blob/c8c16c38bce7ac649c4227f382191ffecfee8274/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@f2525b3517ba](https://github.com/can1357/oh-my-pi/blob/f2525b3517ba84a4bbc58d16df137c32b4c7d4c7/packages/natives/CHANGELOG.md).
