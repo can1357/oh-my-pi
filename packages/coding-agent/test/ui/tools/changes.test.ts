@@ -129,6 +129,16 @@ describe("cut-short patch cards", () => {
 		expect(text).toContain("+1 more file changed");
 	});
 
+	it("names an addition too large to preview when it is the first change of an imported patch", async () => {
+		const text = await importedPatchCard({
+			"/w/big.ts": { type: "add", content: "x\n".repeat(200_000) },
+			"/w/a.ts": update,
+		});
+		expect(text).toContain("big.ts");
+		expect(text).toContain("+1 more file changed");
+		expect(text).toContain("Diff preview omitted: change exceeds the preview limit.");
+	});
+
 	it("says a preview was omitted on a saved result that has a diff but no count", () => {
 		const text = toolText({
 			name: "edit",
