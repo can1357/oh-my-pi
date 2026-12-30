@@ -374,14 +374,7 @@ describe("bash shortcut command", () => {
 
 				await pending;
 				expect(passthrough).toBe(false);
-				expect(written).toEqual([
-					"a",
-					"\x1b[200~early\x1b[201~",
-					"y",
-					"\x0f",
-					"\x1b[200~a\nβ\tc\x1b[201~",
-					"\r",
-				]);
+				expect(written).toEqual(["a", "\x1b[200~early\x1b[201~", "y", "\x0f", "\x1b[200~a\nβ\tc\x1b[201~", "\r"]);
 				expect(globalExpansions).toBe(0);
 				// Esc stays the cancel key; mouse reports and focused dialogs keep their input.
 				expect(pressed).toEqual({
