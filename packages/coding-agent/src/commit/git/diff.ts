@@ -3,7 +3,7 @@ import { parseGitDiffSectionPaths, splitPatchSections } from "../../utils/git-di
 
 export function parseFileDiffs(diff: string): FileDiff[] {
 	const sections: FileDiff[] = [];
-	// Split on a line-start lookahead so each block keeps its terminating
+	// Split before each header so each block keeps its terminating
 	// newline(s) verbatim. Consuming the delimiter would drop the blank line
 	// that terminates a `GIT binary patch` block, corrupting binary diffs on
 	// rebuild (issue #8899).

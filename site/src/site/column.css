@@ -1,0 +1,24 @@
+/* The column of omp.sh, for every route: eighteen tiles wide. Eighteen tiles need a smaller tile on a
+   mid-sized window, so half a tile of bare wall stays on either side; the bar and the closing plate
+   of the site frame follow the column. */
+
+.skip-link {
+   position: fixed;
+   inset: 0 auto auto 0;
+   z-index: 10000;
+   padding: 0.75rem 1rem;
+   color: var(--ink);
+   background: var(--pane);
+   transform: translateY(-100%);
+}
+
+.skip-link:focus {
+   transform: none;
+}
+
+@media (min-width: 1080px) {
+   :root {
+      --u: clamp(56px, calc(100vw / 19), 80px);
+      --site-footer-width: calc(18 * var(--u));
+   }
+}
