@@ -1099,6 +1099,7 @@ export class AcpAgent implements Agent {
 	#sessions = new Map<string, ManagedSessionRecord>();
 	/** Tail of the queued operations per lock key ({@link AcpAgent.#serialize}). */
 	#operations = new Map<string, Promise<void>>();
+	#handleWrites: Promise<void> = Promise.resolve();
 	#disposePromise: Promise<void> | undefined;
 	#cleanupRegistered = false;
 	#clientCapabilities: ClientCapabilities | undefined;
