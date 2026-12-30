@@ -6,9 +6,10 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { type ImageGenParams, imageGenTool } from "@oh-my-pi/pi-coding-agent/tools/image-gen";
+import { refreshMediaKinds } from "@oh-my-pi/pi-coding-agent/stencil/media-roster";
+import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context";
+import { generateImageMedia, type ImageParams } from "@oh-my-pi/pi-coding-agent/tools/media-image";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { hasFsCode, removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -54,6 +55,8 @@ function createRegistry(models: Model<Api>[], credentials: Record<string, string
 	return registry;
 }
 
+const mediaRow = (kind: string) => ({ id: `fal/${kind}`, name: kind, kind, category: kind, description: "" });
+
 interface ContextOptions {
 	models: Model<Api>[];
 	settings?: Settings;
@@ -62,16 +65,13 @@ interface ContextOptions {
 	credentials?: Record<string, string | undefined>;
 }
 
-function createContext(options: ContextOptions): CustomToolContext {
+function createContext(options: ContextOptions): MediaContext {
 	return {
 		fetch: options.fetch,
 		sessionManager: SessionManager.inMemory("/tmp"),
 		modelRegistry: createRegistry(options.models, options.credentials),
 		model: options.activeModel,
 		settings: options.settings ?? Settings.isolated(),
-		isIdle: () => true,
-		hasQueuedMessages: () => false,
-		abort: () => {},
 	};
 }
 
@@ -98,10 +98,10 @@ function hostedResponse(): Response {
 	);
 }
 
-async function generate(ctx: CustomToolContext, params: Partial<ImageGenParams> = {}) {
-	const result = await imageGenTool.execute("image-gen", { subject: "a lighthouse", ...params }, undefined, ctx);
-	generatedImagePaths.push(...(result.details?.imagePaths ?? []));
-	return result;
+async function generate(ctx: MediaContext, params: Partial<ImageParams> = {}) {
+	const outcome = await generateImageMedia({ subject: "a lighthouse", ...params }, ctx, undefined);
+	generatedImagePaths.push(...outcome.details.imagePaths);
+	return outcome;
 }
 
 function imageRole(primary: Model<Api>, fallback?: Model<Api>): Settings {
@@ -127,7 +127,7 @@ function imageClient(
 			return respond(requests.length - 1);
 		},
 	});
-	return { ctx, requests, run: (params?: Partial<ImageGenParams>) => generate(ctx, params) };
+	return { ctx, requests, run: (params?: Partial<ImageParams>) => generate(ctx, params) };
 }
 
 const first = catalogModel("deepinfra", "first-image", "openai-images");
@@ -150,7 +150,7 @@ function codexClient(respond: () => Response) {
 
 const input = [{ data: PNG_DATA, mime_type: "image/png" }];
 
-describe("imageGenTool catalog routing", () => {
+describe("image requests by catalog model", () => {
 	afterEach(() => vi.restoreAllMocks());
 
 	it("offline skips a foreign image backend and uses a same-provider fallback", async () => {
@@ -185,6 +185,58 @@ describe("imageGenTool catalog routing", () => {
 		const flux = catalogModel("deepinfra", "black-forest-labs/FLUX-2-pro", "openai-images");
 		const both = imageClient({ models: [...stencil, flux], activeModel: session });
 		expect((await both.run()).details?.provider).toBe("deepinfra");
+	});
+
+	it("runs a fal model on the omp pass by selector and by role, never by default", async () => {
+		const fal = catalogModel("stencil", "fal/openai/gpt-image-2", "openai-images");
+		const curated = catalogModel("stencil", "xai/grok-imagine-image-2.0", "openai-images");
+		const ran = async (settings?: Settings, params?: Partial<ImageParams>) => {
+			const sent: unknown[] = [];
+			const fetch: FetchImpl = async (input, init) => {
+				sent.push([String(input), JSON.parse(String(init?.body)).model]);
+				return imageResponse();
+			};
+			await generate(createContext({ models: [fal, curated], settings, fetch }), params);
+			return sent;
+		};
+		const url = "https://stencil.example/v1/images/generations";
+		expect(await ran(undefined, { model: `stencil/${fal.id}` })).toEqual([[url, fal.id]]);
+		expect(await ran(imageRole(fal))).toEqual([[url, fal.id]]);
+		expect(await ran()).toEqual([[url, curated.id]]);
+	});
+
+	it("does not pay another model for an image whose job is still running", async () => {
+		const fal = catalogModel("stencil", "fal/slow", "openai-images");
+		const fallback = catalogModel("deepinfra", "fast", "openai-images");
+		const urls: string[] = [];
+		const fetch: FetchImpl = async input => {
+			urls.push(String(input));
+			return Response.json({ error: { type: "job_running", message: "running", jobId: "job_9" } }, { status: 504 });
+		};
+		const ctx = createContext({ models: [fal, fallback], settings: imageRole(fal, fallback), fetch });
+		const failure = async () => {
+			urls.length = 0;
+			const error = await generate(ctx).catch((cause: Error) => cause);
+			expect(urls).toEqual(["https://stencil.example/v1/images/generations"]);
+			return error instanceof Error ? error.message : "";
+		};
+		const saved = process.env.STENCIL_CLOUD_URL;
+		process.env.STENCIL_CLOUD_URL = "https://job-hint.example.test";
+		try {
+			// Without a hosted roster the tool has no `job` op to point at.
+			const unlisted = await failure();
+			expect(unlisted).toContain("job_9");
+			expect(unlisted).not.toContain("media.job");
+			const listed: FetchImpl = async input =>
+				Response.json({
+					data: new URL(String(input)).searchParams.get("kind") === "image" ? [mediaRow("image")] : [],
+				});
+			await refreshMediaKinds({ authStorage: ctx.modelRegistry.authStorage, sessionId: undefined, fetch: listed });
+			expect(await failure()).toContain('media.job.get("job_9")');
+		} finally {
+			if (saved === undefined) delete process.env.STENCIL_CLOUD_URL;
+			else process.env.STENCIL_CLOUD_URL = saved;
+		}
 	});
 
 	it("tries the session model's image swap before the default chain", async () => {
@@ -241,7 +293,7 @@ describe("imageGenTool catalog routing", () => {
 		const { run, requests } = imageClient({ models: [first], settings: imageRole(first) }, index =>
 			index === 0 ? new Response("missing edits", { status: 404 }) : imageResponse(),
 		);
-		await run({ input });
+		await run({ images: input });
 		expect(requests.map(req => req.url)).toEqual([
 			"https://deepinfra.example/v1/images/edits",
 			"https://deepinfra.example/v1/images/generations",
@@ -259,7 +311,7 @@ describe("imageGenTool catalog routing", () => {
 		const { run, requests } = imageClient({ models: [second], settings: imageRole(second) }, () =>
 			imageResponse("image/webp"),
 		);
-		const result = await run({ input, aspect_ratio: "16:9" });
+		const result = await run({ images: input, aspect_ratio: "16:9" });
 		expect(requests[0]?.body).toMatchObject({
 			model: "second-image",
 			n: 1,
@@ -270,7 +322,7 @@ describe("imageGenTool catalog routing", () => {
 			expect.objectContaining({ type: "text" }),
 			{ type: "image", data: PNG_DATA, mimeType: "image/webp" },
 		]);
-		expect(result.details?.imagePaths).toHaveLength(1);
+		expect(result.details).toMatchObject({ imagePaths: [expect.any(String)] });
 	});
 
 	it("uses the selected Gemini catalog id and base URL", async () => {
@@ -353,7 +405,9 @@ describe("imageGenTool catalog routing", () => {
 		if (image?.type !== "image") throw new Error("Expected an image");
 		const dimensions = { width: 1024, height: 1536 };
 		expect(await new Bun.Image(Buffer.from(image.data, "base64")).metadata()).toMatchObject(dimensions);
-		expect(await new Bun.Image(fs.readFileSync(result.details!.imagePaths[0]!)).metadata()).toMatchObject(dimensions);
+		expect(await new Bun.Image(fs.readFileSync(result.details!.imagePaths![0]!)).metadata()).toMatchObject(
+			dimensions,
+		);
 	});
 
 	it.skipIf(process.platform === "win32")(
@@ -374,17 +428,14 @@ describe("imageGenTool catalog routing", () => {
 						return imageResponse();
 					},
 				});
-				const loading = imageGenTool
-					.execute(
-						"special-image",
-						{ subject: "edit", model: "deepinfra/test-image", input: [{ path: fifo }] },
-						undefined,
-						ctx,
-					)
-					.then(
-						() => undefined,
-						error => error,
-					);
+				const loading = generateImageMedia(
+					{ subject: "edit", model: "deepinfra/test-image", images: [{ path: fifo }] },
+					ctx,
+					undefined,
+				).then(
+					() => undefined,
+					error => error,
+				);
 				const outcome = await Promise.race([loading, Bun.sleep(1_500).then(() => "HUNG" as const)]);
 				if (outcome === "HUNG") {
 					try {

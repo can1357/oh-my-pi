@@ -83,6 +83,15 @@ describe("OpenAI-family output-token cap", () => {
 		expect(await sentCap(getBundledModel(provider, "muse-spark-1.1") as Model)).toBe(131_072);
 	});
 
+	it.each([
+		["google/gemini-4-neon", 131_072],
+		["deepseek/deepseek-v4.1-flash", CAP],
+	])("asks Stencil for up to 128k only where Cloud resumes long replies: %s", async (id, expected) => {
+		expect(await sentCap(model("openai-completions", "stencil", id, "https://cloud.stencil.so/v1", 262_144))).toBe(
+			expected,
+		);
+	});
+
 	// First-party DeepSeek Flash: a synthetic spec exercises the KDL clamp rule instead of the bundled snapshot.
 	it.each(["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"])(
 		"lets first-party DeepSeek %s requests use the documented 384k output cap",
