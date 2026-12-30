@@ -176,6 +176,15 @@ describe("tool path arrays", () => {
 		expect(details.missingPaths).toEqual(["missing.txt"]);
 	});
 
+	it("grep keeps ranged surviving entries and skips missing ranged peers", async () => {
+		const dir = await freshDir({ "example.txt": "needle first line\nneedle second line\n" });
+		const { text, details } = await run("grep", { pattern: "needle", path: "example.txt:1-1;missing.txt:1-1" }, dir);
+		expect(text).toMatch(/\*1[:|]needle first line/);
+		expect(text).not.toContain("needle second line");
+		expect(text).toContain("Skipped missing paths: missing.txt");
+		expect(details.missingPaths).toEqual(["missing.txt"]);
+	});
+
 	it("grep keeps a missing `;` entry whole instead of re-splitting it on whitespace (#23568)", async () => {
 		const dir = await freshDir({
 			"one.md": "MARK one\n",

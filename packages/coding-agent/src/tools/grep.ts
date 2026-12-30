@@ -44,7 +44,6 @@ import {
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
 	isLineInRanges,
-	normalizePathLikeInput,
 	parseSearchPath,
 	probeLiteralPathExists,
 	relativeSearchResultPath,
@@ -631,14 +630,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				});
 				const { searchPath, isDirectory, multiTargets, exactFilePaths, missingPaths, globFilter } = scope;
 				const router = InternalUrlRouter.instance();
-				// Scope resolution already identified missing entries. Match its normalized
-				// input spellings without reinterpreting literal glob-shaped filenames.
-				const pathKey = (value: string): string => {
-					const normalized = normalizePathLikeInput(value);
-					const url = router.normalize(normalized);
-					return router.canHandle(url) ? url : normalized;
-				};
-				const missingPathKeys = new Set(missingPaths.map(pathKey));
 				// Build the per-file line-range filter after URL materialization has run:
 				// archive entries are keyed by scratch path, external URL entries by read-cache
 				// content path, internal URLs by their URL, and ordinary files by their resolved path.
@@ -648,8 +639,6 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					const resolved = resolvedPaths[idx];
 					if (!resolved) continue;
 					const urlFile = scope.urlFiles.get(spec.clean);
-					const rangePath = urlFile ?? resolved;
-					if (missingPathKeys.has(pathKey(rangePath))) continue;
 					if (urlFile) {
 						mergeRangesInto(rangesByAbsPath, urlFile, spec.ranges);
 						continue;
@@ -660,10 +649,8 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 							? resolved
 							: path.resolve(await resolveReadPath(resolved, this.session.cwd));
 						const stats = await urlFilesystem.stat(absKey).catch(() => null);
-						if (!stats) {
-							const hint = router.canHandle(resolved) ? "" : snapcompactRecoveryHint(this.session, [resolved]);
-							throw new ToolError(`Path not found for line-range selector: ${spec.original}${hint}`);
-						}
+						// Scope resolution already partitioned out missing entries; skip them here too.
+						if (!stats) continue;
 						if (stats.type !== "file") {
 							throw new ToolError(`Line-range selector requires a single file: ${spec.original} is a directory`);
 						}
