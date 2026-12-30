@@ -36,6 +36,7 @@ describe("plan review opening arm delay", () => {
 		now += APPROVE_ARM_MS - 1;
 		approve(model);
 		expect(picked).toEqual([]);
+		expect(model.notice?.text).toContain("Not approved");
 		now += 1;
 		approve(model);
 		expect(picked).toEqual(["execute"]);

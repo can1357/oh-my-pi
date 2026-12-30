@@ -45,6 +45,9 @@ export interface PlanReviewSlider {
 	onChange?(index: number): void;
 }
 
+/** How long the notice about an approval that came too early stays up. */
+const EARLY_APPROVAL_NOTICE_MS = 3_000;
+
 /** What the review reports to its owner. */
 export interface PlanReviewCallbacks {
 	/** An option was committed (an approval choice or Refine); the review stays up, locked. */
@@ -176,8 +179,8 @@ export class PlanReviewModel {
 	hovered: number | undefined;
 	committed = false;
 	committedLabel: string | undefined;
-	/** The last successful local export, shown above the terminal review's key hints. */
-	saveNotice: string | undefined;
+	/** One line above the key hints: the last successful local export, or an approval that came too early. */
+	notice: { readonly tone: "success" | "warning"; readonly text: string } | undefined;
 	/** The note editor (open while annotating). */
 	annotating = false;
 	draft = { text: "", cursor: 0 };
@@ -226,7 +229,7 @@ export class PlanReviewModel {
 
 	/** Report a completed export while the terminal review obscures the transcript. */
 	setSaveNotice(message: string): void {
-		this.saveNotice = message;
+		this.notice = { tone: "success", text: message };
 		this.touch();
 	}
 
@@ -759,9 +762,20 @@ export class PlanReviewModel {
 		return { label: entry.kind === "refine" ? entry.label : "Save" };
 	}
 
-	/** Whether the opening guard has elapsed so Enter or Approve may commit an approval choice. */
-	#armed(): boolean {
-		return Date.now() - this.#openedAt >= APPROVE_ARM_MS;
+	/** Commit an approval from a key or button, unless the review opened too recently for it to be meant. */
+	#approve(choice: PlanReviewOverlayChoice): void {
+		if (Date.now() - this.#openedAt >= APPROVE_ARM_MS) return this.#commit(choice.id, choice.label);
+		const notice = {
+			tone: "warning",
+			text: "Not approved: the plan had just opened. Press again to approve.",
+		} as const;
+		this.notice = notice;
+		this.touch();
+		setTimeout(() => {
+			if (this.notice !== notice) return;
+			this.notice = undefined;
+			this.touch();
+		}, EARLY_APPROVAL_NOTICE_MS).unref();
 	}
 
 	#commit(id: string, label: string): void {
@@ -775,7 +789,8 @@ export class PlanReviewModel {
 		if (!entry || this.isDisabled(index)) return;
 		if (entry.kind === "save") this.callbacks.onSave?.(this.content());
 		else if (entry.kind === "refine") this.#commit(entry.id, entry.label);
-		else if (!options?.fromKey || this.#armed()) this.#commit(entry.choice.id, entry.choice.label);
+		else if (options?.fromKey) this.#approve(entry.choice);
+		else this.#commit(entry.choice.id, entry.choice.label);
 	}
 
 	#runMain(): void {
@@ -783,9 +798,8 @@ export class PlanReviewModel {
 			this.#commit(this.refine.id, this.refine.label);
 			return;
 		}
-		if (!this.#armed()) return;
 		const choice = this.choices.find(candidate => candidate.disabled === undefined);
-		if (choice) this.#commit(choice.id, choice.label);
+		if (choice) this.#approve(choice);
 	}
 
 	#cancel(): void {
@@ -1329,9 +1343,8 @@ export class PlanReviewModel {
 			const i = act.startsWith("tier:") ? Number(act.slice(5)) : -1;
 			if (Number.isInteger(i) && i >= 0) this.#moveSlider(i - this.sliderIndex);
 		} else if (act === "approve") {
-			if (!this.#armed()) return;
 			const choice = this.choices.find(candidate => candidate.disabled === undefined);
-			if (choice) this.#commit(choice.id, choice.label);
+			if (choice) this.#approve(choice);
 		} else if (act === "refine") {
 			if (this.hasFeedback && this.refine) this.#commit(this.refine.id, this.refine.label);
 		} else if (act === "save") this.callbacks.onSave?.(this.content());
