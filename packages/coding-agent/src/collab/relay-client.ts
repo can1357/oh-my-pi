@@ -60,8 +60,8 @@ export const RELAY_SILENCE_LIMIT_MS = 40_000;
 /**
  * Ceiling on the queue's summed charge: a frame's serialized length, or the bytes a
  * lazy batch's iterator keeps reachable, plus {@link PENDING_SEND_OVERHEAD_BYTES} per
- * entry. The head's charge is waived (see {@link CollabSocket.#fits}), so the true
- * ceiling is this plus one entry. It is the queue's only global bound: a flood of tiny
+ * entry. The head and the first batch are not charged (see {@link CollabSocket.#fits}), so
+ * the true ceiling is this plus those two. It is the queue's only global bound: a flood of tiny
  * frames is bounded by the same number as a few large ones. There is deliberately no
  * entry-count cap: a welcome snapshot holds the head for as long as the relay takes to
  * drain it, and a count cap would end the room for the live frames a busy agent emits
@@ -87,7 +87,7 @@ const WS_BACKPRESSURE_DRAIN_RETRY_MS = 25;
 interface PendingSend {
 	frames: Iterator<CollabFrame | string>;
 	targetPeer: number;
-	/** Payload charged against {@link MAX_PENDING_SEND_BYTES} on top of the per-entry overhead; waived while this entry is the head. */
+	/** Payload charged against {@link MAX_PENDING_SEND_BYTES} on top of the per-entry overhead; waived for the head and the first batch. */
 	bytes: number;
 	/** Materializes frames as the transport drains; the welcome-plus-snapshot batch. */
 	lazy: boolean;
@@ -119,6 +119,11 @@ export class CollabSocket {
 	onClose?: (reason: string, willReconnect: boolean) => void;
 	/** A targeted backlog was discarded to keep the room alive; the peer must resync. Always deferred to a microtask. */
 	onPeerOverload?: (peerId: number) => void;
+	/**
+	 * A batch left the queue, drained or discarded, so one refused by {@link sendBatch}
+	 * may fit now. Always deferred to a microtask.
+	 */
+	onBatchLeft?: () => void;
 
 	readonly #opts: CollabSocketOptions;
 	#ws: WebSocket | null = null;
@@ -282,7 +287,8 @@ export class CollabSocket {
 	 * supersedes a queued one.
 	 *
 	 * @param retainedBytes bytes {@link frames} keeps reachable until it drains; the batch's charge.
-	 * @returns whether the batch was admitted.
+	 * @returns whether the batch was admitted. While {@link isAdmitting} holds for the peer, a
+	 *   refusal means another peer's batch is queued, so {@link onBatchLeft} will follow.
 	 */
 	sendBatch(frames: Iterable<CollabFrame | EncodedFrame>, targetPeer: number, retainedBytes: number): boolean {
 		if (this.#closed) return false;
@@ -319,11 +325,13 @@ export class CollabSocket {
 	#discardWhere(match: (pending: PendingSend) => boolean): number {
 		if (this.#pendingSends.length === 0) return 0;
 		const keep: PendingSend[] = [];
+		let batchLeft = false;
 		for (const pending of this.#pendingSends) {
 			if (!match(pending)) {
 				keep.push(pending);
 				continue;
 			}
+			batchLeft ||= pending.lazy;
 			pending.cancelled = true;
 			pending.onPrepared?.();
 			pending.onPrepared = undefined;
@@ -331,7 +339,15 @@ export class CollabSocket {
 		}
 		const discarded = this.#pendingSends.length - keep.length;
 		this.#pendingSends = keep;
+		if (batchLeft) this.#reportBatchLeft();
 		return discarded;
+	}
+
+	/** Deferred so the owner's next batch cannot re-enter the admission or eviction that made room for it. */
+	#reportBatchLeft(): void {
+		queueMicrotask(() => {
+			if (!this.#closed) this.onBatchLeft?.();
+		});
 	}
 
 	/**
@@ -369,8 +385,10 @@ export class CollabSocket {
 	 *   A replica-bearing broadcast displaces advisories, then sheds the peer
 	 *   holding most of the exhausted resource; a queue of nothing but replica
 	 *   broadcasts is the host's own overload and ends the room.
-	 * - The head's charge is waived, so a session larger than the whole budget is
-	 *   shareable and live traffic queues behind it instead of shedding its peer.
+	 * - The head and the first queued batch are not charged, so a session larger than
+	 *   the whole budget is shareable even behind live traffic, and live traffic queues
+	 *   behind it instead of shedding its peer. A further batch has to fit the budget;
+	 *   a refused one can be sent again on {@link onBatchLeft}.
 	 *
 	 * @returns whether the entry was queued; a refused entry's `onPrepared` has run.
 	 */
@@ -387,13 +405,13 @@ export class CollabSocket {
 			}
 			// Decided against the queue the supersede would leave, so a refused batch
 			// keeps the peer's queued one instead of leaving it with neither.
-			if (!this.#fits(entry.bytes, false, superseded)) return this.#refuse(entry);
+			if (!this.#fits(entry, false, superseded)) return this.#refuse(entry);
 			if (superseded) this.#discardWhere(superseded);
 		}
-		if (!this.#fits(entry.bytes, true)) {
+		if (!this.#fits(entry, true)) {
 			if (entry.advisory) return this.#refuse(entry);
 			this.#discardWhere(pending => pending.advisory);
-			while (!this.#fits(entry.bytes, true)) {
+			while (!this.#fits(entry, true)) {
 				if (this.#shedHeaviestPeer()) continue;
 				this.#failOverload();
 				return this.#refuse(entry);
@@ -411,19 +429,25 @@ export class CollabSocket {
 	}
 
 	/**
-	 * Whether {@link bytes} more fits the queue, optionally as if its advisories, or the
-	 * entries {@link without} matches, were gone. The head is not charged: it is the one
-	 * entry draining, and an entry larger than the budget must still be able to.
+	 * Whether {@link entry} fits the queue, optionally as if its advisories, or the entries
+	 * {@link without} matches, were gone. The head is not charged: it is the one entry
+	 * draining, and an entry larger than the budget must still be able to. Neither is the
+	 * first batch, wherever it stands: a batch may exceed the budget on its own, and live
+	 * traffic may never leave it an empty queue to enter.
 	 */
-	#fits(bytes: number, withAdvisories: boolean, without?: (pending: PendingSend) => boolean): boolean {
+	#fits(entry: PendingSend, withAdvisories: boolean, without?: (pending: PendingSend) => boolean): boolean {
 		let count = 0;
 		let charged = 0;
+		let batchQueued = false;
 		for (const pending of this.#pendingSends) {
 			if ((!withAdvisories && pending.advisory) || without?.(pending)) continue;
 			count++;
-			if (pending !== this.#pendingSends[0]) charged += pending.bytes + PENDING_SEND_OVERHEAD_BYTES;
+			const waived = pending === this.#pendingSends[0] || (pending.lazy && !batchQueued);
+			batchQueued ||= pending.lazy;
+			if (!waived) charged += pending.bytes + PENDING_SEND_OVERHEAD_BYTES;
 		}
-		return count === 0 || charged + bytes + PENDING_SEND_OVERHEAD_BYTES <= MAX_PENDING_SEND_BYTES;
+		if (count === 0 || (entry.lazy && !batchQueued)) return true;
+		return charged + entry.bytes + PENDING_SEND_OVERHEAD_BYTES <= MAX_PENDING_SEND_BYTES;
 	}
 
 	#pendingForPeer(peerId: number, without?: (pending: PendingSend) => boolean): number {
@@ -435,8 +459,8 @@ export class CollabSocket {
 	}
 
 	/**
-	 * Shed the peer holding the largest charge. A head's waived bytes still count: its
-	 * drain is what holds every later entry. False when no peer holds any.
+	 * Shed the peer holding the largest charge. Waived bytes still count: their drain is
+	 * what holds every later entry. False when no peer holds any.
 	 */
 	#shedHeaviestPeer(): boolean {
 		const load = new Map<number, number>();
@@ -508,6 +532,7 @@ export class CollabSocket {
 				const next = pending.frames.next();
 				if (next.done) {
 					this.#pendingSends.shift();
+					this.#reportBatchLeft();
 					continue;
 				}
 				if (!(await this.#waitForWritable(generation))) return;

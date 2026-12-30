@@ -201,6 +201,9 @@ const TRANSCRIPT_ENTRY_TOO_LARGE_ERROR = `transcript entry exceeds transcript fe
 const SNAPSHOT_CHUNK_BYTES = 512 * 1024;
 const MAX_PENDING_UI_REQUESTS = 64;
 const RESYNC_MESSAGE = "the host discarded your backlog; rejoin to resync";
+
+type HelloFrame = Extract<CollabFrame, { t: "hello" }>;
+
 /**
  * Outcome of {@link CollabHost.requestGuestUi}. `answered` carries the guest's
  * response (an `undefined` value is a genuine guest cancel); `unavailable`
@@ -304,6 +307,11 @@ export class CollabHost {
 	 * still owed a resync error.
 	 */
 	#peers = new Map<number, { name: string; canWrite: boolean }>();
+	/**
+	 * Hellos whose welcome the send queue had no room for, by peer, in arrival order.
+	 * One is answered each time a batch leaves the queue, with a snapshot taken then.
+	 */
+	#waitingHellos = new Map<number, HelloFrame>();
 	/**
 	 * Never reset, including across a room recreation: ids must not be reissued, or
 	 * a late `ui-response` carrying an old id would settle an unrelated new request.
@@ -581,6 +589,11 @@ export class CollabHost {
 		};
 		socket.onRoomRecreated = () => this.#handleRoomRecreated();
 		socket.onPeerOverload = peer => this.#handlePeerOverload(peer);
+		socket.onBatchLeft = () => {
+			void this.#welcomeNextWaiting().catch(err =>
+				logger.warn("collab: could not welcome a waiting guest", { error: String(err) }),
+			);
+		};
 		socket.onFrame = (frame, fromPeer) => this.#handleFrame(frame, fromPeer);
 		socket.onControl = msg => {
 			if (msg.t === "peer-left") this.#handlePeerLeft(msg.peer);
@@ -783,6 +796,7 @@ export class CollabHost {
 		this.#stateDebounce = null;
 		this.#compactionEndSeen = false;
 		this.#retryEndSeen = false;
+		this.#waitingHellos.clear();
 		this.#unnotified.clear();
 		clearTimeout(this.#resyncRetry ?? undefined);
 		this.#resyncRetry = null;
@@ -950,7 +964,7 @@ export class CollabHost {
 		if (!this.#guestTrafficAllowed()) return;
 		switch (frame.t) {
 			case "hello":
-				this.#handleHello(frame.name, frame.proto, frame.writeToken, fromPeer);
+				this.#handleHello(frame, fromPeer);
 				break;
 			case "prompt":
 				if (this.#rejectWhileStarting("prompting", fromPeer)) break;
@@ -1014,7 +1028,22 @@ export class CollabHost {
 		return true;
 	}
 
-	#handleHello(name: string, proto: number, writeToken: string | undefined, fromPeer: number): void {
+	/** Answer the longest-waiting hello, once any session transition has settled. */
+	async #welcomeNextWaiting(): Promise<void> {
+		while (this.#waitingHellos.size > 0 && !this.ending && this.#ctx.session.isSessionTransitioning) {
+			await this.#ctx.session.waitForSessionTransition();
+		}
+		if (!this.#guestTrafficAllowed()) return;
+		for (const [peer, hello] of this.#waitingHellos) {
+			// Just shed: refused until its overload report drops it from here.
+			if (!this.#socket?.isAdmitting(peer)) continue;
+			this.#handleHello(hello, peer);
+			return;
+		}
+	}
+
+	#handleHello(hello: HelloFrame, fromPeer: number): void {
+		const { name, proto, writeToken } = hello;
 		if (this.#ctx.session.isSessionTransitioning) {
 			this.#send({ t: "error", message: "Session transition in progress; join again when it completes" }, fromPeer);
 			return;
@@ -1066,9 +1095,13 @@ export class CollabHost {
 			// The guest applies nothing before a welcome, so record nothing for it either.
 			if (registered) this.#peers.set(fromPeer, registered);
 			else this.#peers.delete(fromPeer);
+			// A shed peer is told to say hello again; any other waits for the batch ahead to leave.
+			if (socket.isAdmitting(fromPeer)) this.#waitingHellos.set(fromPeer, hello);
+			else this.#waitingHellos.delete(fromPeer);
 			logger.debug("collab: welcome batch was not admitted; leaving the peer unregistered", { fromPeer });
 			return;
 		}
+		this.#waitingHellos.delete(fromPeer);
 		// State broadcasts pause while no guest is joined, so the dedupe baseline
 		// may predate this welcome; with no other peer to keep current, the welcome
 		// becomes the baseline.
@@ -1375,6 +1408,7 @@ export class CollabHost {
 	 */
 	#handleRoomRecreated(): void {
 		if (this.#stopped) return;
+		this.#waitingHellos.clear();
 		this.#unnotified.clear();
 		if (this.#peers.size === 0 && this.#pendingUi.size === 0) return;
 		// Identities first: settle() fans `ui-request-end` out over #peers, and those
@@ -1397,6 +1431,7 @@ export class CollabHost {
 	#handlePeerLeft(peer: number): void {
 		const name = this.#peers.get(peer)?.name;
 		this.#peers.delete(peer);
+		this.#waitingHellos.delete(peer);
 		this.#dropAskRecipient(peer);
 		// Relay controls arrive outside the normal frame handler.
 		if (!this.#guestTrafficAllowed()) return;
@@ -1410,6 +1445,7 @@ export class CollabHost {
 		if (this.#stopped) return;
 		const name = this.#peers.get(peer)?.name;
 		this.#peers.delete(peer);
+		this.#waitingHellos.delete(peer);
 		this.#dropAskRecipient(peer);
 		if (!this.#sendResync(peer)) {
 			this.#unnotified.add(peer);

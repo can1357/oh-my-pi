@@ -258,19 +258,15 @@ describe("CollabSocket send budget", () => {
 		for (let peer = 1; peer <= 8; peer++) expect(ws.targets().filter(p => p === peer)).toHaveLength(32);
 	}, 15_000);
 
-	it("refuses an oversized welcome behind a replica broadcast, keeping a peer's already queued welcome", async () => {
+	it("admits one oversized welcome behind live traffic, refusing a second without costing its peer a queued one", async () => {
 		const { socket, ws, shed } = await openSocket();
-		// What makes room for a join is the advisory classification, not being a broadcast: a `bye`
-		// carries replica state, so the join is refused and the caller undoes its registration.
 		socket.send({ t: "bye", reason: "the turn ended" });
-		expect(socket.sendBatch(welcomeBatch("first welcome"), 5, 1024)).toBe(true);
-		expect(socket.sendBatch(welcomeBatch("second welcome"), 5, 17 * MiB)).toBe(false);
-		expect(socket.sendBatch(welcomeBatch("newcomer"), 6, 17 * MiB)).toBe(false);
+		expect(socket.sendBatch(welcomeBatch("oversized"), 5, 17 * MiB)).toBe(true);
+		expect(socket.sendBatch(welcomeBatch("small"), 6, 1024)).toBe(true);
+		expect(socket.sendBatch(welcomeBatch("grown"), 6, 17 * MiB)).toBe(false);
 
-		await pump(ws, () => ws.targets().includes(5));
-		expect(ws.targets()).toContain(0);
-		expect(ws.targets().filter(peer => peer === 5)).toHaveLength(1);
-		expect(ws.targets()).not.toContain(6);
+		await pump(ws, () => ws.targets().includes(6));
+		expect(ws.targets()).toEqual([0, 5, 6]);
 		expect(shed).toEqual([]);
 		expect(socket.isOpen).toBe(true);
 	}, 15_000);
