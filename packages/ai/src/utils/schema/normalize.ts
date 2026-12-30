@@ -1176,8 +1176,9 @@ const OPENAI_RESPONSES_SCHEMA_VALUE_KEYS = new Set([
  * backends that cannot compile boolean subschemas. If `unevaluatedItems`
  * appears in any schema position, repair is disabled for the whole tool:
  * references and composition can carry evaluated-item effects across subtrees.
- * Normalize only schema-valued positions so literal payloads under `enum`,
- * `const`, `default`, and `examples` remain unchanged.
+ * Strip omp's local path annotation only in schema positions, leaving
+ * property names and literal payloads under `enum`, `const`, `default`,
+ * and `examples` unchanged.
  *
  * Identity-preserving: returns the input reference unchanged when no rewrite
  * occurred so callers can dedupe via reference equality (and the strict-mode
@@ -1293,7 +1294,10 @@ function normalizeOpenAIResponsesSchemaNode(
 			changed = true;
 			continue;
 		}
-		if (key === "pattern" && typeof value.pattern === "string" && isOpenAIUnsupportedRegex(value.pattern)) {
+		if (
+			key === "x-omp-path" ||
+			(key === "pattern" && typeof value.pattern === "string" && isOpenAIUnsupportedRegex(value.pattern))
+		) {
 			changed = true;
 			continue;
 		}

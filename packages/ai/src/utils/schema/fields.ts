@@ -140,6 +140,7 @@ export const NON_STRUCTURAL_SCHEMA_KEYS: Record<string, true> = {
 	maxProperties: true,
 	$dynamicRef: true,
 	$dynamicAnchor: true,
+	"x-omp-path": true,
 };
 
 /**

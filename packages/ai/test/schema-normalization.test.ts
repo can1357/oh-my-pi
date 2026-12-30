@@ -284,7 +284,7 @@ describe("normalizeSchemaForMCP", () => {
 });
 
 describe("sanitizeSchemaForOpenAIResponses", () => {
-	const literal = { type: "object", oneOf: [{ const: "literal" }] };
+	const literal = { type: "object", oneOf: [{ const: "literal" }], "x-omp-path": false };
 	const exclusive = {
 		type: "object",
 		properties: { project: { type: "string" }, paths: stringList, scopes: stringList },
@@ -298,6 +298,22 @@ describe("sanitizeSchemaForOpenAIResponses", () => {
 	};
 
 	equalCases(sanitizeSchemaForOpenAIResponses, [
+		[
+			"strips the local path annotation without dropping a parameter named x-omp-path",
+			{
+				type: "object",
+				properties: {
+					cwd: { type: "string", "x-omp-path": "cwd" },
+					"x-omp-path": { type: "string", "x-omp-path": false },
+				},
+				required: ["x-omp-path"],
+			},
+			{
+				type: "object",
+				properties: { cwd: { type: "string" }, "x-omp-path": { type: "string" } },
+				required: ["x-omp-path"],
+			},
+		],
 		[
 			"adds empty properties to object schemas without rewriting literal payloads",
 			{
@@ -445,6 +461,28 @@ describe("sanitizeSchemaForOpenAIResponses", () => {
 });
 
 describe("enforceStrictSchema and tryEnforceStrictSchema", () => {
+	it("strips the local path annotation from required and nullable optional parameters", () => {
+		const cwd = { type: "string", "x-omp-path": "cwd" };
+		const repo = { type: "string", "x-omp-path": false };
+		const result = tryEnforceStrictSchema({
+			type: "object",
+			properties: { cwd, repo },
+			required: ["repo"],
+			additionalProperties: false,
+		});
+		expect(result).toEqual({
+			strict: true,
+			schema: {
+				type: "object",
+				properties: { cwd: { anyOf: [{ type: "string" }, { type: "null" }] }, repo: { type: "string" } },
+				required: ["cwd", "repo"],
+				additionalProperties: false,
+			},
+		});
+		expect(cwd["x-omp-path"]).toBe("cwd");
+		expect(repo["x-omp-path"]).toBe(false);
+	});
+
 	it.each([
 		["an enum-only root", { enum: ["draft", "published"] }, { type: "string", enum: ["draft", "published"] }],
 		["a const-only root", { const: 7 }, { type: "number", enum: [7] }],
