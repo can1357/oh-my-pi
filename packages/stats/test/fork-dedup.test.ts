@@ -83,8 +83,11 @@ async function writeSessionFile(
 
 const writeParent = (entries: unknown[] = [USER, ASSISTANT]) =>
 	writeSessionFile("01_parent.jsonl", { id: "parent00" }, entries);
-const writeFork = (header: { parentSession?: string; inheritedThroughEntryId?: string }, entries: unknown[]) =>
-	writeSessionFile("02_fork.jsonl", { id: "fork0000", ...header }, entries);
+const writeFork = (
+	header: { parentSession?: string; inheritedThroughEntryId?: string },
+	entries: unknown[],
+	suffix = "",
+) => writeSessionFile(`02_fork${suffix}.jsonl`, { id: "fork0000", ...header }, entries);
 
 /**
  * Writes a fork's session file born after its parent's, as a real fork always is. A full stats
@@ -101,8 +104,11 @@ async function writeForkBornAfter(parentFile: string, entries: unknown[]): Promi
 	};
 	const parentBorn = await born(parentFile);
 	const deadline = Date.now() + 5_000;
-	for (;;) {
-		const forkFile = await writeFork({ parentSession: parentFile }, entries);
+	for (let attempt = 0; ; attempt++) {
+		// A fresh name per attempt: Windows keeps a deleted name's first creation time when the
+		// name is re-created within ~15 s (NTFS file tunneling), so rewriting the same path can
+		// never move the fork's birth time past its parent's there.
+		const forkFile = await writeFork({ parentSession: parentFile }, entries, attempt === 0 ? "" : `-${attempt}`);
 		if ((await born(forkFile)) > parentBorn) return forkFile;
 		if (Date.now() > deadline) throw new Error("the fork's session file is never born after its parent's");
 		await fs.rm(forkFile);
