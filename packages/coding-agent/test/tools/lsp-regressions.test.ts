@@ -1088,10 +1088,14 @@ describe("lsp regressions", () => {
 		// vscode-json-language-server derives validation from every didChangeConfiguration and
 		// switches it off when `json.validate.enable` is absent; its empty pull report reads as "OK".
 		let validateEnabled = true;
+		const malformed: string[] = [];
 		fakeServer({ diagnosticProvider: true }, (message, server) => {
 			if (message.method === "workspace/didChangeConfiguration") {
-				const { settings } = message.params as { settings: { json?: { validate?: { enable?: boolean } } } };
-				validateEnabled = settings.json?.validate?.enable === true;
+				const settings = piUtils.isRecord(message.params) ? message.params.settings : undefined;
+				const json = piUtils.isRecord(settings) ? settings.json : undefined;
+				const validate = piUtils.isRecord(json) ? json.validate : undefined;
+				if (piUtils.isRecord(validate)) validateEnabled = validate.enable === true;
+				else malformed.push("didChangeConfiguration without a json.validate object");
 			} else if (message.method === "textDocument/diagnostic") {
 				server.reply(message, { kind: "full", items: validateEnabled ? [diag("Expected comma")] : [] });
 			}
@@ -1102,19 +1106,23 @@ describe("lsp regressions", () => {
 		await Bun.write(target, '{"name": "x"\n  "private": true }\n');
 
 		expect(await runLsp({ action: "diagnostics", file: target, timeout: 5 })).toContain("Expected comma");
+		expect(malformed).toEqual([]);
 	}, 10_000);
 
-	it.each(["styles.css", "theme.scss"])(
+	it.each(["styles.css", "theme.scss", "mixins.less"])(
 		"keeps the bundled CSS server validating %s after its configuration pull",
 		async name => {
 			// vscode-css-language-server pulls `workspace/configuration` for the document's language
 			// and fails on a null section, answering the diagnostic pull with an empty report.
 			let languageId = "";
 			let pull: RpcMessage | undefined;
+			const malformed: string[] = [];
 			fakeServer({ diagnosticProvider: true }, (message, server) => {
 				if (message.method === "textDocument/didOpen") {
-					const { textDocument } = message.params as { textDocument: { languageId: string } };
-					languageId = textDocument.languageId;
+					const textDocument = piUtils.isRecord(message.params) ? message.params.textDocument : undefined;
+					if (piUtils.isRecord(textDocument) && typeof textDocument.languageId === "string")
+						languageId = textDocument.languageId;
+					else malformed.push("didOpen without a languageId");
 				} else if (message.method === "textDocument/diagnostic") {
 					pull = message;
 					server.send({
@@ -1123,8 +1131,12 @@ describe("lsp regressions", () => {
 						params: { items: [{ section: languageId }] },
 					});
 				} else if (message.id === "css-config" && pull) {
-					const settings = (message.result as unknown[])[0];
-					server.reply(pull, { kind: "full", items: settings ? [diag("semi-colon expected")] : [] });
+					// Like the CSS language service: a missing section fails the pull and `validate: false` reports nothing.
+					const settings = Array.isArray(message.result) ? message.result[0] : undefined;
+					if (!Array.isArray(message.result)) malformed.push("configuration reply is not an array");
+					const items =
+						!piUtils.isRecord(settings) || settings.validate !== true ? [] : [diag("semi-colon expected")];
+					server.reply(pull, { kind: "full", items });
 				}
 			});
 			const bundled = DEFAULT_CONFIG.servers["vscode-css-language-server"]!;
@@ -1133,6 +1145,7 @@ describe("lsp regressions", () => {
 			await Bun.write(target, ".x {\n  color: red\n}\n");
 
 			expect(await runLsp({ action: "diagnostics", file: target, timeout: 5 })).toContain("semi-colon expected");
+			expect(malformed).toEqual([]);
 		},
 		10_000,
 	);
