@@ -13,6 +13,9 @@
 
 ### Fixed
 
+- Subagents start faster when an extension only registers a stream handler for a provider: the model catalog is no longer rebuilt for each one ([#24398](https://github.com/can1357/oh-my-pi/pull/24398) by [@iliaal](https://github.com/iliaal)).
+- Print, RPC and other non-interactive sessions start with less CPU and memory: cached model lists of providers you have no credential for are built only when something reads them ([#24276](https://github.com/can1357/oh-my-pi/pull/24276) by [@iliaal](https://github.com/iliaal)).
+- Fixed the subagent worker prewarm counting `task` calls over the whole session instead of per assistant message, which could start workers no subagent used or none for a wide fan-out ([#24275](https://github.com/can1357/oh-my-pi/pull/24275) by [@iliaal](https://github.com/iliaal)).
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
 - On Windows, Bash and Eval file tracking no longer probes named pipes such as the ConPTY input pipe before `node-pty` opens them ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).

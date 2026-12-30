@@ -350,7 +350,7 @@ impl FileTimes {
 			Value::Null => {},
 			Value::Array(items) => {
 				for item in &items {
-					// A host direnv before 2.33 wrote Go field names (`Path`,
+					// A host direnv before 2.32.3 wrote Go field names (`Path`,
 					// `Modtime`, `Exists`); later ones use lower case.
 					let field = |lower: &str, upper: &str| {
 						let value = &item[lower];

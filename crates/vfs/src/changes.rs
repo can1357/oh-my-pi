@@ -133,10 +133,12 @@ pub fn is_windows_device(path: &Path) -> bool {
 			match name.to_string_lossy().to_ascii_lowercase().as_str() {
 				"unc" => parts.nth(1).is_none_or(|share| share == "pipe"),
 				"globalroot" => {
-					parts.next().as_deref() != Some("device") || !parts.next().is_some_and(|name| is_disk(&name))
+					parts.next().as_deref() != Some("device")
+						|| !parts.next().is_some_and(|name| is_disk(&name))
 				},
 				name => {
-					let is_drive = matches!(name.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic());
+					let is_drive =
+						matches!(name.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic());
 					!(is_drive || is_disk(name) || name.starts_with("volume{"))
 				},
 			}
