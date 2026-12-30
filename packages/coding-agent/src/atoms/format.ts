@@ -10,6 +10,7 @@ import {
 	type TspTrayStatus,
 } from "@oh-my-pi/pi-wire";
 import { mentionStyle } from "../autocomplete/mentions/style";
+import { modelMentionLogo } from "../config/provider-icons";
 import { mentionedPrelude } from "../eval/mentionable-preludes";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import { isMintedPlaceholderShape, PLACEHOLDER_RE } from "../secrets/placeholder";
@@ -24,6 +25,7 @@ type Model = Extract<RichTextAtom, { type: "model" }>;
 export interface AtomChip {
 	readonly label: string;
 	readonly style: string;
+	readonly leadingIcon?: string;
 	readonly fg?: string;
 	readonly plainCopy: string;
 	readonly link?: FileLink | string;
@@ -107,12 +109,18 @@ export function formatAtomChip(atom: RichTextAtom, symbols: AtomSymbols = themeS
 				},
 			};
 		}
-		case "model":
+		case "model": {
+			const glyph = symbols("mention.model");
 			return {
-				label: `${symbols("mention.model")} ${atom.name}`,
+				label: `${glyph} ${atom.name}`,
 				style: "statusLineModel strong",
 				plainCopy: atomPlainCopy(atom),
+				get leadingIcon() {
+					// Tern replaces one scalar. Leave empty or multi-character overrides intact.
+					return /^.$/u.test(glyph) ? modelMentionLogo(atom.selector) : undefined;
+				},
 			};
+		}
 		case "skill":
 			return {
 				label: `${symbols("icon.extensionSkill")} ${atom.name}`,
@@ -237,6 +245,7 @@ export function richTextToMarkdownView(
 		text += span.t;
 		const to = text.length;
 		const mark: TspSpan = { ...span, from, to };
+		if (part.type === "model") mark.leadingIcon = chip.leadingIcon;
 		// A paste's first label carries its text (secrets masked); Tern shows it whole on a click.
 		if (part.type === "paste" && !expanded.has(span.t)) {
 			expanded.add(span.t);

@@ -41,6 +41,21 @@ function edit(composer: Composer, from: number, to: number, text: string, cursor
 }
 
 describe("structured composer drafts", () => {
+	test("a hosted model shows its own logo without replacing the draft glyph or copied selector", () =>
+		createRoot(dispose => {
+			const composer = new Composer({ symbol: () => "\u{f0001}" });
+			const neon = { type: "model", selector: "stencil/google/gemini-4-neon", name: "Neon" } as const;
+			composer.setRichText(["ask ", neon]);
+			const text = "ask \u{f0001} Neon";
+			expect(composer.field.props()).toMatchObject({
+				text,
+				decor: [
+					{ from: 4, to: text.length, leadingIcon: "provider:gemini", plain: `^${neon.selector}`, richAtom: neon },
+				],
+			});
+			dispose();
+		}));
+
 	test("edits one chip by its range, not by its label, and undo restores its exact payload", () =>
 		createRoot(dispose => {
 			const composer = new Composer({ symbol: () => "M" });
