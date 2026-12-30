@@ -978,9 +978,10 @@ pub fn stage_patch(
 			// host's retry of the same payload would then pass the guard on
 			// rows the model never saw. Defer to the aggregate below (the
 			// URL is already recorded in `files.unresolved` when it missed
-			// the resolution table; the walk ends there, so nothing writes).
+			// the resolution table). Later sections still stage, so every
+			// unseen section is revealed; the aggregate returns before any write.
 			Err(err @ EditError::UnresolvedUrl(_)) if replies.is_empty() => return Err(err),
-			Err(EditError::UnresolvedUrl(_)) => break,
+			Err(EditError::UnresolvedUrl(_)) => {},
 			Err(err) if replies.is_empty() => return Err(append_rejection_trailer(err, patch)),
 			// Unseen-line replies name their file; `InFile` would repeat its
 			// atomicity trailer once per file.
