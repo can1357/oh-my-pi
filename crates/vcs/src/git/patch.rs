@@ -48,6 +48,17 @@ impl FileEntry {
 	}
 }
 
+/// The shared index after a selective commit, before new files that have no
+/// room in it are taken out.
+struct SettledIndex<'a> {
+	state: BTreeMap<String, FileEntry>,
+	/// Paths left with someone else's staged changes.
+	kept:  BTreeSet<&'a str>,
+	/// The new path of each rename that applied, with the path its entry was
+	/// staged at.
+	moved: BTreeMap<&'a str, &'a str>,
+}
+
 #[derive(Clone, Debug)]
 struct FilePatch {
 	old_path: Option<String>,
@@ -184,23 +195,112 @@ impl GitRepo {
 		})?;
 		let index = load_index_or_head(repo, "git commit read shared index")?;
 		super::mutate::reject_unmerged_index(&index, "git commit")?;
-		let mut state = index_state_map(&index);
+		// Sources of renames whose staged work has no room at the new path.
+		let mut held = BTreeSet::new();
+		let (state, kept, blocked) = loop {
+			let SettledIndex { mut state, kept, moved } = Self::settle_commit_index(
+				repo,
+				&index,
+				(&selection, selected_tree),
+				(&hook_patches, committed_tree),
+				parent_commit,
+				held.clone(),
+			)?;
+			// A new file of this commit cannot be staged beside other staged work
+			// that makes its path a directory, or a parent of it a file.
+			let blocked: BTreeSet<&str> = selection
+				.iter()
+				.chain(&hook_patches)
+				.filter_map(|patch| patch.new_path.as_deref())
+				.filter(|path| {
+					state.contains_key(*path)
+						&& index.entry_by_path(BStr::new(path.as_bytes())).is_none()
+						&& file_directory_conflict(&state, path).is_some()
+				})
+				.collect();
+			// A rename that applied on top of other staged work took it along.
+			// Settle again with that work kept at the path it was staged at.
+			let settled = held.len();
+			for path in &blocked {
+				if let Some(source) = moved.get(path)
+					&& state.get(*path) != tree_entry(repo, committed_tree, path)?.as_ref()
+				{
+					held.insert(*source);
+				}
+			}
+			if held.len() == settled {
+				for path in &blocked {
+					state.remove(*path);
+				}
+				break (state, kept, blocked);
+			}
+		};
+		let blocked = blocked.into_iter().map(|path| {
+			format!(
+				"{path}: committed, but missing from the shared index because someone else's staged \
+				 changes are in its way; the next `git commit` deletes it unless you stage it again."
+			)
+		});
+		let notes = kept
+			.into_iter()
+			.map(|path| {
+				format!(
+					"{path}: its shared-index entry holds someone else's staged changes and was left \
+					 as is; inspect `git diff --cached` before committing it."
+				)
+			})
+			.chain(blocked)
+			.collect();
+		Ok((prepare_index_map(repo, &state, None, Some(&index), lock)?, notes))
+	}
+
+	/// Carry the patches of a selective commit, each list with the tree it leads
+	/// to, over to the entries of the shared `index`. Paths in `kept` are left
+	/// alone.
+	fn settle_commit_index<'a>(
+		repo: &gix::Repository,
+		index: &gix::index::State,
+		(selection, selected_tree): (&'a [FilePatch], gix::hash::ObjectId),
+		(hook_patches, committed_tree): (&'a [FilePatch], gix::hash::ObjectId),
+		parent_commit: Option<gix::hash::ObjectId>,
+		mut kept: BTreeSet<&'a str>,
+	) -> Result<SettledIndex<'a>> {
+		let mut state = index_state_map(index);
+		let mut moved = BTreeMap::new();
 		// The locked index as read, untouched by this loop: rename evidence must
 		// come from it, not from entries this selection already applied. Built
 		// only for a patch that fails both apply tests.
 		let mut original_index = None;
-		let mut kept = BTreeSet::new();
 		// Read only for a moved path: the parent commit holds the blob a
 		// staged `git mv` left under the new path.
 		let mut parent_tree = None;
-		let tree_entry = |tree: gix::hash::ObjectId, path: &str| -> Result<Option<FileEntry>> {
-			Ok(repo
-				.find_tree(tree)
-				.map_err(|err| Error::backend("git commit read tree", err))?
-				.lookup_entry_by_path(path)
-				.map_err(|err| Error::backend("git commit read tree", err))?
-				.map(|entry| FileEntry::new(entry.object_id(), entry.mode().into())))
+		// The new path of a rename whose old path is kept: without its own entry
+		// the next commit would delete the file.
+		let adopt = |state: &mut BTreeMap<String, FileEntry>, kept: &mut BTreeSet<_>, tree, path| {
+			let staged = state.get(path).filter(|entry| !entry.intent_to_add);
+			let committed = tree_entry(repo, tree, path)?;
+			if staged.is_none()
+				&& let Some(committed) = committed
+			{
+				state.insert(path.to_owned(), committed);
+			} else if staged != committed.as_ref() {
+				kept.insert(path);
+			}
+			Ok::<_, Error>(())
 		};
+		// Whether the staged `source` of a rename is what the commit renamed, so
+		// that dropping it loses no other staged work.
+		let source_committed =
+			|source: &FileEntry, patch: &FilePatch, tree, old_path: &str, new_path| {
+				let mut renamed = BTreeMap::from([(old_path.to_owned(), source.clone())]);
+				let options = ApplyOptions { cached: true, ..Default::default() };
+				match apply_patches_to_map(repo, &mut renamed, std::slice::from_ref(patch), &options) {
+					Ok(()) => Ok(renamed.get(new_path) == tree_entry(repo, tree, new_path)?.as_ref()
+						&& tree_entry(repo, tree, old_path)?.is_none()),
+					Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => Ok(false),
+					Err(err) => Err(err),
+				}
+			};
 		let selected = selection.iter().map(|patch| (patch, selected_tree));
 		let hooked = hook_patches.iter().map(|patch| (patch, committed_tree));
 		for (patch, result_tree) in selected.chain(hooked) {
@@ -212,7 +312,7 @@ impl GitRepo {
 				if kept.contains(new_path) {
 					continue;
 				}
-				let copied = tree_entry(result_tree, new_path)?;
+				let copied = tree_entry(repo, result_tree, new_path)?;
 				let staged = state.get(new_path).filter(|entry| !entry.intent_to_add);
 				if staged.is_some() && staged != copied.as_ref() {
 					kept.insert(new_path);
@@ -222,7 +322,28 @@ impl GitRepo {
 				continue;
 			}
 			let paths = [patch.old_path.as_deref(), patch.new_path.as_deref()];
+			let renamed_to = patch
+				.new_path
+				.as_deref()
+				.filter(|path| patch.old_path.as_deref().is_some_and(|old| old != *path));
 			if paths.iter().flatten().any(|path| kept.contains(path)) {
+				let Some(new_path) = renamed_to else {
+					continue;
+				};
+				if !kept.contains(new_path) {
+					adopt(&mut state, &mut kept, result_tree, new_path)?;
+				} else if let Some(old_path) = patch.old_path.as_deref()
+					&& !kept.contains(old_path)
+					&& let Some(source) = state.get(old_path).filter(|entry| !entry.intent_to_add)
+				{
+					// The commit no longer has the old path: left in the index, the
+					// next commit would add it back.
+					if source_committed(source, patch, result_tree, old_path, new_path)? {
+						state.remove(old_path);
+					} else {
+						kept.insert(old_path);
+					}
+				}
 				continue;
 			}
 			let options = ApplyOptions { cached: true, ..Default::default() };
@@ -238,18 +359,9 @@ impl GitRepo {
 				&& let Some(source) = state.get(old_path).filter(|entry| !entry.intent_to_add)
 				&& let Some(staged) = state.get(new_path).filter(|entry| !entry.intent_to_add)
 			{
-				let committed = tree_entry(result_tree, new_path)?;
-				let mut renamed = BTreeMap::from([(old_path.to_owned(), source.clone())]);
-				let source_committed = match apply_patches_to_map(repo, &mut renamed, patches, &options)
-				{
-					Ok(()) => {
-						renamed.get(new_path) == committed.as_ref()
-							&& tree_entry(result_tree, old_path)?.is_none()
-					},
-					Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => false,
-					Err(err) => return Err(err),
-				};
-				let adopted = committed
+				let source_committed =
+					source_committed(source, patch, result_tree, old_path, new_path)?;
+				let adopted = tree_entry(repo, result_tree, new_path)?
 					.filter(|committed| staged == committed || (source_committed && staged == source));
 				if source_committed {
 					state.remove(old_path);
@@ -264,7 +376,15 @@ impl GitRepo {
 				continue;
 			}
 			match apply_patches_to_map(repo, &mut state, patches, &options) {
-				Ok(()) => continue,
+				Ok(()) => {
+					if let Some(new_path) = renamed_to
+						&& let Some(old_path) = patch.old_path.as_deref()
+					{
+						let source = moved.remove(old_path).unwrap_or(old_path);
+						moved.insert(new_path, source);
+					}
+					continue;
+				},
 				Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => {},
 				Err(err) => return Err(err),
 			}
@@ -293,7 +413,7 @@ impl GitRepo {
 			// separately, so match a selected deletion to a unique removed
 			// parent entry and a unique added index entry with its blob and mode.
 			// Otherwise keep the staged destination as-is (issue #20298).
-			let original = &*original_index.get_or_insert_with(|| index_state_map(&index));
+			let original = &*original_index.get_or_insert_with(|| index_state_map(index));
 			let is_same_path_conflict = patch.old_path.is_some() && patch.old_path == patch.new_path;
 			if !is_same_path_conflict
 				&& let Some(new_path) = patch.new_path.as_deref()
@@ -355,18 +475,14 @@ impl GitRepo {
 					}
 				}
 			}
-			kept.extend(paths.into_iter().flatten());
+			if let Some(path) = renamed_to {
+				kept.extend(patch.old_path.as_deref());
+				adopt(&mut state, &mut kept, result_tree, path)?;
+			} else {
+				kept.extend(paths.into_iter().flatten());
+			}
 		}
-		let notes = kept
-			.into_iter()
-			.map(|path| {
-				format!(
-					"{path}: its shared-index entry holds someone else's staged changes and was left \
-					 as is; inspect `git diff --cached` before committing it."
-				)
-			})
-			.collect();
-		Ok((prepare_index_map(repo, &state, None, Some(&index), lock)?, notes))
+		Ok(SettledIndex { state, kept, moved })
 	}
 
 	/// Stage selected hunks from a supplied or freshly generated worktree diff.
@@ -1497,6 +1613,40 @@ fn directory_stays(
 	Ok(empty && !is_target && !is_removed(root, path, removed)?)
 }
 
+/// The file `tree` holds at `path`; a directory there is none.
+fn tree_entry(
+	repo: &gix::Repository,
+	tree: gix::ObjectId,
+	path: &str,
+) -> Result<Option<FileEntry>> {
+	Ok(repo
+		.find_tree(tree)
+		.map_err(|err| Error::backend("git commit read tree", err))?
+		.lookup_entry_by_path(path)
+		.map_err(|err| Error::backend("git commit read tree", err))?
+		.filter(|entry| !entry.mode().is_tree())
+		.map(|entry| FileEntry::new(entry.object_id(), entry.mode().into())))
+}
+
+/// The entry of `state` that makes `path` both a file and a directory.
+fn file_directory_conflict<'a>(
+	state: &BTreeMap<String, FileEntry>,
+	path: &'a str,
+) -> Option<&'a str> {
+	path
+		.match_indices('/')
+		.map(|(at, _)| &path[..at])
+		.find(|dir| state.contains_key(*dir))
+		.or_else(|| {
+			let prefix = format!("{path}/");
+			state
+				.range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+				.next()
+				.is_some_and(|(child, _)| child.starts_with(&prefix))
+				.then_some(path)
+		})
+}
+
 /// Refuse an index in which a path the patches wrote is both a file and a
 /// directory, as `git apply --cached` does: a tree written from it would hold
 /// duplicate entries that `git fsck` and remotes reject (issue #23214). Runs
@@ -1514,19 +1664,7 @@ fn reject_file_directory_conflicts(
 		if !state.contains_key(path) {
 			continue;
 		}
-		let conflict = path
-			.match_indices('/')
-			.map(|(at, _)| &path[..at])
-			.find(|dir| state.contains_key(*dir))
-			.or_else(|| {
-				let prefix = format!("{path}/");
-				state
-					.range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
-					.next()
-					.is_some_and(|(child, _)| child.starts_with(&prefix))
-					.then_some(path)
-			});
-		if let Some(conflict) = conflict {
+		if let Some(conflict) = file_directory_conflict(state, path) {
 			return Err(Error::PatchFailed {
 				message: format!("'{conflict}' appears as both a file and as a directory"),
 			});
