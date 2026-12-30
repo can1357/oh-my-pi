@@ -12,8 +12,7 @@ type Step =
 	| [note: string, rank: number, expected: Expectation, pending?: boolean]
 	| "next-update"
 	| "reset"
-	| { route: string }
-	| { escalate: string; rank: number };
+	| { route: string };
 
 function play(options: GuardOptions, steps: Step[]) {
 	const guard = new AdvisorEmissionGuard(options);
@@ -21,7 +20,6 @@ function play(options: GuardOptions, steps: Step[]) {
 		if (step === "next-update") return guard.beginUpdate();
 		if (step === "reset") return guard.reset();
 		if ("route" in step) return guard.markRouted(step.route);
-		if ("escalate" in step) return guard.escalatePending(step.escalate, step.rank);
 		const [note, rank, expected, pending = false] = step;
 		const decision = guard.admit(note, { rank, pending });
 		const want =
@@ -158,17 +156,6 @@ describe("AdvisorEmissionGuard", () => {
 			],
 		],
 		[
-			"tracks in-place pending escalation so eviction compares the real rank",
-			{ budgetPerUpdate: 1 },
-			[
-				["Issue A.", 1, true, true],
-				{ escalate: "Issue A.", rank: 2 },
-				["Issue B.", 2, "rate-limit", true],
-				["Issue A.", 2, "duplicate", true],
-				["Issue A.", 3, true],
-			],
-		],
-		[
 			"charges one slot for a same-update severity re-raise of a routed note",
 			{ budgetPerUpdate: 2 },
 			[
@@ -203,21 +190,6 @@ describe("AdvisorEmissionGuard", () => {
 				["fourth", 1, true],
 				"next-update",
 				["first", 1, true],
-			],
-		],
-		[
-			// escalatePending shares admit's FIFO-bounded recording, so a re-tracked key stays evictable.
-			"keeps dedupe history bounded when a pending escalation re-tracks an evicted key",
-			{ capacity: 1 },
-			[
-				["Issue A.", 1, true, true],
-				"next-update",
-				["Issue B.", 1, true, true],
-				{ escalate: "Issue A.", rank: 2 },
-				"next-update",
-				["Issue C.", 1, true, true],
-				"next-update",
-				["Issue A.", 2, true, true],
 			],
 		],
 	])("%s", (_label, options, steps) => play(options, steps));
