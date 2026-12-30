@@ -146,6 +146,9 @@ describe.skipIf(!hasFfmpeg)("reading audio and video", () => {
 			"-i",
 			"testsrc=duration=12:size=321x240:rate=10",
 			...tone,
+			// Named, because ffmpeg builds without a default H.264 encoder write MPEG-4 here.
+			"-c:v",
+			"libx264",
 			"-pix_fmt",
 			"yuv444p",
 			clip,
