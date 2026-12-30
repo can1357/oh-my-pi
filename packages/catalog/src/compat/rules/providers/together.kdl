@@ -7,6 +7,12 @@ provider "together" {
 		sampling-parameters "temperature" "top_p" "top_k"
 	}
 	discovery label="Together"
+	// Typical best-effort retention; load can evict entries early.
+	// https://docs.together.ai/docs/inference/chat/prompt-caching
+	prompt-cache {
+		short 3600
+		long 3600
+	}
 
 	// Replaces the strict-mode provider whitelist entry.
 	supports-strict-mode #true

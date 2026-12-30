@@ -22,6 +22,7 @@ import {
 	cfgCompaction,
 	cfgCompactionIdleEnabled,
 	cfgCompactionIdleMethodOrder,
+	cfgCompactionIdleModelOverrides,
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 } from "./context-settings";
@@ -65,6 +66,7 @@ const RECAP_MAX_SECONDS = 3600;
 /** Only the idle-compaction inputs: unrelated `compaction.*` changes must not restart a deadline. */
 const cfgIdleCompaction = combine({
 	enabled: cfgCompactionIdleEnabled,
+	modelOverrides: cfgCompactionIdleModelOverrides,
 	methodOrder: cfgCompactionIdleMethodOrder,
 	thresholdTokens: cfgCompactionIdleThresholdTokens,
 	timeoutSeconds: cfgCompactionIdleTimeoutSeconds,
@@ -226,7 +228,7 @@ export class IdleMaintenance {
 			settings: cfgCompaction.get(this.#session.settings),
 			contextTokens: this.#contextTokens(),
 			promptCacheEntry: this.#session.promptCacheEntry,
-			spotlightAvailable: this.#session.isSpotlightCompactionAvailable(),
+			spotlightAvailable: () => this.#session.isSpotlightCompactionAvailable(),
 		});
 		if (!decision.shouldRun || decision.mode !== "idle-timer") return;
 		this.#compactionTimer = setTimeout(() => this.#onCompactionDue(), decision.delayMs);
@@ -250,7 +252,7 @@ export class IdleMaintenance {
 			settings: cfgCompaction.get(this.#session.settings),
 			contextTokens: this.#contextTokens(),
 			promptCacheEntry: this.#session.promptCacheEntry,
-			spotlightAvailable: this.#session.isSpotlightCompactionAvailable(),
+			spotlightAvailable: () => this.#session.isSpotlightCompactionAvailable(),
 		});
 		if (!decision.shouldRun) return;
 		this.#complete(pending, "compaction");

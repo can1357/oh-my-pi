@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Automatic idle compaction follows the model’s prompt cache lifetime and skips self-hosted engines, unknown local endpoints and first-party Codex by default, except on cold model switches. Set `compaction.idleModelOverrides` for exceptions. The default `wait` ladder can now wait up to 10 minutes on more providers ([#24578](https://github.com/can1357/oh-my-pi/pull/24578) by [@ultravioletcatastrophe](https://github.com/ultravioletcatastrophe)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

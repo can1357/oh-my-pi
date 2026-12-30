@@ -987,6 +987,20 @@ compaction:
 - The hub refuses an edit when the project config sets the same model key; change it in the project config instead.
 - A token base larger than the model's standard window, or a fixed trigger at or past it, opts that model into its extended window (the window `extendedContext` would give it, including long-context pricing tiers) without turning `extendedContext` on. A base is the window size you want, so it opens the extended window even when its scaled trigger lands inside the standard one (a `300k` base on a 272K model compacts at 255K but runs on the larger window, keeping the reserve as headroom); use a base at or below the standard window, or an `f` trigger below it, to stay on the standard window. The hub warns first and saves on a second Enter; it rejects a base larger than the largest window the model can run with, and a fixed trigger at or past it. A subagent whose `task.agentCompactionThresholdOverrides` entry applies ignores model entries, so it keeps the standard window.
 
+Idle compaction is enabled by default. Self-hosted engines, unrecognized providers on localhost or a LAN, and first-party Codex skip ordinary idle compaction but still allow prefix-free compaction on a cold model switch. Gateways such as LiteLLM and known hosted providers keep idle compaction even behind a local proxy. Override these defaults with `compaction.idleModelOverrides`:
+
+```yaml
+compaction:
+   idleModelOverrides:
+      "openrouter/*": false
+      "openrouter/anthropic/*": true
+      "omlx/my-model": true
+```
+
+An exact key wins, then the longest matching `*` prefix. A `null` entry clears the same key from a lower-priority config layer. If `compaction.idleEnabled` is `false`, none of the overrides enable idle compaction. Threshold and overflow compaction are unaffected.
+
+`compaction.idleTimeoutSeconds: 0` (Automatic) follows the [prompt cache lifetime](./models.md#prompt-cache-lifetimes). With a live entry, warm-prefix summaries start five seconds before the refresh point on routes that support warming, or five seconds before expiry on other routes. Without a live entry, Automatic waits the short-tier lifetime, or five minutes if unknown. A manual delay (60–3600 seconds) takes precedence except for live long-tier entries. The default `wait` ladder caps its top idle window at 10 minutes, even for longer cache lifetimes.
+
 Per-agent compaction triggers for task/eval subagents. This keeps the main session at 40,000 tokens while `scout` compacts at 80% of its window and `task` at 90,000 tokens:
 
 ```yaml

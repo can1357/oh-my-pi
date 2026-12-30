@@ -3974,9 +3974,8 @@ export class SessionMaintenance {
 			contextTokens,
 			// Only an account Spotlight is known to serve: a login alone would show (and start) an Auto-spotlight
 			// that a refused account then abandons for the next method. No probe when the order has no Spotlight.
-			spotlightAvailable:
-				resolveCompactionMethodOrder(settings.idleMethodOrder).includes("spotlight") &&
-				this.#host.offersSpotlightCompaction(),
+			spotlightAvailable: () =>
+				settings.idleMethodOrder.includes("spotlight") && this.#host.offersSpotlightCompaction(),
 			isUserTurn: true,
 			modelSwitched,
 			...(shouldCompact(contextTokens, contextWindow, settings)
@@ -4129,7 +4128,7 @@ export class SessionMaintenance {
 		// Access still unknown: the evaluation (or the preview) started a probe; a short wait lets the run use its
 		// verdict.
 		const probe = this.#spotlightProbe;
-		if (probe) {
+		if (probe && (decision.shouldRun || decision.reason === "no-eligible-methods")) {
 			await Promise.race([probe, Bun.sleep(SPOTLIGHT_PROBE_WAIT_MS)]);
 			decision = this.#evaluateColdResume(model, contextWindow, settings, modelSwitched);
 		}

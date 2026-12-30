@@ -102,6 +102,37 @@ export function formatModelSelectorValue(selector: string, thinkingLevel: Config
 	return thinkingLevel && thinkingLevel !== ThinkingLevel.Inherit ? `${selector}:${thinkingLevel}` : selector;
 }
 
+/** Validate the exact `provider/model-id` or trailing-wildcard keys used by per-model setting maps. */
+export function modelSelectorKeyError(key: string): string | undefined {
+	const star = key.indexOf("*");
+	if (star !== -1 && star !== key.length - 1) return "`*` is only allowed as the last character";
+	const slash = key.indexOf("/");
+	if (slash <= 0 || slash === key.length - 1) return "expected `provider/model-id` or a `provider/…*` prefix";
+	return undefined;
+}
+
+/** An exact key wins, then the longest matching prefix. Null entries clear inherited rules. */
+export function matchModelSelectorKey(
+	entries: Readonly<Record<string, unknown>>,
+	model: { provider: string; id: string },
+): string | undefined {
+	const selector = `${model.provider}/${model.id}`;
+	if (Object.hasOwn(entries, selector) && entries[selector] != null) return selector;
+	let best: string | undefined;
+	for (const key in entries) {
+		if (
+			key.endsWith("*") &&
+			(!best || key.length > best.length) &&
+			Object.hasOwn(entries, key) &&
+			entries[key] != null &&
+			selector.startsWith(key.slice(0, -1))
+		) {
+			best = key;
+		}
+	}
+	return best;
+}
+
 /** Bare slug (`cerebras`) or tiered/regional slug (`google-ai-studio/priority`, `google-vertex/global/flex`). */
 const UPSTREAM_ROUTING_SLUG = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*$/i;
 

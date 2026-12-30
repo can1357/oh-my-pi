@@ -15,7 +15,7 @@
 import { getSeenDefaultsPath, isEnoent, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { AnySetting, Setting } from "../config/registry";
 import type { Settings } from "../config/settings";
-import { cfgCompactionMethodOrder } from "../session/context-settings";
+import { cfgCompactionIdleTimeoutSeconds, cfgCompactionMethodOrder } from "../session/context-settings";
 import { cfgSteeringTarget } from "./settings";
 
 /**
@@ -97,6 +97,12 @@ export const DEFAULT_CHANGES: readonly DefaultChange[] = [
 	}),
 	changed(cfgCompactionMethodOrder, ["remote", "snapcompact", "handoff", "spotlight", "shake", "smolscan", "soft"], {
 		unannounced: "Only swaps two fallback methods; whoever set an order chose it deliberately and keeps it.",
+	}),
+	changed(cfgCompactionIdleTimeoutSeconds, 300, {
+		about: "When to compact a large conversation while you’re away.",
+		before: "Wait five minutes unless a long-lived cache sets the timing.",
+		now: "Automatic follows your model’s prompt cache lifetime.",
+		why: "Keep cached history useful longer and avoid rereading it at full cost.",
 	}),
 ];
 

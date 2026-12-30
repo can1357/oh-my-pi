@@ -3,6 +3,12 @@
 provider "cerebras" {
 	default-model "zai-glm-4.7"
 	env "CEREBRAS_API_KEY"
+	// 5m is the retention floor, not expiry. Entries may survive for up to 1h.
+	// https://inference-docs.cerebras.ai/capabilities/prompt-caching
+	prompt-cache {
+		short 300
+		long 300
+	}
 	discovery label="Cerebras"
 
 	// Replaces the strict-mode provider whitelist entry.

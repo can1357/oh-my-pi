@@ -1,7 +1,9 @@
+import { isRecord } from "@oh-my-pi/pi-utils";
 import {
 	type AgentCompactionThresholdOverride,
 	validateModelCompactionThresholds,
 } from "../config/compaction-threshold";
+import { modelSelectorKeyError } from "../config/model-selector";
 import { combine, register, type SettingValueOf } from "../config/registry";
 import {
 	COMPACTION_METHOD_CHOICES,
@@ -12,6 +14,7 @@ import { SHAPE_VARIANT_NAMES } from "@oh-my-pi/snapcompact";
 
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_MODEL_COMPACTION_THRESHOLDS: Record<string, AgentCompactionThresholdOverride> = {};
+const EMPTY_IDLE_MODEL_OVERRIDES: Record<string, boolean | null> = {};
 
 export const cfgWorkspaceAdditionalDirectories = register({
 	id: "workspace.additionalDirectories",
@@ -370,7 +373,23 @@ export const cfgCompactionIdleEnabled = register({
 		group: "Compaction",
 		label: "Idle Compaction",
 		description:
-			"Compact context when idle exceeds threshold (warm-prefix methods run on the idle timer; prefix-free methods run on cold resumption)",
+			"Allow compaction on idle or resume. Self-hosted engines and persistent caches are skipped by default, not local proxies for hosted models. Override with compaction.idleModelOverrides.",
+	},
+});
+
+export const cfgCompactionIdleModelOverrides = register({
+	id: "compaction.idleModelOverrides",
+	type: "record",
+	default: EMPTY_IDLE_MODEL_OVERRIDES,
+	validate: raw => {
+		if (raw == null) return;
+		if (!isRecord(raw)) throw new Error("compaction.idleModelOverrides must be a map of model selectors to booleans");
+		for (const [key, value] of Object.entries(raw)) {
+			const error = modelSelectorKeyError(key);
+			if (error) throw new Error(`Invalid compaction.idleModelOverrides key "${key}": ${error}`);
+			if (value !== null && typeof value !== "boolean")
+				throw new Error(`compaction.idleModelOverrides.${key} must be true, false, or null`);
+		}
 	},
 });
 
@@ -415,14 +434,15 @@ export const cfgCompactionIdleThresholdTokens = register({
 export const cfgCompactionIdleTimeoutSeconds = register({
 	id: "compaction.idleTimeoutSeconds",
 	type: "number",
-	default: 300,
+	default: 0,
 	ui: {
 		tab: "context",
 		group: "Compaction",
 		label: "Idle Compaction Delay",
 		description:
-			"Seconds to wait while idle before compacting; with a 1-hour prompt cache, compaction instead runs just before the cache expires",
+			"Automatic follows the prompt cache lifetime (5 minutes if unknown). Manual delays override short-tier timing; live long-tier caches still set their own deadline.",
 		options: [
+			{ value: "0", label: "Automatic" },
 			{ value: "60", label: "1 minute" },
 			{ value: "120", label: "2 minutes" },
 			{ value: "300", label: "5 minutes" },
@@ -497,6 +517,7 @@ export const cfgCompaction = combine({
 	remoteStreamingV2Enabled: cfgCompactionRemoteStreamingV2Enabled,
 	v2RetainedMessageBudget: cfgCompactionV2RetainedMessageBudget,
 	idleEnabled: cfgCompactionIdleEnabled,
+	idleModelOverrides: cfgCompactionIdleModelOverrides,
 	idleMethodOrder: cfgCompactionIdleMethodOrder,
 	idleThresholdTokens: cfgCompactionIdleThresholdTokens,
 	idleTimeoutSeconds: cfgCompactionIdleTimeoutSeconds,

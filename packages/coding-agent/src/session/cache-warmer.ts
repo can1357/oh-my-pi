@@ -191,8 +191,8 @@ export function resolvePromptCacheTier(
  * Lifetime of `model`'s entries written under `tier`, counted from their last touch: the model's declared
  * `promptCache` lifetime, else five minutes. Every expiry the session computes goes through it.
  */
-export function promptCacheTtlMs(model: Model<Api>, tier: PromptCacheTier): number {
-	return (model.promptCache?.[tier] ?? ASSUMED_PROMPT_CACHE_TTL_SECONDS) * 1000;
+export function promptCacheTtlMs(model: Model<Api> | undefined, tier: PromptCacheTier): number {
+	return (model?.promptCache?.[tier] ?? ASSUMED_PROMPT_CACHE_TTL_SECONDS) * 1000;
 }
 
 /**
