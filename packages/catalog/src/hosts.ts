@@ -179,7 +179,7 @@ function includesAsciiCaseInsensitive(value: string, lowerNeedle: string): boole
  */
 export function resolveVertexEndpointHost(location: string): string {
 	// The location is interpolated into the URL authority: only region-shaped names may reach it.
-	if (!/^[a-z0-9-]+$/.test(location)) throw new Error(`Invalid Vertex AI location: ${JSON.stringify(location)}`);
+	if (!/^[a-zA-Z0-9-]+$/.test(location)) throw new Error(`Invalid Vertex AI location: ${JSON.stringify(location)}`);
 	if (location === "global") return "aiplatform.googleapis.com";
 	if (location === "eu" || location === "us") return `aiplatform.${location}.rep.googleapis.com`;
 	return `${location}-aiplatform.googleapis.com`;
