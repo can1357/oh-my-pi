@@ -112,6 +112,8 @@ export interface CustomToolContext {
 	hasUI?: boolean;
 	/** The calling tool call, for its steering signal. */
 	toolCall?: AgentToolContext["toolCall"];
+	/** A program made the call (eval's tool bridge, tool commands), not the model. */
+	programmatic?: boolean;
 }
 
 /** Session event passed to onSession callback */

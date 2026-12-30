@@ -2,7 +2,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import * as nodeFs from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { sessionCommits } from "@oh-my-pi/pi-coding-agent/commit/selective/changed-worktrees";
 import { CommitWatch } from "@oh-my-pi/pi-coding-agent/commit/selective/commit-records";
@@ -13,11 +13,29 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { JsRuntime } from "@oh-my-pi/pi-coding-agent/eval/js/shared/runtime";
+import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
+import type { HostEvalPreludeDefinition } from "@oh-my-pi/pi-coding-agent/eval/preludes";
+import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { ExtensionRuntime, extensionToolSourceInfo } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
+import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
+import { RegisteredToolAdapter } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
 import * as discoveryModule from "@oh-my-pi/pi-coding-agent/task/discovery";
+import { createEvalCustomTools, describeEvalTools } from "@oh-my-pi/pi-coding-agent/task/eval-tools";
 import * as isolationRunner from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
 import { runStructuredSubagent } from "@oh-my-pi/pi-coding-agent/task/structured-subagent";
 import { mergeTaskBranches } from "@oh-my-pi/pi-coding-agent/task/worktree";
+import { runInProcessTab } from "@oh-my-pi/pi-coding-agent/tools/browser/in-process-run";
+import type {
+	ComputerSessionSnapshot,
+	ComputerWorkerInbound,
+	ComputerWorkerOutbound,
+} from "@oh-my-pi/pi-coding-agent/tools/computer/protocol";
+import { ComputerSupervisor } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { IsolatedDaemon } from "./fixtures/daemon-harness";
+import { PYTHON_INTEGRATION } from "./helpers/codingagen-11";
 import { cleanupTempDirs, git, initRepo, tempDir } from "./helpers/tcodingagen38";
 
 const HOUR = 3_600_000;
@@ -129,12 +147,77 @@ function session(cwd: string, extra: Partial<ToolSession> = {}): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
 		settings: Settings.isolated({ "bashInterceptor.enabled": false }),
-		trackCommits: dir => watch.run(dir),
+		trackCommits: (dir, nested) => watch.run(dir, nested),
 		...extra,
 	};
 }
 
 const COMMIT = "git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m";
+
+/** Run `code` as `tab.run()` does in a tab whose code executes in this process. */
+async function runInFakeTab(owner: ToolSession, code: string): Promise<void> {
+	const runtime = new JsRuntime({ initialCwd: owner.cwd, sessionId: `tab-${crypto.randomUUID()}` });
+	try {
+		const tab = {
+			runLabel: "fake-run",
+			page: {},
+			browser: {},
+			ensureRuntime: () => runtime,
+			setRunContext() {},
+			clearRunContext() {},
+			discardRuntime() {},
+		};
+		await runInProcessTab(tab, { code, timeoutMs: 60_000, session: owner, snapshot: { cwd: owner.cwd } });
+	} finally {
+		runtime.dispose();
+	}
+}
+
+/** Run bash `commands` one after the other as the code of a `computer.run()` does, from a worker without a desktop. */
+async function runOnFakeDesktop(owner: ToolSession, commands: string[]): Promise<void> {
+	const left = [...commands];
+	let run = "";
+	let emit: (message: ComputerWorkerOutbound) => void = () => {};
+	const next = () => {
+		const command = left.shift();
+		if (command === undefined)
+			emit({
+				type: "result",
+				id: run,
+				ok: true,
+				payload: { displays: [], returnValue: undefined, screenshots: [] },
+			});
+		else
+			emit({
+				type: "tool-call",
+				id: `call-${left.length}`,
+				runId: run,
+				name: "bash",
+				args: { command, timeout: 60 },
+			});
+	};
+	const worker = {
+		send(message: ComputerWorkerInbound) {
+			if (message.type === "run") run = message.id;
+			if (message.type === "run" || message.type === "tool-reply") queueMicrotask(next);
+			else if (message.type === "close") queueMicrotask(() => emit({ type: "closed" }));
+		},
+		onMessage(handler: typeof emit) {
+			emit = handler;
+			queueMicrotask(() => handler({ type: "ready" }));
+			return () => {};
+		},
+		onError: () => () => {},
+		terminate: async () => {},
+	};
+	const escapeStops = { read: () => 0, forget() {} };
+	const supervisor = new ComputerSupervisor(owner, () => worker, undefined, callSessionTool, escapeStops);
+	try {
+		await supervisor.run("", 60_000, { cwd: owner.cwd, sessionId: "desktop" } as ComputerSessionSnapshot);
+	} finally {
+		await supervisor.close();
+	}
+}
 
 describe("recorded commits", () => {
 	it("lists the user's own commits of session files, and nobody else's", async () => {
@@ -917,6 +1000,120 @@ describe("recorded commits", () => {
 		},
 		60_000,
 	);
+
+	for (const [how, kind, maxRunningJobs] of [
+		["a cell makes", "js", undefined],
+		["a cell makes at the job limit", "js", 1],
+		["a cell makes through another cell", "py", undefined],
+		["a cell makes through a browser run", "tab", undefined],
+		["a cell makes through a computer run", "computer", undefined],
+	] as const) {
+		it.skipIf(kind === "py" && !PYTHON_INTEGRATION)(
+			`records the commits of bash calls ${how} only until the cell moves to the background`,
+			async () => {
+				// Only the calls themselves run in this repository, which the session never wrote in.
+				const [repo, cwd] = [await repository(), await repository("other")];
+				const file = (name: string) => path.join(root, name);
+				const until = (name: string) =>
+					`touch '${file(`${name}-ready`)}'; while [ ! -e '${file(name)}' ]; do sleep 0.05; done`;
+				const reached = async (name: string) => {
+					while (!nodeFs.existsSync(file(`${name}-ready`))) await Bun.sleep(20);
+				};
+				const commands = [
+					`${COMMIT} foreground; ${until("first")}`,
+					`${until("second")}; ${COMMIT} background`,
+				].map(command => `cd '${cwd}' && ${command}`);
+				const js = commands
+					.map(command => `await tool.bash(${JSON.stringify({ command, timeout: 60 })});`)
+					.join("\n");
+				const language = kind === "py" ? "py" : "js";
+				const code = {
+					js,
+					py: `await tool.eval(language="js", code=${JSON.stringify(js)}, timeout=60)`,
+					tab: `await __omp_prelude__("host", {});`,
+					computer: `await __omp_prelude__("host", {});`,
+				}[kind];
+				const asyncJobManager = new AsyncJobManager({ maxRunningJobs });
+				const steering = new AbortController();
+				const context = { toolCall: { steeringSignal: steering.signal } } as unknown as AgentToolContext;
+				// Stands for the browser or computer prelude, over a fake page or desktop.
+				const host: HostEvalPreludeDefinition = {
+					name: "host",
+					documentation: "",
+					javascript: "",
+					python: "",
+					exports: [],
+					approval: "read",
+					invoke: async () => {
+						if (kind === "tab") await runInFakeTab(owner, js);
+						else await runOnFakeDesktop(owner, commands);
+						return { content: [] };
+					},
+				};
+				const owner: ToolSession = session(repo, {
+					asyncJobManager,
+					getToolContext: () => ({}) as AgentToolContext,
+					getToolByName: name =>
+						(name === "bash" ? new BashTool(owner) : new EvalTool(owner)) as unknown as AgentTool,
+					getEvalPreludes: () => [host],
+				});
+				try {
+					const call = new EvalTool(owner).execute(
+						"call",
+						{ language, code, timeout: 60 },
+						undefined,
+						undefined,
+						context,
+					);
+					await reached("first");
+					steering.abort();
+					await call;
+					await commit(cwd, "user's, during a call from before", "x.ts");
+					await Bun.write(file("first"), "");
+					await reached("second");
+					await commit(cwd, "user's, during a later call", "y.ts");
+					await Bun.write(file("second"), "");
+					await Promise.all(asyncJobManager.getAllJobs().map(job => job.promise));
+					expect(await git(cwd, ["log", "-1", "--format=%s"])).toBe("background\n");
+					expect(await subjects(cwd)).toEqual(["foreground"]);
+				} finally {
+					for (const name of ["first", "second"]) await Bun.write(file(name), "");
+					await asyncJobManager.dispose();
+				}
+			},
+			60_000,
+		);
+	}
+
+	it("records the commits of a tool that a cell defined when a subagent calls it, but leaves a call from a cell to that cell", async () => {
+		const repo = await repository();
+		const owner: ToolSession = session(repo, {
+			settings: Settings.isolated({ "bashInterceptor.enabled": false, "eval.tools.enabled": true }),
+			getToolContext: () => ({}) as AgentToolContext,
+			getToolByName: () => new BashTool(owner) as unknown as AgentTool,
+		});
+		const code = `tool(async function release() { await tool.bash(${JSON.stringify({ command: `${COMMIT} release` })}); });`;
+		await new EvalTool(owner).execute("define", { language: "js", code, timeout: 60 });
+		const [release] = createEvalCustomTools(owner, await describeEvalTools(owner, ["release"]));
+		const runner = new ExtensionRunner(
+			[],
+			new ExtensionRuntime(),
+			repo,
+			SessionManager.inMemory(repo),
+			{} as unknown as ModelRegistry,
+		);
+		const definition = customToolToDefinition(release!);
+		const sourceInfo = extensionToolSourceInfo(definition, "<eval>");
+		const tool = new RegisteredToolAdapter({ definition, extensionPath: "<eval>", sourceInfo }, runner);
+		const call = (context: Partial<AgentToolContext>) =>
+			tool.execute("call", {}, undefined, undefined, context as AgentToolContext);
+		// A cell of the subagent that makes the call has its own run, which can be in the background.
+		await call({ programmatic: true });
+		expect(await subjects(repo)).toEqual([]);
+		await call({});
+		expect(await git(repo, ["log", "-2", "--format=%s"])).toBe("release\nrelease\n");
+		expect(await subjects(repo)).toEqual(["release"]);
+	}, 60_000);
 
 	it("records nothing while a job that a command left in the background runs", async () => {
 		const repo = await repository();

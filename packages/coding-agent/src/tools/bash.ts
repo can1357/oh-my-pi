@@ -1734,7 +1734,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			awaitingApproval: () => verdictWait(deadline),
 		};
 
-		const endCommits = this.session.trackCommits?.(options.commandCwd);
+		const endCommits = this.session.trackCommits?.(options.commandCwd, options.context?.programmatic);
 		const jobId = manager.register(
 			"bash",
 			label,
@@ -2389,7 +2389,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				}
 			: undefined;
 		const toolCommandFrames = emitFrame && new LiveFrames(emitFrame, TOOL_COMMAND_FRAME_MS);
-		const endCommits = this.session.trackCommits?.(commandCwd);
+		const endCommits = this.session.trackCommits?.(commandCwd, ctx?.programmatic);
 		const result: BashResult | BashInteractiveResult = interactiveUi
 			? await this.#runOnTerminal(interactiveUi, {
 					command,

@@ -90,10 +90,17 @@ export class CommitWatch {
 	/**
 	 * A run starts in `cwd`; call the result once it ended. If it moves to the background, call it then and at the
 	 * end: the second call only adds commits begun before the first, as the user can make the later ones.
+	 *
+	 * A `nested` run is a call that another run makes. It claims nothing itself: the outer run, which can move to
+	 * the background without it, watches its worktree too.
 	 */
-	run(cwd: string): () => void {
-		this.#roots.clear();
-		this.#worktree(cwd);
+	run(cwd: string, nested = false): () => void {
+		const look = () => {
+			this.#roots.clear();
+			this.#worktree(cwd);
+		};
+		look();
+		if (nested) return look;
 		const logs = new Map(Array.from(this.#dirs.values(), headLog).map(file => [file, logAt(file)]));
 		const started = Date.now();
 		let ended = Infinity;
@@ -101,8 +108,7 @@ export class CommitWatch {
 			const until = ended;
 			ended = Math.min(ended, Date.now());
 			// The run may have made the repository.
-			this.#roots.clear();
-			this.#worktree(cwd);
+			look();
 			for (const [root, dirs] of this.#dirs) {
 				const file = headLog(dirs);
 				const log = logAt(file);

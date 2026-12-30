@@ -1575,6 +1575,7 @@ function createCustomToolContext(ctx: ExtensionContext): CustomToolContext {
 		ui: ctx.toolContext?.ui,
 		hasUI: ctx.toolContext?.hasUI,
 		toolCall: ctx.toolContext?.toolCall,
+		programmatic: ctx.toolContext?.programmatic,
 	};
 }
 
@@ -3217,9 +3218,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				});
 				CommitWatch.at(journal).wrote(change.path, change.started);
 			},
-			trackCommits: cwd => {
+			trackCommits: (cwd, nested) => {
 				const journal = changeJournal();
-				return journal ? CommitWatch.at(journal).run(cwd) : () => {};
+				return journal ? CommitWatch.at(journal).run(cwd, nested) : () => {};
 			},
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),

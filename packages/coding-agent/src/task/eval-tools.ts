@@ -165,7 +165,7 @@ function evalCustomTool(owner: WeakRef<ToolSession>, descriptor: EvalToolDescrip
 		description: descriptor.description,
 		parameters: descriptor.parameters,
 		loadMode: "essential",
-		async execute(toolCallId, rawParams, _onUpdate, _ctx, signal) {
+		async execute(toolCallId, rawParams, _onUpdate, ctx, signal) {
 			const session = owner.deref();
 			if (!session) {
 				return errorResult(
@@ -177,6 +177,8 @@ function evalCustomTool(owner: WeakRef<ToolSession>, descriptor: EvalToolDescrip
 			const params = isRecord(rawParams) ? rawParams : {};
 			const args = stripHarnessIntent(params, descriptor.parameters);
 			let result: EvalToolInvokeResult;
+			// No cell runs around this call, so what the tool commits belongs to the call.
+			const endCommits = session.trackCommits?.(session.cwd, ctx?.programmatic);
 			try {
 				if (descriptor.language === "python") {
 					result = await callPythonTool(descriptor.name, args, {
@@ -198,6 +200,8 @@ function evalCustomTool(owner: WeakRef<ToolSession>, descriptor: EvalToolDescrip
 					return errorResult(descriptor.name, descriptor.language, error.message);
 				}
 				throw error;
+			} finally {
+				endCommits?.();
 			}
 			if (!result.ok) return errorResult(descriptor.name, descriptor.language, result.error);
 			return {

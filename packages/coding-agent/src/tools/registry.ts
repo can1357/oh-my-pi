@@ -627,9 +627,10 @@ export interface ToolSession {
 	recordFileChange?(change: FileChangeReport): void;
 	/**
 	 * Journal the commits of a run that starts in `cwd`; call the result at its end, and also when it moves to
-	 * the background: commits begun after the first call are not the run's. Neither call throws or waits.
+	 * the background: commits begun after the first call are not the run's. A `nested` run, a call made by a
+	 * program such as a cell, belongs to the run of that program. Neither call throws or waits.
 	 */
-	trackCommits?(cwd: string): () => void;
+	trackCommits?(cwd: string, nested?: boolean): () => void;
 	/** Get the active OpenTelemetry config so subagent dispatch can forward
 	 *  the parent's tracer/hooks with the subagent's own identity stamped. */
 	getTelemetry?: () => AgentTelemetryConfig | undefined;

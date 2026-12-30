@@ -427,7 +427,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const emitToolUpdate: EmitUpdate | undefined = onUpdate
 			? (text, details) => onUpdate({ content: [{ type: "text", text }], details })
 			: undefined;
-		const endCommits = session.trackCommits?.(session.cwd);
+		const endCommits = session.trackCommits?.(session.cwd, ctx?.programmatic);
 		const run = (
 			runSignal: AbortSignal | undefined,
 			emitUpdate: EmitUpdate | undefined,
