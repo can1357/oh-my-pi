@@ -3918,7 +3918,7 @@ export class TurnRecovery {
 			!retryBudgetExhausted &&
 			siblingAvailabilityWaitMs !== undefined &&
 			effectiveUsageLimitWaitMs !== undefined &&
-			effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs;
+			(retrySettings.maxDelayMs === 0 || effectiveUsageLimitWaitMs <= retrySettings.maxDelayMs);
 		const longUsageLimitFallback =
 			currentModel !== undefined &&
 			resolveModelPolicy(currentModel).catalog.longUsageLimitFallback === true &&

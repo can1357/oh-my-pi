@@ -1126,6 +1126,49 @@ describe("AgentSession retry delay cap", () => {
 		});
 	});
 
+	it.each([5_000, 0])("keeps the sibling account wait with retry.maxDelayMs=%d", async maxDelayMs => {
+		authStorage.keys.removeRuntime("anthropic");
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		await authStorage.credentials.set("anthropic", apiKeys(["anthropic-key-1", "anthropic-key-2"]));
+		// Another session holds one credential and parks it for 2s; the test session lands on the sibling.
+		await modelRegistry.getApiKeyForProvider("anthropic", "other-session");
+		const blocked = await authStorage.limits.markReached("anthropic", "other-session", { retryAfterMs: 2_000 });
+		expect(blocked.switched).toBe(true);
+
+		const keys: string[] = [];
+		const { session, requested, events, waits } = await run({
+			pool: true,
+			replies: ({ options }) => {
+				keys.push(keyOf(options));
+				return keys.length === 1
+					? { throw: "429 Usage limit reached. retry-after-ms=60000" }
+					: { content: ["recovered after sibling unblock"] };
+			},
+			settings: {
+				"retry.baseDelayMs": 5,
+				"retry.maxDelayMs": maxDelayMs,
+				"retry.maxRetries": 1,
+				"retry.modelFallback": true,
+				"retry.fallbackOn": "usage-limit",
+				"retry.fallbackChains": { default: [GPT55] },
+			},
+		});
+
+		expect(requested).toEqual([SONNET, SONNET]);
+		expect(new Set(keys)).toEqual(new Set(["anthropic-key-1", "anthropic-key-2"]));
+		expect(events("retry_fallback_applied")).toEqual([]);
+		const [start, ...moreStarts] = events("auto_retry_start");
+		expect(moreStarts).toEqual([]);
+		expect(start.delayMs).toBeGreaterThanOrEqual(1_000);
+		expect(start.delayMs).toBeLessThanOrEqual(3_000);
+		expect(waits().some(ms => ms >= 1_000 && ms <= 3_000)).toBe(true);
+		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true, attempt: 1 })]);
+		expect(lastAssistant(session)).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: "recovered after sibling unblock" }],
+		});
+	});
+
 	const TRANSIENT_FAILURES: Array<{ name: string; model?: string; failure: MockResponse; settings?: object }> = [
 		{
 			name: "OpenAI Responses stream_read_error",
