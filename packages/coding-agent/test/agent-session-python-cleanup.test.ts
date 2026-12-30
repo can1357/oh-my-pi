@@ -15,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
+import { EvalRunner } from "@oh-my-pi/pi-coding-agent/session/eval-runner";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { Snowflake, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
@@ -98,14 +99,20 @@ const pythonResult = (output: string, cancelled = false): PythonResult => ({
 	stdinRequested: false,
 });
 
-/** Python is available and `PythonKernel.start` yields `kernels` in order, repeating the last. */
-function mockKernelStart(...kernels: FakeKernel[]) {
+/**
+ * Python is available and `PythonKernel.start` yields the supplied kernels in order, repeating the last.
+ * Refuse to hand out a shut-down kernel: the executor would replace it on a loop of microtasks
+ * that prevents the test timeout from firing.
+ */
+function mockKernelStart(first: FakeKernel, ...remaining: FakeKernel[]) {
 	vi.spyOn(pythonKernel, "checkPythonKernelAvailability").mockResolvedValue({ ok: true });
-	const startSpy = vi
-		.spyOn(pythonKernel.PythonKernel, "start")
-		.mockResolvedValue(kernels.at(-1) as unknown as PythonKernelInstance);
-	for (const kernel of kernels.slice(0, -1)) startSpy.mockResolvedValueOnce(kernel as unknown as PythonKernelInstance);
-	return startSpy;
+	let next = first;
+	return vi.spyOn(pythonKernel.PythonKernel, "start").mockImplementation(async () => {
+		const kernel = next;
+		next = remaining.shift() ?? kernel;
+		if (!kernel.isAlive()) throw new Error("FakeKernel start: the kernel to serve was already shut down");
+		return kernel as unknown as PythonKernelInstance;
+	});
 }
 
 const throwing = (message: string) => () => {
@@ -251,33 +258,62 @@ describe("AgentSession python cleanup", () => {
 
 	it("waits for active SDK session Python work before releasing a shared retained kernel", async () => {
 		const kernel = new FakeKernel();
-		const { gate, started } = kernel.block("print('first')");
-		let blockedSettled = false;
-		gate.promise.then(
-			() => (blockedSettled = true),
-			() => (blockedSettled = true),
-		);
+		const firstCell = "print('first')";
+		const { gate, started } = kernel.block(firstCell);
+		// Shutdown can reject the gate before the first cell has started waiting on it.
+		void gate.promise.catch(() => {});
 		const startSpy = mockKernelStart(kernel);
 		const firstSession = await createSession();
 		const secondSession = await createSession();
+		const firstOwner = firstSession.getEvalKernelOwnerId();
+		const secondOwner = secondSession.getEvalKernelOwnerId();
 		expect(startSpy).toHaveBeenCalledTimes(0);
 
-		let firstSettled = false;
-		const firstExecution = firstSession.executePython("print('first')").finally(() => (firstSettled = true));
-		await started;
-		let firstDisposed = false;
-		const disposeFirst = firstSession.dispose().then(() => {
-			expect(blockedSettled).toBe(true);
-			expect(firstSettled).toBe(true);
-			firstDisposed = true;
-		});
-		const secondExecution = secondSession.executePython("print('second')");
-		await Bun.sleep(0);
+		let firstOwnerKernelsAtFinish: string[] | undefined;
+		const execute = kernel.execute.bind(kernel);
+		kernel.execute = async (code, options) => {
+			const output = await execute(code, options);
+			if (code === firstCell) {
+				firstOwnerKernelsAtFinish = pythonExecutor.livePythonKernelsOwnedBy(firstOwner).map(live => live.id);
+			}
+			return output;
+		};
+		const firstExecution = firstSession.executePython(firstCell);
+		let disposeFirst: Promise<string[] | undefined>;
+		try {
+			await Promise.race([
+				started,
+				firstExecution.then(() => {
+					throw new Error("First Python cell finished before reaching its gate");
+				}),
+			]);
+			// The second session acquires ownership during execution, after asynchronous setup.
+			await secondSession.executePython("print('second')");
+			expect(pythonExecutor.livePythonKernelsOwnedBy(firstOwner).map(live => live.id)).toEqual([kernel.id]);
+			expect(pythonExecutor.livePythonKernelsOwnedBy(secondOwner).map(live => live.id)).toEqual([kernel.id]);
 
-		expect([firstDisposed, blockedSettled, firstSettled, kernel.shutdownCalls]).toEqual([false, false, false, 0]);
+			const cleanupStarted = Promise.withResolvers<"cleanup">();
+			const disposeKernels = EvalRunner.prototype.disposeKernels;
+			vi.spyOn(EvalRunner.prototype, "disposeKernels").mockImplementation(function (this: EvalRunner) {
+				if (this.getKernelOwnerId() === firstOwner) cleanupStarted.resolve("cleanup");
+				return disposeKernels.call(this);
+			});
 
-		gate.resolve(OK_EXECUTION);
-		await Promise.all([firstExecution, secondExecution, disposeFirst]);
+			disposeFirst = firstSession.dispose().then(() => firstOwnerKernelsAtFinish);
+			expect(await Promise.race([cleanupStarted.promise, disposeFirst.then(() => "disposed")])).toBe("cleanup");
+			// Keep the cell blocked after cleanup starts so a dispose that skips the drain can reach ownership release.
+			await Bun.sleep(250);
+			expect(firstOwnerKernelsAtFinish).toBeUndefined();
+			expect(pythonExecutor.livePythonKernelsOwnedBy(firstOwner).map(live => live.id)).toEqual([kernel.id]);
+			expect(kernel.shutdownCalls).toBe(0);
+		} finally {
+			gate.resolve(OK_EXECUTION);
+		}
+		const [result, ownerKernelsAtFinish] = await Promise.all([firstExecution, disposeFirst]);
+		expect(result).toMatchObject({ cancelled: false, exitCode: 0 });
+		expect(ownerKernelsAtFinish).toEqual([kernel.id]);
+		expect(pythonExecutor.livePythonKernelsOwnedBy(firstOwner)).toEqual([]);
+		expect(pythonExecutor.livePythonKernelsOwnedBy(secondOwner).map(live => live.id)).toEqual([kernel.id]);
 		await secondSession.executePython("print('third')");
 
 		expect(startSpy).toHaveBeenCalledTimes(1);
