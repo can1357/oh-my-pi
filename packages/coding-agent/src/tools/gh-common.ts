@@ -56,6 +56,9 @@ export function parseRepoRef(repo: string): GhRepoRef {
 	return parts.length === 3 ? { host: parts[0], slug: `${parts[1]}/${parts[2]}` } : { slug: repo };
 }
 
+/** One `OWNER` or `REPO` path segment. */
+export const GITHUB_REPO_SEGMENT_PATTERN = /^[A-Za-z0-9_.-]+$/;
+
 /** Join a known host and `OWNER/REPO` into the form `--repo` accepts. */
 export function formatRepoRef(host: string | undefined, slug: string): string {
 	return host ? `${host}/${slug}` : slug;
