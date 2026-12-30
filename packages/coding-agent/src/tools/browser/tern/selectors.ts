@@ -18,7 +18,7 @@ export type TernSelector =
 	/** CSS through open shadow roots. */
 	| { engine: "pierce"; query: string }
 	| { engine: TernSemanticEngine; query: string }
-	/** `eN` from the last `ariaSnapshot` in this document. */
+	/** `eN` from an `ariaSnapshot` of this document. */
 	| { engine: "ariaRef"; ref: string }
 	/** Numeric id from the last `observe()` in this document. */
 	| { engine: "id"; id: number }

@@ -130,6 +130,11 @@ export class LRUCache<K, V> {
 		return entry.value;
 	}
 
+	/** Fresh entries from least to most recently used, without changing recency. */
+	*entries(): Generator<[K, V]> {
+		for (const [key, entry] of this.#entries) if (!this.#isStale(entry)) yield [key, entry.value];
+	}
+
 	/** Reports whether a fresh value is present without changing recency. */
 	has(key: K): boolean {
 		const entry = this.#entries.get(key);

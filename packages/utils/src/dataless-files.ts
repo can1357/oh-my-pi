@@ -13,7 +13,14 @@
  * {@link materializeDatalessFiles} turns it on for omp and every process it
  * spawns afterwards.
  */
-import { dlopen, FFIType } from "bun:ffi";
+import { ffi } from "./bun/builtin";
+
+interface LibSystem {
+	close(): void;
+	symbols: {
+		setiopolicy_np(type: number, scope: number, policy: number): number;
+	};
+}
 
 /** `IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES`: the download-on-access policy. */
 const IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES = 3;
@@ -31,11 +38,14 @@ const IOPOL_MATERIALIZE_DATALESS_FILES_ON = 2;
  * stays as inherited.
  */
 export function materializeDatalessFiles(): void {
-	if (process.platform !== "darwin") return;
+	if (process.platform !== "darwin" || !ffi.isAvailable) return;
 	try {
-		const libSystem = dlopen("libSystem.B.dylib", {
-			setiopolicy_np: { args: [FFIType.i32, FFIType.i32, FFIType.i32], returns: FFIType.i32 },
-		});
+		const libSystem = ffi.dlopen("libSystem.B.dylib", {
+			setiopolicy_np: {
+				args: [ffi.FFIType.i32, ffi.FFIType.i32, ffi.FFIType.i32],
+				returns: ffi.FFIType.i32,
+			},
+		}) as LibSystem;
 		try {
 			libSystem.symbols.setiopolicy_np(
 				IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES,

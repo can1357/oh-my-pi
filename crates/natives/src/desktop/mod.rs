@@ -48,7 +48,7 @@ use ax::{AppFocus, AxRegistry, register_node};
 pub use ax_delta::{AxDelta, AxDeltaMove, AxDeltaNode};
 use backend::{
 	Backend, ClickOptions, DeliveryMode, DisplayAwakeHold, ElementDelivery, ElementInput,
-	KeyboardFocus, MouseButton, PointerEvent, is_raise_action,
+	KeyboardFocus, MouseButton, PointerEvent, is_raise_action, native_action_name,
 };
 pub use canvas::{DesktopCanvasBasis, DesktopCanvasInfo, DesktopCanvasResult};
 use control::{Admit, CancellationSource, InputLease, OperationToken};
@@ -553,6 +553,12 @@ impl Request {
 	const fn dispatch_fenced(&self) -> bool {
 		matches!(self, Self::Gesture { .. } | Self::Paste { .. })
 			|| cfg!(target_os = "windows") && matches!(self, Self::AxPerform { menu: None, .. })
+	}
+
+	/// Whether this runs an element's press action.
+	fn is_press(&self) -> bool {
+		matches!(self, Self::AxPerform { action, .. }
+			if native_action_name(action).eq_ignore_ascii_case("AXPress"))
 	}
 
 	/// Requests that can send input or move focus, which hold the input lease.
@@ -1686,14 +1692,15 @@ impl Worker {
 		}
 		let awaits_input = self.awaits_late_input(request);
 		// A ref whose row the app rebuilt names the row's copy before the
-		// request reads its element or its app, and an element action waits
-		// for its element's late input; both ask the element's app, so on
-		// macOS the user's front app is read before them, for the whole
-		// request (`EntryFront` in `macos::input`).
+		// request reads its element or its app, an element action waits for its
+		// element's late input, and a press first reads whether the app would
+		// drop it; all three ask the element's app, so on macOS the user's
+		// front app is read before them, for the whole request (`EntryFront` in
+		// `macos::input`).
 		#[cfg(target_os = "macos")]
 		let _front = request
 			.reference()
-			.filter(|reference| awaits_input || self.registry.has_row(reference))
+			.filter(|reference| awaits_input || request.is_press() || self.registry.has_row(reference))
 			.map(|_| macos::pin_entry_front());
 		self.row_read = None;
 		self.settle_before_read(request, token);
@@ -2605,6 +2612,21 @@ impl Worker {
 			Request::AxPerform { reference, action, menu, .. } => {
 				let h = self.registry.resolve(reference)?;
 				self.sending = true;
+				if request.is_press() && self.ax()?.drops_press(&h) {
+					// The element's own click reaches what the press would not. It
+					// is refused where it would open the menu of another control
+					// drawn over the element, which a press never does.
+					let role = self.ax()?.props(&h)?.role;
+					let options = ParsedPointerOptions::parse(None)?;
+					let click = ClickOptions {
+						menu: menu.as_deref(),
+						refuse_menu: !matches!(role.as_str(), "popupbutton" | "menubutton"),
+						..options.click_options()
+					};
+					self.click_element(reference, &h, &click, token)?;
+					control::take_focus_return();
+					return Ok(Response::Unit);
+				}
 				let performed = match menu {
 					Some(path) => self.ax()?.perform_menu(&h, action, path),
 					None if action.eq_ignore_ascii_case("press") => ax::ax_press(self.ax()?, &h),
@@ -2636,22 +2658,8 @@ impl Worker {
 			},
 			Request::AxClick { reference, options, .. } => {
 				let h = self.registry.resolve(reference)?;
-				let click = options.click_options();
 				self.sending = true;
-				// The backend reads the bounds, after the front app on macOS; the
-				// error names the ref here, where it is known. The agent cursor
-				// glides to the point it resolves before the press goes out.
-				let backend = self.backend.as_mut().map_err(|error| error.clone())?;
-				self
-					.cursor
-					.around_pointer(token, || backend.element_click(&h, &click, token))
-					.map_err(|error| {
-						if error.message == backend::NO_CLICKABLE_BOUNDS {
-							DesktopError::ax_failed(format!("{reference} has no clickable bounds"))
-						} else {
-							error
-						}
-					})?;
+				self.click_element(reference, &h, &options.click_options(), token)?;
 				Ok(Response::Input(control::take_focus_return()))
 			},
 			Request::AxInput { reference, input, takeover, .. } => {
@@ -2673,9 +2681,34 @@ impl Worker {
 }
 
 impl Worker {
+	/// Clicks `handle`, the element `reference` names. The backend reads the
+	/// bounds, after the front app on macOS; the error names the ref here,
+	/// where it is known. The agent cursor glides to the point it resolves
+	/// before the press goes out.
+	fn click_element(
+		&mut self,
+		reference: &str,
+		handle: &ax::AxHandle,
+		click: &ClickOptions<'_>,
+		token: &OperationToken,
+	) -> CoreResult<()> {
+		let backend = self.backend.as_mut().map_err(|error| error.clone())?;
+		self
+			.cursor
+			.around_pointer(token, || backend.element_click(handle, click, token))
+			.map_err(|error| {
+				if error.message == backend::NO_CLICKABLE_BOUNDS {
+					DesktopError::ax_failed(format!("{reference} has no clickable bounds"))
+				} else {
+					error
+				}
+			})
+	}
+
 	/// `error`, an action on `reference` whose outcome is unconfirmed, naming
-	/// the window and app the element is in now, so the caller knows which one
-	/// to inspect. Only reads: nothing is sent again.
+	/// the window and app the element is in now or, when that can't be read, as
+	/// after the action destroyed it, the ones its ref was read from, so the
+	/// caller knows which to inspect. Only reads: nothing is sent again.
 	fn name_unconfirmed_target(
 		&mut self,
 		reference: &str,
@@ -2686,14 +2719,20 @@ impl Worker {
 			.backend()
 			.and_then(|backend| backend.windows())
 			.unwrap_or_default();
+		let listed = |id: String| windows.iter().find(|window| window.id == id);
 		let window = self
 			.ax()
 			.and_then(|ax| ax.window_id(handle, &windows))
 			.ok()
-			.and_then(|id| windows.into_iter().find(|window| window.id == id));
+			.and_then(listed)
+			.map(|window| ("is in", window))
+			.or_else(|| {
+				let read_from = self.registry.target(reference).ok()?;
+				listed(read_from).map(|window| ("was read from", window))
+			});
 		let target = match window {
-			Some(window) => {
-				let mut target = format!("{reference} is in window {} of ", window.id);
+			Some((place, window)) => {
+				let mut target = format!("{reference} {place} window {} of ", window.id);
 				ax::push_quoted_label(&mut target, &window.app);
 				target.push_str(" (");
 				ax::push_quoted_label(&mut target, &window.title);
@@ -3922,6 +3961,8 @@ mod capture_tests {
 		on_settle:         Option<Box<dyn Fn() + Send>>,
 		/// A press is delivered and the app answers with an unrelated error.
 		unconfirmed:       bool,
+		/// An unconfirmed press also destroys its element.
+		press_destroys:    bool,
 	}
 
 	#[derive(Clone, Copy, PartialEq, Eq)]
@@ -3964,6 +4005,8 @@ mod capture_tests {
 		queries_at_input:       Arc<Mutex<Vec<u32>>>,
 		/// Elements report no bounds.
 		no_bounds:              bool,
+		/// The app answers every press with success and drops it.
+		drops_press:            bool,
 		cancel_on_capabilities: Arc<Mutex<Option<CancellationSource>>>,
 		snapshot_error:         Arc<Mutex<bool>>,
 		cancel_on_snapshot:     Arc<Mutex<Option<CancellationSource>>>,
@@ -4108,6 +4151,7 @@ mod capture_tests {
 				window_queries: Arc::new(Mutex::new(0)),
 				queries_at_input: Arc::new(Mutex::new(Vec::new())),
 				no_bounds: false,
+				drops_press: false,
 				cancel_on_capabilities: Arc::new(Mutex::new(None)),
 				snapshot_error: Arc::new(Mutex::new(false)),
 				cancel_on_snapshot: Arc::new(Mutex::new(None)),
@@ -4149,7 +4193,10 @@ mod capture_tests {
 			Ok(AxHandle::Test(if self.minimized_id.is_some() { 2 } else { 1 }))
 		}
 
-		fn window_id(&mut self, _: &AxHandle, windows: &[DesktopWindow]) -> CoreResult<String> {
+		fn window_id(&mut self, h: &AxHandle, windows: &[DesktopWindow]) -> CoreResult<String> {
+			if let Some(tree) = &self.tree {
+				tree.lock().element(h)?;
+			}
 			windows
 				.iter()
 				.find(|window| window.id == self.window.id)
@@ -4187,6 +4234,10 @@ mod capture_tests {
 			unreachable!("tree traversal not exercised")
 		}
 
+		fn drops_press(&mut self, _: &AxHandle) -> bool {
+			self.drops_press
+		}
+
 		fn perform(&mut self, h: &AxHandle, action: &str) -> CoreResult<()> {
 			let Some(tree) = &self.tree else {
 				self.clicks.lock().push(format!("perform {action}"));
@@ -4210,6 +4261,9 @@ mod capture_tests {
 				return Err(DesktopError::stale_ref("the element no longer exists"));
 			}
 			if tree.unconfirmed {
+				if tree.press_destroys {
+					tree.destroyed.insert(id);
+				}
 				return Err(DesktopError::new(
 					ErrorCode::AxUnconfirmed,
 					"AX action 'AXPress' was requested, but its outcome could not be confirmed. It may \
@@ -5941,6 +5995,17 @@ mod capture_tests {
 			error.message
 		);
 		assert_eq!(tree.lock().pressed, [2]);
+
+		// The app replaced the control it pressed.
+		tree.lock().press_destroys = true;
+		let error = press(&mut worker, "e3").unwrap_err();
+		assert!(
+			error
+				.message
+				.contains(&format!("e3 was read from window {WAYLAND_ID} of \"obsidian\"")),
+			"{}",
+			error.message
+		);
 	}
 
 	#[test]
@@ -6314,6 +6379,47 @@ mod capture_tests {
 		};
 		assert_eq!(error.code, ErrorCode::AxFailed);
 		assert_eq!(error.message, format!("{reference} has no clickable bounds"));
+	}
+
+	#[test]
+	fn a_press_the_app_would_drop_is_sent_as_the_elements_click() {
+		// `press()` sends `press`, `perform("press")` the native name.
+		let menu_click = format!("{WAYLAND_ID} menu Copy");
+		for (drops_press, action, menu, menu_control, sent) in [
+			(true, "press", None, false, Some(WAYLAND_ID)),
+			(true, "axpress", None, false, Some(WAYLAND_ID)),
+			(true, "press", Some("Copy"), true, Some(menu_click.as_str())),
+			// Another control's menu lies over the element.
+			(true, "press", None, true, None),
+			(true, "axshowmenu", None, false, Some("perform axshowmenu")),
+			(false, "press", None, true, Some("perform press")),
+		] {
+			let mut backend = FakeWaylandBackend::new();
+			backend.drops_press = drops_press;
+			backend.menu_control = menu_control;
+			let clicks = Arc::clone(&backend.clicks);
+			let mut worker = worker_with(backend);
+			let inner: &mut Worker = &mut worker;
+			let (backend, registry) = (&mut inner.backend, &mut inner.registry);
+			let ax = backend
+				.as_mut()
+				.ok()
+				.and_then(|backend| backend.ax())
+				.unwrap();
+			let node =
+				register_node(ax, registry, WAYLAND_ID, AxHandle::Test(1), &mut AppFocus::default())
+					.unwrap();
+			let (reply, _rx) = flume::bounded(1);
+			let request = Request::AxPerform {
+				reference: node.ref_,
+				action: action.to_string(),
+				menu: menu.map(|item| vec![item.to_string()]),
+				reply,
+			};
+			let pressed = worker.process(&request, &CancellationSource::default().token());
+			assert_eq!(pressed.is_ok(), sent.is_some(), "{action} {menu:?}");
+			assert_eq!(*clicks.lock(), sent.as_slice(), "{action} {menu:?}");
+		}
 	}
 
 	#[test]
