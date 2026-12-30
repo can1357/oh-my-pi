@@ -1855,7 +1855,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				: "No active model is available.";
 			const hint =
 				activeModel && takesAudioInput(activeModel.api)
-					? " If your provider supports audio, add audio to this model's input list in models.yml."
+					? " Only if this model accepts audio on this endpoint, add audio to its input list in models.yml."
 					: "";
 			const target = range ? `${resolvedDisplayPath}:${range.start}-${range.end}` : resolvedDisplayPath;
 			const speech = transcriptHint(this.session, target);
