@@ -9,11 +9,7 @@
  */
 import { describe, expect, it, spyOn } from "bun:test";
 import * as path from "node:path";
-import {
-	AUTH_GATEWAY_MAX_SESSION_STATES,
-	AuthGatewaySessionStateStore,
-	type AuthGatewaySessionStateRequest,
-} from "@oh-my-pi/pi-ai/auth-gateway";
+import { AuthGatewaySessionStateStore, type AuthGatewaySessionStateRequest } from "@oh-my-pi/pi-ai/auth-gateway";
 import { type AuthCredentialStore, AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import { ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import type { Context, ProviderSessionState } from "@oh-my-pi/pi-ai/types";
@@ -287,15 +283,17 @@ describe("auth-gateway provider session state", () => {
 		expect(observed).toEqual([{ fastModeDisabled: false, strictToolsDisabled: true }]);
 	});
 
-	const stateRequest = (clientKey: string): AuthGatewaySessionStateRequest => ({
+	const stateRequest = (clientKey: string, text = ""): AuthGatewaySessionStateRequest => ({
 		clientKey,
 		model: ANTHROPIC_MODEL,
-		context: CONTEXT,
+		context: { messages: [{ role: "user", content: text, timestamp: 0 }] },
 		account: "key:test-account",
 	});
+	/** Room for one short conversation, not two. */
+	const ONE_SESSION = 200 * 1024;
 
-	it("closes the provider state it evicts at the session ceiling", () => {
-		const store = new AuthGatewaySessionStateStore(1);
+	it("closes the provider state it evicts past the memory budget", () => {
+		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
 		const closed: string[] = [];
 		const first = store.acquire(stateRequest("session-a"));
 		first.states.set("probe", { close: () => closed.push("session-a") });
@@ -313,8 +311,52 @@ describe("auth-gateway provider session state", () => {
 		expect(store.acquire(stateRequest("session-a")).states).not.toBe(first.states);
 	});
 
+	it("makes room for a conversation that grows by dropping the least recently used one", () => {
+		const store = new AuthGatewaySessionStateStore(1024 * 1024);
+		const closed: string[] = [];
+		const turn = (key: string, text?: string) => {
+			const lease = store.acquire(stateRequest(key, text));
+			lease.states.set("probe", { close: () => closed.push(key) });
+			lease.release();
+		};
+		for (const key of ["a", "b", "c"]) turn(key);
+		turn("a");
+		expect(closed).toEqual([]);
+		turn("c", "x".repeat(300 * 1024));
+		expect(closed).toEqual(["b"]);
+		// Dropped memory is given back: shrinking again leaves room for others.
+		turn("c");
+		turn("b");
+		expect(closed).toEqual(["b"]);
+	});
+
+	it("keeps a conversation larger than the whole budget until another one needs the room", () => {
+		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
+		const big = stateRequest("big", "x".repeat(ONE_SESSION));
+		const first = store.acquire(big);
+		first.release();
+		expect(store.acquire(big).states).toBe(first.states);
+	});
+
+	it("limits open sessions however small they are", () => {
+		const store = new AuthGatewaySessionStateStore();
+		for (let index = 0; index < 300; index++) store.acquire(stateRequest(`small-${index}`)).release();
+		expect(store.size).toBe(256);
+	});
+
+	it("measures a request nested deeper than the call stack", () => {
+		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
+		let nested: unknown = "x";
+		for (let depth = 0; depth < 200_000; depth++) nested = [nested];
+		const request = stateRequest("deep");
+		request.context.tools = [{ name: "deep", description: "", parameters: { nested } }];
+		store.acquire({ ...request, toolsJson: "" }).release();
+		store.acquire(stateRequest("next")).release();
+		expect(store.size).toBe(1);
+	});
+
 	it("leaves an entry a request is still holding alone, and closes it on release", () => {
-		const store = new AuthGatewaySessionStateStore(1);
+		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
 		const closed: string[] = [];
 		const live = store.acquire(stateRequest("session-live"));
 		live.states.set("probe", { close: () => closed.push("live") });
@@ -329,12 +371,11 @@ describe("auth-gateway provider session state", () => {
 		expect([closed, store.size]).toEqual([["live"], 1]);
 	});
 
-	it("hands the retained state back when a request throws, so the ceiling still applies", async () => {
-		await using gw = await startMockGateway({
-			provider: "openrouter",
-			id: "gw-session-throw",
-			handler: () => ({ content: ["ok"] }),
-		});
+	it("hands the retained state back when a request throws, so the budget still applies", async () => {
+		await using gw = await startMockGateway(
+			{ provider: "openrouter", id: "gw-session-throw", handler: () => ({ content: ["ok"] }) },
+			{ sessionMemoryMb: 1 },
+		);
 		gw.mock.push(() => {
 			throw new Error("upstream transport exploded");
 		});
@@ -348,7 +389,7 @@ describe("auth-gateway provider session state", () => {
 		const closed: string[] = [];
 		gw.mock.calls[0]?.options?.providerSessionState?.set("probe", { close: () => closed.push("probe") });
 		// A claim leaked on the error path would pin this entry and evict a newer idle one instead.
-		for (let index = 0; index < AUTH_GATEWAY_MAX_SESSION_STATES; index++) {
+		for (let index = 0; index < 8; index++) {
 			const next = await session(`next-session-${index}`);
 			if (!next.ok) throw new Error(`next session ${index} failed with ${next.status}`);
 			await next.json();
