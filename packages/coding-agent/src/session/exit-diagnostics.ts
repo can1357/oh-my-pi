@@ -203,7 +203,8 @@ function findTailIndex(entries: readonly SessionEntry[]): number {
 			continue;
 		}
 		if (entry.type === "custom") {
-			if (entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE && !fallbackAfterRefusal) return -1;
+			if (entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE && !fallbackAfterRefusal)
+				return customPrompt ? snapshotIndex : -1;
 			continue;
 		}
 		if (entry.type === "custom_message") {
@@ -282,6 +283,22 @@ export function isInterruptedTurnAbort(message: AgentMessage): boolean {
 	);
 }
 
+/** A persisted refusal ends automatic recovery, but still permits explicit retry. */
+export function hasPendingRefusal(entries: readonly SessionEntry[]): boolean {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i]!;
+		if (entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) return true;
+		if (entry.type === "model_change" && entry.resolvedModelIsFallback) return false;
+		if (isEvalSnapshotEntry(entry)) continue;
+		if (
+			entry.type === "reset_boundary" ||
+			entry.type === "message" ||
+			(entry.type === "custom_message" && !entry.excludeFromContext)
+		)
+			return false;
+	}
+	return false;
+}
 /** Whether `entry` is a persisted eval runtime snapshot, in either entry form. */
 function isEvalSnapshotEntry(entry: SessionEntry): boolean {
 	if (entry.type === "message") return isEvalStateContext(entry.message);
@@ -326,7 +343,7 @@ export function hasRestorableTurn(entries: readonly SessionEntry[]): boolean {
 	}
 	const tail = entries[tailIndex]!;
 	if (tail.type === "message" && isInterruptedTurnAbort(tail.message)) {
-		return !isFalseAbortAfterSnapshot(entries, tailIndex);
+		return !isFalseAbortAfterSnapshot(entries, tailIndex) && !hasPendingRefusal(entries.slice(0, tailIndex));
 	}
 	return findUnfinishedTurn(entries, { assumeExit: true }) !== undefined;
 }

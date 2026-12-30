@@ -151,6 +151,19 @@ describe("AgentSession manual retry", () => {
 		},
 	);
 
+	it("allows explicit retry of a persisted refusal without automatic replay", async () => {
+		const mock = createMockModel({ responses: [{ content: ["retried"], stopReason: "stop" }] });
+		const sessionManager = SessionManager.inMemory();
+		const question = user("try again");
+		sessionManager.appendMessage(question);
+		sessionManager.appendCustomEntry("provider_refusal", { stopType: "refusal" });
+		const session = startSession(mock, { sessionManager, messages: [question] });
+		expect(mock.calls).toHaveLength(0);
+		await expect(session.retry()).resolves.toBe(true);
+		await session.waitForIdle();
+		expect(mock.calls).toHaveLength(1);
+		await expect(session.retry()).resolves.toBe(false);
+	});
 	it.each(["retry", "new", "clear", "tree"])("handles a pruned refusal before %s", async action => {
 		const mock = createMockModel({
 			responses: [
