@@ -5317,6 +5317,29 @@ export declare function runShellMain(argv: Array<string>): number
  */
 export declare function search(content: string | Uint8Array, options: SearchOptions): SearchResult
 
+/**
+ * The index of the first of `targets` a `grep` with this `glob` and
+ * `recursive` can read, `null` for none, without looking at the disk.
+ *
+ * A file counts when the glob matches it, a folder when the glob matches it
+ * or can match something below it. Throws for a glob `grep` rejects.
+ */
+export declare function searchGlobReaches(glob: string, recursive: boolean, targets: Array<SearchGlobTarget>): number | null
+
+/** A place [`search_glob_reaches`] asks about. */
+export interface SearchGlobTarget {
+  /**
+   * Its path relative to the search root, `/`-separated; empty when the root
+   * is in it.
+   */
+  path: string
+  /**
+   * For a folder, the names of files below it that do not count (`config`,
+   * `*.pub`); absent for a file.
+   */
+  except?: Array<string>
+}
+
 /** Options for searching file content. */
 export interface SearchOptions {
   /** Regex pattern to search for. */

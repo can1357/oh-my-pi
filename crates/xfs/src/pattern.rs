@@ -139,13 +139,23 @@ impl Glob {
 		let mut under = Vec::with_capacity(dir.len() + 1);
 		under.extend_from_slice(dir);
 		under.push(b'/');
-		self.alts.iter().any(|alt| match alt.kind {
-			Kind::BaseLit | Kind::BaseSuffix | Kind::BasePrefix | Kind::BaseGlob => true,
-			Kind::PathUnder => under.starts_with(&alt.lit) || alt.lit.starts_with(&under),
-			Kind::PathLit => alt.lit.starts_with(&under),
-			Kind::PathGlob => {
-				Matcher { toks: &alt.toks, s: &under, failed: None, prefix: true }.at(0, 0)
-			},
+		self.alts.iter().any(|alt| alt.may_match_under(&under))
+	}
+
+	/// [`Glob::may_match_under`], without the alternatives that match only
+	/// files named like one of `except`: a name, or `*` and the text it ends
+	/// with (`*.pub`).
+	pub fn may_match_under_except(&self, dir: &[u8], except: &[impl AsRef<str>]) -> bool {
+		if self.all {
+			return true;
+		}
+		let mut under = dir.to_vec();
+		if !dir.is_empty() {
+			under.push(b'/');
+		}
+		self.alts.iter().any(|alt| {
+			(dir.is_empty() || alt.may_match_under(&under))
+				&& !except.iter().any(|name| alt.names_only(name.as_ref()))
 		})
 	}
 
@@ -571,6 +581,40 @@ impl Alt {
 		match special {
 			Some((kind, lit)) => simple(kind, lit),
 			None => Self { kind: Kind::PathGlob, lit: Vec::new(), memo: needs_memo(&toks), toks },
+		}
+	}
+
+	/// Whether something below the directory `under`, which ends in `/`, could
+	/// match ([`Glob::may_match_under`]).
+	fn may_match_under(&self, under: &[u8]) -> bool {
+		match self.kind {
+			Kind::BaseLit | Kind::BaseSuffix | Kind::BasePrefix | Kind::BaseGlob => true,
+			Kind::PathUnder => under.starts_with(&self.lit) || self.lit.starts_with(under),
+			Kind::PathLit => self.lit.starts_with(under),
+			Kind::PathGlob => {
+				Matcher { toks: &self.toks, s: under, failed: None, prefix: true }.at(0, 0)
+			},
+		}
+	}
+
+	/// Whether every path it matches ends in a component that is `name`, or
+	/// for `*text` one that ends with `text`.
+	fn names_only(&self, name: &str) -> bool {
+		// The literal text it ends with, and whether a component starts there.
+		let (tail, starts) = match (self.kind, self.toks.as_slice()) {
+			(Kind::BaseLit | Kind::PathLit, _) => (&self.lit, true),
+			(Kind::BaseSuffix, _) => (&self.lit, false),
+			(Kind::BaseGlob | Kind::PathGlob, [rest @ .., Tok::Lit(tail)]) => {
+				(tail, matches!(rest.last(), None | Some(Tok::RecPrefix | Tok::RecMiddle)))
+			},
+			_ => return false,
+		};
+		if let Some(suffix) = name.strip_prefix('*') {
+			return tail.ends_with(suffix.as_bytes());
+		}
+		match memchr::memrchr(b'/', tail) {
+			Some(at) => &tail[at + 1..] == name.as_bytes(),
+			None => starts && tail == name.as_bytes(),
 		}
 	}
 

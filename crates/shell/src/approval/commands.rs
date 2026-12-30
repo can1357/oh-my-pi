@@ -131,8 +131,7 @@ impl StageCommand {
 				SimpleArg::Assign(assign) => assignment_text(assign, src),
 			});
 		}
-		let mut piped = PipedDescriptors(alloc::vec![1]);
-		let mut opened = OpenedReads::default();
+		let mut open = Descriptors(alloc::vec![(1, Opened::Pipe)]);
 		for redir in command.redirs() {
 			let RedirTarget::Word(word) = redir.target() else {
 				continue;
@@ -145,18 +144,22 @@ impl StageCommand {
 				Some(RedirFd::Var(_)) => false,
 				None => gives_input,
 			};
-			piped.redirect(redir, &target);
-			opened.redirect(redir, &target);
+			open.redirect(redir, &target);
 			if matches!(redir.op(), RedirOp::In | RedirOp::ReadWrite) {
 				out.reads.push(target);
 			}
 		}
 		// `|&` is `2>&1 |`, applied after the command's own redirections.
 		if command.pipe_stderr() {
-			piped.set(2, piped.has(1));
+			open.set(2, open.get(1).cloned());
 		}
-		out.piped_output = piped.has(1) || piped.has(2);
-		out.stdin = opened.take(0);
+		out.piped_output = [1, 2]
+			.into_iter()
+			.any(|fd| matches!(open.get(fd), Some(Opened::Pipe)));
+		out.stdin = match open.get(0) {
+			Some(Opened::File(file)) => Some(file.clone()),
+			_ => None,
+		};
 		out.literal_tildes = literals.tildes.finish();
 		out.literal_braces = literals.braces.finish();
 		out
@@ -181,29 +184,40 @@ fn assignment_text(assign: Assign<'_>, src: &str) -> String {
 	text
 }
 
-/// The descriptors that go to the pipe after a command, by its redirections so
-/// far.
-struct PipedDescriptors(Vec<u32>);
+/// What a descriptor of a command leads to, where a rule asks.
+#[derive(Clone)]
+enum Opened {
+	/// The pipe after the command.
+	Pipe,
+	/// A file an input redirection opened.
+	File(String),
+}
 
-impl PipedDescriptors {
-	fn has(&self, fd: u32) -> bool {
-		self.0.contains(&fd)
+/// A command's descriptors that lead somewhere a rule asks about, by its
+/// redirections so far.
+struct Descriptors(Vec<(u32, Opened)>);
+
+impl Descriptors {
+	fn get(&self, fd: u32) -> Option<&Opened> {
+		self
+			.0
+			.iter()
+			.find_map(|(open, to)| (*open == fd).then_some(to))
 	}
 
-	fn set(&mut self, fd: u32, piped: bool) {
-		self.0.retain(|&other| other != fd);
-		if piped {
-			self.0.push(fd);
-		}
+	fn set(&mut self, fd: u32, to: Option<Opened>) {
+		self.0.retain(|&(open, _)| open != fd);
+		self.0.extend(to.map(|to| (fd, to)));
 	}
 
-	/// Applies `redir`, whose target is `target`. A target with a variable in it
-	/// may name any file, so it changes nothing.
+	/// Applies `redir`, whose target is `target`. An output or a copy whose
+	/// target has a variable in it may lead anywhere, so it changes nothing.
 	fn redirect(&mut self, redir: Redir<'_>, target: &str) {
-		if target.contains('$') {
+		let op = redir.op();
+		let reads = matches!(op, RedirOp::In | RedirOp::ReadWrite);
+		if !reads && target.contains('$') {
 			return;
 		}
-		let op = redir.op();
 		let mut both = matches!(
 			op,
 			RedirOp::OutErr | RedirOp::AppendErr | RedirOp::OutErrClobber | RedirOp::AppendErrClobber
@@ -216,75 +230,29 @@ impl PipedDescriptors {
 		let copied = matches!(op, RedirOp::DupIn | RedirOp::DupOut)
 			.then(|| copied_descriptor(target))
 			.flatten();
-		let piped = if let Some((source, moved)) = copied {
+		let to = if let Some((source, moved)) = copied {
 			// `>&3` copies a descriptor, `>&3-` moves it and `>&-` closes this
 			// one.
-			let piped = source.is_some_and(|fd| self.has(fd));
+			let to = source.and_then(|fd| self.get(fd).cloned());
 			if let Some(fd) = source
 				&& moved
 				&& from != source
 			{
-				self.set(fd, false);
+				self.set(fd, None);
 			}
-			piped
+			to
 		} else {
 			// `>& file` is `&> file`.
 			both |= op == RedirOp::DupOut && redir.fd().is_none();
-			own_descriptor(target).is_some_and(|fd| self.has(fd))
+			own_descriptor(target)
+				.and_then(|fd| self.get(fd).cloned())
+				.or_else(|| reads.then(|| Opened::File(target.to_string())))
 		};
 		if both {
-			self.set(1, piped);
-			self.set(2, piped);
+			self.set(1, to.clone());
+			self.set(2, to);
 		} else if let Some(fd) = from {
-			self.set(fd, piped);
-		}
-	}
-}
-
-/// The descriptors that read a file a redirection opened, each with that
-/// file, by the redirections so far.
-#[derive(Default)]
-struct OpenedReads(Vec<(u32, String)>);
-
-impl OpenedReads {
-	fn file(&self, fd: u32) -> Option<&String> {
-		self
-			.0
-			.iter()
-			.find_map(|(open, file)| (*open == fd).then_some(file))
-	}
-
-	fn take(&mut self, fd: u32) -> Option<String> {
-		let at = self.0.iter().position(|(open, _)| *open == fd)?;
-		Some(self.0.swap_remove(at).1)
-	}
-
-	/// Applies `redir`, whose target is `target`. A copy of a descriptor a
-	/// variable names may be of any, so it changes nothing.
-	fn redirect(&mut self, redir: Redir<'_>, target: &str) {
-		let op = redir.op();
-		let fd = match redir.fd() {
-			Some(RedirFd::Num(fd)) => fd,
-			Some(RedirFd::Var(_)) => return,
-			None => u32::from(!is_input(op)),
-		};
-		let file = match op {
-			RedirOp::In | RedirOp::ReadWrite => Some(
-				own_descriptor(target)
-					.and_then(|own| self.file(own).cloned())
-					.unwrap_or_else(|| target.to_string()),
-			),
-			RedirOp::DupIn | RedirOp::DupOut if target.contains('$') => return,
-			RedirOp::DupIn | RedirOp::DupOut => match copied_descriptor(target) {
-				Some((Some(source), true)) if source != fd => self.take(source),
-				Some((Some(source), _)) => self.file(source).cloned(),
-				_ => None,
-			},
-			_ => None,
-		};
-		self.take(fd);
-		if let Some(file) = file {
-			self.0.push((fd, file));
+			self.set(fd, to);
 		}
 	}
 }

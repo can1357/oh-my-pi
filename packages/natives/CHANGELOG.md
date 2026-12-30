@@ -5,6 +5,7 @@
 ### Added
 
 - Added `readShellCommandLine()` to read the top-level commands of a bash or zsh command line ([#19902](https://github.com/can1357/oh-my-pi/pull/19902) by [@Xytronix](https://github.com/Xytronix))
+- Added `searchGlobReaches()` to check which of some paths a `grep` with a glob can read ([#19902](https://github.com/can1357/oh-my-pi/pull/19902) by [@Xytronix](https://github.com/Xytronix))
 - Added `shellCommandOptions()` to list the options of an in-process shell utility, with their aliases and whether they take a value ([#19902](https://github.com/can1357/oh-my-pi/pull/19902) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.9.0] - 2026-12-29

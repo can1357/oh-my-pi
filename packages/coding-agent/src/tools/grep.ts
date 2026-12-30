@@ -47,6 +47,7 @@ import { creditOutputRows } from "./output-meta";
 import { formatMatchLine } from "./match-line-format";
 import { findHintVisible } from "./jfind";
 import {
+	delimitedPathCandidates,
 	expandDelimitedPathEntries,
 	formatPathRelativeToCwd,
 	hasGlobPathChars,
@@ -58,13 +59,12 @@ import {
 	resolveReadPath,
 	resolveSearchResultPath,
 	resolveToolSearchScope,
-	searchedPath,
 	searchPathTier,
 	searchResultName,
 	splitPathAndSelPreferringLiteral,
 } from "./path-utils";
 import { RACY_STAMP_WINDOW_MS } from "./racy-stamp";
-import { approvalRootCandidates, searchApprovalDetails } from "./search-approval-targets";
+import { searchApprovalDetails } from "./search-approval-targets";
 import { exclusionAwareApprovalCacheTargets, exclusionsForRoot, isExclusionEntry } from "./search-exclusions";
 import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
@@ -492,9 +492,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		const { cwd } = this.session;
 		// Execution trims each root and strips its outer double quotes before searching it or its parts.
 		const entries = toPathList(a?.path ?? a?.paths).map(normalizePathLikeInput);
-		const roots = entries
-			.flatMap(entry => approvalRootCandidates(entry).map(normalizePathLikeInput))
-			.filter(root => root.length > 0 && !isExclusionEntry(root, cwd));
+		const roots = entries.flatMap(delimitedPathCandidates).filter(root => !isExclusionEntry(root, cwd));
 		// With no path, or only `!glob` exclusions, execution searches the session cwd. An entry that is an
 		// exclusion as a whole surely splits only at a `;`: at a comma or blank, that depends on what exists.
 		const searchesCwd = entries.every(entry =>
@@ -503,7 +501,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				.every(part => part.length === 0 || isExclusionEntry(part, cwd)),
 		);
 		if (searchesCwd) roots.push(".");
-		return fileToolApproval(searchPathTier(args), roots.map(searchedPath), cwd);
+		return fileToolApproval(searchPathTier(args), roots, cwd);
 	};
 	/**
 	 * `always-ask-cached` keys: every file and folder this grep searches, so a

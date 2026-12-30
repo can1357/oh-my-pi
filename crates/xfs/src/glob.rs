@@ -215,6 +215,34 @@ impl Selector {
 	}
 }
 
+/// A place [`first_reached`] asks about.
+pub struct Target {
+	/// Its path relative to the search root, empty when the root is in it.
+	pub path:   String,
+	/// For a folder, the files below it that do not count, as
+	/// [`Glob::may_match_under_except`] takes them; `None` for a file.
+	pub except: Option<Vec<String>>,
+}
+
+/// The index of the first of `targets` a content search scoped by `pattern`
+/// ([`Selector::scope`]) can read.
+///
+/// That is a file it matches, or a folder it matches or can match something
+/// below of. A matched folder that only contains a target does not count.
+pub fn first_reached(
+	pattern: &str,
+	recursive: bool,
+	targets: &[Target],
+) -> Result<Option<usize>, PatternError> {
+	let glob = Glob::new(build_pattern(pattern, recursive).trim_end_matches('/'))?;
+	Ok(targets.iter().position(|Target { path, except }| {
+		glob.is_match(path.as_bytes())
+			|| except
+				.as_ref()
+				.is_some_and(|except| glob.may_match_under_except(path.as_bytes(), except))
+	}))
+}
+
 /// Options of a [`glob`] search.
 #[derive(Clone, Debug, Default)]
 pub struct GlobOptions {
@@ -414,7 +442,9 @@ mod tests {
 		time::{Duration, SystemTime, UNIX_EPOCH},
 	};
 
-	use super::{GlobError, GlobMatch, GlobOptions, Selector, build_pattern, glob};
+	use super::{
+		GlobError, GlobMatch, GlobOptions, Selector, Target, build_pattern, first_reached, glob,
+	};
 	use crate::{
 		fs::{FileType, Fs},
 		walk,
@@ -479,6 +509,40 @@ mod tests {
 
 	fn paths(found: &[GlobMatch]) -> Vec<&str> {
 		found.iter().map(|m| m.path.as_str()).collect()
+	}
+
+	#[test]
+	fn first_reached_leaves_out_excepted_names_and_containing_folders() {
+		let reached = |pattern: &str, recursive: bool| {
+			let targets = [Target { path: ".netrc".into(), except: None }, Target {
+				path:   ".config/gh".into(),
+				except: Some(vec!["config".into(), "*.pub".into()]),
+			}];
+			first_reached(pattern, recursive, &targets).expect("glob compiles")
+		};
+		for (pattern, expected) in [
+			("{x,.netrc}", Some(0)),
+			(".{netrc", Some(0)),
+			(".{netrc}", None),
+			("*rc", Some(0)),
+			("**", Some(0)),
+			(".config/g*", Some(1)),
+			(".config/g*/", Some(1)),
+			(".config/{x,gh}/hosts", Some(1)),
+			(".config/**/hosts", Some(1)),
+			(".conf*", None),
+			(".config/gh/config", None),
+			(".config/*/config", None),
+			(".config/**/config", None),
+			(".config/*/*config", Some(1)),
+			("**/*.pub", None),
+			(".config/gh/{config,hosts}", Some(1)),
+			("*.md", None),
+		] {
+			assert_eq!(reached(pattern, false), expected, "{pattern}");
+		}
+		assert_eq!(reached("hosts", true), Some(1));
+		assert!(first_reached("[", false, &[]).is_err());
 	}
 
 	#[test]

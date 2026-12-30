@@ -103,7 +103,6 @@ import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls"
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
 import { fileToolApproval } from "./guard-rules";
-import { approvalRootCandidates } from "./search-approval-targets";
 import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import {
 	creditOutputRows,
@@ -112,9 +111,9 @@ import {
 	resolveOutputMaxColumns,
 } from "./output-meta";
 import {
+	delimitedPathCandidates,
 	expandPath,
 	formatPathRelativeToCwd,
-	normalizePathLikeInput,
 	probeLiteralPathExists,
 	resolveReadPath,
 	specialFileKind,
@@ -1610,9 +1609,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// Execution reads a `;`, `,` or whitespace list part by part, as grep searches its roots, so the
 		// guard rules check every part, not only the whole string. Each is checked trimmed and unquoted:
 		// a list part is, and a missing path with trailing blanks (`.netrc `) is found by suffix match.
-		const targets = approvalRootCandidates(readPath).map(
-			part => splitImageQuestionTarget(normalizePathLikeInput(part)).path,
-		);
+		const targets = delimitedPathCandidates(readPath).map(part => splitImageQuestionTarget(part).path);
 		return fileToolApproval(tier, targets, this.session.cwd);
 	};
 	/**

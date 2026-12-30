@@ -629,15 +629,6 @@ function normalizePathSeparators(input: string): string {
 	return input.replace(/\\/g, "/");
 }
 
-/**
- * The path or glob a search of `filePath` matches files by, for checks made before it runs: with `/`
- * separators, and a glob without any (`*.ts`), which matches at every depth, below a `**` folder.
- */
-export function searchedPath(filePath: string): string {
-	const normalized = normalizePathSeparators(filePath);
-	return hasGlobPathChars(normalized) && !normalized.includes("/") ? `**/${normalized}` : normalized;
-}
-
 export function normalizePathLikeInput(input: string): string {
 	return stripOuterDoubleQuotes(input.trim());
 }
@@ -755,6 +746,20 @@ async function internalUrlEntryResolves(entry: string, filesystem: InternalUrlFi
 		}
 	}
 	return probeInternalUrlTarget(peeledUrl, filesystem);
+}
+
+/**
+ * Every path {@link splitDelimitedPathEntry} can make of `entry`, for checks made before it runs:
+ * `entry` itself and its parts at each kind of separator, as which one it takes depends on what exists.
+ */
+export function delimitedPathCandidates(entry: string): string[] {
+	const normalized = normalizePathLikeInput(entry);
+	const candidates = new Set([normalized]);
+	for (const mode of ["semicolon", "comma", "whitespace", "mixed"] as const) {
+		for (const part of splitTopLevelDelimitedPath(normalized, mode)) candidates.add(normalizePathLikeInput(part));
+	}
+	candidates.delete("");
+	return [...candidates];
 }
 
 export async function splitDelimitedPathEntry(
@@ -1001,7 +1006,7 @@ export function parseSearchPath(filePath: string): ParsedSearchPath {
 	};
 }
 
-function isBareSearchGlob(raw: string, parsed: ParsedSearchPath): boolean {
+export function isBareSearchGlob(raw: string, parsed: ParsedSearchPath): boolean {
 	return Boolean(parsed.glob) && ((!raw.includes("/") && !raw.includes("\\")) || parsed.basePath.endsWith("://"));
 }
 

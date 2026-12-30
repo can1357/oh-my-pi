@@ -519,6 +519,37 @@ pub fn has_match(
 	Ok(engine.is_match(content_slice).unwrap_or(false))
 }
 
+/// A place [`search_glob_reaches`] asks about.
+#[napi(object)]
+pub struct SearchGlobTarget {
+	/// Its path relative to the search root, `/`-separated; empty when the root
+	/// is in it.
+	pub path:   String,
+	/// For a folder, the names of files below it that do not count (`config`,
+	/// `*.pub`); absent for a file.
+	pub except: Option<Vec<String>>,
+}
+
+/// The index of the first of `targets` a `grep` with this `glob` and
+/// `recursive` can read, `null` for none, without looking at the disk.
+///
+/// A file counts when the glob matches it, a folder when the glob matches it
+/// or can match something below it. Throws for a glob `grep` rejects.
+#[napi]
+pub fn search_glob_reaches(
+	glob: String,
+	recursive: bool,
+	targets: Vec<SearchGlobTarget>,
+) -> Result<Option<u32>> {
+	let targets: Vec<_> = targets
+		.into_iter()
+		.map(|target| omp_xfs::glob::Target { path: target.path, except: target.except })
+		.collect();
+	omp_xfs::glob::first_reached(&glob, recursive, &targets)
+		.map(|reached| reached.map(|index| clamp_u32(index as u64)))
+		.map_err(|err| Error::from_reason(err.to_string()))
+}
+
 /// Search files for a regex pattern.
 ///
 /// # Arguments

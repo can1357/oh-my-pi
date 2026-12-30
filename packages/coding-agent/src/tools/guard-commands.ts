@@ -161,9 +161,11 @@ const commandOptionTables = new Map<string, CommandOptions>();
 
 /**
  * The options of the command `name`: those omp's builtin of that name declares, and the ones in
- * `valued`, which take a value too and no builtin declares: the system program's own (the shell runs
- * that program for an option the builtin lacks, or when there is no builtin), or those of a builtin
- * that reads its words itself (`awk`). A name is always asked for with the same `valued`.
+ * `valued`, which take a value too and no builtin declares so: the system program's own (the shell
+ * runs that program for an option the builtin lacks, or when there is no builtin), or those of a
+ * builtin that reads its words itself (`awk`). Where the builtin has a flag of the same spelling,
+ * the system program's option is taken (tar's `-V LABEL`, the builtin's `--version`). A name is
+ * always asked for with the same `valued`.
  */
 export function commandOptions(name: string, ...valued: readonly (readonly string[])[]): CommandOptions {
 	const known = commandOptionTables.get(name);
@@ -173,7 +175,7 @@ export function commandOptions(name: string, ...valued: readonly (readonly strin
 		for (const spelling of option.names) options.set(spelling, option);
 	}
 	for (const spelling of valued.flat()) {
-		if (!options.has(spelling)) options.set(spelling, { names: [spelling], takesValue: true });
+		if (!options.get(spelling)?.takesValue) options.set(spelling, { names: [spelling], takesValue: true });
 	}
 	commandOptionTables.set(name, options);
 	return options;
