@@ -54,28 +54,48 @@ function timeoutCell(language: "js" | "py", expr: string): string {
 	].join("\n");
 }
 
-async function runCell(
-	session: ToolSession,
+async function executeCell(
 	language: "js" | "py",
 	code: string,
+	timeout: number,
+	session: ToolSession = sandbox.session({}),
 	callId = "call",
-): Promise<Record<string, unknown>> {
-	const result = await new EvalTool(session).execute(callId, { language, code, timeout: 60 });
+) {
+	const result = await new EvalTool(session).execute(callId, { language, code, timeout });
 	const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
+	return { result, text };
+}
+
+function parseResult(text: string): Record<string, unknown> {
 	const line = text.split("\n").find(entry => entry.startsWith("RESULT "));
 	if (!line) throw new Error(`no RESULT line in eval output:\n${text}`);
 	return JSON.parse(line.slice("RESULT ".length));
 }
 
+async function runCell(language: "js" | "py"): Promise<Record<string, unknown>> {
+	await fs.mkdir(path.join(sandbox.dir(), "sub"));
+	const { text } = await executeCell(language, CELLS[language], 60);
+	return parseResult(text);
+}
+
 const QUOTED = { js: "a b|c'd|$HOME|", py: "a b|nested|" };
+
+const LONGER_TIMEOUT_CELLS = {
+	js: 'print("OUT " + (await sh("sleep 2; echo done", { timeout: 5 })).trim())',
+	py: 'print("OUT " + sh("sleep 2; echo done", timeout=5).strip())',
+};
+
+const WATCHDOG_CELLS = {
+	js: 'print("OUT " + (await sh("sleep 10; echo done", { timeout: 0 })).trim())',
+	py: 'print("OUT " + sh("sleep 10; echo done", timeout=0).strip())',
+};
 
 describe("eval sh helper", () => {
 	for (const language of ["js", "py"] as const) {
 		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
 			`${language}: quotes arguments, starts each command in the session cwd, and throws ShellError without backgrounding`,
 			async () => {
-				await fs.mkdir(path.join(sandbox.dir(), "sub"));
-				expect(await runCell(sandbox.session({}), language, CELLS[language])).toEqual({
+				expect(await runCell(language)).toEqual({
 					quoted: QUOTED[language],
 					cwd: await fs.realpath(sandbox.dir()),
 					failure: { name: "ShellError", code: 3, output: "boom\n" },
@@ -89,11 +109,32 @@ describe("eval sh helper", () => {
 				// One cell per case keeps each 0.25s command well below the 1s minimum eval cell timeout.
 				const session = sandbox.session({ "tools.maxTimeout": 0.25 });
 				for (const [index, expr] of TIMEOUT_CASES[language].entries()) {
-					expect(await runCell(session, language, timeoutCell(language, expr), `call-${index}`)).toEqual({
+					const { text } = await executeCell(language, timeoutCell(language, expr), 60, session, `call-${index}`);
+					expect(parseResult(text)).toEqual({
 						failure: { name: "ShellError", code: null, message: "$ sleep 5: timed out after 0.25s" },
 					});
 				}
 			},
+		);
+
+		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
+			`${language}: explicit sh() timeout outlasts a shorter cell timeout`,
+			async () => {
+				const { result, text } = await executeCell(language, LONGER_TIMEOUT_CELLS[language], 1);
+				expect(result.details?.isError).toBeFalsy();
+				expect(text.trim()).toBe("OUT done");
+			},
+			15_000,
+		);
+
+		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
+			`${language}: sh() without a timeout still stops on the cell watchdog`,
+			async () => {
+				const { result, text } = await executeCell(language, WATCHDOG_CELLS[language], 1);
+				expect(result.details?.isError).toBe(true);
+				expect(text).toContain("timed out after 1s");
+			},
+			15_000,
 		);
 	}
 });
