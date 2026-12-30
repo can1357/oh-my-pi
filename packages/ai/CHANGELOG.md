@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- SDK callers can use `takesAudioInput(api)` to check whether an API can carry inline audio independently of a model's declared inputs ([#25020](https://github.com/can1357/oh-my-pi/pull/25020) by [@wlndysky](https://github.com/wlndysky))
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

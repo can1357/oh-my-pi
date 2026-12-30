@@ -126,9 +126,14 @@ const INLINE_MEDIA_APIS: Partial<Record<Api, true>> = {
 	"openai-completions": true,
 };
 
+/** Whether the API can carry audio, independent of the model's declared inputs. */
+export function takesAudioInput(api: Api): boolean {
+	return INLINE_MEDIA_APIS[api] ?? takesResponsesAudio(api);
+}
+
 /** Whether the transport carrying `model` sends inline audio. */
 export function sendsAudioInputOnWire(model: Model<Api>): boolean {
-	return model.input.includes("audio") && (INLINE_MEDIA_APIS[model.api] ?? takesResponsesAudio(model.api));
+	return model.input.includes("audio") && takesAudioInput(model.api);
 }
 
 /** Whether `api` is an OpenAI Responses API, which takes M4A, Ogg and WebM audio besides MP3 and WAV. */

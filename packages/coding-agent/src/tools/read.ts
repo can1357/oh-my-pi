@@ -187,7 +187,12 @@ import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent
 import { resolveTranscriptModel, transcribeRecording, transcriptHint } from "../utils/media-transcript";
 import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
-import { base64Length, inlineMediaBudget, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import {
+	base64Length,
+	inlineMediaBudget,
+	sendsVideoInputOnWire,
+	takesAudioInput,
+} from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { takesVideoReferences } from "../session/messages";
 import {
@@ -1845,6 +1850,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const activeModel = this.session.getActiveModel?.();
 		const supportsAudio = activeModel?.input.includes("audio") === true;
 		if (!supportsAudio) {
+			const reason = activeModel
+				? "The active model's configured input list does not include audio."
+				: "No active model is available.";
+			const hint =
+				activeModel && takesAudioInput(activeModel.api)
+					? " Only if this model accepts audio on this endpoint, add audio to its input list in models.yml."
+					: "";
 			const target = range ? `${resolvedDisplayPath}:${range.start}-${range.end}` : resolvedDisplayPath;
 			const speech = transcriptHint(this.session, target);
 			return toolResult<ReadToolDetails>({
@@ -1853,7 +1865,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				fileSize,
 				suffixResolution,
 			})
-				.text(applySuffix(`${detailsLine}\n(active model does not support native audio input)${speech}`))
+				.text(applySuffix(`${detailsLine}\n(Audio was not sent. ${reason}${hint})${speech}`))
 				.sourcePath(absolutePath)
 				.done();
 		}

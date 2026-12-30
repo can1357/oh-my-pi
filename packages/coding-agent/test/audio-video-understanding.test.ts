@@ -18,6 +18,7 @@ import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { resolveBlobRefsInEntriesSync } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { prepareEntryForPersistence } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
+import { encodePcm16Wav } from "@oh-my-pi/pi-coding-agent/stt/wav";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/registry";
 import { VideoReadTool } from "@oh-my-pi/pi-coding-agent/tools/video-read";
@@ -61,6 +62,35 @@ const nonMediaModel: Model<"openai-responses"> = buildModel({
 	contextWindow: 1_050_000,
 	maxTokens: 128_000,
 } as ModelSpec<"openai-responses">);
+
+test("read only suggests configuring audio for a model and endpoint that can accept it", async () => {
+	const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "omp-read-audio-"));
+	try {
+		const file = path.join(dir, "clip.wav");
+		await Bun.write(file, encodePcm16Wav([new Int16Array(160)]));
+		const read = async (model?: Model) => {
+			const tool = new ReadTool(toolSession(dir, { getActiveModel: () => model }));
+			const result = await tool.execute("read", { path: file });
+			expect(result.content.some(block => block.type === "audio")).toBe(false);
+			return resultText(result);
+		};
+
+		const responses = await read(nonMediaModel);
+		expect(responses).toContain("configured input list does not include audio");
+		expect(responses).toContain("this model accepts audio on this endpoint");
+		expect(responses).toContain("models.yml");
+
+		const messages = await read({ ...nonMediaModel, api: "anthropic-messages" });
+		expect(messages).toContain("configured input list does not include audio");
+		expect(messages).not.toContain("models.yml");
+
+		const inactive = await read();
+		expect(inactive).toContain("No active model");
+		expect(inactive).not.toContain("models.yml");
+	} finally {
+		await fsp.rm(dir, { recursive: true, force: true });
+	}
+});
 
 describeMedia("client-side video_read and native audio understanding", () => {
 	let tmpDir: string;
@@ -381,12 +411,6 @@ describeMedia("client-side video_read and native audio understanding", () => {
 		expect(clip.content.find(b => b.type === "audio")?.durationSeconds).toBe(1);
 		const firstFrame = await makeTool(astraModel).execute("frame", { path: `${avVideoPath}:0:00` });
 		expect(firstFrame.content.some(b => b.type === "image")).toBe(true);
-
-		const audioFallback = await makeTool(nonMediaModel).execute("r2", { path: wavAudioPath });
-		expect(audioFallback.content.some(b => b.type === "audio")).toBe(false);
-		expect(audioFallback.content[0]?.type === "text" && audioFallback.content[0].text).toContain(
-			"does not support native audio input",
-		);
 
 		const videoRes = await makeTool(astraModel).execute("r3", { path: avVideoPath });
 		const videoBlock = videoRes.content.find((b): b is VideoReferenceContent => b.type === "video");

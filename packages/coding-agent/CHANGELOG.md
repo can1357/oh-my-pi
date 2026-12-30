@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `read` now explains when audio is omitted by the active model configuration instead of reporting that the model cannot accept audio ([#25020](https://github.com/can1357/oh-my-pi/pull/25020) by [@wlndysky](https://github.com/wlndysky))
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
 
