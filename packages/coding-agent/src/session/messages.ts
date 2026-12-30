@@ -1256,6 +1256,13 @@ function transientControlKind(message: AgentMessage): DeveloperMessage[typeof kT
 	return undefined;
 }
 
+function samePruneRowRole(left: AgentMessage, right: AgentMessage): boolean {
+	if (left.role === right.role) return true;
+	const leftCustom = left.role === "custom" || left.role === "hookMessage";
+	const rightCustom = right.role === "custom" || right.role === "hookMessage";
+	return leftCustom && rightCustom;
+}
+
 /**
  * A prune changes tool results, not the active mode. Keep live-only controls at their
  * original boundaries; all durable rows (including any new eval snapshot) come from
@@ -1272,7 +1279,7 @@ export function retainPruneControls(live: readonly AgentMessage[], rebuilt: Agen
 		}
 		// A rebuild can omit other live rows, e.g. an empty error turn.
 		const row = rebuilt[index];
-		if (row && row.role === message.role && row.timestamp === message.timestamp) {
+		if (row && samePruneRowRole(row, message) && row.timestamp === message.timestamp) {
 			merged?.push(row);
 			index++;
 		}
