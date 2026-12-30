@@ -38,6 +38,11 @@ function titleSlotLine(title: string, source: SessionTitleSource | undefined, up
 	return `${JSON.stringify(slot)}\n`;
 }
 
+/** Whether the stored title will fit in the fixed-width metadata used by session listing. */
+export function titleFitsSessionSlot(title: string, source: SessionTitleSource, updatedAt: string): boolean {
+	return byteLength(titleSlotLine(title, source, updatedAt, "")) <= SESSION_TITLE_SLOT_BYTES;
+}
+
 function truncateTitleForSlot(title: string, source: SessionTitleSource | undefined, updatedAt: string): string {
 	const codePoints = [...title];
 	let low = 0;
