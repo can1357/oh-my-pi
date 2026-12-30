@@ -449,7 +449,6 @@ fn deep_delpaths() {
     });
 }
 
-
 #[test]
 fn iterating_a_shared_container_does_not_copy_it() {
     let a = arr(alloc::vec![Val::from(1isize), Val::from(2isize)]);
