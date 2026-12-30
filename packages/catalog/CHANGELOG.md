@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added TokenRouter (`tokenrouter`) as a built-in API-key provider with live `/v1/models` discovery ([#24462](https://github.com/can1357/oh-my-pi/pull/24462) by [@RayanYasserOUAN](https://github.com/RayanYasserOUAN))
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

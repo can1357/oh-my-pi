@@ -40,7 +40,9 @@ import {
 	SAMPLING_PARAMETER_NAMES,
 	type Api,
 	type FetchImpl,
+	type LongContextTokenCost,
 	type Model,
+	type ModelCost,
 	type ModelKind,
 	type ModelSpec,
 	type OpenAICompat,
@@ -6440,4 +6442,227 @@ export function sarvamModelManagerOptions(config?: SimpleProviderConfig): ModelM
 			) as ModelSpec<"openai-completions">;
 		},
 	});
+}
+
+// ---------------------------------------------------------------------------
+// TokenRouter
+// ---------------------------------------------------------------------------
+
+const TOKENROUTER_USD_PER_MILLION_RATIO = 2;
+const TOKENROUTER_PRICING_TIMEOUT_MS = 5_000;
+const TOKENROUTER_DEFAULT_CACHE_READ_RATIO = 1;
+const TOKENROUTER_DEFAULT_CACHE_WRITE_RATIO = 1.25;
+
+function roundTokenRouterRate(value: number): number {
+	return Number(value.toFixed(8));
+}
+
+function stripAsciiControls(value: string): string {
+	let result = "";
+	for (let i = 0; i < value.length; i += 1) {
+		const code = value.charCodeAt(i);
+		if (code >= 32 && code !== 127) result += value[i];
+	}
+	return result;
+}
+
+function hasTokenRouterTextTag(tags: unknown): boolean {
+	if (typeof tags !== "string") return false;
+	return tags.split(",").some(tag => stripAsciiControls(tag).trim().toLowerCase() === "text");
+}
+
+function isTokenRouterOpenAIChatEntry(entry: Record<string, unknown>): boolean {
+	const endpoints = entry.supported_endpoint_types;
+	if (!Array.isArray(endpoints) || !endpoints.includes("openai")) return false;
+	return hasTokenRouterTextTag(entry.tags);
+}
+
+function resolveTokenRouterGroupRatio(row: Record<string, unknown>, groupRatios: Record<string, number>): number {
+	const enabledGroups = Array.isArray(row.enable_groups)
+		? row.enable_groups.filter((group): group is string => typeof group === "string")
+		: [];
+	const candidates = enabledGroups.length > 0 ? enabledGroups : ["default"];
+	if (candidates.includes("default") && groupRatios.default !== undefined) {
+		return groupRatios.default;
+	}
+	for (const group of candidates) {
+		const ratio = groupRatios[group];
+		if (ratio !== undefined) return ratio;
+	}
+	return 1;
+}
+
+function parseTokenRouterLongContextLeg(raw: unknown): { minTokens?: number; pricePerUnit: number } | undefined {
+	if (!Array.isArray(raw) || raw.length < 2) return undefined;
+	const second = raw[1];
+	if (!isRecord(second)) return undefined;
+	const pricePerUnit = toNumber(second.pricePerUnit);
+	if (pricePerUnit === undefined || pricePerUnit < 0) return undefined;
+	const minTokens = toPositiveNumber(second.minTokens, null) ?? undefined;
+	return { minTokens, pricePerUnit };
+}
+
+function parseTokenRouterLongContext(
+	tieredRow: unknown,
+	groupRatio: number,
+	completionRatio: number,
+	cacheRatio: number,
+	createCacheRatio: number,
+): LongContextTokenCost | undefined {
+	if (!isRecord(tieredRow)) return undefined;
+	const inputLeg = parseTokenRouterLongContextLeg(tieredRow.input);
+	if (!inputLeg || inputLeg.minTokens === undefined) return undefined;
+	const input = roundTokenRouterRate(inputLeg.pricePerUnit * groupRatio);
+	const outputLeg = parseTokenRouterLongContextLeg(tieredRow.output);
+	const cacheReadLeg = parseTokenRouterLongContextLeg(tieredRow.cache_read);
+	const cacheWriteLeg = parseTokenRouterLongContextLeg(tieredRow.cache_write);
+	return {
+		inputThreshold: inputLeg.minTokens,
+		input,
+		output:
+			outputLeg !== undefined
+				? roundTokenRouterRate(outputLeg.pricePerUnit * groupRatio)
+				: roundTokenRouterRate(input * completionRatio),
+		cacheRead:
+			cacheReadLeg !== undefined
+				? roundTokenRouterRate(cacheReadLeg.pricePerUnit * groupRatio)
+				: roundTokenRouterRate(input * cacheRatio),
+		cacheWrite:
+			cacheWriteLeg !== undefined
+				? roundTokenRouterRate(cacheWriteLeg.pricePerUnit * groupRatio)
+				: roundTokenRouterRate(input * createCacheRatio),
+	};
+}
+
+function parseTokenRouterPricingRow(
+	row: unknown,
+	groupRatios: Record<string, number>,
+	tieredRow?: unknown,
+): ModelCost | undefined {
+	if (!isRecord(row) || row.quota_type !== 0) return undefined;
+	const modelRatio = toNumber(row.model_ratio);
+	if (modelRatio === undefined || modelRatio < 0) return undefined;
+	const groupRatio = resolveTokenRouterGroupRatio(row, groupRatios);
+	const input = roundTokenRouterRate(modelRatio * groupRatio * TOKENROUTER_USD_PER_MILLION_RATIO);
+	const rawCompletionRatio = toNumber(row.completion_ratio);
+	const completionRatio = rawCompletionRatio !== undefined && rawCompletionRatio >= 0 ? rawCompletionRatio : 1;
+	const output = roundTokenRouterRate(input * completionRatio);
+	const rawCacheRatio = toNumber(row.cache_ratio);
+	const cacheRatio =
+		rawCacheRatio !== undefined && rawCacheRatio >= 0 ? rawCacheRatio : TOKENROUTER_DEFAULT_CACHE_READ_RATIO;
+	const rawCreateCacheRatio = toNumber(row.create_cache_ratio);
+	const createCacheRatio =
+		rawCreateCacheRatio !== undefined && rawCreateCacheRatio >= 0
+			? rawCreateCacheRatio
+			: TOKENROUTER_DEFAULT_CACHE_WRITE_RATIO;
+	const longContext =
+		modelRatio > 0
+			? parseTokenRouterLongContext(tieredRow, groupRatio, completionRatio, cacheRatio, createCacheRatio)
+			: undefined;
+	return {
+		input,
+		output,
+		cacheRead: roundTokenRouterRate(input * cacheRatio),
+		cacheWrite: roundTokenRouterRate(input * createCacheRatio),
+		...(longContext && { longContext }),
+	};
+}
+
+function parseTokenRouterGroupRatios(raw: unknown): Record<string, number> {
+	const ratios: Record<string, number> = {};
+	if (!isRecord(raw)) return ratios;
+	for (const [group, value] of Object.entries(raw)) {
+		const parsed = toNumber(value);
+		if (parsed !== undefined && parsed >= 0) ratios[group] = parsed;
+	}
+	return ratios;
+}
+
+async function fetchTokenRouterPricing(baseUrl: string, fetchImpl?: FetchImpl): Promise<Map<string, ModelCost>> {
+	const prices = new Map<string, ModelCost>();
+	const url = `${withoutV1Suffix(baseUrl)}/api/pricing`;
+	try {
+		const payload: unknown = await withOpenAICompatibleDiscoveryTimeout(
+			TOKENROUTER_PRICING_TIMEOUT_MS,
+			async signal => {
+				const response = await discoveryFetch(fetchImpl)(url, {
+					headers: { Accept: "application/json" },
+					signal,
+				});
+				return response.ok ? response.json() : undefined;
+			},
+		);
+		if (!isRecord(payload) || !Array.isArray(payload.data)) return prices;
+		const groupRatios = parseTokenRouterGroupRatios(payload.group_ratio);
+		const tieredPricing = isRecord(payload.tiered_pricing) ? payload.tiered_pricing : undefined;
+		for (const row of payload.data) {
+			if (!isRecord(row) || typeof row.model_name !== "string") continue;
+			const cost = parseTokenRouterPricingRow(row, groupRatios, tieredPricing?.[row.model_name]);
+			if (cost) prices.set(row.model_name, cost);
+		}
+	} catch {
+		// Pricing enrichment is best-effort; fall back to bundled reference costs when unreachable.
+	}
+	return prices;
+}
+
+/**
+ * TokenRouter model manager: OpenAI-compatible chat completions at
+ * `https://api.tokenrouter.com/v1`. `/v1/models` requires Bearer auth, honors
+ * per-key model allowlists, and returns `supported_endpoint_types` and `tags`
+ * per model; require both `"openai"` endpoint support and a `"Text"` tag so
+ * image, video, and unlabelled rows never enter the chat roster. Token rates
+ * come from TokenRouter's public `/api/pricing` endpoint (`quota_type: 0`,
+ * `model_ratio * $2/M` input).
+ */
+export function tokenRouterModelManagerOptions(
+	config?: SimpleProviderConfig,
+): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("tokenrouter")!;
+	const baseUrl = config?.baseUrl ?? defaultBaseUrl;
+	const base = createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "tokenrouter",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("tokenrouter", {
+			apiKey: config?.apiKey,
+			baseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (entry, model) => isTokenRouterOpenAIChatEntry(entry) && !isExcludedModel("tokenrouter", model.id),
+		mapModel: (entry, defaults, reference) => {
+			const mapped = reference
+				? mapWithBundledReference(entry, defaults, reference)
+				: (mapWithCanonicalReference(entry, defaults, false) ??
+					mapWithBundledReference(entry, defaults, undefined));
+			const contextWindow = toPositiveNumber(entry.context_length, mapped.contextWindow);
+			return {
+				...mapped,
+				contextWindow,
+				maxTokens:
+					mapped.maxTokens != null && contextWindow != null
+						? Math.min(mapped.maxTokens, contextWindow)
+						: mapped.maxTokens,
+			};
+		},
+	});
+	const fetchBaseModels = base.fetchDynamicModels;
+	if (!fetchBaseModels) return base;
+	return {
+		...base,
+		fetchDynamicModels: async () => {
+			const [models, prices] = await Promise.all([
+				fetchBaseModels(),
+				fetchTokenRouterPricing(baseUrl, config?.fetch),
+			]);
+			if (!models) return null;
+			if (prices.size === 0) return models;
+			return models.map(model => {
+				const cost = prices.get(model.id);
+				return cost ? { ...model, cost } : model;
+			});
+		},
+	};
 }

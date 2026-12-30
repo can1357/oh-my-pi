@@ -279,6 +279,8 @@ behavior {
 	// cannot route.
 	exclude-models provider="alibaba-token-plan" prefix="fun-asr" prefix="happyhorse-" \
 		prefix="qwen-audio-" prefix="qwen-image-" prefix="text-embedding-" prefix="wan2.7-"
+	// Image-output model that TokenRouter also tags "Text".
+	exclude-models provider="tokenrouter" exact="google/gemini-nano-banana-3"
 	// Reviewed Copilot transport routes stay KDL-owned: Claude ids ride
 	// Anthropic Messages, the reviewed Responses roster rides Responses, and
 	// reviewed chat-completions families stay on chat completions even if
