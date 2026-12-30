@@ -2,13 +2,13 @@
 import { logger, toError } from "@oh-my-pi/pi-utils";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import type { HindsightSessionState } from "../hindsight/state";
-import { cfgMemoryBackend } from "../memory-backend/settings";
+import { cfgActiveMemoryBackend } from "../memory-backend/settings";
 import type { MnemopiBankTarget, MnemopiSessionState } from "../mnemopi/state";
 import type { ToolSession } from "./registry";
 
 /** Whether the session's memory backend serves retain/recall/reflect: Mnemopi, or a configured Hindsight. */
 export function hasRecallBackend(session: ToolSession): boolean {
-	const backend = cfgMemoryBackend.get(session.settings);
+	const backend = cfgActiveMemoryBackend.get(session.settings);
 	if (backend === "mnemopi") return true;
 	return backend === "hindsight" && isHindsightConfigured(loadHindsightConfig(session.settings));
 }
