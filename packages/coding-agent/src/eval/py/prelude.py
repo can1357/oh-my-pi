@@ -171,7 +171,17 @@ if "__omp_prelude_loaded__" not in globals():
         exit_code = result.get("exitCode")
         if exit_code == 0:
             return output
-        status = f"timed out after {timeout}s" if result.get("timedOut") else f"exited with code {exit_code}"
+        if result.get("timedOut"):
+            effective_timeout = result.get("timeout")
+            if effective_timeout is None:
+                effective_timeout = timeout
+            status = (
+                f"timed out after {effective_timeout}s"
+                if effective_timeout is not None and effective_timeout > 0
+                else "timed out"
+            )
+        else:
+            status = f"exited with code {exit_code}"
         detail = f"\n{output.rstrip()}" if output else ""
         raise ShellError(f"$ {command}: {status}{detail}", output, exit_code)
 
