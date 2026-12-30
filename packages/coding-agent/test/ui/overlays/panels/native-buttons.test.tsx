@@ -66,7 +66,7 @@ describe("button-like controls in Tern", () => {
 		await using ui = await nativeShell();
 		const acts: string[] = [];
 		const tab = signal("a");
-		ui.shell.dock.slot("ask").set(() => controls(acts, tab));
+		ui.shell.dock.slot("composer").set(() => controls(acts, tab));
 
 		expect(ui.node("button", "plain").p).toEqual({
 			role: "omp.btn",
@@ -150,7 +150,7 @@ describe("button-like controls in Tern", () => {
 		try {
 			const tab = signal("a");
 			const root = controls([], tab);
-			shell.dock.slot("ask").set(() => root);
+			shell.dock.slot("composer").set(() => root);
 			if (typeof root !== "object" || root === null || !("children" in root)) throw new Error("no controls");
 			const kinds = root.children().map(child => `${child.kind}:${String(child.props().role ?? "")}`);
 			expect(kinds).toEqual([
@@ -177,7 +177,7 @@ describe("button-like controls in Tern", () => {
 		await using ui = await nativeShell();
 		let closed = 0;
 		ui.shell.dock
-			.slot("ask")
+			.slot("composer")
 			.set(() =>
 				ReportPanel({ title: "Tools", body: <text text="body" />, closeKey: "Esc", onClose: () => closed++ }),
 			);
@@ -195,7 +195,7 @@ describe("button-like controls in Tern", () => {
 	it("resumes from the pause screen's primary button", async () => {
 		await using ui = await nativeShell();
 		let resumed = 0;
-		ui.shell.dock.slot("ask").set(() =>
+		ui.shell.dock.slot("composer").set(() =>
 			PauseScreen({
 				since: () => 0,
 				work: () => ({ unsettledTurns: 0, unfinishedJobs: 0 }),
