@@ -1181,11 +1181,15 @@ export class TranscriptPresenter {
 		return { block, record: recorded => message.set(recorded) };
 	}
 
-	/** Move the runs deferred while the agent streamed into the transcript. */
-	flushPendingExecRuns(): void {
-		const runs = this.#pendingRuns;
-		this.#pendingRuns = [];
-		this.#host.pendingShellRuns.clear();
+	/** Runs deferred while the agent streams. */
+	get pendingExecRunCount(): number {
+		return this.#pendingRuns.length;
+	}
+
+	/** Move the runs deferred while the agent streamed into the transcript: all, or the `count` oldest. */
+	flushPendingExecRuns(count = this.#pendingRuns.length): void {
+		const runs = this.#pendingRuns.splice(0, count);
+		if (this.#pendingRuns.length === 0) this.#host.pendingShellRuns.clear();
 		for (const pending of runs) this.#mountRun(pending);
 	}
 

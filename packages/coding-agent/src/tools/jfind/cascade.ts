@@ -882,7 +882,14 @@ class Cascade {
 				} catch (error) {
 					if (error instanceof ToolError) throw error;
 					// Binary and blank files are expected misses, not failures worth reporting.
-					if (!(error instanceof ReadTextError) || error.kind === "io") this.#fail(`read ${entry.rel}`, error);
+					if (!(error instanceof ReadTextError) || error.kind === "io") {
+						if (singleFile) {
+							throw new ToolError(
+								`find cannot judge the whole explicit file: ${error instanceof Error ? error.message : String(error)}`,
+							);
+						}
+						this.#fail(`read ${entry.rel}`, error);
+					}
 					return undefined;
 				}
 			}),
