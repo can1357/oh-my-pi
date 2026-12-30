@@ -679,6 +679,7 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 	// waiting on the parked call would deadlock the acknowledgement.
 	const cancelGate = Promise.withResolvers<void>();
 	let callPromise: Promise<McpToolOutput> | undefined;
+	let siblingPromise: Promise<McpToolOutput> | undefined;
 	const host = new AgyHost({
 		schedule: harness.schedule,
 		startTransport: options => {
@@ -703,7 +704,13 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 							sessionId: params.sessionId,
 							update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
 						});
+						options.onUpdate({
+							sessionId: params.sessionId,
+							update: { sessionUpdate: "tool_call", toolCallId: "t2", title: "mcp_ide-tools_read" },
+						});
 						callPromise = options.onCall("read", { path: "foo" }, params.sessionId);
+						// A sibling call from the same model response: it is queued behind the parked one.
+						siblingPromise = options.onCall("read", { path: "bar" }, params.sessionId);
 						const out = await callPromise;
 						// agy holds one prompt at a time: the steer is accepted (end_turn) once
 						// the parked call settles, cancelled only if cancel() had marked it.
@@ -738,6 +745,7 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 		const parked = await harness.step(messages, host, [READ_TOOL]);
 		expect(parked.output.stopReason).toBe("toolUse");
 		expect(callPromise).toBeDefined();
+		expect(siblingPromise).toBeDefined();
 		const conversationId = host.conversationId;
 		expect(harness.transports[0]!.closed).toBe(false);
 
@@ -757,6 +765,8 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 			{ geminiDir: harness.geminiDir, signal: controller.signal },
 			harness.writer(),
 		);
+		// Handled now, so the abort's rejection during the wait below is not reported as unhandled; it is asserted after the settle check.
+		stepping.catch(() => undefined);
 		// Wait until the steer prompt is actually in flight (#configure has resolved
 		// and #prompt started), otherwise the abort lands during setup, before the
 		// parked call is ever delivered a cancellation.
@@ -766,13 +776,17 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 		// spins the event loop and the abort below is never reached.
 		controller.abort();
 		const timeout = Promise.withResolvers<never>();
-		const timer = setTimeout(() => timeout.reject(new Error("parked tool call did not settle on abort")), 500);
-		const settled = await Promise.race([callPromise!, timeout.promise]);
+		const timer = setTimeout(
+			() => timeout.reject(new Error("parked or queued tool call did not settle on abort")),
+			500,
+		);
+		const settled = await Promise.race([Promise.all([callPromise!, siblingPromise!]), timeout.promise]);
 		clearTimeout(timer);
-		expect(settled).toEqual({
+		const cancelledOutput: McpToolOutput = {
 			content: [{ type: "text", text: "Tool call cancelled: the host stopped this turn." }],
 			isError: true,
-		});
+		};
+		expect(settled).toEqual([cancelledOutput, cancelledOutput]);
 		await expect(stepping).rejects.toThrow("Request was aborted");
 		expect(harness.transports).toHaveLength(1);
 		expect(harness.transports[0]!.closed).toBe(false);
@@ -1262,8 +1276,88 @@ it("does not kill the transport or conversation when the stale-replay fallback i
 		// The host is still usable on the same conversation for a small next step.
 		const next = await harness.step([user("first request"), first.output, user("small next request")], host);
 		expect(next.output.stopReason).toBe("stop");
+		// The next step resumed the live session: a fresh replay would have created a second one.
+		expect(harness.sessions).toHaveLength(1);
 		expect(harness.transports).toHaveLength(1);
 		expect(harness.transports[0]!.closed).toBe(false);
+		expect(host.conversationId).toBe(conversationId);
+	} finally {
+		host.close();
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("keeps a parked tool call when the restore fallback replay is oversized", async () => {
+	const harness = new Harness();
+	let callPromise: Promise<McpToolOutput> | undefined;
+	let cancelled = false;
+	const host = new AgyHost({
+		schedule: harness.schedule,
+		startTransport: options => {
+			const connection = {
+				signal: new AbortController().signal,
+				initialize: async () => ({}),
+				newSession: async () => {
+					const sessionId = crypto.randomUUID();
+					harness.sessions.push(sessionId);
+					return { sessionId, configOptions: [] };
+				},
+				loadSession: async () => ({ configOptions: [] }),
+				closeSession: async () => ({}),
+				setSessionConfigOption: async () => ({ configOptions: [] }),
+				prompt: async (params: { sessionId: string }) => {
+					options.onUpdate({
+						sessionId: params.sessionId,
+						update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+					});
+					callPromise = options.onCall("read", { path: "foo" }, params.sessionId);
+					const out = await callPromise;
+					if (!out.isError) harness.emitText(options, params.sessionId, "done");
+					return { stopReason: cancelled && out.isError ? "cancelled" : "end_turn" };
+				},
+				cancel: async () => {
+					cancelled = true;
+				},
+			} as unknown as AgyConnection;
+			const transport = new FakeTransport(connection);
+			harness.transports.push(transport);
+			return Promise.resolve(transport);
+		},
+	});
+	try {
+		const messages: Message[] = [user("read the file")];
+		const parked = await harness.step(messages, host, [READ_TOOL]);
+		expect(parked.output.stopReason).toBe("toolUse");
+		let settledEarly: McpToolOutput | undefined;
+		callPromise!.then(output => {
+			settledEarly = output;
+		});
+		const conversationId = host.conversationId;
+		// The transcript diverges from the live ledger, so the restore scan takes the forged
+		// checkpoint; forkConversation throws (no recorded store), and the fallback replays the
+		// oversized transcript fresh. The rejection is pre-send: the parked call must survive it.
+		const oversized = assistantMessage([{ type: "text", text: "\u00e9".repeat(75_000) }], { stopReason: "stop" });
+		const prefix: Message[] = [oversized, parked.output];
+		const forged = {
+			...parked.output,
+			providerPayload: {
+				type: "antigravityCli" as const,
+				conversationId: conversationId!,
+				digest: transcriptDigest(prefix),
+				checkpoint: { steps: 1, generations: 1, executions: 1 },
+			},
+		};
+		await expect(
+			harness.step([oversized, forged, readResult(parked.output, "A")], host, [READ_TOOL]),
+		).rejects.toThrow(/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/);
+		await new Promise(resolve => setTimeout(resolve, 0));
+		expect(settledEarly).toBeUndefined();
+		expect(cancelled).toBe(false);
+		expect(harness.transports[0]!.closed).toBe(false);
+		// The caller's original transcript resumes the same live session with the tool result.
+		const resumed = await harness.step([...messages, parked.output, readResult(parked.output, "A")], host, [READ_TOOL]);
+		expect(resumed.output.stopReason).toBe("stop");
+		expect(harness.sessions).toHaveLength(1);
 		expect(host.conversationId).toBe(conversationId);
 	} finally {
 		host.close();
