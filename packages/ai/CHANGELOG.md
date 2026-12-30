@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Changed
+
+- With several Stencil logins, new sessions now choose one by how much of its 5-hour and weekly limits is left, and skip logins that have used them up.
+
+### Fixed
+
+- A Stencil login that hit its omp pass limit is used again as soon as `/usage` shows the 5-hour and weekly limits have room, for example after a plan upgrade, instead of staying blocked until the original reset ([#25143](https://github.com/can1357/oh-my-pi/issues/25143)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

@@ -18,7 +18,7 @@ import { neuralwattUsageProvider } from "./neuralwatt";
 import { ollamaCloudUsageProvider, ollamaUsageProvider } from "./ollama";
 import { codexRankingStrategy, openaiCodexUsageProvider } from "./openai-codex";
 import { opencodeGoRankingStrategy, opencodeGoUsageProvider } from "./opencode-go";
-import { stencilUsageProvider } from "./stencil";
+import { stencilRankingStrategy, stencilUsageProvider } from "./stencil";
 import { syntheticUsageProvider } from "./synthetic";
 import { umansUsageProvider } from "./umans";
 import { veniceUsageProvider } from "./venice";
@@ -82,6 +82,7 @@ const DEFAULT_RANKING_STRATEGIES = new Map<Provider, CredentialRankingStrategy>(
 	["kiro", kiroRankingStrategy],
 	["devin", devinRankingStrategy],
 	["fireworks-nexus", fireworksNexusRankingStrategy],
+	["stencil", stencilRankingStrategy],
 ]);
 
 /** Built-in ranking strategy for `provider`. */
