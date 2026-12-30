@@ -221,7 +221,7 @@ export async function readMcpResource(
 	};
 }
 
-/** No connected MCP server advertises the requested resource URI. */
+/** No MCP server can serve the requested resource URI: none advertises it, or there is no manager to ask. */
 export class McpResourceNotFoundError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -260,7 +260,9 @@ export class McpProtocolHandler implements ProtocolHandler {
 		// A caller limited by its agent's `mcp:` reads only its own servers' resources.
 		const mcpManager = loaded && scopeMCPManager(loaded, scope);
 		if (!mcpManager) {
-			throw new Error("No MCP manager available. MCP servers may not be configured.");
+			// Not found for the same reason as `mcp: none`: no server can serve the URI, so `read`
+			// takes an opaque `name:rest` as a plain path and still reports a hierarchical one.
+			throw new McpResourceNotFoundError("No MCP manager available. MCP servers may not be configured.");
 		}
 		const signal = context?.signal;
 		const uri = extractResourceUri(url);

@@ -9,6 +9,7 @@
  * All code that parses internal URLs (router, protocol handlers, tools)
  * MUST use this function instead of calling `new URL()` directly.
  */
+import { SELECTOR_CHUNK_SOURCE } from "@oh-my-pi/pi-utils";
 import type { InternalUrl } from "./types";
 
 const SCHEME_HOST_RE = /^([a-z][a-z0-9+.-]*):\/\/([^/?#]*)/i;
@@ -16,11 +17,10 @@ const PATHNAME_RE = /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*(\/[^?#]*)?/i;
 // Opaque URI form (`urn:example:document`, `custom:item`) — an RFC 3986 scheme
 // followed by `:` without `//`. Guarded separately in `extractUriScheme`.
 const OPAQUE_URI_RE = /^([a-z][a-z0-9+.-]*):(.+)$/is;
-// A read-tool selector chain (`12`, `1-20,30+5`, `raw`, `raw:2-4`, `conflicts`)
-// so `Makefile:12` or `notes:raw` is not mistaken for an opaque URI.
-const SELECTOR_CHUNK_SRC = String.raw`(?:raw|conflicts|-?\d+(?:[-+]\d+)?(?:,\d+(?:[-+]\d+)?)*)`;
+// A read-tool selector chain (`12`, `50-`, `L5..9`, `1-12,-15`, `raw:2-4`, `1-32:raw,48-50:raw`,
+// `conflicts`, `img`) so `Makefile:50-` or `notes:raw` is not mistaken for an opaque URI.
 // A `;` after the chain means a path list (`Dockerfile:198-220;a.yml:1-60`), not an opaque URI.
-const SELECTOR_CHAIN_RE = new RegExp(`^${SELECTOR_CHUNK_SRC}(?::${SELECTOR_CHUNK_SRC})*(?:;|$)`, "i");
+const SELECTOR_CHAIN_RE = new RegExp(`^${SELECTOR_CHUNK_SOURCE}(?::${SELECTOR_CHUNK_SOURCE})*(?:;|$)`, "i");
 
 /**
  * Extract the lowercased scheme from a URI-shaped input, or `undefined` when
@@ -31,7 +31,7 @@ const SELECTOR_CHAIN_RE = new RegExp(`^${SELECTOR_CHUNK_SRC}(?::${SELECTOR_CHUNK
  * The opaque form is guarded against path-like false positives:
  * - Windows drive paths (`C:\…`, `C:/…`, `C:foo`) — single-letter scheme.
  * - Filenames with extensions (`foo.ts:50`) — dot in the scheme segment.
- * - Read-tool selector tails (`Makefile:12`, `README:raw:1-20`).
+ * - Read-tool selector tails (`Makefile:12`, `Makefile:50-`, `README:raw:1-20`).
  */
 export function extractUriScheme(input: string): string | undefined {
 	const hierarchical = input.match(SCHEME_HOST_RE);

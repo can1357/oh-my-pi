@@ -12,7 +12,7 @@ import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import type { MCPResource, MCPResourceReadResult, MCPResourceTemplate } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { withTimeout } from "@oh-my-pi/pi-utils";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { readText } from "../helpers/ucodingagen8";
 
 type Catalog = { resources: MCPResource[]; templates: MCPResourceTemplate[] };
@@ -277,9 +277,44 @@ describe("McpProtocolHandler", () => {
 		// filesystem path.
 		expect(router.canResolve("C:\\Temp\\notes.txt")).toBe(false);
 		expect(router.canResolve("C:/tmp/notes.txt")).toBe(false);
-		expect(router.canResolve("Makefile:12")).toBe(false);
 		expect(router.canResolve("foo.ts:50-80")).toBe(false);
-		expect(router.canResolve("README:raw")).toBe(false);
+		// Every selector the read tool peels, including the open-ended `:N-` its continuation
+		// notice emits, keeps an extensionless name on the filesystem path.
+		for (const selector of [
+			"12",
+			"1-20",
+			"50-",
+			"L5",
+			"L5-L10",
+			"5..10",
+			"1-12,-15",
+			"-15",
+			"raw",
+			"raw:1-20",
+			"1-20:raw",
+			"1-32:raw,48-50:raw",
+			"raw:5,raw:9-12",
+			"img",
+			"conflicts",
+		]) {
+			expect(router.canResolve(`Makefile:${selector}`)).toBe(false);
+		}
+	});
+
+	it("reads an opaque `name:rest` as a plain path when no MCP manager is available", async () => {
+		const temp = TempDir.createSync("omp-mcp-no-manager-");
+		try {
+			await Bun.write(temp.join("notes:draft"), "literal colon file\n");
+			const tool = new ReadTool({ ...createToolSession(), cwd: temp.path(), enableMCP: false });
+
+			// Not found, not an error: without a manager no server can serve the URI.
+			expect(readText(await tool.execute("opaque", { path: "notes:draft" }))).toContain("literal colon file");
+			await expect(tool.execute("hierarchical", { path: "mcp://test://doc" })).rejects.toThrow(
+				"No MCP manager available",
+			);
+		} finally {
+			temp.removeSync();
+		}
 	});
 
 	it("preserves query parameters in MCP resource URI", async () => {

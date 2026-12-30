@@ -45,6 +45,15 @@ const RAW_CHUNK_SRC = `(?:raw:)?${LIST_CHUNK_SRC}(?::raw)?`;
 
 const PER_CHUNK_RAW_LIST_RE = new RegExp(`:(${RAW_CHUNK_SRC}(?:,${RAW_CHUNK_SRC})+)$`, "i");
 
+/**
+ * One chunk of a read selector chain, un-anchored: a line list whose chunks may carry their own
+ * `raw` (`1-32:raw,48-50:raw`), `raw`, `conflicts`, `img`, or a tail written with a second bound
+ * (`-10-5`, which path splitting leaves on the path). For a caller that has no path to split —
+ * `extractUriScheme` reading the text after a bare `name:` — to tell a selector tail (`50-` in
+ * `Makefile:50-`) from an opaque URI's part (`example:document` in `urn:example:document`).
+ */
+export const SELECTOR_CHUNK_SOURCE = String.raw`(?:raw|conflicts|img|${RAW_CHUNK_SRC}(?:,${RAW_CHUNK_SRC})*|-\d+(?:[-+]\d+)?)`;
+
 /** Rewrite a list with per-chunk `raw` to its one-raw form: `a:1-3:raw,9:raw` → `a:1-3,9:raw`. */
 function hoistChunkRaw(rawPath: string): string {
 	const match = PER_CHUNK_RAW_LIST_RE.exec(rawPath);
