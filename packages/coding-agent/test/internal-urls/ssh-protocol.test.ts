@@ -177,7 +177,9 @@ describe("SshProtocolHandler", () => {
 		const readSpy = vi
 			.spyOn(fileTransfer, "readRemoteFile")
 			.mockResolvedValue({ bytes: new TextEncoder().encode("hello"), truncated: false });
-		const resource = await handler.resolve(parseInternalUrl("ssh://icaro/etc/hosts"));
+		const resource = await handler.resolve(parseInternalUrl("ssh://icaro/etc/hosts"), {
+			signal: new AbortController().signal,
+		});
 		expect(resource.content).toBe("hello");
 		expect(readSpy).toHaveBeenCalledTimes(1);
 	});
