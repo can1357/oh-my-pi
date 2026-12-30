@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed copying text aborting the whole process on macOS when the pasteboard is unavailable, such as inside a sandbox; `copyToClipboard()` now throws instead ([#25005](https://github.com/can1357/oh-my-pi/issues/25005)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

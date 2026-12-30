@@ -2,6 +2,8 @@
 //! bitmap decoding live in `stencil-clipboard`; only data conversion and
 //! scheduling belong at the JavaScript boundary.
 
+use std::io;
+
 use napi::{JsString, bindgen_prelude::*};
 use napi_derive::napi;
 use stencil_clipboard::PictureAs;
@@ -32,7 +34,15 @@ pub struct ClipboardImageOptions {
 /// write.
 #[napi]
 pub fn copy_to_clipboard(text: JsString) -> Result<()> {
-	stencil_clipboard::set_text(&js::utf8(text)?)
+	let text = js::utf8(text)?;
+	write_text(|| stencil_clipboard::set_text(&text))
+}
+
+/// Run a clipboard write on the JS thread, reporting a panic as a failed
+/// write. `AppKit` returns a NULL general pasteboard when the pasteboard server
+/// is unreachable (a sandbox, for one), and objc2 panics on it.
+fn write_text(write: impl FnOnce() -> io::Result<()>) -> Result<()> {
+	task::catch_worker_panic("clipboard.write_text", write)?
 		.map_err(|error| Error::from_reason(format!("Failed to write clipboard text: {error}")))
 }
 
@@ -77,4 +87,17 @@ pub fn read_image_from_clipboard(
 			mime_type: kind.mime().to_owned(),
 		}))
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::testing::SilenceHook;
+
+	#[test]
+	fn panicking_write_is_a_failed_copy() {
+		let _silence = SilenceHook::new();
+		let error = write_text(|| panic!("unexpected NULL pasteboard")).unwrap_err();
+		assert!(error.reason.contains("unexpected NULL pasteboard"), "reason = {}", error.reason);
+	}
 }

@@ -15,7 +15,9 @@ mod native;
 #[cfg(not(target_family = "wasm"))]
 pub use native::*;
 #[cfg(not(target_family = "wasm"))]
-pub(crate) use native::{dispose_panic_payload, filesystem_runtime, on_filesystem_runtime};
+pub(crate) use native::{
+	catch_worker_panic, dispose_panic_payload, filesystem_runtime, on_filesystem_runtime,
+};
 
 #[cfg(target_family = "wasm")]
 mod wasm;

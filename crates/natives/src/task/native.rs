@@ -210,11 +210,13 @@ where
 	work:         Option<Box<dyn FnOnce(CancelToken) -> Result<T> + Send>>,
 }
 
-/// Contain worker panics before they escape N-API or Tokio workers.
+/// Contain panics before they escape N-API or Tokio workers. Synchronous
+/// exports that call panicking platform code use it on the JS thread, where an
+/// escaping unwind aborts the host.
 ///
 /// The recovery scope keeps the crash report on disk instead of writing to
 /// stderr while a TUI is active; caught payloads may also panic during drop.
-fn catch_worker_panic<T>(tag: &'static str, work: impl FnOnce() -> T) -> Result<T> {
+pub(crate) fn catch_worker_panic<T>(tag: &'static str, work: impl FnOnce() -> T) -> Result<T> {
 	match catch_unwind(AssertUnwindSafe(|| crate::crash_handler::blocking_task_panic_scope(work))) {
 		Ok(result) => Ok(result),
 		Err(payload) => Err(panic_error(tag, payload)),
