@@ -5,7 +5,6 @@
 ### Added
 
 - `omp auth-gateway serve --session-memory=<MB>` sets how much memory the gateway uses for conversations kept between turns, for running it on small devices ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
-- `compat.supportsObfuscationOptOut: false` in `models.yml` stops omp sending `stream_options` on Responses requests, for proxies that reject it.
 
 ### Changed
 
