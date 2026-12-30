@@ -27,8 +27,8 @@ use super::{
 use crate::{
 	error::{Error, Result},
 	types::{
-		CleanOptions, CommitAuthor, CommitOptions, DetachGitDirResult, ResetMode, RestoreOptions,
-		WorktreeAddOptions, WorktreeAddResult, WorktreeClone,
+		CleanOptions, CommitAuthor, CommitOptions, DetachGitDirResult, ReconciledCommit, ResetMode,
+		RestoreOptions, WorktreeAddOptions, WorktreeAddResult, WorktreeClone,
 	},
 };
 
@@ -256,27 +256,37 @@ impl GitRepo {
 	/// configured signer; a signer failure leaves HEAD unchanged.
 	pub fn commit_create(&self, message: &str, options: &CommitOptions) -> Result<String> {
 		self
-			.commit_with_index(message, options, None)
+			.commit_with_index(message, options, None, None)
 			.map(|(id, _)| id)
 	}
 
-	/// Publish a private-index commit and its shared-index reconciliation.
-	/// `selection` is the patch applied to the private index; overlapping
-	/// staged edits are preserved and reported. A missing expected HEAD means
-	/// the branch must be unborn.
+	/// Publish a private-index commit and report hook output. When `selection`
+	/// is supplied, use that patch to reconcile the shared index, preserving
+	/// overlapping staged edits. With a selection and no expected HEAD, the
+	/// branch must be unborn.
 	pub fn commit_reconciled(
 		&self,
 		message: &str,
 		options: &CommitOptions,
-		selection: &str,
-	) -> Result<(String, Vec<String>)> {
+		selection: Option<&str>,
+	) -> Result<ReconciledCommit> {
 		if options.index_path.is_none() || !options.files.is_empty() {
 			return Err(Error::backend(
 				"git commit",
 				"reconciliation requires a complete private index",
 			));
 		}
-		self.commit_with_index(message, options, Some(selection))
+		let mut output = Vec::new();
+		let (sha, index_notes) =
+			self.commit_with_index(message, options, selection, Some(&mut output))?;
+		let mut hook_output = String::from_utf8_lossy_owned(output);
+		if hook_output.len() > COMMIT_HOOK_OUTPUT_LIMIT {
+			let marker = "\n[commit hook output truncated]";
+			hook_output
+				.truncate(hook_output.floor_char_boundary(COMMIT_HOOK_OUTPUT_LIMIT - marker.len()));
+			hook_output.push_str(marker);
+		}
+		Ok(ReconciledCommit { sha, index_notes, hook_output })
 	}
 
 	fn commit_with_index(
@@ -284,8 +294,12 @@ impl GitRepo {
 		message: &str,
 		options: &CommitOptions,
 		reconcile: Option<&str>,
+		mut hook_output: Option<&mut Vec<u8>>,
 	) -> Result<(String, Vec<String>)> {
 		let repo = self.gix_commit()?;
+		let mut run_hook = |name, args: &[&OsStr]| {
+			run_commit_hook(self, &repo, name, args, options, hook_output.as_deref_mut())
+		};
 		// Git rejects a malformed value before doing any work; reading it as
 		// `false` would silently write unsigned commits.
 		let sign = repo
@@ -314,7 +328,7 @@ impl GitRepo {
 			.then(|| write_index_tree(&repo, &index))
 			.transpose()?;
 		if !options.no_verify {
-			run_commit_hook(self, &repo, "pre-commit", &[], options)?;
+			run_hook("pre-commit", &[])?;
 			// The hook may have edited the index.
 			index = load_index()?;
 			reject_unmerged_index(&index, "git commit")?;
@@ -404,19 +418,13 @@ impl GitRepo {
 		let _ = fs::write(&commit_editmsg, message);
 		if git_like {
 			// Git runs `prepare-commit-msg` even under `--no-verify`.
-			run_commit_hook(
-				self,
-				&repo,
-				"prepare-commit-msg",
-				&[message_file.path.as_os_str(), OsStr::new("message")],
-				options,
-			)?;
+			run_hook("prepare-commit-msg", &[message_file.path.as_os_str(), OsStr::new("message")])?;
 			// Under git `$1` is `COMMIT_EDITMSG`, so a later hook reading that
 			// file sees this hook's edit.
 			let _ = fs::copy(&message_file.path, &commit_editmsg);
 		}
 		if !options.no_verify {
-			run_commit_hook(self, &repo, "commit-msg", &[message_file.path.as_os_str()], options)?;
+			run_hook("commit-msg", &[message_file.path.as_os_str()])?;
 		}
 		let mut message = fs::read_to_string(&message_file.path)
 			.map_err(|err| Error::backend("git commit read hook-edited message", err))?;
@@ -482,7 +490,7 @@ impl GitRepo {
 		} else {
 			Vec::new()
 		};
-		let _ = run_commit_hook(self, &repo, "post-commit", &[], options);
+		let _ = run_hook("post-commit", &[]);
 		Ok((id.to_hex().to_string(), notes))
 	}
 
@@ -1465,19 +1473,22 @@ impl Drop for CommitMessageFile {
 const SESSION_HOOK_ENV: [(&str, &str); 3] =
 	[("GIT_EDITOR", ":"), ("OMPCODE", "1"), ("CLAUDECODE", "1")];
 
+/// Maximum UTF-8 bytes returned for all successful hooks in one commit.
+const COMMIT_HOOK_OUTPUT_LIMIT: usize = 8 * 1024;
+
 /// Run a commit hook; `index_path` is exported as `GIT_INDEX_FILE` when the
 /// commit is built from an alternate index, as `git commit --only` does.
 ///
-/// Like `git commit`, the hook's stdout goes to its stderr: a rejection
-/// carries both streams, interleaved, in the `stderr` of [`Error::Cli`], so
-/// hooks that report on stdout (the `pre-commit` framework) still explain the
-/// failure.
+/// Both streams are interleaved as in `git commit`. Successful output is
+/// appended to the optional receipt buffer; a rejection carries the full
+/// output in the `stderr` of [`Error::Cli`].
 fn run_commit_hook(
 	repository: &GitRepo,
 	repo: &gix::Repository,
 	name: &str,
 	args: &[&OsStr],
 	options: &CommitOptions,
+	hook_output: Option<&mut Vec<u8>>,
 ) -> Result<()> {
 	let configured = hook_configured(repo, name);
 	let mut command = match repository.hook_path_in(repo, name)? {
@@ -1536,6 +1547,12 @@ fn run_commit_hook(
 	let status = child.wait().map_err(io_failed)?;
 	read.map_err(io_failed)?;
 	if status.success() {
+		if let Some(receipt) = hook_output {
+			// Keep one extra byte so the receipt can distinguish exactly full from
+			// truncated.
+			let remaining = COMMIT_HOOK_OUTPUT_LIMIT + 1 - receipt.len();
+			receipt.extend_from_slice(&output[..output.len().min(remaining)]);
+		}
 		return Ok(());
 	}
 	Err(Error::Cli {

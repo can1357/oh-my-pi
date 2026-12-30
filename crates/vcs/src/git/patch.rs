@@ -2598,7 +2598,7 @@ mod tests {
 					..Default::default()
 				})
 				.expect("apply selection");
-			let (_, notes) = repository
+			let outcome = repository
 				.commit_reconciled(
 					"selective commit",
 					&crate::CommitOptions {
@@ -2607,9 +2607,10 @@ mod tests {
 						no_verify: true,
 						..Default::default()
 					},
-					&selection,
+					Some(&selection),
 				)
 				.unwrap_or_else(|error| panic!("{label}: {error}"));
+			let notes = outcome.index_notes;
 			assert_eq!(git(root, &["show", "HEAD:new.txt"]), "committed\n", "{label}");
 			if label == "unique move" {
 				assert!(notes.is_empty(), "{label}: {notes:?}");
@@ -2679,17 +2680,17 @@ mod tests {
 			no_verify: true,
 			..Default::default()
 		};
-		let (sha, notes) = repository
-			.commit_reconciled("selective commit", &options, selection)
+		let outcome = repository
+			.commit_reconciled("selective commit", &options, Some(selection))
 			.expect("commit on reftable");
-		assert!(notes.is_empty(), "{notes:?}");
-		assert_eq!(git(root, &["rev-parse", "HEAD"]).trim(), sha);
+		assert!(outcome.index_notes.is_empty(), "{:?}", outcome.index_notes);
+		assert_eq!(git(root, &["rev-parse", "HEAD"]).trim(), outcome.sha);
 		assert_eq!(git(root, &["rev-parse", "HEAD^"]).trim(), head);
 		assert_eq!(git(root, &["show", "HEAD:a.txt"]), "one\ntwo\n");
 		assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "");
 
 		// The draft's HEAD is gone now: publishing it again must refuse.
-		let stale = repository.commit_reconciled("again", &options, selection);
+		let stale = repository.commit_reconciled("again", &options, Some(selection));
 		assert!(matches!(stale, Err(Error::HeadMoved { .. })), "{stale:?}");
 
 		// Drafts capture worktree bytes in their git form: the clean conversion

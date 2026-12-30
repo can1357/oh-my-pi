@@ -56,6 +56,8 @@ export interface CommitOutcome {
 	messageOnly?: boolean;
 	/** Staged content kept in the shared index, or warnings publishing the index. */
 	indexNotes: string[];
+	/** Bounded, interleaved stdout and stderr from successful commit hooks. */
+	hookOutput: string;
 }
 
 /**
@@ -203,10 +205,12 @@ export async function commitSelection(
 					hookSession: context.hookSession,
 				};
 				// An empty selection has no patch to reconcile; the private index already holds HEAD's tree.
-				committed =
-					patches.length > 0
-						? await repo.commitReconciled(message, commitOptions, joined, context.signal)
-						: { sha: await repo.commitCreate(message, commitOptions, context.signal), indexNotes: [] };
+				committed = await repo.commitReconciled(
+					message,
+					commitOptions,
+					patches.length > 0 ? joined : undefined,
+					context.signal,
+				);
 				base = head;
 			} catch (error) {
 				if (!(vcs.isVcsError(error) && error.code === "HeadMoved") || attempt >= HEAD_RACE_ATTEMPTS) throw error;
@@ -215,18 +219,27 @@ export async function commitSelection(
 	} finally {
 		await fs.rm(indexPath, { force: true });
 	}
-	const { sha, indexNotes } = committed;
+	const { sha, indexNotes, hookOutput } = committed;
 
 	const selected = patches.map(entry => entry.path);
 	// The commit exists: the reads below describe it and are not cancelled.
 	const details = await repo.commitDetails(sha);
 	const subject = details.message.split("\n", 1)[0];
-	if (!request.amend) return { sha, subject, paths: selected, parent: base, indexNotes };
+	if (!request.amend) return { sha, subject, paths: selected, parent: base, indexNotes, hookOutput };
 	// An amended commit keeps the replaced commit's parents and carries its changes along with this selection.
 	const parent = details.parents[0] ?? null;
 	const paths =
 		parent === null
 			? (await repo.lsTree(sha, [])).map(entry => entry.path)
 			: await repo.changedFiles({ base: parent, head: sha });
-	return { sha, subject, paths, parent, amended: base ?? undefined, messageOnly: patches.length === 0, indexNotes };
+	return {
+		sha,
+		subject,
+		paths,
+		parent,
+		amended: base ?? undefined,
+		messageOnly: patches.length === 0,
+		indexNotes,
+		hookOutput,
+	};
 }

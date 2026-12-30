@@ -308,6 +308,42 @@ describe("selective commit flow", () => {
 		expect(await repo.git("show", "HEAD:sample.txt")).toBe("after\n");
 	});
 
+	posixOnly("bounds combined hook output even for an empty selection", async () => {
+		const repo = await emptyRepo();
+		await repo.seed({ "sample.txt": "before\n" });
+		await installHook(repo.root, "pre-commit", ["echo 'must not run' >&2", "exit 1"]);
+		await installHook(repo.root, "prepare-commit-msg", [
+			"echo 'prepare-commit-msg: warning'",
+			"printf '%7000s' '' | tr ' ' x",
+		]);
+		await installHook(repo.root, "post-commit", [
+			"echo 'post-commit: warning' >&2",
+			"printf '%7000s' '' | tr ' ' y",
+			"echo 'beyond the limit'",
+		]);
+		const session = preludeSession(repo);
+		const commit = createCommitPrelude(session);
+		const call = (parameters: object) => commit.invoke(parameters, { session, toolCallId: "hook-limit" });
+		const { id } = type({ id: "string" }).assert((await call({ action: "draft" })).details);
+
+		const result = await call({
+			action: "commit",
+			draft: id,
+			subject: "test: empty commit",
+			allowEmpty: true,
+			noVerify: true,
+		});
+		const { receipt } = type({ receipt: { sha: "string", hookOutput: "string" } }).assert(result.details);
+		expect(receipt.sha).toBe(await repo.head());
+		expect(receipt.hookOutput).toContain("prepare-commit-msg: warning");
+		expect(receipt.hookOutput).toContain("post-commit: warning");
+		expect(receipt.hookOutput).not.toContain("beyond the limit");
+		expect(receipt.hookOutput).toMatch(/\[commit hook output truncated\]$/);
+		expect(Buffer.byteLength(receipt.hookOutput)).toBeLessThanOrEqual(8 * 1024);
+		const printed = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+		expect(printed).toContain(receipt.hookOutput);
+	});
+
 	posixOnly("gives every hook git's editor-less env and the shell tool's agent markers", async () => {
 		const repo = await emptyRepo();
 		await repo.seed({ "sample.txt": "before\n" });
