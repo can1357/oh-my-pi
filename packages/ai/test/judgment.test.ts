@@ -30,6 +30,7 @@ import { ConfigurationError, ProviderResponseError, ValidationError } from "@oh-
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { withEnv } from "./helpers";
 import { messageEnd, messageStart, textBlock, toolUseBlock } from "./helpers/tai10-anthropic";
+import { sse } from "./helpers/tai10-copilot";
 import { chatSse, responsesSse } from "./helpers/tai12";
 import { captureFetch } from "./helpers/uai9";
 
@@ -714,26 +715,23 @@ describe("NativeJudge", () => {
 
 		it("prices each chunk of a split judgment at its own route before summing", async () => {
 			const routed = { provider: "anthropic", model: "claude-sonnet-4-6" };
-			const judge = native({
-				model: "judge",
-				maxQuestions: 1,
-				fetch: async (_url, init) => {
-					const [id] = Object.keys(JSON.parse(String(init?.body)).questions);
-					return Response.json(
-						{ model: "judge", answers: { [id]: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1 } },
-						{
-							headers:
-								id === "a"
-									? {
-											"x-bifrost-routing-info-requested-model": "judge",
-											"x-bifrost-routing-info-provider": routed.provider,
-											"x-bifrost-routing-info-model": routed.model,
-										}
-									: {},
-						},
-					);
-				},
+			const { fetch } = captureFetch(request => {
+				const [id] = Object.keys((request.body as WireBody).questions);
+				return Response.json(
+					{ model: "judge", answers: { [id]: { type: "noul", noul: 0.5 } }, usage: { input_tokens: 1 } },
+					{
+						headers:
+							id === "a"
+								? {
+										"x-bifrost-routing-info-requested-model": "judge",
+										"x-bifrost-routing-info-provider": routed.provider,
+										"x-bifrost-routing-info-model": routed.model,
+									}
+								: {},
+					},
+				);
 			});
+			const judge = native({ model: "judge", maxQuestions: 1, fetch });
 			const priced: (typeof routed | undefined)[] = [];
 			const result = await judge.judge(
 				{
@@ -789,17 +787,15 @@ describe("NativeJudge", () => {
 
 	it("reports a declined System One question as a refusal naming the caller's id", async () => {
 		for (const id of ["plain", "src/a.ts: ok?"]) {
-			const judge = openrouter({
-				model: "google/gemini-decision-2",
-				fetch: async (_url, init) => {
-					const [key] = Object.keys(JSON.parse(String(init?.body)).questions);
-					return Response.json({
-						model: "m",
-						answers: { [key]: { type: "refusal" } },
-						usage: { input_tokens: 0 },
-					});
-				},
+			const { fetch } = captureFetch(request => {
+				const [key] = Object.keys((request.body as WireBody).questions);
+				return Response.json({
+					model: "m",
+					answers: { [key]: { type: "refusal" } },
+					usage: { input_tokens: 0 },
+				});
 			});
+			const judge = openrouter({ model: "google/gemini-decision-2", fetch });
 			const judged = judge.judge({ state: "x", questions: { [id]: { type: "noul", instructions: "ok?" } } });
 			await expect(judged).rejects.toThrow(`refused to answer question "${id}"`);
 		}
@@ -1081,27 +1077,25 @@ describe("NativeJudge", () => {
 		let consumed = 0;
 		let peak = 0;
 		const held: (() => void)[] = [];
-		const judge = native({
-			maxQuestions: 1,
-			fetch: async (_url, init) => {
-				arrived++;
-				peak = Math.max(peak, arrived - consumed);
-				const { promise, resolve } = Promise.withResolvers<void>();
-				held.push(resolve);
-				if (held.length === 4 || arrived === 10) for (const release of held.splice(0)) release();
-				await promise;
-				const ids = Object.keys(JSON.parse(String(init?.body)).questions);
-				const response = answered(Object.fromEntries(ids.map(id => [id, { type: "noul", noul: 0.5 }])));
-				const read = response.json.bind(response);
-				Object.defineProperty(response, "json", {
-					value: () => {
-						consumed++;
-						return read();
-					},
-				});
-				return response;
-			},
+		const { fetch } = captureFetch(async request => {
+			arrived++;
+			peak = Math.max(peak, arrived - consumed);
+			const { promise, resolve } = Promise.withResolvers<void>();
+			held.push(resolve);
+			if (held.length === 4 || arrived === 10) for (const release of held.splice(0)) release();
+			await promise;
+			const ids = Object.keys((request.body as WireBody).questions);
+			const response = answered(Object.fromEntries(ids.map(id => [id, { type: "noul", noul: 0.5 }])));
+			const read = response.json.bind(response);
+			Object.defineProperty(response, "json", {
+				value: () => {
+					consumed++;
+					return read();
+				},
+			});
+			return response;
 		});
+		const judge = native({ maxQuestions: 1, fetch });
 
 		const result = await judge.judge({ state: "s", questions: manyQuestions(10) });
 		expect(Object.keys(result.answers)).toHaveLength(10);
@@ -1674,22 +1668,14 @@ describe("chat judgment backend images", () => {
 		const guardedModel = model("guarded-text-only", "openai-completions", "openai", "https://api.openai.com/v1", {
 			compat: { stripImageInput: true },
 		});
-		const chunk = { object: "chat.completion.chunk", created: 0, model: chatModel.id, id: "chatcmpl-judgment" };
-		const choices = [{ index: 0, delta: { content: "yes" }, finish_reason: "stop" }];
-		const stream = `data: ${JSON.stringify({ ...chunk, choices })}\n\ndata: [DONE]\n\n`;
-		const requests: Array<{ messages: Array<{ role: string; content: unknown }> }> = [];
-		const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (
-			_input: string | URL | Request,
-			init?: RequestInit,
-		) => {
-			requests.push(JSON.parse(String(init?.body)));
-			return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
-		}) as typeof fetch);
+		const { fetch, requests } = captureFetch(() => chatSse("yes"));
+		const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(fetch as typeof globalThis.fetch);
 		const prompt = { system: "Judge.", user: "Inspect these.", images: IMAGE_REFS };
 
 		try {
 			await chatTextBackend(chatModel, { apiKey: "test-key" }).complete(prompt, {});
-			expect(requests[0].messages.find(message => message.role === "user")?.content).toEqual([
+			const messages = (requests[0].body as { messages: Array<{ role: string; content: unknown }> }).messages;
+			expect(messages.find(message => message.role === "user")?.content).toEqual([
 				{ type: "text", text: "Inspect these." },
 				...IMAGE_URLS.map(url => ({ type: "image_url", image_url: { url } })),
 			]);
@@ -1715,10 +1701,8 @@ function anthropicReply(
 			: toolUseBlock(index, `toolu_${index}`, block.name, JSON.stringify(block.input)),
 	);
 	const stopReason = blocks.some(block => block.type === "tool_use") ? "tool_use" : "end_turn";
-	const events = [messageStart("msg_judgment"), ...content, ...messageEnd(stopReason)];
-	// The Anthropic SDK reads the typed `event:` line, which the shared `data:`-only SSE builder omits.
-	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+	// `sse` writes the typed `event:` line the Anthropic SDK reads, which the `data:`-only SSE builder omits.
+	return sse([messageStart("msg_judgment"), ...content, ...messageEnd(stopReason)]);
 }
 
 interface RecordedAnthropicRequest {
