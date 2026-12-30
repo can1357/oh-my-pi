@@ -295,7 +295,9 @@ the commit frontier and acknowledges only after the write returned.
 In-place resize (by default: Warp outside multiplexers/ConPTY, Herdr panes,
 and Herdr desktop terminals outside multiplexers and native Windows ConPTY; or
 forced with `PI_TUI_RESIZE_IN_PLACE=1`) skips resize replay and repaints once the drag
-settles. `PI_TUI_RESIZE_IN_PLACE=0` forces the borrowed-buffer path.
+settles. Warp on ConPTY outside multiplexers also skips the alternate-screen
+borrow, but still rebuilds scrollback when the resize settles.
+`PI_TUI_RESIZE_IN_PLACE=0` forces the borrowed-buffer path.
 See [runtime resize details](./tui-runtime-internals.md#resize).
 
 The renderer never probes the user's scroll position.

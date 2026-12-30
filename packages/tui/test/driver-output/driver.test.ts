@@ -5,7 +5,7 @@ import * as path from "node:path";
 import type { InputEvent, TerminalCapabilities, TerminalDriver } from "@oh-my-pi/pi-tui/driver/contract";
 import { createTerminalDriver } from "@oh-my-pi/pi-tui/driver/index";
 import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from "@oh-my-pi/pi-tui/driver/io";
-import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
+import { ALT_ENTER, ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
 import { KittyTerminal } from "kitty-vt-wasm";
@@ -256,6 +256,35 @@ describe("createTerminalDriver terminal quirks", () => {
 				vi.advanceTimersByTime(100);
 				await Promise.resolve();
 				expect(queries).toBe(probes);
+				await driver.stop();
+			}
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("rebuilds on Warp ConPTY without triggering another resize via the alternate screen", async () => {
+		vi.useFakeTimers();
+		try {
+			const { driver, input, output } = await setup({ id: "warp", conpty: true }, {}, {}, (_, input) => {
+				input.resize(185, 56);
+			});
+			try {
+				const inline = { viewport: ["prompt"], cursor: null };
+				driver.present({ ...inline, history: { id: 1, rows: ["committed"] } });
+				driver.onReplay(() => {
+					driver.present({ ...inline, history: { id: 2, kind: "replay", rows: ["committed"] } });
+				});
+				driver.onResize(() => driver.present(inline));
+
+				const mark = output().length;
+				input.resize(187, 54);
+				vi.advanceTimersByTime(100);
+				const bytes = output().slice(mark);
+				expect(bytes).not.toContain(ALT_ENTER);
+				expect(bytes).not.toContain(ALT_LEAVE);
+				expect(bytes).toMatch(/\x1b\[3J[\s\S]*committed[\s\S]*prompt/);
+			} finally {
 				await driver.stop();
 			}
 		} finally {

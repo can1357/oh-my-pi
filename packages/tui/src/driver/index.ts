@@ -336,11 +336,12 @@ export function createTerminalDriver(
 				(isHerdrDesktopTerminal(env) &&
 					(terminal.identity.multiplexer === null || terminal.identity.multiplexer === "orca") &&
 					!(terminal.identity.conpty && !isWsl(env, process.platform)))),
+		// Warp's padding can change both dimensions on a screen switch (#25174).
+		// On ConPTY, skip the borrow but still rebuild: conhost has already repainted the grid.
 		resizeAvoidsAlternate: () =>
 			forcedInPlace !== false &&
-			resizeScrollback === "rebuild" &&
-			terminal.capabilities.synchronizedOutput &&
-			tmux(),
+			((warp() && hostOwnsGrid()) ||
+				(resizeScrollback === "rebuild" && terminal.capabilities.synchronizedOutput && tmux())),
 		renewsSynchronizedOutput: tmux,
 		growsBeforeResize: tmux,
 		resizeScrollback,

@@ -5,6 +5,7 @@
 ### Fixed
 
 - Releasing a native Tern slider now updates the extension's bound value and display ([#24939](https://github.com/can1357/oh-my-pi/issues/24939)).
+- Fixed repeated transcript redraws in Warp on Windows when alternate-screen padding changes the terminal size ([#25174](https://github.com/can1357/oh-my-pi/issues/25174)).
 
 ## [19.9.0] - 2026-12-29
 
