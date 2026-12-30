@@ -2,10 +2,51 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp auth-gateway serve --session-memory=<MB>` sets how much memory the gateway uses for conversations kept between turns, for running it on small devices ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
+- `models.yml` now documents and checks `compat.supportsObfuscationOptOut`; `false` stops omp sending `stream_options` on Responses requests, for proxies that reject it.
+
+### Changed
+
+- Fuzzy search in large lists like the model picker is faster as you type, with the same result order ([#24820](https://github.com/can1357/oh-my-pi/pull/24820) by [@wraithen0](https://github.com/wraithen0)).
+
 ### Fixed
 
+- Prompt-cache warming now weighs refreshes and compaction at the price of the speed you were actually served, and keeps the billed Fast mode cost when a refresh is cancelled ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
+- Subagents start faster when an extension only registers a stream handler for a provider: the model catalog is no longer rebuilt for each one ([#24398](https://github.com/can1357/oh-my-pi/pull/24398) by [@iliaal](https://github.com/iliaal)).
+- Print, RPC and other non-interactive sessions start with less CPU and memory: cached model lists of providers you have no credential for are built only when something reads them ([#24276](https://github.com/can1357/oh-my-pi/pull/24276) by [@iliaal](https://github.com/iliaal)).
+- Fixed the subagent worker prewarm counting `task` calls over the whole session instead of per assistant message, which could start workers no subagent used or none for a wide fan-out ([#24275](https://github.com/can1357/oh-my-pi/pull/24275) by [@iliaal](https://github.com/iliaal)).
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- When an `apply_patch` hunk misses in a list of similar records, the error shows the record the hunk names instead of a neighbour ([#25153](https://github.com/can1357/oh-my-pi/pull/25153) by [@alphastorm](https://github.com/alphastorm)).
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
+- On Windows, Bash and Eval file tracking no longer probes named pipes such as the ConPTY input pipe before `node-pty` opens them ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).
+- In the browser tool, `tab.requests({ limit: 0 })` now returns an empty list instead of every recorded request ([#24768](https://github.com/can1357/oh-my-pi/issues/24768))
+- `find` now reports an error when an explicitly named file cannot be read instead of reporting no hits ([#24853](https://github.com/can1357/oh-my-pi/pull/24853) by [@eggpeat](https://github.com/eggpeat))
+- In `bash`, `kill $!` now ends what a background `( … )` or pipeline runs, which kept running unseen, and its traps run ([#25154](https://github.com/can1357/oh-my-pi/pull/25154) by [@alphastorm](https://github.com/alphastorm)).
+- On macOS, Node commands run through the bash tool no longer resolve the `und` locale from an empty `LC_ALL` and format dates as `M01 4` ([#24880](https://github.com/can1357/oh-my-pi/pull/24880) by [@cthulhu-bot](https://github.com/cthulhu-bot)).
+- In `bash`, a loop that a killed background job was waiting for no longer runs on unseen, and output sent to `>(tee log)` is no longer lost when the script or subshell exits first ([#25155](https://github.com/can1357/oh-my-pi/pull/25155) by [@alphastorm](https://github.com/alphastorm)).
+- `tab.uploadFile()` finds the file chooser that a button opens even when the click takes longer than 400 ms, as on a busy machine ([#24918](https://github.com/can1357/oh-my-pi/pull/24918) by [@nick-maderight](https://github.com/nick-maderight)).
+- `lsp` names the longer name when a symbol is only part of one, instead of saying it occurs nowhere in the file ([#25156](https://github.com/can1357/oh-my-pi/pull/25156) by [@alphastorm](https://github.com/alphastorm)).
+- `wait` no longer watches, reports, or consumes background `/tan` jobs, so a finished tangent still delivers its result card instead of interrupting the owner's wait ([#24952](https://github.com/can1357/oh-my-pi/pull/24952) by [@eggpeat](https://github.com/eggpeat))
+- Hidden managed skills stay hidden and disabled skills stay disabled after an update ([#24975](https://github.com/can1357/oh-my-pi/pull/24975) by [@jasonharrison](https://github.com/jasonharrison))
+- An `eval` cell's `sh()` command with its own `timeout` now runs to that timeout instead of being cut off when the cell's shorter timeout expires ([#25010](https://github.com/can1357/oh-my-pi/pull/25010) by [@eggpeat](https://github.com/eggpeat))
+- `tool_call` and `tool_result` hooks now get the real target files in `path`/`paths` for `edit` calls in every edit format, including the default `sloppy` one; before, the fields were missing or held a bracketed row of file text ([#25012](https://github.com/can1357/oh-my-pi/issues/25012))
+- `proc://` and `wait` reports now name a running task's `agent://` handle when its job id differs from its agent's id (workpool batches, woken turn jobs, `/tan` clones), so the worker can be messaged ([#25024](https://github.com/can1357/oh-my-pi/pull/25024) by [@eggpeat](https://github.com/eggpeat))
+- Sessions stuck on HTTP 400 because remote compaction cut an emoji in half work again when reopened ([#24857](https://github.com/can1357/oh-my-pi/issues/24857)).
+- Resumed long sessions no longer repeatedly plan a history trim while a turn is running ([#25001](https://github.com/can1357/oh-my-pi/issues/25001)).
+- Goal and other automatic follow-up turns stay blocked after a failed compaction pass even when the turn ends just over the trigger, where a background summary used to stand in for the retry ([#25014](https://github.com/can1357/oh-my-pi/pull/25014) by [@eggpeat](https://github.com/eggpeat))
+- In Tern, `/mcp reauth` shows the OAuth instructions, link, and progress in the same native text style, without `fallback` markers ([#24790](https://github.com/can1357/oh-my-pi/issues/24790)).
+- Typing in a password field inside an `ask` form in Tern no longer jumps the cursor back to the start of the field after each character ([#24805](https://github.com/can1357/oh-my-pi/pull/24805) by [@jackjinke](https://github.com/jackjinke)).
+- When `Ctrl+P` can't cycle models, omp identifies unset cycle roles and points to `/model` → **Roles** ([#24871](https://github.com/can1357/oh-my-pi/issues/24871)).
+- `!` and `$` runs started while the agent works move into the transcript when the turn ends or pauses, instead of staying pinned above the editor until your next message ([#24872](https://github.com/can1357/oh-my-pi/issues/24872)).
+- In Tern, `/usage` Details keeps the Account column when an account name is long, shortening the name instead, and no longer repeats the email for Anthropic accounts with the default organization name ([#24892](https://github.com/can1357/oh-my-pi/issues/24892)).
+- `/usage` no longer truncates the `Last 30 days` headline figure beside its sparkline (wrapping the sparkline below on narrow views), and hovering `Past year`, `Last 30 days`, or `Busiest day` now shows the full cost and request counts ([#24947](https://github.com/can1357/oh-my-pi/pull/24947) by [@sjha2048](https://github.com/sjha2048)).
+- Plan Review now ignores `Enter` and Approve actions during the first 500 ms after opening, and says so, so a stray key already in flight cannot approve a plan ([#24948](https://github.com/can1357/oh-my-pi/pull/24948) by [@azharpratama](https://github.com/azharpratama), fixes [#24930](https://github.com/can1357/oh-my-pi/issues/24930)).
+- Collapsed write previews now fold long lines, including single-line JSON files created by Bash ([#25006](https://github.com/can1357/oh-my-pi/pull/25006) by [@hexwander](https://github.com/hexwander))
+- In Python eval cells on Python 3.9, `write()` no longer fails with `unexpected keyword argument 'newline'` when it runs after an interrupted cell or without a tool bridge ([#24770](https://github.com/can1357/oh-my-pi/issues/24770)).
+- Closing an SDK session releases its model registry subscriptions without disconnecting caller-owned registries ([#24819](https://github.com/can1357/oh-my-pi/pull/24819) by [@wraithen0](https://github.com/wraithen0)).
+- Browser `open` reports an error when `argv` is passed without an executable path in `app`, instead of silently dropping the flags ([#24826](https://github.com/can1357/oh-my-pi/pull/24826) by [@koeria](https://github.com/koeria)).
 
 - `omp auth-broker migrate --include-oauth` now moves OAuth logins to the broker instead of leaving a second active copy locally, finishes moves that were cut short, and reports a login whose refresh token no longer works as failed instead of uploaded. This also works with brokers that run an older version
 - Automatic compaction that cannot get context under your compaction limit no longer repeats Spotlight, `@smol` or summary requests at every step: omp reports the failure, finishes the turn, and tries them again at the end of each turn. `shake` still trims as it goes.
