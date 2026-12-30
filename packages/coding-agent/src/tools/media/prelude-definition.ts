@@ -142,7 +142,7 @@ register(
 );
 
 /** `audio` includes speech models like Kokoro and Gemini TTS as well as sound and music. */
-function surface({ image, speechTts, speechStt, openrouterVideo, kinds }: MediaAvailability) {
+function surface({ image, imageBackground, speechTts, speechStt, openrouterVideo, kinds }: MediaAvailability) {
 	const hostedImage = kinds.includes("image");
 	const hostedVideo = kinds.includes("video");
 	const audio = kinds.includes("audio");
@@ -173,7 +173,7 @@ function surface({ image, speechTts, speechStt, openrouterVideo, kinds }: MediaA
 		groups,
 		flags: {
 			image_model_required: image === "explicit" && !hostedImage,
-			role_image: image !== undefined,
+			image_background: imageBackground,
 			hosted_image: hostedImage,
 			hosted_video: hostedVideo,
 			openrouter_video: openrouterVideo,

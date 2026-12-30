@@ -1498,9 +1498,81 @@ describe("media.image role-based providers", () => {
 		);
 		expect(error?.message).toContain("The cutout failed");
 		expect(await Bun.file(out).exists()).toBe(false);
-		const kept = error!.message.split("Saved as is: ")[1]!;
+		const kept = error!.message.match(/^No transparency: (.+)$/m)![1]!;
 		expect(await Bun.file(kept).bytes()).toEqual(new Uint8Array(opaque));
 		await fs.rm(kept);
+	});
+
+	/** The error of a `count: images.length` cutout whose Images API answers with `images`. */
+	async function failedBatch(...images: Uint8Array[]): Promise<string> {
+		const ctx = roleContext(
+			imageRole("gateway", "gpt-image-2"),
+			[catalogModel("gateway", "gpt-image-2", "openai-images")],
+			async () => Response.json({ data: images.map(image => ({ b64_json: image.toBase64() })) }),
+		);
+		const request = { prompt: "a logo", background: "transparent", count: images.length };
+		const error = await runImage("gen", request, ROLE_ONLY, ctx).then(
+			() => undefined,
+			(reason: Error) => reason,
+		);
+		return error?.message ?? "";
+	}
+
+	/** The files `message` lists under `label`, read and removed. */
+	async function listed(message: string, label: string): Promise<Uint8Array[]> {
+		const files = message.match(new RegExp(`^${label}: (.+)$`, "m"))?.[1]?.split(", ") ?? [];
+		const bytes = await Promise.all(files.map(file => Bun.file(file).bytes()));
+		await Promise.all(files.map(file => fs.rm(file)));
+		return bytes;
+	}
+
+	it("names the usable cutouts of a batch apart from the opaque and unreadable ones", async () => {
+		const opaque = encodeRawPng(new Uint8Array(4 * 2 * 4).fill(255), 4, 2, 4);
+		// A PNG header that promises alpha, without the pixels.
+		const broken = halfCutout().slice(0, 45);
+		const message = await failedBatch(halfCutout(), opaque, broken);
+		expect(await listed(message, "Transparent, ready to use")).toEqual([new Uint8Array(halfCutout())]);
+		expect(await listed(message, "No transparency")).toEqual([new Uint8Array(opaque)]);
+		expect(await listed(message, "Not checked, could not be decoded")).toEqual([new Uint8Array(broken)]);
+	});
+
+	it("does not take alpha noise for a cutout, but accepts a thin see-through edge", async () => {
+		const noisy = new Uint8Array(8 * 8 * 4).fill(255);
+		for (let i = 3; i < noisy.length; i += 8) noisy[i] = 250;
+		const noise = encodeRawPng(noisy, 8, 8, 4);
+		expect(await listed(await failedBatch(noise), "No transparency")).toEqual([new Uint8Array(noise)]);
+
+		const edged = new Uint8Array(64 * 64 * 4).fill(255);
+		for (let y = 0; y < 64; y++) edged[y * 64 * 4 + 3] = 0;
+		const out = path.join(dir.path(), "edge.png");
+		// Halving the picture leaves the one-pixel edge only partly see-through.
+		const request = { prompt: "a badge", background: "transparent", size: "32x32", outputPath: out };
+		const result = await runImage("gen", request, ROLE_ONLY, codexContext(encodeRawPng(edged, 64, 64, 4)));
+		expect(result.details.files[0]?.path).toBe(out);
+	});
+
+	it("refuses an unknown background before paying for the picture", async () => {
+		const requests: Record<string, unknown>[] = [];
+		const request = { prompt: "a logo", background: "transparant", outputPath: path.join(dir.path(), "logo.png") };
+		await expect(runImage("gen", request, ROLE_ONLY, codexContext(halfCutout(), requests))).rejects.toThrow(
+			/background: expected auto, opaque, transparent, got "transparant"/,
+		);
+		expect(requests).toEqual([]);
+	});
+
+	it("points to removeBg when no image model can return transparency and hosted ones are available", async () => {
+		const ctx = roleContext(
+			imageRole("deepinfra", "first-image"),
+			[catalogModel("deepinfra", "first-image", "openai-images")],
+			async () => {
+				throw new Error("no request expected");
+			},
+		);
+		const request = { prompt: "a logo", background: "transparent" };
+		await expect(runImage("gen", request, BOTH, ctx)).rejects.toThrow(
+			/no transparent background.*media\.image\.removeBg/,
+		);
+		await expect(runImage("gen", request, ROLE_ONLY, ctx)).rejects.toThrow(/^((?!removeBg).)*$/);
 	});
 
 	it.each([{ outputPath: "logo.jpg" }, { outputFormat: "jpeg" }])(

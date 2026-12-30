@@ -23,8 +23,8 @@ Every method returns `{ files: [{ path, size, contentType?, field?, width?, heig
 {% else %}
 - Omit `model` for the default image role; pass a catalog selector `provider/model-id` to choose a specific configured model (Gemini, GPT-Image, Codex hosted, xAI, OpenRouter, ...). Role-based runs drop unsupported knobs (e.g. `seed`, `steps`) and report them in `adjustments`.
 {% endif %}
-{% if role_image %}
-- Cutout, logo or icon: `background: "transparent"` (PNG or WebP; role-based OpenAI image models only, `fal/` models ignore it). They also take `quality` (`"auto"`, `"low"`, `"medium"`, `"high"`).
+{% if image_background %}
+- Cutout, logo or icon: `background: "transparent"` (PNG or WebP; role-based OpenAI image models only, a `fal/` `model` ignores it). They also take `quality` (`"auto"`, `"low"`, `"medium"`, `"high"`).
 - `edit` with `background: "transparent"` redraws the subject closely, not pixel for pixel.{% if hosted_image %} `removeBg` keeps the original pixels.{% endif %}
 {% endif %}
 

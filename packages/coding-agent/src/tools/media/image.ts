@@ -2146,16 +2146,11 @@ function toRoleImageInput(ref: ImageRef): ImageInput {
 	return { data: ref.data, mime_type: ref.mimeType };
 }
 
-function renderOption<T extends string>(
-	value: unknown,
-	label: string,
-	choices: T[],
-	adjustments: string[],
-): T | undefined {
+function renderOption<T extends string>(value: unknown, label: string, choices: T[], unknown: Note): T | undefined {
 	const raw = stringOption(value, label)?.trim().toLowerCase();
 	if (!raw) return undefined;
 	const match = choices.find(choice => choice === raw);
-	if (!match) adjustments.push(`ignored ${label}: expected ${choices.join(", ")}, got ${JSON.stringify(value)}`);
+	if (!match) unknown(`${label}: expected ${choices.join(", ")}, got ${JSON.stringify(value)}`);
 	return match;
 }
 
@@ -2165,6 +2160,7 @@ async function runRoleBasedImage(
 	ctx: MediaContext,
 	callId: string,
 	signal: AbortSignal | undefined,
+	hostedImage: boolean,
 ): Promise<MediaActionOutcome> {
 	const adjustments = [...request.adjustments];
 
@@ -2232,8 +2228,13 @@ async function runRoleBasedImage(
 		style: request.style,
 		text: request.inImageText,
 		changes: request.changes,
-		background: renderOption(request.background, "background", ["auto", "opaque", "transparent"], adjustments),
-		quality: renderOption(request.quality, "quality", ["auto", "low", "medium", "high"], adjustments),
+		// Ignoring a misspelled `transparent` would pay for an opaque picture.
+		background: renderOption(request.background, "background", ["auto", "opaque", "transparent"], message => {
+			throw new ToolError(message);
+		}),
+		quality: renderOption(request.quality, "quality", ["auto", "low", "medium", "high"], message =>
+			adjustments.push(`ignored ${message}`),
+		),
 		...(aspectRatio !== undefined && { aspect_ratio: aspectRatio }),
 		...(imageSize !== undefined && { image_size: imageSize }),
 		...(roleImages.length > 0 && { images: roleImages }),
@@ -2242,6 +2243,7 @@ async function runRoleBasedImage(
 		...(request.count !== undefined && { count: request.count }),
 		...(request.outputFormat !== undefined && { output_format: request.outputFormat }),
 		call_id: callId,
+		hosted_image: hostedImage,
 	};
 
 	const outcome = await generateImageMedia(params, ctx, signal);
@@ -2553,11 +2555,11 @@ export async function runMediaImageAction(
 		if (available.image === undefined) {
 			throw new ToolError("No image model can run; log in to a provider that has one.");
 		}
-		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal);
+		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal, hostedImage);
 	}
 
 	if (available.image === "default") {
-		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal);
+		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal, hostedImage);
 	}
 	if (hostedImage) {
 		const model = pickDefaultModel(activeRequest, activeAction);

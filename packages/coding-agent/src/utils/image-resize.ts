@@ -351,26 +351,35 @@ export async function resizeTranslucentPng(
 
 /** Behind a flattened picture: both light and dark edges stay visible on it. */
 const FLATTEN_GRAY = 0xc0;
+/**
+ * Alpha below which a pixel counts as see-through: far under the noise of an opaque picture stored with
+ * alpha (250 and up), while a one-pixel transparent edge still counts after the picture is halved.
+ */
+const CUTOUT_ALPHA = 0xc0;
 
 /**
- * `input` drawn onto flat gray as an opaque PNG; `undefined` when every pixel is opaque. For viewers that
- * ignore alpha, such as vision models: they see the leftover color hidden under transparent pixels.
+ * `input` drawn onto flat gray as an opaque PNG; `undefined` when no pixel is clearly see-through (see
+ * {@link CUTOUT_ALPHA}). For viewers that ignore alpha, such as vision models: they see the leftover color
+ * hidden under transparent pixels.
+ *
+ * @throws when the image cannot be decoded.
  */
 export async function flattenTranslucentPng(input: Uint8Array): Promise<Uint8Array | undefined> {
-	const source = mayHaveAlpha(input) ? await readRgba(new Bun.Image(input)) : undefined;
-	if (!source) return undefined;
+	if (!mayHaveAlpha(input)) return undefined;
+	const source = await readRgba(new Bun.Image(input));
+	if (!source) throw new Error("flattenTranslucentPng: the image did not read back as RGB(A)");
 	const { pixels } = source;
-	let translucent = false;
+	let seeThrough = false;
 	for (let i = 0; i < pixels.length; i += 4) {
 		const alpha = pixels[i + 3];
 		if (alpha === 255) continue;
-		translucent = true;
+		seeThrough ||= alpha < CUTOUT_ALPHA;
 		for (let c = i; c < i + 3; c++) {
 			pixels[c] = Math.round((pixels[c] * alpha + FLATTEN_GRAY * (255 - alpha)) / 255);
 		}
 		pixels[i + 3] = 255;
 	}
-	return translucent ? encodeRawPng(pixels, source.width, source.height, 4) : undefined;
+	return seeThrough ? encodeRawPng(pixels, source.width, source.height, 4) : undefined;
 }
 
 /** Undoes premultiplication on resampled RGBA; a channel the kernel's overshoot left above alpha clamps to full. */

@@ -19,7 +19,7 @@ export function mediaAvailability(
 	kinds: readonly MediaKind[],
 ): MediaAvailability {
 	return {
-		image: imageAvailability(settings, registry, model),
+		...imageAvailability(settings, registry, model),
 		speechTts: speechAvailability(settings, registry, model),
 		speechStt: sttAvailability(settings, registry, model),
 		openrouterVideo: openrouterVideoAvailable(settings, registry, model),
