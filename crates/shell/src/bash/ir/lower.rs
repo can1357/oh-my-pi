@@ -437,6 +437,9 @@ struct Lower {
 	/// substitution body: its words are [`WordKind::Text`] (no tilde
 	/// expansion).
 	text:          bool,
+	/// The command that is all the code of the process `$!` names for the
+	/// job being lowered ([`Op::WHOLE`]).
+	whole:         Option<syn::NodeId>,
 }
 
 /// The line starts of a unit's source (unit-relative offsets), scanned on
@@ -506,6 +509,7 @@ impl Lower {
 			cond: 0,
 			features,
 			text: false,
+			whole: None,
 		}
 	}
 
@@ -579,6 +583,7 @@ impl Lower {
 					self.unit.ops[at as usize].flags |= Op::DISOWN;
 				}
 				let entry = self.here();
+				self.whole = job_command(ao);
 				self.and_or(ao)?;
 				self.emit(Opcode::SubExit, 0, 0, ao_id);
 				let end = self.here();
@@ -718,7 +723,17 @@ impl Lower {
 					stages: Vec::new(),
 					end:    0,
 				});
-				self.emit(Opcode::Spawn, spawn, 0, id);
+				let at = self.emit(Opcode::Spawn, spawn, 0, id);
+				if self.whole == Some(cid) {
+					self.unit.ops[at as usize].flags |= Op::WHOLE;
+					self.whole = body
+						.items()
+						.one()
+						.filter(|item| !matches!(item.sep(), syn::Sep::Amp | syn::Sep::Disown))
+						.map(|item| item.and_or())
+						.filter(|ao| ao.first().stages().len() == 1)
+						.and_then(job_command);
+				}
 				let entry = self.here();
 				self.list(body)?;
 				self.emit(Opcode::SubExit, 0, 0, id);
@@ -997,6 +1012,7 @@ impl Lower {
 				});
 				self.emit(Opcode::Spawn, spawn, 0, id);
 				let entry = self.here();
+				self.whole = Some(c.body().id());
 				self.command(c.body())?;
 				self.emit(Opcode::SubExit, 0, 0, id);
 				let end = self.here();
@@ -1038,6 +1054,7 @@ impl Lower {
 			cond:          0,
 			features:      self.features,
 			text:          false,
+			whole:         None,
 		};
 		sub.command(cmd)?;
 		sub.emit(Opcode::End, 0, 0, root);
@@ -1588,6 +1605,19 @@ impl Lower {
 		};
 		Ok(ParamIr { param, index, op, indirect: p.indirect(), quoted, braced: p.braced() })
 	}
+}
+
+/// The command that is all the code of the process `$!` names for the job
+/// `ao`: its only one, unless `!` or `time` waits for it, or the last stage
+/// of its pipeline.
+fn job_command(ao: st::AndOr<'_>) -> Option<syn::NodeId> {
+	let pipeline = ao.first();
+	let stages = pipeline.stages();
+	let waited = stages.len() == 1 && (pipeline.bang() || pipeline.time().is_some());
+	if ao.rest().len() > 0 || waited {
+		return None;
+	}
+	stages.last().map(|cmd| cmd.id())
 }
 
 /// The name a definition gives function `name` as written: zsh substitutes

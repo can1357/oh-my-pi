@@ -309,7 +309,6 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let failing = !ignore_errexit && vp.status != 0 && matches!(flow, Flow::Next | Flow::Jump(_));
 		let failed_command = failing
 			&& match op.code {
-				Opcode::Spawn => true,
 				// zsh: a call whose body already ran the ZERR trap does not
 				// run it again (`donetrap`).
 				Opcode::Exec => {
@@ -317,7 +316,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 						|| !vp.frames.get(fi).is_some_and(|frame| frame.err_reported)
 				},
 				Opcode::CallAnon => !vp.frames.get(fi).is_some_and(|frame| frame.err_reported),
-				Opcode::Redir => matches!(flow, Flow::Jump(_)),
+				// Neither has run its command yet on `Next` ([`Op::WHOLE`]).
+				Opcode::Redir | Opcode::Spawn => matches!(flow, Flow::Jump(_)),
 				Opcode::Leave | Opcode::Arith | Opcode::CondTest => {
 					!vp.frames.get(fi).is_some_and(|frame| frame.err_reported)
 				},
@@ -329,8 +329,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let zsh_unit = unit.mode.dialect() == Dialect::Zsh;
 		let judged = (failing || (zsh_unit && vp.status != 0))
 			&& match op.code {
-				Opcode::Exec | Opcode::Spawn | Opcode::CallAnon => true,
-				Opcode::Redir => matches!(flow, Flow::Jump(_)),
+				Opcode::Exec | Opcode::CallAnon => true,
+				Opcode::Redir | Opcode::Spawn => matches!(flow, Flow::Jump(_)),
 				Opcode::Leave => unit
 					.nodes
 					.get(op.node as usize)
@@ -3127,6 +3127,17 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			Flow::Next
 		},
 		Opcode::Spawn => spawn(k, vp, cx, unit, op),
+		// The end of a `( … )` this vproc ran itself ([`Op::WHOLE`]): a
+		// failure in it was judged there.
+		Opcode::SubExit
+			if top_frame(vp)
+				.enters
+				.last()
+				.is_some_and(|&(node, _)| node == op.node) =>
+		{
+			top_frame(vp).err_reported = true;
+			Flow::Next
+		},
 		Opcode::SubExit => {
 			if matches!(top_frame(vp).kind, FrameKind::NoFork | FrameKind::Stage) {
 				pop_frame(&mut k.root, cx.store, vp);
@@ -4077,6 +4088,20 @@ fn bang_stage(unit: &Unit, entry: u32) -> Option<BangStage> {
 	(group && exec).then_some(BangStage::Exec)
 }
 
+/// Whether the pipeline started at `pc` is all of a background job.
+pub(super) fn is_pipeline_job(unit: &Unit, pc: u32) -> bool {
+	// The job starts one op earlier under `time`.
+	let entry = pc
+		.checked_sub(1)
+		.filter(|&at| unit.ops[at as usize].code == Opcode::TimeStart)
+		.unwrap_or(pc);
+	bang_stage(unit, entry) == Some(BangStage::Pipeline)
+		&& unit
+			.spawns
+			.iter()
+			.any(|s| s.kind == SpawnKind::Background && s.stages[0].entry == entry)
+}
+
 /// The pipeline a background job's body is ([`BangStage::Pipeline`])
 /// started `stages` (`(vproc, entry)`; the last one a child, or the job's
 /// own vproc under `lastpipe`): its last stage decides the job's pid as a
@@ -4135,6 +4160,17 @@ fn stage_node(unit: &Unit, info: &ir::SpawnIr, i: usize) -> Option<u32> {
 /// `Spawn`: start children; wait for subshells and pipelines.
 fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: Op) -> Flow {
 	let info = &unit.spawns[op.a as usize];
+	// A last stage the job runs itself (`lastpipe`) still needs a child: the
+	// job goes on after it.
+	if op.flags & Op::WHOLE != 0 && top_frame(vp).kind == FrameKind::Subshell {
+		let frame = top_frame(vp);
+		let line = (unit.line + end_line(unit, op.node)).saturating_sub(frame.line_shift);
+		frame.subshell_line = Some(line);
+		// Its redirections hold until the vproc ends.
+		frame.redirs.iter_mut().for_each(Vec::clear);
+		super::set_subshell_depth(vp, super::subshell_depth(vp) + 1);
+		return Flow::Next;
+	}
 	let started = top_frame(vp)
 		.scratch
 		.as_ref()

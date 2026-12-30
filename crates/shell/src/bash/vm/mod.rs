@@ -2524,22 +2524,23 @@ impl Shell {
 	}
 
 	/// Add to `hits` (indices of signalled vprocs, left sorted) the nested
-	/// shells that hit vprocs stand for ([`stands_for_nested`]), and return
-	/// those vprocs' indices with their shells: a signal aimed at one (`kill
-	/// $!` of `bash -c … &`) is its shell's, as a signal to a process is
-	/// what it `exec`'d's.
-	fn nested_stand_ins(&self, hits: &mut Vec<usize>) -> Vec<(usize, Vpid)> {
+	/// shells and last pipeline stages that hit vprocs stand for
+	/// ([`stands_for_nested`], [`last_stage`]), and return those vprocs'
+	/// indices with them: a signal aimed at one (`kill $!` of `bash -c … &`)
+	/// is its shell's, as a signal to a process is what it `exec`'d's.
+	fn stand_ins(&self, hits: &mut Vec<usize>) -> Vec<(usize, Vpid)> {
 		let mut stand_ins = Vec::new();
 		let mut at = 0;
 		while let Some(&i) = hits.get(at) {
 			at += 1;
-			if let Some(shell) = stands_for_nested(&self.procs[i])
-				&& let Some(j) = self.procs.iter().position(|p| p.vpid == shell)
+			let p = &self.procs[i];
+			if let Some(vpid) = stands_for_nested(p).or_else(|| last_stage(p))
+				&& let Some(j) = self.procs.iter().position(|p| p.vpid == vpid)
 			{
 				if !hits.contains(&j) {
 					hits.push(j);
 				}
-				stand_ins.push((i, shell));
+				stand_ins.push((i, vpid));
 			}
 		}
 		hits.sort_unstable();
@@ -2720,10 +2721,18 @@ impl Shell {
 				SigTarget::Tree(v) => self.in_job(self.procs[i].vpid, v),
 			})
 			.collect();
-		if unit.is_none() {
-			self.callout_trees(&mut hits);
-		}
-		let stand_ins = self.nested_stand_ins(&mut hits);
+		// Each may lead to the other: `a | (timeout 5 b) &`, `timeout 5 bash -c …
+		// &`.
+		let stand_ins = loop {
+			let known = hits.len();
+			if unit.is_none() {
+				self.callout_trees(&mut hits);
+			}
+			let stand_ins = self.stand_ins(&mut hits);
+			if hits.len() == known {
+				break stand_ins;
+			}
+		};
 		// Vprocs this signal stopped or continued (job states follow).
 		let mut changed: Vec<(Vpid, Option<Signal>)> = Vec::new();
 		for &i in hits.iter().rev() {
@@ -2763,14 +2772,14 @@ impl Shell {
 			// it, and the vproc ends with the program's real status, once it
 			// has exited (`wait` returns then, not before).
 			if terminating && target != SigTarget::Vpid(root.0) {
-				// A vproc that stands for its nested shell does not die by
-				// itself either: the shell got the signal (it is a hit of a
-				// higher index, handled before) and, when it lives on (a
-				// trap, an ignored signal), ends the vproc with its own
+				// A vproc that stands for its nested shell or last stage does
+				// not die by itself either: that one got the signal (it is a
+				// hit of a higher index, handled before) and, when it lives
+				// on (a trap, an ignored signal), ends the vproc with its own
 				// status. One the signal ended takes the vproc with it.
 				if stand_ins
 					.iter()
-					.any(|&(at, shell)| at == i && self.procs.iter().any(|p| p.vpid == shell))
+					.any(|&(at, vpid)| at == i && self.procs.iter().any(|p| p.vpid == vpid))
 				{
 					let p = &mut self.procs[i];
 					if p.stopped {
@@ -2803,6 +2812,12 @@ impl Shell {
 			// line being read, `SIGWINCH` makes it redisplay.
 			if self.procs[i].parent.is_none() && zle::signal(&mut self.procs[i], sig, trap.is_some()) {
 				continue;
+			}
+			// `SIGCONT` continues a stopped process even when it is trapped or
+			// ignored.
+			if sig == Signal::Cont && self.procs[i].stopped {
+				set_stopped(&mut self.procs[i], false);
+				changed.push((self.procs[i].vpid, None));
 			}
 			if let Some(ignored) = trap {
 				if !ignored {
@@ -3271,6 +3286,20 @@ fn stands_for_nested(p: &Vproc) -> Option<Vpid> {
 	let last = exec.exec_as.is_some()
 		|| matches!(code_at(frame.pc + 1), Some(ir::Opcode::SubExit | ir::Opcode::End));
 	(nested && last).then_some(shell)
+}
+
+/// The last stage of the pipeline that is all of the background job `p`
+/// (`a | b &`), while it runs: bash's `$!` names that stage, not the job.
+fn last_stage(p: &Vproc) -> Option<Vpid> {
+	let [frame] = p.frames.as_slice() else {
+		return None;
+	};
+	let sc = frame.scratch.as_ref()?;
+	let &(vpid, None) = sc.children.last()? else {
+		return None;
+	};
+	let unit = frame.unit.as_ref()?;
+	(sc.inline.is_none() && exec::is_pipeline_job(unit, frame.pc)).then_some(vpid)
 }
 
 fn set_stopped(p: &mut Vproc, on: bool) {
