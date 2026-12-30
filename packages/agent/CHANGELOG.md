@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Telemetry cost estimation and usage events for direct Anthropic turns now report the provider's served tier instead of the requested Fast tier when a turn is downgraded or unattested ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Fixed

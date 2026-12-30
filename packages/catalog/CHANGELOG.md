@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Added `serviceTierCost.priority` (`2`) for first-party Anthropic models with published Fast mode pricing (`claude-opus-5`, `claude-opus-5-5`, `claude-opus-5-6`, `claude-fable-5-2`, and `claude-mythos-5-2`).
+- Added Anthropic's 2x Fast mode pricing multiplier for direct Anthropic models with published Fast mode rates (`claude-opus-5`, `claude-opus-5-5`, `claude-opus-5-6`, `claude-fable-5-2`, and `claude-mythos-5-2`) ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.9.0] - 2026-12-29
 

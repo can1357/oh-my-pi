@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- First-party Anthropic Fast mode turns (`usage.speed: "fast"`) now record `serviceTier: "priority"`, count as a premium request, and scale reported token cost by the model's `serviceTierCost.priority` multiplier.
+- Direct Anthropic Fast mode turns now report the served priority tier, count as premium requests, and reflect Anthropic's 2x Fast mode pricing without attributing primary Fast speed to unattested server-side fallbacks ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.9.0] - 2026-12-29
 

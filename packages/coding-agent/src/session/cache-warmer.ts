@@ -40,7 +40,10 @@ import {
 	type AssistantMessageEvent,
 	type Context,
 	type Model,
+	realizesPriorityServiceTier,
 	resolveCacheRetention,
+	type ServiceTier,
+	shouldSendServiceTier,
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
@@ -244,9 +247,25 @@ function replayOptions({ options }: CacheWarmRequest): SimpleStreamOptions {
 	return { ...options, maxTokens: 1, cacheReplay: true, acceptEmptyResponse: true };
 }
 
+function serviceTierCostMultiplier(model: Model<Api>, serviceTier: ServiceTier | undefined): number {
+	if (serviceTier !== "flex" && serviceTier !== "priority" && serviceTier !== "ultrafast") return 1;
+	if (model.provider === "anthropic") {
+		return realizesPriorityServiceTier(serviceTier, model) ? (model.serviceTierCost?.priority ?? 1) : 1;
+	}
+	if (!shouldSendServiceTier(serviceTier, model)) return 1;
+	const configured = model.serviceTierCost?.[serviceTier];
+	if (configured !== undefined) return configured;
+	if (model.provider === "openai") {
+		if (serviceTier === "flex") return 0.5;
+		if (serviceTier === "priority") return 2;
+	}
+	return 1;
+}
+
 function price(
 	model: Model<Api>,
 	tokens: Partial<Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite" | "cttl">>,
+	serviceTier?: ServiceTier,
 ): number {
 	const usage: Usage = {
 		input: 0,
@@ -257,16 +276,20 @@ function price(
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		...tokens,
 	};
-	return calculateCost(model, usage).total;
+	return calculateCost(model, usage).total * serviceTierCostMultiplier(model, serviceTier);
 }
 
 /** Price of writing `tokens` into the cache under `tier`; models without a write price bill the prompt as input. */
-function writePrice(model: Model<Api>, tier: PromptCacheTier, tokens: number): number {
-	if (model.cost.cacheWrite <= 0) return price(model, { input: tokens });
-	return price(model, {
-		cacheWrite: tokens,
-		cttl: tier === "long" ? { ephemeral1h: tokens } : { ephemeral5m: tokens },
-	});
+function writePrice(model: Model<Api>, tier: PromptCacheTier, tokens: number, serviceTier?: ServiceTier): number {
+	if (model.cost.cacheWrite <= 0) return price(model, { input: tokens }, serviceTier);
+	return price(
+		model,
+		{
+			cacheWrite: tokens,
+			cttl: tier === "long" ? { ephemeral1h: tokens } : { ephemeral5m: tokens },
+		},
+		serviceTier,
+	);
 }
 
 function modelKey(model: Model<Api>): string {
@@ -1134,10 +1157,11 @@ export class CacheWarmer {
 		if (!estimate) return undefined;
 		const model = run.model;
 		const kept = Math.min(estimate.keptTokens, promptTokens);
+		const serviceTier = run.options.serviceTier;
 		return (
-			price(model, { cacheRead: promptTokens }) +
-			price(model, { output: estimate.summaryTokens }) +
-			Math.max(0, writePrice(model, run.tier, kept) - price(model, { cacheRead: kept }))
+			price(model, { cacheRead: promptTokens }, serviceTier) +
+			price(model, { output: estimate.summaryTokens }, serviceTier) +
+			Math.max(0, writePrice(model, run.tier, kept, serviceTier) - price(model, { cacheRead: kept }, serviceTier))
 		);
 	}
 
@@ -1162,16 +1186,17 @@ export class CacheWarmer {
 	/** Prices the decision taken at `decisionAt` and makes it. */
 	#evaluate(run: ActiveRun, decisionAt: number): Evaluation {
 		const model = run.model;
+		const serviceTier = run.options.serviceTier;
 		const promptTokens = this.#deps.getPromptTokens();
-		const cacheHitCost = price(model, { cacheRead: promptTokens });
-		const cacheMissCost = writePrice(model, run.tier, promptTokens);
+		const cacheHitCost = price(model, { cacheRead: promptTokens }, serviceTier);
+		const cacheMissCost = writePrice(model, run.tier, promptTokens, serviceTier);
 		const method = this.#rentMethod(run);
 		const warmCost =
 			method === undefined
 				? 0
 				: method === "prewarm"
 					? cacheHitCost
-					: cacheHitCost + price(model, { output: this.#expectedReplayOutput(model) });
+					: cacheHitCost + price(model, { output: this.#expectedReplayOutput(model) }, serviceTier);
 		const missCost = Math.max(0, cacheMissCost - cacheHitCost);
 		const continuationProbability = run.phase === "idle" ? IDLE_CONTINUATION_PROBABILITY : 1;
 		const economicsAvailable = promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0);

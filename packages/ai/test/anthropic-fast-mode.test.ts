@@ -384,4 +384,107 @@ describe("first-party Anthropic Fast mode accounting", () => {
 		expect(primaryAnswered.usage.premiumRequests).toBe(1);
 		expect(primaryAnswered.usage.cost.total).toBeCloseTo(96, 6);
 	});
+
+	it("re-resolves serviceTier and premiumRequests at the fallback handoff before any usage delta", async () => {
+		const fable = getBundledModel("anthropic", "claude-fable-5-2") as Model<"anthropic-messages">;
+		const encoder = new TextEncoder();
+		const sse = (event: Record<string, unknown>) =>
+			encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+
+		const runAbortedAfterFallback = async (fallbacks: FallbackParam[]) => {
+			const controller = new AbortController();
+			const fetch: FetchImpl = async (_input, init) => {
+				const abortGate = Promise.withResolvers<void>();
+				let canceled = false;
+				const release = () => abortGate.resolve();
+				init?.signal?.addEventListener("abort", release, { once: true });
+				controller.signal.addEventListener("abort", release, { once: true });
+				let sentInitial = false;
+				const body = new ReadableStream<Uint8Array>({
+					async pull(streamController) {
+						if (!sentInitial) {
+							sentInitial = true;
+							streamController.enqueue(
+								sse({
+									type: "message_start",
+									message: {
+										id: "msg_fb_abort",
+										usage: { input_tokens: 1_000, output_tokens: 0, speed: "fast" },
+									},
+								}),
+							);
+							streamController.enqueue(
+								sse({
+									type: "content_block_start",
+									index: 0,
+									content_block: {
+										type: "fallback",
+										from: { model: "claude-fable-5-2" },
+										to: { model: "claude-opus-5" },
+										reason: "overloaded",
+									},
+								}),
+							);
+							streamController.enqueue(sse({ type: "content_block_stop", index: 0 }));
+							streamController.enqueue(
+								sse({
+									type: "content_block_start",
+									index: 1,
+									content_block: { type: "text", text: "" },
+								}),
+							);
+							streamController.enqueue(
+								sse({
+									type: "content_block_delta",
+									index: 1,
+									delta: { type: "text_delta", text: "hi" },
+								}),
+							);
+							return;
+						}
+						await abortGate.promise;
+						if (!canceled) streamController.close();
+					},
+					cancel() {
+						canceled = true;
+						abortGate.resolve();
+					},
+				});
+				return new Response(body, { headers: { "content-type": "text/event-stream" } });
+			};
+			const eventStream = streamAnthropic(fable, context, {
+				apiKey: "test-key",
+				fetch,
+				serviceTier: "priority",
+				fallbacks,
+				signal: controller.signal,
+			});
+			for await (const event of eventStream) {
+				if (event.type === "text_delta") {
+					controller.abort();
+				}
+			}
+			return eventStream.result();
+		};
+
+		const unattested = await runAbortedAfterFallback([{ model: "claude-opus-5" }]);
+		expect(unattested.stopReason).toBe("aborted");
+		expect(unattested.model).toBe("claude-opus-5");
+		expect(unattested.serviceTier).toBeUndefined();
+		expect(unattested.usage.premiumRequests).toBeUndefined();
+
+		const explicitStandard = await runAbortedAfterFallback([
+			{ model: "claude-opus-5", speed: "standard" } as unknown as FallbackParam,
+		]);
+		expect(explicitStandard.stopReason).toBe("aborted");
+		expect(explicitStandard.model).toBe("claude-opus-5");
+		expect(explicitStandard.serviceTier).toBe("default");
+		expect(explicitStandard.usage.premiumRequests).toBe(0);
+
+		const explicitFast = await runAbortedAfterFallback([{ model: "claude-opus-5", speed: "fast" }]);
+		expect(explicitFast.stopReason).toBe("aborted");
+		expect(explicitFast.model).toBe("claude-opus-5");
+		expect(explicitFast.serviceTier).toBe("priority");
+		expect(explicitFast.usage.premiumRequests).toBe(1);
+	});
 });

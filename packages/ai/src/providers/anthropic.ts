@@ -2222,9 +2222,25 @@ const streamAnthropicOnce = (
 				if (usingFallbackCredit) forfeitFallbackCredit(streamFailure);
 				return prepareParams();
 			};
+			const isDirectAnthropic =
+				sourceModel.provider === "anthropic" && realizesPriorityServiceTier("priority", sourceModel);
+			const applyFallbackServiceTier = (servedFallback: string): void => {
+				if (!isDirectAnthropic) return;
+				const fallbackTier = resolveAnthropicFallbackSpeed(
+					params.fallbacks,
+					servedFallback,
+					params.speed === "fast",
+					primaryEchoedSpeed,
+				);
+				output.serviceTier = fallbackTier;
+				output.usage.premiumRequests =
+					fallbackTier === undefined
+						? undefined
+						: getPremiumServiceTierRequests(fallbackTier, resolveIterationModel(sourceModel, servedFallback), {
+								served: true,
+							});
+			};
 			const applyWireUsage = (source: AnthropicWireUsage): void => {
-				const isDirectAnthropic =
-					sourceModel.provider === "anthropic" && realizesPriorityServiceTier("priority", sourceModel);
 				if (isDirectAnthropic && (source.speed === "fast" || source.speed === "standard")) {
 					primaryEchoedSpeed = source.speed === "fast" ? "priority" : "default";
 				}
@@ -2233,19 +2249,7 @@ const streamAnthropicOnce = (
 					: undefined;
 				if (servedFallback) output.model = servedFallback;
 				if (servedFallback && isDirectAnthropic) {
-					const fallbackTier = resolveAnthropicFallbackSpeed(
-						params.fallbacks,
-						servedFallback,
-						params.speed === "fast",
-						primaryEchoedSpeed,
-					);
-					output.serviceTier = fallbackTier;
-					output.usage.premiumRequests =
-						fallbackTier === undefined
-							? undefined
-							: getPremiumServiceTierRequests(fallbackTier, resolveIterationModel(sourceModel, servedFallback), {
-									served: true,
-								});
+					applyFallbackServiceTier(servedFallback);
 				} else {
 					recordAnthropicSpeed(output, sourceModel, source);
 				}
@@ -2647,8 +2651,12 @@ const streamAnthropicOnce = (
 									continue;
 								}
 								openBlock(event.index, "fallback", { ...fallback, ...blockIndex });
-								// Adopt the served id at once so pricing downstream sees it.
-								if (serverSideFallback) output.model = fallback.to.model;
+								// Adopt the served id and re-resolve tier/premium accounting at once so an
+								// abort before the next usage event cannot attribute the primary's speed to the fallback.
+								if (serverSideFallback) {
+									output.model = fallback.to.model;
+									applyFallbackServiceTier(fallback.to.model);
+								}
 							} else if (contentBlock.type === "text") {
 								const contentIndex = openBlock(event.index, "text", { type: "text", text: "", ...blockIndex });
 								stream.push({ type: "text_start", contentIndex, partial: output });

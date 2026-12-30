@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import {
 	type CacheBridgeCompactor,
@@ -895,6 +896,42 @@ describe("cache warmer rent and buy-out", () => {
 			state: "inactive",
 			reason: "refresh spend reached the cost of losing the cache",
 		});
+	});
+
+	test("Fast mode scales warming economics so streaming refresh count matches standard tier", async () => {
+		const opus = getBundledModel("anthropic", "claude-opus-5-6") as Model<"anthropic-messages">;
+		const baseRefreshCost = (PROMPT_TOKENS * opus.cost.cacheRead) / 1e6;
+		const standard = harness(
+			{ bridge: bridge("armed", [], { thresholdTokens: () => PROMPT_TOKENS + 1 }) },
+			{ kind: "done", usage: makeUsage({ cacheRead: PROMPT_TOKENS }, baseRefreshCost) },
+		);
+		const fast = harness(
+			{ bridge: bridge("armed", [], { thresholdTokens: () => PROMPT_TOKENS + 1 }) },
+			{ kind: "done", usage: makeUsage({ cacheRead: PROMPT_TOKENS }, baseRefreshCost * 2) },
+		);
+		start(standard, { cacheRetention: "short" }, opus);
+		start(fast, { cacheRetention: "short", serviceTier: "priority" }, opus);
+
+		const stdDecision = standard.warmer.status.decision;
+		const fastDecision = fast.warmer.status.decision;
+		expect(fastDecision?.warmCost).toBeCloseTo((stdDecision?.warmCost ?? 0) * 2, 9);
+		expect(fastDecision?.missCost).toBeCloseTo((stdDecision?.missCost ?? 0) * 2, 9);
+
+		// Bridge compaction cost scales by the same service-tier multiplier too.
+		const stdBridge = harness({ bridge: bridge("armed", []) });
+		const fastBridge = harness({ bridge: bridge("armed", []) });
+		start(stdBridge, { cacheRetention: "short" }, opus);
+		start(fastBridge, { cacheRetention: "short", serviceTier: "priority" }, opus);
+		expect(fastBridge.warmer.status.decision?.compactCost).toBeCloseTo(
+			(stdBridge.warmer.status.decision?.compactCost ?? 0) * 2,
+			9,
+		);
+
+		await advance(SHORT_DELAY_MS, 30);
+		expect(standard.replays.length).toBeGreaterThan(10);
+		expect(fast.replays.length).toBe(standard.replays.length);
+		expect(standard.warmer.status.reason).toBe("refresh spend reached the cost of losing the cache");
+		expect(fast.warmer.status.reason).toBe("refresh spend reached the cost of losing the cache");
 	});
 
 	test("compacts a minute before expiry once renting stops paying", async () => {
