@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Stopping a Unix `Shell` process now sends each program one `SIGTERM` and lets detached programs finish their cleanup ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

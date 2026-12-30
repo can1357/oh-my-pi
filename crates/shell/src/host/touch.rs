@@ -199,6 +199,10 @@ struct Logged {
 }
 
 impl ExtProc for Logged {
+	fn take_custody(&mut self) {
+		self.child.take_custody();
+	}
+
 	fn pid(&self) -> u32 {
 		self.child.pid()
 	}
