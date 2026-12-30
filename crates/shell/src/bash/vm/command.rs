@@ -416,7 +416,7 @@ pub fn exec(
 				if unit.mode.dialect() == crate::bash::ids::Dialect::Bash
 					&& matches!(flow, Flow::Next | Flow::Break { .. })
 				{
-					bind_last_arg(k, vp, cx, last);
+					bind_last_arg(k, vp, cx, line, last);
 				}
 				return flow;
 			},
@@ -496,7 +496,7 @@ fn assignment_statement(
 			return Some(Flow::Discard(1));
 		}
 	}
-	bind_last_arg(k, vp, cx, None);
+	bind_last_arg(k, vp, cx, line, None);
 	vp.status = 0;
 	vp.pipestatus.clear();
 	vp.pipestatus.push(0);
@@ -634,7 +634,7 @@ fn plain_statement(
 	};
 	if let (Ok(outcome), Ok(())) = (&res, written) {
 		state::drop_scope(&mut k.root, cx.store, vp);
-		bind_last_arg(k, vp, cx, argv.pop());
+		bind_last_arg(k, vp, cx, line, argv.pop());
 		vp.status = outcome.status;
 		vp.pipestatus.clear();
 		vp.pipestatus.push(outcome.status);
@@ -1417,10 +1417,33 @@ fn zsh_last_arg(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 
 /// bash `bind_lastarg`: `$_` is the last word of the simple command that just
 /// ended (empty without one). No assignment of the script's, so it is stored
-/// as it is: not exported, even under `set -a`, and not traced.
-fn bind_last_arg(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, last: Option<BString>) {
-	let var = Var::scalar(last.unwrap_or_default(), Attrs::NONE);
-	state::store_var(&mut k.root, cx.store, vp, b"_", Some(var), Level::Dynamic);
+/// as it is: not exported, even under `set -a`, and not traced. A `_` the
+/// script declared as an array or with attributes keeps them: it is assigned
+/// like any other variable.
+fn bind_last_arg(
+	k: &mut Kernel,
+	vp: &mut Vproc,
+	cx: &mut Cx<'_>,
+	line: u32,
+	last: Option<BString>,
+) {
+	let last = last.unwrap_or_default();
+	let plain = match state::binding(&k.root, cx.store, vp, b"_", Level::Dynamic) {
+		Ok(bound) => bound.is_none_or(|v| {
+			matches!(v.value, VarValue::Str(_))
+				&& v.attrs.without(Attrs::EXPORT.with(Attrs::INVISIBLE)) == Attrs::NONE
+		}),
+		Err(err) => {
+			k.fail(err);
+			return;
+		},
+	};
+	if plain {
+		let var = Some(Var::scalar(last, Attrs::NONE));
+		state::store_var(&mut k.root, cx.store, vp, b"_", var, Level::Dynamic);
+	} else if let Err(d) = assign_now(k, vp, cx, b"_", None, false, AssignValue::Scalar(last)) {
+		k.diag(cx, vp, line, d);
+	}
 }
 
 /// zsh's `noglob` precommand modifier among the leading precommand words

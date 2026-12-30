@@ -16,7 +16,8 @@ fn run(src: &str) -> (String, String) {
 }
 
 /// `$_` is the last word of the simple command before it, whichever way that
-/// command ran and ended.
+/// command ran and ended. An array, reference or readonly `_` of the script's
+/// own stays one.
 #[test]
 fn last_arg_follows_each_simple_command() {
 	let (out, err) = run(
@@ -31,6 +32,9 @@ true c; v=$_; echo "assignment:$v:$_"
 true d; > /dev/null; echo "redirection:$_"
 for i in 1 2; do true "$i"; continue; done; echo "continue:$_"
 true e; (true sub); echo "subshell:$_"
+(read -ra _ <<< '1 2 3'; echo "array:${_[*]}")
+(declare -n _=v; true through; echo "reference:$v")
+(readonly _=kept; true x; echo "readonly:$_") 2> /dev/null
 set -a; true x; declare -p _"#,
 	);
 	assert_eq!(out.lines().collect::<Vec<_>>(), [
@@ -44,6 +48,9 @@ set -a; true x; declare -p _"#,
 		"redirection:",
 		"continue:continue",
 		"subshell:e",
+		"array:_ 2 3",
+		"reference:through",
+		"readonly:kept",
 		"declare -- _=\"x\"",
 	]);
 	assert_eq!(err, "");
