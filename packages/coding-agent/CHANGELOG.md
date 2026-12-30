@@ -101,6 +101,10 @@
 - `/git` no longer fails or hangs on very large files or diffs and explains when a file cannot be shown. Diffs with more than 5,120 added and removed lines combined may mark more lines as changed when blocks are moved or repeated ([#24843](https://github.com/can1357/oh-my-pi/pull/24843) by [@Xytronix](https://github.com/Xytronix), [#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
 - Diffs no longer mistake an embedded `diff --git` string after a carriage return or Unicode line separator for a new file in reviews, PR diffs, `omp git`, or merged changes from isolated agents ([#24842](https://github.com/can1357/oh-my-pi/pull/24842) by [@Xytronix](https://github.com/Xytronix)).
 
+### Fixed
+
+- Beyond-EOF `read` notices from shrunk files no longer replace earlier in-bounds read results in context, while mixed multi-range reads that still return source lines continue to supersede them ([#24894](https://github.com/can1357/oh-my-pi/pull/24894), [#23834](https://github.com/can1357/oh-my-pi/issues/23834)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

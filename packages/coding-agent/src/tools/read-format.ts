@@ -478,6 +478,7 @@ export async function buildInMemoryTextResult(
 				? `The ${options.entityLabel} is empty.`
 				: `Use :1- to read from the start, or :${totalLines} to read the last line.`;
 		const notice = `Line ${requestedStart + 1} is beyond end of ${options.entityLabel} (${totalLines} lines total). ${suggestion}`;
+		details.beyondEof = true;
 		return resultBuilder
 			.text(appendReadBoundsNotice("", notice, details, text.length > 0, options.programmatic))
 			.done();
@@ -751,6 +752,7 @@ export async function buildInMemoryMultiRangeResult(
 	if (notices.length > 0) {
 		const notice = notices.join("\n");
 		const allRangesSkipped = outOfBounds.length === ranges.length;
+		if (allRangesSkipped) details.beyondEof = true;
 		outputText = appendReadBoundsNotice(
 			outputText,
 			notice,

@@ -44,6 +44,8 @@ export interface ReadToolDetails extends Pick<ToolFileTargets, "readTarget"> {
 	fileSize?: number;
 	/** Full source line count when the read reached EOF and the count is exact. */
 	totalLines?: number;
+	/** Set when the requested range started past EOF and returned a notice instead of source lines. */
+	beyondEof?: boolean;
 	/**
 	 * Whether the text's rows carry line-number prefixes (`N:` hashline, `N|` line numbers). Set where a
 	 * file read is formatted; a raw read sets `false`. Snapcompact reads it to tell a `12:` prefix from content.

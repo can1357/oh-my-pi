@@ -325,6 +325,40 @@ for (const mode of ["stale", "overflow"] as const) {
 	});
 }
 
+describe("pruneSupersededToolResults — canSupersede", () => {
+	test("a newer notice-only read preserves an earlier successful same-range read", () => {
+		const [call1, result1] = readPair("ledger.txt:80-81", T0, F);
+		const [call2, result2] = readPair(
+			"ledger.txt:80-81",
+			T0 + 1_000,
+			"Line 80 is beyond end of file (2 lines total).",
+			{ details: { beyondEof: true } },
+		);
+		const canSupersede = (message: ToolResultMessage): boolean =>
+			(message.details as { beyondEof?: boolean } | undefined)?.beyondEof !== true;
+
+		expect(stalePass([call1, result1, call2, result2], { canSupersede, now: T0 + 1_000 }).prunedCount).toBe(0);
+		expect(texts([result1, result2])).toEqual([F, "Line 80 is beyond end of file (2 lines total)."]);
+
+		expect(
+			overflowPass([call1, result1, call2, result2], { supersedeKey: readToolSupersedeKey, canSupersede })
+				.prunedCount,
+		).toBe(0);
+		expect(resultText(result1)).toBe(F);
+	});
+
+	test("a newer in-bounds read still supersedes an earlier notice-only read", () => {
+		const notice = "Line 80 is beyond end of file (2 lines total).";
+		const [call1, result1] = readPair("ledger.txt:80-81", T0, notice, { details: { beyondEof: true } });
+		const [call2, result2] = readPair("ledger.txt:80-81", T0 + 1_000, F);
+		const canSupersede = (message: ToolResultMessage): boolean =>
+			(message.details as { beyondEof?: boolean } | undefined)?.beyondEof !== true;
+
+		expect(stalePass([call1, result1, call2, result2], { canSupersede, now: T0 + 1_000 }).prunedCount).toBe(1);
+		expect(texts([result1, result2])).toEqual([S, F]);
+	});
+});
+
 describe("pruneSupersededToolResults — protection & latest", () => {
 	test("(e) latest read never pruned, even with idle flush", () => {
 		const { entries, results } = reads("src/foo.ts", "src/foo.ts", "src/foo.ts");

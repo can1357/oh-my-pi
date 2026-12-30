@@ -50,8 +50,20 @@ export interface PruneConfig extends CacheLookbackConfig {
 	 * unchanged.
 	 */
 	supersedeKey?: SupersedeKeyFn;
-	/** Whether a keyed result shows its whole target (see {@link SupersedePruneConfig.supersedeComplete}). */
+	/**
+	 * Whether a keyed result shows its whole target (see
+	 * {@link SupersedePruneConfig.supersedeComplete}). In
+	 * `collectSupersededResults()`, the newest qualifying success decides
+	 * child-key supersession.
+	 */
 	supersedeComplete?: SupersedeCompleteFn;
+	/**
+	 * Whether a non-error keyed result carries replacement evidence for older
+	 * successful reads. Evaluated in `collectSupersededResults()` for same-key
+	 * and child-key supersession; the newest qualifying success wins and alone
+	 * determines whether child keys are superseded.
+	 */
+	canSupersede?: SupersedeCompleteFn;
 	/** Useless-flagged results bypass the protect window (see {@link USELESS_NOTICE}). Default true. */
 	pruneUseless?: boolean;
 	/**
@@ -137,9 +149,9 @@ export const USELESS_NOTICE = "[Uneventful result elided]";
 
 /**
  * Maps a tool call to a supersede key. Results sharing a key form a group in
- * which a newer successful result supersedes every older one. A key `K` also
- * covers keys with prefix `K + "\u0000"`: they are superseded only when the
- * newest successful result for `K` is complete (see
+ * which a newer qualifying successful result supersedes every older one. A key
+ * `K` also covers keys with prefix `K + "\u0000"`: they are superseded only
+ * when the newest qualifying success for `K` is complete (see
  * {@link SupersedeCompleteFn}). Return `undefined` to exempt a call from
  * supersede grouping.
  */
@@ -150,9 +162,11 @@ export type SupersedeKeyFn = (
 ) => string | undefined;
 
 /**
- * Whether a successful keyed result shows its whole target, so a result for a
- * parent key (e.g. a selector-free read) may supersede child-key results (e.g.
- * range reads). A summary, truncated page, or notice is not complete.
+ * Whether a qualifying successful keyed result shows its whole target, so a
+ * result for a parent key (e.g. a selector-free read) may supersede child-key
+ * results (e.g. range reads) in `collectSupersededResults()`. Evaluated for the
+ * key's newest qualifying success (see {@link SupersedePruneConfig.canSupersede}).
+ * A summary, truncated page, or notice is not complete.
  */
 export type SupersedeCompleteFn = (message: ToolResultMessage) => boolean;
 
@@ -161,10 +175,12 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	supersedeKey?: SupersedeKeyFn;
 	/**
 	 * Whether a successful keyed result is complete. Absent, every successful
-	 * result is complete. Child-key results are superseded only when the parent
-	 * key's newest successful result is complete; same-key results follow
-	 * newest-wins, since a same-key re-read that shows a different view means
-	 * the target changed. A failed result supersedes only older failed results.
+	 * result is complete. Evaluated by `collectSupersededResults()` only for the
+	 * key's newest qualifying success (see {@link canSupersede}): child-key
+	 * results are superseded only when the parent key's newest qualifying
+	 * success is complete; same-key results follow newest-wins, since a same-key
+	 * re-read that shows a different view means the target changed. A failed
+	 * result supersedes only older failed results.
 	 *
 	 * Trade-off, by design: after `read foo.ts:50-200` → edit → a bare
 	 * `read foo.ts` that returns a summary, the pre-edit range stays in context
@@ -172,6 +188,17 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	 * detail is preferred over losing detail the summary does not show.
 	 */
 	supersedeComplete?: SupersedeCompleteFn;
+	/**
+	 * Whether a non-error keyed result carries replacement evidence for older
+	 * successful reads. Absent, every non-error result qualifies. Used by
+	 * `collectSupersededResults()` for same-key and child-key supersession: the
+	 * newest qualifying success wins for its key, and only it may vouch for
+	 * child keys when {@link supersedeComplete} passes. Notice-only results (for
+	 * example a beyond-EOF range read after a file shrinks) return `false` so
+	 * they do not erase earlier source lines or replace earlier qualifying
+	 * successes.
+	 */
+	canSupersede?: SupersedeCompleteFn;
 	/** Also prune results flagged useless by their tool. Default false. */
 	pruneUseless?: boolean;
 	/**
@@ -367,7 +394,7 @@ interface SupersedeCandidate {
 
 /**
  * Newer results of one key. An entry exists once any newer result (even a
- * failed one) was seen. `complete` describes the newest successful result
+ * failed one) was seen. `complete` describes the newest qualifying success
  * only: older successes of the key are superseded, so they cannot vouch for
  * child keys.
  */
@@ -378,11 +405,14 @@ interface NewerResults {
 
 /**
  * Collect superseded tool results: for every unpruned, unprotected tool result
- * whose paired call resolves a supersede key, a LATER successful result of the
- * same key supersedes it, as does its `"\u0000"`-prefix parent key when that
- * key's newest successful result is complete. A failed result supersedes only
- * older failed results; an older failed result is superseded by any later
- * result of its key or a later successful result of its parent key.
+ * whose paired call resolves a supersede key, a LATER qualifying (`canSupersede`)
+ * successful result of the same key supersedes it, as does its `"\u0000"`-prefix
+ * parent key when that key's newest qualifying success is complete. Newest
+ * qualifying success wins: results that fail `canSupersede` are ignored as
+ * replacement evidence, so an older qualifying success remains the key's
+ * vouching result for child keys. A failed result supersedes only older failed
+ * results; an older failed result is superseded by any later result of its key
+ * or a later qualifying successful result of its parent key.
  */
 function collectSupersededResults(
 	entries: readonly SessionEntry[],
@@ -391,6 +421,7 @@ function collectSupersededResults(
 	toolCalls: SentToolCalls,
 	supersedeKey: SupersedeKeyFn,
 	supersedeComplete: SupersedeCompleteFn | undefined,
+	canSupersede: SupersedeCompleteFn | undefined,
 	protectedTools: readonly ProtectedToolMatcher[],
 ): SupersedeCandidate[] {
 	// Walk newest → oldest: supersession only depends on NEWER results, so
@@ -412,8 +443,9 @@ function collectSupersededResults(
 		const superseded = message.isError
 			? sameKey !== undefined || parent?.success === true
 			: sameKey?.success === true || parent?.complete === true;
+		const canReplace = !message.isError && (canSupersede?.(message) ?? true);
 		const newer = sameKey ?? { success: false, complete: false };
-		if (!message.isError && !newer.success) {
+		if (canReplace && !newer.success) {
 			newer.success = true;
 			newer.complete = supersedeComplete?.(message) ?? true;
 		}
@@ -483,6 +515,7 @@ function selectSupersededCandidates(
 				toolCalls,
 				config.supersedeKey,
 				config.supersedeComplete,
+				config.canSupersede,
 				config.protectedTools,
 			)
 		: [];
@@ -610,6 +643,7 @@ export function pruneToolOutputs(
 					toolCalls,
 					config.supersedeKey,
 					config.supersedeComplete,
+					config.canSupersede,
 					config.protectedTools,
 				).map(candidate => candidate.message),
 			)

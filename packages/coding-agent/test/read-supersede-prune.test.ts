@@ -10,10 +10,11 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ClientBridge } from "@oh-my-pi/pi-coding-agent/session/client-bridge";
 import { localHandoff } from "@oh-my-pi/pi-coding-agent/session/compaction/local-handoff";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { isCompleteReadResult } from "@oh-my-pi/pi-coding-agent/tools/read-supersede";
+import { canReadResultSupersede, isCompleteReadResult } from "@oh-my-pi/pi-coding-agent/tools/read-supersede";
 import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -111,6 +112,39 @@ function readEntries(id: string, readPath: string, result: AgentToolResult<ReadT
 	];
 }
 
+function resultAt(entries: SessionMessageEntry[], index: number): ToolResultMessage | undefined {
+	return entries[index]?.type === "message" ? (entries[index].message as ToolResultMessage) : undefined;
+}
+
+function pruneReads(entries: SessionMessageEntry[], tokenizer = new Tokenizer()) {
+	return pruneSupersededToolResults(entries, tokenizer, {
+		supersedeKey: readToolSupersedeKey,
+		supersedeComplete: isCompleteReadResult,
+		canSupersede: canReadResultSupersede,
+		protectedTools: [],
+		now: Date.now(),
+	});
+}
+
+function numberedLines(count: number, prefix: string): string {
+	return Array.from({ length: count }, (_, i) => `${prefix} ${i + 1}`).join("\n");
+}
+
+function readerWithBridge(getText: () => string): ReadTool {
+	const session: ToolSession = {
+		cwd,
+		hasUI: false,
+		getSessionFile: () => path.join(cwd, "session-bridge.jsonl"),
+		getSessionSpawns: () => "*",
+		settings: Settings.isolated({ "lsp.enabled": false, "read.summarize.enabled": false }),
+		getClientBridge: (): ClientBridge => ({
+			capabilities: { readTextFile: true },
+			readTextFile: async () => getText(),
+		}),
+	};
+	return new ReadTool(session);
+}
+
 describe("real read results through the supersede pass", () => {
 	test.each([
 		["a code summary keeps an earlier range", "code.ts:10-40", "code.ts", 0],
@@ -124,12 +158,7 @@ describe("real read results through the supersede pass", () => {
 		const newerResult = await reader.execute("newer", { path: newer });
 		if (newer === "code.ts") expect(newerResult.details?.summary).toBeDefined();
 		const entries = [...readEntries("older", older, olderResult), ...readEntries("newer", newer, newerResult)];
-		const result = pruneSupersededToolResults(entries, new Tokenizer(), {
-			supersedeKey: readToolSupersedeKey,
-			supersedeComplete: isCompleteReadResult,
-			protectedTools: [],
-			now: Date.now(),
-		});
+		const result = pruneReads(entries);
 		expect(result.prunedCount).toBe(pruned);
 	});
 
@@ -147,20 +176,13 @@ describe("real read results through the supersede pass", () => {
 			...readEntries("svg-text", "logo.svg", fullSvgResult),
 		];
 		const tokenizer = new Tokenizer();
-		const pruned = pruneSupersededToolResults(entries, tokenizer, {
-			supersedeKey: readToolSupersedeKey,
-			supersedeComplete: isCompleteReadResult,
-			protectedTools: [],
-			now: Date.now(),
-		});
+		const pruned = pruneReads(entries, tokenizer);
 
 		expect(pruned.prunedCount).toBe(1);
-		const resultAt = (index: number) =>
-			entries[index]?.type === "message" ? (entries[index].message as ToolResultMessage) : undefined;
-		expect(resultAt(1)?.content).toEqual([{ type: "text", text: SUPERSEDED_NOTICE }]);
-		expect(JSON.stringify(resultAt(3)?.content)).toContain("note 1");
-		expect(resultAt(5)?.content.some(block => block.type === "image")).toBe(true);
-		expect(JSON.stringify(resultAt(7)?.content)).toContain("<svg");
+		expect(resultAt(entries, 1)?.content).toEqual([{ type: "text", text: SUPERSEDED_NOTICE }]);
+		expect(JSON.stringify(resultAt(entries, 3)?.content)).toContain("note 1");
+		expect(resultAt(entries, 5)?.content.some(block => block.type === "image")).toBe(true);
+		expect(JSON.stringify(resultAt(entries, 7)?.content)).toContain("<svg");
 		expect([...prepareBranchEntries(entries, tokenizer).fileOps.read].sort()).toEqual(["logo.svg", "notes.txt"]);
 	});
 
@@ -180,12 +202,7 @@ describe("real read results through the supersede pass", () => {
 			...readEntries("plain", "notes", plainResult),
 		];
 		const tokenizer = new Tokenizer();
-		const pruned = pruneSupersededToolResults(entries, tokenizer, {
-			supersedeKey: readToolSupersedeKey,
-			supersedeComplete: isCompleteReadResult,
-			protectedTools: [],
-			now: Date.now(),
-		});
+		const pruned = pruneReads(entries, tokenizer);
 
 		expect(pruned.prunedCount).toBe(0);
 		const literalMsg = entries[2]?.type === "message" ? (entries[2].message as ToolResultMessage) : undefined;
@@ -202,13 +219,117 @@ describe("real read results through the supersede pass", () => {
 		// Re-reading the literal file itself still supersedes its earlier copy.
 		const literalReread = await reader.execute("literal-2", { path: "notes:-60" });
 		entries.push(...readEntries("literal-2", "notes:-60", literalReread));
-		const repruned = pruneSupersededToolResults(entries, tokenizer, {
-			supersedeKey: readToolSupersedeKey,
-			supersedeComplete: isCompleteReadResult,
-			protectedTools: [],
-			now: Date.now(),
-		});
+		const repruned = pruneReads(entries, tokenizer);
 		expect(repruned.prunedCount).toBe(1);
 		expect(literalMsg?.content).toEqual([{ type: "text", text: SUPERSEDED_NOTICE }]);
+	});
+
+	test("a single-range beyond-EOF notice after a shrink preserves the earlier in-bounds read", async () => {
+		const file = "shrink-single.txt";
+		const selector = `${file}:8-10`;
+		await Bun.write(path.join(cwd, file), numberedLines(12, "single"));
+		const older = await reader.execute("single-old", { path: selector });
+		expect(JSON.stringify(older.content)).toContain("single 8");
+		expect(older.details?.beyondEof).not.toBe(true);
+
+		await Bun.write(path.join(cwd, file), numberedLines(4, "single"));
+		const eof = await reader.execute("single-eof", { path: selector });
+		expect(eof.details?.beyondEof).toBe(true);
+		expect(JSON.stringify(eof.content)).toContain("beyond end of file");
+
+		const entries = [...readEntries("single-old", selector, older), ...readEntries("single-eof", selector, eof)];
+		expect(pruneReads(entries).prunedCount).toBe(0);
+		expect(JSON.stringify(resultAt(entries, 1)?.content)).toContain("single 8");
+	});
+
+	test("a multi-range all-beyond-EOF notice after a shrink preserves the earlier read", async () => {
+		const file = "shrink-multi.txt";
+		const selector = `${file}:8-10,11-12`;
+		await Bun.write(path.join(cwd, file), numberedLines(12, "multi"));
+		const older = await reader.execute("multi-old", { path: selector });
+		expect(JSON.stringify(older.content)).toContain("multi 8");
+		expect(JSON.stringify(older.content)).toContain("multi 12");
+
+		await Bun.write(path.join(cwd, file), numberedLines(4, "multi"));
+		const eof = await reader.execute("multi-eof", { path: selector });
+		expect(eof.details?.beyondEof).toBe(true);
+		expect(JSON.stringify(eof.content)).toContain("beyond end of file");
+
+		const entries = [...readEntries("multi-old", selector, older), ...readEntries("multi-eof", selector, eof)];
+		expect(pruneReads(entries).prunedCount).toBe(0);
+		expect(JSON.stringify(resultAt(entries, 1)?.content)).toContain("multi 8");
+	});
+
+	test("a mixed multi-range result that still delivers lines supersedes the earlier read", async () => {
+		const file = "shrink-mixed.txt";
+		const selector = `${file}:1-2,8-10`;
+		await Bun.write(path.join(cwd, file), numberedLines(12, "mixed"));
+		const older = await reader.execute("mixed-old", { path: selector });
+		expect(JSON.stringify(older.content)).toContain("mixed 1");
+
+		await Bun.write(path.join(cwd, file), numberedLines(4, "mixed"));
+		const mixed = await reader.execute("mixed-new", { path: selector });
+		expect(mixed.details?.beyondEof).not.toBe(true);
+		expect(JSON.stringify(mixed.content)).toContain("mixed 1");
+		expect(JSON.stringify(mixed.content)).toContain("beyond end of file");
+
+		const entries = [...readEntries("mixed-old", selector, older), ...readEntries("mixed-new", selector, mixed)];
+		expect(pruneReads(entries).prunedCount).toBe(1);
+		expect(resultAt(entries, 1)?.content).toEqual([{ type: "text", text: SUPERSEDED_NOTICE }]);
+		expect(JSON.stringify(resultAt(entries, 3)?.content)).toContain("mixed 1");
+	});
+
+	test("a later in-bounds reread supersedes after an ignored beyond-EOF read", async () => {
+		const file = "shrink-reread.txt";
+		const selector = `${file}:8-10`;
+		await Bun.write(path.join(cwd, file), numberedLines(12, "reread"));
+		const older = await reader.execute("reread-old", { path: selector });
+		await Bun.write(path.join(cwd, file), numberedLines(4, "reread"));
+		const eof = await reader.execute("reread-eof", { path: selector });
+		expect(eof.details?.beyondEof).toBe(true);
+		await Bun.write(path.join(cwd, file), numberedLines(12, "reread"));
+		const reread = await reader.execute("reread-new", { path: selector });
+		expect(reread.details?.beyondEof).not.toBe(true);
+
+		const entries = [
+			...readEntries("reread-old", selector, older),
+			...readEntries("reread-eof", selector, eof),
+			...readEntries("reread-new", selector, reread),
+		];
+		expect(pruneReads(entries).prunedCount).toBe(2);
+		expect(resultAt(entries, 1)?.content).toEqual([{ type: "text", text: SUPERSEDED_NOTICE }]);
+		expect(JSON.stringify(resultAt(entries, 5)?.content)).toContain("reread 8");
+	});
+
+	test("ACP buffer beyond-EOF notices after a shrink are notice-only", async () => {
+		const file = "bridge-shrink.txt";
+		await Bun.write(path.join(cwd, file), numberedLines(10, "buffer"));
+		let buffer = numberedLines(10, "buffer");
+		const bridgeReader = readerWithBridge(() => buffer);
+		const single = `${file}:6-8`;
+		const multi = `${file}:6-8,9-10`;
+		const singleOld = await bridgeReader.execute("bridge-single-old", { path: single });
+		const multiOld = await bridgeReader.execute("bridge-multi-old", { path: multi });
+
+		buffer = numberedLines(3, "buffer");
+		const singleEof = await bridgeReader.execute("bridge-single-eof", { path: single });
+		const multiEof = await bridgeReader.execute("bridge-multi-eof", { path: multi });
+		expect(singleEof.details?.beyondEof).toBe(true);
+		expect(multiEof.details?.beyondEof).toBe(true);
+		expect(JSON.stringify(singleEof.content)).toContain("beyond end of file");
+		expect(JSON.stringify(multiEof.content)).toContain("beyond end of file");
+
+		const singleEntries = [
+			...readEntries("bridge-single-old", single, singleOld),
+			...readEntries("bridge-single-eof", single, singleEof),
+		];
+		const multiEntries = [
+			...readEntries("bridge-multi-old", multi, multiOld),
+			...readEntries("bridge-multi-eof", multi, multiEof),
+		];
+		expect(pruneReads(singleEntries).prunedCount).toBe(0);
+		expect(pruneReads(multiEntries).prunedCount).toBe(0);
+		expect(JSON.stringify(resultAt(singleEntries, 1)?.content)).toContain("buffer 6");
+		expect(JSON.stringify(resultAt(multiEntries, 1)?.content)).toContain("buffer 10");
 	});
 });
