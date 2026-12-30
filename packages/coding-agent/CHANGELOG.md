@@ -4,7 +4,7 @@
 
 ### Added
 
-- Custom OpenAI Responses models can opt into Persistent mode with `supportsPersistentThinking: true` when the endpoint accepts Codex-style turn controls and the `disabled` effort.
+- Custom OpenAI Responses models can opt into Persistent mode with `supportsPersistentThinking: true` when the endpoint accepts Codex-style turn controls and the `disabled` effort ([#25103](https://github.com/can1357/oh-my-pi/pull/25103) by [@wlndysky](https://github.com/wlndysky)).
 
 ### Fixed
 
