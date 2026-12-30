@@ -42,7 +42,7 @@ describe("legacy pi compat compiled-mode subpath overrides (issue #3442)", () =>
 		using tempDir = TempDir.createSync("omp-legacy-pi-loaders-");
 		const modules = ["alpha", "beta"].map(key => {
 			const file = tempDir.join(`${key}.ts`);
-			return { key, file, entry: { key, binding: `bundled_${key}`, importSpecifier: url.pathToFileURL(file).href } };
+			return { key, file, entry: { key, importSpecifier: url.pathToFileURL(file).href } };
 		});
 		for (const { key, file } of modules) await Bun.write(file, `Reflect.set(globalThis, "__${key}Loads", 1);\n`);
 		const counts =
@@ -66,6 +66,14 @@ describe("legacy pi compat compiled-mode subpath overrides (issue #3442)", () =>
 	});
 
 	it.each([
+		{
+			name: "distinct flat and nested media exports with the same words",
+			keys: ["@oh-my-pi/pi-coding-agent/tools/media-image", "@oh-my-pi/pi-coding-agent/tools/media/image"],
+			source: `const backend = ${loader("@oh-my-pi/pi-coding-agent/tools/media-image")};
+const actions = ${loader("@oh-my-pi/pi-coding-agent/tools/media/image")};
+export const observed = [typeof backend.generateImageMedia, typeof actions.runMediaImageAction];`,
+			expected: ["function", "function"],
+		},
 		{
 			// External image-link extensions.
 			name: "utility root-wildcard subpaths",
