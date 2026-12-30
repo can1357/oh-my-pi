@@ -23,6 +23,7 @@ function mcpTool(server: string, toolName: string): AgentTool {
 const selectedOf = (tools: readonly AgentTool[]) => tools.map(tool => ({ name: tool.name, tool }));
 
 const defaults = {
+	commandTransportConfigured: false,
 	commandTransportAvailable: false,
 	evalSelected: false,
 	exclusiveEvalNamespaces: false,
@@ -37,6 +38,7 @@ describe("partitionToolPresentation", () => {
 		const selected = selectedOf([tool("read"), tool("bash", "essential"), tool("glob")]);
 		const withTransport = partitionToolPresentation(selected, {
 			...defaults,
+			commandTransportConfigured: true,
 			commandTransportAvailable: true,
 		});
 		expect(withTransport.commandTransportActive).toBe(true);
@@ -56,11 +58,24 @@ describe("partitionToolPresentation", () => {
 		// and are reported as transport-demoted.
 		const noBash = partitionToolPresentation(selectedOf([tool("read"), tool("glob")]), {
 			...defaults,
+			commandTransportConfigured: true,
 			commandTransportAvailable: true,
 		});
 		expect(noBash.commandTransportActive).toBe(false);
 		expect(noBash.topLevel).toEqual(["read", "glob"]);
 		expect([...noBash.transportDemoted]).toEqual(["glob"]);
+	});
+
+	it("demotes mountable tools when tool commands are configured but the native host is unavailable", () => {
+		const selected = selectedOf([tool("read"), tool("glob")]);
+		const partition = partitionToolPresentation(selected, {
+			...defaults,
+			commandTransportConfigured: true,
+		});
+		expect(partition.commandTransportActive).toBe(false);
+		expect(partition.mounted.size).toBe(0);
+		expect(partition.topLevel).toEqual(["read", "glob"]);
+		expect([...partition.transportDemoted]).toEqual(["glob"]);
 	});
 
 	it("treats a hidden bash as no transport, even when the command host is available", () => {
@@ -72,6 +87,7 @@ describe("partitionToolPresentation", () => {
 		]);
 		const partition = partitionToolPresentation(selected, {
 			...defaults,
+			commandTransportConfigured: true,
 			commandTransportAvailable: true,
 			codemodeOnly: true,
 		});
@@ -96,6 +112,7 @@ describe("partitionToolPresentation", () => {
 		]);
 		const exclusive = partitionToolPresentation(selected, {
 			...defaults,
+			commandTransportConfigured: true,
 			commandTransportAvailable: true,
 			evalSelected: true,
 			exclusiveEvalNamespaces: true,
@@ -112,6 +129,7 @@ describe("partitionToolPresentation", () => {
 
 		const autoNamespaced = partitionToolPresentation(selected, {
 			...defaults,
+			commandTransportConfigured: true,
 			commandTransportAvailable: true,
 			evalSelected: true,
 			exclusiveEvalNamespaces: false,
@@ -133,6 +151,7 @@ describe("partitionToolPresentation", () => {
 		const selected = selectedOf([tool("bash", "essential"), tool("read")]);
 		const partition = partitionToolPresentation(selected, {
 			...defaults,
+			commandTransportConfigured: true,
 			commandTransportAvailable: true,
 			isPresentationPinned: name => name === "read",
 		});
@@ -151,6 +170,7 @@ describe("partitionToolPresentation", () => {
 		]);
 		const planning = partitionToolPresentation(selected, {
 			...defaults,
+			commandTransportConfigured: true,
 			commandTransportAvailable: true,
 			codemodeOnly: true,
 			planModeEnabled: true,
@@ -164,6 +184,7 @@ describe("partitionToolPresentation", () => {
 		expect(planning.mounted.size).toBe(0);
 		const afterExit = partitionToolPresentation(selected, {
 			...defaults,
+			commandTransportConfigured: true,
 			commandTransportAvailable: true,
 			codemodeOnly: true,
 			planModeEnabled: false,

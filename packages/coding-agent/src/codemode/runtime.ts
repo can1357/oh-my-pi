@@ -11,7 +11,7 @@
 import { Worker } from "node:worker_threads";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
-import { isRecord, spillUrl, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { isRecord, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
 	CodemodeSandboxBase,
 	type CodemodeError,
@@ -36,7 +36,7 @@ import { outputMeta } from "../tools/output-meta";
 import { saveOutputArtifact, truncateMiddle } from "../tools/streaming-output";
 import type { ToolSession } from "../tools";
 import { formatTimeoutClampNotice } from "../tools/details/bash";
-import type { OutputMeta } from "../tools/output-meta-format";
+import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format";
 import { cfgToolsCodemodeMaxToolCalls, cfgToolsMaxTimeout } from "../tools/settings";
 import { clampTimeout } from "../tools/tool-timeouts";
 import {
@@ -394,7 +394,8 @@ export function collectCodemodeCallables(session: ToolSession, namesOverride?: r
 	const callables: CodemodeCallable[] = [];
 	for (const name of names) {
 		if (name === CODEMODE_TOOL_NAME) continue;
-		const tool = session.getToolForEvalBridge?.(name) ?? session.getToolByName?.(name);
+		const tool =
+			session.getToolForEvalBridge?.(name) ?? session.getToolByName?.(name) ?? session.toolRegistry?.get(name);
 		if (!tool || !isEvalBridgeToolCallable(tool)) continue;
 		callables.push({ tool, description: tool.description });
 	}
@@ -602,12 +603,16 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 			// Record salvaged task usage even on a failed task: the subagent's tokens were spent
 			// regardless, and TaskTool attaches `details.usage` to error results.
 			if (resolvedName === "task" && details && details.usage !== undefined) record.usage = details.usage;
+			const structured = details?.structuredContent;
 			if (valueRecord && valueRecord.isError === true) {
 				const message = String(valueRecord.text ?? `Tool "${resolvedName}" failed`);
 				record.status = "error";
 				record.error =
 					message.length > ERROR_PREVIEW_CHARS ? `${message.slice(0, ERROR_PREVIEW_CHARS - 3)}...` : message;
 				publish();
+				// A tool with a programmatic result (e.g. bash's exit_code/timed_out) resolves
+				// with that value even on an error result, matching pi-codemode's contract.
+				if (structured !== undefined) return structured;
 				throw new Error(message);
 			}
 			// Prewalk arming happens inside `runSessionTool` (eval tool-bridge), shared with eval `tool.*`.
@@ -615,14 +620,13 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 			publish();
 			// What a nested call resolves to: the tool's own programmatic result
 			// (`details.structuredContent`, set by built-ins, MCP, or any extension tool), else
-			// the result's text. A failure rejects the script's promise before this point.
+			// the result's text.
 			const text =
 				typeof value === "string"
 					? value
 					: valueRecord && typeof valueRecord.text === "string"
 						? valueRecord.text
 						: textOf(value as never);
-			const structured = details?.structuredContent;
 			return structured !== undefined ? structured : text;
 		} catch (error) {
 			record.durationMs = performance.now() - rowStartedAt;
@@ -821,18 +825,6 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 		// records the artifact so the outer wrapper's `spillLargeResultToArtifact` skips a second
 		// spill of the same text.
 		const artifactId = await saveOutputArtifact(session, outputText);
-		const elided = truncated.totalBytes - (truncated.outputBytes ?? 0);
-		// Preserve non-text blocks (script images): only the text is replaced by the elided view.
-		const textIndex = output.findIndex(block => block.type === "text");
-		const elidedBlock: TextContent = {
-			type: "text",
-			text: `${truncated.content}\n[output truncated to ~${maxOutputTokens} tokens: ${elided} bytes elided from the middle${artifactId !== undefined ? ` — full output: ${spillUrl(artifactId)}` : ""}]`,
-		};
-		output =
-			textIndex < 0
-				? [elidedBlock, ...output]
-				: output.map((block, index) => (index === textIndex ? elidedBlock : block));
-		outputTruncated = { maxOutputTokens };
 		outputMetaTruncation = outputMeta()
 			.truncation(truncated, {
 				direction: "middle",
@@ -840,6 +832,29 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 				...(artifactId !== undefined ? { artifactId } : {}),
 			})
 			.get();
+		// Preserve non-text blocks (script images): replace every text block with one elided
+		// view at the first text position, dropping the other text blocks so content is not
+		// duplicated. The standard OutputMeta notice is the single notice source; the wrapper
+		// recognizes it already present and does not append it again.
+		const textIndex = output.findIndex(block => block.type === "text");
+		const elidedBlock: TextContent = {
+			type: "text",
+			text: `${truncated.content}${formatOutputNotice(outputMetaTruncation)}`,
+		};
+		const elidedOutput: (TextContent | ImageContent)[] = [];
+		if (textIndex < 0) {
+			elidedOutput.push(elidedBlock, ...output);
+		} else {
+			for (const [index, block] of output.entries()) {
+				if (block.type === "text") {
+					if (index === textIndex) elidedOutput.push(elidedBlock);
+				} else {
+					elidedOutput.push(block);
+				}
+			}
+		}
+		output = elidedOutput;
+		outputTruncated = { maxOutputTokens };
 	}
 	const wallTime = ((performance.now() - startedAt) / 1000).toFixed(1);
 	const header = `${result.ok ? "Script completed" : "Script failed"}\nWall time ${wallTime} seconds\nOutput:\n`;

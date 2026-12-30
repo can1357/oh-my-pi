@@ -14,7 +14,7 @@ import {
 	type DiscoveryNamespace,
 	type DiscoveryTool,
 } from "@earendil-works/pi-codemode/discovery";
-import { type MCPPendingNamespace, planMCPNamespaces } from "../mcp/namespaces";
+import { planMCPNamespaces } from "../mcp/namespaces";
 
 /** One tool as scripts see it: its declaration and the name scripts call it by. */
 export interface CodemodeCallable {
@@ -78,21 +78,38 @@ export function buildCodemodeCatalog(
 		inputSchema: toolWireSchema(tool) as DiscoveryTool["inputSchema"],
 		namespace: plan.namespaceOf.get(tool.name),
 	}));
-	const discoveryNamespaces: DiscoveryNamespace[] = [
-		...plan.namespaces.map(namespace => ({
+	const discoveryNamespacesByName = new Map<string, DiscoveryNamespace>();
+	for (const namespace of plan.namespaces) {
+		discoveryNamespacesByName.set(namespace.name, {
 			name: namespace.name,
 			description: `MCP server ${namespace.servers.join(", ")}`,
 			aliases: namespace.servers,
-		})),
-		// Connecting servers are listed as pending so `api("<namespace>")` waits for them and the
-		// section marks them connecting; without the entry a lookup never matches a pending name.
-		...plan.pending.map((entry: MCPPendingNamespace) => ({
+		});
+	}
+	// Connecting servers are listed as pending so `api("<namespace>")` waits for them and the
+	// section marks them connecting; without the entry a lookup never matches a pending name.
+	// A pending server whose sanitized base matches an existing actual namespace joins that
+	// namespace instead of creating a duplicate catalog entry.
+	for (const entry of plan.pending) {
+		const existing = discoveryNamespacesByName.get(entry.name);
+		if (existing) {
+			const aliases = [...new Set([...(existing.aliases ?? []), ...entry.servers])].sort();
+			discoveryNamespacesByName.set(entry.name, {
+				...existing,
+				description: `MCP server ${aliases.join(", ")} (connecting)`,
+				aliases,
+				pending: true,
+			});
+			continue;
+		}
+		discoveryNamespacesByName.set(entry.name, {
 			name: entry.name,
 			description: `MCP server ${entry.servers.join(", ")} (connecting)`,
 			aliases: entry.servers,
 			pending: true,
-		})),
-	];
+		});
+	}
+	const discoveryNamespaces = [...discoveryNamespacesByName.values()];
 	const catalog: DiscoveryCatalog = { tools: discoveryTools, namespaces: discoveryNamespaces };
 	const declarations = new Map(discoveryTools.map(tool => [tool.name, renderToolSample(tool)] as const));
 	// ~1200 tokens of declarations in the prompt; the rest stay one-line names plus `api()` on demand.

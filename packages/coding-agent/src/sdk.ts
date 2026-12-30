@@ -3152,8 +3152,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			getPromptCacheEntry: () => session?.promptCacheEntry,
 			hasWakeAfterTurn: () => session?.hasWakeAfterTurn() ?? false,
-			getToolByName: name => session?.getToolByName(name),
-			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
+			getToolByName: name => session?.getToolByName(name) ?? toolRegistry.get(name),
+			getToolForEvalBridge: name => session?.getToolForEvalBridge(name) ?? toolRegistry.get(name),
 			recordBridgedToolResult: (name, result) => session?.recordBridgedToolResult(name, result),
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
 			getEvalBridgeToolNames: () => session?.getEvalBridgeToolNames() ?? [],
@@ -3361,8 +3361,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
 		// Same distinction for codemode: the frozen snapshot once SessionTools owns it, else the
 		// initial slate's catalog.
-		toolSession.getAdvertisedCodemodeSnapshot = () =>
-			session?.getAdvertisedCodemodeSnapshot() ?? codemodeSnapshot();
+		toolSession.getAdvertisedCodemodeSnapshot = () => session?.getAdvertisedCodemodeSnapshot() ?? codemodeSnapshot();
 
 		// Wire process-wide internal URL singletons owned by their real classes.
 		// Top-level sessions that bind process state install the active snapshots;
@@ -5459,6 +5458,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				return tool ? [{ name, tool }] : [];
 			}),
 			{
+				commandTransportConfigured: toolSession.toolCommands !== undefined,
 				commandTransportAvailable: toolSession.toolCommands !== undefined && commandHostAvailable(),
 				evalSelected: initialToolNames.includes("eval"),
 				exclusiveEvalNamespaces: initialToolNames.includes("eval") && bindsMcpToEval(),
@@ -5481,6 +5481,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (const name of initialPresentation.mounted) toolSession.toolCommands.mountedNames.add(name);
 		}
 		// Without the command transport, the special tools present top-level.
+		const initialSpecialToolNames: string[] = [];
 		if (!initialPresentation.commandTransportActive) {
 			const topLevelTools = initialToolNames.flatMap(name => {
 				const tool = toolRegistry.get(name);
@@ -5490,8 +5491,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (const name of SPECIAL_TOOL_NAMES) {
 				if (toolRegistry.has(name) && specialToolApplies(name, { tools: topLevelTools, planModeEnabled })) {
 					initialToolNames.push(name);
+					initialSpecialToolNames.push(name);
 				}
 			}
+		}
+		if (initialSpecialToolNames.length > 0) {
+			initialEnabledToolNames = [...new Set([...initialEnabledToolNames, ...initialSpecialToolNames])];
 		}
 
 		setSessionActiveToolNames(initialToolNames);

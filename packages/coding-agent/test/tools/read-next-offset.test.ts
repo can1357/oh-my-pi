@@ -95,7 +95,7 @@ describe("built-in structuredContent contract", () => {
 		});
 	}, 30_000);
 
-	it("marks a column-capped read truncated without a nextOffset", () => {
+	it("marks a column-capped read truncated and falls back to meta nextOffset", () => {
 		// The projection reads `meta.limits.columnTruncated`: a cut line is a partial view even with
 		// no page boundary and no `nextOffset`.
 		const value = readStructuredContent({
@@ -125,7 +125,7 @@ describe("built-in structuredContent contract", () => {
 					},
 				},
 			}),
-		).toEqual({ text: "cut", truncated: true });
+		).toEqual({ text: "cut", truncated: true, nextOffset: 40 });
 	});
 
 	it("projects every read kind through the same outer boundary", async () => {

@@ -15,6 +15,7 @@ import {
 	resolveCodemodeNamespaceThreshold,
 } from "@oh-my-pi/pi-coding-agent/codemode/runtime";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
+import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { CodemodeTool } from "@oh-my-pi/pi-coding-agent/tools/codemode";
 import { codemodeOnlyHiddenNames } from "@oh-my-pi/pi-coding-agent/codemode/presentation";
@@ -286,6 +287,24 @@ return out.join(" | ");`,
 		expect(output).toContain('{"exit_code":0,"timed_out":false,"out":"hi\\n"}');
 	}, 30_000);
 
+	it("resolves a failed bash structured result with its exit code and timeout flag", async () => {
+		const bash = tool("bash", () => ({
+			content: [{ type: "text", text: "bad\n" }],
+			details: { structuredContent: { output: "bad\n", exit_code: 3, timed_out: false } },
+			isError: true,
+		}));
+		const { session } = sessionWith([bash]);
+		const result = await executeCodemode({
+			toolCallId: "cm-bash-fail",
+			code: `const v = await tools.bash({ command: "exit 3" }); return JSON.stringify(v);`,
+			session,
+		});
+		expect(result.isError).toBeUndefined();
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain('{"output":"bad\\n","exit_code":3,"timed_out":false}');
+		expect(result.details?.calls[0]?.status).toBe("error");
+	}, 30_000);
+
 	it("does not special-case tool names for structured values", async () => {
 		// An arbitrary custom tool setting `details.structuredContent` works exactly like a
 		// built-in: the field is the whole contract, no registry-name switch involved.
@@ -445,8 +464,8 @@ return out.join(" | ");`,
 		});
 		expect(result.isError).toBeUndefined();
 		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
-		expect(output).toContain("output truncated to ~1000 tokens");
-		expect(output).toContain("local://7.log");
+		expect(output).toContain("elided");
+		expect(output).toContain("Read local://7.log for full output");
 		const saved = await Bun.file(spillPath).text();
 		expect(saved).toContain(chunk);
 		expect(saved.length).toBeGreaterThanOrEqual(1000 * 400);
@@ -460,11 +479,42 @@ return out.join(" | ");`,
 		const body = result.content
 			.filter((block): block is { type: "text"; text: string } => block.type === "text")
 			.map(block => block.text)
-			.find(text => text.includes("output truncated"));
+			.find(text => text.includes("local://7.log"));
 		expect(body?.startsWith("==> text 1/1000")).toBe(true);
-		expect(body).toContain("elided from the middle");
-		// The tail window survives right before the notice line.
-		expect(body?.split("\n[output truncated")[0]?.endsWith(chunk)).toBe(true);
+		expect(body).toContain("elided");
+		// The tail window survives right before the standard OutputMeta notice.
+		expect(body?.split("\n\n[Showing")[0]?.endsWith(chunk)).toBe(true);
+		await fs.rm(path.dirname(spillPath), { recursive: true, force: true });
+	}, 30_000);
+
+	it("does not append the OutputMeta notice twice through the tool wrapper", async () => {
+		const { session } = sessionWith([]);
+		const spillPath = path.join(await fs.mkdtemp(path.join(os.tmpdir(), "codemode-wrap-")), "spill.log");
+		(session as { allocateOutputArtifact?: unknown }).allocateOutputArtifact = async () => ({
+			id: "7",
+			path: spillPath,
+		});
+		const wrapped = wrapToolWithMetaNotice({
+			name: "codemode",
+			label: "Codemode",
+			description: "codemode",
+			parameters: type({ code: "string" }),
+			execute: async (_id: string, params: { code: string }) =>
+				executeCodemode({ toolCallId: "cm-wrap", code: params.code, session }),
+		} as unknown as AgentTool);
+		const chunk = "x".repeat(400);
+		const result = await wrapped.execute(
+			"cm-wrap",
+			{
+				code: `// @options: {"max_output_tokens": 1000}\nfor (let i = 0; i < 1000; i++) text(${JSON.stringify(chunk)});`,
+			},
+			undefined,
+			undefined,
+			undefined,
+		);
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect((output.match(/local:\/\/7\.log/g) ?? []).length).toBe(1);
+		expect(output).toContain("Read local://7.log for full output");
 		await fs.rm(path.dirname(spillPath), { recursive: true, force: true });
 	}, 30_000);
 
@@ -606,6 +656,32 @@ return out.join(" | ");`,
 				name: "fetch_mcp",
 				description: "MCP server fetch (connecting)",
 				aliases: ["fetch"],
+				pending: true,
+			},
+		]);
+	});
+
+	it("merges a pending server into an existing namespace with the same sanitized base", () => {
+		const mcp = (server: string, toolName: string): AgentTool => {
+			const entry = tool(`mcp__${server}_${toolName}`, () => text("ok"), `${toolName} on ${server}`);
+			Object.assign(entry, { mcpServerName: server, mcpToolName: toolName });
+			return entry;
+		};
+		const entries = [mcp("foo.bar", "a"), mcp("foo.bar", "b"), mcp("foo.bar", "c")];
+		const { session } = sessionWith(entries, { settings: { "mcp.namespaceThreshold": 2 } });
+		const manager = {
+			listServers: () => [
+				{ name: "foo_bar", origin: "config", transport: "stdio", status: "connecting", tools: [] },
+			],
+			waitForPendingConnections: () => Promise.resolve(),
+		};
+		const snapshot = buildCodemodeSnapshot({ ...session, mcpManager: manager } as never);
+		expect(snapshot.pendingNamespaces).toEqual([{ name: "foo_bar", servers: ["foo_bar"] }]);
+		expect(snapshot.catalog.namespaces).toEqual([
+			{
+				name: "foo_bar",
+				description: "MCP server foo.bar, foo_bar (connecting)",
+				aliases: ["foo.bar", "foo_bar"],
 				pending: true,
 			},
 		]);
@@ -776,6 +852,13 @@ return out.join(" | ");`,
 			{ only: true, planModeEnabled: false },
 		);
 		expect([...hidden].sort()).toEqual(["glob", "mcp__github_list", "read"]);
+		// Prototype names must not bypass the allowlist.
+		expect([
+			...codemodeOnlyHiddenNames(
+				["codemode", "toString"].map(name => ({ name })),
+				{ only: true, planModeEnabled: false },
+			),
+		]).toEqual(["toString"]);
 	});
 
 	it("keeps write and edit top-level while planning under codemode: only, and drops the exception on plan exit", () => {

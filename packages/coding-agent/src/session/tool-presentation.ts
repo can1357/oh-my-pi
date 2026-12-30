@@ -31,7 +31,9 @@ export interface ToolPresentationPartition {
 export function partitionToolPresentation(
 	selected: readonly { readonly name: string; readonly tool: AgentTool }[],
 	context: {
-		/** toolCommands exists and a native bash host is available; bash selection is handled inside. */
+		/** `toolCommands` is configured; mount eligibility does not depend on the native host. */
+		readonly commandTransportConfigured: boolean;
+		/** `toolCommands` exists and a native bash host is available; bash selection is handled inside. */
 		readonly commandTransportAvailable: boolean;
 		readonly evalSelected: boolean;
 		readonly exclusiveEvalNamespaces: boolean;
@@ -71,7 +73,7 @@ export function partitionToolPresentation(
 	// top-level list.
 	const mountEligible = selected.filter(
 		({ name, tool }) =>
-			context.commandTransportAvailable &&
+			context.commandTransportConfigured &&
 			!(context.exclusiveEvalNamespaces && evalBound.has(name)) &&
 			!hidden.has(name) &&
 			!context.isPresentationPinned(name) &&

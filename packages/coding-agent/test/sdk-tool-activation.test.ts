@@ -1513,6 +1513,18 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect(promptText(session)).not.toContain("manage_skill");
 	});
 
+	it("hides the inline find hint when codemode: only hides find", async () => {
+		const settings = Settings.isolated({
+			"tools.commands": false,
+			"tools.codemode": "only",
+			inlineToolDescriptors: "on",
+			"find.enabled": "on",
+		});
+		const session = await open({ settings });
+		expect(session.getEnabledToolNames()).toContain("find");
+		expect(promptText(session)).not.toContain("Behavior search → `find`.");
+	});
+
 	it("rebuilds inline grep/glob find hints when find.enabled removes find", async () => {
 		const settings = Settings.isolated({
 			"tools.commands": true,
@@ -1545,6 +1557,14 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		expect([...session.getEnabledToolNames()].sort()).toEqual(
 			[...initialActive, ...initialMounted, ...session.getEvalBoundToolNames()].sort(),
 		);
+	});
+
+	it("advertises the codemode catalog in the initial prompt before any reconcile", async () => {
+		const settings = Settings.isolated({ "tools.commands": false, "tools.codemode": "on" });
+		const session = await open({ settings });
+		const description = session.getToolByName("codemode")?.description ?? "";
+		expect(description).toContain("## codemode");
+		expect(description).toContain("read");
 	});
 
 	it("keeps an explicitly requested codemode through a later settings refresh while tools.codemode is off", async () => {

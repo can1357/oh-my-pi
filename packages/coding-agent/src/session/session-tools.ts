@@ -897,6 +897,9 @@ export class SessionTools {
 			this.#hiddenToolNames.add(name);
 			this.#enabledToolNames.add(name);
 		}
+		for (const name of options.initialPresentation?.transportDemoted ?? []) {
+			this.#transportDemotedNames.add(name);
+		}
 		this.#presentedMounts = this.#collectPresentedMounts();
 		this.#promptSurface = this.#derivePromptSurface();
 		this.#basePromptRoutedToolCommandNames = this.#routedSummaryToolCommandNames();
@@ -1221,7 +1224,7 @@ export class SessionTools {
 		return {
 			hiddenSkillNames: this.#restoredPromptHiddenSkillNames ?? this.#hiddenSkillNames,
 			skillHintVisible: cfgSkillful.get(this.#host.settings) === true && this.#promptSkills.length > 0,
-			findHintVisible: this.getEnabledToolNames().includes("find"),
+			findHintVisible: this.getEnabledToolNames().includes("find") && !this.#hiddenToolNames.has("find"),
 			evalPreludes: this.#host.evalPreludes(),
 			sessionAgents: this.#host.sessionAgents(),
 			// Eval-bound tools stay callable by name; their namespaces advertise them.
@@ -1935,6 +1938,7 @@ export class SessionTools {
 		// A restore that leaves plan mode builds the roster plan mode is leaving for, while plan state still guards `write`.
 		const planModeEnabled = !leavingPlanMode && this.#host.planModeEnabled();
 		const partition = partitionToolPresentation(selectedTools, {
+			commandTransportConfigured: this.#toolCommands !== undefined,
 			commandTransportAvailable:
 				this.#toolCommands !== undefined && toolCommandHostAvailable(this.#builtInToolNames, this.#hasNativeTool),
 			evalSelected,

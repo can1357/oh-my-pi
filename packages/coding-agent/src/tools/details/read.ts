@@ -111,7 +111,12 @@ export function readStructuredContent(result: AgentToolResult<ReadToolDetails>):
 	const metaTruncation = isRecord(meta?.truncation) ? meta.truncation : undefined;
 	const limits = isRecord(meta?.limits) ? meta.limits : undefined;
 	const columnTruncated = limits?.columnTruncated !== undefined && limits.columnTruncated !== null;
-	const nextOffset = typeof details.nextOffset === "number" ? details.nextOffset : undefined;
+	const nextOffset =
+		typeof details.nextOffset === "number"
+			? details.nextOffset
+			: typeof metaTruncation?.nextOffset === "number"
+				? metaTruncation.nextOffset
+				: undefined;
 	const truncated = truncation || metaTruncation !== undefined || columnTruncated || nextOffset !== undefined;
 	return {
 		text,

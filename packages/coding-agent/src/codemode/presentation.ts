@@ -36,7 +36,7 @@ export function codemodeOnlyHiddenNames(
 	return new Set(
 		selected
 			.filter(({ name }) => {
-				if (CODEMODE_ONLY_TOP_LEVEL_TOOLS[name]) return false;
+				if (Object.hasOwn(CODEMODE_ONLY_TOP_LEVEL_TOOLS, name)) return false;
 				if (options.planModeEnabled && (name === "write" || name === "edit")) return false;
 				return true;
 			})
