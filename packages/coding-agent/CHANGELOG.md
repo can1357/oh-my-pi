@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Python eval cells now honor the session's output limits, preventing silent output loss and mismatched truncation metadata ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

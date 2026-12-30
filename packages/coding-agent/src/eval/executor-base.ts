@@ -91,6 +91,7 @@ export interface KernelExecutorBaseOptions {
 	onMedia?: (path: string) => void;
 	/** Host collector shared by this cell's I/O and bridged writes. */
 	touchLog?: CellTouchLog;
+	settings?: Settings;
 	toolSession?: ToolSession;
 	parentToolCallId?: string;
 	bridgeSessionId?: string;
@@ -566,7 +567,7 @@ export async function executeWithKernelBase<
 		formatTimeoutAnnotation,
 	} = params;
 
-	const settings = await Settings.init();
+	const settings = options?.settings ?? options?.toolSession?.settings ?? (await Settings.init());
 	const sink = new OutputSink({
 		onChunk: options?.onChunk,
 		allocateArtifact: options?.allocateArtifact,
