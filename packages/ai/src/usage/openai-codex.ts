@@ -952,7 +952,7 @@ function hasCodexPlanWindows(report: UsageReport): boolean {
  * display-only, so it must not keep any block (including the legacy shared
  * scope) from healing.
  */
-function codexGatingLimits(report: UsageReport): UsageLimit[] {
+export function codexGatingLimits(report: UsageReport): UsageLimit[] {
 	if (!hasCodexPlanWindows(report)) return report.limits;
 	return report.limits.filter(limit => limit.id !== CODEX_SPEND_CAP_LIMIT_ID);
 }

@@ -14,6 +14,7 @@ import {
 	type OAuthAccountIdentity,
 	type OAuthAccountSummary,
 	type ResetCreditRedeemOutcome,
+	codexGatingLimits,
 	isWithinUsageReserve,
 	resolveCredentialIdentityKey,
 	resolveUsedFraction,
@@ -736,7 +737,7 @@ export type UsagePolicyDiagnostics = {
 function computePolicyDiagnostics(
 	provider: string,
 	identity: OAuthAccountIdentity,
-	limits: UsageLimit[] | undefined,
+	report: UsageReport | undefined,
 	options: UsagePolicyDiagnosticsOptions,
 ): UsagePolicyDiagnostics {
 	const policy = options.getAccountPolicy(provider, identity);
@@ -749,7 +750,8 @@ function computePolicyDiagnostics(
 	// A `sharedGroup` row is one subpool's quota and a shared row naming a
 	// `modelId` is one model's meter (Codex Spark), not account-wide windows;
 	// a provider that marks no account-wide window keeps every row.
-	const reported = limits ?? [];
+	// A Codex spend cap only gates credit-only seats. Keep the original rows for display.
+	const reported = report?.provider === "openai-codex" ? codexGatingLimits(report) : (report?.limits ?? []);
 	const accountWide = reported.filter(
 		limit =>
 			limit.scope.shared === true && limit.scope.sharedGroup === undefined && limit.scope.modelId === undefined,
@@ -819,12 +821,7 @@ export function annotateUsagePolicy(
 			enabled.has(report.provider)
 				? {
 						...report,
-						policy: computePolicyDiagnostics(
-							report.provider,
-							usageReportIdentity(report),
-							report.limits,
-							options,
-						),
+						policy: computePolicyDiagnostics(report.provider, usageReportIdentity(report), report, options),
 					}
 				: report,
 		),
@@ -979,9 +976,8 @@ export function formatUsageBreakdown(
 		providerReports.forEach((report, index) => {
 			lines.push(`  ${formatAccountHeader(report, providerReports, index, nowMs, redaction)}`);
 			if (policyOptions && policyProviders.has(provider)) {
-				lines.push(
-					`      ${chalk.dim(formatPolicyLine(computePolicyDiagnostics(provider, usageReportIdentity(report), report.limits, policyOptions), report.limits))}`,
-				);
+				const policy = computePolicyDiagnostics(provider, usageReportIdentity(report), report, policyOptions);
+				lines.push(`      ${chalk.dim(formatPolicyLine(policy, report.limits))}`);
 			}
 			if (report.limits.length === 0) {
 				lines.push(`      ${chalk.dim("no limits reported")}`);
