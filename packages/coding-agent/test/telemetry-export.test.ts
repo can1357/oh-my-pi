@@ -84,9 +84,14 @@ it.each([
 	expect(isTelemetryExportEnabled()).toBe(false);
 });
 
-async function runProbe(relativePath: string, env: Record<string, string | undefined>, capture = false) {
+async function runProbe(
+	relativePath: string,
+	env: Record<string, string | undefined>,
+	capture = false,
+	args: string[] = [],
+) {
 	const probe = fileURLToPath(new URL(relativePath, import.meta.url));
-	const proc = Bun.spawn([process.execPath, probe], {
+	const proc = Bun.spawn([process.execPath, probe, ...args], {
 		env,
 		stdin: "ignore",
 		stdout: capture ? "pipe" : "ignore",
@@ -114,25 +119,16 @@ it("exits promptly when the collector accepts logs but never responds", async ()
 }, 15_000);
 
 describe("OTLP metric identity", () => {
-	async function runMetricIdentityProbe(mode: "default" | "pinned") {
-		const probe = fileURLToPath(new URL("./otel-instance-id-probe.ts", import.meta.url));
-		const proc = Bun.spawn([process.execPath, probe, mode], {
-			env: await cleanProbeEnv(),
-			stdin: "ignore",
-			stdout: "pipe",
-			stderr: "ignore",
-		});
-		const output = new Response(proc.stdout).text();
-		const exitCode = await proc.exited;
-		return { exitCode, output: (await output).trim() };
-	}
-
 	it("exports a generated service.instance.id and keeps the spawn agent id off metric series", async () => {
-		expect(await runMetricIdentityProbe("default")).toEqual({ exitCode: 0, output: "PROBE: RECEIVED" });
+		expect(
+			await runProbe("./otel-instance-id-probe.ts", await cleanProbeEnv(), true, ["default"]),
+		).toEqual({ code: 0, output: "PROBE: RECEIVED" });
 	}, 20_000);
 
 	it("lets OTEL_RESOURCE_ATTRIBUTES pin service.instance.id over the generated one", async () => {
-		expect(await runMetricIdentityProbe("pinned")).toEqual({ exitCode: 0, output: "PROBE: RECEIVED" });
+		expect(
+			await runProbe("./otel-instance-id-probe.ts", await cleanProbeEnv(), true, ["pinned"]),
+		).toEqual({ code: 0, output: "PROBE: RECEIVED" });
 	}, 20_000);
 });
 
