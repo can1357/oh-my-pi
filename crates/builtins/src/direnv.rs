@@ -350,10 +350,16 @@ impl FileTimes {
 			Value::Null => {},
 			Value::Array(items) => {
 				for item in &items {
+					// A host direnv before 2.33 wrote Go field names (`Path`,
+					// `Modtime`, `Exists`); later ones use lower case.
+					let field = |lower: &str, upper: &str| {
+						let value = &item[lower];
+						if value.is_null() { &item[upper] } else { value }
+					};
 					times.push(FileTime {
-						path:    item["path"].as_str().unwrap_or_default().to_owned(),
-						modtime: item["modtime"].as_i64().unwrap_or_default(),
-						exists:  item["exists"].as_bool().unwrap_or_default(),
+						path:    field("path", "Path").as_str().unwrap_or_default().to_owned(),
+						modtime: field("modtime", "Modtime").as_i64().unwrap_or_default(),
+						exists:  field("exists", "Exists").as_bool().unwrap_or_default(),
 						hash:    item["hash"].as_str().map(str::to_owned),
 					});
 				}

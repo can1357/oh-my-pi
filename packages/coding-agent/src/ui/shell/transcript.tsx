@@ -646,7 +646,13 @@ export class Transcript {
 				const nodes = native();
 				if (nodes !== fallen) {
 					fallen = nodes;
-					for (const node of nodes) this.#fallback(node);
+					const final = untrack(() => isSettled(entry.node));
+					for (const node of nodes) {
+						this.#fallback(node);
+						// A row a final block draws anew (a read's notice after compaction) is final too: Tern
+						// evicts nothing from an unsettled row on.
+						if (final) settle(node);
+					}
 				}
 				return nodes;
 			},
