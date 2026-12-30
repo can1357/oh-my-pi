@@ -17,6 +17,9 @@
 - DeepSeek V4.1 Flash and Muse Glimmer 1.5 on Stencil now generate edits in the edit tool’s required format, without leading Markdown fences or missing file headers.
 - Added `ContextSnapshot.archiveFrames` to show how many snapcompact archive frames were included in the request that produced a reply ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz)).
 - Codex usage reports now show the purchased credit balance, whether those credits can still be used, and whether the plan reports any included usage remaining. These details are available through `UsageReport.credits`, the auth broker and gateway `/v1/usage` endpoint, and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
+- Auth brokers can take a login over from another store with `POST /v1/credential/adopt` (`AuthBrokerClient.adoptCredential`): the broker refreshes it first and says whether it now owns it
+- A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
+- Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed
 
