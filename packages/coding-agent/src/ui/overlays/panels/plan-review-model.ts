@@ -775,20 +775,20 @@ export class PlanReviewModel {
 		this.callbacks.onPick(id);
 	}
 
-	#runEntry(index: number, fromKey = false): void {
+	#runEntry(index: number, options?: { fromKey?: boolean }): void {
 		const entry = this.entries()[index];
 		if (!entry || this.isDisabled(index)) return;
 		if (entry.kind === "save") this.callbacks.onSave?.(this.content());
 		else if (entry.kind === "refine") this.#commit(entry.id, entry.label);
-		else if (!fromKey || this.#armed()) this.#commit(entry.choice.id, entry.choice.label);
+		else if (!options?.fromKey || this.#armed()) this.#commit(entry.choice.id, entry.choice.label);
 	}
 
-	#runMain(fromKey = false): void {
+	#runMain(): void {
 		if (this.hasFeedback && this.refine) {
 			this.#commit(this.refine.id, this.refine.label);
 			return;
 		}
-		if (fromKey && !this.#armed()) return;
+		if (!this.#armed()) return;
 		const choice = this.choices.find(candidate => candidate.disabled === undefined);
 		if (choice) this.#commit(choice.id, choice.label);
 	}
@@ -926,7 +926,7 @@ export class PlanReviewModel {
 
 	/** Keys under the native dock: Enter runs the main button, ←/→ the model, ↑/↓/d the Contents, u undoes. */
 	#dockKey(id: string, text: string | undefined, raw: string): void {
-		if (id === "enter" || raw === "\n") return this.#runMain(true);
+		if (id === "enter" || raw === "\n") return this.#runMain();
 		if (id === "left") return this.#moveSlider(-1);
 		if (id === "right") return this.#moveSlider(1);
 		if (text === "u") return this.#undoLast();
@@ -968,7 +968,7 @@ export class PlanReviewModel {
 			return;
 		}
 		if (isDownKey(id, text)) return this.#moveSelection(1);
-		if (id === "enter") return this.#runEntry(this.selected, true);
+		if (id === "enter") return this.#runEntry(this.selected, { fromKey: true });
 		this.#scrollKey(id, text);
 	}
 
