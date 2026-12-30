@@ -86,7 +86,8 @@ Session files are JSONL: one JSON object per line. Current files physically begi
 	"parentSession": "optional lineage marker",
 	"forkTrigger": "optional: what made this session from parentSession",
 	"forkedAt": "optional (rewind/edit/retry): last entry kept, or null",
-	"branchOf": "optional (rewind/edit/retry): session id it branches off"
+	"branchOf": "optional (rewind/edit/retry): session id it branches off",
+	"threadId": "optional: id of the client (ACP) thread it belongs to, when not its own"
 }
 ```
 
@@ -103,6 +104,7 @@ Notes:
    - The stash does not survive a fork, move, branch, new-session reset, or switch to a different session; a rolled-back move or switch restores it.
 - `parentSession` is an opaque lineage string. Current code writes either a session id or a session path depending on flow (`fork`, `forkFrom`, `createBranchedSession`, or explicit `newSession({ parentSession })`). Treat it as metadata, not a typed foreign key.
 - `forkTrigger` records what made the session from `parentSession`: `rewind`, `edit`, `retry` (automatic: going back in a conversation) or `fork`, `btw`, `tan`, `transfer`, `collab`, `task`, `linked` (deliberate). Sessions written before it was recorded have none. The `/resume` picker folds automatic forks into one row per conversation.
+- `threadId` is set on sessions started inside an ACP thread after its first one (`ctx.newSession`, branch, a move to a sibling file). An ACP session ID names the thread: `session/list` shows one row per thread, and load, resume, fork and rename use its most recently started session that is not empty.
 - `forkedAt` and `branchOf` are set on automatic forks only. `forkedAt` is the last entry kept (null when the fork went back to the start). `branchOf` is the session whose own turns the fork went back into: where it branches off in the conversation, which can be an ancestor of `parentSession` when the session it was made from had itself gone back past that point. A new fork finds it by walking up the `branchOf` chain, reading each session's header from the session directory, while the kept entry lies in that session's copied prefix; a header it cannot read ends the walk there. A lease move-off keeps all three fork fields.
 
 - `titleSource` is `auto` or `user`; automatic renames cannot overwrite a user title.
