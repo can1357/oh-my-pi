@@ -48,6 +48,7 @@ describe("ModelsConfigSchema compat overrides", () => {
 		["supportsThinkingBindingControls", "bedrock-converse-stream", "model"],
 		["statefulResponses", "openai-responses", "provider"],
 		["supportsConfigurationUpdate", "openai-responses", "provider"],
+		["supportsObfuscationOptOut", "openai-responses", "provider"],
 		["stripImageInput", "openai-completions", "model"],
 		["neutralizeDeepseekSpecialTokens", "openai-completions", "model"],
 		["encryptedReasoningTrace", "openai-completions", "model"],

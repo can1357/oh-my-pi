@@ -769,7 +769,8 @@ export function listRequests(
 ): NetworkRequestRecord[] {
 	const limit = normalizeLimit(options.limit);
 	let matched = records.filter(record => matchesRequest(record, options));
-	if (limit !== undefined) matched = matched.slice(-limit);
+	// `slice(-0)` would keep every record.
+	if (limit !== undefined) matched = limit === 0 ? [] : matched.slice(-limit);
 	return matched.map(record => toPublicRecord(record));
 }
 
