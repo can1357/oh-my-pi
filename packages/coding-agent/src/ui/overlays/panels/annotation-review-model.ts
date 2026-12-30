@@ -241,25 +241,36 @@ export class AnnotationReviewModel {
 			this.textSource ? this.textLines.length : (this.files[fileIndex]?.rows.filter(isSourceRow).length ?? -1);
 		const fits = (fileIndex: number, sourceIndex: number, whole: boolean) =>
 			rows(fileIndex) >= 0 && (whole ? sourceIndex === -1 : sourceIndex >= 0 && sourceIndex < rows(fileIndex));
+		let edited: DiffNote | undefined;
 		if (draft.kind === "text" && this.textSource) {
 			if (draft.editedText !== undefined) this.replaceTextSource(draft.editedText);
 			this.textNotes = draft.annotations.filter(entry =>
 				fits(0, entry.sourceIndex, entry.annotation.scope === "text"),
 			);
 		} else if (draft.kind === "diff" && !this.textSource) {
-			this.notes = draft.annotations.filter(entry =>
+			// By identity: the version that saved the draft may have split the patch into other files.
+			const placed = draft.annotations.map(entry => {
+				const { path, occurrence } = entry.annotation;
+				return {
+					...entry,
+					fileIndex: this.files.findIndex(file => file.path === path && file.occurrence === occurrence),
+				};
+			});
+			this.notes = placed.filter(entry =>
 				fits(entry.fileIndex, entry.sourceIndex, entry.annotation.scope === "file"),
 			);
+			edited = placed[draft.editor?.editingAnnotationIndex ?? -1];
 		} else return;
 		const editor = draft.editor;
-		const fileIndex = editor && "fileIndex" in editor ? editor.fileIndex : 0;
+		const fileIndex = edited?.fileIndex ?? (editor && "fileIndex" in editor ? editor.fileIndex : 0);
 		if (editor && fits(fileIndex, editor.sourceIndex, editor.scope === "text" || editor.scope === "file")) {
 			this.fileIndex = fileIndex;
 			if (editor.sourceIndex >= 0) this.sourceIndex = editor.sourceIndex;
 			this.scope = editor.scope;
+			// Notes dropped above shift the saved index of a diff note.
+			const index = edited ? this.notes.indexOf(edited) : (editor.editingAnnotationIndex ?? -1);
 			const count = this.textSource ? this.textNotes.length : this.notes.length;
-			this.editingIndex =
-				(editor.editingAnnotationIndex ?? count) < count ? editor.editingAnnotationIndex : undefined;
+			this.editingIndex = index >= 0 && index < count ? index : undefined;
 			this.annotating = true;
 			this.draft = { text: editor.text, cursor: editor.text.length };
 		}

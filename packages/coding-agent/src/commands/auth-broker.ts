@@ -47,7 +47,7 @@ export default class AuthBroker extends Command {
 			description: "Capture env-var API keys for providers not yet on broker (migrate)",
 		}),
 		"include-oauth": Flags.boolean({
-			description: "Also upload OAuth from local SQLite during migrate (default skips them)",
+			description: "Also move OAuth logins from local SQLite to the broker during migrate (default skips them)",
 		}),
 		"dry-run": Flags.boolean({ description: "Print actions without executing (import / login --via / migrate)" }),
 		"trust-proxy-headers": Flags.boolean({
@@ -55,11 +55,11 @@ export default class AuthBroker extends Command {
 		}),
 		extension: Flags.string({
 			char: "e",
-			description: "Load an extension file (serve/login/list; repeatable; not with --via)",
+			description: "Load an extension file (serve/login/list/migrate; repeatable; not with --via)",
 			multiple: true,
 		}),
 		"no-extensions": Flags.boolean({
-			description: "Disable extension discovery (serve/login/list); explicit -e paths still load",
+			description: "Disable extension discovery (serve/login/list/migrate); explicit -e paths still load",
 		}),
 	};
 

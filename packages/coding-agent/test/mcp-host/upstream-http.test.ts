@@ -1,8 +1,9 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, vi } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { scheduler } from "node:timers/promises";
 import { MCPTransportError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import { type McpRemoteSpec, mcpIdentity, mcpPublicIdentity } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { encodeMcpHeaderValue, HttpUpstream } from "@oh-my-pi/pi-coding-agent/mcp/host/http-upstream";
@@ -18,6 +19,7 @@ import {
 	MCPMeta,
 	requestMeta,
 } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { postmortem, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 import { rejectionOf, trackUnhandled } from "../helpers/rejection";
 import { httpSpec, realDeps } from "./upstream-support";
@@ -40,10 +42,25 @@ const peers: McpPeer[] = [];
 const upstreams: HttpUpstream[] = [];
 
 afterEach(async () => {
+	vi.restoreAllMocks();
 	for (const peer of peers.splice(0)) await peer.close("test over");
 	for (const upstream of upstreams.splice(0)) await upstream.close();
 	for (const server of servers.splice(0)) await server.stop(true);
 });
+
+/** Resolves once the client has the head of its `nth` response from now on, and has turned to that response's body. */
+function responseHead(nth = 1): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	const realFetch = globalThis.fetch;
+	let heads = 0;
+	const observed = async (...args: Parameters<typeof fetch>): Promise<Response> => {
+		const response = await realFetch(...args);
+		if (++heads === nth) setImmediate(resolve);
+		return response;
+	};
+	vi.spyOn(globalThis, "fetch").mockImplementation(Object.assign(observed, { preconnect: realFetch.preconnect }));
+	return promise;
+}
 
 /** An MCP endpoint whose every request is recorded and answered by `respond`. */
 function serve(respond: Respond): { url: string; seen: Seen[] } {
@@ -1054,12 +1071,11 @@ describe("handshake-era Streamable HTTP waits", () => {
 				return WAITS[wait]();
 			});
 			const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+			const waiting = WAITS[wait] === never ? received.promise : responseHead();
 			const caller = new AbortController();
 			const reason = new Error("caller gave up");
 			const outcome = rejectionOf(upstream.request("tools/call", undefined, { signal: caller.signal }));
-			await received.promise;
-			// Real sockets: one turn of the event loop lets the response head reach the client.
-			await Bun.sleep(10);
+			await waiting;
 
 			caller.abort(reason);
 
@@ -1073,9 +1089,9 @@ describe("handshake-era Streamable HTTP waits", () => {
 				return WAITS[wait]();
 			});
 			const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+			const waiting = WAITS[wait] === never ? received.promise : responseHead();
 			const outcome = rejectionOf(upstream.request("tools/call"));
-			await received.promise;
-			await Bun.sleep(10);
+			await waiting;
 
 			await withTimeout(upstream.close(), SETTLE_MS, "close() waited for the stalled request");
 
@@ -1162,13 +1178,20 @@ describe("handshake-era Streamable HTTP waits", () => {
 	it("keeps reading a notification's response stream past the bound that covered sending it", async () => {
 		const more = Promise.withResolvers<void>();
 		const { url } = serve(() => twoPartStream(": accepted\n\n", more.promise));
-		const upstream = await legacyUpstream(url, { timeoutMs: 50 });
+		const timeoutMs = 1_000;
+		const upstream = await legacyUpstream(url, { timeoutMs });
 		const delivered = Promise.withResolvers<string>();
 		upstream.onNotification = method => delivered.resolve(method);
 
-		await upstream.notify("notifications/initialized");
-		// The bound is a real timer on a real socket; let it pass before the server speaks again.
-		await Bun.sleep(120);
+		// The socket is real, the bound's clock is not: sending cannot outrun it, and it passes before the server
+		// speaks again.
+		vi.useFakeTimers();
+		try {
+			await upstream.notify("notifications/initialized");
+			vi.advanceTimersByTime(timeoutMs + 1);
+		} finally {
+			vi.useRealTimers();
+		}
 		more.resolve();
 
 		expect(await withTimeout(delivered.promise, SETTLE_MS, "the stream ended with the send bound")).toBe(
@@ -1229,17 +1252,14 @@ describe("handshake-era Streamable HTTP resumption", () => {
 	});
 
 	it("ends a resume whose error body stalls with the caller's abort reason, without another POST", async () => {
-		const resumed = Promise.withResolvers<void>();
-		const { url, seen } = serveResumable(0, () => {
-			resumed.resolve();
-			return stalled("unavailable", { status: 503 });
-		});
+		const { url, seen } = serveResumable(0, () => stalled("unavailable", { status: 503 }));
 		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
+		// The POST's stream is the first response; the refused resume is the second.
+		const refused = responseHead(2);
 		const caller = new AbortController();
 		const reason = new Error("caller gave up");
 		const outcome = rejectionOf(upstream.request("tools/call", undefined, { signal: caller.signal }));
-		await resumed.promise;
-		await Bun.sleep(10);
+		await refused;
 
 		caller.abort(reason);
 
@@ -1312,18 +1332,25 @@ describe("handshake-era Streamable HTTP GET listener", () => {
 	});
 
 	it("stops reopening a listener that repeatedly closes without messages", async () => {
+		const retryPause = vi.spyOn(piUtils, "sleepLong").mockResolvedValue();
 		const fourth = Promise.withResolvers<void>();
 		const { url, seen } = serve(() => {
 			if (seen.length === 4) fourth.resolve();
-			return new Response("retry: 10\n\n", SSE);
+			return seen.length <= 4 ? new Response("retry: 10\n\n", SSE) : stalled(": open\n\n", SSE);
 		});
 		const upstream = await legacyUpstream(url, { timeoutMs: 0 });
 
 		await upstream.startSSEListener();
-
 		await withTimeout(fourth.promise, SETTLE_MS, "the listener never reached its retry budget");
-		await Bun.sleep(100);
-		expect(methodsOf(seen)).toEqual(["GET", "GET", "GET", "GET"]);
+
+		// Starting a listener does nothing while the old one still runs, so the fifth GET is either its retry, which
+		// pauses first, or the new listener, which shows the old one gave up.
+		while (seen.length === 4) {
+			await upstream.startSSEListener();
+			await scheduler.yield();
+		}
+		expect(retryPause).toHaveBeenCalledTimes(3);
+		expect(methodsOf(seen)).toEqual(["GET", "GET", "GET", "GET", "GET"]);
 	});
 
 	it("keeps polling a server that primes each listener with an event id and closes it", async () => {

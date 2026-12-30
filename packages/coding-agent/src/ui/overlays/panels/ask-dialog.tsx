@@ -842,29 +842,12 @@ export function AskDialog(props: AskDialogProps): JSXNode {
 			role="omp.ask.card"
 			gap="md"
 			transition="layout"
-			reveal="start"
 			term={() => (model.rev(), { model })}
 			onKey={key => model.key(key.id, key.text)}
 			onAction={(act, event) => model.action(act, event.key)}
 			onSelect={(item, event) => model.rowEvent("select", event.key, item)}
 			onActivate={(item, event) => model.rowEvent("activate", event.key, item)}
 		>
-			{() => {
-				model.rev();
-				const total = model.questions.length;
-				const answered = model.states.filter(isAnswered).length;
-				return (
-					<row key="head" motionKey="head" role="omp.ask.card.head" gap="sm" align="baseline" justify="between">
-						<text role="omp.ask.card.tag" spans={[{ s: "accent", t: "ask" }]} />
-						{total > 1 && (
-							<text
-								role="omp.ask.card.progress"
-								spans={[{ s: "muted", t: `${answered} of ${total} answered` }]}
-							/>
-						)}
-					</row>
-				);
-			}}
 			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (skip() ? "drop" : undefined)}>
 				{() => {
 					model.rev();
@@ -892,6 +875,19 @@ export function AskDialog(props: AskDialogProps): JSXNode {
 				);
 			}}
 			<row key="actions" motionKey="actions" role="omp.actions" align="center" gap="sm">
+				{() => {
+					model.rev();
+					const total = model.questions.length;
+					const answered = model.states.filter(isAnswered).length;
+					return (
+						total > 1 && (
+							<text
+								role="omp.ask.card.progress"
+								spans={[{ s: "muted", t: `${answered} of ${total} answered` }]}
+							/>
+						)
+					);
+				}}
 				{model.options.timeout !== undefined && model.options.timeout > 0 && (
 					<elapsed format="short" age={-model.options.timeout} />
 				)}

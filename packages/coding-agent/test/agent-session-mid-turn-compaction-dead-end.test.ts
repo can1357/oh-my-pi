@@ -3,7 +3,6 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { createMockModel, type MockModelOptions, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgCompaction } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import {
 	compactionResult,
 	inlineExtensionRunner,
@@ -97,66 +96,14 @@ describe("AgentSession mid-turn compaction dead-end", () => {
 		expect(state.notices.filter(message => message.includes(DEAD_END_WARNING))).toEqual([]);
 	});
 
-	it("attempts and warns once per oversized tool-loop turn when no cut point ever appears", async () => {
-		// No cut point ever exists (the oversized region is the latest turn): rescue and warning fire once per turn,
-		// then re-arm for the next user turn.
+	it("reports a turn without a cut point once and continues without another attempt", async () => {
 		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
-		const state = await createSession({
-			responses: [...toolLoop("noop-1", "noop-2"), ...toolLoop("noop-3", "noop-4")],
-		});
-		const warning = expect.stringContaining(DEAD_END_WARNING);
+		const state = await createSession({ responses: toolLoop("noop-1", "noop-2", "noop-3") });
+		const notices = [expect.stringContaining(DEAD_END_WARNING), expect.stringContaining("Compaction failed")];
 
-		await state.session.prompt("Run both tools before answering");
-		expect(state.notices).toEqual([warning]);
+		await state.session.prompt("Run the tools before answering");
+		expect(state.mock.calls).toHaveLength(4);
+		expect(state.notices).toEqual(notices);
 		expect(state.compactionStarts).toBe(1);
-
-		await state.session.prompt("Run two more tools before answering");
-		expect(state.notices).toEqual([warning, warning]);
-		expect(state.compactionStarts).toBe(2);
-	});
-
-	it("re-attempts after the new tool boundary finishes persisting (#7153)", async () => {
-		// message_end persistence is fire-and-forget: the re-arm probe must wait for the persistence barrier, or it
-		// sees the old no-cut-point branch and sends another over-threshold request.
-		let cutPointSeen = false;
-		vi.spyOn(compactionModule, "prepareCompaction").mockImplementation(entries => {
-			const secondBoundaryPersisted = entries.some(
-				entry =>
-					entry.type === "message" &&
-					entry.message.role === "assistant" &&
-					entry.message.content.some(block => block.type === "toolCall" && block.id === "noop-2"),
-			);
-			const firstKeptEntryId = entries.at(-1)?.id;
-			if (!secondBoundaryPersisted || !firstKeptEntryId) return undefined;
-			cutPointSeen = true;
-			return {
-				firstKeptEntryId,
-				messagesToSummarize: [{ role: "user", content: "old", timestamp: Date.now() }],
-				turnPrefixMessages: [],
-				recentMessages: [],
-				isSplitTurn: false,
-				tokensBefore: 190_000,
-				fileOps: { read: new Set(), written: new Set(), edited: new Set() },
-				settings: cfgCompaction.get(state.session.settings),
-			};
-		});
-		const state = await createSession({ responses: toolLoop("noop-1", "noop-2") });
-		vi.spyOn(state.session, "shake").mockResolvedValue({
-			mode: "elide",
-			toolResultsDropped: 0,
-			blocksDropped: 0,
-			tokensFreed: 0,
-		});
-		vi.spyOn(state.session, "getContextUsage").mockImplementation(() =>
-			cutPointSeen
-				? { tokens: 1_000, contextWindow: 200_000, percent: 0.5 }
-				: { tokens: 190_000, contextWindow: 200_000, percent: 95 },
-		);
-
-		await state.session.prompt("Run two tools before answering");
-
-		expect(state.notices.filter(message => message.includes(DEAD_END_WARNING))).toHaveLength(1);
-		expect(state.compactionStarts).toBe(2);
-		expect(state.compactionResults).toBe(1);
 	});
 });

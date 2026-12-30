@@ -7,8 +7,10 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import type { AdvisorToolFactory } from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { emptyUsage } from "../helpers/retry-fallback-harness";
 import { stubTool, useSessionHarness } from "../helpers/agent-session-8";
+import { withEnv } from "../helpers/Ucodingagen4";
 
 const harness = useSessionHarness();
+const MAIN_TOOLS = [stubTool("read"), stubTool("grep"), stubTool("bash")];
 
 function readTool(execute: AgentTool["execute"]): AgentTool {
 	return {
@@ -16,6 +18,7 @@ function readTool(execute: AgentTool["execute"]): AgentTool {
 		label: "read",
 		description: "read fixture",
 		parameters: type({ path: "string" }),
+		approval: args => (JSON.stringify(args).includes("ssh://") ? "exec" : "read"),
 		execute,
 	};
 }
@@ -41,6 +44,8 @@ function scripted(replies: Array<Partial<AssistantMessage>>) {
 			for (const block of reply.content) {
 				if (block.type === "text")
 					stream.push({ type: "text_delta", contentIndex: 0, delta: block.text, partial: reply });
+				if (block.type === "thinking")
+					stream.push({ type: "thinking_delta", contentIndex: 0, delta: block.thinking, partial: reply });
 			}
 			stream.push({ type: "done", reason: reply.stopReason === "toolUse" ? "toolUse" : "stop", message: reply });
 		});
@@ -112,12 +117,40 @@ describe("side turns with read tools", () => {
 		expect(release).toHaveBeenCalledTimes(1);
 	});
 
+	it("streams each round's thinking apart from the reply", async () => {
+		const sideRead = vi.fn<AgentTool["execute"]>(async () => ({ content: [{ type: "text", text: "x" }] }));
+		const { factory } = sideSlate(sideRead);
+		const { sideStreamFn } = scripted([
+			{
+				content: [{ type: "thinking", thinking: "Look first." }, call("c", "read", { path: "a" })],
+				stopReason: "toolUse",
+			},
+			{
+				content: [
+					{ type: "thinking", thinking: "Now answer." },
+					{ type: "text", text: "Done" },
+				],
+			},
+		]);
+		const { session } = harness.create({ tools: MAIN_TOOLS, config: { sideStreamFn, sideTools: factory } });
+		let thinking = "";
+		const result = await session.runEphemeralTurn({
+			promptText: "Look around",
+			readTools: { names: ["read"] },
+			onThinkingDelta: delta => {
+				thinking += delta;
+			},
+		});
+		expect(thinking).toBe("Look first.\n\nNow answer.");
+		expect(result.replyText).toBe("Done");
+	});
+
 	it("refuses calls past the round budget once, then stops", async () => {
 		const sideRead = vi.fn<AgentTool["execute"]>(async () => ({ content: [{ type: "text", text: "x" }] }));
 		const { factory } = sideSlate(sideRead);
 		const again = { content: [call("c", "read", { path: "a" })], stopReason: "toolUse" as const };
 		const { contexts, sideStreamFn } = scripted([again, again, again, again]);
-		const { session } = harness.create({ config: { sideStreamFn, sideTools: factory } });
+		const { session } = harness.create({ tools: MAIN_TOOLS, config: { sideStreamFn, sideTools: factory } });
 
 		await session.runEphemeralTurn({ promptText: "Look around", readTools: { names: ["read"], maxRounds: 1 } });
 
@@ -140,7 +173,7 @@ describe("side turns with read tools", () => {
 			again,
 			{ content: [{ type: "text", text: "Done" }] },
 		]);
-		const { session } = harness.create({ config: { sideStreamFn, sideTools: factory } });
+		const { session } = harness.create({ tools: MAIN_TOOLS, config: { sideStreamFn, sideTools: factory } });
 
 		const result = await session.runEphemeralTurn({ promptText: "Look around", readTools: { names: ["read"] } });
 		expect(result.replyText).toBe("Done");
@@ -158,6 +191,7 @@ describe("side turns with read tools", () => {
 		});
 		const second = scripted([again, { content: [{ type: "text", text: "late" }] }]);
 		const { session: cancelled } = harness.create({
+			tools: MAIN_TOOLS,
 			config: { sideStreamFn: second.sideStreamFn, sideTools: hanging.factory },
 		});
 		const abort = new AbortController();
@@ -184,7 +218,7 @@ describe("side turns with read tools", () => {
 		];
 		for (const reply of cases) {
 			const { contexts, sideStreamFn } = scripted([reply]);
-			const { session } = harness.create({ config: { sideStreamFn, sideTools: factory } });
+			const { session } = harness.create({ tools: MAIN_TOOLS, config: { sideStreamFn, sideTools: factory } });
 			await session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["read"] } });
 			expect(contexts).toHaveLength(1);
 		}
@@ -197,7 +231,7 @@ describe("side turns with read tools", () => {
 		const { contexts, sideStreamFn } = scripted([
 			{ content: [{ type: "text", text: "Answer" }, call("c", "grep", { path: "a" })], stopReason: "toolUse" },
 		]);
-		const { session } = harness.create({ config: { sideStreamFn, sideTools: factory } });
+		const { session } = harness.create({ tools: MAIN_TOOLS, config: { sideStreamFn, sideTools: factory } });
 
 		await session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["grep"] } });
 		expect(create).not.toHaveBeenCalled();
@@ -217,6 +251,7 @@ describe("side turns with read tools", () => {
 			label: "grep",
 			description: "grep fixture whose schema owns `i`",
 			parameters: type({ i: "string", path: "string" }),
+			approval: "read",
 			execute: record("grep"),
 		};
 		const factory: AdvisorToolFactory = {
@@ -233,7 +268,7 @@ describe("side turns with read tools", () => {
 			},
 			{ content: [{ type: "text", text: "Done" }] },
 		]);
-		const { session } = harness.create({ config: { sideStreamFn, sideTools: factory } });
+		const { session } = harness.create({ tools: MAIN_TOOLS, config: { sideStreamFn, sideTools: factory } });
 
 		await session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["read", "grep"] } });
 
@@ -243,13 +278,77 @@ describe("side turns with read tools", () => {
 		]);
 	});
 
+	it("refuses a call of an allowed tool that does more than read", async () => {
+		const sideRead = vi.fn<AgentTool["execute"]>(async () => ({ content: [{ type: "text", text: "x" }] }));
+		const { factory } = sideSlate(sideRead);
+		const { contexts, sideStreamFn } = scripted([
+			{ content: [call("c", "read", { path: "ssh://host/file" })], stopReason: "toolUse" },
+			{ content: [{ type: "text", text: "Done" }] },
+		]);
+		const { session } = harness.create({
+			tools: MAIN_TOOLS,
+			config: { sideStreamFn, sideTools: factory },
+		});
+
+		await session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["read"] } });
+
+		expect(sideRead).not.toHaveBeenCalled();
+		expect(toolResults(contexts[1]!)[0]).toMatchObject({ toolCallId: "c", isError: true });
+	});
+
+	it("runs the Tern tool only for a turn that asks for it, never main's bash", async () => {
+		const mainBash = vi.fn<AgentTool["execute"]>(async () => ({ content: [{ type: "text", text: "main" }] }));
+		const ternBash = vi.fn<AgentTool["execute"]>(async () => ({ content: [{ type: "text", text: "blocks" }] }));
+		const { factory } = sideSlate(async () => ({ content: [] }));
+		for (const tern of ["look", undefined] as const) {
+			const { contexts, sideStreamFn } = scripted([
+				{ content: [call("c", "bash", { command: "tern ls" })], stopReason: "toolUse" },
+				{ content: [{ type: "text", text: "Done" }] },
+			]);
+			const { session } = harness.create({
+				tools: [stubTool("read"), { ...stubTool("bash"), execute: mainBash }],
+				config: {
+					sideStreamFn,
+					sideTools: factory,
+					sideTernTool: () => ({
+						name: "bash",
+						label: "Tern",
+						description: "tern fixture",
+						parameters: type({ command: "string" }),
+						approval: "read",
+						execute: ternBash,
+					}),
+				},
+			});
+			// The reminder names the session's own pane; the tool is only ever offered inside one.
+			await withEnv({ TERN_PANE_SOCKET: "/tmp/tern.sock", TERN_PANE: "5" }, () =>
+				session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["read"], tern } }),
+			);
+			expect(toolResults(contexts[1]!)[0]?.isError).toBe(!tern);
+		}
+		expect(ternBash).toHaveBeenCalledTimes(1);
+		expect(mainBash).not.toHaveBeenCalled();
+	});
+
+	it("offers no Tern tool to a session without bash", async () => {
+		const sideTernTool = vi.fn(() => undefined);
+		const { factory } = sideSlate(async () => ({ content: [] }));
+		const { sideStreamFn } = scripted([{ content: [{ type: "text", text: "Done" }] }]);
+		const { session } = harness.create({
+			tools: [stubTool("read")],
+			config: { sideStreamFn, sideTools: factory, sideTernTool },
+		});
+		await session.runEphemeralTurn({ promptText: "Q", readTools: { names: ["read"], tern: "actions" } });
+		expect(sideTernTool).not.toHaveBeenCalled();
+	});
+
 	it("runs no tool without readTools, as before", async () => {
 		const sideRead = vi.fn<AgentTool["execute"]>(async () => ({ content: [{ type: "text", text: "x" }] }));
 		const { factory, create } = sideSlate(sideRead);
 		const { contexts, sideStreamFn } = scripted([
 			{ content: [{ type: "text", text: "Answer" }, call("c", "read", { path: "a" })], stopReason: "toolUse" },
 		]);
-		const { session } = harness.create({ config: { sideStreamFn, sideTools: factory } });
+		const { session } = harness.create({ tools: MAIN_TOOLS, config: { sideStreamFn, sideTools: factory } });
 
 		expect((await session.runEphemeralTurn({ promptText: "Question" })).replyText).toBe("Answer");
 		expect(contexts).toHaveLength(1);

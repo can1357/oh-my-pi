@@ -1,4 +1,5 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { scheduler } from "node:timers/promises";
+import { afterAll, describe, expect, test, vi } from "bun:test";
 import { isPuppeteerTimeout, loadPuppeteer } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { navigateMainFrame } from "@oh-my-pi/pi-coding-agent/tools/browser/navigation";
 import { getTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
@@ -42,17 +43,24 @@ test("raises a main-frame wait past its timeout as Puppeteer's timeout, still na
 	} as unknown as Page;
 	const nameDescriptor = Object.getOwnPropertyDescriptor(TimeoutError, "name")!;
 	Object.defineProperty(TimeoutError, "name", { ...nameDescriptor, value: "Og" });
-	// Real time on purpose: the wait polls the frame on a timer and must stop reading at its deadline.
-	const late = setTimeout(() => events.add("load"), 90);
+	vi.useFakeTimers();
 	try {
-		const error = await navigateMainFrame(page, "load", 60, undefined, async () => null).catch(err => err);
+		const navigation = navigateMainFrame(page, "load", 60, undefined, async () => null).catch(err => err);
+		// The wait polls every 50 ms and must read last at its deadline, before the load that lands at 90 ms.
+		setTimeout(() => events.add("load"), 90);
+		for (const ms of [50, 10, 40]) {
+			// The frame is a stub, so one loop turn takes the wait to its next timer.
+			await scheduler.yield();
+			vi.advanceTimersByTime(ms);
+		}
+		const error = await navigation;
 		// tab.goto stops the pending load only for an error it recognizes as Puppeteer's timeout.
 		expect(isPuppeteerTimeout(error)).toBe(true);
 		// back/forward/reload pass this error to the agent's cell, which may match on the name.
 		expect(error.name).toBe("TimeoutError");
 		expect(error.message).toBe("Navigation timeout of 60 ms exceeded");
 	} finally {
-		clearTimeout(late);
+		vi.useRealTimers();
 		Object.defineProperty(TimeoutError, "name", nameDescriptor);
 	}
 });

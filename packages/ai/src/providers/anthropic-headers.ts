@@ -58,6 +58,8 @@ const claudeCodeBeta = "claude-code-20250219";
 const oauthAuthBeta = "oauth-2025-04-20";
 export const midConversationSystemClearAtBeta = "mid-conversation-system-clear-at-2026-08-21";
 export const midConversationToolChangesBeta = "mid-conversation-tool-changes-2026-07-01";
+/** Gates `tool_addition` blocks that define a tool by value; rides only on requests that carry one. */
+export const inlineToolsBeta = "inline-tools-2026-09-15";
 /** Gates per-message `output_config`: the documented name, sent everywhere but the OAuth profile. */
 export const midConversationOutputConfigBeta = "mid-conversation-output-config-2026-07-01";
 /** Claude Code's name for {@link midConversationOutputConfigBeta}, used only by its OAuth profile. */
