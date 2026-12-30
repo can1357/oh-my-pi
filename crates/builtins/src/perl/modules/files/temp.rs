@@ -36,8 +36,7 @@ pub(super) fn load(interp: &mut Interp<'_>) -> PResult<()> {
 		("DESTROY", destroy), ("unlink0", |i, a, _| unlink(i, a, false)), ("unlink1", |i, a, _| unlink(i, a, true)),
 		("cleanup", |i, _, _| { cleanup(i, false); one(Value::Undef) }), ("safe_level", safe_level),
 	]);
-	let rmtree_cv = interp.glob("File::Path::rmtree").code.borrow().clone();
-	interp.glob("File::Temp::rmtree").code.replace(rmtree_cv);
+	super::super::alias(interp, "File::Path::rmtree", "File::Temp::rmtree", b'&');
 	let dir = "File::Temp::Dir";
 	version(interp, dir, "0.2311");
 	define(interp, dir, &[("dirname", filename), ("STRINGIFY", filename), ("unlink_on_destroy", unlink_on_destroy),
