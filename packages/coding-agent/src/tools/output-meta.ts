@@ -426,19 +426,40 @@ export function outputMeta(): OutputMetaBuilder {
 // Tool wrapper
 // =============================================================================
 
-const noticeAppliedMeta = new WeakSet<OutputMeta>();
+function noticeSurvivesInContent(content: readonly UserContentBlock[], notice: string): boolean {
+	const text = notice.trim();
+	return content.some(block => block.type === "text" && block.text.includes(text));
+}
 
-/**
- * Append output notice to tool result content if meta is present and its notice
- * has not already been appended (for example, when a shadowing extension tool
- * delegates to a wrapped built-in via `ctx.invokeTool`).
- */
-function appendOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
-	if (!meta || noticeAppliedMeta.has(meta)) return content;
+/** Remove a notice an inner wrapper appended, so outer spill measures and saves only the tool output. */
+function stripAppliedOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
 	const notice = formatOutputNotice(meta);
 	if (!notice) return content;
+	const trimmed = notice.trim();
+	let changed = false;
+	const result: UserContentBlock[] = [];
+	for (const block of content) {
+		if (block.type !== "text" || !block.text.includes(trimmed)) {
+			result.push(block);
+			continue;
+		}
+		changed = true;
+		const text = block.text.includes(notice) ? block.text.replace(notice, "") : block.text.replace(trimmed, "");
+		if (text.length > 0) result.push({ ...block, text });
+	}
+	return changed ? result : content;
+}
 
-	noticeAppliedMeta.add(meta);
+/**
+ * Append output notice to tool result content if meta is present and the notice
+ * does not already survive in the content (for example, when a shadowing
+ * extension tool delegates to a wrapped built-in via `ctx.invokeTool`).
+ */
+function appendOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
+	if (!meta) return content;
+	const notice = formatOutputNotice(meta);
+	if (!notice || noticeSurvivesInContent(content, notice)) return content;
+
 	const result = [...content];
 	for (let i = result.length - 1; i >= 0; i--) {
 		const item = result[i];
@@ -599,10 +620,15 @@ async function spillLargeResultToArtifact(
 	// an artifact's page into another artifact (repeatedly, on subsequent artifact reads).
 	if (existingMeta?.pagedSource) return result;
 
+	// An inner wrapper may already have appended the formatted notice. Measure and save
+	// only the tool output: notice chrome must not push a body over the threshold, nor
+	// be written into the artifact and duplicated on the spilled result.
+	const spillContent = stripAppliedOutputNotice(result.content, existingMeta);
+
 	// Measure total text content. `totalLength` is the UTF-16 length of the "\n"-joined text.
 	const textParts: string[] = [];
 	let totalLength = -1;
-	for (const block of result.content) {
+	for (const block of spillContent) {
 		if (block.type === "text" && block.text) {
 			textParts.push(block.text);
 			totalLength += block.text.length + 1;
@@ -660,7 +686,7 @@ async function spillLargeResultToArtifact(
 
 	// Replace text blocks with single truncated block, keep non-text media blocks
 	const newContent: UserContentBlock[] = [];
-	for (const block of result.content) {
+	for (const block of spillContent) {
 		if (block.type !== "text") {
 			newContent.push(block);
 		}

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
+- Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
+
+### Fixed
+
+- Tool output notices are no longer lost when a shadowing tool replaces the result content or duplicated when it clones the metadata, and inner notice text no longer pushes a near-threshold body into an artifact spill or gets written into the artifact ([#24884](https://github.com/can1357/oh-my-pi/pull/24884), [#23740](https://github.com/can1357/oh-my-pi/issues/23740)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
