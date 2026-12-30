@@ -87,17 +87,6 @@ function mask(text: string): string {
 	return "•".repeat([...text].length);
 }
 
-/** Map a UTF-16 offset in `text` onto its bullet offset in `mask(text)`. */
-function maskCursor(text: string, cursor: number): number {
-	let count = 0;
-	for (let i = 0; i < cursor && i < text.length;) {
-		const cp = text.codePointAt(i)!;
-		i += cp > 0xffff ? 2 : 1;
-		count++;
-	}
-	return count;
-}
-
 /** A text box's Vim state as Tern shows it: the mode badge and, in Visual modes, the selection's anchor. */
 function vimProps(model: HtmlFormModel, box: TextBox, cursor: number): { mode?: string; anchor?: number } {
 	const vim = model.vim(box);
@@ -230,7 +219,7 @@ function OpenField(props: {
 			<input
 				sendable={false}
 				text={secret ? mask(answer.text.text) : answer.text.text}
-				cursor={secret ? maskCursor(answer.text.text, answer.text.cursor) : answer.text.cursor}
+				cursor={secret ? mask(answer.text.text.slice(0, answer.text.cursor)).length : answer.text.cursor}
 				decor={secret ? undefined : editorDecor(answer.document)}
 				onEdit={edit => model.edit({ kind: "text", field: index }, edit)}
 				placeholder={field.placeholder || undefined}

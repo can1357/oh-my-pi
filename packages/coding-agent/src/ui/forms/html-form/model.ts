@@ -141,16 +141,6 @@ function boxKey(box: TextBox): string {
 	return box.kind === "note" ? "note" : `${box.kind}:${box.field}`;
 }
 
-/** Map a bullet (code-point) offset back to a UTF-16 offset in `text`. */
-function unmaskCursor(text: string, cursor: number): number {
-	let i = 0;
-	for (let count = 0; count < cursor && i < text.length; count++) {
-		const cp = text.codePointAt(i)!;
-		i += cp > 0xffff ? 2 : 1;
-	}
-	return i;
-}
-
 function emptyAnswer(field: FormField): FieldAnswer {
 	const text = field.kind === "text" ? field.value : "";
 	const checked = field.kind === "choice" ? field.options.flatMap((o, i) => (o.checked ? [i] : [])) : [];
@@ -386,8 +376,10 @@ export class HtmlFormModel {
 			else this.#splice(box, edit.from, edit.to, edit.text, edit.cursor);
 		} else {
 			const next = secret ? applyMaskedEdit(line, edit) : applyEdit(line, edit);
-			if (next)
-				this.#editBox(box, secret ? { text: next.text, cursor: unmaskCursor(next.text, next.cursor) } : next);
+			if (!next) return;
+			// A masked edit counts its cursor in bullets, one per code point.
+			const cursor = secret ? [...next.text].slice(0, next.cursor).join("").length : next.cursor;
+			this.#editBox(box, { text: next.text, cursor });
 		}
 	}
 
