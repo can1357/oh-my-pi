@@ -13,7 +13,8 @@
  *
  * The spill file is unlinked once open where the system allows it (POSIX), so a crash leaves nothing
  * behind; elsewhere it is removed when its store is collected. A store lives as long as any entry
- * still stows a field in it, including entries a manager snapshot or clone shares.
+ * still stows a field in it, including entries a manager snapshot or clone shares. The files of a
+ * worker thread's stores are closed by the main thread ({@link setSpillFileOwner}).
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -62,15 +63,48 @@ function recordOf(holder: object): ColdRecord {
 /** Nesting depth of {@link readColdTransiently}: while positive, loads leave fields stowed. */
 let transientReads = 0;
 
-/** Closes (and, where it could not be unlinked while open, removes) the spill file of a collected store. */
-const spillFiles = new FinalizationRegistry<{ fd: number; file: string | undefined }>(({ fd, file }) => {
+/** One open spill file. */
+export interface SpillFile {
+	readonly fd: number;
+	/** Where the file is, when it could not be unlinked while open. */
+	readonly path: string | undefined;
+}
+
+/** Closes this thread's spill files in its place; see {@link setSpillFileOwner}. */
+export interface SpillFileOwner {
+	/** A store opened `file`, which the owner closes from here on. */
+	opened(file: SpillFile): void;
+	/** The store of the file open as `fd` was collected. */
+	collected(fd: number): void;
+}
+
+let spillFileOwner: SpillFileOwner | undefined;
+
+/**
+ * Hand the files opened from now on to `owner`. For a worker thread, which can be terminated before
+ * its finalizers run while its descriptors stay open in the process.
+ */
+export function setSpillFileOwner(owner: SpillFileOwner): void {
+	spillFileOwner = owner;
+}
+
+/** Closes (and, where it could not be unlinked while open, removes) a spill file nothing reads any more. */
+export function closeSpillFile(file: SpillFile): void {
 	try {
-		fs.closeSync(fd);
-		if (file) fs.unlinkSync(file);
+		fs.closeSync(file.fd);
+		if (file.path) fs.unlinkSync(file.path);
 	} catch {
 		// Already gone; nothing else holds the descriptor.
 	}
-});
+}
+
+/** Lets go of the spill file of a collected store. */
+const spillFiles = new FinalizationRegistry<{ file: SpillFile; owner: SpillFileOwner | undefined }>(
+	({ file, owner }) => {
+		if (owner) owner.collected(file.fd);
+		else closeSpillFile(file);
+	},
+);
 
 /**
  * Run `read` with stowed fields loaded for it alone: fields it reads stay stowed. For synchronous
@@ -120,7 +154,10 @@ export class ColdStore {
 			}
 		}
 		const store = new ColdStore(fd);
-		spillFiles.register(store, { fd, file: unlinked ? undefined : file });
+		const spill: SpillFile = { fd, path: unlinked ? undefined : file };
+		const owner = spillFileOwner;
+		owner?.opened(spill);
+		spillFiles.register(store, { file: spill, owner });
 		return store;
 	}
 
