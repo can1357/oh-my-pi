@@ -102,10 +102,11 @@ export interface TerminalInput extends Pick<
 	readonly tspExpected: boolean;
 	/**
 	 * `listener` runs when the startup batch that carried the TSP `hello`
-	 * settles (its DA1 answer, or the reply deadline): a `hello` reply not seen
-	 * by then is not coming. Never under tmux, which answers DA1 itself.
+	 * settles: on its DA1 answer, after which a `hello` reply not yet seen is
+	 * not coming, or `expired`, when the reply deadline passed with neither.
+	 * Never under tmux, which answers DA1 itself.
 	 */
-	onHelloSettled(listener: () => void): () => void;
+	onHelloSettled(listener: (expired: boolean) => void): () => void;
 }
 
 export type { InputEvent, TerminalCapabilities };

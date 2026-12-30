@@ -291,9 +291,11 @@ export function nativeFeature(name: string): boolean {
 
 /**
  * How long an optimistic native start (a Tern pane) waits for the terminal's
- * `hello` reply before it falls back to the terminal renderer.
+ * `hello` reply before it falls back to the terminal renderer. As long as the
+ * driver waits for any probe reply: a Tern busy restarting many panes answers
+ * seconds late, and the fallback lasts for the whole session.
  */
-export const HELLO_CONFIRM_MS = 1000;
+export const HELLO_CONFIRM_MS = 5000;
 /**
  * A confirm deadline that fired later than this ran after an event-loop stall,
  * possibly with the reply already queued on stdin: it re-arms this long so
@@ -673,8 +675,11 @@ export async function startHost(options: HostOptions): Promise<Host> {
 			settle();
 			if (unconfirmed.hello.hour12 !== undefined) changed();
 		});
-		const offSettled = driver.onHelloSettled(() => {
-			if (unconfirmed.confirmation === "assumed") fallBack("the DA1 sentinel came before a TSP hello reply");
+		// An expired probe is no answer: the deadline below owns a silent terminal, and waits out a stall.
+		const offSettled = driver.onHelloSettled(expired => {
+			if (!expired && unconfirmed.confirmation === "assumed") {
+				fallBack("the DA1 sentinel came before a TSP hello reply");
+			}
 		});
 		let cancelDeadline = (): void => {};
 		const arm = (delay: number): void => {

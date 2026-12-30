@@ -146,7 +146,7 @@ describe("ordered terminal handoff", () => {
 			expect(term.raw()).toBe(false);
 		} else {
 			await setImmediate();
-			clock.advance(1000);
+			clock.advance(5000);
 		}
 		await stopped;
 		expect(term.raw()).toBe(false);
