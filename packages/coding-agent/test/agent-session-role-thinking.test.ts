@@ -446,15 +446,16 @@ describe("AgentSession role model thinking behavior", () => {
 		expect(thinkingEntries()).toHaveLength(1);
 	});
 
-	it("preserves the resolved auto level when a later classification fails", async () => {
+	it("falls back to the default auto level when a later classification fails", async () => {
 		classifier().mockResolvedValueOnce(Effort.Low).mockRejectedValueOnce(new Error("classifier down"));
-		autoSession();
+		const { model } = autoSession();
+		const fallback = resolveProvisionalAutoLevel(model);
 		await session.prompt("Handle a straightforward update");
 		const receiptCount = thinkingEntries().length;
 		await session.prompt("Investigate another update");
 
-		expectAuto(Effort.Low, Effort.Low);
-		expect(thinkingEntries()).toHaveLength(receiptCount);
+		expectAuto(fallback, fallback);
+		expect(thinkingEntries()).toHaveLength(receiptCount + 1);
 	});
 
 	it("skips classification for synthetic turns", async () => {

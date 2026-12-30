@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Auto thinking now falls back to the model's default level when classification fails, instead of keeping the level the previous turn picked ([#23203](https://github.com/can1357/oh-my-pi/pull/23203) by [@Mirr0ch1](https://github.com/Mirr0ch1))
+
 ### Fixed
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
