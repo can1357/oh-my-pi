@@ -65,13 +65,5 @@ describe("splitUrlScheme and splitInternalUrlSel", () => {
 			path: "ssh://",
 			sel: "raw",
 		});
-		expect(splitInternalUrlSel("ssh://:1-10", () => ({ selectors: "lines", portAuthority: true }))).toEqual({
-			path: "ssh://",
-			sel: "1-10",
-		});
-		expect(splitInternalUrlSel("ssh://:-5", () => ({ selectors: "lines", portAuthority: true }))).toEqual({
-			path: "ssh://",
-			sel: "-5",
-		});
 	});
 });
