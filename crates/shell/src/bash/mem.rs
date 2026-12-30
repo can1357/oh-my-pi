@@ -35,6 +35,8 @@ pub struct PipeState {
 	buf:     VecDeque<u8>,
 	readers: usize,
 	writers: usize,
+	/// A read was tried, whether or not it got anything.
+	polled:  bool,
 	/// Tasks waiting for data (readers) or room (writers).
 	waiters: Vec<Waker>,
 	/// Gets a copy of every byte written ([`tapped_pipe`]); closed and
@@ -95,6 +97,13 @@ pub fn tapped_pipe(mirror: Arc<dyn PipeMirror>) -> (PipeReader, PipeWriter) {
 }
 
 impl PipeReader {
+	/// Whether nobody ever read from the pipe and nothing is left to read: it
+	/// is empty and has no writer.
+	pub fn ended_unread(&self) -> bool {
+		let s = self.0.lock();
+		!s.polled && s.writers == 0 && s.buf.is_empty()
+	}
+
 	/// Push `bytes` back ahead of the buffered data (beyond the capacity if
 	/// need be) and wake the waiters
 	/// ([`FdRef::end_read_ahead`](crate::bash::FdRef::end_read_ahead)).
@@ -136,6 +145,7 @@ fn unsupported<T>() -> Poll<io::Result<T>> {
 impl File for PipeReader {
 	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
 		let mut s = self.0.lock();
+		s.polled = true;
 		if s.buf.is_empty() {
 			if s.writers == 0 {
 				return Poll::Ready(Ok(0));
@@ -341,6 +351,8 @@ pub enum MemImage {
 	Pipe {
 		/// Buffered bytes.
 		buf:     Vec<u8>,
+		/// A read was tried.
+		polled:  bool,
 		/// A vproc waited on the pipe (for data or room): the restored pipe
 		/// wakes the engine on its next change, as the original would have.
 		waiting: bool,
@@ -378,6 +390,7 @@ impl MemFile {
 				let s = s.lock();
 				MemImage::Pipe {
 					buf:     s.buf.iter().copied().collect(),
+					polled:  s.polled,
 					waiting: !s.waiters.is_empty(),
 				}
 			},
@@ -487,7 +500,7 @@ impl MemObj {
 	/// Rebuild from an image; a pipe starts without ends.
 	pub fn rebuild(img: MemImage, engine: &Waker) -> Self {
 		match img {
-			MemImage::Pipe { buf, waiting } => {
+			MemImage::Pipe { buf, polled, waiting } => {
 				let waiters = if waiting {
 					vec![engine.clone()]
 				} else {
@@ -495,6 +508,7 @@ impl MemObj {
 				};
 				Self::Pipe(Arc::new(Mutex::new(PipeState {
 					buf: buf.into(),
+					polled,
 					waiters,
 					..PipeState::default()
 				})))

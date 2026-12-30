@@ -1,11 +1,10 @@
 import type { FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
-import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { base64ImageDataFailureReason, isRecord, parseImageMetadata, USER_AGENT } from "@oh-my-pi/pi-utils";
 import type { ApiKey } from "../auth-retry";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import { applyInferenceHeaders } from "../providers/inference-headers";
 import type { ImageContent } from "../types";
+import { mediaRequestError, mediaRequestHeaders, modelHeaders } from "../utils/media-request";
 import type { GeneratedImage, ImageInput } from "./types";
 
 export class ImageApiError extends AIError.ProviderHttpError {
@@ -39,28 +38,6 @@ export function imageBaseUrl(model: Model): string {
 	return model.baseUrl.replace(/\/+$/, "");
 }
 
-export async function modelHeaders(model: Model, signal?: AbortSignal): Promise<Record<string, string>> {
-	return { ...model.headers, ...(await model.resolveHeaders?.(signal)) };
-}
-
-/** {@link modelHeaders} plus, for Stencil Cloud, the client and session attribution its chat requests carry. */
-async function requestHeaders(
-	model: Model,
-	sessionId: string | undefined,
-	signal: AbortSignal | undefined,
-): Promise<Record<string, string>> {
-	const headers = await modelHeaders(model, signal);
-	if (model.provider === STENCIL_PROVIDER) {
-		applyInferenceHeaders(headers, {
-			provider: model.provider,
-			protocol: "openai",
-			sessionId,
-			compat: model.compat,
-		});
-	}
-	return headers;
-}
-
 export function errorMessage(rawText: string): string {
 	try {
 		const parsed = JSON.parse(rawText) as { detail?: string; error?: { message?: string } };
@@ -73,10 +50,14 @@ export function errorMessage(rawText: string): string {
 async function parseImageApiResponse(model: Model, response: Response): Promise<unknown> {
 	const text = await response.text();
 	if (!response.ok) {
-		throw new ImageApiError(
-			`${model.provider}/${model.id} image request failed (${response.status}): ${errorMessage(text)}`,
-			response.status,
-			{ headers: response.headers },
+		throw mediaRequestError(
+			model,
+			new ImageApiError(
+				`${model.provider}/${model.id} image request failed (${response.status}): ${errorMessage(text)}`,
+				response.status,
+				{ headers: response.headers },
+			),
+			text,
 		);
 	}
 	try {
@@ -109,7 +90,7 @@ export async function postJson(options: {
 			const response = await options.fetch(url, {
 				method: "POST",
 				headers: {
-					...(await requestHeaders(options.model, options.sessionId, options.signal)),
+					...(await mediaRequestHeaders(options.model, options.sessionId, options.signal)),
 					Authorization: `Bearer ${key}`,
 					"Content-Type": "application/json",
 					"User-Agent": USER_AGENT,
@@ -184,12 +165,12 @@ export async function decodeImageResponse(
 	const images: GeneratedImage[] = [];
 	for (const item of root.data) {
 		if (item === null || typeof item !== "object") continue;
-		const image = item as { b64_json?: unknown; url?: unknown; media_type?: unknown };
+		const image = item as { b64_json?: unknown; url?: unknown; media_type?: unknown; mime_type?: unknown };
+		// OpenRouter names the type `media_type`; xAI and Stencil Cloud name it `mime_type`.
+		const reportedType = image.media_type ?? image.mime_type;
 		if (typeof image.b64_json === "string" && image.b64_json.length > 0) {
 			const mimeType =
-				typeof image.media_type === "string"
-					? image.media_type
-					: (sniffBase64ImageMimeType(image.b64_json) ?? "image/png");
+				typeof reportedType === "string" ? reportedType : (sniffBase64ImageMimeType(image.b64_json) ?? "image/png");
 			images.push({ data: image.b64_json, mimeType });
 		} else if (typeof image.url === "string" && image.url.length > 0) {
 			images.push(await imageFromUrl(image.url, fetch, signal));

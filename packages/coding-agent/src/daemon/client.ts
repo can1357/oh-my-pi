@@ -24,6 +24,7 @@ import {
 	withTimeout,
 } from "@oh-my-pi/pi-utils";
 import { getDotenvProjectDir } from "@oh-my-pi/pi-utils/dotenv-pin";
+import { withoutBashSession } from "../exec/session-processes";
 import { resolveCliEntryCmd, resolveWorkerSpawnCmd } from "../subprocess/worker-client";
 import { daemonBuildId } from "./build";
 import { claimDaemonLaunch, liveHandover, noteLaunchedDaemon, startingDaemon } from "./launch";
@@ -224,7 +225,8 @@ function dial(): Promise<IpcConnection> {
  * running process's cwd cannot be removed or renamed. Only the no-host
  * fallback pins a cwd, because its entry path is relative to it. For the same
  * reason it starts without the launch project's dotenv values, which every unit
- * it spawns would otherwise inherit for the daemon's whole life (issue #22264).
+ * it spawns would otherwise inherit for the daemon's whole life (issue #22264),
+ * and without the tag of a bash call it was started from.
  *
  * It also leaves this process's tree, so a host that kills this session's
  * descendants does not take down the daemon every other session shares:
@@ -241,7 +243,7 @@ function spawnDaemon(): number {
 	return spawnBreakaway({
 		application,
 		args,
-		env: filterChildShellEnv(Bun.env, getDotenvProjectDir()),
+		env: withoutBashSession(filterChildShellEnv(Bun.env, getDotenvProjectDir())),
 		cwd: spawn.cwd ?? daemonDir(),
 	});
 }
