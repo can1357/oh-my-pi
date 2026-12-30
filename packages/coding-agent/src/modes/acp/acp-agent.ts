@@ -91,6 +91,7 @@ import { BlobStore, resolveImageDataSync } from "../../session/blob-store";
 import { isSilentAbort, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { createSkillPromptMessage } from "../skill-command";
 import type { UsageStatistics } from "../../session/session-entries";
+import { readSessionHeaderIdSync } from "../../session/session-header-id";
 import { isEmptySession, type SessionInfo as StoredSessionInfo } from "../../session/session-listing";
 import { SessionManager } from "../../session/session-manager";
 import { FileSessionStorage } from "../../session/session-storage";
@@ -3864,18 +3865,24 @@ export class AcpAgent implements Agent {
 			const manager = record.session.sessionManager;
 			const sessionPath = manager.getSessionFile();
 			// A moved handle and a separate load can both write this file; none may outlive it.
-			for (const [handle, writer] of Array.from(this.#sessions)) {
-				if (writer.session.sessionManager.getSessionId() === durableId) {
-					await this.#closeManagedSession(handle, writer);
+			const closeWriters = async (): Promise<void> => {
+				for (const [handle, writer] of Array.from(this.#sessions)) {
+					if (writer.session.sessionManager.getSessionId() === durableId) {
+						await this.#closeManagedSession(handle, writer);
+					}
 				}
-			}
+			};
 			if (sessionPath) {
-				// The closed writers released their leases. The lease is claimed again and held through the unlink, so a
-				// process that opens the transcript meanwhile is refused instead of keeping a writer open on a deleted file.
-				const owned = await new FileSessionStorage().withSessionLease(durableId, () =>
-					manager.dropSession(sessionPath),
-				);
+				// Claimed before any writer closes, so a refusal (another process holds the session, or the daemon cannot
+				// say) leaves the live session open. Closing releases this realm's own writer, so the claim is taken first and
+				// held across the close and the unlink: no refusal can follow a close.
+				const owned = await new FileSessionStorage().withSessionLease(durableId, async () => {
+					await closeWriters();
+					await manager.dropSession(sessionPath);
+				});
 				if (!owned) throw sessionOwnedElsewhere();
+			} else {
+				await closeWriters();
 			}
 			// Deleting a moved handle removes another file, so the handle's own transcript remains.
 			if (durableId !== sessionId) await this.#markHandleDeleted(sessionId);
@@ -3886,15 +3893,23 @@ export class AcpAgent implements Agent {
 			(await this.#findStoredSessionById(sessionId));
 		if (!stored) throw RequestError.resourceNotFound(sessionId);
 		const storage = new FileSessionStorage();
-		// Held from the lease claim through the unlink, so another process cannot open the transcript between them.
-		const owned = await storage.withSessionLease(stored.id, async () => {
+		const unlink = async (): Promise<void> => {
 			try {
 				await storage.deleteSessionWithArtifacts(stored.path);
 			} catch (error) {
 				if (!isEnoent(error)) throw error;
 			}
-		});
-		if (!owned) throw sessionOwnedElsewhere();
+		};
+		// The id the file holds now, not the one the listing gave: a file replaced since the listing may name another
+		// session, and that session's lease guards the unlink. A file with no readable header names no owner to guard.
+		const ownerId = readSessionHeaderIdSync(stored.path);
+		if (ownerId === undefined) {
+			await unlink();
+		} else {
+			// Held from the lease claim through the unlink, so another process cannot open the transcript between them.
+			const owned = await storage.withSessionLease(ownerId, unlink);
+			if (!owned) throw sessionOwnedElsewhere();
+		}
 		if (stored.id !== sessionId) await this.#markHandleDeleted(sessionId);
 		return {};
 	}
