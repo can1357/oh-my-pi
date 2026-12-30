@@ -701,6 +701,66 @@ describe("countMessage replayed thinking", () => {
 		expect(new Tokenizer(model).countMessage(signedTurn(from, VISIBLE))).toBe(VISIBLE_TOKENS);
 	});
 
+	test("counts a model registered again on another deployment as a fresh registration of it does", () => {
+		// If this regresses, a model registered again with its deployment changed (compat.officialEndpoint) keeps the
+		// tokenizer built for the old deployment, which replays another Claude model's signed turn as the old one did.
+		const from = bundled("anthropic", "claude-opus-5");
+		const official = {
+			...opus,
+			compat: { ...opus.compat, officialEndpoint: true },
+			thinking: { ...opus.thinking, prefixBinding: false },
+		} as unknown as typeof opus;
+		const other = { ...official, compat: { ...official.compat, officialEndpoint: false } } as unknown as typeof opus;
+		const fresh = (model: typeof opus) => new Tokenizer(model).countMessage(signedTurn(from, VISIBLE));
+		// The deployment decides the count, so the case can fail.
+		expect(fresh(other)).not.toBe(fresh(official));
+		expect(new Tokenizer(official).countsAlike(other)).toBe(false);
+		expect(new Tokenizer(other).countsAlike(official)).toBe(false);
+		expect(new Tokenizer(official).countsAlike({ ...official })).toBe(true);
+		// Prefix-bound thinking keeps the signature as the official endpoint does.
+		const bound = { ...other, thinking: { ...other.thinking, prefixBinding: true } } as unknown as typeof opus;
+		expect(fresh(bound)).toBe(fresh(official));
+		expect(new Tokenizer(other).countsAlike(bound)).toBe(false);
+		const agent = new Agent({ initialState: { model: official, systemPrompt: [], tools: [], messages: [] } });
+		agent.setModel(other);
+		expect(agent.tokenizer.countMessage(signedTurn(from, VISIBLE))).toBe(fresh(other));
+	});
+
+	test("counts a filtered reader registered again under another id as a fresh registration of it does", () => {
+		// If this regresses, a filtered reader registered again under another id keeps the tokenizer built for the old
+		// id, which takes the old model's turns for its own.
+		const muse = bundled("openrouter", "meta/muse-spark-1.3");
+		const renamed = { ...muse, id: "meta/muse-spark-1.3-next" } as typeof muse;
+		const fresh = (model: typeof muse) => new Tokenizer(model).countMessage(signedTurn(muse, VISIBLE));
+		// The id decides whether the turn is the reader's own, so the case can fail.
+		expect(fresh(renamed)).not.toBe(fresh(muse));
+		expect(new Tokenizer(muse).countsAlike(renamed)).toBe(false);
+		expect(new Tokenizer(muse).countsAlike({ ...muse })).toBe(true);
+		const agent = new Agent({ initialState: { model: muse, systemPrompt: [], tools: [], messages: [] } });
+		agent.setModel(renamed);
+		expect(agent.tokenizer.countMessage(signedTurn(muse, VISIBLE))).toBe(fresh(renamed));
+	});
+
+	test("counts two models apart whose names a joined identity key would run together", () => {
+		// If this regresses, a model registered again under a provider or id that holds the key's separator keeps the
+		// tokenizer of the model whose joined name it matches. A provider and an id are free text, so no separator
+		// tells them apart and the key is written as JSON.
+		const muse = bundled("openrouter", "meta/muse-spark-1.3");
+		const first = { ...muse, provider: "local-muse", id: "openrouter\0alias" } as typeof muse;
+		const second = { ...muse, provider: "local-muse\0openrouter", id: "alias" } as typeof muse;
+		// Joined by a separator the two names make one key, so the case can fail.
+		const joined = (model: typeof muse) => `${model.api}\0${model.provider}\0${model.id}`;
+		expect(joined(second)).toBe(joined(first));
+		const fresh = (model: typeof muse) => new Tokenizer(model).countMessage(signedTurn(first, VISIBLE));
+		// The turn is the first model's own thinking, which its request never sends, and foreign to the second.
+		expect(fresh(second)).not.toBe(fresh(first));
+		expect(new Tokenizer(first).countsAlike(second)).toBe(false);
+		expect(new Tokenizer(second).countsAlike(first)).toBe(false);
+		const agent = new Agent({ initialState: { model: first, systemPrompt: [], tools: [], messages: [] } });
+		agent.setModel(second);
+		expect(agent.tokenizer.countMessage(signedTurn(first, VISIBLE))).toBe(fresh(second));
+	});
+
 	test("charges nothing for a filtered reader's own thinking, which its request never sends", () => {
 		// OpenRouter's Muse Spark route strips reasoning items and its encoder drops same-model thinking.
 		const muse = bundled("openrouter", "meta/muse-spark-1.3");

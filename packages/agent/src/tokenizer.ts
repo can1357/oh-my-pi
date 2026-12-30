@@ -91,6 +91,29 @@ function modelIdentity(model: TokenizerModel | null | undefined): ModelIdentity 
 }
 
 /**
+ * Equal keys for equal {@link modelIdentity} values, and different keys for different ones, which
+ * {@link Tokenizer.countsAlike} compares. The fields are written as a JSON array, not joined by a separator: a
+ * provider or id is free text, so any separator can appear inside one and make two identities share a key.
+ */
+function modelIdentityKey(model: TokenizerModel | null | undefined): string {
+	const identity = modelIdentity(model);
+	return identity ? JSON.stringify([identity.api, identity.provider, identity.id]) : "";
+}
+
+/**
+ * Whether the reader's deployment keeps another Claude model's thinking signature (the Claude API's official
+ * endpoint, or a prefix-bound thinking mode), so such a turn can replay natively.
+ */
+function readsDeploymentSignatures(model: TokenizerModel | null | undefined): boolean {
+	const compat = model?.compat;
+	return (
+		model?.api === "anthropic-messages" &&
+		((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint === true) ||
+			model.thinking?.prefixBinding === true)
+	);
+}
+
+/**
  * Whether the reader's resolved compat strips native `type: "reasoning"` items
  * from replayed Responses history (`Model.compat.filterReasoningHistory`, a
  * resolved boolean the request builders read too).
@@ -393,6 +416,8 @@ export class Tokenizer {
 	readonly #reasoningReader: ModelIdentity | undefined;
 	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
 	readonly #model: ModelIdentity | undefined;
+	/** {@link modelIdentityKey} of {@link #model}, which {@link countsAlike} compares. */
+	readonly #modelKey: string;
 	readonly #sendsAudio: boolean;
 	/** Most base64 characters of video the reader is sent in one request; 0 when it takes none. */
 	readonly #videoBudget: number;
@@ -444,6 +469,7 @@ export class Tokenizer {
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
 		this.#reasoningReader = reasoningReplayReader(model);
 		this.#model = modelIdentity(model);
+		this.#modelKey = modelIdentityKey(model);
 		this.#sendsAudio = sendsAudio(model);
 		this.#videoBudget = videoBudget(model);
 		this.#filtersReasoningHistory = filtersReasoningHistory(model);
@@ -451,11 +477,7 @@ export class Tokenizer {
 		this.#dropsOllamaThinking = ollamaChatDropsOwnThinking(model);
 		this.#dropsCompletionsThinking = completionsDropsOwnThinking(model);
 		this.#opaqueReplayPolicy = opaqueReplayPolicy(model);
-		const compat = model?.compat;
-		this.#readsDeploymentSignatures =
-			model?.api === "anthropic-messages" &&
-			((compat !== undefined && "officialEndpoint" in compat && compat.officialEndpoint) ||
-				model.thinking?.prefixBinding === true);
+		this.#readsDeploymentSignatures = readsDeploymentSignatures(model);
 		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
@@ -830,10 +852,15 @@ export class Tokenizer {
 		return message.usage?.reasoningTokens ?? null;
 	}
 
-	/** Whether a Tokenizer built for `model` with `options` would count every message as this one does. */
+	/**
+	 * Whether a Tokenizer built for `model` with `options` would count every message as this one does: every model
+	 * field it reads is compared, its identity and deployment included.
+	 */
 	countsAlike(model: TokenizerModel | null | undefined, options?: TokenizerOptions): boolean {
 		return (
 			tokenizerEncodingForModel(model) === this.#encoding &&
+			modelIdentityKey(model) === this.#modelKey &&
+			readsDeploymentSignatures(model) === this.#readsDeploymentSignatures &&
 			sendsAudio(model) === this.#sendsAudio &&
 			videoBudget(model) === this.#videoBudget &&
 			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&

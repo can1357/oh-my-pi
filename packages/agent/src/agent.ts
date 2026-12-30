@@ -1162,10 +1162,13 @@ export class Agent {
 	}
 
 	/**
-	 * Swap the tokenizer only when the encoding, image or thinking-replay
-	 * pricing, replayed-reasoning reader or native-history replay state
-	 * actually changes, so the warm
-	 * per-message memo survives same-pricing model switches.
+	 * Keep the tokenizer only while {@link Tokenizer.countsAlike} holds: the
+	 * same encoding, image and thinking-replay pricing, replay rules, identity
+	 * (API, provider, id), deployment and native-history replay state. The
+	 * warm per-message memo survives a switch only to the same model
+	 * registered again with those unchanged; a switch to another model id
+	 * starts a cold memo, because the identity decides which turns count as
+	 * the model's own.
 	 */
 	#syncTokenizer(model: Model | null | undefined): void {
 		const options = { nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#providerSessionState) };
