@@ -356,7 +356,7 @@ export interface PendingTool {
 	setArgsComplete(toolCallId: string): void;
 	/** The call began executing, at `at` (wall-clock ms: a replayed call's persisted start; default now). */
 	setExecutionStarted(toolCallId: string, at?: number): void;
-	/** The call returned but its background job keeps sending frames into the card. */
+	/** Follow the job after the call returns, allowing only plain terminals to retire the card early. */
 	parkAsBackground(): void;
 	/** No more events arrive: stop animations and settle the block. */
 	seal(): void;
@@ -851,7 +851,7 @@ export interface InteractiveModeContext {
 	/** Show session information in a focused transient overlay; `context` adds a context-window meter natively. */
 	showSessionInfo(info: string, context?: ContextUsage): void;
 	/** Mount command output deferred by {@link presentCommandOutput}. */
-	flushPendingCommandOutput(): void;
+	flushPendingCommandOutput(withRuns?: boolean): void;
 	/** Hide the deferred command output preview; the output still mounts at the settle. False when none is shown (Esc falls through). */
 	dismissDeferredCommandOutput(): boolean;
 	/**
@@ -906,9 +906,14 @@ export interface InteractiveModeContext {
 	showWorking(kind: WorkingKind, spec: WorkingSpec): void;
 	/** Take the working row down; with `kind`, only when that kind holds it. Returns whether one was removed. */
 	clearWorking(kind?: WorkingKind): boolean;
-	/** Interrupt key id for a maintenance working row's stop control; undefined while Esc would not cancel it. */
-	maintenanceInterruptKey(): KeyId | undefined;
-	/** A click on a working row's stop control: the interrupt key's handler. */
+	/**
+	 * Take a viewed subagent's turn row down once that agent is idle: a prompt that ended before its run
+	 * started emits no `agent_end` to do it. The main session's view is left alone.
+	 */
+	clearIdleAgentRow(): void;
+	/** Interrupt key id a working row's stop control names; undefined while Esc would not cancel the run. */
+	viewInterruptKey(): KeyId | undefined;
+	/** A click on a working row's stop control: stops the viewed session's run. */
 	interruptFromPointer(): void;
 	/** Reconcile the idle "F5 to Retry" status row with the transcript tail. */
 	syncRetryHintRow(): void;
@@ -1207,7 +1212,7 @@ export interface InteractiveModeContext {
 	handleBtwFoldKey(): boolean;
 	/** Tab on an empty draft: fold the newest open mid-turn aside (`steeringTarget: aside`); false when Tab is the composer's. */
 	handleBtwTabKey(): boolean;
-	/** Fold the run's latest mid-turn aside once answered (as an ask or approval prompt opens). */
+	/** Fold the run's answered mid-turn asides (as an ask or approval prompt opens). */
 	foldAnsweredAside?(): void;
 	handleBtwBranch(
 		question: string,
