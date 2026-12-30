@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
+import { useProviderNames } from "@oh-my-pi/pi-catalog/compat/auth";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
@@ -857,6 +858,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	};
 
 	isInitialized = false;
+	#providerNames?: Disposable;
 	initialChatRendered = false;
 	isBashMode = false;
 	get toolOutputExpanded(): boolean {
@@ -2521,6 +2523,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.isInitialized) return;
 		// Picker and composer marks show this session's models.yml icons, not another registry's.
 		showProviderIconsFrom(this.session.modelRegistry.modelsConfigPath());
+		this.#providerNames = useProviderNames(this.session.modelRegistry.providerNames);
 		if (options.suppressWelcomeIntro) this.#frame.welcome.skipIntro();
 		this.#idleMaintenanceActivity.scheduledTurn = target =>
 			target === this.session &&
@@ -6783,6 +6786,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	stop(): void {
+		this.#providerNames?.[Symbol.dispose]();
+		this.#providerNames = undefined;
 		this.#cancelStartupBackground?.();
 		this.#frame.releaseStartupInput();
 		// Latch the title and program status first: the cleanup below (dialogs releasing their blocked-status

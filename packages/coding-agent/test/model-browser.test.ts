@@ -2,6 +2,7 @@ import { afterEach, describe, expect, onTestFinished, spyOn, test, vi } from "bu
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { providerDisplayName, useProviderNames } from "@oh-my-pi/pi-catalog/compat/auth";
 import * as catalog from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -24,6 +25,7 @@ import {
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { cellGrid } from "@oh-my-pi/pi-tui/testing/cells";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
@@ -256,6 +258,31 @@ describe("ModelBrowser search ranking", () => {
 		const row = firstRow(browser, 120);
 		expect(row).toContain("Example Four");
 		expect(row).not.toContain(model.id);
+	});
+
+	test("provider names decorate and filter rows without changing selectors or implicit discovery", async () => {
+		const tmp = await TempDir.create("picker-names-");
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			const file = tmp.join("models.yml");
+			await Bun.write(file, "providers:\n  pixel: { name: Pixel Studio }\n  ollama: { name: Local Lab }\n");
+			const registry = new ModelRegistry(auth, file);
+			using _names = useProviderNames(registry.providerNames);
+			expect(registry.getDiscoverableProviders()).toContain("ollama");
+			expect(providerDisplayName("ollama")).toBe("Local Lab");
+			const browser = makeBrowser([makeModel("pixel/demo"), makeModel("other/demo")]);
+			browser.setQuery("Studio");
+			expect(browser.selected()?.selector).toBe("pixel/demo");
+			expect(firstRow(browser, 120)).toContain("Pixel Studio");
+			await Bun.write(file, "providers: {}\n");
+			await registry.refresh("offline", { refreshCommandCredentials: true });
+			expect(providerDisplayName("pixel")).toBe("pixel");
+			browser.setQuery("pixel");
+			expect(firstRow(browser, 120)).not.toContain("Studio");
+		} finally {
+			auth.close();
+			await tmp.remove();
+		}
 	});
 
 	test("searching a provider display name finds its model rather than the same ID on another provider", () => {

@@ -101,6 +101,7 @@ import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability
 import { apiServesKind, type InputModality, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
+import { signal } from "@oh-my-pi/pi-tui/reactive";
 import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
@@ -190,6 +191,7 @@ import {
 	PartialDiscoveryLandings,
 } from "./partial-discovery-landings";
 import {
+	configuredProviderNames,
 	getUnknownCompatKeys,
 	ModelsConfigFile,
 	type ProviderValidationModel,
@@ -702,6 +704,8 @@ export class ModelRegistry {
 	/** Findings copied from {@link #publishedModelsLoad}, replaced when a new load is published. */
 	#publishedModelsFileWarnings: string[] = [];
 	#modelsConfigFile: ConfigFile<ModelsConfig>;
+	/** Display labels for this registry only, replaced on config reload. */
+	readonly providerNames = signal<ReadonlyMap<string, string> | undefined>(undefined);
 	/** `null` means no config file; `undefined` invalidates the static snapshot. */
 	#lastStaticLoadMtime: number | null | undefined;
 	#registeredProviderSources: Set<string> = new Set();
@@ -2075,6 +2079,7 @@ export class ModelRegistry {
 		// see the modality warning the first one already published.
 		if (result === this.#publishedModelsLoad) return;
 		this.#publishedModelsLoad = result;
+		this.providerNames.set(configuredProviderNames(result.value));
 		if (this.#publishedModelsFileWarnings.length > 0) {
 			const published = new Set(this.#publishedModelsFileWarnings);
 			this.#configWarnings = this.#configWarnings.filter(warning => !published.has(warning));
@@ -3247,8 +3252,11 @@ export class ModelRegistry {
 		setConfiguredProviderIcons(this.#modelsConfigFile.path(), value.providerIcons ?? {});
 		setFallbackProviderImageBudget(value.fallbackImageCountBudget);
 		const providerEntries = Object.entries(value.providers ?? {});
-		const configuredProviders = new Set(Object.keys(value.providers ?? {}));
+		const configuredProviders = new Set<string>();
 		for (const [providerName, providerConfig] of providerEntries) {
+			// A label alone must not disable implicit local discovery.
+			if (providerConfig.name && Object.keys(providerConfig).length === 1) continue;
+			configuredProviders.add(providerName);
 			const commandConfigs = new Set<string>();
 			this.#collectCommandConfigValues(commandConfigs, providerConfig.apiKey, providerConfig.headers);
 			for (const modelDef of providerConfig.models ?? []) {

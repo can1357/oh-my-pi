@@ -27,12 +27,13 @@ import { AuthBrokerClient } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName, useProviderNames } from "@oh-my-pi/pi-catalog/compat/auth";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
+import { configuredProviderNames, ModelsConfigFile } from "../config/models-config";
 import { isManagedMCPOAuthCredentialId } from "../mcp/oauth-flow";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
@@ -1520,6 +1521,7 @@ async function runUsageResetCommand(
 		providers = [provider];
 	}
 	const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
+	using _names = useProviderNames(modelRegistry.providerNames);
 	const baseUrlResolver = (provider: string) => modelRegistry.getProviderBaseUrl(provider);
 	// Codex's listing requests carry no timeout of their own (Claude's discovery
 	// bounds each request), so a stalled endpoint cannot hang a script.
@@ -1833,6 +1835,8 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 				process.exitCode = 1;
 				return;
 			}
+			const names = configuredProviderNames(ModelsConfigFile.load());
+			using _historyNames = useProviderNames(() => names);
 			process.stdout.write(`${formatUsageHistory(entries, sinceMs, nowMs, redaction)}\n`);
 			return;
 		}
@@ -1841,6 +1845,7 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 			getAccountPolicy: (provider, identity) => authStorage.oauth.policy(provider, identity),
 		};
 		const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
+		using _names = useProviderNames(modelRegistry.providerNames);
 		let brokerFailed = false;
 		const reports =
 			(await authStorage.usage.reports({

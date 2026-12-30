@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Set `providers.<id>.name` in `models.yml` to display and search for a friendly provider name without changing model selectors
+
 ### Fixed
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))

@@ -75,10 +75,29 @@ export function providerLoginWarning(provider: string): string | undefined {
 	return byId[provider]?.loginWarning;
 }
 
-/** The provider's display label outside sign-in prompts: `connected-name`, `name`, then its exact id. */
+export type ProviderNames = ReadonlyMap<string, string>;
+let activeNames: (() => ProviderNames | undefined) | undefined;
+
+/** Bind the active UI's names, not those of every registry created in the process. */
+export function useProviderNames(names: () => ProviderNames | undefined): Disposable {
+	const previous = activeNames;
+	activeNames = names;
+	return {
+		[Symbol.dispose]() {
+			if (activeNames === names) activeNames = previous;
+		},
+	};
+}
+
+/** A new snapshot invalidates cached picker labels and search text. */
+export function providerNames(): ProviderNames | undefined {
+	return activeNames?.();
+}
+
+/** Display only: configured label, connected name, sign-in name, then the exact id. */
 export function providerDisplayName(provider: string): string {
 	const entry = byId[provider];
-	return entry?.connectedName ?? entry?.name ?? provider;
+	return providerNames()?.get(provider) ?? entry?.connectedName ?? entry?.name ?? provider;
 }
 
 /** The provider whose brand logo `provider` shows (`logo "<id>"`), if it borrows one. */

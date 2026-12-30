@@ -444,6 +444,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 	const ProviderAuthSchema = type('"apiKey" | "none" | "oauth"');
 
 	const ProviderConfigSchema = type({
+		/** Display only; the mapping key remains the provider id. */
+		"name?": "string",
 		/**
 		 * Serving engine or gateway behind this provider (a catalog provider id).
 		 * Its models resolve that provider's catalog rules under this provider's

@@ -54,7 +54,7 @@ import {
 	tieredPerf,
 	thinkingDotToken,
 } from "../../../modes/view-model/overlays/model-browser";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName, type ProviderNames, providerNames } from "@oh-my-pi/pi-catalog/compat/auth";
 import { fuzzyHits, fuzzyRank } from "../../../utils/fuzzy";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { editLine, type LineState } from "../settings/line-edit";
@@ -114,6 +114,7 @@ interface PickerRowKey {
 	readonly markOverContext: boolean;
 	/** {@link providerIconsRevision}: rows hold provider marks, which a configured icon changes. */
 	readonly icons: number;
+	readonly names: ProviderNames | undefined;
 }
 
 /** Picker rows per item for one {@link PickerRowKey}, valid until a price falls due. */
@@ -141,6 +142,7 @@ function storeServes(store: PickerRowStore, key: PickerRowKey): boolean {
 		store.pickerNames === key.pickerNames &&
 		store.markOverContext === key.markOverContext &&
 		store.icons === key.icons &&
+		store.names === key.names &&
 		(store.until === Number.POSITIVE_INFINITY || Date.now() < store.until)
 	);
 }
@@ -773,6 +775,7 @@ export class ModelBrowserState {
 			pickerNames: this.#pickerNames(),
 			markOverContext: this.#markOverContext(),
 			icons: providerIconsRevision(),
+			names: providerNames(),
 		};
 		const current = this.#pickerRows;
 		if (current && current.perf === perf && storeServes(current.store, key)) return current.store;

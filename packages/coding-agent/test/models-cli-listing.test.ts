@@ -222,6 +222,29 @@ describe("omp models extension loading", () => {
 		expect(output).not.toContain("ambient-gw");
 	});
 
+	it("finds a configured provider label but keeps selectors and model names in JSON", async () => {
+		const file = tmp.join("named.yml");
+		await Bun.write(
+			file,
+			`providers:
+  gateway:
+    name: '  百炼决策  '
+    api: openai-completions
+    baseUrl: https://example.invalid/v1
+    auth: none
+    models: [{ id: demo, name: Example }]
+`,
+		);
+		const options = { pattern: "百炼", disableExtensionDiscovery: true };
+		const output = await listModels(options, file);
+		expect(output).toContain("百炼决策 (1)");
+		expect(output).toContain("demo");
+		const json = await listModels({ ...options, json: true }, file);
+		expect(JSON.parse(json).models).toMatchObject([
+			{ provider: "gateway", selector: "gateway/demo", name: "Example" },
+		]);
+	});
+
 	it("prints invalid models.yml schema errors before listing output", async () => {
 		const output = await listModels(
 			{ pattern: "myprovider", disableExtensionDiscovery: true },

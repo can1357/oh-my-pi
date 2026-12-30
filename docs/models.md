@@ -66,9 +66,14 @@ Each entry sets a provider's mark in Tern's pickers (and, with `composer.provide
 
 ## Provider-level fields
 
+`name` sets a provider's display label in the model picker, status line, usage views and `omp models`.
+You can search for the label or the id. Keep using the mapping key in selectors (`my-provider/some-model-id`),
+credentials and scripts. A label alone does not change discovery. Omit it to use the built-in label or the exact id.
+
 ```yaml
 providers:
    my-provider:
+      name: Team Gateway
       baseUrl: https://api.example.com/v1
       apiKey: MY_PROVIDER_API_KEY
       api: openai-completions
@@ -559,6 +564,7 @@ Required:
 
 Must define at least one of:
 
+- `name` (display only)
 - `baseUrl`
 - `apiKey`
 - `auth: none`

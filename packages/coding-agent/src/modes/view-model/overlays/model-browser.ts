@@ -5,7 +5,7 @@
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName, type ProviderNames, providerNames } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -785,6 +785,7 @@ function modelLabelSearchText({ id, model, provider }: ModelBrowserItem): string
 }
 
 interface ModelSearchEntry {
+	names: ProviderNames | undefined;
 	text: FuzzyText;
 	/** Only time-dependent pricing needs its haystack checked again. */
 	dynamicText?: string;
@@ -808,10 +809,11 @@ export class ModelSearchIndex {
 
 	warm(item: ModelBrowserItem): ModelSearchEntry {
 		const entry = this.#entries.get(item);
-		if (entry && entry.dynamicText === undefined) return entry;
+		const names = providerNames();
+		if (entry && entry.names === names && entry.dynamicText === undefined) return entry;
 		const raw = modelSearchText(item);
 		if (entry?.dynamicText === raw) return entry;
-		const fresh: ModelSearchEntry = { text: new FuzzyText(raw) };
+		const fresh: ModelSearchEntry = { names, text: new FuzzyText(raw) };
 		if (item.model.cost?.timeBased) fresh.dynamicText = raw;
 		this.#entries.set(item, fresh);
 		return fresh;

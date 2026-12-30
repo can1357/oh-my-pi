@@ -5,7 +5,7 @@
  */
 import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName, type ProviderNames, useProviderNames } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -140,8 +140,9 @@ function boxTable(rows: string[][]): string[] {
 	];
 }
 
-/** The two registry reads the listing performs; structural so rendering needs no full {@link ModelRegistry}. */
+/** Registry reads for a listing; structural so rendering needs no full {@link ModelRegistry}. */
 export interface ModelsListingSource {
+	providerNames?(): ProviderNames | undefined;
 	/** Return models available for the selected catalog kind, or every kind for `all`. */
 	getAvailable(kind?: ModelKind | "all"): Model<Api>[];
 	getError(): ConfigError | undefined;
@@ -155,6 +156,7 @@ export function renderProviderModels(
 	json: boolean,
 	kind: ModelKind | "all" = "chat",
 ): void {
+	using _names = useProviderNames(() => source.providerNames?.());
 	const available = source.getAvailable(kind);
 	const needle = pattern?.toLowerCase();
 	// `ls <provider>` prefers an exact provider match; otherwise (and always for `find`) match by substring.
