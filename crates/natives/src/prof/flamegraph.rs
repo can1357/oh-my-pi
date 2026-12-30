@@ -112,9 +112,7 @@ fn render_frame(
 
 fn color(name: &str) -> (u8, u8, u8) {
 	// A fixed hash keeps frame colors stable across runs and input ordering.
-	let hash = name.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
-		(hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-	});
+	let hash = stencil_hash::fnv1a_64(name.as_bytes());
 	(205 + (hash % 50) as u8, 70 + ((hash >> 8) % 135) as u8, 20 + ((hash >> 16) % 50) as u8)
 }
 

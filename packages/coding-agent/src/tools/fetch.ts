@@ -29,6 +29,7 @@ import { resolveGitlabApiToken } from "../utils/gitlab";
 import { redactUrlForLog } from "../utils/redact-url";
 import { isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
+import { MEDIA_EXTENSION_BY_MIME } from "../utils/media-mime";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
@@ -42,11 +43,11 @@ import { xaiModelChain } from "../web/search/providers/xai";
 import { parseXUrl } from "../web/x";
 import { cfgBrowserEnabled } from "./browser/settings";
 import { applyListLimit } from "./list-limit";
-import { parseTailCount } from "./path-utils";
+import { parseTailCount, type ResolvedExternalSearchUrl } from "./path-utils";
 import { parseLineRanges } from "./line-ranges";
 import { isReadableUrlPath } from "./details/read";
 import { executeJsonQuery } from "./read-json";
-import type { ParsedSelector } from "./read-selector";
+import { isRawSelector, type ParsedSelector } from "./read-selector";
 import { listTables, looksLikeSqlite, renderTableList } from "./sqlite-reader";
 import { ToolAbortError, ToolError } from "./tool-errors";
 import { toolResult } from "./tool-result";
@@ -88,22 +89,6 @@ const IMAGE_MIME_BY_EXTENSION = new Map([
 ]);
 /** MIME types that say nothing about the body, so its extension decides. */
 const GENERIC_MIMES = new Set(["", "application/octet-stream", "binary/octet-stream", "unknown"]);
-const MEDIA_EXTENSION_BY_MIME = new Map([
-	["video/mp4", ".mp4"],
-	["video/webm", ".webm"],
-	["video/quicktime", ".mov"],
-	["video/x-matroska", ".mkv"],
-	["audio/mpeg", ".mp3"],
-	["audio/mp3", ".mp3"],
-	["audio/wav", ".wav"],
-	["audio/x-wav", ".wav"],
-	["audio/mp4", ".m4a"],
-	["audio/x-m4a", ".m4a"],
-	["audio/ogg", ".ogg"],
-	["audio/flac", ".flac"],
-	["audio/x-flac", ".flac"],
-	["audio/aac", ".aac"],
-]);
 const INLINE_IMAGE_MIMES = new Set(IMAGE_MIME_BY_EXTENSION.values());
 const MAX_INLINE_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const MAX_INLINE_IMAGE_OUTPUT_BYTES = 300 * 1024;
@@ -128,7 +113,12 @@ export interface FetchedMedia {
 	extension: string;
 }
 
-type FetchRenderResult = RenderResult & { image?: FetchImagePayload; media?: FetchedMedia };
+type FetchRenderResult = RenderResult & {
+	image?: FetchImagePayload;
+	media?: FetchedMedia;
+	/** jq filter whose output `content` is. */
+	jsonFilter?: string;
+};
 
 /** The request identity every rendered result carries. */
 type ResultBase = Pick<RenderResult, "url" | "finalUrl" | "fetchedAt" | "notes">;
@@ -568,6 +558,8 @@ export interface ReadUrlEntry {
 	media?: FetchedMedia;
 	output: string;
 	content: string;
+	/** jq filter whose output `content` is. */
+	jsonFilter?: string;
 }
 
 async function persistReadUrlArtifact(
@@ -625,6 +617,7 @@ export async function fetchReadUrl(
 		media: result.media,
 		output,
 		content: result.content,
+		jsonFilter: result.jsonFilter,
 	};
 }
 
@@ -664,7 +657,13 @@ async function renderUrlJsonQuery(url: string, ctx: RenderContext): Promise<Fetc
 	await Bun.write(scratch, result.content);
 	try {
 		const content = await executeJsonQuery(scratch, { query, raw: false, compact: false }, ctx.signal);
-		return { ...result, url, content, notes: [...result.notes, `Applied jq filter ${query} to ${parsed.href}`] };
+		return {
+			...result,
+			url,
+			content,
+			jsonFilter: query,
+			notes: [...result.notes, `Applied jq filter ${query} to ${parsed.href}`],
+		};
 	} finally {
 		await fs.rm(scratch, { force: true });
 	}
@@ -710,29 +709,37 @@ async function renderUrlArchiveMember(url: string, ctx: RenderContext): Promise<
 	return result(base, octet, "archive", buildBinaryNotice(url, octet, file.size));
 }
 
-/** Materialize rendered URL body text to a local file for tools that require filesystem paths. */
-export async function materializeReadUrlToFile(
+/**
+ * Save the rendered text of an external URL entry of a search to a local file; undefined when the entry is no
+ * readable URL.
+ */
+export async function materializeSearchUrl(
 	session: ToolSession,
-	params: { path: string; raw?: boolean },
+	rawPath: string,
 	signal?: AbortSignal,
-): Promise<{ path: string; details: ReadUrlToolDetails }> {
+): Promise<ResolvedExternalSearchUrl | undefined> {
+	const target = parseReadUrlTarget(rawPath);
+	if (!target) return undefined;
 	if (!cfgFetchEnabled.get(session.settings)) throw new ToolError("URL reads are disabled by settings.");
-	const { content, details } = await fetchReadUrl(session, params, signal);
+	const { path: url } = target;
+	const raw = isRawSelector(target.sel);
+	const name = redactUrlForLog(/^https?:\/\//i.test(url) ? url : `https://${url}`, "omit") + (raw ? ":raw" : "");
+	const { content, details, jsonFilter = "" } = await fetchReadUrl(session, { path: url, raw }, signal);
 	// A failed fetch is not an empty document: searching it would report a false miss.
 	if (isFailedReadUrlMethod(details.method)) {
-		const target = redactUrlForLog(details.url, "omit") + (params.raw ? ":raw" : "");
-		const reason = details.notes.join("; ").replace(/https?:\/\/[^\s]+/gi, url => redactUrlForLog(url, "omit"));
-		throw new ToolError(`Cannot search ${target}: ${reason || "the fetch failed"}`);
+		const reason = details.notes.join("; ").replace(/https?:\/\/[^\s]+/gi, match => redactUrlForLog(match, "omit"));
+		throw new ToolError(`Cannot search ${name}: ${reason || "the fetch failed"}`);
 	}
 	// Without a session file there is no artifacts dir; a per-process temp dir still gives grep a file.
 	const root = session.getArtifactsDir?.();
 	const dir = root ? path.join(root, URL_SEARCH_DIR) : path.join(os.tmpdir(), "omp-url-search", String(process.pid));
 	await fs.mkdir(dir, { recursive: true });
-	const hash = Bun.hash(`${params.raw ? "raw" : "rendered"}:${details.finalUrl}`).toString(36);
+	// One file per URL the fetch ended at and jq filter over it.
+	const hash = Bun.hash(`${raw ? "raw" : "rendered"}:${jsonFilter}:${details.finalUrl}`).toString(36);
 	const ext = getExtensionHint(details.finalUrl);
-	const contentPath = path.join(dir, `${hash}${/^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt"}`);
-	await Bun.write(contentPath, content);
-	return { path: contentPath, details };
+	const sourcePath = path.resolve(dir, `${hash}${/^\.[a-z0-9][a-z0-9+.-]{0,15}$/i.test(ext) ? ext : ".txt"}`);
+	await Bun.write(sourcePath, content);
+	return { sourcePath, name };
 }
 
 /** Whether a render method means the fetch produced no document (HTTP or transport failure, bot wall). */
@@ -740,13 +747,16 @@ export function isFailedReadUrlMethod(method: string): boolean {
 	return method === "failed" || method === "blocked";
 }
 
-/** Render a fetched URL entry as a whole-document read result. */
+/** Render a fetched URL entry as a whole-document read result; a program gets all of it, the model a preview. */
 export async function readUrlEntryResult(
 	session: ToolSession,
 	entry: ReadUrlEntry,
+	options: { programmatic: boolean },
 ): Promise<AgentToolResult<ReadUrlToolDetails>> {
-	let truncation = truncateHead(entry.output, { maxBytes: DEFAULT_MAX_BYTES, maxLines: FETCH_DEFAULT_MAX_LINES });
-	if (truncation.firstLineExceedsLimit) {
+	let truncation = options.programmatic
+		? undefined
+		: truncateHead(entry.output, { maxBytes: DEFAULT_MAX_BYTES, maxLines: FETCH_DEFAULT_MAX_LINES });
+	if (truncation?.firstLineExceedsLimit) {
 		// `truncateHead` keeps whole lines only, so a minified page's first line left the body empty.
 		// Show that line's head instead, as file reads do; the budget's bytes all lie inside it.
 		const preview = truncateHeadBytes(entry.output, DEFAULT_MAX_BYTES);
@@ -759,18 +769,16 @@ export async function readUrlEntryResult(
 			outputBytes: preview.bytes,
 		};
 	}
-	const needsArtifact = truncation.truncated;
-	const artifactId = needsArtifact ? (await persistReadUrlArtifact(session, entry.output))?.id : undefined;
+	const cut = truncation?.truncated ? truncation : undefined;
+	const artifactId = cut && (await persistReadUrlArtifact(session, entry.output))?.id;
 	const details: ReadUrlToolDetails = {
 		...entry.details,
-		truncated: Boolean(entry.details.truncated || needsArtifact),
+		truncated: Boolean(entry.details.truncated || cut),
 	};
-	const content: Array<TextContent | ImageContent> = [
-		{ type: "text", text: needsArtifact ? truncation.content : entry.output },
-	];
+	const content: Array<TextContent | ImageContent> = [{ type: "text", text: cut ? cut.content : entry.output }];
 	if (entry.image) content.push({ type: "image", data: entry.image.data, mimeType: entry.image.mimeType });
 
 	const builder = toolResult(details).content(content).sourceUrl(details.finalUrl);
-	if (needsArtifact) builder.truncation(truncation, { direction: "head", artifactId });
+	if (cut) builder.truncation(cut, { direction: "head", artifactId });
 	return builder.done();
 }

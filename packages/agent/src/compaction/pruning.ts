@@ -10,10 +10,10 @@ import type { SessionEntry, SessionMessageEntry } from "./entries";
 import { invalidateMessageCache } from "./message-cache";
 import { type ConvertToLlm, defaultConvertToLlm, getMessageFromEntry } from "./messages";
 import {
+	BASE_PROTECTED_TOOLS,
 	collectToolCallsById,
 	getToolResultMessage,
 	isProtectedToolResult,
-	isSkillReadToolResult,
 	type ProtectedToolMatcher,
 } from "./tool-protection";
 import { resolveReadTarget } from "./utils";
@@ -42,7 +42,7 @@ export interface PruneConfig extends CacheLookbackConfig {
 	/** Only prune if total savings meets this threshold. */
 	minimumSavings: number;
 	/** Tool-result protection matchers. String entries protect every result from that tool; predicates may inspect the paired tool call. */
-	protectedTools: ProtectedToolMatcher[];
+	protectedTools: readonly ProtectedToolMatcher[];
 	/**
 	 * Optional supersede key function (see {@link SupersedePruneConfig.supersedeKey}).
 	 * When provided, superseded tool results are pruned first — even inside the
@@ -78,7 +78,7 @@ export interface PruneConfig extends CacheLookbackConfig {
 export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 	protectTokens: 40_000,
 	minimumSavings: 20_000,
-	protectedTools: ["skill", isSkillReadToolResult],
+	protectedTools: BASE_PROTECTED_TOOLS,
 	pruneUseless: true,
 };
 
@@ -197,7 +197,7 @@ export interface SupersedePruneConfig extends CacheLookbackConfig {
 	 */
 	keepBoundaryId?: string;
 	/** Tool-result protection matchers (same contract as {@link PruneConfig.protectedTools}). */
-	protectedTools: ProtectedToolMatcher[];
+	protectedTools: readonly ProtectedToolMatcher[];
 }
 
 const DEFAULT_SUFFIX_TOKEN_LIMIT = 8_000;
