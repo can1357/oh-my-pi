@@ -115,6 +115,15 @@ function createHost(session: ShellSpeechSession): { host: ShellSpeechHost; servi
 	return { host: new ShellSpeechHost(session, services), services };
 }
 
+function cloudWav(): SpeechResult {
+	return {
+		audio: encodeWav(new Float32Array([0, 0.5, -0.5]), 16_000),
+		format: "wav",
+		mimeType: "audio/wav",
+		usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } as SpeechResult["usage"],
+	};
+}
+
 /** A host over settings pinning the speech role to `role` then `chain`, with `provider`'s key stored. */
 async function cloudHost(provider: string, role: string, chain: string[] = []) {
 	await authStorage.credentials.set(provider, [{ type: "api_key", key: `${provider}-test-key` }]);
@@ -228,12 +237,7 @@ describe("say through the session's speech setup", () => {
 
 	test("plays a configured cloud model's WAV with a voice that model has", async () => {
 		const { host, services } = await cloudHost("xai", `${xai.provider}/${xai.id}`);
-		services.cloudAnswer = () => ({
-			audio: encodeWav(new Float32Array([0, 0.5, -0.5]), 16_000),
-			format: "wav",
-			mimeType: "audio/wav",
-			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0 } as SpeechResult["usage"],
-		});
+		services.cloudAnswer = cloudWav;
 
 		expect(await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hi", voice: "Rex", rate: 300 })).toEqual({
 			configured: true,
@@ -248,6 +252,15 @@ describe("say through the session's speech setup", () => {
 		expect(services.players[0]?.events).toEqual(["start:16000", "end"]);
 		expect(services.players[0]?.written.map(sample => Math.round(sample * 2) / 2)).toEqual([0, 0.5, -0.5]);
 		expect(services.streams).toHaveLength(0);
+	});
+
+	test("passes an opaque say -v ID to MOSS unchanged and leaves an omitted voice to the model", async () => {
+		const { host, services } = await cloudHost("moss", "moss/moss-tts-2.0-flash-preview");
+		services.cloudAnswer = cloudWav;
+		const voice = "A0B1c234-5678-4321-9876-0123456789AB";
+		await host.handle({ op: ShellSpeechOp.Speak, id: 1, text: "Hi", voice });
+		await host.handle({ op: ShellSpeechOp.Speak, id: 2, text: "Hi" });
+		expect(services.cloud.map(call => call.request.voice)).toEqual([voice, undefined]);
 	});
 
 	test("moves to the next speech candidate when a cloud model has no credentials", async () => {

@@ -14,7 +14,7 @@
  */
 import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
-import { isSpeechApi, speechModelSupportsFormat, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
+import { isSpeechApi, SPEECH_CAPABILITIES, speechModelSupportsFormat, synthesizeSpeech } from "@oh-my-pi/pi-ai/speech";
 import {
 	type ShellSpeech,
 	ShellSpeechOp,
@@ -242,8 +242,13 @@ export class ShellSpeechHost {
 		request: ShellSpeechRequest,
 		signal: AbortSignal,
 	): Promise<AsyncIterable<PcmChunk>> {
-		const asked = request.voice?.trim().toLowerCase();
-		const voice = model.api === "xai-tts" ? XAI_BUILTIN_VOICES.find(candidate => candidate === asked) : undefined;
+		let voice: string | undefined;
+		if (model.api === "xai-tts") {
+			const asked = request.voice?.trim().toLowerCase();
+			voice = XAI_BUILTIN_VOICES.find(candidate => candidate === asked);
+		} else if (isSpeechApi(model.api) && SPEECH_CAPABILITIES[model.api].opaqueVoiceId) {
+			voice = request.voice;
+		}
 		const speed =
 			model.api === "openai-speech" && typeof request.rate === "number"
 				? Math.min(CLOUD_SPEED_MAX, Math.max(CLOUD_SPEED_MIN, request.rate / SAY_DEFAULT_RATE))

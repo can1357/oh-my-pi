@@ -96,7 +96,6 @@ export async function transcribeMoss(
 		...usage,
 		input_tokens: usage?.prompt_tokens,
 		output_tokens: usage?.completion_tokens,
-		seconds: usage?.seconds ?? usage?.input_audio_seconds ?? duration,
 	});
 	return {
 		text: parsed.text,

@@ -67,6 +67,13 @@ describe("MOSS transcription", () => {
 		expect(result.words).toEqual([{ word: "MOSS", start: 3.1, end: 4.9, speaker: "S02" }]);
 	});
 
+	it("keeps the input duration without inferring billed seconds", async () => {
+		const { fetch } = captureFetch(() => Response.json({ text: "Hello", usage: { input_audio_seconds: 2.88 } }));
+		const result = await transcribeAudio(model, request, { apiKey: "test-key", fetch });
+		expect(result.duration).toBe(2.88);
+		expect(result.seconds).toBeUndefined();
+	});
+
 	it("ignores the dictation language hint and reports the detected language", async () => {
 		const { fetch, requests } = captureFetch(() =>
 			Response.json({ text: "你好", recording_language: { code: "zh" } }),

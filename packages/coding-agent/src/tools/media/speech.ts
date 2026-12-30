@@ -3090,7 +3090,9 @@ function defaultTranscribeTargets(
 		const preferSpeakerLabels = (model: Model) => {
 			if (!isTranscriptionApi(model.api)) return false;
 			const { diarization } = TRANSCRIPTION_CAPABILITIES[model.api];
-			return diarization === "automatic" || (diarization === "optional" && options.diarize);
+			if (diarization === "automatic") return true;
+			// Scribe can supply both speaker labels and audio events in a single pass.
+			return diarization === "optional" && options.diarize && !(hostedStt && options.tagAudioEvents);
 		};
 		targets.push(...toTargets(ordered.filter(preferSpeakerLabels)));
 		if (hostedStt) targets.push(scribe);

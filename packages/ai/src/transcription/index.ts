@@ -5,7 +5,6 @@ import { transcribeOpenAI, type TranscriptionOptions } from "./openai-transcript
 import type { TranscriptionRequest, TranscriptionResult } from "./types";
 import { transcribeXai } from "./xai-stt";
 
-export * from "./moss-stt";
 export * from "./openai-transcriptions";
 export * from "./types";
 export * from "./xai-stt";

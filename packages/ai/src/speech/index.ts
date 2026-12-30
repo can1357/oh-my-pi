@@ -6,7 +6,6 @@ import type { SpeechFormat, SpeechOptions, SpeechRequest, SpeechResult } from ".
 import { DEFAULT_XAI_VOICE_ID, synthesizeXaiSpeech, XAI_MAX_TEXT_LENGTH } from "./xai-tts";
 import { synthesizeXiaomiSpeech } from "./xiaomi-tts";
 
-export * from "./moss-tts";
 export * from "./openai-speech";
 export * from "./transport";
 export * from "./types";
@@ -25,6 +24,7 @@ interface SpeechCapabilities {
 	readonly sampleRate?: boolean;
 	readonly bitRate?: boolean;
 	readonly defaultVoice?: string;
+	readonly opaqueVoiceId?: boolean;
 	readonly maxTextChars?: number;
 }
 
@@ -41,7 +41,7 @@ export const SPEECH_CAPABILITIES: Readonly<Record<SpeechApi, SpeechCapabilities>
 	},
 	"openai-speech": { speed: [0.25, 4], instructions: true },
 	"xiaomi-tts": { instructions: true },
-	"moss-tts": { language: "name", defaultVoice: DEFAULT_MOSS_VOICE_ID },
+	"moss-tts": { language: "name", defaultVoice: DEFAULT_MOSS_VOICE_ID, opaqueVoiceId: true },
 };
 
 /** Whether a catalog API synthesizes speech through a cloud transport (local inference is tool-only). */

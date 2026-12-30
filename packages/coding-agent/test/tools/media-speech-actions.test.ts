@@ -1452,6 +1452,30 @@ describe("transcribe", () => {
 		expect(adjustments.some(note => note.includes("segment timestamps dropped"))).toBe(true);
 	});
 
+	test.each([true, false])("routes unpinned diarization with MOSS and Scribe (tagAudioEvents: %s)", async tags => {
+		await withCredential("moss");
+		writeWav("clip.wav");
+		const scribe = "fal/elevenlabs/speech-to-text/scribe-v2";
+		const mock = createFetch({
+			cloud: () => Response.json({ text: "Hello." }),
+			jobResults: { [scribe]: { text: "[laughter] Hello." } },
+		});
+		const result = await run(
+			"transcribe",
+			{ audio: "clip.wav", diarize: true, tagAudioEvents: tags },
+			{ ...HOSTED, speechStt: ["moss-stt"] },
+			Settings.isolated(),
+			mock.fetch,
+		);
+		expect(result.error).toBeUndefined();
+		expect(result.outcome?.details?.text).toBe(tags ? "[laughter] Hello." : "Hello.");
+		if (tags) {
+			expect(mock.jobs).toMatchObject([{ model: scribe, input: { diarize: true, tag_audio_events: true } }]);
+		} else {
+			expect(mock.jobs).toHaveLength(0);
+		}
+	});
+
 	test("scribe-v2 diarizes words into speaker segments, splits prompt into keyterms and writes SRT/JSON", async () => {
 		writeWav("clip.wav");
 		const mock = createFetch({

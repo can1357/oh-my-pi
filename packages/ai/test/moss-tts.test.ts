@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { ValidationError } from "../src/error";
-import { DEFAULT_MOSS_VOICE_ID, synthesizeSpeech } from "../src/speech";
+import { synthesizeSpeech } from "../src/speech";
+import { DEFAULT_MOSS_VOICE_ID } from "../src/speech/moss-tts";
 import { captureFetch, modelFixture } from "./helpers/uai9";
 
 const model = modelFixture({
