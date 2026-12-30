@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Context estimates for a video now follow its `samplingFps`, and count no sound for a video without any ([#24879](https://github.com/can1357/oh-my-pi/pull/24879) by [@camjac251](https://github.com/camjac251))
+
 ## [19.8.16] - 2026-12-29
 
 ### Fixed

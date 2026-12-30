@@ -80,6 +80,7 @@ import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
 import { supportsVideoRead } from "../tools/video-read";
+import { supportsViewVideo } from "../tools/view-video";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
 import {
@@ -240,8 +241,8 @@ interface SessionToolsOptions {
 	createVibeTools?: () => AgentTool[];
 	/** Creates the private `think` scratchpad tool for runtime setting changes. */
 	createThinkTool?: () => Promise<AgentTool | null>;
-	/** Creates the native `video_read` tool when a model switch lands on a model that supports it. */
-	createVideoReadTool?: () => Promise<AgentTool | null>;
+	/** Creates `video_read` or `view_video` when a model switch lands on a model that uses it. */
+	createVideoTool?: (name: "video_read" | "view_video") => Promise<AgentTool | null>;
 	builtInToolNames?: Iterable<string>;
 	/**
 	 * Whether a native built-in of this name is still available behind a same-name
@@ -677,7 +678,7 @@ export class SessionTools {
 	#toolRegistry: Map<string, AgentTool>;
 	#createVibeTools: (() => AgentTool[]) | undefined;
 	#createThinkTool: SessionToolsOptions["createThinkTool"];
-	#createVideoReadTool: SessionToolsOptions["createVideoReadTool"];
+	#createVideoTool: SessionToolsOptions["createVideoTool"];
 	#installedVibeToolNames = new Set<string>();
 	/** An MCP refresh landed while vibe narrowed the active set; vibe exit activates its manager tools. */
 	#vibeDeferredMcpRefresh = false;
@@ -831,7 +832,7 @@ export class SessionTools {
 		this.#toolRegistry = options.toolRegistry ?? new Map();
 		this.#createVibeTools = options.createVibeTools;
 		this.#createThinkTool = options.createThinkTool;
-		this.#createVideoReadTool = options.createVideoReadTool;
+		this.#createVideoTool = options.createVideoTool;
 		this.#builtInToolNames = new Set(options.builtInToolNames ?? []);
 		this.#hasNativeTool = options.hasNativeTool;
 		this.#mcpManagerToolNames = new Set(options.mcpManagerToolNames ?? []);
@@ -1882,6 +1883,7 @@ export class SessionTools {
 		// Special tools are never selected: their presentation follows the command
 		// transport and whether each has something to act on.
 		toolNames = normalizeToolNames(toolNames).filter(name => !SPECIAL_TOOL_NAMES.has(name));
+		toolNames = await this.#withModelVideoTool(toolNames);
 		// Goal mode may have been enabled after session creation, leaving the
 		// registry without `goal`. Register it before resolving the selection so
 		// `#enterGoalMode`'s `[...tools, "goal"]` request is honored instead of
@@ -3132,7 +3134,8 @@ export class SessionTools {
 				normalizeToolNames([
 					...nonMCPToolNames,
 					...currentMCPToolNames,
-					...this.getEnabledToolNames().filter(isLateNonBuiltIn),
+					// The snapshot can be of a model without a video tool.
+					...this.getEnabledToolNames().filter(name => isLateNonBuiltIn(name) || this.#isVideoTool(name)),
 				]),
 				new Set(
 					normalizeToolNames([
@@ -3210,13 +3213,67 @@ export class SessionTools {
 	}
 
 	/**
-	 * Keeps the native `video_read` tool active exactly while the active model can call it, so a
-	 * model without native video reads is never told about a tool its requests do not carry.
+	 * Keeps the video tool the active model can use active, and only that one: the native
+	 * `video_read`, or `view_video` for any other model that sees images. The latter opens
+	 * files by path, so it is offered only beside `read`.
 	 *
 	 * @returns false when enabling was requested but this session cannot build the tool.
 	 */
-	reconcileVideoReadTool(): Promise<boolean> {
-		return this.#setGatedToolActive("video_read", supportsVideoRead(this.#host.model()), this.#createVideoReadTool);
+	async reconcileVideoTools(): Promise<boolean> {
+		const model = this.#host.model();
+		const create = this.#createVideoTool;
+		const native = await this.#setGatedToolActive(
+			"video_read",
+			supportsVideoRead(model),
+			create && (() => create("video_read")),
+		);
+		const view = await this.#setGatedToolActive(
+			"view_video",
+			supportsViewVideo(model) && this.getEnabledToolNames().includes("read"),
+			create && (() => create("view_video")),
+		);
+		return native && view;
+	}
+
+	/** Whether an extension or SDK tool goes by `name`, which then keeps its own activation. */
+	#isOverridden(name: string): boolean {
+		return this.#toolRegistry.has(name) && !this.#builtInToolNames.has(name);
+	}
+
+	#isVideoTool(name: string): boolean {
+		return (name === "video_read" || name === "view_video") && !this.#isOverridden(name);
+	}
+
+	/**
+	 * Replaces the video tool in `toolNames` with the one the active model can use, or drops it: a saved,
+	 * restored or extension-chosen list can name another model's, or `view_video` without `read`.
+	 */
+	async #withModelVideoTool(toolNames: string[]): Promise<string[]> {
+		const at = toolNames.findIndex(name => this.#isVideoTool(name));
+		if (at === -1) return toolNames;
+		const others = toolNames.filter(name => !this.#isVideoTool(name));
+		const model = this.#host.model();
+		const name = supportsVideoRead(model)
+			? "video_read"
+			: supportsViewVideo(model) && others.includes("read") && this.#toolRegistry.has("read")
+				? "view_video"
+				: undefined;
+		if (!name) return others;
+		const create = this.#createVideoTool;
+		const registered = await this.#registerGatedTool(name, create && (() => create(name)));
+		// In its old place: a new order would cost the provider's cached prompt.
+		return registered ? others.toSpliced(at, 0, name) : others;
+	}
+
+	/** Registers built-in `name`, constructing it with `create` unless the session already has it. */
+	async #registerGatedTool(name: string, create: (() => Promise<AgentTool | null>) | undefined): Promise<boolean> {
+		if (this.#toolRegistry.has(name)) return this.#builtInToolNames.has(name);
+		const tool = await create?.();
+		if (tool?.name !== name) return false;
+		const wrapped = this.#wrapRuntimeTool(tool);
+		this.#toolRegistry.set(wrapped.name, wrapped);
+		this.#builtInToolNames.add(wrapped.name);
+		return true;
 	}
 
 	/** Activates or deactivates built-in `name`, constructing it with `create` the first time it is enabled. */
@@ -3226,6 +3283,7 @@ export class SessionTools {
 		create: (() => Promise<AgentTool | null>) | undefined,
 	): Promise<boolean> {
 		return this.runToolRegistryMutation(async () => {
+			if (this.#isOverridden(name)) return true;
 			const active = this.getEnabledToolNames();
 			if (!enabled) {
 				if (active.includes(name)) {
@@ -3233,13 +3291,7 @@ export class SessionTools {
 				}
 				return true;
 			}
-			if (!this.#toolRegistry.has(name)) {
-				const tool = await create?.();
-				if (tool?.name !== name) return false;
-				const wrapped = this.#wrapRuntimeTool(tool);
-				this.#toolRegistry.set(wrapped.name, wrapped);
-				this.#builtInToolNames.add(wrapped.name);
-			}
+			if (!(await this.#registerGatedTool(name, create))) return false;
 			if (!active.includes(name)) {
 				await this.#applyActiveToolsByName([...active, name]);
 			}

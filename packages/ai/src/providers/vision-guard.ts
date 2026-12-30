@@ -141,6 +141,17 @@ export function sendsVideoInputOnWire(model: Model<Api>): boolean {
 	return model.input.includes("video") && INLINE_MEDIA_APIS[model.api] === true;
 }
 
+/** The highest rate Google samples a video at. */
+export const MAX_VIDEO_SAMPLING_FPS = 24;
+
+/** Whether the transport carrying `model` sends a video with the frame rate to look at it (`samplingFps`). */
+export function takesVideoSamplingRate(model: Model<Api>): boolean {
+	return (
+		sendsVideoInputOnWire(model) &&
+		(model.api === "google-generative-ai" || model.api === "google-vertex" || model.api === "google-interactions")
+	);
+}
+
 /** Inline audio and video one request carries when no rule names a limit; Gemini takes 20 MiB requests. */
 const DEFAULT_MEDIA_BUDGET = 20 * 1024 * 1024;
 

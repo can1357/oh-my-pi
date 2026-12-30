@@ -6,10 +6,12 @@
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
+- When GPT-6.3 Astra looks at part of a video on the OpenAI API, each frame is now the picture on screen at that time. It could be one from slightly later, or missing when the picture held still ([#24878](https://github.com/can1357/oh-my-pi/pull/24878) by [@camjac251](https://github.com/camjac251))
 
 ### Added
 
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- Models that see images, such as Claude, Gemini or GPT-6.3 Astra on a ChatGPT login, can now look closely at part of a video with `view_video`: frames at the rate, size and crop they choose, the real sound for models that take audio, and measured times of sounds and of picture changes, compared at up to 30 frames per second, that would fall between the frames ([#24879](https://github.com/can1357/oh-my-pi/pull/24879) by [@camjac251](https://github.com/camjac251))
 
 ## [19.9.0] - 2026-12-29
 

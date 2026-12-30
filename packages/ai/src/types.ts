@@ -1424,6 +1424,8 @@ export interface VideoReferenceContent {
 	preview?: ImageContent;
 	/** Base64 bytes, loaded only into a request to a model that takes inline video; never stored in history. */
 	data?: string;
+	/** Frames per second the model should look at, where its API takes a rate (Google); else the API's own. */
+	samplingFps?: number;
 	/** Optional probed stream metadata. */
 	metadata?: {
 		durationSeconds?: number;

@@ -74,8 +74,11 @@ export { normalizeSchemaForGoogle };
 
 type GoogleApiType = "google-generative-ai" | "google-vertex";
 
-function convertGoogleClipPart({ mimeType, data }: AudioContent | InlineVideo): Part {
-	return { inlineData: { mimeType, data } };
+function convertGoogleClipPart(clip: AudioContent | InlineVideo): Part {
+	const inlineData = { mimeType: clip.mimeType, data: clip.data };
+	return clip.type === "video" && clip.samplingFps !== undefined
+		? { inlineData, videoMetadata: { fps: clip.samplingFps } }
+		: { inlineData };
 }
 
 function convertGoogleImagePart(image: ImageContent): Part {

@@ -1993,6 +1993,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const sizeNote = fits
 			? ""
 			: "\nToo large to send as video: read a shorter clip with :<start>-<end> (e.g. :0-60).";
+		const closer =
+			!url && this.session.isToolActive?.("view_video")
+				? `\nFor motion, small details or sound, use view_video on ${filePath}.`
+				: "";
 		if (activeModel && takesVideoReferences(activeModel) && frame === null && fits) {
 			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
 			if ((tmp || url) && !kept) throw new ToolError("The video could not be stored in the session.");
@@ -2008,7 +2012,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				// Contact sheet is only needed as a fallback when switching to a model that takes no video.
 			}
 			const text = applySuffix(
-				`Video: ${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\n${inline ? "Attached as video." : `Attached for native video_read inspection (video_id: ${videoId}).`}`,
+				`Video: ${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\n${inline ? `Attached as video.${closer}` : `Attached for native video_read inspection (video_id: ${videoId}).`}`,
 			);
 			return toolResult<ReadToolDetails>({
 				resolvedPath: sourceFile,
@@ -2096,7 +2100,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			);
 		}
 		const text = applySuffix(
-			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${dimensionNote ? `\n${dimensionNote}` : ""}${frame ? "" : sizeNote}${speech}`,
+			`${label}\n${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}${dimensionNote ? `\n${dimensionNote}` : ""}${frame ? "" : sizeNote}${closer}${speech}`,
 		);
 		return toolResult<ReadToolDetails>({
 			resolvedPath: sourceFile,
