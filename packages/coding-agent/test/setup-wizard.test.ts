@@ -33,6 +33,7 @@ import { jsx, signal } from "@oh-my-pi/pi-tui";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import type { SceneResult, SetupHost } from "../src/ui/setup/types";
 import { findProblems } from "../scripts/setting-defaults";
+import { galleryStatusFacts, galleryStatusSettings } from "../src/cli/gallery-fixtures/status-facts";
 import { changedDefaultScene } from "../src/ui/setup/scenes/changed-default";
 import { SetupWizard, type SetupWizardModel } from "../src/ui/setup/wizard";
 import type { SetupSceneSelectionOptions } from "../src/modes/view-model/setup/wizard";
@@ -200,14 +201,14 @@ describe("setup wizard model selection", () => {
 });
 
 describe("changed default questions", () => {
-	const copy = { about: "About it.", before: "Steers the run.", now: "Answers aside.", why: "Asks freely." };
-	const changes: DefaultChange[] = [{ setting: cfgSteeringTarget, previous: "steer", text: copy }];
+	const copy = { about: "About it.", before: "Answers aside.", now: "Steers the run.", why: "Asks freely." };
+	const changes: DefaultChange[] = [{ setting: cfgSteeringTarget, previous: "aside", text: copy }];
 	const pending = (settings: Settings, gates: SetupSceneSelectionOptions = {}) =>
 		selectDefaultChangeScenes(settings, { isTTY: true, ...gates }, changes);
 	/** Settings of a user who chose `steer` themselves. */
-	const withSteer = (): Settings => {
+	const withAside = (): Settings => {
 		const settings = Settings.isolated();
-		cfgSteeringTarget.set(settings, "steer");
+		cfgSteeringTarget.set(settings, "aside");
 		return settings;
 	};
 
@@ -266,7 +267,7 @@ describe("changed default questions", () => {
 
 	it("has a valid entry for every default that differs from the last release", () => {
 		expect(findProblems()).toEqual([]);
-		const snapshot = { defaults: { steeringTarget: "steer" } };
+		const snapshot = { defaults: { steeringTarget: "aside" } };
 		// Missing entry for a changed default.
 		expect(findProblems([], snapshot)).toHaveLength(1);
 		// Wrong `previous` on the first new entry.
@@ -275,8 +276,8 @@ describe("changed default questions", () => {
 		expect(
 			findProblems(
 				[
-					{ setting: cfgSteeringTarget, previous: "steer", text: copy },
 					{ setting: cfgSteeringTarget, previous: "aside", text: copy },
+					{ setting: cfgSteeringTarget, previous: "steer", text: copy },
 				],
 				snapshot,
 			).some(problem => problem.includes("stale")),
@@ -285,8 +286,8 @@ describe("changed default questions", () => {
 		expect(
 			findProblems(
 				[
-					{ setting: cfgSteeringTarget, previous: "steer", text: copy },
-					{ setting: cfgSteeringTarget, previous: "steer", text: copy },
+					{ setting: cfgSteeringTarget, previous: "aside", text: copy },
+					{ setting: cfgSteeringTarget, previous: "aside", text: copy },
 				],
 				snapshot,
 			).some(problem => problem.includes("duplicate")),
@@ -300,7 +301,7 @@ describe("changed default questions", () => {
 
 		// A user with setupVersion 0 who already has a configured global value still gets prompted,
 		// including when resuming a session (-c/-r/--fork/autoResume).
-		const settings = withSteer();
+		const settings = withAside();
 		expect(cfgSetupVersion.get(settings)).toBe(0);
 		expect(await pending(settings)).toHaveLength(1);
 		expect(await pending(settings, { resuming: true })).toHaveLength(1);
@@ -314,11 +315,11 @@ describe("changed default questions", () => {
 		expect(await pending(settings)).toEqual([]);
 
 		// Recording an older default still prompts for the newer default.
-		await recordSeenDefault(settings, cfgSteeringTarget.id, "steer");
+		await recordSeenDefault(settings, cfgSteeringTarget.id, "aside");
 		expect(await pending(settings)).toHaveLength(1);
 
 		// Interactive writes mark tracked defaults as seen for the current default.
-		const manual = withSteer();
+		const manual = withAside();
 		await acknowledgeDefaultIfTracked(manual, cfgSteeringTarget, changes);
 		expect(await pending(manual)).toEqual([]);
 	});
@@ -328,7 +329,7 @@ describe("changed default questions", () => {
 		const agentDir = path.join(dir.path(), "agent");
 		const projectDir = path.join(dir.path(), "project");
 		const configPath = path.join(agentDir, "config.yml");
-		const initialYaml = "steeringTarget: steer\n";
+		const initialYaml = "steeringTarget: aside\n";
 		await Bun.write(configPath, initialYaml);
 
 		const first = await Settings.loadIsolated({ cwd: projectDir, agentDir });
@@ -337,7 +338,7 @@ describe("changed default questions", () => {
 		// Keeping leaves config.yml untouched and records seen-defaults.json.
 		await answer(first, term => term.press("enter"), undefined, scenes[0]);
 		expect(await Bun.file(configPath).text()).toBe(initialYaml);
-		expect(await Bun.file(getSeenDefaultsPath(agentDir)).json()).toEqual({ steeringTarget: "aside" });
+		expect(await Bun.file(getSeenDefaultsPath(agentDir)).json()).toEqual({ steeringTarget: "steer" });
 
 		// A fresh load against the same agentDir sees the state file and does not prompt again.
 		const second = await Settings.loadIsolated({ cwd: projectDir, agentDir });
@@ -345,9 +346,9 @@ describe("changed default questions", () => {
 	});
 
 	it("defers prompting while a higher layer shadows global config, without marking it seen", async () => {
-		const settings = withSteer();
+		const settings = withAside();
 		// Runtime override shadows global → deferred, not marked seen.
-		cfgSteeringTarget.override(settings, "steer");
+		cfgSteeringTarget.override(settings, "aside");
 		expect(await pending(settings)).toEqual([]);
 		expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBeUndefined();
 
@@ -359,8 +360,8 @@ describe("changed default questions", () => {
 		await using dir = TempDir.createSync("omp-shadow-defaults-");
 		const agentDir = path.join(dir.path(), "agent");
 		const projectDir = path.join(dir.path(), "project");
-		await Bun.write(path.join(agentDir, "config.yml"), "steeringTarget: steer\n");
-		await Bun.write(path.join(projectDir, ".omp", "config.yml"), "steeringTarget: steer\n");
+		await Bun.write(path.join(agentDir, "config.yml"), "steeringTarget: aside\n");
+		await Bun.write(path.join(projectDir, ".omp", "config.yml"), "steeringTarget: aside\n");
 		const shadowed = await Settings.loadIsolated({ cwd: projectDir, agentDir });
 		expect(await pending(shadowed)).toEqual([]);
 		expect((await readSeenDefaults(shadowed))[cfgSteeringTarget.id]).toBeUndefined();
@@ -389,7 +390,7 @@ describe("changed default questions", () => {
 				expect(term.text(100)).toContain("nord");
 				expect(term.text(100)).toContain("was catppuccin");
 				expect(term.text(100)).toContain("Kept as your configured value.");
-				expect(term.text(100)).not.toContain("Steers the run.");
+				expect(term.text(100)).not.toContain("Answers aside.");
 				term.press("escape");
 			},
 			undefined,
@@ -402,13 +403,13 @@ describe("changed default questions", () => {
 		const select = (settings: Settings, history: readonly DefaultChange[]) =>
 			selectDefaultChangeScenes(settings, { isTTY: true }, history);
 
-		// aside → steer → aside:
+		// steer → aside → steer:
 		const back = [
 			{ setting: cfgSteeringTarget, previous: "aside", text: copy },
 			{ setting: cfgSteeringTarget, previous: "steer", text: copy },
 		];
-		// User pinned `steer` while it was default: asks to move back to `aside`.
-		expect(await select(withSteer(), back)).toHaveLength(1);
+		// User pinned `aside` while it was default: asks to move back to `steer`.
+		expect(await select(withAside(), back)).toHaveLength(1);
 		// User set a custom value under `audience: "any"` and never saw `catppuccin`: net default didn't change, so skip.
 		const customTheme = Settings.isolated();
 		cfgThemeDark.set(customTheme, "nord");
@@ -421,22 +422,22 @@ describe("changed default questions", () => {
 		await recordSeenDefault(customTheme, cfgThemeDark.id, "catppuccin");
 		expect(await select(customTheme, themeBounce)).toHaveLength(1);
 
-		// Two changes missed (steer → between → aside): user on `steer` gets `steer`'s before copy and `aside`'s now copy.
+		// Two changes missed (aside → between → steer): user on `aside` gets `aside`'s before copy and `steer`'s now copy.
 		const twice = [
-			{ setting: cfgSteeringTarget, previous: "steer", text: copy },
+			{ setting: cfgSteeringTarget, previous: "aside", text: copy },
 			{
 				setting: cfgSteeringTarget,
 				previous: "between",
 				text: { ...copy, before: "Never seen.", now: "Latest." },
 			},
 		];
-		const settings = withSteer();
+		const settings = withAside();
 		const scenes = await select(settings, twice);
 		expect(scenes).toHaveLength(1);
 		await answer(
 			settings,
 			term => {
-				expect(term.text(100)).toContain("Steers the run.");
+				expect(term.text(100)).toContain("Answers aside.");
 				expect(term.text(100)).toContain("Latest.");
 				expect(term.text(100)).not.toContain("Never seen.");
 				term.press("escape");
@@ -447,19 +448,19 @@ describe("changed default questions", () => {
 	});
 
 	it("stays silent about an unannounced change, and never describes a default from before it", async () => {
-		const settings = withSteer();
+		const settings = withAside();
 		const unsafe: DefaultChange = {
 			setting: cfgSteeringTarget,
 			previous: "unsafe",
 			text: { unannounced: "It was unsafe." },
 		};
-		const later: DefaultChange = { setting: cfgSteeringTarget, previous: "steer", text: copy };
+		const later: DefaultChange = { setting: cfgSteeringTarget, previous: "aside", text: copy };
 		expect(await selectDefaultChangeScenes(settings, { isTTY: true }, [unsafe])).toEqual([]);
 		const [scene] = await selectDefaultChangeScenes(settings, { isTTY: true }, [unsafe, later]);
 		await answer(
 			settings,
 			term => {
-				expect(term.text(100)).toContain("was steer");
+				expect(term.text(100)).toContain("was aside");
 				expect(term.text(100)).not.toContain("unsafe");
 				term.press("escape");
 			},
@@ -472,21 +473,21 @@ describe("changed default questions", () => {
 		const onDefaults = Settings.isolated();
 		expect(await pending(onDefaults)).toEqual([]);
 		// Only this run overrides it: their config still follows the default.
-		cfgSteeringTarget.override(onDefaults, "steer");
+		cfgSteeringTarget.override(onDefaults, "aside");
 		expect(await pending(onDefaults)).toEqual([]);
 
 		const already = Settings.isolated();
-		cfgSteeringTarget.set(already, "aside");
+		cfgSteeringTarget.set(already, "steer");
 		expect(await pending(already)).toEqual([]);
 	});
 
 	it("drops the user's value for the new default, leaves it alone when kept or skipped, and records seen defaults", async () => {
 		for (const key of ["2", "right", "down"]) {
-			const settings = withSteer();
+			const settings = withAside();
 			expect(await answer(settings, term => term.press(key, "enter"))).toBe("done");
 			expect(settings.globalValue(cfgSteeringTarget)).toBeUndefined();
-			expect(cfgSteeringTarget.get(settings)).toBe("aside");
-			expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("aside");
+			expect(cfgSteeringTarget.get(settings)).toBe("steer");
+			expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("steer");
 			expect(await pending(settings)).toEqual([]);
 		}
 
@@ -494,10 +495,10 @@ describe("changed default questions", () => {
 			["enter", "done"],
 			["escape", "skipped"],
 		] as const) {
-			const settings = withSteer();
+			const settings = withAside();
 			expect(await answer(settings, term => term.press(key))).toBe(result);
-			expect(settings.globalValue(cfgSteeringTarget)).toBe("steer");
-			expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("aside");
+			expect(settings.globalValue(cfgSteeringTarget)).toBe("aside");
+			expect((await readSeenDefaults(settings))[cfgSteeringTarget.id]).toBe("steer");
 			expect(await pending(settings)).toEqual([]);
 		}
 	});
@@ -505,18 +506,18 @@ describe("changed default questions", () => {
 	it("sets the cards side by side, stacks them when narrow, and keeps both choices when rows run short", async () => {
 		const sameRow = (term: LayerTerminal, width: number) =>
 			term.lines(width).some(line => line.includes("New default") && line.includes("Your setting"));
-		await answer(withSteer(), term => {
+		await answer(withAside(), term => {
 			expect(sameRow(term, 100)).toBe(true);
 			expect(sameRow(term, 50)).toBe(false);
-			expect(term.text(50)).toContain("Steers the run.");
+			expect(term.text(50)).toContain("Answers aside.");
 			term.press("enter");
 		});
 		await answer(
-			withSteer(),
+			withAside(),
 			term => {
-				expect(term.text(100)).toContain("aside");
 				expect(term.text(100)).toContain("steer");
-				expect(term.text(100)).not.toContain("Steers the run.");
+				expect(term.text(100)).toContain("aside");
+				expect(term.text(100)).not.toContain("Answers aside.");
 				term.press("enter");
 			},
 			3,
@@ -524,7 +525,7 @@ describe("changed default questions", () => {
 	});
 
 	it("runs default-change prompts without modifying setupVersion or replaying the welcome intro", async () => {
-		const settings = withSteer();
+		const settings = withAside();
 		cfgSetupVersion.set(settings, 2);
 		const playWelcomeIntro = mock(() => {});
 		const theme = ALL_SCENES.find(scene => scene.id === "theme")!;
@@ -628,6 +629,33 @@ describe("setup wizard glyph scene", () => {
 			term.handleInput("\r");
 			expect(await finished).toBe("done");
 			expect(cfgSymbolPreset.get(settings)).toBe("nerd");
+		});
+	});
+});
+
+describe("setup wizard composer scene", () => {
+	it("previews each layout with the session's status line where that layout puts it", async () => {
+		const host = createSetupHost({
+			settings: Settings.isolated(),
+			statusLine: {
+				settings: () => galleryStatusSettings(["model"], ["session_name"]),
+				// First-run sessions have no title yet: the preview stands one in.
+				facts: () => galleryStatusFacts({ sessionName: undefined }),
+			},
+		} as unknown as InteractiveModeContext);
+		await withScene("composer-shape", host, async term => {
+			const aroundPrompt = (): { above: string; below: string } => {
+				const rows = term.lines();
+				const prompt = rows.findIndex(row => row.includes("Ask anything"));
+				return { above: rows[prompt - 1] ?? "", below: rows[prompt + 1] ?? "" };
+			};
+
+			// Status Band: directly above the prompt.
+			expect(aroundPrompt().above).toContain("Sonnet 4.5");
+			// Borderless: in a bar under it, with the title the band leaves out.
+			term.handleInput("5");
+			expect(aroundPrompt().above).not.toContain("Sonnet 4.5");
+			expect(aroundPrompt().below).toMatch(/Sonnet 4\.5.*\bomp\b/);
 		});
 	});
 });

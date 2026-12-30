@@ -333,6 +333,41 @@ describe("AgentSession message pipeline", () => {
 		expect(scripted.options.at(-1)).toMatchObject({ temperature: 0, topP: 0.7, topK: 32 });
 	});
 
+	it("doses only the model /dose was set on, survives a resume and stops with /dose off", async () => {
+		using tempDir = TempDir.createSync("pi-dose-");
+		const sessionDir = tempDir.join("sessions");
+		const manager = SessionManager.create(tempDir.path(), sessionDir);
+		const scripted = scriptedApi();
+		const base = localModel(scripted.api);
+		const model = { ...base, supportsDoses: true };
+		const settings = isolated({});
+		const { session } = await sdkSession(model, { sessionManager: manager, cwd: tempDir.path(), settings });
+		const command = acpSlash(session);
+		const neurons = [{ layer: 43, neuron: 1087, dose: 0.2 }];
+		await command.run("/dose L43N1087+0.2");
+		await session.sendUserMessage("Dosed");
+		expect(scripted.options.at(-1)?.doses).toEqual(neurons);
+
+		// A list that does not parse leaves the working one in place.
+		await command.run("/dose L43N1087+0.2 nonsense");
+		await session.sendUserMessage("Still dosed");
+		expect(scripted.options.at(-1)?.doses).toEqual(neurons);
+
+		const reopened = await SessionManager.open(session.sessionFile!, sessionDir, undefined, { throwIfMissing: true });
+		const resumed = await sdkSession(model, { sessionManager: reopened, cwd: tempDir.path(), settings });
+		await resumed.session.sendUserMessage("Resumed from disk");
+		expect(scripted.options.at(-1)?.doses).toEqual(neurons);
+
+		resumed.session.agent.setModel({ ...model, id: `${model.id}-other` });
+		expect(resumed.session.agent.conversationStreamOptions().doses).toBeUndefined();
+		resumed.session.agent.setModel(model);
+		expect(resumed.session.agent.conversationStreamOptions().doses).toEqual(neurons);
+
+		await acpSlash(resumed.session).run("/dose off");
+		await resumed.session.sendUserMessage("Sober");
+		expect(scripted.options.at(-1)?.doses).toBeUndefined();
+	});
+
 	it("keeps /sampling overrides across settings changes and rejects invalid values without changing requests", async () => {
 		const scripted = scriptedApi();
 		const settings = isolated({ temperature: 0.3, topP: 0.7 });

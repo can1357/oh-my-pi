@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { applyEditsThenRename } from "@oh-my-pi/pi-coding-agent/lsp/edits";
+import type { FileChangeReport } from "@oh-my-pi/pi-coding-agent/tools";
 import type { TextEdit } from "@oh-my-pi/pi-coding-agent/lsp/types";
 
 // Rewrite `./moved` → `./renamed` on line 0 of the reference file below.
@@ -44,7 +45,11 @@ describe("applyEditsThenRename", () => {
 		await Bun.write(blocker, "not a dir");
 		const dest = path.join(blocker, "sub", "renamed.ts");
 
-		await expect(applyEditsThenRename([{ filePath: ref, edits: importEdit }], source, dest)).rejects.toThrow();
+		const changes: FileChangeReport[] = [];
+		await expect(
+			applyEditsThenRename([{ filePath: ref, edits: importEdit }], source, dest, change => changes.push(change)),
+		).rejects.toThrow();
+		expect(changes).toEqual([]);
 
 		// Failed move must leave source, destination, and reference files untouched.
 		expect(await Bun.file(ref).text()).toBe(refBefore);

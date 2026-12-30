@@ -147,6 +147,27 @@ async fn a_subshell_does_not_wait_for_its_parents_child() {
 	.await;
 }
 
+/// bash runs `( … ) &` in the process `$!` names. A signal to it ended only a
+/// virtual process that waited for the subshell, whose program ran on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signal_to_bang_ends_a_background_subshells_program() {
+	let program = r#"/bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 30' sh "$T""#;
+	let scripts = [
+		format!("( cd / && {program} )"),
+		format!("( {program} ) >/dev/null 2>&1"),
+		format!("( exec {program} )"),
+		format!("( timeout 30 {program} )"),
+		format!("true | ( {program} )"),
+		format!("true | ( timeout 30 {program} )"),
+	]
+	.map(|job| {
+		format!(
+			r#"T=$(mktemp); {job} & p=$!; until [ -s "$T" ]; do sleep 0.01; done; kill "$p"; wait "$p"; echo "st=$?"; kill -0 "$(cat "$T")" 2>/dev/null || echo ended; rm -f "$T""#
+		)
+	});
+	assert_shell_outputs(&scripts.each_ref().map(|s| (s.as_str(), "st=143\nended\n"))).await;
+}
+
 /// `$!` of a background pipeline is its last process's pid, as the process
 /// reports `$$` itself (it was the shell's virtual pid).
 #[tokio::test(flavor = "multi_thread")]

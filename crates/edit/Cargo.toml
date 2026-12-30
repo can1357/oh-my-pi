@@ -14,7 +14,7 @@ workspace = true
 async-trait.workspace = true
 parking_lot.workspace = true
 omp-ast.workspace = true
-omp-diff.workspace = true
+stencil-diff.workspace = true
 omp-vfs.workspace = true
 omp-xfs.workspace = true
 # Parse notebook metadata decimals without losing precision to double rounding.
@@ -22,6 +22,7 @@ serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
 uuid.workspace = true
 xutf.workspace = true
+stencil-encoding.workspace = true
 xxhash-rust.workspace = true
 
 [dev-dependencies]

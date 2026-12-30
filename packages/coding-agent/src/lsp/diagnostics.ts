@@ -7,6 +7,7 @@ import { throwIfAborted } from "../tools/tool-errors";
 import {
 	getOrCreateClient,
 	LspRequestTimeoutError,
+	LSP_CONTENT_MODIFIED,
 	LspResponseError,
 	sendRequest,
 	supportsDocumentDiagnostics,
@@ -272,8 +273,6 @@ function requestDocumentDiagnostics(
 		});
 }
 
-/** JSON-RPC `ContentModified`: the document changed while the server computed its answer. */
-const LSP_CONTENT_MODIFIED = -32801;
 /** JSON-RPC `ServerCancelled`; on a diagnostic pull, `data.retriggerRequest` says whether to ask again. */
 const LSP_SERVER_CANCELLED = -32802;
 

@@ -130,15 +130,24 @@ describe("eval prelude host invocation", () => {
 
 		// An extension's deny is reported as the extension's.
 		opened = Promise.withResolvers<void>();
-		const denied = invokeEvalPrelude(
-			"probe",
-			{},
-			{ session: makeSession(() => [definition]), toolCallId: "call-deny", context },
-		);
+		const denied = invokeEvalPrelude("probe", "use hunter2", {
+			session: makeSession(() => [definition]),
+			toolCallId: "call-deny",
+			context: {
+				...context,
+				toolSecrets: {
+					sanitizeArguments: ({ parameters }: Record<string, unknown>) => ({
+						parameters: String(parameters).replace("hunter2", "#SECRET#"),
+					}),
+					sanitizeText: (text: string) => text.replace("hunter2", "#SECRET#"),
+				},
+			} as unknown as AgentToolContext,
+		});
 		await opened.promise;
 		const [open] = broker.list();
-		expect(broker.resolve(open?.approvalId ?? "missing", "deny")).toBe(true);
-		await expect(denied).rejects.toThrow("Eval prelude call denied by extension: probe");
+		expect(open).toMatchObject({ source: "mode", input: "use #SECRET#", masked: true });
+		expect(broker.resolve(open?.approvalId ?? "missing", "deny", { reason: "sends hunter2" })).toBe(true);
+		await expect(denied).rejects.toThrow("Eval prelude call denied by extension: probe\nReason: sends #SECRET#");
 	});
 
 	it("notes first use on the host before invoking a prelude, without changing its output", async () => {

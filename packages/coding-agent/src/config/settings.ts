@@ -24,6 +24,7 @@ import {
 	getLastChangelogVersionPath,
 	getProjectDir,
 	getProjectAgentDir,
+	isProjectTrusted,
 	isEnoent,
 	isRecord,
 	logger,
@@ -3137,6 +3138,16 @@ export class Settings {
 		options: { rejectNewWarnings?: boolean; cwd?: string } = {},
 	): Promise<ProjectSettingsDiscovery> {
 		const cwd = options.cwd ?? this.#cwd;
+		if (!isProjectTrusted()) {
+			return {
+				cwd,
+				quarantineInvalid,
+				items: [],
+				nativeModelRoles: undefined,
+				fileSettings: {},
+				warningsSeen: this.#projectSettingsWarningsSeen,
+			};
+		}
 		// Resolve once: capability discovery, fs-cache invalidation, and the
 		// warning prefix below must all derive from the same absolute scope so
 		// relative cwds (e.g. ".") produce absolute provider paths that match.
@@ -3614,7 +3625,7 @@ export class Settings {
 		// compaction.strategy / compaction.remoteEnabled → compaction.methodOrder.
 		// The old single strategy could not express a capability-dependent fallback
 		// chain. Preserve explicit legacy intent while new installs use the
-		// server → snapcompact → handoff → shake → soft default.
+		// `DEFAULT_COMPACTION_METHOD_ORDER`.
 		const compactionObj = isRecord(raw.compaction) ? raw.compaction : undefined;
 		const configuredMethodOrder = compactionObj?.methodOrder ?? raw["compaction.methodOrder"];
 		const legacyStrategy = compactionObj?.strategy ?? raw["compaction.strategy"];
