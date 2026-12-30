@@ -11,6 +11,9 @@ import type {
 	AuthCredentialSnapshot,
 	AuthCredentialSnapshotEntry,
 	DisabledCredentialSummary,
+	OAuthAdoption,
+	OAuthCredential,
+	OAuthSourceLease,
 	StoredCredentialBlock,
 } from "../auth-storage";
 import type { ClientUsageClientSummary, ClientUsageReport, UsageHistoryEntry, UsageReport } from "../usage";
@@ -136,6 +139,25 @@ export interface CredentialUploadRequest {
 	provider: string;
 	credential: AuthCredential;
 }
+
+/**
+ * POST /v1/credential/adopt request body: a login another store hands over,
+ * with its real refresh token, and the refresh lease that store holds on it.
+ */
+export interface CredentialAdoptRequest {
+	provider: string;
+	credential: OAuthCredential;
+	sourceLease: OAuthSourceLease;
+}
+
+/** POST /v1/credential/adopt response body. */
+export type CredentialAdoptResponse = OAuthAdoption;
+
+/**
+ * How long a client waits for an adoption. The broker answers only once its
+ * token exchange has ended, which its own limits bound to about two minutes.
+ */
+export const DEFAULT_ADOPT_TIMEOUT_MS = 150_000;
 
 /** POST /v1/credential response body — redacted snapshot of the provider's rows after upsert. */
 export interface CredentialUploadResponse {
