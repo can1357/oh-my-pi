@@ -51,8 +51,11 @@ describe("per-session extension and custom-tool binding (#2190)", () => {
 		// flagValues and pendingProviderRegistrations live on the runtime: sharing it bleeds them across sessions.
 		expect(subagent.runtime).not.toBe(parent.runtime);
 		expect(probe.__bindings).toHaveLength(2);
-		expect(probe.__bindings[0]).toBe(buses[0]);
-		expect(probe.__bindings[1]).toBe(buses[1]);
+		// Each factory's bus reaches its own session's bus only.
+		const received: string[] = [];
+		buses.forEach((bus, index) => bus.on("probe", data => void received.push(`${index}:${data}`)));
+		probe.__bindings.forEach((bus, index) => (bus as EventBus).emit("probe", index));
+		expect(received).toEqual(["0:0", "1:1"]);
 	});
 
 	it("loadCustomTools binds each load to its own cwd, exec, UI and pending-action callback", async () => {

@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	describeLoopCondition,
@@ -69,8 +70,9 @@ describe("evaluateLoopCondition", () => {
 	// Abort an already-started shell, not just an already-aborted signal.
 	it("reports a user abort distinctly from a failure", async () => {
 		const controller = new AbortController();
-		const pending = run("sleep 30", false, { signal: controller.signal });
-		await Bun.sleep(50);
+		const started = Bun.file(path.join(tempDir.path(), "condition-started"));
+		const pending = run("touch condition-started; sleep 30", false, { signal: controller.signal });
+		while (!(await started.exists())) await Bun.sleep(5);
 		controller.abort();
 		expect(await pending).toEqual({ kind: "aborted" });
 	});

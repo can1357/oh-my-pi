@@ -37,12 +37,19 @@ export function stencilCloudOrigin(): string {
 	return stencilCloudOriginOverride() ?? (providerBaseUrl(STENCIL_PROVIDER) as string);
 }
 
-/** OpenAI clients append their route to `/v1`; Messages and System One append it to the deployment root. */
+/** Wires whose clients append their route to `/v1`; Messages and System One append it to the deployment root. */
+const V1_ROOTED_APIS: Partial<Record<Api, true>> = {
+	"openai-responses": true,
+	"openai-completions": true,
+	"openai-images": true,
+	"openai-speech": true,
+	"openrouter-video": true,
+};
+
+/** The base URL a row on `api` carries for the deployment `baseUrl` names (with or without `/v1`). */
 export function stencilModelBaseUrl(api: Api, baseUrl: string): string {
 	const origin = toOrigin(baseUrl);
-	return api === "openai-responses" || api === "openai-completions" || api === "openai-images"
-		? `${origin}/v1`
-		: origin;
+	return V1_ROOTED_APIS[api] ? `${origin}/v1` : origin;
 }
 
 /**

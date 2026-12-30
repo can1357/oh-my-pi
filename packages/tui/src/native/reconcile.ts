@@ -98,9 +98,17 @@ export function stringifyTspOp(op: TspOp): string {
 
 /** A described node has no prop to clear: `null` (the `set` spelling of "remove") is left out. */
 function describedProps(props: Props): Props | undefined {
-	let sent: Record<string, unknown> | undefined;
-	for (const name in props) if (props[name] !== null && props[name] !== undefined) (sent ??= {})[name] = props[name];
-	return sent;
+	let any = false;
+	for (const name in props) {
+		const value = props[name];
+		if (value === null || value === undefined) {
+			let sent: Record<string, unknown> | undefined;
+			for (const k in props) if (props[k] !== null && props[k] !== undefined) (sent ??= {})[k] = props[k];
+			return sent;
+		}
+		any = true;
+	}
+	return any ? props : undefined;
 }
 
 /** A record's wire node with `props` and `children`. */
@@ -164,7 +172,7 @@ interface Rec {
 	rawProps: unknown;
 	rawChildren: readonly UiNode[] | null;
 	revealN: number | undefined;
-	scrollN: number | undefined;
+	scrollN: number;
 	dirty: boolean;
 	childDirty: boolean;
 	/** The children marked dirty since the last visit, when they alone are to be visited (else all are scanned). */
@@ -506,14 +514,18 @@ export class Reconciler {
 		this.#focusDirty = true;
 	}
 
-	/** Forget settled `main` subtrees evicted by Tern; record lost ids and next siblings if ops are queued. */
-	forget(ids: readonly string[], gone?: Map<string, string | null>): void {
+	/**
+	 * Forget settled `main` subtrees evicted by Tern; `gone` records lost ids and next siblings if ops
+	 * are queued. Rows evicted while the surface was `covered` made room for what covers it: the next
+	 * pass, once it shows again, describes them anew.
+	 */
+	forget(ids: readonly string[], { covered, gone }: { covered: boolean; gone?: Map<string, string | null> }): void {
 		let lost = false;
 		for (const id of ids) {
 			const rec = this.#byId.get(id);
 			if (!rec?.node || rec.parent !== this.#main || !rec.settled) continue;
 			lost = true;
-			(this.#evicted ??= new WeakSet()).add(rec.node);
+			if (!covered) (this.#evicted ??= new WeakSet()).add(rec.node);
 			this.#release(rec, gone);
 			this.#ids.delete(id);
 		}
@@ -646,7 +658,7 @@ export class Reconciler {
 			rawProps: undefined,
 			rawChildren: null,
 			revealN: undefined,
-			scrollN: undefined,
+			scrollN: 0,
 			dirty: true,
 			childDirty: false,
 			marked: undefined,
@@ -822,10 +834,7 @@ export class Reconciler {
 			this.#late.push(["reveal", rec.id, reveal.at]);
 		}
 		const scroll = node.scroll();
-		if (rec.scrollN === undefined) {
-			// A node that replaced a retired one starts from its request, as a new node does.
-			rec.scrollN = scroll?.n ?? 0;
-		} else if (scroll && scroll.n !== rec.scrollN) {
+		if (scroll && scroll.n !== rec.scrollN) {
 			const steps = Math.min(MAX_SCROLL_STEPS, scroll.n - rec.scrollN);
 			rec.scrollN = scroll.n;
 			if (steps > 0 && this.#env.hasFeature("scroll"))
@@ -1109,10 +1118,18 @@ export class Reconciler {
 			// describe its current state and install watches appropriate to its new position.
 			else if (kid.parent !== rec && (!kid.stop || kid.settled)) this.#republish(kid, rec, before);
 			else if (!stable.has(i)) {
+				const entered = kid.parent !== rec;
 				kid.parent = rec;
 				this.#ops.push(["move", kid.id, rec.id, before]);
 				// A move clears the terminal's settle hint, and an unsettled block stops eviction at its place.
 				if (kid.settled && this.#env.hasFeature("settle")) this.#settles.push(kid);
+				else if (entered && rec === this.#main) {
+					// Watched so far as a nested node, which never settles by itself: a block of `main` does.
+					kid.stop?.();
+					this.#watch(kid);
+					kid.dirty = true;
+					rec.childDirty = true;
+				}
 			}
 			before = kid.id;
 		}
@@ -1145,6 +1162,15 @@ export class Reconciler {
 
 	/** Rebuild one record whose old props were discarded, preserving its wire identity. */
 	#republish(rec: Rec, parent: Rec, before: string | null): void {
+		// A terminal-only change can wake the watcher without changing anything Tern holds.
+		// Replacements have no watcher and must install one over the new nodes.
+		if (rec.settled && rec.stop && rec.parent === parent && this.#sameSettled(rec)) {
+			rec.dirty = false;
+			rec.childDirty = false;
+			rec.marked = undefined;
+			this.#markPlaced(rec);
+			return;
+		}
 		for (const kid of rec.kids) {
 			if (kid.parent !== rec) continue;
 			this.#release(kid);
@@ -1171,6 +1197,35 @@ export class Reconciler {
 			return;
 		}
 		this.#ops.push(["del", rec.id], ["add", rec.id, parent.id, before, wire]);
+	}
+
+	/** Compare only stable placements. Leave rebinds, moves, hoists and effectful paint to the full pass. */
+	#sameSettled(rec: Rec): boolean {
+		const node = rec.node!;
+		if (rec.sent === undefined || node.kind === "canvas" || hoists(node) || rec.hoists.length) return false;
+		if (rec.revealN !== undefined || rec.scrollN || node.reveal() || node.scroll()) return false;
+		const children = node.children();
+		if (children !== rec.rawChildren || children.length !== rec.kids.length) return false;
+		// Only immutable scalar props are kept by identity; nested values must still match their wire hash.
+		if (!sameSentProps(rec.sent, this.#wireProps(rec, node))) return false;
+		for (let i = 0; i < children.length; i++) {
+			const child = children[i]!;
+			const kid = rec.kids[i]!;
+			if (kid.node !== child || kid.parent !== rec || kid.owner !== rec || kid.detached || kid.released)
+				return false;
+			if (kid.placed === this.#frame || this.#byNode.get(child) !== kid || this.#evicted?.has(child)) return false;
+			if (kid.id !== kid.slot || kid.slotSeg !== escapeSegment(child.key() ?? String(i))) return false;
+			if (!this.#sameSettled(kid)) return false;
+		}
+		return true;
+	}
+
+	/** As in `#describe`, later placements of a child in this frame are duplicates. */
+	#markPlaced(rec: Rec): void {
+		for (const kid of rec.kids) {
+			kid.placed = this.#frame;
+			this.#markPlaced(kid);
+		}
 	}
 
 	#kindOf(node: UiNode): TspKind {
@@ -1214,7 +1269,7 @@ export class Reconciler {
 			rawProps: undefined,
 			rawChildren: null,
 			revealN: undefined,
-			scrollN: undefined,
+			scrollN: 0,
 			dirty: false,
 			childDirty: false,
 			marked: undefined,
@@ -1241,9 +1296,8 @@ export class Reconciler {
 		rec.node = node;
 		rec.rawProps = undefined;
 		rec.rawChildren = null;
-		// The replacement reveals when its request differs from the one this record last had: a
-		// node rebuilt with the same request (every re-render of it) leaves the scroll alone.
-		rec.scrollN = undefined;
+		// The replacement reveals or scrolls when its request differs from the one this record last had:
+		// a node rebuilt with the same request (every re-render of it) leaves the scroll alone.
 		this.#byNode.set(node, rec);
 		// A settled block is republished by this pass's visit, which describes and watches it afresh.
 		rec.stop = null;

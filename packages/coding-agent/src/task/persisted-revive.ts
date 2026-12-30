@@ -21,7 +21,7 @@ import { initializeExtensions } from "../modes/runtime-init";
 import type { AsyncJobManagerApi } from "../async";
 import type { PreparedExtension } from "../extensibility/extensions/types";
 import { cfgDisabledExtensions, cfgSkills } from "../extensibility/settings";
-import { loadSkills, type Skill } from "../extensibility/skills";
+import { inheritableSkills, loadSkills, type Skill } from "../extensibility/skills";
 import type { PersistedSubagentReviverFactory } from "../registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry, agentTranscriptStorage, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { createAgentSession } from "../sdk";
@@ -118,6 +118,8 @@ export interface PersistedReviveSpec {
 	 * (a restored agent's, or one spawned before a `/new`), else {@link root}'s.
 	 */
 	readonly rootSessionId: string;
+	/** Owner of the revived ref ({@link AgentRef.ownerKey}); none when it was restored from disk. */
+	readonly ownerKey: string | undefined;
 	readonly costGate: CostGateApi;
 	readonly asyncJobManager: AsyncJobManagerApi | undefined;
 	/** The root's artifact manager at revive time; a revived agent adopts it. */
@@ -235,6 +237,7 @@ export function createPersistedSubagentReviverFactory(
 				rootAgentId: ctx.session.getAgentId?.() ?? MAIN_AGENT_ID,
 				extensionRoots: rpcSync(() => root.effectiveExtensionRoots),
 				rootSessionId: expectedRef.history?.rootSessionId ?? ctx.session.sessionManager.getSessionId(),
+				ownerKey: expectedRef.ownerKey,
 				costGate: ctx.session.costGate,
 				asyncJobManager: ctx.session.asyncJobManager,
 				artifactManager: ctx.session.sessionManager.getArtifactManager() ?? undefined,
@@ -269,17 +272,25 @@ async function narrowedSkills(
 	discovery: { cwd: string; settings: Settings; extensionRoots: EffectiveExtensionRoots },
 ): Promise<Skill[]> {
 	if (names.length === 0) return [];
-	const kept = new Set(names);
-	const unlisted = new Set(hidden);
 	const { skills } = await loadSkills({
 		...cfgSkills.get(discovery.settings),
 		cwd: discovery.cwd,
 		disabledExtensions: cfgDisabledExtensions.get(discovery.settings),
 		extensionRoots: discovery.extensionRoots,
 	});
-	return skills
-		.filter(skill => kept.has(skill.name))
-		.map(skill => (unlisted.has(skill.name) && skill.hide !== true ? { ...skill, hide: true } : skill));
+	return selectNarrowedSkills(skills, names, hidden);
+}
+
+function selectNarrowedSkills(
+	skills: readonly Skill[],
+	names: readonly string[],
+	hidden: readonly string[] | undefined,
+): Skill[] {
+	const kept = new Set(names);
+	return inheritableSkills(
+		skills.filter(skill => kept.has(skill.name)),
+		new Set(hidden),
+	);
 }
 
 /**
@@ -470,8 +481,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 		: undefined;
 	const mcpProxyTools = mcpFollower?.proxyTools() ?? [];
 	// A spawn whose `effort` hint was held to task.maxEffort / task.maxEffortByModel, and a per-call worker, keep the
-	// live ceiling, so a later level change or retry fallback stops there as before the revive; the parent's effort
-	// caps it again on top unless task.capEffortAtParent is now off. Older files carry neither mark.
+	// live ceiling, so a later agent-originated level change or retry fallback stops there as before the revive; the
+	// parent's effort caps it again on top unless task.capEffortAtParent is now off. Older files carry neither mark.
+	// The saved concrete level itself is restored unclamped, so an explicit user override survives the revive.
 	const taskCeiling = init.taskEffortCeiling || assertApprovedModel ? taskEffortCeiling(spec.settings) : undefined;
 	const thinkingLevelCeiling =
 		init.parentEffortCeiling && cfgTaskCapEffortAtParent.get(spec.settings)
@@ -512,6 +524,7 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			timedPromotion: spec.timedPromotion,
 			parentAgentId: ref.parentId,
 			rootSessionId: spec.rootSessionId,
+			ownerKey: spec.ownerKey,
 			oauthAccountPools,
 			...(thinkingLevelCeiling !== undefined ? { thinkingLevelCeiling } : {}),
 			// A per-call model is held to the operator's current grants, not the transcript's, and never switches models.
@@ -538,6 +551,10 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 			restrictToolNames: restrictToolNames || undefined,
 			allowRestrictedExtensionTools: spec.allowRestrictedExtensionTools,
 			requireYieldTool: usesYield(init.outputSchema),
+			// The narrowed skill list is fixed; rules and context files are rediscovered here.
+			inheritContext: parent => ({
+				skills: init.skills && parent.skills && selectNarrowedSkills(parent.skills, init.skills, init.hiddenSkills),
+			}),
 			systemPrompt: () => [...init.systemPrompt],
 			skills,
 			// Inherit current owner policy, never extension authority from a transcript.
