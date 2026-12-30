@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Muse Ember 1.1 and MiniMax M4 on Command Code now accept image attachments, expose thinking levels, and show their published prices without model overrides ([#24900](https://github.com/can1357/oh-my-pi/issues/24900)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
