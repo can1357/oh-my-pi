@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `synthesizeSpeech` and `transcribeAudio` support MOSS voice IDs, automatic language detection, keyterms and speaker-labeled word timestamps ([#25038](https://github.com/can1357/oh-my-pi/pull/25038) by [@xiyihan0](https://github.com/xiyihan0))
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

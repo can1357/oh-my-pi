@@ -8,13 +8,19 @@ import * as path from "node:path";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { MediaJobUnsettledError, MissingApiKeyError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import {
-	DEFAULT_XAI_VOICE_ID,
 	isSpeechApi,
+	SPEECH_CAPABILITIES,
 	SPEECH_FORMAT_MIME_TYPES,
 	speechModelSupportsFormat,
 	synthesizeSpeech,
 } from "@oh-my-pi/pi-ai/speech";
-import { isTranscriptionApi, type TranscriptionResult, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import {
+	isTranscriptionApi,
+	TRANSCRIPTION_CAPABILITIES,
+	type TranscriptionResult,
+	transcribeAudio,
+} from "@oh-my-pi/pi-ai/transcription";
+import { SPEECH_FORMATS, type SpeechFormat as SpeechFormatToken } from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { formatBytes, isRecord } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
@@ -74,7 +80,6 @@ import {
 export const MEDIA_SPEECH_ACTIONS = ["speak", "transcribe", "dialogue", "convert"] as const;
 export type MediaSpeechAction = (typeof MEDIA_SPEECH_ACTIONS)[number];
 
-const XAI_MAX_TEXT_CHARS = 60_000;
 const MODEL_TEXT_CAPS: Readonly<Record<string, number>> = {
 	"fal/f5-tts": 5_000,
 	"fal/chatterbox/text-to-speech/multilingual": 300,
@@ -117,8 +122,6 @@ const DEFAULT_VIBEVOICE_PRESETS = [
 ];
 const MAX_AUDIO_BYTES = 100 * 1024 * 1024;
 const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
-const SPEECH_FORMATS = ["mp3", "wav", "pcm", "opus", "aac", "flac"] as const;
-type SpeechFormatToken = (typeof SPEECH_FORMATS)[number];
 type Params = Record<string, unknown>;
 
 /** Available transcription models: the dictation pool plus API-tagged STT models outside it (e.g. xai-stt). */
@@ -2440,19 +2443,9 @@ async function speakLocalModel(model: Model, run: SpeakRun): Promise<MediaAction
 	return actionOutcome(details, lines);
 }
 
-const SUPPORTED_FORMATS_BY_API: Readonly<Record<string, readonly SpeechFormatToken[]>> = {
-	"xai-tts": ["mp3", "wav", "pcm"],
-	"openai-speech": ["mp3", "wav", "pcm", "opus", "aac", "flac"],
-	"xiaomi-tts": ["mp3", "wav", "pcm", "opus", "aac", "flac"],
-};
-const CLOUD_SPEED_BOUNDS: Readonly<Record<string, readonly [number, number]>> = {
-	"xai-tts": [0.7, 1.5],
-	"openai-speech": [0.25, 4],
-};
-
 async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaActionOutcome> {
 	if (!isSpeechApi(model.api)) throw new ToolError(`${model.provider}/${model.id} cannot synthesize speech.`);
-	const api = model.api;
+	const capabilities = SPEECH_CAPABILITIES[model.api];
 	const label = `${model.provider}/${model.id}`;
 	const notes: string[] = [];
 	const opts = run.opts;
@@ -2465,11 +2458,12 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 
 	const canonicalRequested: SpeechFormatToken = opts.format ?? "mp3";
 	let format: SpeechFormatToken = canonicalRequested;
+	const formats = capabilities.formats ?? SPEECH_FORMATS;
 	const supported = (candidate: SpeechFormatToken): boolean =>
-		(SUPPORTED_FORMATS_BY_API[api]?.includes(candidate) ?? false) && speechModelSupportsFormat(model, candidate);
+		formats.includes(candidate) && speechModelSupportsFormat(model, candidate);
 	if (!supported(format)) {
 		const alternates: SpeechFormatToken[] = canonicalRequested === "wav" ? ["wav", "mp3"] : ["mp3", "wav"];
-		format = alternates.find(supported) ?? SUPPORTED_FORMATS_BY_API[api]?.find(supported) ?? "mp3";
+		format = alternates.find(supported) ?? formats.find(supported) ?? "mp3";
 		if (opts.format !== undefined || canonicalRequested !== "mp3") {
 			notes.push(`format '${canonicalRequested}' not supported by ${label}; using '${format}'`);
 		}
@@ -2477,17 +2471,16 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 
 	let speed: number | undefined;
 	if (opts.speed !== undefined) {
-		if (api === "xiaomi-tts") {
+		if (!capabilities.speed) {
 			notes.push(`speed not supported by ${label}; dropped`);
 		} else {
-			const bounds = CLOUD_SPEED_BOUNDS[api] ?? [0.25, 4];
-			const clamped = clampNumber(opts.speed, bounds[0], bounds[1]);
+			const clamped = clampNumber(opts.speed, ...capabilities.speed);
 			if (clamped !== opts.speed) notes.push(`speed clamped to ${clamped} (${label})`);
 			speed = clamped;
 		}
 	}
 	let instructions = opts.instructions;
-	if (api === "xai-tts") {
+	if (!capabilities.instructions) {
 		if (instructions !== undefined) {
 			notes.push(`instructions not supported by ${label}; dropped`);
 			instructions = undefined;
@@ -2500,7 +2493,10 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 	}
 	let language: string | undefined;
 	if (opts.language !== undefined) {
-		if (api === "xai-tts") {
+		if (capabilities.language === "name") {
+			const parsed = parseLanguage(opts.language);
+			if (!parsed.auto) language = parsed.code ?? opts.language;
+		} else if (capabilities.language === "code") {
 			const resolved = resolveLanguageForField("language_code", undefined, opts.language);
 			if (resolved.adjustment) notes.push(resolved.adjustment);
 			if (typeof resolved.value === "string") language = resolved.value;
@@ -2510,12 +2506,12 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 	}
 	let sampleRate: number | undefined;
 	if (opts.sampleRate !== undefined) {
-		if (api === "xai-tts") sampleRate = opts.sampleRate;
+		if (capabilities.sampleRate) sampleRate = opts.sampleRate;
 		else notes.push(`sampleRate not supported by ${label}; dropped`);
 	}
 	let bitRate: number | undefined;
 	if (opts.bitRate !== undefined) {
-		if (api === "xai-tts") bitRate = bitRateToBps(opts.bitRate);
+		if (capabilities.bitRate) bitRate = bitRateToBps(opts.bitRate);
 		else notes.push(`bitRate not supported by ${label}; dropped`);
 	}
 	if (opts.pitch !== undefined) notes.push(`pitch not supported by ${label}; dropped`);
@@ -2540,7 +2536,7 @@ async function speakCloudModel(model: Model, run: SpeakRun): Promise<MediaAction
 		{ apiKey: run.ctx.modelRegistry.resolver(model, sessionId), fetch: run.ctx.fetch, signal: run.signal, sessionId },
 	);
 	const file = await saveAudioFile(result.audio, `.${result.format}`, run.outputPath, run.cwd, run.callId);
-	const displayVoice = opts.voice ?? model.voice ?? (api === "xai-tts" ? DEFAULT_XAI_VOICE_ID : "default");
+	const displayVoice = opts.voice ?? model.voice ?? capabilities.defaultVoice ?? "default";
 	const lines = [
 		`Model: ${label} (voice ${displayVoice})`,
 		`Saved ${formatPathRelativeToCwd(file.path, run.cwd)} (${file.contentType}, ${formatBytes(file.size)})`,
@@ -2773,23 +2769,26 @@ async function transcribeCloudModel(
 ): Promise<MediaActionOutcome> {
 	if (!isTranscriptionApi(model.api)) throw new ToolError(`${model.provider}/${model.id} cannot transcribe audio.`);
 	const label = `${model.provider}/${model.id}`;
-	const xai = model.api === "xai-stt";
+	const capabilities = TRANSCRIPTION_CAPABILITIES[model.api];
 	const notes: string[] = [];
 	const audio = await loadAudioBytes(audioValue, cwd, ctx.fetch, signal);
 	let language: string | undefined;
-	if (options.language !== undefined) {
+	if (!capabilities.languageHint && options.language !== undefined) {
+		notes.push(`language detected automatically by ${label}; hint dropped`);
+	} else if (options.language !== undefined) {
 		const resolved = resolveLanguageForField("language_code", undefined, options.language);
 		if (resolved.adjustment) notes.push(resolved.adjustment);
 		if (typeof resolved.value === "string") language = resolved.value;
 	}
-	let prompt = options.prompt ?? (options.keyterms.length > 0 ? options.keyterms.join(", ") : undefined);
-	if (xai) {
-		if (prompt !== undefined) {
-			notes.push(`prompt not supported by ${label}; dropped`);
-			prompt = undefined;
-		}
-		if (options.temperature !== undefined) notes.push(`temperature not supported by ${label}; dropped`);
-	} else if (options.diarize !== undefined) {
+	let prompt = options.prompt;
+	if (!capabilities.keyterms && options.keyterms.length > 0) {
+		prompt ??= options.keyterms.join(", ");
+	}
+	if (!capabilities.prompt && prompt !== undefined) {
+		notes.push(`prompt not supported by ${label}; dropped`);
+		prompt = undefined;
+	}
+	if (!capabilities.diarization && options.diarize !== undefined) {
 		notes.push(`diarize not supported by ${label}; dropped`);
 	}
 	if (options.punctuation !== undefined) notes.push(`punctuation not supported by ${label}; dropped`);
@@ -2798,18 +2797,20 @@ async function transcribeCloudModel(
 		notes.push(`translation not supported by ${label}; transcribing in the source language`);
 	}
 	let temperature: number | undefined;
-	if (options.temperature !== undefined && !xai) {
+	if (options.temperature !== undefined && !capabilities.temperature) {
+		notes.push(`temperature not supported by ${label}; dropped`);
+	} else if (options.temperature !== undefined) {
 		temperature = clampNumber(options.temperature, 0, 1);
 		if (temperature !== options.temperature) notes.push(`temperature clamped to ${temperature}`);
 	}
 	let responseFormat: "json" | "verbose_json" = "json";
 	let timestampGranularities: ("word" | "segment")[] | undefined;
-	if (xai) {
+	if (capabilities.timestamps === "word-only") {
 		if (options.timestamps.granularities.includes("segment")) {
-			notes.push(`xai-stt returns word timestamps only; segment timestamps dropped`);
+			notes.push(`${model.api} returns word timestamps only; segment timestamps dropped`);
 		}
 	} else if (options.timestamps.granularities.length > 0) {
-		responseFormat = "verbose_json";
+		responseFormat = capabilities.timestamps;
 		timestampGranularities = options.timestamps.granularities;
 	}
 	for (const key in options.extra) notes.push(`dropped unsupported field '${key}' for ${label}`);
@@ -2819,6 +2820,8 @@ async function transcribeCloudModel(
 			audio: audio.bytes,
 			mimeType: audio.mimeType,
 			fileName: audio.fileName,
+			...(capabilities.diarization === "optional" && options.diarize !== undefined && { diarize: options.diarize }),
+			...(capabilities.keyterms && options.keyterms.length > 0 && { keyterms: options.keyterms }),
 			...(language !== undefined && { language }),
 			...(prompt !== undefined && { prompt }),
 			...(temperature !== undefined && { temperature }),
@@ -3084,9 +3087,16 @@ function defaultTranscribeTargets(
 	const targets: SpeechTarget[] = [];
 	if (options.task?.toLowerCase() === "translate" && hostedStt) targets.push(wizper);
 	if (options.diarize || options.tagAudioEvents) {
-		targets.push(...toTargets(ordered.filter(model => model.api === "xai-stt")));
+		const preferSpeakerLabels = (model: Model) => {
+			if (!isTranscriptionApi(model.api)) return false;
+			const { diarization } = TRANSCRIPTION_CAPABILITIES[model.api];
+			if (diarization === "automatic") return true;
+			// Scribe can supply both speaker labels and audio events in a single pass.
+			return diarization === "optional" && options.diarize && !(hostedStt && options.tagAudioEvents);
+		};
+		targets.push(...toTargets(ordered.filter(preferSpeakerLabels)));
 		if (hostedStt) targets.push(scribe);
-		targets.push(...toTargets(ordered.filter(model => model.api !== "xai-stt")));
+		targets.push(...toTargets(ordered.filter(model => !preferSpeakerLabels(model))));
 		if (hostedStt) targets.push(wizper);
 	} else {
 		targets.push(...toTargets(ordered));
@@ -3165,14 +3175,11 @@ async function runSpeak(
 	}
 	if (targets.length === 0) throw new ToolError("No speech model can run with the current settings.");
 	const first = targets[0]!;
-	const cap =
-		selector !== undefined
-			? first.kind === "hosted"
-				? (MODEL_TEXT_CAPS[first.id] ?? MAX_SPEECH_CHARS)
-				: first.model.api === "xai-tts"
-					? XAI_MAX_TEXT_CHARS
-					: MAX_SPEECH_CHARS
-			: MAX_SPEECH_CHARS;
+	let cap = MAX_SPEECH_CHARS;
+	if (selector !== undefined) {
+		if (first.kind === "hosted") cap = MODEL_TEXT_CAPS[first.id] ?? cap;
+		else if (isSpeechApi(first.model.api)) cap = SPEECH_CAPABILITIES[first.model.api].maxTextChars ?? cap;
+	}
 	if (text.length > cap)
 		throw new ToolError(`text is ${text.length} characters; the limit is ${cap}. Split it into several calls.`);
 	const failures: string[] = [];

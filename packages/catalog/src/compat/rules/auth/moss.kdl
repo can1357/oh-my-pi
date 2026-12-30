@@ -1,0 +1,10 @@
+auth "moss" {
+	name "MOSS"
+	env "MOSS_API_KEY"
+	login "api-key" {
+		auth-url "https://platform.moss.cn/app/api-keys/"
+		instructions "Create or copy your API key from the MOSS console."
+		prompt "Paste your MOSS API key" placeholder="API key"
+		validate "models-endpoint" label="MOSS" url="https://api.moss.cn/v1/models"
+	}
+}

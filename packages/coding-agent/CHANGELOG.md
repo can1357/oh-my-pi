@@ -59,6 +59,7 @@
 ### Added
 
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- `media.speech` now supports MOSS-TTS 2.0 Flash and Pro voices and MOSS transcription with speaker labels, word timestamps and keyterms ([#25038](https://github.com/can1357/oh-my-pi/pull/25038) by [@xiyihan0](https://github.com/xiyihan0))
 
 ## [19.9.0] - 2026-12-29
 

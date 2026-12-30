@@ -1282,6 +1282,69 @@ describe("speak", () => {
 });
 
 describe("transcribe", () => {
+	test("MOSS speaks with the selected voice and transcribes the saved file with speaker labels and keyterms", async () => {
+		await withCredential("moss");
+		const settings = Settings.isolated();
+		const wav = encodeWav(new Float32Array(2400).fill(0.1), 24_000);
+		const { fetch } = createFetch({
+			cloud: async (url, init) => {
+				if (url.href === "https://api.moss.cn/v1/audio/speech") {
+					expect(JSON.parse(String(init?.body))).toMatchObject({ voice_id: "custom-voice", language: "Chinese" });
+					return new Response(wav, { headers: { "Content-Type": "audio/wav" } });
+				}
+				expect(url.href).toBe("https://api.moss.cn/v1/audio/transcriptions");
+				const form = init?.body;
+				if (!(form instanceof FormData)) throw new Error("Expected an audio upload");
+				const file = form.get("file");
+				if (!(file instanceof File)) throw new Error("Missing synthesized audio");
+				expect(wav).toEqual(await file.bytes());
+				expect(form.get("keyterms")).toBe('["你好","MOSS"]');
+				expect(form.get("diarize")).toBe("true");
+				return Response.json({
+					text: "你好",
+					recording_language: { code: "zh" },
+					segments: [
+						{ speaker: "S01", text: "你好", start: 0, end: 0.1, words: [{ text: "你好", start: 0, end: 0.1 }] },
+					],
+				});
+			},
+		});
+		const speech = await run(
+			"speak",
+			{
+				model: "moss/moss-tts-2.0-pro-preview",
+				text: "你好",
+				voice: "custom-voice",
+				language: "Mandarin",
+				speed: 1.2,
+				outputPath: "voice.wav",
+			},
+			LOCAL,
+			settings,
+			fetch,
+		);
+		expect(speech.error).toBeUndefined();
+		expect(speech.outcome?.details?.adjustments?.some(note => note.includes("speed"))).toBe(true);
+		const transcript = await run(
+			"transcribe",
+			{
+				model: "moss/moss-transcribe-diarize-pro",
+				audio: speech.outcome?.details?.files[0].path,
+				language: "en",
+				keyterms: ["你好", "MOSS"],
+				diarize: true,
+				timestamps: "word",
+			},
+			LOCAL,
+			settings,
+			fetch,
+		);
+		expect(transcript.error).toBeUndefined();
+		expect(transcript.outcome?.details?.language).toBe("zh");
+		expect(transcript.outcome?.details?.adjustments?.some(note => note.includes("language"))).toBe(true);
+		expect(transcript.outcome?.details?.words).toMatchObject([{ word: "你好", speaker: "S01" }]);
+	});
+
 	test("openai-transcriptions sends multipart fields and writes SRT", async () => {
 		await withCredential("openai");
 		writeWav("clip.wav");
@@ -1387,6 +1450,30 @@ describe("transcribe", () => {
 		expect(adjustments.some(note => note.includes("prompt not supported"))).toBe(true);
 		expect(adjustments.some(note => note.includes("temperature not supported"))).toBe(true);
 		expect(adjustments.some(note => note.includes("segment timestamps dropped"))).toBe(true);
+	});
+
+	test.each([true, false])("routes unpinned diarization with MOSS and Scribe (tagAudioEvents: %s)", async tags => {
+		await withCredential("moss");
+		writeWav("clip.wav");
+		const scribe = "fal/elevenlabs/speech-to-text/scribe-v2";
+		const mock = createFetch({
+			cloud: () => Response.json({ text: "Hello." }),
+			jobResults: { [scribe]: { text: "[laughter] Hello." } },
+		});
+		const result = await run(
+			"transcribe",
+			{ audio: "clip.wav", diarize: true, tagAudioEvents: tags },
+			{ ...HOSTED, speechStt: ["moss-stt"] },
+			Settings.isolated(),
+			mock.fetch,
+		);
+		expect(result.error).toBeUndefined();
+		expect(result.outcome?.details?.text).toBe(tags ? "[laughter] Hello." : "Hello.");
+		if (tags) {
+			expect(mock.jobs).toMatchObject([{ model: scribe, input: { diarize: true, tag_audio_events: true } }]);
+		} else {
+			expect(mock.jobs).toHaveLength(0);
+		}
 	});
 
 	test("scribe-v2 diarizes words into speaker segments, splits prompt into keyterms and writes SRT/JSON", async () => {

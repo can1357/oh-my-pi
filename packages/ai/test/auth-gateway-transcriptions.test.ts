@@ -134,6 +134,20 @@ describe("auth-gateway POST /v1/audio/transcriptions", () => {
 		]);
 	});
 
+	it("does not bill the recording duration when MOSS omits usage", async () => {
+		const id = "moss-transcribe-diarize-pro";
+		gw = await startGateway({
+			keys: { moss: "moss-secret" },
+			models: [transcriptionModel("moss", id, "moss-stt", "https://api.moss.cn/v1")],
+			upstream: async () => Response.json({ text: "Hello.", duration: 2.88 }),
+		});
+		const response = await send(gw, form(`moss/${id}`));
+		expect(response.status).toBe(200);
+		const body = await response.json();
+		expect(body).toMatchObject({ text: "Hello.", duration: 2.88 });
+		expect(body).not.toHaveProperty("usage.seconds");
+	});
+
 	it("translates OpenRouter base64 JSON into the same upstream multipart contract", async () => {
 		const harness = await boot();
 		const response = await harness.post("/v1/audio/transcriptions", {
