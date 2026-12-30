@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `read` now reads an extensionless file with an open-ended (`Makefile:50-`), `L`-prefixed, `..` or `:img` selector instead of reporting "No MCP manager available", and a `notes:draft`-style path falls back to the file when no MCP servers are configured ([#25033](https://github.com/can1357/oh-my-pi/pull/25033) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
@@ -24,8 +28,6 @@
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
 - When an `apply_patch` hunk misses in a list of similar records, the error shows the record the hunk names instead of a neighbour ([#25153](https://github.com/can1357/oh-my-pi/pull/25153) by [@alphastorm](https://github.com/alphastorm)).
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
-- `read` now reads an extensionless file with an open-ended (`Makefile:50-`), `L`-prefixed, `..` or `:img` selector instead of reporting "No MCP manager available", and a `notes:draft`-style path falls back to the file when no MCP servers are configured ([#25033](https://github.com/can1357/oh-my-pi/pull/25033) by [@eggpeat](https://github.com/eggpeat))
-
 - On Windows, Bash and Eval file tracking no longer probes named pipes such as the ConPTY input pipe before `node-pty` opens them ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).
 - In the browser tool, `tab.requests({ limit: 0 })` now returns an empty list instead of every recorded request ([#24768](https://github.com/can1357/oh-my-pi/issues/24768))
 - `find` now reports an error when an explicitly named file cannot be read instead of reporting no hits ([#24853](https://github.com/can1357/oh-my-pi/pull/24853) by [@eggpeat](https://github.com/eggpeat))
