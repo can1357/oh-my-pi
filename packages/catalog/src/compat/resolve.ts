@@ -608,8 +608,9 @@ function detectOpenAICompat(
 		streamFirstEventTimeoutMs: undefined,
 		streamIdleTimeoutMs,
 		neutralizeDeepseekSpecialTokens: false,
-		// Present as a key so models.yml `compat` can set it; unset unless a rule assigns it.
+		// Present as keys so models.yml `compat` can set them; unset unless a rule assigns them.
 		stripThinkingHistory: undefined,
+		supportsArgumentGrammars: undefined,
 		// URL-derived like the Responses field; unset off the official OpenAI API.
 		officialEndpoint: endpoint.official || undefined,
 		streamMarkupHealingPattern: detectStreamMarkupHealing(endpoint),
