@@ -120,15 +120,17 @@ it("exits promptly when the collector accepts logs but never responds", async ()
 
 describe("OTLP metric identity", () => {
 	it("exports a generated service.instance.id and keeps the spawn agent id off metric series", async () => {
-		expect(
-			await runProbe("./otel-instance-id-probe.ts", await cleanProbeEnv(), true, ["default"]),
-		).toEqual({ code: 0, output: "PROBE: RECEIVED" });
+		expect(await runProbe("./otel-instance-id-probe.ts", await cleanProbeEnv(), true, ["default"])).toEqual({
+			code: 0,
+			output: "PROBE: RECEIVED",
+		});
 	}, 20_000);
 
 	it("lets OTEL_RESOURCE_ATTRIBUTES pin service.instance.id over the generated one", async () => {
-		expect(
-			await runProbe("./otel-instance-id-probe.ts", await cleanProbeEnv(), true, ["pinned"]),
-		).toEqual({ code: 0, output: "PROBE: RECEIVED" });
+		expect(await runProbe("./otel-instance-id-probe.ts", await cleanProbeEnv(), true, ["pinned"])).toEqual({
+			code: 0,
+			output: "PROBE: RECEIVED",
+		});
 	}, 20_000);
 });
 
