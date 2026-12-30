@@ -174,7 +174,8 @@ export function planTurn(
 				};
 				prefixes.set(payload.conversationId, prefix);
 			}
-			if (prefix.entries[durableIndex]?.turnDigest !== payload.digest || !holdsThrough(prefix, messages, index)) continue;
+			if (prefix.entries[durableIndex]?.turnDigest !== payload.digest || !holdsThrough(prefix, messages, index))
+				continue;
 			// Local elision tolerance must not bypass the transient-row check: a dropped plan, vibe,
 			// or prewalk row still reseeds fresh, and a changed or inserted one mismatches.
 			const throughCheckpoint: Ledger = {

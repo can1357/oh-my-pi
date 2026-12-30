@@ -473,10 +473,12 @@ describe("retainPruneControls", () => {
 		};
 		const rebuiltHook = { ...legacyHook, role: "custom" as const };
 
-		const merged = retainPruneControls(
-			[user("a", 1), legacyHook, user("b", 4), control, user("c", 5)],
-			[user("a", 1), rebuiltHook, user("b", 4), user("c", 5)] as AgentMessage[],
-		);
+		const merged = retainPruneControls([user("a", 1), legacyHook, user("b", 4), control, user("c", 5)], [
+			user("a", 1),
+			rebuiltHook,
+			user("b", 4),
+			user("c", 5),
+		] as AgentMessage[]);
 
 		expect(merged.map(message => ("content" in message ? message.content : message.role))).toEqual([
 			"a",
