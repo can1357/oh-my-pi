@@ -5,6 +5,11 @@
 ### Fixed
 
 - Fixed hangs and out-of-memory errors when terminal output contains oversized scroll counts or unterminated CSI escape sequences ([#24683](https://github.com/can1357/oh-my-pi/pull/24683) by [@eggpeat](https://github.com/eggpeat)).
+### Added
+
+- ACP clients can rename sessions with `ClientSideConnection.setSessionTitle` and its request and response types ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
+- ACP agents can report an unknown session with `RequestError.sessionNotFound`, which carries the `sessionId` the protocol recommends ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Changed
