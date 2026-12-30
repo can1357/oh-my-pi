@@ -2450,10 +2450,12 @@ async function catchChooserInput(
 		session.once("Page.fileChooserOpened", resolve);
 		await untilAborted(signal, () => session.send("Page.enable"));
 		await untilAborted(signal, () => session.send("Page.setInterceptFileChooserDialog", { enabled: true }));
-		// The wait covers the click, so a target that only becomes clickable later counts as a drop zone.
-		timer = setTimeout(() => resolve(null), FILE_CHOOSER_WAIT_MS);
 		await clickElement(handle, label, signal);
-		const chooser = await untilAborted(signal, () => opened);
+		// On a busy machine or page the click alone can take longer than this wait. The chooser is
+		// awaited without the op signal. A click that used up most of the op's deadline still
+		// falls back to the drop zone within the cell budget.
+		timer = setTimeout(() => resolve(null), FILE_CHOOSER_WAIT_MS);
+		const chooser = await opened;
 		if (!chooser) return null;
 		if (chooser.backendNodeId === undefined) {
 			throw new ToolError(

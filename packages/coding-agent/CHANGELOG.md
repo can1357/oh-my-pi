@@ -10,6 +10,7 @@
 - In the browser tool, `tab.requests({ limit: 0 })` now returns an empty list instead of every recorded request ([#24768](https://github.com/can1357/oh-my-pi/issues/24768))
 - `find` now reports an error when an explicitly named file cannot be read instead of reporting no hits ([#24853](https://github.com/can1357/oh-my-pi/pull/24853) by [@eggpeat](https://github.com/eggpeat))
 - On macOS, Node commands run through the bash tool no longer resolve the `und` locale from an empty `LC_ALL` and format dates as `M01 4` ([#24880](https://github.com/can1357/oh-my-pi/pull/24880) by [@cthulhu-bot](https://github.com/cthulhu-bot)).
+- `tab.uploadFile()` finds the file chooser that a button opens even when the click takes longer than 400 ms, as on a busy machine ([#24918](https://github.com/can1357/oh-my-pi/pull/24918) by [@nick-maderight](https://github.com/nick-maderight)).
 
 - `omp auth-broker migrate --include-oauth` now moves OAuth logins to the broker instead of leaving a second active copy locally, finishes moves that were cut short, and reports a login whose refresh token no longer works as failed instead of uploaded. This also works with brokers that run an older version
 - Automatic compaction that cannot get context under your compaction limit no longer repeats Spotlight, `@smol` or summary requests at every step: omp reports the failure, finishes the turn, and tries them again at the end of each turn. `shake` still trims as it goes.

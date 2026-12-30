@@ -57,4 +57,30 @@ return { errors, log: await tab.evaluate(() => window.log) };`);
 			],
 		});
 	}, 60_000);
+
+	test("fills a chooser that opens only after a click slower than the chooser wait", async () => {
+		await using tab = await fixture.open();
+		const received = await tab.run(`await tab.evaluate(() => {
+	document.getElementById("trigger").addEventListener("mousedown", () => {
+		for (const end = performance.now() + 600; performance.now() < end; );
+	});
+});
+await tab.uploadFile("#trigger", "beta.txt");
+await wait(async () => (await tab.evaluate(() => window.log.length)) >= 1, { timeout: 5000 }).catch(() => undefined);
+return await tab.evaluate(() => window.log);`);
+		expect(received).toEqual([{ id: "trigger-input", files: ["beta.txt:beta"] }]);
+	}, 60_000);
+
+	test("falls back to a drop zone when its click finishes near the action deadline", async () => {
+		await using tab = await fixture.open();
+		const received = await tab.run(`await tab.evaluate(() => {
+	document.getElementById("drop").addEventListener("mousedown", () => {
+		for (const end = performance.now() + 7600; performance.now() < end; );
+	});
+});
+await tab.uploadFile("#drop", "beta.txt");
+await wait(async () => (await tab.evaluate(() => window.log.length)) >= 1, { timeout: 5000 }).catch(() => undefined);
+return await tab.evaluate(() => window.log);`);
+		expect(received).toEqual([{ id: "drop", files: ["beta.txt:beta"] }]);
+	}, 60_000);
 });
