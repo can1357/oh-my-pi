@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Remote compaction no longer splits an emoji or other supplementary character when shortening a kept user message, which made every later request fail with HTTP 400 ([#24857](https://github.com/can1357/oh-my-pi/issues/24857)).
 - Token counts now follow the new model after switching between models that filter reasoning history, or after re-registering a Claude model on another deployment ([#25124](https://github.com/can1357/oh-my-pi/pull/25124) by [@sjawhar](https://github.com/sjawhar))
 
 ## [19.8.16] - 2026-12-29
