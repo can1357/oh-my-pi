@@ -107,6 +107,22 @@ describe("zod-like parsing", () => {
 		}
 	});
 
+	it("reports allowed and rejected enum values through wrappers before and after JIT", () => {
+		const mode = () => z.enum(["fast", "slow"]).describe("How to run.");
+		const cases = [
+			[z.object({ m: mode().optional() }), { m: "x" }, 'm must be "fast", "slow" or undefined (was "x")'],
+			[z.object({ m: mode().nullable() }), { m: "x" }, 'm must be "fast", "slow" or null (was "x")'],
+			[z.object({ m: mode().default("fast") }), { m: "x" }, 'm must be "fast", "slow" or undefined (was "x")'],
+			[mode(), "x", 'must be How to run. (was "x")'],
+			[mode().optional().describe("Outer"), "x", 'must be Outer (was "x")'],
+		] as const;
+		for (const [schema, input, message] of cases) {
+			for (let i = 0; i < 5; i++) {
+				expect(schema.safeParse(input)).toMatchObject({ success: false, error: { message } });
+			}
+		}
+	});
+
 	it.each(["optional", "nullable"] as const)("runs described union transforms once per %s parse", wrapper => {
 		let calls = 0;
 		const choice = z.union([z.string().transform(() => ++calls), z.number()]).describe("choice");

@@ -179,6 +179,55 @@ describe("methods", () => {
 		expect(type({ "mode?": mode }).get("mode").toJsonSchema()).toEqual(described);
 	});
 
+	it("reports allowed and rejected values for a described enum widened with null", () => {
+		const schema = type.enumerated("fast", "slow").describe("How to run.").or("null");
+		for (let i = 0; i < JIT; i++) {
+			expect(error(schema("x")).summary).toBe('must be "fast", "slow" or null (was "x")');
+		}
+	});
+
+	it("compares and collapses equivalent shared schema DAGs without losing memoization", () => {
+		let a = type.raw("number");
+		let b = type.raw("number");
+		for (let i = 0; i < 18; i++) {
+			a = type.raw({ l: a, r: a });
+			b = type.raw({ l: b, r: b });
+		}
+		expect(a.extends(b)).toBe(true);
+		expect(type.or(a, b).ir.k).toBe("object");
+	});
+
+	it("rolls back dependent subtype proofs before trying another recursive union branch", () => {
+		const definitions: Record<string, unknown> = {
+			A: { l: "A12", r: "A12", value: "string" },
+			B: { l: "B12", r: "B12", value: "number" },
+			C: { l: "B12", r: "B12" },
+			A0: { "next?": "A" },
+			B0: { "next?": "B" },
+		};
+		for (let i = 1; i <= 12; i++) {
+			definitions[`A${i}`] = { l: `A${i - 1}`, r: `A${i - 1}` };
+			definitions[`B${i}`] = { l: `B${i - 1}`, r: `B${i - 1}` };
+		}
+		const $ = type.scope(definitions);
+		expect($.type("A").extends("B | C")).toBe(false);
+	});
+
+	it("applies bounds through an alias to a nested described union", () => {
+		const w = type("3<=number<=5 | 10<=number<=12").describe("n");
+		const schema = type.scope({ N: w.or("20<=number<=30") }).type("N > 4");
+		expect([5, 10, 25, 4, 31].map(schema.allows)).toEqual([true, true, true, false, false]);
+
+		const mixed = type
+			.scope({
+				W: type("number % 2 | number % 3").describe("n"),
+				More: "number % 5",
+				N: "W | More",
+			})
+			.type("N > 4");
+		expect([5, 6, 9, 4, 7].map(mixed.allows)).toEqual([true, true, true, false, false]);
+	});
+
 	it("keeps distinct object branches beside a described union across the lazy JIT swap", () => {
 		const pair = type.or({ value: "string", kind: "'a'" }, { value: "string", kind: "'b'" });
 		const schema = pair.describe("pair").or({ value: "number", kind: "'b'" });
