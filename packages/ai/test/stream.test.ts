@@ -7,7 +7,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { __resetVertexTokenCache } from "@oh-my-pi/pi-ai/providers/google-auth";
-import { complete, stream } from "@oh-my-pi/pi-ai/stream";
+import { complete, stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	Api,
 	AssistantMessage,
@@ -286,7 +286,6 @@ async function captureVertexRequest<TApi extends Api>(
 	const captured = Promise.withResolvers<CapturedRequest>();
 	const events = stream(model, context, {
 		...options,
-		apiKey: "<authenticated>",
 		fetch: async (input, init) => {
 			const url = input instanceof Request ? input.url : input.toString();
 			const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
@@ -774,6 +773,79 @@ describe("google-vertex env auth", () => {
 		});
 		expect(seen).toEqual([
 			{ url: "https://proxy.example.com/publishers/meta/v1/responses", authorization: "Bearer proxy-key" },
+		]);
+	});
+
+	it.each(["<authenticated>", "explicit-token"])(
+		"never sends a Vertex credential to a host a location value moves the request to (#21548, apiKey %s)",
+		async apiKey => {
+			const model = buildModel({
+				id: "muse-spark-1.3",
+				name: "Muse Spark 1.3",
+				api: "openai-responses",
+				provider: "google-vertex",
+				baseUrl:
+					"https://{location}-aiplatform.googleapis.com/v1/projects/{project}/locations/{location}/publishers/meta/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 131_072,
+				maxTokens: 8_192,
+			});
+			const seen: Array<{ url: string; authorization: string | null }> = [];
+			// `#` ends the host: the expanded destination's parsed host is a.evil.test.
+			await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "a.evil.test#" }, async () => {
+				const events = stream(model, hello, {
+					apiKey,
+					fetch: async (input, init) => {
+						const url = input instanceof Request ? input.url : input.toString();
+						const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+						seen.push({ url, authorization: headers.get("authorization") });
+						if (url === METADATA_TOKEN_URL) {
+							return new Response(JSON.stringify({ access_token: "vertex-token", expires_in: 3600 }));
+						}
+						return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+					},
+				});
+				for await (const _ of events) {
+				}
+			});
+			expect(seen.filter(request => request.url.includes("evil.test"))).toEqual([]);
+		},
+	);
+
+	it("accepts an Authorization header as the sole credential through streamSimple (#21548)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		const seen: Array<{ url: string; authorization: string | null }> = [];
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const events = streamSimple(model, hello, {
+				headers: { Authorization: "Bearer header-token" },
+				fetch: async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+					seen.push({ url, authorization: headers.get("authorization") });
+					return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+				},
+			});
+			for await (const _ of events) {
+			}
+		});
+		expect(seen).toEqual([
+			{
+				url: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
+				authorization: "Bearer header-token",
+			},
 		]);
 	});
 
