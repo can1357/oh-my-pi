@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- ACP clients can rename sessions with `ClientSideConnection.setSessionTitle` and its request and response types ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
+- ACP agents can report an unknown session with `RequestError.sessionNotFound`, which carries the `sessionId` the protocol recommends ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-)).
+
 ### Fixed
 
 - Fixed file slices returning empty content when virtual filesystem metadata resolves asynchronously ([#24828](https://github.com/can1357/oh-my-pi/pull/24828) by [@eggpeat](https://github.com/eggpeat)).
