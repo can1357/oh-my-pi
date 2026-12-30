@@ -794,22 +794,25 @@ describe("google-vertex env auth", () => {
 			});
 			const seen: Array<{ url: string; authorization: string | null }> = [];
 			// `#` ends the host: the expanded destination's parsed host is a.evil.test.
-			await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "a.evil.test#" }, async () => {
-				const events = stream(model, hello, {
-					apiKey,
-					fetch: async (input, init) => {
-						const url = input instanceof Request ? input.url : input.toString();
-						const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
-						seen.push({ url, authorization: headers.get("authorization") });
-						if (url === METADATA_TOKEN_URL) {
-							return new Response(JSON.stringify({ access_token: "vertex-token", expires_in: 3600 }));
-						}
-						return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
-					},
-				});
-				for await (const _ of events) {
-				}
-			});
+			await withVertexEnv(
+				{ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "a.evil.test#" },
+				async () => {
+					const events = stream(model, hello, {
+						apiKey,
+						fetch: async (input, init) => {
+							const url = input instanceof Request ? input.url : input.toString();
+							const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+							seen.push({ url, authorization: headers.get("authorization") });
+							if (url === METADATA_TOKEN_URL) {
+								return new Response(JSON.stringify({ access_token: "vertex-token", expires_in: 3600 }));
+							}
+							return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+						},
+					});
+					for await (const _ of events) {
+					}
+				},
+			);
 			expect(seen.filter(request => request.url.includes("evil.test"))).toEqual([]);
 		},
 		// The refusal is a fetch failure the SDK retries with backoff before the stream errors (~15 s).
