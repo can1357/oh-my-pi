@@ -340,7 +340,7 @@ describe("auth-gateway openai-chat: encodeResponse", () => {
 			],
 			usage: {
 				prompt_tokens: 20,
-				prompt_tokens_details: { cached_tokens: 4 },
+				prompt_tokens_details: { cached_tokens: 4, cache_write_tokens: 6 },
 				completion_tokens: 20,
 				total_tokens: 40,
 			},

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The auth gateway now reports prompt cache writes separately on both OpenAI routes so clients can price them correctly ([#25055](https://github.com/can1357/oh-my-pi/issues/25055)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

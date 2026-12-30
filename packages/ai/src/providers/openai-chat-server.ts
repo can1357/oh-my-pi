@@ -533,15 +533,16 @@ export function encodeResponse(message: AssistantMessage, requestedModelId: stri
 }
 
 function buildUsage(message: AssistantMessage): Record<string, unknown> {
-	const promptTokens = message.usage.input + message.usage.cacheRead + message.usage.cacheWrite;
+	const u = message.usage;
+	const promptTokens = u.input + u.cacheRead + u.cacheWrite;
 	const usage: Record<string, unknown> = {
 		prompt_tokens: promptTokens,
-		completion_tokens: message.usage.output,
-		total_tokens: promptTokens + message.usage.output,
-		prompt_tokens_details: { cached_tokens: message.usage.cacheRead },
+		completion_tokens: u.output,
+		total_tokens: promptTokens + u.output,
+		prompt_tokens_details: { cached_tokens: u.cacheRead, cache_write_tokens: u.cacheWrite },
 	};
-	if (message.usage.reasoningTokens !== undefined) {
-		usage.completion_tokens_details = { reasoning_tokens: message.usage.reasoningTokens };
+	if (u.reasoningTokens !== undefined) {
+		usage.completion_tokens_details = { reasoning_tokens: u.reasoningTokens };
 	}
 	return usage;
 }
