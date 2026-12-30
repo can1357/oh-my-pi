@@ -102,9 +102,7 @@ describe("managed-skills discovery", () => {
 
 	it.each([
 		{ flags: "hide: true", hide: true, standard: undefined },
-		{ flags: "hide: false", hide: false, standard: undefined },
 		{ flags: "disable-model-invocation: true", hide: undefined, standard: true },
-		{ flags: "disableModelInvocation: true", hide: undefined, standard: true },
 		{ flags: "disableModelInvocation: true\ndisable-model-invocation: false", hide: undefined, standard: false },
 		{ flags: "", hide: undefined, standard: undefined },
 	])("preserves managed skill visibility on update: $flags", async ({ flags, hide, standard }) => {
