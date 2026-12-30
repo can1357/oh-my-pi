@@ -186,7 +186,10 @@ async function projectFiles(root: string, errors: unknown[]): Promise<Array<{ fi
 	for (const containerName of ["projects", ".projects"]) {
 		const container = path.join(root, containerName);
 		const projects = await fs.readdir(container, { withFileTypes: true }).catch(err => {
-			if (!isEnoent(err)) throw err;
+			if (!isEnoent(err)) {
+				logger.warn("Failed to read Claude projects directory", { path: container, error: String(err) });
+				errors.push(err);
+			}
 			return [];
 		});
 		for (const project of projects) {
