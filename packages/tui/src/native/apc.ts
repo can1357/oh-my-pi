@@ -276,6 +276,7 @@ const EVENT_SHAPES = {
 		{ ...UI, item: isString, value: isChangeValue, text: absent },
 		{ ...UI, value: isPicture, item: absent, text: absent },
 		{ ...UI, value: isString, item: absent, text: absent },
+		{ ...UI, value: isNumber, item: absent, text: absent },
 		{ ...UI, text: isString },
 	],
 	comment: [
