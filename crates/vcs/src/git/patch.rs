@@ -59,6 +59,8 @@ struct FilePatch {
 	hunks:    Vec<Hunk>,
 	binary:   Vec<BinaryBlock>,
 	raw:      String,
+	/// `new_path` is a copy of `old_path`, which the patch leaves alone.
+	copy:     bool,
 }
 
 #[derive(Clone, Debug)]
@@ -126,6 +128,7 @@ impl GitRepo {
 		let mut filter = apply_filter(&repo, &patches, options.reverse)?;
 		let mut state = patch_worktree_map(self, &repo, &mut filter, &patches, options.reverse)?;
 		apply_patches_to_map(&repo, &mut state, &patches, options)?;
+		reject_blocked_targets(self, &state, &patches, options.reverse)?;
 		write_patch_worktree(self, &repo, &mut filter, &patches, options.reverse, &state)
 	}
 
@@ -148,7 +151,7 @@ impl GitRepo {
 			if options.cached {
 				reject_file_directory_conflicts(&state, &patches, options.reverse)
 			} else {
-				Ok(())
+				reject_blocked_targets(self, &state, &patches, options.reverse)
 			}
 		});
 		match applied {
@@ -164,6 +167,7 @@ impl GitRepo {
 		repo: &gix::Repository,
 		selection: &str,
 		hook_patch: &str,
+		committed_tree: gix::hash::ObjectId,
 		parent_commit: Option<gix::hash::ObjectId>,
 	) -> Result<(gix::lock::File, Vec<String>)> {
 		let selection = parse_patch(selection).map_err(ApplyFailure::into_error)?;
@@ -187,6 +191,28 @@ impl GitRepo {
 		// staged `git mv` left under the new path.
 		let mut parent_tree = None;
 		for patch in selection.iter().chain(&hook_patches) {
+			// The source of a copy may hold someone else's staged changes, or
+			// already this commit's: take the committed copy itself.
+			if patch.copy
+				&& let Some(new_path) = patch.new_path.as_deref()
+			{
+				if kept.contains(new_path) {
+					continue;
+				}
+				let committed = repo
+					.find_tree(committed_tree)
+					.map_err(|err| Error::backend("git commit read tree", err))?
+					.lookup_entry_by_path(new_path)
+					.map_err(|err| Error::backend("git commit read tree", err))?
+					.map(|entry| FileEntry::new(entry.object_id(), entry.mode().into()));
+				let staged = state.get(new_path).filter(|entry| !entry.intent_to_add);
+				if staged.is_some() && staged != committed.as_ref() {
+					kept.insert(new_path);
+				} else if let Some(committed) = committed {
+					state.insert(new_path.to_owned(), committed);
+				}
+				continue;
+			}
 			let paths = [patch.old_path.as_deref(), patch.new_path.as_deref()];
 			if paths.iter().flatten().any(|path| kept.contains(path)) {
 				continue;
@@ -738,10 +764,12 @@ fn parse_file_patch(raw: &str) -> std::result::Result<FilePatch, ApplyFailure> {
 		hunks:    Vec::new(),
 		binary:   Vec::new(),
 		raw:      raw.to_owned(),
+		copy:     false,
 	};
 	// Paths guessed from an ambiguous header stay untrusted until a record
-	// that carries a whole path (`---`/`+++`, `rename from`/`rename to`)
-	// confirms them; binary and mode-only patches have no such records.
+	// that carries a whole path (`---`/`+++`, `rename from`/`rename to`,
+	// `copy from`/`copy to`) confirms them; binary and mode-only patches have
+	// no such records.
 	let mut paths_confirmed = !ambiguous_header;
 	let mut index = 1;
 	while index < lines.len() {
@@ -761,6 +789,14 @@ fn parse_file_patch(raw: &str) -> std::result::Result<FilePatch, ApplyFailure> {
 			paths_confirmed = true;
 		} else if let Some(value) = line.strip_prefix("rename to ") {
 			patch.new_path = Some(decode_path(value)?);
+			paths_confirmed = true;
+		} else if let Some(value) = line.strip_prefix("copy from ") {
+			patch.old_path = Some(decode_path(value)?);
+			patch.copy = true;
+			paths_confirmed = true;
+		} else if let Some(value) = line.strip_prefix("copy to ") {
+			patch.new_path = Some(decode_path(value)?);
+			patch.copy = true;
 			paths_confirmed = true;
 		} else if let Some(value) = line.strip_prefix("index ") {
 			let ids = value.split_whitespace().next().unwrap_or_default();
@@ -812,7 +848,8 @@ fn parse_file_patch(raw: &str) -> std::result::Result<FilePatch, ApplyFailure> {
 	}
 	if !paths_confirmed {
 		return Err(ApplyFailure::Invalid(
-			"diff --git header paths are ambiguous and no ---/+++/rename record confirms them".into(),
+			"diff --git header paths are ambiguous and no ---/+++/rename/copy record confirms them"
+				.into(),
 		));
 	}
 	if patch.hunks.is_empty()
@@ -1156,21 +1193,65 @@ fn apply_patches_to_map(
 	patches: &[FilePatch],
 	options: &ApplyOptions,
 ) -> Result<()> {
+	// Like git, a rename or copy reads its source as it was before any of
+	// `patches`, so the order of the sections does not matter.
+	let original: BTreeMap<&str, FileEntry> = patches
+		.iter()
+		.flat_map(|patch| {
+			let (source, target, ..) = patch_sides(patch, options.reverse);
+			[source, target]
+		})
+		.flatten()
+		.filter_map(|path| Some((path, state.get(path)?.clone())))
+		.collect();
+	let renamed: BTreeSet<&str> = patches
+		.iter()
+		.filter(|patch| !patch.copy)
+		.filter_map(|patch| match patch_sides(patch, options.reverse) {
+			(Some(source), Some(target), ..) if source != target => Some(source),
+			_ => None,
+		})
+		.collect();
+	let mut written = BTreeSet::new();
 	for patch in patches {
 		let (source_path, target_path, source_mode, target_mode) =
 			patch_sides(patch, options.reverse);
-		// A create patch may land on an intent-to-add entry: git treats the
-		// promised path as absent and stages the real content over it.
-		if source_path.is_none()
-			&& target_path
-				.and_then(|path| state.get(path))
-				.is_some_and(|entry| !entry.intent_to_add)
-		{
-			return Err(Error::PatchFailed {
-				message: format!("{} already exists", target_path.unwrap_or_default()),
-			});
+		if let Some(path) = source_path {
+			validate_repo_path(path).map_err(ApplyFailure::into_error)?;
 		}
-		let source = source_path.and_then(|path| state.get(path).cloned());
+		let creates = patch.copy || source_path != target_path;
+		let moves = creates && source_path.is_some() && target_path.is_some();
+		// A create patch may land on an intent-to-add entry: git treats the
+		// promised path as absent and stages the real content over it. A path
+		// that an earlier patch removed or any patch renames away is free too,
+		// and git lets a patch replace what an earlier one created.
+		if creates
+			&& let Some(path) = target_path
+			&& original.get(path).is_some_and(|entry| !entry.intent_to_add)
+			&& state.contains_key(path)
+			&& !renamed.contains(path)
+			// `git apply --3way` merges a rename or copy over an existing target.
+			&& !(options.three_way
+				&& options.cached
+				&& moves
+				&& has_preimage_blob(repo, patch, options.reverse))
+		{
+			return Err(Error::PatchFailed { message: format!("{path} already exists") });
+		}
+		// A rename leaves its source in place when another patch wrote it.
+		let removed_path = source_path.filter(|path| {
+			!patch.copy
+				&& target_path != Some(path)
+				&& (target_path.is_none() || !written.contains(path))
+		});
+		written.extend(target_path);
+		let source = source_path.and_then(|path| {
+			if moves {
+				original.get(path).cloned()
+			} else {
+				state.get(path).cloned()
+			}
+		});
 		if source_path.is_some() && source.is_none() {
 			return Err(Error::PatchFailed {
 				message: format!("{} does not exist", source_path.unwrap_or_default()),
@@ -1212,9 +1293,7 @@ fn apply_patches_to_map(
 				};
 				state.insert(path.to_owned(), FileEntry::new(id, Mode::COMMIT));
 			}
-			if let Some(path) = source_path
-				&& target_path != Some(path)
-			{
+			if let Some(path) = removed_path {
 				state.remove(path);
 			}
 			continue;
@@ -1257,13 +1336,98 @@ fn apply_patches_to_map(
 				.unwrap_or(Mode::FILE);
 			state.insert(path.to_owned(), FileEntry::new(id, mode));
 		}
-		if let Some(path) = source_path
-			&& target_path != Some(path)
-		{
+		if let Some(path) = removed_path {
 			state.remove(path);
 		}
 	}
 	Ok(())
+}
+
+/// Whether the blob a three-way merge of `patch` starts from is known.
+fn has_preimage_blob(repo: &gix::Repository, patch: &FilePatch, reverse: bool) -> bool {
+	let preimage = if reverse {
+		&patch.new_oid
+	} else {
+		&patch.old_oid
+	};
+	preimage
+		.as_deref()
+		.is_some_and(|oid| resolve_object(repo, oid).is_ok())
+}
+
+/// Refuse a patch that creates a path, by itself or as a rename or copy, where
+/// the worktree has no room for it: a directory is there or a parent is not a
+/// directory. Checked before anything is written: failing on the write itself
+/// would leave the patch half applied, with its sources already removed.
+fn reject_blocked_targets(
+	repo: &GitRepo,
+	state: &BTreeMap<String, FileEntry>,
+	patches: &[FilePatch],
+	reverse: bool,
+) -> Result<()> {
+	reject_file_directory_conflicts(state, patches, reverse)?;
+	let removed: BTreeSet<&str> = patches
+		.iter()
+		.filter_map(|patch| patch_sides(patch, reverse).0)
+		.filter(|path| !state.contains_key(*path))
+		.collect();
+	for patch in patches {
+		let (source, Some(target), ..) = patch_sides(patch, reverse) else {
+			continue;
+		};
+		let Some(entry) = state.get(target) else {
+			continue;
+		};
+		let is_gitlink = entry.mode == Mode::COMMIT;
+		let is_file = |path: &str| {
+			fs::symlink_metadata(repo.root().join(path)).is_ok_and(|metadata| !metadata.is_dir())
+		};
+		let blocked = if source == Some(target) {
+			// Only a file that becomes a gitlink in place is in its own way.
+			(is_gitlink && is_file(target)).then_some(target)
+		} else {
+			let parent = target
+				.match_indices('/')
+				.map(|(at, _)| &target[..at])
+				.find(|parent| !removed.contains(parent) && is_file(parent));
+			match parent {
+				Some(parent) => Some(parent),
+				// A gitlink takes the directory that is there.
+				None if is_gitlink => None,
+				None => directory_stays(repo.root(), target, &removed, true)?.then_some(target),
+			}
+		};
+		if let Some(path) = blocked {
+			return Err(Error::PatchFailed {
+				message: format!("cannot create {target}: {path} is in the way"),
+			});
+		}
+	}
+	Ok(())
+}
+
+/// Whether a directory at `path` is still there once the files and empty
+/// gitlinks `removed` are gone. Removing one takes the parents it empties
+/// along, and an empty directory at the target itself is replaced.
+fn directory_stays(
+	root: &Path,
+	path: &str,
+	removed: &BTreeSet<&str>,
+	is_target: bool,
+) -> Result<bool> {
+	let absolute = root.join(path);
+	if !fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
+		return Ok(!is_target && !removed.contains(path));
+	}
+	let mut empty = true;
+	for entry in fs::read_dir(&absolute)? {
+		empty = false;
+		let child = format!("{path}/{}", entry?.file_name().to_string_lossy());
+		if directory_stays(root, &child, removed, false)? {
+			return Ok(true);
+		}
+	}
+	Ok(empty && !is_target && !removed.contains(path))
 }
 
 /// Refuse an index in which a path the patches wrote is both a file and a
@@ -1854,10 +2018,10 @@ fn tree_map(repo: &gix::Repository, tree: gix::ObjectId) -> Result<BTreeMap<Stri
 }
 
 /// The worktree content, in blob form, of the paths `patches` read: each
-/// patch's source, or its target when it creates one. Applying needs nothing
-/// else, so the rest of the worktree is never read or hashed. Tracked paths
-/// take their index mode (there is no executable bit on Windows), others the
-/// mode the patch records. A directory at a source path is a gitlink, as git
+/// patch's source and the target it creates. Applying needs nothing else, so
+/// the rest of the worktree is never read or hashed. Tracked paths take their
+/// index mode (there is no executable bit on Windows), others the mode the
+/// patch records. A directory at a source path is a gitlink, as git
 /// reads it, whether or not the submodule is initialized.
 fn patch_worktree_map(
 	repo: &GitRepo,
@@ -1874,6 +2038,18 @@ fn patch_worktree_map(
 			continue;
 		};
 		if state.contains_key(path) {
+			continue;
+		}
+		// Not read; `apply_patches_to_map` refuses it.
+		if validate_repo_path(path).is_err() {
+			continue;
+		}
+		// Git refuses to rename or copy a file from behind a symlink, and a new
+		// file has nothing to replace there: `reject_blocked_targets` decides
+		// whether its parents can be created.
+		if target.is_some_and(|target| patch.copy || source != Some(target))
+			&& worktree_leaf(repo.root(), path)?.is_none()
+		{
 			continue;
 		}
 		if source == Some(path)
@@ -1899,7 +2075,55 @@ fn patch_worktree_map(
 			state.insert(path.to_owned(), FileEntry::new(id, mode));
 		}
 	}
+	// The targets of renames and copies, which must not exist yet. A rename that
+	// only changes case finds its own source on a case-insensitive filesystem.
+	for patch in patches {
+		let (Some(source), Some(target), ..) = patch_sides(patch, reverse) else {
+			continue;
+		};
+		if state.contains_key(target) {
+			continue;
+		}
+		let Some(absolute) = worktree_leaf(repo.root(), target)? else {
+			continue;
+		};
+		if !patch.copy
+			&& source.to_lowercase() == target.to_lowercase()
+			&& state.contains_key(source)
+			&& is_same_entry(&repo.root().join(source), &absolute)?
+		{
+			continue;
+		}
+		if fs::symlink_metadata(&absolute).is_ok_and(|metadata| !metadata.is_dir()) {
+			// Only its presence counts: nothing reads the content.
+			let id = gix::ObjectId::null(gix_repo.object_hash());
+			state.insert(target.to_owned(), FileEntry::new(id, Mode::FILE));
+		}
+	}
 	Ok(state)
+}
+
+/// Whether two existing paths that differ only in case name one directory
+/// entry, as on a case-insensitive filesystem. Links are not followed: a
+/// symlink or hard link to the other path is an entry of its own.
+fn is_same_entry(a: &Path, b: &Path) -> Result<bool> {
+	let (Some(a_dir), Some(b_dir)) = (a.parent(), b.parent()) else {
+		return Ok(a == b);
+	};
+	if fs::canonicalize(a_dir)? != fs::canonicalize(b_dir)? {
+		return Ok(false);
+	}
+	if a.file_name() == b.file_name() {
+		return Ok(true);
+	}
+	// Two entries are both listed under their own name, one is listed once.
+	let (mut has_a, mut has_b) = (false, false);
+	for entry in fs::read_dir(b_dir)? {
+		let name = entry?.file_name();
+		has_a |= a.file_name() == Some(name.as_os_str());
+		has_b |= b.file_name() == Some(name.as_os_str());
+	}
+	Ok(!(has_a && has_b))
 }
 
 /// `git apply` reads worktree files renormalized, except paths whose patch
@@ -2153,17 +2377,20 @@ fn write_patch_worktree(
 	reverse: bool,
 	state: &BTreeMap<String, FileEntry>,
 ) -> Result<()> {
+	// Remove first, like git: one patch may write what another moves away.
 	for patch in patches {
 		let (source, target, ..) = patch_sides(patch, reverse);
 		if let Some(source) = source
+			&& !patch.copy
 			&& target != Some(source)
 		{
 			remove_worktree_path(repo, source)?;
 		}
-		if let Some(target) = target {
-			let entry = state.get(target).ok_or_else(|| Error::PatchFailed {
-				message: format!("missing applied path {target}"),
-			})?;
+	}
+	for patch in patches {
+		if let Some(target) = patch_sides(patch, reverse).1
+			&& let Some(entry) = state.get(target)
+		{
 			if entry.mode == Mode::COMMIT {
 				// Like `git apply`, a gitlink only ensures its directory: an added
 				// one is created empty, a checked-out submodule is left
@@ -2171,6 +2398,10 @@ fn write_patch_worktree(
 				validate_repo_path(target).map_err(ApplyFailure::into_error)?;
 				fs::create_dir_all(repo.root().join(target))?;
 			} else {
+				// An empty directory gives way to the file, like in git.
+				if let Some(absolute) = worktree_leaf(repo.root(), target)? {
+					let _ = fs::remove_dir(absolute);
+				}
 				write_worktree_entry(repo, gix_repo, filter, target, entry)?;
 			}
 		}
@@ -3907,5 +4138,637 @@ mod tests {
 			.expect_err("refuse mode change onto a different blob");
 		assert!(err.to_string().contains("does not match"), "{err}");
 		assert_eq!(git(temp.path(), &["rev-parse", ":data.bin"]), kept);
+	}
+
+	/// Worktree files (mode and bytes) and index entries of a repository.
+	fn snapshot(root: &Path) -> (BTreeMap<String, (u32, Vec<u8>)>, String) {
+		fn walk(root: &Path, dir: &Path, files: &mut BTreeMap<String, (u32, Vec<u8>)>) {
+			for entry in fs::read_dir(dir).expect("read dir") {
+				let path = entry.expect("entry").path();
+				let name = path
+					.strip_prefix(root)
+					.expect("below root")
+					.to_string_lossy()
+					.replace('\\', "/");
+				if name == ".git" {
+					continue;
+				}
+				let metadata = fs::symlink_metadata(&path).expect("metadata");
+				if metadata.is_dir() {
+					walk(root, &path, files);
+					continue;
+				}
+				#[cfg(unix)]
+				let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o111;
+				#[cfg(not(unix))]
+				let mode = 0;
+				let bytes = if metadata.is_symlink() {
+					let target = fs::read_link(&path).expect("read link");
+					target.to_string_lossy().into_owned().into_bytes()
+				} else {
+					fs::read(&path).expect("read file")
+				};
+				files.insert(name, (mode, bytes));
+			}
+		}
+		let mut files = BTreeMap::new();
+		walk(root, root, &mut files);
+		(files, git(root, &["ls-files", "--stage"]))
+	}
+
+	/// Where a patch is applied: `git apply`, `--cached`, or `--index`, which
+	/// for us is one apply to the worktree and one to the index.
+	const TARGETS: [(&str, &[bool]); 3] =
+		[("worktree", &[false]), ("--cached", &[true]), ("--index", &[false, true])];
+
+	/// Apply `patch` with git and with us to two equal repositories made from
+	/// `files` and `setup`. Both must agree on whether it applies and on the
+	/// result, and a refusal must leave ours as it was. Returns whether it
+	/// applied, per entry of [`TARGETS`].
+	fn assert_applies_like_git(
+		label: &str,
+		files: &[(&str, &[u8])],
+		setup: &dyn Fn(&Path),
+		patch: &str,
+		reverse: bool,
+	) -> [bool; 3] {
+		TARGETS.map(|(target, cached)| {
+			let label = format!("{label}, {target}, reverse {reverse}");
+			let (ours, oracle) = (init(files), init(files));
+			setup(ours.path());
+			setup(oracle.path());
+			let before = snapshot(ours.path());
+			assert_eq!(before, snapshot(oracle.path()), "{label}: fixtures differ");
+			let patches = tempfile::tempdir().expect("tempdir");
+			let patch_file = patches.path().join("change.patch");
+			fs::write(&patch_file, patch).expect("write patch");
+			let mut command = Command::new("git");
+			command
+				.current_dir(oracle.path())
+				.args(["apply", "--binary"]);
+			if target != "worktree" {
+				command.arg(target);
+			}
+			if reverse {
+				command.arg("--reverse");
+			}
+			let output = command.arg(&patch_file).output().expect("run git apply");
+			let stderr = String::from_utf8_lossy(&output.stderr);
+			let repository = repo(ours.path());
+			let options = |cached| ApplyOptions { cached, reverse, ..Default::default() };
+			let applies = cached.iter().all(|cached| {
+				repository
+					.can_apply_patch(patch, &options(*cached))
+					.expect("check patch")
+			});
+			assert_eq!(applies, output.status.success(), "{label}: git says {stderr:?}");
+			// `--index` is two applies for us, so only refusals of one are run.
+			if applies || cached.len() == 1 {
+				for cached in cached {
+					match repository.apply_patch(patch, &options(*cached)) {
+						Ok(()) => assert!(applies, "{label}: applied"),
+						Err(Error::PatchFailed { .. }) if !applies => {},
+						Err(err) => panic!("{label}: {err}"),
+					}
+				}
+			}
+			let after = snapshot(ours.path());
+			if applies {
+				assert_eq!(after, snapshot(oracle.path()), "{label}");
+			} else {
+				assert_eq!(after, before, "{label}: a refused patch changed something");
+			}
+			applies
+		})
+	}
+
+	const SOURCE: &[u8] = b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n";
+	const EDITED: &[u8] = b"1\ntwo\n3\n4\n5\n6\n7\n8\n9\n10\n11\n12\n";
+
+	/// A `copy` or `rename` section, with a hunk that turns `SOURCE` into
+	/// `EDITED` when `edit` is set.
+	fn section(kind: &str, from: &str, to: &str, edit: bool) -> String {
+		let hunk = if edit {
+			format!("--- a/{from}\n+++ b/{to}\n@@ -1,3 +1,3 @@\n 1\n-2\n+two\n 3\n")
+		} else {
+			String::new()
+		};
+		format!(
+			"diff --git a/{from} b/{to}\nsimilarity index 90%\n{kind} from {from}\n{kind} to \
+			 {to}\n{hunk}"
+		)
+	}
+
+	fn stage(root: &Path, path: &str, bytes: &[u8]) {
+		fs::write(root.join(path), bytes).expect("write file");
+		git(root, &["add", "--", path]);
+	}
+
+	fn unstaged_nothing(_: &Path) {}
+
+	#[test]
+	fn copy_patch_keeps_its_source() {
+		let files = [("a", SOURCE)];
+		for edit in [false, true] {
+			for (target, cached) in [("worktree", false), ("index", true)] {
+				let temp = init(&files);
+				let options = ApplyOptions { cached, ..Default::default() };
+				repo(temp.path())
+					.apply_patch(&section("copy", "a", "b", edit), &options)
+					.expect("apply copy");
+				let read = |path: &str| {
+					if cached {
+						Command::new("git")
+							.current_dir(temp.path())
+							.args(["cat-file", "blob", &format!(":{path}")])
+							.output()
+							.ok()
+							.filter(|output| output.status.success())
+							.map(|output| output.stdout)
+					} else {
+						fs::read(temp.path().join(path)).ok()
+					}
+				};
+				assert_eq!(read("a").as_deref(), Some(SOURCE), "source, {target}");
+				let expected = if edit { EDITED } else { SOURCE };
+				assert_eq!(read("b").as_deref(), Some(expected), "copy, {target}");
+			}
+		}
+	}
+
+	#[test]
+	fn copy_and_rename_patches_apply_like_git() {
+		let base: &[(&str, &[u8])] = &[("a", SOURCE), ("z", b"other\n")];
+		let modify = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,3 +1,3 @@\n 1\n-2\n+deux\n 3\n";
+		let modify_copy =
+			"diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1,3 +1,3 @@\n 1\n-2\n+zwei\n 3\n";
+		let delete = "diff --git a/a b/a\ndeleted file mode 100644\n--- a/a\n+++ /dev/null\n@@ \
+		              -1,12 +0,0 @@\n-1\n-2\n-3\n-4\n-5\n-6\n-7\n-8\n-9\n-10\n-11\n-12\n";
+		type Setup<'a> = (&'a str, &'a dyn Fn(&Path), [bool; 3]);
+		const YES: [bool; 3] = [true; 3];
+		const NO: [bool; 3] = [false; 3];
+		for kind in ["copy", "rename"] {
+			for edit in [false, true] {
+				let forward = section(kind, "a", "b", edit);
+				let result = if edit { EDITED } else { SOURCE };
+				let setups: [Setup<'_>; 6] = [
+					("clean", &unstaged_nothing, YES),
+					("destination exists", &|root| stage(root, "b", b"mine\n"), NO),
+					(
+						"destination exists untracked",
+						&|root| fs::write(root.join("b"), b"mine\n").expect("write"),
+						[false, true, false],
+					),
+					(
+						"empty directory at the destination",
+						&|root| fs::create_dir(root.join("b")).expect("mkdir"),
+						YES,
+					),
+					(
+						"full directory at the destination",
+						&|root| {
+							fs::create_dir(root.join("b")).expect("mkdir");
+							stage(root, "b/x", b"mine\n");
+						},
+						NO,
+					),
+					(
+						"source missing",
+						&|root| {
+							git(root, &["rm", "-q", "a"]);
+						},
+						NO,
+					),
+				];
+				for (label, setup, expected) in setups {
+					let label = format!("{kind}, edit {edit}, {label}");
+					let applied = assert_applies_like_git(&label, base, setup, &forward, false);
+					assert_eq!(applied, expected, "{label}");
+				}
+				let label = format!("{kind}, edit {edit}, source differs");
+				let differs = |root: &Path| stage(root, "a", b"1\nother\n3\n4\n");
+				let applied = assert_applies_like_git(&label, base, &differs, &forward, false);
+				assert_eq!(applied, [!edit; 3], "{label}");
+
+				// Reverse: git recreates the source and never removes a copy.
+				let setups: [Setup<'_>; 3] = [
+					("source still there", &|root| stage(root, "b", result), NO),
+					(
+						"source gone",
+						&|root| {
+							git(root, &["mv", "a", "b"]);
+							stage(root, "b", result);
+						},
+						YES,
+					),
+					(
+						"source gone, destination edited",
+						&|root| {
+							git(root, &["mv", "a", "b"]);
+							stage(root, "b", &[result, b"mine\n"].concat());
+						},
+						YES,
+					),
+				];
+				for (label, setup, expected) in setups {
+					let label = format!("{kind}, edit {edit}, {label}");
+					let applied = assert_applies_like_git(&label, base, setup, &forward, true);
+					assert_eq!(applied, expected, "{label}");
+				}
+			}
+			let first = section(kind, "a", "b", true);
+			let is_copy = kind == "copy";
+			for (label, patch, applies) in [
+				("then modify the source", format!("{first}{modify}"), is_copy),
+				("after modifying the source", format!("{modify}{first}"), true),
+				("then delete the source", format!("{first}{delete}"), is_copy),
+				("after deleting the source", format!("{delete}{first}"), true),
+				("then copy again", format!("{first}{}", section("copy", "a", "c", false)), true),
+				("after another copy", format!("{}{first}", section("copy", "a", "c", false)), true),
+				("then rename", format!("{first}{}", section("rename", "a", "c", false)), true),
+				(
+					"then use the destination as source",
+					format!("{first}{}", section("copy", "b", "c", false)),
+					false,
+				),
+				(
+					"then modify the destination",
+					format!("{}{modify_copy}", section(kind, "a", "b", false)),
+					true,
+				),
+				(
+					"then a section that fails",
+					format!("{first}{}", section("copy", "no", "c", false)),
+					false,
+				),
+				(
+					"then copy another file to the same destination",
+					format!("{first}{}", section("copy", "z", "b", false)),
+					true,
+				),
+				("onto itself", section(kind, "a", "a", true), !is_copy),
+				(
+					"swap",
+					format!("{}{}", section(kind, "a", "z", true), section(kind, "z", "a", false)),
+					!is_copy,
+				),
+			] {
+				let label = format!("{kind} {label}");
+				let applied = assert_applies_like_git(&label, base, &unstaged_nothing, &patch, false);
+				assert_eq!(applied, [applies; 3], "{label}");
+			}
+		}
+	}
+
+	#[test]
+	fn generated_copy_patches_apply_like_git() {
+		let binary: Vec<u8> = (0_u8..=255).cycle().take(4096).collect();
+		let mut changed_binary = binary.clone();
+		changed_binary[7] ^= 0xff;
+		let no_eof = &SOURCE[..SOURCE.len() - 1];
+		let edited_no_eof = &EDITED[..EDITED.len() - 1];
+		for (from, to, old, new, executable) in [
+			("a", "b", SOURCE, SOURCE, true),
+			("a", "b", SOURCE, EDITED, true),
+			("data.bin", "copy.bin", binary.as_slice(), binary.as_slice(), false),
+			("data.bin", "copy.bin", binary.as_slice(), changed_binary.as_slice(), false),
+			("with space.txt", "dir b/ü copy.txt", SOURCE, SOURCE, false),
+			("ä old.txt", "new b/file.txt", SOURCE, EDITED, false),
+			("a", "b", no_eof, no_eof, false),
+			("a", "b", no_eof, edited_no_eof, false),
+			("a", "b", no_eof, SOURCE, false),
+		] {
+			let files: &[(&str, &[u8])] = &[(from, old)];
+			for quote in ["true", "false"] {
+				let author = init(files);
+				let root = author.path();
+				fs::create_dir_all(root.join(to).parent().expect("parent")).expect("mkdir");
+				stage(root, to, new);
+				if executable {
+					git(root, &["update-index", "--chmod=+x", to]);
+				}
+				let diff = |detect: &[&str]| {
+					let quote = format!("core.quotePath={quote}");
+					let mut args =
+						vec!["-c", quote.as_str(), "diff", "--no-ext-diff", "--cached", "--binary"];
+					args.extend(detect);
+					git(root, &args)
+				};
+				let copy = diff(&["-C", "--find-copies-harder"]);
+				assert!(copy.contains("\ncopy from "), "{copy}");
+				git(root, &["rm", "-q", "--cached", from]);
+				let rename = diff(&["-M"]);
+				assert!(rename.contains("\nrename from "), "{rename}");
+				for (patch, is_copy) in [(copy, true), (rename, false)] {
+					let applied =
+						assert_applies_like_git(&patch, files, &unstaged_nothing, &patch, false);
+					assert_eq!(applied, [true; 3], "{patch}");
+					let apply = |root: &Path| {
+						git(root, &["config", "core.quotePath", quote]);
+						let patches = tempfile::tempdir().expect("tempdir");
+						let file = patches.path().join("change.patch");
+						fs::write(&file, &patch).expect("write patch");
+						git(root, &["apply", "--index", file.to_str().expect("UTF-8")]);
+					};
+					let undone = assert_applies_like_git(&patch, files, &apply, &patch, true);
+					assert_eq!(undone, [!is_copy; 3], "{patch}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn reversed_copy_names_the_file_in_the_way() {
+		let temp = init(&[("a", SOURCE), ("b", SOURCE)]);
+		let err = repo(temp.path())
+			.apply_patch(&section("copy", "a", "b", false), &ApplyOptions {
+				reverse: true,
+				..Default::default()
+			})
+			.expect_err("the source is still there");
+		assert!(err.to_string().contains("a already exists"), "{err}");
+	}
+
+	#[test]
+	fn reversed_copy_and_deletion_restore_the_source_like_git() {
+		let delete = "diff --git a/a b/a\ndeleted file mode 100644\n--- a/a\n+++ /dev/null\n@@ \
+		              -1,12 +0,0 @@\n-1\n-2\n-3\n-4\n-5\n-6\n-7\n-8\n-9\n-10\n-11\n-12\n";
+		let copy = section("copy", "a", "b", true);
+		let moved = |root: &Path| {
+			git(root, &["mv", "a", "b"]);
+			stage(root, "b", EDITED);
+		};
+		for patch in [format!("{copy}{delete}"), format!("{delete}{copy}")] {
+			let applied = assert_applies_like_git(&patch, &[("a", SOURCE)], &moved, &patch, true);
+			assert_eq!(applied, [true; 3], "{patch}");
+		}
+	}
+
+	#[test]
+	fn copy_does_not_read_outside_the_worktree() {
+		let outer = tempfile::tempdir().expect("tempdir");
+		let root = outer.path().join("repo");
+		fs::create_dir(&root).expect("mkdir");
+		git(&root, &["init", "-q"]);
+		fs::write(outer.path().join("secret"), SOURCE).expect("write");
+		let repository = repo(&root);
+		let patch = section("copy", "../secret", "b", false);
+		let options = ApplyOptions::default();
+		assert!(
+			!repository
+				.can_apply_patch(&patch, &options)
+				.expect("check patch")
+		);
+		let err = repository
+			.apply_patch(&patch, &options)
+			.expect_err("source outside the worktree");
+		assert!(err.to_string().contains("unsafe patch path"), "{err}");
+		assert!(!root.join("b").exists());
+	}
+
+	#[test]
+	fn three_way_copy_onto_an_existing_file_matches_git() {
+		let files: &[(&str, &[u8])] = &[("a", SOURCE), ("b", b"other\n")];
+		for kind in ["copy", "rename"] {
+			for edit in [false, true] {
+				let (ours, oracle) = (init(files), init(files));
+				let id = git(ours.path(), &["rev-parse", "HEAD:a"]);
+				let index = format!("index {}..2222222 100644\n--- a/a\n", id.trim());
+				let patch = section(kind, "a", "b", edit).replace("--- a/a\n", &index);
+				let patches = tempfile::tempdir().expect("tempdir");
+				let patch_file = patches.path().join("change.patch");
+				fs::write(&patch_file, &patch).expect("write patch");
+				let output = Command::new("git")
+					.current_dir(oracle.path())
+					.args(["apply", "--3way", "--cached"])
+					.arg(&patch_file)
+					.output()
+					.expect("run git apply");
+				let options = ApplyOptions { cached: true, three_way: true, ..Default::default() };
+				let applied = repo(ours.path()).apply_patch(&patch, &options);
+				assert_eq!(output.status.success(), edit, "{patch}");
+				assert_eq!(applied.is_ok(), edit, "{patch}: {applied:?}");
+				assert_eq!(snapshot(ours.path()), snapshot(oracle.path()), "{patch}");
+			}
+		}
+	}
+
+	#[test]
+	fn copy_onto_an_intent_to_add_entry_applies_like_git() {
+		let promise = |root: &Path| {
+			fs::write(root.join("b"), SOURCE).expect("write");
+			git(root, &["add", "-N", "b"]);
+		};
+		for kind in ["copy", "rename"] {
+			let patch = section(kind, "a", "b", true);
+			let applied = assert_applies_like_git(kind, &[("a", SOURCE)], &promise, &patch, false);
+			assert_eq!(applied, [false, true, false], "{kind}");
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn new_paths_behind_a_symlink_are_refused_like_git() {
+		use std::os::unix::fs::symlink;
+		let files: &[(&str, &[u8])] = &[("dir/a", SOURCE), ("b", SOURCE)];
+		let link = |root: &Path| {
+			fs::rename(root.join("dir"), root.join("real")).expect("move directory");
+			symlink("real", root.join("dir")).expect("symlink");
+		};
+		// Only for the worktree: `--cached` never looks at it, and `--index`,
+		// which we do not have, follows the index.
+		let create = "diff --git a/dir/c b/dir/c\nnew file mode 100644\n--- /dev/null\n+++ \
+		              b/dir/c\n@@ -0,0 +1 @@\n+new\n";
+		for patch in [
+			section("copy", "dir/a", "c", true),
+			section("copy", "b", "dir/c", true),
+			section("rename", "dir/a", "c", true),
+			section("rename", "b", "dir/c", true),
+			create.to_owned(),
+		] {
+			let temp = init(files);
+			link(temp.path());
+			let before = snapshot(temp.path());
+			let patches = tempfile::tempdir().expect("tempdir");
+			let patch_file = patches.path().join("change.patch");
+			fs::write(&patch_file, &patch).expect("write patch");
+			let output = Command::new("git")
+				.current_dir(temp.path())
+				.arg("apply")
+				.arg(&patch_file)
+				.output()
+				.expect("run git apply");
+			assert!(!output.status.success(), "git applied {patch}");
+			repo(temp.path())
+				.apply_patch(&patch, &ApplyOptions::default())
+				.expect_err("path behind a symlink");
+			assert_eq!(snapshot(temp.path()), before, "{patch}");
+		}
+	}
+
+	#[test]
+	fn blocked_creation_keeps_the_files_the_patch_moves_away() {
+		// Regression: sources were removed before the write that could not
+		// succeed. Real git loses them too, so the worktree is checked directly.
+		let edited: &[u8] = b"1\n2\n3\nlocal edit\n";
+		let create = |path: &str| {
+			format!(
+				"diff --git a/{path} b/{path}\nnew file mode 100644\n--- /dev/null\n+++ b/{path}\n@@ \
+				 -0,0 +1 @@\n+new\n"
+			)
+		};
+		let gitlink = format!(
+			"diff --git a/f/module b/f/module\nnew file mode 160000\n--- /dev/null\n+++ \
+			 b/f/module\n@@ -0,0 +1 @@\n+Subproject commit {}\n",
+			"1".repeat(40)
+		);
+		let gitlink_in_place = format!(
+			"diff --git a/f b/f\nold mode 100644\nnew mode 160000\n--- a/f\n+++ b/f\n@@ -1 +1 \
+			 @@\n-file\n+Subproject commit {}\n",
+			"1".repeat(40)
+		);
+		let delete = "diff --git a/m b/m\ndeleted file mode 100644\n--- a/m\n+++ /dev/null\n@@ -1,4 \
+		              +0,0 @@\n-1\n-2\n-3\n-local edit\n";
+		for blocked in [create("d"), create("f/x"), gitlink, gitlink_in_place] {
+			for moved in [section("rename", "m", "n", false), delete.to_owned()] {
+				for patch in [format!("{blocked}{moved}"), format!("{moved}{blocked}")] {
+					let temp = init(&[("m", b"1\n2\n3\n"), ("f", b"file\n")]);
+					fs::write(temp.path().join("m"), edited).expect("edit");
+					fs::create_dir(temp.path().join("d")).expect("mkdir");
+					fs::write(temp.path().join("d/z"), b"mine\n").expect("write");
+					let before = snapshot(temp.path());
+					let repository = repo(temp.path());
+					let options = ApplyOptions::default();
+					let checked = repository.can_apply_patch(&patch, &options);
+					let applied = repository.apply_patch(&patch, &options);
+					assert_eq!(snapshot(temp.path()), before, "{patch}");
+					assert!(matches!(checked, Ok(false)), "{checked:?}: {patch}");
+					assert!(matches!(applied, Err(Error::PatchFailed { .. })), "{applied:?}: {patch}");
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn file_and_directory_replace_each_other_like_git() {
+		let sections = |deleted: &str, mode: &str, line: &str, created: &str| {
+			let delete = format!(
+				"diff --git a/{deleted} b/{deleted}\ndeleted file mode {mode}\n--- a/{deleted}\n+++ \
+				 /dev/null\n@@ -1 +0,0 @@\n-{line}\n"
+			);
+			let create = format!(
+				"diff --git a/{created} b/{created}\nnew file mode 100644\n--- /dev/null\n+++ \
+				 b/{created}\n@@ -0,0 +1 @@\n+new\n"
+			);
+			[format!("{delete}{create}"), format!("{create}{delete}")]
+		};
+		let commit = "1".repeat(40);
+		// A submodule that is not checked out is an empty directory.
+		let submodule = |root: &Path| {
+			fs::create_dir_all(root.join("s/module")).expect("mkdir");
+			git(root, &["update-index", "--add", "--cacheinfo", &format!("160000,{commit},s/module")]);
+		};
+		let files: &[(&str, &[u8])] = &[("f", b"old\n"), ("d/z", b"old\n")];
+		for patch in [
+			sections("f", "100644", "old", "f/x"),
+			sections("d/z", "100644", "old", "d"),
+			sections("s/module", "160000", &format!("Subproject commit {commit}"), "s"),
+		]
+		.concat()
+		{
+			let applied = assert_applies_like_git(&patch, files, &submodule, &patch, false);
+			assert_eq!(applied, [true; 3], "{patch}");
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn case_only_rename_keeps_a_separate_destination_like_git() {
+		use std::os::unix::fs::symlink;
+		let files: &[(&str, &[u8])] = &[("m", SOURCE), ("dir/m", SOURCE)];
+		if init(files).path().join("M").exists() {
+			eprintln!("skipping: the filesystem ignores case");
+			return;
+		}
+		type Setup<'a> = (&'a str, &'a dyn Fn(&Path));
+		let separate: [Setup<'_>; 3] = [
+			("symlink to the source", &|root| symlink("m", root.join("M")).expect("symlink")),
+			("hard link to the source", &|root| {
+				fs::hard_link(root.join("m"), root.join("M")).expect("hard link");
+			}),
+			("other file", &|root| fs::write(root.join("M"), b"mine\n").expect("write")),
+		];
+		let patch = section("rename", "m", "M", false);
+		for (label, setup) in separate {
+			let applied = assert_applies_like_git(label, files, setup, &patch, false);
+			assert_eq!(applied, [false, true, false], "{label}");
+		}
+		let in_other_directory = |root: &Path| {
+			fs::create_dir(root.join("Dir")).expect("mkdir");
+			symlink("../dir/m", root.join("Dir/M")).expect("symlink");
+		};
+		let patch = section("rename", "dir/m", "Dir/M", false);
+		let applied =
+			assert_applies_like_git("other directory", files, &in_other_directory, &patch, false);
+		assert_eq!(applied, [false, true, false]);
+		let source_gone = |root: &Path| {
+			fs::rename(root.join("dir"), root.join("Dir")).expect("rename directory");
+			fs::rename(root.join("Dir/m"), root.join("Dir/M")).expect("rename file");
+		};
+		let applied = assert_applies_like_git("source gone", files, &source_gone, &patch, false);
+		assert_eq!(applied, [false, true, false]);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn selective_commit_keeps_the_source_a_hook_copied() {
+		use std::os::unix::fs::PermissionsExt;
+		let temp = tempfile::tempdir().expect("tempdir");
+		let root = temp.path();
+		let init = Command::new("git")
+			.args(["init", "-q", "-b", "main", "--ref-format=reftable"])
+			.current_dir(root)
+			.output()
+			.expect("run git init");
+		if !init.status.success() {
+			eprintln!("skipping reftable coverage: git does not support --ref-format");
+			return;
+		}
+		// Only the diffs of reftable repositories follow this setting.
+		for (key, value) in [
+			("user.name", "Patch Test"),
+			("user.email", "patch@example.com"),
+			("diff.renames", "copies"),
+		] {
+			git(root, &["config", key, value]);
+		}
+		stage(root, "a", SOURCE);
+		git(root, &["commit", "-qm", "base"]);
+		let hook = root.join(".git/hooks/pre-commit");
+		fs::create_dir_all(hook.parent().expect("hooks")).expect("mkdir");
+		fs::write(&hook, "#!/bin/sh\ncp a copied && echo 13 >>a && git add a copied\n")
+			.expect("hook");
+		fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod");
+		let selection = "diff --git a/new b/new\nnew file mode 100644\n--- /dev/null\n+++ b/new\n@@ \
+		                 -0,0 +1 @@\n+new\n";
+		let repository = repo(root);
+		let index = root.join(".git").join("selection.index");
+		git_with_index(root, &index, &["read-tree", "HEAD"]);
+		let cached =
+			ApplyOptions { cached: true, index_path: Some(index.clone()), ..Default::default() };
+		repository
+			.apply_patch(selection, &cached)
+			.expect("apply selection");
+		let options = crate::CommitOptions {
+			index_path: Some(index),
+			expected_head: Some(git(root, &["rev-parse", "HEAD"]).trim().to_owned()),
+			..Default::default()
+		};
+		let (_, notes) = repository
+			.commit_reconciled("selective commit", &options, selection)
+			.expect("commit");
+		assert!(notes.is_empty(), "{notes:?}");
+		assert_eq!(git(root, &["ls-tree", "--name-only", "HEAD"]), "a\ncopied\nnew\n");
+		assert_eq!(git(root, &["diff", "--cached", "--no-ext-diff"]), "");
 	}
 }
