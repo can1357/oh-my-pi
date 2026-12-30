@@ -1830,8 +1830,22 @@ export interface RoleChainCandidate {
 	replaces?: string;
 }
 
-/** Resolve a role's primary and retry candidates in effective attempt order. */
-export function resolveRoleChain(role: string, settings: Settings, pool: Model<Api>[]): RoleChainCandidate[] {
+/** One configured entry of a role chain as the resolver walked it, in attempt order. */
+export interface RoleChainAttempt {
+	/** Whether the entry came from explicit configuration rather than a built-in default. */
+	explicit: boolean;
+	/** The model the entry resolved to; undefined when it matched nothing. */
+	model: Model<Api> | undefined;
+	thinkingLevel?: ConfiguredThinkingLevel;
+	/**
+	 * Patterns the entry skipped before it resolved (every pattern when it matched nothing). Empty unless the
+	 * entry is explicit and did not match on its first pattern.
+	 */
+	skipped: string[];
+}
+
+/** Walk a role's entries in attempt order, recording what each explicit entry skipped. */
+export function walkRoleChain(role: string, settings: Settings, pool: Model<Api>[]): RoleChainAttempt[] {
 	const configuredRoles = settings.getModelRoles();
 	const configured = settings.getModelRole(role)?.trim();
 	const primarySelector = configured || formatModelRoleAlias(role);
@@ -1842,31 +1856,40 @@ export function resolveRoleChain(role: string, settings: Settings, pool: Model<A
 		{ selector: primarySelector, explicit: Object.hasOwn(configuredRoles, role) },
 		...fallbackSelectors.map(selector => ({ selector, explicit: hasConfiguredFallbackChain })),
 	];
+	return selectors.map(({ selector, explicit }) => {
+		const resolved = resolveModelRoleValue(selector, pool, { settings });
+		// An explicit value that resolved nothing, or a list that matched on a later
+		// entry, skipped expanded patterns (role aliases included).
+		let skipped: string[] = [];
+		if (explicit && (!resolved.model || (resolved.matchedPatternIndex ?? 0) > 0)) {
+			const patterns = resolveConfiguredModelPatterns(selector, settings) ?? [selector];
+			skipped = resolved.model ? patterns.slice(0, resolved.matchedPatternIndex) : patterns;
+		}
+		return { explicit, model: resolved.model, thinkingLevel: resolved.thinkingLevel, skipped };
+	});
+}
+
+/** Resolve a role's primary and retry candidates in effective attempt order. */
+export function resolveRoleChain(role: string, settings: Settings, pool: Model<Api>[]): RoleChainCandidate[] {
 	const candidates: RoleChainCandidate[] = [];
 	const candidateByRoute = new Map<string, RoleChainCandidate>();
 	// First explicitly configured provider-qualified selector that resolved to
 	// nothing; the next candidate carries it so callers can say what replaced it.
 	let unresolvedExplicit: string | undefined;
-	for (const { selector, explicit } of selectors) {
-		const resolved = resolveModelRoleValue(selector, pool, { settings });
-		// An explicit value that resolved nothing, or a list that matched on a later
-		// entry, skipped expanded patterns (role aliases included): record the first
-		// provider-qualified one among them.
-		if (explicit && (!resolved.model || (resolved.matchedPatternIndex ?? 0) > 0)) {
-			const patterns = resolveConfiguredModelPatterns(selector, settings) ?? [selector];
-			const skipped = resolved.model ? patterns.slice(0, resolved.matchedPatternIndex) : patterns;
-			const qualifiedMiss = skipped.find(pattern => pattern.includes("/"));
+	for (const attempt of walkRoleChain(role, settings, pool)) {
+		if (attempt.explicit) {
+			const qualifiedMiss = attempt.skipped.find(pattern => pattern.includes("/"));
 			if (qualifiedMiss) unresolvedExplicit ??= qualifiedMiss;
 		}
-		if (!resolved.model) continue;
-		const key = formatModelStringWithRouting(resolved.model);
+		if (!attempt.model) continue;
+		const key = formatModelStringWithRouting(attempt.model);
 		const existing = candidateByRoute.get(key);
 		if (existing) {
-			if (explicit) existing.explicit = true;
+			if (attempt.explicit) existing.explicit = true;
 			continue;
 		}
-		const candidate: RoleChainCandidate = { model: resolved.model, explicit };
-		if (resolved.thinkingLevel !== undefined) candidate.thinkingLevel = resolved.thinkingLevel;
+		const candidate: RoleChainCandidate = { model: attempt.model, explicit: attempt.explicit };
+		if (attempt.thinkingLevel !== undefined) candidate.thinkingLevel = attempt.thinkingLevel;
 		if (unresolvedExplicit !== undefined && candidates.length === 0) candidate.replaces = unresolvedExplicit;
 		candidateByRoute.set(key, candidate);
 		candidates.push(candidate);
