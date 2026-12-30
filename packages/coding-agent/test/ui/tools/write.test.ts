@@ -4,8 +4,10 @@ import { cellRow } from "@oh-my-pi/pi-tui/testing/cells";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import "../../../src/ui/styles/tools/write";
+import { fileChangeCalls } from "../../../src/session/transcript/file-change-calls";
+import { BashRunAccess } from "../../../src/tools/bash-access";
 import { writePresenter } from "../../../src/ui/tools/write";
-import { ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
+import { fileChangeToolCall, ToolBlock, ToolCall } from "../../../src/ui/transcript/tool-block";
 import { toolCall } from "../../helpers/tool-text";
 import { plainToolRows } from "./screens";
 
@@ -89,4 +91,79 @@ test("default-preset messages without receipt branches keep the quote border", (
 		false,
 	);
 	expect(plainToolRows(call, env)).toContain("  ▏ Take a look");
+});
+
+function writeBody(call: ToolCall, width = 120): string[] {
+	const env = staticEnvironment(loadThemeSync("dark"));
+	return plainToolRows(call, env, width)
+		.filter(row => row.startsWith("│"))
+		.map(row => row.slice(1, -1).trim());
+}
+
+test("a JSON file created by bash folds after six wrapped rows and expands in full", async () => {
+	const content = JSON.stringify({ data: "x".repeat(65_000), tail: "done" });
+	const access = new BashRunAccess();
+	access.change({ path: "dump.json", after: Buffer.from(content) });
+	const [change] = fileChangeCalls("dump", "bash", await access.details());
+	expect(change?.name).toBe("write");
+	const call = fileChangeToolCall(change!);
+
+	const rows = writeBody(call);
+	expect(rows).toHaveLength(7);
+	expect(rows[0]).toContain('{"data":');
+	expect(rows.at(-1)).toMatch(/….*Expand/);
+	expect(rows.join("")).not.toContain("done");
+
+	call.setExpanded(true);
+	expect(writeBody(call).join("")).toBe(`1 ${content}`);
+});
+
+test("an over-cap bash JSON capture folds to six wrapped rows across widths and expands to the truncated tail", async () => {
+	const content = JSON.stringify({ data: "x".repeat(150_000), tail: "done" });
+	const access = new BashRunAccess();
+	access.change({ path: "huge.json", after: Buffer.from(content) });
+	const [change] = fileChangeCalls("huge", "bash", await access.details());
+	expect(change?.name).toBe("write");
+	const call = fileChangeToolCall(change!);
+
+	for (const width of [80, 120, 200]) {
+		const rows = writeBody(call, width);
+		expect(rows).toHaveLength(7);
+		expect(rows[0]).toContain('{"data":');
+		expect(rows.at(-1)).toMatch(/… 1 more line .*Expand/);
+	}
+
+	call.setExpanded(true);
+	const expanded = writeBody(call, 120);
+	expect(expanded.length).toBeGreaterThan(500);
+	expect(expanded.at(-1)).toContain("… (truncated)");
+});
+
+test("a streaming write keeps the last twelve wrapped rows in order", () => {
+	const segments = Array.from("abcdefghijklmn", letter => letter.repeat(32));
+	const call = new ToolCall({
+		id: "stream",
+		name: "write",
+		presenter: writePresenter,
+		args: { path: "out.txt", content: segments.join("") },
+	});
+
+	const rows = writeBody(call, 40);
+	expect(rows).toHaveLength(13);
+	expect(rows[0]).toContain("…");
+	expect(rows.slice(1)).toEqual(segments.slice(-12));
+
+	call.setExpanded(true);
+	expect(writeBody(call, 40)).toHaveLength(segments.length);
+});
+
+test("a six-row write has no fold marker and counts only fully hidden lines when it grows", () => {
+	const content = ["x".repeat(48), "two", "three", "four", "five"].join("\n");
+	const preview = (text: string) =>
+		writeBody(toolCall({ name: "write", args: { path: "out.txt", content: text }, result: { content: [] } }), 40);
+	const rows = preview(content);
+	expect(rows).toHaveLength(6);
+	expect(rows.at(-1)).toContain("five");
+	expect(rows.join("")).not.toContain("…");
+	expect(preview(`${content}\nsix\nseven`).at(-1)).toMatch(/… 2 more lines .*Expand/);
 });
