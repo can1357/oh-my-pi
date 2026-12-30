@@ -273,8 +273,17 @@ print from_env(), "\n";
 	}
 }
 
+/// The corpus on the evaluator that recursion past the native stack uses; it must agree with the direct one.
 #[tokio::test]
-async fn corpus() {
+async fn corpus_on_the_heap_evaluator() {
+	super::interp::direct::HEAP_ONLY.store(true, std::sync::atomic::Ordering::Relaxed);
+	run_corpus().await;
+}
+
+#[tokio::test]
+async fn corpus() { run_corpus().await; }
+
+async fn run_corpus() {
 	// Cargo runs tests in the crate; Bazel stages the corpus under the workspace runfiles root.
 	let root = Path::new("src/perl/tests/corpus");
 	let root = if root.is_dir() { root } else { Path::new("crates/builtins/src/perl/tests/corpus") };
