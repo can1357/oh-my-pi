@@ -59,6 +59,7 @@
 ### Added
 
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- Run `omp stats --predictions` to see how often you inserted at least one suggestion per turn alongside the per-alternative rate ([#23314](https://github.com/can1357/oh-my-pi/pull/23314) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.9.0] - 2026-12-29
 
