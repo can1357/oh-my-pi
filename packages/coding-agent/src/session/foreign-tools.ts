@@ -37,7 +37,7 @@ import type { EvalCellResult, EvalStatusEvent, EvalToolDetails } from "../tools/
 import type { ReadToolDetails } from "../tools/details/read";
 import type { TodoItem, TodoPhase, TodoStatus, TodoToolDetails } from "../tools/details/todo";
 import type { ToolCommandRenderDispatch } from "../tools/details/tool-commands";
-import { boundLoadedFileChanges, MAX_CHANGE_CARDS, MAX_CHANGE_TEXT_BYTES } from "../tools/file-change-limits";
+import { boundLoadedFileChanges, FileChangeBudget } from "../tools/file-change-limits";
 import { formatNumberedLines } from "../tools/hashline-format";
 import { DEFAULT_INIT_PHASE, formatTodoSummary } from "../tools/todo";
 import { quotePosixArgument } from "../utils/shell-quote";
@@ -627,20 +627,32 @@ function codexPatchFile(file: string, raw: unknown): EditToolPerFileResult | und
 	return undefined;
 }
 
+/** The content of a Codex `add` change, or undefined for any other kind or content that is not text. */
+function codexAddedContent(raw: unknown): string | undefined {
+	const change = codexFileChange(raw);
+	return change?.kind === "add" && typeof change.body.content === "string" ? change.body.content : undefined;
+}
+
+/** An addition's card when its preview is too long to build: its path, its operation and the line it starts on. */
+function codexPatchHeader(file: string): EditToolPerFileResult {
+	// Refused only for content longer than the budget left, so the content is not empty and line 1 exists.
+	return { path: file, diff: "", op: "create", firstChangedLine: 1 };
+}
+
 /**
  * The details of a Codex patch, from its `patch_apply_end` changes, bounded as the shared file-change
- * budget (`file-change-limits`) bounds a loaded result: files are built one at a time and stop being
- * built at {@link MAX_CHANGE_CARDS} cards or when cumulative diff UTF-8 bytes (plus the newline joining
- * non-empty diffs in {@link editDetails}) would pass {@link MAX_CHANGE_TEXT_BYTES}; the rest get no preview.
+ * budget (`file-change-limits`, {@link FileChangeBudget}) bounds a loaded result: files are converted one at a
+ * time and stop being converted once the next would not fit; an addition too long to fit is not converted at
+ * all, and the rest get no preview.
  * Truncation sets `diffOmitted`, and `changesOmitted` counts the changed files left without a card (a move
  * once). `editedPaths` still names every changed file, omitted ones included, for compaction file lists.
  */
 function codexPatchDetails(changes: unknown): EditToolDetails | undefined {
 	if (!isRecord(changes)) return undefined;
+	const budget = new FileChangeBudget();
 	const files: EditToolPerFileResult[] = [];
 	const editedPaths: string[] = [];
 	let cardable = 0;
-	let bytes = 0;
 	let budgetFull = false;
 	let hasDiff = false;
 	let oversizedFirst: EditToolPerFileResult | undefined;
@@ -650,19 +662,26 @@ function codexPatchDetails(changes: unknown): EditToolDetails | undefined {
 		editedPaths.push(...paths);
 		if (paths.length > 0) cardable++;
 		if (budgetFull) continue;
+		// Refused before any conversion: a full budget, or an addition too long to fit, is never split or prefixed.
+		if (budget.full) {
+			budgetFull = true;
+			continue;
+		}
+		const added = codexAddedContent(raw);
+		if (added !== undefined && !budget.mayFit(added.length)) {
+			budgetFull = true;
+			oversizedFirst ??= codexPatchHeader(file);
+			continue;
+		}
 		const entry = codexPatchFile(file, raw);
 		if (!entry) continue;
 		const separator = entry.diff && hasDiff ? 1 : 0;
-		// Skip encoding work if even the UTF-16 length exceeds the remaining UTF-8 budget.
-		const diffBytes =
-			entry.diff.length <= MAX_CHANGE_TEXT_BYTES - bytes - separator ? Buffer.byteLength(entry.diff) : -1;
-		if (files.length >= MAX_CHANGE_CARDS || diffBytes < 0 || bytes + separator + diffBytes > MAX_CHANGE_TEXT_BYTES) {
+		if (!budget.admit(entry.diff, separator)) {
 			budgetFull = true;
 			oversizedFirst ??= entry;
 			continue;
 		}
 		if (entry.diff) hasDiff = true;
-		bytes += separator + diffBytes;
 		files.push(entry);
 	}
 	const details = editDetails(files);
@@ -774,7 +793,7 @@ function codexScriptActivity(items: unknown): {
 	const events: EvalStatusEvent[] = [];
 	const changes: ToolCommandRenderDispatch[] = [];
 	let omittedChanges = 0;
-	let changeBytes = 0;
+	const budget = new FileChangeBudget();
 	let budgetFull = false;
 	if (!Array.isArray(items)) return { events, changes, omittedChanges };
 	for (const item of items) {
@@ -826,27 +845,21 @@ function codexScriptActivity(items: unknown): {
 			case "FileChange": {
 				if (!isRecord(item.changes)) break;
 				for (const filePath in item.changes) {
+					const raw = item.changes[filePath];
+					// Refused before any conversion, as in codexPatchDetails: a full budget, or an addition too long to fit.
+					const added = codexAddedContent(raw);
+					if (budget.full || (added !== undefined && !budget.mayFit(added.length))) budgetFull = true;
 					if (budgetFull) {
-						omittedChanges += codexPatchPaths(filePath, item.changes[filePath]).length;
+						omittedChanges += codexPatchPaths(filePath, raw).length;
 						continue;
 					}
-					const file = codexPatchFile(filePath, item.changes[filePath]);
+					const file = codexPatchFile(filePath, raw);
 					if (!file) continue;
-					// Mirror boundLoadedFileChanges: at the card cap, or a diff whose UTF-8 bytes (checked
-					// against the UTF-16 length first, -1 when even that exceeds the budget) would pass the
-					// byte cap, the preview stops here.
-					const diffBytes =
-						file.diff.length <= MAX_CHANGE_TEXT_BYTES - changeBytes ? Buffer.byteLength(file.diff) : -1;
-					if (
-						changes.length >= MAX_CHANGE_CARDS ||
-						diffBytes < 0 ||
-						changeBytes + diffBytes > MAX_CHANGE_TEXT_BYTES
-					) {
+					if (!budget.admit(file.diff)) {
 						budgetFull = true;
-						omittedChanges += file.move ? 2 : 1;
+						omittedChanges += codexPatchPaths(filePath, raw).length;
 						continue;
 					}
-					changeBytes += diffBytes;
 					const args = { path: file.path, ...(file.op === "delete" ? { op: "delete" } : {}) };
 					changes.push({ tool: "edit", mode: "execute", exitCode: 0, args, inner: file });
 				}

@@ -11,6 +11,39 @@ export function reportsFileChanges(toolName: string): boolean {
 	return toolName === "bash" || toolName === "eval";
 }
 
+/**
+ * The card and byte budget of one result, admitted card by card. The Codex patch and script previews admit
+ * through it, so their accounting is written once. Admitted diffs are joined by a newline when `separator` is 1,
+ * as the edit tool's details join them.
+ */
+export class FileChangeBudget {
+	#cards = 0;
+	#bytes = 0;
+
+	/** Whether the card cap is reached, so no further card is admitted. */
+	get full(): boolean {
+		return this.#cards >= MAX_CHANGE_CARDS;
+	}
+
+	/**
+	 * Whether a card whose diff is at least `minLength` UTF-16 units long can still be admitted. UTF-8 is never
+	 * shorter than UTF-16 units, so a `false` is final without encoding the text.
+	 */
+	mayFit(minLength: number, separator = 0): boolean {
+		return !this.full && minLength <= MAX_CHANGE_TEXT_BYTES - this.#bytes - separator;
+	}
+
+	/** Admit one card whose diff is `text`, or refuse it and record nothing. */
+	admit(text: string, separator = 0): boolean {
+		if (!this.mayFit(text.length, separator)) return false;
+		const bytes = this.#bytes + separator + Buffer.byteLength(text);
+		if (bytes > MAX_CHANGE_TEXT_BYTES) return false;
+		this.#bytes = bytes;
+		this.#cards++;
+		return true;
+	}
+}
+
 /** Release oversized previews from a freshly loaded result, keeping the omitted file count. */
 export function boundLoadedFileChanges(toolName: string, details: unknown): void {
 	if (!reportsFileChanges(toolName) || !isRecord(details) || !Array.isArray(details.changes)) return;
