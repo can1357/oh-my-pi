@@ -49,6 +49,8 @@ export interface UiHandlers {
 	onAction?: (act: string, event: Extract<UiEvent, { type: "action" }>) => void;
 	onChange?: (event: Extract<UiEvent, { type: "change" }>) => void;
 	onEdit?: (event: Extract<UiEvent, { type: "edit" }>) => void;
+	/** A displayed frame included this ghost. */
+	onGhostPaint?: (ghost: string) => void;
 	onUndo?: (event: Extract<UiEvent, { type: "undo" }>) => void;
 	onSend?: (text: string, event: Extract<UiEvent, { type: "send" }>) => void;
 	onHold?: (event: Extract<UiEvent, { type: "hold" }>) => void;
@@ -75,6 +77,7 @@ const HANDLER_NAMES = nameSet([
 	"onAction",
 	"onChange",
 	"onEdit",
+	"onGhostPaint",
 	"onUndo",
 	"onSend",
 	"onHold",
