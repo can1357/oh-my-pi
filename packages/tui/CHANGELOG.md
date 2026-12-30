@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed CPU profiles from `omp debug profile` and the `/debug` menu losing their samples, or sampling only every 10 ms, when the terminal UI started or stopped during the capture ([#25142](https://github.com/can1357/oh-my-pi/pull/25142) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Fixed
