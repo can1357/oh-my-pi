@@ -333,6 +333,7 @@ const PLACEHOLDER_TERMINALS: Record<string, true> = {
 	tern: true,
 	monstar: true,
 	rex: true,
+	motty: true,
 };
 
 const FLAG_WORDS: Record<string, boolean> = {
