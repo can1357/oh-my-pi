@@ -1388,9 +1388,10 @@ fn mismatch_window(line: &str, column: usize) -> String {
 	preview
 }
 
-/// Where `expected` would start if one of its lines that `lines` has only once
-/// from `cursor` on were in place. Punctuation alone names no place.
-fn unique_line_starts(lines: &[&str], expected: &[&str], cursor: usize) -> Vec<usize> {
+/// The rows of `expected` that `lines` has exactly once from `cursor` on, each
+/// with where `expected` would start if that row were in place. Punctuation
+/// alone names no place.
+fn unique_rows(lines: &[&str], expected: &[&str], cursor: usize) -> Vec<(usize, usize)> {
 	let mut places = HashMap::<&str, Option<usize>>::new();
 	for (at, line) in lines.iter().enumerate().skip(cursor) {
 		places
@@ -1402,8 +1403,8 @@ fn unique_line_starts(lines: &[&str], expected: &[&str], cursor: usize) -> Vec<u
 		.iter()
 		.enumerate()
 		.filter(|(_, want)| want.chars().any(char::is_alphanumeric))
-		.filter_map(|(row, want)| places.get(js_trim(want)).copied()??.checked_sub(row))
-		.filter(|&start| start >= cursor && start + expected.len() <= lines.len())
+		.filter_map(|(row, want)| Some((row, places.get(js_trim(want)).copied()??.checked_sub(row)?)))
+		.filter(|&(_, start)| start >= cursor && start + expected.len() <= lines.len())
 		.collect()
 }
 
@@ -1464,13 +1465,18 @@ fn apply_patch_mismatch(
 			.collect::<Vec<_>>()
 	};
 	let mut differing = differing_at(closest);
-	// Records with the same keys score alike: the one that has a line of the
-	// hunk nothing else has is the one it means.
-	let named = unique_line_starts(lines, &expected, cursor);
-	if !named.contains(&closest)
+	// Records with the same keys score alike. When the rows this block gets
+	// wrong are exactly the lines of the hunk that the file has once, it is a
+	// neighbour of the record they name. A row the file does not have is a slip
+	// instead.
+	let named = unique_rows(lines, &expected, cursor);
+	if named
+		.iter()
+		.map(|&(row, _)| row)
+		.eq(differing.iter().map(|&(row, _)| row))
 		&& let Some((start, rows)) = named
 			.into_iter()
-			.map(|start| (start, differing_at(start)))
+			.map(|(_, start)| (start, differing_at(start)))
 			.min_by_key(|(_, rows)| rows.len())
 		&& rows.len() <= differing.len()
 	{
