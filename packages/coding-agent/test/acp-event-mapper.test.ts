@@ -134,6 +134,7 @@ class ReplayTestSession {
 	getAvailableModels = () => [TEST_MODEL];
 	getAvailableThinkingLevels = () => [];
 	getPlanModeState = () => undefined;
+	getGoalModeState = () => undefined;
 	setClientBridge = () => {};
 	setMcpServerInstructionsSource = () => {};
 	setHostMcpManager = () => {};
