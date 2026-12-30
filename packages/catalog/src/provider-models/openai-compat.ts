@@ -6441,3 +6441,118 @@ export function sarvamModelManagerOptions(config?: SimpleProviderConfig): ModelM
 		},
 	});
 }
+
+// ---------------------------------------------------------------------------
+// OpenLux
+// ---------------------------------------------------------------------------
+
+/**
+ * First-party vendors whose ids OpenLux serves unchanged. Resold ids resolve
+ * only against these rows: the bare-id index may pick another gateway's row,
+ * with its own limits and markup.
+ */
+const OPENLUX_RESOLD_VENDORS = [
+	"anthropic",
+	"openai",
+	"google",
+	"xai",
+	"deepseek",
+	"moonshot",
+	"zai",
+	"minimax",
+	"xiaomi",
+] as const satisfies readonly GeneratedProvider[];
+
+function createOpenLuxVendorReferenceMap(): Map<string, ModelSpec<"openai-completions">> {
+	const references = new Map<string, ModelSpec<"openai-completions">>();
+	for (const vendor of OPENLUX_RESOLD_VENDORS) {
+		for (const [id, reference] of createBundledReferenceMap<"openai-completions">(vendor)) {
+			if (!references.has(id)) references.set(id, reference);
+		}
+	}
+	return references;
+}
+
+/**
+ * Facts from an OpenLux row's comma-separated `tags` (`对话,识图,思考,工具,400K`):
+ * `识图` marks image input, `思考` reasoning, and a `<n>K` / `<n>M` tag the
+ * context window.
+ */
+function openluxRowTags(tags: unknown): { image: boolean; reasoning: boolean; contextWindow?: number } {
+	const list = typeof tags === "string" ? tags.split(",").map(tag => tag.trim()) : [];
+	let contextWindow: number | undefined;
+	for (const tag of list) {
+		const match = /^(\d+(?:\.\d+)?)([KM])$/i.exec(tag);
+		if (!match) continue;
+		const scale = match[2].toUpperCase() === "M" ? 1_000_000 : 1_000;
+		contextWindow = Math.round(Number(match[1]) * scale);
+	}
+	return { image: list.includes("识图"), reasoning: list.includes("思考"), contextWindow };
+}
+
+/**
+ * Whether an OpenLux row is a chat model served on Chat Completions. A row
+ * that omits both `model_type` and `supported_endpoint_types` is a plain
+ * OpenAI proxy and is kept; a row that carries either field must carry both
+ * positive signals (`model_type: "对话"` and an endpoint list with `openai`),
+ * since image and audio rows also advertise `openai`.
+ */
+function isOpenLuxChatCompletionsRow(entry: OpenAICompatibleModelRecord): boolean {
+	const type = entry.model_type;
+	const endpoints = entry.supported_endpoint_types;
+	if (type === undefined && endpoints === undefined) return true;
+	return type === "对话" && Array.isArray(endpoints) && endpoints.includes("openai");
+}
+
+/**
+ * OpenLux model manager: OpenAI-compatible chat completions at
+ * `api.openlux.ai/v1`. The keyed `/v1/models` roster is the set of models the
+ * key's account group may call, so discovery is authoritative and cached per
+ * key. Rows also list image, audio and video models and models served only on
+ * `/v1/responses`; `isOpenLuxChatCompletionsRow` decides which rows are kept.
+ * Rows publish no prices or limits: a first-party vendor id takes context,
+ * output cap, modalities and reasoning from the vendor's bundled row (a dated
+ * snapshot from its alias), other ids read the row's tags. OpenLux prices
+ * depend on the account group, so no price is surfaced.
+ */
+export function openluxModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("openlux")!;
+	let vendorReferences: Map<string, ModelSpec<"openai-completions">> | undefined;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "openlux",
+		defaultBaseUrl,
+		config,
+		cacheProviderId: resolveModelCacheProviderId("openlux", {
+			apiKey: config?.apiKey,
+			baseUrl: config?.baseUrl ?? defaultBaseUrl,
+		}),
+		dynamicModelsAuthoritative: true,
+		requireApiKey: true,
+		filterModel: (entry, model) => isOpenLuxChatCompletionsRow(entry) && !isExcludedModel("openlux", model.id),
+		mapModel: (entry, defaults) => {
+			const references = (vendorReferences ??= createOpenLuxVendorReferenceMap());
+			// Dated snapshots (`gpt-4.1-2025-04-14`) share their alias's capabilities.
+			const vendor = references.get(defaults.id) ?? references.get(defaults.id.replace(SNAPSHOT_SUFFIX_PATTERN, ""));
+			if (vendor) {
+				return {
+					...defaults,
+					name: vendor.name,
+					reasoning: vendor.reasoning,
+					input: vendor.input,
+					contextWindow: vendor.contextWindow,
+					maxTokens: vendor.maxTokens,
+				};
+			}
+			// The row's tags are the only capability data: an untagged model gets no
+			// reasoning controls rather than a guessed `reasoning_effort` it may reject.
+			const tags = openluxRowTags(entry.tags);
+			return {
+				...defaults,
+				reasoning: tags.reasoning,
+				input: tags.image ? ["text", "image"] : defaults.input,
+				contextWindow: tags.contextWindow ?? defaults.contextWindow,
+			};
+		},
+	});
+}

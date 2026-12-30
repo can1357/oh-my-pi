@@ -28,6 +28,8 @@ const RUNTIME_ONLY_PROVIDERS = new Set([
 	"neuralwatt",
 	"bifrost",
 	"modal",
+	// OpenLux serves a keyed per-account roster; nothing is bundled.
+	"openlux",
 	// Stencil Cloud's account-authenticated omp pass roster; its judges are `bundle="never"` seeds.
 	"stencil",
 	// KDL seeds served at runtime (they gain rows at the next regen).

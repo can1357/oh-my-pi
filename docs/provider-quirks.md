@@ -1731,6 +1731,27 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/open
    - **API Resolution Overrides**: Zen (`OPENCODE_ZEN_API_RESOLUTION`) overrides `"minimax-m3"` and `"minimax-m3-free"` to `"openai-completions"`. Go (`OPENCODE_GO_API_RESOLUTION`) overrides `"minimax-m2.7"`, `"minimax-m3"`, `"minimax-m3-free"`, `"qwen3.5-plus"`, and `"qwen3.6-plus"` to `"openai-completions"` to prevent gateway 404s or XML markup leaks (#887, #1617).
    - **Model Aliasing**: Zen includes the `big-pickle` alias (DeepSeek reasoning), which is uniquely detected through the reviewed taxonomy override for DeepSeek compat policy application.
 
+## OpenLux (`openlux`)
+
+OpenLux is an AI gateway that serves Anthropic, OpenAI, Google, xAI, DeepSeek, Kimi, GLM, MiniMax, Qwen and other chat models behind one key on an OpenAI-compatible Chat Completions interface at `https://api.openlux.ai/v1`.
+
+### Special casings
+
+- **Key-scoped roster**: `/v1/models` is keyed and lists the models the key's account group may call, so nothing is bundled. The provider is in `CREDENTIAL_SCOPED_PROVIDERS` (`packages/catalog/scripts/generate-models.ts`), so catalog generation never fetches or commits one key's roster; runtime discovery is authoritative (`dynamic-models-authoritative`) and its cache namespace hashes the key and endpoint.
+- **Non-chat rows**: the roster also lists image, audio, video, embedding and rerank models, and chat models served only on `/v1/responses`. Each row carries `model_type` and `supported_endpoint_types`; discovery keeps `model_type: "对话"` (chat) rows whose `supported_endpoint_types` include `openai`. Rows that omit both fields (a plain OpenAI proxy) are kept.
+- **No limits or prices on the row**: a row carries only `id`, `owned_by`, `description` and comma-separated `tags` (`对话,识图,思考,工具,400K`). A first-party vendor id (Anthropic, OpenAI, Google, xAI, DeepSeek, Moonshot, Z.AI, MiniMax, Xiaomi) takes its name, context window, output cap, modalities and reasoning flag from that vendor's bundled row; a dated snapshot (`gpt-4.1-2025-04-14`) uses its alias's row. `skip-cross-provider-reference-fills` keeps other gateways' same-id rows out. Other ids read the tags: `识图` marks image input, `思考` reasoning, and `<n>K` / `<n>M` the context window. An id with no `思考` tag gets no reasoning controls, so models that reject `reasoning_effort` (GPT-4o, GPT-4.1, GPT-3.5) never receive it.
+- **Pricing**: rates depend on the key's account group and are not published on `/v1/models`, so discovered rows carry no price.
+- **Reasoning**: the gateway accepts `reasoning_effort` on Chat Completions and maps it to each upstream's control. `minimal` and `none` on Claude Haiku 5.5, `minimal` on Gemini 3.1 Flash Lite, and `low` on GPT-5.4 Nano answered 200 (verified 2026-12-28). Effort ladders come from the model's class rules.
+
+### Auth & usage
+
+- Login kind `api-key` is declared in `packages/catalog/src/compat/rules/auth/openlux.kdl`. Environment key: `OPENLUX_API_KEY`. Keys are sent as `Authorization: Bearer`; a pasted `Bearer ` prefix is stripped. `/v1/models` answers 401 without a key or with an unknown one, so login validates against it without spending tokens (verified 2026-12-28).
+
+### Catalog model handling
+
+- **Provider entry (`openlux`)**: default model `claude-sonnet-5`, a placeholder that only ranks the id when the key's group can call it.
+- Runtime manager: `openluxModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
+
 ## OpenRouter (`openrouter`)
 
 OpenRouter is a unified multi-provider routing gateway serving hundreds of third-party models over OpenAI-compatible interfaces. Requests execute using the pseudo-API `openrouter`, dispatching by default to the OpenAI Responses transport or falling back to OpenAI Chat Completions based on environment configuration.
