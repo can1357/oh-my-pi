@@ -74,6 +74,7 @@ describe("component escape bindings", () => {
 		const modelRegistry = {
 			getAll: () => [model],
 			getAvailable: () => [model],
+			getWebSearchOnly: () => [],
 			getError: () => undefined,
 			getDiscoverableProviders: () => [],
 			getProviderDiscoveryState: () => undefined,
