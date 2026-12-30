@@ -2038,6 +2038,23 @@ export function sessionModelDiscoveryProviders(
 	return providers;
 }
 
+/** The provider restrictions applied before matching subagent selectors, both for previews and at spawn. */
+export function subagentModelLookup(
+	registry: ModelLookupRegistry,
+	settings?: Settings,
+	allowedProvider?: string | null,
+): ModelLookupRegistry {
+	const disabled = disabledProviderIds(settings);
+	if (!disabled.size && allowedProvider === undefined) return registry;
+	const models = registry
+		.getAvailable()
+		.filter(
+			model =>
+				!disabled.has(model.provider) && (allowedProvider === undefined || model.provider === allowedProvider),
+		);
+	return { getAvailable: () => models };
+}
+
 /**
  * Resolve a list of override patterns to the first matching model, with an
  * auth-aware fallback to the parent session's active model.
@@ -2081,18 +2098,7 @@ export async function resolveModelOverrideWithAuthFallback(
 	authFallbackUsed: boolean;
 	warning?: string;
 }> {
-	const disabledProviders = disabledProviderIds(settings);
-	let lookupRegistry: ModelLookupRegistry = modelRegistry;
-	if (disabledProviders.size > 0 || options?.allowedProvider !== undefined) {
-		const enabledModels = modelRegistry
-			.getAvailable()
-			.filter(
-				model =>
-					!disabledProviders.has(model.provider) &&
-					(options?.allowedProvider === undefined || model.provider === options.allowedProvider),
-			);
-		lookupRegistry = { getAvailable: () => enabledModels };
-	}
+	const lookupRegistry = subagentModelLookup(modelRegistry, settings, options?.allowedProvider);
 	const primary = resolveModelOverride(modelPatterns, lookupRegistry, settings, options);
 	if (!primary.model && options?.allowedProvider !== undefined && parentActiveModelPattern && !options.exactOnly) {
 		const fallback = resolveModelOverride([parentActiveModelPattern], lookupRegistry, settings);

@@ -455,6 +455,9 @@ function activeRejection(
 	return rejection !== undefined && rejection.until > Date.now() ? rejection : undefined;
 }
 
+/** A tool preview need not resolve a prospective session's model unless judgments are provider-bound. */
+type JudgeSessionModel = Model | (() => Model | undefined);
+
 /**
  * Whether the `judge` role resolves first to a native judgment backend
  * (TypeSafe jev, OpenRouter or OpenAI Decisions, Workers AI Clef) rather than a
@@ -462,7 +465,7 @@ function activeRejection(
  * ({@link nativeJudgeRejection}) are skipped, as a judgment would skip them.
  * Judge-heavy features gate on it, e.g. the `find` tool under `find.enabled: auto`.
  */
-export function hasNativeJudge(settings: Settings, registry: ModelRegistry, sessionModel?: Model): boolean {
+export function hasNativeJudge(settings: Settings, registry: ModelRegistry, sessionModel?: JudgeSessionModel): boolean {
 	const primary = primaryJudgeCandidate(settings, registry, sessionModel);
 	return primary !== undefined && kindOf(primary) === "native";
 }
@@ -480,7 +483,7 @@ export function judgeAnswersBoxes(settings: Settings, registry: ModelRegistry, s
 function primaryJudgeCandidate(
 	settings: Settings,
 	registry: ModelRegistry,
-	sessionModel: Model | undefined,
+	sessionModel: JudgeSessionModel | undefined,
 ): RoleChainCandidate | undefined {
 	return allowedJudgeCandidates(judgeRoleChain(settings, registry), settings, sessionModel).find(
 		candidate => activeRejection(registry, candidate) === undefined,
@@ -495,7 +498,7 @@ export function judgeGateOpen(
 	mode: "auto" | "on" | "off",
 	settings: Settings,
 	registry: ModelRegistry | undefined,
-	sessionModel?: Model,
+	sessionModel?: JudgeSessionModel,
 ): boolean {
 	if (mode !== "auto") return mode === "on";
 	return registry !== undefined && hasNativeJudge(settings, registry, sessionModel);
@@ -540,10 +543,10 @@ export function onJudgeRejection(registry: ModelRegistry, listener: () => void):
 function allowedJudgeCandidates(
 	candidates: RoleChainCandidate[],
 	settings: Settings,
-	sessionModel?: Model,
+	sessionModel?: JudgeSessionModel,
 ): RoleChainCandidate[] {
 	if (!cfgNoJudge.get(settings) && !cfgOffline.get(settings)) return candidates;
-	const provider = sessionModel?.provider;
+	const provider = (typeof sessionModel === "function" ? sessionModel() : sessionModel)?.provider;
 	return provider ? candidates.filter(candidate => candidate.model.provider === provider) : [];
 }
 

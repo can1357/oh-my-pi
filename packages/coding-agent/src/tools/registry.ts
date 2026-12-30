@@ -48,7 +48,7 @@ import { TaskTool } from "../task";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentOutputManager } from "../task/output-manager";
 import type { PromptCacheFanout } from "../task/prompt-cache-fanout";
-import { type AgentDefinition, canSpawnAtDepth } from "../task/types";
+import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import type { EventBus } from "../utils/event-bus";
 import { WebSearchTool } from "../web/search";
@@ -68,7 +68,7 @@ import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
-import { FindTool, isFindEnabled } from "./jfind";
+import { FindTool } from "./jfind";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
 import { MemoryEditTool } from "./memory-edit";
@@ -89,32 +89,21 @@ import { isMountableAsToolCommand, resolveToolCommand, type ToolCommandState } f
 import { YieldTool } from "./yield";
 import { specialToolApplies } from "./special-tools";
 import {
-	cfgAskEnabled,
 	cfgAstEditEnabled,
 	cfgAstGrepEnabled,
 	cfgCheckpointEnabled,
-	cfgDebugEnabled,
 	cfgFindEnabled,
-	cfgGithubEnabled,
-	cfgGitlabEnabled,
-	cfgGlobEnabled,
-	cfgGrepEnabled,
-	cfgSecurityEnabled,
 	cfgTodoEnabled,
 	cfgToolsCommands,
-	cfgWebSearchEnabled,
 } from "./settings";
 import { cfgAutolearnEnabled } from "../autolearn/settings";
-import { cfgBashEnabled } from "../exec/settings";
-import { cfgEditMode } from "../edit/settings";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
 import { cfgGoalEnabled } from "../goals/settings";
-import { cfgLspEnabled } from "../lsp/settings";
 import { cfgMcpNamespaceThreshold } from "../mcp/settings";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { cfgTaskMaxRecursionDepth } from "../task/settings";
+import { canUseTaskTool, isBuiltinToolEnabled } from "./builtin-gates";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { TodoApplyOutcome, TodoPhase } from "./details/todo";
@@ -275,6 +264,8 @@ export interface ToolSession {
 	extensionPaths?: string[];
 	/** Imported extension factories safe to rebind in child sessions. */
 	preparedExtensions?: PreparedExtension[];
+	/** Whether an extension forwarded to subagents registers this name independently of the built-in. */
+	hasSubagentExtensionTool?: (name: string) => boolean;
 	/**
 	 * Session-local extension roots for task-tool construction and post-startup
 	 * sub-discovery: explicit SDK roots, discovery mode, and configured
@@ -711,10 +702,6 @@ export interface BuiltinToolPlan {
 	isAllowed(name: string): boolean;
 }
 
-function canUseTaskTool(session: Pick<ToolSession, "settings" | "taskDepth">): boolean {
-	return canSpawnAtDepth(cfgTaskMaxRecursionDepth.get(session.settings), session.taskDepth ?? 0);
-}
-
 /** Whether startup can begin the agent scan for the requested built-in task tool. */
 export function isBuiltinTaskPlanned(
 	session: Pick<ToolSession, "settings" | "taskDepth" | "restrictToolNames">,
@@ -744,7 +731,6 @@ async function buildBuiltinToolPlan(
 ): Promise<BuiltinToolPlan> {
 	const restrictToolNames = session.restrictToolNames === true;
 	const includeYield = session.requireYieldTool === true;
-	const enableLsp = session.enableLsp ?? true;
 	const requestedTools = restrictToolNames
 		? normalizeToolNames(toolNames ?? [])
 		: toolNames
@@ -855,7 +841,6 @@ async function buildBuiltinToolPlan(
 			}
 		}
 	}
-	const editDisabled = cfgEditMode.get(session.settings) === "none";
 	const isToolAllowed = (name: string) => {
 		// Never in the default set. Explicitly activatable while goal.enabled and
 		// no goal record exists yet — /guided-goal enables it so the agent can
@@ -867,50 +852,17 @@ async function buildBuiltinToolPlan(
 			const goalState = session.getGoalModeState?.();
 			return goalState === undefined || goalState.enabled === true || goalState.goal.status === "dropped";
 		}
-		if (name === "lsp") return enableLsp && cfgLspEnabled.get(session.settings);
-		// Without an edit tool, bash is the remaining way to modify existing files.
-		if (name === "edit") return !editDisabled;
-		if (name === "bash") return editDisabled || cfgBashEnabled.get(session.settings);
-		if (name === "eval") return allowEval;
-		if (name === "debug") return cfgDebugEnabled.get(session.settings);
 		if (name === "todo")
 			return session.prewalkOwnsTodo === true || (!includeYield && cfgTodoEnabled.get(session.settings));
-		if (name === "glob") return cfgGlobEnabled.get(session.settings);
-		if (name === "grep") return cfgGrepEnabled.get(session.settings);
-		if (name === "find") return isFindEnabled(session);
-		if (name === "github") return cfgGithubEnabled.get(session.settings);
-		if (name === "gitlab") return cfgGitlabEnabled.get(session.settings);
-		if (name === "ast_grep") return cfgAstGrepEnabled.get(session.settings);
-		if (name === "ast_edit") return cfgAstEditEnabled.get(session.settings);
-		if (name === "web_search") return cfgWebSearchEnabled.get(session.settings);
-		if (name === "security_scan") return cfgSecurityEnabled.get(session.settings);
 		if (name === "think") return externalThinkingActive;
-		if (name === "ask") return cfgAskEnabled.get(session.settings);
-		if (name === "context_notes" || name === "new_context")
-			return cfgCompactionExperimentalContextManagement.get(session.settings);
-		if (name === "checkpoint" || name === "rewind")
-			return (
-				cfgCheckpointEnabled.get(session.settings) &&
-				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
-			);
-		if (name === "retain" || name === "recall" || name === "reflect") {
-			return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings));
+		if (
+			requestedTools === undefined &&
+			(session.taskDepth ?? 0) !== 0 &&
+			(name === "checkpoint" || name === "rewind" || name === "manage_skill" || name === "learn")
+		) {
+			return false;
 		}
-		if (name === "memory_edit") return cfgMemoryBackend.get(session.settings) === "mnemopi";
-		if (name === "manage_skill")
-			return (
-				cfgAutolearnEnabled.get(session.settings) &&
-				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
-			);
-		if (name === "learn") {
-			return (
-				cfgAutolearnEnabled.get(session.settings) &&
-				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined) &&
-				["hindsight", "mnemopi", "local"].includes(cfgMemoryBackend.get(session.settings))
-			);
-		}
-		if (name === "task") return canUseTaskTool(session);
-		return true;
+		return isBuiltinToolEnabled(session, name, allowEval);
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {
 		requestedTools.push("yield");

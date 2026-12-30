@@ -3760,6 +3760,26 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const forwardablePreparedExtensions = new Map(
 			(extensionsResult.preparedExtensions ?? []).map(prepared => [prepared.resolvedPath, prepared]),
 		);
+		if (admitsExtensionTools) {
+			// Check active registrations against the sources children rebind. A top-level-only
+			// replacement may win the parent's registry slot but never reaches a child.
+			toolSession.hasSubagentExtensionTool = name => {
+				for (const extension of extensionsResult.extensions) {
+					if (!extension.tools.has(name)) continue;
+					const forwarded = extensionsResult.preparedExtensions
+						? forwardablePreparedExtensions.has(extension.resolvedPath)
+						: extensionPaths.includes(extension.resolvedPath);
+					if (forwarded) return true;
+					if (
+						toolSession.customToolPaths?.length &&
+						extension === customToolGenerations.get(path.resolve(sessionManager.getCwd()))?.extension
+					) {
+						return true;
+					}
+				}
+				return false;
+			};
+		}
 		// Only file-backed sources enter the import list for callers that supplied an exact set.
 		const pinnedReloadPaths =
 			restrictToolNames ||

@@ -20,6 +20,7 @@ import {
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { mockDiscovery, testAgent } from "./helpers/Ucodingagen10";
 import { bareSessionOptions } from "./helpers/sdk-bare-session";
 
 const textTool = (name: string, text = name) => ({
@@ -96,6 +97,19 @@ describe("restricted sessions and extension tools (#20291)", () => {
 		const [first] = result.content;
 		return first?.type === "text" ? first.text : undefined;
 	};
+
+	it("advertises disabled built-ins only when a child inherits their extension replacements", async () => {
+		mockDiscovery([{ ...testAgent("lookout"), tools: ["read", "grep", "glob"] }]);
+		const session = await open({
+			toolNames: ["task"],
+			settings: Settings.isolated({ "grep.enabled": false, "glob.enabled": false }),
+			extensions: [pi => pi.registerTool({ ...textTool("grep"), defaultInactive: true })],
+			topLevelExtensions: [pi => pi.registerTool(textTool("glob"))],
+		});
+		expect(session.getEnabledToolNames()).not.toContain("grep");
+		expect(session.getEnabledToolNames()).toContain("glob");
+		expect(session.getToolByName("task")?.description).toContain("(tools: read, grep)");
+	});
 
 	it("keeps extension tools out of restricted sessions by default", async () => {
 		const session = await open({

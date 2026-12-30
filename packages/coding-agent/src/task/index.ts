@@ -26,7 +26,14 @@ import type { Usage } from "@oh-my-pi/pi-ai";
 import { $env, isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { ToolSession } from "..";
 import type { EffectiveExtensionRoots } from "../capability/types";
-import { normalizeModelPatternList, resolveEffectiveAgentModelSelection } from "../config/model-resolver";
+import { cfgOffline } from "../config/auxiliary-model-policy";
+import {
+	type ModelLookupRegistry,
+	normalizeModelPatternList,
+	resolveEffectiveAgentModelSelection,
+	resolveModelOverride,
+	subagentModelLookup,
+} from "../config/model-resolver";
 import type { Settings } from "../config/settings";
 import taskDescriptionTemplate from "../prompts/tools/task.md" with { type: "text" };
 import taskAsyncContractTemplate from "../prompts/tools/task-async-contract.md" with { type: "text" };
@@ -36,6 +43,7 @@ import taskSpawnFeedbackTemplate from "../prompts/tools/task-spawn-feedback.md" 
 import taskSpecializationAdvisoryTemplate from "../prompts/tools/task-specialization-advisory.md" with { type: "text" };
 import { AgentRegistry, agentTranscriptStorage, isResumable } from "../registry/agent-registry";
 import { truncateForPrompt } from "../tools/approval";
+import { isBuiltinToolEnabled } from "../tools/builtin-gates";
 import { hasWaitTool } from "../tools/wait";
 import { IrcBus } from "../irc/bus";
 import { isSessionIrcEnabled } from "../irc/messaging";
@@ -146,6 +154,7 @@ export {
 interface TaskDescriptionOptions {
 	agents: AgentDefinition[];
 	sessionAgents: readonly AgentDefinition[];
+	planMode: boolean;
 	isolationEnabled: boolean;
 	applyIsolatedChanges: boolean;
 	disabledAgents: string[];
@@ -160,8 +169,7 @@ interface TaskDescriptionOptions {
 	asyncGuidance: string;
 	parentSpawns: string;
 	strictSchemaDefault: boolean;
-	/** Resolves `task.agentModelOverrides` and role aliases so each agent names the model it runs on. */
-	settings: Settings;
+	session: ToolSession;
 }
 
 /** Render the tool description from a cached agent list and current settings. */
@@ -177,13 +185,35 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		const allowed = new Set(spawnPolicy.allowedAgents);
 		filteredAgents = filteredAgents.filter(agent => allowed.has(agent.name));
 	}
-	const overrides = cfgTaskAgentModelOverrides.get(options.settings);
+	const { session } = options;
+	const { settings, modelRegistry } = session;
+	const overrides = cfgTaskAgentModelOverrides.get(settings);
+	// Share the available catalog for this render, not the result of a model-dependent gate.
+	let lookup: ModelLookupRegistry | undefined;
+	const agentModel = (models?: string[]) => {
+		const parent = session.getActiveModel?.();
+		if (!models || !modelRegistry) return parent;
+		if (!lookup) {
+			const provider = cfgOffline.get(settings) ? (parent?.provider ?? null) : undefined;
+			const available = subagentModelLookup(modelRegistry, settings, provider).getAvailable();
+			lookup = { getAvailable: () => available };
+		}
+		return resolveModelOverride(models, lookup, settings).model ?? parent;
+	};
 	const renderedAgents = filteredAgents.map(agent => {
 		const configured = configuredAgentModels(
 			agent,
 			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
-			options.settings,
+			settings,
 		);
+		const child = {
+			settings,
+			modelRegistry,
+			cwd: session.cwd,
+			enableLsp: !options.planMode && session.enableLsp !== false,
+			taskDepth: (session.taskDepth ?? 0) + 1,
+			getActiveModel: () => agentModel(configured.models),
+		};
 		return {
 			name: agent.name,
 			description: agent.description,
@@ -194,9 +224,12 @@ function renderDescription(options: TaskDescriptionOptions): string {
 				configured.models?.length === 1 &&
 				configured.models[0] === agent.model?.[0],
 			readOnly: isReadOnlyAgent(agent),
-			// Declared grant so the spawner routes on capability (e.g. no shell); unset = full toolset.
-			// `yield` is internal plumbing, never a capability the spawner routes on.
-			tools: agent.tools?.filter(tool => tool !== "yield"),
+			tools: agent.tools?.filter(name => {
+				if (name === "yield") return false;
+				if (isBuiltinToolEnabled(child, name)) return true;
+				if (options.planMode && !session.allowRestrictedExtensionTools) return false;
+				return session.hasSubagentExtensionTool?.(name);
+			}),
 			blocking: agent.blocking === true,
 			// Marked only while `task.structured` is off; with it on, every agent's result is structured.
 			structured: !options.structured && agent.structured === true,
@@ -951,6 +984,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 		return renderDescription({
 			agents,
 			sessionAgents,
+			planMode,
 			isolationEnabled: !planMode && isolationEnabled,
 			applyIsolatedChanges: cfgTaskIsolationApply.get(this.session.settings),
 			disabledAgents,
@@ -965,7 +999,7 @@ export class TaskTool implements AgentTool<TaskToolSchemaInstance, TaskToolDetai
 			asyncGuidance: this.delegationGuidance,
 			parentSpawns: this.session.getSessionSpawns() ?? "*",
 			strictSchemaDefault: this.session.outputSchemaMode === "strict",
-			settings: this.session.settings,
+			session: this.session,
 		});
 	}
 	private constructor(
