@@ -17,6 +17,7 @@ import {
 	openAIErrorResponse,
 	resolvePromptCacheKey,
 } from "../auth-gateway/http";
+import { responseFormatFromTextFormat } from "../auth-gateway/response-format";
 import type { AuthGatewayStreamControl, AuthGatewayParsedRequest as ParsedRequest } from "../auth-gateway/types";
 import * as AIError from "../error";
 import type {
@@ -604,6 +605,7 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 	if (data.presence_penalty !== undefined) options.presencePenalty = data.presence_penalty;
 	if (data.frequency_penalty !== undefined) options.frequencyPenalty = data.frequency_penalty;
 	if (typeof data.parallel_tool_calls === "boolean") options.parallelToolCalls = data.parallel_tool_calls;
+	if (data.text?.format != null) options.responseFormat = responseFormatFromTextFormat(data.text.format);
 	if (Array.isArray(data.include)) options.include = data.include.filter(isOpenAIResponseInclude);
 	const cacheKey = resolvePromptCacheKey(body, headers);
 	if (cacheKey !== undefined) options.promptCacheKey = cacheKey;

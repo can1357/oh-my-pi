@@ -119,13 +119,15 @@ provider "local" {
 		}
 	}
 
-	models "phonon-31m" {
-		kind "tts"
-	}
-	models "fluid-speech-pro" "parakeet-tdt-0.6b-v2" "gigaam-multilingual-v2" "nemotron-streaming-en-0.6b" "whisper-*" {
-		kind "stt"
-	}
-	models "lfm*" "falcon-*" "qwen*" "llama3.2:3b" "gemma-3-1b" {
-		kind "tiny"
+	on-api "local-inference" {
+		models "phonon-31m" {
+			kind "tts"
+		}
+		models "fluid-speech-pro" "parakeet-tdt-0.6b-v2" "gigaam-multilingual-v2" "nemotron-streaming-en-0.6b" "whisper-*" {
+			kind "stt"
+		}
+		models "lfm*" "falcon-*" "qwen*" "llama3.2:3b" "gemma-3-1b" {
+			kind "tiny"
+		}
 	}
 }

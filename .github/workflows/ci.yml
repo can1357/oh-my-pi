@@ -291,11 +291,11 @@ jobs:
          # Cargo honors that via `[lints]`, Bazel via the clippy-ported config.
          - name: Clippy (workspace lint policy on opted-in crates)
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...)" \
+              bazelisk query "kind('rust_library|rust_shared_library|rust_binary', //crates/ast/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy-strict --
          - name: Clippy (default lints elsewhere)
            run: |
-              bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (//crates/ast/... + //crates/diff/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...) - //crates/builtins/...)" \
+              bazelisk query "kind('rust_library|rust_shared_library', //crates/... - (//crates/ast/... + //crates/edit/... + //crates/iso/... + //crates/natives/... + //crates/shell/... + //crates/vcs/... + //crates/voice/... + //crates/xfs/...) - //crates/builtins/...)" \
                 | xargs bazelisk --bazelrc="${{ steps.cache.outputs.rc }}" build --config=clippy --
          - name: Clippy (manifest allows on ported omp-builtins)
            run: |
@@ -842,7 +842,7 @@ jobs:
       runs-on: ubuntu-22.04
       permissions:
          contents: read
-         # The OIDC token scripts/codesign.ts reaches the Cloud KMS signing key with.
+         # The OIDC token scripts/codesign.ts proves this run to the codesign service with.
          id-token: write
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -866,20 +866,14 @@ jobs:
          # where Windows judges the DLL on its own signature. Signed after the
          # version stamp, which leaves an already stamped addon untouched.
          # Every signing step follows the release's signing mode: required (the
-         # default) fails the release when Cloud KMS or the timestamp authority
+         # default) fails the release when the codesign service (which refuses a
+         # commit no maintainer GPG-signed) or the timestamp authority
          # fails it, best-effort leaves the file unsigned, skip signs nothing.
          # codesign.ts replaces a file only after checking its signature.
          - name: Sign Windows native addon
            if: matrix.platform == 'win32' && needs.release_metadata.outputs.signing != 'skip'
            continue-on-error: ${{ needs.release_metadata.outputs.signing != 'required' }}
            run: bun scripts/codesign.ts sign "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
-         - name: Upload embedded Windows native addon
-           if: matrix.platform == 'win32'
-           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-           with:
-              name: natives-release-${{ matrix.target_id }}
-              path: packages/natives/native/pi_natives.${{ matrix.native_targets }}.node
-              if-no-files-found: error
          # macOS native addons must be Developer ID-signed and notarized
          # before being embedded: the standalone binary extracts the addon to
          # disk at runtime, and a browser-spawned native host can be the
@@ -897,6 +891,14 @@ jobs:
               APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
               APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
            run: bash scripts/ci-macos-sign.sh "packages/natives/native/pi_natives.${{ matrix.native_targets }}.node"
+         # The npm leaves ship these exact signed bytes (release_native_leaves).
+         - name: Upload embedded native addon
+           if: matrix.platform != 'linux'
+           uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+           with:
+              name: natives-release-${{ matrix.target_id }}
+              path: packages/natives/native/pi_natives.${{ matrix.native_targets }}.node
+              if-no-files-found: error
          - name: Build release binary
            env:
               RELEASE_TARGETS: ${{ matrix.target_id }}
@@ -1155,11 +1157,16 @@ jobs:
          !inputs.skip_npm }}
       needs: [release_metadata, release_gate, release_binary, release_smoke]
       runs-on: ubuntu-22.04
-      # id-token lets npm mint the OIDC token for trusted publishing; the
-      # NODE_AUTH_TOKEN below is the fallback for unconfigured packages.
+      # Publishing to npm or Homebrew reaches users without the signed manifest
+      # `omp update` checks, so a maintainer approves it: npm trusts only runs
+      # in this environment (scripts/setup-npm-trust.ts).
+      environment: release
+      # id-token lets npm mint the OIDC token for trusted publishing.
       permissions:
          id-token: write
          contents: read
+      env:
+         MACOS_SIGNING: ${{ secrets.APPLE_CERTIFICATE_P12 != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_API_KEY_ID != '' && secrets.APPLE_API_ISSUER_ID != '' && secrets.APPLE_API_KEY != '' }}
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
          - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
@@ -1200,20 +1207,29 @@ jobs:
            uses: ./.github/actions/native-artifacts
            with:
               targets: linux-x64 linux-arm64 darwin-x64 darwin-arm64 win32-x64 win32-arm64
-         # The exact addons release_binary's Windows legs embedded: signed there
-         # after the same stamp, when signing succeeded.
-         - name: Install the embedded Windows native addons
+         # The exact addons release_binary's Windows and macOS legs embedded:
+         # signed there after the same stamp, when signing succeeded.
+         - name: Install the embedded Windows and macOS native addons
            uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
            with:
-              pattern: natives-release-win32-*
+              pattern: natives-release-*
               path: packages/natives/native
               merge-multiple: true
+         # release_smoke checks the signature itself on macOS; this only catches
+         # the unsigned build of the addon reaching npm. A Developer ID signature
+         # embeds its certificate, whose name an ad-hoc one lacks.
+         - name: Assert the macOS addons are the signed ones
+           if: ${{ env.MACOS_SIGNING == 'true' }}
+           run: |
+              for tag in darwin-x64 darwin-arm64; do
+                addon="packages/natives/native/pi_natives.$tag.node"
+                if ! grep -qaF 'Developer ID Application: ' "$addon"; then
+                  echo "::error::$addon carries no Developer ID signature"
+                  exit 1
+                fi
+              done
          - name: Publish native leaf packages
            env:
-              # Fallback auth: setup-node wrote an .npmrc referencing
-              # NODE_AUTH_TOKEN; npm uses it only when OIDC has no trusted
-              # publisher for the package (or on a first publish).
-              NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
               NPM_CONFIG_LOGS_DIR: ${{ runner.temp }}/npm-logs
            # The six leaves are independent: each process generates its own
            # packages/natives/npm/<tag> dir and packs into a private temp dir,
@@ -1340,10 +1356,16 @@ jobs:
       concurrency:
          group: nix-release
          cancel-in-progress: false
+      # A ruleset lets only maintainers and this environment's deploy key push
+      # nix-release. GITHUB_TOKEN cannot: a workflow edited on any branch can
+      # give itself `contents: write`.
+      environment: release
       permissions:
-         contents: write
+         contents: read
       steps:
          - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+           with:
+              ssh-key: ${{ secrets.NIX_RELEASE_DEPLOY_KEY }}
          - name: Publish nix-release from release checksums
            env:
               GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1369,7 +1391,7 @@ jobs:
       runs-on: ubuntu-22.04
       # `id-token: write` lets the upload mint the GitHub OIDC token (audience
       # build.stencil.so) the service authenticates the publisher with, and the
-      # one scripts/codesign.ts reaches Cloud KMS with to sign the build manifest.
+      # one scripts/codesign.ts has the codesign service sign the build manifest with.
       permissions:
          id-token: write
          contents: read
@@ -1412,10 +1434,11 @@ jobs:
       # and HTML exports load its pinned viewer, so the build service must lead npm.
       needs: [release_metadata, release_binary, release_smoke, release_build, release_native_leaves]
       runs-on: ubuntu-22.04
+      # See release_native_leaves.
+      environment: release
       # `id-token: write` lets npm mint the GitHub OIDC token it exchanges for a
-      # short-lived publish token (trusted publishing + provenance). When a
-      # package has no matching trusted publisher configured, npm silently falls
-      # back to NODE_AUTH_TOKEN below — which also covers first-ever publishes.
+      # short-lived publish token (trusted publishing + provenance). There is no
+      # token fallback: a new package needs scripts/setup-npm-trust.ts first.
       permissions:
          id-token: write
          contents: read
@@ -1458,10 +1481,6 @@ jobs:
               targets: linux-x64
          - name: Publish to npm
            env:
-              # Fallback auth: setup-node wrote an .npmrc referencing
-              # NODE_AUTH_TOKEN; npm uses it only when OIDC has no trusted
-              # publisher for the package (or on a first publish).
-              NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
               NPM_CONFIG_LOGS_DIR: ${{ runner.temp }}/npm-logs
            run: bun run ci:release:publish
          # npm prints only the error message; its debug log holds the stack.
@@ -1486,6 +1505,8 @@ jobs:
          needs.release_build.result == 'success' }}
       needs: [release_metadata, release_build]
       runs-on: ubuntu-22.04
+      # See release_native_leaves; HOMEBREW_TAP_DEPLOY_KEY is this environment's secret.
+      environment: release
       env:
          HAS_TAP_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY != '' }}
       steps:
