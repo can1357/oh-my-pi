@@ -506,7 +506,7 @@ class Harness {
 
 /** Fabricate a minimal agy conversation store readConversationCheckpoint/forkConversation accept. */
 function seedConversationStore(geminiDir: string, id: string): void {
-	const store = path.join(geminiDir, "antigravity-cli", "conversations", `${id}.db`);
+	const store = conversationStorePath(geminiDir, id);
 	fs.mkdirSync(path.dirname(store), { recursive: true });
 	const db = new Database(store, { create: true });
 	try {
@@ -578,13 +578,14 @@ it("does not kill the live process or conversation when replay exceeds the byte 
 		expect(host.conversationId).toBe(conversationId);
 	} finally {
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 	}
 });
 
 it("does not kill the process or ledger when a hanging step is aborted", async () => {
 	const harness = new Harness();
 	const gate = Promise.withResolvers<void>();
+	const promptEntered = Promise.withResolvers<void>();
 	let prompts = 0;
 	let cancelled = false;
 	const host = new AgyHost({
@@ -608,7 +609,10 @@ it("does not kill the process or ledger when a hanging step is aborted", async (
 					prompts++;
 					// Prompt 1 completes a normal first turn (populating the ledger);
 					// prompt 2 is the hanging steer the abort interrupts.
-					if (prompts === 2) await gate.promise;
+					if (prompts === 2) {
+						promptEntered.resolve();
+						await gate.promise;
+					}
 					// The cancelled prompt settles with stopReason "cancelled", not a normal completion.
 					if (prompts === 2 && cancelled) return { stopReason: "cancelled" };
 					harness.emitText(options, params.sessionId, "ok");
@@ -641,8 +645,8 @@ it("does not kill the process or ledger when a hanging step is aborted", async (
 			{ geminiDir: harness.geminiDir, signal: controller.signal },
 			writer,
 		);
-		// Wait until the hanging prompt is actually in flight, then abort the step.
-		while (prompts < 2) await Promise.resolve();
+		// Wait until the hanging prompt is actually in flight, then abort the step. A step that fails first ends the wait.
+		await Promise.race([promptEntered.promise, stepping]);
 		controller.abort();
 		await expect(stepping).rejects.toThrow("Request was aborted");
 		expect(harness.transports[0]!.closed).toBe(false);
@@ -658,7 +662,7 @@ it("does not kill the process or ledger when a hanging step is aborted", async (
 	} finally {
 		gate.resolve();
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 	}
 });
 
@@ -783,7 +787,7 @@ it("settles a parked tool call when the delivering step is aborted", async () =>
 		expect(harness.transports[0]!.closed).toBe(false);
 	} finally {
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 	}
 });
 
@@ -1144,7 +1148,7 @@ it("does not kill the transport when a cancel ack races the aborted step's retry
 	} finally {
 		gate.resolve();
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 	}
 });
 
@@ -1215,7 +1219,7 @@ it("re-runs initialize after an abort during initialize instead of reusing an un
 	} finally {
 		initGate.resolve();
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 	}
 });
 
@@ -1263,7 +1267,7 @@ it("does not kill the transport or conversation when the stale-replay fallback i
 		expect(host.conversationId).toBe(conversationId);
 	} finally {
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 	}
 });
 
@@ -1326,7 +1330,7 @@ it("restore: a valid checkpoint restores an over-limit transcript and sends only
 		expect(prompts.at(-1)).not.toContain("é");
 	} finally {
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 	}
 });
 
@@ -1409,7 +1413,7 @@ it("abort during configure: a retry for A reconfigures to A before prompting", a
 	} finally {
 		configGate.resolve();
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 	}
 });
 
@@ -1450,7 +1454,7 @@ it("lets a retry proceed after an abort when a configure call never replies", as
 		expect(retried.output.content).toEqual([{ type: "text", text: "ok" }]);
 	} finally {
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 	}
 });
 
@@ -1478,7 +1482,7 @@ it("stops the process of a timed-out load when the fallback replay is oversized"
 		expect(harness.transports[0]!.closed).toBe(true);
 	} finally {
 		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 	}
 });
 
@@ -1527,10 +1531,10 @@ describe("AgyHost abort during a conversation reload", () => {
 		await parked.promise;
 		controller.abort();
 		await expect(stepping).rejects.toThrow("Request was aborted");
-		const dispose = () => {
+		const dispose = async () => {
 			release();
 			host.close();
-			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 		};
 		return { harness, host, context, release: () => release(), dispose };
 	}
@@ -1548,7 +1552,7 @@ describe("AgyHost abort during a conversation reload", () => {
 			expect(harness.transports).toHaveLength(1);
 			expect(harness.transports[0]!.closed).toBe(false);
 		} finally {
-			dispose();
+			await dispose();
 		}
 	});
 
@@ -1614,7 +1618,7 @@ describe("AgyHost abort during a conversation reload", () => {
 			closed.resolve();
 			answer.resolve();
 			host.close();
-			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			await fs.promises.rm(harness.geminiDir, { recursive: true, force: true });
 		}
 	});
 
@@ -1625,7 +1629,7 @@ describe("AgyHost abort during a conversation reload", () => {
 			if (retried === "hung") throw new Error("retry hung behind the unanswered reload");
 			expect(retried.output.content).toEqual([{ type: "text", text: "ok" }]);
 		} finally {
-			dispose();
+			await dispose();
 		}
 	});
 });
