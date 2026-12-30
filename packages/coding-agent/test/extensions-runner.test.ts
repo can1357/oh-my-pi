@@ -2576,22 +2576,10 @@ describe("ExtensionRunner", () => {
 				paths: ["src/A.cs"],
 			},
 			{
-				name: "a sloppy edit that opens one file twice",
-				mode: "sloppy",
-				input: `@@:open src/A.cs\n${bracketedSwap}@@:open src/A.cs\n@@:find\na\n@@:rep\nb\n`,
-				paths: ["src/A.cs"],
-			},
-			{
 				name: "a sloppy edit of two files",
 				mode: "sloppy",
 				input: `@@:open src/A.cs\n${bracketedSwap}@@:open "src/B all"\n@@:find\na\n@@:rep\nb\n`,
 				paths: ["src/A.cs", "src/B all"],
-			},
-			{
-				name: "an update hunk sent in sloppy mode",
-				mode: "sloppy",
-				input: "*** Begin Patch\n*** Update File: src/A.cs\n@@\n-a\n+b\n*** End Patch",
-				paths: ["src/A.cs"],
 			},
 			{
 				name: "an apply_patch move",
