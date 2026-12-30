@@ -773,6 +773,35 @@ fn literal_patterns_trim_replace_and_match() {
 	);
 }
 
+#[test]
+fn long_extglob_repetitions_match_and_trim() {
+	assert_eq!(
+		out(
+			"shopt -s extglob\nfor n in 6000 8000 16000; do
+				x=$(printf '%*s' \"$n\" '')
+				[[ $x == +([[:space:]]) ]] && echo \"match:$n\"
+				[[ -z ${x##+([[:space:]])} ]] && echo \"trim:$n\"
+			done
+			h=$(printf '%08000d' 0)
+			[[ $h == *([0-9a-f]) ]] && echo hex
+			[[ ${h}g != *([0-9a-f]) ]] && echo not-hex"
+		),
+		"match:6000\ntrim:6000\nmatch:8000\ntrim:8000\nmatch:16000\ntrim:16000\nhex\nnot-hex\n"
+	);
+}
+
+#[test]
+fn repeated_extglob_backtracks_to_other_alternatives() {
+	assert_eq!(
+		out(
+			"[[ abcZ == +(ab|a|bc)Z ]] && echo backtracked
+			[[ abcY != +(ab|a|bc)Z ]] && echo rejected
+			[[ Z == +(?(ab)|c)Z ]] && echo empty"
+		),
+		"backtracked\nrejected\nempty\n"
+	);
+}
+
 // The character set is cached under the root's locale token: root writes,
 // `local`, temporary assignments and subshell values must all be seen.
 #[test]
