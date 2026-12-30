@@ -1133,14 +1133,17 @@ interface ReadWords {
 	stdout: boolean;
 }
 
-/** Compressors, which write a file next to each they read unless told to write to stdout. */
+/**
+ * Compressors, which write a file next to each they are given unless told to write to stdout. What
+ * they read on standard input always goes to stdout ({@link secretOutput}).
+ */
 const COMPRESSORS: Record<string, true> = { gzip: true, bzip2: true, xz: true };
 
 /**
  * Whether a {@link READERS} command that is neither a copy, a search nor a {@link WRITING_READERS}
- * entry puts what it reads on its output: a compressor only with `-c`/`--stdout` (`gzip -c .env`),
- * `zip` only into the archive `-` (its first word that is no option), `7z` only with `-so`. The
- * others print what they read.
+ * entry puts the files it is given on its output: a compressor only with `-c`/`--stdout`
+ * (`gzip -c .env`), `zip` only into the archive `-` (its first word that is no option) or, with no
+ * archive, as a filter (`zip < .env`), `7z` only with `-so`. The others print what they read.
  */
 function readerPrints(command: ShellCommand): boolean {
 	const name = command.argv[0];
@@ -1150,7 +1153,7 @@ function readerPrints(command: ShellCommand): boolean {
 	if (Object.hasOwn(COMPRESSORS, name)) {
 		return options.some(arg => arg === "--stdout" || arg === "--to-stdout" || /^-[^-]*c/.test(arg));
 	}
-	if (name === "zip") return argv.find(arg => arg === "-" || !arg.startsWith("-")) === "-";
+	if (name === "zip") return (argv.find(arg => arg === "-" || !arg.startsWith("-")) ?? "-") === "-";
 	if (name === "7z") return options.includes("-so");
 	return true;
 }
@@ -1439,18 +1442,19 @@ function firstSecret(
  * The secret a command puts on its output: the environment, or a credential or `.env` file it
  * reads, through its arguments from where it runs or as its standard input ({@link ShellCommand.stdin})
  * from where the shell opens it, when what it reads reaches its output ({@link ReadWords.stdout}):
- * `cp .env /tmp/x` puts out none.
+ * `cp .env /tmp/x` puts out none, and a compressor without `-c` only its standard input
+ * (`gzip < .env`).
  */
 function secretOutput(command: ShellCommand, credentials: CredentialIndex): string | undefined {
 	if (dumpsEnvironment(command)) return "the environment";
 	const { words, moved, stdout } =
 		command.argv[0] === "source" ? { words: args(command), moved: [], stdout: true } : readWords(command);
+	if (command.stdin !== undefined && (stdout || Object.hasOwn(COMPRESSORS, command.argv[0]))) {
+		const found = sentSecret(command, command.stdin, command.shellCwd, credentials);
+		if (found) return found;
+	}
 	if (!stdout) return undefined;
-	return (
-		(command.stdin === undefined ? undefined : sentSecret(command, command.stdin, command.shellCwd, credentials)) ??
-		firstSecret(command, words, command.cwd, credentials) ??
-		firstSecret(command, moved, undefined, credentials)
-	);
+	return firstSecret(command, words, command.cwd, credentials) ?? firstSecret(command, moved, undefined, credentials);
 }
 
 /** Whether `file` names standard input ({@link STDIN_FILES}). */
