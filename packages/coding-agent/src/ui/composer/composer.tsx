@@ -1309,7 +1309,7 @@ export class Composer {
 	}
 
 	/** Collapse complete typed references without reinterpreting the displayed labels of existing atoms. */
-	#atomizeTyped(complete = false): void {
+	#atomizeTyped(complete = false, pasted = false): void {
 		const options = this.#typedRichText;
 		if (!options) return;
 		const before = this.#document.peek();
@@ -1320,6 +1320,7 @@ export class Composer {
 			0,
 			before.text.length,
 			complete,
+			pasted,
 		);
 		if (document !== before) {
 			if (this.#typingAt === this.#cursor()) this.#typingAt = cursor;
@@ -1334,6 +1335,7 @@ export class Composer {
 		start: number,
 		end: number,
 		complete: boolean,
+		pasted = false,
 	): { document: AtomDocument; cursor: number } {
 		if (start === end) return { document: before, cursor };
 		const text = before.text;
@@ -1351,8 +1353,12 @@ export class Composer {
 		let document = before;
 		let move = 0;
 		let existing = 0;
-		for (const { from, to, matchEnd, atom } of typedRichTextRanges(syntax, options)) {
-			if (from < start || to > end || (!complete && matchEnd === before.text.length)) continue;
+		for (const { from, to, matchEnd, closed, atom } of typedRichTextRanges(syntax, options)) {
+			if (from < start || to > end) continue;
+			const settled = complete || closed === "always" || (pasted && closed === "pasted");
+			// A link still being typed stays open wherever in the draft it is.
+			const editing = closed === "pasted" && cursor > from && cursor <= matchEnd;
+			if (!settled && (editing || matchEnd === before.text.length)) continue;
 			while (before.atoms[existing] && before.atoms[existing]!.to <= from) existing++;
 			const position = before.atoms[existing];
 			if (position && position.from < to) continue;
@@ -1632,6 +1638,8 @@ export class Composer {
 		const end = text.indexOf("\n", cursor);
 		if (end !== -1 && end !== cursor) return undefined;
 		if (end === -1 && cursor !== text.length) return undefined;
+		// A chip's label is not a word being typed.
+		if (this.#document().atoms.some(atom => atom.to === cursor)) return undefined;
 		const before = text.slice(0, cursor).split("\n");
 		return { lines: text.split("\n"), line: before.length - 1, col: before.at(-1)!.length };
 	}
@@ -2539,7 +2547,7 @@ export class Composer {
 		const force = this.#forceFiles;
 		const previous = event.from === this.#cursor() ? this.#completion.peek() : null;
 		this.#change(from, to, event.text, event.cursor - event.from + from, typed ? "type" : "edit");
-		this.#atomizeTyped();
+		this.#atomizeTyped(false, event.paste);
 		// Pasted text is content, not a request to complete: a trailing `@name` must not turn the
 		// next Enter into a file pick (#20681). Tab still completes it explicitly.
 		if (event.paste) this.#closeCompletion();

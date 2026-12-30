@@ -1,7 +1,9 @@
+import * as path from "node:path";
 import type { RichTextAtom, RichTextPart } from "@oh-my-pi/pi-wire";
 import { mentionedPrelude } from "../eval/mentionable-preludes";
 import { allowsSkillTokens, isLocalExecutionDraft, SKILL_TOKEN_RE } from "../extensibility/skill-tokens";
 import { MODEL_MENTION_RE, resolveModelMentionToken, trimTokenPunctuation } from "../session/model-mention-syntax";
+import { parseSessionFileName } from "../session/session-header-id";
 import { splitCardTitle } from "../utils/title-card";
 
 type SecretAtom = Extract<RichTextAtom, { type: "secret" }>;
@@ -10,6 +12,9 @@ type MentionAtom = Extract<RichTextAtom, { type: "mention" }>;
 
 export const SECRET_MENTION_RE = /(^|[\s"'`(<=])@s:([a-z0-9][a-z0-9._-]{0,63})(?![a-z0-9._-])/g;
 const MENTION_URL_RE = /(^|[\s"'`(<=])((?:agent|session|git|pr|issue|mcp|ssh|help):\/\/[^\s"'`()<>\p{Cc}]+)/gu;
+/** Tern's "Copy link to chat", bare or as a Markdown link (its title may hold escapes and bracket pairs). */
+const TERN_CHAT_LINK_RE =
+	/(^|[\s"'`(<=])(?:\[((?:\\.|[^[\]\\\n]|\[(?:\\.|[^[\]\\\n])*\])*)\]\((tern:\/\/omp\?[^\s"'`()<>\p{Cc}]+)\)|(tern:\/\/omp\?[^\s"'`()<>\p{Cc}]+))/gu;
 const SKILL_TOKEN_SCAN = new RegExp(SKILL_TOKEN_RE);
 const SECRET_MENTION_SCAN = new RegExp(SECRET_MENTION_RE);
 
@@ -36,6 +41,8 @@ export interface RichTextAtomRange {
 	readonly from: number;
 	readonly to: number;
 	readonly matchEnd: number;
+	/** When the token is a reference with nothing behind it: always, or only once pasted (typing may go on). */
+	readonly closed?: "always" | "pasted";
 	readonly atom: RichTextAtom;
 }
 
@@ -77,7 +84,7 @@ function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefine
 		}
 		case "session": {
 			if (rest.includes("/")) return undefined;
-			const title = host.sessionTitle?.(rest)?.replace(/\s+/g, " ").trim();
+			const title = host.sessionTitle?.(rest.split("?", 1)[0]!)?.replace(/\s+/g, " ").trim();
 			if (!title) return make("chat", rest.slice(0, 8));
 			const label = titleChipLabel(title);
 			return make("chat", label, `${label} (${rest.slice(0, 6)})`);
@@ -120,6 +127,27 @@ function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefine
 	}
 }
 
+/** The `session://` URL of the chat a `tern://omp` link opens; undefined when its file name records no session id. */
+export function ternChatSessionUrl(link: string): string | undefined {
+	const file = new URL(link).searchParams.get("session");
+	// The link may come from another OS: win32 splits on both separators.
+	const id = file ? parseSessionFileName(path.win32.basename(file))?.id : undefined;
+	return id && /^[\w-]+$/.test(id) ? `session://${id}` : undefined;
+}
+
+/**
+ * A Tern chat mention as this machine sees it: `session://` for a session it has a title for, else the whole link,
+ * since the chat may live on another machine. Clipboard mentions carry the choice of the machine they were copied on.
+ */
+export function rebindTernChatMention(atom: MentionAtom, host: MentionChipHost): MentionAtom {
+	const link = atom.link ?? (atom.url.startsWith("tern:") ? atom.url : undefined);
+	const url = link && ternChatSessionUrl(link);
+	if (!url) return atom;
+	if (host.sessionTitle?.(url.slice(10))) return { ...mentionAtom(url, host)!, link };
+	const { link: _, ...rest } = atom;
+	return { ...rest, url: link };
+}
+
 export function mentionAtomRanges(
 	text: string,
 	host: MentionChipHost = {},
@@ -133,6 +161,20 @@ export function mentionAtomRanges(
 		if (!atom) continue;
 		const from = match.index + match[1]!.length;
 		ranges.push({ from, to: from + url.length, matchEnd: match.index + match[0].length, atom });
+	}
+	if (!text.includes("tern://omp?")) return ranges;
+	for (const match of text.matchAll(TERN_CHAT_LINK_RE)) {
+		const link = match[3] ?? trimTokenPunctuation(match[4]!);
+		const url = ternChatSessionUrl(link);
+		if (!url) continue;
+		const local = resolve ? resolve(url) : host.sessionTitle?.(url.slice(10)) && mentionAtom(url, host);
+		// A chat this machine has no title for may live on another one: the agent keeps the whole link.
+		const pasted = () => match[2]?.replace(/\\([\\[\]])/g, "$1");
+		const atom = local ? { ...local, link } : { ...mentionAtom(url, { sessionTitle: pasted })!, url: link };
+		const from = match.index + match[1]!.length;
+		const matchEnd = match.index + match[0].length;
+		const to = match[3] ? matchEnd : from + link.length;
+		ranges.push({ from, to, matchEnd, closed: match[3] ? "always" : "pasted", atom });
 	}
 	return ranges;
 }
