@@ -408,6 +408,25 @@ describe("session exit diagnostics", () => {
 		expect(hasRestorableTurn(midTurn.getBranch())).toBe(true);
 	});
 
+	it("does not replay a prompt that ended in a provider refusal", () => {
+		const sm = turn(null);
+		sm.appendCustomEntry("provider_refusal", { stopType: "refusal" });
+		appendExit(sm);
+
+		expect(hasRestorableTurn(sm.getBranch())).toBe(false);
+		expect(createInterruptedTurnAbortMessage(sm.getBranch())).toBeUndefined();
+	});
+
+	it("keeps a provider-refused prompt restorable when fallback switched models", () => {
+		const sm = turn(null);
+		sm.appendCustomEntry("provider_refusal", { stopType: "refusal" });
+		sm.appendModelChange("anthropic/claude-sonnet-4-5", "default", { fallback: { from: "anthropic/mock", trigger: "request-error" } });
+		appendExit(sm);
+
+		expect(hasRestorableTurn(sm.getBranch())).toBe(true);
+		expect(createInterruptedTurnAbortMessage(sm.getBranch())).toMatchObject({ stopReason: "aborted" });
+	});
+
 	it("reconstructs a first user-message tail with selected model metadata", () => {
 		const sm = turn(null);
 		appendExit(sm);

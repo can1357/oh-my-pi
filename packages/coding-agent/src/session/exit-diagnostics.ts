@@ -2,6 +2,7 @@ import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/p
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "./provider-refusal";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
@@ -193,9 +194,18 @@ interface UnfinishedTurn {
 function findTailIndex(entries: readonly SessionEntry[]): number {
 	let snapshotIndex = -1;
 	let customPrompt = false;
+	let fallbackAfterRefusal = false;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
 		if (entry.type === "reset_boundary") return customPrompt ? snapshotIndex : -1;
+		if (entry.type === "model_change") {
+			if (entry.resolvedModelIsFallback) fallbackAfterRefusal = true;
+			continue;
+		}
+		if (entry.type === "custom") {
+			if (entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE && !fallbackAfterRefusal) return -1;
+			continue;
+		}
 		if (entry.type === "custom_message") {
 			if (entry.customType !== EVAL_STATE_CONTEXT_TYPE && !entry.excludeFromContext) customPrompt = true;
 			continue;
