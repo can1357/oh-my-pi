@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `ssh://` host listings rejecting read selectors such as `ssh://:raw` or `ssh://:1-10` ([#24969](https://github.com/can1357/oh-my-pi/pull/24969) by [@eggpeat](https://github.com/eggpeat)).
+
 ### Added
 
 - Exported `isCompressedArchiveFormat`, `isSingleStreamMember`, `SINGLE_STREAM_EXTENSION_ALTERNATION`, and `ArchiveReader.singleStreamMemberPath` from `@oh-my-pi/pi-utils/ar` ([#24360](https://github.com/can1357/oh-my-pi/pull/24360) by [@eggpeat](https://github.com/eggpeat))
