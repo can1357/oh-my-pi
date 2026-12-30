@@ -23,7 +23,7 @@ use std::{
 	time::SystemTime,
 };
 
-use omp_diff::{diff_line_tokens, line_tokens_str};
+use stencil_diff::{diff_line_tokens, line_tokens_str};
 
 use crate::{
 	engine::{FileOp, Location, Resolved},
