@@ -470,7 +470,7 @@ describe("IRC", () => {
 				outcome: "failed",
 				error: expect.stringContaining("collab guest replica"),
 			});
-			await new Promise(resolve => setTimeout(resolve, 5));
+			await Bun.sleep(5);
 			expect(received).toBe("pending");
 			expect(replica.delivered).toEqual([]);
 			expect(bus.take("0-Replica")).toBeUndefined();
@@ -478,7 +478,7 @@ describe("IRC", () => {
 			// Once the replica flag clears, the same pending waiter must still take the next message.
 			replica.setCollabReplica(false);
 			expect(await send("0-Main", "0-Replica", "second")).toEqual({ to: "0-Replica", outcome: "injected" });
-			await new Promise(resolve => setTimeout(resolve, 5));
+			await Bun.sleep(5);
 			expect(received).toMatchObject({ body: "second" });
 			expect(await waiting).toMatchObject({ body: "second" });
 			expect(replica.delivered).toEqual([]);
