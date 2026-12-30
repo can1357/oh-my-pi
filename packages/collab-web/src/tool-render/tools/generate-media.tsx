@@ -1,9 +1,10 @@
 /**
- * `generate_image` — structured image-generation prompt plus the produced
- * image(s). Generated images travel in `details.images` (kept out of model
- * context), so the body merges them into the result before thumbnailing.
+ * `generate_media` — an image request's structured prompt plus the produced image(s); speech requests and
+ * calls on hosted models (`op` run, models, …) use the generic view. Also draws `generate_image` calls from
+ * saved sessions, whose images travel in `details.images` and are merged into the result before thumbnailing.
  */
 import type { ReactNode } from "react";
+import { genericRenderer } from "../generic";
 import { Badge, Badges, InvalidArg, Kv, KvGrid, Note, PathText, ResultImages, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps, ToolResultBlock, ToolResultLike } from "../types";
 import { detailsRecord, isRecord, normalizeWs, resultImagesOf, str, truncate } from "../util";
@@ -22,7 +23,14 @@ function withDetailImages(result: ToolResultLike | undefined): ToolResultLike | 
 	return { content: [...result.content, ...extra], details: result.details, isError: result.isError };
 }
 
-function Summary({ args }: ToolRenderProps): ReactNode {
+/** Whether a call requests an image. A tool with a single operation has no `op`: a speech request then has `text` alone. */
+function isImageCall(args: Record<string, unknown>): boolean {
+	return args.op === undefined ? args.subject !== undefined || args.text === undefined : args.op === "image";
+}
+
+function Summary(props: ToolRenderProps): ReactNode {
+	const { args } = props;
+	if (!isImageCall(args)) return <genericRenderer.Summary {...props} />;
 	const subject = str(args.subject);
 	const aspect = str(args.aspect_ratio);
 	const changes = Array.isArray(args.changes) ? args.changes.length : 0;
@@ -51,9 +59,13 @@ const PROMPT_FIELDS = [
 	["image_size", "size"],
 ] as const;
 
-function Body({ args, result }: ToolRenderProps): ReactNode {
+function Body(props: ToolRenderProps): ReactNode {
+	const { args, result } = props;
+	if (!isImageCall(args) && genericRenderer.Body) return <genericRenderer.Body {...props} />;
 	const changes = Array.isArray(args.changes) ? args.changes : null;
-	const inputs = Array.isArray(args.input) ? args.input : null;
+	// `generate_image` called its reference images `input`.
+	const images = args.images ?? args.input;
+	const inputs = Array.isArray(images) ? images : null;
 	const details = detailsRecord(result);
 	const provider = str(details?.provider);
 	const model = str(details?.model);
@@ -123,4 +135,4 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 	);
 }
 
-export const generateImageRenderer: ToolRenderer = { Summary, Body };
+export const generateMediaRenderer: ToolRenderer = { Summary, Body };
