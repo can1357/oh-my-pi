@@ -1,0 +1,84 @@
+/* Head of a docs page. A long title is set a size smaller so the plate keeps its four tiles. */
+
+.dx-head.is-long .masthead-title {
+   font-size: 3.25rem;
+}
+
+/* "Copy page": a lettered copy key in the top corner of the plate, level with the title. */
+
+.dx-head {
+   position: relative;
+}
+
+.dx-copy-page {
+   position: absolute;
+   top: 1.25rem;
+   right: 1.25rem;
+   z-index: 1;
+   display: flex;
+   align-items: center;
+   gap: 0.375rem;
+   padding-left: 0.5rem;
+   border: 1px solid var(--line-2);
+   border-radius: var(--r-key);
+   background: var(--raised);
+   color: var(--ink-2);
+   cursor: pointer;
+   transition: color var(--dur-hover) var(--ease);
+}
+
+.dx-copy-page:hover {
+   color: var(--ink);
+}
+
+/* The rule along the foot of the lettered plate. */
+
+.dx-head-rule {
+   display: flex;
+   flex: 1 1 100%;
+   align-items: center;
+   gap: 0.75rem;
+   min-width: 0;
+   padding-top: 0.75rem;
+   border-top: 1px solid var(--line-2);
+   color: var(--ink-3);
+}
+
+/* Tick row between the page number and the neighbours. */
+.dx-head-ticks {
+   flex: 1;
+   height: 0.4375rem;
+   min-width: 1rem;
+   background: repeating-linear-gradient(90deg, var(--line-3) 0 1px, transparent 1px 0.5rem);
+}
+
+@media (max-width: 1079px) {
+   /* Beside a long section name there is room for the key only. */
+   .dx-copy-page {
+      top: 1rem;
+      right: 1rem;
+      padding-left: 0;
+   }
+
+   .dx-copy-page .stencil {
+      display: none;
+   }
+
+   .dx-head.is-long .masthead-title {
+      font-size: min(2.5rem, 9.5vw);
+   }
+
+   .dx-head-rule {
+      flex-wrap: wrap;
+      gap: 0.25rem 0.75rem;
+   }
+
+   .dx-head-rule .stencil {
+      flex: 1 1 100%;
+      margin-bottom: 0.25rem;
+   }
+
+   .dx-head-ticks {
+      display: none;
+   }
+}
