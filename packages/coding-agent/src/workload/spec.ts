@@ -3,7 +3,7 @@
  *
  * A workload is a YAML file describing a dependency graph of subagent steps
  * that omp executes directly — no model decides what runs next. The imperative
- * equivalent (a model writing `agent()`/`parallel()`/`pipeline()` calls in an
+ * equivalent (a model writing `agent()`/`workpool()` calls in an
  * `eval` cell) already exists; this surface exists so a pipeline can be
  * committed, reviewed, diffed, and re-run identically from cron or CI.
  *

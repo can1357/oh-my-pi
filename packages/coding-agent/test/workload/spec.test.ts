@@ -2,6 +2,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterAll, describe, expect, it } from "bun:test";
+import { distrustProject } from "@oh-my-pi/pi-utils";
 import {
 	discoverWorkloads,
 	loadWorkload,
@@ -248,6 +249,32 @@ describe("workload discovery", () => {
 		await fs.mkdir(path.join(root, "workloads"), { recursive: true });
 		await fs.writeFile(path.join(root, "workloads", "api.yml"), "apiVersion: apps/v1\nkind: Deployment\n");
 		expect(await discoverWorkloads(root, path.join(root, "no-user-dir"))).toEqual([]);
+	});
+
+	it("lists only user workloads while the project is untrusted", async () => {
+		const root = await tempRoot();
+		const agentDir = path.join(root, "agent");
+		for (const [dir, name] of [
+			[path.join(root, ".omp"), "from-project"],
+			[agentDir, "from-user"],
+		] as const) {
+			await fs.mkdir(path.join(dir, "workloads"), { recursive: true });
+			await fs.writeFile(
+				path.join(dir, "workloads", `${name}.yml`),
+				`name: ${name}\nsteps:\n  - id: a\n    run: ["true"]\n`,
+			);
+		}
+		const names = async () => (await discoverWorkloads(root, agentDir)).map(candidate => candidate.name);
+		expect(await names()).toEqual(["from-project", "from-user"]);
+		const before = process.env.OMP_UNTRUSTED_PROJECT;
+		try {
+			distrustProject();
+			expect(await names()).toEqual(["from-user"]);
+			await expect(loadWorkload("from-project", root, agentDir)).rejects.toThrow(/Unknown workload/);
+		} finally {
+			if (before === undefined) delete process.env.OMP_UNTRUSTED_PROJECT;
+			else process.env.OMP_UNTRUSTED_PROJECT = before;
+		}
 	});
 
 	it("finds project workloads and resolves a duplicate name to the closest one", async () => {

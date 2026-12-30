@@ -8,7 +8,7 @@ The runner does not add spawn capability. A `task` batch, an `eval` script, and 
 | --- | --- | --- |
 | Workload YAML (`omp workload`) | The graph is known, should be checked in, and must rerun the same way | The runner |
 | A `task` `tasks[]` batch | One-off fan-out inside a conversation | The parent model |
-| An `eval` script (`agent()` / `parallel()` / `pipeline()`) | You need loops, branches, or a graph invented at runtime | The script (often model-written) |
+| An `eval` script (`agent()` / `workpool()`) | You need loops, branches, or a graph invented at runtime | The script (often model-written) |
 | `omp cleanse` | Project diagnostics: discover checkers, then one weighted file-disjoint repair batch | The cleanse loop |
 
 `task` and `eval` remain the right tools for exploratory work. `omp cleanse` is a specialized diagnostic fixer ([`src/cleanse/index.ts`](../packages/coding-agent/src/cleanse/index.ts)), not a general DAG. A workload's value is inspectability: a file you can review in a PR and invoke as `omp workload name` without a model choosing the next node.
@@ -76,7 +76,7 @@ Discovery is implemented in [`src/workload/spec.ts`](../packages/coding-agent/sr
 
 Candidates:
 
-1. Project levels, nearest first: `<dir>/.omp/workloads/*.{yml,yaml}` at `cwd` and every ancestor up to the stop directory. A bare `<dir>/workloads/` is not searched, because projects use that name for unrelated files such as Kubernetes manifests.
+1. Project levels, nearest first: `<dir>/.omp/workloads/*.{yml,yaml}` at `cwd` and every ancestor up to the stop directory. A bare `<dir>/workloads/` is not searched, because projects use that name for unrelated files such as Kubernetes manifests. An untrusted project has no project level.
 2. User level, last: `<active agent dir>/workloads/*.{yml,yaml}` (`~/.omp/agent/workloads/` by default; relocated by `PI_CODING_AGENT_DIR`).
 3. An explicit path argument bypasses discovery. A target is treated as a path when it contains a path separator or a `.yml` / `.yaml` extension (`./audit-routes.yml`, `/abs/path.yaml`).
 
@@ -122,7 +122,7 @@ Load validates the document, folds `defaults`, and plans waves with Kahn's algor
 - **`on_failure: abort`** (default). After retries are exhausted, later waves are marked `skipped` (`an earlier step failed with on_failure: abort`). In-flight siblings in the current wave still finish.
 - **`on_failure: continue`.** The failure is recorded and independent branches still run. **Dependents are not run**, regardless of `on_failure`: a step whose `needs` includes a non-ok step is skipped with `needs "<id>", which did not succeed`. `continue` keeps sibling branches alive; it is not "treat failure as success."
 - **Shell gates.** Non-zero exit is a failure. `${steps.<id>.output}` is JSON-parsed when stdout trims to `{...}` or `[...]` and parses (so a `run` step can feed `for_each` with no model in the loop); `${steps.<id>.stdout}` is always the raw text. See [Shell discovery feeding `for_each`](#shell-discovery-feeding-for_each).
-- **Prompt steps** go through `runStructuredSubagent` with `keepAlive: false` (one-shot; not parked for `hub` follow-up). Isolation, model, effort, and `output_schema` use that shared path.
+- **Prompt steps** go through `runStructuredSubagent` with `keepAlive: false` (one-shot; not parked for follow-up messages). Isolation, model, effort, and `output_schema` use that shared path.
 - **Shell-only workloads** (every step is `run`) do not create a session. Any `prompt` step creates a persisted parent session so subagent transcripts and artifacts land somewhere inspectable. A JSON ledger `workload-<name>-<runId>.json` is written under that session's artifacts dir whether the run passes or fails.
 
 There is no `if` or `while` in the YAML. `retries` re-attempts a failed step; they do not loop until a checker is green. Put a trailing `run` gate after a repair `prompt` if CI must fail on a dirty tree.
@@ -360,7 +360,7 @@ omp workload cross-model-review --set assignment="Review the auth changes in src
 
 Claude Code's dynamic workflows live in `.claude/workflows/*.js`, export a `meta` object (`name`, `description`), and are invoked as `/name`. The body is imperative JavaScript: `agent()`, `pipeline()`, `parallel()`, `phase()`, plus an `args` global. Claude writes the script; a runtime executes it. Docs: <https://code.claude.com/docs/en/workflows.md>.
 
-omp's equivalent of that **script** is already the [`eval` prelude](./tools/eval.md) (`agent()`, `parallel()`, `pipeline()`, `phase()` in [`src/eval/agent-bridge.ts`](../packages/coding-agent/src/eval/agent-bridge.ts) and [`src/eval/concurrency-bridge.ts`](../packages/coding-agent/src/eval/concurrency-bridge.ts)). A workload is the other shape: declarative YAML, schema-checked and cycle-checked **before** anything spawns, with no `if` / `while` in the file. Use `eval` when the graph has to be a program; use a workload when the graph should be data.
+omp's equivalent of that **script** is already the [`eval` prelude](./tools/eval.md) (`agent()`, `workpool()`, `wait()`, `phase()`; see [`src/eval/agent-bridge.ts`](../packages/coding-agent/src/eval/agent-bridge.ts) and [`src/eval/workpool-bridge.ts`](../packages/coding-agent/src/eval/workpool-bridge.ts)). A workload is the other shape: declarative YAML, schema-checked and cycle-checked **before** anything spawns, with no `if` / `while` in the file. Use `eval` when the graph has to be a program; use a workload when the graph should be data.
 
 ## Notes
 
@@ -372,5 +372,5 @@ omp's equivalent of that **script** is already the [`eval` prelude](./tools/eval
 - Prompt-step / `for_each` concurrency is the fan-out cap (default 8). Independent steps in a wave are not themselves capped by that number; they all start.
 - Discovery closest-wins is by **filename stem**, then the YAML `name` must match that stem. Rename both or pass an explicit path.
 - Listing does not parse files. Broken YAML shows up in `omp workload` and fails when you run it.
-- `keepAlive: false`: finished `prompt` steps are not idle peers for `hub` follow-up. Read transcripts via the session artifacts / ledger.
+- `keepAlive: false`: finished `prompt` steps cannot be messaged afterwards. Read transcripts via the session artifacts / ledger.
 - Worker `prompt` steps still spend tokens. The runner only removes the orchestrator model.
