@@ -150,12 +150,23 @@ export function mcpIdentity(spec: McpServerSpec): string {
 	const caseInsensitive = process.platform === "win32";
 	const selected = mcpIdentityEnvNames(spec.identityEnv);
 	const inherited: Record<string, string> = Object.create(null);
+	let duplicateNames: Set<string> | undefined;
+	if (caseInsensitive && selected) {
+		const seen = new Set<string>();
+		for (const name in spec.spawnEnv) {
+			const folded = name.toUpperCase();
+			if (!selected.has(folded)) continue;
+			if (seen.has(folded)) (duplicateNames ??= new Set()).add(folded);
+			seen.add(folded);
+		}
+	}
 	for (const name in spec.spawnEnv) {
-		if (
-			!Object.hasOwn(spec.env, name) &&
-			(CREDENTIAL_ENV.test(name) || selected?.has(caseInsensitive ? name.toUpperCase() : name))
-		) {
-			inherited[name] = spec.spawnEnv[name];
+		const folded = caseInsensitive && selected ? name.toUpperCase() : name;
+		const optedIn = selected?.has(folded);
+		if (!Object.hasOwn(spec.env, name) && (CREDENTIAL_ENV.test(name) || optedIn)) {
+			// A spec with multiple case variants may spawn a different effective environment.
+			const key = optedIn && !duplicateNames?.has(folded) ? folded : name;
+			inherited[key] = spec.spawnEnv[name];
 		}
 	}
 	const parts = ["stdio", spec.command, spec.args, spec.cwd, spec.env, inherited, spec.requestIdFormat ?? ""];

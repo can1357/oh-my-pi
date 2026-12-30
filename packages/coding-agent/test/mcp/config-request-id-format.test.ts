@@ -125,11 +125,18 @@ it.each([
 	const second = { ...first, name: "second", identityEnv: ["MCP_FILTER"] };
 	const firstSpec = buildServerSpec(first);
 	const secondSpec = buildServerSpec(second);
+	if (firstSpec.transport !== "stdio" || secondSpec.transport !== "stdio") throw new Error("Expected stdio specs");
+	firstSpec.spawnEnv = { Mcp_Filter: "application" };
+	secondSpec.spawnEnv = { MCP_FILTER: "application" };
 	const original = Object.getOwnPropertyDescriptor(process, "platform")!;
 	try {
 		Object.defineProperty(process, "platform", { ...original, value: platform });
 		expect(isSameMCPConnection(first, second)).toBe(equivalent);
 		expect(mcpIdentity(firstSpec) === mcpIdentity(secondSpec)).toBe(equivalent);
+		expect(mcpIdentity(firstSpec)).not.toBe(mcpIdentity({ ...firstSpec, spawnEnv: { Mcp_Filter: "database" } }));
+		expect(mcpIdentity(firstSpec)).not.toBe(mcpIdentity({ ...firstSpec, spawnEnv: {} }));
+		const duplicate = { ...firstSpec, spawnEnv: { Mcp_Filter: "application", MCP_FILTER: "database" } };
+		expect(mcpIdentity(firstSpec) === mcpIdentity(duplicate)).toBe(!equivalent);
 	} finally {
 		Object.defineProperty(process, "platform", original);
 	}
