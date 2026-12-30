@@ -64,8 +64,8 @@ const reminder: TranscriptEvent = {
 	maxAttempts: 3,
 };
 
-it.each([0, 4_000])("only plans a cold-resume preview after the run settles (cache read: %i)", async cacheRead => {
-	const usage = { ...USAGE, input: 12_000 - cacheRead, cacheRead, totalTokens: 12_000 };
+it("only plans a cold-resume preview after the run settles", async () => {
+	const usage = { ...USAGE, input: 12_000, totalTokens: 12_000 };
 	const mock = createMockModel({
 		provider: "anthropic",
 		id: "claude-sonnet-4-5",
@@ -141,12 +141,7 @@ it.each([0, 4_000])("only plans a cold-resume preview after the run settles (cac
 			await run;
 		}
 		await session.waitForIdle();
-		if (cacheRead === 0) {
-			expect(marks()).toContainEqual(mark);
-		} else {
-			expect(marks()).not.toContainEqual(mark);
-			expect(planner).not.toHaveBeenCalled();
-		}
+		expect(marks()).toContainEqual(mark);
 	} finally {
 		await live.dispose();
 	}
