@@ -284,7 +284,7 @@ Choose the setting by the desired outcome:
   - PTY mode opens a TUI overlay titled `Console` and forwards input to the PTY.
   - Background children have individual IDs. `wait` returns needed results; a quick unattended success stays available without starting a turn.
 - Background work / cancellation
-  - A timer-promoted command keeps its original deadline. `write proc://<child-id>/kill` targets just that child’s tree, including `nohup` processes, without stopping its siblings.
+  - A timer-promoted command keeps its original deadline. `write proc://<child-id>/kill` targets just that child’s tree, including `nohup` processes, without stopping its siblings. For an `&` child it returns once that tree has ended, with the child's last output; a child still alive after 2 s is listed under `Still Running`, and its end is delivered later.
   - Cancellation aborts the native run; PTY overlay dismissal also kills the PTY.
   - Interactive unregistered jobs survive turns, not session end. The interactive host reminds the owner about unreported leftovers and terminates owned, unregistered processes at session end, `nohup` included. Named services use their own lease/persistence policy. Non-interactive hosts do not issue leftover reminders or kill children on disconnect. An external process may continue; a builtin still running inside the embedded engine ends when omp exits. A child does not hold a non-interactive final answer unless the run waits (`-p --wait-async`), in which case a child with a finite timeout does: otherwise `wait` before answering if its result matters.
 
@@ -314,6 +314,7 @@ Choose the setting by the desired outcome:
   - failures surface inside the command as errno results: missing entries `ENOENT`, writes to immutable schemes, non-write mutations (`rm`, `mkdir`, …) of handler-owned schemes `EROFS`, appends to replace-only handler URLs and non-UTF-8 handler payloads `EINVAL`, schemes above the approved tier `EACCES`, cross-scheme renames/links `EXDEV`, containment escapes `EACCES`. External programs started in a URL working directory fail instead of running on the host.
 - Execution:
   - non-zero exit -> returned tool result marked `isError`, with `details.exitCode` and text ending in `[exit code <n>]`.
+  - named service with a `ready` check that fails before it is ready -> returned tool result marked `isError`, with its state and log tail.
   - missing exit code -> thrown `ToolError` with `[missing exit status]`.
   - timeout -> local and PTY execution return an `isError` result with `details.timedOut: true` and a timeout notice. Managed background execution records it as a failed job.
   - user abort -> `ToolAbortError` when the caller signal is aborted.

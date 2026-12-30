@@ -20,6 +20,15 @@ function row(outputs: JobOutputSet, id = "run", generation = 1): AsyncJob {
 }
 
 describe("absolute job output", () => {
+	it("reports silence for a quiet shell, not for jobs with no output stream", async () => {
+		const shell = row(runJobOutputs(new LineJournal(), undefined));
+		const task: AsyncJob = { ...shell, id: "review", type: "task", outputs: undefined };
+		const elapsed = await collectElapsedTails(new TailCursorStore(), "main", [task, shell], 100);
+		elapsed.session.release();
+		expect(elapsed.jobs.map(job => job.jobId)).toEqual([shell.id]);
+		expect(elapsed.jobs[0]?.quietText).toContain("no output");
+	});
+
 	it("holds partial frames until LF, normalizes CRLF, OSC/ANSI, tabs and secrets before presentation", async () => {
 		const journal = new LineJournal();
 		const job = row(runJobOutputs(journal, undefined, text => text.replaceAll("SECRET", "masked")));

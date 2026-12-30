@@ -7,8 +7,9 @@
  * so the working row and its idle trailer stay put on the composer as cards
  * come and go. Tern leads with the HUD pills, shows queued messages above
  * the activity rows (progress, working row, jobs) so those stay on the
- * tray and composer, and flows the deferred shell runs, running tangents and
- * a waiting ask at the transcript's end instead (see {@link NATIVE_TAIL}).
+ * tray and composer, and flows the deferred shell runs and running tangents at
+ * the transcript's end instead (see {@link NATIVE_TAIL}). What waits on the user
+ * (an ask, a tool approval) rises out of Tern's composer, in its column.
  */
 import { type Accessor, type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { Slot } from "./views";
@@ -18,8 +19,6 @@ export type DockSlot =
 	/** `!`/`$` runs started while the agent streams, until they move into the transcript. */
 	| "pendingShell"
 	| "pendingMessages"
-	/** The latest open side card (`aside` or `/btw`) while `aside.holdLatest` keeps it at the transcript's end. */
-	| "btwAside"
 	| "todo"
 	| "subagents"
 	| "btw"
@@ -34,7 +33,7 @@ export type DockSlot =
 	| "progress"
 	/** Native only: running `/tan` tangents' cards, at the transcript's end. */
 	| "tangents"
-	/** The ask waiting for answers, over the working row and the composer. */
+	/** The ask waiting for answers: over the working row in a terminal; in Tern the composer's column leads with it. */
 	| "ask"
 	/** Working loader / transient status row. */
 	| "status"
@@ -56,7 +55,6 @@ export type DockSlot =
 /** Terminal order, top to bottom. */
 export const TERMINAL_DOCK: readonly DockSlot[] = [
 	"pendingShell",
-	"btwAside",
 	"pendingMessages",
 	"todo",
 	"subagents",
@@ -98,7 +96,7 @@ export const NATIVE_DOCK: readonly DockSlot[] = [
 ];
 
 /** Slots Tern shows at the transcript's end rather than in the dock. */
-export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "btwAside", "tangents", "ask"];
+export const NATIVE_TAIL: readonly DockSlot[] = ["pendingShell", "tangents"];
 
 /**
  * Slots drawn over the live transcript in a plain terminal. The live rows they
