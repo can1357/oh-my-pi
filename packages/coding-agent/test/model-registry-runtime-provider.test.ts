@@ -282,6 +282,14 @@ describe("ModelRegistry runtime provider registration", () => {
 		expect(registry.find("runtime-gateway", "special")?.transport).toBeUndefined();
 	});
 
+	test("a transport-only pi-native gateway is discovery-backed before its roster loads", () => {
+		const provider = "runtime-gateway";
+		register(provider, runtime({ baseUrl: "https://gateway.example", transport: "pi-native" }));
+		expect(registry.getDiscoveryProviderId(provider)).toBe(provider);
+		expect(registry.getDiscoveryProviderId("RUNTIME-GATEWAY")).toBe(provider);
+		expect(registry.getDiscoveryProviderId("not-registered")).toBeUndefined();
+	});
+
 	test("fixed gateway re-registration keeps the URL, bearer and roster from the same registration", async () => {
 		const provider = "runtime-gateway";
 		const requests: Array<[string, string | null]> = [];

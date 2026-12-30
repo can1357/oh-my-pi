@@ -54,6 +54,8 @@ async function discoveryHarness(
 		fallbackChain?: string[];
 		offline?: boolean;
 		sessionProvider?: string;
+		/** A registry without a provider-id lookup, as an embedder's own registry may be. */
+		omitDiscoveryProviderId?: boolean;
 	} = {},
 ): Promise<DiscoveryHarness> {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-dictation-discovery-"));
@@ -94,6 +96,7 @@ async function discoveryHarness(
 		cacheDbPath: path.join(dir, "models.db"),
 		fetch: fetchImpl,
 	});
+	if (options.omitDiscoveryProviderId) Object.defineProperty(registry, "getDiscoveryProviderId", { value: undefined });
 	if (options.laterPass) {
 		// An offline first pass settles without reaching the gateway.
 		registry.refreshInBackground("offline");
@@ -146,6 +149,31 @@ function spyLocalFallback() {
 	};
 }
 
+/** Holds a capture on discovery, releases it, and checks it transcribes through the gateway model. */
+async function expectGatewayWait(h: DiscoveryHarness, captureId: string) {
+	const { isCached, download, startStream } = spyLocalFallback();
+	const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+	const transcribe = vi.spyOn(transcription, "transcribeAudio").mockResolvedValue({
+		text: "gateway transcript",
+		usage: { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } },
+	});
+	const started = h.bridge.start(captureId);
+	await Promise.resolve();
+	await Promise.resolve();
+	expect(startStream).not.toHaveBeenCalled();
+	expect(transcribe).not.toHaveBeenCalled();
+	h.releaseDiscovery();
+	await started;
+	expect(await h.bridge.stop()).toEqual({ text: "gateway transcript" });
+	expect(transcribe).toHaveBeenCalledTimes(1);
+	const model = transcribe.mock.calls[0]?.[0];
+	expect(`${model.provider}/${model.id}`).toBe("gw/whisper-gw");
+	expect(startStream).not.toHaveBeenCalled();
+	expect(isCached).not.toHaveBeenCalled();
+	expect(download).not.toHaveBeenCalled();
+	expect(h.frames.at(-1)).toEqual({ type: "dictation_end", captureId, text: "gateway transcript" });
+}
+
 afterEach(() => vi.restoreAllMocks());
 
 describe("rpc dictation discovery wait", () => {
@@ -174,6 +202,16 @@ describe("rpc dictation discovery wait", () => {
 		expect(isCached).not.toHaveBeenCalled();
 		expect(download).not.toHaveBeenCalled();
 		expect(h.frames.at(-1)).toEqual({ type: "dictation_end", captureId: "gw", text: "gateway transcript" });
+	});
+
+	test("waits for a gateway selector written with a space before its slash", async () => {
+		await using h = await discoveryHarness({ dictationRole: "gw /whisper-gw" });
+		await expectGatewayWait(h, "gw");
+	});
+
+	test("waits for a gateway miss when the registry has no provider-id lookup", async () => {
+		await using h = await discoveryHarness({ omitDiscoveryProviderId: true });
+		await expectGatewayWait(h, "gw");
 	});
 
 	test("waits for a later discovery pass that adds the configured model", async () => {
