@@ -181,6 +181,26 @@ describe("finalizeErrorMessage", () => {
 
 		expect(message).toBe("500 boom\nupstream exploded");
 	});
+
+	it.each([
+		[
+			"when param is null",
+			{ message: "Access denied", type: "permission_error", param: null, code: "invalid_api_key" },
+			"type=permission_error code=invalid_api_key",
+		],
+		["when only code is present", { message: "Rate limit", code: "1308" }, "code=1308"],
+		["when only param is present", { message: "Bad parameter", param: "tools" }, "param=tools"],
+	])("labels each present suffix field by name %s", async (_name, error, suffix) => {
+		const payload = { error };
+		const captured: CapturedHttpErrorResponse = {
+			status: 400,
+			bodyText: JSON.stringify(payload),
+			bodyJson: payload,
+		};
+		const message = await finalizeErrorMessage(new Error(`400 ${error.message}`), undefined, captured);
+
+		expect(message).toBe(`400 ${error.message} (${suffix})`);
+	});
 });
 
 describe("pruneHttpRequestDumps", () => {

@@ -20,6 +20,7 @@ import { cfgTuiMaxInlineImageColumns, cfgTuiMaxInlineImageRows } from "../../../
 import "../../../src/ui/styles/tools/block";
 import "../../../src/ui/styles/tools/read";
 import "../../../src/ui/styles/transcript/exec-run";
+import { evalPresenter } from "../../../src/ui/tools/eval";
 import { readPresenter } from "../../../src/ui/tools/read";
 import { ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
 import { followInlineImageLimits, ImageNode } from "../../../src/ui/transcript/messages/image";
@@ -217,6 +218,34 @@ test("a bash run paints a capped picture or its placeholder according to the ter
 	const hidden = rows().join("\n");
 	expect(hidden).toContain("[Image: [image/png] 1200x600]");
 	expect(hidden).not.toContain("File=inline=1;");
+});
+
+test("a media call adds native players and model viewers to its eval card without replacing its raster image", () => {
+	sizingSettings(() => 50, { rows: 12 });
+	nativeRenderingOn();
+	const mediaPaths = ["/tmp/voice.wav", "/tmp/clip.mp4", "/tmp/scene.glb"];
+	const node = mount(() => {
+		const call = new ToolCall({
+			id: "media",
+			name: "eval",
+			args: { language: "js", code: "render()" },
+			presenter: evalPresenter,
+		});
+		call.updateResult(
+			{
+				content: [{ type: "image", mimeType: "image/png", data: RED_PNG }],
+				details: { cells: [{ index: 0, code: "render()", output: "", status: "complete" }], mediaPaths },
+			},
+			false,
+		);
+		return ToolBlock({ call });
+	});
+	const children = () => node.children();
+	expect(children().filter(child => child.kind === "image")).toHaveLength(1);
+	const viewers = children().filter(child => child.kind === "media");
+	expect(viewers.map(child => child.props())).toMatchObject(mediaPaths.map(path => ({ path, max: { h: "12lines" } })));
+	setNativeRenderingForTest(false);
+	expect(children().some(child => child.kind === "media")).toBe(false);
 });
 
 test("a native file preview has a height limit but its fallback blob has no max box", () => {

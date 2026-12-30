@@ -354,8 +354,10 @@ export interface ToolSession {
 			Pick<
 				SessionManager,
 				| "getSessionId"
+				| "getModelBranchView"
 				| "getLeafId"
 				| "appendModelUsage"
+				| "saveArtifact"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
 				| "getStorage"
@@ -386,6 +388,11 @@ export interface ToolSession {
 	getSessionId?: () => string | null;
 	/** Id of the main session a session's spawns join when it holds one other than its own (see `spawnRootSessionId`). */
 	getRootSessionId?: () => string | undefined;
+	/**
+	 * `instanceKey` of the top-level session that this session's spawns end with (`AgentRef.ownerKey`): its own when
+	 * it is top-level, a helper session (a security scan) included; else its owner's, if it has one.
+	 */
+	getOwnerKey?: () => string | undefined;
 	/** Get Hindsight runtime state for this agent session. */
 	getHindsightSessionState?: () => HindsightSessionState | undefined;
 	/** Get Mnemopi runtime state for this agent session. */

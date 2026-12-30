@@ -19,6 +19,8 @@ import {
 } from "../../session/btw-history";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
 import { composeMentionedText, mentionTokensForBtwTurn } from "../../session/mention-submission";
+import { sideTernExe } from "../../tools/side-tern";
+import { cfgBtwTernActions } from "../settings";
 import type { RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwRecordFrame } from "./rpc-types";
 
 type RpcBtwOutputFrame =
@@ -42,7 +44,10 @@ function toRpcRecord({ title: _title, ...record }: BtwHistoryRecord): RpcBtwHist
 }
 
 export class RpcBtwController {
-	readonly #session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager" | "resolveModelMention">;
+	readonly #session: Pick<
+		AgentSession,
+		"model" | "runEphemeralTurn" | "sessionManager" | "settings" | "resolveModelMention"
+	>;
 	readonly #output: (frame: RpcBtwOutputFrame) => void;
 	#store: BtwHistoryStore | undefined;
 	/** `sessionId \0 artifactsDir` the store was opened for. */
@@ -58,7 +63,7 @@ export class RpcBtwController {
 	readonly #unsaved = new Map<string, RunningBtw>();
 
 	constructor(
-		session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager" | "resolveModelMention">,
+		session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager" | "settings" | "resolveModelMention">,
 		output: (frame: RpcBtwOutputFrame) => void,
 	) {
 		this.#session = session;
@@ -225,6 +230,7 @@ export class RpcBtwController {
 				question,
 				history,
 				inject: running.inject,
+				ternActions: sideTernExe() !== undefined && cfgBtwTernActions.get(this.#session.settings),
 				conversationKey,
 				signal: running.abort.signal,
 				onTextDelta: delta => {

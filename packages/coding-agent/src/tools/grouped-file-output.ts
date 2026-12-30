@@ -1,4 +1,5 @@
 import { buildPathTree, type PathTreeInput, walkPathTree } from "@oh-my-pi/pi-utils";
+import type { OutputRows } from "../edit/store";
 import { formatHashlineHeader } from "./hashline-format";
 
 /** One file's contribution to a grouped file output; `formatGroupedFiles` writes its header. */
@@ -67,6 +68,22 @@ export function formatGroupedFiles(
 		out.modelEnds.set(event.key, out.model.length);
 	}
 	return out;
+}
+
+/** The rows, with the headers above them, of each file of `output` that `editable` gives a tag, from its first `shown` lines. */
+export function groupedOutputRows(
+	output: GroupedFilesOutput,
+	editable: ReadonlyMap<string, Omit<OutputRows, "body" | "at">>,
+	shown = output.model.length,
+): OutputRows[] {
+	const rows: OutputRows[] = [];
+	let start = 0;
+	for (const [file, end] of output.modelEnds) {
+		const target = editable.get(file);
+		if (target) rows.push({ ...target, at: start, body: output.model.slice(start, Math.min(end, shown)).join("\n") });
+		start = end;
+	}
+	return rows;
 }
 
 /** One file's rendered search matches, plus its hashline tag when editable. */
