@@ -421,6 +421,13 @@ export class InputController {
 	 * enhanced (OSC 5522) paste waits here as its handover, in arrival order with the keys.
 	 */
 	readonly #heldInput: (InputEvent | (() => void))[] = [];
+	/** Held input behind a cancelled paste or submission: replayed, it edits the draft and submits nothing. */
+	readonly #unsentInput = new WeakSet<InputEvent>();
+	/**
+	 * Images the terminal is still sending, by what was handed over: the chip's load once placed;
+	 * until then, whether a submission waits for the queued handover (`reserved`).
+	 */
+	readonly #arrivingImages = new WeakMap<Promise<ImageContent | null>, { load?: AttachmentLoad; reserved: boolean }>();
 	/** Queued enhanced-paste handovers holding the composer's submissions until they run ({@link #afterHeldInput}). */
 	readonly #handoverReservations = new Map<() => void, () => void>();
 	/**
@@ -436,6 +443,8 @@ export class InputController {
 		return {
 			attach: (image, unsupportedMessage, sourcePath) => {
 				const load = this.#beginComposerAttachment("image");
+				const arriving = image instanceof Promise ? this.#arrivingImages.get(image) : undefined;
+				if (arriving) arriving.load = load;
 				hold?.release();
 				return this.#loadPastedImage(load, image, unsupportedMessage, sourcePath);
 			},
@@ -1084,15 +1093,18 @@ export class InputController {
 			event.key.kind === "press" &&
 			(event.key.id === "escape" || event.key.id === "ctrl+c")
 		) {
-			if (this.#imagePasteAborts.size > 0) {
+			// First: a Send click may wait for the very paste that holds input.
+			if (this.ctx.composer.waitingForAttachments()) {
+				const inDialog = this.#secretPastes > 0 && this.#hookDialogFocused();
+				if (!inDialog) {
+					this.#cancelWaitingSubmission("Paste cancelled; message not sent");
+					return true;
+				}
+			} else if (this.#imagePasteAborts.size > 0) {
 				// Cancels the pastes that hold input: unloaded paths land as text, and held input
 				// (keys, bracketed and enhanced pastes alike) resumes.
+				if (this.#unsendHeldInput()) this.ctx.showStatus("Paste cancelled; message not sent");
 				for (const abort of this.#imagePasteAborts) abort.abort();
-				return true;
-			}
-			const inDialog = this.#secretPastes > 0 && this.#hookDialogFocused();
-			if (!inDialog && this.ctx.composer.waitingForAttachments()) {
-				this.#cancelWaitingSubmission("Paste cancelled; message not sent");
 				return true;
 			}
 		}
@@ -1104,30 +1116,60 @@ export class InputController {
 	 * rest of it stays unsent, and the input held behind the submission resumes.
 	 */
 	#cancelWaitingSubmission(status: string): void {
-		// Enter pressed again during the wait must not send the draft without its attachment.
-		const { keybindings, composer } = this.ctx;
-		const resumed = this.#heldInput.filter(
-			entry =>
-				typeof entry === "function" ||
-				entry.type !== "key" ||
-				!(
-					keybindings.matches(entry.key, "tui.input.submit") ||
-					keybindings.matches(entry.key, "app.message.followUp")
-				),
-		);
-		this.#heldInput.splice(0, this.#heldInput.length, ...resumed);
-		composer.cancelAttachments();
+		this.#unsendHeldInput();
+		this.ctx.composer.cancelAttachments();
 		for (const abort of this.#unsettledPastes) abort.abort();
 		this.#enhancedPaste?.abandon();
 		this.ctx.showStatus(status);
 	}
 
 	/**
+	 * Keep the input held so far from sending the draft without the attachment it was typed behind:
+	 * its submit keys go, and no other key of it submits when replayed. True when a submit key went.
+	 */
+	#unsendHeldInput(): boolean {
+		const { keybindings } = this.ctx;
+		const resumed = this.#heldInput.filter(entry => {
+			if (typeof entry === "function") return true;
+			this.#unsentInput.add(entry);
+			return (
+				entry.type !== "key" ||
+				!(
+					keybindings.matches(entry.key, "tui.input.submit") ||
+					keybindings.matches(entry.key, "app.message.followUp")
+				)
+			);
+		});
+		const dropped = resumed.length < this.#heldInput.length;
+		this.#heldInput.splice(0, this.#heldInput.length, ...resumed);
+		return dropped;
+	}
+
+	/** The terminal stopped sending a paste (`image`, when it is one): a submission waiting for it is taken back. */
+	#onReadStalled(image: Promise<ImageContent | null> | undefined): void {
+		const status = "Paste timed out: the terminal stopped sending it";
+		const { composer } = this.ctx;
+		const arriving = image && this.#arrivingImages.get(image);
+		const awaited = arriving?.load
+			? composer.waitsFor(arriving.load)
+			: arriving?.reserved === true && composer.waitingForAttachments();
+		if (!awaited) {
+			this.ctx.showStatus(status);
+			return;
+		}
+		this.#unsendHeldInput();
+		composer.cancelSubmission();
+		arriving?.load?.fail();
+		this.ctx.showStatus(`${status}; message not sent`);
+	}
+
+	/**
 	 * Hand a completed enhanced paste over now, or after the input held before it: it lands in
 	 * arrival order with keys, and reaches a protected paste's own dialog at once, as keys do. A
-	 * queued handover holds the composer's submissions, so a Send click waits until it is placed.
+	 * queued handover holds the composer's submissions, so a Send click waits until it is placed:
+	 * true then.
 	 */
-	#afterHeldInput(paste: () => void): void {
+	#afterHeldInput(paste: () => void): boolean {
 		const handover = (): void => {
 			const reserved = this.#handoverReservations.get(handover);
 			this.#handoverReservations.delete(handover);
@@ -1141,9 +1183,10 @@ export class InputController {
 		const reserves = !this.ctx.composer.waitingForAttachments();
 		if (!this.#holdIfHeld(handover)) {
 			paste();
-			return;
+			return false;
 		}
 		if (reserves) this.#handoverReservations.set(handover, this.ctx.composer.reserveAttachments());
+		return reserves;
 	}
 
 	/** Queue `entry` behind the held input when input is held (see {@link #holdInput}). */
@@ -1218,7 +1261,9 @@ export class InputController {
 					queueMicrotask(() => this.#replayHeldInput());
 					return;
 				}
-			} else this.ctx.shell.input(held, { after: this.#holdInput });
+			} else if (this.#unsentInput.has(held))
+				composer.withoutSubmitting(() => this.ctx.shell.input(held, { after: this.#holdInput }));
+			else this.ctx.shell.input(held, { after: this.#holdInput });
 		}
 	}
 
@@ -1540,31 +1585,29 @@ export class InputController {
 			// A completed paste is handed over in arrival order with held keys (see {@link #afterHeldInput}).
 			this.#enhancedPaste = new EnhancedPasteController({
 				write: data => this.ctx.shell.host?.driver.writeRaw(data),
-				pasteText: text => this.#afterHeldInput(() => this.#pasteTextIntoFocus(text)),
-				pasteImage: (image, mimeType) =>
-					this.#afterHeldInput(
+				pasteText: text => void this.#afterHeldInput(() => this.#pasteTextIntoFocus(text)),
+				pasteImage: (image, mimeType) => {
+					const arriving: { load?: AttachmentLoad; reserved: boolean } = { reserved: false };
+					this.#arrivingImages.set(image, arriving);
+					arriving.reserved = this.#afterHeldInput(
 						() =>
 							void this.#pasteImageIntoFocus(sink =>
 								sink.attach(image, `Unsupported pasted image format: ${mimeType}`),
 							),
-					),
+					);
+				},
 				// Styled text goes where images do: the composer, or a prompt that takes them.
 				acceptsHtml: () => this.#composerTakesPaste() || this.#focusedPromptPasteTarget() !== undefined,
-				pasteHtml: html => this.#afterHeldInput(() => void this.#pasteHtml(html)),
+				pasteHtml: html => void this.#afterHeldInput(() => void this.#pasteHtml(html)),
 				acceptsRichText: () => this.#composerTakesPaste(),
 				pasteRichText: json =>
-					this.#afterHeldInput(() => {
+					void this.#afterHeldInput(() => {
 						if (!this.#composerTakesPaste()) return;
 						const rich = decodeRichTextJson(json);
 						if (rich !== undefined) void this.#pasteClipboardDocument(rich);
 					}),
 				showStatus: message => this.ctx.showStatus(message),
-				readStalled: () => {
-					const status = "Paste timed out: the terminal stopped sending it";
-					if (this.ctx.composer.waitingForAttachments()) {
-						this.#cancelWaitingSubmission(`${status}; message not sent`);
-					} else this.ctx.showStatus(status);
-				},
+				readStalled: image => this.#onReadStalled(image),
 				pasteNative: () => {
 					if (!this.#clipboardIsTerminalLocal()) return false;
 					// Read the clipboard now: a copy made before the queued placement runs must not replace it.
@@ -1576,7 +1619,12 @@ export class InputController {
 							? composer.reserveAttachments()
 							: undefined;
 					this.#afterHeldInput(
-						() => void this.#trackImagePaste(hold => this.#pasteClipboard(hold, clipboard)).finally(reserved),
+						() =>
+							void this.#trackImagePaste(hold => {
+								// Cancelled, it holds no submission: the read may never settle.
+								if (reserved) hold.signal.addEventListener("abort", reserved, { once: true });
+								return this.#pasteClipboard(hold, clipboard);
+							}).finally(reserved),
 					);
 					return true;
 				},
@@ -3831,6 +3879,7 @@ export class InputController {
 		};
 	}
 
+	/** A paste cancelled (`hold.signal`) while the clipboard was read places nothing. */
 	async #pasteClipboard(hold: PasteHold, clipboard: ClipboardReads = this.clipboard): Promise<boolean> {
 		if (!this.#clipboardIsTerminalLocal()) {
 			this.ctx.showStatus(REMOTE_CLIPBOARD_STATUS);
@@ -3873,6 +3922,7 @@ export class InputController {
 					const candidate = extractImagePathFromText(url);
 					if (candidate) paths.push(candidate);
 				}
+				if (hold.signal.aborted) return false;
 			}
 			const sink = promptPaste?.sink ?? this.#editorImageSink(paths.length > 1 ? holdUntilSettled(hold) : hold);
 			if (paths.length > 0) {
@@ -3895,6 +3945,7 @@ export class InputController {
 			);
 			if (!modalFocus && this.#copiedRichText) {
 				const copied = this.#clipboardDocument((await textPromise).replace(/\r\n?/g, "\n"));
+				if (hold.signal.aborted) return false;
 				if (copied) {
 					hold.release();
 					await this.#pasteClipboardDocument(copied.richText, copied.images);
@@ -3902,6 +3953,7 @@ export class InputController {
 				}
 			}
 			const image = await clipboard.readImage();
+			if (hold.signal.aborted) return false;
 			if (image) {
 				if (textOnlyFocus) {
 					this.ctx.showStatus("Image paste is not supported in this prompt");
@@ -3918,6 +3970,7 @@ export class InputController {
 			// integrated terminal, Win+V clipboard history) deliver only
 			// this keypress, so a miss here must not dead-end.
 			const text = await textPromise;
+			if (hold.signal.aborted) return false;
 			if (!text) {
 				this.ctx.showStatus("Clipboard is empty");
 				return false;

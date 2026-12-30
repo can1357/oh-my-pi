@@ -9,6 +9,11 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { join, normalize } from "node:path";
 import { pathToFileURL } from "node:url";
+import {
+	getKeybindings,
+	KeybindingsManager,
+	setKeybindings,
+} from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { isSettingsInitialized, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionUiController } from "@oh-my-pi/pi-coding-agent/modes/controllers/extension-ui-controller";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
@@ -301,6 +306,90 @@ describe("an image the terminal pastes (OSC 5522)", () => {
 		}
 	});
 
+	it("drops a backslash and Enter that would submit where Shift+Enter submits", async () => {
+		const { ctx, term, submitted, announce, press } = pasting();
+		const before = getKeybindings();
+		const swapped = KeybindingsManager.inMemory({ "tui.input.submit": "shift+enter", "tui.input.newLine": "enter" });
+		setKeybindings(swapped);
+		ctx.keybindings = swapped;
+		try {
+			announce();
+			term.type("look\\");
+			press("shift+enter", "\x1b[13;2u");
+			expect(ctx.composer.waitingForAttachments()).toBe(true);
+			press("enter", "\r");
+			press("escape", "\x1b");
+			await Promise.resolve();
+			expect(submitted).toEqual([]);
+			expect(ctx.composer.text()).toStartWith("look\\");
+		} finally {
+			setKeybindings(before);
+		}
+	});
+
+	it("that stalls leaves a message waiting for another image alone", async () => {
+		const { ctx, submitted, enter, osc, announce, deliver } = pasting();
+		const g = gate();
+		const linkImages = uiHelpers.materializeImageChipLinks;
+		vi.spyOn(uiHelpers, "materializeImageChipLinks").mockImplementationOnce(async (...args) => {
+			await g.hold();
+			return linkImages(...args);
+		});
+		announce();
+		deliver();
+		// The first image is in, and still being prepared.
+		await g.entered;
+		vi.useFakeTimers();
+		try {
+			enter(false);
+			const attached = ctx.composer.whenAttached();
+			announce();
+			osc("status=OK");
+			vi.advanceTimersByTime(30_000);
+			expect(ctx.composer.waitingForAttachments()).toBe(true);
+			vi.useRealTimers();
+			g.release();
+			await attached;
+			expect(submitted).toHaveLength(1);
+			expect(submitted[0]).toMatch(/^<IMG id="1"/);
+		} finally {
+			vi.useRealTimers();
+			g.release();
+		}
+	});
+
+	it("that stalls takes back only itself from a message with another image still loading", async () => {
+		const { ctx, submitted, enter, announce, deliver } = pasting();
+		const g = gate();
+		const linkImages = uiHelpers.materializeImageChipLinks;
+		vi.spyOn(uiHelpers, "materializeImageChipLinks").mockImplementationOnce(async (...args) => {
+			await g.hold();
+			return linkImages(...args);
+		});
+		announce();
+		deliver();
+		await g.entered;
+		vi.useFakeTimers();
+		try {
+			announce();
+			expect(ctx.composer.chips()).toHaveLength(2);
+			enter(false);
+			vi.advanceTimersByTime(30_000);
+			expect(ctx.composer.waitingForAttachments()).toBe(false);
+			expect(ctx.composer.chips()).toHaveLength(1);
+			vi.useRealTimers();
+			g.release();
+			expect(submitted).toEqual([]);
+			enter(false);
+			await ctx.composer.whenAttached();
+			expect(submitted).toHaveLength(1);
+			expect(submitted[0]).toMatch(/^<IMG id="1" size="\d+x\d+"[^>]*\/> $/);
+		} finally {
+			vi.useRealTimers();
+			g.release();
+		}
+	});
+
 	it("shows its chip while the bytes arrive, keeps typing, and holds Enter and what follows until it lands", async () => {
 		const { ctx, term, submitted, enter, osc } = pasting();
 		osc("status=OK");
@@ -327,20 +416,60 @@ describe("an image the terminal pastes (OSC 5522)", () => {
 });
 
 describe("a system clipboard read that never settles", () => {
-	it("leaves the draft sendable once cancelled", async () => {
-		const { ctx, term, submitted, enter } = setup(() => Promise.withResolvers<null>().promise);
-		const escape = () => ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } });
-		// The terminal offers no type omp reads (a TIFF-only screenshot): the system clipboard is read instead.
+	/** The terminal offers no type omp reads (a TIFF-only screenshot): the system clipboard is read instead. */
+	function reading() {
+		const read = Promise.withResolvers<{ data: Uint8Array; mimeType: string } | null>();
+		const harness = setup(() => read.promise);
+		const { ctx } = harness;
 		const tiff = Buffer.from("image/tiff").toString("base64");
-		for (const metadata of ["status=OK", `status=DATA:mime=${tiff}`, "status=DONE"])
-			ctx.shell.input({ type: "osc", raw: `\x1b]5522;type=read:${metadata}\x1b\\` });
+		const paste = () => {
+			for (const metadata of ["status=OK", `status=DATA:mime=${tiff}`, "status=DONE"])
+				ctx.shell.input({ type: "osc", raw: `\x1b]5522;type=read:${metadata}\x1b\\` });
+		};
+		const escape = () => ctx.shell.input({ type: "key", key: { id: "escape", kind: "press", raw: "\x1b" } });
+		return { ...harness, read, paste, escape };
+	}
+
+	it("leaves the draft sendable after one Esc", async () => {
+		const { term, submitted, enter, paste, escape } = reading();
+		paste();
 		escape();
 		await Promise.resolve();
 		term.type("hi");
 		enter(false);
+		expect(submitted).toEqual(["hi"]);
+	});
+
+	it.each([
+		["finds no image", null],
+		["finds the image", { data: new Uint8Array(PNG_1X1), mimeType: "image/png" }],
+	])("takes a waiting Send back on one Esc, also when the read later %s", async (_name, found) => {
+		const { ctx, term, submitted, enter, read, paste, escape } = reading();
+		term.type("look");
+		paste();
+		// The Send action: no input hold sees it.
+		ctx.composer.submit();
+		expect(ctx.composer.waitingForAttachments()).toBe(true);
+		escape();
+		expect(ctx.composer.waitingForAttachments()).toBe(false);
+
+		read.resolve(found);
+		// Long enough for the paste to go on, had it not been cancelled.
+		for (let i = 0; i < 20; i++) await Promise.resolve();
+		expect(submitted).toEqual([]);
+		expect(ctx.composer.richText()).toEqual(["look"]);
+		enter(false);
+		expect(submitted).toEqual(["look"]);
+	});
+
+	it("does not send an Enter pressed behind it once Esc cancels it", async () => {
+		const { ctx, term, submitted, enter, paste, escape } = reading();
+		paste();
+		term.type("look");
+		enter(false);
 		escape();
 		await Promise.resolve();
-		enter(false);
-		expect(submitted).toEqual(["hi"]);
+		expect(submitted).toEqual([]);
+		expect(ctx.composer.text()).toBe("look");
 	});
 });

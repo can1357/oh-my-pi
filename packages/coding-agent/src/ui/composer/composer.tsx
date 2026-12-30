@@ -534,6 +534,8 @@ export class Composer {
 	#attached: PromiseWithResolvers<void> | undefined;
 	/** Pastes holding submissions until their parts are placed ({@link reserveAttachments}), by their release. */
 	readonly #reservations = new Set<() => void>();
+	/** Input typed behind a cancelled submission runs: it edits the draft, and submits nothing ({@link withoutSubmitting}). */
+	#submitsDropped = false;
 	/**
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
@@ -1266,6 +1268,29 @@ export class Composer {
 			if (attachment) this.#loads.get(attachment)?.fail();
 		}
 		this.#releaseHeld(false);
+	}
+
+	/** Drop the submission held for the draft's attachments; they stay in the draft and go on loading. */
+	cancelSubmission(): void {
+		this.#releaseHeld(false);
+	}
+
+	/** Whether held work waits for `load`: its chip is in the draft, still loading. */
+	waitsFor(load: AttachmentLoad): boolean {
+		return (
+			this.#afterLoads.length > 0 &&
+			this.#document.peek().atoms.some(atom => atom.image && this.#loads.get(atom.image)?.fail === load.fail)
+		);
+	}
+
+	/** Run `edit` with every way to submit the draft off, whichever key leads to it. */
+	withoutSubmitting(edit: () => void): void {
+		this.#submitsDropped = true;
+		try {
+			edit();
+		} finally {
+			this.#submitsDropped = false;
+		}
 	}
 
 	/** Whether work waits for the draft's attachments ({@link afterAttachments}): input typed meanwhile comes after it. */
@@ -2579,6 +2604,8 @@ export class Composer {
 	/** With Shift+Enter as submit, backslash + newline-Enter submits even from a legacy terminal. */
 	#backslashSubmit(key: KeyEvent): boolean {
 		if (key.id !== "enter" || this.completing() || this.#disableSubmit() || this.#options.dictating?.()) return false;
+		// The Enter keeps its own meaning, a new line.
+		if (this.#submitsDropped) return false;
 		const kb = getKeybindings();
 		const cursor = this.#cursor();
 		if (
@@ -2846,7 +2873,7 @@ export class Composer {
 
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
-		if (this.#disableSubmit()) return;
+		if (this.#disableSubmit() || this.#submitsDropped) return;
 		// Sent with its attachments: one still loading holds the submission until it is in.
 		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
