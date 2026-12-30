@@ -165,6 +165,12 @@ const validSamples: Record<SchemaName, unknown> = {
 	usageStaleResponseSchema: { ok: true },
 	credentialUploadRequestSchema: { provider: "anthropic", credential: REAL_OAUTH },
 	credentialUploadResponseSchema: { entries: [CREDENTIAL_ENTRY] },
+	credentialAdoptRequestSchema: {
+		provider: "anthropic",
+		credential: REAL_OAUTH,
+		sourceLease: { credentialId: 1, owner: "migrate" },
+	},
+	credentialAdoptResponseSchema: { outcome: "adopted" },
 };
 
 function accept(schema: Type, input: unknown): unknown {
@@ -222,6 +228,11 @@ describe("auth-broker public wire schemas", () => {
 		["apiKeyCredentialSchema", { ...API_KEY, extra: true }],
 		["apiKeyCredentialSchema", { ...API_KEY, source: "environment" }],
 		["credentialUploadRequestSchema", { provider: "", credential: REAL_OAUTH }],
+		// A redacted login has no refresh token to take over.
+		[
+			"credentialAdoptRequestSchema",
+			{ provider: "anthropic", credential: REMOTE_OAUTH, sourceLease: { credentialId: 1, owner: "migrate" } },
+		],
 		// Write envelopes are closed: a missing provider key or extra field must not widen a write.
 		["credentialBlockRequestSchema", { ...BLOCK, extra: true }],
 		["credentialBlockDeleteRequestSchema", { providerKey: "", blockScope: "" }],

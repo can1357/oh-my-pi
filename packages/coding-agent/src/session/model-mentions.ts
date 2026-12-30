@@ -1,5 +1,5 @@
 import type { Model } from "@oh-my-pi/pi-ai";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { resolveServedEffortForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
 import { formatModelString } from "../config/model-resolver";
@@ -114,8 +114,9 @@ export class ModelMentionRegistry {
 		const model = named(base);
 		if (!model) return undefined;
 		if (base === selector) return { selector, name: modelMentionDisplayName(model) };
-		const effort = thinkingLevel === AUTO_THINKING ? undefined : thinkingLevel;
-		if (effort && !getSupportedEfforts(model).includes(effort)) return undefined;
+		const requestedEffort = thinkingLevel === AUTO_THINKING ? undefined : thinkingLevel;
+		const effort = requestedEffort ? resolveServedEffortForModel(model, requestedEffort) : undefined;
+		if (requestedEffort && effort === undefined) return undefined;
 		if (speed && !supportedModelSpeeds(model).includes(speed)) return undefined;
 		// A spelling whose canonical or dispatched selector is another model's id (`:ma` beside a
 		// literal `…:max`) stays unresolved: the tag would name or run that other model.
