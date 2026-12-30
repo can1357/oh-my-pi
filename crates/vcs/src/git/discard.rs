@@ -2,7 +2,7 @@
 //! before the command is approved.
 
 use std::{
-	collections::{BTreeSet, HashSet},
+	collections::BTreeSet,
 	ffi::OsStr,
 	path::{Path, PathBuf},
 	time::{Duration, Instant},
@@ -63,7 +63,7 @@ pub fn discards_work(
 			loses_staged_changes(&git, dir, tracked, deadline)
 		},
 		DiscardCheck::Tracked(tracked) => {
-			if !tracked.tracked_stashed && loses_tracked_changes(&git, dir, tracked, deadline)? {
+			if loses_tracked_changes(&git, dir, tracked, deadline)? {
 				return Ok(true);
 			}
 			overwrites_untracked_files(&git, dir, tracked, deadline)
@@ -492,45 +492,10 @@ fn deletes_untracked_files(
 	deadline: Instant,
 ) -> Result<bool> {
 	let output = run_checked(git, dir, &clean_preview_args(check), &[], deadline)?;
-	if cli::is_truncated(&output) {
-		return Ok(true);
-	}
 	// A dry run also prints what it leaves ("Would skip repository", "Would
 	// refuse to remove current working directory"); only "Would remove" lines
 	// name a deletion. Messages are in the C locale ([`cli::InertGit`]).
-	let listed: Vec<&str> = output
-		.lines()
-		.filter_map(|line| line.strip_prefix("Would remove "))
-		.collect();
-	if listed.is_empty() || !check.untracked_stashed {
-		return Ok(!listed.is_empty());
-	}
-	// A `git stash -u` before the command saved the untracked files that the
-	// plain preview lists, so only what the preview lists beyond them is left.
-	let plain = CleanCheck {
-		directories: check.directories,
-		pathspecs: check.pathspecs.clone(),
-		..CleanCheck::default()
-	};
-	let plain_output = run_checked(git, dir, &clean_preview_args(&plain), &[], deadline)?;
-	if cli::is_truncated(&plain_output) {
-		return Ok(true);
-	}
-	let saved: HashSet<&str> = plain_output
-		.lines()
-		.filter_map(|line| line.strip_prefix("Would remove "))
-		.collect();
-	// Both previews name an untracked directory with nothing kept in it as one
-	// `dir/` line, so an `-e` that keeps a file in it makes this preview list
-	// the directory's other files where the plain one lists the directory: a
-	// path is saved when the plain preview lists it or a directory above it.
-	let is_saved = |path: &str| {
-		saved.contains(path)
-			|| path
-				.match_indices('/')
-				.any(|(at, _)| at + 1 < path.len() && saved.contains(&path[..=at]))
-	};
-	Ok(listed.iter().any(|path| !is_saved(path)))
+	Ok(cli::is_truncated(&output) || output.lines().any(|line| line.starts_with("Would remove ")))
 }
 
 #[cfg(test)]
@@ -585,11 +550,10 @@ mod tests {
 	const DISCOVERED: RepositoryPaths = RepositoryPaths { git_dir: None, work_tree: None };
 	/// Every uncommitted change to a tracked file, as `git reset --hard` loses.
 	const HARD_RESET: DiscardCheck = DiscardCheck::Tracked(TrackedCheck {
-		worktree_only:   false,
-		pathspecs:       Vec::new(),
-		merge:           false,
-		source:          None,
-		tracked_stashed: false,
+		worktree_only: false,
+		pathspecs:     Vec::new(),
+		merge:         false,
+		source:        None,
 	});
 
 	/// Sets `path`'s modification time a minute ahead without changing its
@@ -798,10 +762,9 @@ mod tests {
 		git(root, &[&identity[..], &["commit", "-qm", "other"]].concat())?;
 		git(root, &["checkout", "-q", "main"])?;
 		git(root, &["update-ref", "refs/remotes/origin/remote-only", "other"])?;
-		let checkout = |source: &str, tracked_stashed: bool| {
+		let checkout = |source: &str| {
 			DiscardCheck::Tracked(TrackedCheck {
 				source: Some(source.to_owned()),
-				tracked_stashed,
 				..TrackedCheck::default()
 			})
 		};
@@ -819,30 +782,28 @@ mod tests {
 
 		fs::write(root.join("notes.txt"), "mine\n")?;
 		assert!(!discards_work(root, &DISCOVERED, &HARD_RESET)?, "HEAD tracks no notes.txt");
-		assert!(discards_work(root, &DISCOVERED, &checkout("other", false))?);
-		assert!(discards_work(root, &DISCOVERED, &checkout("remote-only", false))?);
-		assert!(discards_work(root, &DISCOVERED, &checkout("other", true))?, "a stash leaves it");
-		assert!(!discards_work(root, &DISCOVERED, &checkout("main", false))?);
-		assert!(!discards_work(root, &DISCOVERED, &checkout("no-such-branch", false))?);
+		assert!(discards_work(root, &DISCOVERED, &checkout("other"))?);
+		assert!(discards_work(root, &DISCOVERED, &checkout("remote-only"))?);
+		assert!(!discards_work(root, &DISCOVERED, &checkout("main"))?);
+		assert!(!discards_work(root, &DISCOVERED, &checkout("no-such-branch"))?);
 		fs::create_dir_all(root.join(".git").join("info"))?;
 		fs::write(root.join(".git").join("info").join("exclude"), "notes.txt\n")?;
-		assert!(!discards_work(root, &DISCOVERED, &checkout("other", false))?, "ignored");
+		assert!(!discards_work(root, &DISCOVERED, &checkout("other"))?, "ignored");
 		fs::remove_file(root.join(".git").join("info").join("exclude"))?;
 		clear(root)?;
 
 		// A file where it tracks a directory, a directory where it tracks a file.
 		fs::write(root.join("d"), "mine\n")?;
-		assert!(discards_work(root, &DISCOVERED, &checkout("other", false))?);
+		assert!(discards_work(root, &DISCOVERED, &checkout("other"))?);
 		clear(root)?;
 		fs::create_dir(root.join("e"))?;
 		fs::write(root.join("e").join("x"), "mine\n")?;
-		assert!(discards_work(root, &DISCOVERED, &checkout("other", false))?);
+		assert!(discards_work(root, &DISCOVERED, &checkout("other"))?);
 		clear(root)?;
 
-		// A tracked change counts unless a stash saved it.
+		// A tracked change counts too.
 		fs::write(root.join("a.txt"), "changed\n")?;
-		assert!(discards_work(root, &DISCOVERED, &checkout("other", false))?);
-		assert!(!discards_work(root, &DISCOVERED, &checkout("other", true))?);
+		assert!(discards_work(root, &DISCOVERED, &checkout("other"))?);
 		Ok(())
 	}
 
@@ -1029,84 +990,6 @@ mod tests {
 		git(root, &["add", "a.txt"])?;
 		fs::remove_file(root.join("a.txt"))?;
 		assert!(discards_work(root, &DISCOVERED, &merge)?, "the staged change is reverted");
-		Ok(())
-	}
-
-	/// After a `git stash -u` the untracked files are gone, so a `git clean -x`
-	/// deletes only the ignored files left, and an `-e` pattern still protects
-	/// the ignored files it names.
-	#[test]
-	fn stashed_untracked_files_leave_only_the_ignored_ones() -> TestResult {
-		let dir = repo()?;
-		let root = dir.path();
-		fs::write(root.join(".gitignore"), "*.log\ncache/\n")?;
-		git(root, &["add", ".gitignore"])?;
-		git(root, &[
-			"-c",
-			"user.name=t",
-			"-c",
-			"user.email=t@example.com",
-			"commit",
-			"-qm",
-			"ignore",
-		])?;
-		fs::write(root.join("scratch.txt"), "x\n")?;
-		fs::write(root.join("build.log"), "x\n")?;
-		let stashed = |excludes: &[&str]| {
-			clean(CleanCheck {
-				directories: true,
-				include_ignored: true,
-				excludes: excludes
-					.iter()
-					.map(|pattern| (*pattern).to_owned())
-					.collect(),
-				untracked_stashed: true,
-				..CleanCheck::default()
-			})
-		};
-		// The stash keeps scratch.txt, and build.log is ignored but excluded.
-		assert!(!discards_work(root, &DISCOVERED, &stashed(&["*.log"]))?);
-		// Without the exclude, build.log goes.
-		assert!(discards_work(root, &DISCOVERED, &stashed(&[]))?);
-		// An ignored directory the exclude does not name goes.
-		fs::create_dir(root.join("cache"))?;
-		fs::write(root.join("cache").join("c.bin"), "x\n")?;
-		assert!(discards_work(root, &DISCOVERED, &stashed(&["*.log"]))?);
-		Ok(())
-	}
-
-	/// The plain preview names an untracked directory as one `dir/` line, while
-	/// an `-e` that keeps a file in it makes the `-x` preview list its other
-	/// files one by one: the stash holds those too. An ignored file in it is
-	/// not stashed.
-	#[test]
-	fn a_stashed_untracked_directory_keeps_the_files_in_it() -> TestResult {
-		let dir = repo()?;
-		let root = dir.path();
-		fs::write(root.join(".gitignore"), "*.log\n")?;
-		git(root, &["add", ".gitignore"])?;
-		git(root, &[
-			"-c",
-			"user.name=t",
-			"-c",
-			"user.email=t@example.com",
-			"commit",
-			"-qm",
-			"ignore",
-		])?;
-		fs::create_dir(root.join("d"))?;
-		fs::write(root.join("d").join("a.txt"), "x\n")?;
-		fs::write(root.join("d").join("b.keep"), "x\n")?;
-		let stashed = clean(CleanCheck {
-			directories: true,
-			include_ignored: true,
-			excludes: vec!["*.keep".to_owned()],
-			untracked_stashed: true,
-			..CleanCheck::default()
-		});
-		assert!(!discards_work(root, &DISCOVERED, &stashed)?);
-		fs::write(root.join("d").join("c.log"), "x\n")?;
-		assert!(discards_work(root, &DISCOVERED, &stashed)?);
 		Ok(())
 	}
 }

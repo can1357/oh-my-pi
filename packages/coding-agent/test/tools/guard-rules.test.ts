@@ -220,6 +220,82 @@ describe("discard_changes", () => {
 		expect(bashApproval(repo, "git reset --hard")).toBe("exec");
 	});
 
+	it("always asks for a discard after a git command not known to be read-only, also on a clean tree", () => {
+		for (const command of [
+			"git add -A && git reset --hard",
+			"git reset && git checkout .",
+			"git stash && git reset --hard",
+			"git stash -u && git clean -fd",
+			"git stash list && git restore .",
+			"git stash pop; git restore .",
+			"git commit -qm wip && git switch -f main",
+			"git fetch && git reset --hard origin/main",
+			"git reset --hard && git clean -fd",
+			// An alias and an unknown subcommand.
+			"git -c alias.wip='!git add -A' wip && git reset --hard",
+			"git frobnicate || git checkout -f",
+			// Any operator, a pipeline stage, a wrapper, another command between them.
+			"git add -A & git reset --hard",
+			"git add -A | git reset --hard",
+			"sudo git add -A && git status && git reset --hard",
+			// Wherever either one runs.
+			"git -C /nonexistent add -A && git reset --hard",
+			'cd "$WORK" && git init -q && git reset --hard',
+		]) {
+			expect({ command, rule: ruleOf(bashApproval(repo, command)) }).toEqual({ command, rule: "discard_changes" });
+		}
+		// Neither a git command after the discard nor a line without a discard asks.
+		for (const command of ["git reset --hard && git stash pop", "git add -A && git commit -qm wip"]) {
+			expect({ command, decision: bashApproval(repo, command) }).toEqual({ command, decision: "exec" });
+		}
+	});
+
+	it("checks a discard after read-only git commands against the tree as it is", () => {
+		const commands = [
+			"git status && git reset --hard",
+			"git diff --stat; git checkout .",
+			"git --no-pager log -1 | cat && git restore .",
+			"git --version && git switch -f main",
+		];
+		for (const command of commands) {
+			expect({ command, decision: bashApproval(repo, command) }).toEqual({ command, decision: "exec" });
+		}
+		fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+		for (const command of commands) {
+			expect({ command, rule: ruleOf(bashApproval(repo, command)) }).toEqual({ command, rule: "discard_changes" });
+		}
+	});
+
+	it("asks after a git command that loads a commit tracking an untracked file", async () => {
+		const identity = "-c user.email=t@example.com -c user.name=t";
+		await $`git checkout -qb other`.cwd(repo).quiet();
+		fs.writeFileSync(path.join(repo, "new.txt"), "theirs\n");
+		await $`git add new.txt && git ${{ raw: identity }} commit -qm new && git checkout -q -`.cwd(repo).quiet();
+		fs.writeFileSync(path.join(repo, "new.txt"), "mine\n");
+		// Alone it leaves the untracked file; once the index holds the other commit it overwrites it.
+		expect(bashApproval(repo, "git checkout .")).toBe("exec");
+		for (const command of [
+			"git reset other && git checkout .",
+			"git reset --soft other && git reset --hard",
+			"git restore --staged --source=other . && git restore .",
+			"git read-tree other && git checkout .",
+			"git update-ref HEAD other && git reset --hard",
+		]) {
+			expect({ command, rule: ruleOf(bashApproval(repo, command)) }).toEqual({ command, rule: "discard_changes" });
+		}
+	});
+
+	it("asks after a pull or merge that an autostash setting makes unstage staged changes", async () => {
+		await $`git config rebase.autoStash true && git config merge.autoStash true`.cwd(repo).quiet();
+		fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+		await $`git add a.txt`.cwd(repo).quiet();
+		// Alone it leaves the staged change in the index.
+		expect(bashApproval(repo, "git checkout .")).toBe("exec");
+		for (const command of ["git pull -q --rebase && git checkout .", "git merge -q other && git restore ."]) {
+			expect({ command, rule: ruleOf(bashApproval(repo, command)) }).toEqual({ command, rule: "discard_changes" });
+		}
+	});
+
 	it("counts only the changes a restore from the index would overwrite", async () => {
 		fs.mkdirSync(path.join(repo, "docs"));
 		fs.writeFileSync(path.join(repo, "docs", "d.md"), "d\n");

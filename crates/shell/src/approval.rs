@@ -5,7 +5,7 @@ mod commands;
 
 use alloc::{string::String, vec::Vec};
 
-pub use commands::{CommandLine, CommandPipeline, CommandStage, StageCommand, read_command_line};
+pub use commands::{CommandStage, StageCommand, read_command_line};
 
 use crate::bash::{
 	decode_zsh_dollar_quote,

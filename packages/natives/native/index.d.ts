@@ -5185,10 +5185,11 @@ export declare function readImageFromClipboard(options?: ClipboardImageOptions |
 export declare function readMacFileUrlsFromClipboard(): Promise<Array<string>>
 
 /**
- * Reads the top-level commands of a bash or zsh command line, up to its first
- * nested part (a substitution, a here-document, or an unquoted `(`).
+ * The top-level commands of a bash or zsh command line, up to its first
+ * nested part (a substitution, a here-document, or an unquoted `(`): the
+ * stages of each pipeline, in order.
  */
-export declare function readShellCommandLine(command: string, dialect?: 'bash' | 'zsh'): ShellCommandLine
+export declare function readShellCommandLine(command: string, dialect?: 'bash' | 'zsh'): Array<Array<ShellPipelineStage>>
 
 /** Read plain text off the JS thread. No text is distinct from a failed read. */
 export declare function readTextFromClipboard(): Promise<string | undefined | null>
@@ -5375,14 +5376,6 @@ export declare enum ShellAccess {
  * model.
  */
 export declare function shellBuiltins(sessionEnv?: Record<string, string>): Array<string>
-
-/** The top-level commands of a command line. */
-export interface ShellCommandLine {
-  /** The pipelines up to the first nested part, in order. */
-  pipelines: Array<ShellPipeline>
-  /** Whether it has a part that was not read. */
-  nested: boolean
-}
 
 /** One invocation of a host-provided session command in the embedded shell. */
 export interface ShellCommandRequest {
@@ -5848,15 +5841,6 @@ export interface ShellOptions {
    * process group, sharing its controlling terminal.
    */
   process?: boolean
-}
-
-/** One pipeline of a command line. */
-export interface ShellPipeline {
-  stages: Array<ShellPipelineStage>
-  /** Whether a `!` negates it. */
-  negated: boolean
-  /** The operator after it; `;` stands for any other end. */
-  next: '&&' | '||' | '&' | ';'
 }
 
 /**
@@ -6790,16 +6774,6 @@ export interface VcsDiscardCheck {
    * branch.
    */
   source?: string
-  /**
-   * Tracked changes: a `git stash` ran before the command, so count only
-   * the untracked files `source` overwrites.
-   */
-  trackedStashed?: boolean
-  /**
-   * A `git stash -u` ran before the command: count only the ignored files
-   * the untracked preview leaves, as the stash keeps the untracked ones.
-   */
-  untrackedStashed?: boolean
   /** `--git-dir`: the repository, as an absolute path. */
   gitDir?: string
   /** `--work-tree`: the work tree, as an absolute path. */

@@ -1,16 +1,16 @@
 /**
  * The commands of a bash call as the guard rules (`guard-rules.ts`) judge them: the
- * top-level commands the native shell parser reads, with their wrappers peeled off, the directory
- * each runs in, and what is known to have succeeded before it.
+ * top-level commands the native shell parser reads, with their wrappers peeled off and the
+ * directory each runs in.
  *
  * Derived from `src/intern/guard.py` of nace-ai/intern (https://github.com/nace-ai/intern, v0.30.1,
  * commit e1bbd096f9), Copyright Nace AI, licensed under the Apache License, Version 2.0
  * (http://www.apache.org/licenses/LICENSE-2.0). Modified for omp: rewritten in TypeScript over omp's
- * shell parser, reading only top-level commands up to the first nested part, with `cd` and
- * `&&`-chain tracking. See packages/coding-agent/THIRD-PARTY-NOTICES.txt.
+ * shell parser, reading only top-level commands up to the first nested part, with `cd` tracking.
+ * See packages/coding-agent/THIRD-PARTY-NOTICES.txt.
  */
 import * as path from "node:path";
-import { readShellCommandLine, type ShellPipeline, type ShellStageCommand } from "@oh-my-pi/pi-natives";
+import { readShellCommandLine, type ShellStageCommand } from "@oh-my-pi/pi-natives";
 import { commandBasename, LAUNCHERS, type LauncherSpec } from "./bash-approval-policy";
 
 /**
@@ -69,12 +69,6 @@ export interface ShellCommand {
 	 */
 	spawned: boolean;
 	/**
-	 * Commands known to have succeeded by the time this one starts, latest first (see
-	 * {@link SucceededLink}): the last command of each earlier pipeline in its `&&` chain, none once
-	 * an `||` makes them optional.
-	 */
-	succeeded: SucceededLink | undefined;
-	/**
 	 * Arguments and redirection targets whose leading `~` was quoted or escaped (`"~/.ssh/id_rsa"`,
 	 * `\~/x`), so the shell does not expand it; a word the command also has with a bare `~` is not here.
 	 */
@@ -85,15 +79,6 @@ export interface ShellCommand {
 	 * also has with an unquoted `{` is not here.
 	 */
 	literalBraces: ReadonlySet<string>;
-}
-
-/**
- * One command known to have succeeded before a command starts, and the links before it. Links are
- * shared between commands, so a long `&&` chain costs one link per command.
- */
-export interface SucceededLink {
-	readonly command: ShellCommand;
-	readonly before: SucceededLink | undefined;
 }
 
 /**
@@ -110,27 +95,6 @@ export interface ShellScope {
 	hoistedCwd?: string;
 	/** The grammar the line is read with; bash when unset. */
 	dialect?: "bash" | "zsh";
-}
-
-/** A command line as {@link parseShellCommands} reads it. */
-export interface ShellLine {
-	/**
-	 * Its top-level simple commands up to its first nested part, one entry per pipeline, in order,
-	 * empty for one with no simple command (`a=1`, `{ ...; }`).
-	 */
-	pipelines: ShellCommand[][];
-	/**
-	 * For each pipeline, by index, the first later one that may start before it finishes, from
-	 * which on the rest of the line may run while it does: the first after its and-or list when `&`
-	 * runs that list in the background. `undefined` when every later pipeline waits for it.
-	 */
-	overlapFrom: (number | undefined)[];
-	/**
-	 * Whether it has a part the guard does not read as commands, where commands can run unseen: a
-	 * nested part, where reading stops (a substitution, any unquoted `(`, a heredoc), a
-	 * compound command or function definition, text the shell rejects, or an `env -S` string.
-	 */
-	nested: boolean;
 }
 
 /** `$HOME` (also in braces) at the start of a word. */
@@ -388,57 +352,15 @@ function changeDirectory(command: ShellCommand, dirs: ShellDirectories, home: st
 }
 
 /**
- * Which commands are known to have succeeded before the next one starts, as a command line runs.
- * The pipelines of an and-or list run left to right, each after the status of what ran before it:
- * after `&&` only when that succeeded, after `||` only when it failed. A pipeline after `&&`
- * therefore runs only once the pipeline before it ran and succeeded, unless that one followed an
- * `||` and may have been skipped; one after `||` follows a failure, after which nothing is known to
- * have succeeded. A pipeline's status is its last stage's, and a negated (`!`) one succeeds when
- * that fails, so it adds nothing; nor does one that ends in a compound command, whose commands the
- * guard does not read.
- */
-class SucceededCommands {
-	/** Known to have succeeded when the current pipeline starts. */
-	#chain: SucceededLink | undefined;
-	/** The current pipeline follows an `||`: it may not have run. */
-	#afterOr = false;
-	/** What the pipeline that just ended leaves known if it ran and succeeded, until the operator after it says. */
-	#ended: SucceededLink | undefined;
-
-	get current(): SucceededLink | undefined {
-		return this.#chain;
-	}
-
-	/** A pipeline ended, `last` the simple command of its last stage, if that is one. */
-	finish(last: ShellCommand | undefined, negated: boolean): void {
-		this.#ended = !negated && last && last.argv.length > 0 ? { command: last, before: this.#chain } : undefined;
-	}
-
-	/** The operator after a pipeline: `&&`, `||`, or one that ends the and-or list (`;`, `&`). */
-	operator(operator: ShellPipeline["next"]): void {
-		if (operator === "&&") {
-			if (!this.#afterOr && this.#ended) this.#chain = this.#ended;
-			this.#afterOr = false;
-		} else {
-			this.#chain = undefined;
-			this.#afterOr = operator === "||";
-		}
-		this.#ended = undefined;
-	}
-}
-
-/**
- * The simple command `stage` runs from `cwd`, as `unwrapped` unwraps it, after the commands
- * `succeeded`, or `undefined` when it runs none that reads anything; `piped` when an earlier
- * pipeline stage feeds it. The program runs in an unknown directory when a wrapper's directory
- * option moves it (`env -C`).
+ * The simple command `stage` runs from `cwd`, as `unwrapped` unwraps it, or `undefined` when it
+ * runs none that reads anything; `piped` when an earlier pipeline stage feeds it. The program runs
+ * in an unknown directory when a wrapper's directory option moves it (`env -C`).
  */
 function shellCommand(
 	stage: ShellStageCommand,
 	unwrapped: UnwrappedCommand | undefined,
 	cwd: string | undefined,
 	piped: boolean,
-	succeeded: SucceededLink | undefined,
 ): ShellCommand | undefined {
 	const argv = unwrapped?.argv ?? [];
 	if (argv.length === 0 && stage.reads.length === 0) return undefined;
@@ -453,7 +375,6 @@ function shellCommand(
 		cwd: unwrapped?.moved ? undefined : cwd,
 		shellCwd: cwd,
 		spawned: unwrapped?.spawned === true,
-		succeeded,
 		literalTildes: new Set(stage.literalTildes),
 		literalBraces: new Set(stage.literalBraces),
 	};
@@ -471,47 +392,30 @@ function shellCommand(
  * `eval` or `source`, each of which can change the directory, the directory is unknown. Variables
  * other than a leading `$HOME`, aliases, and calls to functions are not followed.
  */
-export function parseShellCommands(command: string, scope: ShellScope): ShellLine {
-	const line = readShellCommandLine(command, scope.dialect);
+export function parseShellCommands(command: string, scope: ShellScope): ShellCommand[][] {
 	const pipelines: ShellCommand[][] = [];
-	const overlapFrom: (number | undefined)[] = [];
-	let nested = line.nested;
 	let dirs: ShellDirectories = { cwd: boundedDirectory(scope.cwd), previous: undefined, stack: undefined };
-	const done = new SucceededCommands();
-	for (const { stages, negated, next } of line.pipelines) {
+	for (const stages of readShellCommandLine(command, scope.dialect)) {
 		const pipeline: ShellCommand[] = [];
 		let last: ShellCommand | undefined;
 		for (const [index, stage] of stages.entries()) {
 			last = undefined;
 			if (!stage.command) continue;
 			const unwrapped = unwrapShellCommand(stage.command.words, stage.command.assignments);
-			// An `env -S` string, which the guard does not split.
-			if (!unwrapped) nested = true;
-			last = shellCommand(stage.command, unwrapped, dirs.cwd, index > 0, done.current);
+			last = shellCommand(stage.command, unwrapped, dirs.cwd, index > 0);
 			if (last) pipeline.push(last);
 		}
 		pipelines.push(pipeline);
-		if (stages.length === 1) {
-			if (pipelines.length === 1 && scope.hoistedCwd !== undefined) {
-				// Execution takes this `cd` off the line, so the shell sets no `OLDPWD` for it: a `cd -` after
-				// it goes where an earlier call left `OLDPWD`, or fails.
-				dirs = { cwd: boundedDirectory(scope.hoistedCwd), previous: undefined, stack: undefined };
-			} else if (last && !last.spawned && Object.hasOwn(DIRECTORY_CHANGERS, last.argv[0])) {
-				dirs = changeDirectory(last, dirs, scope.home);
-			} else if (stages[0].changesShell || (last && Object.hasOwn(SHELL_EVALUATORS, last.argv[0]))) {
-				dirs = UNKNOWN_DIRECTORIES;
-			}
-		}
-		done.finish(last, negated);
-		done.operator(next);
-		if (next === ";" || next === "&") {
-			// The and-or list ended; `&` runs it in the background, so what comes after it can start before
-			// it finishes.
-			const after = next === "&" ? pipelines.length : undefined;
-			while (overlapFrom.length < pipelines.length) overlapFrom.push(after);
+		if (stages.length !== 1) continue;
+		if (pipelines.length === 1 && scope.hoistedCwd !== undefined) {
+			// Execution takes this `cd` off the line, so the shell sets no `OLDPWD` for it: a `cd -` after
+			// it goes where an earlier call left `OLDPWD`, or fails.
+			dirs = { cwd: boundedDirectory(scope.hoistedCwd), previous: undefined, stack: undefined };
+		} else if (last && !last.spawned && Object.hasOwn(DIRECTORY_CHANGERS, last.argv[0])) {
+			dirs = changeDirectory(last, dirs, scope.home);
+		} else if (stages[0].changesShell || (last && Object.hasOwn(SHELL_EVALUATORS, last.argv[0]))) {
+			dirs = UNKNOWN_DIRECTORIES;
 		}
 	}
-	// Reading can stop inside an and-or list.
-	while (overlapFrom.length < pipelines.length) overlapFrom.push(undefined);
-	return { pipelines, overlapFrom, nested };
+	return pipelines;
 }

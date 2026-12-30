@@ -28,8 +28,7 @@ use omp_shell::{
 	approval::{
 		ApprovalAndClause as CoreApprovalAndClause, ApprovalDialect,
 		ApprovalSimpleCommand as CoreApprovalSimpleCommand,
-		BashApprovalAnalysis as CoreBashApprovalAnalysis, CommandLine as CoreCommandLine,
-		CommandPipeline as CoreCommandPipeline, CommandStage as CoreCommandStage,
+		BashApprovalAnalysis as CoreBashApprovalAnalysis, CommandStage as CoreCommandStage,
 		StageCommand as CoreStageCommand, analyze_approval, read_command_line,
 	},
 	bash::{
@@ -401,52 +400,18 @@ impl From<CoreCommandStage> for ShellPipelineStage {
 	}
 }
 
-/// One pipeline of a command line.
-#[napi(object)]
-#[derive(Debug, Clone)]
-pub struct ShellPipeline {
-	pub stages:  Vec<ShellPipelineStage>,
-	/// Whether a `!` negates it.
-	pub negated: bool,
-	/// The operator after it; `;` stands for any other end.
-	#[napi(ts_type = "'&&' | '||' | '&' | ';'")]
-	pub next:    String,
-}
-
-impl From<CoreCommandPipeline> for ShellPipeline {
-	fn from(v: CoreCommandPipeline) -> Self {
-		Self {
-			stages:  v.stages.into_iter().map(Into::into).collect(),
-			negated: v.negated,
-			next:    v.next.into(),
-		}
-	}
-}
-
-/// The top-level commands of a command line.
-#[napi(object)]
-#[derive(Debug, Clone)]
-pub struct ShellCommandLine {
-	/// The pipelines up to the first nested part, in order.
-	pub pipelines: Vec<ShellPipeline>,
-	/// Whether it has a part that was not read.
-	pub nested:    bool,
-}
-
-impl From<CoreCommandLine> for ShellCommandLine {
-	fn from(v: CoreCommandLine) -> Self {
-		Self { pipelines: v.pipelines.into_iter().map(Into::into).collect(), nested: v.nested }
-	}
-}
-
-/// Reads the top-level commands of a bash or zsh command line, up to its first
-/// nested part (a substitution, a here-document, or an unquoted `(`).
+/// The top-level commands of a bash or zsh command line, up to its first
+/// nested part (a substitution, a here-document, or an unquoted `(`): the
+/// stages of each pipeline, in order.
 #[napi]
 pub fn read_shell_command_line(
 	command: String,
 	#[napi(ts_arg_type = "'bash' | 'zsh'")] dialect: Option<String>,
-) -> ShellCommandLine {
-	read_command_line(&command, approval_dialect(dialect.as_deref())).into()
+) -> Vec<Vec<ShellPipelineStage>> {
+	read_command_line(&command, approval_dialect(dialect.as_deref()))
+		.into_iter()
+		.map(|stages| stages.into_iter().map(Into::into).collect())
+		.collect()
 }
 
 /// N-API opt-in handle for the minimizer.

@@ -15,10 +15,7 @@
  *   `echo $(date); git reset --hard`, `(cd repo && git checkout .)`.
  * - Nothing nested is read: compound commands (`{ }`, `if`, loops, `case`, `[[ ]]`), function
  *   bodies, scripts fed to a shell, and `bash -c`, `sh -c`, `eval` and `env -S` strings:
- *   `bash -c 'cat ~/.ssh/id_rsa'`, `bash -c 'pkill node'`. A `git stash` earlier in the `&&`
- *   chain counts for `discard_changes` only in a line read whole: one with no nested part, compound
- *   command, function or `env -S` string, and no shell, `eval`, `source`, `trap` or `coproc`
- *   command, any of which could run a `git stash pop` unseen.
+ *   `bash -c 'cat ~/.ssh/id_rsa'`, `bash -c 'pkill node'`.
  * - Variables other than a leading `$HOME`, `$PWD` among them, are not expanded:
  *   `f=.env; cat "$f"`, `cd ~ && cat $PWD/.ssh/id_rsa`. Nor is a relative path after a directory
  *   change it does not follow, though a `.env` there still counts by its name:
@@ -40,9 +37,7 @@
  * - A command run by a program it does not unwrap, or given its operands at run time, is not
  *   checked with them: `find ~/.ssh -exec cat {} +`, `ls ~/.ssh/id_* | xargs cat`.
  * - Commands in a script file a command runs are not read, even a file the same command writes
- *   first: `printf 'cat ~/.ssh/id_rsa' > x.sh; sh x.sh`. Nor is a `git stash pop` that a script,
- *   alias or program it does not unwrap runs, after the stash a discard counts on:
- *   `git stash && make restore && git reset --hard`.
+ *   first: `printf 'cat ~/.ssh/id_rsa' > x.sh; sh x.sh`.
  * - A program word written as a brace list or pathname pattern is not expanded:
  *   `{cat,/etc/shadow}`, `/bin/ca[t] /etc/shadow`.
  * - A directory that contains a credential location does not count as one:
@@ -53,10 +48,12 @@
  *   by `discard_changes`: the probe runs no filter, so it compares such a file by size.
  * - A `git clean` without `-f` or `-i`, which git refuses by default, is not checked: one where
  *   `clean.requireForce` is false deletes unasked (`git -c clean.requireForce=false clean -d`).
- * - `discard_changes` checks the tree as it is before the command line runs. Work a top-level
- *   `git stash pop`, `apply` or `branch` may bring back first makes it ask, but work any other
- *   command writes into the tree first is not seen: `mv ~/notes.txt . && git clean -f`,
- *   `git apply fix.patch && git reset --hard`.
+ * - `discard_changes` always asks after an earlier top-level git command not known to be read-only
+ *   ({@link READ_ONLY_GIT_COMMANDS}). Otherwise it checks the tree as it is before the command line
+ *   runs, so it misses work any other command writes or exposes first
+ *   (`mv ~/notes.txt . && git clean -f`, `make restore && git reset --hard`,
+ *   `bash -c 'git stash pop' && git reset --hard`) and what a git command written after the discard
+ *   does while it runs (`git reset --hard & git stash pop`).
  * - A git alias (or `-c alias.*`) that expands to a discarding command is not resolved:
  *   `git -c alias.x='reset --hard' x`.
  * - Where the directory is unknown (see above), `discard_changes` has no directory to probe for a
@@ -76,7 +73,8 @@
  *
  * `discard_changes` and `kills_harness` confirm a match with a read-only probe (the
  * `@oh-my-pi/pi-natives/vcs` discard check, `pgrep`) and fire only when the probe shows something
- * would be lost. A probe that fails, times out, or cannot run counts as no match.
+ * would be lost, except where `discard_changes` cannot check and asks. A probe that fails, times out,
+ * or cannot run counts as no match.
  *
  * The `credential_read`, `secret_send`, `discard_changes`, and `kills_harness` rules are derived
  * from `src/intern/guard.py` of nace-ai/intern (https://github.com/nace-ai/intern, v0.30.1, commit
@@ -84,7 +82,7 @@
  * (http://www.apache.org/licenses/LICENSE-2.0). Modified for omp: rewritten in TypeScript; a hit
  * returns an approval override instead of refusing the call; credential locations include omp's own
  * stores; the git probe runs through the native VCS helper without repository-configured programs;
- * a `git stash` earlier in the same `&&` chain counts as keeping the work. See
+ * a discard after a git command not known to be read-only always asks. See
  * packages/coding-agent/THIRD-PARTY-NOTICES.txt.
  */
 import * as fs from "node:fs";
@@ -107,10 +105,8 @@ import {
 	resolveCommandWordPath,
 	resolveShellWordPath,
 	type ShellCommand,
-	type ShellLine,
 	type ShellScope,
 	shellPositionalArgs,
-	type SucceededLink,
 } from "./guard-commands";
 
 export type GuardRule = "credential_read" | "secret_send" | "discard_changes" | "kills_harness" | "size_limit";
@@ -2050,266 +2046,58 @@ function discardProbe(
 }
 
 /**
- * What a `git stash` saves besides every change to tracked files: untracked files (`-u`), and
- * ignored ones too (`-a`).
+ * The git subcommands known to change neither the index, `HEAD`, a ref nor the work tree. After any
+ * other one, an alias or an unknown one included, a check of the tree as it is now does not tell
+ * what a discard loses. git ignores an alias named like one of its own commands.
  */
-interface Stashed {
-	untracked: boolean;
-	ignored: boolean;
+const READ_ONLY_GIT_COMMANDS: Record<string, true> = {
+	blame: true,
+	"cat-file": true,
+	describe: true,
+	diff: true,
+	"for-each-ref": true,
+	grep: true,
+	log: true,
+	"ls-files": true,
+	"ls-tree": true,
+	"merge-base": true,
+	"rev-list": true,
+	"rev-parse": true,
+	shortlog: true,
+	show: true,
+	"show-ref": true,
+	status: true,
+};
+
+/** Whether `command` is a git command that may change what a discard after it loses. */
+function mayChangeRepository(command: ShellCommand, home: string): boolean {
+	if (command.argv[0] !== "git") return false;
+	const { sub, exits } = gitInvocation(command, home);
+	return !exits && !Object.hasOwn(READ_ONLY_GIT_COMMANDS, sub);
 }
 
 /**
- * What `git stash` with these arguments saves, or `undefined` when it saves nothing or only part of
- * the tracked changes: some paths, some hunks (`-p`), or the index alone (`--staged`), or when it
- * only prints its usage (`-h`, `--help`). Of `-u`, `-a`, `--no-include-untracked` and `--no-all`,
- * the last one counts.
- */
-function stashSaves(rest: readonly string[]): Stashed | undefined {
-	const save = rest[0] === "save";
-	const options = rest[0] === "push" || save ? rest.slice(1) : rest;
-	// `list`, `show`, `apply`, `pop`, `drop`, ... save nothing.
-	if (options === rest && rest.length > 0 && !rest[0].startsWith("-")) return undefined;
-	const saved: Stashed = { untracked: false, ignored: false };
-	const include = (untracked: boolean, ignored: boolean) => {
-		saved.untracked = untracked;
-		saved.ignored = ignored;
-	};
-	for (let i = 0; i < options.length; i++) {
-		const arg = options[i];
-		if (arg === "--") {
-			// `push -- <paths>` stashes only those paths; `save -- <message>` everything.
-			if (!save && i + 1 < options.length) return undefined;
-			break;
-		}
-		if (arg.startsWith("--") && arg.length > 2) {
-			if (arg === "--help" || arg === "--help-all") return undefined;
-			if (isLongOption(arg, "--message")) {
-				if (!arg.includes("=")) i++;
-			} else if (["--patch", "--staged", "--pathspec-from-file"].some(name => isLongOption(arg, name))) {
-				return undefined;
-			} else if (isLongOption(arg, "--all")) {
-				include(true, true);
-			} else if (isLongOption(arg, "--include-untracked")) {
-				include(true, false);
-			} else if (isLongOption(arg, "--no-all") || isLongOption(arg, "--no-include-untracked")) {
-				include(false, false);
-			}
-		} else if (arg.startsWith("-") && arg.length > 1) {
-			for (let k = 1; k < arg.length; k++) {
-				const letter = arg[k];
-				if (letter === "p" || letter === "S" || letter === "h") return undefined;
-				if (letter === "a") include(true, true);
-				else if (letter === "u") include(true, false);
-				else if (letter === "m") {
-					// `-m` takes the rest of the bundle, or the next word.
-					if (k === arg.length - 1) i++;
-					break;
-				}
-			}
-		} else if (!save) {
-			// A pathspec: only those paths are stashed.
-			return undefined;
-		}
-	}
-	return saved;
-}
-
-/** `git stash` subcommands that take saved work back out of the stash: into the tree, or away. */
-const STASH_RELEASES: Record<string, true> = { pop: true, drop: true, clear: true, branch: true };
-/**
- * `git stash` subcommands that bring saved work back into the tree, where a discard after them
- * can destroy it once the stash no longer holds it (after `pop` or `branch`, or an `apply` and a
- * `drop`).
- */
-const STASH_RESTORES: Record<string, true> = { pop: true, apply: true, branch: true };
-
-/**
- * The arguments after `stash` and the target of a `git stash` that git runs, or `undefined` for any
- * other command and for one git exits before (`git --version stash`).
- */
-function gitStash(command: ShellCommand, home: string): { rest: string[]; target?: GitTarget } | undefined {
-	if (command.argv[0] !== "git") return undefined;
-	const { sub, rest, target, exits } = gitInvocation(command, home);
-	return sub === "stash" && !exits ? { rest, target } : undefined;
-}
-
-/** Whether `command` takes saved work back out of the stash (`git stash pop`, `drop`, `clear`, `branch`). */
-function releasesStash(command: ShellCommand, home: string): boolean {
-	const rest = gitStash(command, home)?.rest;
-	return rest !== undefined && rest.length > 0 && Object.hasOwn(STASH_RELEASES, rest[0]);
-}
-
-/** A top-level `git stash pop`, `apply` or `branch` of a command line ({@link STASH_RESTORES}). */
-interface StashRestore {
-	/** Its stash subcommand. */
-	sub: string;
-	/** The index of its pipeline in the command line. */
-	pipeline: number;
-	/** Where it works; none when a directory it names is a word the guard cannot resolve. */
-	target: GitTarget | undefined;
-	/** Its repository ({@link gitRepository}), `""` for none, once a discard has asked. */
-	repository?: string;
-}
-
-/** A `git stash` that has succeeded in a `&&` chain. */
-interface StashLink {
-	/** The chain link whose command it is. */
-	link: SucceededLink;
-	/** It takes saved work back out (`pop`, `drop`, `clear`, `branch`), so no earlier stash holds anything. */
-	release: boolean;
-	/** The repository and work tree it saves ({@link gitRepository}), when it saves every change to tracked files there. */
-	repository: string | undefined;
-	/** What it saves besides the tracked changes, when it saves every one of them. */
-	saved: Stashed | undefined;
-}
-
-/**
- * The repository and work tree a git command at `target` works on, as one key, or `undefined` when
- * it finds none. A `git stash` saves the whole work tree, whichever of its directories it runs in.
- */
-function gitRepository(target: GitTarget | undefined): string | undefined {
-	if (!target) return undefined;
-	// With a repository named and no work tree, git takes the directory it runs in as the work tree.
-	if (target.gitDir !== undefined) return `${target.gitDir}\0${target.workTree ?? target.where}`;
-	try {
-		const info = vcs.gitInfo(target.where);
-		return info ? `${info.gitDir}\0${target.workTree ?? info.repoRoot}` : undefined;
-	} catch {
-		return undefined;
-	}
-}
-
-/** The `git stash` that is `link`'s command, or `undefined` when the command is none ({@link gitStash}). */
-function stashAt(link: SucceededLink, scope: GuardScope): StashLink | undefined {
-	const stash = gitStash(link.command, scope.home);
-	if (!stash) return undefined;
-	const { rest, target } = stash;
-	const release = rest.length > 0 && Object.hasOwn(STASH_RELEASES, rest[0]);
-	const saved = release ? undefined : stashSaves(rest);
-	return { link, release, repository: saved && gitRepository(target), saved };
-}
-
-/** The latest `git stash` at or before each chain link looked at, `null` for none. */
-const latestStashes = new WeakMap<SucceededLink, StashLink | null>();
-
-/**
- * The latest `git stash` at or before `link` in its `&&` chain. Every link is looked at once, for
- * whichever command asks first, so a chain costs one step per link however many commands ask.
- */
-function latestStash(link: SucceededLink | undefined, scope: GuardScope): StashLink | undefined {
-	const pending: SucceededLink[] = [];
-	let found: StashLink | undefined;
-	for (; link; link = link.before) {
-		const known = latestStashes.get(link);
-		if (known !== undefined) {
-			found = known ?? undefined;
-			break;
-		}
-		found = stashAt(link, scope);
-		if (found) {
-			latestStashes.set(link, found);
-			break;
-		}
-		pending.push(link);
-	}
-	for (const visited of pending) latestStashes.set(visited, found ?? null);
-	return found;
-}
-
-/** How many links of the chain at or before each link looked at release the stash ({@link releasesStash}). */
-const chainReleases = new WeakMap<SucceededLink, number>();
-
-/**
- * How many links of `link`'s `&&` chain, at or before it, take saved work back out of the stash.
- * Every link is looked at once, as in {@link latestStash}.
- */
-function releasesThrough(link: SucceededLink | undefined, scope: GuardScope): number {
-	const pending: SucceededLink[] = [];
-	let count = 0;
-	for (; link; link = link.before) {
-		const known = chainReleases.get(link);
-		if (known !== undefined) {
-			count = known;
-			break;
-		}
-		pending.push(link);
-	}
-	for (let i = pending.length - 1; i >= 0; i--) {
-		if (releasesStash(pending[i].command, scope.home)) count++;
-		chainReleases.set(pending[i], count);
-	}
-	return count;
-}
-
-/**
- * The most `git stash` commands {@link stashedBefore} looks back through. One further back is not
- * counted: the command is checked as if it had not run, so the rule can fire on work it saved, but
- * never misses work.
- */
-const STASH_LOOKBACK = 64;
-
-/**
- * What the `git stash` commands that have succeeded by the time `command` runs (earlier in its `&&`
- * chain) saved in the repository and work tree `target` works on and still hold, or `undefined` for
- * none. `releases` counts the top-level commands of the command line that take saved work back out
- * of the stash (`pop`, `drop`, `clear`, `branch`, in any pipeline stage) and may run before
- * `command` finishes: all but those in the later pipelines that wait for its pipeline, the rest of
- * its and-or list and, unless `&` runs that list in the background, the rest of the line
- * ({@link lineStashes}). A stash holds its work only when every one of them is a link of its
- * chain before it, known to have run first; any other may run between it and `command`. When the
- * line can run one the guard does not see (`"unseen"`: a part it does not read, such as the first
- * nested part where reading stops, or a shell or `eval`, wherever it is), no stash counts.
- * Only stashes are visited, at most {@link STASH_LOOKBACK} of them.
- */
-function stashedBefore(
-	command: ShellCommand,
-	target: GitTarget,
-	scope: GuardScope,
-	releases: StashReleases,
-): Stashed | undefined {
-	if (releases === "unseen") return undefined;
-	let stashed: Stashed | undefined;
-	let stash = latestStash(command.succeeded, scope);
-	// Looked up at the first stash that saved something.
-	let repository: string | undefined | null = null;
-	for (let seen = 0; stash && !stash.release && seen < STASH_LOOKBACK; seen++) {
-		// The releases before this stash are before every older one too: none of those holds more.
-		if (releases > 0 && releasesThrough(stash.link.before, scope) < releases) break;
-		const { saved } = stash;
-		if (saved && stash.repository !== undefined) {
-			if (repository === null) repository = gitRepository(target);
-			if (stash.repository === repository) {
-				stashed = {
-					untracked: saved.untracked || (stashed?.untracked ?? false),
-					ignored: saved.ignored || (stashed?.ignored ?? false),
-				};
-				// An `-a` stash saved all there is.
-				if (stashed.ignored) break;
-			}
-		}
-		stash = latestStash(stash.link.before, scope);
-	}
-	return stashed;
-}
-
-/**
- * `releases`: as for {@link stashedBefore}. `restores`: the top-level `git stash pop`, `apply` and
- * `branch` commands of the command line that may run before `command` finishes, as for the
- * releases. The probe sees the tree as it is before the line runs, without the work one of them
- * brings back, so one in the same repository, or in a directory the guard cannot place, makes the
- * command a hit, unless a stash that saved what the command discards has run after it.
+ * `changed`: whether a git command earlier in the command line may have changed the repository
+ * ({@link mayChangeRepository}). A discard then asks unchecked, as the probe sees only the state
+ * before the line runs.
  */
 function discardChanges(
 	command: ShellCommand,
 	scope: GuardScope,
 	probes: GuardProbeBudget,
-	releases: StashReleases,
-	restores: readonly StashRestore[],
+	changed: boolean,
 ): GuardHit | undefined {
 	if (command.argv[0] !== "git") return undefined;
 	const { sub, rest, target, exits } = gitInvocation(command, scope.home);
 	const probe = discardProbe(command, scope, sub, rest);
-	if (!probe || !target || exits) return undefined;
+	if (!probe || exits) return undefined;
+	if (changed) {
+		return hit(
+			"discard_changes",
+			`an earlier git command in this line may change what \`git ${sub}\` discards, so the guard cannot check it; run it in a separate call`,
+		);
+	}
+	if (!target) return undefined;
 	// The probe reads the repository's own index; one `GIT_INDEX_FILE` names instead can hold
 	// staged files the default index lacks, which the command would delete.
 	if (command.assignments.some(assignment => assignment.startsWith("GIT_INDEX_FILE="))) {
@@ -2326,42 +2114,7 @@ function discardChanges(
 			`\`git ${sub} --recurse-submodules\` also discards changes in submodules, which the guard cannot check`,
 		);
 	}
-	let check: VcsDiscardCheck = { ...probe.check, gitDir: target.gitDir, workTree: target.workTree };
-	// A stash just before keeps what it saved; only what it left behind can be lost. It keeps no
-	// nested repository, only a pointer to its commit, so a `git clean -ff` is checked in full. A
-	// `pop` or `branch` that may run before the command is a release, so the stash counts only
-	// after it, and saves what it brought back; an `apply` leaves that work in the stash too.
-	const stashed = check.nestedRepositories ? undefined : stashedBefore(command, target, scope, releases);
-	if (stashed) {
-		// `-a` saved every file there is.
-		if (stashed.ignored) return undefined;
-		if (check.clean) {
-			if (stashed.untracked) {
-				if (!check.includeIgnored && !check.ignoredOnly) return undefined;
-				check = { ...check, untrackedStashed: true };
-			}
-		} else {
-			// Without `-u`, the untracked files a checkout of another commit overwrites are left.
-			if (check.source === undefined || stashed.untracked) return undefined;
-			check = { ...check, trackedStashed: true };
-		}
-	}
-	if (restores.length > 0) {
-		const repository = gitRepository(target);
-		const restore =
-			repository !== undefined &&
-			restores.find(restoring => {
-				if (!restoring.target) return true;
-				restoring.repository ??= gitRepository(restoring.target) ?? "";
-				return restoring.repository === repository;
-			});
-		if (restore) {
-			return hit(
-				"discard_changes",
-				`\`git ${sub}\` may discard the work \`git stash ${restore.sub}\` brings back first; commit it or leave it in the stash`,
-			);
-		}
-	}
+	const check: VcsDiscardCheck = { ...probe.check, gitDir: target.gitDir, workTree: target.workTree };
 	const { where } = target;
 	const answer = probes.ask(`git\0${where}\0${JSON.stringify(check)}`, timeoutMs =>
 		vcs.discardsWorkSync(where, check, timeoutMs),
@@ -2603,14 +2356,6 @@ function killsHarness(command: ShellCommand, scope: GuardScope, budget: GuardPro
 
 // -- entry points ------------------------------------------------------------------------------------
 
-/**
- * The commands that take saved work back out of the stash (`git stash pop`, `drop`, `clear`,
- * `branch`; see {@link stashedBefore}) that may run before a command finishes: how many top-level
- * ones, or `"unseen"` when part of its command line can run one the guard does not see
- * ({@link lineStashes}).
- */
-type StashReleases = number | "unseen";
-
 /** Options for {@link findShellGuardHit} and {@link findPipelineGuardHits}. */
 export interface ShellGuardOptions {
 	/**
@@ -2624,75 +2369,6 @@ export interface ShellGuardOptions {
 	 * first check found. Without one the check has its own {@link PROBE_BUDGET_MS}.
 	 */
 	budget?: GuardProbeBudget;
-}
-
-/**
- * Programs that run shell code the guard does not read: a shell (its `-c` string, its script, or
- * the script it is fed), `eval`, `source` and `.`, and `trap`'s action.
- */
-const SHELL_CODE_RUNNERS: Record<string, true> = {
-	".": true,
-	ash: true,
-	bash: true,
-	busybox: true,
-	csh: true,
-	dash: true,
-	eval: true,
-	fish: true,
-	ksh: true,
-	mksh: true,
-	sh: true,
-	source: true,
-	tcsh: true,
-	trap: true,
-	yash: true,
-	zsh: true,
-};
-
-/** The `git stash` commands of a command line that bear on its discards ({@link lineStashes}). */
-interface LineStashes {
-	/**
-	 * For each pipeline, by index, how many of the commands that take saved work back out of the
-	 * stash ({@link releasesStash}) may run before it finishes, or `"unseen"` when one can run where
-	 * the guard does not look ({@link stashedBefore}).
-	 */
-	releases: readonly number[] | "unseen";
-	/** Its top-level stash restores ({@link STASH_RESTORES}), in order. */
-	restores: readonly StashRestore[];
-}
-
-/**
- * The stash commands of `line`. Releases count, for each pipeline, those in it or before it and
- * those in the later pipelines that do not wait for it ({@link ShellLine.overlapFrom}), all of
- * which may run before it finishes; or `"unseen"` when one can run where the guard does not look:
- * the line has a part it does not read ({@link ShellLine.nested}), the first nested part where
- * reading stops among them, or a command that runs shell code ({@link SHELL_CODE_RUNNERS}). The
- * restores are listed from the top-level commands it reads either way.
- */
-function lineStashes(line: ShellLine, home: string): LineStashes {
-	const { pipelines, overlapFrom } = line;
-	const restores: StashRestore[] = [];
-	let unseen = line.nested;
-	// The releases in the pipelines before each index.
-	const before = [0];
-	for (const [index, pipeline] of pipelines.entries()) {
-		let count = before[before.length - 1];
-		for (const command of pipeline) {
-			if (Object.hasOwn(SHELL_CODE_RUNNERS, command.argv[0])) unseen = true;
-			const stash = gitStash(command, home);
-			if (!stash || stash.rest.length === 0) continue;
-			const sub = stash.rest[0];
-			if (Object.hasOwn(STASH_RELEASES, sub)) count++;
-			if (Object.hasOwn(STASH_RESTORES, sub)) restores.push({ sub, pipeline: index, target: stash.target });
-		}
-		before.push(count);
-	}
-	const total = before[pipelines.length];
-	// All but those from the next pipeline up to the first that may start before it finishes.
-	const releases = unseen
-		? "unseen"
-		: pipelines.map((_, index) => total - before[overlapFrom[index] ?? pipelines.length] + before[index + 1]);
-	return { releases, restores };
 }
 
 /**
@@ -2729,15 +2405,15 @@ function fixedPipelineHits(pipelines: readonly ShellCommand[][], home: string): 
 }
 
 /**
- * What the probing rules `discard_changes` and `kills_harness` find in each pipeline of `line`,
- * the parse of `command` from `scope`, asked by the pipeline's index: the first simple command in
- * it that breaks one. A pipeline is probed once for the call: what it found is kept in the call's
+ * What the probing rules `discard_changes` and `kills_harness` find in each of `pipelines`, the
+ * parse of `command` from `scope`, asked by the pipeline's index: the first simple command in it
+ * that breaks one. A pipeline is probed once for the call: what it found is kept in the call's
  * budget ({@link GuardProbeBudget.results}). From a stand-in directory ({@link GuardScope.cwdStandIn})
  * the line is read again from an unknown one, so that no probe runs in a directory derived from it.
  */
 function pipelineProbes(
 	command: string,
-	line: ShellLine,
+	pipelines: readonly ShellCommand[][],
 	scope: GuardScope,
 	options: ShellGuardOptions,
 ): (index: number) => GuardHit | undefined {
@@ -2749,24 +2425,22 @@ function pipelineProbes(
 		budget.results.set(key, kept);
 	}
 	const results = kept;
-	let probed: { line: ShellLine; stashes: LineStashes } | undefined;
+	let probed: { pipelines: readonly ShellCommand[][]; firstChange: number } | undefined;
 	return index => {
 		if (results.has(index)) return results.get(index);
 		if (!probed) {
 			const read = scope.cwdStandIn
 				? parseShellCommands(command, { cwd: undefined, home: scope.home, dialect: scope.dialect })
-				: line;
-			probed = { line: read, stashes: lineStashes(read, scope.home) };
+				: pipelines;
+			const firstChange = read.findIndex(stages => stages.some(stage => mayChangeRepository(stage, scope.home)));
+			probed = { pipelines: read, firstChange };
 		}
-		const { line: read, stashes } = probed;
-		const releases = stashes.releases === "unseen" ? "unseen" : stashes.releases[index];
-		// The restores that may run before this pipeline finishes, as for the releases.
-		const bound = read.overlapFrom[index] ?? read.pipelines.length;
-		const restores = stashes.restores.filter(({ pipeline }) => pipeline <= index || pipeline >= bound);
+		let changed = probed.firstChange >= 0 && probed.firstChange < index;
 		let found: GuardHit | undefined;
-		for (const simple of read.pipelines[index]) {
-			found = discardChanges(simple, scope, budget, releases, restores) ?? killsHarness(simple, scope, budget);
+		for (const simple of probed.pipelines[index]) {
+			found = discardChanges(simple, scope, budget, changed) ?? killsHarness(simple, scope, budget);
 			if (found) break;
+			changed ||= mayChangeRepository(simple, scope.home);
 		}
 		results.set(index, found);
 		return found;
@@ -2777,19 +2451,18 @@ function pipelineProbes(
  * The rule each pipeline of a shell command line breaks, `undefined` for one that breaks none, one
  * entry per pipeline {@link parseShellCommands} finds, in order: its first fixed rule
  * ({@link fixedPipelineHits}), else its first probing rule ({@link pipelineProbes}). Each pipeline
- * is checked from the directory the ones before it leave, after the commands known to have
- * succeeded before it. A line whose brace lists expand past {@link MAX_BRACE_TEXT} is not probed:
- * it fails closed as a whole ({@link findShellGuardHit}).
+ * is checked from the directory the ones before it leave. A line whose brace lists expand past
+ * {@link MAX_BRACE_TEXT} is not probed: it fails closed as a whole ({@link findShellGuardHit}).
  */
 export function findPipelineGuardHits(
 	command: string,
 	scope: GuardScope,
 	options: ShellGuardOptions = {},
 ): (GuardHit | undefined)[] {
-	const line = parseShellCommands(command, scope);
-	const hits = fixedPipelineHits(line.pipelines, scope.home);
+	const pipelines = parseShellCommands(command, scope);
+	const hits = fixedPipelineHits(pipelines, scope.home);
 	if (braceTextLeft < 0 || options.probe === false) return hits;
-	const probe = pipelineProbes(command, line, scope, options);
+	const probe = pipelineProbes(command, pipelines, scope, options);
 	return hits.map((found, index) => found ?? probe(index));
 }
 
@@ -2804,13 +2477,13 @@ export function findShellGuardHit(
 	scope: GuardScope,
 	options: ShellGuardOptions = {},
 ): GuardHit | undefined {
-	const line = parseShellCommands(command, scope);
-	const found = fixedPipelineHits(line.pipelines, scope.home).find(pipelineHit => pipelineHit !== undefined);
+	const pipelines = parseShellCommands(command, scope);
+	const found = fixedPipelineHits(pipelines, scope.home).find(pipelineHit => pipelineHit !== undefined);
 	if (found) return found;
 	if (braceTextLeft < 0) return SIZE_LIMIT_HIT;
 	if (options.probe === false) return undefined;
-	const probe = pipelineProbes(command, line, scope, options);
-	for (let index = 0; index < line.pipelines.length; index++) {
+	const probe = pipelineProbes(command, pipelines, scope, options);
+	for (let index = 0; index < pipelines.length; index++) {
 		const probed = probe(index);
 		if (probed) return probed;
 	}

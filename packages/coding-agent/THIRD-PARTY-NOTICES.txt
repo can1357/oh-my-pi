@@ -119,10 +119,10 @@ override instead of refusing the call, and the rules are opt-in
 discard_changes and kills_harness fire only when a read-only probe (a git
 working-tree check through @oh-my-pi/pi-natives/vcs that runs no
 repository-configured program, or pgrep) shows that uncommitted work would be
-lost or omp itself signalled, and a git stash earlier in the same && chain
-counts as keeping the work; omp's own shell parser splits the line, of which only top-level
-commands up to the first nested part or heredoc are read, with cd and && chains
-tracked.
+lost or omp itself signalled, except that a discard the probe cannot judge,
+such as one after a git command not known to be read-only, always asks; omp's
+own shell parser splits the line, of which only top-level commands up to the
+first nested part or heredoc are read, with cd tracked.
 
 BUNDLED NPM PACKAGES
 ====================
