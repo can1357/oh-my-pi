@@ -732,6 +732,7 @@ async function buildBuiltinToolPlan(
 ): Promise<BuiltinToolPlan> {
 	const restrictToolNames = session.restrictToolNames === true;
 	const includeYield = session.requireYieldTool === true;
+	const enableLsp = session.enableLsp ?? true;
 	const requestedTools = restrictToolNames
 		? normalizeToolNames(toolNames ?? [])
 		: toolNames
@@ -865,7 +866,7 @@ async function buildBuiltinToolPlan(
 		) {
 			return false;
 		}
-		return isBuiltinToolEnabled(session, name, allowEval, editMode);
+		return isBuiltinToolEnabled(session, name, allowEval, editMode, enableLsp);
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {
 		requestedTools.push("yield");

@@ -19,10 +19,11 @@ export function isBuiltinToolEnabled(
 	name: string,
 	allowEval?: boolean,
 	editMode?: EditModeSetting,
+	enableLsp?: boolean,
 ): boolean {
 	if (name === "find") return isFindEnabled(session);
 	if (name === "task") return canUseTaskTool(session);
-	if (name === "lsp" && session.enableLsp === false) return false;
+	if (name === "lsp" && (enableLsp ?? session.enableLsp) === false) return false;
 	if (name === "eval") {
 		if (allowEval !== undefined) return allowEval;
 		const backends = resolveAdvertisedEvalBackends(session);
