@@ -13,7 +13,8 @@
  * 94% under 150 lines; smol fixed 99% with one feedback retry, with ~12% of
  * raw candidates being reverts — hence the explicit revert rejection.
  */
-import { completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import { type AssistantMessage, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { diffLineRuns, diffLineRunsWithin, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -400,44 +401,61 @@ export async function attemptEditAutoRepair(options: {
 	// a slow repair model must not stall the turn past the ceiling.
 	const timeout = AbortSignal.timeout(REPAIR_TIMEOUT_MS);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
+	const abortError = () =>
+		new Error(
+			timeout.aborted && !options.signal?.aborted
+				? `auto-repair timed out after ${REPAIR_TIMEOUT_MS}ms waiting on ${modelName}`
+				: "auto-repair aborted",
+		);
 	const complete = async (builtPrompt: string): Promise<string> => {
 		const journal = journalCompletion(session.sessionManager, {
 			purpose: "edit-repair",
 			role: "smol",
 			usageOnly: true,
 		});
-		const response = await retryTransientCompletion(
-			async () => {
-				session.costGate?.admit();
-				const attempt = await completeSimple(
-					model,
-					{ messages: [{ role: "user", content: builtPrompt, timestamp: Date.now() }] },
-					{
-						apiKey: registry.resolver(model, sessionId),
-						sessionId,
-						maxTokens: COMPLETION_MAX_TOKENS,
-						disableReasoning: true,
-						signal,
-						oneOff: true,
-					},
-				);
-				session.costGate?.record(attempt.usage.cost.total);
-				journal?.(attempt);
-				return attempt;
-			},
-			{ signal, provider: model.provider },
-		);
+		let response: AssistantMessage;
+		try {
+			response = await retryTransientCompletion(
+				async () => {
+					session.costGate?.admit();
+					const attempt = await completeSimple(
+						model,
+						{ messages: [{ role: "user", content: builtPrompt, timestamp: Date.now() }] },
+						{
+							apiKey: registry.resolver(model, sessionId),
+							sessionId,
+							maxTokens: COMPLETION_MAX_TOKENS,
+							disableReasoning: true,
+							signal,
+							oneOff: true,
+						},
+					);
+					session.costGate?.record(attempt.usage.cost.total);
+					journal?.(attempt);
+					return attempt;
+				},
+				{ signal, provider: model.provider },
+			);
+		} catch (error) {
+			// `retryTransientCompletion` rejects with the signal reason when aborted mid-backoff.
+			if (
+				signal.aborted &&
+				(error === signal.reason ||
+					error === options.signal?.reason ||
+					(error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) ||
+					AIError.is(AIError.classify(error), AIError.Flag.Abort))
+			) {
+				throw abortError();
+			}
+			throw error;
+		}
 		if (response.stopReason === "error") {
 			throw new Error(response.errorMessage ?? "auto-repair completion failed");
 		}
-		// An abort resolves (not rejects) with empty content; treating that as a
-		// candidate would silently burn the retry and hide the stall.
+		// An abort during a completion resolves (not rejects) with empty content;
+		// treating that as a candidate would silently burn the retry and hide the stall.
 		if (response.stopReason === "aborted") {
-			throw new Error(
-				timeout.aborted
-					? `auto-repair timed out after ${REPAIR_TIMEOUT_MS}ms waiting on ${modelName}`
-					: "auto-repair aborted",
-			);
+			throw abortError();
 		}
 		return response.content.map(block => (block.type === "text" ? block.text : "")).join("");
 	};

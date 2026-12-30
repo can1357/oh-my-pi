@@ -21,6 +21,7 @@ import {
 	type ToolCall,
 	type ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import { parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { EditToolDetails, EditToolPerFileResult } from "../tools/details/edit";
@@ -402,41 +403,56 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 			role: selector ? undefined : "smol",
 			usageOnly: true,
 		});
-		const response = await retryTransientCompletion(
-			async () => {
-				session.costGate?.admit();
-				const attempt = await completeSimple(
-					model,
-					{
-						systemPrompt: [APPLY_SYSTEM_PROMPT],
-						messages,
-						tools,
-					},
-					{
-						// The credential stays sticky to the calling conversation.
-						apiKey: registry.resolver(model, sessionId),
-						sessionId: section.sessionId,
-						providerSessionState: section.providerSessionState,
-						preferWebsockets: resolveWebsocketPreference(session.settings, model),
-						maxTokens: ceiling,
-						reasoning,
-						disableReasoning: reasoning === undefined,
-						signal: combined,
-					},
-				);
-				session.costGate?.record(attempt.usage.cost.total);
-				journal?.(attempt);
-				return attempt;
-			},
-			{ signal: combined, provider: model.provider },
-		);
+		let response: AssistantMessage;
+		try {
+			response = await retryTransientCompletion(
+				async () => {
+					session.costGate?.admit();
+					const attempt = await completeSimple(
+						model,
+						{
+							systemPrompt: [APPLY_SYSTEM_PROMPT],
+							messages,
+							tools,
+						},
+						{
+							// The credential stays sticky to the calling conversation.
+							apiKey: registry.resolver(model, sessionId),
+							sessionId: section.sessionId,
+							providerSessionState: section.providerSessionState,
+							preferWebsockets: resolveWebsocketPreference(session.settings, model),
+							maxTokens: ceiling,
+							reasoning,
+							disableReasoning: reasoning === undefined,
+							signal: combined,
+						},
+					);
+					session.costGate?.record(attempt.usage.cost.total);
+					journal?.(attempt);
+					return attempt;
+				},
+				{ signal: combined, provider: model.provider },
+			);
+		} catch (error) {
+			// `retryTransientCompletion` rejects with the signal reason when aborted mid-backoff.
+			if (
+				signal?.aborted &&
+				(error === signal.reason ||
+					error === combined.reason ||
+					(error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) ||
+					AIError.is(AIError.classify(error), AIError.Flag.Abort))
+			) {
+				throw new ToolError("The edit was aborted; the file is unchanged.");
+			}
+			throw error;
+		}
 		if (response.stopReason === "error") {
 			throw new ToolError(`${name} failed while writing the edit: ${response.errorMessage ?? "unknown error"}`);
 		}
-		// An abort resolves with empty content rather than rejecting.
+		// An abort during a completion resolves with empty content rather than rejecting.
 		if (response.stopReason === "aborted") {
 			throw new ToolError(
-				timeout.aborted
+				timeout.aborted && !signal?.aborted
 					? `The edit timed out after ${APPLY_TIMEOUT_MS / 1000}s waiting on ${name}; the file is unchanged.`
 					: "The edit was aborted; the file is unchanged.",
 			);

@@ -330,4 +330,52 @@ describe("edit auto-repair", () => {
 		expect(writethroughCalls).toBe(0);
 		expect(await Bun.file(filePath).text()).toBe(concurrentSave);
 	});
+
+	it.each([
+		[
+			"timeout",
+			false,
+			true,
+			new RegExp(`auto-repair.*timed out.*${RegExp.escape(`${REPAIR_MODEL.provider}/${REPAIR_MODEL.id}`)}`),
+		],
+		["caller cancellation", true, false, /auto-repair.*aborted/],
+		["both timeout and caller cancellation", true, true, /auto-repair.*aborted/],
+	])("reports %s during retry backoff", async (_label, cancelCaller, fireTimeout, expectedMessage) => {
+		using tempDir = TempDir.createSync("omp-edit-repair-");
+		const filePath = path.join(tempDir.path(), "sample.ts");
+		await Bun.write(filePath, BROKEN);
+		const caller = new AbortController();
+		const timeoutController = new AbortController();
+		if (fireTimeout) vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeoutController.signal);
+		vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+			const signal = options?.signal;
+			if (!signal) throw new Error("expected completeSimple to receive an AbortSignal");
+			const addEventListener = signal.addEventListener.bind(signal);
+			vi.spyOn(signal, "addEventListener").mockImplementation((...args) => {
+				addEventListener(...args);
+				if (args[0] !== "abort") return;
+				if (fireTimeout) {
+					timeoutController.abort(new DOMException("The operation timed out.", "TimeoutError"));
+				}
+				if (cancelCaller) caller.abort();
+			});
+			const failure = createAssistantMessage("");
+			failure.stopReason = "error";
+			failure.errorStatus = 503;
+			failure.errorMessage = "overloaded retry-after-ms=5000";
+			return failure;
+		});
+
+		const session = repairSession(Settings.isolated({ "edit.autoRepair.enabled": true }), {});
+		await expect(
+			attemptEditAutoRepair({
+				session,
+				snapshot: { path: filePath, prev: PREV, next: BROKEN },
+				signal: cancelCaller ? caller.signal : undefined,
+				writethrough: () => {
+					throw new Error("repair should not write when aborted");
+				},
+			}),
+		).rejects.toThrow(expectedMessage);
+	});
 });
