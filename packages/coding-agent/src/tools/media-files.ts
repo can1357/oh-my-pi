@@ -231,7 +231,7 @@ export async function mediaDestination(
 }
 
 /** `stem + extension` in `dir`, numbered when that file exists. */
-async function freePath(dir: string, stem: string, extension: string): Promise<string> {
+export async function freePath(dir: string, stem: string, extension: string): Promise<string> {
 	for (let n = 1; ; n++) {
 		const candidate = path.join(dir, `${stem}${n === 1 ? "" : `-${n}`}${extension}`);
 		if (!(await fs.exists(candidate))) return candidate;

@@ -92,7 +92,6 @@ export interface SoundClient {
 	clip(taskId: string): Promise<SoundClip>;
 	/** Voices the account can use, its saved voices first, or only those from one source. */
 	voices(source?: "saved" | "catalog"): Promise<SoundVoice[]>;
-	voice(voiceId: string): Promise<SoundVoice>;
 	/** WAV bytes of a catalog voice's audition recording. Saved voices have none. */
 	previewVoice(voiceId: string): Promise<Uint8Array>;
 	/** The account's clips, newest first. */

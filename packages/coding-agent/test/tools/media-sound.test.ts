@@ -66,7 +66,6 @@ const fetchImpl: FetchImpl = async (input, init) => {
 	});
 	const structured: Record<string, unknown> = {
 		"sound.list_voices": { voices },
-		"sound.get_voice": { voice_id: args.voice_id, description: "Calm British\nnarrator" },
 		"sound.list_generations": {
 			generations: [{ task_id: taskId(1), created_at: args.after ? "older" : "newer", prompt_preview: "rain" }],
 			next_cursor: args.after ? null : "cursor-1",
@@ -125,6 +124,7 @@ const fetchClip = (id: unknown, options: Options) => call("sound.fetch", [id, op
 
 const inCwd = (name: string) => path.join(cwd, name);
 const samplesOf = async (name: string) => decodeWav(await fs.readFile(inCwd(name))).pcm;
+const savedFile = (details: unknown) => (details as { files: { path: string }[] }).files[0]!.path;
 /** The `media.sound.fetch(…)` call an answer tells the model to make next, run as written. */
 function followAdvice(advice: string) {
 	const [, args] = /media\.sound\.fetch\((.*?)\)[;.]/.exec(advice) ?? [];
@@ -354,6 +354,71 @@ describe("media.sound", () => {
 		);
 	});
 
+	test("keeps a file that was edited while its extension was made, and the extension too", async () => {
+		await gen({ outputPath: "hum.wav" });
+		if (process.platform !== "win32") await fs.chmod(inCwd("hum.wav"), 0o600);
+		ctx.fetch = async (input, init) => {
+			if (String(init?.body).includes("sound.extend_audio")) await Bun.write(inCwd("hum.wav"), "my edit");
+			return fetchImpl(input, init);
+		};
+		const { text, details } = await extend("hum.wav", { outputPath: "hum.wav" });
+		expect(await Bun.file(inCwd("hum.wav")).text()).toBe("my edit");
+		expect(savedFile(details)).toBe(inCwd("hum-2.wav"));
+		expect(await samplesOf("hum-2.wav")).toHaveLength(2 * FRAMES);
+		expect(text).toContain("hum.wav changed");
+		// The copy is as private as the file it was meant to replace.
+		if (process.platform !== "win32") expect((await fs.stat(inCwd("hum-2.wav"))).mode & 0o777).toBe(0o600);
+	});
+
+	test.each<[string, string[], () => Promise<{ details?: unknown }>[]]>([
+		[
+			"extensions of one file onto itself",
+			["hum-2.wav", "hum.wav"],
+			() => [extend("hum.wav", { outputPath: "hum.wav" }), extend("hum.wav", { outputPath: "hum.wav" })],
+		],
+		[
+			"fetches to one new path",
+			["hum.wav", "x-2.wav", "x.wav"],
+			() => [fetchClip(taskId(2), { outputPath: "x.wav" }), fetchClip(taskId(3), { outputPath: "x.wav" })],
+		],
+		[
+			"clips named without an extension",
+			["hum.wav", "take-2.wav", "take.wav"],
+			() => [gen({ outputPath: "take" }), gen({ outputPath: "take" })],
+		],
+	])("keeps both of two parallel %s", async (_what, files, start) => {
+		await gen({ outputPath: "hum.wav" });
+		const saved = (await Promise.all(start())).map(({ details }) => savedFile(details));
+		expect(new Set(saved).size).toBe(2);
+		expect((await fs.readdir(cwd)).sort()).toEqual(files);
+		// Every answer names the file that really holds its own clip.
+		const endings = await Promise.all(saved.map(async file => decodeWav(await fs.readFile(file)).pcm.at(-1)));
+		expect(new Set(endings).size).toBe(2);
+	});
+
+	test("refuses an extension past 180 seconds in all before the service is asked", async () => {
+		const long = joinWav([{ channels: 1, sampleRate: 100, samples: new Uint8Array(170 * 100 * 2) }]).wav;
+		ctx.fetch = async (input, init) =>
+			String(input).endsWith("clip-1.wav") ? new Response(long) : fetchImpl(input, init);
+		await gen({ outputPath: "long.wav" });
+		calls = [];
+		await expect(call("sound.extend", ["long.wav", "more"])).rejects.toThrow("at most 10.0 s");
+		expect(calls).toHaveLength(0);
+		await call("sound.extend", ["long.wav", "more", { after: 10 }]).catch(() => {});
+		expect(calls.map(({ name }) => name)).toContain("sound.extend_audio");
+	});
+
+	test("asks to repeat a fetch whose answer is lost, since it generates nothing", async () => {
+		ctx.fetch = async () => {
+			throw new TypeError("The socket connection was closed unexpectedly");
+		};
+		const failure = await failureOf(fetchClip(taskId(4), { outputPath: "rain.wav" }));
+		expect(failure).not.toContain("generating");
+		ctx.fetch = fetchImpl;
+		await followAdvice(failure);
+		expect(await samplesOf("rain.wav")).toHaveLength(FRAMES);
+	});
+
 	test.skipIf(process.platform === "win32")("extending in place keeps an owner-only file private", async () => {
 		await gen({ outputPath: "hum.wav" });
 		await fs.chmod(inCwd("hum.wav"), 0o600);
@@ -363,7 +428,9 @@ describe("media.sound", () => {
 
 	test("an aborted write keeps the earlier file and leaves nothing behind", async () => {
 		await Bun.write(inCwd("hum.wav"), "earlier");
-		const write = writeBytesAtomically(inCwd("hum.wav"), stereoWav(0.1), 0o644, AbortSignal.abort());
+		const write = writeBytesAtomically(inCwd("hum.wav"), stereoWav(0.1), 0o644, async () => {
+			throw new Error("aborted");
+		});
 		await expect(write).rejects.toThrow("aborted");
 		expect(await fs.readdir(cwd)).toEqual(["hum.wav"]);
 		expect(await Bun.file(inCwd("hum.wav")).text()).toBe("earlier");
@@ -414,6 +481,24 @@ describe("media.sound", () => {
 			expect(calls).toHaveLength(0);
 			await gen({ outputPath: "allowed.wav" });
 			expect(calls).toHaveLength(1);
+		} finally {
+			await restricted.remove();
+		}
+	});
+
+	test.skipIf(process.platform === "win32")("asks before replacing a link inside a restricted folder", async () => {
+		const restricted = TempDir.createSync("@omp-media-sound-restricted-");
+		try {
+			await Bun.write(inCwd("public.wav"), "earlier");
+			const link = path.join(restricted.path(), "link.wav");
+			await fs.symlink(inCwd("public.wav"), link);
+			ctx.settings = Settings.isolated({
+				...SOUND_ON,
+				"tools.approvalMode": "yolo",
+				"tools.restrictedFolders": [restricted.path()],
+			});
+			await expect(gen({ outputPath: link })).rejects.toThrow("requires approval");
+			expect(calls).toHaveLength(0);
 		} finally {
 			await restricted.remove();
 		}

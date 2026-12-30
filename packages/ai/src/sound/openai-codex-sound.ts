@@ -313,11 +313,6 @@ export function createCodexSoundClient(model: Model<Api>, options: SoundOptions)
 			]);
 			return [...saved.map(voice => ({ ...voice, saved: true })), ...catalog];
 		},
-		async voice(voiceId) {
-			const voice = voiceSchema((await call("sound.get_voice", { voice_id: voiceId })).structured);
-			if (voice instanceof type.errors) throw malformed(model, voice.summary);
-			return { id: voice.voice_id, description: voice.description };
-		},
 		async previewVoice(voiceId) {
 			let reason = "";
 			try {

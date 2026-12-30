@@ -91,12 +91,15 @@ export async function writeFileAtomically(filePath: string, content: string, mod
 	await writeBytesAtomically(filePath, new TextEncoder().encode(content), mode);
 }
 
-/** {@link writeFileAtomically} for binary content. Aborting `signal` before the rename keeps the destination. */
+/**
+ * {@link writeFileAtomically} for binary content. `publishPath` runs right before the rename and picks the final
+ * path, in the same directory; when it throws, nothing is replaced.
+ */
 export async function writeBytesAtomically(
 	filePath: string,
 	bytes: Uint8Array,
 	mode: number,
-	signal?: AbortSignal,
+	publishPath?: () => Promise<string>,
 ): Promise<void> {
 	const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
 	let removeTemp = false;
@@ -111,8 +114,7 @@ export async function writeBytesAtomically(
 		}
 		// The umask narrows the mode passed to open(); restore it explicitly.
 		await fs.promises.chmod(tempPath, mode);
-		signal?.throwIfAborted();
-		await replaceFileAtomically(tempPath, filePath);
+		await replaceFileAtomically(tempPath, publishPath ? await publishPath() : filePath);
 		removeTemp = false;
 	} finally {
 		if (removeTemp) {
