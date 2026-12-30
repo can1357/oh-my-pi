@@ -1,11 +1,11 @@
-import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
+import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type { SearchResponse } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatScraperQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { KeylessSearchProvider } from "./base";
 import type { LoadedHtmlPage } from "./browser-page";
 import { browserFetch } from "./browser-page";
 import { classifyProviderHttpError, normalizeSearchText, uniqueResultSources, withHardTimeout } from "./utils";
@@ -196,21 +196,9 @@ export async function searchStartpage(params: SearchParams): Promise<SearchRespo
 }
 
 /** Search provider for Startpage (no API key required). */
-export class StartpageProvider extends SearchProvider {
+export class StartpageProvider extends KeylessSearchProvider {
 	readonly id = "startpage";
 	readonly label = "Startpage";
-
-	isAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isKeyless(): boolean {
-		return true;
-	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
 		return searchStartpage(params);

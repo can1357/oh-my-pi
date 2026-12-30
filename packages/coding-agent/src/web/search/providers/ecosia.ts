@@ -1,11 +1,10 @@
-import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type { SearchResponse } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatScraperQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { KeylessSearchProvider } from "./base";
 import type { LoadedHtmlPage } from "./browser-page";
 import { browserFetch } from "./browser-page";
 import { classifyProviderHttpError, normalizeSearchText, uniqueResultSources, withHardTimeout } from "./utils";
@@ -154,21 +153,9 @@ export async function searchEcosia(params: SearchParams): Promise<SearchResponse
 }
 
 /** Search provider for Ecosia (no API key required). */
-export class EcosiaProvider extends SearchProvider {
+export class EcosiaProvider extends KeylessSearchProvider {
 	readonly id = "ecosia";
 	readonly label = "Ecosia";
-
-	isAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isKeyless(): boolean {
-		return true;
-	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
 		return searchEcosia(params);
