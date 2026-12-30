@@ -58,6 +58,7 @@ import {
 	resolveReadPath,
 	resolveSearchResultPath,
 	resolveToolSearchScope,
+	searchedPath,
 	searchPathTier,
 	searchResultName,
 	splitPathAndSelPreferringLiteral,
@@ -502,7 +503,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				.every(part => part.length === 0 || isExclusionEntry(part, cwd)),
 		);
 		if (searchesCwd) roots.push(".");
-		return fileToolApproval(searchPathTier(args), roots, cwd);
+		return fileToolApproval(searchPathTier(args), roots.map(searchedPath), cwd);
 	};
 	/**
 	 * `always-ask-cached` keys: every file and folder this grep searches, so a

@@ -629,6 +629,15 @@ function normalizePathSeparators(input: string): string {
 	return input.replace(/\\/g, "/");
 }
 
+/**
+ * The path or glob a search of `filePath` matches files by, for checks made before it runs: with `/`
+ * separators, and a glob without any (`*.ts`), which matches at every depth, below a `**` folder.
+ */
+export function searchedPath(filePath: string): string {
+	const normalized = normalizePathSeparators(filePath);
+	return hasGlobPathChars(normalized) && !normalized.includes("/") ? `**/${normalized}` : normalized;
+}
+
 export function normalizePathLikeInput(input: string): string {
 	return stripOuterDoubleQuotes(input.trim());
 }

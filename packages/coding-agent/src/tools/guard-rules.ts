@@ -188,9 +188,9 @@ interface GlobPart {
  * `limit` characters, and reading no further keeps a long pattern from costing its length per
  * name. A `[` with no closing `]` is a literal character, and so is every `[` after it: a later
  * one could close only at the `]` ending a `[:name:]` class, and the literal `[` already keeps the
- * pattern from naming any file the guard looks for.
+ * pattern from naming any file the guard looks for. A `search` pattern has no `[:name:]` classes.
  */
-function globParts(pattern: string, limit: number): GlobPart[] | undefined {
+function globParts(pattern: string, limit: number, search: boolean): GlobPart[] | undefined {
 	const parts: GlobPart[] = [];
 	let taking = 0;
 	let unclosed = false;
@@ -215,7 +215,7 @@ function globParts(pattern: string, limit: number): GlobPart[] | undefined {
 			if (pattern[end] === "]") end++;
 			while (end < pattern.length && pattern[end] !== "]") {
 				POSIX_CLASS_RE.lastIndex = end;
-				end = POSIX_CLASS_RE.test(pattern) ? POSIX_CLASS_RE.lastIndex : end + 1;
+				end = !search && POSIX_CLASS_RE.test(pattern) ? POSIX_CLASS_RE.lastIndex : end + 1;
 			}
 			if (end < pattern.length) {
 				const members = pattern.slice(start, end).replace(/\[:(\w+):\]|[\\\]^[]/g, (member, name?: string) => {
@@ -235,15 +235,16 @@ function globParts(pattern: string, limit: number): GlobPart[] | undefined {
 
 /**
  * Whether a pathname pattern for one file name (`*`, `?`, `[...]`) matches `name`, ignoring case
- * when the file system does. A leading `.` is matched only by a `.`, as bash matches without
- * `dotglob`, so `*` names no dotfile. A pattern with a bracket expression that makes no valid class
+ * when the file system does. In a shell word a leading `.` is matched only by a `.`, as bash matches
+ * without `dotglob`, so `*` names no dotfile; the wildcards of a `search`, the `grep` tool's globs,
+ * match one ({@link CredentialIndex.search}). A pattern with a bracket expression that makes no valid class
  * (`[z-a]`) is taken to match any name it is not too long for. Every part but `*` takes one
  * character, so `*` only needs the last place it was tried from to go back to: the time is linear
  * in the pattern's length plus the square of the name's, whatever the pattern holds.
  */
-function globMatches(pattern: string, name: string): boolean {
-	if (!pattern.startsWith(".") && name.startsWith(".")) return false;
-	const parts = globParts(pattern, name.length);
+function globMatches(pattern: string, name: string, search: boolean): boolean {
+	if (!search && !pattern.startsWith(".") && name.startsWith(".")) return false;
+	const parts = globParts(pattern, name.length, search);
 	if (parts === undefined) return false;
 	const fold = foldsCase();
 	// Per part, the test of the character it takes, `undefined` for `*`.
@@ -290,10 +291,50 @@ function globMatches(pattern: string, name: string): boolean {
 	return part === tests.length;
 }
 
-/** Whether a path component, or a pathname pattern for one (`.netr[c]`), names the file `name`. */
-function namesFile(component: string, name: string): boolean {
-	if (GLOB_RE.test(component)) return globMatches(component, name);
+/**
+ * Whether a path component, or a pathname pattern for one (`.netr[c]`), names the file `name`;
+ * `search` as {@link globMatches} takes it.
+ */
+function namesFile(component: string, name: string, search: boolean): boolean {
+	if (GLOB_RE.test(component)) return globMatches(component, name, search);
 	return foldsCase() ? component.toLowerCase() === name.toLowerCase() : component === name;
+}
+
+const PATH_START: readonly number[] = [0];
+const NOWHERE: readonly number[] = [];
+
+/**
+ * Where in the path `names` the rest starts once names from one of `starts` on have named every one
+ * of `target`, for each way they can. In a `search`, a `**` component names any run of folders, an
+ * empty one too, and stays the start of the rest while it can name more.
+ */
+function namedUpTo(
+	names: readonly string[],
+	starts: readonly number[],
+	target: readonly string[],
+	search: boolean,
+): readonly number[] {
+	if (!search) {
+		// Each name takes one component, so there is one way at most. A command can have hundreds of
+		// thousands of words: a path that is somewhere else allocates nothing.
+		if (starts.length === 0 || starts[0] + target.length > names.length) return NOWHERE;
+		for (let k = 0; k < target.length; k++) {
+			if (!namesFile(names[starts[0] + k], target[k], false)) return NOWHERE;
+		}
+		return [starts[0] + target.length];
+	}
+	let reached = new Set(starts);
+	for (const name of target) {
+		const next = new Set<number>();
+		for (const start of reached) {
+			let at = start;
+			// A `**` already in `next` was read from there on.
+			while (names[at] === "**" && !next.has(at)) next.add(at++);
+			if (at < names.length && namesFile(names[at], name, true)) next.add(at + 1);
+		}
+		reached = next;
+	}
+	return [...reached];
 }
 
 /**
@@ -372,10 +413,13 @@ const BRACE_SEQUENCE_RE = /^(-?\d+|[A-Za-z])\.\.(-?\d+|[A-Za-z])(?:\.\.(-?\d+))?
  * or one after `$`, stays as written. Quotes are not known here: {@link shellBraces} leaves whole a
  * word whose braces the source quoted. A word longer than {@link MAX_BRACE_WORD_LENGTH} stays
  * whole, and at most {@link MAX_BRACE_WORDS} words are made. Once the words made for the command
- * line pass {@link MAX_BRACE_TEXT}, a word stays whole.
+ * line pass {@link MAX_BRACE_TEXT}, a word stays whole. A `search`, the `grep` tool's globs, has no
+ * sequences, lists after a `$` too, and closes at its end a brace left open (`.{netrc` is `.netrc`).
  */
-function expandBraces(word: string): string[] {
+function expandBraces(word: string, search = false): string[] {
 	if (word.length > MAX_BRACE_WORD_LENGTH || !word.includes("{")) return [word];
+	const written = word.length;
+	if (search) word += "}".repeat(Math.max(0, word.split("{").length - word.split("}").length));
 	// Each `{` with the `}` that closes it and the commas directly inside it.
 	const closes = new Map<number, number>();
 	const commas = new Map<number, number[]>();
@@ -393,8 +437,10 @@ function expandBraces(word: string): string[] {
 	// The alternatives of the brace from `start` to `end`, or `undefined` when it does not expand.
 	function alternatives(start: number, end: number): BracePart[][] | undefined {
 		const inside = commas.get(start)!;
-		if (inside.length > 0) return [start, ...inside].map((at, k) => parts(at + 1, inside[k] ?? end));
-		const sequence = BRACE_SEQUENCE_RE.exec(word.slice(start + 1, end));
+		if (inside.length > 0 || end >= written) {
+			return [start, ...inside].map((at, k) => parts(at + 1, inside[k] ?? end));
+		}
+		const sequence = search ? null : BRACE_SEQUENCE_RE.exec(word.slice(start + 1, end));
 		if (!sequence) return undefined;
 		const numeric = /\d/.test(sequence[1]);
 		if (numeric !== /\d/.test(sequence[2])) return undefined;
@@ -412,7 +458,7 @@ function expandBraces(word: string): string[] {
 		let text = "";
 		for (let i = from; i < to; i++) {
 			const end = closes.get(i);
-			const brace = end !== undefined && word[i - 1] !== "$" ? alternatives(i, end) : undefined;
+			const brace = end !== undefined && (search || word[i - 1] !== "$") ? alternatives(i, end) : undefined;
 			if (brace === undefined) {
 				text += word[i];
 				continue;
@@ -508,12 +554,18 @@ interface CredentialIndex {
 	homeNames: readonly string[];
 	/** The system credential files and omp's own credential stores. */
 	fixed: readonly CredentialFileNames[];
+	/**
+	 * Whether the paths are a file tool's, whose patterns are matched as the `grep` tool matches its
+	 * globs, not as bash does: a wildcard matches a leading `.`, and `**` any run of folders.
+	 */
+	search: boolean;
 }
 
 /** The credential names of a call's `home` and environment ({@link CredentialIndex}). */
-function credentialIndex(home: string): CredentialIndex {
+function credentialIndex(home: string, search: boolean): CredentialIndex {
 	return {
 		home,
+		search,
 		homeNames: pathNames(home),
 		fixed: [
 			...SYSTEM_CREDENTIAL_NAMES,
@@ -530,22 +582,28 @@ function credentialIndex(home: string): CredentialIndex {
  * ({@link foldsCase}). Paths are compared as written: a symlink to a location is not followed.
  */
 function credentialLocation(names: readonly string[], index: CredentialIndex): string | undefined {
+	const { homeNames, search } = index;
+	// Whether nothing is left of the path at one of `ends`, or in a search only `**`, which can name nothing.
+	const isWhole = (ends: readonly number[]) =>
+		ends.some(end => end === names.length || (search && names.slice(end).every(name => name === "**")));
 	for (const { names: fileNames, shown } of index.fixed) {
-		if (names.length === fileNames.length && fileNames.every((name, k) => namesFile(names[k], name))) return shown;
+		if (isWhole(namedUpTo(names, PATH_START, fileNames, search))) return shown;
 	}
-	const { homeNames } = index;
-	if (names.length <= homeNames.length || !homeNames.every((name, k) => namesFile(names[k], name))) return undefined;
-	const rest = names.slice(homeNames.length);
+	const inHome = namedUpTo(names, PATH_START, homeNames, search);
+	if (inHome.length === 0) return undefined;
 	for (const file of CREDENTIAL_FILE_NAMES) {
-		if (rest.length === 1 && namesFile(rest[0], file)) return `~/${file}`;
+		if (isWhole(namedUpTo(names, inHome, [file], search))) return `~/${file}`;
 	}
+	const last = foldsCase() ? names.at(-1)?.toLowerCase() : names.at(-1);
 	for (const { folder, names: folderNames, publicFiles } of CREDENTIAL_FOLDERS) {
-		if (rest.length < folderNames.length || !folderNames.every((name, k) => namesFile(rest[k], name))) continue;
-		// Bare wildcards for every component (`~/*/*/package.json`) name any folder, not this one.
-		if (!folderNames.some((_, k) => /[^*?]/.test(rest[k]))) continue;
-		const name = foldsCase() ? rest.at(-1)!.toLowerCase() : rest.at(-1)!;
+		const inFolder = namedUpTo(names, inHome, folderNames, search);
+		if (inFolder.length === 0) continue;
+		// Bare wildcards for every component of a shell word (`~/*/*/package.json`) name any folder, not this one.
+		const written = names.slice(homeNames.length, homeNames.length + folderNames.length);
+		if (!search && !written.some(name => /[^*?]/.test(name))) continue;
 		// A public file of this folder; a pattern can still name a secret of a later one (`~/.*/config`).
-		if (rest.length > folderNames.length && (publicFiles.includes(name) || name.endsWith(".pub"))) continue;
+		const isPublic = last !== undefined && (publicFiles.includes(last) || last.endsWith(".pub"));
+		if (isPublic && !inFolder.includes(names.length)) continue;
 		return `~/${folder}`;
 	}
 	return undefined;
@@ -565,7 +623,7 @@ function sentSecret(
 	for (const target of wordPaths(command, word, cwd, credentials.home)) {
 		const names = pathNames(target);
 		if (namesDotenv(names.at(-1) ?? "")) return path.basename(target);
-		if (names.length === 3 && namesFile(names[0], "proc") && namesFile(names[2], "environ")) {
+		if (names.length === 3 && namesFile(names[0], "proc", false) && namesFile(names[2], "environ", false)) {
 			return "the process environment";
 		}
 		const found = credentialLocation(names, credentials);
@@ -1591,7 +1649,7 @@ function secretSend(
  */
 function fixedPipelineHits(pipelines: readonly ShellCommand[][], home: string): (GuardHit | undefined)[] {
 	braceTextLeft = MAX_BRACE_TEXT;
-	const credentials = credentialIndex(home);
+	const credentials = credentialIndex(home, false);
 	return pipelines.map(pipeline => {
 		// The first secret a stage before the sender being checked puts out and no stage after it diverts from the
 		// pipe; each stage is read once.
@@ -1641,20 +1699,21 @@ export function findShellGuardHit(command: string, scope: ShellScope): GuardHit 
  * Applies `credential_read` to a file tool (`read`, `grep`): when any target path is in a
  * credential location, the call keeps `tier` but carries a safety override, like a critical bash
  * command. A path's brace lists are expanded first, as a search's glob matcher expands them
- * (`~/.{netrc,x}`), failing closed past {@link MAX_BRACE_TEXT}. A database path with a table or
+ * (`~/.{netrc,x}`), failing closed past {@link MAX_BRACE_TEXT}, and its wildcards match as that
+ * matcher's do ({@link CredentialIndex.search}). A database path with a table or
  * query selector (`agent.db:table`, `agent.db?q=...`) targets the database file. Internal and web
  * URLs are not files and never match.
  */
 export function fileToolApproval(tier: ToolTier, rawPaths: readonly string[], cwd: string): ToolApprovalDecision {
 	const router = InternalUrlRouter.instance();
-	const credentials = credentialIndex(os.homedir());
+	const credentials = credentialIndex(os.homedir(), true);
 	braceTextLeft = MAX_BRACE_TEXT;
 	for (const rawPath of rawPaths) {
 		const filePaths = [
 			splitPathAndSel(rawPath).path,
 			...parseSqlitePathCandidates(rawPath).map(candidate => candidate.sqlitePath),
 		];
-		for (const filePath of filePaths.flatMap(written => expandBraces(written))) {
+		for (const filePath of filePaths.flatMap(written => expandBraces(written, true))) {
 			if (filePath === "" || router.canHandle(filePath) || isReadableUrlPath(filePath)) continue;
 			let found: string | undefined;
 			try {

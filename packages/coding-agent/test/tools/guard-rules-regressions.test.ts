@@ -1064,6 +1064,57 @@ describe("guard rule review regressions", () => {
 		}
 	});
 
+	it("matches a grep path's wildcards as the search does, a leading `.` and any run of folders included", () => {
+		const grep = new GrepTool(createSession(cwd));
+		for (const target of [
+			"~/*rc",
+			"~/?netrc",
+			"~/[.]netrc",
+			"~/.[[:n:]etrc",
+			"~/.{netrc",
+			"~/*-credentials",
+			"~/?ssh/*",
+			"~/*/id_rsa",
+			"~/**/id_rsa",
+			"~/**",
+			"/etc/**/shadow",
+		]) {
+			expect({ target, rule: ruleOf(grep.approval({ pattern: "password", path: target })) }).toEqual({
+				target,
+				rule: "credential_read",
+			});
+		}
+		// A glob without a `/` matches at every depth below the session directory.
+		const fromHome = new GrepTool(createSession(os.homedir()));
+		expect(ruleOf(fromHome.approval({ pattern: "password", path: "id_*" }))).toBe("credential_read");
+		for (const target of [
+			"~/*.md",
+			"~/.{netrc}",
+			"~/**/*.pub",
+			"~/?ssh/known_hosts",
+			"~/projects/**/*rc",
+			"*rc",
+			"**/id_rsa",
+		]) {
+			expect({ target, decision: grep.approval({ pattern: "password", path: target }) }).toEqual({
+				target,
+				decision: "read",
+			});
+		}
+		// The shell's wildcards still match no leading `.`.
+		expect(bashApproval(cwd, "cat ~/*rc ~/?ssh/* ~/*/id_rsa")).toBe("exec");
+	});
+
+	it("checks a grep path with `\\` separators as the path the search opens", () => {
+		const grep = new GrepTool(createSession(cwd));
+		for (const target of ["~/.ssh\\id_rsa", "~\\.netrc", "src;~\\.ssh\\id_*"]) {
+			expect({ target, rule: ruleOf(grep.approval({ pattern: "PRIVATE", path: target })) }).toEqual({
+				target,
+				rule: "credential_read",
+			});
+		}
+	});
+
 	it("does not run the operand of a `command` that looks it up after other options", () => {
 		for (const command of ["command -p -v cat ~/.ssh/id_rsa", "command -pV cat ~/.ssh/id_rsa"]) {
 			expect({ command, decision: bashApproval(cwd, command) }).toEqual({ command, decision: "exec" });
