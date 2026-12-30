@@ -1,7 +1,8 @@
 auth "openlux" {
 	name "OpenLux"
 	login "api-key" {
-		auth-url "https://www.openlux.ai/?channel=c_kqagbctz&utm_source=omp"
+		// `channel` only counts sign-ups that arrive from omp; it changes nothing on the page.
+		auth-url "https://www.openlux.ai/?channel=c_kqagbctz"
 		instructions "Sign in to OpenLux and create an API key in the console"
 		prompt "Paste your OpenLux API key" placeholder="sk-..."
 		normalize "strip-bearer"

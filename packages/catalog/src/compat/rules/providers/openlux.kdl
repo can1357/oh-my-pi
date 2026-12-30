@@ -22,4 +22,12 @@ provider "openlux" {
 	// bundled row instead.
 	skip-cross-provider-reference-fills #true
 	discovery label="OpenLux"
+	// Qwen rows pass through to upstreams that disagree on `reasoning_effort`
+	// values: on 2026-12-30 one rejected `low` and `medium`, another rejected
+	// `high` (it takes only `xhigh`, `medium` and `low`), while
+	// `enable_thinking` true/false was honored on every probe. Qwen rides the
+	// binary toggle and never sends an effort field.
+	class "qwen" {
+		thinking-format "qwen"
+	}
 }

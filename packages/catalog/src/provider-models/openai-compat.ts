@@ -6491,17 +6491,29 @@ function openluxRowTags(tags: unknown): { image: boolean; reasoning: boolean; co
 }
 
 /**
+ * Whether an OpenLux row is a chat model served on Chat Completions. A row
+ * that omits both `model_type` and `supported_endpoint_types` is a plain
+ * OpenAI proxy and is kept; a row that carries either field must carry both
+ * positive signals (`model_type: "对话"` and an endpoint list with `openai`),
+ * since image and audio rows also advertise `openai`.
+ */
+function isOpenLuxChatCompletionsRow(entry: OpenAICompatibleModelRecord): boolean {
+	const type = entry.model_type;
+	const endpoints = entry.supported_endpoint_types;
+	if (type === undefined && endpoints === undefined) return true;
+	return type === "对话" && Array.isArray(endpoints) && endpoints.includes("openai");
+}
+
+/**
  * OpenLux model manager: OpenAI-compatible chat completions at
  * `api.openlux.ai/v1`. The keyed `/v1/models` roster is the set of models the
  * key's account group may call, so discovery is authoritative and cached per
  * key. Rows also list image, audio and video models and models served only on
- * `/v1/responses`; only `model_type: "对话"` (chat) rows whose
- * `supported_endpoint_types` include `openai` are kept, and rows that omit both
- * fields (a plain OpenAI proxy) are kept too. Rows publish no prices or limits:
- * a first-party vendor id takes context, output cap, modalities and reasoning
- * from the vendor's bundled row (a dated snapshot from its alias), other ids
- * read the row's tags. OpenLux prices depend on the account group, so no price
- * is surfaced.
+ * `/v1/responses`; `isOpenLuxChatCompletionsRow` decides which rows are kept.
+ * Rows publish no prices or limits: a first-party vendor id takes context,
+ * output cap, modalities and reasoning from the vendor's bundled row (a dated
+ * snapshot from its alias), other ids read the row's tags. OpenLux prices
+ * depend on the account group, so no price is surfaced.
  */
 export function openluxModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
 	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("openlux")!;
@@ -6517,11 +6529,7 @@ export function openluxModelManagerOptions(config?: SimpleProviderConfig): Model
 		}),
 		dynamicModelsAuthoritative: true,
 		requireApiKey: true,
-		filterModel: (entry, model) =>
-			(entry.model_type === undefined || entry.model_type === "对话") &&
-			(entry.supported_endpoint_types === undefined ||
-				(Array.isArray(entry.supported_endpoint_types) && entry.supported_endpoint_types.includes("openai"))) &&
-			!isExcludedModel("openlux", model.id),
+		filterModel: (entry, model) => isOpenLuxChatCompletionsRow(entry) && !isExcludedModel("openlux", model.id),
 		mapModel: (entry, defaults) => {
 			const references = (vendorReferences ??= createOpenLuxVendorReferenceMap());
 			// Dated snapshots (`gpt-4.1-2025-04-14`) share their alias's capabilities.

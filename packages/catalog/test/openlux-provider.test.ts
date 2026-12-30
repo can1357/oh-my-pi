@@ -4,31 +4,36 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
-import { resolveModelCacheProviderId } from "@oh-my-pi/pi-catalog/provider-models";
+import { type GeneratedProvider, getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { openluxModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { FetchImpl, Model } from "@oh-my-pi/pi-catalog/types";
+import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 
 const BASE_URL = "https://api.openlux.ai/v1";
 
-/** A `GET /v1/models` row in OpenLux's shape: no prices or limits, capabilities only in `tags`. */
-function row(id: string, options: { type?: string; endpoints?: string[]; tags?: string } = {}) {
+/**
+ * A `GET /v1/models` row in OpenLux's shape: no prices or limits, capabilities
+ * only in `tags`. `null` drops `model_type` or `supported_endpoint_types`.
+ */
+function row(id: string, options: { type?: string | null; endpoints?: string[] | null; tags?: string } = {}) {
+	const type = options.type === undefined ? "对话" : options.type;
+	const endpoints = options.endpoints === undefined ? ["openai"] : options.endpoints;
 	return {
 		id,
 		object: "model",
 		created: 1626777600,
 		owned_by: "custom",
-		supported_endpoint_types: options.endpoints ?? ["openai"],
-		model_type: options.type ?? "对话",
+		...(endpoints === null ? {} : { supported_endpoint_types: endpoints }),
+		...(type === null ? {} : { model_type: type }),
 		tags: options.tags ?? "对话",
 	};
 }
 
 function rosterFetch(rows: object[], calls?: string[]): FetchImpl {
-	return (async (input: string | URL | Request, init?: RequestInit) => {
+	const fetch: FetchImpl = async (input, init) => {
 		calls?.push(`${new Headers(init?.headers).get("authorization")} ${String(input)}`);
 		return Response.json({ object: "list", data: rows, success: true });
-	}) as FetchImpl;
+	};
+	return fetch;
 }
 
 let tempDir: string | undefined;
@@ -38,19 +43,29 @@ afterEach(async () => {
 	tempDir = undefined;
 });
 
-async function discover(rows: object[], options: { apiKey?: string; calls?: string[]; cacheDbPath?: string } = {}) {
+async function discover(
+	rows: object[],
+	options: {
+		apiKey?: string;
+		baseUrl?: string;
+		calls?: string[];
+		cacheDbPath?: string;
+		strategy?: "online" | "online-if-uncached";
+	} = {},
+) {
 	tempDir ??= await fs.mkdtemp(path.join(os.tmpdir(), "omp-openlux-"));
 	const result = await resolveProviderModels(
 		{
 			...openluxModelManagerOptions({
 				apiKey: options.apiKey ?? "sk-openlux",
+				baseUrl: options.baseUrl,
 				fetch: rosterFetch(rows, options.calls),
 			}),
 			cacheDbPath: options.cacheDbPath ?? path.join(tempDir, "models.db"),
 		},
-		"online",
+		options.strategy ?? "online",
 	);
-	return new Map(result.models.map(model => [model.id, model as Model<"openai-completions">]));
+	return new Map(result.models.map(model => [model.id, model]));
 }
 
 describe("OpenLux discovery", () => {
@@ -83,18 +98,29 @@ describe("OpenLux discovery", () => {
 		expect([...byId.keys()]).toEqual(["gpt-5.4-nano"]);
 	});
 
-	test("first-party vendor ids take the vendor's limits, modalities and reasoning, not another gateway's", async () => {
-		const vendors = {
-			"claude-sonnet-5": "anthropic",
-			"gpt-5.4-nano": "openai",
-			"gemini-3.1-flash-lite": "google",
-			"glm-5.3": "zai",
-		} as const;
-		// Deliberately sparse tags: the vendor row is the source of truth.
-		const byId = await discover(Object.keys(vendors).map(id => row(id)));
+	test("drops partial rows that carry only one of model_type and supported_endpoint_types", async () => {
+		const byId = await discover([
+			// Chat type but no endpoint list: no evidence it is served on Chat Completions.
+			row("chat-without-endpoints", { endpoints: null }),
+			// `openai` endpoint but no type: image and audio rows advertise `openai` too.
+			row("endpoints-without-type", { type: null }),
+			row("gpt-5.4-nano"),
+		]);
+		expect([...byId.keys()]).toEqual(["gpt-5.4-nano"]);
+	});
 
-		for (const id in vendors) {
-			const vendor = getBundledModel(vendors[id as keyof typeof vendors], id);
+	test("first-party vendor ids take the vendor's limits, modalities and reasoning, not another gateway's", async () => {
+		const vendors: ReadonlyArray<readonly [id: string, vendor: GeneratedProvider]> = [
+			["claude-sonnet-5", "anthropic"],
+			["gpt-5.4-nano", "openai"],
+			["gemini-3.1-flash-lite", "google"],
+			["glm-5.3", "zai"],
+		];
+		// Deliberately sparse tags: the vendor row is the source of truth.
+		const byId = await discover(vendors.map(([id]) => row(id)));
+
+		for (const [id, provider] of vendors) {
+			const vendor = getBundledModel(provider, id);
 			expect(byId.get(id)).toMatchObject({
 				name: vendor.name,
 				reasoning: vendor.reasoning,
@@ -149,26 +175,46 @@ describe("OpenLux discovery", () => {
 		expect(getBundledModels("openlux")).toEqual([]);
 	});
 
-	test("a second key never reads the first key's cached roster", async () => {
+	test("the cached roster is served only to the same key at the same endpoint", async () => {
 		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-openlux-"));
 		const cacheDbPath = path.join(tempDir, "shared.db");
 		const first = await discover([row("claude-sonnet-5")], { apiKey: "sk-a", cacheDbPath });
 		expect([...first.keys()]).toEqual(["claude-sonnet-5"]);
 
-		expect(resolveModelCacheProviderId("openlux", { apiKey: "sk-a" })).not.toBe(
-			resolveModelCacheProviderId("openlux", { apiKey: "sk-b" }),
-		);
+		// Same key, same endpoint: key A's stored roster, with no fetch.
+		const hitCalls: string[] = [];
+		const hit = await discover([row("gpt-5.4-nano")], {
+			apiKey: "sk-a",
+			calls: hitCalls,
+			cacheDbPath,
+			strategy: "online-if-uncached",
+		});
+		expect(hitCalls).toEqual([]);
+		expect([...hit.keys()]).toEqual(["claude-sonnet-5"]);
 
-		const calls: string[] = [];
-		const second = await resolveProviderModels(
-			{
-				...openluxModelManagerOptions({ apiKey: "sk-b", fetch: rosterFetch([row("gpt-5.4-nano")], calls) }),
-				cacheDbPath,
-			},
-			"online-if-uncached",
-		);
-		expect(calls[0]).toBe(`Bearer sk-b ${BASE_URL}/models`);
-		expect(second.models.map(model => model.id)).toEqual(["gpt-5.4-nano"]);
+		// Another key misses and fetches its own roster.
+		const otherKeyCalls: string[] = [];
+		const otherKey = await discover([row("gpt-5.4-nano")], {
+			apiKey: "sk-b",
+			calls: otherKeyCalls,
+			cacheDbPath,
+			strategy: "online-if-uncached",
+		});
+		expect(otherKeyCalls).toEqual([`Bearer sk-b ${BASE_URL}/models`]);
+		expect([...otherKey.keys()]).toEqual(["gpt-5.4-nano"]);
+
+		// The same key at another endpoint misses too.
+		const otherBaseUrl = "https://openlux.example.test/v1";
+		const otherEndpointCalls: string[] = [];
+		const otherEndpoint = await discover([row("gpt-5.4-nano")], {
+			apiKey: "sk-a",
+			baseUrl: otherBaseUrl,
+			calls: otherEndpointCalls,
+			cacheDbPath,
+			strategy: "online-if-uncached",
+		});
+		expect(otherEndpointCalls).toEqual([`Bearer sk-a ${otherBaseUrl}/models`]);
+		expect([...otherEndpoint.keys()]).toEqual(["gpt-5.4-nano"]);
 	});
 });
 
