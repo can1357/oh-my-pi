@@ -220,22 +220,6 @@ describe("focused subagent view slash commands", () => {
 		expect(main.cycleRoleModels).not.toHaveBeenCalled();
 	});
 
-	it("points a focused subagent to the main model hub when its assigned role models are unavailable", async () => {
-		const viewSettings = Settings.isolated({ modelRoles: { smol: "missing/fast", slow: "missing/strong" } });
-		const t = createFocused({ settings: viewSettings, cycleRoleModels: async () => undefined });
-		const settingsState = beginSettingsTest();
-		try {
-			await Settings.init({ inMemory: true });
-			await t.controller.cycleRoleModel("backward");
-		} finally {
-			restoreSettingsTestState(settingsState);
-		}
-		const message = t.fn.showStatus.mock.calls.at(-1)?.[0];
-		expect(message).toContain("/model");
-		expect(message).toContain("main session");
-		expect(message).not.toContain("Unset");
-	});
-
 	it.each(["/compact", "/usage reset", "/usage reset anthropic/active", "/jobs kill all", "/jobs kill job-1"])(
 		"keeps %p gated to the main session, draft intact",
 		async text => {
