@@ -1305,6 +1305,7 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 			): Promise<ReadableStream<Uint8Array>> => {
 				let clearWatchdog: (() => void) | undefined;
 				let watchdogSignal: AbortSignal | undefined;
+				let attempts = 0;
 				let response: Response;
 				// The verdict describes the latest request only: a regional 404's veto must not
 				// leak into the global fallback attempt.
@@ -1316,7 +1317,8 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 						body: requestBody,
 						signal: options?.signal,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
-						prepareInit: () => {
+						prepareInit: attempt => {
+							attempts = attempt + 1;
 							clearWatchdog?.();
 							const watchdog = armPreResponseTimeout(options?.signal, firstEventTimeoutMs);
 							clearWatchdog = watchdog.clear;
@@ -1329,7 +1331,13 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 						timeout: false,
 					});
 					if (!response.ok) {
-						if (response.status === 429 || getShouldRetryFromHeaders(response.headers) === false) {
+						// A continuation resume (`maxAttempts` > 1) leaves a transient status to the transport, which
+						// retried it or returned it at once for a `Retry-After` past its cap.
+						if (
+							response.status === 429 ||
+							getShouldRetryFromHeaders(response.headers) === false ||
+							(maxAttempts > 1 && AIError.isTransientStatus(response.status))
+						) {
 							skipOuterProviderRetry = true;
 						}
 						const errorText = await response.text().catch(() => "");
@@ -1340,7 +1348,10 @@ function streamGoogleGenAIOnce<T extends "google-generative-ai" | "google-vertex
 						);
 					}
 				} catch (error) {
-					if (watchdogSignal?.aborted && !options?.signal?.aborted) {
+					// The watchdog's own timeout, or a resume's network error on its last transport attempt.
+					const transportExhausted =
+						maxAttempts > 1 && attempts >= maxAttempts && !(error instanceof AIError.GoogleApiError);
+					if ((watchdogSignal?.aborted || transportExhausted) && !options?.signal?.aborted) {
 						skipOuterProviderRetry = true;
 					}
 					throw error;

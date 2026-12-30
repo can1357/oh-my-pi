@@ -137,3 +137,90 @@ describe("Google output continuation (Gemini API path)", () => {
 		expect(result.errorMessage).toContain("timed out");
 	});
 });
+
+// A resume retries in the transport (`CONTINUATION_MAX_ATTEMPTS`); the initial request makes one attempt and leaves
+// retrying to the stream replay. The first segment streams nothing, so the turn is still uncommitted, and replayable,
+// when its resume fails.
+const emptyFirstSegment = [
+	{
+		candidates: [
+			{
+				content: { role: "model", parts: [{ text: "" }] },
+				finishReason: "CONTINUATION",
+				continuationToken: "tok-1",
+			},
+		],
+		usageMetadata: { promptTokenCount: 10, totalTokenCount: 10 },
+	},
+];
+const finalSegment = [secondSegment[1]];
+
+const connectionReset = (): Response => {
+	throw new TypeError("fetch failed", { cause: Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }) });
+};
+
+const tokens = (bodies: { continuationToken?: unknown }[]) => bodies.map(body => body.continuationToken);
+
+function streamWithoutWaits(fetch: FetchImpl, maxRetryDelayMs = 0): Promise<AssistantMessage> {
+	return streamGoogle(genaiModel, context, {
+		apiKey: "k",
+		fetch,
+		maxRetryDelayMs,
+		providerRetryWait: async () => {},
+	}).result();
+}
+
+describe("Google continuation resume vs the stream replay", () => {
+	it.each([
+		["an HTTP 503", overloaded],
+		["a network error", connectionReset],
+	])("does not resend the turn after every resume attempt fails with %s", async (_kind, fail) => {
+		const { fetch, bodies } = bodyFetch(body =>
+			body.continuationToken === undefined ? sseResponse(emptyFirstSegment) : fail(),
+		);
+		const result = await streamWithoutWaits(fetch);
+
+		expect(result.stopReason).toBe("error");
+		expect(tokens(bodies)).toEqual([undefined, ...Array(CONTINUATION_MAX_ATTEMPTS).fill("tok-1")]);
+	});
+
+	it("does not resend the turn after a resume gets a Retry-After past the retry cap", async () => {
+		const { fetch, bodies } = bodyFetch(body =>
+			body.continuationToken === undefined
+				? sseResponse(emptyFirstSegment)
+				: new Response("overloaded", { status: 503, headers: { "retry-after": "120" } }),
+		);
+		const result = await streamWithoutWaits(fetch, 1000);
+
+		// The transport returns this 503 at once, without a retry, because its wait exceeds the cap.
+		expect(result.stopReason).toBe("error");
+		expect(tokens(bodies)).toEqual([undefined, "tok-1"]);
+	});
+
+	it("still replays the turn when a resume fails before its transport retries are spent", async () => {
+		let resumes = 0;
+		const { fetch, bodies } = bodyFetch(body => {
+			if (body.continuationToken === undefined) return sseResponse(emptyFirstSegment);
+			resumes++;
+			if (resumes > 1) return sseResponse(finalSegment);
+			// The transport reads a retryable status's body before it retries; a reset there ends the resume.
+			const resetBody = new ReadableStream({ start: controller => controller.error(new Error("read ECONNRESET")) });
+			return new Response(resetBody, { status: 503 });
+		});
+		const result = await streamWithoutWaits(fetch);
+
+		expect(result.stopReason).toBe("stop");
+		expect(result.content.filter(block => block.type === "text").map(block => block.text)).toEqual(["42"]);
+		expect(tokens(bodies)).toEqual([undefined, "tok-1", undefined, "tok-1"]);
+	});
+
+	it("still replays a failed initial request once", async () => {
+		const { fetch, bodies } = bodyFetch((_body, attempt) =>
+			attempt === 1 ? overloaded() : sseResponse(finalSegment),
+		);
+		const result = await streamWithoutWaits(fetch);
+
+		expect(result.stopReason).toBe("stop");
+		expect(tokens(bodies)).toEqual([undefined, undefined]);
+	});
+});
