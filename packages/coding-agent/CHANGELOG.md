@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Cache warming prices a native bridge compaction at the Standard speed it is sent at, instead of doubling its cost after a Fast turn ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Cache warming prices a native bridge compaction at the Standard speed it is sent at, instead of doubling its cost after a Fast turn ([#25193](https://github.com/can1357/oh-my-pi/pull/25193) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.9.1] - 2026-12-30
 
