@@ -1024,6 +1024,24 @@ export function readCacheForHeaderRestore<TApi extends Api>(
 	return readCache(providerId, ttlMs, now, dbPath, "restoreHeaders");
 }
 
+/** The namespace starting with `prefix` whose complete discovered list was written last, if any. */
+export function newestModelCacheNamespace(prefix: string, dbPath?: string): string | undefined {
+	try {
+		const { resolvedPath, shared } = resolveCacheDb(dbPath);
+		return runModelCacheDb(resolvedPath, shared, db =>
+			db
+				.query<{ provider_id: string }, [string, string, number]>(
+					`SELECT provider_id FROM model_cache
+					WHERE provider_id >= ? AND provider_id < ? AND version = ? AND authoritative = 1
+					ORDER BY updated_at DESC LIMIT 1`,
+				)
+				.get(prefix, `${prefix}\u{10ffff}`, CACHE_SCHEMA_VERSION),
+		)?.provider_id;
+	} catch {
+		return undefined;
+	}
+}
+
 type CacheRead = "shared" | "restoreHeaders";
 
 function forReader<TApi extends Api>(entry: CacheEntry<TApi> | null, use: CacheRead): CacheEntry<TApi> | null {
