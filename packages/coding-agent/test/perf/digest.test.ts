@@ -3,15 +3,22 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { closeDaemonClient } from "@oh-my-pi/pi-coding-agent/daemon/client";
 import type { ModuleClient, ModuleContext } from "@oh-my-pi/pi-coding-agent/daemon/module";
-import { PERF_PING_METHOD, perfModule } from "@oh-my-pi/pi-coding-agent/daemon/modules/perf";
+import { PERF_KIND, PERF_PING_METHOD, perfModule, pingPerfDaemon } from "@oh-my-pi/pi-coding-agent/daemon/modules/perf";
+import { daemonEndpoint } from "@oh-my-pi/pi-coding-agent/daemon/paths";
+import { DAEMON_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/daemon/protocol";
+import { DaemonStore } from "@oh-my-pi/pi-coding-agent/daemon/store";
+import { type UnitConnection, UnitTable } from "@oh-my-pi/pi-coding-agent/daemon/units";
 import { aggregatePerfDir } from "@oh-my-pi/pi-coding-agent/perf/aggregate";
 import { perfPushTarget, sendPerfDigest } from "@oh-my-pi/pi-coding-agent/perf/digest";
 import type { PerfWindow } from "@oh-my-pi/pi-coding-agent/perf/protocol";
 import { loadPerfReport } from "@oh-my-pi/pi-coding-agent/perf/report";
 import { cfgDevPerfPushEndpoint } from "@oh-my-pi/pi-coding-agent/perf/settings";
 import { walPath } from "@oh-my-pi/pi-coding-agent/perf/wal";
+import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
 import { logger } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
 const NOW = Date.UTC(2026, 11, 9, 13);
 const MINUTE_MS = 60_000;
@@ -225,6 +232,167 @@ describe("perf daemon module", () => {
 	});
 });
 
+async function servePerfDaemon(
+	caps: Record<string, number>,
+	onCall: (params: unknown) => Promise<unknown> | unknown,
+): Promise<{ calls: unknown[]; close(): Promise<void> }> {
+	const calls: unknown[] = [];
+	const connections = new Set<IpcConnection>();
+	const ipc = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, connection => {
+		connections.add(connection);
+		let welcomed = false;
+		connection.start(
+			line => {
+				if (!welcomed) {
+					welcomed = true;
+					connection.send(
+						JSON.stringify({
+							v: DAEMON_PROTOCOL_VERSION,
+							daemon: { pid: process.pid, build: "0.0.1+1", startedAt: 1 },
+							caps,
+						}),
+					);
+					return;
+				}
+				const request = JSON.parse(line) as {
+					id: string;
+					op: string;
+					module?: string;
+					method?: string;
+					params?: unknown;
+				};
+				if (request.op === "upgrade") {
+					connection.send(JSON.stringify({ id: request.id, ok: true, result: { reexec: false, reason: "busy" } }));
+					return;
+				}
+				if (request.op !== "call" || request.module !== PERF_KIND || request.method !== PERF_PING_METHOD) {
+					connection.send(JSON.stringify({ id: request.id, ok: false, error: `unexpected op: ${request.op}` }));
+					return;
+				}
+				calls.push(request.params);
+				void Promise.resolve()
+					.then(() => onCall(request.params))
+					.then(
+						result => connection.send(JSON.stringify({ id: request.id, ok: true, result })),
+						error => connection.send(JSON.stringify({ id: request.id, ok: false, error: String(error) })),
+					);
+			},
+			() => connections.delete(connection),
+		);
+	});
+	return {
+		calls,
+		async close() {
+			await closeDaemonClient();
+			for (const connection of connections) connection.destroy();
+			await ipc.close();
+		},
+	};
+}
+
+describe("pingPerfDaemon", () => {
+	it("sends only dir to a strict v1 daemon even when a push target is configured", async () => {
+		const harness = await IsolatedDaemon.create();
+		const registered: string[] = [];
+		const daemon = await servePerfDaemon({ [PERF_KIND]: 1 }, params => {
+			if (
+				typeof params !== "object" ||
+				params === null ||
+				Array.isArray(params) ||
+				Object.keys(params).length !== 1 ||
+				typeof (params as { dir?: unknown }).dir !== "string" ||
+				(params as { dir: string }).dir.length === 0
+			) {
+				throw new Error(`unexpected v1 ping params: ${JSON.stringify(params)}`);
+			}
+			registered.push((params as { dir: string }).dir);
+			return {};
+		});
+		try {
+			const push = { endpoint: `http://127.0.0.1:${server.port}/intake`, token: TOKEN };
+			await pingPerfDaemon(dir, push);
+			expect(daemon.calls).toEqual([{ dir }]);
+			expect(registered).toEqual([dir]);
+			expect(requests).toHaveLength(0);
+		} finally {
+			await daemon.close();
+			await harness.dispose();
+		}
+	});
+
+	it("keeps caps.perf at 1 for v1 clients and sends push only when configured to the current daemon", async () => {
+		const harness = await IsolatedDaemon.create();
+		const store = DaemonStore.open(path.join(harness.dir, "daemon.db"));
+		const table = new UnitTable({
+			store,
+			modules: [perfModule],
+			resumed: false,
+			leaseGraceMs: 1_000,
+			onLivenessChange() {},
+		});
+		await table.start();
+		const connection: UnitConnection = {
+			client: { connectionId: "c", pid: 1, build: "test" },
+			closed: false,
+			send() {},
+		};
+		const caps = table.caps();
+		const daemon = await servePerfDaemon(
+			caps,
+			async params =>
+				(await table.call(connection, { op: "call", module: PERF_KIND, method: PERF_PING_METHOD, params })).result,
+		);
+		try {
+			expect(caps[PERF_KIND]).toBe(1);
+
+			const arrived = Promise.withResolvers<void>();
+			server.reload({
+				async fetch(request) {
+					requests.push({ headers: request.headers, body: (await request.json()) as Record<string, unknown> });
+					arrived.resolve();
+					return new Response(null, { status: 202 });
+				},
+			});
+			await Bun.write(walPath(dir, 1, NOW), `${JSON.stringify(window(Date.now()))}\n`);
+			await aggregatePerfDir(dir);
+
+			await pingPerfDaemon(dir);
+			await perfModule.dispose!();
+			expect(daemon.calls).toEqual([{ dir }]);
+			expect(requests).toHaveLength(0);
+
+			const push = { endpoint: `http://127.0.0.1:${server.port}/intake`, token: TOKEN };
+			await pingPerfDaemon(dir, push);
+			await arrived.promise;
+			await perfModule.dispose!();
+			expect(daemon.calls).toEqual([{ dir }, { dir, push }]);
+			expect(requests).toHaveLength(1);
+		} finally {
+			await daemon.close();
+			await table.shutdown();
+			store.close();
+			await harness.dispose();
+		}
+	});
+
+	it.each<[Record<string, number>, boolean]>([
+		[{}, false],
+		[{ [PERF_KIND]: 2 }, false],
+		[{ [PERF_KIND]: 2, "perf.push": 1 }, false],
+		[{ [PERF_KIND]: 1, "perf.push": 2 }, true],
+	])("handles caps %j without sending an unsupported ping or push field", async (caps, expectsDirPing) => {
+		const harness = await IsolatedDaemon.create();
+		const daemon = await servePerfDaemon(caps, () => ({}));
+		try {
+			const push = { endpoint: `http://127.0.0.1:${server.port}/intake`, token: TOKEN };
+			await pingPerfDaemon(dir, push);
+			expect(daemon.calls).toEqual(expectsDirPing ? [{ dir }] : []);
+		} finally {
+			await daemon.close();
+			await harness.dispose();
+		}
+	});
+});
 describe("perfPushTarget", () => {
 	const endpoint = "https://example.com/intake/owner/repo";
 

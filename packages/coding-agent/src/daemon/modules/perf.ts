@@ -24,13 +24,12 @@ import { DAEMON_DIR_ENV } from "../protocol";
 
 /** Module kind and `caps` key. */
 export const PERF_KIND = "perf";
-/** Bumped on incompatible changes to {@link PERF_PING_METHOD}'s params. */
-export const PERF_VERSION = 2;
-/**
- * The version before pings carried a `push` target: `{ dir }` only. Still spoken to a daemon whose upgrade
- * is deferred while busy, so WAL aggregation keeps working until it restarts.
- */
-const PERF_VERSION_DIR_ONLY = 1;
+/** Version of the base `{ dir }` ping contract on {@link PERF_PING_METHOD}. */
+export const PERF_VERSION = 1;
+/** Separate `caps` key advertised when {@link PERF_PING_METHOD} also accepts a `push` target. */
+export const PERF_PUSH_CAP = "perf.push";
+/** Version of the optional `push` field on {@link PERF_PING_METHOD}. */
+export const PERF_PUSH_VERSION = 1;
 /** Call method: params `{ dir, push? }`, the WAL directory to drain and where its digest goes; result `{}`. */
 export const PERF_PING_METHOD = "ping";
 /** How long after a ping the pinged directories are drained. */
@@ -88,6 +87,7 @@ function digest(dir: string, push: PerfPush): void {
 export const perfModule: DaemonModule = {
 	kind: PERF_KIND,
 	version: PERF_VERSION,
+	caps: { [PERF_PUSH_CAP]: PERF_PUSH_VERSION },
 	policy: noUnits,
 	open: noUnits,
 	init() {
@@ -123,13 +123,15 @@ export const perfModule: DaemonModule = {
 // ── Client half ──────────────────────────────────────────────────────
 
 /**
- * Tell the daemon (starting it when none runs) that `dir` receives sampling windows and that its
- * digest goes to `push`; a daemon without the module is left alone.
+ * Tell the daemon (starting it when none runs) that `dir` receives sampling windows and, when the
+ * daemon advertises {@link PERF_PUSH_CAP}, that its digest goes to `push`; a daemon without the
+ * module is left alone.
  */
 export async function pingPerfDaemon(dir: string, push?: PerfPush): Promise<void> {
 	const daemon = await daemonClient();
-	const version = daemon.welcome.caps[PERF_KIND];
-	// An older daemon rejects `push` outright, which would also lose the ping's `dir`.
-	if (version !== PERF_VERSION_DIR_ONLY && version !== PERF_VERSION) return;
-	await daemon.call(PERF_KIND, PERF_PING_METHOD, push && version === PERF_VERSION ? { dir, push } : { dir });
+	const { caps } = daemon.welcome;
+	if (caps[PERF_KIND] !== PERF_VERSION) return;
+	// Older v1 daemons reject `push` outright, which would also lose the ping's `dir`.
+	const params = push && caps[PERF_PUSH_CAP] === PERF_PUSH_VERSION ? { dir, push } : { dir };
+	await daemon.call(PERF_KIND, PERF_PING_METHOD, params);
 }

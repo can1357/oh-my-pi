@@ -77,7 +77,7 @@ export interface DaemonHello {
 export interface DaemonWelcome {
 	v: number;
 	daemon: { pid: number; build: string; startedAt: number };
-	/** Module kind -> module protocol version. */
+	/** Module kind (and any extra module capabilities) -> protocol version. */
 	caps: Record<string, number>;
 }
 
