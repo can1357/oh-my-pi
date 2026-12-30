@@ -1110,8 +1110,9 @@ export interface CreateAgentSessionOptions {
 	 * Whether this top-level session takes over, until disposed, the process-global state that
 	 * follows one settings instance (setting effects and capability provider toggles), and publishes
 	 * its skills and rules as the lists `skill://` and `rule://` read for a caller that names no
-	 * session. Helper sessions a host session spawns on its behalf (security scan, agent-spec
-	 * generation) pass `false`. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
+	 * session. Disposing it also ends every subagent in the process. Helper sessions a host session
+	 * spawns on its behalf (security scan, agent-spec generation) pass `false`, and end only the
+	 * subagents in their own spawn tree. Subagents (`parentTaskPrefix`/`taskDepth`) never bind. Default: true.
 	 */
 	bindProcessState?: boolean;
 	/** Task recursion depth (for subagent sessions). Default: 0 */
@@ -1175,6 +1176,11 @@ export interface CreateAgentSessionOptions {
 	 * (`ToolSession.getRootSessionId`). Undefined for a main session, and for a subagent spawned under none.
 	 */
 	rootSessionId?: string;
+	/**
+	 * `instanceKey` of the top-level session this subagent and its own spawns end with. Undefined for a top-level
+	 * session, which owns what it spawns.
+	 */
+	ownerKey?: string;
 
 	/** Session manager. Default: session stored under the configured agentDir sessions root */
 	sessionManager?: SessionManager;
@@ -2262,6 +2268,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				cacheDbPath: getModelDbPath(agentDir),
 			},
 		);
+	const ownedRegistry = options.modelRegistry ? undefined : modelRegistry;
+	if (ownedRegistry) startupCleanup.defer(() => ownedRegistry.dispose());
 	let prewalk = options.prewalk;
 	let deferredPrewalk = options.deferredPrewalk;
 	// Track whether we internally created the authStorage so we can close it
@@ -3140,6 +3148,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				session ? session.trackEvalExecution(execution, abortController) : execution,
 			getSessionId: () => sessionManager.getSessionId?.() ?? null,
 			getRootSessionId: () => options.rootSessionId,
+			getOwnerKey: () => options.ownerKey ?? (isSubagentSession ? undefined : session?.instanceKey),
 			isDisposed: () => session?.isDisposed ?? false,
 			getHindsightSessionState: () => session?.getHindsightSessionState(),
 			getMnemopiSessionState: () => session?.getMnemopiSessionState(),
@@ -5376,6 +5385,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			kind: agentKind,
 			parentId: options.parentAgentId,
 			parentSessionKey: options.parentSessionKey,
+			ownerKey: options.ownerKey,
 			history: options.rootSessionId === undefined ? undefined : { rootSessionId: options.rootSessionId },
 			session: null,
 			sessionFile: sessionManager.getSessionFile() ?? null,
@@ -7182,7 +7192,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						await vibeRegistry.suspendScope(vibeRegistry.ownerScope(vibeParentSession), scopedAsyncJobManager);
 						// A helper session ends before its host, whose subagents must stay.
 						const lifecycle = AgentLifecycleManager.global();
-						await (bindsProcessState ? lifecycle.dispose() : lifecycle.releaseDescendants(resolvedAgentId));
+						await (bindsProcessState ? lifecycle.dispose() : lifecycle.releaseOwned(session.instanceKey));
 					}
 					await originalDispose(disposeOptions);
 				} finally {
@@ -7201,6 +7211,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					unregisterUnlessParked();
 					unsubscribeCredentialDisabled();
 					unsubscribeMediaCredentials?.();
+					ownedRegistry?.dispose();
 					unbindSessionEffects?.();
 					restoreProviderToggles?.();
 					unsubscribeMcpNotifications?.();

@@ -5,6 +5,14 @@
 ### Fixed
 
 - Fixed `omp usage` dropping the re-login hint for an account whose usage request was rejected (401/403) when a later probe only timed out or failed transiently ([#23723](https://github.com/can1357/oh-my-pi/issues/23723), [#24081](https://github.com/can1357/oh-my-pi/pull/24081) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Direct Anthropic Fast mode turns now report the served priority tier, count as premium requests, and reflect Anthropic's 2x Fast mode pricing without attributing primary Fast speed to unattested server-side fallbacks ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
+- Several long replies streaming at once through `omp auth-gateway` to omp clients no longer use up its memory ([#24919](https://github.com/can1357/oh-my-pi/issues/24919))
+- `omp auth-gateway serve` now limits conversations kept between turns by memory (1 GB by default) as well as to 256, and drops the least recently used past it ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
+- When a provider rejects an API key, auth broker clients can now retry with another stored key for that provider ([#24936](https://github.com/can1357/oh-my-pi/pull/24936) by [@DragonFSKY](https://github.com/DragonFSKY)).
+- Azure OpenAI Responses no longer replays a request after a transient HTTP error response that its transport already retried or chose not to retry ([#24960](https://github.com/can1357/oh-my-pi/pull/24960) by [@sjawhar](https://github.com/sjawhar))
+- Provider retries no longer treat a non-400 client error as Aliyun's flaky multimodal gateway error because its message matches that error's text ([#24977](https://github.com/can1357/oh-my-pi/pull/24977) by [@sjawhar](https://github.com/sjawhar))
+- The auth broker no longer retries background refreshes for logins without a refresh token or warns that an access-only MCP login has expired based on a guessed lifetime ([#24999](https://github.com/can1357/oh-my-pi/issues/24999)).
+- Mistral requests no longer emit orphaned or duplicate assistant bridge messages when empty user or developer messages follow tool results ([#25009](https://github.com/can1357/oh-my-pi/pull/25009) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.9.0] - 2026-12-29
 
@@ -21,6 +29,9 @@
 - DeepSeek V4.1 Flash and Muse Glimmer 1.5 on Stencil now generate edits in the edit tool’s required format, without leading Markdown fences or missing file headers.
 - Added `ContextSnapshot.archiveFrames` to show how many snapcompact archive frames were included in the request that produced a reply ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz)).
 - Codex usage reports now show the purchased credit balance, whether those credits can still be used, and whether the plan reports any included usage remaining. These details are available through `UsageReport.credits`, the auth broker and gateway `/v1/usage` endpoint, and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
+- Auth brokers can take a login over from another store with `POST /v1/credential/adopt` (`AuthBrokerClient.adoptCredential`): the broker refreshes it first and says whether it now owns it
+- A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
+- Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed
 
