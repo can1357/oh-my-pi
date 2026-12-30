@@ -2,9 +2,9 @@
  * `write`: the file in a muted rounded frame tinted by state, headed
  * `✎ Write: icon path · N lines · made executable!` (the spinner while
  * working; no glyph while the call's spinner is stopped). The call follows
- * the streaming content (the last {@link STREAM_ROWS} lines while
+ * the streaming content (the last {@link STREAM_ROWS} rows while
  * collapsed, `streaming` in the bottom edge until the args are final); the
- * result shows the first {@link PREVIEW_ROWS} lines then `… N more lines`,
+ * result shows the first {@link PREVIEW_ROWS} rows then `… N more lines`,
  * the progress text while partial and the diagnostics tree.
  *
  * `write-card`: a URL write's status line (`⏳ IRC ➤ Reviewer`, `✔ Config:
@@ -24,9 +24,9 @@ import { diagnosticsRows, fileLink, sectionDiagnostics, wrapGutterRow } from "./
 import { bracketed, expandHint, frameInner, frameRows, isActive, spinnerGlyph, statusIcon } from "./frame";
 import { defineToolLook, type ToolProps, toolProps } from "./look";
 
-/** Lines a collapsed result shows. */
+/** Wrapped rows a collapsed result shows. */
 const PREVIEW_ROWS = 6;
-/** Lines a collapsed streaming call shows (its tail). */
+/** Wrapped rows a collapsed streaming call shows (its tail). */
 const STREAM_ROWS = 12;
 /** Narrowest line-number gutter (stable while a file streams in). */
 const GUTTER_MIN = 3;
@@ -70,25 +70,35 @@ function sourceRows(cx: PaintContext, source: UiNode, term: WriteTerm, expanded:
 	const lines = text.split("\n");
 	const total = lines.length;
 	const gutter = Math.max(GUTTER_MIN, String(total).length);
+	// Highlight from the top so the streaming tail keeps the file's lexical state.
+	const highlighted = term.call
+		? codeLines(theme, text, lang ?? "text", term.streaming === true)
+		: highlightCode(expanded ? text : lines.slice(0, PREVIEW_ROWS).join("\n"), lang, theme);
+	const wrapLine = (line: string, i: number) => wrapGutterRow(theme, i + 1, gutter, replaceTabs(line), inner);
+	if (expanded) return highlighted.flatMap(wrapLine);
+
 	const rows: string[] = [];
-	if (term.call) {
-		if (total === 1 && lines[0] === "") return [];
-		const start = expanded ? 0 : Math.max(0, total - STREAM_ROWS);
-		// Highlight from the top so the shown tail keeps the file's lexical state.
-		const highlighted = codeLines(theme, text, lang ?? "text", term.streaming === true).slice(start);
-		if (start > 0) rows.push(theme.fg("dim", `… (${start} earlier line${start === 1 ? "" : "s"})`));
-		highlighted.forEach((line, i) =>
-			rows.push(...wrapGutterRow(theme, start + i + 1, gutter, replaceTabs(line), inner)),
-		);
-		return rows;
+	const limit = term.call ? STREAM_ROWS : PREVIEW_ROWS;
+	let shown = 0;
+	let clipped = false;
+	while (shown < highlighted.length && rows.length < limit) {
+		const i = term.call ? highlighted.length - 1 - shown : shown;
+		const wrapped = wrapLine(highlighted[i]!, i);
+		const room = limit - rows.length;
+		if (term.call) rows.unshift(...wrapped.slice(-room));
+		else rows.push(...wrapped.slice(0, room));
+		clipped = wrapped.length > room;
+		shown++;
 	}
-	const shown = expanded ? total : Math.min(total, PREVIEW_ROWS);
-	highlightCode(lines.slice(0, shown).join("\n"), lang, theme).forEach((line, i) =>
-		rows.push(...wrapGutterRow(theme, i + 1, gutter, replaceTabs(line), inner)),
-	);
 	const hidden = total - shown;
-	if (!expanded && hidden > 0)
-		rows.push(theme.fg("dim", `… ${hidden} more line${hidden === 1 ? "" : "s"} ${expandHint(theme)}`));
+	if (!clipped && hidden === 0) return rows;
+	if (term.call) {
+		const marker = hidden > 0 ? `… (${hidden} earlier line${hidden === 1 ? "" : "s"})` : "…";
+		rows.unshift(theme.fg("dim", marker));
+	} else {
+		const marker = hidden > 0 ? `… ${hidden} more line${hidden === 1 ? "" : "s"}` : "…";
+		rows.push(theme.fg("dim", `${marker} ${expandHint(theme)}`));
+	}
 	return rows;
 }
 
