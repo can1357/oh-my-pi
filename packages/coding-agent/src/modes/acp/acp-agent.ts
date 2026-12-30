@@ -2159,18 +2159,6 @@ export class AcpAgent implements Agent {
 		return stored;
 	}
 
-	/** Persist which durable session `record`'s handle now stands for. */
-	#rememberHandleSession(record: ManagedSessionRecord): void {
-		const handle = record.protocolSessionId;
-		const sessionId = record.session.sessionId;
-		this.#updateHandleMap(handles => {
-			if (sessionId === handle ? !(handle in handles) : handles[handle] === sessionId) return false;
-			if (sessionId === handle) delete handles[handle];
-			else handles[handle] = sessionId;
-			return true;
-		}).catch(error => logger.warn("Failed to record ACP session handle", { handle, sessionId, error }));
-	}
-
 	/** Queue a change to the handle map; it is written only when `update` returns true. */
 	#updateHandleMap(update: (handles: Record<string, string | null>) => boolean): Promise<void> {
 		const write = this.#handleWrites.then(async () => {
@@ -2250,10 +2238,7 @@ export class AcpAgent implements Agent {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.sessionManager.joinThread(protocolSessionId);
-		const unsubscribeSessionChange = session.registerSessionChangeCallback(() => {
-			this.#rememberHandleSession(record);
-			this.#publishTitle(record);
-		});
+		const unsubscribeSessionChange = session.registerSessionChangeCallback(() => this.#publishTitle(record));
 		const unsubscribeTitle = session.sessionManager.onSessionNameChanged(() => this.#publishTitle(record));
 		record.displayTerminals = AcpDisplayTerminals.create(this.#clientCapabilities, update => {
 			this.#connection.sessionUpdate({ sessionId: record.protocolSessionId, update }).catch((error: unknown) => {
@@ -4005,8 +3990,7 @@ export class AcpAgent implements Agent {
 		}
 		const listed = await this.#listStoredSessions();
 		const stored =
-			(moved ? listed.find(session => session.id === moved) : undefined) ??
-			listed.find(session => session.id === sessionId);
+			(await this.#currentSessions(listed)).get(sessionId) ?? listed.find(session => session.id === sessionId);
 		if (!stored) throw RequestError.resourceNotFound(sessionId);
 		const storage = new FileSessionStorage();
 		const unlink = async (): Promise<void> => {
