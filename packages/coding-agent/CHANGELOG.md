@@ -29,6 +29,7 @@
 - Fixed images dropped to fit a provider's limit coming back after a resume, fork, session switch or rewind, which rewrote the cached prompt ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed `/btw`, advisors and auto-learn changing which images the main conversation sends ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix))
 - Fixed large tool results sent as images being dropped, text and all, to fit an image size limit ([#24243](https://github.com/can1357/oh-my-pi/pull/24243) by [@Xytronix](https://github.com/Xytronix))
+- Extensions that shadow a built-in tool and delegate via `ctx.invokeTool` no longer append duplicate truncation or artifact notices to tool output ([#23826](https://github.com/can1357/oh-my-pi/pull/23826) by [@bowe0145](https://github.com/bowe0145))
 - `todo` `append` errors no longer tell the model to use `list`, which only `init` accepts; an `append` with a non-empty `list` is now rejected with the accepted shape instead of dropping those tasks ([#24286](https://github.com/can1357/oh-my-pi/issues/24286)).
 - Images, pages and SVG figures in `/btw` and aside answers now show as pictures instead of raw `<img>`, `<iframe>` or SVG source.
 - Background job results and `wait` progress no longer show what crosses a job's internal pipes, such as the unfiltered JSON in `echo "$json" | jq .field > /dev/null`; `proc://<id>/streams` still reads it on request ([#24279](https://github.com/can1357/oh-my-pi/issues/24279)).
@@ -87,12 +88,6 @@
 
 ### Fixed
 
-- In Spotlight experiment sessions, secrets used in tool calls no longer reach the search-ranking model, even when secret masking is disabled ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
-- Extensions that shadow a built-in tool and delegate via `ctx.invokeTool` no longer append duplicate truncation or artifact notices to tool output ([#23826](https://github.com/can1357/oh-my-pi/pull/23826) by [@bowe0145](https://github.com/bowe0145))
-- An extension that suspends itself during `tool_call` no longer causes the next extension’s block to be skipped ([#23878](https://github.com/can1357/oh-my-pi/pull/23878)).
-- Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
-- In Chromium, links that don’t open a page, such as downloads and `mailto:` links, no longer delay the next browser call while the current page is loading. Click and `tab.check()` timeouts for hidden checkboxes and radio buttons now suggest a label selector when one uniquely identifies the label ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz), [#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz)).
-- The Codex cache indicator, its tooltip, and `/session` now show actual cache usage for the last reply rather than predicting a hit on the next request ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
 - Provider-discovered models stay available in `/model` and `^` mentions during sign-in token rotation or account switches, until a fresh model list is fetched.
 - The `perl` builtin now preserves regex match variables after matching `if` and `unless` conditions and restores them after postfix `for` loops. It also fixes `Getopt::Long` array and hash options passed via scalar references and supports `Exporter` tag helpers used by modules such as `Text::Balanced`.
 - The `perl` builtin uses system Perl for programs that call `fork` or load `threads` or `B`. If system Perl cannot be used, `fork` raises an error instead of returning `undef`.
