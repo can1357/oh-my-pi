@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Models that take images but not video now get up to 12 larger frames of a video instead of 6, each with its time underneath ([#24837](https://github.com/can1357/oh-my-pi/pull/24837) by [@camjac251](https://github.com/camjac251)).
+
 ### Fixed
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))

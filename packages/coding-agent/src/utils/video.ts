@@ -2,7 +2,7 @@
  * Video attachments via system ffmpeg/ffprobe.
  *
  * Vision models only see images, so videos enter context as a PNG contact
- * sheet (evenly spaced frames tiled into one image) plus a text block with
+ * sheet (evenly spaced, time-stamped frames tiled into one image) plus a text block with
  * the usual metadata (resolution, codecs, duration, fps). A `:selector`
  * suffix extracts a single frame instead: a bare number is a frame index,
  * anything timestamp-shaped is a seek position.
@@ -139,6 +139,8 @@ export function splitVideoReadTarget(rawPath: string): { path: string; sel: stri
 /** Stream-level facts surfaced in the text details block. */
 export interface VideoMetadata {
 	readonly durationSec: number | undefined;
+	/** Container time of the first sample. ffmpeg seeks count from it; frame timestamps do not. */
+	readonly startSec?: number;
 	readonly videoCodec: string | undefined;
 	readonly audioCodec: string | undefined;
 	readonly width: number | undefined;
@@ -238,6 +240,7 @@ interface FfprobeStream {
 
 interface FfprobeFormat {
 	duration?: string;
+	start_time?: string;
 	format_name?: string;
 }
 
@@ -267,7 +270,7 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 			"-v",
 			"error",
 			"-show_entries",
-			"format=duration,format_name:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate",
+			"format=duration,start_time,format_name:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate",
 			"-of",
 			"json",
 			absolutePath,
@@ -289,8 +292,10 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 	const video = parsed.streams?.find(stream => stream.codec_type === "video");
 	const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
 	const duration = parsed.format?.duration === undefined ? undefined : Number.parseFloat(parsed.format.duration);
+	const start = Number.parseFloat(parsed.format?.start_time ?? "");
 	return {
 		durationSec: duration !== undefined && Number.isFinite(duration) && duration > 0 ? duration : undefined,
+		startSec: Number.isFinite(start) ? start : undefined,
 		videoCodec: video?.codec_name,
 		audioCodec: audio?.codec_name,
 		width: video?.width,
@@ -556,45 +561,122 @@ export interface ContactSheet {
 	readonly rows: number;
 }
 
-const CONTACT_SHEET_THUMBS = 6;
+const CONTACT_SHEET_THUMBS = 12;
 const CONTACT_SHEET_COLS = 3;
-const CONTACT_SHEET_THUMB_WIDTH = 320;
+const CONTACT_SHEET_PORTRAIT_COLS = 4;
+/** Box a thumbnail and its time fit in. Three 16:9 columns make a 1536 px sheet, just under the image resize limit. */
+const CONTACT_SHEET_THUMB_SIZE = 512;
+const THUMB_LABEL_HEIGHT = 30;
 
 /**
- * Build a contact-sheet preview: evenly spaced frames across the duration,
- * tiled into one PNG. Input seeks keep each extraction cheap even on long
- * files; the tile pass only ever sees thumbnail-sized inputs.
+ * When the frames on screen at `times` appeared, in order and without repeats. A recording can hold one picture for
+ * seconds, and seeking into such a gap finds the next frame, not the one on screen. Reads packets, so nothing is decoded.
+ */
+async function framesOnScreen(
+	absolutePath: string,
+	times: readonly number[],
+	startSec: number,
+	signal?: AbortSignal,
+): Promise<number[]> {
+	if (signal?.aborted) throw new VideoError("Video operation aborted.");
+	// Each interval seeks back to a keyframe. The extra second covers frames stored out of display order.
+	const intervals = times.map(time => `${(startSec + time).toFixed(6)}%${(startSec + time + 1).toFixed(6)}`).join(",");
+	const child = Bun.spawn(
+		[
+			requireMediaBinary("ffprobe"),
+			"-v",
+			"error",
+			"-select_streams",
+			"v:0",
+			"-read_intervals",
+			intervals,
+			"-show_entries",
+			"packet=pts_time,dts_time,flags",
+			"-of",
+			"csv=p=0",
+			absolutePath,
+		],
+		{ stdout: "pipe", stderr: "pipe" },
+	);
+	const [stdout] = await waitForMediaProcess(child, signal);
+	const frames: number[] = [];
+	for (const line of stdout.split("\n")) {
+		const [pts, dts, flags] = line.split(",");
+		// AVI leaves out some display times.
+		const seconds = Number.parseFloat(pts === "N/A" ? dts! : pts!) - startSec;
+		// `D` marks packets that are decoded but never shown.
+		if (Number.isFinite(seconds) && !flags?.includes("D")) frames.push(seconds);
+	}
+	// Some containers carry no timestamps.
+	if (frames.length === 0) return [...times];
+	frames.sort((a, b) => a - b);
+	return [...new Set(times.map(time => frames.findLast(frame => frame <= time + 1e-6) ?? frames[0]!))];
+}
+
+/** Extract the frame starting at `seconds` through an ffmpeg `filter`, with `labelSeconds` stamped along its bottom edge. */
+async function extractLabeledThumb(
+	absolutePath: string,
+	seconds: number,
+	labelSeconds: number,
+	filter: string,
+	maxWidth: number,
+	output: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	const labelSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${maxWidth}" height="${THUMB_LABEL_HEIGHT}"><rect width="100%" height="100%" fill="#000" fill-opacity=".7"/><text x="8" y="22" fill="#fff" font-size="18" font-family="monospace">${formatMediaTimestamp(labelSeconds)}</text></svg>`;
+	const label = `${output}.label.png`;
+	await Bun.write(label, await rasterizeSvg(Buffer.from(labelSvg), maxWidth, THUMB_LABEL_HEIGHT));
+	await runFfmpeg(
+		[
+			"-ss",
+			String(Math.max(0, seconds - 0.001)),
+			"-i",
+			absolutePath,
+			"-i",
+			label,
+			"-filter_complex",
+			`[0:v]${filter}[thumb];[thumb][1:v]overlay=0:H-h:format=auto`,
+			"-frames:v",
+			"1",
+			output,
+		],
+		signal,
+	);
+}
+
+/**
+ * Build a contact-sheet preview of a video, or the `range` of it: the frames on
+ * screen at evenly spaced times, each stamped with when it appeared, tiled into
+ * one PNG. Input seeks keep each extraction cheap even on long files; the tile
+ * pass only ever sees thumbnail-sized inputs.
  */
 export async function buildVideoContactSheetPng(
 	absolutePath: string,
 	meta: VideoMetadata,
 	signal?: AbortSignal,
+	range?: MediaRange,
 ): Promise<ContactSheet> {
-	const thumbs = CONTACT_SHEET_THUMBS;
-	const cols = CONTACT_SHEET_COLS;
-	const rows = Math.ceil(thumbs / cols);
 	const tmp = await TempDir.create("omp-video-sheet-");
 	try {
-		const duration = meta.durationSec;
-		const times: number[] =
-			duration !== undefined && duration > 0
-				? Array.from({ length: thumbs }, (_, i) => (duration * (i + 0.5)) / thumbs)
-				: Array.from({ length: thumbs }, (_, i) => i);
+		const from = range?.start ?? 0;
+		const end = Math.min(range?.end ?? Infinity, meta.durationSec ?? Infinity);
+		const step = Number.isFinite(end) ? (end - from) / CONTACT_SHEET_THUMBS : 1;
+		const samples = Array.from({ length: CONTACT_SHEET_THUMBS }, (_, i) => from + step * (i + 0.5));
+		const times = await framesOnScreen(absolutePath, samples, meta.startSec ?? 0, signal);
 		const thumbPaths = times.map((_, i) => tmp.join(`thumb-${i}.png`));
+		// The time goes in a strip below the frame, where subtitles and terminal output stay readable.
+		// RGB because `pad` rejects the odd sizes scaling produces in subsampled formats.
+		const maxHeight = CONTACT_SHEET_THUMB_SIZE - THUMB_LABEL_HEIGHT;
+		const filter = `scale='min(${CONTACT_SHEET_THUMB_SIZE},iw)':'min(${maxHeight},ih)':force_original_aspect_ratio=decrease,format=rgb24,pad=iw:ih+${THUMB_LABEL_HEIGHT}`;
 		await Promise.all(
 			times.map((time, i) =>
-				runFfmpeg(
-					[
-						"-ss",
-						String(time),
-						"-i",
-						absolutePath,
-						"-frames:v",
-						"1",
-						"-vf",
-						`scale=${CONTACT_SHEET_THUMB_WIDTH}:-1`,
-						thumbPaths[i]!,
-					],
+				extractLabeledThumb(
+					absolutePath,
+					time,
+					Math.max(from, time),
+					filter,
+					CONTACT_SHEET_THUMB_SIZE,
+					thumbPaths[i]!,
 					signal,
 				).catch(error => {
 					// Past-the-end seeks on short/odd files leave a hole; the tile
@@ -605,6 +687,11 @@ export async function buildVideoContactSheetPng(
 			),
 		);
 		const available = materializedThumbs(thumbPaths, "Could not extract any preview frames from this video.");
+		// ffmpeg applies the rotation phones record in metadata, so only the decoded frame tells portrait from landscape.
+		const frame = await new Bun.Image(await Bun.file(available[0]!).bytes()).metadata();
+		const maxCols = frame.height > frame.width ? CONTACT_SHEET_PORTRAIT_COLS : CONTACT_SHEET_COLS;
+		const cols = Math.min(maxCols, available.length);
+		const rows = Math.ceil(available.length / cols);
 		const sheet = tmp.join("sheet.png");
 		await tileThumbs(available, `${cols}x${rows}`, sheet, signal);
 		const bytes = await Bun.file(sheet)
@@ -749,43 +836,18 @@ export async function buildChangedFrameContactSheetPng(
 			signal,
 		);
 		const indexes = await selectChangedFrames(raw, options.threshold, maxTiles, signal);
-		const rawThumbPaths = indexes.map((_, i) => tmp.join(`thumb-raw-${i}.png`));
-		const labelPaths = indexes.map((_, i) => tmp.join(`label-${i}.png`));
 		const thumbPaths = indexes.map((_, i) => tmp.join(`thumb-${i}.png`));
 		await Promise.all(
 			indexes.map(async (index, i) => {
 				const seconds = index / options.fps;
-				const label = formatMediaTimestamp(seconds);
 				try {
-					await runFfmpeg(
-						[
-							"-ss",
-							String(Math.max(0, seconds - 0.001)),
-							"-i",
-							absolutePath,
-							"-frames:v",
-							"1",
-							"-vf",
-							`scale=${RECORDING_CONTACT_THUMB_WIDTH}:-2`,
-							rawThumbPaths[i]!,
-						],
-						signal,
-					);
-					const labelSvg = `<svg xmlns="http://www.w3.org/2000/svg" width="${RECORDING_CONTACT_THUMB_WIDTH}" height="30"><rect width="100%" height="100%" fill="#000" fill-opacity=".7"/><text x="8" y="22" fill="#fff" font-size="18" font-family="monospace">${label}</text></svg>`;
-					const labelPng = await rasterizeSvg(Buffer.from(labelSvg), RECORDING_CONTACT_THUMB_WIDTH, 30);
-					await Bun.write(labelPaths[i]!, labelPng);
-					await runFfmpeg(
-						[
-							"-i",
-							rawThumbPaths[i]!,
-							"-i",
-							labelPaths[i]!,
-							"-filter_complex",
-							"[0:v][1:v]overlay=0:H-h",
-							"-frames:v",
-							"1",
-							thumbPaths[i]!,
-						],
+					await extractLabeledThumb(
+						absolutePath,
+						seconds,
+						seconds,
+						`scale=${RECORDING_CONTACT_THUMB_WIDTH}:-2`,
+						RECORDING_CONTACT_THUMB_WIDTH,
+						thumbPaths[i]!,
 						signal,
 					);
 				} catch (error) {
