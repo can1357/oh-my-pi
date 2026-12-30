@@ -62,8 +62,13 @@ _SKIPPED_PART = re.compile(
 )
 _POSIX_PARENT = re.compile(r"(?:^|/)\.\.(?:/|\Z)")
 _POLICY_FILE = re.compile(r"{0}\.git(?:ignore)?(?:{0})?\Z".format(re.escape(os.sep)), re.I if os.name == "nt" else 0)
-# A Windows named pipe or device (`\\.\pipe\x`, `\\server\pipe\x`, `\\.\COM1`), but not `\\.\C:\file`.
-_WINDOWS_DEVICE = re.compile(r"\\\\(?:\.\\(?![a-z]:(?:\\|\Z))|(?:\?\\UNC\\)?[^\\]+\\pipe\\)", re.I)
+# A Windows named pipe or device (`\\.\pipe\x`, `\\server\pipe\x`, `\\.\COM1`), but not a file named
+# through a drive, volume or share (`\\.\C:\file`). `is_windows_device` in crates/vfs decides the same.
+_WINDOWS_DEVICE = re.compile(
+    r"\\\\(?:\.\\(?!(?:[a-z]:|volume\{[^\\]*|(?:globalroot\\device\\)?harddiskvolume[^\\]*"
+    r"|unc\\[^\\]+\\(?!pipe(?:\\|\Z))[^\\]+)(?:\\|\Z))|(?:\?\\UNC\\)?[^\\]+\\pipe\\)",
+    re.I,
+)
 
 if bytes is str:  # Python 2: use native bytes on Unix, Unicode on Windows.
     _MODES = (str, unicode)  # noqa: F821

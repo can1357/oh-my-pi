@@ -1617,8 +1617,30 @@ async fn touches_leave_a_single_instance_pipe_for_its_client() {
 			.open(&name)
 			.unwrap_or_else(|err| panic!("{name}: {err}"));
 	}
-	assert!(!is_windows_device(Path::new(r"\\.\C:\repo\file")));
-	assert!(!is_windows_device(Path::new(r"\\server\share\pipe\file")));
+}
+
+#[cfg(windows)]
+#[test]
+fn device_paths_through_a_volume_or_share_are_files() {
+	for file in [
+		r"\\.\C:\repo\file",
+		r"\\server\share\pipe\file",
+		r"\\.\UNC\server\share\file",
+		r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\file",
+		r"\\.\HarddiskVolume3\file",
+		r"\\.\GLOBALROOT\Device\HarddiskVolume3\file",
+	] {
+		assert!(!is_windows_device(Path::new(file)), "{file}");
+	}
+	for device in [
+		r"\\.\COM1",
+		r"\\server\pipe\x",
+		r"\\?\UNC\server\pipe\x",
+		r"\\.\UNC\server\pipe\x",
+		r"\\.\GLOBALROOT\Device\NamedPipe\x",
+	] {
+		assert!(is_windows_device(Path::new(device)), "{device}");
+	}
 }
 
 #[test]

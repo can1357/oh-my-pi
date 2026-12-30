@@ -113,17 +113,31 @@ pub trait ChangeSink: Send + Sync {
 ///
 /// Check before inspecting a path someone else is about to open: on Windows
 /// even a metadata query opens the object, which can take a pipe's only
-/// instance.
+/// instance. A `\\.\` path through a drive, volume or share names a file.
 #[cfg(windows)]
 pub fn is_windows_device(path: &Path) -> bool {
 	use std::path::{Component, Prefix};
-	let Some(Component::Prefix(prefix)) = path.components().next() else {
+	let mut components = path.components();
+	let Some(Component::Prefix(prefix)) = components.next() else {
 		return false;
 	};
 	match prefix.kind() {
-		// `\\.\C:\file` is an ordinary file.
 		Prefix::DeviceNS(name) => {
-			!matches!(name.as_encoded_bytes(), [drive, b':'] if drive.is_ascii_alphabetic())
+			let mut parts = components.filter_map(|component| match component {
+				Component::Normal(part) => Some(part.to_string_lossy().to_ascii_lowercase()),
+				_ => None,
+			});
+			let is_disk = |name: &str| name.starts_with("harddiskvolume");
+			match name.to_string_lossy().to_ascii_lowercase().as_str() {
+				"unc" => parts.nth(1).is_none_or(|share| share == "pipe"),
+				"globalroot" => {
+					parts.next().as_deref() != Some("device") || !parts.next().is_some_and(|name| is_disk(&name))
+				},
+				name => {
+					let is_drive = matches!(name.as_bytes(), [drive, b':'] if drive.is_ascii_alphabetic());
+					!(is_drive || is_disk(name) || name.starts_with("volume{"))
+				},
+			}
 		},
 		Prefix::Verbatim(name) | Prefix::UNC(_, name) | Prefix::VerbatimUNC(_, name) => {
 			name.eq_ignore_ascii_case("pipe")

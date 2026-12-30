@@ -39,8 +39,10 @@ const SKIPPED_PART = new RegExp(
 const POSIX_PARENT = /(?:^|\/)\.\.(?:\/|$)/;
 const POLICY_FILE = new RegExp(`${SEP}\\.git(?:ignore)?(?:${SEP})?$`, FOLD_CASE ? "i" : "");
 const GIT_MARKER = new RegExp(`${SEP}\\.git(?:${SEP})?$`, FOLD_CASE ? "i" : "");
-// A Windows named pipe or device (`\\.\pipe\x`, `\\server\pipe\x`, `\\.\COM1`), but not `\\.\C:\file`.
-const WINDOWS_DEVICE = /^\\\\(?:\.\\(?![a-z]:(?:\\|$))|(?:\?\\UNC\\)?[^\\]+\\pipe\\)/i;
+// A Windows named pipe or device (`\\.\pipe\x`, `\\server\pipe\x`, `\\.\COM1`), but not a file named
+// through a drive, volume or share (`\\.\C:\file`). `is_windows_device` in crates/vfs decides the same.
+const WINDOWS_DEVICE =
+	/^\\\\(?:\.\\(?!(?:[a-z]:|volume\{[^\\]*|(?:globalroot\\device\\)?harddiskvolume[^\\]*|unc\\[^\\]+\\(?!pipe(?:\\|$))[^\\]+)(?:\\|$))|(?:\?\\UNC\\)?[^\\]+\\pipe\\)/i;
 
 // What each write function is about to change, from its arguments (and `this`, for a Bun file):
 // A directory is walked by the host.
