@@ -1,6 +1,5 @@
 import { afterAll, describe, expect, it } from "bun:test";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import * as net from "node:net";
 import { isEvalTimeoutControlEvent } from "@oh-my-pi/pi-coding-agent/eval/bridge-timeout";
 import {
 	disposePyToolBridge,
@@ -112,25 +111,25 @@ else:
 
 	it("finishes local Python write() only when the bridge reports an inactive run", async () => {
 		const tmp = await TempDir.create("@py-write-race-");
+		const { session, unregister } = register([]);
+		unregister();
+		const inactiveError = `No active Python tool bridge session: ${session}:run`;
 		const uncodedServer = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
-			fetch: () =>
-				Response.json({ ok: false, error: "No active Python tool bridge session: fake:run" }, { status: 200 }),
+			fetch: () => Response.json({ ok: false, error: inactiveError }, { status: 200 }),
 		});
-		const dropServer = net.createServer(socket => {
-			socket.once("data", () => socket.destroy());
+		const dropServer = Bun.listen({
+			hostname: "127.0.0.1",
+			port: 0,
+			socket: {
+				data(socket) {
+					socket.end();
+				},
+			},
 		});
-		const listening = Promise.withResolvers<void>();
-		dropServer.listen(0, "127.0.0.1", listening.resolve);
 		try {
-			await listening.promise;
-			const dropAddress = dropServer.address();
-			if (!dropAddress || typeof dropAddress === "string") throw new Error("Expected TCP address");
-
 			const info = await ensurePyToolBridge();
-			const { session, unregister } = register([]);
-			unregister();
 
 			const lateFile = tmp.join("late.txt");
 			await runPrelude(`write(${JSON.stringify(lateFile)}, "late")`, {
@@ -151,10 +150,10 @@ else:
 				{
 					PI_TOOL_BRIDGE_URL: uncodedServer.url.toString(),
 					PI_TOOL_BRIDGE_TOKEN: "test-token",
-					PI_TOOL_BRIDGE_SESSION: "test-session",
+					PI_TOOL_BRIDGE_SESSION: session,
 				},
 			);
-			expect(uncodedOut).toBe("raised: No active Python tool bridge session: fake:run\n");
+			expect(uncodedOut).toBe(`raised: ${inactiveError}\n`);
 			expect(await Bun.file(uncodedFile).exists()).toBe(false);
 
 			const droppedFile = tmp.join("dropped.txt");
@@ -166,16 +165,16 @@ else:
 					'    print("transport:", type(exc).__name__)',
 				].join("\n"),
 				{
-					PI_TOOL_BRIDGE_URL: `http://127.0.0.1:${dropAddress.port}`,
+					PI_TOOL_BRIDGE_URL: `http://127.0.0.1:${dropServer.port}`,
 					PI_TOOL_BRIDGE_TOKEN: "test-token",
-					PI_TOOL_BRIDGE_SESSION: "test-session",
+					PI_TOOL_BRIDGE_SESSION: session,
 				},
 			);
 			expect(droppedOut).toStartWith("transport: ");
 			expect(await Bun.file(droppedFile).exists()).toBe(false);
 		} finally {
 			uncodedServer.stop(true);
-			dropServer.close();
+			dropServer.stop(true);
 			tmp.removeSync();
 		}
 	}, 15_000);
