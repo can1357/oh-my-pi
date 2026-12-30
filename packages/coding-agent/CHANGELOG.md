@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- You can now choose whether Parallel searches use your Stencil account or your own Parallel API key first by ordering `web/stencil-parallel` and `web/parallel-api` in the Web role ([#25139](https://github.com/can1357/oh-my-pi/pull/25139) by [@mrpops2ko](https://github.com/mrpops2ko))
+
 ### Fixed
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))

@@ -149,8 +149,9 @@ export class SessionAffinity implements SessionsApi {
 		return credential !== undefined && this.allows(provider, sessionId, credential);
 	}
 
-	permits(provider: string, sessionId: string, credentialId: number): boolean {
+	permits(provider: string, sessionId: string, credentialId: number | undefined): boolean {
 		if (!this.isRestricted(provider, sessionId)) return true;
+		if (credentialId === undefined) return false;
 		const entry = this.#pool.entries(provider).find(candidate => candidate.id === credentialId);
 		return entry !== undefined && this.allows(provider, sessionId, entry.credential);
 	}

@@ -1418,11 +1418,11 @@ export interface SessionsApi {
 	 */
 	unrestrict(provider: string, sessionId: string, lease: SessionRestrictionLease): void;
 	/**
-	 * Whether stored credential `credentialId` may serve `sessionId`: always for
-	 * an unrestricted session, otherwise only an OAuth account its
-	 * {@link restrict} list names.
+	 * Whether a credential may serve `sessionId`. Pass `undefined` for a key
+	 * outside the store, such as an environment variable. Restricted sessions
+	 * permit only stored OAuth accounts named by {@link restrict}.
 	 */
-	permits(provider: string, sessionId: string, credentialId: number): boolean;
+	permits(provider: string, sessionId: string, credentialId: number | undefined): boolean;
 	/**
 	 * Release a session's sticky credential so its next {@link getApiKey} call
 	 * re-runs native pool ranking. This never blocks or penalizes the released

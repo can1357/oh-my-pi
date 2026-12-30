@@ -1,3 +1,4 @@
+import { assertProviderEnabled } from "@oh-my-pi/pi-ai/oauth";
 import { STREAM_AUTH_ENV, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import type { AuthStorage } from "../session/auth-storage";
@@ -37,9 +38,9 @@ export function peekStencilAuth(
  * Bearer credential presented to Stencil services (`omp stream`, `omp clip`,
  * `omp skill`, Spotlight).
  *
- * `STENCIL_API_KEY` wins outright (debug and CI: `STENCIL_API_KEY=test omp
- * stream …`); otherwise the stencil.so credential stored by `/login` is used,
- * else, in a Tern pane, the account Tern is signed in to ({@link ternStencilToken}).
+ * Unless the session is restricted to an OAuth account pool, `STENCIL_API_KEY`
+ * wins over the stencil.so credential stored by `/login`, followed by the
+ * account Tern is signed in to ({@link ternStencilToken}).
  * Re-resolved on every call so a refreshed access token is sent after a
  * reconnect. `resolve()` returns null when none exists.
  */
@@ -57,9 +58,9 @@ export class StencilCredential {
 		this.#borrowed = authStorage;
 	}
 
-	async resolve(): Promise<string | null> {
+	async resolve(sessionId?: string, signal?: AbortSignal): Promise<string | null> {
 		const fromEnv = process.env[STREAM_AUTH_ENV]?.trim();
-		if (fromEnv) return fromEnv;
+		if (fromEnv && sessionId === undefined) return fromEnv;
 		let storage = this.#borrowed;
 		if (!storage) {
 			const opening = (this.#storage ??= discoverAuthStorage());
@@ -70,6 +71,16 @@ export class StencilCredential {
 				if (this.#storage === opening) this.#storage = undefined;
 				throw error;
 			}
+		}
+		if (sessionId !== undefined) {
+			const allowExternal = storage.sessions.permits(STREAM_AUTH_PROVIDER, sessionId, undefined);
+			if (allowExternal && fromEnv) {
+				// This fast path skips the provider check in getWithCredential.
+				assertProviderEnabled(STREAM_AUTH_PROVIDER);
+				return fromEnv;
+			}
+			const credential = await storage.keys.getWithCredential(STREAM_AUTH_PROVIDER, sessionId, { signal });
+			return credential?.apiKey.trim() || (allowExternal ? ternStencilToken() : null);
 		}
 		const token = (await storage.keys.get(STREAM_AUTH_PROVIDER))?.trim();
 		return token || (await ternStencilToken());

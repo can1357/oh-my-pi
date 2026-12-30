@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `AuthStorage.sessions.permits` now accepts `undefined` as the credential ID to check whether a session may use an environment key or another credential outside the store ([#25139](https://github.com/can1357/oh-my-pi/pull/25139) by [@mrpops2ko](https://github.com/mrpops2ko)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
