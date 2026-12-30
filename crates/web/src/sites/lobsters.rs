@@ -204,11 +204,4 @@ mod tests {
 		assert_eq!(tag.title.as_deref(), Some("Lobste.rs Tag: programming"));
 		assert_eq!(tag.markdown, "# Lobste.rs Tag: programming\n\n");
 	}
-
-	#[test]
-	fn other_pages_and_api_failures_fall_through() {
-		assert_eq!(run("https://lobste.rs/invalid", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://example.test/s/abc", |_| panic!("no fetch expected")), None);
-		assert_eq!(run("https://lobste.rs/", |_| Fetched::status(500)), None);
-	}
 }

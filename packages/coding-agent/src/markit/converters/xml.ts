@@ -116,12 +116,21 @@ export function nodeText(node: Bun.XML.Node | undefined): string {
 	return text;
 }
 
-/** Resolve Office relationship IDs to their stored targets; callers interpret targets relative to the owning part. */
-export async function readRelationships(zip: ZipPackage, path: string): Promise<Map<string, string>> {
+export interface Relationship {
+	/** Last segment of the relationship type URI (`slide`, `image`, `notesSlide`). */
+	kind: string;
+	/** Stored target; callers interpret it relative to the owning part. */
+	target: string;
+}
+
+/** Read a part's Office relationships by ID. */
+export async function readRelationships(zip: ZipPackage, path: string): Promise<Map<string, Relationship>> {
 	const relationships = await readXmlPart(zip, path, "Relationships", PACKAGE_RELATIONSHIPS);
-	const targets = new Map<string, string>();
+	const byId = new Map<string, Relationship>();
 	for (const { attributes } of childElements(relationships, "Relationship")) {
-		if (attributes.Id && attributes.Target) targets.set(attributes.Id, attributes.Target);
+		if (!attributes.Id || !attributes.Target) continue;
+		const type = attributes.Type ?? "";
+		byId.set(attributes.Id, { kind: type.slice(type.lastIndexOf("/") + 1), target: attributes.Target });
 	}
-	return targets;
+	return byId;
 }

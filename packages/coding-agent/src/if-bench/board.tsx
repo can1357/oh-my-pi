@@ -16,17 +16,19 @@ import type {
 	IfBenchObserver,
 	IfBenchTurnRecord,
 } from "../modes/view-model/apps/if-bench-board";
-import { formatBenchCost } from "../cli/bench-runtime";
+import {
+	BENCH_DETAIL_WIDTH as DETAIL_WIDTH,
+	BENCH_LABEL_WIDTH as LABEL_WIDTH,
+	BENCH_PLAIN_WIDTH as PLAIN_WIDTH,
+	benchOutputWidth as outputWidth,
+	formatBenchCost,
+} from "../cli/bench-runtime";
 import { createLiveBoard, type LiveBoardOutput } from "../modes/view-model/chrome/live-board";
 import { printRows } from "../ui/print-rows";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
 import type { IfBenchSummary } from "./runner";
 
 const LADDER_WIDTH = 28;
-const LABEL_WIDTH = 34;
-const DETAIL_WIDTH = 120;
-/** Width of the scoreboard and verdicts when the output is not a terminal. */
-const PLAIN_WIDTH = 160;
 
 /** Human-readable verdict for each scored failure mode. */
 const FAILURE_TEXT: Record<IfBenchFailure, string> = {
@@ -60,11 +62,6 @@ export interface IfBenchBoardMeta {
 	maxTurns: number;
 	arrayLength: number;
 	nyaMax: number;
-}
-
-function outputWidth(output: LiveBoardOutput): number {
-	const columns = output.columns ?? 0;
-	return output.isTTY && Number.isFinite(columns) && columns > 0 ? Math.trunc(columns) : PLAIN_WIDTH;
 }
 
 /**

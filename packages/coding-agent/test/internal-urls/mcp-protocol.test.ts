@@ -149,6 +149,29 @@ describe("McpProtocolHandler", () => {
 		).rejects.toThrow("This agent has no MCP servers");
 	});
 
+	it("prefers the calling session's mcpManager over the global singleton", async () => {
+		const sessionManager = createMockManager({
+			servers: ["acp-echo"],
+			resources: new Map([["acp-echo", catalog(["echo://ping"])]]),
+			readResult: { contents: [{ uri: "echo://ping", text: "pong-from-session" }] },
+		});
+		const reader = new ReadTool({ ...createToolSession(), enableMCP: true, mcpManager: sessionManager });
+
+		expect(readText(await reader.execute("session-list", { path: "mcp://" }))).toContain("echo://ping (acp-echo)");
+		expect(readText(await reader.execute("session-read", { path: "mcp://echo://ping" }))).toContain(
+			"pong-from-session",
+		);
+	});
+
+	it("refuses the global singleton when the calling session disables MCP", async () => {
+		serveText("global-server", "test://doc", "leaked");
+		const disabled = new ReadTool({ ...createToolSession(), enableMCP: false });
+
+		await expect(disabled.execute("disabled-mcp", { path: "mcp://test://doc" })).rejects.toThrow(
+			"No MCP manager available",
+		);
+	});
+
 	it("reads resource by exact URI match", async () => {
 		serveText("my-server", "test://doc", "hello world");
 		const router = InternalUrlRouter.instance();

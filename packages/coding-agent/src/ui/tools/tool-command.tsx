@@ -14,7 +14,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
-import { defaultPresenter } from "./default";
+import { defaultPresenter, defaultResultChrome } from "./default";
 import { opIcon } from "./eval-status";
 import { type LegacyToolRenderer, legacyParts, legacyView, type ToolRenderPart } from "./legacy";
 import { toolPresenter } from "./registry";
@@ -90,7 +90,7 @@ function innerResult(input: ToolCommandInput): ToolResult {
 }
 
 /** The view of one invocation. */
-export function toolCommandView(input: ToolCommandInput, state: ToolViewState): ToolView {
+export function toolCommandView(input: ToolCommandInput, state: ToolViewState): ToolView & { term: ToolCommandTerm } {
 	const { dispatch } = input;
 	const mounted = input.resolveMounted?.(dispatch.tool);
 	const label = toolCommandLabel(dispatch.tool, mounted);
@@ -137,13 +137,15 @@ export function toolCommandView(input: ToolCommandInput, state: ToolViewState): 
 			};
 		}
 	}
-	const fallback =
-		defaultPresenter.result?.(
-			result,
-			{ ...state, renderContext: { ...state.renderContext, label } },
-			dispatch.args ?? {},
-		) ?? {};
 	const legacy = dispatch.args ? mounted?.legacy : undefined;
+	const hasOutput = Boolean(input.output?.trim());
+	const fallbackState: ToolViewState = { ...state, renderContext: { ...state.renderContext, label } };
+	const fallbackArgs = dispatch.args ?? {};
+	// The run owns the output of multiple commands: don't build a "(no output)" node for each one.
+	const fallback =
+		hasOutput || legacy?.renderResult
+			? (defaultPresenter.result?.(result, fallbackState, fallbackArgs) ?? {})
+			: defaultResultChrome(result, fallbackState, fallbackArgs);
 	if (legacy?.renderResult) {
 		const drawing = legacyParts(legacy, dispatch.args, state, result);
 		const view = legacyView(fallback, drawing);
@@ -159,7 +161,7 @@ export function toolCommandView(input: ToolCommandInput, state: ToolViewState): 
 	// so a "(no output)" note would misreport it.
 	return {
 		...fallback,
-		body: input.output?.trim() ? fallback.body : undefined,
+		body: hasOutput ? fallback.body : undefined,
 		term: { ...term, mode: "view", inner: "default" } satisfies ToolCommandTerm,
 	};
 }
@@ -193,8 +195,7 @@ export function ToolCommandNode(props: {
 	readonly nodeKey: string;
 }): JSXNode {
 	const view = toolCommandView(props.input, props.state);
-	const label = toolCommandLabel(props.input.dispatch.tool, props.input.resolveMounted?.(props.input.dispatch.tool));
-	const head = nestedHead(view, label, props.input.dispatch);
+	const head = nestedHead(view, view.term.commandLabel, props.input.dispatch);
 	return (
 		<col
 			key={props.nodeKey}

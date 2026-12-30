@@ -16,7 +16,7 @@ Sidebar-owned chats carry browser commands on the same native messaging port as 
 
 That's it: nothing needs starting. The relay is up whenever Chrome runs with the extension, and the extension badge shows **on** while it is. A relay served by an older omp keeps running across `omp update`; the first browser call from a newer omp asks it to restart, and Chrome starts the next native host from the installed omp. To drive your browser from omp on another machine, forward the discovered local port with SSH and set `browser.relayUrl` on the remote machine.
 
-`target` borrows a specific tab by target ID or URL/title substring; without it, omp opens its own tab in the background, leaving your selected tab and focus alone, and closes it when the omp tab is closed. Tabs omp is **actively driving** are gathered into a per-window **"omp" tab group** (cyan) — released when omp lets go of the tab and dissolved on disconnect; the rest of your tabs, pinned tabs, tabs in your own groups, and tabs you drag out are left alone.
+`target` borrows a specific tab by target ID or URL/title substring; without it, omp opens its own tab in the background, leaving your selected tab and focus alone, and closes it when the omp tab is closed. Tabs omp is **actively driving** are gathered into a per-window **"omp" tab group** (cyan) — released when omp lets go of the tab and dissolved on disconnect; the rest of your tabs, pinned tabs, popup windows, tabs in your own groups, and tabs you drag out are left alone.
 
 ### Updates
 

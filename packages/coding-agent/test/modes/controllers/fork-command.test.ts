@@ -253,6 +253,16 @@ describe("/fork terminal placement", () => {
 		expect(flagValue(app, "--prompt-cache-key")).toBe("pinned-parent-key");
 	});
 
+	it("drops the launcher's --resume-prefix, whose wrapper the fork child does not run under", async () => {
+		const { controller, launched } = createContext({
+			argv: ["--resume-prefix", '["tern-kata","agent","--"]', "--no-tools"],
+		});
+		await controller.handleForkCommand("pane");
+		const { app } = launched();
+		expect(app).toContain("--no-tools");
+		for (const dropped of ["--resume-prefix", '["tern-kata","agent","--"]']) expect(app).not.toContain(dropped);
+	});
+
 	it("unsets scope variables the parent lacks instead of exporting them empty", async () => {
 		const sessionsDir = path.join(tempDirectory, "env sessions");
 		const { controller, launched } = createContext({

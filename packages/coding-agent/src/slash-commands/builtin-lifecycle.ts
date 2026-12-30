@@ -41,6 +41,7 @@ import { reloadTargetHoldsChange } from "./helpers/reload-state";
 import { clearThen, subcommands, thenClear } from "./helpers/spec-handlers";
 import { handleSshAcp } from "./helpers/ssh";
 import { DEBUG_TOOLS } from "../debug/menu";
+import type { ReloadOutcome } from "../session/agent-session-types";
 import type {
 	ParsedSlashCommand,
 	SlashCommandResult,
@@ -454,9 +455,9 @@ async function handleMemory(command: ParsedSlashCommand, runtime: SlashCommandRu
 
 /**
  * `/reload [tree] [keep]`. A main session first runs the host's plugin reload (plugin roots, task
- * agents, file commands, TUI MCP servers); a subagent reloads only its own skills and commands. Then
- * the head folds now, or with `keep` waits for the next allowed fold so the prompt cache survives.
- * `tree` repeats this on every live subagent below the session.
+ * agents, file commands, TUI MCP servers) and restarts its extensions; a subagent reloads only its
+ * own skills and commands. Then the head folds now, or with `keep` waits for the next allowed fold so
+ * the prompt cache survives. `tree` repeats this on every live subagent below the session.
  */
 async function handleReload(command: ParsedSlashCommand, runtime: SlashCommandRuntime): Promise<SlashCommandResult> {
 	const words = new Set(command.args.trim().toLowerCase().split(/\s+/).filter(Boolean));
@@ -465,24 +466,50 @@ async function handleReload(command: ParsedSlashCommand, runtime: SlashCommandRu
 	if (words.size > 0) return usage("Usage: /reload [tree] [keep]", runtime);
 	const { session } = runtime;
 	const main = session.agentKind !== "sub";
-	let changed = false;
-	if (!keepCache) {
-		changed = main ? await session.foldHead(() => runtime.reloadPlugins()) : await session.reloadContext(false);
-	} else if (main) {
-		await runtime.reloadPlugins();
-	} else {
-		await session.reloadContext(true);
+	if (main && session.reloadWouldWait) {
+		await runtime.output("Reload queued; it runs once the agent yields.");
+		if (!runtime.keepTurnOpenUntilIdle) {
+			// Not awaited: a host clears its composer when a command returns, and the user keeps typing meanwhile.
+			const run = async (): Promise<void> => {
+				try {
+					await applyReload(runtime, main, keepCache, tree);
+				} catch (error) {
+					await runtime.output(`Reload failed: ${errorMessage(error)}`);
+				}
+			};
+			if (runtime.runCommandInBackground) runtime.runCommandInBackground(run);
+			else void run();
+			return commandConsumed();
+		}
 	}
-	const lines = [
-		keepCache
-			? session.headChangeHeld
-				? "Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now."
-				: "Reloaded; the model already has the current context."
-			: changed
-				? "Applied the held context changes. The next request rewrites the cached prompt (one cache break)."
-				: "Nothing to apply; the model already has the current context.",
-		"Extension hooks and tools are unchanged; restart omp to apply their changes.",
-	];
+	return applyReload(runtime, main, keepCache, tree);
+}
+
+/** Runs a parsed `/reload` and reports it. */
+async function applyReload(
+	runtime: SlashCommandRuntime,
+	main: boolean,
+	keepCache: boolean,
+	tree: boolean,
+): Promise<SlashCommandResult> {
+	const { session } = runtime;
+	const { head, errors }: ReloadOutcome = main
+		? await session.reloadAll(() => runtime.reloadPlugins(true), keepCache)
+		: { head: await session.reloadContext(keepCache), errors: [] };
+	let summary = "Reloaded; the model already has the current context.";
+	if (keepCache && session.headChangeHeld) {
+		summary =
+			head === "carried"
+				? "Reloaded. Tool changes apply with the next request; the rest is held for the warm prompt cache until `/reload`."
+				: "Reloaded. Changes are held for the warm prompt cache; `/reload` applies them now.";
+	} else if (head === "carried") {
+		summary = "Reloaded. Tool changes follow the cached prompt, so the cache is kept.";
+	} else if (head === "folded") {
+		summary = keepCache
+			? "Reloaded. Changes apply with the next request."
+			: "Reloaded. The next request rewrites the cached prompt (one cache break).";
+	}
+	const lines = [summary];
 	if (tree) {
 		const result = await session.reloadSubagents(keepCache);
 		const failed = result.failed.length > 0 ? `; failed: ${result.failed.join(", ")}` : "";
@@ -492,6 +519,11 @@ async function handleReload(command: ParsedSlashCommand, runtime: SlashCommandRu
 				? "No live subagents to reload."
 				: `Reloaded ${result.reloaded} subagent${result.reloaded === 1 ? "" : "s"}${changedNote}${failed}.`,
 		);
+	}
+	if (errors.length > 0) {
+		const paths = errors.map(({ path }) => path).join(", ");
+		lines.push(`Failed to load, so any previous version stays in use (details in the log): ${paths}`);
+		return usage(lines.join("\n"), runtime);
 	}
 	await runtime.output(lines.join("\n"));
 }
@@ -622,11 +654,11 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		aliases: ["refresh"],
 		icon: "restart",
 		description:
-			"Reload everything that reaches the context (prompt files, rules, skills, agents, commands, MCP) and apply it now; breaks the prompt cache once",
-		acpDescription: "Reload context sources and apply them now (`keep` keeps the prompt cache)",
+			"Reload extensions and everything that reaches the context (prompt files, rules, skills, agents, commands, MCP) and apply it now; may break the prompt cache once",
+		acpDescription: "Reload extensions and context sources and apply them now (`keep` keeps the prompt cache)",
 		subcommands: subcommands({
 			tree: "Also reload every live subagent below this session",
-			keep: "Reload without breaking the prompt cache; changes apply at the next prompt refresh",
+			keep: "Reload without breaking the prompt cache; tools update now where possible, the rest at the next prompt refresh",
 		}),
 		acpInputHint: "[tree] [keep]",
 		allowArgs: true,

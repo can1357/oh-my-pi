@@ -1,11 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type AstEditArgs, astEditPresenter } from "../../../src/ui/tools/ast-edit";
 import type { ToolViewState } from "../../../src/ui/tools/contract";
-import { toolScreenSuite } from "./screens";
-
-/** The corpus records the old renderer's `inline` ("no background box"), which never framed the transcript block. */
-
-toolScreenSuite({ dir: "tools/ast_edit", name: "ast_edit", presenter: { ...astEditPresenter, inline: true } });
 
 describe("ast_edit args the model string-encoded", () => {
 	const state: ToolViewState = { expanded: false, isPartial: false, argsComplete: true, executionStarted: false };

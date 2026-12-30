@@ -6,18 +6,18 @@ Native Rust functionality via N-API.
 
 - **Grep**: Regex-based search powered by ripgrep's engine with native file walking and matching
 - **Find**: Native glob-based file/directory discovery with gitignore support
-- **SIXEL**: Terminal image encoding for SIXEL-capable terminals (decode, resize, encode in one pass)
+- **SIXEL**: Terminal image encoding and bounded decoding of captured graphics to PNG
+- **Clipboard**: Native text, image and macOS Finder file reads without a window
 - **Audio**: Cross-platform low-latency microphone capture and gapless speaker playback
 - **WebRTC**: Native Opus media, SDP offer/answer negotiation, and data-channel events for live sessions
 - **File locking**: Process-owned cross-process locks with in-memory kernel names on Windows, open-file-description lock sidecars on Linux and `flock(2)` sidecars on other Unix platforms
 - **Local IPC**: `IpcServer`/`IpcConnection` over Unix sockets and Windows named pipes — owner-only access, single-instance binding with stale-endpoint takeover, newline or raw framing; `ipcEndpoint(dir, name)` names endpoints per platform
-- **PDF**: In-memory PDF-to-Markdown extraction with OCR-page classification via `pdf-inspector`
+- **PDF**: In-memory Markdown extraction with OCR-page classification and headless page rendering
 - **Binary patches**: `applyBinaryPatch(oldPath, patchPath, outPath, expectedSize)` applies an HDiffPatch single-stream patch (HDIFFSF20, zstd or uncompressed), streaming from files and refusing a result of any other size before writing; callers verify digests
 
 General-purpose image processing (decode/resize/encode for files and buffers)
-lives in [`Bun.Image`](https://bun.com/docs/runtime/image) on the JS side; this
-crate only ships the SIXEL encoder because no built-in equivalent exists for
-that terminal protocol.
+lives in [`Bun.Image`](https://bun.com/docs/runtime/image) on the JS side.
+Native previews, clipboard images and terminal graphics use Tern's headless libraries.
 
 ## Usage
 
@@ -108,6 +108,10 @@ The addon loads only when a helper is called on Windows; other platforms preserv
 the input path without loading it. These helpers change long/8.3 spellings without
 resolving symlinks or junctions.
 
+`msysTmpAlias(path)` from the same module returns the system temp-dir path a
+POSIX `/tmp/x` names on Windows, as the embedded shell resolves it, and `null`
+for any other path or platform.
+
 ## Building
 
 ```bash
@@ -126,7 +130,7 @@ platform-specific optional dependency packages:
 ```
 crates/natives/       # Rust source (workspace member)
   src/lib.rs             # N-API exports
-  src/sixel.rs           # SIXEL terminal-image encoding
+  src/sixel.rs           # SIXEL encoding and decoding bindings
   Cargo.toml             # Rust dependencies
 native/                  # Core loader files and local/CI native build outputs
   index.js               # Public native export surface

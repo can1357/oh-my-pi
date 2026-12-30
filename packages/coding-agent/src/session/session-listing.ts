@@ -76,6 +76,8 @@ export interface SessionInfo {
 	lastReply?: string;
 	/** Id of the session whose conversation this one continues in a new file (header `continuationOf`). */
 	continuationOf?: string;
+	/** Client thread the session belongs to when it is not its own (header `threadId`). */
+	threadId?: string;
 	created: Date;
 	modified: Date;
 	messageCount: number;
@@ -150,7 +152,10 @@ function createSessionScanCache(): SessionScanCache {
 			let chars = key.length;
 			if (info) {
 				chars += info.path.length + info.id.length + info.cwd.length + (info.title?.length ?? 0);
-				chars += (info.parentSessionPath?.length ?? 0) + (info.continuationOf?.length ?? 0);
+				chars +=
+					(info.parentSessionPath?.length ?? 0) +
+					(info.continuationOf?.length ?? 0) +
+					(info.threadId?.length ?? 0);
 				chars += info.firstMessage.length + (info.lastPrompt?.length ?? 0) + (info.lastReply?.length ?? 0);
 				if (info.allMessagesText !== info.firstMessage) chars += info.allMessagesText.length;
 			}
@@ -538,6 +543,7 @@ interface SessionListHeader {
 	forkTrigger?: SessionForkTrigger;
 	branchOf?: string;
 	continuationOf?: string;
+	threadId?: string;
 	timestamp?: string;
 }
 
@@ -564,6 +570,7 @@ function sessionListHeaderFromRecord(
 		forkTrigger: parseSessionForkTrigger(record.forkTrigger),
 		branchOf: typeof record.branchOf === "string" ? record.branchOf : undefined,
 		continuationOf: typeof record.continuationOf === "string" ? record.continuationOf : undefined,
+		threadId: typeof record.threadId === "string" ? record.threadId : undefined,
 		timestamp: typeof record.timestamp === "string" ? record.timestamp : undefined,
 	};
 }
@@ -582,6 +589,7 @@ function parseSessionListHeaderLine(line: string, titleOverride?: string | null)
 		forkTrigger: parseSessionForkTrigger(extractStringProperty(line, "forkTrigger")),
 		branchOf: extractStringProperty(line, "branchOf"),
 		continuationOf: extractStringProperty(line, "continuationOf"),
+		threadId: extractStringProperty(line, "threadId"),
 		timestamp: extractStringProperty(line, "timestamp"),
 	};
 }
@@ -783,6 +791,7 @@ async function scanSessionFile(
 			forkTrigger: header.forkTrigger,
 			branchOf: header.branchOf,
 			continuationOf: header.continuationOf,
+			threadId: header.threadId,
 			created: new Date(header.timestamp ?? ""),
 			modified: mtime,
 			messageCount,
@@ -1055,15 +1064,34 @@ export async function listIndexedSessions(sessionDir: string): Promise<SessionIn
 export async function listAllSessionsForPicker(
 	storage: SessionStorage,
 	pinnedIds: ReadonlySet<string>,
-	sessionsRoot: string = getSessionsDir(),
+	sessionsRoot?: string,
 ): Promise<PickerListing> {
+	// A custom `--session-dir` acts as its own sessions root: its project buckets
+	// sit beside loose top-level transcripts, and both belong to the listing. The
+	// default store has no loose transcripts, so only the buckets are scanned.
 	let files: string[];
 	try {
-		files = await scanBucketFiles(sessionsRoot, "*.jsonl");
+		files = await scanBucketFiles(sessionsRoot ?? getSessionsDir(), "*.jsonl");
+		if (sessionsRoot !== undefined) {
+			const loose = new Bun.Glob("*.jsonl").scan({ cwd: sessionsRoot, absolute: true, followSymlinks: true });
+			for await (const file of loose) files.push(file);
+		}
 	} catch {
 		return settledListing([]);
 	}
 	return pickerListing(files, storage, pinnedIds, true);
+}
+
+/**
+ * The sessions root an all-projects listing for a launch with `sessionDir` scans: `undefined`, the
+ * whole default store, without one (in memory, too) or for one inside that store; anything else is a
+ * custom `--session-dir` acting as its own root.
+ */
+export function allProjectsRootFor(sessionDir: string | undefined): string | undefined {
+	if (!sessionDir) return undefined;
+	const dir = path.resolve(sessionDir);
+	const store = path.resolve(getSessionsDir());
+	return dir === store || path.dirname(dir) === store ? undefined : dir;
 }
 
 function settledListing(sessions: SessionInfo[]): PickerListing {
@@ -1757,6 +1785,12 @@ async function dedupeRealPaths(files: readonly string[]): Promise<string[]> {
  *
  * Unavailable buckets are skipped individually. Unexpected enumeration errors
  * propagate so callers can distinguish a failed scan from an empty result.
+ *
+ * A directory with a sibling `<name>.jsonl` is an artifact dir, not a bucket:
+ * under a custom sessions root each transcript pairs with `<ts>_<id>/` beside
+ * `<ts>_<id>.jsonl`, and its subagent transcripts (`<AgentId>.jsonl`,
+ * `__advisor.jsonl`) are not resumable sessions. The default store has no such
+ * file/directory pairs, so its buckets never hit this skip.
  */
 async function scanBucketFiles(root: string, pattern: string): Promise<string[]> {
 	let entries: fs.Dirent[];
@@ -1767,11 +1801,15 @@ async function scanBucketFiles(root: string, pattern: string): Promise<string[]>
 		throw err;
 	}
 	const glob = new Bun.Glob(pattern);
+	// readdir already enumerated the siblings: artifact dirs are found by name,
+	// without one stat per directory.
+	const siblings = new Set(entries.map(entry => entry.name));
 	// Buckets scan concurrently: thousands of project directories listed one
 	// after another dominate every cross-project listing.
 	const buckets = await Promise.all(
 		entries.map(async entry => {
 			if (entry.isSymbolicLink() || !entry.isDirectory()) return [];
+			if (siblings.has(`${entry.name}.jsonl`)) return [];
 			const dir = path.join(root, entry.name);
 			try {
 				return await Array.fromAsync(glob.scan({ cwd: dir, followSymlinks: true }), name => path.join(dir, name));

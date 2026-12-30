@@ -10,7 +10,7 @@
  *     the local SQLite store (typical use: `import ~/.cliproxy/auth`).
  *   - `migrate --from-local [--include-env] [--include-oauth] [--dry-run]` —
  *     uploads local SQLite + env API keys to the broker, skipping anything
- *     the broker already has.
+ *     the broker already has. A migrated OAuth login is retired locally.
  *   - `status` — health-pings the configured remote broker.
  */
 import * as fs from "node:fs/promises";
@@ -28,22 +28,43 @@ import {
 	listProvidersWithEnvKey,
 	matchesReplacementCredential,
 	type OAuthCredential,
+	type OAuthRefreshReason,
 	SqliteAuthCredentialStore,
 } from "@oh-my-pi/pi-ai";
+import { OAUTH_REFRESH_STALLED_OWNER_MS } from "@oh-my-pi/pi-ai/auth/refresh";
+import { serializeCredential } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 import {
 	AuthBrokerClient,
+	type CredentialAdoptRequest,
+	type CredentialAdoptResponse,
 	DEFAULT_AUTH_BROKER_BIND,
+	isBrokerNoRouteBody,
 	openLocalAuthCredentialStore,
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
-import { refreshOAuthToken } from "@oh-my-pi/pi-ai/oauth";
+import { AuthBrokerError, isDefinitiveOAuthFailure } from "@oh-my-pi/pi-ai/error";
+import { refreshProviderOAuthToken, registerOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { BROKER_CALLBACK_PORT_ENV, resolveCallbackPort } from "@oh-my-pi/pi-ai/registry/engine/oauth-code";
 import { authPolicyFor, providerDeviceBound } from "@oh-my-pi/pi-catalog/compat/auth";
-import { $which, APP_NAME, getAgentDbPath, getConfigRootDir, logger, postmortem, VERSION } from "@oh-my-pi/pi-utils";
+import {
+	$which,
+	APP_NAME,
+	getAgentDbPath,
+	getConfigRootDir,
+	getProjectDir,
+	logger,
+	postmortem,
+	VERSION,
+} from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { setTransports as setLoggerTransports } from "@oh-my-pi/pi-utils/logger";
 import { $ } from "bun";
+import { cfgAuthBrokerExtensions } from "../config/model-settings";
+import { usableProviderRegistrations } from "../config/provider-trial";
+import { isCommandConfigValue } from "../config/resolve-config-value";
+import type { Settings } from "../config/settings";
+import { loadSessionExtensions } from "../extensibility/extensions/session-discovery";
 import { refreshManagedMcpOAuthCredential } from "../mcp/oauth-credentials";
 import { isManagedMCPOAuthCredentialId, mcpOAuthServerUrlFromCredentialId } from "../mcp/oauth-flow";
 import {
@@ -51,6 +72,8 @@ import {
 	resolveAuthBrokerConfig,
 	resolveEffectiveSettings,
 } from "../session/auth-broker-config";
+import { EventBus } from "../utils/event-bus";
+import { type AuthServiceExtensionFlags, authServiceExtensionDiscovery } from "./auth-service-extensions";
 import { pickIndex, pickOAuthProvider, runTerminalOAuthLogin } from "./oauth-terminal";
 import { untilShutdownSignal } from "./shutdown-signal";
 import { ensureTokenFile, printTokenFile } from "./token-file";
@@ -59,7 +82,8 @@ export type AuthBrokerAction = "serve" | "token" | "login" | "logout" | "status"
 
 export interface AuthBrokerCommandArgs {
 	action: AuthBrokerAction;
-	flags: {
+	/** `serve`, `login` and `list` also take the extension flags. */
+	flags: AuthServiceExtensionFlags & {
 		json?: boolean;
 		bind?: string;
 		trustProxyHeaders?: boolean;
@@ -99,7 +123,9 @@ function getTokenFilePath(): string {
  * OAuth refresh handler for `omp auth-broker serve`'s {@link AuthStorage}.
  *
  * The vault holds provider OAuth rows AND OMP-managed `mcp_oauth:*` rows.
- * Provider rows refresh through the per-provider registry. MCP rows are
+ * Provider rows refresh through the login that owns them: an extension's
+ * OAuth provider ({@link loadBrokerExtensionProviders}), else the built-in
+ * one. MCP rows are
  * self-describing — the embedded token endpoint and client credentials are the
  * only refresh material — so they refresh with a generic `refresh_token` grant.
  * The serve process never loads the MCP manager, so this is the only place that
@@ -111,6 +137,7 @@ export function refreshBrokerOAuthCredential(
 	provider: string,
 	credential: OAuthCredential,
 	signal?: AbortSignal,
+	reason?: OAuthRefreshReason,
 ): Promise<OAuthCredentials> {
 	if (isManagedMCPOAuthCredentialId(provider)) {
 		return refreshManagedMcpOAuthCredential(credential, {
@@ -118,18 +145,64 @@ export function refreshBrokerOAuthCredential(
 			signal,
 		});
 	}
-	// Non-MCP rows: same per-provider path AuthStorage would take by default
-	// (the serve process registers no custom OAuth providers).
-	return refreshOAuthToken(provider, credential, signal);
+	return refreshProviderOAuthToken(provider, credential, signal, reason);
 }
 
 /** The `omp auth-broker serve` vault: tokens refresh in this process through {@link refreshBrokerOAuthCredential}. */
 export function createBrokerAuthStorage(store: SqliteAuthCredentialStore): AuthStorage {
 	return new AuthStorage(store, {
-		refreshOAuthCredential: (provider, _credentialId, credential, signal) =>
-			refreshBrokerOAuthCredential(provider, credential, signal),
+		refreshOAuthCredential: (provider, _credentialId, credential, signal, reason) =>
+			refreshBrokerOAuthCredential(provider, credential, signal, reason),
 		refreshOAuthCredentialMints: true,
 	});
+}
+
+/**
+ * Registers the OAuth logins of installed extensions' providers (plugins, `extensions/` directories, `--extension`
+ * files) as a session registers them, and given the vault `storage` their usage hooks, so this process can list, log in
+ * to and refresh those logins and report their usage. Without them the broker fails every refresh of an extension
+ * provider's login ("Unknown OAuth provider"), and its clients lose the provider once the access tokens expire.
+ * No model registry: one on the vault would discover catalogs and write the model cache as its credentials change.
+ * A broken provider is skipped with a warning and leaves the login and usage hook that were there. A usage key given as a
+ * `!command` is neither run nor sent: the broker runs no command for a key.
+ */
+export async function loadBrokerExtensionProviders(
+	settings: Settings,
+	flags: AuthServiceExtensionFlags,
+	storage?: AuthStorage,
+): Promise<void> {
+	const allowDiscovery = cfgAuthBrokerExtensions.get(settings);
+	if ((!allowDiscovery || flags.noExtensions) && !flags.extensions?.length) return;
+	const { runtime } = await loadSessionExtensions(
+		authServiceExtensionDiscovery(flags, allowDiscovery),
+		getProjectDir(),
+		settings,
+		new EventBus(),
+	);
+	const sources = new Map<string, string>();
+	for (const { name, config, sourceId } of await usableProviderRegistrations(
+		runtime.pendingProviderRegistrations,
+		settings,
+	)) {
+		const previous = sources.get(name);
+		sources.set(name, sourceId);
+		if (previous !== undefined && previous !== sourceId) {
+			storage?.usage.removeProvider(name);
+		}
+		if (config.oauth) registerOAuthProvider({ ...config.oauth, id: name, sourceId });
+		if (!config.usage || !storage) continue;
+		const isCommand = isCommandConfigValue(config.apiKey);
+		if (isCommand) {
+			logger.warn(
+				"auth-broker does not run a command for a usage key; using stored accounts or the environment key",
+				{
+					provider: name,
+					path: sourceId,
+				},
+			);
+		}
+		storage.usage.setProvider(name, config.usage, isCommand ? undefined : config.apiKey);
+	}
 }
 
 async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
@@ -143,10 +216,13 @@ async function runServe(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 
 	const bind = flags.bind ?? DEFAULT_AUTH_BROKER_BIND;
 	const token = await ensureTokenFile(getTokenFilePath());
-	applyUnpausedProviders(await resolveEffectiveSettings());
+	const settings = await resolveEffectiveSettings();
+	applyUnpausedProviders(settings);
 	const store = await openLocalAuthCredentialStore();
 	const storage = createBrokerAuthStorage(store);
 	await storage.credentials.reload();
+	// Before the background refresher's first sweep, which refreshes their logins too.
+	await loadBrokerExtensionProviders(settings, flags, storage);
 	const handle = startAuthBroker({
 		storage,
 		bind,
@@ -175,7 +251,14 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	if (flags.via && !flags.provider) {
 		throw new Error("Usage: omp auth-broker login <provider> --via=user@host (provider required for remote login)");
 	}
-	applyUnpausedProviders(await resolveEffectiveSettings());
+	if (flags.via && flags.extensions?.length) {
+		throw new Error(
+			"--extension names a file on this machine and cannot be combined with --via; install it on the broker host",
+		);
+	}
+	const settings = await resolveEffectiveSettings();
+	applyUnpausedProviders(settings);
+	await loadBrokerExtensionProviders(settings, flags);
 	const providers = getOAuthProviders();
 	// One interface for picker + login prompts; closed before `--via` hands
 	// stdin to ssh.
@@ -203,7 +286,7 @@ async function runLogin(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 	} finally {
 		rl.close();
 	}
-	await runRemoteLogin(providerArg, flags.via, flags.dryRun ?? false);
+	await runRemoteLogin(providerArg, flags.via, flags.dryRun ?? false, flags.noExtensions ?? false);
 }
 
 async function runLocalLogin(rl: readline.Interface, provider: string): Promise<void> {
@@ -220,8 +303,11 @@ async function runLocalLogin(rl: readline.Interface, provider: string): Promise<
 	}
 }
 
-/** SSH must forward the same concrete port the remote OAuth flow advertises to the browser. */
-export function remoteLoginSshArgs(provider: string, via: string): string[] {
+/**
+ * SSH must forward the same concrete port the remote OAuth flow advertises to the browser. The remote host loads its
+ * own extensions unless `noExtensions` is set.
+ */
+export function remoteLoginSshArgs(provider: string, via: string, noExtensions = false): string[] {
 	const policy = authPolicyFor(provider);
 	const callback = policy?.login?.kind === "oauth-code" ? policy.login.callback : undefined;
 	const configurable = callback?.portEnv;
@@ -240,12 +326,12 @@ export function remoteLoginSshArgs(provider: string, via: string): string[] {
 		"-o",
 		"ExitOnForwardFailure=yes",
 		via,
-		`env ${BROKER_CALLBACK_PORT_ENV}=${port} ${APP_NAME} auth-broker login ${provider}`,
+		`env ${BROKER_CALLBACK_PORT_ENV}=${port} ${APP_NAME} auth-broker login ${provider}${noExtensions ? " --no-extensions" : ""}`,
 	];
 }
 
-async function runRemoteLogin(provider: string, via: string, dryRun: boolean): Promise<void> {
-	const sshArgs = remoteLoginSshArgs(provider, via);
+async function runRemoteLogin(provider: string, via: string, dryRun: boolean, noExtensions: boolean): Promise<void> {
+	const sshArgs = remoteLoginSshArgs(provider, via, noExtensions);
 	if (dryRun) {
 		process.stdout.write(`ssh ${sshArgs.map(a => (a.includes(" ") ? `'${a}'` : a)).join(" ")}\n`);
 		return;
@@ -291,7 +377,9 @@ async function runLogout(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 }
 
 async function runList(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
-	applyUnpausedProviders(await resolveEffectiveSettings());
+	const settings = await resolveEffectiveSettings();
+	applyUnpausedProviders(settings);
+	await loadBrokerExtensionProviders(settings, flags);
 	const providers = getOAuthProviders().filter(p => isLoginListed(p));
 	if (flags.json) {
 		process.stdout.write(`${JSON.stringify(providers.map(p => ({ id: p.id, name: p.name })))}\n`);
@@ -524,11 +612,18 @@ async function runImport(flags: AuthBrokerCommandArgs["flags"]): Promise<void> {
 
 // ─── Migrate: local SQLite + env → broker ──────────────────────────────
 
+/** Renewed while a login moves; a killed migrate keeps other omp processes from refreshing it only this long. */
+const MIGRATE_LEASE_TTL_MS = 60_000;
+const MIGRATE_LEASE_RENEW_MS = 15_000;
+const MIGRATE_LEASE_OWNER_PREFIX = "auth-broker-migrate:";
+
 interface MigratePlanEntry {
 	source: "local-sqlite" | "env";
 	provider: string;
 	credential: AuthCredential;
 	identity: string;
+	/** Local row of an OAuth login, retired once the broker owns it. */
+	oauthRowId?: number;
 }
 
 interface MigrateSkip {
@@ -545,11 +640,10 @@ function credentialIdentity(provider: string, credential: AuthCredential): strin
 }
 
 /**
- * Whether the broker already holds this credential, so re-runs are idempotent.
- * An OAuth row is held when uploading it would replace a broker row (the store's
- * own identity match), so no upload overwrites the broker's newer refresh token,
- * or when a broker row is the same account stored under another identity key, so
- * no upload duplicates it. API keys collapse to a single one per provider.
+ * Whether the broker's snapshot already holds this credential. An OAuth row is
+ * held when a broker row is the same account; that only previews a dry run,
+ * since the broker itself decides on a real one. API keys collapse to a single
+ * one per provider.
  */
 function brokerAlreadyHas(
 	existing: readonly AuthCredentialSnapshotEntry[],
@@ -564,6 +658,237 @@ function brokerAlreadyHas(
 			(matchesReplacementCredential(provider, entry.credential, entry.identityKey, credential) ||
 				isSameOAuthAccount(entry.credential, credential))
 		);
+	});
+}
+
+/** Ask the broker to adopt a login; an error that leaves the outcome open says how to settle it. */
+async function requestAdoption(
+	client: AuthBrokerClient,
+	request: CredentialAdoptRequest,
+): Promise<CredentialAdoptResponse> {
+	try {
+		return await client.adoptCredential(request);
+	} catch (error) {
+		// Only these are the broker refusing the request itself. Any other status can come from a
+		// proxy answering a retry, after the first attempt already reached the broker.
+		if (
+			error instanceof AuthBrokerError &&
+			(error.status === 400 || error.status === 401 || error.status === 403 || isBrokerNoRouteBody(error.body))
+		) {
+			throw error;
+		}
+		const message = error instanceof Error ? error.message : String(error);
+		throw new Error(
+			`the broker did not say whether it took this login (${message}). Run migrate again to settle it; until then the local login may no longer work`,
+		);
+	}
+}
+
+function heldByBroker(provider: string): string {
+	return `the broker already has a login for this account; the local one is still active (\`omp auth-broker logout ${provider}\` removes the local ${provider} logins)`;
+}
+
+function blockedByBrokerKey(provider: string): string {
+	return `the broker already has an API key for ${provider}; the local login is still active. Remove that key on the broker to move this login`;
+}
+
+function rejectedLogin(provider: string): string {
+	return `its refresh token no longer works; run /login ${provider} in omp to sign in again`;
+}
+
+/**
+ * Run `move` on the local OAuth login in row `rowId`, then disable that row:
+ * refresh tokens rotate, so only one store may keep the login. The row stays
+ * active when `move` throws or returns why there was nothing to move. Its
+ * refresh lease is held throughout, so no local omp rotates the token meanwhile.
+ */
+async function retireAfter(
+	localStore: SqliteAuthCredentialStore,
+	provider: string,
+	rowId: number,
+	move: (credential: OAuthCredential, leaseOwner: string) => Promise<string | undefined>,
+): Promise<string | undefined> {
+	const owner = `${MIGRATE_LEASE_OWNER_PREFIX}${crypto.randomUUID()}`;
+	// A refresher whose lease lapsed recently may have spent the stored token and still be saving its successor.
+	// A migrate that died holding the lease never does.
+	const holder = localStore.getCredentialRefreshLeaseHolder(rowId);
+	if (
+		(holder &&
+			!holder.owner.startsWith(MIGRATE_LEASE_OWNER_PREFIX) &&
+			Date.now() - holder.expiresAtMs < OAUTH_REFRESH_STALLED_OWNER_MS) ||
+		!localStore.tryAcquireCredentialRefreshLease(rowId, owner, Date.now() + MIGRATE_LEASE_TTL_MS)
+	) {
+		throw new Error("another omp process is refreshing or moving this login; run migrate again in a few minutes");
+	}
+	const renewal = setInterval(() => {
+		try {
+			localStore.renewCredentialRefreshLease(rowId, owner, Date.now() + MIGRATE_LEASE_TTL_MS);
+		} catch (error) {
+			// Three more renewals fit before the lease lapses.
+			logger.debug("auth-broker migrate could not renew its refresh lease", { error: String(error) });
+		}
+	}, MIGRATE_LEASE_RENEW_MS);
+	try {
+		// The row may have been refreshed or removed since it was planned.
+		const credential = localStore.listAuthCredentials(provider).find(row => row.id === rowId)?.credential;
+		const serialized = credential && serializeCredential(provider, credential);
+		if (credential?.type !== "oauth" || !serialized) throw new Error("the local login changed; run migrate again");
+
+		const skipped = await move(credential, owner);
+		if (skipped !== undefined) return skipped;
+		const retired = localStore.tryDisableAuthCredentialIfMatches(
+			rowId,
+			serialized.data,
+			"replaced by its copy on the auth broker",
+			{ owner, nowMs: Date.now() },
+		);
+		if (!retired) {
+			throw new Error("the broker has this login, but the local one changed during the move and was not retired");
+		}
+		return undefined;
+	} finally {
+		clearInterval(renewal);
+		localStore.releaseCredentialRefreshLease(rowId, owner);
+	}
+}
+
+/**
+ * Hand the local OAuth login in row `rowId` to the broker and retire it here.
+ * Returns why there was nothing to move, or `undefined` once it moved.
+ */
+async function transferOAuthLogin(
+	client: AuthBrokerClient,
+	localStore: SqliteAuthCredentialStore,
+	openLocalAuth: () => Promise<AuthStorage>,
+	provider: string,
+	rowId: number,
+): Promise<string | undefined> {
+	try {
+		return await retireAfter(localStore, provider, rowId, async (credential, owner) => {
+			const { outcome, reason } = await requestAdoption(client, {
+				provider,
+				credential,
+				sourceLease: { credentialId: rowId, owner },
+			});
+			const detail = reason ? ` (${reason})` : "";
+			switch (outcome) {
+				case "adopted":
+					return undefined;
+				case "same-store":
+					return "the broker serves this same database";
+				case "held":
+					// Only an API key in the way comes with a reason.
+					return reason ? blockedByBrokerKey(provider) : heldByBroker(provider);
+				case "rejected":
+					throw new Error(rejectedLogin(provider));
+				case "unserved":
+					throw new Error(`the broker does not serve ${provider}${detail}; the local login was kept`);
+				case "failed":
+					throw new Error(`the broker could not refresh this login${detail}; the local login was kept`);
+			}
+		});
+	} catch (error) {
+		if (!(error instanceof AuthBrokerError && isBrokerNoRouteBody(error.body))) throw error;
+		return await transferByUpload(client, localStore, await openLocalAuth(), provider, rowId);
+	}
+}
+
+/**
+ * {@link transferOAuthLogin} for a broker without the adopt route, i.e. omp
+ * 19.9.0 and older; delete this once those brokers no longer matter.
+ *
+ * The login is always refreshed here first. That proves it works, gives the
+ * broker a token it need not refresh for a while, and makes any copy an earlier
+ * run or an older omp left on the broker a stale one, to be replaced. The local
+ * login stays the working one until the broker serves the new token, so a run
+ * cut short at any point can simply be repeated.
+ */
+async function transferByUpload(
+	client: AuthBrokerClient,
+	localStore: SqliteAuthCredentialStore,
+	localAuth: AuthStorage,
+	provider: string,
+	rowId: number,
+): Promise<string | undefined> {
+	const brokerRows = async (): Promise<AuthCredentialSnapshotEntry[]> => {
+		const result = await client.fetchSnapshot();
+		if (result.status !== 200) throw new Error("Auth broker returned no snapshot");
+		return result.snapshot.credentials.filter(entry => entry.provider === provider);
+	};
+	const copyIn = (rows: readonly AuthCredentialSnapshotEntry[], credential: OAuthCredential) =>
+		rows.find(entry => entry.credential.type === "oauth" && entry.credential.access === credential.access);
+	/** Why the broker's own credentials, leaving out a copy of this login, stand in the way of an upload. */
+	const obstacle = (rows: readonly AuthCredentialSnapshotEntry[], credential: OAuthCredential, copyId?: number) => {
+		const others = rows.filter(entry => entry.id !== copyId);
+		if (brokerAlreadyHas(others, provider, credential)) return heldByBroker(provider);
+		// An upload would disable the broker's key.
+		if (others.some(entry => entry.credential.type === "api_key")) return blockedByBrokerKey(provider);
+		return undefined;
+	};
+
+	const current = localStore.listAuthCredentials(provider).find(row => row.id === rowId)?.credential;
+	if (current?.type !== "oauth") throw new Error("the local login changed; run migrate again");
+	const before = await brokerRows();
+	const stale = copyIn(before, current);
+	const blocked = obstacle(before, current, stale?.id);
+	if (blocked) return blocked;
+	try {
+		await localAuth.oauth.refreshStored(provider, {
+			credentialId: rowId,
+			credentialFromRow: credential => credential,
+			forceRefresh: true,
+			// Outlasts the exchange, so a slow provider is not reported as a failure while it still answers.
+			refreshTimeoutMs: OAUTH_REFRESH_STALLED_OWNER_MS,
+			refresh: (credential, signal) => refreshBrokerOAuthCredential(provider, credential, signal),
+		});
+	} catch (error) {
+		if (isDefinitiveOAuthFailure(error)) {
+			throw new Error(
+				`${rejectedLogin(provider)}, unless an earlier run already gave this login to the broker and it works there`,
+			);
+		}
+		const message = error instanceof Error ? error.message : String(error);
+		throw new Error(`could not refresh this login (${message}); the local login was kept`);
+	}
+
+	return await retireAfter(localStore, provider, rowId, async credential => {
+		const rows = await brokerRows();
+		// Only this store should have the new token yet, so a broker that shows it reads this very database.
+		if (copyIn(rows, credential)) {
+			return "the broker already shows this login's current token, most likely because it serves this same database; nothing was moved";
+		}
+		const newlyBlocked = obstacle(rows, credential, stale?.id);
+		if (newlyBlocked) return newlyBlocked;
+
+		let uploadedId: number | undefined;
+		let uploadError: unknown;
+		try {
+			const { entries } = await client.uploadCredential(provider, credential);
+			uploadedId = copyIn(entries, credential)?.id;
+		} catch (error) {
+			uploadError = error;
+		}
+		let served: AuthCredentialSnapshotEntry | undefined;
+		try {
+			const after = await brokerRows();
+			// By id where known: the broker may already have refreshed a short-lived token.
+			served = uploadedId === undefined ? copyIn(after, credential) : after.find(entry => entry.id === uploadedId);
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			throw new Error(
+				`the broker did not say whether it has this login (${message}); the local login was kept. Run migrate again to finish`,
+			);
+		}
+		if (!served) throw uploadError ?? new Error(`the broker does not serve ${provider}; the local login was kept`);
+		if (stale && stale.id !== served.id) {
+			// A login without an identity is stored beside its stale copy instead of over it.
+			try {
+				await client.disableCredential(stale.id, "replaced by newer credential");
+			} catch (error) {
+				logger.debug("auth-broker migrate left a stale copy on the broker", { provider, error: String(error) });
+			}
+		}
+		return undefined;
 	});
 }
 
@@ -626,7 +951,11 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 				});
 				continue;
 			}
-			if (brokerAlreadyHas(existing, row.provider, row.credential)) {
+			// For OAuth only the broker can tell a move cut short from a login of its own.
+			if (
+				(row.credential.type === "api_key" || flags.dryRun === true) &&
+				brokerAlreadyHas(existing, row.provider, row.credential)
+			) {
 				skipped.push({
 					source: "local-sqlite",
 					provider: row.provider,
@@ -645,7 +974,13 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 				continue;
 			}
 			if (row.credential.type === "api_key") plannedApiKeyProviders.add(row.provider);
-			plan.push({ source: "local-sqlite", provider: row.provider, credential: row.credential, identity });
+			plan.push({
+				source: "local-sqlite",
+				provider: row.provider,
+				credential: row.credential,
+				identity,
+				oauthRowId: row.credential.type === "oauth" ? row.id : undefined,
+			});
 		}
 	} finally {
 		localStore.close();
@@ -712,21 +1047,57 @@ async function runMigrate(flags: AuthBrokerCommandArgs["flags"]): Promise<void> 
 		return;
 	}
 
-	for (const entry of plan) {
-		try {
-			await client.uploadCredential(entry.provider, entry.credential);
-			if (!flags.json) {
-				process.stdout.write(`${chalk.green("uploaded")} [${entry.source}] ${entry.provider} ${entry.identity}\n`);
+	const transferStore = await SqliteAuthCredentialStore.open(localDbPath);
+	let localAuth: AuthStorage | undefined;
+	/** Set up on first use: only a broker without the adopt route needs logins refreshed here. */
+	const openLocalAuth = async (): Promise<AuthStorage> => {
+		if (localAuth) return localAuth;
+		const settings = await resolveEffectiveSettings();
+		applyUnpausedProviders(settings);
+		await loadBrokerExtensionProviders(settings, flags);
+		return (localAuth = createBrokerAuthStorage(transferStore));
+	};
+	try {
+		for (const entry of plan) {
+			try {
+				if (entry.oauthRowId === undefined) {
+					await client.uploadCredential(entry.provider, entry.credential);
+				} else {
+					const reason = await transferOAuthLogin(
+						client,
+						transferStore,
+						openLocalAuth,
+						entry.provider,
+						entry.oauthRowId,
+					);
+					if (reason !== undefined) {
+						process.stdout.write(
+							flags.json
+								? `${JSON.stringify({ skipped: reason, provider: entry.provider })}\n`
+								: `${chalk.yellow("skip")} [${entry.source}] ${entry.provider} ${entry.identity}: ${reason}\n`,
+						);
+						continue;
+					}
+				}
+				if (!flags.json) {
+					const retired = entry.oauthRowId === undefined ? "" : " (local login retired)";
+					process.stdout.write(
+						`${chalk.green("uploaded")} [${entry.source}] ${entry.provider} ${entry.identity}${retired}\n`,
+					);
+				}
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				if (flags.json) {
+					process.stdout.write(`${JSON.stringify({ error: message, provider: entry.provider })}\n`);
+				} else {
+					process.stdout.write(`${chalk.red("failed")} [${entry.source}] ${entry.provider}: ${message}\n`);
+				}
+				process.exitCode = 1;
 			}
-		} catch (error) {
-			const message = error instanceof Error ? error.message : String(error);
-			if (flags.json) {
-				process.stdout.write(`${JSON.stringify({ error: message, provider: entry.provider })}\n`);
-			} else {
-				process.stdout.write(`${chalk.red("failed")} [${entry.source}] ${entry.provider}: ${message}\n`);
-			}
-			process.exitCode = 1;
 		}
+	} finally {
+		// Closing through the storage waits for a refresh that is still saving its token.
+		(localAuth ?? transferStore).close();
 	}
 }
 

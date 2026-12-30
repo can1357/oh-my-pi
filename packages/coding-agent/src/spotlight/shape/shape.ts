@@ -10,10 +10,9 @@
  * of lines already seen that pay for their marker.
  */
 import { Tokenizer } from "@oh-my-pi/pi-agent-core";
-import { countNewlines, spillUrl } from "@oh-my-pi/pi-utils";
+import { countNewlines, spillUrl, splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { reasonShows, type SpotlightReason } from "../../tools/details/spotlight";
 import { isMarkdownPath } from "../../utils/lang-from-path";
-import { splitPathAndSel } from "../../tools/details/read";
 import shapeIntentProbe from "../../prompts/spotlight/shape-intent-probe.md" with { type: "text" };
 import shapeProbe from "../../prompts/spotlight/shape-probe.md" with { type: "text" };
 import shapeRule from "../../prompts/spotlight/shape-rule.md" with { type: "text" };
@@ -47,9 +46,11 @@ import { type CallCuts, noteCall, noteShown, type ShapeState } from "./state";
 import { shapeTestRun } from "./test-runs";
 import { fileSpans, runSpan, type SourcePeak, type Span, type View } from "./view";
 import {
+	diffHeaders,
 	fillSmallGaps,
 	foldDividers,
 	keepCommitHeaders,
+	labelsOf,
 	lineShape,
 	uniformShape,
 	COMMIT,
@@ -142,7 +143,7 @@ const DOC_WHOLE = 6_000;
  * A result of a tool without steps of its own this short, in characters and lines, passes whole (under every size
  * the steps act on) but for runs of lines already seen that pay for their marker ({@link SHORT_SEEN_RUN}).
  */
-const SHORT_CHARS = 3_900;
+export const SHORT_CHARS = 3_900;
 const SHORT_LINES = 40;
 /**
  * Fewest tokens a changed text must save against what the agent gets without it: below this, the gap markers and
@@ -151,9 +152,46 @@ const SHORT_LINES = 40;
 export const MIN_SAVED_TOKENS = 100;
 /** Higher floor for `read` window/outline cuts: small read cuts trigger re-reads that outweigh minor token savings. */
 const READ_MIN_SAVED_TOKENS = 250;
-/** Lines longer than this keep their first {@link LINE_KEEP} characters. */
+/** Lines longer than this keep {@link LINE_KEEP} characters plus a marker for the omitted text. */
 const MAX_LINE = 400;
 const LINE_KEEP = 280;
+const LINE_MARKER = 36;
+
+/**
+ * Line `i` cut to {@link LINE_KEEP} characters, naming its own line `at` in the gap. A Git header keeps its filename,
+ * and a rename or copy also the directory that changed, behind a gap of its own.
+ */
+function capLine(lines: readonly string[], i: number, at: number, gitHeader: boolean): string {
+	const line = lines[i];
+	const marker = (n: number) => (n ? ` …[+${n.toLocaleString("en-US")} chars: line ${at}]` : "");
+	const gap = line.length - LINE_KEEP;
+	if (!gitHeader) return line.slice(0, LINE_KEEP) + marker(gap);
+
+	const tail = Math.max(line.length - 256, line.lastIndexOf("/"));
+	const head = tail - gap;
+	const move = /^(?:\d+\|)?(?:rename|copy) (from|to) /.exec(line);
+	const other = move && lines[i + (move[1] === "from" ? 1 : -1)];
+	if (move && other) {
+		let last = line.length - 1;
+		while (last >= head && line[last] === other.at(last - line.length)) last--;
+		const prefix = move[0].length - 1;
+		const room = head - prefix - LINE_MARKER;
+		if (last >= head && last < tail && room > 0) {
+			// The gap would swallow the last difference: spend the head on its directory, less the second marker.
+			const start = Math.min(Math.max(line.lastIndexOf("/", last), last - room + 1), tail - room);
+			const end = start + room;
+			return (
+				line.slice(0, prefix) +
+				marker(start - prefix) +
+				line.slice(start, end) +
+				marker(tail - end) +
+				line.slice(tail)
+			);
+		}
+	}
+	return line.slice(0, head) + marker(gap) + line.slice(tail);
+}
+
 /** A numpy scalar's repr (`np.float64(103.6)`), printed as its number. */
 const NP_SCALAR = /np\.(?:float|int|uint)\d*\(([-+\d.e]+|nan|inf)\)/g;
 /** The verbatim-copy pointer at the end of a compaction header, dropped when the valve cuts the result again. */
@@ -544,8 +582,14 @@ async function shapeSubject(
 	const keep = seenKeeps(run, lines);
 	const witnessed = payingRuns(run, view, short ? SHORT_SEEN_RUN : SEEN_RUN, keep);
 	if (short && !witnessed.includes(true)) return { view, steps };
+	// Count a previously seen file header with the new changes that still need it, before testing the exemption.
+	const raw = input.read?.lines ?? lines;
+	const diff = isDiff(raw);
+	// Renames, mode changes and binary diffs can name files without any unified hunks.
+	const headers = diffHeaders(b.steps.length ? lines : raw, witnessed);
+	const labels = input.tool === "bash" ? labelsOf(lines, witnessed) : undefined;
 	const capLines = !short;
-	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + 36 : l.length));
+	const width = lines.map(l => (capLines && l.length > MAX_LINE ? LINE_KEEP + LINE_MARKER : l.length));
 	let shown = 0;
 	lines.forEach((_, i) => {
 		if (!witnessed[i]) shown += width[i] + 1;
@@ -573,7 +617,6 @@ async function shapeSubject(
 	// A diff is reviewed whole: each cut one a review needed its hidden lines (4 of 4). Searches and filtered commands
 	// get no such pass: cut, 2% of `grep` results and 11% of filtered commands were read back, costing a fraction of
 	// what showing them whole up to 12k added.
-	const diff = isDiff(input.read?.lines ?? lines);
 	const search =
 		!input.read &&
 		!program &&
@@ -641,6 +684,8 @@ async function shapeSubject(
 			head: 3,
 			tail: 4,
 			table,
+			diff: headers,
+			labels,
 			source: !uniform ? source : undefined,
 			passages: peaks?.length
 				? {
@@ -655,10 +700,10 @@ async function shapeSubject(
 		frame = { chosen, density };
 		why = chosen.why;
 		if (!shapesItself(input.tool) || (input.tool === "read" && !input.read)) keepHeadings(lines, why);
-		if (!input.read) keepCommitHeaders(lines, why);
+		if (!input.read) keepCommitHeaders(lines, why, labels);
 		fillSmallGaps(width, why);
 		// A filled gap can show a commit's lines whose header is still hidden.
-		if (!input.read) keepCommitHeaders(lines, why);
+		if (!input.read) keepCommitHeaders(lines, why, labels);
 		if (spot && !uniform && !folded) foldDividers(chosen, lines);
 	}
 	const show = (i: number) => {
@@ -699,9 +744,8 @@ async function shapeSubject(
 			const l = lines[i];
 			if (capLines && l.length > MAX_LINE) {
 				const at = target.spans?.[i]?.[0] ?? i + 1;
-				out.push(
-					`${l.slice(0, LINE_KEEP)} …[+${(l.length - LINE_KEEP).toLocaleString("en-US")} chars: line ${at}]`,
-				);
+				const header = headers?.[i];
+				out.push(capLine(lines, i, at, !!header && i <= header.end));
 				shortened++;
 			} else out.push(l);
 			outSpans.push(spans?.[i] ?? null);

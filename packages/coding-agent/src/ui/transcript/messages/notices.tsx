@@ -22,6 +22,7 @@ import type { TspChecklistItem, TspPreview, TspSpan, TspText, TspTone } from "@o
 import type { BackgroundTanDispatchDetails, TanResultDetails } from "../../../session/transcript/messages";
 import type { StatusDelivery } from "../../../modes/view-model/chrome/status-notice";
 import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { TanNote, type TangentView } from "../../fleet/tangent";
 import type { NotificationRule } from "../../../session/transcript/ttsr-notification";
 import { expandKeyLabel } from "../../keys/hints";
@@ -257,7 +258,11 @@ export function TangentDispatch(props: { details?: Partial<BackgroundTanDispatch
  * model: natively the tangent's card with its report in full ({@link TanNote}), one compact line
  * in a text terminal. The card folds in place; its other acts go to `tangents`.
  */
-export function TangentResult(props: { details?: Partial<TanResultDetails>; tangents?: TangentView }): JSXNode {
+export function TangentResult(props: {
+	details?: Partial<TanResultDetails>;
+	tangents?: TangentView;
+	obfuscator?: () => SecretObfuscator | undefined;
+}): JSXNode {
 	const details = props.details;
 	const name = details?.agentId ?? details?.jobId ?? "unknown";
 	const work = details?.work ? previewWork(details.work) : undefined;
@@ -304,6 +309,7 @@ export function TangentResult(props: { details?: Partial<TanResultDetails>; tang
 		<col role="omp.status-block" term={{ rows: [{ parts }] }} onAction={(act, event) => onAction(act, event.value)}>
 			{() => (
 				<TanNote
+					obfuscator={props.obfuscator}
 					card={{
 						key: name,
 						id: name,

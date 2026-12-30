@@ -62,7 +62,7 @@ export class XlsxConverter implements Converter {
 
 		const sections: string[] = [];
 		for (const sheet of childElements(firstChild(workbook, "sheets"), "sheet")) {
-			const target = relationships.get(sheet.attributes["r:id"]);
+			const target = relationships.get(sheet.attributes["r:id"])?.target;
 			if (!target) continue;
 			const sheetPath = target.startsWith("/") ? target.slice(1) : `xl/${target}`;
 			const worksheet = await readXmlPart(zip, sheetPath, "worksheet", NAMESPACES);

@@ -1,6 +1,6 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { USAGE_REPORT_TTL_MS } from "./sqlite-credential-store";
-import type { UsageReport } from "../usage";
+import { groupResetCreditsByClears, type UsageReport } from "../usage";
 import { claudeResetClearedBlockScopes, consumeClaudeResetCredit, listClaudeResetCredits } from "../usage/claude-reset";
 import { consumeCodexResetCredit, listCodexResetCredits, pickSoonestExpiringCredit } from "../usage/openai-codex-reset";
 import { consumeStencilResetCredit, listStencilResetCredits } from "../usage/stencil-reset";
@@ -238,6 +238,11 @@ export class ResetCredits implements ResetsApi {
 					code: list.availableCount > 0 ? "ineligible" : "no_credit",
 					reason: list.reason,
 				};
+			}
+			// Grants that clear different limits are different resets: spending
+			// whichever the server offers next must be the caller's explicit choice.
+			if (!creditId && groupResetCreditsByClears(list.credits).length > 1) {
+				return { ...identity, ok: false, code: "credit_choice_required" };
 			}
 			creditId = selected.id;
 			let pending = this.#pendingClaudeResets.get(accountKey);
