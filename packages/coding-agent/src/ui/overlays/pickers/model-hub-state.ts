@@ -234,6 +234,8 @@ export class ModelHubState {
 
 	#scopedModels: ReadonlyArray<ScopedModelItem>;
 	#roles: RoleAssignments = {};
+	/** Whether the provider sidebar was last built with the Web role's Vertex-only rows (see #bump). */
+	#sidebarForWeb = false;
 	readonly #searchIndex = new ModelSearchIndex();
 	#availableItems: ModelBrowserItem[] = [];
 	/** The Web role's Vertex-only rows, listed only while the Web role is assigned (see availableItems). */
@@ -710,6 +712,8 @@ export class ModelHubState {
 	// ─── Data pipeline ──────────────────────────────────────────────────────
 
 	#bump(): void {
+		// The provider sidebar lists the Web role's Vertex-only rows only while the Web role is assigned: rebuild when that changes.
+		if (this.#sidebarForWeb !== (this.#assignedRole() === "web")) this.#sync();
 		this.browser.setFocused(this.#focus === "list");
 		this.#version.update(v => v + 1);
 	}
@@ -743,7 +747,8 @@ export class ModelHubState {
 			if (this.#recentItems.length >= RECENT_LIMIT) break;
 		}
 		this.#recentSelectors = new Set(this.#recentItems.map(item => item.selector));
-		this.#buildSidebar(scope.catalogModels, scope.availableItems);
+		this.#sidebarForWeb = this.#assignedRole() === "web";
+		this.#buildSidebar(scope.catalogModels, this.availableItems);
 		// A background rebuild keeps the focused entry's screen row (or its nearest survivor's).
 		if (anchor.index >= 0) {
 			const survivor = this.#entries.findIndex(entry => entry.id === anchor.id);
