@@ -193,6 +193,14 @@ impl GitRepo {
 		// Read only for a moved path: the parent commit holds the blob a
 		// staged `git mv` left under the new path.
 		let mut parent_tree = None;
+		let tree_entry = |tree: gix::hash::ObjectId, path: &str| -> Result<Option<FileEntry>> {
+			Ok(repo
+				.find_tree(tree)
+				.map_err(|err| Error::backend("git commit read tree", err))?
+				.lookup_entry_by_path(path)
+				.map_err(|err| Error::backend("git commit read tree", err))?
+				.map(|entry| FileEntry::new(entry.object_id(), entry.mode().into())))
+		};
 		let selected = selection.iter().map(|patch| (patch, selected_tree));
 		let hooked = hook_patches.iter().map(|patch| (patch, committed_tree));
 		for (patch, result_tree) in selected.chain(hooked) {
@@ -204,12 +212,7 @@ impl GitRepo {
 				if kept.contains(new_path) {
 					continue;
 				}
-				let copied = repo
-					.find_tree(result_tree)
-					.map_err(|err| Error::backend("git commit read tree", err))?
-					.lookup_entry_by_path(new_path)
-					.map_err(|err| Error::backend("git commit read tree", err))?
-					.map(|entry| FileEntry::new(entry.object_id(), entry.mode().into()));
+				let copied = tree_entry(result_tree, new_path)?;
 				let staged = state.get(new_path).filter(|entry| !entry.intent_to_add);
 				if staged.is_some() && staged != copied.as_ref() {
 					kept.insert(new_path);
@@ -224,6 +227,42 @@ impl GitRepo {
 			}
 			let options = ApplyOptions { cached: true, ..Default::default() };
 			let patches = std::slice::from_ref(patch);
+			// With only the new path of a rename staged, the index holds both
+			// paths and the patch applies in neither direction. Settle each path
+			// by itself, as for a separate deletion and addition: the source goes
+			// if it is what the commit renamed, the destination is adopted if it
+			// is that source or already the committed file.
+			if let (Some(old_path), Some(new_path)) =
+				(patch.old_path.as_deref(), patch.new_path.as_deref())
+				&& old_path != new_path
+				&& let Some(source) = state.get(old_path).filter(|entry| !entry.intent_to_add)
+				&& let Some(staged) = state.get(new_path).filter(|entry| !entry.intent_to_add)
+			{
+				let committed = tree_entry(result_tree, new_path)?;
+				let mut renamed = BTreeMap::from([(old_path.to_owned(), source.clone())]);
+				let source_committed = match apply_patches_to_map(repo, &mut renamed, patches, &options)
+				{
+					Ok(()) => {
+						renamed.get(new_path) == committed.as_ref()
+							&& tree_entry(result_tree, old_path)?.is_none()
+					},
+					Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => false,
+					Err(err) => return Err(err),
+				};
+				let adopted = committed
+					.filter(|committed| staged == committed || (source_committed && staged == source));
+				if source_committed {
+					state.remove(old_path);
+				} else {
+					kept.insert(old_path);
+				}
+				if let Some(entry) = adopted {
+					state.insert(new_path.to_owned(), entry);
+				} else {
+					kept.insert(new_path);
+				}
+				continue;
+			}
 			match apply_patches_to_map(repo, &mut state, patches, &options) {
 				Ok(()) => continue,
 				Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => {},
@@ -1391,12 +1430,14 @@ fn reject_blocked_targets(
 			// Only a file that becomes a gitlink in place is in its own way.
 			(is_gitlink && is_file(target)).then_some(target)
 		} else {
+			// A file has nothing below it, so only the first one can be in the
+			// way.
 			let parent = target
 				.match_indices('/')
 				.map(|(at, _)| &target[..at])
-				.find(|parent| !removed.contains(parent) && is_file(parent));
+				.find(|parent| is_file(parent));
 			match parent {
-				Some(parent) => Some(parent),
+				Some(parent) => (!is_removed(repo.root(), parent, &removed)?).then_some(parent),
 				// A gitlink takes the directory that is there.
 				None if is_gitlink => None,
 				None => directory_stays(repo.root(), target, &removed, true)?.then_some(target),
@@ -1411,6 +1452,27 @@ fn reject_blocked_targets(
 	Ok(())
 }
 
+/// Whether the worktree entry at `path` is one of `removed`, which may name it
+/// in another case on a case-insensitive filesystem.
+fn is_removed(root: &Path, path: &str, removed: &BTreeSet<&str>) -> Result<bool> {
+	if removed.contains(path) {
+		return Ok(true);
+	}
+	let absolute = root.join(path);
+	let folded = path.to_lowercase();
+	for other in removed {
+		if other.to_lowercase() != folded {
+			continue;
+		}
+		// A file the patches both create and delete is not in the worktree.
+		let other = root.join(other);
+		if fs::symlink_metadata(&other).is_ok() && is_same_entry(&other, &absolute)? {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
 /// Whether a directory at `path` is still there once the files and empty
 /// gitlinks `removed` are gone. Removing one takes the parents it empties
 /// along, and an empty directory at the target itself is replaced.
@@ -1422,7 +1484,7 @@ fn directory_stays(
 ) -> Result<bool> {
 	let absolute = root.join(path);
 	if !fs::symlink_metadata(&absolute).is_ok_and(|metadata| metadata.is_dir()) {
-		return Ok(!is_target && !removed.contains(path));
+		return Ok(!is_target && !is_removed(root, path, removed)?);
 	}
 	let mut empty = true;
 	for entry in fs::read_dir(&absolute)? {
@@ -1432,7 +1494,7 @@ fn directory_stays(
 			return Ok(true);
 		}
 	}
-	Ok(empty && !is_target && !removed.contains(path))
+	Ok(empty && !is_target && !is_removed(root, path, removed)?)
 }
 
 /// Refuse an index in which a path the patches wrote is both a file and a
@@ -2112,10 +2174,14 @@ fn patch_worktree_map(
 /// entry, as on a case-insensitive filesystem. Links are not followed: a
 /// symlink or hard link to the other path is an entry of its own.
 fn is_same_entry(a: &Path, b: &Path) -> Result<bool> {
+	if a == b {
+		return Ok(true);
+	}
 	let (Some(a_dir), Some(b_dir)) = (a.parent(), b.parent()) else {
-		return Ok(a == b);
+		return Ok(false);
 	};
-	if fs::canonicalize(a_dir)? != fs::canonicalize(b_dir)? {
+	// Canonical paths would not do: on Linux they keep the requested case.
+	if !is_same_entry(a_dir, b_dir)? {
 		return Ok(false);
 	}
 	if a.file_name() == b.file_name() {
@@ -4820,6 +4886,54 @@ mod tests {
 		assert_eq!(applied, [false, true, false]);
 	}
 
+	#[test]
+	fn file_and_directory_differing_in_case_replace_each_other_like_git() {
+		// Regression on case-insensitive filesystems: the source was taken for
+		// another file in the way of its own target.
+		let files: &[(&str, &[u8])] =
+			&[("LICENSE", SOURCE), ("Config/config", SOURCE), ("Top/Sub/file", SOURCE)];
+		for (from, to) in [
+			("LICENSE", "license/LICENSE"),
+			("Config/config", "config"),
+			("Top/Sub/file", "top/sub"),
+			("Top/Sub/file", "top/sub/FILE/x"),
+		] {
+			for edit in [false, true] {
+				let patch = section("rename", from, to, edit);
+				let applied = assert_applies_like_git(&patch, files, &unstaged_nothing, &patch, false);
+				assert_eq!(applied, [true; 3], "{patch}");
+			}
+		}
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn separate_file_differing_in_case_still_blocks_a_target() {
+		let files: &[(&str, &[u8])] = &[("LICENSE", SOURCE), ("Config/config", SOURCE)];
+		if init(files).path().join("license").exists() {
+			eprintln!("skipping: the filesystem ignores case");
+			return;
+		}
+		let other_file =
+			|root: &Path| fs::write(root.join("license"), b"mine\n").expect("write license");
+		let other_directory = |root: &Path| {
+			fs::create_dir(root.join("config")).expect("mkdir");
+			fs::write(root.join("config/config"), b"mine\n").expect("write config");
+		};
+		for (setup, from, to) in [
+			(&other_file as &dyn Fn(&Path), "LICENSE", "license/LICENSE"),
+			(&other_directory, "Config/config", "config"),
+		] {
+			let temp = init(files);
+			setup(temp.path());
+			let before = snapshot(temp.path());
+			let patch = section("rename", from, to, false);
+			let applied = repo(temp.path()).apply_patch(&patch, &ApplyOptions::default());
+			assert!(matches!(applied, Err(Error::PatchFailed { .. })), "{applied:?}: {patch}");
+			assert_eq!(snapshot(temp.path()), before, "{patch}");
+		}
+	}
+
 	/// Commit `selection` through its own index with a `pre-commit` hook running
 	/// `hook`, and return the notes about the shared index.
 	#[cfg(unix)]
@@ -4902,6 +5016,48 @@ mod tests {
 					if !ok {
 						wrong.push(format!("{kind}, hook `{hook}`, staged {staged}: {left:?} {notes:?}"));
 					}
+				}
+			}
+		}
+		assert!(wrong.is_empty(), "{wrong:#?}");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn rename_onto_a_staged_destination_leaves_no_deleted_source() {
+		// The destination is staged, the deletion of the source is not. The
+		// rename is made by the hook or selected.
+		const THEIRS: &[u8] = b"theirs\n";
+		let edit = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n";
+		let mut wrong = Vec::new();
+		for (label, staged_a, staged_c, renamed, left, noted) in [
+			("the committed content", SOURCE, EDITED, EDITED, "", ""),
+			("a pure rename", SOURCE, SOURCE, SOURCE, "", ""),
+			("the source before the edit", SOURCE, SOURCE, EDITED, "", ""),
+			("other work", SOURCE, THEIRS, EDITED, "M\tc\n", "c"),
+			("other work in the source", THEIRS, EDITED, EDITED, "A\ta\n", "a"),
+		] {
+			let rename = section("rename", "a", "c", renamed == EDITED);
+			for (selection, hook) in
+				[(edit.to_owned(), "git add -A"), (format!("{rename}{edit}"), "true")]
+			{
+				let temp = init(&[("a", SOURCE), ("x", b"old\n")]);
+				let root = temp.path();
+				stage(root, "a", staged_a);
+				stage(root, "c", staged_c);
+				fs::remove_file(root.join("a")).expect("remove");
+				fs::write(root.join("c"), renamed).expect("write");
+				fs::write(root.join("x"), "new\n").expect("write");
+				let notes = commit_with_hook(root, &selection, hook);
+				assert_eq!(git(root, &["ls-tree", "--name-only", "HEAD"]), "c\nx\n", "{label}");
+				let status =
+					git(root, &["diff", "--cached", "--no-ext-diff", "--name-status", "--no-renames"]);
+				let paths: Vec<_> = notes
+					.iter()
+					.filter_map(|note| Some(note.split_once(':')?.0))
+					.collect();
+				if status != left || paths.join(" ") != noted {
+					wrong.push(format!("{label}, hook `{hook}`: {status:?} {notes:?}"));
 				}
 			}
 		}
