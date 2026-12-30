@@ -29,6 +29,7 @@ import { resolveGitlabApiToken } from "../utils/gitlab";
 import { redactUrlForLog } from "../utils/redact-url";
 import { isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
+import { MEDIA_EXTENSION_BY_MIME } from "../utils/media-mime";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
@@ -88,22 +89,6 @@ const IMAGE_MIME_BY_EXTENSION = new Map([
 ]);
 /** MIME types that say nothing about the body, so its extension decides. */
 const GENERIC_MIMES = new Set(["", "application/octet-stream", "binary/octet-stream", "unknown"]);
-const MEDIA_EXTENSION_BY_MIME = new Map([
-	["video/mp4", ".mp4"],
-	["video/webm", ".webm"],
-	["video/quicktime", ".mov"],
-	["video/x-matroska", ".mkv"],
-	["audio/mpeg", ".mp3"],
-	["audio/mp3", ".mp3"],
-	["audio/wav", ".wav"],
-	["audio/x-wav", ".wav"],
-	["audio/mp4", ".m4a"],
-	["audio/x-m4a", ".m4a"],
-	["audio/ogg", ".ogg"],
-	["audio/flac", ".flac"],
-	["audio/x-flac", ".flac"],
-	["audio/aac", ".aac"],
-]);
 const INLINE_IMAGE_MIMES = new Set(IMAGE_MIME_BY_EXTENSION.values());
 const MAX_INLINE_IMAGE_SOURCE_BYTES = 20 * 1024 * 1024;
 const MAX_INLINE_IMAGE_OUTPUT_BYTES = 300 * 1024;
