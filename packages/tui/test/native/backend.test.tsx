@@ -275,6 +275,86 @@ describe("native handshake", () => {
 });
 
 describe("native reconciler", () => {
+	it("ignores terminal caret changes but checks live focus before the next reconciliation", async () => {
+		const painted: string[] = [];
+		const ghost = signal("first");
+		const mic = signal("M");
+		let field!: UiNode;
+		let other!: UiNode;
+		const h = await mount(
+			() => ({
+				dock: (
+					<col>
+						<editor
+							ref={node => (field = node)}
+							ghost={ghost}
+							term={() => ({ caretGlyph: mic() })}
+							onGhostPaint={text => painted.push(text)}
+						/>
+						<editor ref={node => (other = node)} />
+					</col>
+				),
+			}),
+			{ credits: 3, autoAck: false },
+		);
+		h.run(() => h.surface.focus(field));
+		mic.set("MIC");
+		h.tern.ackAll();
+		h.tern.pump();
+		expect(painted).toEqual(["first"]);
+		h.run(() => ghost.set("second"));
+		h.surface.focus(other);
+		h.tern.ackAll();
+		h.tern.pump();
+		expect(painted).toEqual(["first"]);
+	});
+
+	it("reports the current focused ghost only when Tern acknowledges drawing it", async () => {
+		const painted: unknown[][] = [];
+		const ghost = signal("old");
+		const folded = signal(false);
+		let active = true;
+		let field!: UiNode;
+		const h = await mount(
+			() => ({
+				dock: (
+					<col folded={folded}>
+						<editor ref={node => (field = node)} ghost={ghost} onGhostPaint={(...args) => painted.push(args)} />
+					</col>
+				),
+			}),
+			{ credits: 3, autoAck: false },
+			{ active: () => active },
+		);
+		h.run(() => h.surface.focus(field));
+		const old = h.tern.frames.at(-1)!;
+		h.run(() => ghost.set("new"));
+		h.fire({ ev: "ack", sf: old.sf, s: old.s });
+		expect(painted).toEqual([]);
+		h.tern.ackAll();
+		h.settle();
+		expect(painted).toEqual([["new"]]);
+
+		const ack = () => {
+			h.tern.ackAll();
+			h.settle();
+		};
+		h.run(() => folded.set(true));
+		ack();
+		h.run(() => folded.set(false));
+		h.fire({ ev: "visible", sf: "s:t", visible: false });
+		ack();
+		h.fire({ ev: "visible", sf: "s:t", visible: true });
+		h.run(() => ghost.set("inactive"));
+		active = false;
+		ack();
+		expect(painted).toEqual([["new"]]);
+		active = true;
+		h.run(() => ghost.set("visible"));
+		ack();
+		expect(painted.at(-1)).toEqual(["visible"]);
+	});
+
 	it("describes the regions on open, then sends only changed props, null for a removed one", async () => {
 		const tone = signal<"info" | "error" | undefined>("info");
 		const spans = signal([{ t: "a" }]);
