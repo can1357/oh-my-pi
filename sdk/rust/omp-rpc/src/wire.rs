@@ -5869,6 +5869,9 @@ pub struct PromptParams {
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
+	/// Allow a fresh turn to complete without an assistant reply. Incompatible with streamingBehavior.
+	#[serde(rename = "acceptTerminalEmptyStop", default, skip_serializing_if = "Option::is_none")]
+	pub accept_terminal_empty_stop: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6965,6 +6968,9 @@ pub struct PromptCommand {
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
+	/// Allow a fresh turn to complete without an assistant reply. Incompatible with streamingBehavior.
+	#[serde(rename = "acceptTerminalEmptyStop", default, skip_serializing_if = "Option::is_none")]
+	pub accept_terminal_empty_stop: Option<bool>,
 }
 
 impl Command for PromptCommand {

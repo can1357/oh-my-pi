@@ -18,6 +18,7 @@ import { type InitializeExtensionsOptions, initializeExtensions } from "../src/m
 import { type AgentSession, type AgentSessionEvent, PromptDroppedError } from "../src/session/agent-session";
 import type { CostCapRefusal } from "../src/session/cost-gate";
 import { USER_INTERRUPT_LABEL } from "../src/session/messages";
+import { SessionManager } from "../src/session/session-manager";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { fakeSettleSession } from "./helpers/settle-session";
 import { createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
@@ -106,13 +107,17 @@ type RawRpc = {
 	seen: WireFrame[];
 };
 
-async function withRawRpc(run: (rpc: RawRpc) => Promise<void>, { holdFirstSetup = false } = {}): Promise<void> {
+async function withRawRpc(
+	run: (rpc: RawRpc) => Promise<void>,
+	{ holdFirstSetup = false, persistHistory = false } = {},
+): Promise<void> {
 	await using dir = await TempDir.create("omp-rpc-prompt-drop-");
 	const child = Bun.spawn(
 		[
 			process.execPath,
 			path.join(import.meta.dir, "fixtures", "prompt-drop-rpc-agent.ts"),
 			...(holdFirstSetup ? ["hold-first-setup"] : []),
+			...(persistHistory ? ["persist-history"] : []),
 		],
 		{
 			cwd: dir.path(),
@@ -200,6 +205,167 @@ function expectWireResult(frames: WireFrame[], id: string, status: RpcPromptStat
 	expect(frames.indexOf(results[0])).toBeGreaterThan(response);
 	expect(results[0]).toMatchObject({ status, agentInvoked: true });
 }
+
+describe("RPC prompt with acceptTerminalEmptyStop", () => {
+	test.each(["empty", "thinking"])(
+		"completes silently after a successful %s stop without relaxing the next prompt",
+		async kind => {
+			await withRawRpc(async rpc => {
+				await rpc.send({ type: "prompt", id: "quiet", message: `quiet: ${kind}`, acceptTerminalEmptyStop: true });
+				await rpc.response("quiet");
+				await rpc.until("quiet prompt settled", () => rpc.seen.some(frame => frame.type === "session_settled"));
+				expectWireResult(rpc.seen, "quiet", "completed");
+				expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(1);
+				await rpc.send({ type: "get_messages", id: "history" });
+				await rpc.response("history");
+				const history = rpc.seen.find(frame => frame.type === "response" && frame.id === "history");
+				const roles = (history?.data as { messages: AgentMessage[] } | undefined)?.messages.map(
+					message => message.role,
+				);
+				expect(roles).toContain("user");
+				expect(roles).not.toContain("assistant");
+
+				await rpc.send({ type: "prompt", id: "ordinary", message: `quiet: ${kind} without opt-in` });
+				await rpc.finish("quiet", "ordinary");
+				expectWireResult(rpc.seen, "ordinary", "completed");
+				expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(3);
+			});
+		},
+		45_000,
+	);
+
+	test("can finish silently after a tool call", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({ type: "prompt", id: "quiet", message: "quiet: tool", acceptTerminalEmptyStop: true });
+			await rpc.finish("quiet");
+			expectWireResult(rpc.seen, "quiet", "completed");
+			expect(rpc.seen.filter(frame => frame.type === "tool_execution_end")).toHaveLength(1);
+			expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(1);
+		});
+	}, 45_000);
+
+	test("keeps a silent skill invocation in live and saved history without the empty reply", async () => {
+		await withRawRpc(
+			async rpc => {
+				await rpc.send({
+					type: "prompt",
+					id: "quiet",
+					message: "/skill:reviewer quiet-skill-marker",
+					acceptTerminalEmptyStop: true,
+				});
+				await rpc.until("skill prompt settled", () => rpc.seen.some(frame => frame.type === "session_settled"));
+				await rpc.send({ type: "get_messages", id: "history" });
+				await rpc.response("history");
+				await rpc.send({ type: "get_state", id: "state" });
+				await rpc.response("state");
+				await rpc.finish("quiet");
+				expectWireResult(rpc.seen, "quiet", "completed");
+				expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(1);
+				const history = rpc.seen.find(frame => frame.type === "response" && frame.id === "history");
+				if (!isRecord(history?.data) || !Array.isArray(history.data.messages))
+					throw new Error("Missing message history");
+				const messages: unknown[] = history.data.messages;
+				expect(messages).toContainEqual(
+					expect.objectContaining({
+						role: "custom",
+						attribution: "user",
+						content: expect.stringContaining("quiet-skill-marker"),
+					}),
+				);
+				expect(messages.some(message => isRecord(message) && message.role === "assistant")).toBe(false);
+				const state = rpc.seen.find(frame => frame.type === "response" && frame.id === "state");
+				if (!isRecord(state?.data) || typeof state.data.sessionFile !== "string")
+					throw new Error("Missing session file");
+				const saved = await SessionManager.open(state.data.sessionFile);
+				try {
+					const branch = saved.getBranch();
+					expect(branch).toContainEqual(
+						expect.objectContaining({
+							type: "custom_message",
+							attribution: "user",
+							content: expect.stringContaining("quiet-skill-marker"),
+						}),
+					);
+					expect(branch.some(entry => entry.type === "message" && entry.message.role === "assistant")).toBe(false);
+				} finally {
+					await saved.close();
+				}
+			},
+			{ persistHistory: true },
+		);
+	}, 45_000);
+
+	test.each(["follow-up", "aside"])(
+		"recovers an empty reply to a queued %s",
+		async kind => {
+			await withRawRpc(async rpc => {
+				await rpc.send({ type: "prompt", id: "quiet", message: "quiet: held", acceptTerminalEmptyStop: true });
+				await rpc.until("quiet turn started", () => rpc.seen.some(frame => frame.type === "agent_start"));
+				if (kind === "follow-up") {
+					await rpc.send({
+						type: "prompt",
+						id: "follow",
+						message: "quiet: empty follow-up",
+						streamingBehavior: "followUp",
+					});
+					await rpc.response("follow");
+				}
+				await rpc.send({
+					type: "prompt",
+					id: "release",
+					message: kind === "aside" ? "/release-quiet aside" : "/release-quiet",
+				});
+				await rpc.response("release");
+				await rpc.finish("quiet", ...(kind === "follow-up" ? ["follow"] : []));
+				expectWireResult(rpc.seen, "quiet", "completed");
+				if (kind === "follow-up") expectWireResult(rpc.seen, "follow", "completed");
+				expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(2);
+				const replies = rpc.seen
+					.filter(
+						frame =>
+							frame.type === "message_end" && isRecord(frame.message) && frame.message.role === "assistant",
+					)
+					.map(frame => frame.message);
+				expect(
+					replies.filter(
+						message =>
+							isRecord(message) &&
+							Array.isArray(message.content) &&
+							message.content.some(block => isRecord(block) && block.type === "text" && block.text === "Done"),
+					),
+				).toHaveLength(2);
+			});
+		},
+		45_000,
+	);
+
+	test("rejects opt-in on a prompt that may be queued", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({
+				type: "prompt",
+				id: "quiet",
+				message: "quiet: empty",
+				streamingBehavior: "steer",
+				acceptTerminalEmptyStop: true,
+			});
+			await rpc.until("prompt rejected", () =>
+				rpc.seen.some(frame => frame.type === "response" && frame.id === "quiet"),
+			);
+			expect(rpc.seen.find(frame => frame.type === "response" && frame.id === "quiet")).toMatchObject({
+				success: false,
+				error: "acceptTerminalEmptyStop cannot be combined with streamingBehavior",
+			});
+		});
+	}, 45_000);
+
+	test("still reports provider errors", async () => {
+		await withRawRpc(async rpc => {
+			await rpc.send({ type: "prompt", id: "quiet", message: "quiet: error", acceptTerminalEmptyStop: true });
+			await rpc.finish("quiet");
+			expectWireResult(rpc.seen, "quiet", "error");
+		});
+	}, 45_000);
+});
 
 describe("RPC prompt_result for a dropped prompt", () => {
 	test.each([
