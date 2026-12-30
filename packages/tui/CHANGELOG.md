@@ -6,6 +6,12 @@
 
 - Fixed omp staying narrow after closing Herdr’s Files panel on Windows ([#22858](https://github.com/can1357/oh-my-pi/issues/22858), [#23076](https://github.com/can1357/oh-my-pi/pull/23076) by [@JamieJ5926](https://github.com/JamieJ5926)).
 
+## [19.9.1] - 2026-12-30
+
+### Fixed
+
+- Releasing a native Tern slider now updates the extension's bound value and display ([#24939](https://github.com/can1357/oh-my-pi/issues/24939)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Fixed
