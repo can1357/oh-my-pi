@@ -39,5 +39,8 @@
 		"vite": "^8.4.6",
 		"vite-plugin-solid": "^2.11.17",
 		"wrangler": "^4.98.0"
+	},
+	"patchedDependencies": {
+		"@solidjs/router@0.16.3": "patches/@solidjs%2Frouter@0.16.3.patch"
 	}
 }

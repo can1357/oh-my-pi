@@ -32,6 +32,9 @@
       },
     },
   },
+  "patchedDependencies": {
+    "@solidjs/router@0.16.3": "patches/@solidjs%2Frouter@0.16.3.patch",
+  },
   "packages": {
     "@babel/code-frame": ["@babel/code-frame@7.29.20", "", { "dependencies": { "@babel/helper-validator-identifier": "^7.29.20", "js-tokens": "^4.0.0", "picocolors": "^1.1.1" } }, "sha512-ftjFDL2cqMzvvK/x59SijatQjZM4E3T3bPdE7SyLerjEKvoVwQ6KZHGNqadPM75GWCIWNf6oH5HhF+0zP1bVIA=="],
 
