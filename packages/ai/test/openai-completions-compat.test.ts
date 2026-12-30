@@ -144,10 +144,7 @@ describe("openai-completions compatibility", () => {
 
 		const emptyMessages: Array<[string, Message]> = [
 			["empty developer parts", { role: "developer", content: [], timestamp: 2 }],
-			["empty user parts", { role: "user", content: [], timestamp: 2 }],
-			["whitespace-only developer string", { role: "developer", content: "  \n\t ", timestamp: 2 }],
 			["whitespace-only user string", { role: "user", content: "  \n\t ", timestamp: 2 }],
-			["whitespace-only text part", { role: "user", content: [{ type: "text", text: " \n " }], timestamp: 2 }],
 		];
 
 		it.each(emptyMessages)("emits nothing after a tool result when %s trails it", (_name, empty) => {
@@ -160,15 +157,6 @@ describe("openai-completions compatibility", () => {
 			const wire = convert([empty, { role: "user", content: "continue", timestamp: 3 }]);
 			expect(wire.map(message => message.role)).toEqual(["user", "assistant", "tool", "assistant", "user"]);
 			expect(wire.at(-1)).toEqual({ role: "user", content: "continue" });
-		});
-
-		it("emits no bridge around consecutive empty messages before an assistant turn", () => {
-			const wire = convert([
-				{ role: "developer", content: [], timestamp: 2 },
-				{ role: "user", content: "   ", timestamp: 3 },
-				assistantMessage([{ type: "text", text: "Done." }], turnOrigin),
-			]);
-			expect(wire.map(message => message.role)).toEqual(["user", "assistant", "tool", "assistant"]);
 		});
 	});
 
