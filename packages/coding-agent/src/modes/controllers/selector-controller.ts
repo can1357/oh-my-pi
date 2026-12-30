@@ -70,7 +70,7 @@ import { isTranscriptEntry, type TranscriptEntry } from "../../session/session-c
 import { isUserRequestEntry } from "../../session/transcript/transcript-entry";
 import { jobResults } from "../../session/transcript/tool-execution";
 import type { TurnAct, TurnMessage } from "../../session/transcript/transcript-actions";
-import type { SessionEntry, SessionTreeNode } from "../../session/session-entries";
+import { isTreeNavigationEntry, type SessionEntry, type SessionTreeNode } from "../../session/session-entries";
 import {
 	findSessionContinuation,
 	readFamilyTree,
@@ -1911,11 +1911,14 @@ export class SelectorController {
 				done();
 				return;
 			}
+			const leafId = this.ctx.sessionManager.getLeafId();
+			const leaf = leafId === null ? undefined : this.ctx.sessionManager.getEntry(leafId);
 			const fastRewind =
 				treeRewind !== undefined &&
 				!result.summaryEntry &&
 				!result.askReanswerCommitted &&
-				this.ctx.sessionManager.getLeafId() === treeRewind.expectedLeafId &&
+				(leafId === treeRewind.expectedLeafId ||
+					(isTreeNavigationEntry(leaf) && leaf.parentId === treeRewind.expectedLeafId)) &&
 				this.ctx.truncateTranscriptFromMessage(treeRewind.message);
 			if (turn) {
 				await this.#rebuildEditedTranscript();

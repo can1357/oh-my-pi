@@ -30,7 +30,7 @@ import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
 import { fromWireEvent } from "../session/loop-end-wire";
-import type { SessionEntry } from "../session/session-entries";
+import { isTreeNavigationEntry, type SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
@@ -436,7 +436,7 @@ export class CollabGuestLink {
 						return;
 					}
 					if (!this.#welcomed || this.#left) return;
-					this.#applyFrame(frame);
+					return this.#applyFrame(frame);
 				})
 				.catch(err => {
 					logger.warn("collab guest frame apply failed", { type: frame.t, error: String(err) });
@@ -676,13 +676,17 @@ export class CollabGuestLink {
 		}
 	}
 
-	#applyFrame(frame: CollabFrame): void {
+	#applyFrame(frame: CollabFrame): void | Promise<void> {
 		switch (frame.t) {
 			case "entry": {
-				// Entries are never rendered directly — rendering is events-only
-				// (prevents double-render). They keep the replica file, the agent's
-				// message array (/dump, context estimates), and todos current.
+				// Messages render via events, not entries, to avoid double-rendering.
 				this.#ctx.sessionManager.ingestReplicatedEntry(frame.entry);
+				if (isTreeNavigationEntry(frame.entry)) {
+					// Navigation has no message event; rebuild from the newly selected branch.
+					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+					this.#ctx.eventController.resetTranscriptAnchors();
+					return this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
+				}
 				if (frame.entry.type === "message") {
 					this.#ctx.session.agent.replaceMessages([...this.#ctx.session.messages, frame.entry.message]);
 				} else if (frame.entry.type === "compaction" || frame.entry.type === "branch_summary") {

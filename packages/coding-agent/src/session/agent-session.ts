@@ -658,6 +658,7 @@ import {
 	type BranchSummaryEntry,
 	COMMITTED_HEAD_CUSTOM_TYPE,
 	isAutomaticForkTrigger,
+	isTreeNavigationEntry,
 	type ModelUsageEntry,
 	type NewSessionOptions,
 	type PersistedSessionInit,
@@ -666,6 +667,7 @@ import {
 	type SessionEntry,
 	type SessionForkTrigger,
 	type SessionMessageEntry,
+	TREE_NAVIGATION_CUSTOM_TYPE,
 } from "./session-entries";
 import {
 	type CompactionMethod,
@@ -1361,7 +1363,12 @@ function isEvalActivity(message: AgentMessage): boolean {
 
 /** True for context-reset entries that end a tool-call batch's cut resolution. */
 function isBatchBoundary(entry: SessionEntry): boolean {
-	return entry.type === "reset_boundary" || entry.type === "compaction" || entry.type === "branch_summary";
+	return (
+		entry.type === "reset_boundary" ||
+		entry.type === "compaction" ||
+		entry.type === "branch_summary" ||
+		isTreeNavigationEntry(entry)
+	);
 }
 
 /**
@@ -16358,13 +16365,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (onActivePath) next = active[index++];
 			else {
 				const children = this.sessionManager.getChildren(cursor);
-				next =
-					children.findLast(
-						child =>
-							child.type === "message" &&
-							child.message.role === "toolResult" &&
-							pending.has(child.message.toolCallId),
-					) ?? (children.length === 1 ? children[0] : undefined);
+				next = children.findLast(
+					child =>
+						child.type === "message" &&
+						child.message.role === "toolResult" &&
+						pending.has(child.message.toolCallId),
+				);
+				if (!next) {
+					// Navigation markers can add siblings without adding a continuation of this batch.
+					for (const child of children) {
+						if (isTreeNavigationEntry(child)) continue;
+						if (next) {
+							next = undefined;
+							break;
+						}
+						next = child;
+					}
+				}
 			}
 			if (!next) break;
 			if (next.type === "message") {
@@ -19353,11 +19370,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				: undefined;
 		// Where a non-user pick lands: through the recorded results of its tool-call batch; a cut copy of an
 		// assistant message branches off its parent.
-		const landingId = targetIsUserRequest
-			? targetId
-			: cutMessage
-				? (targetEntry.parentId ?? targetId)
-				: this.#resolveCutLeaf(targetId);
+		const landingId = isTreeNavigationEntry(targetEntry)
+			? targetEntry.parentId
+			: targetIsUserRequest
+				? targetId
+				: cutMessage
+					? (targetEntry.parentId ?? targetId)
+					: this.#resolveCutLeaf(targetId);
+		const oldLeaf = oldLeafId === null ? undefined : this.sessionManager.getEntry(oldLeafId);
 
 		// No-op if already at target — except for a user request, which always
 		// rewinds PAST itself (leaf → parent, text → editor), so a leaf user
@@ -19369,7 +19389,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// navigated straight onto the ask result), and must still return
 		// `reopenAsk` / branch the new answer instead of silently reporting a
 		// no-op (chatgpt-codex review on #5895).
-		if (landingId === oldLeafId && !targetIsUserRequest && !(options.allowAskReopen && targetIsAskResult)) {
+		if (
+			(landingId === oldLeafId ||
+				(!cutMessage && isTreeNavigationEntry(oldLeaf) && landingId === oldLeaf.parentId)) &&
+			!targetIsUserRequest &&
+			!(options.allowAskReopen && targetIsAskResult)
+		) {
 			return { cancelled: false };
 		}
 
@@ -19613,15 +19638,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			model: this.model,
 			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.settings),
 		});
-		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 		const displayContext = this.#withEvalStateContext(stateContext);
+		this.#persistRebuiltEvalStateContext(displayContext.messages);
+		// Record the move after the context rebuild can adopt an existing snapshot child. A fresh
+		// ask answer instead starts work, so it remains eligible for interrupted-turn recovery.
+		if (!isAskReanswerCompletion) this.sessionManager.appendCustomEntry(TREE_NAVIGATION_CUSTOM_TYPE);
+		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 		// Re-seed the announced mounts from the retained branch, so the next mount delta is
 		// measured against what this branch's model was told. Eval prelude calls stay: their
 		// guide delivery is checked against context, and clearing would drop a guide owed
 		// for a call the retained branch still holds. Jumping to before the call costs at
 		// most one extra hidden guide.
 		this.#tools.resetAnnouncedMounts();
-		this.replaceMessagesFromSessionContext(displayContext.messages);
+		this.agent.replaceMessages(displayContext.messages);
 		this.#restartHeads();
 		this.#rehydrateCheckpointRewindState();
 		this.#advisors.resetSessionState({ preserveCost: true });
@@ -19638,6 +19667,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// against the stale pre-rebuild UI and then be clobbered by the caller's
 		// `renderInitialMessages(...)` (issue #6483). Plain leaf moves and the
 		// read-only `reopenAsk` probe leave the flag unset.
+
+		await this.sessionManager.ensureOnDisk();
+		await this.sessionManager.flush();
 
 		// Emit session_tree event; only handlers can mutate session entries, so skip
 		// the emit and the context rebuild when no handlers are registered (mirrors

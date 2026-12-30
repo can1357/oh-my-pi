@@ -2,7 +2,7 @@ import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/p
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
-import type { SessionEntry } from "./session-entries";
+import { isTreeNavigationEntry, type SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
@@ -139,11 +139,16 @@ export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
 	return false;
 }
 
+/** End of the scan for a turn the process was working on, not a cut the user is inspecting. */
+function isTurnRecoveryBoundary(entry: SessionEntry): boolean {
+	return entry.type === "reset_boundary" || isTreeNavigationEntry(entry);
+}
+
 /** The branch's last tool batch since its last user prompt: its assistant entry's index and call ids. */
 function lastToolBatch(entries: readonly SessionEntry[]): { index: number; callIds: string[] } | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "reset_boundary") break;
+		if (isTurnRecoveryBoundary(entry)) break;
 		if (entry.type !== "message") continue;
 		const message = entry.message;
 		if (message.role === "user") return undefined;
@@ -187,15 +192,15 @@ interface UnfinishedTurn {
  * `message`) before or after the snapshot. A custom message after an answer with no
  * snapshot is not the tail, as before. A command the user ran (`!`, `$`) is never the
  * tail: it neither starts nor ends a turn, so a turn that had finished before it stays
- * finished (`!omp update` then `/restart` reruns nothing). A `/clear` boundary ends the
- * scan like such a finished answer: earlier entries never form the tail.
+ * finished (`!omp update` then `/restart` reruns nothing). Clearing or navigating the
+ * tree ends the scan like a finished answer: earlier entries never form the tail.
  */
 function findTailIndex(entries: readonly SessionEntry[]): number {
 	let snapshotIndex = -1;
 	let customPrompt = false;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "reset_boundary") return customPrompt ? snapshotIndex : -1;
+		if (isTurnRecoveryBoundary(entry)) return customPrompt ? snapshotIndex : -1;
 		if (entry.type === "custom_message") {
 			if (entry.customType !== EVAL_STATE_CONTEXT_TYPE && !entry.excludeFromContext) customPrompt = true;
 			continue;
@@ -226,8 +231,9 @@ function findUnfinishedTurn(
 	let exitIndex = -1;
 	let exit: SessionExitData | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
-		if (entries[index]!.type === "reset_boundary") break;
-		const candidate = readSessionExit(entries[index]!);
+		const entry = entries[index]!;
+		if (isTurnRecoveryBoundary(entry)) break;
+		const candidate = readSessionExit(entry);
 		if (!candidate) continue;
 		exitIndex = index;
 		exit = candidate;
@@ -249,7 +255,7 @@ function findUnfinishedTurn(
 	let previousAssistant: AssistantMessage | undefined;
 	for (let index = tailIndex; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "reset_boundary") break;
+		if (isTurnRecoveryBoundary(entry)) break;
 		if (entry.type !== "message" || entry.message.role !== "assistant") continue;
 		previousAssistant = entry.message;
 		break;
@@ -294,7 +300,7 @@ function isFalseAbortAfterSnapshot(entries: readonly SessionEntry[], abortIndex:
 	}
 	for (let index = abortIndex - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "reset_boundary") break;
+		if (isTurnRecoveryBoundary(entry)) break;
 		if (entry.type !== "message" && entry.type !== "custom_message") continue;
 		if (!isEvalSnapshotEntry(entry)) return false;
 		return !hasRestorableTurn(entries.slice(0, index + 1));
@@ -364,7 +370,7 @@ export function createInterruptedTurnAbortMessage(
 export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]): boolean {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "message" || entry.type === "reset_boundary") return false;
+		if (entry.type === "message" || isTurnRecoveryBoundary(entry)) return false;
 		if (readSessionExit(entry)) return true;
 	}
 	return false;
@@ -378,9 +384,9 @@ export function createInterruptedToolResults(
 	let tail: AgentMessage | undefined;
 	let assistant: AssistantMessage | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		if (entry?.type === "reset_boundary") break;
-		if (entry?.type !== "message") continue;
+		const entry = entries[index]!;
+		if (isTurnRecoveryBoundary(entry)) break;
+		if (entry.type !== "message") continue;
 		tail ??= entry.message;
 		if (entry.message.role === "assistant") {
 			assistant = entry.message;
@@ -543,12 +549,12 @@ function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message:
 export function collectPendingToolCalls(entries: readonly SessionEntry[]): PendingToolCallDiagnostic[] {
 	const pending = new Map<string, PendingToolCallRecord>();
 	// Every assistant message replaces the pending set, so the scan starts at the last one
-	// (or after the last /clear boundary): reading an earlier message's content would load
+	// (or after the last recovery boundary): reading an earlier message's content would load
 	// stowed history back from the cold store.
 	let start = entries.length - 1;
 	while (start >= 0) {
 		const entry = entries[start]!;
-		if (entry.type === "reset_boundary") {
+		if (isTurnRecoveryBoundary(entry)) {
 			start++;
 			break;
 		}

@@ -97,7 +97,7 @@ describe("AgentSession branching", () => {
 		const id = sessionManager.appendMessage({ role: "user", content: [IMAGE], timestamp: 42 });
 
 		const { editorImages } = await session.navigateTree(id);
-		expect(sessionManager.getLeafId()).toBe(kept);
+		expect(sessionManager.getBranch().findLast(entry => entry.type === "message")?.id).toBe(kept);
 		expect(imageAttachmentSource(editorImages![0]!)).toEqual({
 			path: "/clips/demo.mp4",
 			kind: "video",
@@ -123,7 +123,7 @@ describe("AgentSession branching", () => {
 		const id = sessionManager.appendMessage({ role: "user", content: [IMAGE], timestamp: 2 });
 
 		const { editorImages } = await session.navigateTree(id);
-		expect(sessionManager.getLeafId()).toBe(kept);
+		expect(sessionManager.getBranch().findLast(entry => entry.type === "custom_message")?.id).toBe(kept);
 		expect(editorImages).toEqual([IMAGE]);
 		expect(imageAttachmentSource(editorImages![0]!)).toBeUndefined();
 	});
@@ -293,6 +293,6 @@ describe("AgentSession branching", () => {
 		const leafId = sessionManager.appendMessage(userMessage("aborted prompt"));
 
 		expect(await session.navigateTree(leafId)).toMatchObject({ editorText: "aborted prompt", cancelled: false });
-		expect(sessionManager.getLeafId()).toBe(parentId);
+		expect(sessionManager.getBranch().findLast(entry => entry.type === "message")?.id).toBe(parentId);
 	});
 });

@@ -16,6 +16,8 @@ import type { MappedExtensionEvent } from "@oh-my-pi/pi-coding-agent/extensibili
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { TREE_NAVIGATION_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgTerminalShowProgress } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import { cfgSpeechEnabled, cfgSpeechMode } from "@oh-my-pi/pi-coding-agent/tts/settings";
 import { vocalizer } from "@oh-my-pi/pi-coding-agent/tts/vocalizer";
@@ -95,6 +97,41 @@ function textUpdate(message: AssistantMessage, delta = "") {
 /** A trailing dispatch settles only after every event queued ahead of it. */
 const drained = (controller: EventController) =>
 	controller.dispatchSessionEvent({ type: "turn_start" } as AgentSessionEvent);
+
+it("drops the abandoned branch from the guest context on a live rewind", async () => {
+	const sessionManager = SessionManager.inMemory();
+	const first = { role: "user", content: "keep me", timestamp: 0 } satisfies AgentMessage;
+	const abandoned = { role: "user", content: "rewind this", timestamp: 1 } satisfies AgentMessage;
+	const parentId = sessionManager.appendMessage(first);
+	sessionManager.appendMessage(abandoned);
+	let messages = sessionManager.buildSessionContext().messages;
+
+	const room = await scriptedRoom({
+		ctx: {
+			sessionManager,
+			session: {
+				get messages() {
+					return messages;
+				},
+				agent: { replaceMessages: (next: AgentMessage[]) => (messages = next) },
+				buildDisplaySessionContext: () => sessionManager.buildSessionContext(),
+			},
+		},
+	});
+	room.send({
+		t: "entry",
+		entry: {
+			type: "custom",
+			customType: TREE_NAVIGATION_CUSTOM_TYPE,
+			id: "move",
+			parentId,
+			timestamp: new Date().toISOString(),
+		},
+	});
+	await room.barrier();
+
+	expect(messages).toEqual([first]);
+});
 
 describe("collab guest extension lifecycle mirror", () => {
 	it("mirrors agent_start and agent_end, distinguishing terminal settles, continuations, and background waits", async () => {

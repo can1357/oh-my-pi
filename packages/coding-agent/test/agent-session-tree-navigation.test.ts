@@ -41,15 +41,13 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		return { users: byRole("user"), assistants: byRole("assistant") };
 	}
 
-	it("navigates to the root user message without summarizing: editor text, empty leaf, no new entries", async () => {
+	it("navigates to the root user message without summarizing: editor text and empty conversation", async () => {
 		const { users } = await converse("First message", "Second message");
-		const entryCount = ctx.sessionManager.getEntries().length;
 
 		const result = await ctx.session.navigateTree(users[0].id, { summarize: false });
 
 		expect(result).toMatchObject({ cancelled: false, editorText: "First message" });
-		expect(ctx.sessionManager.getLeafId()).toBeNull();
-		expect(ctx.sessionManager.getEntries()).toHaveLength(entryCount);
+		expect(ctx.session.messages).toEqual([]);
 	}, 60000);
 
 	it("navigates to an assistant message without editor text, and to the current leaf as a no-op", async () => {
@@ -73,7 +71,10 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 		expect(result).toMatchObject({ cancelled: false, editorText: "What is 2+2?" });
 		expect(result.summaryEntry).toMatchObject({ type: "branch_summary", parentId: null });
 		expect(result.summaryEntry?.summary.split(/\s+/).length).toBeLessThan(20);
-		expect(ctx.sessionManager.getLeafId()).toBe(result.summaryEntry?.id ?? null);
+		expect(ctx.session.messages.at(-1)).toMatchObject({
+			role: "branchSummary",
+			summary: result.summaryEntry?.summary,
+		});
 	}, 120000);
 
 	it("attaches the summary beside a nested user message, under its parent", async () => {
@@ -99,7 +100,10 @@ describe.skipIf(!e2eApiKey("ANTHROPIC_API_KEY"))("AgentSession tree navigation e
 
 		expect(result).toMatchObject({ cancelled: false, editorText: undefined });
 		expect(result.summaryEntry?.parentId).toBe(assistants[0].id);
-		expect(ctx.sessionManager.getLeafId()).toBe(result.summaryEntry?.id ?? null);
+		expect(ctx.session.messages.at(-1)).toMatchObject({
+			role: "branchSummary",
+			summary: result.summaryEntry?.summary,
+		});
 	}, 120000);
 
 	it("leaves the session unchanged when summarization is aborted", async () => {

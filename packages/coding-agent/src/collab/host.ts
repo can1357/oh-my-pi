@@ -32,7 +32,7 @@ import type { AgentSessionEvent } from "../session/agent-session";
 import { toWireEvent } from "../session/loop-end-wire";
 import { stripImagesFromMessage, USER_INTERRUPT_LABEL } from "../session/messages";
 import { describeFallbackApplied } from "../session/retry-fallback-reason";
-import type { SessionEntry as StoredSessionEntry } from "../session/session-entries";
+import { isTreeNavigationEntry, type SessionEntry as StoredSessionEntry } from "../session/session-entries";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL, TASK_SUBAGENT_PROGRESS_CHANNEL } from "../task/types";
 import { generateRoomKey, generateWriteToken, importRoomKey } from "./crypto";
 import { collabDisplayName } from "./display-name";
@@ -134,7 +134,7 @@ function isWireAgentEvent(event: AgentSessionEvent): event is AgentSessionEvent 
 }
 
 function isWireSessionEntry(entry: StoredSessionEntry): entry is StoredSessionEntry & WireSessionEntry {
-	return entry.type in WIRE_SESSION_ENTRY_TYPES;
+	return entry.type in WIRE_SESSION_ENTRY_TYPES || isTreeNavigationEntry(entry);
 }
 
 /**

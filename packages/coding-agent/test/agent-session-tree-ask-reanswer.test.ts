@@ -210,7 +210,7 @@ describe("AgentSession tree navigation onto an ask toolResult", () => {
 		expect(result.reopenAsk).toBeUndefined();
 		expect(result.editorText).toBeUndefined();
 		expect(result.askReanswerCommitted).toBeFalsy();
-		expect(sm.getLeafId()).toBe(targetId);
+		expect(sm.getBranch().findLast(entry => entry.type === "message")?.id).toBe(targetId);
 		await session.waitForIdle();
 		expect(continueSpy).not.toHaveBeenCalled();
 	});
