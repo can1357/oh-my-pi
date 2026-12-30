@@ -1,6 +1,8 @@
 export interface GitDiffSectionPaths {
 	oldPath?: string;
 	newPath?: string;
+	/** The section copies `oldPath` and leaves it as it is. */
+	copy?: true;
 }
 
 const C_ESCAPES: Readonly<Record<string, string>> = {
@@ -190,8 +192,8 @@ function hasCrlfDiffLineEndings(section: string): boolean {
 
 /**
  * Parse the old and new paths touched by one `diff --git` section.
- * `rename from`/`rename to` and `---`/`+++` override the header, matching how
- * native patch application resolves headers with spaces or ambiguous ` b/`.
+ * `rename from`/`rename to`, `copy from`/`copy to` and `---`/`+++` override the header,
+ * matching how native patch application resolves headers with spaces or ambiguous ` b/`.
  * `normalizeCrlf` suits supplied review diffs; native patches use auto-detection
  * to preserve literal carriage returns in filenames.
  */
@@ -202,6 +204,7 @@ export function parseGitDiffSectionPaths(section: string, options?: { normalizeC
 	const header = trimLine(rawLines[0] ?? "");
 	if (!header.startsWith("diff --git ")) return {};
 	let { oldPath, newPath } = parseDiffGitHeader(header);
+	let copy = false;
 	for (let index = 1; index < rawLines.length; index++) {
 		const line = trimLine(rawLines[index]!);
 		if (line.startsWith("@@") || line === "GIT binary patch" || line.startsWith("diff --git ")) break;
@@ -210,16 +213,20 @@ export function parseGitDiffSectionPaths(section: string, options?: { normalizeC
 		else if (line.startsWith("rename from "))
 			oldPath = decodeGitDiffPath(line.slice("rename from ".length)) || undefined;
 		else if (line.startsWith("rename to ")) newPath = decodeGitDiffPath(line.slice("rename to ".length)) || undefined;
+		else if (line.startsWith("copy from ")) {
+			oldPath = decodeGitDiffPath(line.slice("copy from ".length)) || undefined;
+			copy = true;
+		} else if (line.startsWith("copy to ")) newPath = decodeGitDiffPath(line.slice("copy to ".length)) || undefined;
 		else if (line.startsWith("--- ")) oldPath = parseMarkerPath(line.slice("--- ".length));
 		else if (line.startsWith("+++ ")) newPath = parseMarkerPath(line.slice("+++ ".length));
 	}
-	return { oldPath, newPath };
+	return copy ? { oldPath, newPath, copy } : { oldPath, newPath };
 }
 
-/** Unique paths one `diff --git` section touches. */
+/** Unique paths one `diff --git` section touches; the source of a copy is only read. */
 export function patchSectionPaths(section: string): string[] {
-	const { oldPath, newPath } = parseGitDiffSectionPaths(section);
-	return [...new Set([oldPath, newPath].filter((path): path is string => !!path))];
+	const { oldPath, newPath, copy } = parseGitDiffSectionPaths(section);
+	return [...new Set([copy ? undefined : oldPath, newPath].filter((path): path is string => !!path))];
 }
 
 export function splitPatchSections(patch: string): string[] {

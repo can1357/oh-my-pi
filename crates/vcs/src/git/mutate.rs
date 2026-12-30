@@ -454,7 +454,15 @@ impl GitRepo {
 				},
 				_ => String::new(),
 			};
-			Some(Self::prepare_commit_index(&repo, selection, &hook_patch, old_commit)?)
+			let selected = selected_tree.unwrap_or(tree);
+			Some(Self::prepare_commit_index(
+				&repo,
+				selection,
+				&hook_patch,
+				selected,
+				tree,
+				old_commit,
+			)?)
 		} else {
 			None
 		};
