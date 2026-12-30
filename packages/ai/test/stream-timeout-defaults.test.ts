@@ -223,6 +223,10 @@ describe("iterateWithTerminalGrace", () => {
 	it.each([true, false])(
 		"preserves late usage or detaches from a silent terminal stream (replies=%s)",
 		async replies => {
+			vi.useFakeTimers();
+			const baselineTimers = vi.getTimerCount();
+			const graceMs = 20;
+			const lateReply = Promise.withResolvers<void>();
 			let finishedAt: number | undefined;
 			let graceEnded = false;
 			let upstreamClosed = false;
@@ -230,27 +234,32 @@ describe("iterateWithTerminalGrace", () => {
 				try {
 					yield "progress";
 					yield "finish";
-					if (replies) {
-						await Bun.sleep(5);
-						yield "usage";
-					}
-					await new Promise<never>(() => {});
+					await lateReply.promise;
+					yield "usage";
 				} finally {
 					upstreamClosed = true;
 				}
 			}
 			const seen: string[] = [];
-			for await (const item of iterateWithTerminalGrace(source(), {
-				finishedAtMs: () => finishedAt,
-				graceMs: replies ? 100 : 20,
-				onGraceEnd: () => {
-					graceEnded = true;
-				},
-			})) {
-				seen.push(item);
-				if (item === "finish") finishedAt = Date.now();
-				if (item === "usage") break;
-			}
+			const consume = async (): Promise<void> => {
+				for await (const item of iterateWithTerminalGrace(source(), {
+					finishedAtMs: () => finishedAt,
+					graceMs,
+					onGraceEnd: () => {
+						graceEnded = true;
+					},
+				})) {
+					seen.push(item);
+					if (item === "finish") finishedAt = Date.now();
+					if (item === "usage") break;
+				}
+			};
+			const consumed = consume();
+			await drainMicrotasksUntil(() => vi.getTimerCount() > baselineTimers, "grace timer was not armed");
+			vi.advanceTimersByTime(graceMs - 1);
+			if (replies) lateReply.resolve();
+			else vi.advanceTimersByTime(1);
+			await consumed;
 			expect(seen).toEqual(replies ? ["progress", "finish", "usage"] : ["progress", "finish"]);
 			if (!replies) {
 				expect(graceEnded).toBe(true);

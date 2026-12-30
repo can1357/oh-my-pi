@@ -9,6 +9,7 @@ import { ReadArgsSchema } from "@oh-my-pi/pi-catalog/discovery/cursor-proto";
 import { create } from "@oh-my-pi/pi-catalog/discovery/protobuf";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import * as bashExecutor from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { resolveToolCallIntent } from "@oh-my-pi/pi-coding-agent/job-widgets/intent";
 import type { CustomEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -28,9 +29,10 @@ import {
 import { countTokens, SHAPE_INTENT_PROBE, SHAPE_PROBE } from "@oh-my-pi/pi-coding-agent/spotlight/shape/shape";
 import { SPOTLIGHT_ENTRY } from "@oh-my-pi/pi-coding-agent/spotlight/types";
 import { StencilCredential } from "@oh-my-pi/pi-coding-agent/stencil/credential";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { reasonShows, type SpotlightReason, spotlightDetails } from "@oh-my-pi/pi-coding-agent/tools/details/spotlight";
@@ -957,6 +959,19 @@ describe("spotlight raw reads and path lists", () => {
 		expect(spotlightDetails(ownRead.details)).toBeDefined();
 	});
 
+	it("keeps every line of identical files editable when nothing is cut", async () => {
+		const { session } = await experimentSession(undefined, { "edit.mode": "hashline" }, { holdout: 0 });
+		const source = Array.from({ length: 20 }, (_, i) => `row ${i + 1}\n`).join("");
+		const file = path.join(session.cwd, "two.txt");
+		await Bun.write(path.join(session.cwd, "one.txt"), source);
+		await Bun.write(file, source);
+		const read = new ReadTool(session);
+		await read.execute("raw", { path: "one.txt:raw;two.txt:raw" });
+		const header = resultText(await read.execute("tag", { path: "two.txt:1-1" })).split("\n")[0];
+		await new EditTool(session, "hashline").execute("e", { input: `${header}\nPUT 15.=15:\n+changed\n` });
+		expect(await Bun.file(file).text()).toBe(source.replace("row 15", "changed"));
+	});
+
 	it("returns a URL `:raw` read's fetched bytes", async () => {
 		const { shaped } = await sessions();
 		const body = Array.from({ length: 200 }, (_, i) => `row ${i}: the ledger reconciles against shard ${i % 4}`).join(
@@ -1420,6 +1435,29 @@ describe("spotlight shaping of any tool", () => {
 				onSource,
 			}),
 		);
+	it.each(["read", "grep"])("lets an edit anchor only on the %s rows the cut left whole", async name => {
+		const { session, manager } = await experimentSession(ranked(), { "edit.mode": "hashline" }, { holdout: 0 });
+		const rows = Array.from({ length: 110 }, (_, i) => `${`row ${i + 1}|`.padEnd(200, "x")}|end`);
+		const source = `${rows.join("\n")}\n`;
+		const file = path.join(session.cwd, "rows.txt");
+		await Bun.write(file, source);
+		const tool = wrapToolWithMetaNotice<Tool>(name === "read" ? new ReadTool(session) : new GrepTool(session));
+		const params = name === "read" ? { path: "rows.txt:1-110" } : { pattern: "row", path: "rows.txt" };
+		const text = resultText(await agentCall(tool, { session, manager }, "c1", params));
+		const hidden = rows.findIndex(row => !text.includes(row));
+		const shown = rows.findIndex(row => text.includes(row));
+		expect(hidden).toBeGreaterThanOrEqual(0);
+		expect(shown).toBeGreaterThanOrEqual(0);
+
+		const edit = new EditTool(session, "hashline");
+		const put = (index: number) =>
+			edit.execute("e", { input: `${text.split("\n")[0]}\nPUT ${index + 1}.=${index + 1}:\n+changed\n` });
+		expect((await put(hidden)).details?.errorKind).toBe("unseen_lines");
+		expect(await Bun.file(file).text()).toBe(source);
+		await put(shown);
+		expect(await Bun.file(file).text()).toBe(source.replace(rows[shown], "changed"));
+	});
+
 	it("cuts a long grep output to the ranked lines under their file headings, recoverable from its artifact", async () => {
 		const sources: string[] = [];
 		const run = await experimentSession(ranked(source => sources.push(source)));

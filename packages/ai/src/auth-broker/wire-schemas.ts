@@ -26,7 +26,7 @@ import {
 	type RemoteOAuthCredential,
 	type SnapshotCredential,
 } from "../auth-storage";
-import { usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
+import { usageCreditFundingSchema, usageModelSharesSchema, usageStatusSchema, usageUnitSchema } from "../usage";
 import type {
 	ClientUsageReportRequest,
 	ClientUsageReportResponse,
@@ -39,6 +39,8 @@ import type {
 	CredentialDisableIfMatchesRequest,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
+	CredentialAdoptRequest,
+	CredentialAdoptResponse,
 	CredentialUploadRequest,
 	CredentialUploadResponse,
 	DisabledCredentialsResponse,
@@ -285,11 +287,23 @@ const usageResetCreditsSchema = type({
 	}).array(),
 });
 
+const usageCreditsSchema = type({
+	balance: "string | null",
+	unit: "'credits'",
+	"hasCredits?": "boolean",
+	"unlimited?": "boolean",
+	"overageLimitReached?": "boolean",
+	"spendCapReached?": "boolean",
+	"includedUsageAllowed?": "boolean",
+	funding: readEnumOrUnknown(usageCreditFundingSchema),
+});
+
 const arkUsageReportSchema = type({
 	provider: "string",
 	fetchedAt: "number",
 	limits: usageLimitSchema.array(),
 	"resetCredits?": usageResetCreditsSchema,
+	"credits?": usageCreditsSchema,
 	"notes?": "string[]",
 	"metadata?": { "[string]": "unknown" },
 	"raw?": "unknown",
@@ -448,4 +462,22 @@ export const credentialUploadRequestSchema: FluentType<CredentialUploadRequest> 
 
 export const credentialUploadResponseSchema: FluentType<CredentialUploadResponse> = type({
 	entries: credentialSnapshotEntrySchema.array(),
+});
+
+// ─── Adopt ───────────────────────────────────────────────────────────────────
+
+export const credentialAdoptRequestSchema: FluentType<CredentialAdoptRequest> = type({
+	"+": "reject",
+	provider: type("string").atLeastLength(1),
+	credential: oauthCredentialSchema,
+	sourceLease: type({
+		"+": "reject",
+		credentialId: "number.integer",
+		owner: type("string").atLeastLength(1),
+	}),
+});
+
+export const credentialAdoptResponseSchema: FluentType<CredentialAdoptResponse> = type({
+	outcome: "'adopted' | 'held' | 'same-store' | 'rejected' | 'unserved' | 'failed'",
+	"reason?": "string",
 });
