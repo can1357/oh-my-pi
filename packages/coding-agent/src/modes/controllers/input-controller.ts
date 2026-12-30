@@ -3556,6 +3556,7 @@ export class InputController {
 			const prepared = await prepareAudioContent(absolutePath, {
 				signal,
 				mimeType: mimeOverride,
+				model: this.ctx.session.model,
 				waveform: true,
 			});
 			// Skip persistence and landing if /new or a session switch happened while preparing.

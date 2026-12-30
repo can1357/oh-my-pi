@@ -7,7 +7,7 @@
  */
 import * as fs from "node:fs/promises";
 import path from "node:path";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { Api, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { AudioError, formatAudioDetails, prepareAudioContent } from "./audio";
 import { audioMimeForPath, isAudioPath } from "./audio-preview";
 import type { EditStore } from "@oh-my-pi/pi-natives";
@@ -201,6 +201,8 @@ export interface FileMentionOptions {
 	) => Promise<{ url: string; filePath: string } | undefined>;
 	/** Told why a mentioned recording or video was not attached; the model reads it in the file's place. */
 	onMediaSkipped?: (message: string) => void;
+	/** Model the mentions are for, whose limits decide which recordings fit. */
+	model?: Model<Api>;
 	signal?: AbortSignal;
 }
 
@@ -273,6 +275,7 @@ export async function generateFileMentionMessages(
 				try {
 					const prepared = await prepareAudioContent(absolutePath, {
 						signal: options?.signal,
+						model: options?.model,
 					});
 					// Only now: a refused recording must not leave a copy behind.
 					const kept = await options?.keepMediaFile?.(absolutePath, "audio");
@@ -308,6 +311,7 @@ export async function generateFileMentionMessages(
 						const prepared = await prepareAudioContent(absolutePath, {
 							signal: options?.signal,
 							mimeType: audioMimeForPath(absolutePath),
+							model: options?.model,
 						});
 						const kept = await options?.keepMediaFile?.(absolutePath, "audio");
 						const audio = { ...prepared.audio, sourcePath: kept?.url ?? absolutePath };

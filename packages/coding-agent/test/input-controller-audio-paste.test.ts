@@ -41,6 +41,7 @@ function createHarness(dir: TempDir) {
 			getArtifactsDir: () => currentSession.artifactsDir,
 		},
 		showStatus,
+		session: { model: undefined },
 	} as unknown as InteractiveModeContext;
 	return {
 		controller: new InputController(ctx),

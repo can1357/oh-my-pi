@@ -3,9 +3,14 @@ import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
 import { modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAIResponsesHistoryItems } from "@oh-my-pi/pi-ai/utils";
 import { isUnresolvedBlobRef } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { resolveDecodedAudioBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
+import { resolveDecodedAudioBudget, resolveMaxRecordingSeconds } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { isRecord } from "@oh-my-pi/pi-utils";
-import { MAX_AUDIO_DURATION_SEC, readMp4DurationSeconds, readWavLayout } from "../utils/audio";
+import {
+	MAX_AUDIO_DURATION_SEC,
+	MAX_INLINE_AUDIO_DATA_URL_BYTES,
+	readMp4DurationSeconds,
+	readWavLayout,
+} from "../utils/audio";
 import { DEFAULT_EVICTION_STEP_PERCENT, steppedExcess } from "./provider-image-budget";
 
 /** Sample rate the Responses wire assumes for headerless `audio/pcm` without one (`convertResponsesInputAudio`). */
@@ -27,6 +32,8 @@ interface Recording {
 	bytes: number;
 	/** Charged from an upper-bound estimate, not a probed/header length: never judged `oversize`. */
 	estimated: boolean;
+	/** Over the length or size of one recording: an earlier model of the session may have taken more. */
+	tooLarge: boolean;
 	durationSeconds?: number;
 	sourcePath?: string;
 }
@@ -88,23 +95,21 @@ function recordVideoReadCall(
 	});
 }
 
-function collectRecordings(
-	context: Context,
-	model: Model,
-	bytesPerSecond: number,
-): { recordings: Recording[]; total: number } {
+function collectRecordings(context: Context, model: Model, bytesPerSecond: number): Recording[] {
 	const recordings: Recording[] = [];
-	let total = 0;
+	const maxSeconds = resolveMaxRecordingSeconds(model) ?? MAX_AUDIO_DURATION_SEC;
 	const add = (
 		messageIndex: number,
 		site: RecordingSite,
 		length: { seconds: number; estimated: boolean },
 		durationSeconds: number | undefined,
 		sourcePath?: string,
+		urlLength = 0,
 	) => {
 		const bytes = Math.ceil(length.seconds * bytesPerSecond);
-		total += bytes;
-		recordings.push({ messageIndex, site, bytes, estimated: length.estimated, durationSeconds, sourcePath });
+		const tooLarge = (durationSeconds ?? 0) > maxSeconds || urlLength > MAX_INLINE_AUDIO_DATA_URL_BYTES;
+		const { estimated } = length;
+		recordings.push({ messageIndex, site, bytes, estimated, tooLarge, durationSeconds, sourcePath });
 	};
 	const sendsSoundtracks = modelSupportsVideoRead(model);
 	const videoReads = new Map<string, VideoReadCall>();
@@ -187,6 +192,7 @@ function collectRecordings(
 					length,
 					length.estimated ? undefined : length.seconds,
 					block.sourcePath,
+					`data:${block.mimeType};base64,`.length + block.data.length,
 				);
 			}
 		}
@@ -200,7 +206,7 @@ function collectRecordings(
 			);
 		}
 	}
-	return { recordings, total };
+	return recordings;
 }
 
 function chooseEvictions(
@@ -213,7 +219,7 @@ function chooseEvictions(
 	let newestIndex = -1;
 	for (let i = 0; i < recordings.length; i++) {
 		const recording = recordings[i]!;
-		if (!recording.estimated && recording.bytes > budget) {
+		if (recording.tooLarge || (!recording.estimated && recording.bytes > budget)) {
 			reasons[i] = "oversize";
 		} else {
 			kept += recording.bytes;
@@ -324,8 +330,7 @@ export function clampProviderContextAudio(
 	if (!model.input.includes("audio")) return context;
 	const budget = resolveDecodedAudioBudget(model);
 	if (!budget) return context;
-	const { recordings, total } = collectRecordings(context, model, budget.bytesPerSecond);
-	if (total <= budget.byteBudget) return context;
+	const recordings = collectRecordings(context, model, budget.bytesPerSecond);
 
 	const reasons = chooseEvictions(recordings, budget.byteBudget, evictionStepPercent);
 	const notesByMessage = new Map<number, Array<[RecordingSite, string]>>();

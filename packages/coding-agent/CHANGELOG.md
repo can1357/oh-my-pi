@@ -6,6 +6,8 @@
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
+- Gemini can read recordings of up to 9.5 hours instead of 20 minutes, also when pasted or `@`-mentioned, as long as they fit its request size limit ([#24264](https://github.com/can1357/oh-my-pi/pull/24264) by [@camjac251](https://github.com/camjac251))
+- Raw `.aac` files and MP3s without a length header no longer get a wrong length, which could hide the end of a recording from `path:start-end` and send GPT-6.3 Astra more audio than it takes ([#24264](https://github.com/can1357/oh-my-pi/pull/24264) by [@camjac251](https://github.com/camjac251))
 
 ### Added
 

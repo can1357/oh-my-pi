@@ -1863,6 +1863,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				meta,
 				mimeType,
 				range,
+				model: activeModel,
 			});
 			// Only now: a refused recording must not leave a copy behind.
 			const kept = range ? undefined : await this.session.keepMediaFile?.(absolutePath, "audio");
