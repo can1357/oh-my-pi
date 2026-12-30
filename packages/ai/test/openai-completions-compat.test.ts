@@ -9,7 +9,16 @@ import {
 	streamOpenAICompletions,
 } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { Api, AssistantMessage, Context, Model, ModelSpec, OpenAICompat, Tool } from "@oh-my-pi/pi-ai/types";
+import type {
+	Api,
+	AssistantMessage,
+	Context,
+	Message,
+	Model,
+	ModelSpec,
+	OpenAICompat,
+	Tool,
+} from "@oh-my-pi/pi-ai/types";
 import { parseReasoningDetailsSignature } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { withDefusedToolMarkup } from "@oh-my-pi/pi-ai/utils/tool-markup-defuse";
@@ -116,6 +125,39 @@ describe("openai-completions compatibility", () => {
 	it("still sends temperature to Mistral Small", async () => {
 		const model = buildModel({ ...mistralSmallLatest, compat: mistralSmallLatest.compatConfig });
 		expect(await capturePayload(model, undefined, { temperature: 0 })).toHaveProperty("temperature", 0);
+	});
+
+	describe("assistant bridge after tool results", () => {
+		const compat = { ...mistralSmallLatest.compat, requiresAssistantAfterToolResult: true };
+		const turnOrigin = {
+			provider: mistralSmallLatest.provider,
+			model: mistralSmallLatest.id,
+			api: mistralSmallLatest.api,
+		};
+		const toolExchange: Message[] = [
+			user("hello"),
+			assistantMessage([{ type: "toolCall", id: "abc123def", name: "lookup", arguments: {} }], turnOrigin),
+			toolResult("abc123def", "sunny", { toolName: "lookup" }),
+		];
+		const convert = (afterToolResult: Message[]) =>
+			convertMessages(mistralSmallLatest, { messages: [...toolExchange, ...afterToolResult] }, compat);
+
+		const emptyMessages: Array<[string, Message]> = [
+			["empty developer parts", { role: "developer", content: [], timestamp: 2 }],
+			["whitespace-only user string", { role: "user", content: "  \n\t ", timestamp: 2 }],
+		];
+
+		it.each(emptyMessages)("emits nothing after a tool result when %s trails it", (_name, empty) => {
+			const wire = convert([empty]);
+			expect(wire.map(message => message.role)).toEqual(["user", "assistant", "tool"]);
+			expect(wire.at(-1)).toMatchObject({ role: "tool", tool_call_id: "abc123def" });
+		});
+
+		it.each(emptyMessages)("emits one bridge when %s precedes a real user turn", (_name, empty) => {
+			const wire = convert([empty, { role: "user", content: "continue", timestamp: 3 }]);
+			expect(wire.map(message => message.role)).toEqual(["user", "assistant", "tool", "assistant", "user"]);
+			expect(wire.at(-1)).toEqual({ role: "user", content: "continue" });
+		});
 	});
 
 	// Adjacent text blocks keep their byte sequence; the demoted-thinking separator is
