@@ -372,6 +372,19 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 	return ` — ${parts.join(" · ")}`;
 }
 
+/**
+ * ` — agent://<agentId>` for a running task row whose job id is not its agent's
+ * id: a workpool batch (`<agentId>-b<turn>`), a woken agent's suffixed turn
+ * job, a vibe turn, a /tan clone. `agent://<jobId>` reaches no agent, and
+ * {@link runningAgentsOutsideJobs} leaves the agent out of the jobless rows
+ * because this job covers it, so the row is where its handle shows. Empty for
+ * any other row, where `agent://<jobId>` already names the agent.
+ */
+export function runningTaskAgentSuffix(job: Pick<JobSnapshot, "id" | "type" | "status" | "agentUrlId">): string {
+	if (job.type !== "task" || job.status !== "running" || !job.agentUrlId || job.agentUrlId === job.id) return "";
+	return ` — agent://${job.agentUrlId}`;
+}
+
 /** Ids of `ownerId`'s jobs that have already settled — a call's entry state. */
 export function settledJobIds(manager: AsyncJobManagerApi, ownerId: string | undefined): Set<string> {
 	return new Set(
@@ -635,7 +648,7 @@ export function buildJobResult(
 						suffix += job?.outputs ? "; last output time unavailable" : "; no output since launch";
 				}
 			}
-			lines.push(`- \`${j.id}\` [${j.type}] — ${intent}${j.label}${suffix}`);
+			lines.push(`- \`${j.id}\` [${j.type}] — ${intent}${j.label}${runningTaskAgentSuffix(j)}${suffix}`);
 			if (tail?.block) lines.push(tail.block);
 			if (tail?.quietText) lines.push(tail.quietText);
 			if (tail?.alsoNew) lines.push(tail.alsoNew);
