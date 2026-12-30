@@ -25,6 +25,8 @@ test.each([
 	["local", "qwen2.5-1.5b", "tiny"],
 	["local", "lfm2-1.2b", "tiny"],
 	// Hosted seeds keep the kinds their dedicated runners require.
+	["liquid", "d1.3", "judge"],
+	["liquid", "d1.3-ultra", "judge"],
 	["openai-codex", "gpt-image-2", "image"],
 	["deepinfra", "black-forest-labs/FLUX-2-pro", "image"],
 	["deepinfra", "hexgrad/Kokoro-82M", "tts"],
