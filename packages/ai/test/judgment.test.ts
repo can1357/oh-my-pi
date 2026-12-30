@@ -2044,6 +2044,24 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 		expect(result.answers.ok).toMatchObject({ type: "noul", noul: 1 });
 	});
 
+	it("aliases a comment-suffixed id with an empty description, so Claude keeps the answer tool", async () => {
+		// The wire layer renames only a comment with a description; an empty `/** */` keeps the literal key, which Claude refuses.
+		const multiline = "risk /**\n*/" as const;
+		const transport = recordAnthropic((_index, body) =>
+			body.tools
+				? anthropicReply([{ type: "tool_use", name: "submit_judgment_answers", input: { q0: 2, ok: "yes" } }])
+				: anthropicReply([{ type: "text", text: "unparseable" }]),
+		);
+		await new TextJudge(chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch })).judge({
+			state: { text: "a request" },
+			questions: { [multiline]: risk, ok },
+		});
+		expect(transport.requests).toHaveLength(1);
+		const tool = transport.requests[0].tools?.[0];
+		expect(tool?.name).toBe("submit_judgment_answers");
+		expect(Object.keys(tool?.input_schema.properties ?? {}).sort()).toEqual(["ok", "q0"]);
+	});
+
 	it("retries a parse failure without the answer schema tool, so the retry offers only submit_judgment", async () => {
 		const transport = recordAnthropic((index, _body) =>
 			anthropicReply([{ type: "text", text: index === 0 ? "unsure" : "high" }]),

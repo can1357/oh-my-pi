@@ -86,7 +86,8 @@ function answerTool(schema: AnswerSchema): Tool {
 
 // Wire normalization strips a trailing Ark comment suffix from a schema property key (see `normalizeArkPropertyComments` in `utils/schema/wire.ts`), so the model answers under the renamed key; the literal id must map back.
 function wireRenamedKey(id: string): string {
-	return parseArkObjectKey(id).name;
+	const parsed = parseArkObjectKey(id);
+	return parsed.description ? parsed.name : id;
 }
 
 /**
