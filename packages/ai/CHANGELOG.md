@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenAI strict tool schemas and non-strict Responses tool schemas no longer send the local `x-omp-path` annotation ([#25057](https://github.com/can1357/oh-my-pi/issues/25057)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
