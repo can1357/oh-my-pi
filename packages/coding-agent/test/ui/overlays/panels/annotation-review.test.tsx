@@ -66,6 +66,26 @@ function mountReview(input: AnnotationReviewInput, initialColumns: number) {
 	};
 }
 
+it("restores notes to their own file when the draft numbered the files differently", () => {
+	const row = { kind: "added", raw: "+x", content: "x", newLine: 1, hunkHeader: "@@ -0,0 +1 @@" } as const;
+	const files = ["log", "value.ts"].map(path => diffFile(path, row.hunkHeader, [row]));
+	const { model } = mountReview({ kind: "diff", mode: "Uncommitted changes", files }, 120);
+	const note = (path: string, fileIndex: number) => ({
+		fileIndex,
+		sourceIndex: -1,
+		annotation: { scope: "file", path, occurrence: 1, note: path } as const,
+	});
+	// The saved patch was split into one more file, `x`, between the two.
+	model.restoreDraft({
+		kind: "diff",
+		annotations: [note("log", 0), note("x", 1), note("value.ts", 2)],
+		editor: { fileIndex: 2, sourceIndex: -1, scope: "file", editingAnnotationIndex: 2, text: "edited" },
+	});
+
+	expect(model.notes).toEqual([note("log", 0), note("value.ts", 1)]);
+	expect([model.fileIndex, model.editingIndex, model.draft.text]).toEqual([1, 1, "edited"]);
+});
+
 const foreground = (rows: readonly string[], text: string) => cellFor(rows, text)?.cell.fg;
 
 function cellFor(rows: readonly string[], text: string) {
