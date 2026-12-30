@@ -11,7 +11,9 @@ import { GlobTool } from "@oh-my-pi/pi-coding-agent/tools/glob";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+
+const PROGRAMMATIC = { programmatic: true } as AgentToolContext;
 
 let artifactCounter = 0;
 
@@ -42,19 +44,34 @@ const structured = (result: AgentToolResult<unknown>) =>
 	(result.details as { structuredContent?: unknown } | undefined)?.structuredContent;
 
 describe("built-in structuredContent contract", () => {
+	it("omits structuredContent from direct model calls", async () => {
+		const dir = tempDir();
+		fs.writeFileSync(path.join(dir, "a.txt"), "alpha\n");
+		const read = new ReadTool(createSession(dir));
+		const readResult = await read.execute("direct-read", { path: "a.txt" });
+		expect(structured(readResult)).toBeUndefined();
+		const bash = new BashTool(createSession(dir));
+		const bashResult = await bash.execute("direct-bash", { command: "printf hi" });
+		expect(structured(bashResult)).toBeUndefined();
+	}, 30_000);
 	it("bash: exit 0, non-zero, timeout, and background start", async () => {
 		const dir = tempDir();
 		const tool = new BashTool(createSession(dir));
-		const ok = await tool.execute("b1", { command: "printf hi" });
-		const okValue = structured(ok) as { output: string; exit_code: number | null; timed_out: boolean };
-		expect(okValue).toEqual({ output: "hi", exit_code: 0, timed_out: false });
+		const ok = await tool.execute("b1", { command: "printf hi" }, undefined, undefined, PROGRAMMATIC);
+		const okValue = structured(ok) as {
+			output: string;
+			exit_code: number | null;
+			timed_out: boolean;
+			truncated: boolean;
+		};
+		expect(okValue).toEqual({ output: "hi", exit_code: 0, timed_out: false, truncated: false });
 
-		const failing = await tool.execute("b2", { command: "exit 3" });
+		const failing = await tool.execute("b2", { command: "exit 3" }, undefined, undefined, PROGRAMMATIC);
 		const failValue = structured(failing) as { output: string; exit_code: number | null; timed_out: boolean };
 		expect(failValue.exit_code).toBe(3);
 		expect(failValue.timed_out).toBe(false);
 
-		const timedOut = await tool.execute("b3", { command: "sleep 5", timeout: 1 });
+		const timedOut = await tool.execute("b3", { command: "sleep 5", timeout: 1 }, undefined, undefined, PROGRAMMATIC);
 		const timeoutValue = structured(timedOut) as { output: string; exit_code: number | null; timed_out: boolean };
 		expect(timeoutValue.timed_out).toBe(true);
 		// A killed command has no exit status of its own: never an invented 0.
@@ -66,14 +83,26 @@ describe("built-in structuredContent contract", () => {
 		const asyncJobManager = new AsyncJobManager({ onJobComplete: async () => {} });
 		try {
 			const tool = new BashTool(createSession(dir, { getSessionId: () => "test-session", asyncJobManager }));
-			const result = await tool.execute("b-bg", {
-				command: "printf 'start\\n'; sleep 0.15; printf 'done\\n'",
-				timeout: 1.05,
-			});
+			const result = await tool.execute(
+				"b-bg",
+				{
+					command: "printf 'start\\n'; sleep 0.15; printf 'done\\n'",
+					timeout: 1.05,
+				},
+				undefined,
+				undefined,
+				PROGRAMMATIC,
+			);
 			expect(result.details?.async?.state).toBe("running");
-			const value = structured(result) as { output: string; exit_code: number | null; timed_out: boolean };
+			const value = structured(result) as {
+				output: string;
+				exit_code: number | null;
+				timed_out: boolean;
+				truncated: boolean;
+			};
 			expect(value.exit_code).toBeNull();
 			expect(value.timed_out).toBe(false);
+			expect(value.truncated).toBe(false);
 			expect(value.output).toContain("[backgrounded as ");
 			const jobId = result.details?.async?.jobId;
 			if (jobId) await asyncJobManager.getJob(jobId)?.promise;
@@ -87,14 +116,14 @@ describe("built-in structuredContent contract", () => {
 		fs.writeFileSync(path.join(dir, "a.ts"), "");
 		fs.writeFileSync(path.join(dir, "b.ts"), "");
 		const tool = new GlobTool(createSession(dir));
-		const result = await tool.execute("g1", { path: "*.ts" });
+		const result = await tool.execute("g1", { path: "*.ts" }, undefined, undefined, PROGRAMMATIC);
 		const value = structured(result) as { files: string[]; count: number; truncated: boolean; timedOut?: boolean };
 		expect(value.files.sort()).toEqual(["a.ts", "b.ts"]);
 		expect(value.count).toBe(2);
 		expect(value.truncated).toBe(false);
 		expect(value.timedOut).toBeUndefined();
 
-		const empty = await tool.execute("g2", { path: "*.zzz" });
+		const empty = await tool.execute("g2", { path: "*.zzz" }, undefined, undefined, PROGRAMMATIC);
 		const emptyValue = structured(empty) as { files: string[]; count: number; truncated: boolean };
 		expect(emptyValue).toEqual({ files: [], count: 0, truncated: false });
 
@@ -112,7 +141,7 @@ describe("built-in structuredContent contract", () => {
 			},
 			timeoutMs: 20,
 		});
-		const timedOut = await slow.execute("g3", { path: "*.ts" });
+		const timedOut = await slow.execute("g3", { path: "*.ts" }, undefined, undefined, PROGRAMMATIC);
 		const timedOutValue = structured(timedOut) as {
 			files: string[];
 			count: number;
@@ -130,26 +159,35 @@ describe("built-in structuredContent contract", () => {
 		fs.writeFileSync(path.join(dir, "hay.txt"), "needle\nneedle\nother\n");
 		fs.writeFileSync(path.join(dir, "other.txt"), "nothing here\n");
 		const tool = new GrepTool(createSession(dir));
-		const result = await tool.execute("gr1", { pattern: "needle", path: dir });
+		const result = await tool.execute("gr1", { pattern: "needle", path: dir }, undefined, undefined, PROGRAMMATIC);
 		const value = structured(result) as {
-			matches: Array<{ path: string; count: number }>;
+			matches: Array<{ path: string; line: number; text: string }>;
 			count: number;
 			files: string[];
 			truncated: boolean;
 		};
 		expect(value.count).toBe(2);
 		expect(value.files).toEqual(["hay.txt"]);
-		expect(value.matches).toEqual([{ path: "hay.txt", count: 2 }]);
+		expect(value.matches).toEqual([
+			{ path: "hay.txt", line: 1, text: "needle" },
+			{ path: "hay.txt", line: 2, text: "needle" },
+		]);
 		expect(value.truncated).toBe(false);
 
-		const none = await tool.execute("gr2", { pattern: "absent", path: dir });
+		const none = await tool.execute("gr2", { pattern: "absent", path: dir }, undefined, undefined, PROGRAMMATIC);
 		const noneValue = structured(none) as { matches: unknown[]; count: number; files: string[]; truncated: boolean };
 		expect(noneValue).toEqual({ matches: [], count: 0, files: [], truncated: false });
 
 		// A match line wider than the column cap sets `linesTruncated`, which the programmatic
 		// contract reports as `truncated: true`.
 		fs.writeFileSync(path.join(dir, "wide.txt"), `${"y".repeat(5000)} needle ${"z".repeat(5000)}\n`);
-		const wide = await tool.execute("gr3", { pattern: "needle", path: path.join(dir, "wide.txt") });
+		const wide = await tool.execute(
+			"gr3",
+			{ pattern: "needle", path: path.join(dir, "wide.txt") },
+			undefined,
+			undefined,
+			PROGRAMMATIC,
+		);
 		const wideValue = structured(wide) as { count: number; truncated: boolean };
 		expect(wideValue.count).toBe(1);
 		expect(wideValue.truncated).toBe(true);
@@ -162,12 +200,18 @@ describe("read structuredContent boundary coverage", () => {
 		const archivePath = path.join(dir, "fixture.zip");
 		await writeArchive(archivePath, "zip", [["pkg/README.md", "# Archive README\nLine 2\n"]]);
 		const tool = new ReadTool(createSession(dir));
-		const member = await tool.execute("ar1", { path: `${archivePath}:pkg/README.md` });
+		const member = await tool.execute(
+			"ar1",
+			{ path: `${archivePath}:pkg/README.md` },
+			undefined,
+			undefined,
+			PROGRAMMATIC,
+		);
 		const memberValue = structured(member) as { text: string; truncated: boolean };
 		expect(memberValue.text).toContain("# Archive README");
 		expect(memberValue.truncated).toBe(false);
 
-		const listing = await tool.execute("ar2", { path: archivePath });
+		const listing = await tool.execute("ar2", { path: archivePath }, undefined, undefined, PROGRAMMATIC);
 		const listingValue = structured(listing) as { text: string; truncated: boolean };
 		expect(listingValue.text).toContain("pkg");
 	}, 30_000);
@@ -187,7 +231,7 @@ describe("read structuredContent boundary coverage", () => {
 				getClientBridge: () => bridge as never,
 			}),
 		);
-		const result = await tool.execute("mem1", { path: target });
+		const result = await tool.execute("mem1", { path: target }, undefined, undefined, PROGRAMMATIC);
 		const value = structured(result) as { text: string; truncated: boolean };
 		expect(value.text).toContain("from editor memory");
 		expect(value.truncated).toBe(false);

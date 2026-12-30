@@ -295,7 +295,7 @@ export interface MCPNamespaceResource {
 /** Call result with both text and structured data, media, or resources. */
 export interface MCPNamespaceResult {
 	text: string;
-	structured?: unknown;
+	structured?: Record<string, unknown>;
 	/** `local://mcp/…` image files. */
 	images?: string[];
 	/** `local://mcp/…` audio files. */
@@ -304,14 +304,7 @@ export interface MCPNamespaceResult {
 }
 
 /** A namespace method's text, structured data, or envelope for mixed content. */
-export type MCPNamespaceValue =
-	| string
-	| number
-	| boolean
-	| null
-	| readonly unknown[]
-	| Record<string, unknown>
-	| MCPNamespaceResult;
+export type MCPNamespaceValue = string | Record<string, unknown> | MCPNamespaceResult;
 
 function contentText(content: readonly unknown[]): string {
 	const texts: string[] = [];
@@ -376,13 +369,12 @@ export async function mcpNamespaceValue(
 		}
 	}
 	const text = contentText(content);
-	const structured = details.structuredContent;
-	if (images.length === 0 && audio.length === 0 && resources.length === 0 && (structured === undefined || !text)) {
-		// The tool's own programmatic result: any JSON value, `null`/`false`/`0` included.
-		return structured !== undefined ? (structured as MCPNamespaceValue) : text;
+	const structured = isRecord(details.structuredContent) ? details.structuredContent : undefined;
+	if (images.length === 0 && audio.length === 0 && resources.length === 0 && (!structured || !text)) {
+		return structured ?? text;
 	}
 	const value: MCPNamespaceResult = { text };
-	if (structured !== undefined) value.structured = structured;
+	if (structured) value.structured = structured;
 	if (images.length > 0) value.images = images;
 	if (audio.length > 0) value.audio = audio;
 	if (resources.length > 0) value.resources = resources;

@@ -8,7 +8,7 @@ import { Settings } from "../config/settings";
 import type { ToolSession } from "../tools";
 import { executeCodemode } from "./runtime";
 
-/** Run `return 1` in a minimal isolated session and assert the script's value came back. */
+/** Run a distinctive script value in a minimal isolated session and assert it came back. */
 export async function smokeTestCodemodeWorker(): Promise<void> {
 	const settings = Settings.isolated();
 	const session: ToolSession = {
@@ -23,7 +23,12 @@ export async function smokeTestCodemodeWorker(): Promise<void> {
 		getAdvertisedEvalToolNames: () => [],
 		sessionManager: undefined,
 	} as unknown as ToolSession;
-	const result = await executeCodemode({ toolCallId: "smoke-codemode", code: "return 1", session });
+	const marker = "codemode-smoke-ok-7f3a";
+	const result = await executeCodemode({
+		toolCallId: "smoke-codemode",
+		code: `return ${JSON.stringify(marker)};`,
+		session,
+	});
 	if (result.isError) {
 		const text = result.content
 			.filter((block): block is { type: "text"; text: string } => block.type === "text")
@@ -35,7 +40,7 @@ export async function smokeTestCodemodeWorker(): Promise<void> {
 		.filter((block): block is { type: "text"; text: string } => block.type === "text")
 		.map(block => block.text)
 		.join("\n");
-	if (!output.includes("1")) {
+	if (!output.includes(marker)) {
 		throw new Error(`codemode worker smoke returned no value: ${output}`);
 	}
 }

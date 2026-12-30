@@ -38,10 +38,20 @@ export interface GrepToolDetails {
 	structuredContent?: GrepStructuredContent;
 }
 
+/** One kept grep match as a programmatic caller consumes it. */
+export interface GrepStructuredMatch {
+	/** File path, display-relative. */
+	path: string;
+	/** 1-indexed line number. */
+	line: number;
+	/** Matched line text. */
+	text: string;
+}
+
 /** Tool-owned programmatic grep result (`details.structuredContent`), the contract codemode/eval read. */
 export interface GrepStructuredContent {
-	/** Match counts per file with at least one kept match, ordered as `files`. */
-	matches: Array<{ path: string; count: number }>;
+	/** Matching lines kept, in display order. */
+	matches: GrepStructuredMatch[];
 	/** Total matches kept across files. */
 	count: number;
 	/** Files with kept matches, display-relative. */
@@ -50,10 +60,13 @@ export interface GrepStructuredContent {
 	truncated: boolean;
 }
 
-/** Project final grep details onto {@link GrepStructuredContent}. */
-export function grepStructuredContent(details: GrepToolDetails): GrepStructuredContent {
+/** Project final grep details and kept match lines onto {@link GrepStructuredContent}. */
+export function grepStructuredContent(
+	details: GrepToolDetails,
+	matches: readonly GrepStructuredMatch[] = [],
+): GrepStructuredContent {
 	return {
-		matches: details.fileMatches ?? [],
+		matches: [...matches],
 		count: details.matchCount ?? 0,
 		files: details.files ?? [],
 		truncated: details.truncated === true || details.linesTruncated === true,

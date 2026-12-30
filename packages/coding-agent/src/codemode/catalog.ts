@@ -6,15 +6,16 @@
  */
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
+import { prompt } from "@oh-my-pi/pi-utils";
 import { renderToolSample } from "@earendil-works/pi-codemode/declarations";
 import {
-	CODEMODE_DESCRIPTION,
 	codemodeSection,
 	type DiscoveryCatalog,
 	type DiscoveryNamespace,
 	type DiscoveryTool,
 } from "@earendil-works/pi-codemode/discovery";
 import { planMCPNamespaces } from "../mcp/namespaces";
+import codemodeDescriptionTemplate from "../prompts/tools/codemode-description.md" with { type: "text" };
 
 /** One tool as scripts see it: its declaration and the name scripts call it by. */
 export interface CodemodeCallable {
@@ -144,16 +145,11 @@ export function codemodeDescription(
 	policy: CodemodeDescriptionPolicy,
 ): string {
 	const { defaultSec, maxTimeout, maxToolCalls } = policy;
-	const ceiling =
-		maxTimeout !== undefined && maxTimeout > 0
-			? ` Configured tools.maxTimeout: ${maxTimeout}s caps every script.`
-			: "";
-	const budget = maxToolCalls > 0 ? ` One script may make at most ${maxToolCalls} nested tool calls.` : "";
-	const parts = [
-		CODEMODE_DESCRIPTION,
-		"`api()` is a global helper; do not declare a local variable named `api` (write `const surface = await api()`), because a local `api` shadows the global and fails before initialization.",
-		`A script without \`// @options: {"timeout_ms": …}\` stops after ${defaultSec}s; a requested timeout clamps to 1–3600s. Output beyond \`// @options: {"max_output_tokens": N}\` (default ${CODEMODE_DEFAULT_MAX_OUTPUT_TOKENS}; 0 = unlimited) is middle-elided; a persistent session spills the full text to a \`local://\` artifact.${ceiling}${budget}`,
-	];
-	if (snapshot?.section) parts.push(`## codemode\n\n${snapshot.section}`);
-	return parts.join("\n\n");
+	return prompt.render(codemodeDescriptionTemplate, {
+		defaultSec,
+		defaultOutputTokens: CODEMODE_DEFAULT_MAX_OUTPUT_TOKENS,
+		maxTimeout: maxTimeout !== undefined && maxTimeout > 0 ? maxTimeout : undefined,
+		maxToolCalls: maxToolCalls > 0 ? maxToolCalls : undefined,
+		section: snapshot?.section ?? "",
+	});
 }

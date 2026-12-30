@@ -4,6 +4,7 @@
 
 ### Added
 
+- `codemode` (`tools.codemode`: `off | on | only`) runs one JavaScript script in a sandboxed QuickJS/WASM worker that calls tools through the approval-gated bridge, with pausable deadlines, nested worker admission, programmatic structured results, and a dedicated TUI card.
 - `omp auth-gateway serve --session-memory=<MB>` sets how much memory the gateway uses for conversations kept between turns, for running it on small devices ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
 - `models.yml` now documents and checks `compat.supportsObfuscationOptOut`; `false` stops omp sending `stream_options` on Responses requests, for proxies that reject it.
 

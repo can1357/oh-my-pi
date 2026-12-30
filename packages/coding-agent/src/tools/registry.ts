@@ -1,10 +1,4 @@
-import type {
-	AgentOptions,
-	AgentTelemetryConfig,
-	AgentTool,
-	AgentToolContext,
-	AgentToolResult,
-} from "@oh-my-pi/pi-agent-core";
+import type { AgentOptions, AgentTelemetryConfig, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { ToolConversationState } from "./tool-state";
 import type { FetchImpl, ImageContent, Message, Model, ServiceTierByFamily, ToolChoice } from "@oh-my-pi/pi-ai";
@@ -424,11 +418,6 @@ export interface ToolSession {
 	getToolForEvalBridge?: (name: string) => AgentTool | undefined;
 	/** Current session context for eval-bridged tool execution. */
 	getToolContext?: () => AgentToolContext | undefined;
-	/**
-	 * A bridged tool call (eval `tool.*`, codemode nested call) has no top-level toolResult entry;
-	 * forward its result so turn-boundary bookkeeping (prewalk handoff) still observes it.
-	 */
-	recordBridgedToolResult?: (name: string, result: AgentToolResult) => void;
 	/** Tool names the eval description advertises as callable from cells; frozen with the cached prompt prefix. */
 	getAdvertisedEvalToolNames?: () => readonly string[];
 	/** Every enabled name the eval bridge accepts, including eval-bound MCP tools the eval description omits. */

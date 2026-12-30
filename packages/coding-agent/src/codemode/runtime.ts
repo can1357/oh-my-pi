@@ -8,6 +8,7 @@
  * validation, the approval wrapper, extension `tool_call` hooks, ACP permission, and todo
  * persistence all apply exactly as for a direct call. Only the script's output reaches the model.
  */
+import { AsyncLocalStorage } from "node:async_hooks";
 import { Worker } from "node:worker_threads";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
@@ -27,6 +28,7 @@ import {
 import type { HostToWorkerMessage, VmStartData } from "@earendil-works/pi-codemode/portable";
 import { CODEMODE_WORKER_ARG } from "../cli/worker-selectors";
 import { discover, DISCOVERY_GLOBALS, namedNamespaces } from "@earendil-works/pi-codemode/discovery";
+import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../eval/bridge-timeout";
 import { callSessionTool } from "../eval/js/tool-bridge";
 import { isEvalBridgeToolCallable } from "../eval/tool-bridge-policy";
 import { mcpToolRoute } from "../mcp/namespaces";
@@ -37,7 +39,7 @@ import { saveOutputArtifact, truncateMiddle } from "../tools/streaming-output";
 import type { ToolSession } from "../tools";
 import { formatTimeoutClampNotice } from "../tools/details/bash";
 import { formatOutputNotice, type OutputMeta } from "../tools/output-meta-format";
-import { cfgToolsCodemodeMaxToolCalls, cfgToolsMaxTimeout } from "../tools/settings";
+import { cfgToolsCodemodeMaxToolCalls, cfgToolsCodemodeMaxWorkers, cfgToolsMaxTimeout } from "../tools/settings";
 import { clampTimeout } from "../tools/tool-timeouts";
 import {
 	type CodemodeCallable,
@@ -60,18 +62,27 @@ const CODEMODE_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 const DEFAULT_MAX_CODEMODE_WORKERS = 2;
 const CODEMODE_WORKER_WAIT_MS = 60_000;
 let activeCodemodeWorkers = 0;
-const codemodeWorkerWaiters: (() => void)[] = [];
+interface CodemodeWorkerWaiter {
+	grant: () => void;
+	maxWorkers: number;
+}
+const codemodeWorkerWaiters: CodemodeWorkerWaiter[] = [];
+/** Scripts started below a slot holder (e.g. a nested `task` subagent) bypass the root cap. */
+const codemodeSlotContext = new AsyncLocalStorage<true>();
 
 function admitCodemodeWorkers(): void {
-	while (codemodeWorkerWaiters.length > 0 && activeCodemodeWorkers < maxCodemodeWorkers()) {
+	while (codemodeWorkerWaiters.length > 0) {
+		const waiter = codemodeWorkerWaiters[0];
+		if (activeCodemodeWorkers >= waiter.maxWorkers) return;
 		activeCodemodeWorkers++;
-		codemodeWorkerWaiters.shift()?.();
+		codemodeWorkerWaiters.shift()?.grant();
 	}
 }
 
-function maxCodemodeWorkers(): number {
-	const value = Number(process.env.PI_CODEMODE_MAX_WORKERS);
-	return Number.isInteger(value) && value > 0 ? value : DEFAULT_MAX_CODEMODE_WORKERS;
+function maxCodemodeWorkers(session?: ToolSession): number {
+	const configured = session ? cfgToolsCodemodeMaxWorkers.get(session.settings) : undefined;
+	if (configured !== undefined && Number.isFinite(configured) && configured > 0) return Math.floor(configured);
+	return DEFAULT_MAX_CODEMODE_WORKERS;
 }
 
 function releaseCodemodeWorker(): void {
@@ -83,23 +94,95 @@ function releaseCodemodeWorker(): void {
 function reserveCodemodeWorker(
 	signal: AbortSignal | undefined,
 	timeoutMs: number,
+	maxWorkers: number,
+	nested = false,
 ): Promise<"reserved" | "aborted" | "timeout"> {
 	if (signal?.aborted) return Promise.resolve("aborted");
+	if (nested) {
+		activeCodemodeWorkers++;
+		return Promise.resolve("reserved");
+	}
 	const { promise, resolve } = Promise.withResolvers<"reserved" | "aborted" | "timeout">();
 	const settle = (outcome: "reserved" | "aborted" | "timeout") => {
 		clearTimeout(timer);
 		signal?.removeEventListener("abort", onAbort);
-		const index = codemodeWorkerWaiters.indexOf(grant);
+		const index = codemodeWorkerWaiters.findIndex(waiter => waiter.grant === grant);
 		if (index >= 0) codemodeWorkerWaiters.splice(index, 1);
 		resolve(outcome);
 	};
 	const grant = () => settle("reserved");
 	const onAbort = () => settle("aborted");
 	const timer = setTimeout(() => settle("timeout"), timeoutMs);
-	codemodeWorkerWaiters.push(grant);
+	codemodeWorkerWaiters.push({ grant, maxWorkers });
 	signal?.addEventListener("abort", onAbort, { once: true });
 	admitCodemodeWorkers();
 	return promise;
+}
+
+/**
+ * A script's own runtime deadline. Host waits (approval prompts, nested tools) pause it, so a
+ * slow user or a nested `task` does not kill a script that is merely waiting for a result.
+ */
+class CodemodeDeadlineController {
+	readonly #controller = new AbortController();
+	readonly #initialMs: number;
+	#remainingMs: number;
+	#startedAt = 0;
+	#timer: ReturnType<typeof setTimeout> | undefined;
+	#pauseDepth = 0;
+	#fired = false;
+	#disposed = false;
+
+	constructor(ms: number) {
+		this.#initialMs = Math.max(1, Math.round(ms));
+		this.#remainingMs = this.#initialMs;
+		this.#arm();
+	}
+
+	get signal(): AbortSignal {
+		return this.#controller.signal;
+	}
+
+	get fired(): boolean {
+		return this.#fired;
+	}
+
+	pause(): void {
+		if (this.#fired || this.#disposed) return;
+		this.#pauseDepth++;
+		if (this.#pauseDepth === 1) this.#stopTimer();
+	}
+
+	resume(): void {
+		if (this.#fired || this.#disposed || this.#pauseDepth === 0) return;
+		this.#pauseDepth--;
+		if (this.#pauseDepth === 0) this.#arm();
+	}
+
+	dispose(): void {
+		this.#disposed = true;
+		this.#stopTimer();
+	}
+
+	#arm(): void {
+		if (this.#fired || this.#disposed || this.#pauseDepth > 0) return;
+		this.#startedAt = performance.now();
+		this.#timer = setTimeout(() => this.#fire(), this.#remainingMs);
+	}
+
+	#stopTimer(): void {
+		if (!this.#timer) return;
+		clearTimeout(this.#timer);
+		this.#timer = undefined;
+		this.#remainingMs = Math.max(0, this.#remainingMs - (performance.now() - this.#startedAt));
+	}
+
+	#fire(): void {
+		if (this.#fired || this.#disposed) return;
+		this.#fired = true;
+		this.#timer = undefined;
+		this.#controller.abort(new Error(`Execution timed out after ${this.#initialMs} ms`));
+	}
 }
 
 /** A script's `store()` writes as persisted on the branch. */
@@ -511,12 +594,18 @@ export async function executeCodemode(options: ExecuteCodemodeOptions): Promise<
 	const sessionAbortController = new AbortController();
 	const combinedSignal =
 		signal !== undefined ? AbortSignal.any([signal, sessionAbortController.signal]) : sessionAbortController.signal;
-	const execution = executeCodemodeInner({ ...options, signal: combinedSignal });
+	const nested = codemodeSlotContext.getStore() === true;
+	const execution = codemodeSlotContext.run(true, () =>
+		executeCodemodeInner({ ...options, signal: combinedSignal }, nested),
+	);
 	return await (session.trackEvalExecution?.(execution, sessionAbortController) ?? execution);
 }
 
 /** Inner execution: runs under the combined signal the wrapper built. */
-async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<AgentToolResult<CodemodeToolDetails>> {
+async function executeCodemodeInner(
+	options: ExecuteCodemodeOptions,
+	nested = false,
+): Promise<AgentToolResult<CodemodeToolDetails>> {
 	const { toolCallId, session, signal, onUpdate } = options;
 	const startedAt = performance.now();
 	let parsed: { code: string; options: { timeoutMs?: number; maxOutputTokens?: number } };
@@ -550,7 +639,13 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 
 	const { deadlineMs: deadline, notice } = resolveCodemodeDeadline(session, sourceOptions.timeoutMs);
 	const waitStartedAt = performance.now();
-	const admission = await reserveCodemodeWorker(signal, Math.min(deadline, CODEMODE_WORKER_WAIT_MS));
+	const maxWorkers = maxCodemodeWorkers(session);
+	const admission = await reserveCodemodeWorker(
+		signal,
+		Math.min(deadline, CODEMODE_WORKER_WAIT_MS),
+		maxWorkers,
+		nested,
+	);
 	const waitedMs = performance.now() - waitStartedAt;
 	if (admission !== "reserved") {
 		const waited = ((performance.now() - startedAt) / 1000).toFixed(1);
@@ -560,7 +655,7 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 				? `Script aborted: ${reason instanceof Error ? reason.message : "Execution aborted"}`
 				: deadline <= CODEMODE_WORKER_WAIT_MS
 					? `Script timed out: Execution timed out after ${deadline} ms while waiting for a free codemode worker`
-					: `No codemode worker became free within ${CODEMODE_WORKER_WAIT_MS / 1000} seconds. All ${maxCodemodeWorkers()} workers are held by other scripts. Retry after they finish.`;
+					: `No codemode worker became free within ${CODEMODE_WORKER_WAIT_MS / 1000} seconds. All ${maxWorkers} workers are held by other scripts. Retry after they finish.`;
 		return {
 			content: [
 				{ type: "text", text: `Script failed\nWall time ${waited} seconds\nOutput:\n` },
@@ -578,6 +673,8 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 		};
 	}
 	let reserved = true;
+	const budgetMs = Math.max(1, Math.round(deadline - waitedMs));
+	const deadlineController = new CodemodeDeadlineController(budgetMs);
 
 	/** Record, budget-check, run, and map one nested call; `toolName` is what the script called. */
 	const runNestedCall = async (
@@ -613,6 +710,10 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 				parentToolCallId: toolCallId,
 				signal: callSignal,
 				cellTimeoutMs: Number.isFinite(deadline) ? deadline : undefined,
+				emitStatus: event => {
+					if (event.op === EVAL_TIMEOUT_PAUSE_OP) deadlineController.pause();
+					else if (event.op === EVAL_TIMEOUT_RESUME_OP) deadlineController.resume();
+				},
 			});
 			record.durationMs = performance.now() - rowStartedAt;
 			const valueRecord: Record<string, unknown> | undefined = isRecord(value) ? value : undefined;
@@ -620,7 +721,17 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 			// Record salvaged task usage even on a failed task: the subagent's tokens were spent
 			// regardless, and TaskTool attaches `details.usage` to error results.
 			if (resolvedName === "task" && details && details.usage !== undefined) record.usage = details.usage;
-			const structured = details?.structuredContent;
+			const text =
+				typeof value === "string"
+					? value
+					: valueRecord && typeof valueRecord.text === "string"
+						? valueRecord.text
+						: textOf(value as never);
+			const rawStructured = details?.structuredContent;
+			// MCP servers may report `structuredContent: null` alongside text; null is then not a
+			// programmatic value and must not discard the text.
+			const structured =
+				rawStructured !== undefined && !(rawStructured === null && text !== "") ? rawStructured : undefined;
 			if (valueRecord && valueRecord.isError === true) {
 				const message = String(valueRecord.text ?? `Tool "${resolvedName}" failed`);
 				record.status = "error";
@@ -638,12 +749,6 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 			// What a nested call resolves to: the tool's own programmatic result
 			// (`details.structuredContent`, set by built-ins, MCP, or any extension tool), else
 			// the result's text.
-			const text =
-				typeof value === "string"
-					? value
-					: valueRecord && typeof valueRecord.text === "string"
-						? valueRecord.text
-						: textOf(value as never);
 			return structured !== undefined ? structured : text;
 		} catch (error) {
 			record.durationMs = performance.now() - rowStartedAt;
@@ -763,12 +868,13 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 	let sandbox: CodemodeSandboxBase | undefined;
 	let result: CodemodeResult;
 	const store = readCodemodeStore(session.sessionManager?.getBranch?.() ?? []);
+	const executionSignal = signal ? AbortSignal.any([signal, deadlineController.signal]) : deadlineController.signal;
 	try {
 		sandbox = new CodemodeSandboxBase(
 			{
 				tools: sandboxTools,
 				globals: discoveryGlobals,
-				timeoutMs: Math.max(1, Math.round(deadline - waitedMs)),
+				timeoutMs: Number.POSITIVE_INFINITY,
 				memoryLimitBytes: CODEMODE_MEMORY_LIMIT_BYTES,
 			},
 			codemodeLauncher({
@@ -780,7 +886,7 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 			}),
 		);
 		result = await sandbox.execute(code, {
-			signal,
+			signal: executionSignal,
 			store,
 			...(pendingToolNames.length > 0
 				? {
@@ -790,7 +896,14 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 					}
 				: {}),
 		});
+		if (!result.ok && deadlineController.fired && result.error.kind === "aborted") {
+			result = {
+				...result,
+				error: { kind: "timeout", message: `Execution timed out after ${budgetMs} ms` },
+			};
+		}
 	} finally {
+		deadlineController.dispose();
 		await sandbox?.close();
 		if (reserved) {
 			reserved = false;

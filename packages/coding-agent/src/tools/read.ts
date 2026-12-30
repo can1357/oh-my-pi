@@ -2585,8 +2585,11 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// Tool-owned programmatic contract, attached once at the outer boundary so it covers every
 		// read kind (filesystem, in-memory, delimited, archive, JSON, SQLite, internal-URL,
 		// directory, media) after all inner shaping and wrapper metadata have settled.
-		const structured = readStructuredContent(result);
-		if (structured && result.details) result.details.structuredContent = structured;
+		// Only programmatic callers pay for the second copy; direct model reads persist one copy.
+		if (programmatic) {
+			const structured = readStructuredContent(result);
+			if (structured && result.details) result.details.structuredContent = structured;
+		}
 		return result;
 	}
 

@@ -157,7 +157,6 @@ export class PrewalkCoordinator {
 	#continuePending = false;
 	#continueNudgesSent = 0;
 	#todoSeen = false;
-	#bridgedAction: string | undefined;
 	#ownsTodo: boolean;
 	#planYolo: PlanYolo | undefined;
 	#planYoloPreviousNonMCPPresentation: PlanToolSnapshot | undefined;
@@ -238,23 +237,6 @@ export class PrewalkCoordinator {
 		this.#continuePending = false;
 		this.#continueNudgesSent = 0;
 		this.#todoSeen = false;
-		this.#bridgedAction = undefined;
-	}
-
-	/**
-	 * A bridge result (eval `tool.*`, codemode nested call) has no top-level toolResult entry, but a
-	 * successful implementation write/edit must still arm the next turn's handoff once the todo gate
-	 * is open. A `todo` result marks the gate; a failed call does not count.
-	 */
-	recordBridgedToolResult(name: string, result: AgentToolResult): void {
-		if (!this.#prewalk || result.isError) return;
-		const details = result.details;
-		if (details && typeof details === "object" && "isError" in details && details.isError === true) return;
-		if (name === "todo") this.#todoSeen = true;
-		if (!PREWALK_ACTION_TOOLS[name]) return;
-		const touchesNoFiles =
-			!!details && typeof details === "object" && "touchesNoFiles" in details && details.touchesNoFiles === true;
-		if (!touchesNoFiles) this.#bridgedAction ??= name;
 	}
 
 	/**
@@ -574,8 +556,6 @@ export class PrewalkCoordinator {
 				if (this.#prewalk !== prewalk) return;
 			}
 		}
-		const bridgedAction = this.#bridgedAction;
-		this.#bridgedAction = undefined;
 		const todoGateOpen = this.#todoSeen || !this.#host.getActiveToolNames().includes("todo");
 		let actionTool: string | undefined;
 		if (todoGateOpen) {
@@ -583,7 +563,6 @@ export class PrewalkCoordinator {
 				actionTool = prewalkImplementationTool(result);
 				if (actionTool) break;
 			}
-			actionTool ??= bridgedAction;
 		}
 		if (!actionTool) {
 			if (!this.#planInjected) {

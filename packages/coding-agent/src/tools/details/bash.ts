@@ -98,6 +98,10 @@ export interface BashStructuredContent {
 	exit_code: number | null;
 	/** True when the run was killed by its timeout deadline. */
 	timed_out: boolean;
+	/** True when output was cut by a sink, inline cap, or column cap. */
+	truncated: boolean;
+	/** Artifact URL holding the full output when one was saved. */
+	artifact?: string;
 }
 
 function formatWallTimeSeconds(wallTimeMs: number): string {

@@ -323,8 +323,8 @@ return out.join(" | ");`,
 		expect(output).toContain('{"state":"ready","n":null}');
 	}, 30_000);
 
-	it("keeps falsy structured values (null, false, 0)", async () => {
-		for (const structured of [null, false, 0]) {
+	it("keeps false/0 structured values and treats null as text when text exists", async () => {
+		for (const structured of [false, 0]) {
 			const flick = tool("flick", () => ({
 				content: [{ type: "text", text: "flick text" }],
 				details: { structuredContent: structured },
@@ -338,6 +338,18 @@ return out.join(" | ");`,
 			const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
 			expect(output).toContain(JSON.stringify(structured));
 		}
+		const nullWithText = tool("nulltext", () => ({
+			content: [{ type: "text", text: "done" }],
+			details: { structuredContent: null },
+		}));
+		const { session } = sessionWith([nullWithText]);
+		const result = await executeCodemode({
+			toolCallId: "cm-null-text",
+			code: `return JSON.stringify(await tools.nulltext({}));`,
+			session,
+		});
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain('"done"');
 	}, 30_000);
 
 	it("groups MCP servers into namespaces only above mcp.namespaceThreshold", () => {
@@ -598,6 +610,42 @@ return out.join(" | ");`,
 			totalTokens: 50,
 			cost: { total: 0.25 },
 		});
+	}, 30_000);
+
+	it("pauses the script deadline while a nested tool is in flight", async () => {
+		const slow = tool("slow", async () => {
+			await new Promise(resolve => setTimeout(resolve, 1300));
+			return text("slow done");
+		});
+		const { session } = sessionWith([slow]);
+		const result = await executeCodemode({
+			toolCallId: "cm-pause",
+			code: `// @options: {"timeout_ms": 1000}\nconst v = await tools.slow({}); return v;`,
+			session,
+		});
+		expect(result.isError).toBeUndefined();
+		const output = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(output).toContain("slow done");
+	}, 30_000);
+
+	it("admits a codemode script started by a nested task without worker starvation", async () => {
+		const nested = tool("nested", async () => {
+			const child = await executeCodemode({ toolCallId: "cm-child", code: `return "child-ok";`, session });
+			const out = child.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+			return text(out);
+		});
+		const session = sessionWith([nested]).session;
+		const run = (toolCallId: string) =>
+			executeCodemode({
+				toolCallId,
+				code: `const v = await tools.nested({}); return v;`,
+				session,
+			});
+		const [a, b] = await Promise.all([run("cm-root-a"), run("cm-root-b")]);
+		expect(a.isError).toBeUndefined();
+		expect(b.isError).toBeUndefined();
+		expect(a.content.map(block => (block.type === "text" ? block.text : "")).join("\n")).toContain("child-ok");
+		expect(b.content.map(block => (block.type === "text" ? block.text : "")).join("\n")).toContain("child-ok");
 	}, 30_000);
 
 	it("renders real parameter types in declarations via the wire schema", () => {

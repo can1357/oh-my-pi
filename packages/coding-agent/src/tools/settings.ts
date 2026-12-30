@@ -1528,6 +1528,25 @@ export const cfgToolsCodemodeMaxToolCalls = register({
 	},
 });
 
+export const cfgToolsCodemodeMaxWorkers = register({
+	id: "tools.codemodeMaxWorkers",
+	type: "number",
+	default: 2,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Code Mode Max Workers",
+		description:
+			"Maximum concurrent root `codemode` workers across the process. Scripts started below a worker holder (nested `task` subagents) do not count against this cap.",
+		options: [
+			{ value: "1", label: "1 worker" },
+			{ value: "2", label: "2 workers" },
+			{ value: "4", label: "4 workers" },
+			{ value: "8", label: "8 workers" },
+		],
+	},
+});
+
 export const cfgToolsCommandNotices = register({
 	id: "tools.commandNotices",
 	type: "boolean",

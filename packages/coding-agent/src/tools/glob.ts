@@ -212,6 +212,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
+		const programmatic = context?.programmatic === true;
 		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
 		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));
@@ -372,11 +373,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					if (missingPathsNote) parts.push(missingPathsNote);
 					// Zero results is useless regardless of notices: the follow-up
 					// call has already corrected course by the time compaction runs.
-					return toolResult(details)
-						.text(parts.join("\n"))
-						.structuredContent(globStructuredContent(details))
-						.useless()
-						.done();
+					const builder = toolResult(details).text(parts.join("\n")).useless();
+					if (programmatic) builder.structuredContent(globStructuredContent(details));
+					return builder.done();
 				}
 
 				const listLimit = applyListLimit(files, { limit: effectiveLimit });
@@ -420,7 +419,8 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					resultBuilder.truncation(truncation, { direction: "head" });
 				}
 
-				return resultBuilder.structuredContent(globStructuredContent(details)).done();
+				if (programmatic) resultBuilder.structuredContent(globStructuredContent(details));
+				return resultBuilder.done();
 			};
 
 			// Walk each user path as its own root and run the globs concurrently.

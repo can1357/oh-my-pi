@@ -218,6 +218,9 @@ describe("mcpNamespaceValue", () => {
 		expect(
 			await value({ content: [text('{"hits":2}')], details: { rawContent: [], structuredContent: structured } }),
 		).toEqual(structured);
+		// Eval only treats record-shaped structuredContent as a bare value; text wins otherwise.
+		expect(await value({ content: [text("done")], details: { structuredContent: null } })).toBe("done");
+		expect(await value({ content: [text("done")], details: { structuredContent: [7, 9] } })).toBe("done");
 		const rawContent = [text("Player:4: local speed = 16"), text("Camera:9: local speed = 8")];
 		expect(
 			await value({

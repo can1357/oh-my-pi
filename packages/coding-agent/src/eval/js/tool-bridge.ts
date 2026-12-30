@@ -465,10 +465,6 @@ async function runSessionTool(
 			const phases = committedTodoPhases(result);
 			if (phases) options.session.commitTodoPhases?.(phases);
 		}
-		// A bridged call emits no top-level toolResult entry: hand the result to
-		// turn-boundary bookkeeping (prewalk arm on an implementation write) here, so both
-		// eval `tool.*` and codemode nested calls arm the handoff like a direct call does.
-		options.session.recordBridgedToolResult?.(name, result);
 		return { name, args: validatedArgs, result };
 	} catch (error) {
 		options.emitStatus?.({

@@ -1,4 +1,4 @@
-import { grepStructuredContent, type GrepToolDetails } from "./details/grep";
+import { type GrepStructuredMatch, grepStructuredContent, type GrepToolDetails } from "./details/grep";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -551,6 +551,7 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		_onUpdate?: AgentToolUpdateCallback<GrepToolDetails>,
 		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<GrepToolDetails>> {
+		const programmatic = toolContext?.programmatic === true;
 		const earlier = earlierCalls(toolContext, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
 		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip } = params;
@@ -1140,7 +1141,9 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 					const text = [noMatchText, ignoredNote, warningNote].filter(Boolean).join("\n");
 					// Zero matches is useless regardless of warnings: by the time
 					// compaction runs, the follow-up call has already corrected course.
-					return toolResult(details).text(text).structuredContent(grepStructuredContent(details)).useless().done();
+					const builder = toolResult(details).text(text).useless();
+					if (programmatic) builder.structuredContent(grepStructuredContent(details));
+					return builder.done();
 				}
 				const outputLines: string[] = [];
 				let linesTruncated = false;
@@ -1345,7 +1348,17 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 				if (truncation.truncated) {
 					resultBuilder.truncation(truncation, { direction: "head" });
 				}
-				const capped = resultBuilder.structuredContent(grepStructuredContent(details)).done();
+				if (programmatic) {
+					const structuredMatches: GrepStructuredMatch[] = fileList.flatMap(relativePath =>
+						(matchesByFile.get(relativePath) ?? []).map(match => ({
+							path: relativePath,
+							line: match.lineNumber,
+							text: match.line,
+						})),
+					);
+					resultBuilder.structuredContent(grepStructuredContent(details, structuredMatches));
+				}
+				const capped = resultBuilder.done();
 				const rows = groupedOutputRows(matchOutput, hashContexts, keptLines);
 				creditOutputRows(this, capped, getEditStore(this.session), rows);
 				return capped;

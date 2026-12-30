@@ -77,10 +77,6 @@ export class CodemodeTool implements AgentTool<typeof codemodeSchema, CodemodeTo
 
 	constructor(private readonly session?: ToolSession) {}
 
-	static createIf(session: ToolSession): CodemodeTool {
-		return new CodemodeTool(session);
-	}
-
 	async execute(
 		toolCallId: string,
 		params: CodemodeParams,

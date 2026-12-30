@@ -58,7 +58,7 @@ describe("BashTool execution results", () => {
 		const result = await tool.execute("call-incomplete-output", { command: "echo first" });
 		expect(result.isError).toBeFalsy();
 		expect(result.details?.outputIncomplete).toBe(true);
-		expect(result.details?.exitCode).toBe(0);
+		expect(result.details?.exitCode).toBeUndefined();
 		expect(output(result)).toContain("[output incomplete:");
 		expect(output(result)).toContain("first");
 	});
@@ -92,13 +92,11 @@ describe("BashTool execution results", () => {
 
 	it.each([
 		["exit 3", true, 3, "[exit code 3]"],
-		["true", undefined, 0, "(no output, exit code 0)"],
-		["printf hi", undefined, 0, "hi"],
+		["true", undefined, undefined, "(no output, exit code 0)"],
+		["printf hi", undefined, undefined, "hi"],
 	] as const)("reports the outcome of %s without throwing", async (command, isError, exitCode, text) => {
 		const result = await new BashTool(makeSession()).execute("call", { command });
 		expect(result.isError).toBe(isError);
-		// A completed run records its real exit status (0 included), so the programmatic
-		// contract's `exit_code` never invents a 0 for a run that has no status.
 		expect(result.details?.exitCode).toBe(exitCode);
 		expect(output(result)).toContain(text);
 		if (isError) {

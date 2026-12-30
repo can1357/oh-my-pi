@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ReadToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/read";
@@ -35,6 +36,7 @@ function createSession(directory: string): ToolSession {
 }
 
 const rows = (count: number) => `${Array.from({ length: count }, (_, i) => `row-${i + 1}.`).join("\n")}\n`;
+const PROGRAMMATIC = { programmatic: true } as AgentToolContext;
 
 describe("read structured nextOffset", () => {
 	it("reports the next page offset on a limited read instead of hiding it in the notice", async () => {
@@ -78,7 +80,7 @@ describe("built-in structuredContent contract", () => {
 		const directory = await tempDirectory();
 		await fs.writeFile(path.join(directory, "data.txt"), rows(25));
 		const tool = new ReadTool(createSession(directory));
-		const limited = await tool.execute("r1", { path: "data.txt" });
+		const limited = await tool.execute("r1", { path: "data.txt" }, undefined, undefined, PROGRAMMATIC);
 		const limitedValue = limited.details?.structuredContent;
 		expect(limitedValue?.truncated).toBe(true);
 		expect(limitedValue?.nextOffset).toBe(11);
@@ -88,7 +90,7 @@ describe("built-in structuredContent contract", () => {
 				.map(block => block.text)
 				.join("\n"),
 		);
-		const finalRead = await tool.execute("rf", { path: "data.txt:21-" });
+		const finalRead = await tool.execute("rf", { path: "data.txt:21-" }, undefined, undefined, PROGRAMMATIC);
 		expect(finalRead.details?.structuredContent).toEqual({
 			text: expect.any(String),
 			truncated: false,
@@ -134,14 +136,14 @@ describe("built-in structuredContent contract", () => {
 		const session = createSession(directory);
 		const tool = new ReadTool(session);
 		// Filesystem read.
-		const file = await tool.execute("rf", { path: "small.txt" });
+		const file = await tool.execute("rf", { path: "small.txt" }, undefined, undefined, PROGRAMMATIC);
 		expect(file.details?.structuredContent?.truncated).toBe(false);
 		expect(file.details?.structuredContent?.text).toContain("alpha");
 		// Directory read.
-		const dir = await tool.execute("rd", { path: "." });
+		const dir = await tool.execute("rd", { path: "." }, undefined, undefined, PROGRAMMATIC);
 		expect(dir.details?.structuredContent?.text).toContain("small.txt");
 		// Delimited read: one call over two parts still projects one final value.
-		const delimited = await tool.execute("rl", { path: "small.txt;small.txt" });
+		const delimited = await tool.execute("rl", { path: "small.txt;small.txt" }, undefined, undefined, PROGRAMMATIC);
 		expect(delimited.details?.structuredContent?.text).toContain("beta");
 	}, 30_000);
 });

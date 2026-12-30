@@ -10108,11 +10108,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.getToolForEvalBridge(name);
 	}
 
-	/** Forwards a bridged tool result (eval `tool.*`, codemode nested call) to turn-boundary bookkeeping. */
-	recordBridgedToolResult(name: string, result: AgentToolResult): void {
-		this.#prewalk.recordBridgedToolResult(name, result);
-	}
-
 	/** Names currently authorized through the eval bridge. */
 	getEvalBridgeToolNames(): string[] {
 		return this.#tools.getEvalBridgeToolNames();
