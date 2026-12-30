@@ -2250,7 +2250,10 @@ export class AcpAgent implements Agent {
 		const record = this.#createManagedSessionRecord(session, setToolUIContext, protocolSessionId);
 		// Registered before extensions start: a `session_start` handler can already replace the durable session.
 		session.sessionManager.joinThread(protocolSessionId);
-		const unsubscribeSessionChange = session.registerSessionChangeCallback(() => this.#publishTitle(record));
+		const unsubscribeSessionChange = session.registerSessionChangeCallback(() => {
+			this.#rememberHandleSession(record);
+			this.#publishTitle(record);
+		});
 		const unsubscribeTitle = session.sessionManager.onSessionNameChanged(() => this.#publishTitle(record));
 		record.displayTerminals = AcpDisplayTerminals.create(this.#clientCapabilities, update => {
 			this.#connection.sessionUpdate({ sessionId: record.protocolSessionId, update }).catch((error: unknown) => {
