@@ -91,6 +91,10 @@ export interface KernelExecutorBaseOptions {
 	onMedia?: (path: string) => void;
 	/** Host collector shared by this cell's I/O and bridged writes. */
 	touchLog?: CellTouchLog;
+	/**
+	 * Settings governing output truncation and artifact limits. Takes precedence
+	 * over `toolSession.settings`; falls back to process settings when both are absent.
+	 */
 	settings?: Settings;
 	toolSession?: ToolSession;
 	parentToolCallId?: string;

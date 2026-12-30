@@ -84,6 +84,7 @@ export class EvalRunner {
 				kernelMode: cfgPythonKernelMode.get(this.#host.settings),
 				interpreter: cfgPythonInterpreter.get(this.#host.settings)?.trim() || undefined,
 				settings: this.#host.settings,
+				allocateArtifact: () => this.#host.sessionManager.allocateArtifactPath(),
 				onChunk,
 				signal: abortController.signal,
 				toolSession: this.#host.evalToolSession,
