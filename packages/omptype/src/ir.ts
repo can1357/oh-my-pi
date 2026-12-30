@@ -170,6 +170,37 @@ export interface PropIR {
 	defValidated?: boolean;
 }
 
+export function hasAuthoredDesc(ir: IR): boolean {
+	return ir.desc !== undefined && ir.descAuto !== true;
+}
+
+export function resolveAlias(ir: IR): IR {
+	if (ir.k !== "alias") return ir;
+	const seen = new Set<IR>();
+	let current: IR = ir;
+	while (current.k === "alias" && !seen.has(current)) {
+		seen.add(current);
+		current = current.resolve();
+	}
+	return current;
+}
+
+/** Collect the leaf branches of a union, including nested unions. */
+export function unionLeaves(ir: IR): IR[] {
+	const active = new Set<IR>();
+	const visit = (member: IR): IR[] => {
+		const resolved = resolveAlias(member);
+		if (resolved.k !== "union" || active.has(resolved)) return [member];
+		active.add(resolved);
+		try {
+			return resolved.members.flatMap(visit);
+		} finally {
+			active.delete(resolved);
+		}
+	};
+	return visit(ir);
+}
+
 /** Definition input accepted by `type()` and object property values. */
 export type Def = string | RegExp | Date | EmbeddableSchema | readonly unknown[] | { readonly [k: string]: unknown };
 
@@ -741,9 +772,28 @@ export function useAssignability(compare: (source: IR, target: IR) => boolean): 
  * `target` (`keepAssignable`) or those that are not (`Exclude`).
  */
 export function distributeFilter(base: IR, target: IR, keepAssignable: boolean): IR {
-	const resolved = base.k === "alias" ? base.resolve() : base;
-	const members = resolved.k === "union" ? resolved.members : [resolved];
-	const retained = members.filter(member => isAssignable(member, target) === keepAssignable);
+	const active = new Set<IR>();
+	const retain = (member: IR): IR[] => {
+		const resolved = resolveAlias(member);
+		if (resolved.k !== "union" || active.has(resolved)) {
+			return isAssignable(member, target) === keepAssignable ? [member] : [];
+		}
+		active.add(resolved);
+		try {
+			const retained = resolved.members.flatMap(retain);
+			if (
+				(hasAuthoredDesc(member) || hasAuthoredDesc(resolved)) &&
+				retained.length === resolved.members.length &&
+				retained.every((branch, index) => branch === resolved.members[index])
+			) {
+				return [member];
+			}
+			return retained;
+		} finally {
+			active.delete(resolved);
+		}
+	};
+	const retained = retain(base);
 	if (retained.length === 0) return { k: "never" };
 	return retained.length === 1 ? retained[0] : { k: "union", members: retained };
 }
@@ -1203,7 +1253,8 @@ function parseArrayExpression(def: readonly unknown[], resolve?: AliasResolver):
 	if (def.length >= 3 && def[1] === "@") {
 		const base = parseDef(def[0], resolve);
 		const meta = def[2];
-		if (typeof meta === "string") return { ...base, desc: meta, cfg: { ...base.cfg, expected: meta } };
+		if (typeof meta === "string")
+			return { ...base, desc: meta, descAuto: undefined, cfg: { ...base.cfg, expected: meta } };
 		if (typeof meta === "object" && meta !== null) {
 			const config = meta as ErrorConfig & { description?: string };
 			return {
@@ -1212,7 +1263,7 @@ function parseArrayExpression(def: readonly unknown[], resolve?: AliasResolver):
 					...(typeof config.description === "string" ? { expected: config.description } : {}),
 					...config,
 				},
-				...(typeof config.description === "string" ? { desc: config.description } : {}),
+				...(typeof config.description === "string" ? { desc: config.description, descAuto: undefined } : {}),
 			};
 		}
 		return base;

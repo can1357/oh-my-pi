@@ -36,6 +36,24 @@ it("collapses a described literal union to a typed enum", () => {
 	expect(irToJsonSchema(ir)).toEqual(expected);
 });
 
+it("flattens automatic union descriptions but preserves explicitly authored ones", () => {
+	const auto = type(type.enumerated("read", "write"));
+	const plain = { enum: ["read", "write"], type: "string" };
+	expect(auto.or("number").toJsonSchema()).toEqual({ anyOf: [plain, { type: "number" }] });
+	expect(type.or(auto, "number").toJsonSchema()).toEqual({ anyOf: [plain, { type: "number" }] });
+	expect(auto.exclude("undefined").toJsonSchema()).toEqual(plain);
+	for (const schema of [
+		auto.describe("Access mode"),
+		auto.configure({ description: "Access mode" }),
+		type([auto, "@", "Access mode"]),
+		type([auto, "@", { description: "Access mode" }]),
+	]) {
+		expect(schema.or("number").toJsonSchema()).toEqual({
+			anyOf: [{ ...plain, description: "Access mode" }, { type: "number" }],
+		});
+	}
+});
+
 it("emits value and factory defaults and excludes them from required", () => {
 	let factoryCalls = 0;
 	const makeLabel = () => {

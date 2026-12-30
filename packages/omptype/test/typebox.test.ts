@@ -144,6 +144,20 @@ describe("TypeBox adapter", () => {
 		});
 	});
 
+	test("preserves described enum branches in optional, nullable and mixed unions", () => {
+		const mode = Type.Enum(["fast", "slow"], { description: "How to run." });
+		const described = { enum: ["fast", "slow"], type: "string", description: "How to run." };
+		const optional = Type.Optional(mode);
+		const nullable = Type.Nullable(mode);
+		const mixed = Type.Union([mode, Type.Number()]);
+		expect(optional.toJsonSchema()).toEqual(described);
+		expect(nullable.toJsonSchema()).toEqual({ anyOf: [described, { type: "null" }] });
+		expect(mixed.toJsonSchema()).toEqual({ anyOf: [described, { type: "number" }] });
+		cases(optional, ["fast", undefined], [null, "invalid"]);
+		cases(nullable, ["slow", null], [undefined, "invalid"]);
+		cases(mixed, ["fast", 3], [null, "invalid"]);
+	});
+
 	test("legacy validation helpers are non-enumerable and return compatibility results", () => {
 		const schema = Type.Object({ name: Type.String(), score: Type.Number({ default: 1 }) });
 		expect(schema.safeParse({ name: "Ada" })).toEqual({

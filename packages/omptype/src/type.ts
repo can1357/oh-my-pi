@@ -22,6 +22,7 @@ import {
 	type EmbeddableSchema,
 	embed,
 	expectedOf,
+	hasAuthoredDesc,
 	hasMorph,
 	type IR,
 	IR_BRAND,
@@ -32,7 +33,9 @@ import {
 	type ObjectIR,
 	type PropIR,
 	parseDef,
+	resolveAlias,
 	type TupleIR,
+	unionLeaves,
 	useAssignability,
 } from "./ir";
 import { irToJsonSchema, type JsonSchemaOptions } from "./json-schema";
@@ -455,7 +458,7 @@ function configureNode(ir: IR, config: SchemaConfig): IR {
 	return {
 		...ir,
 		cfg: { ...ir.cfg, ...errorConfigOf(config) },
-		...(config.description === undefined ? {} : { desc: config.description }),
+		...(config.description === undefined ? {} : { desc: config.description, descAuto: undefined }),
 	};
 }
 
@@ -725,7 +728,7 @@ function normalizeDefaults(ir: IR, seen = new WeakSet<object>()): void {
 const OPAQUE_OUTPUT_IR: IR = { k: "unknown" };
 const typeMethods = {
 	describe(this: InternalType, description: string): InternalType {
-		const ir = { ...this.ir, desc: description, cfg: { ...this.ir.cfg, expected: description } };
+		const ir = { ...this.ir, desc: description, descAuto: undefined, cfg: { ...this.ir.cfg, expected: description } };
 		return makeType(ir, this[kSteps], { ...metaOf(this), description });
 	},
 
@@ -760,8 +763,7 @@ const typeMethods = {
 	or(this: InternalType, def: Def): InternalType {
 		const other = parseDef(def, this.resolver);
 		const a = embed(this);
-		const members = [...(a.k === "union" ? a.members : [a]), ...(other.k === "union" ? other.members : [other])];
-		return inheritScope(this, makeType({ k: "union", members }, [], {}));
+		return inheritScope(this, makeType(unionOf([a, other]), [], {}));
 	},
 
 	equals(this: InternalType, def: Def): boolean {
@@ -795,7 +797,7 @@ const typeMethods = {
 		mapper: (branch: BaseType) => InternalType,
 		reducer?: (branches: readonly InternalType[]) => InternalType,
 	): InternalType {
-		const branches = this.ir.k === "union" ? this.ir.members : [embed(this)];
+		const branches = resolveAlias(this.ir).k === "union" ? unionLeaves(this.ir) : [embed(this)];
 		const mapped = branches.map(branch => mapper(makeType(branch, [], {}) as unknown as BaseType));
 		if (reducer !== undefined) return reducer(mapped);
 		const members = mapped.map(branch => embed(branch));
@@ -1465,11 +1467,12 @@ function assertDeterminateMorphUnions(ir: IR, seen = new Set<IR>()): void {
 	if (seen.has(ir)) return;
 	seen.add(ir);
 	if (ir.k === "union") {
-		for (let leftIndex = 0; leftIndex < ir.members.length; leftIndex++) {
-			const left = ir.members[leftIndex];
+		const members = unionLeaves(ir);
+		for (let leftIndex = 0; leftIndex < members.length; leftIndex++) {
+			const left = members[leftIndex];
 			const leftMorphs = morphIdentities(left);
-			for (let rightIndex = leftIndex + 1; rightIndex < ir.members.length; rightIndex++) {
-				const right = ir.members[rightIndex];
+			for (let rightIndex = leftIndex + 1; rightIndex < members.length; rightIndex++) {
+				const right = members[rightIndex];
 				const rightMorphs = morphIdentities(right);
 				if (leftMorphs.length === 0 && rightMorphs.length === 0) continue;
 				if (
@@ -1598,7 +1601,9 @@ function getPathIR(ir: IR, requestedKey: unknown): IR {
 }
 
 function unionOf(members: IR[]): IR {
-	const flattened = members.flatMap(member => (member.k === "union" ? member.members : [member]));
+	const flattened = members.flatMap(member =>
+		member.k === "union" && !hasAuthoredDesc(member) ? member.members : [member],
+	);
 	return flattened.length === 1 ? flattened[0] : { k: "union", members: flattened };
 }
 
@@ -2178,7 +2183,7 @@ function normalizeIR(ir: IR): IR {
 				const original = ir.members[index];
 				const member = normalizeIR(original);
 				changed ||= member !== original;
-				if (member.k === "union") {
+				if (member.k === "union" && !hasAuthoredDesc(member)) {
 					members.push(...member.members);
 					changed = true;
 				} else if (member.k === "never") {
@@ -2363,6 +2368,14 @@ function isSubtype(source: IR, target: IR, seen = new WeakMap<IR, Set<IR>>()): b
 		seen.set(source, targets);
 	}
 	targets.add(target);
+	try {
+		return isSubtypeCore(source, target, seen);
+	} finally {
+		targets.delete(target);
+	}
+}
+
+function isSubtypeCore(source: IR, target: IR, seen: WeakMap<IR, Set<IR>>): boolean {
 	if (source.k === "alias") return isSubtype(source.resolve(), target, seen);
 	if (target.k === "alias") return isSubtype(source, target.resolve(), seen);
 	if (source.k === "union") return source.members.every(member => isSubtype(member, target, seen));
@@ -3201,16 +3214,6 @@ function isTypeValue(value: unknown): value is InternalType {
 	return (typeof value === "function" || (typeof value === "object" && value !== null)) && IR_BRAND in value;
 }
 
-function resolveAlias(ir: IR): IR {
-	const seen = new Set<IR>();
-	let current = ir;
-	while (current.k === "alias" && !seen.has(current)) {
-		seen.add(current);
-		current = current.resolve();
-	}
-	return current;
-}
-
 function sameUnionMember(left: IR, right: IR): boolean {
 	const a = resolveAlias(left);
 	const b = resolveAlias(right);
@@ -3243,7 +3246,7 @@ function buildOr(definitions: readonly unknown[], resolve?: AliasResolver): Inte
 			return false;
 		}
 		if (resolved.k === "never") return true;
-		if (resolved.k === "union") {
+		if (resolved.k === "union" && !hasAuthoredDesc(candidate) && !hasAuthoredDesc(resolved)) {
 			for (const member of resolved.members) {
 				if (!add(member)) return false;
 			}
