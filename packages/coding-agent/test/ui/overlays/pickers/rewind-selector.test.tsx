@@ -61,6 +61,26 @@ test("the terminal look opens a long branch on its recent turns", () => {
 	expect(screen).toContain("a earlier turns");
 });
 
+test("the filter rests on the match nearest where typing began, not where a half-typed word led", () => {
+	const picked = (contents: string[], ...keys: string[]): string[] => {
+		const entries = contents.map((t, i) => e(`u${i}`, i === 0 ? null : `u${i - 1}`, user(t)));
+		const ids: string[] = [];
+		const view = () => (
+			<RewindSelector entries={entries} terminalRows={() => 30} onSelect={id => ids.push(id)} onCancel={noop} />
+		);
+		withPainted(view, (_paint, node) => {
+			for (const raw of keys) bubbleKey([node], keyFromRaw(raw));
+		});
+		return ids;
+	};
+	const turns = ["target old", "targ", "target new", "latest"];
+	expect(picked(turns, "f", ..."target", "\r")).toEqual(["u2"]);
+	expect(picked(turns, "f", ..."target", "\x1b[A", " ", "\r")).toEqual(["u0"]);
+	// Above the recent tail: a leading space edits the query before the whole branch is loaded.
+	const long = [...turns.slice(0, 3), ...Array.from({ length: 800 }, (_, i) => `filler ${i}`)];
+	expect(picked(long, "f", " ", ..."target", "\r")).toEqual(["u2"]);
+});
+
 test("a long selected turn stays in place when the rewind filter opens and closes", () => {
 	const longPrompt = (prefix: string) => Array.from({ length: 40 }, (_, i) => `${prefix} line ${i}`).join("\n");
 	const entries = [

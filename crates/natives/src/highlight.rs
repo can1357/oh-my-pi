@@ -13,9 +13,14 @@ use std::{
 
 use napi::{JsString, Result};
 use napi_derive::napi;
+#[cfg(not(target_family = "wasm"))]
 use omp_shell::rayon_global_pool_available;
+#[cfg(not(target_family = "wasm"))]
 use rayon::prelude::*;
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
+use stencil_syntax::{
+	LinesWithEndings,
+	parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet},
+};
 
 use crate::{
 	js::{self, InlineStr},
@@ -30,10 +35,7 @@ use crate::{
 /// 255;255;255m`, 42 bytes — which the 47 usable bytes cover.
 pub type Color = InlineStr<48>;
 
-static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(|| {
-	syntect::dumps::from_uncompressed_data(include_bytes!(env!("OMP_SYNTAX_SET")))
-		.expect("bundled syntax set should match the syntect build")
-});
+static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(stencil_syntax::load);
 static SCOPE_MATCHERS: LazyLock<ScopeMatchers> = LazyLock::new(ScopeMatchers::new);
 
 // Thread-local cache for scope -> color index lookups
@@ -432,7 +434,7 @@ fn highlight_into(
 	palette: &[&str; 11],
 	result: &mut String,
 ) {
-	for line in syntect::util::LinesWithEndings::from(code) {
+	for line in LinesWithEndings::from(code) {
 		let Ok(ops) = parse_state.parse_line(line, ss) else {
 			// Parse error - append unhighlighted line and continue
 			result.push_str(line);
@@ -615,17 +617,20 @@ pub fn warm_highlighter() -> task::Promise<()> {
 				return;
 			};
 			let mut parse_state = ParseState::new(syntax);
-			for line in syntect::util::LinesWithEndings::from(code) {
+			for line in LinesWithEndings::from(code) {
 				if parse_state.parse_line(line, ss).is_err() {
 					break;
 				}
 			}
 		};
+		#[cfg(not(target_family = "wasm"))]
 		if rayon_global_pool_available() {
 			WARM_SNIPPETS.par_iter().for_each(warm);
 		} else {
 			WARM_SNIPPETS.iter().for_each(warm);
 		}
+		#[cfg(target_family = "wasm")]
+		WARM_SNIPPETS.iter().for_each(warm);
 		Ok(())
 	})
 }
@@ -714,21 +719,14 @@ pub fn get_supported_languages() -> Vec<String> {
 }
 
 #[cfg(test)]
-#[path = "syntaxes/builder.rs"]
-mod builder;
-
-#[cfg(test)]
 mod tests {
-	use std::{collections::BTreeSet, sync::LazyLock};
+	use std::collections::BTreeSet;
 
 	use super::*;
 
-	/// The syntax set `build.rs` serializes, rebuilt from source.
-	static SOURCE_SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(builder::build_syntax_set);
-
 	#[test]
-	fn generated_syntax_set_preserves_unique_supported_languages() {
-		let expected: BTreeSet<String> = SOURCE_SYNTAX_SET
+	fn supported_languages_lists_each_grammar_name_once() {
+		let expected: BTreeSet<String> = SYNTAX_SET
 			.syntaxes()
 			.iter()
 			.map(|syntax| syntax.name.clone())
@@ -740,9 +738,8 @@ mod tests {
 	}
 
 	#[test]
-	fn generated_syntax_set_preserves_highlighting() {
+	fn bundled_grammars_preserve_source_text() {
 		let colors = test_colors();
-		let ss = &*SOURCE_SYNTAX_SET;
 		let extra_snippets = [
 			("julia", "function greet(name)\n  # Unicode\n  println(\"héllo $name\")\nend\n"),
 			("nix", "let name = \"world\"; in { message = ''héllo ${name}''; }\n"),
@@ -754,24 +751,18 @@ mod tests {
 			),
 		];
 		for &(language, code) in WARM_SNIPPETS.iter().chain(extra_snippets.iter()) {
-			let syntax = find_syntax(ss, language).unwrap();
-			let mut parse_state = ParseState::new(syntax);
-			let mut scope_stack = ScopeStack::new();
-			let mut expected = String::new();
-			highlight_into(
-				code,
-				ss,
-				&mut parse_state,
-				&mut scope_stack,
-				&palette(&colors),
-				&mut expected,
-			);
-			assert_eq!(
-				highlight_code_impl(code, Some(language), &colors),
-				expected,
-				"generated grammar changed {language} highlighting"
-			);
+			let output = highlight_code_impl(code, Some(language), &colors);
+			assert!(output.contains("\x1b[39m"), "no highlighting for {language}");
+			assert_eq!(strip_test_colors(output), code, "{language} text changed");
 		}
+	}
+
+	fn strip_test_colors(output: String) -> String {
+		palette(&test_colors())
+			.into_iter()
+			.filter(|marker| !marker.is_empty())
+			.chain(["\x1b[39m"])
+			.fold(output, |text, marker| text.replace(marker, ""))
 	}
 
 	fn test_colors() -> HighlightColors {
@@ -851,7 +842,7 @@ mod tests {
 		] {
 			let syntax = find_syntax(ss, lang).unwrap_or_else(|| panic!("{lang}"));
 			let mut parse_state = ParseState::new(syntax);
-			for line in syntect::util::LinesWithEndings::from(code) {
+			for line in LinesWithEndings::from(code) {
 				assert!(parse_state.parse_line(line, ss).is_ok(), "{lang}: {line:?}");
 			}
 		}
@@ -873,10 +864,7 @@ mod tests {
 			.expect("highlighting nested JavaScript did not return");
 		let first = out.lines().next().unwrap();
 		assert!(first.contains("<s>"), "shallow lines lost highlighting: {first}");
-		let plain = ["<c>", "<k>", "<f>", "<v>", "<s>", "<n>", "<t>", "<o>", "<p>", "\x1b[39m"]
-			.iter()
-			.fold(out, |text, marker| text.replace(marker, ""));
-		assert_eq!(plain, code);
+		assert_eq!(strip_test_colors(out), code);
 	}
 	/// Regression: code inside a Python f-string's `{…}` painted as string.
 	/// The grammar clears the `string` scope there (a `Clear` op, which was

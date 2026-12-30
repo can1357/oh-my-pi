@@ -101,6 +101,7 @@ describe("async speculative compaction", () => {
 			| "persistTurnMessagesForMidRunCompaction"
 			| "generateHandoffDocument"
 			| "extensionRunner"
+			| "nonMessageTokenSource"
 		>
 	>;
 
@@ -311,6 +312,44 @@ describe("async speculative compaction", () => {
 			expect(compactions()).toHaveLength(1);
 		},
 	);
+
+	const interceptingExtension = {
+		hasHandlers: (event: string) => event === "session_before_compact",
+		emit: async () => undefined,
+	} as unknown as SessionMaintenanceHost["extensionRunner"];
+	const prepared = { thresholdPercent: 50, speculationPercent: (SPECULATION_BAND_START / CONTEXT_WINDOW) * 100 };
+	const blocking = { thresholdPercent: 50, speculationPercent: null };
+	it.each<{ when: string; options: HostOptions; textOnly?: boolean; expected: object | null }>([
+		{ when: "a summary is prepared", options: {}, expected: prepared },
+		{ when: "background preparation is off", options: { asyncEnabled: false }, expected: blocking },
+		{
+			when: "an extension intercepts compaction",
+			options: { extensionRunner: interceptingExtension },
+			expected: blocking,
+		},
+		{ when: "rollover needs no method", options: { experimental: true, methodOrder: [] }, expected: blocking },
+		{
+			when: "the only method needs images on a text-only model",
+			options: { methodOrder: ["snapcompact"] },
+			textOnly: true,
+			expected: null,
+		},
+		{
+			when: "fixed context overfills the threshold",
+			options: { nonMessageTokenSource: () => ({ systemPrompt: ["word ".repeat(CONTEXT_WINDOW)] }) },
+			expected: null,
+		},
+	])("reports the boundaries a threshold pass acts on when $when", async ({ options, textOnly, expected }) => {
+		if (textOnly) model = { ...defaultModel, input: ["text"] };
+		stubCompact();
+		maintenance = createMaintenance(options);
+		expect(maintenance.compactionBoundaries).toEqual(expected as never);
+
+		maintenance.maybeStartSpeculativeCompaction(SPECULATION_BAND_START, CONTEXT_WINDOW);
+		if (expected) expect(maintenance.speculationState !== "idle").toBe(expected === prepared);
+		await runThreshold();
+		expect(compactions()).toHaveLength(expected ? 1 : 0);
+	});
 
 	it("keeps legacy speculation when experimental recovery tools are unavailable", async () => {
 		maintenance = createMaintenance({ experimental: true, recoveryTools: false });
@@ -587,7 +626,7 @@ describe("async speculative compaction", () => {
 		return last;
 	}
 
-	it("suppresses speculation at a dead-end cut point and re-arms when the cut point advances", async () => {
+	it("neither speculates nor compacts again once compaction could not get under the ceiling", async () => {
 		const boundary = assistantMessage("tool boundary", model);
 		boundary.usage = { ...boundary.usage, input: THRESHOLD + 1_000, output: 0, totalTokens: THRESHOLD + 1_000 };
 		appendShortConversation(boundary);
@@ -607,15 +646,13 @@ describe("async speculative compaction", () => {
 		await midRun();
 		expect(compactSpy).toHaveBeenCalledTimes(1);
 		cfgCompactionAsyncEnabled.override(maintenanceSettings, true);
-		await midRun();
-		expect(compactSpy).toHaveBeenCalledTimes(1);
-		expect(compactions()).toHaveLength(0);
-
+		// A new cut point does not lift the stop either.
 		const nextRequest = userMessage("new request opens a cut point");
 		sessionManager.appendMessage(nextRequest);
 		activeMessages.push(nextRequest);
 		await midRun();
-		expect(compactSpy).toHaveBeenCalledTimes(2);
+		expect(compactSpy).toHaveBeenCalledTimes(1);
+		expect(compactions()).toHaveLength(0);
 	});
 
 	/** A short conversation ending in a tool call whose result has not arrived. */

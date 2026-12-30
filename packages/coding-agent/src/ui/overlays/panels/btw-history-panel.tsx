@@ -19,6 +19,7 @@ import { BtwImages, btwQuestionText } from "./btw-question";
 import "../../styles/panels/btw-history-panel";
 import { BtwInjectAnswer, sideMarkdown, type SideAnswerSecrets, SideText } from "./btw-answer";
 import { SideFigures } from "./btw-figures";
+import { SideThinking, SideThinkingView } from "./btw-thinking";
 import {
 	type BtwHistoryModel,
 	DATE_FORMAT,
@@ -127,9 +128,11 @@ function Turn(props: {
 	readonly topicCreatedAt: number;
 	readonly obfuscator?: SideAnswerSecrets;
 	readonly figures?: SideFigures;
+	readonly thinking: SideThinkingView;
 	readonly scope: string;
 }): JSXNode {
 	const { turn, index, block } = props;
+	const thinking = props.thinking.text(turn.thinking);
 	// A follow-up asked on the topic's day needs only its time.
 	const meta: TspSpan[] =
 		index === 0
@@ -147,7 +150,7 @@ function Turn(props: {
 	const stream = turn.status === "running";
 	let answer: JSXNode = null;
 	// A failed turn with no text says only why it failed.
-	if (turn.answer.trim() || !turn.error) {
+	if (turn.answer.trim() || (!turn.error && !(stream && thinking))) {
 		answer = block ? (
 			<BtwInjectAnswer
 				parts={block.parts}
@@ -180,6 +183,16 @@ function Turn(props: {
 			/>
 			{props.showImages && <BtwImages images={turn.images} showImages={props.showImages} />}
 			<text role="omp.btw.meta" spans={meta} truncate="end" lines={1} />
+			{thinking && (
+				<SideThinking
+					view={props.thinking}
+					text={thinking}
+					stream={stream}
+					answered={turn.answer.trim() !== ""}
+					scope={props.scope}
+					obfuscator={props.obfuscator}
+				/>
+			)}
 			{answer && (
 				<col key="answer" role="omp.btw.answer">
 					{answer}
@@ -227,6 +240,7 @@ function Thread(props: {
 	readonly model: BtwHistoryModel;
 	readonly record: BtwHistoryRecord;
 	readonly figures?: SideFigures;
+	readonly thinking: SideThinkingView;
 }): JSXNode {
 	const { model, record } = props;
 	const turns = displayTurns(record);
@@ -246,6 +260,7 @@ function Thread(props: {
 						topicCreatedAt={record.createdAt}
 						obfuscator={model.options.obfuscator}
 						figures={props.figures}
+						thinking={props.thinking}
 						scope={`${record.id}/${index}`}
 					/>
 				);
@@ -295,9 +310,11 @@ function Actions(props: { readonly model: BtwHistoryModel; readonly record: BtwH
 export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSXNode {
 	const { model } = props;
 	const figures = model.options.figures && new SideFigures(model.options.figures);
+	const thinking = new SideThinkingView(model.options.thinking);
 	return () => {
 		model.rev();
 		figures?.track();
+		thinking.track();
 		return untrack(() => {
 			const record = model.selected();
 			return (
@@ -327,7 +344,7 @@ export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSX
 								min={{ w: 0 }}
 								scroll={model.nativeScroll}
 							>
-								<Thread model={model} record={record} figures={figures} />
+								<Thread model={model} record={record} figures={figures} thinking={thinking} />
 							</col>
 						</row>
 					) : (

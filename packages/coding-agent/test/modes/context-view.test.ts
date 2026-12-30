@@ -7,7 +7,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Settings } from "../../src/config/settings";
 import { AgentSession } from "../../src/session/agent-session";
 import { SessionManager } from "../../src/session/session-manager";
-import { buildSessionContextView } from "../../src/session/context-view";
+import { buildSessionContextView, computeSessionContextCategories } from "../../src/session/context-view";
 import { buildSystemPrompt } from "../../src/system-prompt";
 import {
 	computeNonMessageBreakdown,
@@ -140,6 +140,33 @@ describe("context snapshot capacity and savings", () => {
 		expect(breakdown.autoCompactBufferTokens).toBeGreaterThan(0);
 		expect(breakdown.freeTokens + breakdown.autoCompactBufferTokens).toBe(breakdown.contextWindow - 100);
 	});
+});
+
+it("scales whole-token categories to the reported usage, with a fractional threshold", () => {
+	const session = sessionWith({
+		messages: [
+			{ role: "user", content: "hello", timestamp: 1 },
+			{
+				...reply([
+					{ type: "text", text: "visible answer" },
+					{ type: "toolCall", id: "call-1", name: "read", arguments: { path: "a.ts" } },
+				]),
+				usage: { ...reply([]).usage, input: 50_000, totalTokens: 50_024 },
+			},
+		],
+		settings: Settings.isolated({
+			"compaction.enabled": true,
+			"compaction.thresholdTokens": 100_000.5,
+			"todo.enabled": false,
+		}),
+	});
+	const result = computeSessionContextCategories(session)!;
+
+	expect(result).toMatchObject({ thresholdTokens: 100_000, autoCompactBufferTokens: 100_000 });
+	expect(result.usedTokens).toBe(session.getContextUsage()!.tokens);
+	expect(result.usedTokens + result.freeTokens + result.autoCompactBufferTokens).toBe(result.contextWindow);
+	expect(result.categories.reduce((sum, category) => sum + category.tokens, 0)).toBe(result.usedTokens);
+	expect(result.categories.find(category => category.id === "tool-calls")!.tokens).toBeGreaterThan(0);
 });
 
 describe("context snapshot prompt sources", () => {

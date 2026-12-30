@@ -14,12 +14,16 @@ import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
+import { rejectionOf } from "./helpers/rejection";
 import * as harness from "./helpers/t-agent-session-7";
+import { toolSession } from "./helpers/ucodingagen7";
 
 const REASONING = "PRIVATE-REASONING";
 const NO_REASONING = ["¶think:", REASONING];
@@ -196,6 +200,71 @@ describe("snapcompact archive read by another model", () => {
 		vi.restoreAllMocks();
 		await harness.disposeTestSessions();
 		setAgentDir(originalAgentDir);
+	});
+
+	/** An archive covering a `read` and a `grep` call, and the tools of the session that owns it. */
+	async function archivedCalls(settings?: Record<string, unknown>) {
+		const manager = SessionManager.inMemory();
+		manager.appendMessage(
+			gptReply([
+				{ type: "toolCall", name: "read", id: "old", arguments: { path: "./lost.txt:40-80" } },
+				{ type: "toolCall", name: "grep", id: "list", arguments: { path: "one.txt;two.txt", pattern: "run" } },
+			]),
+		);
+		await seedArchive(manager);
+		const active = new Set(["grep", "read"]);
+		const tools = toolSession(harness.harnessDir().path(), {
+			sessionManager: manager,
+			getSessionId: () => manager.getSessionId(),
+			isToolActive: name => active.has(name),
+		});
+		const { session, mock } = harness.createTestSession({
+			model: gpt,
+			sessionManager: manager,
+			config: { evalToolSession: tools },
+			mock: { handler: { content: ["ok"] } },
+			settings,
+			agent: { convertToLlm },
+		});
+		return { manager, active, tools, session, mock };
+	}
+	const url = "history://current/archive";
+
+	it("sends only the rebuilt context and the prompt after SnapCompact by default", async () => {
+		const { manager, session, mock } = await archivedCalls();
+		const rebuilt = convertToLlm(manager.buildSessionContext().messages);
+		await session.prompt("Recover the command.");
+		const sent = mock.calls.at(-1)!.context.messages;
+		expect(JSON.stringify(sent.slice(0, -1))).toBe(JSON.stringify(rebuilt));
+		expect(sent.at(-1)).toMatchObject({ role: "user", content: [{ type: "text", text: "Recover the command." }] });
+	});
+
+	it("reminds the model of the archive once with compaction.snapcompactReminder on, while both tools are active", async () => {
+		const { manager, active, session, mock } = await archivedCalls({ "compaction.snapcompactReminder": true });
+		active.delete("grep");
+		await session.prompt("What ran?");
+		expect(JSON.stringify(mock.calls.at(-1)!.context.messages)).not.toContain(url);
+		active.add("grep");
+		await session.prompt("Recover the command.");
+		expect(JSON.stringify(mock.calls.at(-1)!.context.messages.at(-2))).toContain(url);
+		await session.prompt("Continue.");
+		expect(mock.calls.at(-1)!.context.messages.filter(m => JSON.stringify(m).includes(url))).toHaveLength(1);
+		expect(JSON.stringify(manager.getBranch())).not.toContain(url);
+	});
+
+	it("points a missing path at the archive when an archived call used it, while both tools are active", async () => {
+		const { active, tools } = await archivedCalls();
+		const read = new ReadTool(tools);
+		const grep = new GrepTool(tools);
+		active.delete("grep");
+		expect(String(await rejectionOf(read.execute("missing", { path: "lost.txt" })))).not.toContain(url);
+		active.add("grep");
+		expect(String(await rejectionOf(read.execute("again", { path: "lost.txt" })))).toContain(url);
+		const miss = grep.execute("missing", { path: "two.txt", pattern: "run" });
+		expect(String(await rejectionOf(miss))).toContain(url);
+		expect(String(await rejectionOf(read.execute("typo", { path: "lost.tx" })))).not.toContain(url);
+		const unrelated = grep.execute("unrelated", { path: "lost.tx;other.txt", pattern: "run" });
+		expect(String(await rejectionOf(unrelated))).not.toContain(url);
 	});
 
 	it.each([
