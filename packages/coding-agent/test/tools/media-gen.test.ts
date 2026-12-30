@@ -5,18 +5,15 @@ import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import type { MediaKind } from "@oh-my-pi/pi-coding-agent/stencil/media-roster";
-import {
-	type MediaAvailability,
-	type MediaGenDetails,
-	type MediaGenParams,
-	mediaGenTool,
-} from "@oh-my-pi/pi-coding-agent/tools/media-gen";
+import { MEDIA_KINDS } from "@oh-my-pi/pi-coding-agent/stencil/media-roster";
+import type { SavedMedia } from "@oh-my-pi/pi-coding-agent/tools/media-files";
+import { runMediaJobAction, type MediaJobAction } from "@oh-my-pi/pi-coding-agent/tools/media/job";
+import { createMediaPrelude } from "@oh-my-pi/pi-coding-agent/tools/media/prelude-definition";
+import type { MediaAvailability, MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media/types";
+import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema/wire";
 import { defaultPresenter } from "../../src/ui/tools/default";
 import { mediaGenPresenter } from "../../src/ui/tools/media-gen";
 import { ToolCall } from "../../src/ui/transcript/tool-block";
@@ -25,7 +22,7 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { plainToolRows } from "../ui/tools/screens";
 
 const PNG = encodeRawPng(new Uint8Array(3 * 2 * 3), 3, 2, 3);
-const MODEL = "fal/fal-ai/veo3.1";
+const MODEL = "fal/veo3.1";
 const TOKEN = "sk-omp-test";
 
 interface Seen {
@@ -43,95 +40,51 @@ function refusal(status: number, type: string, message: string, extra: Record<st
 	return Response.json({ error: { type, message, ...extra } }, { status });
 }
 
-const ALL_KINDS: MediaKind[] = ["image", "video", "audio", "tts", "3d", "stt"];
-const hostedTool = mediaGenTool({ image: undefined, speech: [], kinds: ALL_KINDS })!;
+const EMPTY: MediaAvailability = { image: undefined, speechTts: [], speechStt: [], openrouterVideo: false, kinds: [] };
+const HOSTED: MediaAvailability = { ...EMPTY, kinds: MEDIA_KINDS };
 
-describe("generate_media shape", () => {
-	/** Everything the model reads about the tool in this state. */
-	function shape(available: MediaAvailability) {
-		const tool = mediaGenTool(available);
-		if (!tool) throw new Error("expected a tool");
-		const schema = toolWireSchema({ name: tool.name, description: tool.description, parameters: tool.parameters });
-		const properties = schema.properties as Record<string, { enum?: string[] }>;
-		return {
-			text: `${tool.description}\n${JSON.stringify(schema)}`,
-			fields: Object.keys(properties).sort(),
-			ops: properties.op?.enum,
-			kinds: properties.kind?.enum,
-			required: schema.required,
-		};
-	}
-	const imageFields = (
-		"action aspect_ratio changes composition image_size images " + "lighting model scene style subject text"
-	).split(" ");
-	const hostedFields = ["cursor", "id", "input", "kind", "model", "op", "output_path", "query"];
+function prelude(available: MediaAvailability) {
+	return createMediaPrelude({
+		available: () => available,
+		context: () => {
+			throw new Error("no request expected");
+		},
+	});
+}
 
-	it("is absent when nothing can be generated", () => {
-		expect(mediaGenTool({ image: undefined, speech: [], kinds: [] })).toBeUndefined();
+describe("media guide", () => {
+	it("publishes only the methods supported by the session", () => {
+		const methods = prelude({ ...EMPTY, image: "explicit", speechStt: ["local-inference"], openrouterVideo: true });
+		const topics = getEvalDocTopics({ preludes: [methods] });
+		expect(topics.media).toContain("help://eval/media.image");
+		expect(topics.media).not.toMatch(/media\.(job|audio|mesh)|removeBg|speak/);
+		expect(topics["media.image"]).toContain("`model` is required");
+		expect(topics["media.image"]).not.toContain("removeBg");
+		expect(topics["media.video"]).toContain("media.video.gen");
+		expect(topics["media.video"]).not.toContain("media.video.edit");
+		expect(topics["media.speech"]).toContain("media.speech.transcribe");
+		expect(topics["media.speech"]).not.toContain("media.speech.speak");
+		expect(topics["media.job"]).toBeUndefined();
+		expect(prelude(EMPTY).enabled?.()).toBe(false);
 	});
 
-	it("offers only the image request when only image models are available", () => {
-		const { fields, required, text } = shape({ image: "default", speech: [], kinds: [] });
-		expect(fields).toEqual(imageFields);
-		expect(required).toEqual(["subject"]);
-		expect(text).not.toMatch(/\bop\b|video|3d|audio|music|speech|transcript|\bfal\b|upload|\bjob|hosted|omp pass/i);
-		expect(shape({ image: "explicit", speech: [], kinds: [] }).required).toEqual(["subject", "model"]);
-	});
-
-	it("offers only what each speech backend can use when speech is all there is", () => {
-		const local = shape({ image: undefined, speech: ["local-inference"], kinds: [] });
-		expect(local.fields).toEqual(["output_path", "text"]);
-		expect(local.required).toEqual(["text"]);
-		expect(local.text).not.toMatch(/\bop\b|image|video|xai|mp3|\bjob|hosted|omp pass/i);
-
-		const cloud = shape({ image: undefined, speech: ["openai-speech"], kinds: [] });
-		expect(cloud.fields).toEqual(["output_path", "text", "voice"]);
-		expect(cloud.text).not.toMatch(/xai|on-device/i);
-
-		const xai = shape({ image: undefined, speech: ["local-inference", "xai-tts"], kinds: [] });
-		expect(xai.fields).toEqual(["bit_rate", "language", "output_path", "sample_rate", "text", "voice"]);
-		expect(xai.text).toContain("eve (default)");
-	});
-
-	it("offers speech beside the other operations, sharing their fields", () => {
-		const { fields, ops, required, text } = shape({
-			image: "explicit",
-			speech: ["local-inference"],
-			kinds: ["video"],
-		});
-		expect(ops).toEqual(["image", "speech", "models", "schema", "run", "job"]);
-		expect(fields).toEqual([...new Set([...imageFields, ...hostedFields])].sort());
-		expect(required).toEqual(["op"]);
-		expect(text).toContain("image: text to render; speech: what to say (required)");
-		expect(shape({ image: "default", speech: ["local-inference"], kinds: [] }).ops).toEqual(["image", "speech"]);
-	});
-
-	it("offers only hosted models of the available kinds without an image model", () => {
-		const { fields, ops, kinds, text } = shape({ image: undefined, speech: [], kinds: ["video", "3d"] });
-		expect(fields).toEqual(hostedFields);
-		expect(ops).toEqual(["models", "schema", "run", "job"]);
-		expect(kinds).toEqual(["video", "3d"]);
-		expect(text).toContain("video, 3D models");
-		expect(text).not.toMatch(/image|audio|music|speech|transcript|subject/i);
-	});
-
-	it("offers images and hosted models under one op when both are available", () => {
-		const { fields, ops, kinds, required, text } = shape({ image: "default", speech: [], kinds: ["video", "3d"] });
-		expect(fields).toEqual([...new Set([...imageFields, ...hostedFields])].sort());
-		expect(ops).toEqual(["image", "models", "schema", "run", "job"]);
-		expect(kinds).toEqual(["video", "3d"]);
-		expect(required).toEqual(["op"]);
-		expect(text).not.toMatch(/audio|music|speech|transcript/i);
-	});
-
-	it("is the same tool, byte for byte, for the same availability", () => {
-		const available: MediaAvailability = { image: "default", speech: ["xai-tts"], kinds: ["video", "tts"] };
-		expect(mediaGenTool({ ...available, kinds: [...available.kinds] })).toBe(mediaGenTool(available));
-		expect(shape(available).text).toBe(shape(available).text);
+	it("links every hosted namespace to instructions for each of its actions", () => {
+		const full = prelude(HOSTED);
+		const topics = getEvalDocTopics({ preludes: [full] });
+		for (const match of full.documentation.matchAll(/`media\.(\w+)`: ([\w, ]+) → `help:\/\/eval\/media\.\1`/g)) {
+			for (const method of match[2]!.split(", ")) {
+				expect(topics[`media.${match[1]}`]).toContain(`media.${match[1]}.${method}(`);
+			}
+		}
+		expect(topics.media).toContain("help://eval/media.job");
+		expect(topics["media.job"]).toContain("media.job.submit(");
+		expect(topics["media.mesh"]).toContain("media.mesh.rig(");
+		expect(topics["media.image"]).toContain("media.image.removeBg(");
+		expect(topics["media.audio"]).toContain("media.audio.fromVideo(");
 	});
 });
 
-describe("generate_media hosted models", () => {
+describe("hosted media models", () => {
 	let dir: TempDir;
 	let seen: Seen[];
 	let answer: (route: string, url: URL) => Response | Promise<Response>;
@@ -148,6 +101,17 @@ describe("generate_media hosted models", () => {
 				const url = new URL(request.url);
 				const route = `${request.method} ${url.pathname}`;
 				seen.push({ route, headers: request.headers, bytes: await request.bytes() });
+				if (route === `GET /v1/media/models/${MODEL}`) {
+					const file = { type: "string" };
+					const properties = {
+						prompt: { type: "string" },
+						image_url: file,
+						reference_image_urls: { type: "array", items: file },
+						clips: { type: "array", items: { type: "object", properties: { video_url: file } } },
+						loras: { type: "array", items: { type: "object", properties: { path: file } } },
+					};
+					return Response.json({ id: MODEL, input_schema: { type: "object", properties } });
+				}
 				return answer(route, url);
 			},
 		});
@@ -165,44 +129,30 @@ describe("generate_media hosted models", () => {
 	const sent = (route: string) => seen.filter(request => request.route === route);
 	const bodyOf = (request: Seen | undefined) => JSON.parse(new TextDecoder().decode(request?.bytes));
 
-	async function call(params: MediaGenParams, signal?: AbortSignal, logins: string[] = [TOKEN]) {
+	async function call(
+		{ op, ...params }: { op: MediaJobAction; [field: string]: unknown },
+		signal?: AbortSignal,
+		logins: string[] = [TOKEN],
+	) {
 		const auth = createInMemoryAuthStorage();
 		await auth.credentials.set(
 			"stencil",
 			logins.map(key => ({ type: "api_key" as const, key })),
 		);
-		const progress: string[] = [];
-		const ctx: CustomToolContext = {
+		const ctx: MediaContext = {
 			sessionManager: SessionManager.inMemory(dir.path()),
 			modelRegistry: new ModelRegistry(auth),
 			model: undefined,
 			settings: Settings.isolated(),
-			isIdle: () => true,
-			hasQueuedMessages: () => false,
-			abort: () => {},
 		};
-		const onUpdate = (partial: { content: { type: string; text?: string }[] }) => {
-			progress.push(partial.content[0]?.text ?? "");
-		};
-		const { content, details, isError } = await hostedTool.execute("call", params, onUpdate, ctx, signal);
-		const result = { content, details: details as MediaGenDetails | undefined, isError };
+		const result = await runMediaJobAction(op, params, ctx, signal);
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-		return { result, text, progress };
+		return { result, text };
 	}
 
-	it("lists models by search and kind, and reads one model's schema", async () => {
-		const schema = { type: "object", properties: { prompt: { type: "string" } }, required: ["prompt"] };
-		const row = { id: MODEL, name: "Veo 3.1", kind: "video", category: "text-to-video", description: "Video" };
-		answer = (_route, url) => {
-			if (url.pathname !== "/v1/media/models") return Response.json({ ...row, input_schema: schema });
-			expect(Object.fromEntries(url.searchParams)).toEqual({ q: "veo", kind: "video", limit: "20" });
-			return Response.json({ data: [row], next_cursor: "p2" });
-		};
-		const listing = await call({ op: "models", query: "veo", kind: "video" });
-		expect(listing.text).toContain(MODEL);
-		expect(listing.text).toContain("cursor=p2");
-		expect(JSON.parse((await call({ op: "schema", model: `stencil/${MODEL}` })).text)).toEqual(schema);
-		expect(seen.at(-1)?.route).toBe(`GET /v1/media/models/${MODEL}`);
+	it("refuses a missing input before making a billed request", async () => {
+		await expect(call({ op: "run", model: MODEL })).rejects.toThrow("input");
+		expect(seen).toEqual([]);
 	});
 
 	it("submits once, polls to the end, saves every output and shows images", async () => {
@@ -226,7 +176,6 @@ describe("generate_media hosted models", () => {
 		};
 		const run = await call({ op: "run", model: MODEL, input: { prompt: "waves" }, output_path: "out/" });
 
-		expect(run.progress).toEqual(["Queued (position 3)", "Running", "Job succeeded"]);
 		expect(sent("POST /v1/media/jobs")).toHaveLength(1);
 		const submit = sent("POST /v1/media/jobs")[0];
 		expect(bodyOf(submit)).toEqual({ model: MODEL, input: { prompt: "waves" } });
@@ -250,7 +199,7 @@ describe("generate_media hosted models", () => {
 					)
 				: new Response("glb-bytes");
 		const { result } = await call({ op: "run", model: MODEL, input: {}, output_path: "chair.obj" });
-		expect(result.details?.files?.map(file => path.basename(file.path))).toEqual(["chair-2.glb"]);
+		expect(result.details).toMatchObject({ files: [{ path: dir.join("chair-2.glb") }] });
 		expect(await Bun.file(dir.join("chair.glb")).text()).toBe("earlier");
 	});
 
@@ -318,7 +267,7 @@ describe("generate_media hosted models", () => {
 		await expect(run("missing.png")).rejects.toThrow("Input file not found: missing.png (image_url)");
 		await expect(run("notes.txt")).rejects.toThrow("Cannot send 'notes.txt'");
 		await expect(run("data:image/png;base64,AAAA")).rejects.toThrow("pass its path instead");
-		expect(seen).toEqual([]);
+		expect(seen.map(request => request.route)).toEqual([`GET /v1/media/models/${MODEL}`]);
 	});
 
 	it("cancels the job when the call is aborted while polling", async () => {
@@ -331,14 +280,14 @@ describe("generate_media hosted models", () => {
 		expect(sent("POST /v1/media/jobs/job_1/cancel")).toHaveLength(1);
 	});
 
-	it("cancels the job a submission makes after the call was aborted", async () => {
+	it.each(["run", "submit"] as const)("cancels a job when abort interrupts %s before the handle arrives", async op => {
 		const abort = new AbortController();
 		// The abort lands before the answer that names the job.
 		answer = route => {
 			if (route === "POST /v1/media/jobs") abort.abort();
 			return Response.json(job("queued"));
 		};
-		await expect(call({ op: "run", model: MODEL, input: {} }, abort.signal)).rejects.toThrow();
+		await expect(call({ op, model: MODEL, input: {} }, abort.signal)).rejects.toThrow();
 		expect(sent("POST /v1/media/jobs/job_1/cancel")).toHaveLength(1);
 	});
 
@@ -352,10 +301,9 @@ describe("generate_media hosted models", () => {
 					: job("succeeded", { outputs: [{ url: `${origin}/file`, content_type: "video/mp4", field: "video" }] }),
 			);
 		};
-		const { result, progress } = await call({ op: "job", id: "job_1", output_path: "late.mp4" });
-		expect(progress).toEqual(["Running", "Job succeeded"]);
+		const { result } = await call({ op: "get", id: "job_1", output_path: "late.mp4" });
 		expect(await Bun.file(dir.join("late.mp4")).text()).toBe("mp4-bytes");
-		expect(result.details).toMatchObject({ op: "job", model: MODEL, jobId: "job_1" });
+		expect(result.details).toMatchObject({ status: "succeeded", model: MODEL, jobId: "job_1" });
 		expect(new Set(seen.map(request => request.route))).toEqual(new Set(["GET /v1/media/jobs/job_1", "GET /file"]));
 	});
 
@@ -365,7 +313,7 @@ describe("generate_media hosted models", () => {
 			if (sent(route).length === 2) abort.abort();
 			return Response.json(job("running"));
 		};
-		await expect(call({ op: "job", id: "job_1" }, abort.signal)).rejects.toThrow();
+		await expect(call({ op: "get", id: "job_1" }, abort.signal)).rejects.toThrow();
 		expect(new Set(seen.map(request => request.route))).toEqual(new Set(["GET /v1/media/jobs/job_1"]));
 	});
 
@@ -375,14 +323,14 @@ describe("generate_media hosted models", () => {
 				return refusal(404, "not_found", "No such job.");
 			return Response.json(seen.length < 4 ? job("running") : job("succeeded", { result: { text: "done" } }));
 		};
-		expect((await call({ op: "job", id: "job_1" }, undefined, ["other", "owner"])).text).toContain("done");
-		await expect(call({ op: "job", id: "job_1" }, undefined, ["other"])).rejects.toThrow("No such job.");
+		expect((await call({ op: "get", id: "job_1" }, undefined, ["other", "owner"])).text).toContain("done");
+		await expect(call({ op: "get", id: "job_1" }, undefined, ["other"])).rejects.toThrow("No such job.");
 	});
 
 	it("names the job op when it loses track of a job", async () => {
 		answer = route =>
 			route === "POST /v1/media/jobs" ? Response.json(job("running")) : refusal(403, "forbidden", "No access.");
-		await expect(call({ op: "run", model: MODEL, input: {} })).rejects.toThrow("op=job id=job_1");
+		await expect(call({ op: "run", model: MODEL, input: {} })).rejects.toThrow('media.job.get("job_1")');
 	});
 
 	it("retries an unconfirmed submission under the same idempotency key", async () => {
@@ -410,8 +358,8 @@ describe("generate_media hosted models", () => {
 		answer = () => refusal(503, "billing_outcome_unknown", "Unknown.");
 		await expect(run()).rejects.toThrow("Do not send this request again.");
 		answer = () => refusal(422, "invalid_request", "prompt is required.");
-		await expect(run()).rejects.toThrow("prompt is required. Check the input against op=schema.");
-		expect(seen).toHaveLength(3);
+		await expect(run()).rejects.toThrow("prompt is required. Check the input against media.job.schema().");
+		expect(sent("POST /v1/media/jobs")).toHaveLength(3);
 	});
 
 	it("hands over the link of a paid output that cannot be saved", async () => {
@@ -425,17 +373,17 @@ describe("generate_media hosted models", () => {
 		expect(await fs.readdir(dir.path())).toEqual([]);
 	});
 
-	it("asks for write approval only to run a model", () => {
-		const { approval } = hostedTool;
+	it("reads to look models up and writes for everything else", () => {
+		const { approval } = prelude(HOSTED);
 		if (typeof approval !== "function") throw new Error("expected approval by op");
-		const reads = ["models", "schema", "run", "job", "image"].filter(op => approval({ op }) === "read");
-		expect(reads).toEqual(["models", "schema"]);
+		const operations = ["job.models", "job.schema", "job.run", "job.get", "job.submit", "job.cancel", "image.gen"];
+		expect(operations.filter(op => approval({ op }) === "read")).toEqual(["job.models", "job.schema"]);
 	});
 });
 
 describe("generate_media card", () => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "ascii" }));
-	function rows(result: { text: string; details?: MediaGenDetails; isError?: boolean }): string {
+	function rows(result: { text: string; details?: { files: SavedMedia[] }; isError?: boolean }): string {
 		const call = new ToolCall({
 			id: "media-1",
 			name: "generate_media",
@@ -454,7 +402,7 @@ describe("generate_media card", () => {
 		const home = process.env.HOME;
 		if (!home) throw new Error("HOME is unset");
 		const file = `${home}/clips/a\x1b[2J\tb.mp4`;
-		const saved = rows({ text: "raw", details: { op: "run", files: [{ path: file, size: 2048 }] } });
+		const saved = rows({ text: "raw", details: { files: [{ path: file, size: 2048 }] } });
 		const failed = rows({ text: `Cannot send '${file}'\tnow`, isError: true });
 		for (const drawn of [saved, failed]) {
 			expect(drawn).toContain("~/clips/a");
