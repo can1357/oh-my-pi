@@ -6,6 +6,7 @@ import "./glob";
 import "./find";
 import "./lsp";
 import "./web-search";
+import "./media-gen";
 import "./memory";
 import "./autoresearch";
 import "./goal";

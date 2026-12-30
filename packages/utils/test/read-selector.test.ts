@@ -60,5 +60,10 @@ describe("splitUrlScheme and splitInternalUrlSel", () => {
 		expect(splitInternalUrlSel("ssh://box:2222", () => ({ selectors: "lines", portAuthority: true }))).toEqual({
 			path: "ssh://box:2222",
 		});
+		// An empty authority has no port, so a selector after `ssh://` still peels.
+		expect(splitInternalUrlSel("ssh://:raw", () => ({ selectors: "lines", portAuthority: true }))).toEqual({
+			path: "ssh://",
+			sel: "raw",
+		});
 	});
 });
