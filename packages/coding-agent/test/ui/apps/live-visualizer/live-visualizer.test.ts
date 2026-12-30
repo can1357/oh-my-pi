@@ -41,7 +41,7 @@ test("a wide terminal fills the caption line with the whole transcript when it f
 test("a long turn keeps only its newest words in the native caption", async () => {
 	await using ui = await nativeShell();
 	const model = createLiveCallModel();
-	ui.shell.dock.slot("ask").set(() =>
+	ui.shell.dock.slot("composer").set(() =>
 		LiveVisualizer({
 			model,
 			onStop: () => {},
