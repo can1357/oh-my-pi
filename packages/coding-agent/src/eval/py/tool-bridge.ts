@@ -55,6 +55,9 @@ interface BridgeServer {
 const registrations = new Map<string, PyToolBridgeEntry>();
 let serverPromise: Promise<BridgeServer> | null = null;
 
+/** Machine-readable error code returned before dispatch when no run is registered. */
+export const PY_TOOL_BRIDGE_INACTIVE_RUN_CODE = "inactive_run";
+
 function markExpectedBridgeShutdownError(error: unknown): error is Error {
 	if (!(error instanceof Error)) return false;
 	const expected =
@@ -153,7 +156,11 @@ async function startServer(): Promise<BridgeServer> {
 			const entry = registrations.get(registrationKey) ?? registrations.get(sessionId);
 			if (!entry) {
 				return Response.json(
-					{ ok: false, error: `No active Python tool bridge session: ${registrationKey}` },
+					{
+						ok: false,
+						code: PY_TOOL_BRIDGE_INACTIVE_RUN_CODE,
+						error: `No active Python tool bridge session: ${registrationKey}`,
+					},
 					{ status: 200 },
 				);
 			}

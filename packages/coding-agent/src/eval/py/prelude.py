@@ -400,6 +400,9 @@ if "__omp_prelude_loaded__" not in globals():
 
         return current
 
+    # Matches PY_TOOL_BRIDGE_INACTIVE_RUN_CODE in eval/py/tool-bridge.ts.
+    _BRIDGE_INACTIVE_RUN_CODE = "inactive_run"
+
     class _BridgeUnavailable(RuntimeError):
         """No host session or executing cell to send a bridge call for."""
 
@@ -461,7 +464,10 @@ if "__omp_prelude_loaded__" not in globals():
             ) from None
         if not isinstance(data, dict) or not data.get("ok"):
             msg = (data or {}).get("error") if isinstance(data, dict) else None
-            raise RuntimeError(msg or f"bridge call {name!r} failed")
+            error_msg = msg or f"bridge call {name!r} failed"
+            if isinstance(data, dict) and data.get("code") == _BRIDGE_INACTIVE_RUN_CODE:
+                raise _BridgeUnavailable(error_msg)
+            raise RuntimeError(error_msg)
         return data.get("value")
 
     def _surface_bridged_tool_images(value):
