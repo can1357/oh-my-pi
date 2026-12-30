@@ -1589,6 +1589,23 @@ describe("SecretObfuscator placeholder identity", () => {
 		expect(renamed.deobfuscate(minted)).toBe(secret);
 	});
 
+	it("strips a forged prefix that spells part of a longer known secret on obfuscate", () => {
+		// The prefix spells the head of a longer secret that the owner does not share; obfuscate() strips it to bare.
+		const obfuscator = new SecretObfuscator([plain("github_pat_ABC123xyz789QWERTY")], KEY);
+		const out = obfuscator.obfuscate("out $$GITHUBPATABC123_8L4AJ1NLKRHZ:M$$");
+		expect(out).not.toContain("GITHUBPATABC123");
+		expect(out).toContain("$$8L4AJ1NLKRHZ:M$$");
+	});
+
+	it("keeps a renamed label literal on a fresh instance when another known secret spells it", () => {
+		// Designed refusal, an open question for the maintainer: a fresh instance refuses a renamed label that
+		// another known secret's value spells, even though its owner does not spell it.
+		const secret = "sk_live_abc123def456ghi789";
+		const minted = new SecretObfuscator([plain(secret, { friendlyName: "POSTGRES" })], KEY).obfuscate(secret);
+		const fresh = new SecretObfuscator([plain(secret), plain("postgres://alice:secretpw1234@db/app")], KEY);
+		expect(fresh.deobfuscate(minted)).toBe(minted);
+	});
+
 	it("keeps a genuine label that a regex match only spells inside a placeholder", () => {
 		const secret = "made-up-token-value-123456";
 		const minted = new SecretObfuscator([plain(secret, { friendlyName: "githubpat" })], KEY).obfuscate(secret);
