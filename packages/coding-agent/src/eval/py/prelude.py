@@ -124,6 +124,13 @@ if "__omp_prelude_loaded__" not in globals():
         _emit_status("read", path=str(p), chars=len(data), preview=preview)
         return data
 
+    def _write_in_place(p: Path, content: str) -> None:
+        """Write `content` from the kernel (create parents), line endings unchanged."""
+        p.parent.mkdir(parents=True, exist_ok=True)
+        # `Path.write_text` takes `newline` only from Python 3.10.
+        with p.open("w", encoding="utf-8", newline="") as file:
+            file.write(content)
+
     def write(path: str | Path, content: str) -> Path | str:
         """Write file contents (create parents). `scheme://` paths without an on-disk root go through the write tool."""
         if _should_delegate_read(path):
@@ -142,8 +149,7 @@ if "__omp_prelude_loaded__" not in globals():
             # rejects new calls; cleanup code (`finally:`) still writes.
             if not isinstance(exc, _BridgeUnavailable) and "eval cell was interrupted" not in str(exc):
                 raise
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(content, encoding="utf-8", newline="")
+            _write_in_place(p, content)
         _emit_status("write", path=str(p), chars=len(content))
         return p
 

@@ -193,6 +193,31 @@ describe("SessionManager on a session file another omp process writes", () => {
 		expect(await userTurnsIn(original)).toEqual(["before", "theirs"]);
 	});
 
+	it("puts a sibling in the client thread of the process that started it, and in no other", async () => {
+		const creator = await open(original);
+		creator.joinThread("client-thread");
+		await creator.newSession();
+		creator.appendMessage(userTurn("before"));
+		await creator.fork();
+		await creator.close();
+		const threaded = creator.getSessionFile()!;
+		await whileOtherWrites(threaded, async () => {
+			const siblingOf = async (joins: boolean) => {
+				const manager = await open(threaded);
+				if (joins) manager.joinThread("client-thread");
+				manager.appendMessage(userTurn("ours"));
+				await manager.close();
+				expect(manager.getSessionFile()).not.toBe(threaded);
+				return manager.getSessionFile()!;
+			};
+			const client = await siblingOf(true);
+			const terminal = await siblingOf(false);
+			const listed = await SessionManager.list(tempDir.path(), tempDir.path());
+			const threadOf = (file: string) => listed.find(session => session.path === file)?.threadId;
+			expect([threaded, client, terminal].map(threadOf)).toEqual(["client-thread", "client-thread", undefined]);
+		});
+	});
+
 	it("moves onto another session under the same name only once no other process writes it", async () => {
 		const dstDir = tempDir.join("dst");
 		const target = path.join(dstDir, path.basename(original));
