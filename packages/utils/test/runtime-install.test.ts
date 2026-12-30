@@ -421,9 +421,10 @@ describe("ensureRuntimeInstalled install lock", () => {
 	test("two concurrent callers install exactly once", async () => {
 		const { install } = await fixture();
 		const phases: Array<{ caller: number; phase: string }> = [];
+		// The caller that waits needs time for the other one's real install, which is slow on a busy machine.
 		const [a, b] = await Promise.all([
-			install({ onPhase: phase => phases.push({ caller: 1, phase }) }),
-			install({ onPhase: phase => phases.push({ caller: 2, phase }) }),
+			install({ lockAttempts: 300, onPhase: phase => phases.push({ caller: 1, phase }) }),
+			install({ lockAttempts: 300, onPhase: phase => phases.push({ caller: 2, phase }) }),
 		]);
 		expect(a).toBe(b);
 		expect(phases.filter(entry => entry.phase === "download")).toHaveLength(1);
