@@ -28,6 +28,7 @@ function registryFor(model: Model) {
 		getError: () => undefined,
 		getAvailable: () => [model],
 		getAll: () => [model],
+		getDiscoveryProviderId: () => undefined,
 		resolver: vi.fn(() => vi.fn().mockResolvedValue("cloud-key")),
 	};
 }

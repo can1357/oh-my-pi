@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { RpcDictationBridge, type RpcDictationOutput } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-dictation";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -10,7 +11,7 @@ import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
 
 /** A real `STTController` behind the bridge over a fake registry serving `models`. */
 function sttHarness(
-	models: ReturnType<typeof getBundledModel>[],
+	models: Model[],
 	dictationRole: string,
 	openMic: (
 		onAudio: (error: Error | null, samples: Float32Array) => void,
@@ -24,6 +25,7 @@ function sttHarness(
 		getError: () => undefined,
 		getAvailable: () => available,
 		getAll: () => available,
+		getDiscoveryProviderId: () => undefined,
 		resolver: vi.fn(() => vi.fn().mockResolvedValue("test-key")),
 	};
 	const session = { settings, modelRegistry: registry, sessionId: "session-1" } as unknown as AgentSession;
@@ -93,7 +95,9 @@ describe("rpc dictation advisory warnings", () => {
 			async () => ({ stop: vi.fn() }),
 		);
 		await bridge.start("device");
-		stream?.onDeviceFallback?.({ device: "Metal", fallbackDevice: "CPU", error: "failed to load" });
+		const onDeviceFallback = stream?.onDeviceFallback;
+		expect(onDeviceFallback).toBeDefined();
+		onDeviceFallback?.({ device: "Metal", fallbackDevice: "CPU", error: "failed to load" });
 		expect(frames).toContainEqual({
 			type: "notice",
 			level: "warning",

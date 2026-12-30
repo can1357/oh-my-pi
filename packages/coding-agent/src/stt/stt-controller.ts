@@ -1,5 +1,6 @@
 import type { ApiKeyResolver } from "@oh-my-pi/pi-ai";
 import { isTranscriptionApi, transcribeAudio } from "@oh-my-pi/pi-ai/transcription";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { openMicrophone } from "../utils/microphone";
 import type { ModelBrowserRegistry } from "../modes/view-model/overlays/model-browser";
@@ -8,13 +9,11 @@ import { cfgOffline } from "../config/auxiliary-model-policy";
 import {
 	type RoleChainCandidate,
 	resolveConfiguredModelPatterns,
-	resolveModelRoleValue,
 	resolveRoleChain,
-	rolePriorityDefaults,
+	walkRoleChain,
 } from "../config/model-resolver";
-import { formatModelRoleAlias, roleCandidatePool } from "../config/model-roles";
+import { roleCandidatePool } from "../config/model-roles";
 import { type Settings, settings } from "../config/settings";
-import { cfgRetryFallbackChains } from "../session/settings";
 import { type SttStreamHandle, sttClient } from "./asr-client";
 import { downloadSttModel, isSttModelCached } from "./downloader";
 import { resolveSttModelSpec, type SttModelKey } from "./models";
@@ -59,11 +58,6 @@ type CaptureFactory = (
 	signal: AbortSignal,
 ) => Promise<CaptureHandle>;
 
-/** Provider-qualified patterns naming the bundled local catalog; discovery cannot supply them. */
-function isLocalSelector(pattern: string): boolean {
-	return pattern.slice(0, pattern.indexOf("/")).toLowerCase() === "local";
-}
-
 /** Closes a microphone that opened after its start was cancelled; the capture is already torn down. */
 function stopLateRecorder(recorder: CaptureHandle): void {
 	try {
@@ -77,6 +71,8 @@ interface SttRegistry extends ModelBrowserRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
 	awaitBackgroundRefresh?(): Promise<void>;
 	isBackgroundRefreshPending?(): boolean;
+	/** Canonical id of a discovery-backed provider, or undefined for a bundled or static one. */
+	getDiscoveryProviderId(requestedId: string): string | undefined;
 }
 
 export interface STTControllerDependencies {
@@ -220,53 +216,47 @@ export class STTController {
 	}
 
 	/**
-	 * The first configured selector a qualified miss may be waiting on, or undefined when the
-	 * configured chain holds no non-`local` qualified miss from discovery (`local/*` is
-	 * bundled/static, so discovery cannot change its outcome). Mirrors
-	 * {@link resolveRoleChain}: the primary plus the configured
-	 * `retry.fallbackChains.dictation` entries when a chain is set, otherwise the built-in
-	 * defaults alone, each entry expanded and resolved against the dictation pool exactly as
-	 * the chain resolves it. `first.replaces` only records the FIRST qualified miss, so a
-	 * local miss there must not hide a later non-local one (e.g. a skipped `local/*` primary
-	 * ahead of a gateway fallback): scan every explicit entry up to the one that produced
-	 * `first` for a non-local qualified skip, and the whole chain when nothing resolved.
-	 * Non-explicit entries (the unconfigured `@dictation` primary, bundled defaults) cannot
-	 * be a miss the user configured, so their skips never count.
+	 * The first configured selector a qualified miss may be waiting on, or undefined when no explicit
+	 * entry skipped a selector discovery could still supply. Walks the same chain as
+	 * {@link resolveRoleChain} (see {@link walkRoleChain}), so the two cannot disagree. A skipped miss
+	 * on a bundled provider such as `local/*` never counts, because discovery cannot supply it.
+	 * Scans every explicit entry up to the one that produced `first` (every entry when nothing
+	 * resolved), since `first.replaces` records only the FIRST qualified miss. Non-explicit entries
+	 * (the unconfigured `@dictation` primary, bundled defaults) cannot be a miss the user configured,
+	 * so their skips never count.
 	 */
 	#qualifiedMissSelector(first: RoleChainCandidate | undefined): string | undefined {
 		if (!this.#registry) return undefined;
-		const configuredRoles = this.#settings.getModelRoles();
-		const configured = cfgRetryFallbackChains.get(this.#settings).dictation;
-		const hasConfiguredFallbackChain = Array.isArray(configured);
-		const entries = [
-			{
-				selector: this.#settings.getModelRole("dictation")?.trim() || formatModelRoleAlias("dictation"),
-				explicit: Object.hasOwn(configuredRoles, "dictation"),
-			},
-			...(hasConfiguredFallbackChain ? configured : rolePriorityDefaults("dictation")).map(selector => ({
-				selector,
-				explicit: hasConfiguredFallbackChain,
-			})),
-		];
+		const offline = cfgOffline.get(this.#settings);
+		const sessionProvider = this.#getSessionProvider?.();
 		const pool = roleCandidatePool("dictation", this.#settings, this.#registry);
-		for (const { selector, explicit } of entries) {
-			const resolved = resolveModelRoleValue(selector, pool, { settings: this.#settings });
-			if (explicit) {
-				const patterns = resolveConfiguredModelPatterns(selector, this.#settings) ?? [selector];
-				const skipped = resolved.model ? patterns.slice(0, resolved.matchedPatternIndex ?? 0) : patterns;
-				const miss = skipped.find(pattern => pattern.includes("/") && !isLocalSelector(pattern));
+		for (const attempt of walkRoleChain("dictation", this.#settings, pool)) {
+			if (attempt.explicit) {
+				const miss = attempt.skipped.find(pattern => this.#discoveryCanFill(pattern, offline, sessionProvider));
 				if (miss) return miss;
 			}
-			if (first && resolved.model === first.model) break;
+			if (first && routedModelsAreEqual(attempt.model, first.model)) break;
 		}
 		return undefined;
+	}
+
+	/**
+	 * Whether discovery could still supply the model a skipped `provider/...` pattern names. The provider
+	 * must be discovery-backed (`local/*` is the bundled catalog, so it is not). Offline mode keeps only
+	 * the session provider's models, so a miss on another provider can never win and must not hold a start.
+	 */
+	#discoveryCanFill(pattern: string, offline: boolean, sessionProvider: string | undefined): boolean {
+		const slash = pattern.indexOf("/");
+		if (slash < 0 || !this.#registry) return false;
+		const provider = this.#registry.getDiscoveryProviderId(pattern.slice(0, slash));
+		if (provider === undefined) return false;
+		return !offline || provider === sessionProvider;
 	}
 
 	/** Whether a qualified dictation miss should wait for background discovery to settle. */
 	#shouldAwaitDiscovery(first: RoleChainCandidate | undefined): boolean {
 		const registry = this.#registry;
-		const selector = this.#qualifiedMissSelector(first);
-		if (!registry?.awaitBackgroundRefresh || !selector) return false;
+		if (!registry?.awaitBackgroundRefresh || this.#qualifiedMissSelector(first) === undefined) return false;
 		// Wait only while a background pass (the first or a later one) is actually in flight;
 		// without one (an SDK embedder that manages discovery itself) there is nothing to wait
 		// for. Provider-pending alone does not count: a cold-cache provider reports `idle`
@@ -345,7 +335,12 @@ export class STTController {
 		// re-resolve once before warning and falling back.
 		if (this.#shouldAwaitDiscovery(first)) {
 			try {
-				await untilAborted(signal, async () => this.#registry?.awaitBackgroundRefresh?.());
+				await untilAborted(signal, async () => {
+					// A later pass started while one is in flight can add the gateway model too: wait out every pass.
+					do {
+						await this.#registry?.awaitBackgroundRefresh?.();
+					} while (this.#registry?.isBackgroundRefreshPending?.());
+				});
 			} catch (err) {
 				if (!signal.aborted) throw err;
 			}
