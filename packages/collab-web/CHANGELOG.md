@@ -6,6 +6,12 @@
 
 - Web guests and session exports now show `generate_sound` calls as a readable card with the request, timed lines and result ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
 
+## [19.9.0] - 2026-12-29
+
+### Changed
+
+- Media generation now displays the prompt and generated images, matching the image generation experience in older sessions.
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
