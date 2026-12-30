@@ -147,6 +147,10 @@ interface SideCardView {
 	readonly sentAt: number;
 	/** The transcript's last block when the card opened: places right after it. */
 	readonly anchor: TranscriptBlock | undefined;
+	/** Branch position survives a transcript rebuild, including late provider timestamps. */
+	readonly leafId: string | null;
+	readonly duringReply: boolean;
+	readonly requestId?: number;
 	/** Focused subagent id if the card belongs to a subagent view rather than main. */
 	readonly focusedAgentId: string | undefined;
 }
@@ -254,7 +258,7 @@ export class BtwController {
 	#transitionCount = 0;
 	#generation = 0;
 	#store: BtwHistoryStore | undefined;
-	#storePromise: Promise<BtwHistoryStore> | undefined;
+	readonly #stores = new Map<string, Promise<BtwHistoryStore>>();
 	/** {@link #viewStoreKey} of the view whose store is open (or opening). */
 	#storeKey: string | undefined;
 	/** The session whose side questions the open store holds: the names of the secrets its topics mention. */
@@ -263,6 +267,8 @@ export class BtwController {
 	#historyOverlay: OverlayHandle | undefined;
 	/** True while the plain-terminal `/btw` sheet is docked in `dock.slot("btw")`. */
 	#visible = false;
+	#inlineRequest: BtwRequest | undefined;
+	#transitioning = false;
 	/** The newest card of each topic by id: a follow-up on the topic shows there. */
 	readonly #cards = new Map<string, SideCardView>();
 	/** Cards in creation order, for `Tab` fold targeting and rebuild restoration. */
@@ -308,6 +314,33 @@ export class BtwController {
 		return { display: this.ctx.figureDisplay, host: { cwd: () => manager.getCwd(), capturePage } };
 	}
 
+	/** Never publish a side surface into a partially replayed transcript. Logical turns keep running. */
+	setViewReady(ready: boolean): void {
+		this.#transitioning = !ready;
+		if (!ready) {
+			// The parked prefix cannot retain a card whose streaming row will be rebuilt.
+			const stream = this.ctx.streaming?.block;
+			if (stream) {
+				const blocks = untrack(this.ctx.shell.transcript.blocks);
+				const start = blocks.indexOf(stream);
+				for (const card of this.#cardOrder.peek()) {
+					if (card.focusedAgentId !== undefined || card.detached || !card.duringReply || !card.block) continue;
+					if (start >= 0 && blocks.includes(card.block, start + 1)) this.#removeBlock(card);
+				}
+			}
+			this.#focus.set(undefined);
+			this.#historyOverlay?.close();
+			this.#visible = false;
+			this.ctx.shell.dock.slot("btw").clear();
+			this.#latestEntry.set(undefined);
+			return;
+		}
+		const request = this.#inlineRequest;
+		if (request && this.#isActiveRequest(request)) this.#mountInline(request);
+		this.#latestEntry.set(this.#cardOrder.peek().findLast(card => this.#returns(card)));
+		void this.placeNotes();
+	}
+
 	/** /btw asks about the transcript on screen: the focused agent's session, else main. */
 	get #viewSession(): AgentViewSession {
 		return this.ctx.focusedAgentId ? this.ctx.viewSession : this.ctx.session;
@@ -322,9 +355,8 @@ export class BtwController {
 		return this.ctx.focusedAgentId ? this.#sessionManager.getSessionId() : undefined;
 	}
 
-	#viewStoreKey(): string {
-		const manager = this.#sessionManager;
-		return JSON.stringify([manager.getSessionId(), manager.getArtifactsDir() ?? null, this.#historyScope ?? null]);
+	#viewStoreKey(manager = this.#sessionManager, scope: string | undefined | null = this.#historyScope): string {
+		return JSON.stringify([manager.getSessionId(), manager.getArtifactsDir() ?? null, scope ?? null]);
 	}
 
 	/** Shows a dim status; returns `false` so refusals read `return this.#hint(…)`. */
@@ -504,6 +536,7 @@ export class BtwController {
 
 	/** Picks the currently-injectable request for `app.btw.inject` (`Alt+I`): active `/btw` or latest retryable aside. */
 	#injectTarget(): BtwRequest | undefined {
+		if (this.#transitioning || this.ctx.focusedAgentId) return undefined;
 		const btw = this.#activeBtwRequest;
 		if (
 			btw &&
@@ -861,7 +894,13 @@ export class BtwController {
 			sessionId,
 			session,
 			sentAt,
-			anchor: untrack(this.ctx.shell.transcript.blocks).at(-1),
+			anchor:
+				!folded && !this.#transitioning && focusedAgentId === this.ctx.focusedAgentId
+					? untrack(this.ctx.shell.transcript.blocks).at(-1)
+					: undefined,
+			leafId: record.leafId,
+			duringReply: !folded && session.isStreaming,
+			requestId: folded ? undefined : session.requests?.live?.id,
 			focusedAgentId,
 		};
 		this.#cards.set(card.id, card);
@@ -872,15 +911,20 @@ export class BtwController {
 	/** Mounts a new `card` at the transcript's end, where it stays, as the newest side card. */
 	#presentCard(card: SideCardView): void {
 		this.#mountCard(card);
-		this.#cardOrder.set([
-			...this.#cardOrder.peek().filter(other => other !== card && (this.#cardShown(other) || this.#returns(other))),
-			card,
-		]);
-		this.#latestEntry.set(card);
+		this.#cardOrder.set([...this.#cardOrder.peek(), card]);
+		if (this.#returns(card)) this.#latestEntry.set(card);
+	}
+
+	#removeBlock(card: SideCardView): void {
+		if (!card.block) return;
+		if (card.focusedAgentId === undefined) this.ctx.shell.transcript.remove(card.block, { includeParked: true });
+		else if (this.#returns(card)) this.ctx.shell.transcript.remove(card.block);
+		card.block = undefined;
 	}
 
 	/** Mounts `card` before `before`, else at the transcript's end. */
 	#mountCard(card: SideCardView, before?: TranscriptBlock): void {
+		if (!this.#returns(card)) return;
 		card.block = this.ctx.present(() => this.#cardView(card), {
 			live: this.ctx.shell.native(),
 			...(before ? { before } : {}),
@@ -947,7 +991,7 @@ export class BtwController {
 		if (userDriven) {
 			card.userExpanded = !fold;
 			// Rows already in terminal scrollback only change when it is rebuilt.
-			if (card.block) this.ctx.shell.transcript.redraw([card.block], () => true);
+			if (card.block && this.#returns(card)) this.ctx.shell.transcript.redraw([card.block], () => true);
 		}
 		// A folded card no longer takes the composer's drafts.
 		if (fold && this.#focus.peek() === card.id && this.#takesFollowUps(card)) this.#focus.set(undefined);
@@ -958,7 +1002,8 @@ export class BtwController {
 	 * folding those would redraw the whole history.
 	 */
 	#autoFoldEntry(card: SideCardView): void {
-		if (card.userExpanded || (card.block && this.ctx.shell.transcript.retired(card.block))) return;
+		if (card.userExpanded || (card.block && this.#returns(card) && this.ctx.shell.transcript.retired(card.block)))
+			return;
 		this.#setEntryFolded(card, true, false);
 	}
 
@@ -1002,6 +1047,7 @@ export class BtwController {
 
 	/** Whether the current view's transcript gets `card` (again) when missing. */
 	#returns(card: SideCardView): boolean {
+		if (this.#transitioning) return false;
 		const currentFocus = this.ctx.focusedAgentId;
 		if (card.focusedAgentId !== currentFocus) return false;
 		if (card.sessionId !== this.#sessionManager.getSessionId()) return false;
@@ -1015,36 +1061,33 @@ export class BtwController {
 		const missing = this.#cardOrder.peek().filter(card => !this.#cardShown(card, shown) && this.#returns(card));
 		if (missing.length === 0) return;
 		const viewSession = this.#viewSession;
-		let anchors: { at: number; block: TranscriptBlock }[] | undefined;
+		let insertion: ((card: SideCardView, next?: TranscriptBlock) => TranscriptBlock | undefined) | undefined;
 		for (const card of missing) {
 			card.session = viewSession;
 			const at = card.anchor ? blocks.indexOf(card.anchor) : -1;
-			if (at >= 0) this.#mountCard(card, blocks[at + 1]);
+			if (at >= 0 && !card.duringReply) this.#mountCard(card, blocks[at + 1]);
 			else {
-				// A rebuild replaced the anchor block: the message times place the card then.
-				anchors ??= this.#messageAnchors(shown);
-				this.#mountCard(card, anchors.find(anchor => anchor.at > card.sentAt)?.block);
+				insertion ??= this.#insertionPoint(shown);
+				this.#mountCard(card, insertion(card, at >= 0 ? blocks[at + 1] : undefined));
 			}
 		}
 	}
 
 	/** Whether `card` is in the transcript shown. */
 	#cardShown(card: SideCardView, shown?: ReadonlySet<TranscriptBlock>): boolean {
+		if (!this.#returns(card)) return false;
 		if (!card.block) return false;
 		return shown ? shown.has(card.block) : untrack(this.ctx.shell.transcript.blocks).includes(card.block);
 	}
 
 	/** Takes a card away. */
 	#dropCard(card: SideCardView): void {
-		if (card.block) {
-			this.ctx.shell.transcript.remove(card.block);
-			card.block = undefined;
-		}
+		this.#removeBlock(card);
 		card.span?.cards.delete(card);
 		if (this.#cards.get(card.id) === card) this.#cards.delete(card.id);
 		const remaining = this.#cardOrder.peek().filter(other => other !== card);
 		this.#cardOrder.set(remaining);
-		if (this.#latestEntry.peek() === card) this.#latestEntry.set(remaining.at(-1));
+		if (this.#latestEntry.peek() === card) this.#latestEntry.set(remaining.findLast(other => this.#returns(other)));
 		if (this.#focus.peek() === card.id) this.#focus.set(undefined);
 	}
 
@@ -1445,6 +1488,7 @@ export class BtwController {
 
 	handleCancel(target?: BtwRequest): boolean {
 		const request = target ?? (this.#answeringBtw() ? this.#activeBtwRequest : this.#activeSpanRequest);
+		if (!target && (this.#transitioning || request?.session !== this.#viewSession)) return false;
 		if (!request || !isRunning(request.record)) return false;
 		this.#replays.delete(request.record.id);
 		this.#updateRequest(request, { status: "cancelled", updatedAt: Date.now() });
@@ -1504,7 +1548,7 @@ export class BtwController {
 			if (!this.#span) this.#activeSpanRequest = undefined;
 			this.#replays.clear();
 			this.#store = undefined;
-			this.#storePromise = undefined;
+			this.#stores.clear();
 			this.#storeKey = undefined;
 			this.#storeSession = undefined;
 		} finally {
@@ -1551,24 +1595,27 @@ export class BtwController {
 		}
 	}
 
-	async #loadHistory(): Promise<BtwHistoryStore> {
-		const key = this.#viewStoreKey();
-		const artifactsDir = this.#sessionManager.getArtifactsDir() ?? undefined;
-		const scope = this.#historyScope;
-		if (this.#storeKey !== key) {
-			await this.dispose();
-			if (this.#viewStoreKey() !== key) throw new Error("The session changed while opening BTW history.");
-			this.#storeKey = key;
+	/** Keep per-view stores alive across focus changes: switching views must not dispose another view's turn. */
+	async #loadHistory(main = false): Promise<BtwHistoryStore> {
+		const manager = main ? this.ctx.sessionManager : this.#sessionManager;
+		const scope = main ? undefined : this.#historyScope;
+		const artifactsDir = manager.getArtifactsDir() ?? undefined;
+		const key = this.#viewStoreKey(manager, scope ?? null);
+		let pending = this.#stores.get(key);
+		if (!pending) {
+			pending = BtwHistoryStore.open(artifactsDir, scope);
+			this.#stores.set(key, pending);
 		}
-		this.#storeSession = this.#viewSession;
-		this.#storePromise ??= BtwHistoryStore.open(artifactsDir, scope);
-		const pending = this.#storePromise;
 		try {
 			const store = await pending;
-			if (this.#storePromise === pending) this.#store = store;
+			if (this.#stores.get(key) === pending && key === this.#viewStoreKey()) {
+				this.#storeSession = this.#viewSession;
+				this.#storeKey = key;
+				this.#store = store;
+			}
 			return store;
 		} catch (error) {
-			if (this.#storePromise === pending) this.#storePromise = undefined;
+			if (this.#stores.get(key) === pending) this.#stores.delete(key);
 			throw error;
 		}
 	}
@@ -1610,6 +1657,7 @@ export class BtwController {
 		const viewSession = spanTurn ? this.ctx.session : this.#viewSession;
 		const sessionManager = spanTurn ? this.ctx.sessionManager : this.#sessionManager;
 		const sessionId = sessionManager.getSessionId();
+		const focusedAgentId = spanTurn ? undefined : this.ctx.focusedAgentId;
 		if (!spanTurn) {
 			const activeBtw = this.#activeBtwRequest;
 			if (activeBtw && isRunning(activeBtw.record)) {
@@ -1625,15 +1673,16 @@ export class BtwController {
 		}
 		if (!spanTurn) this.#startingBtw = true;
 		try {
-			const store = await this.#loadHistory();
 			const generation = this.#generation;
+			const store = await this.#loadHistory(!!spanTurn);
 			const stale = (): boolean =>
 				signal?.aborted === true ||
 				generation !== this.#generation ||
-				store !== this.#store ||
+				(!spanTurn && (store !== this.#store || viewSession !== this.#viewSession)) ||
 				sessionId !== sessionManager.getSessionId();
 			if (stale()) return false;
 			if (!trimmedQuestion) {
+				if (this.#transitioning) return false;
 				const panel = this.#showHistory(store);
 				const active = this.#activeBtwRequest;
 				if (active?.store === store && this.#isActiveRequest(active)) {
@@ -1680,9 +1729,8 @@ export class BtwController {
 			} else {
 				this.#activeBtwRequest = request;
 				// Plain terminal `/btw` docks in its rounded box; Tern uses unified transcript cards.
-				this.#visible = !native && (!previous || !this.#historyOverlay);
-				if (this.#visible) this.#mountInline(request);
-				else this.ctx.shell.dock.slot("btw").clear();
+				this.#hideInline();
+				if (!native && (!previous || !this.#historyOverlay)) this.#mountInline(request);
 			}
 			if (!(await this.#persist(request))) {
 				if (spanTurn) {
@@ -1692,8 +1740,10 @@ export class BtwController {
 					request.panel?.close();
 					this.#activeBtwRequest = undefined;
 				}
-				this.#store = undefined;
-				this.#storePromise = undefined;
+				if (store === this.#store) {
+					this.#store = undefined;
+					if (this.#storeKey) this.#stores.delete(this.#storeKey);
+				}
 				this.#historyPanel?.update(store.getRecords());
 				return false;
 			}
@@ -1712,7 +1762,7 @@ export class BtwController {
 				if (existing) {
 					existing.record.set(request.record);
 					existing.folded.set(false);
-					this.#latestEntry.set(existing);
+					if (this.#returns(existing)) this.#latestEntry.set(existing);
 				} else if (!previous) {
 					const created = this.#createCard(
 						request.record,
@@ -1720,7 +1770,7 @@ export class BtwController {
 						false,
 						viewSession,
 						sessionId,
-						this.ctx.focusedAgentId,
+						focusedAgentId,
 						request.record.createdAt,
 					);
 					this.#presentCard(created);
@@ -1740,7 +1790,7 @@ export class BtwController {
 			this.#refreshHistory();
 			return this.#historyPanel;
 		}
-		this.#hideInline();
+		if (this.#inlineRequest?.store === store) this.#hideInline();
 		// Fixed here: the sheet keeps its names when the view behind it changes.
 		const session = this.#storeSession;
 		const historySessionId = this.#sessionManager.getSessionId();
@@ -1845,7 +1895,6 @@ export class BtwController {
 		if (!request || !this.#isActiveRequest(request) || !isRunning(request.record)) return;
 		if (!this.ctx.shell.native()) {
 			request.panel?.setAnswer(getBtwLatestTurn(request.record).answer);
-			this.#visible = true;
 			this.#mountInline(request);
 		} else {
 			const card = this.#cards.get(request.record.id);
@@ -1858,6 +1907,11 @@ export class BtwController {
 	#mountInline(request: BtwRequest): void {
 		const panel = request.panel;
 		if (!panel) return;
+		this.#inlineRequest = request;
+		// Worker answers remain readable on main; follow-ups still require the worker's own view.
+		if (this.#transitioning || (this.ctx.focusedAgentId && request.session !== this.#viewSession)) return;
+		this.#visible = true;
+		if (isRunning(request.record)) panel.setAnswer(getBtwLatestTurn(request.record).answer);
 		this.ctx.shell.dock.slot("btw").set(() =>
 			BtwPanel({
 				question: btwQuestionText(request),
@@ -1880,6 +1934,7 @@ export class BtwController {
 	}
 
 	#hideInline(): void {
+		this.#inlineRequest = undefined;
 		const wasVisible = this.#visible;
 		this.#visible = false;
 		if (wasVisible) this.ctx.shell.dismissDock("btw");
@@ -2086,6 +2141,7 @@ export class BtwController {
 	}
 
 	#runNoteAction(card: SideCardView, record: BtwHistoryRecord, action: BtwNoteAction): void {
+		if (!this.#cardShown(card)) return;
 		const focused = this.#focus.peek() === record.id;
 		switch (action) {
 			case "btw-focus":
@@ -2143,6 +2199,7 @@ export class BtwController {
 	 * in Tern also restores persisted branch topics folded before the first newer message. Never rejects.
 	 */
 	async placeNotes(): Promise<void> {
+		if (this.#transitioning) return;
 		this.#restoreCards();
 		if (!this.ctx.shell.native()) return;
 		if (this.#store && this.#storeKey === this.#viewStoreKey()) {
@@ -2150,7 +2207,7 @@ export class BtwController {
 			this.#placeNotes(this.#store);
 			return;
 		}
-		if (this.#answeringBtw() || this.#startingBtw || this.#transitionCount > 0) return;
+		if (this.#startingBtw || this.#transitionCount > 0) return;
 		const sessionId = this.#sessionManager.getSessionId();
 		try {
 			const store = await this.#loadHistory();
@@ -2160,24 +2217,57 @@ export class BtwController {
 		}
 	}
 
-	/** The `shown` blocks of the view's messages, the one streaming last, in transcript order with when each was created. */
-	#messageAnchors(shown: ReadonlySet<TranscriptBlock>): { at: number; block: TranscriptBlock }[] {
-		const anchors: { at: number; block: TranscriptBlock }[] = [];
+	/** Resolve missing cards against one replay snapshot. Only tool results connect consecutive replies. */
+	#insertionPoint(
+		shown: ReadonlySet<TranscriptBlock>,
+	): (card: SideCardView, next?: TranscriptBlock) => TranscriptBlock | undefined {
+		const positions = new Map<string, number>();
+		const anchors: { at: number; block: TranscriptBlock; role: string }[] = [];
 		for (const entry of this.#sessionManager.getBranch()) {
-			if (entry.type !== "message") continue;
-			const block = this.ctx.transcriptBlocks.get(entry.message);
-			if (block && shown.has(block)) anchors.push({ at: entry.message.timestamp, block });
+			if (entry.type === "message") {
+				const block = this.ctx.transcriptBlocks.get(entry.message);
+				const role = entry.message.role;
+				if (block && shown.has(block))
+					anchors.push({
+						at: entry.message.timestamp,
+						block,
+						role,
+					});
+			}
+			positions.set(entry.id, anchors.length);
 		}
 		const streaming = this.ctx.streaming;
 		const message = streaming?.message.peek();
-		if (message && shown.has(streaming!.block)) anchors.push({ at: message.timestamp, block: streaming!.block });
-		return anchors;
+		if (streaming && message && shown.has(streaming.block)) {
+			anchors.push({ at: message.timestamp, block: streaming.block, role: "assistant" });
+		}
+		return (card, next) => {
+			let index = card.leafId === null ? undefined : positions.get(card.leafId);
+			if (index === undefined) {
+				if (
+					card.duringReply &&
+					(message || (card.requestId !== undefined && card.session.requests.live?.id === card.requestId))
+				)
+					return undefined;
+				if (next) return next;
+				return anchors.find(anchor => anchor.at > card.sentAt)?.block;
+			}
+			if (card.duringReply) {
+				if (anchors[index]?.role === "assistant") index++;
+				while (anchors[index]?.role === "toolResult") {
+					index++;
+					if (anchors[index]?.role === "assistant") index++;
+				}
+			}
+			return anchors[index]?.block;
+		};
 	}
 
 	#placeNotes(store: BtwHistoryStore): void {
+		if (this.#transitioning || this.#storeKey !== this.#viewStoreKey()) return;
 		const shown = new Set(untrack(this.ctx.shell.transcript.blocks));
 		const onBranch = new Set(this.#sessionManager.getBranch().map(entry => entry.id));
-		const anchors = this.#messageAnchors(shown);
+		const insertion = this.#insertionPoint(shown);
 		const viewSession = this.#viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
 		const inserts: { before: TranscriptBlock | undefined; at: number; card: SideCardView }[] = [];
@@ -2185,11 +2275,12 @@ export class BtwController {
 			if (record.leafId !== null && !onBranch.has(record.leafId)) continue;
 			const existing = this.#cards.get(record.id);
 			if (existing) {
+				if (!this.#returns(existing)) continue;
 				existing.session = viewSession;
 				existing.record.set(record);
 				existing.revision.set(existing.revision.peek() + 1);
 				if (this.#cardShown(existing, shown)) continue;
-				const before = anchors.find(anchor => anchor.at > existing.sentAt)?.block;
+				const before = insertion(existing);
 				inserts.push({ before, at: existing.sentAt, card: existing });
 				continue;
 			}
@@ -2203,7 +2294,7 @@ export class BtwController {
 				focusedAgentId,
 				record.createdAt,
 			);
-			const before = anchors.find(anchor => anchor.at > record.createdAt)?.block;
+			const before = insertion(created);
 			inserts.push({ before, at: record.createdAt, card: created });
 		}
 		// Oldest first: cards before one anchor keep their order, each landing right before it.
