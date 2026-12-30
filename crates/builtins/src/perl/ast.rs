@@ -44,6 +44,18 @@ pub struct Block {
 	pub location: Location,
 	/// Statements in execution order.
 	pub stmts: Vec<Stmt>,
+	/// What validation proved about the scope; the parser always leaves it at its default.
+	pub scope: ScopeFacts,
+}
+
+/// Scopes a block can do without, because nothing in them declares, localizes or changes the package or
+/// pragmas. False until validation has proved it.
+#[derive(Clone, Debug, Default)]
+pub struct ScopeFacts {
+	/// The block's own statements bind nothing.
+	pub body_free: std::cell::Cell<bool>,
+	/// The conditions guarding the block (`if`, `while`) bind nothing.
+	pub head_free: std::cell::Cell<bool>,
 }
 
 /// One statement with its logical source location.

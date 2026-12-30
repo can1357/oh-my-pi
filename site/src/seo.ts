@@ -1,111 +1,56 @@
-/* ---------------------------------------------------------------- *
- *  Shared SEO constants + pure helpers. Used by the client <Seo/>
- *  tree (React 19 <title>/<meta> hoisting keeps document.head in
- *  sync on client-side navigation) and by the build-time prerender
- *  step (src/entry-server.tsx + scripts/prerender.ts), so static
- *  files and client navigation always agree.
- * ---------------------------------------------------------------- */
+import { type LoadedPage, pageForPath } from './docs/shell/pages';
+import { SITE } from './site/links';
 
-export const SITE = "https://omp.sh";
+const HOME_TITLE = 'omp — a coding agent with the IDE wired in';
+const HOME_DESCRIPTION =
+   'omp is a coding agent for the terminal: subagents, plan mode, LSP, DAP, hindsight memory, hashline edits, and time-traveling rules — with a native Rust engine doing the heavy lifting. Built by Stencil Labs.';
+const HOME_OG_DESCRIPTION =
+   'Subagents, plan mode, LSP, DAP, hindsight memory, hashline edits, time-traveling rules — with a native Rust engine doing the heavy lifting.';
 
-export const HOME_TITLE = "omp — a coding agent with the IDE wired in";
-export const HOME_DESCRIPTION =
-	"omp is a coding agent for the terminal: subagents, plan mode, LSP, DAP, hindsight memory, hashline edits, and time-traveling rules — with a native Rust engine doing the heavy lifting. Built by Stencil Labs.";
-export const HOME_OG_DESCRIPTION =
-	"Subagents, plan mode, LSP, DAP, hindsight memory, hashline edits, time-traveling rules — with a native Rust engine doing the heavy lifting.";
-
-export const DOCS_INDEX_TITLE = "Docs — omp";
-
-export const NOT_FOUND_TITLE = "Page not found — omp";
-export const NOT_FOUND_DESCRIPTION =
-	"We couldn't find that page. It may have moved, or the address is wrong — start from the docs overview or pick a guide.";
-
-/** Absolute canonical URL: no trailing slash, except `/` which keeps `https://omp.sh/`. */
+/** An absolute canonical or sitemap URL. */
 export function canonicalFor(path: string): string {
-	return path === "/" ? `${SITE}/` : `${SITE}${path}`;
+   return `${SITE}${path}`;
 }
 
-const NAMED_ENTITIES: Record<string, string> = {
-	amp: "&",
-	lt: "<",
-	gt: ">",
-	quot: '"',
-	nbsp: " ",
-	rsquo: "’",
-	lsquo: "‘",
-	ldquo: "“",
-	rdquo: "”",
-	mdash: "—",
-	ndash: "–",
-	hellip: "…",
-};
-
-/** Decode the HTML entities React escapes into static markup. */
-export function decodeEntities(text: string): string {
-	return text.replace(/&(#\d+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);/g, (entity, body: string) => {
-		if (body[0] === "#") {
-			const code = body[1] === "x" || body[1] === "X" ? parseInt(body.slice(2), 16) : parseInt(body.slice(1), 10);
-			if (Number.isFinite(code)) return String.fromCodePoint(code);
-			return entity;
-		}
-		return NAMED_ENTITIES[body] ?? entity;
-	});
+function escapeHtml(text: string): string {
+   return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;');
 }
 
-/** Length after React's attribute escaping (`&` → `&amp;`, `'` → `&#x27;`, …). */
-function escapedLength(text: string): number {
-	let len = 0;
-	for (const ch of text) {
-		len += ch === "&" ? 5 : ch === "<" || ch === ">" ? 4 : ch === '"' || ch === "'" ? 6 : 1;
-	}
-	return len;
-}
+/** Route-specific head tags shared by the static output and browser navigation. */
+export function routeHead(pathname: string, loaded?: LoadedPage): string {
+   const path = pathname.replace(/\/$/, '') || '/';
+   const page = pageForPath(pathname);
+   const meta = page && loaded?.page === page ? loaded.module.meta : undefined;
+   let title: string;
+   let description: string;
+   let canonical: string | undefined;
+   if (path === '/') {
+      title = HOME_TITLE;
+      description = HOME_DESCRIPTION;
+      canonical = canonicalFor('/');
+   } else if (page) {
+      title = page.path ? `${page.title} — omp docs` : 'Docs — omp';
+      description = meta?.description ?? page.summary ?? meta?.lede ?? page.title;
+      canonical = canonicalFor(page.href);
+   } else if (path.toLowerCase() === '/og') {
+      title = 'Link preview — omp';
+      description = HOME_OG_DESCRIPTION;
+      canonical = canonicalFor('/og');
+   } else {
+      title = 'Page not found — omp';
+      description = 'We could not find that page. Start from the docs overview or pick a guide.';
+   }
 
-/* Cut at a word boundary so the escaped meta content is ≤ max chars,
-   appending `…` only when cut. Measures the escaped length because
-   React escapes quotes/apostrophes after truncation. */
-export function truncateDescription(text: string, max = 155): string {
-	const clean = text.replace(/\s+/g, " ").trim();
-	if (escapedLength(clean) <= max) return clean;
-	let end = max;
-	for (;;) {
-		const cut = clean.lastIndexOf(" ", end);
-		const candidate = cut <= 0 ? clean.slice(0, end) : clean.slice(0, cut);
-		if (escapedLength(candidate) + 1 <= max) return `${candidate}…`;
-		end = cut > 0 ? cut - 1 : end - 8;
-		if (end <= 0) return "…";
-	}
-}
-
-/** Text of the page's first rendered paragraph: the first `<p>` after the `<h1>`. */
-export function firstParagraph(html: string): string {
-	const h1 = html.search(/<h1[\s>]/);
-	const scope = h1 >= 0 ? html.slice(h1) : html;
-	const match = /<p\b[^>]*>([\s\S]*?)<\/p>/.exec(scope);
-	if (!match) return "";
-	return decodeEntities(match[1].replace(/<[^>]*>/g, ""))
-		.replace(/\s+/g, " ")
-		.trim();
-}
-
-/* Per-route tags rendered inside the route tree. The prerender step
-   moves this same markup into <head> of each static file, so strip
-   the inline copies out of the prerendered body fragment. */
-const INLINE_SEO_PATTERNS = [
-	/<title>[\s\S]*?<\/title>/,
-	/<meta\b[^>]*\bname="description"[^>]*>/,
-	/<link\b[^>]*\brel="canonical"[^>]*>/,
-	/<meta\b[^>]*\bproperty="og:(?:title|description|url)"[^>]*>/g,
-	/<meta\b[^>]*\bname="twitter:(?:title|description)"[^>]*>/g,
-	/<meta\b[^>]*\bname="robots"[^>]*\bcontent="noindex"[^>]*>/,
-];
-
-/** Remove the in-tree <Seo/> tags from a prerendered body fragment. */
-export function stripInlineSeo(html: string): string {
-	let out = html;
-	for (const pattern of INLINE_SEO_PATTERNS) {
-		pattern.lastIndex = 0;
-		out = out.replace(pattern, "");
-	}
-	return out;
+   const robots = path.toLowerCase() === '/og' || !canonical ? 'noindex' : 'index, follow, max-image-preview:large';
+   const social = escapeHtml(path === '/' ? HOME_OG_DESCRIPTION : description);
+   const escapedTitle = escapeHtml(title);
+   return `<title>${escapedTitle}</title>
+<meta data-omp-head name="description" content="${escapeHtml(description)}" />
+<meta data-omp-head name="robots" content="${robots}" />
+<meta data-omp-head property="og:title" content="${escapedTitle}" />
+<meta data-omp-head property="og:description" content="${social}" />
+<meta data-omp-head name="twitter:title" content="${escapedTitle}" />
+<meta data-omp-head name="twitter:description" content="${social}" />${canonical ? `
+<link data-omp-head rel="canonical" href="${canonical}" />
+<meta data-omp-head property="og:url" content="${canonical}" />` : ''}`;
 }
