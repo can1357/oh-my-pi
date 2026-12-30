@@ -56,11 +56,10 @@ describe("file change cards", () => {
 			})),
 		};
 		const cards = fileChangeCalls("call", "bash", details);
-		const shown = cards.reduce(
-			(sum, card) => sum + (Array.isArray(card.args.changes) ? card.args.changes.length : 1),
-			0,
+		const paths = cards.flatMap(card =>
+			Array.isArray(card.args.changes) ? card.args.changes.map(change => change.args.path) : [card.args.path],
 		);
-		expect(shown).toBeLessThanOrEqual(32);
+		expect(paths).toEqual(Array.from({ length: 32 }, (_, i) => outside(`legacy/${i}.rs`)));
 		expect(details.changes).toHaveLength(32);
 		expect(details).toMatchObject({ changesOmitted: 68 });
 	});
