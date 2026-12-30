@@ -64,6 +64,8 @@ export interface AuthGatewayRouteOptions {
 	listModels?: () => Iterable<Model<Api>>;
 	/** Providers the host does not serve; `/v1/usage` and `/v1/credentials/check` leave their accounts out. */
 	excludeProviders?: ReadonlySet<string>;
+	/** Megabytes of memory for conversations kept between turns. Default `AUTH_GATEWAY_SESSION_MEMORY_MB`. */
+	sessionMemoryMb?: number;
 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
 	fetch?: FetchImpl;
 	/**

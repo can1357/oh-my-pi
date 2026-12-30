@@ -55,11 +55,11 @@ export default class AuthBroker extends Command {
 		}),
 		extension: Flags.string({
 			char: "e",
-			description: "Load an extension file (serve/login/list; repeatable; not with --via)",
+			description: "Load an extension file (serve/login/list/migrate; repeatable; not with --via)",
 			multiple: true,
 		}),
 		"no-extensions": Flags.boolean({
-			description: "Disable extension discovery (serve/login/list); explicit -e paths still load",
+			description: "Disable extension discovery (serve/login/list/migrate); explicit -e paths still load",
 		}),
 	};
 
