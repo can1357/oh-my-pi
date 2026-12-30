@@ -1075,6 +1075,14 @@ fn wait_pid_exit_code(pid: i32) -> std::io::Result<i32> {
 	})
 }
 
+/// Result for a run whose cancel token fired during PTY setup, before any child
+/// existed: report it the way a mid-run cancellation or timeout is reported
+/// instead of rejecting the promise with a setup error.
+fn aborted_before_spawn(ct: &task::CancelToken) -> PtyRunResult {
+	let timed_out = matches!(ct.abort_reason(), None | Some(task::AbortReason::Timeout));
+	PtyRunResult { exit_code: None, cancelled: !timed_out, timed_out }
+}
+
 fn run_pty_sync(
 	config: PtyRunConfig,
 	on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
@@ -1113,8 +1121,9 @@ fn run_pty_sync(
 		cwd:     config.cwd.as_deref().map(Path::new),
 		env:     &env,
 	};
-	ct.heartbeat()
-		.map_err(|err| Error::from_reason(format!("PTY setup cancelled before openpty: {err}")))?;
+	if ct.heartbeat().is_err() {
+		return Ok(aborted_before_spawn(&ct));
+	}
 	let spawn_failed =
 		|err: std::io::Error| Error::from_reason(format!("Failed to spawn PTY command: {err}"));
 
@@ -1123,8 +1132,9 @@ fn run_pty_sync(
 		let size = omp_shell::bash::TtyInfo { rows: config.rows, cols: config.cols };
 		let (master, slave, _) = omp_shell::sys::tty::open_pty(Some(size))
 			.map_err(|err| Error::from_reason(format!("Failed to open PTY: {err}")))?;
-		ct.heartbeat()
-			.map_err(|err| Error::from_reason(format!("PTY setup cancelled before spawn: {err}")))?;
+		if ct.heartbeat().is_err() {
+			return Ok(aborted_before_spawn(&ct));
+		}
 		(master, unix::spawn(slave, &spawn).map_err(spawn_failed)?)
 	};
 	#[cfg(unix)]
@@ -1150,8 +1160,9 @@ fn run_pty_sync(
 				));
 			},
 		};
-		ct.heartbeat()
-			.map_err(|err| Error::from_reason(format!("PTY setup cancelled before spawn: {err}")))?;
+		if ct.heartbeat().is_err() {
+			return Ok(aborted_before_spawn(&ct));
+		}
 		let process = conpty::launch(&pty.console, &spawn).map_err(spawn_failed)?;
 		(pty, process)
 	};
@@ -1952,9 +1963,11 @@ mod zombie_repro_tests {
 				cols:    80,
 				rows:    24,
 			};
-			// Pre-spawn heartbeats bail with `Err`, so `Ok` means this iteration
-			// reached the post-spawn cancellation path.
-			if run_pty_sync(config, None, None, tx, rx, ct, &Mutex::default()).is_ok() {
+			// A cancellation before spawn reports `exit_code: None`, so a code
+			// means this iteration reached the post-spawn cancellation path.
+			if run_pty_sync(config, None, None, tx, rx, ct, &Mutex::default())
+				.is_ok_and(|result| result.exit_code.is_some())
+			{
 				spawned += 1;
 			}
 		}

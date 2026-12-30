@@ -17,6 +17,8 @@ export interface UsageAccountIdentity {
 	refreshExpires?: number;
 	/** Epoch ms the OAuth access token expires; a long-lived login's outlasts its ~30d grant. */
 	expires?: number;
+	/** Space-separated scopes granted at login (see `OAuthCredentials.scope`). */
+	scope?: string;
 	/** HTTP status (401/403) of this credential's latest rejected usage fetch; a re-login restores usage. */
 	usageAuthRejected?: number;
 }
@@ -44,6 +46,7 @@ export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIde
 				authorizedAt: credential.authorizedAt,
 				refreshExpires: credential.refreshExpires,
 				expires: credential.expires,
+				scope: credential.scope,
 			}),
 			...(usageAuthRejected !== undefined && { usageAuthRejected }),
 		};

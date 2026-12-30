@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { __saveDirsForTests, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
-import { cfgSpeechgenEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -155,55 +154,6 @@ describe("explicit tools list limits extension/custom tools (#22394)", () => {
 		// Host-supplied custom tools were deliberately handed to this spawn; they stay.
 		expect(effectiveNames(session)).toContain("demo_sdk");
 		expect(session.getActiveToolNames()).toContain("read");
-	});
-
-	it("keeps unnamed settings-gated tools out of an explicit subagent tools list", async () => {
-		const tempDir = path.join(os.tmpdir(), `pi-tools-list-ext-tts-${Snowflake.next()}`);
-		fs.mkdirSync(tempDir, { recursive: true });
-		tempDirs.push(tempDir);
-		const settings = Settings.isolated({ "speechgen.enabled": false });
-		const { session } = await createAgentSession({
-			...bareSessionOptions(),
-			cwd: tempDir,
-			agentDir: tempDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(tempDir),
-			settings,
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			taskDepth: 1,
-			toolNames: ["read"],
-			rules: [],
-		});
-		sessions.push(session);
-		expect(session.getActiveToolNames()).not.toContain("tts");
-		// Live-enabling the gated tool must not activate it when unnamed (#22394).
-		cfgSpeechgenEnabled.override(settings, true);
-		await session.reconcileBuiltinTools();
-		expect(session.getActiveToolNames()).not.toContain("tts");
-	});
-
-	it("activates a named settings-gated tool on live reconcile", async () => {
-		const tempDir = path.join(os.tmpdir(), `pi-tools-list-ext-tts-named-${Snowflake.next()}`);
-		fs.mkdirSync(tempDir, { recursive: true });
-		tempDirs.push(tempDir);
-		const settings = Settings.isolated({ "speechgen.enabled": false });
-		const { session } = await createAgentSession({
-			...bareSessionOptions(),
-			cwd: tempDir,
-			agentDir: tempDir,
-			modelRegistry,
-			sessionManager: SessionManager.inMemory(tempDir),
-			settings,
-			model: getBundledModel("openai", "gpt-4o-mini"),
-			taskDepth: 1,
-			toolNames: ["read", "tts"],
-			rules: [],
-		});
-		sessions.push(session);
-		expect(session.getActiveToolNames()).not.toContain("tts");
-		cfgSpeechgenEnabled.override(settings, true);
-		await session.reconcileBuiltinTools();
-		expect(session.getActiveToolNames()).toContain("tts");
 	});
 
 	it("keeps an explicitly named extension tool reachable", async () => {

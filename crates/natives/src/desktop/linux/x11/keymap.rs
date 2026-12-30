@@ -170,9 +170,16 @@ impl Keymap {
 		}
 	}
 
-	/// Keycode emitting `keysym` and whether Shift must be held for it. The
-	/// unshifted level wins when a keysym appears on both.
+	/// Keycode emitting `keysym` in the first layout group and whether Shift
+	/// must be held for it. The unshifted level wins when a keysym appears on
+	/// both.
 	pub(super) fn lookup(&self, keysym: u32) -> Option<(u8, bool)> {
+		self.lookup_in(0, keysym)
+	}
+
+	/// [`Self::lookup`] in the first or the second layout group; the core map
+	/// lists each group's first two levels ahead of any other.
+	fn lookup_in(&self, group: u8, keysym: u32) -> Option<(u8, bool)> {
 		let width = usize::from(self.keysyms_per_keycode);
 		if width == 0 {
 			return None;
@@ -181,7 +188,7 @@ impl Keymap {
 			self
 				.keysyms
 				.chunks_exact(width)
-				.position(|row| row.get(level) == Some(&keysym))
+				.position(|row| row.get(usize::from(group) * 2 + level) == Some(&keysym))
 		};
 		let (row, shift) = find(0)
 			.map(|row| (row, false))
@@ -191,10 +198,33 @@ impl Keymap {
 	}
 
 	fn resolve(&self, key: KeyName) -> CoreResult<(u8, bool)> {
+		self.resolve_in(0, key)
+	}
+
+	fn resolve_in(&self, group: u8, key: KeyName) -> CoreResult<(u8, bool)> {
 		let keysym = keysym_for_key(key);
-		self.lookup(keysym).ok_or_else(|| {
+		self.lookup_in(group, keysym).ok_or_else(|| {
 			DesktopError::input_failed(format!("X11 keymap has no keycode for keysym {keysym:#x}"))
 		})
+	}
+
+	/// The layout group [`Self::held_keycodes`] plans `keys` in, which has to
+	/// be locked while they are down; `None` when they hold no character, whose
+	/// keys no layout moves. Shortcuts are named in Latin letters, so it is the
+	/// first group typing those and every character of `keys`, else the first.
+	pub(super) fn chord_group(&self, keys: &[KeyName]) -> Option<u8> {
+		let mut characters = keys
+			.iter()
+			.filter(|key| matches!(key, KeyName::Char(_)))
+			.peekable();
+		characters.peek()?;
+		let latin = (0..2).find(|&group| {
+			matches!(self.lookup_in(group, Keysym::a.raw()), Some((_, false)))
+				&& characters
+					.clone()
+					.all(|&key| self.lookup_in(group, keysym_for_key(key)).is_some())
+		});
+		Some(latin.unwrap_or(0))
 	}
 
 	fn shift_keycode(&self) -> CoreResult<u8> {
@@ -259,10 +289,14 @@ impl Keymap {
 	/// ahead of the first shifted glyph unless the chord already holds it.
 	pub(super) fn held_keycodes(&self, keys: &[KeyName]) -> CoreResult<Vec<u8>> {
 		let shift_requested = keys.contains(&KeyName::Shift);
+		let group = self.chord_group(keys).unwrap_or(0);
 		let mut held: Vec<u8> = Vec::with_capacity(keys.len() + 1);
 		for &key in keys {
 			control::check()?;
-			let (keycode, needs_shift) = self.resolve(key)?;
+			let (keycode, needs_shift) = match key {
+				KeyName::Char(_) => self.resolve_in(group, key)?,
+				_ => self.resolve(key)?,
+			};
 			if needs_shift && !shift_requested {
 				let shift = self.shift_keycode()?;
 				if !held.contains(&shift) {
@@ -619,6 +653,43 @@ mod tests {
 				.unwrap(),
 			vec![press(CTRL), press(SHIFT), press(A), release(A), release(SHIFT), release(CTRL)]
 		);
+	}
+
+	#[test]
+	fn a_chord_uses_the_layout_with_latin_letters() {
+		const SLASH: u8 = 61;
+		const LSGT: u8 = 94;
+		// `ru,us`: Russian types `/` with the key beside left Shift and `.`
+		// with the US `/` key.
+		let rows: [(u8, [u32; 4]); 4] = [
+			(CTRL, [0xffe3; 4]),
+			(A, [0x6c6, 0x6e6, 0x61, 0x41]),
+			(SLASH, [0x2e, 0x2c, 0x2f, 0x3f]),
+			(LSGT, [0x2f, 0x7c, 0x3c, 0x3e]),
+		];
+		for latin in [1, 0] {
+			let mut keysyms = vec![0u32; (255 - 8 + 1) * 4];
+			for (keycode, mut row) in rows {
+				if latin == 0 {
+					row.rotate_left(2);
+				}
+				let index = usize::from(keycode - 8) * 4;
+				keysyms[index..index + 4].copy_from_slice(&row);
+			}
+			let map = Keymap::new(8, 4, keysyms, vec![(CTRL, 4)]);
+			for (character, keycode) in [('a', A), ('/', SLASH)] {
+				let keys = [KeyName::Ctrl, KeyName::Char(character)];
+				assert_eq!(map.chord_group(&keys), Some(latin));
+				assert_eq!(map.held_keycodes(&keys).unwrap(), [CTRL, keycode], "{character}");
+			}
+			assert_eq!(map.chord_group(&[KeyName::Ctrl]), None);
+			if latin == 1 {
+				// No Latin layout types `ф`, so it stays on the first one.
+				let keys = [KeyName::Char('ф')];
+				assert_eq!(map.chord_group(&keys), Some(0));
+				assert_eq!(map.held_keycodes(&keys).unwrap(), [A]);
+			}
+		}
 	}
 
 	#[test]

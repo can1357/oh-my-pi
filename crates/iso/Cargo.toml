@@ -12,7 +12,7 @@ workspace = true
 
 [dependencies]
 async-trait.workspace = true
-omp-diff.workspace = true
+stencil-diff.workspace = true
 tokio.workspace = true
 xutf.workspace = true
 

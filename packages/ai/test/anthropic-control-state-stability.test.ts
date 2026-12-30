@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { AssistantMessage, Context, Message } from "@oh-my-pi/pi-ai/types";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
@@ -47,7 +48,12 @@ type Turn = { payload: Payload; message: AssistantMessage };
 async function capture(
 	messages: Message[],
 	reasoning: Effort,
-	options: { sessionId?: string; tools?: Context["tools"]; inactiveTools?: Context["tools"] } = {},
+	options: {
+		sessionId?: string;
+		tools?: Context["tools"];
+		inactiveTools?: Context["tools"];
+		supersededTools?: Context["tools"];
+	} = {},
 ): Promise<Turn> {
 	let payload: Payload | undefined;
 	const controller = new AbortController();
@@ -59,6 +65,7 @@ async function capture(
 			messages,
 			tools: options.tools ?? [tool("read")],
 			inactiveTools: options.inactiveTools,
+			supersededTools: options.supersededTools,
 		},
 		{
 			apiKey: "sk-ant-oat-test",
@@ -86,6 +93,15 @@ function wireName(turn: Turn, index: number): string {
 	const name = turn.payload.tools?.[index]?.name;
 	if (!name) throw new Error(`expected declared tool ${index}`);
 	return name;
+}
+
+/** Tool definitions the payload's system messages carry by value, in order. */
+function inlineDefinitions(payload: Payload): { name: string; description: string; input_schema: object }[] {
+	return payload.messages.flatMap(message =>
+		Array.isArray(message.content)
+			? message.content.flatMap(block => (block.tool?.type === "tool_definition" ? [block.tool.definition] : []))
+			: [],
+	);
 }
 
 function referencesTool(payload: Payload, name: string): boolean {
@@ -199,6 +215,171 @@ describe("Anthropic controls derived from the transcript", () => {
 
 		expect(next.payload.tools?.map(declared => declared.name)).toEqual([wireName(first, 0)]);
 		expect(referencesTool(next.payload, grep)).toBe(false);
+	});
+
+	it("sends a redefined tool by value after the history, once, and keeps the declaration byte-stable", async () => {
+		const read = tool("read");
+		const redefined = {
+			...read,
+			parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] },
+		};
+		const turn0 = [user("start")];
+		const first = await capture(turn0, Effort.Low, { tools: [read, tool("grep")] });
+		const turn1 = [...turn0, answering(reply("ready"), first), user("continue")];
+		const changed = await capture(turn1, Effort.Low, {
+			tools: [redefined, tool("grep")],
+			supersededTools: [read],
+		});
+
+		expect(withoutCacheControl(changed.payload.tools)).toEqual(withoutCacheControl(first.payload.tools));
+		expectCacheStableContinuation(first.payload, changed.payload);
+		expectValidSystemPlacement(changed.payload);
+		expect(inlineDefinitions(changed.payload)).toMatchObject([
+			{ name: wireName(first, 0), input_schema: { required: ["path"] } },
+		]);
+
+		// The records come back from the session file on a resume.
+		const turn2: Message[] = [
+			...turn1,
+			...(JSON.parse(JSON.stringify([answering(reply("done"), changed)])) as Message[]),
+			user("again"),
+		];
+		const next = await capture(turn2, Effort.Low, { tools: [redefined, tool("grep")], supersededTools: [read] });
+		expect(withoutCacheControl(next.payload.tools)).toEqual(withoutCacheControl(first.payload.tools));
+		expectCacheStableContinuation(changed.payload, next.payload);
+		expect(inlineDefinitions(next.payload)).toHaveLength(1);
+
+		// Changed back: the declaration is no longer what the model was last told.
+		const reverted = await capture(turn2, Effort.Low, { tools: [read, tool("grep")], supersededTools: [read] });
+		expectCacheStableContinuation(changed.payload, reverted.payload);
+		expect(inlineDefinitions(reverted.payload).at(-1)).toMatchObject({ input_schema: { properties: {} } });
+		expect(inlineDefinitions(reverted.payload)).toHaveLength(2);
+	});
+
+	it.each([true, false])("advertises inline tools only on requests that define one (OAuth: %s)", async isOAuth => {
+		const read = tool("read");
+		const redefined = { ...read, description: "read, reloaded" };
+		const first = await capture([user("start")], Effort.Low, { tools: [read] });
+		const messages = [user("start"), answering(reply("ready"), first), user("continue")];
+		const betas: string[] = [];
+		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
+			betas.push(new Headers(init?.headers).get("anthropic-beta") ?? "");
+			return Response.json(
+				{ type: "error", error: { type: "invalid_request_error", message: "x" } },
+				{ status: 400 },
+			);
+		}) as typeof fetch;
+		const apiKey = isOAuth ? "sk-ant-oat-test" : "sk-ant-api-test";
+		for (const context of [
+			{ messages, tools: [read] },
+			{ messages, tools: [redefined], supersededTools: [read] },
+		]) {
+			await streamAnthropic(MODEL, context, { apiKey, isOAuth, fetch: fetchMock }).result();
+		}
+		expect(betas.map(beta => beta.includes("inline-tools-2026-09-15"))).toEqual([false, true]);
+	});
+
+	it.each([
+		["the block", "messages.2.content.0.tool_addition.tool: Input tag 'tool_definition' found"],
+		["the beta", "Unexpected value(s) `inline-tools-2026-09-15` for the `anthropic-beta` header"],
+		["its position", "messages.3: invalid content"],
+	])("redeclares its tools for the session when the API refuses %s", async (_label, refusal) => {
+		const read = tool("read");
+		const redefined = { ...read, description: "read, reloaded" };
+		const first = await capture([user("start")], Effort.Low, { tools: [read] });
+		const messages = [user("start"), answering(reply("ready"), first), user("continue")];
+		const bodies: Payload[] = [];
+		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
+			bodies.push(JSON.parse(requestBodyText(init) ?? "{}"));
+			// The redeclared request is refused for something else, which ends the attempt.
+			const message = inlineDefinitions(bodies.at(-1)!).length > 0 ? refusal : "stop here";
+			return Response.json({ type: "error", error: { type: "invalid_request_error", message } }, { status: 400 });
+		}) as typeof fetch;
+		const latches: string[] = [];
+		const options = {
+			apiKey: "sk-ant-api-test",
+			isOAuth: false,
+			fetch: fetchMock,
+			providerSessionState: new Map(),
+			onProviderLatch: (latch: { name: string }) => void latches.push(latch.name),
+		};
+		const context = { messages, tools: [redefined], supersededTools: [read] };
+		await streamAnthropic(MODEL, context, options).result();
+		await streamAnthropic(MODEL, context, options).result();
+
+		// Refused once, redeclared at the top level, and never sent inline again.
+		expect(bodies.map(body => inlineDefinitions(body).length)).toEqual([1, 0, 0]);
+		expect(bodies[1]!.tools).toMatchObject([{ description: "read, reloaded" }]);
+		expect(latches).toEqual(["inline-tools"]);
+	});
+
+	it("offers a redefined tool by value again after it was withdrawn", async () => {
+		const read = tool("read");
+		const grep = tool("grep");
+		const redefined = { ...grep, description: "grep, reloaded" };
+		const history: Message[] = [user("start")];
+		const send = async (text: string, options: Parameters<typeof capture>[2]) => {
+			const turn = await capture(history, Effort.Low, options);
+			history.push(answering(reply(text), turn), user(`after ${text}`));
+			return turn;
+		};
+		await send("one", { tools: [read, grep] });
+		await send("two", { tools: [read, redefined], supersededTools: [grep] });
+		const withdrawn = await send("three", { tools: [read], inactiveTools: [redefined], supersededTools: [grep] });
+		expect(withdrawn.payload.tools?.[1]).toMatchObject({ description: "grep tool" });
+		const restored = await send("four", { tools: [read, redefined], supersededTools: [grep] });
+
+		expectCacheStableContinuation(withdrawn.payload, restored.payload);
+		expect(inlineDefinitions(restored.payload).map(definition => definition.description)).toEqual([
+			"grep, reloaded",
+			"grep, reloaded",
+		]);
+	});
+
+	it("keeps a redefined tool's declaration when the transcript holds no record of it", async () => {
+		const read = tool("read");
+		const options = { tools: [{ ...read, description: "read, reloaded" }], supersededTools: [read] };
+		const first = await capture([user("start")], Effort.Low, options);
+		expect(inlineDefinitions(first.payload)).toMatchObject([{ description: "read, reloaded" }]);
+		const next = await capture(
+			[user("start"), answering(reply("ready"), first), user("continue")],
+			Effort.Low,
+			options,
+		);
+
+		expect(withoutCacheControl(next.payload.tools)).toEqual(withoutCacheControl(first.payload.tools));
+		expect(next.payload.tools).toMatchObject([{ description: "read tool" }]);
+		expect(inlineDefinitions(next.payload)).toHaveLength(1);
+	});
+
+	it("defines a tool again after a compaction block that restores an older definition", async () => {
+		const read = tool("read");
+		const turn0 = [user("start")];
+		const first = await capture(turn0, Effort.Low, { tools: [read, tool("grep")] });
+		const summary: Message = {
+			role: "user",
+			content: "summary",
+			timestamp: clock++,
+			providerPayload: {
+				type: "anthropicCompaction",
+				provider: MODEL.provider,
+				content: "summary",
+				signature: "sig-summary",
+				toolChanges: [
+					{
+						type: "tool_addition",
+						tool: {
+							type: "tool_definition",
+							definition: { name: wireName(first, 0), description: "old", input_schema: { type: "object" } },
+						},
+					},
+				],
+			},
+		};
+		const compacted = [summary, answering(reply("ready"), first), user("continue")];
+		const next = await capture(compacted, Effort.Low, { tools: [read, tool("grep")] });
+
+		expect(inlineDefinitions(next.payload)).toMatchObject([{ description: "read tool" }]);
 	});
 
 	it("loads the tools a tool-less conversation gains instead of deferring all of them", async () => {

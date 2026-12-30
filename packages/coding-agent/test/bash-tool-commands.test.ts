@@ -18,10 +18,13 @@ import { releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-execut
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { Tool, ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import type { BashToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/bash";
+import { LspTool } from "@oh-my-pi/pi-coding-agent/lsp/tool";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
+import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
 
@@ -176,6 +179,46 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		}
 	});
 
+	it.each([
+		["attached", false],
+		["nohup", false],
+		["nohup", true],
+		["wrapped", false],
+		["wrapped", true],
+		["timeout", false],
+	] as const)(
+		"stopping a named service sends its %s program one TERM and waits for cleanup (pty: %s)",
+		async (mode, pty) => {
+			await using daemon = await IsolatedDaemon.create();
+			const settings = Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false });
+			const tool = new BashTool(bashSession([], { settings }));
+			const handler = path.join(import.meta.dir, "fixtures", "service-term-handler.ts");
+			const program = quotePosixArgv([process.execPath, handler, "2000"]);
+			const commands = {
+				attached: program,
+				nohup: `nohup ${program}`,
+				// The wrapper ends at its TERM, long before the program's cleanup.
+				// `timeout` ends at once too, and must not kill what the stop still waits for.
+				timeout: `trap "echo stopping" TERM; timeout 60 ${program}`,
+				wrapped: quotePosixArgv(["/bin/sh", "-c", `${program}; true`]),
+			};
+			const launched = await tool.execute("test-launch", {
+				name: "cleanup",
+				command: commands[mode],
+				pty,
+				ready: { log: "^ready$", timeout: 5 },
+			});
+			const pid = launched.details?.service?.pid;
+			if (!pid) throw new Error("Service did not start");
+			daemon.track(pid);
+
+			const stopped = await run(tool, "o2ctl services stop cleanup");
+			expect(stopped.result.isError).not.toBe(true);
+			expect(await Bun.file(path.join(cwd, "cleaned")).text()).toBe("1");
+		},
+		30_000,
+	);
+
 	it("records mounted commands and their parsed arguments in invocation order", async () => {
 		const executed: unknown[] = [];
 		const tool = new BashTool(bashSession([flagTool("fake", executed), flagTool("other", executed)]));
@@ -188,9 +231,64 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 		]);
 	});
 
+	it.each(["foreground", "managed"])("bounds the card updates of a %s loop but returns every call", async mode => {
+		const manager = mode === "managed" ? new AsyncJobManager({}) : undefined;
+		// The last call returns once a card update showed all those before it.
+		const caughtUp = Promise.withResolvers<void>();
+		const gate: Tool = {
+			...flagTool("gate"),
+			execute: async () => {
+				await caughtUp.promise;
+				return { content: [{ type: "text", text: "open" }] };
+			},
+		};
+		const tool = new BashTool(
+			bashSession([flagTool("fake"), gate], {
+				settings: Settings.isolated(),
+				...(manager && { asyncJobManager: manager }),
+			}),
+		);
+		const updates: BashToolDetails[] = [];
+		try {
+			const result = await tool.execute(
+				"bash-tool-commands-loop",
+				{ command: "for i in $(seq 40); do fake --flag $i; done; gate --flag last", timeout: 30 },
+				undefined,
+				update => {
+					if (!update.details) return;
+					updates.push(update.details);
+					if (update.details.toolCommandsOmitted === 30) caughtUp.resolve();
+				},
+			);
+			expect(result.details?.toolCommands).toHaveLength(41);
+			expect(result.details?.toolCommandsOmitted).toBeUndefined();
+			for (const { toolCommands = [], toolCommandsOmitted = 0 } of updates) {
+				expect(toolCommands.length).toBeLessThanOrEqual(10);
+				// What is shown is the tail right after what is counted.
+				if (toolCommandsOmitted > 0) {
+					expect(toolCommands[0]).toMatchObject({ args: { flag: String(toolCommandsOmitted + 1) } });
+				}
+			}
+		} finally {
+			await manager?.dispose();
+		}
+	});
+
 	it("pipes a tool's stdout into the next command", async () => {
 		const { text } = await run(new BashTool(bashSession([flagTool("fake")])), "fake --flag piped | tr a-z A-Z");
 		expect(text).toContain("FAKE:PIPED");
+	});
+
+	it("fails a failed lsp lookup like any command: exit 1, text on stderr, no && continuation", async () => {
+		const bash = new BashTool(bashSession([new LspTool(bashSession([]))]));
+		const lookup = "lsp references --file a.unhandled --line 1 --symbol x";
+
+		const { text } = await run(bash, `${lookup} > out 2> err; echo "exit=$?"; ${lookup} && echo continued`);
+
+		expect(text).toContain("exit=1");
+		expect(text).not.toContain("continued");
+		expect(await Bun.file(path.join(cwd, "out")).text()).toBe("");
+		expect(await Bun.file(path.join(cwd, "err")).text()).toContain("No language server handles .unhandled files");
 	});
 
 	it("redirects a large result whole, not its display spill (#21396)", async () => {
