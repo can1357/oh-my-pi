@@ -281,6 +281,27 @@ describe("an image the terminal pastes (OSC 5522)", () => {
 		expect(submitted[0]).toMatch(/^look here ?<IMG id="1"/);
 	});
 
+	it("does not send a cancelled image in place of the next one", async () => {
+		const { ctx, term, submitted, enter, announce, deliver, press, pasteAndSend } = pasting();
+		announce();
+		term.type("look");
+		enter(false);
+		press("escape", "\x1b");
+		await Promise.resolve();
+		announce();
+		enter(false);
+		expect(ctx.composer.waitingForAttachments()).toBe(true);
+		// The first image's answer, with no id to tell it by.
+		deliver();
+		expect(ctx.composer.waitingForAttachments()).toBe(false);
+		await Promise.resolve();
+		expect(submitted).toEqual([]);
+		expect(ctx.composer.richText()).toEqual(["look"]);
+		deliver();
+		await pasteAndSend();
+		expect(submitted[0]).toMatch(/^look ?<IMG id="1"/);
+	});
+
 	it("that stops arriving is given up on, handing back the draft unsent", async () => {
 		vi.useFakeTimers();
 		try {

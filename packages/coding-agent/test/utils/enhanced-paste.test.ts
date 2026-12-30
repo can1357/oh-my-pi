@@ -28,7 +28,7 @@ function harness(options: { acceptsHtml?: boolean; nativeAvailable?: boolean; sh
 			pasted.push(`html:${html}`);
 		},
 		showStatus: message => pasted.push(`status:${message}`),
-		readStalled: () => pasted.push("stalled"),
+		readLost: (_image, reason) => pasted.push(`lost:${reason}`),
 		pasteNative: () => {
 			pasted.push("native");
 			return options.nativeAvailable ?? false;
@@ -102,6 +102,54 @@ describe("EnhancedPasteController", () => {
 		expect(await images[0]).toBeNull();
 		expect(await images[1]).toEqual({ type: "image", data: b64("new-image"), mimeType: "image/png" });
 		expect(pasted).toEqual(["image:image/png", "image:image/png"]);
+	});
+
+	describe("from a terminal that repeats no id", () => {
+		const png = b64("image/png");
+		const LOST = "lost:Paste dropped: the terminal may still be sending a cancelled one";
+
+		it.each([
+			["whole", ["OK", "DATA", "DONE"]],
+			["its rest", ["DATA", "DONE"]],
+			["its end", ["DONE"]],
+			["its failure", ["EIO"]],
+		])("takes no answer for the next read while a cancelled one may come (%s)", async (_name, late) => {
+			const { controller, pasted, images, exchange } = harness();
+			exchange("", [[png]]);
+			controller.abandon();
+			exchange("", [[png]]);
+			for (const status of late)
+				if (status === "DATA") controller.handleInput(packet(`type=read:status=DATA:mime=${png}`, b64("old")));
+				else controller.handleInput(packet(`type=read:status=${status}`));
+			expect(await images[1]).toBeNull();
+			// The dropped read's own answer is no new paste.
+			exchange("", [[png, b64("new")]]);
+			expect(pasted).toEqual(["image:image/png", "image:image/png", LOST]);
+
+			// Both are answered: the next paste is told apart again.
+			exchange("", [[png]]);
+			exchange("", [[png, b64("next")]]);
+			expect(await images[2]).toEqual({ type: "image", data: b64("next"), mimeType: "image/png" });
+		});
+
+		it("still drops the next read when the cancelled answer comes amid its listing", async () => {
+			const { controller, pasted, images, exchange } = harness();
+			exchange("", [[png]]);
+			controller.abandon();
+			exchange("", [[png], [png, b64("old")]]);
+			controller.handleInput(packet("type=read:status=DONE"));
+			expect(await images[1]).toBeNull();
+			expect(pasted).toEqual(["image:image/png", "image:image/png", LOST]);
+		});
+
+		it("takes the next read's answer when no read was cancelled", async () => {
+			const { controller, images, exchange } = harness();
+			exchange("", [[png]]);
+			controller.handleInput(packet("type=read:status=EIO"));
+			exchange("", [[png]]);
+			exchange("", [[png, b64("new")]]);
+			expect(await images[1]).toEqual({ type: "image", data: b64("new"), mimeType: "image/png" });
+		});
 	});
 
 	it("does not take a late answer for a paste event", () => {

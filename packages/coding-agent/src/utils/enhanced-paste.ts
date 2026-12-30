@@ -61,8 +61,8 @@ export interface EnhancedPasteHandlers {
 	pasteRichText?(json: string): void | Promise<void>;
 	acceptsRichText?(): boolean;
 	showStatus(message: string): void;
-	/** The terminal stopped answering a read; the paste is dropped next. `image`: what `pasteImage` got for it. */
-	readStalled(image: Promise<ImageContent | null> | undefined): void;
+	/** A read is given up on for `reason`; the paste is dropped next. `image`: what `pasteImage` got for it. */
+	readLost(image: Promise<ImageContent | null> | undefined, reason: string): void;
 	/**
 	 * Paste from the system clipboard when the terminal's regular clipboard listing offers no
 	 * supported MIME type (e.g. macOS TIFF-only screenshots). Returns false
@@ -125,6 +125,11 @@ export class EnhancedPasteController {
 	#state: PasteState | undefined;
 	/** The terminal repeats request ids, as the protocol asks: an answer without one is then a paste event. */
 	#echoesId = false;
+	/**
+	 * Reads given up on that may still be answered without an id. Until they are, no such answer can be
+	 * told from the current read's, so none is taken.
+	 */
+	#unanswered = 0;
 	/** Gives up on the read in progress ({@link READ_STALL_MS}). */
 	#stallTimer: NodeJS.Timeout | undefined;
 	#handlers: EnhancedPasteHandlers;
@@ -145,18 +150,28 @@ export class EnhancedPasteController {
 
 	/** Drop the paste in progress; an image already handed over gets none. */
 	abandon(): void {
+		if (this.#state?.phase === "reading" && !this.#echoesId) this.#unanswered++;
+		this.#drop();
+	}
+
+	#drop(): void {
 		clearTimeout(this.#stallTimer);
 		if (this.#state?.phase === "reading") this.#state.image?.resolve(null);
 		this.#state = undefined;
 	}
 
+	#giveUp(reason: string): void {
+		this.#handlers.readLost(this.#state?.phase === "reading" ? this.#state.image?.promise : undefined, reason);
+		this.abandon();
+	}
+
 	/** Wait {@link READ_STALL_MS} from now for the read's next packet. */
 	#awaitPacket(): void {
 		clearTimeout(this.#stallTimer);
-		this.#stallTimer = setTimeout(() => {
-			this.#handlers.readStalled(this.#state?.phase === "reading" ? this.#state.image?.promise : undefined);
-			this.abandon();
-		}, READ_STALL_MS);
+		this.#stallTimer = setTimeout(
+			() => this.#giveUp("Paste timed out: the terminal stopped sending it"),
+			READ_STALL_MS,
+		);
 		this.#stallTimer.unref();
 	}
 
@@ -173,11 +188,15 @@ export class EnhancedPasteController {
 
 		// Only the read in progress takes answers: those to one given up on may still come, between its own.
 		const id = packet.metadata.get("id");
-		if (id !== undefined) this.#echoesId = true;
+		if (id !== undefined) {
+			this.#echoesId = true;
+			this.#unanswered = 0;
+		}
 		const reading = this.#state?.phase === "reading" ? this.#state.id : undefined;
 		if (id !== reading && (id !== undefined || this.#echoesId)) return;
 
 		const status = packet.metadata.get("status");
+		if (this.#unanswered > 0 && id === undefined && this.#takeUnmatched(status)) return;
 		if (status === "OK") {
 			this.#handleOk(packet);
 			return;
@@ -191,9 +210,27 @@ export class EnhancedPasteController {
 			return;
 		}
 		if (status) {
-			this.abandon();
+			this.#drop();
 			this.#handlers.showStatus(`Enhanced paste failed: ${status}`);
 		}
+	}
+
+	/** A packet without an id while a read given up on may still be answered: false when it may be a paste event's. */
+	#takeUnmatched(status: string | undefined): boolean {
+		const reading = this.#state?.phase === "reading";
+		if (reading) this.#giveUp("Paste dropped: the terminal may still be sending a cancelled one");
+		const failed = status !== undefined && status !== "OK" && status !== "DATA" && status !== "DONE";
+		// A paste event never fails, and its DONE finds its listing: this ends an answer.
+		if (failed || (status === "DONE" && !this.#state)) {
+			this.#unanswered--;
+			return true;
+		}
+		if (status === "DONE" && this.#state?.phase === "listing" && this.#state.mimes.length === 0) {
+			// An empty answer or an empty clipboard: neither pastes, and the read may still be answered.
+			this.#state = undefined;
+			return true;
+		}
+		return reading;
 	}
 
 	#handleOk(packet: Osc5522Packet): void {
@@ -239,9 +276,9 @@ export class EnhancedPasteController {
 				return;
 			}
 			// A listing names a type without data: this is the late answer to a read already given up on, from
-			// a terminal that does not repeat its id.
+			// a terminal that does not repeat its id. Without a type listed yet, the OK was that answer's too.
 			if (packet.payload) {
-				this.#state = undefined;
+				if (state.mimes.length === 0) this.#state = undefined;
 				return;
 			}
 			state.mimes.push(mimeType);

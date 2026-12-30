@@ -1145,22 +1145,21 @@ export class InputController {
 		return dropped;
 	}
 
-	/** The terminal stopped sending a paste (`image`, when it is one): a submission waiting for it is taken back. */
-	#onReadStalled(image: Promise<ImageContent | null> | undefined): void {
-		const status = "Paste timed out: the terminal stopped sending it";
+	/** A paste from the terminal is given up on (`image`, when it is one): a submission waiting for it is taken back. */
+	#onReadLost(image: Promise<ImageContent | null> | undefined, reason: string): void {
 		const { composer } = this.ctx;
 		const arriving = image && this.#arrivingImages.get(image);
 		const awaited = arriving?.load
 			? composer.waitsFor(arriving.load)
 			: arriving?.reserved === true && composer.waitingForAttachments();
 		if (!awaited) {
-			this.ctx.showStatus(status);
+			this.ctx.showStatus(reason);
 			return;
 		}
 		this.#unsendHeldInput();
 		composer.cancelSubmission();
 		arriving?.load?.fail();
-		this.ctx.showStatus(`${status}; message not sent`);
+		this.ctx.showStatus(`${reason}; message not sent`);
 	}
 
 	/**
@@ -1607,7 +1606,7 @@ export class InputController {
 						if (rich !== undefined) void this.#pasteClipboardDocument(rich);
 					}),
 				showStatus: message => this.ctx.showStatus(message),
-				readStalled: image => this.#onReadStalled(image),
+				readLost: (image, reason) => this.#onReadLost(image, reason),
 				pasteNative: () => {
 					if (!this.#clipboardIsTerminalLocal()) return false;
 					// Read the clipboard now: a copy made before the queued placement runs must not replace it.
