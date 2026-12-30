@@ -10,6 +10,7 @@ import {
 	mapEffortToGoogleThinkingLevel,
 	minimumSupportedEffort,
 	requireSupportedEffort,
+	resolveServedEffortForModel,
 } from "@oh-my-pi/pi-catalog/model-thinking";
 import type { Api, Model, ModelSpec, Provider, ThinkingConfig, ThinkingControlMode } from "@oh-my-pi/pi-catalog/types";
 
@@ -401,6 +402,7 @@ describe("thinking-related compat", () => {
 				supportsTurnScopedSystem: true,
 				supportsMidConversationToolChanges: true,
 				supportsPerMessageEffort: true,
+				supportsThinkingDisplayTitles: true,
 				toolRedefinition: undefined,
 			},
 		]),
@@ -658,6 +660,14 @@ describe("model thinking runtime helpers", () => {
 		});
 		expect(getSupportedEfforts(model)).toEqual([Effort.Low, Effort.High]);
 		expect(model.thinking?.effortMap).toBeUndefined();
+	});
+
+	it("resolves effort aliases to served tiers without clamping unsupported levels", () => {
+		const model = gateway("low high max", { medium: "high", xhigh: "max" });
+		expect(resolveServedEffortForModel(model, Effort.XHigh)).toBe(Effort.Max);
+		expect(resolveServedEffortForModel(model, Effort.Medium)).toBe(Effort.High);
+		expect(resolveServedEffortForModel(model, Effort.Max)).toBe(Effort.Max);
+		expect(resolveServedEffortForModel(model, Effort.Minimal)).toBeUndefined();
 	});
 
 	it("requireSupportedEffort returns served tiers and names the ladder when rejecting", () => {

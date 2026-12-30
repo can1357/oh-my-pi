@@ -106,6 +106,10 @@ it("resolves only the exact speed offered by the pass, even with inherited famil
 	}
 	expect(realizesPriorityServiceTier("priority", opus)).toBe(false);
 	expect(realizesPriorityServiceTier("priority", { ...opus, serviceTiers: ["priority"] })).toBe(true);
+	// Gemini rides chat completions on the pass, so only its lineage names the family.
+	const neon = m("stencil", "openai-completions", "google/gemini-4-neon");
+	expect(resolveModelServiceTier({ google: "priority" }, neon)).toBeUndefined();
+	expect(resolveModelServiceTier({ google: "priority" }, { ...neon, serviceTiers: ["priority"] })).toBe("priority");
 	expect(parseServiceTier("fast")).toBe("priority");
 });
 
