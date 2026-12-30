@@ -237,6 +237,30 @@ pub fn shell_reserved_command_names() -> Vec<&'static str> {
 	omp_shell::reserved_command_names()
 }
 
+/// An option of an in-process utility of the embedded shell.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ShellCommandOption {
+	/// Every spelling, aliases included: `-d`, `--max-depth`, `--maxdepth`.
+	pub names:       Vec<String>,
+	/// Whether the next word is its value when its own word holds none.
+	pub takes_value: bool,
+}
+
+/// The options the embedded shell's in-process utility `name` declares; none
+/// for a name that is no such utility, and only `--help` and the like for one
+/// that reads its words itself (`awk`, `rsync`).
+#[napi]
+pub fn shell_command_options(name: String) -> Vec<ShellCommandOption> {
+	omp_shell::command_options(&name)
+		.into_iter()
+		.map(|option| ShellCommandOption {
+			names:       option.names,
+			takes_value: option.takes_value,
+		})
+		.collect()
+}
+
 /// Repairs `\` continuations after here-document operators in `script`.
 ///
 /// Drops the `\` after each `<<EOF &&` (or `||`, `|`, `|&`) so the

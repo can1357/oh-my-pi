@@ -5377,6 +5377,21 @@ export declare enum ShellAccess {
  */
 export declare function shellBuiltins(sessionEnv?: Record<string, string>): Array<string>
 
+/** An option of an in-process utility of the embedded shell. */
+export interface ShellCommandOption {
+  /** Every spelling, aliases included: `-d`, `--max-depth`, `--maxdepth`. */
+  names: Array<string>
+  /** Whether the next word is its value when its own word holds none. */
+  takesValue: boolean
+}
+
+/**
+ * The options the embedded shell's in-process utility `name` declares; none
+ * for a name that is no such utility, and only `--help` and the like for one
+ * that reads its words itself (`awk`, `rsync`).
+ */
+export declare function shellCommandOptions(name: string): Array<ShellCommandOption>
+
 /** One invocation of a host-provided session command in the embedded shell. */
 export interface ShellCommandRequest {
   /** Command name as invoked. */

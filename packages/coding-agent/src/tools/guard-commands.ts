@@ -10,7 +10,12 @@
  * See packages/coding-agent/THIRD-PARTY-NOTICES.txt.
  */
 import * as path from "node:path";
-import { readShellCommandLine, type ShellStageCommand } from "@oh-my-pi/pi-natives";
+import {
+	readShellCommandLine,
+	type ShellCommandOption,
+	shellCommandOptions,
+	type ShellStageCommand,
+} from "@oh-my-pi/pi-natives";
 import { commandBasename, LAUNCHERS, type LauncherSpec } from "./bash-approval-policy";
 
 /**
@@ -149,30 +154,61 @@ export function shellPositionalArgs(argv: readonly string[]): string[] {
 	return out;
 }
 
+/** A command's options by spelling (`-d`, `--max-depth`, `--maxdepth`); the spellings of one option share its entry. */
+export type CommandOptions = ReadonlyMap<string, ShellCommandOption>;
+
+const commandOptionTables = new Map<string, CommandOptions>();
+
+/**
+ * The options of the command `name`: those omp's builtin of that name declares, and the ones in
+ * `valued`, which take a value too and no builtin declares: the system program's own (the shell runs
+ * that program for an option the builtin lacks, or when there is no builtin), or those of a builtin
+ * that reads its words itself (`awk`). A name is always asked for with the same `valued`.
+ */
+export function commandOptions(name: string, ...valued: readonly (readonly string[])[]): CommandOptions {
+	const known = commandOptionTables.get(name);
+	if (known) return known;
+	const options = new Map<string, ShellCommandOption>();
+	for (const option of shellCommandOptions(name)) {
+		for (const spelling of option.names) options.set(spelling, option);
+	}
+	for (const spelling of valued.flat()) {
+		if (!options.has(spelling)) options.set(spelling, { names: [spelling], takesValue: true });
+	}
+	commandOptionTables.set(name, options);
+	return options;
+}
+
+/**
+ * The option a long option word (without its `=value`) names: the one it spells in full, or else the
+ * only one it abbreviates, as GNU getopt reads it.
+ */
+export function longOption(options: CommandOptions, written: string): ShellCommandOption | undefined {
+	const exact = options.get(written);
+	if (exact) return exact;
+	let abbreviated: ShellCommandOption | undefined;
+	for (const [spelling, option] of options) {
+		if (option === abbreviated || !spelling.startsWith(written)) continue;
+		if (abbreviated) return undefined;
+		abbreviated = option;
+	}
+	return abbreviated;
+}
+
+/** Whether `option` is one of those `spellings` name, each by any of its spellings. */
+export function isOption(option: ShellCommandOption | undefined, spellings: readonly string[]): boolean {
+	return option !== undefined && option.names.some(spelling => spellings.includes(spelling));
+}
+
 /** Wrappers the guard unwraps besides {@link LAUNCHERS}, which `bash.patterns` takes for ordinary programs. */
 const GUARD_LAUNCHERS: Record<string, LauncherSpec> = {
 	ionice: { valueOpts: ["-c", "-n", "-p", "-P", "-u", "--class", "--classdata", "--pid", "--pgid", "--uid"] },
-	xargs: {
-		valueOpts: [
-			"-n",
-			"-I",
-			"-P",
-			"-L",
-			"-d",
-			"-E",
-			"-s",
-			"-a",
-			"--max-args",
-			"--max-procs",
-			"--max-chars",
-			"--delimiter",
-			"--arg-file",
-			"--process-slot-var",
-		],
-	},
 	caffeinate: { valueOpts: ["-t", "-w"] },
 	unbuffer: {},
 };
+/** Options of the system's `xargs` that take a value and omp's builtin lacks. */
+const XARGS_SYSTEM_OPTIONS: readonly string[] = ["-E", "--process-slot-var"];
+let xargsSpec: LauncherSpec | undefined;
 /**
  * Wrappers that run the command in this shell, so a directory builtin behind them still moves it.
  * Every other one starts a process, and a `cd` there never reaches this shell.
@@ -222,6 +258,14 @@ function looksUpCommand(words: readonly string[], start: number): boolean {
 
 function launcherSpec(name: string): LauncherSpec | undefined {
 	if (Object.hasOwn(LAUNCHERS, name)) return LAUNCHERS[name];
+	if (name === "xargs") {
+		xargsSpec ??= {
+			valueOpts: [...commandOptions(name, XARGS_SYSTEM_OPTIONS)]
+				.filter(([, option]) => option.takesValue)
+				.map(([spelling]) => spelling),
+		};
+		return xargsSpec;
+	}
 	return Object.hasOwn(GUARD_LAUNCHERS, name) ? GUARD_LAUNCHERS[name] : undefined;
 }
 

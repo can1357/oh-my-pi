@@ -165,12 +165,22 @@ type RunFn = fn(Invocation) -> BoxFuture<'static, i32>;
 
 type LacksFn = fn(Vec<OsString>) -> bool;
 
+/// An option of an extra, as its parser declares it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandOption {
+	/// Every spelling, aliases included: `-d`, `--max-depth`, `--maxdepth`.
+	pub names:       Vec<String>,
+	/// The next word is its value when its own word holds none.
+	pub takes_value: bool,
+}
+
 /// One row of the table.
 struct Extra {
-	name:  &'static str,
-	kind:  ExtraKind,
-	run:   RunFn,
-	lacks: LacksFn,
+	name:   &'static str,
+	kind:   ExtraKind,
+	run:    RunFn,
+	lacks:  LacksFn,
+	parser: fn() -> clap::Command,
 }
 
 fn utility<U: Utility>(invocation: Invocation) -> BoxFuture<'static, i32> {
@@ -223,6 +233,7 @@ macro_rules! extra_row {
 			kind:  ExtraKind::Utility { runs_commands: <$ty as Utility>::RUNS_COMMANDS },
 			run:   utility::<$ty>,
 			lacks: utility_lacks::<$ty>,
+			parser: <$ty as clap::CommandFactory>::command,
 		}
 	};
 	(async_utility, $name:literal, $ty:path) => {
@@ -231,10 +242,17 @@ macro_rules! extra_row {
 			kind:  ExtraKind::Utility { runs_commands: <$ty as AsyncUtility>::RUNS_COMMANDS },
 			run:   async_utility::<$ty>,
 			lacks: async_utility_lacks::<$ty>,
+			parser: <$ty as clap::CommandFactory>::command,
 		}
 	};
 	(process, $name:literal, $ty:path) => {
-		Extra { name: $name, kind: ExtraKind::Process, run: process::<$ty>, lacks: process_lacks::<$ty> }
+		Extra {
+			name: $name,
+			kind:  ExtraKind::Process,
+			run:   process::<$ty>,
+			lacks: process_lacks::<$ty>,
+			parser: <$ty as clap::CommandFactory>::command,
+		}
 	};
 }
 
@@ -281,6 +299,34 @@ pub fn lacks_option(name: &str, argv: Vec<OsString>) -> bool {
 	find(name).is_some_and(|extra| (extra.lacks)(argv))
 }
 
+/// The options the parser of the extra named `name` declares: none for any
+/// other name, and none but clap's own for an extra that reads its words
+/// itself (`awk`, `rsync`).
+#[must_use]
+pub fn command_options(name: &str) -> Vec<CommandOption> {
+	let Some(extra) = find(name) else {
+		return Vec::new();
+	};
+	let mut parser = (extra.parser)();
+	parser.build();
+	parser
+		.get_arguments()
+		.filter(|arg| !arg.is_positional())
+		.map(|arg| {
+			let shorts = arg.get_short().into_iter().chain(arg.get_all_short_aliases().unwrap_or_default());
+			let longs = arg.get_long().into_iter().chain(arg.get_all_aliases().unwrap_or_default());
+			CommandOption {
+				names: shorts
+					.map(|short| format!("-{short}"))
+					.chain(longs.map(|long| format!("--{long}")))
+					.collect(),
+				takes_value: !arg.is_require_equals_set()
+					&& arg.get_num_args().is_some_and(|values| values.takes_values()),
+			}
+		})
+		.collect()
+}
+
 /// Runs the extra named [`Invocation::name`] to completion, returning its
 /// exit status: 130 once [`Invocation::cancel`] fires (unless the utility
 /// reports its own end, as `rsync` does).
@@ -310,7 +356,7 @@ mod tests {
 
 	use tokio_util::sync::CancellationToken;
 
-	use super::{ExtraKind, Fd, Invocation, extras, kind, lacks_option, run};
+	use super::{ExtraKind, Fd, Invocation, command_options, extras, kind, lacks_option, run};
 
 	/// An invocation of `argv` with pipes on fds 0, 1, and 2 and no shell.
 	/// Returns it with the write end of stdin and the read ends of stdout
@@ -359,6 +405,27 @@ mod tests {
 		assert!(!lacks_option("cat", argv(&["cat", "-n", "file"])));
 		assert!(!lacks_option("cat", argv(&["cat", "--help"])));
 		assert!(!lacks_option("git", argv(&["git", "--no-such-option"])));
+	}
+
+	/// Failure mode: a caller that skips option values takes the value of an
+	/// alias (`rg --maxdepth 1`) for an operand, or an operand for the value
+	/// of an option that takes one only after `=` (`cp --backup file`).
+	#[cfg(all(feature = "util.cp", feature = "util.rg"))]
+	#[test]
+	fn command_options_tell_aliases_and_which_options_take_the_next_word() {
+		let takes_value = |command: &str, name: &str| {
+			command_options(command)
+				.into_iter()
+				.find(|option| option.names.iter().any(|known| known == name))
+				.map(|option| option.takes_value)
+		};
+		for name in ["-d", "--max-depth", "--maxdepth"] {
+			assert_eq!(takes_value("rg", name), Some(true), "{name}");
+		}
+		assert_eq!(takes_value("rg", "--ignore"), Some(false));
+		assert_eq!(takes_value("cp", "--target-directory"), Some(true));
+		assert_eq!(takes_value("cp", "--backup"), Some(false));
+		assert!(command_options("git").is_empty());
 	}
 
 	/// Failure mode: on macOS, `basename --foo` deferred to BSD `basename`,

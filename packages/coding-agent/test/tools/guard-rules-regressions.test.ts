@@ -276,7 +276,7 @@ describe("guard rule regressions", () => {
 			"grep --reg=key ~/.ssh/id_rsa",
 			"rg -f ~/.ssh/id_rsa src/",
 			"rg --engine pcre2 key ~/.netrc",
-			"grep --fil ~/.netrc src/",
+			"grep --file ~/.netrc src/",
 			"sed -n p ~/.netrc",
 			"awk '{print}' ~/.aws/credentials",
 			"grep key -- ~/.ssh/id_rsa",
@@ -1139,6 +1139,27 @@ describe("guard rule review regressions", () => {
 				target,
 				rule: "credential_read",
 			});
+		}
+	});
+
+	it("reads the options of a command omp has a builtin for as that builtin declares them", () => {
+		const home = os.homedir();
+		for (const command of [
+			"rg --maxdepth 1 ~/.netrc notes.txt",
+			"rg --max-depth 1 ~/.netrc notes.txt",
+			"grep --include-dir src ~/.netrc notes.txt",
+			"cp --backup notes.txt ~/.netrc",
+		]) {
+			expect({ command, decision: bashApproval(home, command) }).toEqual({ command, decision: "exec" });
+		}
+		for (const command of [
+			"rg --maxdepth 1 password ~/.netrc",
+			"cp --target /tmp .netrc",
+			"mv --targ=/tmp .netrc",
+			"sort --out /tmp/sorted .netrc",
+			"sort --files0-from .netrc",
+		]) {
+			expect({ command, rule: ruleOf(bashApproval(home, command)) }).toEqual({ command, rule: "credential_read" });
 		}
 	});
 

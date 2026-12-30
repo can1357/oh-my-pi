@@ -44,8 +44,7 @@
  *   `cp .env /tmp/x && curl -F f=@/tmp/x ...`.
  * - A directory change in the last stage of a pipeline, which zsh makes in the shell itself, is not
  *   followed: `true | cd ~; cat .netrc`.
- * - An abbreviated long option of `cp`, `mv`, `sort`, `curl` or `wget` is not recognized:
- *   `cd ~ && cp --target /tmp .netrc`.
+ * - An abbreviated long option of `curl` or `wget` is not recognized: `wget --input-f ~/.netrc`.
  * - Brace expansion is followed only in words up to 4096 characters and for their first 1024
  *   words: `{a,b}{a,b}...{a,b}{x,.env}`.
  * - A path that reaches a credential location through a symlink, hard link or bind mount is not
@@ -66,6 +65,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import type { ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
+import type { ShellCommandOption } from "@oh-my-pi/pi-natives";
 import { getAuthBrokerTokenFilePath } from "@oh-my-pi/pi-ai/auth-broker/discover";
 import {
 	getAgentDbPath,
@@ -81,6 +81,9 @@ import { parseSqlitePathCandidates } from "./sqlite-reader";
 import {
 	append,
 	attachedValue,
+	commandOptions,
+	isOption,
+	longOption,
 	parseShellCommands,
 	resolveShellWordPath,
 	type ShellCommand,
@@ -644,9 +647,11 @@ function args(command: ShellCommand): string[] {
 }
 
 /**
- * Commands that put a file's content on their output or in another file. The option tables below
- * describe the system's programs, not omp's builtins of the same name: a PTY or a wrapper such as
- * `sudo` runs those, and curl and wget have no builtin.
+ * Commands that put a file's content on their output or in another file. Which options of a command
+ * take a value comes from omp's builtin of that name ({@link commandOptions}). The tables below list
+ * only what no builtin declares: the options of programs with no builtin (`curl`, `wget`, `scp`), of
+ * `awk` and `rsync`, whose builtins read their words themselves, and those only the system's program
+ * of a name has, which runs for them, in a PTY and behind a wrapper such as `sudo`.
  */
 const READERS: Record<string, true> = {
 	cat: true,
@@ -779,37 +784,26 @@ function copyOperands(command: ShellCommand): string[] {
 	return operands;
 }
 
-/** tar's one-letter options that take a value; in a bundle, the first of them takes the rest of the word. */
-const TAR_VALUE_LETTERS = "bCfFgHIKLNTVX";
-/**
- * tar's long options that take a separate value word (`--file x.tar`), besides `--directory`: true
- * when the value counts as read (the archive, a member list), false for an exclusion, whose paths
- * tar leaves out.
- */
-const TAR_VALUE_OPTIONS: Record<string, boolean> = {
-	"--file": true,
-	"--files-from": true,
-	"--exclude": false,
-	"--exclude-from": false,
-};
-/** tar's letter for an exclusion list (`-X list`), whose paths tar leaves out. */
-const TAR_EXCLUDE_LETTER = "X";
-/** tar's one-letter operations whose members name entries of the archive, not files tar reads: extract and list. */
-const TAR_ENTRY_LETTERS = "xt";
-/**
- * tar's long operations whose members name entries of the archive, not files tar reads, each with
- * the shortest abbreviation GNU tar takes for it (`--ex` could also be `--exclude`).
- */
-const TAR_ENTRY_OPTIONS: Record<string, string> = {
-	"--extract": "--ext",
-	"--get": "--ge",
-	"--list": "--list",
-	"--delete": "--dele",
-};
-/** tar's letter that extracts members to standard output. */
-const TAR_STDOUT_LETTER = "O";
-/** tar's long option that extracts members to standard output, with the shortest abbreviation GNU tar takes for it. */
-const TAR_STDOUT_OPTION = { long: "--to-stdout", shortest: "--to-s" };
+/** The options of the system's `tar` that take a value and omp's builtin lacks. */
+const TAR_SYSTEM_OPTIONS: readonly string[] = [
+	"-b",
+	"-F",
+	"-g",
+	"-H",
+	"-I",
+	"-K",
+	"-L",
+	"-N",
+	"-V",
+	"-X",
+	"--exclude-from",
+];
+/** tar's options whose value it reads: the archive, a member list, an incremental snapshot. */
+const TAR_READ_OPTIONS: readonly string[] = ["-f", "-T", "-g"];
+/** tar's operations whose members name entries of the archive, not files tar reads: extract and list. */
+const TAR_ENTRY_OPTIONS: readonly string[] = ["-x", "-t"];
+/** Another such operation, which omp's builtin lacks, with the shortest abbreviation GNU tar takes for it. */
+const TAR_DELETE_OPTION = { long: "--delete", shortest: "--dele" };
 
 /**
  * The files a `tar` command reads ({@link ReadWords}): its archive and member lists, and its
@@ -821,6 +815,7 @@ const TAR_STDOUT_OPTION = { long: "--to-stdout", shortest: "--to-s" };
  * output when it writes the archive there (`-f -`, `-f /dev/stdout`, or no `-f`) or extracts to it (`-O`).
  */
 function tarReadWords(command: ShellCommand): ReadWords {
+	const known = commandOptions("tar", TAR_SYSTEM_OPTIONS);
 	const argv = args(command);
 	const words: string[] = [];
 	const members: string[] = [];
@@ -830,18 +825,24 @@ function tarReadWords(command: ShellCommand): ReadWords {
 	// The archive (`-f`), `undefined` for tar's default, and whether `-O` sends extracted members to stdout.
 	let archive: string | undefined;
 	let toStdout = false;
+	const take = (option: ShellCommandOption, value: string | undefined) => {
+		if (isOption(option, ["-C"])) changed = true;
+		if (value === undefined) return;
+		if (isOption(option, ["-f"])) archive = value;
+		if (isOption(option, TAR_READ_OPTIONS)) words.push(value);
+	};
+	const noteFlag = (option: ShellCommandOption | undefined) => {
+		entries ||= isOption(option, TAR_ENTRY_OPTIONS);
+		toStdout ||= isOption(option, ["-O"]);
+	};
 	let i = 0;
 	// An old-style first word (`tar cfC x.tar ~ .ssh`): each letter that takes a value takes the next word.
 	if (argv.length > 0 && !argv[0].startsWith("-")) {
 		const letters = argv[i++];
 		for (const letter of letters) {
-			entries ||= TAR_ENTRY_LETTERS.includes(letter);
-			toStdout ||= letter === TAR_STDOUT_LETTER;
-			if (!TAR_VALUE_LETTERS.includes(letter) || i >= argv.length) continue;
-			const value = argv[i++];
-			if (letter === "f") archive = value;
-			if (letter === "C") changed = true;
-			else if (letter !== TAR_EXCLUDE_LETTER) words.push(value);
+			const option = known.get(`-${letter}`);
+			if (!option?.takesValue) noteFlag(option);
+			else if (i < argv.length) take(option, argv[i++]);
 		}
 	}
 	let options = true;
@@ -854,33 +855,22 @@ function tarReadWords(command: ShellCommand): ReadWords {
 			const flag = eq > 0 ? arg.slice(0, eq) : arg;
 			// The shell expands no `~` in a value attached to its option (`--file=~/x`).
 			const value = eq > 0 ? attachedValue(arg.slice(eq + 1)) : undefined;
-			// GNU tar takes any unambiguous abbreviation: `--dir`, `--direc`.
-			if (flag.length >= 5 && "--directory".startsWith(flag)) {
-				if (value === undefined) i++;
-				changed = true;
-			} else if (Object.hasOwn(TAR_VALUE_OPTIONS, flag)) {
-				const target = value ?? argv[++i];
-				if (target !== undefined && TAR_VALUE_OPTIONS[flag]) words.push(target);
-				if (flag === "--file") archive = target;
-			} else if (flag.length >= TAR_STDOUT_OPTION.shortest.length && TAR_STDOUT_OPTION.long.startsWith(flag)) {
-				toStdout = true;
+			const option = longOption(known, flag);
+			if (option?.takesValue) {
+				take(option, value ?? argv[++i]);
 			} else {
-				entries ||= Object.entries(TAR_ENTRY_OPTIONS).some(
-					([full, shortest]) => flag.startsWith(shortest) && full.startsWith(flag),
-				);
+				noteFlag(option);
+				entries ||= flag.startsWith(TAR_DELETE_OPTION.shortest) && TAR_DELETE_OPTION.long.startsWith(flag);
 			}
 		} else if (options && arg.startsWith("-") && arg.length > 1) {
-			let k = 1;
-			for (; k < arg.length && !TAR_VALUE_LETTERS.includes(arg[k]); k++) {
-				entries ||= TAR_ENTRY_LETTERS.includes(arg[k]);
-				toStdout ||= arg[k] === TAR_STDOUT_LETTER;
+			for (let k = 1; k < arg.length; k++) {
+				const option = known.get(`-${arg[k]}`);
+				if (option?.takesValue) {
+					take(option, k + 1 < arg.length ? attachedValue(arg.slice(k + 1)) : argv[++i]);
+					break;
+				}
+				noteFlag(option);
 			}
-			if (k === arg.length) continue;
-			const value = k + 1 < arg.length ? attachedValue(arg.slice(k + 1)) : argv[++i];
-			if (value === undefined) continue;
-			if (arg[k] === "f") archive = value;
-			if (arg[k] === "C") changed = true;
-			else if (arg[k] !== TAR_EXCLUDE_LETTER) words.push(value);
 		} else {
 			(changed ? moved : members).push(arg);
 		}
@@ -893,11 +883,9 @@ function tarReadWords(command: ShellCommand): ReadWords {
 
 /**
  * Readers whose first operand is a pattern or program, not a file, unless an option supplies one:
- * per such option, whether its value is the pattern itself or a file read for it. `valued` lists
- * the other options that take the next word as their value, only those that take one in every
- * common implementation, so that no file is mistaken for an option value. `switches` lists the
- * long options that take no value whose name begins that of one that does (`--binary`,
- * `--binary-files`). `suffixed` lists the one-letter options whose optional value is only the
+ * per such option, by one of its spellings, whether its value is the pattern itself or a file read
+ * for it. `valued` lists the options that take a value and no builtin declares
+ * ({@link commandOptions}). `suffixed` lists the one-letter options whose optional value is only the
  * rest of their word (`sed -i.bak`). `walks` says when a search given no file reads the directory
  * it runs in: `"always"` (`rg`, unless its input is piped or redirected, which it reads instead),
  * or after one of `flags` (`grep -r`) or one of `recurse` with the value `recurse`
@@ -908,126 +896,65 @@ const PATTERN_READERS: Record<
 	{
 		supplies: Record<string, "pattern" | "file">;
 		valued: readonly string[];
-		switches?: readonly string[];
 		suffixed?: readonly string[];
 		walks?: "always" | { flags: readonly string[]; recurse: readonly string[] };
 	}
 > = {
 	grep: {
-		supplies: { "-e": "pattern", "--regexp": "pattern", "-f": "file", "--file": "file" },
-		walks: { flags: ["-r", "-R", "--recursive", "--dereference-recursive"], recurse: ["-d", "--directories"] },
-		switches: ["--binary"],
-		valued: [
-			"-A",
-			"-B",
-			"-C",
-			"-D",
-			"-d",
-			"-m",
-			"--after-context",
-			"--before-context",
-			"--binary-files",
-			"--context",
-			"--devices",
-			"--directories",
-			"--exclude",
-			"--exclude-dir",
-			"--exclude-from",
-			"--group-separator",
-			"--include",
-			"--label",
-			"--max-count",
-		],
+		supplies: { "-e": "pattern", "-f": "file" },
+		walks: { flags: ["-r", "-R"], recurse: ["-d"] },
+		valued: [],
 	},
 	rg: {
-		supplies: { "-e": "pattern", "--regexp": "pattern", "-f": "file", "--file": "file" },
+		supplies: { "-e": "pattern", "-f": "file" },
 		walks: "always",
-		switches: ["--ignore"],
 		valued: [
-			"-A",
-			"-B",
-			"-C",
-			"-d",
-			"-E",
-			"-g",
-			"-j",
-			"-M",
-			"-m",
-			"-r",
-			"-T",
-			"-t",
-			"--after-context",
-			"--before-context",
-			"--color",
-			"--colors",
-			"--context",
 			"--context-separator",
 			"--dfa-size-limit",
-			"--encoding",
-			"--engine",
 			"--field-context-separator",
 			"--field-match-separator",
-			"--glob",
 			"--hostname-bin",
 			"--hyperlink-format",
-			"--iglob",
-			"--ignore-file",
-			"--max-columns",
-			"--max-count",
-			"--max-depth",
-			"--max-filesize",
-			"--path-separator",
 			"--pre",
 			"--pre-glob",
 			"--regex-size-limit",
-			"--replace",
-			"--sort",
-			"--sortr",
-			"--threads",
-			"--type",
-			"--type-add",
-			"--type-clear",
-			"--type-not",
 		],
 	},
 	sed: {
-		supplies: { "-e": "pattern", "--expression": "pattern", "-f": "file", "--file": "file" },
-		valued: [],
+		supplies: { "-e": "pattern", "-f": "file", "--file": "file" },
+		valued: ["--file", "--line-length"],
 		suffixed: ["-i"],
 	},
 	awk: {
 		supplies: { "-e": "pattern", "--source": "pattern", "-f": "file", "--file": "file" },
-		valued: ["-F", "-v", "--assign", "--field-separator"],
+		valued: ["-e", "--source", "-f", "--file", "-F", "-v", "--assign", "--field-separator"],
 	},
 };
 
 /**
  * The words a {@link PATTERN_READERS} command reads files from: its operands, without the first
- * when no option supplied the pattern, and a pattern file. A long option is the known one it names
- * in full, flags included, or else the one it alone abbreviates (`--reg=x`, `--fil x`, `--cont 2`,
- * `--rec`), as GNU getopt reads it: grep's `--binary` is a flag, not `--binary-files`. A search
- * with a pattern and no file operand that reads the directory it runs in ({@link PATTERN_READERS}
- * `walks`) reads `.`; one with no pattern (`rg --files`, `rg --version`) searches nothing.
+ * when no option supplied the pattern, and a pattern file. A long option may be abbreviated
+ * (`--reg=x`, `--cont 2`, `--rec`; {@link longOption}). A search with a pattern and no file operand
+ * that reads the directory it runs in ({@link PATTERN_READERS} `walks`) reads `.`; one with no
+ * pattern (`rg --files`, `rg --version`) searches nothing.
  */
 function patternReaderWords(command: ShellCommand): string[] {
-	const { supplies, valued, switches = [], suffixed = [], walks } = PATTERN_READERS[command.argv[0]];
-	const supplier = (option: string) => (Object.hasOwn(supplies, option) ? supplies[option] : undefined);
-	const flags = walks === undefined || walks === "always" ? [] : walks.flags;
-	const known = [...Object.keys(supplies), ...valued, ...switches, ...flags];
+	const { supplies, valued, suffixed = [], walks } = PATTERN_READERS[command.argv[0]];
+	const { flags, recurse } = walks === undefined || walks === "always" ? { flags: [], recurse: [] } : walks;
+	const known = commandOptions(command.argv[0], valued);
 	const argv = args(command);
 	const words: string[] = [];
 	const operands: string[] = [];
 	let supplied = false;
 	let recursive = false;
 	// The value of an option that takes one: a pattern file is read, a pattern is not.
-	const take = (option: string, value: string | undefined) => {
-		const kind = supplier(option);
-		supplied ||= kind !== undefined;
-		if (kind === "file" && value !== undefined) words.push(value);
+	const take = (option: ShellCommandOption, value: string | undefined) => {
+		const supplier = option.names.find(spelling => Object.hasOwn(supplies, spelling));
+		supplied ||= supplier !== undefined;
+		if (value === undefined) return;
+		if (supplier !== undefined && supplies[supplier] === "file") words.push(value);
 		// GNU grep takes an abbreviated value (`-d rec`) once it names one choice alone.
-		if (walks !== undefined && walks !== "always" && walks.recurse.includes(option) && value !== undefined) {
-			recursive ||= value.length >= 3 && "recurse".startsWith(value);
-		}
+		if (isOption(option, recurse)) recursive ||= value.length >= 3 && "recurse".startsWith(value);
 	};
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
@@ -1040,22 +967,21 @@ function patternReaderWords(command: ShellCommand): string[] {
 		}
 		if (arg.startsWith("--")) {
 			const eq = arg.indexOf("=");
-			const written = eq > 0 ? arg.slice(0, eq) : arg;
-			const named = known.filter(option => option.startsWith(written));
-			const name = known.includes(written) || named.length !== 1 ? written : named[0];
-			if (supplier(name) !== undefined || valued.includes(name)) take(name, eq > 0 ? arg.slice(eq + 1) : argv[++i]);
-			else recursive ||= flags.includes(name);
+			const option = longOption(known, eq > 0 ? arg.slice(0, eq) : arg);
+			if (option?.takesValue) take(option, eq > 0 ? arg.slice(eq + 1) : argv[++i]);
+			else recursive ||= isOption(option, flags);
 		} else if (arg.startsWith("-") && arg.length > 1) {
 			// In a bundle (`-rne x`, `-A3`), the first letter that takes a value takes the rest of
 			// the word, or the next word when it ends the bundle; a suffix option (`sed -i.bak`) takes
 			// only the rest of the word.
 			for (let k = 1; k < arg.length; k++) {
-				const option = `-${arg[k]}`;
-				if (suffixed.includes(option)) break;
-				recursive ||= flags.includes(option);
-				if (supplier(option) === undefined && !valued.includes(option)) continue;
-				take(option, k + 1 < arg.length ? arg.slice(k + 1) : argv[++i]);
-				break;
+				const option = known.get(`-${arg[k]}`);
+				if (isOption(option, suffixed)) break;
+				if (option?.takesValue) {
+					take(option, k + 1 < arg.length ? arg.slice(k + 1) : argv[++i]);
+					break;
+				}
+				recursive ||= isOption(option, flags);
 			}
 		} else {
 			append(operands, shellBraces(command, arg));
@@ -1100,17 +1026,15 @@ const KEY_VALUE_OPTIONS: Record<string, readonly string[]> = {
 	wget: ["--ca-certificate", "--ca-directory", "--certificate", "--crl-file", "--pinnedpubkey", "--private-key"],
 };
 /**
- * Readers that also write files, whose options the guard reads in full: their one-letter options
- * that take a value (in a bundle, the first of them takes the rest of the word, or the next word
- * when it ends the bundle), the options whose value they write to (`writes`) or read (`reads`),
- * the other long options that take the next word as their value (`valued`), whether a last operand
- * without `-t` is the destination (a copy), and whether their operands are URLs, not files (a
- * download). Each takes a long option's value after an `=` too, curl since 8.16.
+ * Readers that also write files, whose options the guard reads in full: the options, each by one of
+ * its spellings, whose value they write to (`writes`) or read (`reads`), the others that take a value
+ * and no builtin declares (`valued`; {@link commandOptions}), whether a last operand without `-t` is
+ * the destination (a copy), and whether their operands are URLs, not files (a download). Each takes
+ * a long option's value after an `=` too, curl since 8.16.
  */
 const WRITING_READERS: Record<
 	string,
 	{
-		letters: string;
 		writes: readonly string[];
 		reads?: readonly string[];
 		valued?: readonly string[];
@@ -1119,7 +1043,7 @@ const WRITING_READERS: Record<
 	}
 > = {
 	curl: {
-		letters: CURL_VALUE_LETTERS,
+		valued: [...Array.from(CURL_VALUE_LETTERS, letter => `-${letter}`), ...KEY_VALUE_OPTIONS.curl],
 		writes: [
 			"-c",
 			"-D",
@@ -1138,7 +1062,7 @@ const WRITING_READERS: Record<
 		urls: true,
 	},
 	wget: {
-		letters: "aABDeiIlnoOPQRtTUwX",
+		valued: [...Array.from("aABDeiIlnoOPQRtTUwX", letter => `-${letter}`), ...KEY_VALUE_OPTIONS.wget],
 		writes: [
 			"-a",
 			"-o",
@@ -1153,36 +1077,34 @@ const WRITING_READERS: Record<
 		reads: ["-i", "--input-file"],
 		urls: true,
 	},
-	cp: { letters: "St", writes: ["-t", "--target-directory"], valued: ["--suffix"], destination: true },
-	mv: { letters: "St", writes: ["-t", "--target-directory"], valued: ["--suffix"], destination: true },
-	sort: {
-		letters: "kotST",
-		writes: ["-o", "--output"],
-		valued: ["--key", "--field-separator", "--buffer-size", "--temporary-directory"],
-	},
+	cp: { writes: ["-t"], destination: true },
+	mv: { writes: ["-t"], destination: true },
+	sort: { writes: ["-o"], reads: ["--files0-from"] },
 };
 
 /**
  * The words a {@link WRITING_READERS} command reads: the values of its `reads` options and its
  * operands (none for a download), without what it writes to and the values of its other options,
  * {@link KEY_VALUE_OPTIONS} included; and what it writes to (`outputs`), its destination or the
- * values of its `writes` options. A value after an `=` or in its option's word gets no tilde
- * expansion ({@link attachedValue}).
+ * values of its `writes` options. In a bundle of one-letter options, the first that takes a value
+ * takes the rest of the word, or the next word when it ends the bundle. A value after an `=` or in
+ * its option's word gets no tilde expansion ({@link attachedValue}). An abbreviated long option is
+ * read ({@link longOption}), except for a download, whose options are not all known here.
  */
 function writingReaderWords(command: ShellCommand): { words: string[]; outputs: string[] } {
-	const { letters, writes, reads = [], valued = [], destination, urls } = WRITING_READERS[command.argv[0]];
-	const keys = Object.hasOwn(KEY_VALUE_OPTIONS, command.argv[0]) ? KEY_VALUE_OPTIONS[command.argv[0]] : [];
+	const { writes, reads = [], valued = [], destination, urls } = WRITING_READERS[command.argv[0]];
+	const known = commandOptions(command.argv[0], writes, reads, valued);
 	const argv = args(command);
 	const words: string[] = [];
 	const operands: string[] = [];
 	const outputs: string[] = [];
 	let targeted = false;
 	// The value of an option that takes one: where the command writes, a file it reads, or neither.
-	const take = (option: string, value: string | undefined) => {
-		if (writes.includes(option)) {
+	const take = (option: ShellCommandOption, value: string | undefined) => {
+		if (isOption(option, writes)) {
 			targeted = true;
 			if (value !== undefined) outputs.push(value);
-		} else if (reads.includes(option) && value !== undefined) {
+		} else if (isOption(option, reads) && value !== undefined) {
 			words.push(value);
 		}
 	};
@@ -1199,12 +1121,16 @@ function writingReaderWords(command: ShellCommand): { words: string[]; outputs: 
 		}
 		if (arg.startsWith("--")) {
 			const eq = arg.indexOf("=");
-			if (eq > 0) take(arg.slice(0, eq), attachedValue(arg.slice(eq + 1)));
-			else if ([writes, reads, valued, keys].some(options => options.includes(arg))) take(arg, argv[++i]);
+			const written = eq > 0 ? arg.slice(0, eq) : arg;
+			const option = urls ? known.get(written) : longOption(known, written);
+			if (option?.takesValue) take(option, eq > 0 ? attachedValue(arg.slice(eq + 1)) : argv[++i]);
 		} else if (arg.startsWith("-") && arg.length > 1) {
-			let k = 1;
-			while (k < arg.length && !letters.includes(arg[k])) k++;
-			if (k < arg.length) take(`-${arg[k]}`, k + 1 < arg.length ? attachedValue(arg.slice(k + 1)) : argv[++i]);
+			for (let k = 1; k < arg.length; k++) {
+				const option = known.get(`-${arg[k]}`);
+				if (!option?.takesValue) continue;
+				take(option, k + 1 < arg.length ? attachedValue(arg.slice(k + 1)) : argv[++i]);
+				break;
+			}
 		} else if (!urls) {
 			append(operands, shellBraces(command, arg));
 		}
@@ -1287,11 +1213,9 @@ function readerPrints(command: ShellCommand): boolean {
 	return true;
 }
 
-/** The one-letter options of `sed` that take a value; in a bundle, the first of them takes the rest of the word. */
-const SED_VALUE_LETTERS = "efl";
-
 /** Whether a `sed` edits its files in place (`-i`, `-i.bak`, `-ni`, `--in-place`), so it prints none of them. */
 function editsInPlace(command: ShellCommand): boolean {
+	const known = commandOptions("sed", PATTERN_READERS.sed.valued);
 	for (const arg of args(command)) {
 		if (arg === "--") return false;
 		if (arg.startsWith("--")) {
@@ -1300,7 +1224,8 @@ function editsInPlace(command: ShellCommand): boolean {
 			continue;
 		}
 		if (!arg.startsWith("-")) continue;
-		for (let k = 1; k < arg.length && !SED_VALUE_LETTERS.includes(arg[k]); k++) {
+		// The first letter that takes a value takes the rest of the word.
+		for (let k = 1; k < arg.length && !known.get(`-${arg[k]}`)?.takesValue; k++) {
 			if (arg[k] === "i") return true;
 		}
 	}
