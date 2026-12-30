@@ -5,11 +5,11 @@
 //! one the user's own keys set: with Caps Lock on, `type("Ab")` arrived as
 //! "aB"; a Control that sticky keys latched or locked turned a letter into a
 //! shortcut; with a second layout group active the keys typed that layout's
-//! characters. Keys are planned on the first group's unshifted and shifted
-//! levels (`keymap.rs`), so a run clears what would change those and puts the
-//! locks and the group back afterwards. Num Lock stays: it changes only keypad
-//! keys, which no plan types text with. A latch is not put back: the run's
-//! first key would have used it up.
+//! characters. Keys are planned on one group's unshifted and shifted levels
+//! (`keymap.rs`), so a run clears what would change those, locks that group,
+//! and puts the locks and the group back afterwards. Num Lock stays: it changes
+//! only keypad keys, which no plan types text with. A latch is not put back:
+//! the run's first key would have used it up.
 
 use x11rb::{
 	protocol::{
@@ -34,9 +34,9 @@ struct State {
 }
 
 impl State {
-	fn read(conn: &RustConnection) -> Result<Self, String> {
+	fn read(conn: &RustConnection, keyboard: u16) -> Result<Self, String> {
 		let state = conn
-			.xkb_get_state(xkb::ID::USE_CORE_KBD.into())
+			.xkb_get_state(keyboard)
 			.map_err(|error| error.to_string())?
 			.reply()
 			.map_err(|error| error.to_string())?;
@@ -53,16 +53,16 @@ impl State {
 		self.locked_mods & !num_lock
 	}
 
-	const fn is_neutral(self, num_lock: u16) -> bool {
+	const fn is_neutral(self, num_lock: u16, group: u8) -> bool {
 		self.stray_locks(num_lock) == 0
 			&& self.latched_mods == 0
-			&& self.locked_group == 0
+			&& self.locked_group == group
 			&& self.latched_group == 0
 	}
 
 	/// Names what keeps this state from neutral, as "locked Caps Lock,
 	/// latched Control, layout group 2".
-	fn describe(self, num_lock: u16) -> String {
+	fn describe(self, num_lock: u16, wanted: u8) -> String {
 		let named = |mask: u16, how: &'static str| {
 			MODIFIERS
 				.iter()
@@ -70,7 +70,7 @@ impl State {
 				.filter(move |&(bit, _)| mask & (1 << bit) != 0)
 				.map(move |(_, name)| format!("{how} {name}"))
 		};
-		let group = (self.locked_group != 0 || self.latched_group != 0).then(|| {
+		let group = (self.locked_group != wanted || self.latched_group != 0).then(|| {
 			format!(
 				"layout group {}",
 				i32::from(self.locked_group) + i32::from(self.latched_group) + 1
@@ -84,40 +84,43 @@ impl State {
 	}
 }
 
-/// The keyboard state cleared for one text run; [`Self::restore`] (or, on an
-/// unwind, dropping it) puts the locks and the group back.
+/// The keyboard state cleared for one run of text or a chord;
+/// [`Self::restore`] (or, on an unwind, dropping it) puts the locks and the
+/// group back.
 pub(super) struct NeutralKeyboard<'a> {
 	conn:     &'a RustConnection,
 	num_lock: u16,
+	/// The layout group the run is planned on.
+	group:    u8,
 	/// The state before the run, until it is put back.
 	before:   Option<State>,
 }
 
 impl<'a> NeutralKeyboard<'a> {
-	/// Clears the core keyboard's locked modifiers other than `num_lock`, its
-	/// latched modifiers and its layout group. Fails, with the state put
-	/// back, when the server leaves any of them set.
-	pub(super) fn clear(conn: &'a RustConnection, num_lock: u16) -> CoreResult<Self> {
-		let before = State::read(conn).map_err(failed)?;
-		if before.is_neutral(num_lock) {
-			return Ok(Self { conn, num_lock, before: None });
+	/// Clears the core keyboard's locked modifiers other than `num_lock` and
+	/// its latched modifiers, and locks layout `group`. Fails, with the state
+	/// put back, when the server leaves any of them otherwise.
+	pub(super) fn clear(conn: &'a RustConnection, num_lock: u16, group: u8) -> CoreResult<Self> {
+		let before = State::read(conn, xkb::ID::USE_CORE_KBD.into()).map_err(failed)?;
+		if before.is_neutral(num_lock, group) {
+			return Ok(Self { conn, num_lock, group, before: None });
 		}
-		let keyboard = Self { conn, num_lock, before: Some(before) };
+		let keyboard = Self { conn, num_lock, group, before: Some(before) };
 		latch_lock(
 			conn,
+			xkb::ID::USE_CORE_KBD.into(),
 			before.stray_locks(num_lock),
 			0,
-			before.locked_group != 0,
-			0,
+			(before.locked_group != group).then_some(group),
 			before.latched_mods,
 			-before.latched_group,
 		)
 		.map_err(failed)?;
-		let after = State::read(conn).map_err(failed)?;
-		if !after.is_neutral(num_lock) {
+		let after = State::read(conn, xkb::ID::USE_CORE_KBD.into()).map_err(failed)?;
+		if !after.is_neutral(num_lock, group) {
 			return Err(DesktopError::input_failed(format!(
 				"the keyboard's {} could not be cleared to type with; no input was sent",
-				after.describe(num_lock)
+				after.describe(num_lock, group)
 			)));
 		}
 		Ok(keyboard)
@@ -134,19 +137,20 @@ impl<'a> NeutralKeyboard<'a> {
 	}
 
 	/// Re-locks only the modifiers still clear and the group only while it is
-	/// still the first, so a lock or layout the user set during the run
+	/// still the run's, so a lock or layout the user set during the run
 	/// stands. A latch is not put back: the run's first key would have used it.
 	fn put_back(&mut self) -> Result<(), String> {
 		let Some(before) = self.before.take() else {
 			return Ok(());
 		};
-		let now = State::read(self.conn)?;
+		let now = State::read(self.conn, xkb::ID::USE_CORE_KBD.into())?;
 		let locks = before.stray_locks(self.num_lock) & !now.locked_mods;
-		let group = before.locked_group != 0 && now.locked_group == 0;
-		if locks == 0 && !group {
+		let group = (before.locked_group != self.group && now.locked_group == self.group)
+			.then_some(before.locked_group);
+		if locks == 0 && group.is_none() {
 			return Ok(());
 		}
-		latch_lock(self.conn, locks, locks, group, before.locked_group, 0, 0)
+		latch_lock(self.conn, xkb::ID::USE_CORE_KBD.into(), locks, locks, group, 0, 0)
 	}
 }
 
@@ -156,25 +160,38 @@ impl Drop for NeutralKeyboard<'_> {
 	}
 }
 
-/// One `LatchLockState`: sets the locks in `affect_locks` to `locks`, locks
-/// `group` when `lock_group`, and clears the latches in `clear_latches`.
+/// Locks layout `group` on master `keyboard`, leaving its modifiers alone.
+/// Fails when the server leaves another one in effect.
+pub(super) fn lock_group(conn: &RustConnection, keyboard: u16, group: u8) -> CoreResult<()> {
+	latch_lock(conn, keyboard, 0, 0, Some(group), 0, 0).map_err(failed)?;
+	if State::read(conn, keyboard).map_err(failed)?.locked_group != group {
+		return Err(DesktopError::input_failed(format!(
+			"the virtual keyboard did not take layout group {}; no input was sent",
+			group + 1
+		)));
+	}
+	Ok(())
+}
+
+/// One `LatchLockState` on `keyboard`: sets the locks in `affect_locks` to
+/// `locks`, locks `group` if given, and clears the latches in `clear_latches`.
 /// The server adds `group_latch_delta` to the current group latch.
 fn latch_lock(
 	conn: &RustConnection,
+	keyboard: u16,
 	affect_locks: u16,
 	locks: u16,
-	lock_group: bool,
-	group: u8,
+	group: Option<u8>,
 	clear_latches: u16,
 	group_latch_delta: i16,
 ) -> Result<(), String> {
 	conn
 		.xkb_latch_lock_state(
-			xkb::ID::USE_CORE_KBD.into(),
+			keyboard,
 			ModMask::from(affect_locks),
 			ModMask::from(locks),
-			lock_group,
-			xkb::Group::from(group),
+			group.is_some(),
+			xkb::Group::from(group.unwrap_or(0)),
 			ModMask::from(clear_latches),
 			group_latch_delta != 0,
 			group_latch_delta.cast_unsigned(),
@@ -204,13 +221,13 @@ mod tests {
 			locked_group,
 			latched_group,
 		};
-		assert!(state(NUM_LOCK, 0, 0, 0).is_neutral(NUM_LOCK));
+		assert!(state(NUM_LOCK, 0, 0, 0).is_neutral(NUM_LOCK, 0));
 		for stray in
 			[state(1 << 1, 0, 0, 0), state(0, 1 << 2, 0, 0), state(0, 0, 1, 0), state(0, 0, 0, 1)]
 		{
-			assert!(!stray.is_neutral(NUM_LOCK), "{stray:?}");
+			assert!(!stray.is_neutral(NUM_LOCK, 0), "{stray:?}");
 		}
-		let named = state(NUM_LOCK | (1 << 1) | (1 << 2), 1 << 2, 1, 0).describe(NUM_LOCK);
+		let named = state(NUM_LOCK | (1 << 1) | (1 << 2), 1 << 2, 1, 0).describe(NUM_LOCK, 0);
 		for part in ["locked Caps Lock", "locked Control", "latched Control", "layout group 2"] {
 			assert!(named.contains(part), "{named}");
 		}

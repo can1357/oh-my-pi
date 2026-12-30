@@ -124,6 +124,15 @@ export function resolveImageMaxEdge(target: ImageTokenizationTarget): number | u
 	return typeof edge === "number" && edge > 0 ? edge : undefined;
 }
 
+/**
+ * Longest image edge the reader accepts at any image count (`many-image-max-edge`),
+ * or undefined when its limit does not tighten or is unknown.
+ */
+export function resolveManyImageMaxEdge(target: ImageTokenizationTarget): number | undefined {
+	const edge = resolveImageAxes(target).manyImageMaxEdge;
+	return typeof edge === "number" && edge > 0 ? edge : undefined;
+}
+
 /** Benchmarked Snapcompact grid for the reader, if the catalog pins one. */
 export function resolveSnapcompactVariant(target: ImageTokenizationTarget): string | undefined {
 	const variant = resolveImageAxes(target).snapcompactVariant;

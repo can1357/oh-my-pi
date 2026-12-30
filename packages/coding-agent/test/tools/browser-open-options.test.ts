@@ -13,7 +13,6 @@ import {
 	buildHeadlessLaunchArgs,
 	closeLaunchedBrowser,
 	launchHeadlessBrowser,
-	removeUserDataDir,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/launch";
 import { resolveInitScriptSources } from "@oh-my-pi/pi-coding-agent/tools/browser/open-options";
 import { getTab, releaseAllTabs } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
@@ -105,6 +104,24 @@ describe("browser open options CDP helpers", () => {
 			expect(buildHeadlessLaunchArgs(vp, { headless, platform: os })).not.toContain(offscreen);
 		}
 	});
+
+	it.each(["chromium", "webkit", "own", "auto", "http://127.0.0.1:9"])(
+		"rejects argv it would ignore for app %p",
+		async app => {
+			const { invoke } = browserHost();
+			const error = await rejectionOf(
+				invoke({
+					action: "open",
+					name: "managed-argv",
+					app,
+					argv: ["--user-data-dir=/tmp/should-not-be-ignored"],
+				}),
+			);
+			expect(error).toMatchObject({
+				message: expect.stringContaining("argv needs `app` to be a browser executable path"),
+			});
+		},
+	);
 
 	it("rejects insecure and a downloads folder on the relay before opening a tab", async () => {
 		// No relay listens here, so an option refused only after connecting fails differently, and no test reaches a real one.
@@ -657,7 +674,6 @@ await Promise.withResolvers().promise;`;
 			});
 		} finally {
 			await closeLaunchedBrowser({ browser, userDataDir });
-			if (userDataDir) await removeUserDataDir(userDataDir);
 		}
 	}, 30_000);
 
