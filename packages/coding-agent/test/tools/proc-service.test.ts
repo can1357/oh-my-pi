@@ -563,6 +563,31 @@ describe("proc:// background jobs", () => {
 		}
 	});
 
+	it("names the agent of a running task job whose job id differs from its agent id", async () => {
+		// A workpool batch: job `LintPool-1-b1` runs on subagent `LintPool-1`. The job covers that agent, so the
+		// jobless-agents rows leave it out, and `agent://LintPool-1-b1` reaches no agent: the job row is where
+		// a caller learns the handle to message.
+		const manager = new AsyncJobManager({});
+		const registry = new AgentRegistry();
+		registry.register({ id: "LintPool-1", displayName: "LintPool-1", kind: "sub", parentId: "Main", session: null });
+		const batchId = runningJob(manager, "task", "LintPool-1-b1", {
+			id: "LintPool-1-b1",
+			agentId: "LintPool-1",
+			ownerId: "Main",
+		});
+		const session = toolSession(undefined, manager, { launch: false });
+		session.agentRegistry = registry;
+		try {
+			expect(batchId).toBe("LintPool-1-b1");
+			const list = await new ProcProtocolHandler().resolve(parseProc(), { session });
+			expect(list.content.split("\n")).toEqual([
+				expect.stringMatching(/^LintPool-1-b1 \[task\] running up \S+ — LintPool-1-b1 — agent:\/\/LintPool-1$/),
+			]);
+		} finally {
+			await manager.dispose();
+		}
+	});
+
 	it("keeps listing jobs and agents when the daemon hangs, flagging agents with no live turn", async () => {
 		const daemonSpy = vi.spyOn(daemonClient, "daemonClient").mockResolvedValue(
 			stubClient(async () => {

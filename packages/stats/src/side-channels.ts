@@ -29,7 +29,7 @@ const SIDE_CHANNEL_CATEGORIES: Record<string, readonly string[]> = {
 	find: ["find"],
 	thinking: ["auto-thinking"],
 	visualization: ["auto-graph"],
-	workflow: ["auto-prewalk", "auto-parallel", "unexpected-stop"],
+	workflow: ["auto-prewalk", "auto-parallel", "unexpected-stop", "yield-to-ask"],
 	memory: ["memory", "memory-relevance"],
 	rules: ["ttsr"],
 	composer: ["composer-prediction"],

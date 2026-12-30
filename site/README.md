@@ -1,7 +1,7 @@
 # site
 
 omp.sh — landing and docs for [omp](https://github.com/can1357/oh-my-pi),
-a [Stencil](https://stencil.so) product. React + Vite + Tailwind v4.
+a [Stencil](https://stencil.so) product. SolidJS + Vite, with an MDX manual.
 
 ```bash
 bun install
