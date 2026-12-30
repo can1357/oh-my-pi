@@ -548,6 +548,25 @@ describe("Command Code provider support", () => {
 		});
 	});
 
+	test.each([
+		["meta/muse-ember-1.1", "openai-responses", 1_048_576, { input: 0.07, output: 0.35, cacheRead: 0.002 }],
+		["minimax/minimax-m4", "openai-completions", 1_000_000, { input: 0.8, output: 3.1, cacheRead: 0.05 }],
+	])("lists %s with its Command Code capabilities and rates online and offline", async (id, api, window, cost) => {
+		const [discovered] = await discoverModels([{ id, context_length: window }]);
+		const bundled = byId(getBundledModels("commandcode"), id);
+		for (const model of [discovered, bundled]) {
+			expect(model).toMatchObject({
+				api,
+				reasoning: true,
+				thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max] },
+				input: ["text", "image"],
+				contextWindow: window,
+				maxTokens: 65_536,
+				cost: { ...cost, cacheWrite: 0 },
+			});
+		}
+	});
+
 	test("bills published premium bands above the threshold without shrinking deployment windows", async () => {
 		const cards = [
 			{

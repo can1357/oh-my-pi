@@ -181,7 +181,7 @@ pub(super) fn target(
 	let base = ctx.k.engine.config().vpid_base;
 	// A job's (or `$!`'s) program OS pid names the job's vproc: the signal
 	// reaches the program through it, and the job's state follows. A
-	// pipeline's `$!` names its last program, run by that stage's vproc.
+	// pipeline's `$!` names its last stage's vproc.
 	let named = u32::try_from(pid)
 		.ok()
 		.filter(|&p| p > 0)

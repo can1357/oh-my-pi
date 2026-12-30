@@ -16,6 +16,7 @@ import {
 	BtwHistoryStore,
 	getBtwLatestTurn,
 	getBtwRecordInject,
+	savedBtwRecord,
 } from "../../session/btw-history";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
 import { sideTernExe } from "../../tools/side-tern";
@@ -36,11 +37,6 @@ interface RunningBtw {
 }
 
 const CANCELLED_WHILE_STARTING = "The /btw question was cancelled before it started";
-
-/** The TUI-only `title` heading stays off the wire; hosts head a topic by its question. */
-function toRpcRecord({ title: _title, ...record }: BtwHistoryRecord): RpcBtwHistoryRecord {
-	return record;
-}
 
 export class RpcBtwController {
 	readonly #session: Pick<AgentSession, "model" | "runEphemeralTurn" | "sessionManager" | "settings">;
@@ -98,7 +94,7 @@ export class RpcBtwController {
 			}
 			const running: RunningBtw = { record, store, abort: new AbortController(), inject };
 			this.#running = running;
-			this.#output({ type: "btw_record", record: toRpcRecord(record) });
+			this.#output({ type: "btw_record", record: savedBtwRecord(record) });
 			if (epoch !== this.#epoch) {
 				// Cancelled or the session changed while the first checkpoint was written.
 				this.#finish(running, { status: "cancelled", updatedAt: Date.now() });
@@ -106,7 +102,7 @@ export class RpcBtwController {
 			}
 			// A macrotask: the `btw` response is written first, so it never trails this turn's frames.
 			setTimeout(() => void this.#run(running, trimmed, history, conversationKey), 0);
-			return toRpcRecord(record);
+			return savedBtwRecord(record);
 		} finally {
 			this.#startingTopic = undefined;
 		}
@@ -139,7 +135,7 @@ export class RpcBtwController {
 		if (running?.store === store) records.set(running.record.id, running.record);
 		return [...records.values()]
 			.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
-			.map(toRpcRecord);
+			.map(savedBtwRecord);
 	}
 
 	/**
@@ -253,7 +249,7 @@ export class RpcBtwController {
 		const inject = running.inject ? getBtwRecordInject(running.record) : undefined;
 		this.#output({
 			type: "btw_record",
-			record: toRpcRecord(running.record),
+			record: savedBtwRecord(running.record),
 			...(inject === undefined ? {} : { inject }),
 		});
 		const write = running.store.upsert(running.record).then(

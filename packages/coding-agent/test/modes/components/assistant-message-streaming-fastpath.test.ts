@@ -26,6 +26,7 @@ const msg = (content: Content, extra: Partial<AssistantMessage> = {}) =>
 interface Flags {
 	hideThinking?: boolean;
 	transient?: boolean;
+	reduceMotion?: boolean;
 }
 
 interface Block {
@@ -45,7 +46,7 @@ function block(flags: Flags = {}): Block {
 	const hideThinking = signal(flags.hideThinking ?? false);
 	const term = createTestTerminal(
 		() => ({ main: AssistantMessageBlock({ model: { message, transient, hideThinking } }) }),
-		{ columns: 100, rows: 80, theme: DARK },
+		{ columns: 100, rows: 80, theme: DARK, reduceMotion: () => flags.reduceMotion ?? false },
 	);
 	const rows = () => {
 		term.render();
@@ -81,6 +82,172 @@ function expectFollowsFresh(steps: AssistantMessage[], flags: Flags = {}, after?
 
 const thought = (thinking: string) => ({ type: "thinking", thinking }) as const;
 const said = (text: string) => ({ type: "text", text }) as const;
+
+describe("headline-only thinking in a terminal", () => {
+	/** The words painted bold, in order. */
+	const bold = (live: Block) =>
+		[...live.rows().matchAll(/\x1b\[1m(.*?)\x1b\[(?:22|0)?m/g)].map(([, run]) => Bun.stripANSI(run!)).filter(Boolean);
+	/** The painted text rows, trimmed, blank ones kept between them. */
+	const lines = (live: Block) =>
+		live
+			.plain()
+			.trim()
+			.split("\n")
+			.map(row => row.trim());
+
+	it("runs the headlines of adjacent items together as one paragraph", () => {
+		const live = block();
+		try {
+			live.message.set(
+				msg([
+					thought("**Locating v1.0.7 support**\n\n**Reviewing QUIC semantics.**\n\n<!-- -->"),
+					thought("**Checking `ReadHandshake` states**"),
+					said("Answer"),
+				]),
+			);
+			expect(lines(live)).toEqual([
+				"Locating v1.0.7 support... Reviewing QUIC semantics... Checking ReadHandshake states...",
+				"",
+				"Answer",
+			]);
+		} finally {
+			live.term.dispose();
+		}
+	});
+
+	it.each([
+		["the answer starts", said("Answer")],
+		["a tool call arrives", { type: "toolCall", id: "call_1", name: "read", arguments: {} } as const],
+	])("keeps only the current headline bold, dots included, until %s", (_, next) => {
+		const live = block({ transient: true });
+		const thoughts = [thought("**Reading files**\n\n**Checking `lease` tests**"), thought("**Fixing locks**")];
+		try {
+			live.message.set(msg(thoughts));
+			live.rows();
+			live.term.tick(740);
+			expect(lines(live)).toEqual(["Reading files... Checking lease tests... Fixing locks."]);
+			expect(bold(live).join("")).toBe("Fixing locks.");
+			live.message.set(msg([...thoughts, next]));
+			expect(lines(live)[0]).toBe("Reading files... Checking lease tests... Fixing locks...");
+			expect(bold(live)).toEqual([]);
+		} finally {
+			live.term.dispose();
+		}
+	});
+
+	it.each(["1. Reading files", "# Heading fix", "- Dashes", "> Quotes", "<div> layout", "2) Second"])(
+		"does not read a settled headline as a Markdown block: %s",
+		title => {
+			const live = block();
+			try {
+				live.message.set(msg([thought(`**${title}**\n\n**Checking tests**`)]));
+				expect(lines(live)).toEqual([`${title}... Checking tests...`]);
+			} finally {
+				live.term.dispose();
+			}
+		},
+	);
+
+	it.each([
+		["a body under its title", "**Weighing options**\n\nThe cache is cold.", "The cache is cold."],
+		["a sentence opening in bold", "**Note** that the cache is cold.", "Note that the cache is cold."],
+		["a bold list", "**First**\n- item", "- item"],
+	])("keeps %s as written, apart from its neighbours' headlines", (_, thinking, body) => {
+		const live = block();
+		try {
+			live.message.set(msg([thought("**Reading files**"), thought(thinking)]));
+			const rows = lines(live);
+			expect(rows.slice(0, 2)).toEqual(["Reading files...", ""]);
+			expect(rows.at(-1)).toBe(body);
+			expect(rows.slice(1).join("\n")).not.toContain("...");
+		} finally {
+			live.term.dispose();
+		}
+	});
+
+	it("types each title in place at every cut, then splits off a title whose body arrives", () => {
+		const live = block({ transient: true });
+		const second = "**Checking tests**";
+		try {
+			for (let end = 1; end <= second.length; end++) {
+				live.message.set(msg([thought("**Reading files**"), thought(second.slice(0, end))]));
+				const typed = second.slice(2, end).replace(/\*+$/, "").trim();
+				expect(lines(live)).toEqual([typed ? `Reading files... ${typed}` : "Reading files"]);
+			}
+			live.message.set(msg([thought("**Reading files**"), thought(`${second}\n\nThey fail.`)]));
+			expect(lines(live)).toEqual(["Reading files...", "", "Checking tests", "", "They fail."]);
+		} finally {
+			live.term.dispose();
+		}
+	});
+
+	it("does not take a title for a headline while its received body waits to be revealed", () => {
+		const live = block({ transient: true });
+		const revealing = { ...thought("**Checking tests**"), rawThinking: "**Checking tests**\n\nThey fail." };
+		try {
+			live.message.set(msg([thought("**Reading files**"), revealing]));
+			expect(lines(live)).toEqual(["Reading files...", "", "Checking tests"]);
+		} finally {
+			live.term.dispose();
+		}
+	});
+
+	it("paces the idle dots by the measured time between titles and settles on the ellipsis", () => {
+		const live = block({ transient: true });
+		const show = (...titles: string[]) => {
+			live.message.set(msg([thought(titles.map(title => `**${title}**`).join("\n\n"))]));
+			return lines(live)[0];
+		};
+		const after = (ms: number) => {
+			live.term.tick(ms);
+			return lines(live)[0];
+		};
+		try {
+			// Nothing measured yet: a third of 2.2s per step.
+			expect(show("One")).toBe("One");
+			expect([after(740), after(740), after(740), after(740)]).toEqual(["One.", "One..", "One...", "One."]);
+			// 3040ms after the first: the mean becomes 2620ms, so the first dot waits for 874ms.
+			after(80);
+			expect(show("One", "Two")).toBe("One... Two");
+			expect([after(860), after(20)]).toEqual(["One... Two", "One... Two."]);
+			live.transient.set(false);
+			expect(lines(live)[0]).toBe("One... Two...");
+		} finally {
+			live.term.dispose();
+		}
+	});
+
+	it("keeps the current headline's words on their rows while its dots cycle at the edge", () => {
+		// Around these widths "lock" fits its row with fewer dots than three.
+		for (let columns = 26; columns <= 36; columns++) {
+			const live = block({ transient: true });
+			try {
+				live.term.resize(columns, 20);
+				live.message.set(msg([thought("**Reading files**\n\n**Fixing lock**")]));
+				const layouts = new Set<string>();
+				for (let beat = 0; beat < 4; beat++) {
+					layouts.add(lines(live).join("\n").replace(/\.+$/, ""));
+					live.term.tick(740);
+				}
+				expect([columns, layouts.size]).toEqual([columns, 1]);
+			} finally {
+				live.term.dispose();
+			}
+		}
+	});
+
+	it("draws a still ellipsis under reduced motion", () => {
+		const live = block({ transient: true, reduceMotion: true });
+		try {
+			live.message.set(msg([thought("**Reading files**")]));
+			expect(lines(live)).toEqual(["Reading files..."]);
+			live.term.tick(900);
+			expect(lines(live)).toEqual(["Reading files..."]);
+		} finally {
+			live.term.dispose();
+		}
+	});
+});
 
 // Contract: a block that follows a streaming reply through every update MUST draw
 // exactly what a fresh block draws for the same reply — at every step. If they

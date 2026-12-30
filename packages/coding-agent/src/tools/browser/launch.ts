@@ -52,7 +52,13 @@ import stealthWorkerScript from "../puppeteer/13_stealth_worker.txt" with { type
 import { ToolError } from "../tool-errors";
 import { withDownload } from "../../downloads/activity";
 import { TOOL_TIMEOUTS } from "../tool-timeouts";
-import { findUserDataDirInArgs, gracefulKillTreeOnce, killTreeOnce, probeCdpResponse } from "./attach";
+import {
+	findUserDataDirInArgs,
+	gracefulKillTreeOnce,
+	keptProfileCacheArgs,
+	killTreeOnce,
+	probeCdpResponse,
+} from "./attach";
 
 export const DEFAULT_VIEWPORT = { width: 1365, height: 768, deviceScaleFactor: 1.25 };
 
@@ -1269,7 +1275,12 @@ export async function resolveSharedBrowserLaunchSpec(opts: {
 	});
 	return {
 		executablePath,
-		args: [...defaults.filter(arg => !ignored.has(arg)), "--no-startup-window", "--remote-debugging-port=0"],
+		args: [
+			...defaults.filter(arg => !ignored.has(arg)),
+			...keptProfileCacheArgs(),
+			"--no-startup-window",
+			"--remote-debugging-port=0",
+		],
 	};
 }
 
