@@ -285,9 +285,10 @@ impl std::error::Error for GlobError {}
 /// # Errors
 /// A malformed pattern or an unreadable root.
 pub async fn glob(fs: &Fs, root: &Path, opts: &GlobOptions) -> Result<Vec<GlobMatch>, GlobError> {
-	let pattern = match opts.pattern.trim() {
-		"" => "*",
-		pattern => pattern,
+	let pattern = if opts.pattern.trim().is_empty() {
+		"*"
+	} else {
+		&opts.pattern
 	};
 	let selector = Selector::new(pattern, opts.recursive).map_err(GlobError::Pattern)?;
 	let exclude = Selector::exclude(&opts.exclude).map_err(GlobError::Pattern)?;
@@ -672,6 +673,21 @@ mod tests {
 		assert_eq!(paths(&run(dir.path(), &limited).await), ["a.txt", "a/z.txt"]);
 		let dirs = GlobOptions { file_type: Some(FileType::Dir), ..options("*") };
 		assert_eq!(paths(&run(dir.path(), &dirs).await), ["a", "c", "c/d"]);
+	}
+
+	#[tokio::test]
+	async fn glob_preserves_spaces_in_a_nonblank_pattern() {
+		let (_mem, fs) = crate::testing::MemFs::with_files(&[
+			("mem://r/a", ""),
+			("mem://r/a ", ""),
+			("mem://r/ a", ""),
+		]);
+		let root = Path::new("mem://r");
+		let fs = Fs::new(&fs, root);
+		for name in ["a", "a ", " a"] {
+			assert_eq!(paths(&glob(&fs, root, &options(name)).await.unwrap()), [name]);
+		}
+		assert_eq!(paths(&glob(&fs, root, &options(" \t ")).await.unwrap()), [" a", "a", "a "]);
 	}
 
 	#[tokio::test(flavor = "multi_thread")]
