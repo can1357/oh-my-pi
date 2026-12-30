@@ -262,36 +262,38 @@ describe("models.yml input modality the catalog cannot express (#16342)", () => 
 		}
 	});
 
-	test("Persistent requires an explicit Responses opt-in on the model or its override", async () => {
-		const file = path.join(TempDir.createSync("models-config-persistent-").path(), "models.yml");
-		const id = "gpt-6.3-astra";
-		const proxy = { baseUrl, apiKey: "test", api: "openai-responses", models: [{ id, reasoning: true }] };
-		const enabled = { ...proxy, models: [{ id, reasoning: true, supportsPersistentThinking: true }] };
-		const providers = {
-			plain: proxy,
-			explicit: enabled,
-			overridden: { ...proxy, modelOverrides: { [id]: { supportsPersistentThinking: true } } },
-			disabled: { ...enabled, modelOverrides: { [id]: { supportsPersistentThinking: false } } },
-			chat: { ...enabled, api: "openai-completions" },
-		};
-		fs.writeFileSync(file, JSON.stringify({ providers }));
-		const authStorage = await AuthStorage.create(":memory:");
-		try {
-			const registry = new ModelRegistry(authStorage, file);
-			for (const provider of ["explicit", "overridden"]) {
-				const thinking = registry.find(provider, id)?.thinking;
-				expect(thinking?.efforts).toContain(Effort.Persistent);
-				expect(thinking?.effortMap?.persistent).toBe("disabled");
+	test.each(["gpt-6.3-astra", "custom-alias-25103"])(
+		"Persistent requires an explicit Responses opt-in for %s",
+		async id => {
+			const file = path.join(TempDir.createSync("models-config-persistent-").path(), "models.yml");
+			const proxy = { baseUrl, apiKey: "test", api: "openai-responses", models: [{ id, reasoning: true }] };
+			const enabled = { ...proxy, models: [{ id, reasoning: true, supportsPersistentThinking: true }] };
+			const providers = {
+				plain: proxy,
+				explicit: enabled,
+				overridden: { ...proxy, modelOverrides: { [id]: { supportsPersistentThinking: true } } },
+				disabled: { ...enabled, modelOverrides: { [id]: { supportsPersistentThinking: false } } },
+				chat: { ...enabled, api: "openai-completions" },
+			};
+			fs.writeFileSync(file, JSON.stringify({ providers }));
+			const authStorage = await AuthStorage.create(":memory:");
+			try {
+				const registry = new ModelRegistry(authStorage, file);
+				for (const provider of ["explicit", "overridden"]) {
+					const thinking = registry.find(provider, id)?.thinking;
+					expect(thinking?.efforts).toContain(Effort.Persistent);
+					expect(thinking?.effortMap?.persistent).toBe("disabled");
+				}
+				for (const provider of ["plain", "disabled", "chat"]) {
+					const thinking = registry.find(provider, id)?.thinking;
+					expect(thinking?.efforts).toContain(Effort.High);
+					expect(thinking?.efforts).not.toContain(Effort.Persistent);
+				}
+			} finally {
+				authStorage.close();
 			}
-			for (const provider of ["plain", "disabled", "chat"]) {
-				const thinking = registry.find(provider, id)?.thinking;
-				expect(thinking?.efforts).toContain(Effort.High);
-				expect(thinking?.efforts).not.toContain(Effort.Persistent);
-			}
-		} finally {
-			authStorage.close();
-		}
-	});
+		},
+	);
 
 	test("a custom provider does not take audio or video from another provider's row", async () => {
 		const file = path.join(TempDir.createSync("models-config-lent-input-").path(), "models.yml");

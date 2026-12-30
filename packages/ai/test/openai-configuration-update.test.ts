@@ -459,6 +459,45 @@ describe("openai-responses configuration_update", () => {
 	});
 
 	const proxy = { provider: "astra-proxy", baseUrl: "https://proxy.example.com/v1" };
+
+	it("uses request-level effort throughout a session that can switch to Persistent", async () => {
+		const persistentModel = buildModel({
+			...model,
+			...proxy,
+			supportsPersistentThinking: true,
+			compat: { supportsConfigurationUpdate: true },
+		} satisfies ModelSpec<"openai-responses">);
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const bodies: RequestBody[] = [];
+		const fetch: FetchImpl = async (_input, init) => {
+			bodies.push(JSON.parse(String(init?.body)) as RequestBody);
+			return sse(`resp_${bodies.length}`);
+		};
+		const messages: Context["messages"] = [];
+		for (const [index, reasoning] of (["high", "low", "persistent", "high"] as const).entries()) {
+			messages.push({ role: "user", content: `turn ${index + 1}`, timestamp: index });
+			const result = await streamOpenAIResponses(
+				persistentModel,
+				{ messages },
+				{ apiKey: "test-key", fetch, providerSessionState, sessionId: "persistent-effort-session", reasoning },
+			).result();
+			expect(result.stopReason).toBe("stop");
+			messages.push(result);
+		}
+
+		expect(bodies.map(requestEffort)).toEqual(["high", "low", "disabled", "high"]);
+		expect(
+			bodies.map(body =>
+				inputItems(body).map(item => (item.type === "configuration_update" ? item.type : item.role)),
+			),
+		).toEqual([
+			["user"],
+			["user", "assistant", "user"],
+			["user", "assistant", "user", "assistant", "user"],
+			["user", "assistant", "user", "assistant", "user", "assistant", "user"],
+		]);
+	});
+
 	it.each([
 		["disabled", { supportsConfigurationUpdate: false }, false, false],
 		["pro mode", undefined, true, false],

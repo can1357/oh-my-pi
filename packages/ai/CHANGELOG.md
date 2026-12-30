@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Opted-in Responses endpoints can send Persistent turn controls without changing the role of ordinary continuations ([#25103](https://github.com/can1357/oh-my-pi/pull/25103) by [@wlndysky](https://github.com/wlndysky)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

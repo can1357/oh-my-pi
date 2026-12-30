@@ -176,6 +176,7 @@ The ordinary reasoning depths are `minimal`, `low`, `medium`, `high`, `xhigh`, `
 For a custom `openai-responses` model, set `supportsPersistentThinking: true` on the
 model entry or its `modelOverrides` entry in `models.yml` only if the endpoint accepts
 `reasoning.effort: "disabled"` and developer messages with Persistent turn controls.
+For an unrecognized model ID or alias, also set `reasoning: true` on the model.
 Select `--thinking persistent` explicitly. A matching model name or an inherited list
 of efforts does not enable this mode.
 

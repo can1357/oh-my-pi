@@ -224,7 +224,15 @@ describe("custom Responses Persistent reasoning", () => {
 		const turn: Context = {
 			messages: [
 				...context.messages,
-				{ role: "developer", synthetic: true, content: "Task deadline: 12:00", timestamp: 1 },
+				{ role: "developer", synthetic: true, userInitiated: true, content: "Continue", timestamp: 1 },
+				{
+					role: "developer",
+					synthetic: true,
+					persistentControl: true,
+					content: "Task deadline: 12:00",
+					timestamp: 2,
+				},
+				{ role: "developer", synthetic: true, content: "Time reminder", timestamp: 3 },
 			],
 		};
 		const { fetch, requests } = captureFetch(() => responsesSse("sent"));
@@ -233,7 +241,7 @@ describe("custom Responses Persistent reasoning", () => {
 			expect(result.stopReason).toBe("stop");
 			expect(requests.at(-1)?.body).toMatchObject({
 				reasoning: { effort: reasoning === Effort.Persistent ? "disabled" : reasoning },
-				input: [{ role: "user" }, { role: "developer" }],
+				input: [{ role: "user" }, { role: "user" }, { role: "developer" }, { role: "user" }],
 			});
 		}
 	});

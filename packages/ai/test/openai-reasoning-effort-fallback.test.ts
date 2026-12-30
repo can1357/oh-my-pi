@@ -258,6 +258,34 @@ describe("OpenAI reasoning effort fallback retry", () => {
 		expect(bodies[2]?.tools).toHaveLength(1);
 	});
 
+	it("keeps Persistent independent of a remembered ordinary fallback and surfaces its rejection", async () => {
+		const persistentModel = model("openai-responses", "gpt-6-astra", "custom", "https://responses.example.test/v1", {
+			supportsPersistentThinking: true,
+		});
+		let acceptsPersistent = true;
+		const { fetch, bodies } = bodyFetch(body => {
+			const effort = responsesEffort(body);
+			if (effort === "high" || (effort === "disabled" && !acceptsPersistent)) {
+				return rejection(`Unsupported value: '${effort}'. Supported values are: 'low', 'medium'.`, {
+					param: "reasoning.effort",
+				});
+			}
+			return responsesSse();
+		});
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const run = (reasoning: OpenAIResponsesOptions["reasoning"]) =>
+			responses(persistentModel, fetch, { reasoning, providerSessionState, sessionId: "persistent-fallback" });
+
+		expect((await run("high")).stopReason).toBe("stop");
+		expect((await run("persistent")).stopReason).toBe("stop");
+		acceptsPersistent = false;
+		const unsupported = await run("persistent");
+		expect(unsupported.stopReason).toBe("error");
+		expect(unsupported.errorMessage).toContain("Unsupported value: 'disabled'");
+		expect((await run("high")).stopReason).toBe("stop");
+		expect(bodies.map(responsesEffort)).toEqual(["high", "medium", "disabled", "disabled", "medium"]);
+	});
+
 	it("does not leak an explicit-disable fallback into later normal turns", async () => {
 		const { fetch, bodies } = bodyFetch(body =>
 			responsesEffort(body) === "none" ? copilotUnsupported("none") : responsesSse(),
