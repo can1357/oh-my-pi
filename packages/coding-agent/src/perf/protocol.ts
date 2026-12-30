@@ -49,4 +49,10 @@ export interface PerfWindow {
 	/** Folded stack (`outer;…;inner`) → on-CPU self µs; the lightest stacks are summed under {@link OTHER_STACK}. */
 	stacks: Record<string, number>;
 	stalls: PerfStall[];
+	/**
+	 * Frame labels in {@link stacks} and {@link stalls} that name omp's own code, its dependencies or
+	 * the runtime: the only ones a digest (`./digest`) may name. Decided at capture, where a frame's
+	 * full URL is known. Absent in windows of older builds.
+	 */
+	app?: string[];
 }

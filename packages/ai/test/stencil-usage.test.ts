@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
+import { matchesUsageAccount, reserveUsageLimits } from "@oh-my-pi/pi-ai/auth/usage-report";
 import type { UsageFetchContext, UsageFetchParams, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { parseStencilRateLimitHeaders, stencilUsageProvider } from "@oh-my-pi/pi-ai/usage/stencil";
 
@@ -88,6 +88,30 @@ describe("Stencil Cloud usage", () => {
 		);
 		if (!revalidated) throw new Error("expected the cached report on 304");
 		expect(matchesUsageAccount(revalidated, login)).toBe(true);
+	});
+
+	it("reports a separate media budget as its own 30-day limit that leaves chat healthy", async () => {
+		const shared = {
+			rolling5h: { usedFraction: 0.1, state: "ok" },
+			weekly7d: { usedFraction: 0.2, state: "ok" },
+		};
+		const media30d = { usedFraction: 1, resetsAt: 1_902_000_000, state: "exhausted" };
+		let windows: object = shared;
+		await using server = Bun.serve({ port: 0, fetch: () => Response.json({ ...USAGE_BODY, windows }) });
+		const poll = () =>
+			stencilUsageProvider.fetchUsage({ ...params(), baseUrl: `http://127.0.0.1:${server.port}` }, { fetch });
+		expect((await poll())?.limits.map(limit => limit.window?.id)).toEqual(["5h", "7d"]);
+
+		windows = { ...shared, media30d };
+		const report = await poll();
+		if (!report) throw new Error("expected a usage report");
+		expect(report.limits[2]).toMatchObject({
+			label: "omp pass media",
+			window: { id: "30d", label: "30 Day", durationMs: 30 * 86_400_000, resetsAt: 1_902_000_000_000 },
+			status: "exhausted",
+		});
+		expect(report.limits[2].scope.shared).toBeUndefined();
+		expect(reserveUsageLimits(undefined, report, {}).map(limit => limit.window?.id)).toEqual(["5h", "7d"]);
 	});
 
 	it("parses the passive Stencil-Limit headers of an inference response", () => {

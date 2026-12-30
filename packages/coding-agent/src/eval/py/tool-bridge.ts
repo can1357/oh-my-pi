@@ -36,6 +36,7 @@ export interface PyToolBridgeEntry {
 	onText?: (chunk: string) => void;
 	/** Each file bridged `sh()` and `write()` calls change (`ToolBridgeOptions.onFileChange`). */
 	onFileChange?: (change: FileChange) => void;
+	onMedia?: (path: string) => void;
 	/** Cell collector used by bridged writes and mid-cell journal reads. */
 	touchLog?: CellTouchLog;
 	abortRequested?: () => boolean;
@@ -95,6 +96,7 @@ async function callSessionToolPromptOnAbort(name: string, args: unknown, entry: 
 		emitStatus: entry.emitStatus,
 		onText: entry.onText,
 		onFileChange: entry.onFileChange,
+		onMedia: entry.onMedia,
 		touchLog: entry.touchLog,
 	});
 	const signal = entry.shieldedSignal ?? entry.signal;

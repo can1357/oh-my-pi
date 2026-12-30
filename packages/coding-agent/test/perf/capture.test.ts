@@ -1,5 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { Profiler } from "node:inspector";
+import * as path from "node:path";
 import { summarizeProfile } from "@oh-my-pi/pi-coding-agent/perf/capture";
 
 function node(
@@ -74,6 +75,33 @@ describe("summarizeProfile", () => {
 		);
 		expect(Object.keys(summary.stacks)).toEqual(["redact (/x/pkg/secrets.ts:5);(regexp)"]);
 		expect(JSON.stringify(summary)).not.toContain(secret);
+	});
+
+	it("marks as omp's own only its sources and what they call, not extensions, evaluated code or data-named functions", () => {
+		const own = Bun.pathToFileURL(path.join(import.meta.dir, "../../src/cli.ts")).href;
+		const summary = summarizeProfile(
+			{
+				nodes: [
+					node(1, "(root)", "", -1, [2]),
+					node(2, "main", own, 0, [3, 4, 6, 8]),
+					node(3, "stringify", "", -1),
+					node(4, "hook", "file:///home/me/acme/extension.ts", 0, [5]),
+					node(5, "parse", "", -1),
+					// Evaluated code: no URL, but a line.
+					node(6, "cell", "", 0, [7]),
+					node(7, "sort", "", -1),
+					node(8, "notes for acme", own, 4, [9]),
+					node(9, "read", "node:fs", 9),
+				],
+				startTime: 0,
+				endTime: 4_000,
+				samples: [3, 5, 7, 9],
+				timeDeltas: [1_000, 1_000, 1_000, 1_000],
+			},
+			0,
+		);
+		const names = summary.app!.map(label => label.split(" (")[0]).sort();
+		expect(names).toEqual(["main", "read", "stringify"]);
 	});
 
 	it("names the stack that held most of a stall that mixes stacks", () => {
