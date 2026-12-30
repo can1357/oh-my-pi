@@ -1084,6 +1084,59 @@ describe("lsp regressions", () => {
 		expect(await hover(client)).toEqual({ contents: "string C.Target" });
 	});
 
+	it("keeps the bundled JSON server validating after the initial configuration push", async () => {
+		// vscode-json-language-server derives validation from every didChangeConfiguration and
+		// switches it off when `json.validate.enable` is absent; its empty pull report reads as "OK".
+		let validateEnabled = true;
+		fakeServer({ diagnosticProvider: true }, (message, server) => {
+			if (message.method === "workspace/didChangeConfiguration") {
+				const { settings } = message.params as { settings: { json?: { validate?: { enable?: boolean } } } };
+				validateEnabled = settings.json?.validate?.enable === true;
+			} else if (message.method === "textDocument/diagnostic") {
+				server.reply(message, { kind: "full", items: validateEnabled ? [diag("Expected comma")] : [] });
+			}
+		});
+		const bundled = DEFAULT_CONFIG.servers["vscode-json-language-server"]!;
+		useServers({ "vscode-json-language-server": { ...bundled, rootMarkers: [] } });
+		const target = path.join(cwd, "package.json");
+		await Bun.write(target, '{"name": "x"\n  "private": true }\n');
+
+		expect(await runLsp({ action: "diagnostics", file: target, timeout: 5 })).toContain("Expected comma");
+	}, 10_000);
+
+	it.each(["styles.css", "theme.scss"])(
+		"keeps the bundled CSS server validating %s after its configuration pull",
+		async name => {
+			// vscode-css-language-server pulls `workspace/configuration` for the document's language
+			// and fails on a null section, answering the diagnostic pull with an empty report.
+			let languageId = "";
+			let pull: RpcMessage | undefined;
+			fakeServer({ diagnosticProvider: true }, (message, server) => {
+				if (message.method === "textDocument/didOpen") {
+					const { textDocument } = message.params as { textDocument: { languageId: string } };
+					languageId = textDocument.languageId;
+				} else if (message.method === "textDocument/diagnostic") {
+					pull = message;
+					server.send({
+						id: "css-config",
+						method: "workspace/configuration",
+						params: { items: [{ section: languageId }] },
+					});
+				} else if (message.id === "css-config" && pull) {
+					const settings = (message.result as unknown[])[0];
+					server.reply(pull, { kind: "full", items: settings ? [diag("semi-colon expected")] : [] });
+				}
+			});
+			const bundled = DEFAULT_CONFIG.servers["vscode-css-language-server"]!;
+			useServers({ "vscode-css-language-server": { ...bundled, rootMarkers: [] } });
+			const target = path.join(cwd, name);
+			await Bun.write(target, ".x {\n  color: red\n}\n");
+
+			expect(await runLsp({ action: "diagnostics", file: target, timeout: 5 })).toContain("semi-colon expected");
+		},
+		10_000,
+	);
+
 	it("accepts dynamic capability registration and unregistration before semantic requests", async () => {
 		const server = fakeServer({ hoverProvider: true }, (message, srv) => {
 			if (message.method === "initialized") {

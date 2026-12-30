@@ -124,6 +124,17 @@
 		"rootMarkers": ["package.json", ".git"],
 		"initOptions": {
 			"provideFormatter": true
+		},
+		"settings": {
+			"css": {
+				"validate": true
+			},
+			"scss": {
+				"validate": true
+			},
+			"less": {
+				"validate": true
+			}
 		}
 	},
 	"vscode-json-language-server": {
@@ -133,6 +144,13 @@
 		"rootMarkers": ["package.json", ".git"],
 		"initOptions": {
 			"provideFormatter": true
+		},
+		"settings": {
+			"json": {
+				"validate": {
+					"enable": true
+				}
+			}
 		}
 	},
 	"tailwindcss": {
