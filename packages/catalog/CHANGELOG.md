@@ -2,15 +2,15 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity CLI model discovery now uses each signed-in account's ACP roster as authoritative, maps advertised effort variants back to bundled models, advertises only ladders every tagged account can serve, and scopes its cache to the signed-in account set ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
 
 - The omp pass now lists fal’s image, speech, and video models under the `stencil/fal/` prefix.
-
-### Fixed
-
-- Antigravity CLI model discovery now uses each signed-in account's ACP roster as authoritative, maps advertised effort variants back to bundled models, advertises only ladders every tagged account can serve, and scopes its cache to the signed-in account set ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.16] - 2026-12-29
 

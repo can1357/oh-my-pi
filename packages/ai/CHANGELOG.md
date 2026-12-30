@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Antigravity CLI now rejects unoffered models and efforts before sending them to `session/set_config_option` (rotating to an account that offers them) and resolves advertised effort aliases such as `-extra-high` ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
@@ -9,10 +13,6 @@
 - Added support for serving-priority tiers on Stencil models that offer them.
 - `/usage` now shows the omp pass media budget as a separate 30-day limit. When that budget runs out, image and speech requests switch to another Stencil login if available or report when the budget resets. Chat remains available on the original login.
 - Speech results identify the actual audio container when it differs from the requested one.
-
-### Fixed
-
-- Antigravity CLI now rejects unoffered models and efforts before sending them to `session/set_config_option` (rotating to an account that offers them) and resolves advertised effort aliases such as `-extra-high` ([#24810](https://github.com/can1357/oh-my-pi/pull/24810) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.16] - 2026-12-29
 
