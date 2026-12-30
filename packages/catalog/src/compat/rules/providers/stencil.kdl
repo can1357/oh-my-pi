@@ -18,6 +18,12 @@ provider "stencil" {
 	}
 	// The manager adds System One judges only for accounts with a pass.
 	dynamic-models-authoritative #true runners=#true
+	// `GET /v1/media/models` lists these kinds; each runs on the wire named here.
+	kind-apis {
+		image "openai-images"
+		tts "openai-speech"
+		video "openrouter-video"
+	}
 	// The roster's `listPrice` is the only list price for the pass; no same-id fills.
 	skip-cross-provider-reference-fills #true
 	// Pass models show struck-through list prices. Discovery reports the pool per row.
@@ -38,6 +44,12 @@ provider "stencil" {
 	image-count-budget 90
 	inline-image-byte-budget 58720256
 	request-body-byte-limit 67108864
+
+	// Served by our own SGLang, which enforces `x-grammar`. The hosts DeepSeek falls
+	// back to on OpenRouter (DeepInfra, Fireworks) accept the keyword and ignore it.
+	models "deepseek/deepseek-v4.1-flash" "meta/muse-glimmer-1.5" {
+		supports-argument-grammars #true
+	}
 
 	// The Messages route serves Claude's 5-minute cache and takes the
 	// `max_tokens: 0` pre-warm, which reads the entry and bills no output. The
@@ -357,6 +369,12 @@ provider "stencil" {
 
 	models "xai/grok-imagine-image-2.0" "xai/grok-imagine-image" {
 		kind "image"
+	}
+
+	// Cloud resumes a Gemini reply past the vendor's 65,536-token request limit, up to 128k.
+	models "google/gemini-4-*" {
+		clamp-output-to-model-max #true
+		max-tokens-ceiling 131072
 	}
 
 	models "jev-*" {

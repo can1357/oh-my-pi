@@ -116,7 +116,7 @@ const PHONON_VOICES = [
 	},
 ] as const;
 
-/** The voice catalog surfaced by settings, the `tts` tool, and ACP. */
+/** The voice catalog surfaced by settings and ACP. */
 export const TTS_LOCAL_VOICES: readonly TtsLocalVoiceSpec[] = PHONON_VOICES.map(({ id, label }) => ({ id, label }));
 
 /** Default voice within the default model. */

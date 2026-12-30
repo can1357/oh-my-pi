@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { executeBash } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
+import { executeBash, releaseShellSessions } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import { InternalUrlFilesystem } from "@oh-my-pi/pi-coding-agent/internal-urls/url-filesystem";
 import { BashRunAccess } from "@oh-my-pi/pi-coding-agent/tools/bash-access";
 import type { EditToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/edit";
@@ -15,12 +15,13 @@ import { trackedFilesPrefix } from "./helpers/tracked-files";
  * {@link BashRunAccess}. The script's last command writes `zz.end`, whose change report follows
  * every other.
  */
-async function runObserved(script: string, cwd: string): Promise<BashRunAccess> {
+async function runObserved(script: string, cwd: string, sessionKey?: string): Promise<BashRunAccess> {
 	const access = new BashRunAccess();
 	const end = path.join(cwd, "zz.end");
 	const done = Promise.withResolvers<void>();
 	const result = await executeBash(`${script}\necho end > zz.end`, {
 		cwd,
+		sessionKey,
 		timeout: 20_000,
 		filesystem: new InternalUrlFilesystem({
 			context: { cwd },
@@ -54,17 +55,40 @@ async function accessOf(script: string, cwd: string): Promise<string | undefined
 	return access.access().access;
 }
 
+beforeEach(async () => {
+	resetSettingsForTest();
+	await Settings.init({ inMemory: true, cwd: os.tmpdir() });
+});
+
+afterEach(async () => {
+	resetSettingsForTest();
+	await cleanupTempDirs();
+});
+
+it("keeps an exported BUN_OPTIONS for later calls, and still reports what their programs write", async () => {
+	const root = await tempDir(trackedFilesPrefix("omp-bash-access-env-"));
+	await initRepo(root);
+	const script = `require("node:fs").writeFileSync("child.txt", process.env.BUN_OPTIONS)`;
+	try {
+		await executeBash("export BUN_OPTIONS=--smol PYTHONPATH=mine", { cwd: root, sessionKey: root });
+		const access = await runObserved(
+			`printf '%s' "$BUN_OPTIONS $PYTHONPATH" > shell.txt\n'${process.execPath}' -e '${script}'`,
+			root,
+			root,
+		);
+		expect(await Bun.file(path.join(root, "shell.txt")).text()).toBe("--smol mine");
+		expect(await Bun.file(path.join(root, "child.txt")).text()).toStartWith("--smol");
+		const { changes } = await access.details();
+		expect(changes?.map(change => change.args?.path).sort()).toEqual([
+			path.join(root, "child.txt"),
+			path.join(root, "shell.txt"),
+		]);
+	} finally {
+		releaseShellSessions(root);
+	}
+});
+
 describe.skipIf(process.platform === "win32")("bash access", () => {
-	beforeEach(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true, cwd: os.tmpdir() });
-	});
-
-	afterEach(async () => {
-		resetSettingsForTest();
-		await cleanupTempDirs();
-	});
-
 	it("classes a run by the most consequential work it did: nothing < read < write < execute", async () => {
 		const root = await tempDir("omp-bash-access-");
 		await Bun.write(path.join(root, "a.txt"), "one\n");
