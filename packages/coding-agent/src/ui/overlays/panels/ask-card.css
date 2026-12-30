@@ -1,0 +1,25 @@
+/*
+ * An ask in Tern's dock (`omp.ask.card` in `omp.dock.dialog`): the dialog shrinks to the pane and clips, so the
+ * card gives way with it and its questions scroll over the action bar, which stays in view.
+ */
+[data-role="omp.dock.dialog"] > .sf-col[data-role="omp.ask.card"] {
+	min-height: 0;
+}
+
+/* The scroller runs to the card's edges (`--ask-x`), so the highlights that reach past the questions stay whole. */
+[data-role="omp.dock.dialog"] > [data-role="omp.ask.card"] > .sf-col[data-role="omp.ask.card.body"] {
+	min-height: 0;
+	margin-left: calc(0px - var(--ask-x, 0px));
+	margin-right: calc(0px - var(--ask-x, 0px));
+	padding-left: var(--ask-x, 0px);
+	padding-right: var(--ask-x, 0px);
+	overflow-x: hidden;
+	overflow-y: auto;
+	overscroll-behavior-y: contain;
+}
+
+/* It also covers the card's 14px gap to the action bar, so shadows (a swipe deck's buttons) end at the bar's line. */
+[data-role="omp.dock.dialog"] > [data-role="omp.ask.card"] > .sf-col[data-role="omp.ask.card.body"]:not(:last-child) {
+	margin-bottom: -14px;
+	padding-bottom: 14px;
+}

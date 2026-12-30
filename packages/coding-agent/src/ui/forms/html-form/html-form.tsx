@@ -30,6 +30,7 @@ import { idleCountdown } from "./countdown";
 import { type MediaState, pictureRowLimit } from "./media";
 import { actionKeyId, confirmKbd } from "../../keys/hints";
 import { keyTitle } from "../../styles/panels/common";
+import { AskCardBody } from "../../overlays/panels/ask-card";
 import { FoldSummaryNode } from "../../overlays/panels/ask-dialog";
 import { ActionButton } from "../../overlays/panels/common";
 import { fenced } from "../../transcript/figures/svg-figure";
@@ -565,7 +566,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 				model.action(act, event.key);
 			}}
 		>
-			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (props.skipNotice?.() ? "drop" : undefined)}>
+			<AskCardBody skipNotice={props.skipNotice} scroll={model.nativeScroll}>
 				{() => {
 					const parts = { model, media: props.media?.(), pictureRows: pictureRows() };
 					return [
@@ -577,7 +578,7 @@ export function HtmlFormDialog(props: HtmlFormProps): JSXNode {
 						...groups.map(group => Group({ ...parts, group, reveal: reveal() })),
 					];
 				}}
-			</col>
+			</AskCardBody>
 			{() => {
 				const notice = props.skipNotice?.();
 				return notice ? (

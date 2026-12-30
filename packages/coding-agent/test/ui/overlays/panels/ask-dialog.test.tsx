@@ -10,6 +10,7 @@ import { HtmlFormDialog, HtmlFormModel } from "../../../../src/ui/forms/html-for
 import { AskDialog, AskDialogModel } from "../../../../src/ui/overlays/panels/ask-dialog";
 import "../../../../src/ui/styles/panels/ask-dialog";
 import { keyGlyph } from "../../../../src/ui/styles/panels/common";
+import { nativeShell } from "../../../helpers/native-shell";
 
 const LONG_Q = `Which **approach** should we take for the \`migration\`? ${"This question is long and keeps going. ".repeat(12)}`;
 const questions = (): ExtensionAskDialogQuestion[] => [
@@ -48,6 +49,24 @@ const CASES: Record<string, () => ExtensionAskDialogQuestion[]> = {
 	"image-draft": questions,
 	esc: questions,
 };
+
+test("PageDown and PageUp scroll the native card (#25173)", async () => {
+	await using ui = await nativeShell(undefined, { features: ["scroll"] });
+	const model = new AskDialogModel(
+		questions(),
+		{ onSubmit() {}, onCancel() {}, onPrompt: async () => undefined },
+		{ terminalRows: () => 30 },
+	);
+	ui.shell.dock.slot("composer").set(() => AskDialog({ model }));
+	const { id } = ui.node("col", "body");
+	model.key("pageDown", undefined);
+	expect(ui.scrolls()).toEqual([[id, "page-down"]]);
+	model.key("pageUp", undefined);
+	expect(ui.scrolls()).toEqual([
+		[id, "page-down"],
+		[id, "page-up"],
+	]);
+});
 
 test("Submit sends with an earlier multi-select left empty instead of reopening it", () => {
 	const sent: ExtensionAskDialogResult[] = [];

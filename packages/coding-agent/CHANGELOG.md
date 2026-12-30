@@ -103,6 +103,7 @@
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
 
 ## [19.9.0] - 2026-12-29
+- In Tern, a question form taller than the window scrolls by wheel, touch and `PageUp`/`PageDown` with Cancel and Submit always in view, instead of being cut off while the transcript behind it moved ([#25173](https://github.com/can1357/oh-my-pi/issues/25173)).
 
 ### Breaking Changes
 

@@ -4,6 +4,7 @@
  * and host changes (focus, skip notice, the clock).
  */
 import { expect, test, vi } from "bun:test";
+import { keyEvent } from "../../helpers/input-harness";
 import { type NativeNode, nativeShell } from "../../helpers/native-shell";
 import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspEditorDecoration, TspSpan } from "@oh-my-pi/pi-wire";
@@ -943,6 +944,27 @@ test("PageDown and PageUp page through a question taller than the card before op
 	term.press("pageUp");
 	expect(shows("First question")).toBe(true);
 	expect([model.active(), model.row()]).toEqual([0, 0]);
+});
+
+test("PageDown and PageUp scroll the native form and leave its open question open (#25173)", async () => {
+	await using ui = await nativeShell(undefined, { features: ["scroll", "styles"] });
+	const model = new HtmlFormModel(
+		parseHtmlForm(`<form>${question(1)}${question(2)}</form>`),
+		{ onSubmit: noop, onCancel: noop },
+		{ native: () => true },
+	);
+	ui.shell.dock.slot("composer").set(() => HtmlFormDialog({ model }));
+	const { id } = ui.node("col", "body");
+	model.key(keyEvent("pageDown"));
+	expect(ui.scrolls()).toEqual([[id, "page-down"]]);
+	model.key(keyEvent("pageUp"));
+	expect(ui.scrolls()).toEqual([
+		[id, "page-down"],
+		[id, "page-up"],
+	]);
+	expect(model.active()).toBe(0);
+	// Without this sheet the dialog clips the form and there is nothing to scroll.
+	expect([...ui.stylesheets().keys()]).toContain("omp-ask-card");
 });
 
 test("PageDown and PageUp page through every field of a question with several fields before leaving it", () => {

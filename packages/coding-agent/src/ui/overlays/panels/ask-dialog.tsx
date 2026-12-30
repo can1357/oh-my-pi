@@ -14,7 +14,15 @@
  * same column in a scrolling box ({@link AskDialogModel} is what it reads).
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { type Accessor, type JSXNode, onCleanup, signal, untrack } from "@oh-my-pi/pi-tui";
+import {
+	type Accessor,
+	type JSXNode,
+	onCleanup,
+	type ScrollRequest,
+	type Signal,
+	signal,
+	untrack,
+} from "@oh-my-pi/pi-tui";
 import { replaceTabs, truncate } from "@oh-my-pi/pi-tui/text/width";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
@@ -31,6 +39,7 @@ import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../../uti
 import "../../styles/panels/ask-dialog";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
+import { AskCardBody } from "./ask-card";
 import { ActionButton } from "./common";
 
 /** Label of the free-text row in the terminal. */
@@ -234,6 +243,8 @@ export class AskDialogModel {
 	hidden = false;
 	/** PgUp/PgDn paging of the terminal body (rows, the painter clamps). */
 	pageOffset: number | undefined;
+	/** PgUp/PgDn paging of the native body, which Tern scrolls. */
+	readonly nativeScroll: Signal<ScrollRequest | undefined> = signal(undefined);
 	/** Where the terminal body was last scrolled (it moves as little as it can). */
 	scrollOffset = 0;
 	/** Seconds left on the countdown, if any. */
@@ -422,6 +433,10 @@ export class AskDialogModel {
 			case "pageDown":
 			case "pageUp":
 				this.pageOffset = (this.pageOffset ?? 0) + (nav === "pageDown" ? 1 : -1);
+				this.nativeScroll.update(previous => ({
+					by: nav === "pageDown" ? "page-down" : "page-up",
+					n: (previous?.n ?? 0) + 1,
+				}));
 				this.touch();
 				return true;
 			case "up":
@@ -848,7 +863,7 @@ export function AskDialog(props: AskDialogProps): JSXNode {
 			onSelect={(item, event) => model.rowEvent("select", event.key, item)}
 			onActivate={(item, event) => model.rowEvent("activate", event.key, item)}
 		>
-			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (skip() ? "drop" : undefined)}>
+			<AskCardBody skipNotice={skip} scroll={model.nativeScroll}>
 				{() => {
 					model.rev();
 					return model.questions.map((_, index) =>
@@ -859,7 +874,7 @@ export function AskDialog(props: AskDialogProps): JSXNode {
 						),
 					);
 				}}
-			</col>
+			</AskCardBody>
 			{() => {
 				const notice = skip();
 				return (
