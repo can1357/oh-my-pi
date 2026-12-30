@@ -3,7 +3,7 @@ import type { ToolSession } from "../registry";
 import { resolveToCwd } from "../path-utils";
 import { ToolError } from "../tool-errors";
 import type { BrowserParams } from "./actions";
-import { normalizeAppArgs } from "./attach";
+import { hasHeadlessSwitch, isChromiumBrowserExecutable, normalizeAppArgs } from "./attach";
 import { resolveCmuxKind } from "./cmux/rpc";
 import type { BrowserKind, PuppeteerBrowserKind } from "./registry";
 import { isRelayOnly, resolveRelayEndpoint, selectRelayKind } from "./relay/kind";
@@ -66,7 +66,11 @@ export function selectBrowserKind(
 			params.insecure && !args.includes("--ignore-certificate-errors")
 				? [...args, "--ignore-certificate-errors"]
 				: args;
-		return { kind: "spawned", path: exe, args: normalizeAppArgs(exe, required, session.cwd) };
+		const headed = params.headed !== undefined && isChromiumBrowserExecutable(exe) ? params.headed : undefined;
+		if (headed && hasHeadlessSwitch(args)) {
+			throw new ToolError("headed: true conflicts with --headless in argv. Remove the switch or set headed: false.");
+		}
+		return { kind: "spawned", path: exe, args: normalizeAppArgs(exe, required, session.cwd), headed };
 	}
 	const relayUrl = cfgBrowserRelayUrl.get(session.settings);
 	switch (app) {
