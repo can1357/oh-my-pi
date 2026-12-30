@@ -39,7 +39,7 @@ export default class AuthGateway extends Command {
 		}),
 		"session-memory": Flags.integer({
 			description:
-				"Megabytes of memory for conversations kept between turns (serve; default 128); the least recently used are dropped past it",
+				"Megabytes of memory for conversations kept between turns (serve; default 1024); the least recently used are dropped past it",
 		}),
 		strict: Flags.boolean({
 			description:

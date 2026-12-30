@@ -29,11 +29,11 @@ import { resetAccountScopedProviderSessionState } from "../provider-session-stat
 import type { Api, Context, Message, Model, ProviderSessionState } from "../types";
 
 /**
- * Default memory budget for retained sessions, in megabytes. Small enough for a
- * 1 GB host, and still about 50 conversations of 1 MB each. Past it the least
+ * Default memory budget for retained sessions, in megabytes: about 400
+ * conversations of 1 MB each. Small hosts need a lower one. Past it the least
  * recently used session is dropped; its next turn is sent to the provider in full.
  */
-export const AUTH_GATEWAY_SESSION_MEMORY_MB = 128;
+export const AUTH_GATEWAY_SESSION_MEMORY_MB = 1024;
 
 /**
  * Process memory a retained session costs, measured on Codex WebSocket sessions
