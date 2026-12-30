@@ -787,6 +787,8 @@ export interface CompiledProvider {
 	baseUrl?: string;
 	/** Env var naming an alternate base URL for that deployment; consumers keep override resolution in code. */
 	baseUrlEnv?: string;
+	/** Per-API suffixes on a managed gateway root or its models.yml override. */
+	apiPaths?: Partial<Record<Api, string>>;
 	/** The runtime creates a model manager even without a valid API key. */
 	allowUnauthenticated?: boolean;
 	/** OpenAI-compatible usage.cost is the full USD charge, or excludes upstream BYOK spend. */
@@ -795,6 +797,8 @@ export interface CompiledProvider {
 	dynamicModelsAuthoritative?: boolean;
 	/** The roster also covers non-chat runners, so unlisted runners are unavailable. */
 	dynamicRunnersAuthoritative?: boolean;
+	/** Keep discovered rows out of the bundle and never fall back to another key's cache. */
+	isolateModelCredentials?: boolean;
 	/** Generator backfills never copy reasoning/input/limits from same-id rows on other hosts. */
 	skipCrossProviderReferenceFills?: boolean;
 	/** Runtime discovery keeps a bundled row's display name instead of the live one. */

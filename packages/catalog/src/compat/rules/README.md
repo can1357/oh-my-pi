@@ -492,9 +492,14 @@ provider "sakana" {
     env "SAKANA_API_KEY" "FUGU_API_KEY"           // runtime API-key env fallback, in order
     base-url "https://api.sakana.ai/v1" {         // optional managed deployment URL (chat,
         env "SAKANA_BASE_URL"                     // discovery, usages, search); optional override env
+        // Multi-API gateways can add an api-path per transport, e.g.
+        // api-path "anthropic-messages" "/anthropic"
+        // Discovery and models.yml root overrides use the same suffixes.
     }
     reported-cost "total"                       // usage.cost in USD; "credits" adds upstream BYOK spend
-    dynamic-models-authoritative #true            // replaces bundled chat rows; add runners=#true to replace non-chat rows too
+    // Add runners=#true to replace non-chat rows too. With isolate-credentials=#true,
+    // discovery stays out of the bundle and offline lookups use only the current key's cache.
+    dynamic-models-authoritative #true            // replaces bundled chat rows
     allow-unauthenticated #true                   // runtime manager without a key
     skip-cross-provider-reference-fills #true     // generator never backfills from same-id rows elsewhere
     keep-bundled-names #true                      // discovery never renames a bundled row

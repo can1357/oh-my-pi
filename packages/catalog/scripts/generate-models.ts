@@ -91,6 +91,9 @@ const DISCOVERY_ONLY_PROVIDERS = new Set(["ollama", "vllm", "lm-studio", "litell
  * fallback-only policy below).
  */
 const CREDENTIAL_SCOPED_PROVIDERS = new Set([
+	...Object.values(providerEntries())
+		.filter(entry => entry.isolateModelCredentials)
+		.map(entry => entry.id),
 	"arkanecloud",
 	"neuralwatt",
 	"devin",

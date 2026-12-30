@@ -137,6 +137,15 @@ behavior {
 	retry-reset-timezone provider="zai" offset="+08:00"
 	retry-reset-timezone provider="zhipu-coding-plan" base-url="https://open.bigmodel.cn/api/coding/paas/v4" offset="+08:00"
 
+	// Aptible uses bare model IDs in both namespaces. GPT-5 Search only serves Chat Completions.
+	api-routes provider="aptible" default="openai-completions" {
+		route "anthropic-messages" prefix="claude-"
+		route "openai-completions" exact="gpt-5-search-api"
+		route "openai-responses" prefix="gpt-5" prefix="gpt-6"
+	}
+	// The keyed OpenAI list can include embedding models even when public metadata is unavailable.
+	exclude-models provider="aptible" substring="embed"
+
 	// Cloudflare AI Gateway namespace routing. The Workers AI prefix remains
 	// on the request id; the upstream namespaces are stripped.
 	api-routes provider="cloudflare-ai-gateway" {

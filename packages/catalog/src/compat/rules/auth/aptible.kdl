@@ -1,0 +1,9 @@
+auth "aptible" {
+	name "Aptible LLM Gateway"
+	login "api-key" {
+		auth-url "https://app.aptible.com/llm-gateway"
+		instructions "Create an LLM Key in the Aptible dashboard and copy its token"
+		prompt "Paste your Aptible LLM Key" placeholder="..."
+		validate "models-endpoint" label="Aptible" url="https://llm-gateway.aptible.com/openai/v1/models"
+	}
+}
