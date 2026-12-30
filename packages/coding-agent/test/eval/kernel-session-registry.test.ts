@@ -436,18 +436,22 @@ describe("kernel restart notice claim", () => {
 
 	it("with ttl 0 never expires and use resets the idle clock", async () => {
 		await using fake = claimingRegistry();
+		let now = 1_000_000;
+		using _clock = vi.spyOn(Date, "now").mockImplementation(() => now);
 		expect(await fake.cell("no ttl", { kernelIdleTtlMs: 0 })).toBe("none");
-		await Bun.sleep(70);
+		now += 70_000;
 		expect(fake.kernels[0]?.shutdowns).toBe(0);
-		const ttl = { kernelIdleTtlMs: 50 };
+		// A ttl far beyond any real wait: the clock is driven, so the proactive timer never races the test.
+		const ttl = { kernelIdleTtlMs: 60_000 };
 		expect(await fake.cell("arm", ttl)).toBe("none");
-		await Bun.sleep(30);
+		now += 40_000;
 		expect(await fake.cell("reuse", ttl)).toBe("none");
-		await Bun.sleep(30);
+		now += 40_000;
 		expect(fake.kernels[0]?.shutdowns).toBe(0);
-		await Bun.sleep(70);
-		expect(fake.kernels[0]?.shutdowns).toBe(1);
+		expect(await fake.cell("still alive", ttl)).toBe("none");
+		now += 60_001;
 		expect(await fake.cell("after expiry", ttl)).toBe("notice");
+		expect(fake.kernels[0]?.shutdowns).toBe(1);
 	});
 
 	it("does not expire mid-cell; expires one ttl after the cell settles", async () => {
@@ -586,16 +590,14 @@ describe("kernel restart notice claim", () => {
 	});
 
 	it("lazy expiry does not fire for a caller that disabled ttl after the deadline passed", async () => {
-		// Park the proactive timer: a gated execute holds inFlight>0 past the deadline, so expiry
-		// re-arms instead of firing. On release the last use touches with its captured ttl and
-		// re-arms in the future; fast-forward semantics are simulated by waiting past the original
-		// deadline after release with a ttl-0 caller arriving first.
+		// The watch is armed, then the clock passes its deadline while the proactive timer (60 s) is still far off, so
+		// the watch is overdue. Only the lazy check in acquireSession can expire it, and a ttl-0 caller must not run it.
 		await using fake = claimingRegistry();
-		const ttl = { kernelIdleTtlMs: 40 };
-		expect(await fake.cell("arm", ttl)).toBe("none");
-		// Disable before the deadline passes: disarm, then wait past where it would have fired.
+		let now = 1_000_000;
+		using _clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+		expect(await fake.cell("arm", { kernelIdleTtlMs: 60_000 })).toBe("none");
+		now += 60_001;
 		expect(await fake.cell("disable", { kernelIdleTtlMs: 0 })).toBe("none");
-		await Bun.sleep(90);
 		expect(fake.kernels[0]?.shutdowns).toBe(0);
 		expect(fake.kernels[0]?.alive).toBe(true);
 		expect(await fake.cell("still same kernel", { kernelIdleTtlMs: 0 })).toBe("none");
@@ -649,9 +651,22 @@ describe("kernel restart notice claim", () => {
 	});
 
 	it("a huge ttl does not overflow the timer and expire immediately", async () => {
+		const delays: number[] = [];
+		const realSetTimeout = globalThis.setTimeout;
+		using _timers = vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+			handler: () => void,
+			delay?: number,
+			...args: unknown[]
+		) => {
+			delays.push(Number(delay ?? 0));
+			return realSetTimeout(handler, delay, ...args);
+		}) as typeof setTimeout);
 		await using fake = claimingRegistry();
 		const ttl = { kernelIdleTtlMs: 2_147_483_647 + 60_000 };
 		expect(await fake.cell("arm", ttl)).toBe("none");
+		// The expiry timer is armed at the clamp; an unclamped delay overflows to ~1 ms and re-arms in a loop.
+		expect(delays).toContain(2_147_483_647);
+		expect(Math.max(...delays)).toBeLessThanOrEqual(2_147_483_647);
 		await Bun.sleep(90);
 		expect(fake.kernels[0]?.shutdowns).toBe(0);
 		expect(fake.kernels[0]?.alive).toBe(true);
@@ -670,6 +685,12 @@ describe("kernel restart notice claim", () => {
 			expect(await fake.cell("fresh", { kernelOwnerId: "new-owner", kernelIdleTtlMs: 0 })).toBe("notice");
 			expect(fake.kernels).toHaveLength(2);
 			const disposal = fake.registry.disposeByOwner("old-owner");
+			let settled = false;
+			void disposal.then(() => {
+				settled = true;
+			});
+			await Bun.sleep(10);
+			expect(settled).toBe(false);
 			fake.kernels[0]?.releaseShutdown?.();
 			await disposal;
 			expect(fake.kernels[0]?.shutdowns).toBe(1);
