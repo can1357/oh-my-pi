@@ -4,7 +4,7 @@
 
 ### Added
 
-- Desktop notifications for completed turns and pending questions now appear in Motty, including inside tmux with `allow-passthrough on`.
+- Desktop notifications for completed turns and pending questions now appear in Motty, including inside tmux with `allow-passthrough on` ([#25119](https://github.com/can1357/oh-my-pi/pull/25119) by [@docooler](https://github.com/docooler)).
 
 ## [19.9.0] - 2026-12-29
 
