@@ -435,6 +435,59 @@ describe("ModelRegistry runtime discovery", () => {
 		expect(await registry.refreshIfStale()).toBe(false);
 	});
 
+	test("syncModelsConfig adopts an edit, keeping cooldowns, and keeps the catalog when the edit does not load", async () => {
+		const gateway = (ids: string[]) => ({
+			gw: { baseUrl: GW, api: "openai-completions", auth: "none", models: ids.map(id => ({ id })) },
+		});
+		writeRawModelsJson(gateway(["first-model"]));
+		const registry = newRegistry(offline);
+		registry.suppressSelector("gw/first-model", Date.now() + 60_000);
+
+		rewriteModelsJson(gateway(["first-model", "added-model"]));
+		await Promise.all([registry.syncModelsConfig(), registry.syncModelsConfig()]);
+		expect(registry.find("gw", "added-model")).toBeDefined();
+		expect(registry.isSelectorSuppressed("gw/first-model")).toBe(true);
+
+		// A half-written file must not strip the providers a running session uses.
+		const repaired = new Date(fs.statSync(modelsJsonPath).mtimeMs + 2_000);
+		fs.writeFileSync(modelsJsonPath, '{ "providers": { "gw": ');
+		fs.utimesSync(modelsJsonPath, new Date(repaired.getTime() - 1_000), new Date(repaired.getTime() - 1_000));
+		await registry.syncModelsConfig();
+		expect(registry.find("gw", "added-model")).toBeDefined();
+
+		writeRawModelsJson(gateway(["repaired-model"]));
+		fs.utimesSync(modelsJsonPath, repaired, repaired);
+		await registry.syncModelsConfig();
+		expect(registry.find("gw", "repaired-model")).toBeDefined();
+		expect(registry.find("gw", "added-model")).toBeUndefined();
+	});
+
+	test("awaitBackgroundRefresh discovers a provider added while an earlier refresh is still in flight", async () => {
+		const slowHost = "http://127.0.0.1:9991";
+		const slow = provider(slowHost, "openai-models-list");
+		writeRawModelsJson({ slow });
+		const slowResponse = Promise.withResolvers<Response>();
+		const slowStarted = Promise.withResolvers<void>();
+		const registry = newRegistry(
+			routes({
+				[`${slowHost}/v1/models`]: () => {
+					slowStarted.resolve();
+					return slowResponse.promise;
+				},
+				[`${GW}/v1/models`]: { data: [{ id: "added-model" }] },
+			}),
+		);
+		registry.refreshInBackground();
+		await slowStarted.promise;
+
+		rewriteModelsJson({ slow, gw: provider(GW, "openai-models-list") });
+		const settled = registry.awaitBackgroundRefresh();
+		slowResponse.resolve(Response.json({ data: [{ id: "slow-model" }] }));
+		await settled;
+		expect(registry.find("gw", "added-model")).toBeDefined();
+		expect(registry.find("slow", "slow-model")).toBeDefined();
+	});
+
 	test("a provider's models land while a slower provider is still answering", async () => {
 		const slowHost = "http://127.0.0.1:9991";
 		writeRawModelsJson({

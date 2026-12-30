@@ -316,6 +316,7 @@ function controlTarget(
 async function resolveModelChange(session: ToolSession, selector: string): Promise<AgentKindModelChange> {
 	const { base: kind, level } = splitThinkingSuffix(selector, -1, MAX_THINKING_SUFFIX_OPTIONS);
 	await session.settings.reloadFromDisk();
+	await session.modelRegistry?.syncModelsConfig();
 	const denial = spawnDenial(session, kind);
 	if (denial) throw new Error(denial);
 	if (cfgTaskDisabledAgents.get(session.settings).includes(kind)) {

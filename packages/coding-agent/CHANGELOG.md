@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Providers and models added to `models.yml` while omp runs now work right away in `/model <name>`, `/switch <name>`, `/prewalk`, subagents, RPC and ACP, without opening a model picker or restarting ([#25188](https://github.com/can1357/oh-my-pi/issues/25188)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

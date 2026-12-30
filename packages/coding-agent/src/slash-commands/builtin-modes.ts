@@ -89,15 +89,26 @@ function resolveSessionModelSelector(
 /** A `/model` or `/switch` selection: the resolved model plus its `:<speed>` suffix, if any. */
 type ModelSwitch = ResolveCliModelResult & { speed?: ModelSpeed };
 
-/** Resolve a `/model` / `/switch` selector, splitting a `:<speed>` suffix off it as `--model` does (`opus:high:fast`). */
-function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): ModelSwitch {
-	const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () => session.modelRegistry.getAll());
-	return { ...resolveSessionModelSelector(base, session, settings), speed };
+/**
+ * Resolve a `/model` / `/switch` selector against the current models.yml, splitting a `:<speed>` suffix off it as
+ * `--model` does (`opus:high:fast`). A selector nothing matches is retried once in-flight discovery has settled.
+ */
+async function resolveModelSwitch(selector: string, session: AgentSession, settings: Settings): Promise<ModelSwitch> {
+	const registry = session.modelRegistry;
+	const resolve = (): ModelSwitch => {
+		const { base, speed } = splitCliModelSpeed(modelMentionSelector(selector), () => registry.getAll());
+		return { ...resolveSessionModelSelector(base, session, settings), speed };
+	};
+	await registry.syncModelsConfig();
+	const resolved = resolve();
+	if (resolved.model) return resolved;
+	await registry.awaitBackgroundRefresh();
+	return resolve();
 }
 
 /** TUI `/model <selector>` and `/switch <selector>`: a session-only switch, like a pick in either picker. */
 async function switchModelTui(selector: string, ctx: InteractiveModeContext): Promise<void> {
-	const { model, thinkingLevel, speed, warning } = resolveModelSwitch(selector, ctx.session, ctx.settings);
+	const { model, thinkingLevel, speed, warning } = await resolveModelSwitch(selector, ctx.session, ctx.settings);
 	if (!model) {
 		ctx.showError(`Unknown model: ${selector}`);
 		return;
@@ -569,7 +580,11 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				return;
 			}
 			const selector = command.args.trim();
-			const { model: match, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+			const {
+				model: match,
+				thinkingLevel,
+				speed,
+			} = await resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!match) {
 				return usage(
 					`Unknown model: ${selector}. Use ACP \`session/setModel\` for picker-driven selection or list available models with /model.`,
@@ -611,7 +626,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				await outputCurrentModel(runtime);
 				return;
 			}
-			const { model, thinkingLevel, speed } = resolveModelSwitch(selector, runtime.session, runtime.settings);
+			const { model, thinkingLevel, speed } = await resolveModelSwitch(selector, runtime.session, runtime.settings);
 			if (!model) return usage(`Unknown model: ${selector}`, runtime);
 			const speedError = speed && modelSpeedError(model, speed);
 			if (speedError) return usage(speedError, runtime);
@@ -807,6 +822,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				);
 				return;
 			}
+			await session.modelRegistry.syncModelsConfig();
 			const into = (restart ? args[1] : args[0]) ?? cfgPrewalkInto.get(runtime.settings);
 			const target = resolveAuthedModel(into, runtime);
 			if (typeof target === "string") return usage(target, runtime);

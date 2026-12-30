@@ -1121,13 +1121,15 @@ export async function openRpcSession(
 type RpcModelLookupSession = Pick<AgentSession, "getAvailableModels" | "modelRegistry">;
 
 /**
- * The available model with exactly this provider and id. Models missing from
+ * The available model with exactly this provider and id, after adopting any
+ * models.yml edit made since the last load. Models missing from
  * the current catalog wait for in-flight background discovery first: on cold
  * start, discovery-backed providers (proxy / ollama / etc.) populate seconds
  * after session ready. Catalog hits skip the wait, so the RPC queue is not
  * stalled behind unrelated discovery.
  */
 async function findRpcModel(session: RpcModelLookupSession, provider: string, modelId: string) {
+	await session.modelRegistry.syncModelsConfig();
 	const find = () => session.getAvailableModels().find(m => m.provider === provider && m.id === modelId);
 	const model = find();
 	if (model) return model;

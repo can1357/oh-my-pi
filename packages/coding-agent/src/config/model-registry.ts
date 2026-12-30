@@ -101,7 +101,7 @@ import { withThinkingCapability } from "@oh-my-pi/pi-catalog/thinking-capability
 import { apiServesKind, type InputModality, modelKind, type ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { isOfficialCodexApiUrl } from "@oh-my-pi/pi-catalog/wire/codex";
 import { STENCIL_PROVIDER, stencilCloudOriginOverride } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
-import { getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
+import { errorMessage, getAgentDir, isBunTestRuntime, logger, wrapFetchForExtraCa } from "@oh-my-pi/pi-utils";
 import { groupModelCandidates, resolveProviderModelReference } from "../config/model-resolver";
 import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
@@ -706,6 +706,9 @@ export class ModelRegistry {
 	#modelsConfigFile: ConfigFile<ModelsConfig>;
 	/** `null` means no config file; `undefined` invalidates the static snapshot. */
 	#lastStaticLoadMtime: number | null | undefined;
+	/** Mtime of the last edit {@link syncModelsConfig} refused because it does not load; skipped until the file changes. */
+	#rejectedConfigMtime?: number | null;
+	#configSync?: Promise<void>;
 	#registeredProviderSources: Set<string> = new Set();
 	#providerDiscoveryStates: Map<string, ProviderDiscoveryState> = new Map();
 	#cacheDbPath?: string;
@@ -1602,7 +1605,53 @@ export class ModelRegistry {
 	}
 
 	/**
-	 * Wait for any in-flight background model discovery to settle.
+	 * Adopt a models.yml edit before resolving or listing models outside the
+	 * model views (RPC, ACP, `/model`, subagent spawns), which use
+	 * {@link refreshIfStale}. Costs one `stat` when the file is unchanged. An
+	 * edited file is reloaded offline, keeping {@link suppressSelector}
+	 * cooldowns; a registry that has been online then re-runs discovery in the
+	 * background, which {@link awaitBackgroundRefresh} waits for. An edit that
+	 * does not load (a half-written file) leaves the current catalog in place.
+	 * Never rejects; concurrent calls share one reload.
+	 */
+	async syncModelsConfig(): Promise<void> {
+		if (this.#owner) return this.#owner.syncModelsConfig();
+		if (!this.#configSync) {
+			const mtime = this.#modelsConfigFile.getMtimeMs();
+			if (mtime === this.#lastStaticLoadMtime || mtime === this.#rejectedConfigMtime) return;
+			this.#configSync = this.#adoptEditedConfig(mtime)
+				.catch(error => {
+					logger.warn("models config reload failed", { error: errorMessage(error) });
+				})
+				.finally(() => {
+					this.#configSync = undefined;
+				});
+		}
+		await this.#configSync;
+	}
+
+	async #adoptEditedConfig(mtime: number | null): Promise<void> {
+		this.#modelsConfigFile.invalidate();
+		if (this.#modelsConfigFile.tryLoad().status === "error") {
+			this.#rejectedConfigMtime = mtime;
+			return;
+		}
+		this.#rejectedConfigMtime = undefined;
+		await this.refresh("offline", { keepSuppressedSelectors: true });
+		this.#queueCatalogLanded();
+		if (this.#lastOnlineRefreshAt === undefined) return;
+		// A refresh already in flight started from the old config: run after it instead of sharing it.
+		const inFlight = this.#backgroundRefresh;
+		this.#startBackgroundRefresh(
+			"online-if-uncached",
+			{ keepSuppressedSelectors: true },
+			inFlight && (() => inFlight),
+		);
+	}
+
+	/**
+	 * Adopt a models.yml edit ({@link syncModelsConfig}), then wait for any
+	 * in-flight background model discovery to settle.
 	 *
 	 * Background discovery started by {@link refreshInBackground} is
 	 * fire-and-forget; RPC consumers (e.g. `get_available_models`,
@@ -1612,13 +1661,14 @@ export class ModelRegistry {
 	 * Awaiting the tracked promise ensures the response reflects every
 	 * configured provider once the initial background refresh resolves.
 	 *
-	 * No-op when no refresh is in flight (`#backgroundRefresh` cleared in the
+	 * No wait when no refresh is in flight (`#backgroundRefresh` cleared in the
 	 * `finally` of `refreshInBackground` on completion). Resolves immediately
 	 * in that case so already-warm sessions are unaffected. Discovery errors
 	 * remain swallowed by `refreshInBackground`'s existing `.catch`.
 	 */
 	async awaitBackgroundRefresh(): Promise<void> {
 		if (this.#owner) return this.#owner.awaitBackgroundRefresh();
+		await this.syncModelsConfig();
 		if (this.#backgroundRefresh) {
 			await this.#backgroundRefresh;
 		}
@@ -6595,6 +6645,8 @@ export interface ModelRegistryOwner {
 	refreshInBackground(strategy: ModelRefreshStrategy): void;
 	/** {@link ModelRegistry.isBackgroundRefreshPending} on the owner. */
 	isBackgroundRefreshPending(): boolean;
+	/** {@link ModelRegistry.syncModelsConfig} on the owner. */
+	syncModelsConfig(): Promise<void>;
 	/** {@link ModelRegistry.awaitBackgroundRefresh} on the owner. */
 	awaitBackgroundRefresh(): Promise<void>;
 	/** {@link ModelRegistry.refreshIfStale} on the owner. */

@@ -117,6 +117,7 @@ function createRuntime() {
 		modelRegistry: {
 			getAll: (): FakeModel[] => session.getAvailableModels(),
 			getAvailable: (): FakeModel[] => session.getAvailableModels(),
+			syncModelsConfig: async () => {},
 			awaitBackgroundRefresh: async () => {},
 		},
 		setModel: async (_model: unknown) => {},

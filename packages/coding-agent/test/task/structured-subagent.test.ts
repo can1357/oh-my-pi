@@ -43,8 +43,10 @@ import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { liveAfterGc } from "../helpers/gc";
 
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { cfgRetryModelFallback } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgEvalToolsEnabled } from "@oh-my-pi/pi-coding-agent/eval/settings";
 import { cfgTaskEnableEffort } from "@oh-my-pi/pi-coding-agent/task/settings";
@@ -391,6 +393,26 @@ describe("structured subagent policy", () => {
 });
 
 describe("structured subagent dispatch", () => {
+	it("dispatches with a provider added to models.yml since the parent started", async () => {
+		mockDiscovery();
+		const dispatched = captureDispatch();
+		using dir = TempDir.createSync("omp-structured-models-config-");
+		const authStorage = createInMemoryAuthStorage();
+		try {
+			const modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"), {
+				cacheDbPath: dir.join("models.db"),
+			});
+			await Bun.write(
+				dir.join("models.yml"),
+				"providers:\n  added:\n    baseUrl: http://127.0.0.1:9/v1\n    api: openai-completions\n    auth: none\n    models:\n      - id: added-model\n",
+			);
+			await settle({ session: { ...session(), modelRegistry } });
+			expect(dispatched[0]?.modelRegistry?.find("added", "added-model")).toBeDefined();
+		} finally {
+			authStorage.close();
+		}
+	});
+
 	it("forwards parent-authorized model agents and exempts a level-tagged one from effort hints and the parent's effort", async () => {
 		mockDiscovery();
 		const inheritedAgent: AgentDefinition = { ...AGENT, name: "m1", model: ["b/y:high"], thinkingLevel: Effort.High };
@@ -869,6 +891,7 @@ describe("per-call model preflight", () => {
 				getAll: () => [target, painter],
 				getAvailable: (kind?: string) => (cold ? [] : kind === "chat" ? [target] : [target, painter]),
 				isBackgroundRefreshPending: () => refreshing === true,
+				syncModelsConfig: async () => {},
 			},
 		});
 	}
