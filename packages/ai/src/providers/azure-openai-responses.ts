@@ -13,7 +13,7 @@ import type {
 } from "../types";
 import { resolveCacheRetention } from "../utils";
 import { createAbortSourceTracker } from "../utils/abort";
-import { withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
+import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import type { RawHttpRequestDump } from "../utils/http-inspector";
 import {
@@ -168,9 +168,18 @@ const streamAzureOpenAIResponsesOnce = (
 					const reasoningEffortFallback: OpenAIReasoningEffortFallback | undefined = !requestSignal.aborted
 						? resolveOpenAIReasoningEffortFallback(error, capturedErrorResponse, params)
 						: undefined;
-					if (reasoningEffortFallback === undefined) throw error;
 					const retryMarker = `${reasoningEffortFallbackKey}:${String(reasoningEffortFallback)}`;
-					if (attemptedReasoningEffortFallbacks.has(retryMarker)) throw error;
+					if (reasoningEffortFallback === undefined || attemptedReasoningEffortFallbacks.has(retryMarker)) {
+						// The transport already retried this status or declined to; the stream replay must not resend it.
+						if (
+							!requestSignal.aborted &&
+							error instanceof OpenAIHttpError &&
+							AIError.isTransientStatus(error.status)
+						) {
+							transportExhaustedMessages.add(output);
+						}
+						throw error;
+					}
 					attemptedReasoningEffortFallbacks.add(retryMarker);
 					applyOpenAIReasoningEffortFallback(params, reasoningEffortFallback);
 					rawRequestDump.body = params;

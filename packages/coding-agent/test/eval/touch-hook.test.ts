@@ -344,6 +344,28 @@ with open(rooted, "wb") as f: f.write(b"written")`;
 	},
 );
 
+// The host would open a reported pipe to inspect it, taking a single-instance pipe from its client (#24762).
+describe.skipIf(process.platform !== "win32")("Windows touch hooks", () => {
+	const jsPipe = String.raw`const fs = require("node:fs");
+for (const pipe of ["\\\\.\\pipe\\omp-absent", "//./pipe/omp-absent"]) try { fs.openSync(pipe, "w"); } catch {}
+fs.writeFileSync("é.txt", "written");`;
+	const pyPipe = String.raw`for pipe in (r"\\.\pipe\omp-absent", "//./pipe/omp-absent"):
+    try: open(pipe, "wb")
+    except OSError: pass
+with open(u"\u00e9.txt", "wb") as f: f.write(b"written")`;
+	for (const [runtime, flag, code] of [
+		["node", "-e", jsPipe],
+		["bun", "-e", jsPipe],
+		[windowsPython, "-c", pyPipe],
+	] as const) {
+		it.skipIf(!Bun.which(runtime))(`${runtime}: reports a file but not a named pipe`, async () => {
+			const { cwd, frames, after } = await runHook(runtime, flag, code);
+			expect(frames).toEqual([{ body: touchFrame(cwd, targetName), connection: 1, before: "before" }]);
+			expect(after).toBe("written");
+		});
+	}
+});
+
 it.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
 	"writes the touch hook preload into the XDG cache",
 	async () => {

@@ -58,7 +58,7 @@ use crate::bash::{
 /// Version of the [`Image`] layout; part of the header and the build id.
 /// Also bumped when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains a
 /// variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 32;
+pub const FRAMES_VERSION: u32 = 34;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -96,6 +96,8 @@ struct Image {
 	bangs:     Vec<super::proc::Bang>,
 	/// Their commands' redirections still deciding ([`Kernel::deferrals`]).
 	deferrals: Vec<super::proc::Deferral>,
+	/// Virtual pids that name another vproc ([`Kernel::pid_owners`]).
+	owners:    Vec<(u32, Vpid, Vpid)>,
 }
 
 /// One fd object.
@@ -253,6 +255,8 @@ struct ProcImage {
 	/// This vproc's EXIT trap has already been started (a forked subshell
 	/// has no `Run` to keep the flag on).
 	exit_trap_run: bool,
+	/// This vproc runs a `>( … )` or a coprocess.
+	reader:        bool,
 	procsubs:      Vec<(u32, i32)>,
 	coprocs:       Vec<super::proc::Coproc>,
 	restore_opts:  Vec<BString>,
@@ -623,6 +627,7 @@ impl Shell {
 				stopped: p.stopped,
 				transient: p.transient,
 				exit_trap_run: p.exit_trap_run,
+				reader: p.reader,
 				procsubs: p.procsubs.clone(),
 				coprocs: p.coprocs.clone(),
 				restore_opts: p.restore_opts.clone(),
@@ -662,6 +667,12 @@ impl Shell {
 			mems: fds.mems,
 			bangs: k.bangs.clone(),
 			deferrals: k.deferrals.clone(),
+			owners: k
+				.pid_owners
+				.iter()
+				.filter(|&&(pid, _, job)| pid == job.0)
+				.copied()
+				.collect(),
 		};
 		let mut bytes = postcard::to_stdvec(&header).map_err(ExtError::Encode)?;
 		bytes.extend_from_slice(&postcard::to_stdvec(&image).map_err(ExtError::Encode)?);
@@ -809,6 +820,7 @@ impl Shell {
 			.into_iter()
 			.filter(|d| img.procs.iter().any(|p| p.vpid == d.vproc))
 			.collect();
+		k.pid_owners = img.owners;
 		let built = (0..img.fd_objs.len()).map(|_| None).collect();
 		let mut objs = FdRebuild {
 			objs: img.fd_objs,
@@ -860,6 +872,7 @@ impl Shell {
 			vp.pending_traps = p.pending_traps;
 			vp.stopped = p.stopped;
 			vp.exit_trap_run = p.exit_trap_run;
+			vp.reader = p.reader;
 			vp.procsubs = p.procsubs;
 			vp.coprocs = p.coprocs;
 			vp.restore_opts = p.restore_opts;
