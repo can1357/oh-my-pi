@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Antigravity CLI losing its live conversation when a rebuilt transcript drops plan, vibe, prewalk or continuation instructions that were never saved ([#22908](https://github.com/can1357/oh-my-pi/pull/22908) by [@JamieJ5926](https://github.com/JamieJ5926); fixes #22793).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
@@ -12,7 +16,6 @@
 
 ### Fixed
 
-- Fixed Antigravity CLI losing its live conversation when a rebuilt transcript drops plan, vibe, prewalk or continuation instructions that were never saved ([#22908](https://github.com/can1357/oh-my-pi/pull/22908) by [@JamieJ5926](https://github.com/JamieJ5926); fixes #22793).
 - Direct Anthropic Fast mode turns now report the served priority tier, count as premium requests, and reflect Anthropic's 2x Fast mode pricing without attributing primary Fast speed to unattested server-side fallbacks ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 - Several long replies streaming at once through `omp auth-gateway` to omp clients no longer use up its memory ([#24919](https://github.com/can1357/oh-my-pi/issues/24919))
 - `omp auth-gateway serve` now limits conversations kept between turns by memory (1 GB by default) as well as to 256, and drops the least recently used past it ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
