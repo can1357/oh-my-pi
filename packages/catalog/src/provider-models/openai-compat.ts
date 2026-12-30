@@ -3777,7 +3777,8 @@ export function openUncensoredModelManagerOptions(config?: ProviderConfig): Mode
 			const cost = perTokenPricingCost(entry.pricing);
 			return {
 				...model,
-				// The list has no reasoning flag; models that reason are separate `-thinking` rows.
+				// The list has no reasoning flag: `-thinking` rows reason, and the KDL rules
+				// upgrade the other ids verified to.
 				reasoning: classifyModel("openuncensored", model.id, { lenient: true }).thinkingVariant === true,
 				input: toInputCapabilities(entry.input_modalities),
 				// The list omits cache-read rates: keep the reviewed one, else estimate

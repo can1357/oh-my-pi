@@ -2634,7 +2634,9 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 
 ### Catalog model handling
 - **Provider entry (`openuncensored`)**: default model `deepseek-v4.1-flash-1214-uncensored`.
-- **Thinking controls**: the list has no reasoning flag, so only `-thinking` ids are treated as reasoning models. Each collapses with its base id into one model: thinking off calls the base id with no effort, and a tier calls the `-thinking` id with `reasoning_effort`. Tiers are low/medium/high, or low/high/max for DeepSeek.
+- **Thinking controls**: the list has no reasoning flag. Each `-thinking` id collapses with its base id into one model: a tier calls the `-thinking` id with `reasoning_effort`, and off calls the base id with `reasoning_effort: "none"`, because most base ids think by default. Other ids get thinking controls only where live requests showed that `high` thinks and `none` stops it; they are listed in `openuncensored.kdl`.
+- **Tiers**: the router answers 200 to any `reasoning_effort`, so only tiers that changed the thinking length live (2026-12-30) are offered: low/high for Qwen pairs, low/medium/high for Muse Glimmer and NemoChonk, low/high/max for GLM 5.3 and 5.3 Flash, low/max for Kimi K3.1 Pro, and a single `high` tier elsewhere.
+- **Always thinking**: Muse Glimmer and NemoChonk think even at `none`, so off sends the lowest tier. GLM 5.3 and 5.3 Flash still think for a line at times when off.
 - `abliterated-large-flash` and `abliterated-large-v2` classify as DeepSeek V4.1 Flash and GLM 5.3, the `base_model` the list gives them.
 - Reasoning is not carried between these modified weights and the models they derive from (`portable-reasoning #false`).
 - Runtime manager: `openUncensoredModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.

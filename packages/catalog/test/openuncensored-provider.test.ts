@@ -1,4 +1,5 @@
 import { expect, test, vi } from "bun:test";
+import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-completions";
 import {
 	applyChatCompletionsCompatPolicy,
 	type OpenAICompletionsParams,
@@ -62,26 +63,68 @@ test("OpenUncensored discovery maps rates and routes thinking to the `-thinking`
 	expect(deepseek.input).toEqual(["text", "image"]);
 	expect(deepseek.cost.input).toBeCloseTo(0.33);
 	expect(deepseek.cost.output).toBeCloseTo(1.32);
-	// An effort sent with thinking off would turn the bare twin's reasoning back on.
-	expect(deepseek).toMatchObject({
-		thinking: {
-			efforts: [Effort.Low, Effort.High, Effort.Max],
-			effortRouting: { off: deepseek.id, high: `${deepseek.id}-thinking` },
-		},
-		compat: { reasoningDisableMode: "omit" },
+	expect(deepseek.thinking).toMatchObject({
+		efforts: [Effort.High],
+		effortRouting: { off: deepseek.id, high: `${deepseek.id}-thinking` },
 	});
+	// The bare twin thinks by default, so off has to say so.
+	expect(request(deepseek)).toEqual({ model: deepseek.id, reasoning_effort: "none" });
 	// The router documents `reasoning_effort`, not Qwen's native `enable_thinking`.
 	expect(models.get("qwen3.8-27b-uncensored")).toMatchObject({
 		thinking: { effortRouting: { off: "qwen3.8-27b-uncensored", high: "qwen3.8-27b-uncensored-thinking" } },
-		compat: { thinkingFormat: "openai", reasoningDisableMode: "omit" },
+		compat: { thinkingFormat: "openai" },
 	});
 	expect(models.get("glm-5.3-uncensored")?.input).toEqual(["text"]);
-	// The list does not say whether a model without a twin reasons, so it offers no tiers.
-	expect(models.get("glm-5.3-uncensored")?.reasoning).toBe(false);
+	const glm = models.get("glm-5.3-uncensored")!;
+	expect(request(glm, Effort.Max)).toEqual({ model: glm.id, reasoning_effort: "max" });
+	expect(request(glm)).toEqual({ model: glm.id, reasoning_effort: "none" });
 
 	const qwen = models.get("qwen3.8-27b-uncensored")!;
 	expect(request(qwen, Effort.High)).toEqual({ model: "qwen3.8-27b-uncensored-thinking", reasoning_effort: "high" });
-	expect(request(qwen)).toEqual({ model: "qwen3.8-27b-uncensored" });
+	expect(request(qwen)).toEqual({ model: "qwen3.8-27b-uncensored", reasoning_effort: "none" });
+});
+
+test("OpenUncensored offers no off switch on models that always think, and no tiers on unverified ones", async () => {
+	const { fetch } = listFetch([
+		row("muse-glimmer-1.5-30b-uncensored", ["text"], "0.00000015", "0.0000006"),
+		row("muse-glimmer-1.5-30b-uncensored-thinking", ["text"], "0.00000015", "0.0000006"),
+		row("mythomax-l2-13b", ["text"], "0.0000001", "0.0000001"),
+		row("kimi-k3.1-pro-uncensored", ["text", "image"], "0.00000225", "0.0000045"),
+	]);
+	const specs = (await openUncensoredModelManagerOptions({ fetch }).fetchDynamicModels?.()) ?? [];
+	const models = new Map(collapseBuiltVariants(specs.map(spec => buildModel(spec))).map(model => [model.id, model]));
+	expect(models.get("muse-glimmer-1.5-30b-uncensored")?.thinking).toMatchObject({
+		efforts: [Effort.Low, Effort.Medium, Effort.High],
+		requiresEffort: true,
+	});
+	expect(models.get("mythomax-l2-13b")?.reasoning).toBe(false);
+	// Its lineage reasons mandatorily elsewhere; this router can turn it off.
+	const kimi = models.get("kimi-k3.1-pro-uncensored")!;
+	expect(kimi.thinking?.requiresEffort).toBeFalsy();
+	expect(request(kimi)).toEqual({ model: kimi.id, reasoning_effort: "none" });
+});
+
+test("OpenUncensored bills the streamed usage.cost, not the list-price estimate", async () => {
+	const { fetch: list } = listFetch([row("mythomax-l2-13b", ["text"], "0.000001", "0.000002")]);
+	const spec = (await discoverById(openUncensoredModelManagerOptions({ fetch: list }))).get("mythomax-l2-13b")!;
+	const chunks = [
+		{ choices: [{ index: 0, delta: { content: "OK" }, finish_reason: "stop" }] },
+		// The list price would make this $0.0012.
+		{ choices: [], usage: { prompt_tokens: 1000, completion_tokens: 100, total_tokens: 1100, cost: 0.0005 } },
+	];
+	const body = [...chunks.map(chunk => JSON.stringify({ id: "1", model: spec.id, ...chunk })), "[DONE]"]
+		.map(data => `data: ${data}\n\n`)
+		.join("");
+	const result = await streamOpenAICompletions(
+		buildModel(spec),
+		{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+		{
+			apiKey: "ou-test",
+			fetch: async () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+		},
+	).result();
+	expect(result.usage.input).toBe(1000);
+	expect(result.usage.cost.total).toBeCloseTo(0.0005, 10);
 });
 
 test("OpenUncensored discovery drops unserved models and never estimates cached tokens as free", async () => {

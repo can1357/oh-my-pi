@@ -31,38 +31,61 @@ provider "openuncensored" {
 			limits context=1000000
 		}
 		model "kimi-k3.1-pro-uncensored" name="Kimi K3.1 Pro Uncensored" {
-			reasoning #false
-			input "text"
+			reasoning #true
+			input "text" "image"
 			cost input=2.25 output=4.5 cache-read=0.225 cache-write=0
 			limits context=1000000
 		}
-		model "glm-5.4-uncensored" name="GLM 5.4 Uncensored" {
-			reasoning #false
-			input "text"
-			cost input=1.4 output=4.4 cache-read=0.26 cache-write=0
-			limits context=131072
-		}
 	}
 
-	// `/v1/models` carries no reasoning metadata, but a `-thinking` id is the
-	// reasoning route of its bare twin: discovery marks only those as reasoning, and
-	// the pair collapses into one model whose thinking toggle picks the wire id. The docs send
-	// `reasoning_effort` to these ids without listing its values; DeepSeek V4.1
-	// Flash takes its lineage's ladder.
+	// `/v1/models` carries no reasoning metadata. A `-thinking` id collapses with
+	// its bare twin into one model whose thinking toggle picks the wire id. The
+	// router answers 200 to any `reasoning_effort`, even an unknown one, so the
+	// ladders below list only tiers that changed the thinking length live
+	// (2026-12-30); lineages where no tier did get a single on tier.
 	models "*-thinking" {
-		thinking-efforts "low" "medium" "high"
+		thinking-efforts "high"
 	}
-	class "deepseek" {
+	class "qwen" {
 		models "*-thinking" {
-			thinking-efforts "low" "high" "max"
+			thinking-efforts "low" "high"
 		}
+	}
+	// These two think even at `none`, so off sends the lowest tier.
+	models "muse-glimmer-1.5-30b-uncensored" "muse-glimmer-1.5-30b-uncensored-thinking" \
+		"nemochonk-nano-95b-a7b-uncensored" "nemochonk-nano-95b-a7b-uncensored-thinking" {
+		thinking-efforts "low" "medium" "high"
+		thinking-requires-effort #true
+	}
+
+	// Ids without a `-thinking` twin that reason at `high` and stop at `none`,
+	// verified live 2026-12-30. Most reason by default, so they need the off switch;
+	// the GLM 5.3 Flash and Kimi K3.1 lineages would otherwise inherit mandatory reasoning.
+	// Both GLMs still think for a line at times when off.
+	models "glm-5.3-uncensored" "glm-5.3-flash-uncensored" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "high" "max"
+		thinking-requires-effort #false
+	}
+	models "kimi-k3.1-pro-uncensored" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "low" "max"
+		thinking-requires-effort #false
+	}
+	models "abliterated-large-flash" "abliterated-large-v2" "abliterated-model" "aion-labs-aion-3-0" \
+		"aion-labs-aion-3-0-mini" "cyberheabsy" "gemma-4-26b-a4b-uncensored" "gemma-4-uncensored" "hermes-4-405b" \
+		"hy4-uncensored" "inkling-2-mini-uncensored" "inkling-2-small-uncensored" "l3.1-euryale-70b" \
+		"ling-3.1-flash-uncensored" "magnum-v4-72b" "mimo-v2.6-flash-abliterated" "olafangensan-glm-4.7-flash-heretic" \
+		"qwen3.6-35b-a3b-uncensored" "qwen3.8-27b-uncensored-fast" "remm-slerp-l2-13b" "weaver" {
+		thinking-upgrade-neutral #true
+		thinking-efforts "high"
 	}
 
 	models "*" {
 		// The documented control, for every lineage (no `enable_thinking`).
 		thinking-format "openai"
-		// Off picks the bare twin, which does not reason unless an effort is sent.
-		reasoning-disable-mode "omit"
+		// Bare ids reason by default on most lineages; `none` is the documented off.
+		reasoning-disable-mode "none-effort"
 		// Modified weights classify as the lineage they derive from, but their
 		// reasoning is not carried to or from it.
 		portable-reasoning #false
