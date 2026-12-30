@@ -1446,6 +1446,7 @@ describe("BtwController while working", () => {
 		expect(isSettled(card.node)).toBe(false);
 
 		consumeQueued(session);
+		await drain();
 		expect(isSettled(card.node)).toBe(true);
 		expect(nodeText(card.node)).not.toContain("Back in the editor");
 	});
@@ -1801,6 +1802,42 @@ describe("BtwController while working", () => {
 		focus(ctx, focusedSession(answering()));
 		await controller.placeNotes();
 		expect(ctx.shell.transcript.blocks()).toHaveLength(0);
+	});
+
+	it("keeps an aside sent after a /btw follow-up on its topic when a rebuild restores the cards (#24926)", async () => {
+		const turn = vi
+			.fn((_args: SpanTurnArgs) => Promise.resolve(reply("Next answer.")))
+			.mockImplementationOnce(() => Promise.resolve(reply("First answer.")))
+			.mockImplementationOnce(() => Promise.resolve(reply("Follow-up answer.")))
+			.mockImplementationOnce(() => Promise.resolve(reply("Second answer.")));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		Object.assign(ctx.sessionManager, { getBranch: () => [{ id: "leaf-1", type: "custom" }] });
+		setNative(ctx.shell, true);
+		const controller = track(new BtwController(ctx));
+		const settle = async (calls: number) => {
+			await until(() => turn.mock.calls.length === calls);
+			await controller.flush();
+			await drain();
+		};
+
+		expect(await controller.askWhileWorking(said("first question"))).toBe(true);
+		await settle(1);
+		notesIn(ctx.shell)[0]!.press("btw-reply");
+		expect(await controller.submitFollowUp("follow-up question")).toBe(true);
+		await settle(2);
+		expect(await controller.askWhileWorking(said("second question"))).toBe(true);
+		await settle(3);
+
+		await controller.placeNotes();
+		expect(cardText(ctx, "second question")).toContain("Second answer.");
+
+		// The next run's topic replaces the aside's request; the finished /btw one is still behind the stored topic.
+		controller.endWorkingSpan("finished");
+		expect(await controller.askWhileWorking(said("next run"))).toBe(true);
+		await settle(4);
+		await controller.placeNotes();
+		expect(transcriptCards(ctx, "second question")).toHaveLength(1);
 	});
 
 	it("folds the newest open side card with each Tab, then leaves Tab to the composer", async () => {
