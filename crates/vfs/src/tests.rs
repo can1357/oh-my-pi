@@ -1585,6 +1585,70 @@ fn touch_changes_rejects_malformed_batches_before_attribution() {
 	]);
 }
 
+/// A metadata probe can take the pipe's only instance before the client.
+#[cfg(windows)]
+#[tokio::test]
+async fn touches_leave_a_single_instance_pipe_for_its_client() {
+	use tokio::net::windows::named_pipe::ServerOptions;
+
+	let id = "vfs-test-touch-pipe";
+	let collector = Fs::native()
+		.with_change_sink(Arc::new(ChangeLog::default()))
+		.change_collector()
+		.unwrap();
+	let _route = TouchRoute::register(id.into(), collector).unwrap();
+	for (i, prefix) in [r"\\.\pipe\", r"\\?\pipe\", "//./PIPE/"]
+		.into_iter()
+		.enumerate()
+	{
+		let leaf = format!("omp-vfs-touch-{}-{i}", std::process::id());
+		let name = format!(r"\\.\pipe\{leaf}");
+		let _server = ServerOptions::new()
+			.first_pipe_instance(true)
+			.max_instances(1)
+			.create(&name)
+			.unwrap();
+		let reported = format!("{prefix}{leaf}");
+		let reported = Path::new(&reported);
+		assert_eq!(report_filtered_touch(id, reported), TouchDisposition::Handled);
+		assert!(report_touch(id, reported));
+		std::fs::OpenOptions::new()
+			.write(true)
+			.open(&name)
+			.unwrap_or_else(|err| panic!("{name}: {err}"));
+	}
+}
+
+#[cfg(windows)]
+#[test]
+fn device_paths_through_a_volume_or_share_are_files() {
+	for file in [
+		r"\\.\C:\repo\file",
+		r"\\server\share\pipe\file",
+		r"\\.\UNC\server\share\file",
+		r"\\.\Volume{b75e2c83-0000-0000-0000-602f00000000}\file",
+		r"\\.\HarddiskVolume3\file",
+		r"\\.\GLOBALROOT\Device\HarddiskVolume3\file",
+		r"\\?\C:\repo\file",
+		r"\\?\unc\server\share\file",
+		r"\\?\Volume{b75e2c83-0000-0000-0000-602f00000000}\file",
+	] {
+		assert!(!is_windows_device(Path::new(file)), "{file}");
+	}
+	for device in [
+		r"\\.\COM1",
+		r"\\server\pipe\x",
+		r"\\?\UNC\server\pipe\x",
+		r"\\.\UNC\server\pipe\x",
+		r"\\.\GLOBALROOT\Device\NamedPipe\x",
+		r"\\?\COM1",
+		r"\\?\unc\server\pipe\x",
+		r"\\?\GLOBALROOT\Device\NamedPipe\x",
+	] {
+		assert!(is_windows_device(Path::new(device)), "{device}");
+	}
+}
+
 #[test]
 fn touch_routes_isolate_concurrent_collectors() {
 	let dir = TempDir::new("touch-routes");

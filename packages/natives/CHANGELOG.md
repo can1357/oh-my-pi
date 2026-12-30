@@ -10,15 +10,14 @@
 ### Fixed
 
 - A shell command that finishes successfully no longer reports that it was cancelled ([#23588](https://github.com/can1357/oh-my-pi/pull/23588) by [@eggpeat](https://github.com/eggpeat))
-- Read selected Finder files with `readMacFileUrlsFromClipboard()` and keep original Linux clipboard image encodings with `readImageFromClipboard({ preserveEncoding: true })`.
-- Unix process shells can forward `SIGTERM` with `Shell.run({ termSignal })` and leave the stop deadline to `Process.terminate({ group: true, rootForwardsTerm: true })` ([#24644](https://github.com/can1357/oh-my-pi/issues/24644), [#24944](https://github.com/can1357/oh-my-pi/pull/24944) by [@ArcueidMP](https://github.com/ArcueidMP)).
-- Added `Shell.runStreams()` to read stdout and stderr as separate byte streams while retaining shell session state ([#24340](https://github.com/can1357/oh-my-pi/pull/24340) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
+- On Windows, file change tracking no longer opens named pipes and devices that a tracked program or shell command is about to open ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).
+- Pressing Enter now opens URLs typed by the `computer` tool into Helium's address bar on macOS ([#24950](https://github.com/can1357/oh-my-pi/pull/24950) by [@krax1337](https://github.com/krax1337)).
+- The embedded direnv builtin now reads a watch list from direnv releases before 2.32.3, which name the fields `Path`, `Modtime` and `Exists`. An `.envrc` whose `watch_file` ran one of those releases re-executed on every command instead of being reused ([#24972](https://github.com/can1357/oh-my-pi/pull/24972) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed async WASM initialization staying stuck on the first error, so a later call can retry with a different source ([#24825](https://github.com/can1357/oh-my-pi/pull/24825) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.9.0] - 2026-12-29
 
 ### Added
-
-### Fixed
 
 - On Unix, use `Shell.run({ termSignal })` to forward `SIGTERM` and `Process.terminate({ group: true, rootForwardsTerm: true })` to enforce the shutdown deadline for the process group ([#24644](https://github.com/can1357/oh-my-pi/issues/24644), [#24944](https://github.com/can1357/oh-my-pi/pull/24944) by [@ArcueidMP](https://github.com/ArcueidMP)).
 - Added `Shell.runStreams()` to read stdout and stderr as separate byte streams while preserving shell session state ([#24340](https://github.com/can1357/oh-my-pi/pull/24340) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
@@ -30,8 +29,6 @@
 ## [19.8.16] - 2026-12-29
 
 ### Added
-
-### Fixed
 
 - Read Finder file selections from the macOS clipboard with `readMacFileUrlsFromClipboard()`, and preserve original clipboard image formats on Linux with `readImageFromClipboard({ preserveEncoding: true })`.
 
