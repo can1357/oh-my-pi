@@ -131,10 +131,8 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	const requested = timeout ?? (session.strictJobScope ? TOOL_TIMEOUTS.bash.default : 0);
 	const seconds = maxTimeout > 0 ? Math.min(requested || maxTimeout, maxTimeout) : requested;
 	const deadline = seconds > 0 ? new ShellDeadline(seconds * 1000) : undefined;
-	// An explicit positive `timeout` is the caller's own deadline for the command, so the cell's runtime-work
-	// watchdog must not cut the cell off first (the `bash` tool pauses it the same way). When `timeout` is
-	// omitted or zero, the cell watchdog stays armed alongside any `tools.maxTimeout` or strict-job-scope
-	// default applied above. The caller's abort reaches the command either way.
+	// An explicit positive `timeout` is the caller's deadline, so the cell watchdog pauses for it, as it does
+	// for the `bash` tool. Omitted or zero, the watchdog stays armed.
 	const callerDeadline = typeof timeout === "number" && timeout > 0;
 	const result = await withBridgeTimeoutPause(callerDeadline ? options.emitStatus : undefined, () =>
 		executeBash(command, {

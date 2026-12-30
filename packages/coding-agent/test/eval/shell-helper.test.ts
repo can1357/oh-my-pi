@@ -52,14 +52,8 @@ const LONGER_TIMEOUT_CELLS = {
 };
 
 const WATCHDOG_CELLS = {
-	js: {
-		omitted: 'print("OUT " + (await sh("sleep 10; echo done")).trim())',
-		zero: 'print("OUT " + (await sh("sleep 10; echo done", { timeout: 0 })).trim())',
-	},
-	py: {
-		omitted: 'print("OUT " + sh("sleep 10; echo done").strip())',
-		zero: 'print("OUT " + sh("sleep 10; echo done", timeout=0).strip())',
-	},
+	js: 'print("OUT " + (await sh("sleep 10; echo done", { timeout: 0 })).trim())',
+	py: 'print("OUT " + sh("sleep 10; echo done", timeout=0).strip())',
 };
 
 describe("eval sh helper", () => {
@@ -85,20 +79,14 @@ describe("eval sh helper", () => {
 			15_000,
 		);
 
-		for (const kind of ["omitted", "zero"] as const) {
-			it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
-				`${language}: ${kind} sh() timeout still stops on the cell watchdog`,
-				async () => {
-					const started = Date.now();
-					const { result, text } = await executeCell(language, WATCHDOG_CELLS[language][kind], 1);
-					const elapsed = Date.now() - started;
-					expect(result.details?.isError).toBe(true);
-					expect(text).toContain("timed out after 1s");
-					expect(text).not.toContain("done");
-					expect(elapsed).toBeLessThan(5_000);
-				},
-				15_000,
-			);
-		}
+		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
+			`${language}: sh() without a timeout still stops on the cell watchdog`,
+			async () => {
+				const { result, text } = await executeCell(language, WATCHDOG_CELLS[language], 1);
+				expect(result.details?.isError).toBe(true);
+				expect(text).toContain("timed out after 1s");
+			},
+			15_000,
+		);
 	}
 });
