@@ -2721,6 +2721,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#applyTranscriptPresenters();
 
 		this.session.setSessionBeforeSwitchReconciler?.(async () => {
+			this.#hidePlanReview();
 			await this.#liveCommandController.stop();
 			await this.#quiesceVibeForSessionSwitch();
 		});

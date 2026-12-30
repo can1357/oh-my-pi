@@ -4,7 +4,12 @@ import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
-import type { Extension, ExtensionAPI } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import type {
+	Extension,
+	ExtensionAPI,
+	PlanReviewResolvedEvent,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions/types";
+import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
@@ -142,6 +147,59 @@ describe("session teardown ordering", () => {
 			expect(oldSeen).toEqual([]);
 			expect(newSeen).toEqual(["b"]);
 		} finally {
+			await h.dispose();
+		}
+	});
+
+	it("dismisses a Plan Review on ctx.reload instead of letting Enter approve it without its input guard", async () => {
+		const guarded = Promise.withResolvers<string>();
+		const reload = Promise.withResolvers<void>();
+		const resolved = Promise.withResolvers<PlanReviewResolvedEvent>();
+		const h = await createModeWithExtension(pi => {
+			pi.on("plan_review_requested", (event, ctx) => {
+				ctx.ui.onTerminalInput(() => {
+					if (ctx.getPendingPlanReview()?.reviewId !== event.reviewId) return;
+					guarded.resolve(event.reviewId);
+					return { consume: true };
+				});
+			});
+			pi.on("plan_review_resolved", event => resolved.resolve(event));
+			pi.registerCommand("rl", {
+				description: "Reload with a Plan Review open",
+				handler: async (_args, ctx) => {
+					await ctx.openPlanReview();
+					await reload.promise;
+					await ctx.reload();
+				},
+			});
+		});
+		try {
+			h.authStorage.keys.setRuntime("anthropic", "test-key");
+			const manager = h.session.sessionManager;
+			await manager.ensureOnDisk();
+			await h.mode.handlePlanModeCommand();
+			const planPath = resolveLocalUrlToPath("local://test-plan.md", {
+				getArtifactsDir: () => manager.getArtifactsDir(),
+				getSessionId: () => manager.getSessionId(),
+			});
+			await Bun.write(planPath, "# Test\n\nCreate a file.");
+			const prompt = spyOn(h.session, "prompt").mockResolvedValue(undefined as never);
+
+			const runner = h.session.extensionRunner!;
+			const running = runner.getCommand("rl")!.handler("", runner.createCommandContext());
+			await h.term.waitFor(rows => rows.some(row => row.includes("Approve and execute")), 2000);
+			h.term.press("enter");
+			const reviewId = await guarded.promise;
+
+			reload.resolve();
+			await running;
+			h.term.press("enter");
+
+			expect(await resolved.promise).toMatchObject({ reviewId, choice: undefined, by: "local" });
+			await h.term.waitFor(rows => !rows.some(row => row.includes("Approve and execute")));
+			expect(prompt).not.toHaveBeenCalled();
+		} finally {
+			reload.resolve();
 			await h.dispose();
 		}
 	});
