@@ -344,30 +344,72 @@ describe("discard_changes", () => {
 		}
 	});
 
-	it("does not probe where it cannot place the directory a git command runs in", () => {
-		fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+	it("asks without a probe where it does not know the directory for certain, also on a clean tree", () => {
 		fs.mkdirSync(path.join(repo, "sub"));
+		const commands = [
+			"cd missing; git reset --hard",
+			"cd missing && git reset --hard",
+			"mkdir -p new && cd new && git reset --hard",
+			'cd "$WORK" && git reset --hard',
+			'cd "$WORK" && cd sub && git reset --hard',
+			"cd $PWD && git reset --hard",
+			"cd local://notes && git reset --hard",
+			"cd @local://notes && git reset --hard",
+			"cd - && git reset --hard",
+			"cd sub && cd - && git reset --hard",
+			"pushd sub && popd && git checkout .",
+			// The `cd` may fail or not run while the line goes on.
+			"ls; cd sub; git reset --hard",
+			"ls && cd sub && make; git reset --hard",
+			"ls && cd sub || git reset --hard",
+			"ls || cd sub && git reset --hard",
+			"! cd sub && git reset --hard",
+			"ls; cd sub & git reset --hard",
+			"{ cd sub; }; git reset --hard",
+			"env -C . git reset --hard",
+			"sudo -D . git checkout .",
+			`git -C "$PWD/sub" checkout .`,
+			"git -C missing reset --hard",
+			'git --git-dir="$DOT" reset --hard',
+			"git --git-dir=missing.git --work-tree=. reset --hard",
+			"git --work-tree=missing reset --hard",
+			"GIT_WORK_TREE=$DOT git reset --hard",
+		];
 		const ask = spyOn(GuardProbeBudget.prototype, "ask");
 		try {
-			for (const command of [
-				'cd "$WORK" && git reset --hard',
-				"env -C . git reset --hard",
-				"sudo -D . git checkout .",
-				// `$PWD` is not expanded, in a `cd` or a `-C`.
-				"cd $PWD && git reset --hard",
-				`git -C "$PWD/sub" checkout .`,
-			]) {
-				expect({ command, decision: bashApproval(repo, command) }).toEqual({ command, decision: "exec" });
+			for (const content of ["one\n", "two\n"]) {
+				fs.writeFileSync(path.join(repo, "a.txt"), content);
+				for (const command of commands) {
+					expect({ command, rule: ruleOf(bashApproval(repo, command)) }).toEqual({
+						command,
+						rule: "discard_changes",
+					});
+				}
 			}
-			// A leading `cd` to a directory the guard cannot place leaves the start unknown to the probes.
-			expect(bashApproval(repo, "cd @local://notes && git reset --hard")).toBe("exec");
-			expect(bashApproval(repo, "cd local://notes && git reset --hard")).toBe("exec");
 			expect(ask).not.toHaveBeenCalled();
-			// An absolute `-C` names its directory wherever the command runs.
-			expect(ruleOf(bashApproval(repo, `env -C /tmp git -C ${repo} reset --hard`))).toBe("discard_changes");
-			expect(ask).toHaveBeenCalled();
 		} finally {
 			ask.mockRestore();
+		}
+	});
+
+	it("checks an existing directory a `cd` leads to for work to lose", () => {
+		fs.mkdirSync(path.join(repo, "sub"));
+		const commands = [
+			"cd sub && git reset --hard",
+			// Execution takes a leading `cd` onto an existing directory off the line.
+			"cd sub; git reset --hard",
+			"ls && cd sub && ls && git reset --hard",
+			"cd sub && cd .. && git reset --hard",
+			`cd missing; git -C ${repo} reset --hard`,
+			`cd "$WORK"; cd ${repo} && git reset --hard`,
+			`env -C /tmp git -C ${repo} reset --hard`,
+		];
+		for (const command of commands) {
+			expect({ command, decision: bashApproval(repo, command) }).toEqual({ command, decision: "exec" });
+		}
+		fs.writeFileSync(path.join(repo, "a.txt"), "two\n");
+		for (const command of commands) {
+			expect({ command, rule: ruleOf(bashApproval(repo, command)) }).toEqual({ command, rule: "discard_changes" });
 		}
 	});
 

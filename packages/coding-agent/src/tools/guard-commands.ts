@@ -58,6 +58,12 @@ export interface ShellCommand {
 	 */
 	cwd: string | undefined;
 	/**
+	 * `cwd` where the guard knows it for certain, `undefined` anywhere else: `cwd` takes every `cd`
+	 * to succeed, while this counts one only for the commands that `&&` runs after it, and follows no
+	 * `cd -` or `popd`.
+	 */
+	certainCwd: string | undefined;
+	/**
 	 * Directory the shell is in when it runs the command, where it opens its redirections: `cwd`
 	 * without the wrapper's directory option.
 	 */
@@ -353,13 +359,15 @@ function changeDirectory(command: ShellCommand, dirs: ShellDirectories, home: st
 
 /**
  * The simple command `stage` runs from `cwd`, as `unwrapped` unwraps it, or `undefined` when it
- * runs none that reads anything; `piped` when an earlier pipeline stage feeds it. The program runs
- * in an unknown directory when a wrapper's directory option moves it (`env -C`).
+ * runs none that reads anything; `certainCwd` as in {@link ShellCommand.certainCwd}, `piped` when an
+ * earlier pipeline stage feeds it. The program runs in an unknown directory when a wrapper's
+ * directory option moves it (`env -C`).
  */
 function shellCommand(
 	stage: ShellStageCommand,
 	unwrapped: UnwrappedCommand | undefined,
 	cwd: string | undefined,
+	certainCwd: string | undefined,
 	piped: boolean,
 ): ShellCommand | undefined {
 	const argv = unwrapped?.argv ?? [];
@@ -373,6 +381,7 @@ function shellCommand(
 		pipedInput: piped && !stage.stdinReplaced,
 		pipedOutput: stage.pipedOutput,
 		cwd: unwrapped?.moved ? undefined : cwd,
+		certainCwd: unwrapped?.moved ? undefined : certainCwd,
 		shellCwd: cwd,
 		spawned: unwrapped?.spawned === true,
 		literalTildes: new Set(stage.literalTildes),
@@ -395,14 +404,21 @@ function shellCommand(
 export function parseShellCommands(command: string, scope: ShellScope): ShellCommand[][] {
 	const pipelines: ShellCommand[][] = [];
 	let dirs: ShellDirectories = { cwd: boundedDirectory(scope.cwd), previous: undefined, stack: undefined };
-	for (const stages of readShellCommandLine(command, scope.dialect)) {
+	let certain = dirs.cwd;
+	// Whether `certain` holds only while `&&` continues the list.
+	let conditional = false;
+	for (const { stages, negated, after } of readShellCommandLine(command, scope.dialect)) {
+		if (conditional && after !== "&&") {
+			certain = undefined;
+			conditional = false;
+		}
 		const pipeline: ShellCommand[] = [];
 		let last: ShellCommand | undefined;
 		for (const [index, stage] of stages.entries()) {
 			last = undefined;
 			if (!stage.command) continue;
 			const unwrapped = unwrapShellCommand(stage.command.words, stage.command.assignments);
-			last = shellCommand(stage.command, unwrapped, dirs.cwd, index > 0);
+			last = shellCommand(stage.command, unwrapped, dirs.cwd, certain, index > 0);
 			if (last) pipeline.push(last);
 		}
 		pipelines.push(pipeline);
@@ -411,10 +427,17 @@ export function parseShellCommands(command: string, scope: ShellScope): ShellCom
 			// Execution takes this `cd` off the line, so the shell sets no `OLDPWD` for it: a `cd -` after
 			// it goes where an earlier call left `OLDPWD`, or fails.
 			dirs = { cwd: boundedDirectory(scope.hoistedCwd), previous: undefined, stack: undefined };
+			certain = dirs.cwd;
 		} else if (last && !last.spawned && Object.hasOwn(DIRECTORY_CHANGERS, last.argv[0])) {
 			dirs = changeDirectory(last, dirs, scope.home);
+			certain =
+				negated || after === "||"
+					? undefined
+					: changeDirectory(last, { ...UNKNOWN_DIRECTORIES, cwd: certain }, scope.home).cwd;
+			conditional = true;
 		} else if (stages[0].changesShell || (last && Object.hasOwn(SHELL_EVALUATORS, last.argv[0]))) {
 			dirs = UNKNOWN_DIRECTORIES;
+			certain = undefined;
 		}
 	}
 	return pipelines;

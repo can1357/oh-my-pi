@@ -400,17 +400,33 @@ impl From<CoreCommandStage> for ShellPipelineStage {
 	}
 }
 
+/// One pipeline of a command line.
+#[napi(object)]
+#[derive(Debug, Clone)]
+pub struct ShellPipeline {
+	pub stages:  Vec<ShellPipelineStage>,
+	/// Whether a `!` negates it.
+	pub negated: bool,
+	/// The operator before it; `;` stands for any other start.
+	#[napi(ts_type = "'&&' | '||' | ';'")]
+	pub after:   String,
+}
+
 /// The top-level commands of a bash or zsh command line, up to its first
-/// nested part (a substitution, a here-document, or an unquoted `(`): the
-/// stages of each pipeline, in order.
+/// nested part (a substitution, a here-document, or an unquoted `(`), by
+/// pipeline, in order.
 #[napi]
 pub fn read_shell_command_line(
 	command: String,
 	#[napi(ts_arg_type = "'bash' | 'zsh'")] dialect: Option<String>,
-) -> Vec<Vec<ShellPipelineStage>> {
+) -> Vec<ShellPipeline> {
 	read_command_line(&command, approval_dialect(dialect.as_deref()))
 		.into_iter()
-		.map(|stages| stages.into_iter().map(Into::into).collect())
+		.map(|pipeline| ShellPipeline {
+			stages:  pipeline.stages.into_iter().map(Into::into).collect(),
+			negated: pipeline.negated,
+			after:   pipeline.after.into(),
+		})
 		.collect()
 }
 

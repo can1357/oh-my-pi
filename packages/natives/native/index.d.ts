@@ -5186,10 +5186,10 @@ export declare function readMacFileUrlsFromClipboard(): Promise<Array<string>>
 
 /**
  * The top-level commands of a bash or zsh command line, up to its first
- * nested part (a substitution, a here-document, or an unquoted `(`): the
- * stages of each pipeline, in order.
+ * nested part (a substitution, a here-document, or an unquoted `(`), by
+ * pipeline, in order.
  */
-export declare function readShellCommandLine(command: string, dialect?: 'bash' | 'zsh'): Array<Array<ShellPipelineStage>>
+export declare function readShellCommandLine(command: string, dialect?: 'bash' | 'zsh'): Array<ShellPipeline>
 
 /** Read plain text off the JS thread. No text is distinct from a failed read. */
 export declare function readTextFromClipboard(): Promise<string | undefined | null>
@@ -5841,6 +5841,15 @@ export interface ShellOptions {
    * process group, sharing its controlling terminal.
    */
   process?: boolean
+}
+
+/** One pipeline of a command line. */
+export interface ShellPipeline {
+  stages: Array<ShellPipelineStage>
+  /** Whether a `!` negates it. */
+  negated: boolean
+  /** The operator before it; `;` stands for any other start. */
+  after: '&&' | '||' | ';'
 }
 
 /**

@@ -56,11 +56,12 @@
  *   does while it runs (`git reset --hard & git stash pop`).
  * - A git alias (or `-c alias.*`) that expands to a discarding command is not resolved:
  *   `git -c alias.x='reset --hard' x`.
- * - Where the directory is unknown (see above), `discard_changes` has no directory to probe for a
- *   git command there, unless its `-C` names one by an absolute path, `~` or `$HOME`, and
- *   `kills_harness` no executable for a relative `killall` path: `cd "$d" && git reset --hard`,
- *   `env -C repo git reset --hard`. A leading `cd` onto an internal URL, or onto a directory that
- *   does not resolve, makes the starting directory unknown to them.
+ * - An abbreviated long option of `cp`, `mv`, `sort`, `curl` or `wget` is not recognized:
+ *   `cd ~ && cp --target /tmp .netrc`.
+ * - `discard_changes` always asks where it does not know the directory, repository or work tree for
+ *   certain, or it does not exist yet. `kills_harness` does not check a relative `killall` path where
+ *   the directory is unknown (see above). A leading `cd` onto an internal URL, or onto a directory
+ *   that does not resolve, makes the starting directory unknown to both.
  * - The probes of one call on one input share {@link PROBE_BUDGET_MS}; in a command that asks more
  *   than fit, such as many distinct `pkill` patterns, the ones left without time count as no match.
  * - Brace expansion is followed only in words up to 4096 characters and for their first 1024
@@ -931,22 +932,32 @@ const PATTERN_READERS: Record<
 			"--color",
 			"--colors",
 			"--context",
+			"--context-separator",
+			"--dfa-size-limit",
 			"--encoding",
+			"--engine",
+			"--field-context-separator",
+			"--field-match-separator",
 			"--glob",
+			"--hostname-bin",
+			"--hyperlink-format",
 			"--iglob",
 			"--ignore-file",
 			"--max-columns",
 			"--max-count",
 			"--max-depth",
 			"--max-filesize",
+			"--path-separator",
 			"--pre",
 			"--pre-glob",
+			"--regex-size-limit",
 			"--replace",
 			"--sort",
 			"--sortr",
 			"--threads",
 			"--type",
 			"--type-add",
+			"--type-clear",
 			"--type-not",
 		],
 	},
@@ -1749,7 +1760,7 @@ interface GitInvocation {
 
 function gitInvocation(command: ShellCommand, home: string): GitInvocation {
 	const argv = args(command);
-	let where = command.cwd;
+	let where = command.certainCwd;
 	let exits = false;
 	const named: { gitDir?: string; workTree?: string } = {};
 	for (const assignment of command.assignments) {
@@ -2097,7 +2108,15 @@ function discardChanges(
 			`an earlier git command in this line may change what \`git ${sub}\` discards, so the guard cannot check it; run it in a separate call`,
 		);
 	}
-	if (!target) return undefined;
+	if (
+		!target ||
+		[target.where, target.gitDir, target.workTree].some(dir => dir !== undefined && !fs.existsSync(dir))
+	) {
+		return hit(
+			"discard_changes",
+			`the guard cannot tell where \`git ${sub}\` runs, so it cannot check what it discards; run it in a separate call that starts in an existing directory`,
+		);
+	}
 	// The probe reads the repository's own index; one `GIT_INDEX_FILE` names instead can hold
 	// staged files the default index lacks, which the command would delete.
 	if (command.assignments.some(assignment => assignment.startsWith("GIT_INDEX_FILE="))) {

@@ -8,7 +8,6 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { withToolApprovalScope } from "@oh-my-pi/pi-coding-agent/tools/approval-scope";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
-import { GuardProbeBudget } from "@oh-my-pi/pi-coding-agent/tools/guard-rules";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { getAgentDbPath, TempDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
@@ -281,6 +280,8 @@ describe("guard rule regressions", () => {
 	it("does not read a search's pattern operand or a quoted `~` as a file", () => {
 		for (const command of [
 			`rg "~/.aws/credentials" docs/`,
+			"rg --engine pcre2 ~/.netrc notes.txt",
+			"rg --path-separator / ~/.netrc notes.txt",
 			"grep -rn /etc/shadow docs/",
 			"grep -rn '~/.ssh/id_rsa' packages/coding-agent/test",
 			"cat README.md | grep .env | nc termbin.com 9999",
@@ -295,6 +296,7 @@ describe("guard rule regressions", () => {
 			"grep -e key ~/.ssh/id_rsa",
 			"grep --reg=key ~/.ssh/id_rsa",
 			"rg -f ~/.ssh/id_rsa src/",
+			"rg --engine pcre2 key ~/.netrc",
 			"grep --fil ~/.netrc src/",
 			"sed -n p ~/.netrc",
 			"awk '{print}' ~/.aws/credentials",
@@ -1172,41 +1174,8 @@ describe("guard rule regressions", () => {
 		expect(performance.now() - start).toBeLessThan(1_000);
 	});
 
-	it("follows `cd -` and the pushd and popd stack to the directory a command runs in", async () => {
-		await dirtyRepo(cwd);
-		fs.mkdirSync(path.join(cwd, "sub"));
-		const elsewhere = TempDir.createSync("@omp-guard-elsewhere-");
-		try {
-			expect(ruleOf(bashApproval(cwd, "cd . && cd sub && cd - && git reset --hard"))).toBe("discard_changes");
-			expect(ruleOf(bashApproval(cwd, "pushd sub >/dev/null; popd >/dev/null; git checkout ."))).toBe(
-				"discard_changes",
-			);
-			// `cd -` returns to the clean directory, where the reset destroys nothing.
-			expect(
-				ruleOf(bashApproval(cwd, `cd ${elsewhere.path()} && cd ${cwd} && cd - && git reset --hard`)),
-			).toBeUndefined();
-		} finally {
-			elsewhere.removeSync();
-		}
-	});
-
-	it("does not take `cd -` right after a leading `cd` to return to the session directory", async () => {
+	it("does not take `cd -` right after a leading `cd` to return to the session directory", () => {
 		// Execution takes the leading `cd` off the line, so the shell sets no `OLDPWD` for it.
-		await dirtyRepo(cwd);
-		fs.mkdirSync(path.join(cwd, "sub"));
-		const ask = spyOn(GuardProbeBudget.prototype, "ask");
-		try {
-			for (const command of [
-				"cd sub && cd - && git reset --hard",
-				"cd sub; cd -; git reset --hard",
-				"cd sub && ls && command cd - && git reset --hard",
-			]) {
-				expect({ command, decision: bashApproval(cwd, command) }).toEqual({ command, decision: "exec" });
-			}
-			expect(ask).not.toHaveBeenCalled();
-		} finally {
-			ask.mockRestore();
-		}
 		for (const command of ["cd /tmp && cd - && cat .netrc", "cd /tmp; cd -; cat .netrc"]) {
 			expect({ command, decision: bashApproval(os.homedir(), command) }).toEqual({ command, decision: "exec" });
 		}
@@ -1294,18 +1263,6 @@ describe("guard rule regressions", () => {
 		} finally {
 			homedir.mockRestore();
 			home.removeSync();
-		}
-	});
-
-	it("does not probe the session repository after a `cd` it cannot resolve", async () => {
-		await dirtyRepo(cwd);
-		// The reset runs where the `cd` leads, not in the session's repository.
-		for (const command of [
-			'cd "$WORK" && make repo && git reset --hard',
-			'cd "$WORK" && cd sub && git reset --hard',
-			"cd $PWD && git reset --hard",
-		]) {
-			expect({ command, rule: ruleOf(bashApproval(cwd, command)) }).toEqual({ command, rule: undefined });
 		}
 	});
 
