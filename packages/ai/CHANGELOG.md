@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When a provider rejects an API key, auth broker clients can now retry with another stored key for that provider ([#24936](https://github.com/can1357/oh-my-pi/pull/24936) by [@DragonFSKY](https://github.com/DragonFSKY)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
