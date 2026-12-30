@@ -62,7 +62,7 @@ import {
 import { assertActEnabled, describeActDecision, describeExpectVerdict } from "../act/decide";
 import { actInTab, expectInTab, type TabActOptions } from "./act";
 import { parseTabCall, tabCallBudgetSeconds } from "./tab-call";
-import { resolveSecretCall, scrubSecretFromError, scrubSecretFromValue } from "./secret-fill";
+import { planSecretFill, runSecretFill, type SecretFillPlan } from "./secret-fill";
 import { redactUrlForLog } from "../../utils/redact-url";
 import { resolveToCwd } from "../path-utils";
 import { renderFunctionRun, renderStatusCallChain } from "../run-code";
@@ -224,10 +224,18 @@ export function describeBrowserCallBudget(
 		case "call": {
 			const method =
 				parsed.action === "run" ? "run()" : (parsed.chain ?? []).map(step => `${step.method}()`).join(".");
+			// A secret fill waits for the source's approval dialog before touching the tab; that wait is not
+			// part of the browser call's budget (the tab steps keep their own timeout in the supervisor).
+			const waitsForSecret =
+				parsed.action === "call" && (parsed.chain ?? []).some(step => step.method === "fillSecret");
 			return {
 				call: `tab.${method} on ${tab}`,
-				budgetMs: browserCallTimeoutMs(session, parsed, cellTimeoutMs),
-				cleanupMs: BROWSER_CALL_CLEANUP_MS,
+				...(waitsForSecret
+					? {}
+					: {
+							budgetMs: browserCallTimeoutMs(session, parsed, cellTimeoutMs),
+							cleanupMs: BROWSER_CALL_CLEANUP_MS,
+						}),
 			};
 		}
 		case "act":
@@ -1089,58 +1097,57 @@ async function runBrowser(
 	context: EvalPreludeContext,
 ): Promise<AgentToolResult<unknown>> {
 	const { signal, print } = context;
-	let callChain = params.action === "call" ? (params.chain ?? []) : undefined;
+	const callChain = params.action === "call" ? (params.chain ?? []) : undefined;
 	let code: string | undefined;
 	const tab = getTab(name);
 	if (tab) {
 		details.browser = tab.browser.kind.kind;
 		details.url = tab.info.url;
 	}
-	let secret: string | undefined;
+	let secretPlan: SecretFillPlan | null = null;
 	if (callChain !== undefined) {
-		// `fillSecret` resolves the value from an extension-registered source here, on the host,
-		// and becomes a plain `fill`; the value never reaches the eval cell or a tool result.
-		const resolved = await resolveSecretCall(session, name, callChain, details.url, signal);
-		callChain = [...resolved.chain];
-		secret = resolved.secret;
-		parseTabCall(callChain);
+		secretPlan = planSecretFill(callChain);
+		if (!secretPlan) parseTabCall(callChain);
 	} else {
 		code = resolveBrowserRunCode(params);
 	}
 
-	const onNotice =
-		print && ((text: string) => print(`${secret === undefined ? text : scrubSecretFromValue(text, secret)}\n`));
-	let result;
-	try {
-		result = await runInTab(
-			name,
-			callChain !== undefined
-				? {
-						callChain,
-						timeoutMs,
-						signal,
-						session,
-						waitsForDownload: callChain[0]?.method === "waitForDownload",
-						onNotice,
-					}
-				: {
-						code: code!,
-						timeoutMs,
-						signal,
-						session,
-						onNotice,
-					},
-		);
-	} catch (error) {
-		throw secret === undefined ? error : scrubSecretFromError(error, secret);
-	}
-	let { displays, returnValue } = result;
-	const { screenshots } = result;
-	if (secret !== undefined) {
-		// A fill can return a warning quoting the value (a custom element's submitted value); never pass it on.
-		displays = scrubSecretFromValue(displays, secret);
-		returnValue = scrubSecretFromValue(returnValue, secret);
-	}
+	const onNotice = print && ((text: string) => print(`${text}\n`));
+	const result = secretPlan
+		? await runSecretFill({
+				session,
+				tab: name,
+				plan: secretPlan,
+				timeoutMs,
+				signal,
+				onNotice,
+				run: request => {
+					const common = { timeoutMs: request.timeoutMs, signal, session, onNotice: request.onNotice };
+					return "callChain" in request
+						? runInTab(name, { ...common, callChain: request.callChain })
+						: runInTab(name, { ...common, code: request.code });
+				},
+			})
+		: await runInTab(
+				name,
+				callChain !== undefined
+					? {
+							callChain,
+							timeoutMs,
+							signal,
+							session,
+							waitsForDownload: callChain[0]?.method === "waitForDownload",
+							onNotice,
+						}
+					: {
+							code: code!,
+							timeoutMs,
+							signal,
+							session,
+							onNotice,
+						},
+			);
+	const { displays, returnValue, screenshots } = result;
 
 	if (screenshots.length) details.screenshots = screenshots;
 

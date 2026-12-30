@@ -928,6 +928,11 @@ export class ExtensionRunner {
 		return this.#nativeToolResolver?.(name) !== undefined;
 	}
 
+	/** Whether any extension registered a secret source under `source`. */
+	hasSecretSource(source: string): boolean {
+		return this.extensions.some(ext => ext.secretSources?.has(source) === true);
+	}
+
 	/**
 	 * Resolve a secret through an extension's `registerSecretSource` resolver (the browser prelude's
 	 * `tab.fillSecret`), with a context scoped to that extension. Returns `undefined` when no

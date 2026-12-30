@@ -2508,11 +2508,13 @@ export interface ExtensionAPI {
 
 	/**
 	 * Register a secret source under `source` (e.g. `"ai-vault"`) for host sinks that accept a
-	 * secret without putting it in the transcript. `tab.fillSecret(selector, { name, field?, reason?,
-	 * source? })` in the browser eval prelude resolves the entry through it and types the returned
-	 * value into the page; the value never reaches the eval cell or the tool result. The resolver
-	 * receives the live extension context for its approval dialogs and the call's abort signal;
-	 * throwing, or returning `undefined`, fails the fill. Register during extension load.
+	 * secret without putting it in tool arguments or results. `tab.fillSecret(selector, { name,
+	 * field?, reason?, source? })` in the browser eval prelude resolves the entry through it and types
+	 * the value into a visible, editable, top-level password input on an HTTPS page (loopback HTTP
+	 * allowed). The value never reaches the eval cell or tool result, but page scripts and later page
+	 * reads can see the filled field. The resolver receives the live extension context for its
+	 * approval dialogs and the call's abort signal; throwing, or returning `undefined`, fails the
+	 * fill. Register during extension load.
 	 */
 	registerSecretSource(source: string, resolver: SecretSourceResolver): void;
 
@@ -2953,16 +2955,16 @@ export interface SecretSourceRequest {
 	reason?: string;
 	/** Browser tab the value will be typed into. */
 	tab?: string;
-	/** Page URL at the time of the call. */
+	/** Page URL checked before the source is asked. */
 	url?: string;
 	/** Selector of the field receiving the value; absent for an element-handle call. */
 	selector?: string;
 }
 
 /**
- * Resolves a secret for a host sink that keeps it off the transcript. The value is returned to the
- * host and typed into the page; it is never shown to the model. Return `undefined` (or throw) to
- * refuse.
+ * Resolves a secret for a host sink (`tab.fillSecret`) that keeps the value out of the tool
+ * arguments and result. The value is returned to the host and typed into the page, where page
+ * scripts and later page reads can observe it. Return `undefined` (or throw) to refuse.
  */
 export type SecretSourceResolver = (
 	request: SecretSourceRequest,
