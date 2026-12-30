@@ -568,6 +568,10 @@ pub struct Kernel {
 	/// runs on. Dropped when the job ends. Only virtual pids are imaged (a
 	/// restored shell lost the programs, and signals the job's vproc).
 	pub pid_owners:         Vec<(u32, Vpid, Vpid)>,
+	/// `(vproc, signal)`: what stopped each stopped vproc that is a process
+	/// of a job without being its own vproc ([`Shell::member_changed`]). The
+	/// job may stop only later, when its last running process ends. Imaged.
+	pub member_stops:       Vec<(Vpid, Signal)>,
 	/// The math options ([`zsh::arith::math_options`]) last read for a vproc
 	/// without an image (the root), with the [`state::Root::opts_gen`] and mode
 	/// they were read under: every `(( ))` asks.
@@ -735,6 +739,7 @@ impl Kernel {
 			units: HashMap::new(),
 			settled: Vec::new(),
 			pid_owners: Vec::new(),
+			member_stops: Vec::new(),
 			math_opts: None,
 			deferrals: Vec::new(),
 			jobctl: jobctl::JobCtl::default(),
@@ -2271,6 +2276,10 @@ impl Shell {
 	/// for it is done (`jobs`, `wait` see it) and a parent trapping
 	/// `SIGCHLD` owes one more run of the trap.
 	fn reaped(&mut self, cx: &mut Cx<'_>, parent: Option<Vpid>, vpid: Vpid, status: i32) {
+		let members = self.k.member_stops.len();
+		if members > 0 {
+			self.k.member_stops.retain(|&(v, _)| v != vpid);
+		}
 		if let Some(unit) = self.k.units.remove(&vpid) {
 			for child in self
 				.k
@@ -2297,6 +2306,193 @@ impl Shell {
 		}
 		jobctl::job_done(&mut self.k, cx, &mut self.procs[i], vpid);
 		owe_chld(&mut self.k, cx, &mut self.procs[i], background);
+		// The last running stage of a pipeline job may have ended, or the
+		// last process of a stopped job.
+		if members > 0 && !background {
+			let up = &self.procs[i];
+			let job = match job_pipeline(up) {
+				Some((_, stages)) => stages.iter().any(|&(v, _)| v == vpid).then_some(up.vpid),
+				None if self.k.member_stops.len() < members => {
+					let stands = self.stand_in(up, self.stage_entry(up)) == Some(vpid)
+						|| self.k.pid_owners.iter().any(|&(_, owner, _)| owner == vpid);
+					if !stands {
+						None
+					} else if self.led_job(up).is_some() {
+						Some(up.vpid)
+					} else {
+						self.job_of_member(up.vpid)
+					}
+				},
+				None => None,
+			};
+			if let Some(job) = job {
+				self.follow_members(cx, job, MemberChange::Ended);
+			}
+		}
+	}
+
+	/// Vproc `vpid` stopped (`Some(signal)`) or continued (`None`). When it
+	/// is a process of a job but not the job's own vproc (a stage of `a | b
+	/// &`, which `$!` names, or what such a process `exec`'d), the job's
+	/// state follows its processes ([`Self::follow_members`]).
+	fn member_changed(&mut self, cx: &mut Cx<'_>, vpid: Vpid, stop: Option<Signal>) {
+		if stop.is_none() {
+			if self.k.member_stops.is_empty() {
+				return;
+			}
+			self.k.member_stops.retain(|&(v, _)| v != vpid);
+		}
+		let Some(job) = self.job_of_member(vpid) else {
+			return;
+		};
+		let change = if let Some(sig) = stop {
+			self.k.member_stops.push((vpid, sig));
+			MemberChange::Stopped(sig)
+		} else {
+			MemberChange::Continued
+		};
+		self.follow_members(cx, job, change);
+	}
+
+	/// The vproc `vpid`, while it has not ended.
+	fn live(&self, vpid: Vpid) -> Option<&Vproc> {
+		self.procs.iter().find(|p| p.vpid == vpid).map(|p| &**p)
+	}
+
+	/// The state of the job vproc `p` leads, in its owner's table.
+	fn led_job(&self, p: &Vproc) -> Option<proc::JobState> {
+		let owner = self.live(p.parent?)?;
+		owner
+			.jobs
+			.by_vpid(p.vpid)
+			.filter(|j| j.own())
+			.map(|j| j.state)
+	}
+
+	/// The child vproc that is the process `p` stands for, as bash runs it
+	/// in that one process: a nested shell ([`stands_for_nested`]), the
+	/// subshell an exec-like callout handed the job's pid to
+	/// ([`Kernel::pid_owners`]), or the `( … )` that is all of the pipeline
+	/// stage whose code starts at `stage`.
+	fn stand_in(&self, p: &Vproc, stage: Option<u32>) -> Option<Vpid> {
+		if let Some(shell) = stands_for_nested(p) {
+			return Some(shell);
+		}
+		if let Some(child) = stage.and_then(|entry| stage_subshell(p, entry)) {
+			return Some(child);
+		}
+		if self.k.pid_owners.is_empty() {
+			return None;
+		}
+		let calls = p.frames.last()?.scratch.as_ref()?.exec.as_ref()?;
+		if !matches!(calls.waiting, Some(proc::Awaited::Call(_))) {
+			return None;
+		}
+		self.k.pid_owners.iter().find_map(|&(_, owner, _)| {
+			// A callout in that subshell may have handed the pid on.
+			let mut child = self.live(owner)?;
+			loop {
+				let parent = child.parent?;
+				if parent == p.vpid {
+					return Some(child.vpid);
+				}
+				child = self.live(parent)?;
+			}
+		})
+	}
+
+	/// The entry of the code of `p` when it is a stage of a pipeline job.
+	fn stage_entry(&self, p: &Vproc) -> Option<u32> {
+		let (spawn, stages) = job_pipeline(self.live(p.parent?)?)?;
+		let at = stages.iter().position(|&(v, _)| v == p.vpid)?;
+		spawn.stages.get(at).map(|s| s.entry)
+	}
+
+	/// The job whose process vproc `vpid` is without being the job's own
+	/// vproc: a stage of the pipeline the job is, or a [`Self::stand_in`].
+	fn job_of_member(&self, vpid: Vpid) -> Option<Vpid> {
+		let mut p = self.live(vpid)?;
+		loop {
+			if self.led_job(p).is_some() {
+				return (p.vpid != vpid && job_pipeline(p).is_none()).then_some(p.vpid);
+			}
+			let parent = self.live(p.parent?)?;
+			if let Some((_, stages)) = job_pipeline(parent) {
+				return (stages.iter().any(|&(v, _)| v == p.vpid) && self.led_job(parent).is_some())
+					.then_some(parent.vpid);
+			}
+			if self.stand_in(parent, self.stage_entry(parent)) != Some(p.vpid) {
+				return None;
+			}
+			p = parent;
+		}
+	}
+
+	/// The stopped vproc of the process `p` (and its stand-ins) is, if that
+	/// process is stopped.
+	fn stopped_member<'a>(&'a self, mut p: &'a Vproc, mut stage: Option<u32>) -> Option<Vpid> {
+		loop {
+			if p.stopped {
+				return Some(p.vpid);
+			}
+			p = self.live(self.stand_in(p, stage)?)?;
+			stage = None;
+		}
+	}
+
+	/// A process of job `job` other than its own vproc changed: the job is
+	/// stopped once every process it has left is stopped, and runs again
+	/// when one continues (bash `waitchld`, zsh `update_job`) or the last
+	/// one ends, until its vproc reports the end. A job whose own vproc is
+	/// stopped follows that vproc ([`Self::job_changed`]).
+	fn follow_members(&mut self, cx: &mut Cx<'_>, job: Vpid, change: MemberChange) {
+		let Some(leader) = self.live(job) else {
+			return;
+		};
+		if leader.stopped {
+			return;
+		}
+		let Some(state) = self.led_job(leader) else {
+			return;
+		};
+		// The first stopped process, unless one still runs.
+		let mut first = None;
+		let mut running = false;
+		if let Some((spawn, stages)) = job_pipeline(leader) {
+			for (&(v, status), stage) in stages.iter().zip(&spawn.stages) {
+				if status.is_some() {
+					continue;
+				}
+				let Some(p) = self.live(v) else {
+					continue;
+				};
+				let Some(stopped) = self.stopped_member(p, Some(stage.entry)) else {
+					running = true;
+					break;
+				};
+				first.get_or_insert(stopped);
+			}
+		} else {
+			first = self.stopped_member(leader, None);
+			running = first.is_none();
+		}
+		match (change, state, first) {
+			(MemberChange::Continued, proc::JobState::Stopped(_), _) if running => {
+				self.job_changed(cx, job, None);
+			},
+			(MemberChange::Ended, proc::JobState::Stopped(_), None) => {
+				self.job_changed(cx, job, None);
+			},
+			(MemberChange::Stopped(sig), proc::JobState::Running, Some(_)) if !running => {
+				self.job_changed(cx, job, Some(sig));
+			},
+			(MemberChange::Ended, proc::JobState::Running, Some(v)) if !running => {
+				if let Some(&(_, sig)) = self.k.member_stops.iter().find(|&&(m, _)| m == v) {
+					self.job_changed(cx, job, Some(sig));
+				}
+			},
+			_ => {},
+		}
 	}
 
 	/// Vproc `vpid` stopped (`Some(signal)`) or continued (`None`). If it
@@ -2854,6 +3050,7 @@ impl Shell {
 		}
 		for (vpid, stop) in changed {
 			self.job_changed(cx, vpid, stop);
+			self.member_changed(cx, vpid, stop);
 		}
 	}
 
@@ -3278,6 +3475,83 @@ fn stands_for_nested(p: &Vproc) -> Option<Vpid> {
 	let last = exec.exec_as.is_some()
 		|| matches!(code_at(frame.pc + 1), Some(ir::Opcode::SubExit | ir::Opcode::End));
 	(nested && last).then_some(shell)
+}
+
+/// What happened to a process of a job ([`Shell::follow_members`]).
+#[derive(Clone, Copy)]
+enum MemberChange {
+	Stopped(Signal),
+	Continued,
+	Ended,
+}
+
+/// The code of a job's pipeline, and its stages' vprocs with their statuses.
+type JobPipeline<'a> = (&'a ir::SpawnIr, &'a [(Vpid, Option<i32>)]);
+
+/// The pipeline that is all of job vproc `p`: bash's job is its stages'
+/// processes. Also under `time`, where `$!` may name the last stage too
+/// ([`Kernel::pid_owners`]).
+fn job_pipeline(p: &Vproc) -> Option<JobPipeline<'_>> {
+	let frame = p.frames.first()?;
+	let sc = frame.scratch.as_ref()?;
+	if sc.children.is_empty() || sc.inline.is_some() || frame.kind != FrameKind::Subshell {
+		return None;
+	}
+	let unit = frame.unit.as_ref()?;
+	let spawn_at = |pc: u32| {
+		let op = unit
+			.ops
+			.get(pc as usize)
+			.filter(|op| op.code == ir::Opcode::Spawn)?;
+		Some((op, unit.spawns.get(op.a as usize)?))
+	};
+	let code_at = |pc: u32| unit.ops.get(pc as usize).map(|op| op.code);
+	let (op, spawn) = spawn_at(frame.pc)?;
+	if spawn.kind != ir::SpawnKind::Pipeline {
+		return None;
+	}
+	let timed = || {
+		frame.pc.checked_sub(2).is_some_and(|at| {
+			code_at(at + 1) == Some(ir::Opcode::TimeStart)
+				&& code_at(spawn.end) == Some(ir::Opcode::TimeEnd)
+				&& code_at(spawn.end + 1) == Some(ir::Opcode::SubExit)
+				&& spawn_at(at).is_some_and(|(_, s)| s.kind == ir::SpawnKind::Background)
+		})
+	};
+	(op.flags & ir::Op::WHOLE != 0 || timed()).then_some((spawn, sc.children.as_slice()))
+}
+
+/// The child vproc that runs the `( … )` which is all of pipeline stage
+/// `p`, whose code starts at `entry` (`[Redir] Enter Spawn … Leave
+/// [PopRedir] SubExit`): bash forks once for such a stage.
+fn stage_subshell(p: &Vproc, entry: u32) -> Option<Vpid> {
+	let frame = p.frames.first()?;
+	let &[(child, None)] = frame.scratch.as_ref()?.children.as_slice() else {
+		return None;
+	};
+	let unit = frame.unit.as_ref()?;
+	let code_at = |pc: u32| unit.ops.get(pc as usize).map(|op| op.code);
+	let skip = |pc: u32, code: ir::Opcode| {
+		if code_at(pc) == Some(code) {
+			pc + 1
+		} else {
+			pc
+		}
+	};
+	let enter = skip(entry, ir::Opcode::Redir);
+	if code_at(enter) != Some(ir::Opcode::Enter) || frame.pc != enter + 1 {
+		return None;
+	}
+	let op = unit.ops.get(frame.pc as usize)?;
+	if op.code != ir::Opcode::Spawn {
+		return None;
+	}
+	let spawn = unit.spawns.get(op.a as usize)?;
+	if spawn.kind != ir::SpawnKind::Subshell {
+		return None;
+	}
+	let end = skip(skip(spawn.end, ir::Opcode::Leave), ir::Opcode::PopRedir);
+	(code_at(end) == Some(ir::Opcode::SubExit)).then_some(child)
 }
 
 fn set_stopped(p: &mut Vproc, on: bool) {

@@ -58,7 +58,7 @@ use crate::bash::{
 /// Version of the [`Image`] layout; part of the header and the build id.
 /// Also bumped when [`IntrinsicId`](crate::bash::ids::IntrinsicId) gains a
 /// variant: an exec target holds it by index.
-pub const FRAMES_VERSION: u32 = 34;
+pub const FRAMES_VERSION: u32 = 35;
 
 const MAGIC: [u8; 4] = *b"OBF1";
 
@@ -98,6 +98,8 @@ struct Image {
 	deferrals: Vec<super::proc::Deferral>,
 	/// Virtual pids that name another vproc ([`Kernel::pid_owners`]).
 	owners:    Vec<(u32, Vpid, Vpid)>,
+	/// What stopped the processes of jobs ([`Kernel::member_stops`]).
+	stops:     Vec<(Vpid, Signal)>,
 }
 
 /// One fd object.
@@ -673,6 +675,7 @@ impl Shell {
 				.filter(|&&(pid, _, job)| pid == job.0)
 				.copied()
 				.collect(),
+			stops: k.member_stops.clone(),
 		};
 		let mut bytes = postcard::to_stdvec(&header).map_err(ExtError::Encode)?;
 		bytes.extend_from_slice(&postcard::to_stdvec(&image).map_err(ExtError::Encode)?);
@@ -821,6 +824,7 @@ impl Shell {
 			.filter(|d| img.procs.iter().any(|p| p.vpid == d.vproc))
 			.collect();
 		k.pid_owners = img.owners;
+		k.member_stops = img.stops;
 		let built = (0..img.fd_objs.len()).map(|_| None).collect();
 		let mut objs = FdRebuild {
 			objs: img.fd_objs,

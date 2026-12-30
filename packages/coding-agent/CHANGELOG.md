@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- In `bash` with `set -m`, `wait $!` no longer hangs after `kill -STOP $!` stops a background pipeline, and `jobs` shows it as stopped ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
