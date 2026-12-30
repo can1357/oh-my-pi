@@ -10,6 +10,9 @@ provider "sglang" {
 	stream-first-event-timeout-ms 0
 	on-api "openai-completions" {
 		sampling-parameters "temperature" "top_p" "top_k"
+		// _process_messages drops the prompt tools under "none" before applying the chat template.
+		// https://github.com/sgl-project/sglang/blob/6d1222c9457ee3bd0f8b8bcb7fa3515f3337bb68/python/sglang/srt/entrypoints/openai/serving_chat.py#L3309-L3333
+		handoff-tool-choice "omit"
 		// Engine dialect: thinking and effort ride `chat_template_kwargs`;
 		// both `thinking` and `enable_thinking` are sent so DeepSeek- and
 		// Qwen-style templates read the same switch.
