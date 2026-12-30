@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed repeated Bash extglobs crashing the embedded shell on long strings, including whitespace trimming and hex validation ([#25083](https://github.com/can1357/oh-my-pi/issues/25083)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

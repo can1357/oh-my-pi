@@ -13,11 +13,13 @@
 //! ([`u32`], bash's wide-character `internal_wstrmatch` in a UTF-8 locale).
 //!
 //! Matching is backtracking, as in bash: `*` uses glibc's trick of never
-//! returning to an earlier `*`, but nested extglob operators can take time
-//! exponential in the subject. Recursion is capped at [`MAX_DEPTH`] levels;
-//! deeper attempts fail to match instead of exhausting the stack.
+//! returning to an earlier `*`, and extglob repetition backtracks on an
+//! explicit stack. Nested extglob operators can still take exponential time;
+//! recursive submatches are capped at [`MAX_DEPTH`] levels.
 
-use core::cell::Cell;
+use core::{cell::Cell, ops::Range};
+
+use smallvec::SmallVec;
 
 use crate::bash::pattern::class::{Class, collsym};
 
@@ -137,6 +139,17 @@ struct Matcher<'a, C> {
 	p:     &'a [C],
 	s:     &'a [C],
 	depth: Cell<u32>,
+}
+
+struct RepeatAlt {
+	pattern:   Range<usize>,
+	max_width: usize,
+}
+
+struct RepeatFrame {
+	start: usize,
+	alt:   usize,
+	next:  usize,
 }
 
 const fn is_ext_op(c: u8) -> bool {
@@ -646,6 +659,89 @@ impl<C: Unit> Matcher<'_, C> {
 		pe - ps == se - ss && (0..pe - ps).all(|i| self.pc(ps + i) == self.sc(ss + i))
 	}
 
+	/// Search repetitions in Bash's order without recursing on the subject.
+	fn repeat(&self, s: usize, se: usize, body: usize, tail: Range<usize>, flags: u32) -> bool {
+		let mut alts = SmallVec::<[RepeatAlt; 4]>::new();
+		let mut psub = body;
+		loop {
+			let pnext = self
+				.patscan(psub, tail.end, b'|', flags)
+				.unwrap_or(tail.start);
+			let pattern = psub..pnext - 1;
+			// Without a wildcard operator, each pattern unit consumes at most
+			// one subject unit. Like `gmatch`, treat a reversed range as empty
+			// when `patscan` has read past a subpattern boundary.
+			let max_width = if self
+				.p
+				.get(pattern.clone())
+				.is_some_and(|units| units.iter().any(|c| c.ascii().is_some_and(is_ext_op)))
+			{
+				usize::MAX
+			} else {
+				pattern.len()
+			};
+			alts.push(RepeatAlt { pattern, max_width });
+			if pnext == tail.start {
+				break;
+			}
+			psub = pnext;
+		}
+
+		let flags_at = |start| {
+			if start == s {
+				flags
+			} else {
+				flags & !(PERIOD | DOTDOT)
+			}
+		};
+		let mut frame = RepeatFrame { start: s, alt: 0, next: s };
+		let mut stack = Vec::new();
+		let mut failed = SmallVec::<[bool; 64]>::new();
+		loop {
+			let Some(alt) = alts.get(frame.alt) else {
+				let Some(parent) = stack.pop() else {
+					return false;
+				};
+				// After consuming input the remaining search depends only on
+				// the offset, not on how the preceding repetitions split.
+				let offset = frame.start - s;
+				if offset >= failed.len() {
+					failed.resize(offset + 1, false);
+				}
+				failed[offset] = true;
+				frame = parent;
+				continue;
+			};
+			if frame.next > se.min(frame.start.saturating_add(alt.max_width)) {
+				frame.alt += 1;
+				frame.next = frame.start + usize::from(frame.start != s);
+				continue;
+			}
+			let end = frame.next;
+			frame.next += 1;
+			if failed.get(end - s) == Some(&true)
+				|| !self.gmatch(
+					frame.start,
+					end,
+					alt.pattern.start,
+					alt.pattern.end,
+					None,
+					flags_at(frame.start),
+				) {
+				continue;
+			}
+			if self.gmatch(end, se, tail.start, tail.end, None, flags_at(end)) {
+				return true;
+			}
+			// An empty alternative can satisfy `+`, but it cannot advance
+			// another repetition. A child already tried the tail at its start.
+			if end != frame.start && end < se {
+				stack.push(frame);
+				frame = RepeatFrame { start: end, alt: 0, next: end + 1 };
+			}
+		}
+	}
+
 	/// bash's `EXTMATCH`: `xc(…)` at `p` (the `(`) against `s[s..se]`,
 	/// followed by the rest of the pattern.
 	fn extmatch(&self, xc: C, s: usize, se: usize, p: usize, pe: usize, flags: u32) -> bool {
@@ -664,27 +760,8 @@ impl<C: Unit> Matcher<'_, C> {
 		let subs = |psub: usize| self.patscan(psub, pe, b'|', flags).unwrap_or(prest);
 		match xc.ascii() {
 			Some(op @ (b'+' | b'*')) => {
-				if op == b'*' && self.gmatch(s, se, prest, pe, None, flags) {
-					return true;
-				}
-				let mut psub = p + 1;
-				loop {
-					let pnext = subs(psub);
-					for srest in s..=se {
-						if self.gmatch(s, srest, psub, pnext - 1, None, flags) {
-							let xflags = not_lead(srest);
-							if self.gmatch(srest, se, prest, pe, None, xflags)
-								|| (s != srest && self.gmatch(srest, se, p - 1, pe, None, xflags))
-							{
-								return true;
-							}
-						}
-					}
-					if pnext == prest {
-						return false;
-					}
-					psub = pnext;
-				}
+				(op == b'*' && self.gmatch(s, se, prest, pe, None, flags))
+					|| self.repeat(s, se, p + 1, prest..pe, flags)
 			},
 			Some(op @ (b'?' | b'@')) => {
 				if op == b'?' && self.gmatch(s, se, prest, pe, None, flags) {
