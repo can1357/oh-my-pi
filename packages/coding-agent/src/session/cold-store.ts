@@ -13,7 +13,8 @@
  *
  * The spill file is unlinked once open where the system allows it (POSIX), so a crash leaves nothing
  * behind; elsewhere it is removed when its store is collected. A store lives as long as any entry
- * still stows a field in it, including entries a manager snapshot or clone shares.
+ * still stows a field in it, including entries a manager snapshot or clone shares. The files of a
+ * worker thread's stores are opened and closed by the main thread ({@link setSpillFileHost}).
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -62,15 +63,62 @@ function recordOf(holder: object): ColdRecord {
 /** Nesting depth of {@link readColdTransiently}: while positive, loads leave fields stowed. */
 let transientReads = 0;
 
-/** Closes (and, where it could not be unlinked while open, removes) the spill file of a collected store. */
-const spillFiles = new FinalizationRegistry<{ fd: number; file: string | undefined }>(({ fd, file }) => {
+/** One open spill file. */
+export interface SpillFile {
+	readonly fd: number;
+	/** Where the file is, when it could not be unlinked while open. */
+	readonly path: string | undefined;
+}
+
+/** Opens and closes the spill files of this thread's stores; see {@link setSpillFileHost}. */
+export interface SpillFileHost {
+	/** Open a spill file in `dir`; throws when it cannot be created. */
+	open(dir: string): SpillFile;
+	/** Close `file`, whose store was collected. */
+	close(file: SpillFile): void;
+}
+
+let spillFileHost: SpillFileHost = { open: openSpillFile, close: closeSpillFile };
+
+/**
+ * Have `host` open and close this thread's spill files. For a worker thread, which can be terminated
+ * before its finalizers run while its descriptors stay open in the process.
+ */
+export function setSpillFileHost(host: SpillFileHost): void {
+	spillFileHost = host;
+}
+
+/**
+ * Open a spill file in `dir` (the system temp dir on Windows, which cannot unlink an open file);
+ * throws when it cannot be created.
+ */
+export function openSpillFile(dir: string): SpillFile {
+	const unlinkOpen = process.platform !== "win32";
+	const file = path.join(unlinkOpen ? dir : os.tmpdir(), `.omp-cold-${process.pid}-${Bun.randomUUIDv7()}`);
+	const fd = fs.openSync(file, "wx+", 0o600);
+	if (unlinkOpen) {
+		try {
+			fs.unlinkSync(file);
+			return { fd, path: undefined };
+		} catch {
+			// Removed when it is closed instead.
+		}
+	}
+	return { fd, path: file };
+}
+
+/** Closes (and, where it could not be unlinked while open, removes) a spill file nothing reads any more. */
+export function closeSpillFile(file: SpillFile): void {
 	try {
-		fs.closeSync(fd);
-		if (file) fs.unlinkSync(file);
+		fs.closeSync(file.fd);
+		if (file.path) fs.unlinkSync(file.path);
 	} catch {
 		// Already gone; nothing else holds the descriptor.
 	}
-});
+}
+
+/** Lets go of the spill file of a collected store. */
+const spillFiles = new FinalizationRegistry<SpillFile>(file => spillFileHost.close(file));
 
 /**
  * Run `read` with stowed fields loaded for it alone: fields it reads stay stowed. For synchronous
@@ -96,31 +144,17 @@ export class ColdStore {
 		this.#fd = fd;
 	}
 
-	/**
-	 * A store spilling into `dir` (the system temp dir on Windows, which cannot unlink an open file).
-	 * `undefined`, logged, when the file cannot be created.
-	 */
+	/** A store spilling into `dir` ({@link openSpillFile}). `undefined`, logged, when the file cannot be created. */
 	static open(dir: string): ColdStore | undefined {
-		const unlinkOpen = process.platform !== "win32";
-		const file = path.join(unlinkOpen ? dir : os.tmpdir(), `.omp-cold-${process.pid}-${Bun.randomUUIDv7()}`);
-		let fd: number;
+		let file: SpillFile;
 		try {
-			fd = fs.openSync(file, "wx+", 0o600);
+			file = spillFileHost.open(dir);
 		} catch (error) {
-			logger.warn("Session cold store unavailable; history stays in memory", { file, error: String(error) });
+			logger.warn("Session cold store unavailable; history stays in memory", { dir, error: String(error) });
 			return undefined;
 		}
-		let unlinked = false;
-		if (unlinkOpen) {
-			try {
-				fs.unlinkSync(file);
-				unlinked = true;
-			} catch {
-				// Removed when the store is collected instead.
-			}
-		}
-		const store = new ColdStore(fd);
-		spillFiles.register(store, { fd, file: unlinked ? undefined : file });
+		const store = new ColdStore(file.fd);
+		spillFiles.register(store, file);
 		return store;
 	}
 

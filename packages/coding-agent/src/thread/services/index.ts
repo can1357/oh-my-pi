@@ -7,6 +7,7 @@ import type { ThreadService } from "../services";
 import { agentsThreadService } from "./agents";
 import { asyncJobsThreadService } from "./async-jobs";
 import { authService } from "./auth";
+import { coldStoreThreadService } from "./cold-store";
 import { executorThreadService } from "./executor";
 import { identityThreadService } from "./identity";
 import { integrationsThreadService } from "./integrations";
@@ -22,6 +23,7 @@ export const THREAD_SERVICES: readonly ThreadService[] = [
 	identityThreadService,
 	// Early, so a worker's `logger.flush()` waits for main from the first service boot on.
 	loggerThreadService,
+	coldStoreThreadService,
 	runtimeIdentityThreadService,
 	settingsThreadService,
 	authService,

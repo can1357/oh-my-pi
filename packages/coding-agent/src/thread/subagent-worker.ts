@@ -7,7 +7,8 @@
  * {@link MainThreadLink}, installs every {@link ThreadService}'s main hooks,
  * boots the worker with their globals, and turns any worker death (crash,
  * exit, undeliverable message, termination) into exactly one link close plus
- * one `onWorkerExit` per service.
+ * one `onWorkerExit` per service, then one `onWorkerStopped` once its thread is
+ * gone.
  *
  * {@link SubagentWorkerPool} places each run main places (a top-level spawn, a
  * cold revival) on the main thread or a worker. Workers pay off only once
@@ -188,7 +189,10 @@ export class SubagentWorker implements WorkerPeer {
 			this.#die(`worker crashed: ${message}`);
 		});
 		worker.addEventListener("messageerror", () => this.#die("worker sent an undeliverable message"));
-		worker.addEventListener("close", event => this.#die(`worker exited with code ${event.code}`));
+		worker.addEventListener("close", event => {
+			this.#die(`worker exited with code ${event.code}`);
+			this.#eachService("onWorkerStopped", service => service.onWorkerStopped?.(this));
+		});
 		this.#handshake.promise.catch(() => {});
 		this.ready = this.#start(channel.port2, counter);
 		// Callers that never await `ready` must not turn a failed start into an unhandled rejection.
@@ -319,21 +323,26 @@ export class SubagentWorker implements WorkerPeer {
 		this.#handshake.reject(new Error(`Subagent worker ${this.threadId} exited before ready: ${reason}`));
 		this.link.close(reason);
 		this.#replyPort.close();
+		this.#eachService("onWorkerExit", service => service.onWorkerExit?.(this, reason));
+		try {
+			this.#options.onExit?.(this, reason);
+		} catch (error) {
+			logger.error("Subagent worker exit listener failed", { threadId: this.threadId, err: error });
+		}
+	}
+
+	/** Run one exit `hook` of every service; a failing one is logged and leaves the others running. */
+	#eachService(hook: "onWorkerExit" | "onWorkerStopped", run: (service: ThreadService) => void): void {
 		for (const service of this.#services) {
 			try {
-				service.onWorkerExit?.(this, reason);
+				run(service);
 			} catch (error) {
-				logger.error("Thread service onWorkerExit failed", {
+				logger.error(`Thread service ${hook} failed`, {
 					service: service.name,
 					threadId: this.threadId,
 					err: error,
 				});
 			}
-		}
-		try {
-			this.#options.onExit?.(this, reason);
-		} catch (error) {
-			logger.error("Subagent worker exit listener failed", { threadId: this.threadId, err: error });
 		}
 	}
 }
