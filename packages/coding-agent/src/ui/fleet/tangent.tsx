@@ -13,7 +13,9 @@
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { reportLine } from "../../utils/render-utils";
+import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { TRAY_GLYPHS } from "../dock/tray";
+import { providerDisplayText, providerMarkdown } from "../transcript/provider-text";
 
 /** Where a tangent stands: under way, or how its run ended. */
 export type TanStatus = "running" | "done" | "failed" | "stopped";
@@ -86,7 +88,7 @@ function verbSpan(status: Exclude<TanStatus, "running">): TspSpan {
 }
 
 /** The folded line after the tag and the name: the live line, or the outcome. */
-function foldedSpans(card: TanCard): TspSpan[] {
+function foldedSpans(card: TanCard, obfuscator: SecretObfuscator | undefined): TspSpan[] {
 	const { body } = card;
 	switch (body.kind) {
 		case "call":
@@ -97,7 +99,7 @@ function foldedSpans(card: TanCard): TspSpan[] {
 			return [{ s: "dim", t: body.text }];
 		case "report": {
 			if (card.status === "running") return [];
-			const outcome = reportLine(body.text.split("\n"));
+			const outcome = reportLine(providerDisplayText(body.text, obfuscator).split("\n"));
 			return [verbSpan(card.status), ...(outcome ? [{ t: " " }, { s: "dim", t: outcome }] : [])];
 		}
 	}
@@ -109,7 +111,10 @@ function Pulse(): JSXNode {
 }
 
 /** Under the head: the live line while it runs, the report and its buttons once it settled. */
-function TanNoteBody(props: { readonly card: TanCard }): JSXNode {
+function TanNoteBody(props: {
+	readonly card: TanCard;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
+}): JSXNode {
 	const { id, status, body } = props.card;
 	switch (body.kind) {
 		case "call":
@@ -154,9 +159,14 @@ function TanNoteBody(props: { readonly card: TanCard }): JSXNode {
 			return [
 				body.text !== "" &&
 					(failed ? (
-						<text key="report" role="omp.tan.note.error" wrap="word" spans={[{ s: "error", t: body.text }]} />
+						<text
+							key="report"
+							role="omp.tan.note.error"
+							wrap="word"
+							spans={[{ s: "error", t: providerDisplayText(body.text, props.obfuscator?.()) }]}
+						/>
 					) : (
-						<md key="report" role="omp.tan.note.report" text={body.text} />
+						<md key="report" role="omp.tan.note.report" {...providerMarkdown(body.text, props.obfuscator?.())} />
 					)),
 				<row key="acts" role="omp.tan.note.acts" align="center" gap="xs">
 					<button key="open" text="Open chat" size="sm" actions={{ click: `tan.open=${id}` }} />
@@ -173,7 +183,10 @@ function TanNoteBody(props: { readonly card: TanCard }): JSXNode {
 }
 
 /** See the module docs. */
-export function TanNote(props: { readonly card: TanCard }): JSXNode {
+export function TanNote(props: {
+	readonly card: TanCard;
+	readonly obfuscator?: () => SecretObfuscator | undefined;
+}): JSXNode {
 	const { card } = props;
 	const { id } = card;
 	const running = card.status === "running";
@@ -194,7 +207,7 @@ export function TanNote(props: { readonly card: TanCard }): JSXNode {
 					role="omp.tan.note.line"
 					lines={1}
 					truncate="end"
-					spans={[...tagSpans(id), { t: "  " }, ...foldedSpans(card)]}
+					spans={[...tagSpans(id), { t: "  " }, ...foldedSpans(card, props.obfuscator?.())]}
 				/>
 				{running && <spinner key="spinner" />}
 			</row>
@@ -252,7 +265,7 @@ export function TanNote(props: { readonly card: TanCard }): JSXNode {
 					</row>
 				)}
 			</row>
-			<TanNoteBody card={card} />
+			<TanNoteBody card={card} obfuscator={props.obfuscator} />
 		</col>
 	);
 }

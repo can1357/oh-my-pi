@@ -106,6 +106,10 @@ it("resolves only the exact speed offered by the pass, even with inherited famil
 	}
 	expect(realizesPriorityServiceTier("priority", opus)).toBe(false);
 	expect(realizesPriorityServiceTier("priority", { ...opus, serviceTiers: ["priority"] })).toBe(true);
+	// Gemini rides chat completions on the pass, so only its lineage names the family.
+	const neon = m("stencil", "openai-completions", "google/gemini-4-neon");
+	expect(resolveModelServiceTier({ google: "priority" }, neon)).toBeUndefined();
+	expect(resolveModelServiceTier({ google: "priority" }, { ...neon, serviceTiers: ["priority"] })).toBe("priority");
 	expect(parseServiceTier("fast")).toBe("priority");
 });
 
@@ -168,6 +172,13 @@ it.each([
 ] as const)("separates priority realization from billing for $provider/$id", (model, realized, billed) => {
 	expect(realizesPriorityServiceTier("priority", model)).toBe(realized);
 	expect(getPremiumServiceTierRequests("priority", model)).toBe(billed);
+});
+
+it("classifies a Devin model advertising priority via serviceTiers without a priorityLane", () => {
+	const gatewayDevin = { ...m("devin", "devin-agent", "claude-opus-5"), serviceTiers: ["priority"] };
+	expect(serviceTierFamily(gatewayDevin)).toBe("devin");
+	expect(realizesPriorityServiceTier("priority", gatewayDevin)).toBe(true);
+	expect(realizesPriorityServiceTier("priority", m("devin", "devin-agent", "claude-opus-5"))).toBe(false);
 });
 
 const proxy = m("claude-proxy", "anthropic-messages", "claude-opus-4-6");

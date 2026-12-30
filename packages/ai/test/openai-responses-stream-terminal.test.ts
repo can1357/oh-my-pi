@@ -9,10 +9,12 @@
 //    accumulation buffer, mirroring the function_call branch.
 import { describe, expect, test } from "bun:test";
 import type { ResponseStreamEvent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
+import { encodeStream } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { processResponsesStream } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai/types";
+import type { AssistantMessage, AssistantMessageEvent, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { readSse, streamOf } from "./helpers/tai7";
 
 type Ev = Record<string, unknown>;
 type Emitted = { type?: string } & Record<string, unknown>;
@@ -220,10 +222,60 @@ describe("processResponsesStream: terminal events", () => {
 			stopReason: "length",
 			content: [readCall("a.txt"), patchCall("*** Begin Patch")],
 		},
+		{
+			name: "keeps a function call at length when its arguments.done carries the cut JSON prefix",
+			events: [
+				added(fnCall("fc"), 0),
+				fnDelta("fc", '{"path":"a.tx'),
+				ev("function_call_arguments.done", { output_index: 0, item_id: "fc", arguments: '{"path":"a.tx' }),
+				itemDone({ ...fnCall("fc", '{"path":"a.tx'), status: "incomplete" }, 0),
+			],
+			stopReason: "length",
+			content: [
+				expect.objectContaining({
+					type: "toolCall",
+					arguments: { __parseError: expect.any(String), __rawJson: '{"path":"a.tx' },
+				}),
+			],
+		},
+		{
+			name: "still promotes a function call whose arguments.done parses",
+			events: [
+				added(fnCall("fc"), 0),
+				fnDelta("fc", '{"path":"a.txt"}'),
+				ev("function_call_arguments.done", { output_index: 0, item_id: "fc", arguments: '{"path":"a.txt"}' }),
+			],
+			stopReason: "toolUse",
+			content: [readCall("a.txt")],
+		},
 	])("max-output incomplete $name", async ({ events, stopReason, content }) => {
 		const { output } = await run([...events, incomplete("max_output_tokens")]);
 		expect(output.stopReason).toBe(stopReason);
 		expect(output.content).toEqual([...content]);
+	});
+
+	// The auth gateway's Responses encoder closes every call when the provider ends it, also one the output
+	// limit cut. The client must not read that as proof the call finished.
+	const patchTool = { name: "edit", customWireName: "apply_patch" };
+	test.each<[string, Pick<ToolCall, "name" | "customWireName">, string, "length" | "toolUse"]>([
+		["cut function call", { name: "read" }, '{"path":"a.tx', "length"],
+		["cut custom call", patchTool, "*** Begin Patch\n*** Add File: a", "length"],
+		["finished custom call", patchTool, "*** Begin Patch\n*** End Patch", "toolUse"],
+	])("keeps the stop reason of the gateway encoder's %s", async (_name, tool, delta, reason) => {
+		const call: ToolCall = { type: "toolCall", id: "call_1", arguments: {}, ...tool };
+		const message: AssistantMessage = { ...makeOutput(), content: [call], stopReason: reason };
+		const events: AssistantMessageEvent[] = [
+			{ type: "start", partial: message },
+			{ type: "toolcall_start", contentIndex: 0, partial: message },
+			{ type: "toolcall_delta", contentIndex: 0, delta, partial: message },
+			{ type: "toolcall_end", contentIndex: 0, toolCall: call, partial: message },
+			{ type: "done", reason, message },
+		];
+		const frames = await readSse(encodeStream(streamOf(events), "gpt-test"));
+
+		const { output } = await run(frames.filter(frame => frame.event).map(frame => frame.data));
+
+		expect(output.stopReason).toBe(reason);
 	});
 
 	test.each([

@@ -113,6 +113,7 @@ export class SpeechEnhancer {
 							disableReasoning: true,
 							metadata,
 							signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+							oneOff: true,
 						},
 					);
 					// Reported per attempt: a transient retry was billed too and would otherwise be replaced.

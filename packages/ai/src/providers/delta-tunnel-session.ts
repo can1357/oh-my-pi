@@ -7,7 +7,7 @@ import * as zlib from "node:zlib";
 import { logger, postmortem } from "@oh-my-pi/pi-utils";
 import {
 	decodeTunnelFrame,
-	encodeTunnelDelta,
+	encodeTunnelDeltaAsync,
 	encodeTunnelFrame,
 	TUNNEL_DEFAULT_MAX_FRAME,
 	TUNNEL_PAYLOAD_SLACK,
@@ -104,14 +104,23 @@ function closeCodeOf(error: unknown): number | undefined {
 		: undefined;
 }
 
+function zeroAnchor(anchor: TunnelAnchor): void {
+	anchor.body.fill(0);
+	anchor.resp.fill(0);
+}
+
 /** One tunnel socket and the anchor it shares with the server. */
 export class DeltaTunnelSession {
 	readonly connection: ResponsesWebSocketConnection;
 	#hello = Promise.withResolvers<TunnelHello>();
 	#limits?: TunnelHello;
 	#anchor?: TunnelAnchor;
+	/** The anchor zstd is reading; whoever drops it leaves the zeroing to {@link #encode}. */
+	#encoding?: TunnelAnchor;
 	#seq = 0;
-	#draining = false;
+	#state: "open" | "draining" | "closed" = "open";
+	/** Rejects the encode in progress when the session closes. */
+	#onClosed?: () => void;
 	#turnEnd?: PromiseWithResolvers<void>;
 	#turnBody?: Uint8Array;
 	#helloTimeoutMs: number;
@@ -146,7 +155,7 @@ export class DeltaTunnelSession {
 						return true;
 					}
 					if (frame.type === "goaway") {
-						this.#draining = true;
+						if (this.#state === "open") this.#state = "draining";
 						return true;
 					}
 					if (frame.type === "anchor_drop") {
@@ -206,7 +215,47 @@ export class DeltaTunnelSession {
 
 	/** Whether the socket can take another request. */
 	get reusable(): boolean {
-		return !this.#turnEnd && !this.#draining && this.connection.isHealthyForReuse();
+		return !this.#turnEnd && this.#state === "open" && this.connection.isHealthyForReuse();
+	}
+
+	#closedError(): ResponsesWebSocketTransportError {
+		return (
+			this.connection.closedError ??
+			new ResponsesWebSocketTransportError("closed", "stream", "websocket closed (released)")
+		);
+	}
+
+	#assertOpenForSend(): void {
+		if (this.#state === "closed") throw this.#closedError();
+		if (this.#state === "draining" || !this.connection.isOpen()) {
+			throw new DeltaTunnelUnsentError(
+				"socket",
+				this.#state === "draining" ? "tunnel socket is draining" : "tunnel socket closed",
+				{ cause: this.connection.closedError },
+			);
+		}
+	}
+
+	/**
+	 * Encodes `body` against `anchor`, rejecting as soon as the session closes. zstd reads the anchor
+	 * off this thread, so one dropped meanwhile is zeroed only once zstd settles.
+	 */
+	async #encode(
+		body: Uint8Array,
+		anchor: TunnelAnchor | undefined,
+	): Promise<{ base: number; keep: number; payload: Uint8Array }> {
+		const closed = Promise.withResolvers<never>();
+		this.#onClosed = () => closed.reject(this.#closedError());
+		this.#encoding = anchor;
+		const encoded = encodeTunnelDeltaAsync(body, anchor).finally(() => {
+			this.#encoding = undefined;
+			if (anchor && this.#anchor !== anchor) zeroAnchor(anchor);
+		});
+		try {
+			return await Promise.race([closed.promise, encoded]);
+		} finally {
+			this.#onClosed = undefined;
+		}
 	}
 
 	/** How long the server keeps this socket without a request; undefined before `HELLO`. */
@@ -221,10 +270,8 @@ export class DeltaTunnelSession {
 
 	#dropAnchor(): void {
 		const anchor = this.#anchor;
-		if (!anchor) return;
-		anchor.body.fill(0);
-		anchor.resp.fill(0);
 		this.#anchor = undefined;
+		if (anchor && anchor !== this.#encoding) zeroAnchor(anchor);
 	}
 
 	/**
@@ -259,9 +306,10 @@ export class DeltaTunnelSession {
 				limits = await this.#awaitHello();
 			} catch (error) {
 				if (signal?.aborted) throw signal.reason ?? error;
+				if (this.#state === "closed") throw error;
 				throw new DeltaTunnelUnsentError("connect", "tunnel connection failed", { cause: error });
 			}
-			if (this.#draining) throw new DeltaTunnelUnsentError("socket", "tunnel socket is draining");
+			this.#assertOpenForSend();
 			if (request.body.length > limits.max_body) {
 				throw new DeltaTunnelUnsentError("too_large", "request body exceeds the tunnel limit");
 			}
@@ -269,7 +317,13 @@ export class DeltaTunnelSession {
 			let anchor = options.anchors && limits.anchors ? this.#anchor : undefined;
 			for (;;) {
 				const seq = ++this.#seq;
-				const { base, keep, payload } = encodeTunnelDelta(request.body, anchor);
+				const { base, keep, payload } = await this.#encode(request.body, anchor).catch(error => {
+					// An abort closes the session, which is what rejected the encode.
+					signal?.throwIfAborted();
+					throw error;
+				});
+				signal?.throwIfAborted();
+				this.#assertOpenForSend();
 				// A server closes on a larger payload outright, which would leave the request ambiguous.
 				if (payload.length > limits.max_body + TUNNEL_PAYLOAD_SLACK) {
 					throw new DeltaTunnelUnsentError("too_large", "request payload exceeds the tunnel limit");
@@ -305,7 +359,10 @@ export class DeltaTunnelSession {
 					if (signal?.aborted) throw signal.reason ?? error;
 					if (error instanceof ResponsesWebSocketTransportError) {
 						// Nothing left the socket, or the server refused the message itself.
-						if (error.reason === "unavailable" || error.reason === "send" || error.reason === "busy") {
+						if (error.reason === "unavailable") {
+							throw new DeltaTunnelUnsentError("socket", "tunnel socket is unavailable", { cause: error });
+						}
+						if (error.reason === "send" || error.reason === "busy") {
 							throw new DeltaTunnelUnsentError("connect", "tunnel socket is unavailable", { cause: error });
 						}
 						// A size close (1009/4009) is ambiguous here: this request's messages respect the limits,
@@ -343,7 +400,7 @@ export class DeltaTunnelSession {
 						}
 					}
 					if (first.code === "draining") {
-						this.#draining = true;
+						if (this.#state === "open") this.#state = "draining";
 						throw new DeltaTunnelUnsentError("socket", "tunnel socket is draining");
 					}
 					if (first.code === "upload_timeout") {
@@ -503,9 +560,10 @@ export class DeltaTunnelSession {
 	onIdle?: () => void;
 
 	close(): void {
-		this.#draining = true;
+		this.#state = "closed";
 		this.#dropAnchor();
 		this.connection.close("released");
+		this.#onClosed?.();
 	}
 }
 
@@ -514,7 +572,13 @@ export interface DeltaTunnelScope {
 	/** `ws(s)://` URL of the tunnel route. */
 	url: string;
 	sessionId: string;
-	/** Credential headers sent on the upgrade; a change replaces the socket. */
+	/**
+	 * Optional sub-pool key within `(url, sessionId)` (for example, a provider id when multiple
+	 * `pi-native` providers share one gateway URL under different routing headers) so switching
+	 * between them does not tear down each other's sockets and anchors.
+	 */
+	lane?: string;
+	/** Credential and routing headers sent on the upgrade; a change replaces the socket. */
 	headers: Record<string, string>;
 	proxy?: string;
 	connectTimeoutMs: number;
@@ -527,6 +591,7 @@ interface PooledSession {
 
 interface LogicalSession {
 	sessionId: string;
+	released: boolean;
 	httpOnly: boolean;
 	connectFailures: number;
 	staleAnchors: number;
@@ -570,11 +635,12 @@ export class DeltaTunnelSessions {
 	 */
 	async fetch(scope: DeltaTunnelScope, request: DeltaTunnelRequest): Promise<DeltaTunnelResponse | undefined> {
 		const origin = new URL(scope.url).origin;
-		const key = `${scope.url}\u0000${scope.sessionId}`;
+		const key = JSON.stringify([scope.url, scope.sessionId, scope.lane ?? null]);
 		let entry = this.#sessions.get(key);
 		if (!entry) {
 			entry = {
 				sessionId: scope.sessionId,
+				released: false,
 				httpOnly: false,
 				connectFailures: 0,
 				staleAnchors: 0,
@@ -612,6 +678,9 @@ export class DeltaTunnelSessions {
 				signal?.removeEventListener("abort", onAbort);
 			}
 		}
+		if (entry.released) {
+			throw new ResponsesWebSocketTransportError("closed", "stream", "websocket closed (released)");
+		}
 		let pooled = entry.pooled;
 		if (pooled) {
 			// Still streaming past the bound, or taken by another waiter: a concurrent request goes over HTTP.
@@ -640,7 +709,7 @@ export class DeltaTunnelSessions {
 		const owned = entry;
 		const leased = pooled;
 		leased.session.onIdle = () => {
-			if (owned.pooled !== leased) return;
+			if (owned.released || owned.pooled !== leased) return;
 			if (!leased.session.reusable) {
 				leased.session.close();
 				owned.pooled = undefined;
@@ -679,6 +748,9 @@ export class DeltaTunnelSessions {
 			if (error.reason === "socket") {
 				leased.session.close();
 				if (owned.pooled === leased) owned.pooled = undefined;
+				if (owned.released) {
+					throw new ResponsesWebSocketTransportError("closed", "stream", "websocket closed (released)");
+				}
 				return mayRetry ? this.#attempt(entry, origin, scope, request, false) : null;
 			}
 			if (error.reason === "too_slow") {
@@ -714,6 +786,7 @@ export class DeltaTunnelSessions {
 	releaseSession(sessionId?: string): void {
 		for (const [key, entry] of this.#sessions) {
 			if (sessionId !== undefined && entry.sessionId !== sessionId) continue;
+			entry.released = true;
 			clearTimeout(entry.pooled?.timer);
 			entry.pooled?.session.close();
 			this.#sessions.delete(key);
