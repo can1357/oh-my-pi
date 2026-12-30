@@ -294,6 +294,36 @@ describe("status line usage refresh", () => {
 		expect(lineText(line, 120)).toContain("5h 42%");
 	});
 
+	it("keeps a manual quota through later incomplete background reads and accepts a new allowance", async () => {
+		const report = (percent: number): UsageReport => ({
+			provider: "anthropic",
+			fetchedAt: Date.now(),
+			limits: [limit("anthropic", "5h", percent, Date.now() + HOUR)],
+		});
+		let reports: unknown = null;
+		const line = statusLine(
+			session(async () => reports),
+			USAGE_ONLY,
+		);
+		line.facts();
+		line.updateUsageReports([report(42)]);
+		await refresh(line);
+		expect(lineText(line)).toContain("42%");
+		reports = [];
+		await refresh(line, HOUR);
+		expect(lineText(line)).toContain("42%");
+		reports = [{ ...report(90), provider: "other" }];
+		await refresh(line, HOUR);
+		expect(lineText(line)).toContain("42%");
+		reports = [report(60)];
+		await refresh(line, HOUR);
+		expect(lineText(line)).toContain("60%");
+		reports = [];
+		line.setSession(session(async () => reports, "openai-codex"));
+		await refresh(line);
+		expect(lineText(line)).not.toContain("60%");
+	});
+
 	it("shows a manually fetched quota in the native composer before background usage resolves", async () => {
 		const pending = Promise.withResolvers<unknown>();
 		const target = session(() => pending.promise);

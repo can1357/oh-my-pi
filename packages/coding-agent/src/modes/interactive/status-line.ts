@@ -1022,8 +1022,10 @@ export class SessionStatusLine implements StatusLineModel {
 		return { provider, modelId, identity, key };
 	}
 
-	#applyUsageReports(reports: unknown, context: Parameters<typeof quotaFromReports>[1]): void {
-		this.#quota.set(quotaFromReports(reports, context, statusLineHost, Date.now()));
+	#applyUsageReports(reports: unknown, context: Parameters<typeof quotaFromReports>[1], background = false): void {
+		const quota = quotaFromReports(reports, context, statusLineHost, Date.now());
+		// Background reads can omit on-demand providers or temporarily fail to return an account's report.
+		if (quota !== undefined || !background) this.#quota.set(quota);
 		if (this.#focusedAgentId === undefined && Array.isArray(reports) && this.#onResetExpiryNotice) {
 			const notice = statusLineHost.resetExpiryNotice?.(this.#session, reports, Date.now());
 			if (notice) this.#onResetExpiryNotice(notice);
@@ -1101,7 +1103,7 @@ export class SessionStatusLine implements StatusLineModel {
 			if (this.#disposed || this.#session !== session || this.#usageKey !== key) return;
 			if (sequence <= this.#usageApplied) return;
 			this.#usageApplied = sequence;
-			this.#applyUsageReports(reports, context);
+			this.#applyUsageReports(reports, context, background);
 		} catch {
 			// A failed fetch keeps the last quota; the TTL retries.
 		} finally {
