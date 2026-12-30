@@ -54,7 +54,7 @@ export function App(props: AppProps) {
    }
 
    return (
-      <Router url={props.url} root={Root}>
+      <Router url={props.url} root={Root} scrollRestoration>
          <Route
             path="/"
             component={() => (
