@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [19.9.1] - 2026-12-30
+
+### Fixed
+
+- Releasing a native Tern slider now updates the extension's bound value and display ([#24939](https://github.com/can1357/oh-my-pi/issues/24939)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Fixed
