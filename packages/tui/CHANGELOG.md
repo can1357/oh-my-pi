@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- TUI Markdown and `ask` HTML forms now decode all WHATWG HTML5 named character references (such as `&rarr;` and `&harr;`) instead of displaying them literally ([#25185](https://github.com/can1357/oh-my-pi/pull/25185) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
+- TUI Markdown now decodes all WHATWG HTML5 named character references (such as `&rarr;` and `&harr;`) case-sensitively (so non-standard casing like `&NBSP;` or `&Quot;` stays literal), expands decoded tabs (`&Tab;`, `&#9;`), preserves U+00A0 for `&nbsp;`, and keeps entities literal inside Markdown code spans ([#25185](https://github.com/can1357/oh-my-pi/pull/25185) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
 
 ## [19.9.1] - 2026-12-30
 

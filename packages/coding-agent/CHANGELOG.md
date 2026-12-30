@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `ask` HTML forms now decode all WHATWG HTML5 named character references (such as `&rarr;` and `&harr;`) case-sensitively instead of displaying them literally, and MCP elicitation messages keep HTML entities literal inside Markdown code spans ([#25185](https://github.com/can1357/oh-my-pi/pull/25185) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

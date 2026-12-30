@@ -8,7 +8,7 @@ import { languageKey } from "../../theme/symbols";
 import { SgrState, sgrParams } from "../ansi";
 import { languageFromPath } from "../lang";
 import { type LatexOptions, latexToUnicode } from "../latex";
-import { visibleWidth } from "../width";
+import { replaceTabs, visibleWidth } from "../width";
 import { INLINE_TAGS, type InlineTagToken, type LocationToken, type MathToken, type Token, type Tokens } from "./lexer";
 import { extensionLinkMarker } from "./links";
 import type { MarkdownStyles } from "./styles";
@@ -42,8 +42,6 @@ export interface InlineEnvironment {
 	/** Inside a link's label: file:line and commit chips draw as the text they were written as. */
 	readonly inLink?: boolean;
 }
-
-export { decodeEntities };
 
 /** A hex color written in prose: 6 digits, or 3 digits with at least one letter; not part of a word. */
 const PROSE_HEX = /(^|[^\w#&])(#(?:[\da-f]{6}|(?=[\da-f]{0,2}[a-f])[\da-f]{3}))(?![\w-])/gi;
@@ -98,7 +96,7 @@ function markedText(env: InlineEnvironment, ctx: InlineContext, text: string): s
 
 /** A prose text run: entities decoded, hex colors swatched, marks applied. */
 function proseText(env: InlineEnvironment, ctx: InlineContext, raw: string): string {
-	const text = decodeEntities(raw);
+	const text = replaceTabs(decodeEntities(raw));
 	if (!text.includes("#")) return markedText(env, ctx, text);
 	let out = "";
 	let last = 0;
@@ -245,11 +243,13 @@ export function renderInline(
 						(next, at) => at > index && next.type === "html" && parseTag(next.raw)?.name === "code",
 					);
 					if (close === -1) break;
-					const code = decodeEntities(
-						tokens
-							.slice(index + 1, close)
-							.map(next => next.raw)
-							.join(""),
+					const code = replaceTabs(
+						decodeEntities(
+							tokens
+								.slice(index + 1, close)
+								.map(next => next.raw)
+								.join(""),
+						),
 					);
 					if (pendingBreak && !atLineStart(out)) lineBreak();
 					pendingBreak = false;
@@ -323,7 +323,7 @@ export function renderInline(
 				out += styles.strike(renderInline(env, (token as Tokens.Del).tokens, ctx, sgr)) + restoreStyle(ctx, sgr);
 				break;
 			case "codespan": {
-				const code = decodeEntities((token as Tokens.Codespan).text);
+				const code = (token as Tokens.Codespan).text;
 				out += codeSpan(env, code) + restoreStyle(ctx, sgr);
 				break;
 			}

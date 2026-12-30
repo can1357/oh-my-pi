@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- `parseHTML` and `decodeEntities` now decode all WHATWG HTML5 named character references (such as `&rarr;` and `&harr;`) case-sensitively without matching `Object.prototype` keys ([#25185](https://github.com/can1357/oh-my-pi/pull/25185) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
+- `parseHTML` and `decodeEntities` now decode all WHATWG HTML5 named character references (such as `&rarr;` and `&harr;`) with spec-compliant case sensitivity (so non-standard casing like `&NBSP;` or `&Quot;` stays literal) and without matching `Object.prototype` keys ([#25185](https://github.com/can1357/oh-my-pi/pull/25185) by [@johnrichardrinehart](https://github.com/johnrichardrinehart)).
 
 ## [19.9.1] - 2026-12-30
 

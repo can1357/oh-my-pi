@@ -14,8 +14,8 @@
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { fromJsonSchema, type } from "@oh-my-pi/omptype";
 import { untilAborted } from "@oh-my-pi/pi-utils";
+import { decodeEntities } from "@oh-my-pi/pi-utils/dom/parser";
 import { Lexer, type Token } from "@oh-my-pi/pi-utils/marked";
-import { decodeEntities } from "@oh-my-pi/pi-tui/text/markdown/inline";
 import type {
 	ExtensionFormDialogResult,
 	ExtensionFormDismissal,
@@ -342,7 +342,7 @@ function formMarkupOf(token: Token): string {
 		case "em":
 			return `<em>${childrenMarkupOf(token)}</em>`;
 		case "codespan":
-			return `<code>${esc(decodeEntities(token.text))}</code>`;
+			return `<code>${esc(token.text)}</code>`;
 		case "del":
 			// The dialect has no strike style, so the struck text is all that can be drawn.
 			return childrenMarkupOf(token);
