@@ -39,9 +39,7 @@ test("agent picker resolves an effort alias to the served max tier", () => {
 	try {
 		term.type("deepseek-v4.1-flash-fast:xhigh");
 		term.press("enter");
-		expect(picked).toEqual([
-			["refuseless/deepseek-v4.1-flash-fast", { thinkingLevel: Effort.Max }],
-		]);
+		expect(picked).toEqual([["refuseless/deepseek-v4.1-flash-fast", { thinkingLevel: Effort.Max }]]);
 	} finally {
 		term.dispose();
 	}

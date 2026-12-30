@@ -289,10 +289,10 @@ describe("Gemini web rows reach the Web role (PR 20412)", () => {
 			...webSource,
 			getGlobalModelRole: role => (role === "web" ? vertexSelector : undefined),
 			getModelRole: role => (role === "web" ? vertexSelector : undefined),
-			resolveRoleValue: (value, pool) => {
-				const model = pool.find(entry => `${entry.provider}/${entry.id}` === value);
-				return model ? { model, thinkingLevel: undefined } : {};
-			},
+			resolveRoleValue: (value, pool) => ({
+				model: pool.find(entry => selectorOf(entry) === value),
+				explicitThinkingLevel: false,
+			}),
 		};
 		const hub = new ModelHubState(
 			saved,
