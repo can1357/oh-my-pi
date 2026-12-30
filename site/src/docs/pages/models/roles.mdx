@@ -34,7 +34,7 @@ Use `/switch` (or <Kbd>Alt</Kbd>+<Kbd>P</Kbd>) to change the active model for th
 /switch @smol
 ```
 
-Press <Kbd>Ctrl</Kbd>+<Kbd>P</Kbd> to step forward through your quick-cycle roles (<Kbd>Shift</Kbd>+<Kbd>Ctrl</Kbd>+<Kbd>P</Kbd> steps backward). The default cycle is `smol`, `default`, `slow`, skipping any role without an available model. Change the order in `/model` under **Roles**, or in `~/.omp/agent/config.yml`:
+Press <Kbd>Ctrl</Kbd>+<Kbd>P</Kbd> to step forward through your quick-cycle roles (<Kbd>Shift</Kbd>+<Kbd>Ctrl</Kbd>+<Kbd>P</Kbd> steps backward). The default order is `smol`, `default`, `slow`. Quick cycling skips roles without an explicit assignment or an available assigned model. The exception is `default`: when unassigned, it uses the active model if available. Assign models or change the order in `/model` under **Roles**, or in `~/.omp/agent/config.yml`:
 
 ```yaml
 cycleOrder:
@@ -234,7 +234,7 @@ By default, omp switches on any provider error (`retry.fallbackOn: any`) and ret
 
 | Symptom | Fix |
 |---|---|
-| <Kbd>Ctrl</Kbd>+<Kbd>P</Kbd> says only one role model is available | Open `/model` → **Roles** and make sure at least two roles in `cycleOrder` resolve to authenticated models. |
+| <Kbd>Ctrl</Kbd>+<Kbd>P</Kbd> reports unset roles or too few role models | Open `/model` → **Roles** to assign models and make sure at least two roles in `cycleOrder` have an available model. |
 | A role resolves to the same model as `default` | Unassigned roles often inherit `default` automatically. Pin the role explicitly in `/model` → **Roles** if you want a separate model. |
 | A fallback chain never triggers | Confirm `retry.modelFallback` is `true`, check `retry.fallbackOn`, verify the key matches the active role or `provider/model-id`, and confirm the fallback provider has valid credentials. |
 | `Unknown model` when switching or launching | Run `omp models find <name>` to see exact available `provider/model-id` selectors, or `omp models refresh` for newly released models. |
