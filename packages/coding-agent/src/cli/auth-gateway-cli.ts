@@ -40,7 +40,7 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { buildModelProviderPriorityRank } from "@oh-my-pi/pi-catalog/identity";
 import { type GeneratedProvider, getBundledModels, getEffectiveTokenCost } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
-import { getConfigRootDir, getProjectDir, logger, VERSION } from "@oh-my-pi/pi-utils";
+import { getAuthGatewayTokenPath, getProjectDir, logger, VERSION } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
 import { dropRegistrations } from "../config/provider-trial";
@@ -94,10 +94,6 @@ export interface AuthGatewayCommandArgs {
 }
 
 const ACTIONS: readonly AuthGatewayAction[] = ["serve", "stdio", "token", "status", "check"];
-
-function getTokenFilePath(): string {
-	return path.join(getConfigRootDir(), "auth-gateway.token");
-}
 
 function createBrokerClient(brokerConfig: AuthBrokerClientConfig): AuthBrokerClient {
 	return new AuthBrokerClient({ url: brokerConfig.url, token: brokerConfig.token });
@@ -400,7 +396,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 		throw new Error("`--clients` needs bearer auth; drop `--no-auth`.");
 	}
 	const bind = flags.bind ?? DEFAULT_AUTH_GATEWAY_BIND;
-	const gatewayToken = flags.noAuth ? null : await ensureTokenFile(getTokenFilePath());
+	const gatewayToken = flags.noAuth ? null : await ensureTokenFile(getAuthGatewayTokenPath());
 	// Read before touching the broker, so a bad file fails the command at once.
 	const clientsPath = flags.clients === undefined ? undefined : path.resolve(flags.clients);
 	let clientsText: string | undefined;
@@ -481,7 +477,7 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 	});
 	process.stdout.write(`auth-gateway listening on ${handle.url}\n`);
 	if (gatewayToken) {
-		process.stdout.write(`bearer token: ${getTokenFilePath()} (chmod 0600)\n`);
+		process.stdout.write(`bearer token: ${getAuthGatewayTokenPath()} (chmod 0600)\n`);
 	} else {
 		process.stdout.write(`auth: disabled (--no-auth) — any client can call this gateway\n`);
 	}
@@ -565,9 +561,9 @@ async function runServe(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
 }
 
 async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> {
-	const token = await readTokenFile(getTokenFilePath());
+	const token = await readTokenFile(getAuthGatewayTokenPath());
 	const brokerConfig = await resolveAuthBrokerConfig();
-	const tokenFile = getTokenFilePath();
+	const tokenFile = getAuthGatewayTokenPath();
 	if (!brokerConfig) {
 		const status = {
 			ready: false,
@@ -654,7 +650,7 @@ export async function runAuthGatewayCommand(cmd: AuthGatewayCommandArgs): Promis
 			await runAuthGatewayStdio();
 			return;
 		case "token":
-			await printTokenFile(getTokenFilePath(), cmd.flags);
+			await printTokenFile(getAuthGatewayTokenPath(), cmd.flags);
 			return;
 		case "status":
 			await runStatus(cmd.flags);

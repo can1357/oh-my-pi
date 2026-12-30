@@ -191,14 +191,15 @@ describe("credential_read for file tools", () => {
 		}
 	});
 
-	it("covers the auth-broker token and the default agent database under another agent dir", () => {
-		const token = path.join(getConfigRootDir(), "auth-broker.token");
+	it("covers the auth tokens and the default agent database under another agent dir", () => {
+		const brokerToken = path.join(getConfigRootDir(), "auth-broker.token");
+		const gatewayToken = path.join(getConfigRootDir(), "auth-gateway.token");
 		const defaultDb = path.join(getConfigRootDir(), "agent", "agent.db");
 		const previousAgentDir = getAgentDir();
 		setAgentDir(path.join(temp.path(), "custom-agent"));
 		try {
 			const read = new ReadTool(createSession(temp.path()));
-			for (const file of [token, defaultDb, `${defaultDb}-wal`]) {
+			for (const file of [brokerToken, gatewayToken, defaultDb, `${defaultDb}-wal`]) {
 				expect({ file, rule: ruleOf(read.approval({ path: file })) }).toEqual({ file, rule: "credential_read" });
 				const command = `cat '${file}'`;
 				expect({ command, rule: ruleOf(bashApproval(temp.path(), command)) }).toEqual({

@@ -67,7 +67,13 @@ import * as os from "node:os";
 import * as path from "node:path";
 import type { ToolApprovalDecision, ToolTier } from "@oh-my-pi/pi-agent-core";
 import { getAuthBrokerTokenFilePath } from "@oh-my-pi/pi-ai/auth-broker/discover";
-import { getAgentDbPath, getAuthBrokerSnapshotCachePath, getConfigRootDir, splitPathAndSel } from "@oh-my-pi/pi-utils";
+import {
+	getAgentDbPath,
+	getAuthBrokerSnapshotCachePath,
+	getAuthGatewayTokenPath,
+	getConfigRootDir,
+	splitPathAndSel,
+} from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls/router";
 import { resolveToCwd } from "./path-utils";
 import { isReadableUrlPath } from "./details/read";
@@ -128,12 +134,12 @@ const DOTENV_RE = /^\.env(?:\.(?!example$|sample$|template$|dist$|defaults$)[\w.
 /**
  * omp's own credential stores: the agent database (auth storage), both the active one and the
  * default one under the config root when another agent directory is active, the auth-broker
- * snapshot, and the auth-broker bearer token.
+ * snapshot, and the bearer tokens of the auth broker and the auth gateway.
  */
 function ompCredentialStores(): string[] {
 	const agentDbs = new Set([getAgentDbPath(), path.join(getConfigRootDir(), "agent", "agent.db")]);
 	const stores = [...agentDbs].flatMap(db => [db, `${db}-wal`, `${db}-shm`]);
-	stores.push(getAuthBrokerSnapshotCachePath(), getAuthBrokerTokenFilePath());
+	stores.push(getAuthBrokerSnapshotCachePath(), getAuthBrokerTokenFilePath(), getAuthGatewayTokenPath());
 	return stores;
 }
 

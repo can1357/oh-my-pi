@@ -1087,6 +1087,11 @@ export function getAuthBrokerSnapshotCachePath(): string {
 	return dirs.rootSubdir(path.join("cache", "auth-broker-snapshot.enc"), "cache");
 }
 
+/** Get the auth-gateway bearer token path (~/.omp/auth-gateway.token). Created by `omp auth-gateway token`. */
+export function getAuthGatewayTokenPath(): string {
+	return path.join(getConfigRootDir(), "auth-gateway.token");
+}
+
 /**
  * Get the cached OpenAI Codex client version record
  * (~/.omp/agent/codex-client-version.json; XDG default: $XDG_CACHE_HOME/omp/codex-client-version.json).
