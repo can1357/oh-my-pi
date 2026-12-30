@@ -498,6 +498,44 @@ async fn a_near_miss_shows_only_the_rows_that_differ() {
 	assert!(many.ends_with("… 8 more; re-read lines 2-101"), "{many}");
 }
 
+/// Records with the same keys are alike. Failure mode: the message shows the
+/// record after the one the hunk names, because that one has its keys in the
+/// order the hunk expected.
+#[tokio::test]
+async fn a_near_miss_shows_the_record_the_hunk_names() {
+	let before = "{\n\"path\": \"src/bytes.ts\",\n\"version\": \"1\",\n\"commit\": \
+	              \"aa\"\n},\n{\n\"version\": \"1\",\n\"commit\": \"aa\",\n\"path\": \
+	              \"src/spill.ts\",\n\"blob\": \"b2\"\n},\n{\n\"path\": \
+	              \"src/split.ts\",\n\"version\": \"1\",\n\"commit\": \"aa\"\n}\n";
+	let error = mismatch(
+		before,
+		"@@\n \"path\": \"src/spill.ts\",\n-\"version\": \"1\",\n+\"version\": \"2\",",
+	)
+	.await;
+	assert_eq!(
+		error,
+		"Failed to find expected lines in fixture.txt:\nClosest match near line 9, 1 of 2 lines \
+		 differ:\n  line 10:\n    expected: \"version\": \"1\",\n    actual:   \"blob\": \"b2\""
+	);
+
+	// A line that is elsewhere does not outweigh a block that is off by less.
+	let before = "fn a() {\n\tlet x = 1;\n\tlet y = 2;\n}\nfn b() {\n\tlet z = 3;\n}\n";
+	let error = mismatch(before, "@@\n-fn a() {\n-\tlet z = 3;\n-\tlet y = 2;\n+fn a() {").await;
+	assert!(error.contains("near line 1, 1 of 3 lines differ:\n  line 2:"), "{error}");
+
+	let before =
+		"start();\nrun();\nend(1);\nstart();\nrun();\nend(3);\nother();\nlast();\nend(2);\n";
+	let error = mismatch(before, "@@\n-start();\n-run();\n-end(2);\n+start();").await;
+	assert!(error.contains("near line 1, 1 of 3 lines differ:\n  line 3:"), "{error}");
+
+	// Nor does one when the file has no such line as another: that is a slip in
+	// the right place.
+	let before = "fn load() {\n\tif (config.enabled) {\n\t\treturn undefined;\n\t}\n}\nfn other() \
+	              {\n\tconst total = 1;\n\treturn null;\n\t}\n}\n";
+	let error = mismatch(before, "@@\n-\tif (config.enable) {\n-\t\treturn null;\n-\t}\n+\t").await;
+	assert!(error.contains("near line 2, 2 of 3 lines differ:\n  line 2:"), "{error}");
+}
+
 #[tokio::test]
 async fn a_long_row_is_shown_around_its_first_difference() {
 	let (prefix, suffix) = ("界".repeat(540), "語".repeat(60));

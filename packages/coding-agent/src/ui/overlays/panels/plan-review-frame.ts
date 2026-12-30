@@ -360,9 +360,9 @@ function footerRows(
 		return [caption, ...draft, theme.fg("dim", hints.join(" · "))];
 	}
 	const hints = theme.fg("dim", helpText(model));
-	if (!model.saveNotice) return [hints];
-	const notice = truncateMiddle(sanitizeDisplaySingleLine(model.saveNotice), inner, theme.symbols.ellipsis);
-	return [theme.fg("success", notice), hints];
+	if (!model.notice) return [hints];
+	const notice = truncateMiddle(sanitizeDisplaySingleLine(model.notice.text), inner, theme.symbols.ellipsis);
+	return [theme.fg(model.notice.tone, notice), hints];
 }
 
 function tocEntry(model: PlanReviewModel, pos: number, cursor: number, width: number, theme: Theme): string {
