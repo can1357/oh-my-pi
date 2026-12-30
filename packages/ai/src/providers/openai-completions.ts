@@ -48,7 +48,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 } from "../types";
-import { parseServiceTier } from "../types";
+import { getServiceTierCostMultiplier, parseServiceTier } from "../types";
 import {
 	normalizeSystemPrompts,
 	normalizeToolCallId,
@@ -2087,9 +2087,7 @@ const streamOpenAICompletionsOnce = (
 			// Usage and the tier echo can arrive in either order, so the label and the price settle together here.
 			if (model.provider === "fireworks-nexus" && activeRequestParams?.service_tier === "priority") {
 				output.serviceTier = servedServiceTier ? parseServiceTier(servedServiceTier) : "priority";
-				if (output.serviceTier === "priority") {
-					scaleUsageCost(output.usage, model.serviceTierCost?.priority ?? 1);
-				}
+				scaleUsageCost(output.usage, getServiceTierCostMultiplier(model, output.serviceTier));
 			}
 
 			if (streamMarkupHealing) {
@@ -2973,28 +2971,26 @@ export function convertMessages(
 	}
 
 	let lastRole: string | null = null;
-
-	for (let i = 0; i < transformedMessages.length; i++) {
-		const msg = transformedMessages[i];
-		// Some providers (e.g. Mistral/Devstral) don't allow user messages directly after tool results
-		// Insert a synthetic assistant message to bridge the gap
-		if (
-			compat.requiresAssistantAfterToolResult &&
-			lastRole === "toolResult" &&
-			(msg.role === "user" || msg.role === "developer")
-		) {
+	// Some providers (e.g. Mistral/Devstral) don't allow user messages directly after tool results.
+	// Emit the bridge only when a non-empty user or developer message is actually sent.
+	const pushAssistantAfterToolResult = (): void => {
+		if (compat.requiresAssistantAfterToolResult && lastRole === "toolResult") {
 			params.push({
 				role: "assistant",
 				content: "I have processed the tool results.",
 			});
 		}
+	};
 
+	for (let i = 0; i < transformedMessages.length; i++) {
+		const msg = transformedMessages[i];
 		const devAsUser = !compat.supportsDeveloperRole;
 		if (msg.role === "user" || msg.role === "developer") {
 			const role = !devAsUser && msg.role === "developer" ? "developer" : "user";
 			if (typeof msg.content === "string") {
 				const text = msg.content.toWellFormed();
 				if (text.trim().length === 0) continue;
+				pushAssistantAfterToolResult();
 				params.push({
 					role: role,
 					content: text,
@@ -3038,6 +3034,7 @@ export function convertMessages(
 					} satisfies ChatCompletionContentPartText);
 				}
 				if (content.length === 0) continue;
+				pushAssistantAfterToolResult();
 				params.push({
 					role: "user",
 					content,
