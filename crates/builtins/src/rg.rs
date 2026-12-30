@@ -42,6 +42,7 @@ use crate::grep::{
 };
 use crate::host::{AsyncUtility, Host, StdoutFile, StreamWriter, forward_slash_display};
 use crate::root_guard;
+use crate::search_output::SearchOutput;
 use crate::stdio;
 
 use ignore::{
@@ -1490,19 +1491,29 @@ impl Decompressor {
 
 /// Where a search reads its bytes from.
 enum Input<'a> {
-	/// A file read through the filesystem.
-	Source(stdio::Source),
+	File { input: FileInput, output: Option<&'a SearchOutput> },
 	/// Stdin, handing the search's output on before each read.
 	Stdin { host: &'a mut Host, pending: Pending, out: &'a mut (dyn Write + Send) },
-	/// A decompressor's output.
+}
+
+/// A file read through the filesystem or an external decompressor.
+enum FileInput {
+	Source(stdio::Source),
 	Child(Decompressor),
 }
 
 impl Input<'_> {
 	async fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
 		match self {
-			Self::Source(source) => source.read(buf).await,
-			Self::Child(child) => child.read(buf).await,
+			Self::File { input, output } => {
+				if let Some(output) = output {
+					output.deliver().await?;
+				}
+				match input {
+					FileInput::Source(source) => source.read(buf).await,
+					FileInput::Child(child) => child.read(buf).await,
+				}
+			},
 			Self::Stdin { host, pending, out } => {
 				let produced = pending.take();
 				if !produced.is_empty() {
@@ -1517,7 +1528,7 @@ impl Input<'_> {
 
 	/// Ends the input before its end; a decompressor's complaint about the cut-off is not an error.
 	async fn abandon(&mut self) {
-		if let Self::Child(child) = self {
+		if let Self::File { input: FileInput::Child(child), .. } = self {
 			let _ = child.close(false).await;
 		}
 	}
@@ -1647,44 +1658,46 @@ struct FileSearch {
 	outcome: io::Result<SearchOutcome>,
 }
 
-async fn process_file<M: Matcher + Send + Sync + 'static, W: Write, E: Write>(
-	shared: &Arc<DirSearch<M>>,
+async fn process_file<M: Matcher + Send + Sync + 'static, W: Write>(
+	shared: &DirSearch<M>,
 	scratch: &mut Scratch,
 	path: &Path,
 	display: Option<&[u8]>,
-	stats: &mut Stats,
 	out: &mut W,
-	err: &mut E,
-) -> io::Result<SearchOutcome> {
-	let opts = &shared.opts;
-	if let Some(stdout) = shared.stdout.as_ref()
+	stream: Option<&SearchOutput>,
+) -> FileSearch {
+	let mut stats = Stats::new();
+	let mut err = Vec::new();
+	let outcome = if let Some(stdout) = shared.stdout.as_ref()
 		&& stdout.is(&shared.fs, path).await
 	{
-		return Ok(SearchOutcome { any_match: false, had_error: false });
-	}
-	let result = search_path(shared, scratch, path, display, stats, out).await;
-	match result {
-		Ok(any_match) => Ok(SearchOutcome { any_match, had_error: false }),
-		Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(error),
-		Err(error) => {
-			let message = describe_search_error(&error);
-			Ok(SearchOutcome {
-				any_match: false,
-				had_error: report_path_error(err, display, path, &message, opts),
-			})
-		},
-	}
+		Ok(SearchOutcome { any_match: false, had_error: false })
+	} else {
+		match search_path(shared, scratch, path, display, &mut stats, out, stream).await {
+			Ok(any_match) => Ok(SearchOutcome { any_match, had_error: false }),
+			Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Err(error),
+			Err(error) => {
+				let message = describe_search_error(&error);
+				Ok(SearchOutcome {
+					any_match: false,
+					had_error: report_path_error(&mut err, display, path, &message, &shared.opts),
+				})
+			},
+		}
+	};
+	FileSearch { out: Vec::new(), err, stats, outcome }
 }
 
 /// Reads `path` and searches it, decompressing first under `--search-zip`.
 /// Files and decompressor output are read without blocking the runtime.
 async fn search_path<M: Matcher + Send + Sync + 'static, W: Write>(
-	shared: &Arc<DirSearch<M>>,
+	shared: &DirSearch<M>,
 	scratch: &mut Scratch,
 	path: &Path,
 	display: Option<&[u8]>,
 	stats: &mut Stats,
 	out: &mut W,
+	stream: Option<&SearchOutput>,
 ) -> io::Result<bool> {
 	let (fs, opts, halt) = (&shared.fs, &shared.opts, &*shared.halt);
 	check_halt(halt)?;
@@ -1700,8 +1713,8 @@ async fn search_path<M: Matcher + Send + Sync + 'static, W: Write>(
 		Some(mut command) if fs.is_native_local(path) => {
 			command.arg(path);
 			match Decompressor::spawn(command, false) {
-				Ok(child) => Input::Child(child),
-				Err(_) => Input::Source(stdio::Source::open(fs, path).await?),
+				Ok(child) => FileInput::Child(child),
+				Err(_) => FileInput::Source(stdio::Source::open(fs, path).await?),
 			}
 		},
 		Some(command) => {
@@ -1709,13 +1722,14 @@ async fn search_path<M: Matcher + Send + Sync + 'static, W: Write>(
 			match Decompressor::spawn(command, true) {
 				Ok(mut child) => {
 					child.feed(source);
-					Input::Child(child)
+					FileInput::Child(child)
 				},
-				Err(_) => Input::Source(source),
+				Err(_) => FileInput::Source(source),
 			}
 		},
-		None => Input::Source(stdio::Source::open(fs, path).await?),
+		None => FileInput::Source(stdio::Source::open(fs, path).await?),
 	};
+	let input = Input::File { input, output: stream };
 	process_input(&shared.matcher, scratch, input, Some(halt), display, opts, stats, out).await
 }
 
@@ -1735,13 +1749,10 @@ fn report_path_error(
 	true
 }
 
-/// Everything the concurrent per-file searches of one operand share. `direct`
-/// operands are files named on the command line and print under their
-/// operand spelling.
+/// Everything the per-file searches of one operand share.
 struct DirSearch<M> {
 	fs:         omp_vfs::Fs,
 	halt:       Arc<AtomicBool>,
-	direct:     bool,
 	stdout:     Option<StdoutFile>,
 	search_zip: bool,
 	opts:       SearchOptions,
@@ -1776,17 +1787,26 @@ impl<M: Matcher + Send + Sync + 'static> DirSearch<M> {
 	}
 
 	async fn search(self: &Arc<Self>, worker: &mut Worker, path: &Path) -> FileSearch {
-		let display_path = if self.direct {
-			PathBuf::from(&self.operand)
-		} else {
-			display_path(&self.operand, &self.root, path)
-		};
+		let display_path = display_path(&self.operand, &self.root, path);
 		let display =
 			(self.show_names || self.opts.json).then_some(display_path.as_os_str().as_encoded_bytes());
-		let (mut file_err, mut file_stats) = (Vec::<u8>::new(), Stats::new());
 		let Worker { scratch, out } = &mut *worker;
-		let outcome = process_file(self, scratch, path, display, &mut file_stats, out, &mut file_err).await;
-		FileSearch { out: worker.take_out(), err: file_err, stats: file_stats, outcome }
+		let mut found = process_file(self, scratch, path, display, out, None).await;
+		found.out = worker.take_out();
+		found
+	}
+
+	async fn search_named(&self, output: &SearchOutput, terminator: Option<u8>, block_buffered: bool) -> FileSearch {
+		let display = (self.show_names || self.opts.json).then_some(self.operand.as_encoded_bytes());
+		process_file(
+			self,
+			&mut Scratch::new(&self.searcher),
+			&self.root,
+			display,
+			&mut output.writer(terminator),
+			(!block_buffered).then_some(output),
+		)
+		.await
 	}
 }
 
@@ -1804,12 +1824,10 @@ fn dir_search<M: Clone>(
 	show_names: bool,
 	opts: &SearchOptions,
 	halt: &HaltOnDrop,
-	direct: bool,
 ) -> Arc<DirSearch<M>> {
 	Arc::new(DirSearch {
 		fs: host.vfs(),
 		halt: halt.flag(),
-		direct,
 		stdout: host.stdout_file(),
 		search_zip: cli.search_zip && !cli.no_search_zip,
 		opts: opts.clone(),
@@ -1849,7 +1867,7 @@ async fn search_dir<M: Matcher<Captures: Send> + Clone + Send + Sync + 'static, 
 	let line_buffered = cli.line_buffered && !cli.no_line_buffered;
 	let workers = if line_buffered { 1 } else { parallelism };
 	let halt = HaltOnDrop::new();
-	let shared = dir_search(host, cli, matcher, searcher, operand, root, show_names, opts, &halt, false);
+	let shared = dir_search(host, cli, matcher, searcher, operand, root, show_names, opts, &halt);
 	let mut any_match = false;
 	let mut failed = None;
 	let mut pace = host.output_pace();
@@ -2214,25 +2232,22 @@ async fn execute_search<M: Matcher<Captures: Send> + Clone + Send + Sync + 'stat
 					show_names,
 					opts,
 					&halt,
-					true,
 				);
-				// Its own task, so dropping this body (cancellation) raises the
-				// halt flag the search checks between reads.
-				let path = resolved.clone();
-				let found = match tokio::spawn(async move {
-					let mut worker = shared.worker();
-					shared.search(&mut worker, &path).await
+				let terminator = (cli.line_buffered && !cli.no_line_buffered)
+					.then_some(if opts.json { b'\n' } else { opts.record.terminator });
+				let block_buffered = cli.no_line_buffered;
+				let searched = match SearchOutput::run(host, async move |output| {
+					shared.search_named(output, terminator, block_buffered).await
 				})
 				.await
 				{
-					Ok(found) => found,
-					Err(join) => std::panic::resume_unwind(join.into_panic()),
+					Ok(found) => {
+						stats += &found.stats;
+						let _ = host.stderr.write_all(&found.err);
+						deliver(host, out).await.and(found.outcome)
+					},
+					Err(error) => Err(error),
 				};
-				stats += &found.stats;
-				let written = out.write_all(&found.out);
-				let _ = host.stderr.write_all(&found.err);
-				let delivered = deliver(host, out).await;
-				let searched = written.and(delivered).and(found.outcome);
 				match searched {
 					Ok(outcome) => {
 						any_match |= outcome.any_match;

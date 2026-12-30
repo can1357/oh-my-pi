@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Embedded `rg` and `grep` stream matches from named files without holding all their output in memory, and stop early when a pipe reader such as `head` exits ([#25111](https://github.com/can1357/oh-my-pi/issues/25111)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

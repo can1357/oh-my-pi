@@ -93,6 +93,13 @@ enum Native {
 	Blocking(OpenFile),
 }
 
+#[derive(Clone, Copy)]
+enum WriteThread {
+	Runtime,
+	#[cfg(feature = "util.grep")]
+	SearchWorker,
+}
+
 impl Native {
 	/// Classifies `handle`: inline for a regular file, a device that never
 	/// blocks or an in-process stream; otherwise a reactor-driven descriptor
@@ -122,7 +129,7 @@ impl Native {
 	}
 
 	/// Writes all of `bytes`; hands them back for reuse.
-	async fn write_all(&mut self, bytes: Vec<u8>) -> (Vec<u8>, io::Result<()>) {
+	async fn write_all(&mut self, bytes: Vec<u8>, _thread: WriteThread) -> (Vec<u8>, io::Result<()>) {
 		match self {
 			Self::Unopened => (bytes, Ok(())),
 			Self::Inline(file) => {
@@ -137,11 +144,17 @@ impl Native {
 			#[cfg(windows)]
 			Self::Blocking(file) => {
 				let mut file = file.clone();
-				match tokio::task::spawn_blocking(move || {
+				let write = move || {
 					let result = file.write_all(&bytes).and_then(|()| file.flush());
 					(bytes, result)
-				})
-				.await
+				};
+				// Downstream commands can occupy the whole blocking pool
+				// while they wait for the results this worker is writing.
+				#[cfg(feature = "util.grep")]
+				if matches!(_thread, WriteThread::SearchWorker) {
+					return write();
+				}
+				match tokio::task::spawn_blocking(write).await
 				{
 					Ok(done) => done,
 					Err(error) => (Vec::new(), Err(io::Error::other(error))),
@@ -196,12 +209,22 @@ impl AsyncOut {
 	/// A closed reader surfaces as [`io::ErrorKind::BrokenPipe`] and flips the
 	/// SIGPIPE state; a cancelled command drops the bytes silently.
 	pub async fn drain(&self, full: bool) -> io::Result<()> {
+		self.drain_on(full, WriteThread::Runtime).await
+	}
+
+	/// Delivers all pending output from a dedicated search thread; Windows pipe writes stay on that thread.
+	#[cfg(feature = "util.grep")]
+	pub async fn drain_on_search_worker(&self) -> io::Result<()> {
+		self.drain_on(true, WriteThread::SearchWorker).await
+	}
+
+	async fn drain_on(&self, full: bool, thread: WriteThread) -> io::Result<()> {
 		if !self.shared.due(full) {
 			return Ok(());
 		}
 		match &self.shared.sink {
 			Sink::Provider(order) => self.shared.drain_provider(order).await,
-			Sink::Native(native) => self.shared.drain_native(native).await,
+			Sink::Native(native) => self.shared.drain_native(native, thread).await,
 		}
 	}
 }
@@ -257,7 +280,7 @@ impl Shared {
 		result
 	}
 
-	async fn drain_native(&self, native: &tokio::sync::Mutex<Native>) -> io::Result<()> {
+	async fn drain_native(&self, native: &tokio::sync::Mutex<Native>, thread: WriteThread) -> io::Result<()> {
 		let mut native = native.lock().await;
 		let bytes = std::mem::take(&mut *self.pending.lock());
 		if bytes.is_empty() {
@@ -270,7 +293,7 @@ impl Shared {
 		if matches!(*native, Native::Unopened) {
 			*native = Native::open(&self.handle, self.regular_file);
 		}
-		let (bytes, result) = native.write_all(bytes).await;
+		let (bytes, result) = native.write_all(bytes, thread).await;
 		if let Err(error) = &result {
 			self.gate.record(error);
 		}

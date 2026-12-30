@@ -528,6 +528,49 @@ fn pipeline_reads_do_not_nest_on_a_full_blocking_pool() {
 	assert_eq!(output, "done\n");
 }
 
+/// Piped search records retain their format across batch boundaries.
+#[test]
+fn named_searches_pipe_json_lines_and_vimgrep_records() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	std::fs::write(dir.path().join("h"), "hit word\n".repeat(20_000)).expect("write lines");
+	std::fs::write(dir.path().join("l"), "foo bar ".repeat(1024) + "\n").expect("write dense line");
+
+	let (result, output) = capture_on_runtime(
+		"rg --json hit h | head -1; grep -n hit h | head -1; rg --vimgrep foo l | wc -c",
+		Some(dir.path().to_path_buf()),
+		8,
+	)
+	.expect("a downstream reader may exit or consume all the bytes");
+	let mut lines = output.lines();
+	let begin: serde_json::Value =
+		serde_json::from_str(lines.next().expect("JSON begin record")).unwrap();
+	assert_eq!(result.exit_code, Some(0), "{output}");
+	assert_eq!(begin["type"], "begin");
+	assert_eq!(begin["data"]["path"]["text"], "h");
+	assert_eq!(lines.next(), Some("1:hit word"));
+	assert_eq!(lines.next().map(str::trim), Some("8398708"));
+}
+
+/// Blocking sorts waiting on their inputs must not starve the search writers.
+#[test]
+fn named_searches_feed_concurrent_sorts_on_a_small_runtime() {
+	let dir = tempfile::tempdir().expect("temp dir");
+	std::fs::write(dir.path().join("input"), "hit word\n".repeat(120_000)).expect("write input");
+	let (result, output) = capture_on_runtime(
+		"pids=(); for i in 1 2 3 4 5 6 7; do
+		    (set -o pipefail; grep -n hit input | sort > \"out$i\") & pids+=(\"$!\");
+		 done
+		 (set -o pipefail; rg hit input | sort > out8) & pids+=(\"$!\")
+		 for pid in \"${pids[@]}\"; do wait \"$pid\" || exit 1; done
+		 wc -l < out7; wc -l < out8",
+		Some(dir.path().to_path_buf()),
+		8,
+	)
+	.expect("every sort must receive its input and finish");
+	assert_eq!(result.exit_code, Some(0), "{output}");
+	assert_eq!(output.split_whitespace().collect::<Vec<_>>(), ["120000", "120000"]);
+}
+
 #[cfg(unix)]
 #[test]
 fn async_utilities_wait_for_a_slow_producer_without_blocking_the_worker() {
