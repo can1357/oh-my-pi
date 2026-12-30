@@ -21,7 +21,6 @@ import {
 	type ToolCall,
 	type ToolResultMessage,
 } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import { parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { EditToolDetails, EditToolPerFileResult } from "../tools/details/edit";
@@ -434,14 +433,8 @@ async function resolveApplier(session: ToolSession, signal?: AbortSignal): Promi
 				{ signal: combined, provider: model.provider },
 			);
 		} catch (error) {
-			// `retryTransientCompletion` rejects with the signal reason when aborted mid-backoff.
-			if (
-				signal?.aborted &&
-				(error === signal.reason ||
-					error === combined.reason ||
-					(error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) ||
-					AIError.is(AIError.classify(error), AIError.Flag.Abort))
-			) {
+			// `retryTransientCompletion` rejects with the combined signal's reason when aborted mid-backoff.
+			if (signal?.aborted && error === combined.reason) {
 				throw new ToolError("The edit was aborted; the file is unchanged.");
 			}
 			throw error;

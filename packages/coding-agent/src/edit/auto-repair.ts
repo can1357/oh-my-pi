@@ -14,7 +14,6 @@
  * raw candidates being reverts — hence the explicit revert rejection.
  */
 import { type AssistantMessage, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import { diffLineRuns, diffLineRunsWithin, editDiffString, parseCodeStatus } from "@oh-my-pi/pi-natives";
 import { isEnoent, logger, prompt } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
@@ -438,13 +437,7 @@ export async function attemptEditAutoRepair(options: {
 			);
 		} catch (error) {
 			// `retryTransientCompletion` rejects with the signal reason when aborted mid-backoff.
-			if (
-				signal.aborted &&
-				(error === signal.reason ||
-					error === options.signal?.reason ||
-					(error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) ||
-					AIError.is(AIError.classify(error), AIError.Flag.Abort))
-			) {
+			if (signal.aborted && error === signal.reason) {
 				throw abortError();
 			}
 			throw error;

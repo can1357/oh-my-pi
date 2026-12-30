@@ -378,4 +378,29 @@ describe("edit auto-repair", () => {
 			}),
 		).rejects.toThrow(expectedMessage);
 	});
+
+	it("preserves an attempt error when caller cancellation races it", async () => {
+		using tempDir = TempDir.createSync("omp-edit-repair-");
+		const filePath = path.join(tempDir.path(), "sample.ts");
+		await Bun.write(filePath, BROKEN);
+		const caller = new AbortController();
+		const callerReason = new Error("caller cancelled");
+		const attemptError = new DOMException("credential resolver timed out", "TimeoutError");
+		vi.spyOn(ai, "completeSimple").mockImplementation(async () => {
+			caller.abort(callerReason);
+			throw attemptError;
+		});
+
+		const session = repairSession(Settings.isolated({ "edit.autoRepair.enabled": true }), {});
+		await expect(
+			attemptEditAutoRepair({
+				session,
+				snapshot: { path: filePath, prev: PREV, next: BROKEN },
+				signal: caller.signal,
+				writethrough: () => {
+					throw new Error("repair should not write after an attempt failure");
+				},
+			}),
+		).rejects.toBe(attemptError);
+	});
 });
