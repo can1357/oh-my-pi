@@ -770,51 +770,13 @@ pub fn segment(text: &str) -> String {
 /// Percent-decode a path segment lossily: valid `%HH` escapes are decoded and
 /// malformed `%` sequences stay verbatim; invalid UTF-8 uses replacement chars.
 pub fn percent_decode(text: &str) -> String {
-	if !text.contains('%') {
-		return text.to_owned();
-	}
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%'
-			&& let Some(hex) = text.get(i + 1..i + 3)
-			&& hex.bytes().all(|b| b.is_ascii_hexdigit())
-			&& let Ok(val) = u8::from_str_radix(hex, 16)
-		{
-			out.push(val);
-			i += 3;
-		} else {
-			out.push(bytes[i]);
-			i += 1;
-		}
-	}
-	String::from_utf8_lossy(&out).into_owned()
+	stencil_encoding::percent::decode_str_lossy(text).into_owned()
 }
 
 /// Percent-decode a path segment: strict `%HH` escapes, UTF-8 result, `+`
 /// kept as is. `None` for a malformed escape or invalid UTF-8.
 pub fn decode_segment(text: &str) -> Option<Cow<'_, str>> {
-	if !text.contains('%') {
-		return Some(Cow::Borrowed(text));
-	}
-	let bytes = text.as_bytes();
-	let mut out = Vec::with_capacity(bytes.len());
-	let mut i = 0;
-	while i < bytes.len() {
-		if bytes[i] == b'%' {
-			let hex = text.get(i + 1..i + 3)?;
-			if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-				return None;
-			}
-			out.push(u8::from_str_radix(hex, 16).ok()?);
-			i += 3;
-		} else {
-			out.push(bytes[i]);
-			i += 1;
-		}
-	}
-	String::from_utf8(out).ok().map(Cow::Owned)
+	stencil_encoding::percent::decode_str_strict(text)
 }
 
 /// Compact count: `999`, `1.2K`, `45K`, `3.4M`, `120M`, `1.5B`.
