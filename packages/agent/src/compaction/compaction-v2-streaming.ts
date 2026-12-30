@@ -970,9 +970,19 @@ function truncateTextToTokenBudget(text: string, maxTokens: number): string {
 	if (text.length <= maxChars) return text;
 	const omittedTokens = Math.max(1, approxTokenCount(text) - maxTokens);
 	const marker = `…${omittedTokens} tokens truncated…`;
-	if (maxChars <= marker.length + 2) return text.slice(0, maxChars);
+	if (maxChars <= marker.length + 2) {
+		return text.slice(0, splitsSurrogatePair(text, maxChars) ? maxChars - 1 : maxChars);
+	}
 	const sideChars = Math.max(1, Math.floor((maxChars - marker.length) / 2));
-	return `${text.slice(0, sideChars)}${marker}${text.slice(-sideChars)}`;
+	const headEnd = splitsSurrogatePair(text, sideChars) ? sideChars - 1 : sideChars;
+	const tailCut = text.length - sideChars;
+	const tailStart = splitsSurrogatePair(text, tailCut) ? tailCut + 1 : tailCut;
+	return `${text.slice(0, headEnd)}${marker}${text.slice(tailStart)}`;
+}
+
+/** Whether cutting `text` at `index` leaves half a surrogate pair on each side, which providers reject. */
+function splitsSurrogatePair(text: string, index: number): boolean {
+	return (text.charCodeAt(index - 1) & 0xfc00) === 0xd800 && (text.charCodeAt(index) & 0xfc00) === 0xdc00;
 }
 
 function approxTokenCount(text: string): number {
