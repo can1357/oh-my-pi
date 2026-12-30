@@ -1271,7 +1271,10 @@ describe.each([
 ])("$name Gemini tool schemas", ({ provider, baseUrl, gemini, nonGemini }) => {
 	const wireProperties = async (id: string) =>
 		toolProps(
-			await capturePayload(fromGpt4oMini({ provider, baseUrl, id, name: id }), userContext("go", { tools: [mcpTool] })),
+			await capturePayload(
+				fromGpt4oMini({ provider, baseUrl, id, name: id }),
+				userContext("go", { tools: [mcpTool] }),
+			),
 			mcpTool.name,
 		).properties;
 
