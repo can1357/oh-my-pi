@@ -322,11 +322,11 @@ function waitedJobs(jobs: readonly AsyncJob[]): AsyncJob[] {
 }
 
 /**
- * The jobs `ownerId` owns that a wait can wait on: all but `/tan` jobs (`request` set — the user's side
- * tangent, whose completion belongs to its own delivery sink, never the owner's `wait`) and the one running
- * the call that issued it (`caller`, the issuing call's `parentToolCallId`: a backgrounded eval cell's bridged
- * `wait`, a command's `wait` tool command). That job settles only once the wait returns, and watching it would
- * suppress its delivery, so it would stop holding its owner's run while it still runs.
+ * The jobs `ownerId` owns that a wait can wait on: all but the user's `/tan` jobs (`request` set), which report
+ * through their own delivery, and the one running the call that issued it (`caller`, the issuing call's
+ * `parentToolCallId`: a backgrounded eval cell's bridged `wait`, a command's `wait` tool command). That job
+ * settles only once the wait returns, and watching it would suppress its delivery, so it would stop holding its
+ * owner's run while it still runs.
  */
 function waitableJobs(
 	manager: AsyncJobManagerApi,

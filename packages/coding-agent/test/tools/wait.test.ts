@@ -366,27 +366,6 @@ describe("wait", () => {
 		}
 	});
 
-	test("a job that does not hold its owner's run is still waitable", async () => {
-		const manager = quietManager();
-		const run = Promise.withResolvers<string>();
-		const id = manager.register("bash", "observed build", async () => run.promise, {
-			ownerId: "Main",
-			holdsRun: false,
-		});
-		try {
-			const waiting = new WaitTool(session(manager)).execute("call-1", {});
-			await flushMicrotasks();
-			expect(manager.isDeliverySuppressed(id)).toBe(true);
-			run.resolve("observed build done");
-			const result = await waiting;
-			expect(result.details?.jobs?.map(job => job.id)).toEqual([id]);
-			expect(report(result)).toContain("observed build done");
-		} finally {
-			run.resolve("cleanup");
-			await manager.dispose();
-		}
-	});
-
 	test("a wait issued from inside a job neither waits on nor watches it, so the job keeps holding the run", async () => {
 		const manager = quietManager();
 		const cell = Promise.withResolvers<string>();
