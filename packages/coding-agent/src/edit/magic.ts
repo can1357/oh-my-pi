@@ -8,7 +8,6 @@
  * file parsed, and committed atomically through the edit tool's `replace`
  * engine with a snapshot guard so concurrent external writes are refused.
  */
-import * as fs from "node:fs/promises";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import {
 	type Api,
@@ -468,12 +467,13 @@ async function applySection(options: {
 	const absolute = await resolvePlanPath(session, target, signal);
 	let raw: string;
 	try {
-		const stats = await fs.stat(absolute);
+		const file = Bun.file(absolute);
+		const stats = await file.stat();
 		if (!stats.isFile()) {
 			const kind = specialFileKind(stats) ?? "directory";
 			throw new ToolError(`Cannot edit '${target}': it is a ${kind}, not a regular file.`);
 		}
-		raw = await Bun.file(absolute).text();
+		raw = await file.text();
 	} catch (error) {
 		if (isEnoent(error)) throw new ToolError(`${target} does not exist; this edit changes existing files.`);
 		throw error;
