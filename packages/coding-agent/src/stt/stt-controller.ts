@@ -71,8 +71,11 @@ interface SttRegistry extends ModelBrowserRegistry {
 	resolver(model: Model<Api>, sessionId?: string): ApiKeyResolver;
 	awaitBackgroundRefresh?(): Promise<void>;
 	isBackgroundRefreshPending?(): boolean;
-	/** Canonical id of a discovery-backed provider, or undefined for a bundled or static one. */
-	getDiscoveryProviderId(requestedId: string): string | undefined;
+	/**
+	 * Canonical id of a discovery-backed provider, or undefined for a bundled or static one. Absent: every
+	 * provider is taken to be discovery-backed, so a skipped gateway miss waits for its pass.
+	 */
+	getDiscoveryProviderId?(requestedId: string): string | undefined;
 }
 
 export interface STTControllerDependencies {
@@ -248,7 +251,11 @@ export class STTController {
 	#discoveryCanFill(pattern: string, offline: boolean, sessionProvider: string | undefined): boolean {
 		const slash = pattern.indexOf("/");
 		if (slash < 0 || !this.#registry) return false;
-		const provider = this.#registry.getDiscoveryProviderId(pattern.slice(0, slash));
+		const requested = pattern.slice(0, slash).trim();
+		if (!requested) return false;
+		const provider = this.#registry.getDiscoveryProviderId
+			? this.#registry.getDiscoveryProviderId(requested)
+			: requested;
 		if (provider === undefined) return false;
 		return !offline || provider === sessionProvider;
 	}
