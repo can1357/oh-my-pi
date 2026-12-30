@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Applications can use `leadingIcon` on editor atoms and Markdown marks to show an icon in place of the first character while keeping the text as a fallback ([#24701](https://github.com/can1357/oh-my-pi/pull/24701) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Fixed
 
 - `TspEvent` now includes the numeric `change` event sent when a native slider is released ([#24939](https://github.com/can1357/oh-my-pi/issues/24939)).

@@ -10,6 +10,7 @@
 ### Changed
 
 - Fuzzy search in large lists like the model picker is faster as you type, with the same result order ([#24820](https://github.com/can1357/oh-my-pi/pull/24820) by [@wraithen0](https://github.com/wraithen0)).
+- In supported versions of Tern, `^` model mentions show the model maker’s logo in the composer and sent messages, even when another provider hosts the model ([#24701](https://github.com/can1357/oh-my-pi/pull/24701) by [@wolfiesch](https://github.com/wolfiesch))
 
 ### Fixed
 
