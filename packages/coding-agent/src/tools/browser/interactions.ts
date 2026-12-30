@@ -2451,9 +2451,8 @@ async function catchChooserInput(
 		await untilAborted(signal, () => session.send("Page.enable"));
 		await untilAborted(signal, () => session.send("Page.setInterceptFileChooserDialog", { enabled: true }));
 		await clickElement(handle, label, signal);
-		// On a busy machine or page the click alone can take longer than this wait. The chooser is
-		// awaited without the op signal. A click that used up most of the op's deadline still
-		// falls back to the drop zone within the cell budget.
+		// Starts after the click, which alone can outlast it on a busy page. Awaited without the op
+		// signal, so a click that used up most of the deadline still falls back to the drop zone.
 		timer = setTimeout(() => resolve(null), FILE_CHOOSER_WAIT_MS);
 		const chooser = await opened;
 		if (!chooser) return null;
