@@ -25,7 +25,7 @@ describe("resumeCommand", () => {
 		["personal", `${APP_NAME} --profile personal --resume abc123`],
 	])("emits a runnable hint in profile %p", (profile, command) => {
 		setProfile(profile);
-		expect(resumeCommand("abc123")).toBe(command);
+		expect(resumeCommand("abc123", undefined)).toBe(command);
 	});
 });
 
@@ -73,8 +73,12 @@ describe("resumeCommand for a session file", () => {
 			`${JSON.stringify({ type: "session", id: SESSION_ID, timestamp: "2026-01-01T00:00:00Z", cwd: "/home/user/project" })}\n`,
 		);
 		const session = await SessionManager.open(file);
-		expect(await resolveResumableSession(session.getSessionId(), "/home/user/project")).toBeUndefined();
-		expect(resumeCommand(session.getSessionId(), file, "linux")).toBe(`${APP_NAME} --resume '${file}'`);
+		try {
+			expect(await resolveResumableSession(session.getSessionId(), "/home/user/project")).toBeUndefined();
+			expect(resumeCommand(session.getSessionId(), file, "linux")).toBe(`${APP_NAME} --resume '${file}'`);
+		} finally {
+			await session.close();
+		}
 	});
 
 	it("double-quotes the foreign file path on win32, where cmd.exe does not quote with '", () => {

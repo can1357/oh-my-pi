@@ -21,7 +21,7 @@ import { quotePosixArgument } from "./shell-quote";
  */
 export function resumeCommand(
 	sessionId: string,
-	sessionFile?: string,
+	sessionFile: string | undefined,
 	platform: NodeJS.Platform = process.platform,
 ): string {
 	const profile = getActiveProfile();
