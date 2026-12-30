@@ -1042,6 +1042,14 @@ it("redacts ACP permission input and broker journal when the dialog fails", asyn
 	expect(write.executeCalls).toBe(0);
 });
 
+it.each([
+	["always-ask", {}],
+	["yolo", { "tools.approvalMode": "yolo" }],
+] as const)("reports %s to extensions when an ACP client gates permissions with config %j", async (mode, config) => {
+	const { runner } = await gate([makeFakeTool("write")], makeBridge(), config, { extensionRunner: true });
+	expect(runner.createContext().getApprovalMode()).toBe(mode);
+});
+
 it("keeps explicit prompt per-call and rejects unknown ACP choices without executing", async () => {
 	const optionsSeen: ClientBridgePermissionOption[][] = [];
 	const bridge: ClientBridge = {

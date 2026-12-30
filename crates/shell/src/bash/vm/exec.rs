@@ -309,7 +309,6 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let failing = !ignore_errexit && vp.status != 0 && matches!(flow, Flow::Next | Flow::Jump(_));
 		let failed_command = failing
 			&& match op.code {
-				Opcode::Spawn => true,
 				// zsh: a call whose body already ran the ZERR trap does not
 				// run it again (`donetrap`).
 				Opcode::Exec => {
@@ -317,7 +316,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 						|| !vp.frames.get(fi).is_some_and(|frame| frame.err_reported)
 				},
 				Opcode::CallAnon => !vp.frames.get(fi).is_some_and(|frame| frame.err_reported),
-				Opcode::Redir => matches!(flow, Flow::Jump(_)),
+				// Neither has run its command yet on `Next` ([`Op::WHOLE`]).
+				Opcode::Redir | Opcode::Spawn => matches!(flow, Flow::Jump(_)),
 				Opcode::Leave | Opcode::Arith | Opcode::CondTest => {
 					!vp.frames.get(fi).is_some_and(|frame| frame.err_reported)
 				},
@@ -329,8 +329,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		let zsh_unit = unit.mode.dialect() == Dialect::Zsh;
 		let judged = (failing || (zsh_unit && vp.status != 0))
 			&& match op.code {
-				Opcode::Exec | Opcode::Spawn | Opcode::CallAnon => true,
-				Opcode::Redir => matches!(flow, Flow::Jump(_)),
+				Opcode::Exec | Opcode::CallAnon => true,
+				Opcode::Redir | Opcode::Spawn => matches!(flow, Flow::Jump(_)),
 				Opcode::Leave => unit
 					.nodes
 					.get(op.node as usize)
@@ -2558,6 +2558,7 @@ pub fn start_zsh_procsub(
 	fds.set(their_fd, Some(theirs));
 	let line = line_of(vp, 0);
 	let mut child = vp.child_text(k, cx.store, text, line, fds);
+	child.reader = output;
 	if !job_control(k, cx, vp) {
 		ignore_async_signals(k, cx, &mut child);
 	}
@@ -2710,7 +2711,8 @@ pub fn start_procsub(
 			fds.set(sibling, None);
 		}
 	}
-	let child = vp.child(k, cx.store, Arc::clone(unit), entry, fds);
+	let mut child = vp.child(k, cx.store, Arc::clone(unit), entry, fds);
+	child.reader = output;
 	let vpid = child.vpid;
 	// Not a job: its externals stay in the shell's group, without the
 	// terminal.
@@ -3127,6 +3129,17 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, o
 			Flow::Next
 		},
 		Opcode::Spawn => spawn(k, vp, cx, unit, op),
+		// The end of a `( … )` this vproc ran itself ([`Op::WHOLE`]): a
+		// failure in it was judged there.
+		Opcode::SubExit
+			if top_frame(vp)
+				.enters
+				.last()
+				.is_some_and(|&(node, _)| node == op.node) =>
+		{
+			top_frame(vp).err_reported = true;
+			Flow::Next
+		},
 		Opcode::SubExit => {
 			if matches!(top_frame(vp).kind, FrameKind::NoFork | FrameKind::Stage) {
 				pop_frame(&mut k.root, cx.store, vp);
@@ -4038,8 +4051,8 @@ fn bang_stage(unit: &Unit, entry: u32) -> Option<BangStage> {
 	if code(entry) == Some(Opcode::Exec) && code(entry + 1) == Some(Opcode::SubExit) {
 		return Some(BangStage::Lone);
 	}
-	// `time` and `!` wrap the pipeline's spawn: `[TimeStart] Spawn …
-	// [Not] [TimeEnd]`, then the job's `SubExit`.
+	// `time` wraps the pipeline's spawn: `[TimeStart] Spawn … [TimeEnd]`,
+	// then the job's `SubExit`.
 	let at = if code(entry) == Some(Opcode::TimeStart) {
 		entry + 1
 	} else {
@@ -4051,10 +4064,8 @@ fn bang_stage(unit: &Unit, entry: u32) -> Option<BangStage> {
 		&& spawn.kind == SpawnKind::Pipeline
 	{
 		let mut end = spawn.end;
-		for wrap in [Opcode::Not, Opcode::TimeEnd] {
-			if code(end) == Some(wrap) {
-				end += 1;
-			}
+		if code(end) == Some(Opcode::TimeEnd) {
+			end += 1;
 		}
 		if code(end) == Some(Opcode::SubExit) {
 			return Some(BangStage::Pipeline);
@@ -4135,6 +4146,16 @@ fn stage_node(unit: &Unit, info: &ir::SpawnIr, i: usize) -> Option<u32> {
 /// `Spawn`: start children; wait for subshells and pipelines.
 fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: Op) -> Flow {
 	let info = &unit.spawns[op.a as usize];
+	let whole = op.flags & Op::WHOLE != 0;
+	if whole && info.kind == SpawnKind::Subshell {
+		let frame = top_frame(vp);
+		let line = (unit.line + end_line(unit, op.node)).saturating_sub(frame.line_shift);
+		frame.subshell_line = Some(line);
+		// Its redirections hold until the vproc ends.
+		frame.redirs.iter_mut().for_each(Vec::clear);
+		super::set_subshell_depth(vp, super::subshell_depth(vp) + 1);
+		return Flow::Next;
+	}
 	let started = top_frame(vp)
 		.scratch
 		.as_ref()
@@ -4295,16 +4316,17 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 			SpawnKind::Pipeline => {
 				let n = info.stages.len();
 				let tap = cx.host.pipe_tap(vp.lineage.unit);
-				// `lastpipe` without job control: the last stage runs here. zsh
-				// runs it in the current shell but under sh emulation
-				// (`execcmd_exec`'s `last1 == 2 && input &&
+				// `lastpipe` without job control: the last stage runs here, unless
+				// the pipeline is a job. zsh runs it in the current shell but
+				// under sh emulation (`execcmd_exec`'s `last1 == 2 && input &&
 				// EMULATION(EMULATE_SH)`).
-				let lastpipe = if unit.mode.dialect() == Dialect::Zsh {
-					vp.mode != ModeId::ZshSh
-				} else {
-					state::option(&mut k.root, cx.store, vp, OptId::Lastpipe).unwrap_or(false)
-						&& !job_control(k, cx, vp)
-				};
+				let lastpipe = !whole
+					&& if unit.mode.dialect() == Dialect::Zsh {
+						vp.mode != ModeId::ZshSh
+					} else {
+						state::option(&mut k.root, cx.store, vp, OptId::Lastpipe).unwrap_or(false)
+							&& !job_control(k, cx, vp)
+					};
 				let mut stdin = vp.fds.get(0).cloned();
 				for (i, stage) in info.stages.iter().enumerate() {
 					if lastpipe && i + 1 == n {
@@ -4376,6 +4398,9 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						.map(|(&child, s)| (child, s.entry))
 						.collect();
 					retarget_bang(k, vp.vpid, unit, &stages);
+				}
+				if whole && let Some(&last) = children.last() {
+					k.pid_owners.push((vp.vpid.0, last, vp.vpid));
 				}
 				k.emit_op(cx, vp, op.node, EventData::Pipeline { stages: &children });
 			},
@@ -4601,6 +4626,7 @@ fn start_coproc(
 	fds.set(0, Some(FdRef::mem(in_r)));
 	fds.set(1, Some(FdRef::mem(out_w)));
 	let mut child = vp.child(k, cx.store, Arc::clone(unit), entry, fds);
+	child.reader = true;
 	if !job_control(k, cx, vp) {
 		ignore_async_signals(k, cx, &mut child);
 	}

@@ -1,0 +1,38 @@
+/* The source keys, cut like the search and polarity keys beside them: the same square, the same
+   edge and face, the same lift on hover and travel when pressed. */
+.os-bar-key {
+   display: grid;
+   flex: none;
+   place-items: center;
+   width: 2.125rem;
+   height: 2.125rem;
+   border: 1px solid var(--line-2);
+   border-radius: var(--r-key);
+   background: var(--line);
+   color: var(--ink);
+   transition:
+      border-color var(--dur-hover) var(--ease),
+      transform var(--dur-press) var(--ease);
+}
+
+.os-bar-key:hover {
+   border-color: var(--line-3);
+}
+
+.os-bar-key:active {
+   transform: translateY(1px);
+}
+
+/* GitHub and Discord are icon keys on the right of the wide bar, so their lettered links stay out
+   of the row of the site's own pages; the bar keeps them only for its folded menu, which lists
+   every link as a labelled row. Folded, the keys give way to those rows. */
+.site-bar:has(.os-bar-key) .site-bar-nav a[href^='http'] {
+   display: none;
+}
+
+@container site-bar (max-width: 730px) {
+   .site-bar-tools :has(> .os-bar-key),
+   .site-bar-tools > .os-bar-key {
+      display: none;
+   }
+}
