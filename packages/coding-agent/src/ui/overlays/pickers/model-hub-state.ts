@@ -41,8 +41,8 @@ import {
 	type ModelRoleLookup,
 	type ResolvedModelRoleValue,
 	type RoleAssignments,
-	scopedResolutionPool,
 	scopedRolePool,
+	roleResolutionPool,
 } from "../../../modes/view-model/overlays/model-browser";
 import { type FrontierChart, frontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import type {
@@ -1128,12 +1128,8 @@ export class ModelHubState {
 	#roleForScope(role: string, scope: ModelRoleSelectionScope): ResolvedModelRoleValue {
 		const value = scope === "project" ? this.source.getProjectModelRole(role) : this.source.getGlobalModelRole(role);
 		const allModels = this.scoped
-			? scopedResolutionPool(
+			? scopedRolePool(
 					this.#scopedModels.map(entry => entry.model),
-					scopedRolePool(
-						this.#scopedModels.map(entry => entry.model),
-						this.registry,
-					),
 					this.registry,
 				)
 			: this.registry.getAll("all");
@@ -1143,7 +1139,8 @@ export class ModelHubState {
 					? (this.source.getProjectModelRole(other) ?? this.source.getGlobalModelRole(other))
 					: this.source.getGlobalModelRole(other),
 		};
-		return this.source.resolveRoleValue(value, allModels, lookup);
+		const pool = roleResolutionPool(role, allModels, this.registry.getWebSearchOnly());
+		return this.source.resolveRoleValue(value, [...pool], lookup);
 	}
 
 	#thinkingLevelForScope(role: string, scope: ModelRoleSelectionScope): ConfiguredThinkingLevel {

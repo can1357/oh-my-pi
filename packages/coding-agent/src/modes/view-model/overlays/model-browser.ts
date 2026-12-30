@@ -280,8 +280,21 @@ export function resolveRoleAssignments(
 	settings: ModelBrowserSource,
 	allModels: ReadonlyArray<Model>,
 	autoCandidates: ReadonlyArray<Model>,
+	webOnly: ReadonlyArray<Model>,
 ): RoleAssignments {
-	return drainWork(roleAssignmentsWork(settings, allModels, autoCandidates));
+	return drainWork(roleAssignmentsWork(settings, allModels, autoCandidates, webOnly));
+}
+
+/**
+ * The models a role's saved value resolves against. Google models only the Web role takes (ModelRegistry.getWebSearchOnly)
+ * join the Web role's pool alone: they are chat-kind, so a chat role would otherwise resolve to them.
+ */
+export function roleResolutionPool(
+	role: string,
+	models: ReadonlyArray<Model>,
+	webOnly: ReadonlyArray<Model>,
+): ReadonlyArray<Model> {
+	return role === "web" ? [...models, ...webOnly] : models;
 }
 
 /** {@link resolveRoleAssignments}, pausing after each role it resolves. */
@@ -289,6 +302,7 @@ function* roleAssignmentsWork(
 	settings: ModelBrowserSource,
 	allModels: ReadonlyArray<Model>,
 	autoCandidates: ReadonlyArray<Model>,
+	webOnly: ReadonlyArray<Model>,
 ): Generator<void, RoleAssignments, undefined> {
 	const levelOf = (
 		role: string,
@@ -308,7 +322,10 @@ function* roleAssignmentsWork(
 		const value = settings.getModelRole(role);
 		if (!value) continue;
 		configured.add(role);
-		const resolved = settings.resolveRoleValue(value, eligible(allModels, settings.getRoleInfo(role).accepts));
+		const resolved = settings.resolveRoleValue(
+			value,
+			eligible(roleResolutionPool(role, allModels, webOnly), settings.getRoleInfo(role).accepts),
+		);
 		if (resolved.model)
 			roles[role] = { model: resolved.model, thinkingLevel: levelOf(role, resolved), autoSelected: false };
 		yield;
@@ -339,19 +356,6 @@ export function scopedRolePool(scoped: ReadonlyArray<Model>, registry: ModelBrow
 		pool.push(model);
 	}
 	return pool;
-}
-
-/**
- * The pool a `--models` scope's saved role values resolve against: the scope pool plus the Web role's Vertex-only
- * rows. Those rows are chat-kind, so they stay out of the scope's auto-selection and chat listing (roleModels).
- */
-export function scopedResolutionPool(
-	scoped: ReadonlyArray<Model>,
-	pool: ReadonlyArray<Model>,
-	registry: ModelBrowserRegistry,
-): Model[] {
-	const webOnly = registry.getWebSearchOnly().filter(model => !scoped.some(entry => modelsAreEqual(entry, model)));
-	return [...pool, ...webOnly];
 }
 
 /** Wrap raw models into browser items. */
@@ -579,6 +583,8 @@ interface SessionModelScopeInputs {
 	scoped: ReadonlyArray<Model> | undefined;
 	/** Catalog configured role values resolve against. */
 	allModels: ReadonlyArray<Model>;
+	/** Google models only the Web role takes; see roleResolutionPool. */
+	webOnly: ReadonlyArray<Model>;
 	/** Available models of every kind unconfigured roles auto-select from. */
 	roleModels: ReadonlyArray<Model>;
 	error: string | undefined;
@@ -590,12 +596,19 @@ function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyA
 			const pool = scopedRolePool(scopedModels, registry);
 			return {
 				scoped: scopedModels,
-				allModels: scopedResolutionPool(scopedModels, pool, registry),
+				allModels: pool,
+				webOnly: registry.getWebSearchOnly(),
 				roleModels: pool,
 				error: undefined,
 			};
 		} catch (cause) {
-			return { scoped: scopedModels, allModels: scopedModels, roleModels: scopedModels, error: errorMessage(cause) };
+			return {
+				scoped: scopedModels,
+				allModels: scopedModels,
+				webOnly: [],
+				roleModels: scopedModels,
+				error: errorMessage(cause),
+			};
 		}
 	}
 	const loadError = registry.getError();
@@ -610,15 +623,15 @@ function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyA
 		error = errorMessage(cause);
 		roleModels = [];
 	}
-	return { scoped: undefined, allModels, roleModels, error };
+	return { scoped: undefined, allModels, webOnly: registry.getWebSearchOnly(), roleModels, error };
 }
 
 function* scopeFromInputs(
 	settings: ModelBrowserSource,
 	inputs: SessionModelScopeKey,
 ): Generator<void, SessionModelScope, undefined> {
-	const { allModels, roleModels, scoped, mruOrder, error } = inputs;
-	const roles = yield* roleAssignmentsWork(settings, allModels, roleModels);
+	const { allModels, webOnly, roleModels, scoped, mruOrder, error } = inputs;
+	const roles = yield* roleAssignmentsWork(settings, allModels, roleModels, webOnly);
 	const availableItems = buildBrowserItems(roleModels);
 	yield;
 	sortModelItems(availableItems, { roles, mruOrder });
@@ -675,6 +688,7 @@ function cachedSessionModelScope(
 		(last.scoped === undefined) === (key.scoped === undefined) &&
 		(!key.scoped || sameItems(last.scoped!, key.scoped)) &&
 		(key.scoped || key.catalogRevision || sameItems(last.allModels, key.allModels)) &&
+		sameItems(last.webOnly, key.webOnly) &&
 		sameItems(last.roleModels, key.roleModels) &&
 		sameItems(last.mruOrder, key.mruOrder)
 		? cached.scope
@@ -727,7 +741,8 @@ export function* sessionModelScopeWork(
 		...key,
 		scoped: key.scoped && [...key.scoped],
 		roleModels,
-		allModels: key.catalogRevision && !key.scoped ? key.allModels : [...key.allModels],
+		allModels: key.scoped ? roleModels : key.catalogRevision ? key.allModels : [...key.allModels],
+		webOnly: [...key.webOnly],
 		mruOrder: [...key.mruOrder],
 	};
 	const scope = yield* scopeFromInputs(settings, snapshot);

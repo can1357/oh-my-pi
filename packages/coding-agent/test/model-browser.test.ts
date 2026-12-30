@@ -152,7 +152,7 @@ describe("resolveRoleAssignments", () => {
 		const settings = Settings.isolated({
 			modelRoles: { default: "demo/image", image: "demo/image", smol: "demo/custom-smol", slow: "demo/custom-slow" },
 		});
-		const roles = resolveRoleAssignments(createModelBrowserSource(settings), models, models);
+		const roles = resolveRoleAssignments(createModelBrowserSource(settings), models, models, []);
 		expect(roles.default).toBeUndefined();
 		expect(roles.image?.model).toBe(image);
 		expect([roles.smol?.model, roles.slow?.model]).toEqual([smol, slow]);

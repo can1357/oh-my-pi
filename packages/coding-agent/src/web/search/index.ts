@@ -352,9 +352,10 @@ function preferHackerNews(chain: RoleChainCandidate[], pool: Model<Api>[]): Role
  */
 function webCandidatePool(activeSettings: Settings, modelRegistry: ModelRegistry): Model[] {
 	const accepts = getRoleInfo("web", activeSettings).accepts;
+	const disabled = getDisabledProviderIdsFromSettings(activeSettings);
 	return [
 		...roleCandidatePool("web", activeSettings, modelRegistry),
-		...modelRegistry.getWebSearchOnly().filter(accepts),
+		...modelRegistry.getWebSearchOnly().filter(model => accepts(model) && !disabled.has(model.provider)),
 	];
 }
 

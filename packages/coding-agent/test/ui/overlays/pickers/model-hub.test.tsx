@@ -308,4 +308,35 @@ describe("Gemini web rows reach the Web role (PR 20412)", () => {
 		expect(hub.roles.web?.model?.id).toBe("gemini-2.5-flash");
 		hub.dispose();
 	});
+
+	test("a chat role never resolves to a Vertex-only google model, even in a scope without Google", () => {
+		const chatAccepts = (model: Model) => (model.kind ?? "chat") === "chat";
+		const saved: ModelHubSource = {
+			...source,
+			knownRoleIds: ["default", "smol", "web"],
+			getRoleInfo: role => ({
+				name: role,
+				section: role === "web" ? "kind" : "chat",
+				accepts: role === "web" ? (model: Model) => model.webSearch !== undefined : chatAccepts,
+			}),
+			getGlobalModelRole: role => (role === "smol" ? vertexSelector : undefined),
+			getModelRole: role => (role === "smol" ? vertexSelector : undefined),
+			resolveRoleValue: (value, pool) => ({
+				model: pool.find(entry => selectorOf(entry) === value),
+				explicitThinkingLevel: false,
+			}),
+		};
+		const hub = new ModelHubState(
+			saved,
+			webRegistry,
+			models.map(model => ({ model })),
+			{
+				onAssign: () => true,
+				onUnassign: () => {},
+				onCancel: () => {},
+			},
+		);
+		expect(hub.roles.smol).toBeUndefined();
+		hub.dispose();
+	});
 });

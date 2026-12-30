@@ -57,7 +57,7 @@ export const modelScene: SetupScene = {
 			const { available, all } = host.getModels();
 			const source = host.modelSource;
 			// Role chips resolve over every model; the rows are the chat models.
-			const roles = resolveRoleAssignments(source, all, available);
+			const roles = resolveRoleAssignments(source, all, available, []);
 			const next = buildBrowserItems(available.filter(model => modelKind(model) === "chat"));
 			sortModelItems(next, { roles, mruOrder: source.mruOrder });
 			batch(() => {
