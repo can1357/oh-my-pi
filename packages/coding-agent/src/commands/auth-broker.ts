@@ -47,7 +47,7 @@ export default class AuthBroker extends Command {
 			description: "Capture env-var API keys for providers not yet on broker (migrate)",
 		}),
 		"include-oauth": Flags.boolean({
-			description: "Also upload OAuth from local SQLite during migrate (default skips them)",
+			description: "Also move OAuth logins from local SQLite to the broker during migrate (default skips them)",
 		}),
 		"dry-run": Flags.boolean({ description: "Print actions without executing (import / login --via / migrate)" }),
 		"trust-proxy-headers": Flags.boolean({

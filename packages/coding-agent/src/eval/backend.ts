@@ -42,6 +42,8 @@ export interface ExecutorBackendExecOptions {
 	onStatus?: (event: EvalStatusEvent) => void;
 	/** Each file the cell changed outside the edit tools: its own file I/O (Python), `sh()` and `write()`. */
 	onFileChange?: (change: FileChange) => void;
+	/** A saved media output for native file preview, distinct from a file edit. */
+	onMedia?: (path: string) => void;
 }
 
 /**
