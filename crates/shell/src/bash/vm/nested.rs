@@ -549,6 +549,7 @@ fn fresh_shell(
 			MiscKey::DisabledBuiltins,
 			MiscKey::LoadedBuiltins,
 			MiscKey::ForeignEnv,
+			MiscKey::ProgramUnderscore,
 			MiscKey::HardIgnored,
 		]
 		.map(KeyBuf::Misc),

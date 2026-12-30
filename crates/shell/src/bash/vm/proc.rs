@@ -1710,16 +1710,24 @@ pub enum Target {
 	SearchNative(NativeRef),
 	/// Prefer an executable on PATH, or run this callout.
 	SearchTool(ToolRef),
+	/// Look up the program name for `_` while keeping the native command.
+	LocateNative(NativeRef),
+	/// The in-process command and the executable it stands in for, if any.
+	NativeAt(NativeRef, Option<Box<[u8]>>),
 }
 
 impl Target {
 	pub const fn is_path_search(&self) -> bool {
-		matches!(self, Self::Search | Self::SearchNative(_) | Self::SearchTool(_))
+		matches!(
+			self,
+			Self::Search | Self::SearchNative(_) | Self::SearchTool(_) | Self::LocateNative(_)
+		)
 	}
 
 	pub const fn search_fallback(&self) -> Option<Self> {
 		match *self {
 			Self::SearchNative(native) => Some(Self::Native(native)),
+			Self::LocateNative(native) => Some(Self::NativeAt(native, None)),
 			Self::SearchTool(tool) => Some(Self::Tool(tool)),
 			_ => None,
 		}
@@ -1730,15 +1738,17 @@ impl Target {
 			Self::Function(_) => ResolvedKind::Function,
 			Self::Intrinsic(_) => ResolvedKind::Intrinsic,
 			Self::Tool(_) => ResolvedKind::Tool,
-			Self::Native(_) => ResolvedKind::Native,
+			Self::Native(_) | Self::NativeAt(..) => ResolvedKind::Native,
 			Self::Device(_) => ResolvedKind::Device,
 			Self::SelfShell => ResolvedKind::SelfShell,
 			Self::External(_) | Self::Script(_) | Self::Interp(_) | Self::Refused { .. } => {
 				ResolvedKind::External
 			},
-			Self::Search | Self::SearchNative(_) | Self::SearchTool(_) | Self::NotFound => {
-				ResolvedKind::NotFound
-			},
+			Self::Search
+			| Self::SearchNative(_)
+			| Self::SearchTool(_)
+			| Self::LocateNative(_)
+			| Self::NotFound => ResolvedKind::NotFound,
 		}
 	}
 }

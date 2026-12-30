@@ -84,6 +84,12 @@ pub trait Host {
 	fn prefers_background_program(&mut self, _name: &BStr, _resolved: &Resolved) -> bool {
 		false
 	}
+	/// Whether this native command needs the path of the program it stands
+	/// in for as `_` in its environment. The command still runs in-process,
+	/// with its bare name if `PATH` has no such executable.
+	fn needs_program_path(&self, _cmd: NativeRef) -> bool {
+		false
+	}
 	/// Whether the host's command `name` (a bare name, no slash) comes before
 	/// the shell functions and aliases of that name: a simple command naming
 	/// it skips the function, the parser does not expand an alias of it in

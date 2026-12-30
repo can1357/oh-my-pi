@@ -2064,6 +2064,9 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 				{
 					break Target::Search;
 				},
+				Resolved::Native(native) if cx.host.needs_program_path(native) => {
+					break Target::LocateNative(native);
+				},
 				other => break other.into(),
 			}
 		};
@@ -2175,7 +2178,12 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					let rec = Record::CmdHash { path: path.clone(), hits };
 					state::store_record(&mut k.root, cx.store, vp, KeyBuf::CmdHash(name), Some(rec));
 				}
-				sc.exec.as_mut().expect("exec").target = Some(Target::External(path));
+				sc.exec.as_mut().expect("exec").target = Some(match fallback {
+					Some(Target::NativeAt(native, _)) => {
+						Target::NativeAt(native, Some(Vec::from(path).into_boxed_slice()))
+					},
+					_ => Target::External(path),
+				});
 				None
 			},
 			Some(Search::NotFound) => {
@@ -2204,7 +2212,11 @@ fn lookup(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, typeset: bool
 					&& !has_not_found_hook(cx, vp)
 					&& let Some(native) = cx.host.fallback(BStr::new(&name))
 				{
-					Target::Native(native)
+					if cx.host.needs_program_path(native) {
+						Target::NativeAt(native, None)
+					} else {
+						Target::Native(native)
+					}
 				} else {
 					Target::NotFound
 				};
@@ -2357,7 +2369,11 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			exec_failed(k, cx, vp);
 			None
 		},
-		Target::NotFound | Target::Search | Target::SearchNative(_) | Target::SearchTool(_) => {
+		Target::NotFound
+		| Target::Search
+		| Target::SearchNative(_)
+		| Target::SearchTool(_)
+		| Target::LocateNative(_) => {
 			if let Some(flow) = not_found_hook(k, vp, cx, line) {
 				return Some(flow);
 			}
@@ -2420,7 +2436,7 @@ fn dispatch(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, op: Op, line: u32) 
 			s.stage = Stage::Await;
 			Some(Flow::Block(WaitKey::Call(id)))
 		},
-		Target::Native(native) | Target::Device(native) => {
+		Target::Native(native) | Target::NativeAt(native, _) | Target::Device(native) => {
 			let (env, umask) =
 				match build_env(k, cx, vp).and_then(|env| Ok((env, state::umask(cx.store, vp)?))) {
 					Ok(v) => v,
@@ -5437,18 +5453,32 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 				pairs.push((name.clone(), v.clone()));
 			}
 		}
+		// The utility's decision survives the shell commands setting up
+		// the child, even though each one updates the shell's own `$_`.
+		if let Some(Record::Words(values)) =
+			state::record(cx.store, vp, Key::Misc(MiscKey::ProgramUnderscore))?
+		{
+			pairs.retain(|(name, _)| name != "_");
+			if let Some(value) = values.first() {
+				pairs.push((BString::from("_"), value.clone()));
+			}
+			return Ok(EnvView::new(pairs));
+		}
 		// bash `put_command_name_into_env`: a program or script finds itself
 		// in `_`, as written or where `PATH` had it. `exec` adds none.
 		let own = match &e.target {
 			_ if e.exec_as.is_some() => None,
+			Some(Target::NativeAt(_, path)) => Some(path.as_deref().unwrap_or(&e.argv[0])),
 			Some(Target::External(path) | Target::Script(path)) if !names_path(k, &e.argv[0]) => {
-				Some(path)
+				Some(path.as_slice())
 			},
-			Some(Target::External(_) | Target::Script(_) | Target::SelfShell) => e.argv.first(),
+			Some(Target::External(_) | Target::Script(_) | Target::SelfShell) => {
+				e.argv.first().map(|s| s.as_slice())
+			},
 			_ => None,
 		};
 		if let Some(own) = own {
-			pairs.push((BString::from("_"), own.clone()));
+			pairs.push((BString::from("_"), BString::from(own)));
 		}
 	}
 	Ok(EnvView::new(pairs))

@@ -331,6 +331,11 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 	// into the subshell's forked state instead. `Clear` needs commands to
 	// mask every exported name, so it keeps the plain script out of reach.
 	let mut plain = matches!(program, Program::Path(_));
+	// Setup commands update `$_` themselves. Keep a single program's `_`
+	// independent of shell variables. A shell command line, on the other
+	// hand, chooses a fresh `_` for each program it launches.
+	let direct = !matches!(program, Program::Line);
+	let shell_variable = |name: &OsStr| (!direct || name != "_") && is_name(name.as_encoded_bytes());
 	for change in command.env_changes() {
 		match change {
 			// Every variable goes (a readonly one stops being exported), and
@@ -338,6 +343,9 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 			EnvChange::Clear => {
 				plain = false;
 				foreign_env.push((None, None));
+				if direct {
+					foreign_env.push((Some(BString::from("_")), None));
+				}
 				// Unsetting a command-prefix or local binding would uncover
 				// an exported outer one, so every name in the call's
 				// environment is masked too ([`Script::unexport_env`]).
@@ -367,7 +375,7 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 					  done <<< \"$(declare -F)\"; unset -v __pi_fn; ",
 				);
 			},
-			EnvChange::Remove(name) if is_name(name.as_encoded_bytes()) => {
+			EnvChange::Remove(name) if shell_variable(name) => {
 				plain = false;
 				unexport_env.push(os_bytes(name));
 				source.extend_from_slice(b"unset -v ");
@@ -376,10 +384,10 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 				source.extend_from_slice(name.as_encoded_bytes());
 				source.extend_from_slice(b" 2>/dev/null; ");
 			},
-			EnvChange::Set(name, value) if plain && is_name(name.as_encoded_bytes()) => {
+			EnvChange::Set(name, value) if plain && shell_variable(name) => {
 				sets.push((os_bytes(name), os_bytes(value)));
 			},
-			EnvChange::Set(name, value) if is_name(name.as_encoded_bytes()) => {
+			EnvChange::Set(name, value) if shell_variable(name) => {
 				source.extend_from_slice(b"export ");
 				source.extend_from_slice(name.as_encoded_bytes());
 				source.push(b'=');

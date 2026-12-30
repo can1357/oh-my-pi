@@ -456,6 +456,7 @@ impl Run<'_> {
 
 		let initial = self.initial_environment();
 		let mut env: Vec<Vec<u8>> = Vec::new();
+		let mut explicit_underscore = false;
 		if ignore_environment {
 			self.vmsg("clearing environment\n");
 			if let Some(file) = &env0_from {
@@ -467,7 +468,7 @@ impl Run<'_> {
 				.map(|(name, value)| entry(name, value))
 				.collect();
 			if let Some(file) = &env0_from {
-				self.merge_env_file(&mut env, file)?;
+				explicit_underscore = self.merge_env_file(&mut env, file)?;
 			}
 		}
 		if !ignore_environment || env0_from.is_some() {
@@ -477,11 +478,13 @@ impl Run<'_> {
 					let message = format!("cannot unset {}: Invalid argument", quote(name));
 					return Err(self.die(&message));
 				}
+				explicit_underscore |= name == b"_";
 				env.retain(|entry| entry_name(entry) != Some(name.as_slice()));
 			}
 		}
 		while let Some(assignment) = argv.get(optind).filter(|arg| arg.contains(&b'=')) {
 			self.debug_quoted("setting:   ", assignment);
+			explicit_underscore |= assignment.starts_with(b"_=");
 			set_entry(&mut env, assignment.clone());
 			optind += 1;
 		}
@@ -529,7 +532,7 @@ impl Run<'_> {
 			}
 		}
 
-		command = environment_changes(command, &initial, &env, ignore_environment);
+		command = environment_changes(command, &initial, &env, ignore_environment, explicit_underscore);
 		if newdir.is_some() {
 			// `chdir` leaves the environment alone, but the worker's change of
 			// directory updates these.
@@ -811,17 +814,20 @@ impl Run<'_> {
 
 	/// Merges `--env0-from` entries into `env`: an assignment replaces the
 	/// first entry of its name, anything else is appended.
-	fn merge_env_file(&mut self, env: &mut Vec<Vec<u8>>, file: &[u8]) -> Result<(), Exit> {
+	/// Returns whether the file assigned `_`.
+	fn merge_env_file(&mut self, env: &mut Vec<Vec<u8>>, file: &[u8]) -> Result<bool, Exit> {
+		let mut explicit_underscore = false;
 		for entry in self.read_env_file(file)? {
 			if entry.contains(&b'=') {
 				self.debug_quoted("setting:   ", &entry);
+				explicit_underscore |= entry.starts_with(b"_=");
 				set_entry(env, entry);
 			} else {
 				self.debug_quoted("adding:    ", &entry);
 				env.push(entry);
 			}
 		}
-		Ok(())
+		Ok(explicit_underscore)
 	}
 
 	/// Checks `-C DIR` as `chdir` would and returns it resolved against the
@@ -1099,6 +1105,7 @@ fn environment_changes(
 	initial: &[(String, String)],
 	env: &[Vec<u8>],
 	cleared: bool,
+	explicit_underscore: bool,
 ) -> ShellCommand {
 	let mut wanted: Vec<(&[u8], &[u8])> = Vec::with_capacity(env.len());
 	for entry in env {
@@ -1126,8 +1133,13 @@ fn environment_changes(
 		.iter()
 		.map(|(name, value)| (name.as_bytes(), value.as_bytes()))
 		.collect();
+	// The shell supplies a new `_` at launch. Forward even a removal of
+	// an absent `_` or an assignment equal to the inherited value.
+	if explicit_underscore && !initial.contains_key(b"_".as_slice()) && !kept.contains(b"_".as_slice()) {
+		command = command.env_remove("_");
+	}
 	for (name, value) in wanted {
-		if initial.get(name) != Some(&value) {
+		if initial.get(name) != Some(&value) || (explicit_underscore && name == b"_") {
 			command = command.env(os_string(name), os_string(value));
 		}
 	}

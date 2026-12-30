@@ -90,6 +90,11 @@ pub fn native_name(cmd: NativeRef) -> Option<&'static str> {
 		.and_then(|index| NATIVE.get(index).copied())
 }
 
+/// `printenv` exposes its own path both in `printenv _` and in a full dump.
+pub(crate) fn needs_program_path(cmd: NativeRef) -> bool {
+	native_name(cmd) == Some("printenv")
+}
+
 /// Which of pi's extras a shell offers (see the module docs).
 ///
 /// The default offers every extra.

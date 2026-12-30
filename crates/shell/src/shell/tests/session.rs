@@ -2126,6 +2126,50 @@ async fn external_program_finds_itself_in_its_environment() {
 	}
 }
 
+/// The builtin must expose the same program name and exit status as the
+/// external command, even when the previous word was not exported.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn builtin_printenv_finds_its_own_path_without_losing_the_next_command() {
+	let root = tempfile::tempdir().expect("scratch directory");
+	let dir = root.path().canonicalize().expect("absolute directory");
+	// A lookup for `_` must not run a shadowed program instead of the builtin.
+	std::os::unix::fs::symlink("/bin/echo", dir.join("printenv")).expect("shadow printenv");
+	let (result, output) = run_command_capture(
+		"set -e; true tag; PATH=\"$PWD\" printenv _; echo \"alive:$_\"; PATH=\"$PWD/missing\" \
+		 printenv _",
+		Some(&dir),
+		None,
+		CancelToken::default(),
+	)
+	.await;
+	assert_eq!(result.exit_code, Some(0));
+	assert_eq!(output, format!("{}/printenv\nalive:_\nprintenv\n", dir.display()));
+}
+
+/// `env` can supply or remove `_` independently of the shell's last word.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn env_controls_the_underscore_seen_by_its_command() {
+	for (command, expected) in [
+		("env -i _=mine /usr/bin/printenv _", "mine\n"),
+		("true tag; env -u _ /usr/bin/printenv _; echo $?", "1\n"),
+		("env -i printenv _; echo $?", "1\n"),
+		("env -i _= printenv _; echo $?", "\n0\n"),
+		("env -u _ _=explicit printenv _", "explicit\n"),
+		("_=same env _=same /usr/bin/printenv _", "same\n"),
+		("printf '_=same\\0' | _=same env --env0-from=- printenv _", "same\n"),
+		// A new shell inherits the value, but chooses `_` for its own children.
+		(
+			"env -i PATH=/usr/bin _=outer bash -c 'echo \"$_\"; true inner; printenv _'",
+			"outer\n/usr/bin/printenv\n",
+		),
+	] {
+		let (result, output) = run_command_capture(command, None, None, CancelToken::default()).await;
+		assert_eq!((result.exit_code, output.as_str()), (Some(0), expected), "{command}");
+	}
+}
+
 /// What keeps the left side of `&&` from tripping `set -e` runs between two
 /// commands of the script, which must see nothing of it.
 #[cfg(unix)]

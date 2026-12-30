@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed `$_` never changing in the embedded shell, and `&&` lists losing `$_` and `PIPESTATUS` between their commands when output minimization is on ([#24634](https://github.com/can1357/oh-my-pi/issues/24634), [#25115](https://github.com/can1357/oh-my-pi/pull/25115) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- The embedded shell now updates `$_` after each command and keeps `$_` and `PIPESTATUS` across `&&` with output minimization on. `printenv _` reports its own path, and `env` can set or remove `_` for a command ([#24634](https://github.com/can1357/oh-my-pi/issues/24634), [#25115](https://github.com/can1357/oh-my-pi/pull/25115) by [@ArcueidMP](https://github.com/ArcueidMP)).
 
 ## [19.9.0] - 2026-12-29
 

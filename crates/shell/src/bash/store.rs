@@ -1394,6 +1394,9 @@ pub enum MiscKey {
 	/// (`Record::Misc`); absent for a user's shell. Nested shells see the
 	/// root's record.
 	Profile,
+	/// A utility's explicit `_` for its operand (`Record::Words` with one
+	/// value or none for removal). Absent when the shell chooses the name.
+	ProgramUnderscore,
 }
 
 crate::bash::packed_names::packed_names!(MiscKey);
@@ -1448,6 +1451,7 @@ impl MiscKey {
 			| Self::ZshHistoryLine
 			| Self::ZshHistoryStack
 			| Self::ForeignEnv
+			| Self::ProgramUnderscore
 			| Self::HardIgnored
 			| Self::ZshEntryIgnored
 			| Self::NestedShell

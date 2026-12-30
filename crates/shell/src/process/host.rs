@@ -319,6 +319,10 @@ impl crate::bash::Host for NativeHost {
 		crate::extras::prefers_background_program(name, resolved)
 	}
 
+	fn needs_program_path(&self, cmd: NativeRef) -> bool {
+		crate::extras::needs_program_path(cmd)
+	}
+
 	fn start(&mut self, cmd: &NativeRef, inv: Invocation<'_>) -> io::Result<Box<dyn Task>> {
 		let extras = self.extras.as_mut().ok_or(io::ErrorKind::Unsupported)?;
 		let name = crate::extras::native_name(*cmd).ok_or(io::ErrorKind::NotFound)?;

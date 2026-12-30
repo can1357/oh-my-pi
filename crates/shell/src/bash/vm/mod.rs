@@ -243,7 +243,8 @@ pub struct Script {
 	pub cwd:             Option<BString>,
 	/// Exported variables for the run.
 	pub env:             Vec<(BString, BString)>,
-	/// Changes to inherited non-shell environment entries for a new subshell.
+	/// Environment entries independent of shell variables in a new subshell,
+	/// including a utility's explicit choice of `_` for its operand.
 	/// A `None` name clears them; otherwise `None` removes and `Some` sets.
 	pub foreign_env:     Vec<(Option<BString>, Option<BString>)>,
 	/// Shell variable names whose inherited bindings must not be exported in
@@ -3331,6 +3332,13 @@ impl ForkEdits {
 			};
 			for (name, value) in self.foreign_env {
 				if let Some(name) = name {
+					if name == "_" {
+						image.put(
+							Key::Misc(MiscKey::ProgramUnderscore),
+							Record::Words(value.into_iter().collect()),
+						);
+						continue;
+					}
 					foreign.retain(|entry| entry.split(|&b| b == b'=').next() != Some(name.as_slice()));
 					if let Some(value) = value {
 						let mut entry = name;
@@ -3340,6 +3348,7 @@ impl ForkEdits {
 					}
 				} else {
 					foreign.clear();
+					image.del(Key::Misc(MiscKey::ProgramUnderscore));
 				}
 			}
 			image.put(Key::Misc(MiscKey::ForeignEnv), Record::Words(foreign));
