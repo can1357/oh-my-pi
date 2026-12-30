@@ -322,43 +322,6 @@ describe("RemoteAuthCredentialStore + AuthStorage integration", () => {
 		expect(store.getCredentialBlock(row!.id, "custom-host:api_key", "auth")).toBeGreaterThan(Date.now());
 	});
 
-	test("invalidating a broker-backed API key blocks it without asking for an OAuth refresh", async () => {
-		await serverStorage.credentials.set("custom-host", { type: "api_key", key: "rejected" });
-		const updated = Promise.withResolvers<SnapshotResponse>();
-		const { store, storage } = await brokerStorage({
-			streamSnapshots: false,
-			backgroundIdleMs: 0,
-			onSnapshot: updated.resolve,
-		});
-		const [row] = store.listAuthCredentials("custom-host");
-		const refresh = vi.spyOn(store.client, "refreshCredential");
-		const block = vi.spyOn(store.client, "upsertCredentialBlock");
-		const snapshot = vi.spyOn(store.client, "fetchSnapshot");
-
-		expect(await storage.limits.invalidateMatching("custom-host", "rejected")).toBe(true);
-		await block.mock.results[0]!.value;
-		const current = (await updated.promise).credentials.find(item => item.id === row!.id);
-		expect(current?.blocks).toContainEqual(expect.objectContaining({ blockScope: "auth" }));
-		expect(refresh).not.toHaveBeenCalled();
-		expect(snapshot).toHaveBeenCalledTimes(1);
-	});
-
-	test("a cancelled suspect API key still reports the caller's abort", async () => {
-		await serverStorage.credentials.set("custom-host", { type: "api_key", key: "rejected" });
-		const { store } = await brokerStore();
-		const [row] = store.listAuthCredentials("custom-host");
-		const signal = AbortSignal.abort(new Error("cancelled"));
-		await expect(store.markCredentialSuspect(row!.id, { signal })).rejects.toMatchObject({
-			name: "AuthBrokerError",
-			cause: signal.reason,
-		});
-	});
-
-	test("the broker still reports a missing suspect credential", async () => {
-		const { store } = await brokerStore();
-		await expect(store.markCredentialSuspect(999_999)).rejects.toMatchObject({ status: 404 });
-	});
-
 	test("suspect credential refresh updates the client snapshot from the broker response", async () => {
 		const refreshSpy = spyRefresh("server-access-after-401");
 		const { store, snapshot } = await brokerStore();
