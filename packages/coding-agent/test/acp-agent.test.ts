@@ -51,6 +51,7 @@ import { closeSessionIndex } from "@oh-my-pi/pi-coding-agent/session/session-ind
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { getAgentDir, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
@@ -59,6 +60,7 @@ import type {
 	CreateElicitationRequest,
 	CreateElicitationResponse,
 	InitializeRequest,
+	PlanEntry,
 	RequestPermissionRequest,
 	SessionNotification,
 	Validator,
@@ -2558,6 +2560,90 @@ describe("ACP agent", () => {
 				content: expect.arrayContaining([{ type: "content", content: { type: "text", text: "tests passed" } }]),
 			}),
 		]);
+	});
+
+	describe("todo list on session/load", () => {
+		type Tasks = Array<{ content: string; status: string }>;
+		const phasesOf = (tasks: Tasks) => (tasks.length > 0 ? [{ name: "Release", tasks }] : []);
+		const saved: Tasks = [
+			{ content: "Build", status: "completed" },
+			{ content: "Verify", status: "in_progress" },
+		];
+		const built: PlanEntry = {
+			content: "Build",
+			priority: "medium",
+			status: "completed",
+			_meta: { phase: "Release", originalStatus: "completed" },
+		};
+		const verifying: PlanEntry = {
+			content: "Verify",
+			priority: "medium",
+			status: "in_progress",
+			_meta: { phase: "Release", originalStatus: "in_progress" },
+		};
+		const dropped: PlanEntry = {
+			...verifying,
+			status: "completed",
+			_meta: { phase: "Release", originalStatus: "abandoned" },
+		};
+		/** Loads a session whose agent saved `tasks` with the `todo` tool; `after` then changes the stored session. */
+		const loadedPlans = async (tasks: Tasks | undefined, after?: (manager: SessionManager) => void) => {
+			const harness = await createHarness();
+			const stored = await storeSession(harness, [
+				userMessage("start"),
+				...(tasks ? [toolResult("todo_saved", "todo", "updated", { op: "init", phases: phasesOf(tasks) })] : []),
+				makeAssistantMessage("Done."),
+			]);
+			after?.(stored.sessionManager);
+			await stored.sessionManager.flush();
+			await stored.dispose();
+			await loadSession(harness, stored.sessionId);
+			return updatesOf(harness, "plan", stored.sessionId).map(plan => plan.entries);
+		};
+		const editTodos = (tasks: Tasks) => (manager: SessionManager) =>
+			void manager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: phasesOf(tasks) });
+
+		it("restores a /todo edit even when only the original status changed", async () => {
+			const plans = await loadedPlans(
+				[{ content: "Verify", status: "completed" }],
+				editTodos([{ content: "Verify", status: "abandoned" }]),
+			);
+			expect(plans).toEqual([[{ ...built, content: "Verify" }], [dropped]]);
+		});
+
+		it("restores a dropped task with its phase after a /todo edit and compaction", async () => {
+			const plans = await loadedPlans(saved, manager => {
+				editTodos([{ content: "Verify", status: "abandoned" }])(manager);
+				const kept = manager.appendMessage(userMessage("continue"));
+				manager.appendCompaction("Built the release.", undefined, kept, 1_000);
+			});
+			expect(plans).toEqual([[dropped]]);
+		});
+
+		it("keeps a read-only todo view when the branch has no saved todo list", async () => {
+			const plans = await loadedPlans(undefined, manager => {
+				manager.appendMessage(toolResult("todo_view", "todo", "view", { op: "view", phases: phasesOf(saved) }));
+			});
+			expect(plans).toEqual([[built, verifying]]);
+		});
+
+		it("clears the plan when /todo rm emptied the list", async () => {
+			const plans = await loadedPlans(saved, editTodos([]));
+			expect(plans).toEqual([[built, verifying], []]);
+		});
+
+		it("sends the list when compaction removed the todo result from the replayed history", async () => {
+			const plans = await loadedPlans(saved, manager => {
+				const kept = manager.appendMessage(userMessage("continue"));
+				manager.appendCompaction("Built the release.", undefined, kept, 1_000);
+			});
+			expect(plans).toEqual([[built, verifying]]);
+		});
+
+		it("sends no extra plan when the replay already ends on the saved list, or there is none", async () => {
+			expect(await loadedPlans(saved)).toEqual([[built, verifying]]);
+			expect(await loadedPlans(undefined)).toEqual([]);
+		});
 	});
 
 	it("replays recorded tool intents as _meta.intent", async () => {
