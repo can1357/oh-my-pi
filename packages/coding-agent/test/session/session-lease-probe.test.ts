@@ -243,6 +243,33 @@ describe("session lease bridge", () => {
 		}
 	}, 30_000);
 
+	it("answers a later claim at once while a daemon that already timed out still has not answered", async () => {
+		await using _daemon = await IsolatedDaemon.create();
+		const silent = await exitingDaemon("hold");
+		const output = silent.stdout.getReader();
+		const next = async () => new TextDecoder().decode((await output.read()).value);
+		try {
+			const started = performance.now();
+			const first = tryAcquireSessionLease(Bun.randomUUIDv7());
+			expect(first).not.toBeNull();
+			// The first claim pays the reply deadline once.
+			expect(performance.now() - started).toBeGreaterThanOrEqual(9_000);
+			expect(await next()).toBe("asked");
+			// The retry after the backoff asks on a new connection.
+			expect(await next()).toBe("asked");
+			const later = performance.now();
+			const second = tryAcquireSessionLease(Bun.randomUUIDv7());
+			expect(second).not.toBeNull();
+			// An unanswered daemon must not stall a foreground claim a second time.
+			expect(performance.now() - later).toBeLessThan(2_000);
+			second!.release();
+			first!.release();
+		} finally {
+			silent.kill("SIGKILL");
+			await silent.exited;
+		}
+	}, 30_000);
+
 	it("reports nonlocal sessions as unknown when enrollment stalls a probe", async () => {
 		await using _daemon = await IsolatedDaemon.create();
 		using dir = TempDir.createSync("omp-lease-probe-stall-");

@@ -156,6 +156,7 @@ class LeaseBridge {
 		this.close();
 		const delayMs = Math.min((stalls.get(this.endpoint)?.delayMs ?? STALL_MIN_MS / 2) * 2, STALL_MAX_MS);
 		stalls.set(this.endpoint, { retryAt: Date.now() + delayMs, delayMs });
+		ensureRetry();
 		return delayMs;
 	}
 
@@ -169,6 +170,7 @@ class LeaseBridge {
 	#takeReply(): LeaseReply | undefined {
 		this.#taken++;
 		stalls.delete(this.endpoint);
+		stopEmptyRetry();
 		return receiveMessageOnPort(this.#replies)?.message;
 	}
 
@@ -205,6 +207,14 @@ class LeaseBridge {
 			if (endpoint !== this.endpoint || this.#posted.includes(lease)) continue;
 			const { profile, key, session } = lease;
 			this.#post({ method: "claim", params: { profile, key, session } }, lease);
+		}
+	}
+
+	/** Ask a stalled daemon again from the background, after {@link enroll} posted this endpoint's offline leases. */
+	retry(): void {
+		this.enroll();
+		if (stalls.has(this.endpoint) && this.#posted.length === 0) {
+			this.#post({ method: "probe", params: { profile: getSessionsDir(), ids: [] } });
 		}
 	}
 
@@ -287,8 +297,7 @@ function daemonTarget() {
 	return { endpoint: tcp ? `${socket}\u0000${tcp}` : socket, socket, tcp };
 }
 
-function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
-	if (stalled(endpoint)) return undefined;
+function connectBridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
 	const existing = bridges.get(endpoint);
 	if (existing && !existing.lost) return existing;
 	// A lost bridge stays registered until the host handles its worker's `lost` event; a request
@@ -301,6 +310,18 @@ function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undef
 	const client = new LeaseBridge(endpoint, daemonDir(), tcp);
 	bridges.set(endpoint, client);
 	return client;
+}
+
+/** A daemon that timed out and has not answered since is only asked again from the background. */
+function bridge(target = daemonTarget()): LeaseBridge | undefined {
+	if (stalls.has(target.endpoint)) return undefined;
+	return connectBridge(target);
+}
+
+/** The background retry's bridge, once the backoff after the timeout has passed. */
+function retryBridge(target = daemonTarget()): LeaseBridge | undefined {
+	if (stalled(target.endpoint)) return undefined;
+	return connectBridge(target);
 }
 
 export interface LeaseHandle {
@@ -325,10 +346,28 @@ const failedProfiles = new Map<string, Set<HeldLease>>();
 let retry: Timer | undefined;
 
 function stopEmptyRetry(): void {
-	if (!offline.size && retry) {
+	if (!offline.size && !stalls.size && retry) {
 		clearInterval(retry);
 		retry = undefined;
 	}
+}
+
+/** Retry stalled endpoints and enroll offline leases without blocking a caller. */
+function ensureRetry(): void {
+	if (retry) return;
+	retry = setInterval(() => {
+		const target = daemonTarget();
+		try {
+			retryBridge(target)?.retry();
+		} catch (error) {
+			for (const [pending, address] of offline) {
+				if (address !== target.endpoint) continue;
+				failEnrollment(pending, error);
+				offline.delete(pending);
+			}
+			stopEmptyRetry();
+		}
+	}, 500).unref();
 }
 
 function failEnrollment(lease: HeldLease, error: unknown): void {
@@ -355,20 +394,7 @@ function watchOffline(lease: HeldLease, endpoint: string): void {
 	offline.set(lease, endpoint);
 	// A CLI can start its daemon lazily, after a draft has already opened.
 	// Idle drafts have no later append on which to notice that transition.
-	if (!retry)
-		retry = setInterval(() => {
-			const target = daemonTarget();
-			try {
-				bridge(target)?.enroll();
-			} catch (error) {
-				for (const [pending, address] of offline) {
-					if (address !== target.endpoint) continue;
-					failEnrollment(pending, error);
-					offline.delete(pending);
-				}
-				stopEmptyRetry();
-			}
-		}, 500).unref();
+	ensureRetry();
 }
 
 /** Hand `lease` to the offline queue when its bridge lost the connection, before the host sees the worker's event. */
@@ -469,13 +495,13 @@ export function probeSessionLeases(ids: readonly string[], profile = getSessions
 	let remote: boolean[] | undefined;
 	let failed = false;
 	const target = daemonTarget();
-	// A daemon that just left a request unanswered may hold any of them.
-	if (stalled(target.endpoint)) failed = true;
+	// A daemon that left a request unanswered, and has not answered since, may hold any of them.
+	if (stalls.has(target.endpoint)) failed = true;
 	else if (!ids.every(id => heldKeys.has(`session:${id}`))) {
 		try {
 			const client = enrolledBridge(target);
 			// Enrollment that timed out closes the bridge and stalls the endpoint; the daemon never answered.
-			if (!client && stalled(target.endpoint)) failed = true;
+			if (!client && stalls.has(target.endpoint)) failed = true;
 			else {
 				const result = client?.request({ method: "probe", params: { profile, ids } });
 				if (Array.isArray(result)) remote = result;

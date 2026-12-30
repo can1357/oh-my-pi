@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Session-lease claims keep the UI moving after a daemon times out once: later claims continue offline and the daemon is retried in the background ([#22907](https://github.com/can1357/oh-my-pi/pull/22907) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
