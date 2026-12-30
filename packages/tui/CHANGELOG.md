@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Desktop notifications for completed turns and pending questions now appear in Motty, including inside tmux with `allow-passthrough on`.
+
 ## [19.9.0] - 2026-12-29
 
 ### Fixed

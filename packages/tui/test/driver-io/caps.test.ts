@@ -54,6 +54,7 @@ describe("terminal identity", () => {
 		[{ TERM_PROGRAM: "rio", COLORTERM: "truecolor" }, "rio"],
 		[{ TERM_PROGRAM: "tern", TERM: "xterm-256color" }, "tern"],
 		[{ TERM_PROGRAM: "otty" }, "otty"],
+		[{ TERM_PROGRAM: "Motty", COLORTERM: "truecolor", SSH_CONNECTION: "a 1 b 22" }, "motty"],
 		[{ TERM_PROGRAM: "zed", TERM: "xterm-256color" }, "alacritty"],
 		[{ TERM_PROGRAM: "zed", GHOSTTY_RESOURCES_DIR: "/x" }, "alacritty"],
 		// Alacritty started from an iTerm2 shell keeps iTerm2's TERM_PROGRAM; iTerm2 started from Alacritty resets TERM.
@@ -101,6 +102,7 @@ describe("terminal identity", () => {
 		expect(id(["WezTerm", "tmux-256color"])).toBe("wezterm");
 		expect(id(tmuxClientNamesFromReport("tmux 3.4\txterm-kitty"))).toBe("kitty");
 		expect(id(tmuxClientNamesFromReport("tmux 3.4\txterm-rex"))).toBe("rex");
+		expect(id(tmuxClientNamesFromReport("motty\txterm-256color"))).toBe("motty");
 		expect(id([])).toBe("trueColor");
 	});
 
