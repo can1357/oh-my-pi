@@ -132,7 +132,6 @@ export class RemoteAgentLifecycle
 		park: "call",
 		ensureLive: "call",
 		release: "call",
-		releaseDescendants: "call",
 	})
 	implements AgentLifecycleApi
 {
@@ -150,6 +149,10 @@ export class RemoteAgentLifecycle
 	/** Identity across the link: only main's registry (this worker's proxy of it) is managed. */
 	manages(registry: AgentRegistryApi): boolean {
 		return registry instanceof RemoteAgentRegistry && this.#remote.callSync("manages", registry);
+	}
+
+	releaseOwned(_ownerKey: string): Promise<void> {
+		return Promise.reject(new Error("Top-level sessions, which own agents, end on the main thread"));
 	}
 
 	dispose(_deadlineAt?: number): Promise<void> {

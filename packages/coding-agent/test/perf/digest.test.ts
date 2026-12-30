@@ -115,6 +115,17 @@ describe("sendPerfDigest", () => {
 		expect(JSON.stringify(loadPerfReport(dir, 1, NOW))).toContain("buildAcmeInvoice");
 	});
 
+	it("holds the digest back while no sampled window has said which frames are omp's, then sends it", async () => {
+		await record(window(NOW, { app: undefined }));
+		await send(NOW);
+		expect(requests).toHaveLength(0);
+
+		await record(window(NOW + MINUTE_MS));
+		await send(NOW + 15 * MINUTE_MS);
+		expect(requests).toHaveLength(1);
+		expect(requests[0]!.body.report).toContain(APP);
+	});
+
 	it("sends once per 12 hours however many senders race, and only after new samples", async () => {
 		await record(window(NOW));
 		await Promise.all([send(NOW), send(NOW + 1), send(NOW - 1)]);
