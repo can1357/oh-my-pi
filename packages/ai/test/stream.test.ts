@@ -817,12 +817,14 @@ describe("google-vertex env auth", () => {
 	);
 
 	it("sends the ADC token to a literal gateway baseUrl, as the documented override does (#21548)", async () => {
+		const gatewayUrl =
+			"https://gateway.example.test/v1/projects/vertex-project/locations/global/publishers/anthropic/models/claude-sonnet-4-5:streamRawPredict";
 		const model = buildModel({
-			id: "muse-spark-1.3",
-			name: "Muse Spark 1.3",
-			api: "openai-responses",
+			id: "claude-sonnet-4-5",
+			name: "Claude Sonnet 4.5",
+			api: "anthropic-messages",
 			provider: "google-vertex",
-			baseUrl: "https://gateway.example.test/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			baseUrl: gatewayUrl,
 			reasoning: false,
 			input: ["text"],
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -847,10 +849,7 @@ describe("google-vertex env auth", () => {
 			}
 		});
 		expect(seen.filter(request => request.url.startsWith("https://gateway.example.test/"))).toEqual([
-			{
-				url: "https://gateway.example.test/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
-				authorization: "Bearer vertex-token",
-			},
+			{ url: gatewayUrl, authorization: "Bearer vertex-token" },
 		]);
 	});
 
