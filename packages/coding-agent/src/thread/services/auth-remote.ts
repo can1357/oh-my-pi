@@ -27,6 +27,7 @@ import type {
 	LimitsApi,
 	ListResetCreditsOptions,
 	OAuthAccountIdentity,
+	OAuthAdoption,
 	OAuthApi,
 	OAuthCredential,
 	OAuthLoginController,
@@ -329,6 +330,10 @@ class RemoteOAuth
 		// Read once per assistant turn; without a stored OAuth credential main answers `undefined`.
 		if (!this.#availability.of(provider).oauth) return undefined;
 		return this.#remote.callSync("oauth.identity", provider, sessionId);
+	}
+	/** Refused: only an auth broker takes logins over, and it runs on the main thread. */
+	async adopt(provider: string): Promise<OAuthAdoption> {
+		throw new Error(`oauth.adopt(${provider}) must run on the main thread, not a subagent worker`);
 	}
 	/**
 	 * Refused: the refresher calls `credentialFromRow`, `canRefresh`, and the other

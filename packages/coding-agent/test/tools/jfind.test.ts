@@ -508,6 +508,21 @@ describe("jfind cascade", () => {
 		await expect(search).rejects.toThrow(error);
 		expect(judge.requests).toHaveLength(0);
 	});
+	it("refuses an explicitly named file whose read fails instead of reporting no hits", async () => {
+		const body = "export const token = 1;\n";
+		const dir = await tree({ "example.ts": body });
+		vi.spyOn(InternalUrlFilesystem.prototype, "readPrefix").mockRejectedValue(new Error("EACCES: permission denied"));
+		await expect(
+			runCascade({
+				root: { path: path.join(dir, "example.ts"), type: "file", size: Buffer.byteLength(body) },
+				filesystem: urlFs(dir),
+				query: "where is the token defined?",
+				extraKeywords: ["token"],
+				judge: new FakeJudge(() => 0.5),
+				includeHidden: false,
+			}),
+		).rejects.toThrow("find cannot judge the whole explicit file: EACCES: permission denied");
+	});
 
 	it("keeps only files whose best verified passage reaches the caller's threshold", async () => {
 		const dir = await tree({
