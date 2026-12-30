@@ -131,8 +131,10 @@ replayed ledger and the viewport. A longer one is a fill: the first write
 draws the screen it ends with (the newest history above the viewport), then
 the older history goes into scrollback oldest first, one drain-paced chunk per
 synchronized update, each followed by the same screen, so the screen never
-changes while scrollback grows. Scrollback is partial until the fill ends; a
-resize drops the fill and replays again.
+changes while scrollback grows. Any other batch past the largest chunk
+(64 KiB), such as the first write of a resumed transcript, is a fill too.
+Scrollback is partial until the fill ends; a resize drops the fill and replays
+again.
 
 Without synchronized output (Terminal.app ignores DEC 2026) the terminal may
 present any prefix of a frame's write, so those frames never repaint through

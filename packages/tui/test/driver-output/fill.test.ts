@@ -51,6 +51,97 @@ describe("history fill", () => {
 		expect(vt.transcript()).toEqual([...history, "live"]);
 	});
 
+	it("carries at least as much history as screen per chunk when the styled screen outweighs the budget", async () => {
+		const vt = new Vt({ columns: 100, rows: 40 });
+		// About 2 KiB of SGR per row: the 40-row screen alone is past the largest chunk budget.
+		const history = lines("h", 1, 600).map(row => `${row} ${"\x1b[38;2;10;20;30mx\x1b[39m".repeat(80)}`);
+		const mark = vt.writes.length;
+		vt.present({ history: { id: 1, rows: history, kind: "replay" }, viewport: ["live"], cursor: null });
+		await drain(vt);
+		const size = history.reduce((sum, row) => sum + row.length, 0);
+		// One row per chunk would send the screen 560 times, about 40 times the history.
+		expect(vt.since(mark).length).toBeLessThan(size * 3);
+		expect(vt.transcript().map(row => row.split(" ")[0])).toEqual([...lines("h", 1, 600), "live"]);
+	});
+
+	it("lets a frame held for the terminal's drain go before the next chunk", async () => {
+		const vt = new Vt({ columns: 200, rows: 8 });
+		const history = longHistory(400);
+		vt.present({ history: { id: 1, rows: history, kind: "replay" }, viewport: ["live"], cursor: null });
+		await vt.settle();
+		const held = { viewport: ["typed"], cursor: null };
+		vt.writer.hold(held);
+		const mark = vt.writes.length;
+		await drain(vt);
+		expect(vt.writes.length).toBe(mark);
+		vt.present(held);
+		await drain(vt);
+		expect(vt.transcript()).toEqual([...history, "typed"]);
+	});
+
+	it("fills a resumed transcript's first write below what the screen shows, live from the first update", async () => {
+		const vt = new Vt({ columns: 200, rows: 8, shell: ["$ omp -c"] });
+		vt.present({ viewport: ["welcome", "prompt"], cursor: { row: 1, col: 0 } });
+		const history = longHistory(500);
+		const mark = vt.writes.length;
+		expect(vt.present({ history: { id: 1, rows: history }, viewport: ["prompt"], cursor: { row: 0, col: 0 } })).toBe(
+			1,
+		);
+		expect(vt.screen()).toEqual([...history.slice(-7), "prompt"]);
+		vt.present({ viewport: ["typed"], cursor: { row: 0, col: 5 } });
+		expect(vt.screen().at(-1)).toBe("typed");
+		await drain(vt);
+		for (const write of vt.writes.slice(mark)) expect(write.length).toBeLessThan(72 * 1024);
+		expect(vt.transcript()).toEqual(["$ omp -c", ...history, "typed"]);
+	});
+
+	it("writes a passing batch within the largest chunk in a single update", () => {
+		const vt = new Vt({ columns: 200, rows: 8 });
+		const history = longHistory(200);
+		const mark = vt.writes.length;
+		vt.present({ history: { id: 1, rows: history }, viewport: ["live"], cursor: null });
+		expect(vt.writes.length - mark).toBe(1);
+		expect(vt.transcript()).toEqual([...history, "live"]);
+	});
+
+	it("does not write rows a height shrink pushed into scrollback again when a long batch starts with them", async () => {
+		const vt = new Vt({ columns: 200, rows: 8 });
+		const history = longHistory(400);
+		vt.present({ viewport: history.slice(0, 8), cursor: { row: 7, col: 0 } });
+		vt.resize(200, 6);
+		await vt.settle();
+		vt.present({ history: { id: 1, rows: history }, viewport: ["live"], cursor: null });
+		await drain(vt);
+		expect(vt.transcript()).toEqual([...history, "live"]);
+	});
+
+	for (const [policy, cleared] of [
+		["rebuild", true],
+		["preserve", false],
+	] as const) {
+		it(`replays a first write a height-only resize interrupts, ${cleared ? "clearing" : "keeping"} scrollback under ${policy}`, async () => {
+			const vt = new Vt({
+				columns: 200,
+				rows: 8,
+				shell: ["$ ls"],
+				resizeScrollback: policy,
+				canReplay: () => true,
+			});
+			const history = longHistory(400);
+			vt.present({ history: { id: 1, rows: history }, viewport: ["live"], cursor: null });
+			vt.resize(200, 10);
+			vt.present({ viewport: ["live"], cursor: null });
+			await vt.settle();
+			expect(vt.invalidations.at(-1)).toBe("replay");
+			const mark = vt.writes.length;
+			vt.present({ history: { id: 2, rows: history, kind: "replay" }, viewport: ["live"], cursor: null });
+			await drain(vt);
+			expect(vt.since(mark).includes("\x1b[3J")).toBe(cleared);
+			expect(vt.transcript()[0]).toBe(cleared ? history[0]! : "$ ls");
+			expect(vt.transcript().slice(-401)).toEqual([...history, "live"]);
+		});
+	}
+
 	it("keeps frames live during a fill: the screen updates in place and new history joins after the replay", async () => {
 		const vt = new Vt({ columns: 200, rows: 8 });
 		const history = longHistory(400);

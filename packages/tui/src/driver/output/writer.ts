@@ -21,8 +21,9 @@
  * (Warp, or forced) blanks the viewport and paints nothing until the drag
  * settles. See docs/tui-core-renderer.md and docs/tui-runtime-internals.md.
  *
- * Fills: a replay too long for one short write is acknowledged at once and
- * written as a fill. The first write draws the screen as it will end up
+ * Fills: a replay too long for one short write, or any other batch past the
+ * largest chunk (a resumed transcript), is acknowledged at once and written
+ * as a fill. The first write draws the screen as it will end up
  * (the newest history above the viewport); the older history then goes into
  * scrollback oldest first, one chunk per drain of the sink, each chunk
  * followed by the same screen inside one synchronized update, so the screen
@@ -238,9 +239,9 @@ const SYNC_RENEW_BYTES = 16 * 1024;
  * to drain it: half a frame, so typing stays smooth while history fills.
  */
 const FILL_SLICE_MS = 8;
-/** Fewest bytes a fill chunk carries, so a slow link still makes progress. */
+/** Smallest budget of a fill chunk, so a slow link still makes progress. */
 const FILL_MIN_BYTES = 4 * 1024;
-/** Most bytes a fill chunk carries: within the driver's backlog hold, so live frames never wait behind one. */
+/** Largest budget of a fill chunk, and the most history one carries. */
 const FILL_MAX_BYTES = 64 * 1024;
 /** Drain rate (bytes per ms) assumed before the first measurement: a 16 KiB first chunk. */
 const FILL_INITIAL_RATE = 2 * 1024;
@@ -251,7 +252,7 @@ interface FillRow {
 	readonly marked: string;
 }
 
-/** A replay written in chunks (see the module docs). */
+/** A long history batch written in chunks (see the module docs). */
 interface Fill {
 	/** What a resize that interrupts it replays. */
 	readonly kind: "rebuild" | "append";
@@ -352,7 +353,7 @@ export class FrameWriter {
 	 * so a graceful stop mid-resize still leaves its history and viewport.
 	 */
 	#deferred: FramePlan | undefined;
-	/** The replay being written in chunks, if any. */
+	/** The history batch being written in chunks, if any. */
 	#fill: Fill | undefined;
 	/** A resize interrupted a fill: its settle replays the same way, whatever the policy. */
 	#refill: Fill["kind"] | undefined;
@@ -844,8 +845,10 @@ export class FrameWriter {
 		let viewport = framed.rows;
 		let viewportWidths: (number | undefined)[] = framed.widths;
 		const cursor = framed.cursor;
-		if (history?.kind === "replay" && this.#topKnown() && this.#fills(history, viewport.length)) {
-			return this.#beginFill(clearing ? "rebuild" : "append", history, viewport, cursor, lead);
+		if (history && this.#topKnown() && this.#fills(history, viewport.length)) {
+			// A resize that interrupts a first write replays it by the policy: only `rebuild` may clear scrollback.
+			const rebuild = clearing || (history.kind !== "replay" && this.#resizeScrollback === "rebuild");
+			return this.#beginFill(rebuild ? "rebuild" : "append", history, viewport, cursor, lead);
 		}
 		const past: string[] = [];
 		const pastWidths: (number | undefined)[] = [];
@@ -1073,10 +1076,16 @@ export class FrameWriter {
 		return Math.min(FILL_MAX_BYTES, Math.max(FILL_MIN_BYTES, Math.round(this.#fillRate * FILL_SLICE_MS)));
 	}
 
-	/** Whether a replay under a viewport of `n` rows is a fill: history past the screen, more than one chunk of it. */
+	/**
+	 * Whether `history` under a viewport of `n` rows is a fill: history past the screen, more than one
+	 * chunk of it. Outside a replay blocks retire in passing, so only a batch past the largest chunk
+	 * is one, and never while rows a height shrink pushed may still have to be skipped.
+	 */
 	#fills(history: HistoryBatch, n: number): boolean {
 		if (history.rows.length <= this.#rows - Math.max(1, n)) return false;
-		const budget = this.#fillBudget();
+		const replay = history.kind === "replay";
+		if (!replay && this.#pushed.length > 0) return false;
+		const budget = replay ? this.#fillBudget() : FILL_MAX_BYTES;
 		let bytes = 0;
 		for (const row of history.rows) {
 			bytes += row.length;
@@ -1086,7 +1095,7 @@ export class FrameWriter {
 	}
 
 	/**
-	 * Start a fill: acknowledge the replay, then draw the screen it ends
+	 * Start a fill: acknowledge the batch, then draw the screen it ends
 	 * with from the viewport top (cleared for a rebuild), `height` rows, so
 	 * whatever was above scrolls away and every screen row is the fill's.
 	 */
@@ -1194,14 +1203,18 @@ export class FrameWriter {
 	}
 
 	/**
-	 * Write the next chunk: the oldest queued rows within the budget, never
-	 * ending inside an anchored image's rows, with at most one kitty image the
-	 * screen does not show (its decode is terminal time drain timing misses).
+	 * Write the next chunk: the oldest queued rows within what the budget
+	 * leaves beside the screen, never ending inside an anchored image's rows,
+	 * with at most one kitty image the screen does not show (its decode is
+	 * terminal time drain timing misses). A chunk redraws the whole screen, so
+	 * it carries at least as much history (up to {@link FILL_MAX_BYTES}): a
+	 * screen near or past the budget would otherwise be redrawn for every row.
 	 */
 	#fillChunk(fill: Fill): void {
-		const budget = this.#fillBudget();
+		let screenBytes = 0;
+		for (const row of fill.screen) screenBytes += row.length;
+		const budget = Math.min(FILL_MAX_BYTES, Math.max(this.#fillBudget() - screenBytes, screenBytes));
 		let bytes = 0;
-		for (const row of fill.screen) bytes += row.length;
 		const shown = new Set(kittyReferences(fill.screen).keys());
 		const images = new Set<number>();
 		let end = fill.head;
@@ -1269,8 +1282,8 @@ export class FrameWriter {
 	 * Run the next chunk once the sink drained (and a macrotask later, so
 	 * input and resizes go first). `written`: the chunk just written, whose
 	 * drain time updates the rate. Paused while the normal screen is not the
-	 * fill's to write (alternate screen, resize, anchor probe): the next
-	 * inline frame resumes it.
+	 * fill's to write (alternate screen, resize, anchor probe) or a live frame
+	 * waits for the drain ({@link hold}): the next inline frame resumes it.
 	 */
 	#scheduleFill(fill: Fill, written?: { readonly bytes: number; readonly started: number }): void {
 		if (fill.scheduled) return;
@@ -1285,7 +1298,7 @@ export class FrameWriter {
 				(this.#options.schedule ?? schedule)(() => {
 					if (this.#fill !== fill || !this.#started) return;
 					fill.scheduled = false;
-					if (this.#alt || this.#resize || this.#anchoring) return;
+					if (this.#alt || this.#resize || this.#anchoring || this.#deferred) return;
 					this.#fillChunk(fill);
 				}, 0);
 			},
