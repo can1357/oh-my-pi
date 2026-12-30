@@ -163,10 +163,13 @@ impl GitRepo {
 
 	/// Prepare the shared index before publishing a selective commit. The
 	/// caller holds the returned lock across the HEAD compare-and-swap.
+	/// `selection` produced `selected_tree`, from which the hooks' `hook_patch`
+	/// leads to `committed_tree`.
 	pub(super) fn prepare_commit_index(
 		repo: &gix::Repository,
 		selection: &str,
 		hook_patch: &str,
+		selected_tree: gix::hash::ObjectId,
 		committed_tree: gix::hash::ObjectId,
 		parent_commit: Option<gix::hash::ObjectId>,
 	) -> Result<(gix::lock::File, Vec<String>)> {
@@ -190,26 +193,28 @@ impl GitRepo {
 		// Read only for a moved path: the parent commit holds the blob a
 		// staged `git mv` left under the new path.
 		let mut parent_tree = None;
-		for patch in selection.iter().chain(&hook_patches) {
+		let selected = selection.iter().map(|patch| (patch, selected_tree));
+		let hooked = hook_patches.iter().map(|patch| (patch, committed_tree));
+		for (patch, result_tree) in selected.chain(hooked) {
 			// The source of a copy may hold someone else's staged changes, or
-			// already this commit's: take the committed copy itself.
+			// already this commit's: take the copy from the tree it is in.
 			if patch.copy
 				&& let Some(new_path) = patch.new_path.as_deref()
 			{
 				if kept.contains(new_path) {
 					continue;
 				}
-				let committed = repo
-					.find_tree(committed_tree)
+				let copied = repo
+					.find_tree(result_tree)
 					.map_err(|err| Error::backend("git commit read tree", err))?
 					.lookup_entry_by_path(new_path)
 					.map_err(|err| Error::backend("git commit read tree", err))?
 					.map(|entry| FileEntry::new(entry.object_id(), entry.mode().into()));
 				let staged = state.get(new_path).filter(|entry| !entry.intent_to_add);
-				if staged.is_some() && staged != committed.as_ref() {
+				if staged.is_some() && staged != copied.as_ref() {
 					kept.insert(new_path);
-				} else if let Some(committed) = committed {
-					state.insert(new_path.to_owned(), committed);
+				} else if let Some(copied) = copied {
+					state.insert(new_path.to_owned(), copied);
 				}
 				continue;
 			}
@@ -1230,7 +1235,7 @@ fn apply_patches_to_map(
 			&& original.get(path).is_some_and(|entry| !entry.intent_to_add)
 			&& state.contains_key(path)
 			&& !renamed.contains(path)
-			// `git apply --3way` merges a rename or copy over an existing target.
+			// `git apply --3way` lets a rename or copy replace an existing target.
 			&& !(options.three_way
 				&& options.cached
 				&& moves
@@ -2377,36 +2382,69 @@ fn write_patch_worktree(
 	reverse: bool,
 	state: &BTreeMap<String, FileEntry>,
 ) -> Result<()> {
-	// Remove first, like git: one patch may write what another moves away.
-	for patch in patches {
-		let (source, target, ..) = patch_sides(patch, reverse);
-		if let Some(source) = source
-			&& !patch.copy
-			&& target != Some(source)
-		{
-			remove_worktree_path(repo, source)?;
-		}
-	}
+	// Everything that can fail on content, such as a required smudge filter,
+	// comes before the first change to the worktree.
+	let mut writes = Vec::new();
 	for patch in patches {
 		if let Some(target) = patch_sides(patch, reverse).1
 			&& let Some(entry) = state.get(target)
 		{
-			if entry.mode == Mode::COMMIT {
-				// Like `git apply`, a gitlink only ensures its directory: an added
-				// one is created empty, a checked-out submodule is left
-				// untouched.
-				validate_repo_path(target).map_err(ApplyFailure::into_error)?;
-				fs::create_dir_all(repo.root().join(target))?;
-			} else {
-				// An empty directory gives way to the file, like in git.
-				if let Some(absolute) = worktree_leaf(repo.root(), target)? {
-					let _ = fs::remove_dir(absolute);
-				}
-				write_worktree_entry(repo, gix_repo, filter, target, entry)?;
-			}
+			validate_repo_path(target).map_err(ApplyFailure::into_error)?;
+			let bytes = match entry.mode {
+				Mode::COMMIT => Vec::new(),
+				Mode::SYMLINK => blob_bytes(gix_repo, entry.id)?,
+				_ => filter.git_to_worktree(target, blob_bytes(gix_repo, entry.id)?)?,
+			};
+			writes.push((target, entry.mode, bytes));
 		}
 	}
+	// A source in the way of a target goes first, as in git. The others stay
+	// until all targets are written, so that a failed write does not lose them.
+	let targets: BTreeSet<String> = writes
+		.iter()
+		.map(|(target, ..)| target.to_lowercase())
+		.collect();
+	let (blocking, others): (Vec<&str>, Vec<&str>) = patches
+		.iter()
+		.filter(|patch| !patch.copy)
+		.filter_map(|patch| {
+			let (source, target, ..) = patch_sides(patch, reverse);
+			source.filter(|_| source != target)
+		})
+		.partition(|source| overlaps_any(&source.to_lowercase(), &targets));
+	for source in blocking {
+		remove_worktree_path(repo, source)?;
+	}
+	for (target, mode, bytes) in writes {
+		if mode == Mode::COMMIT {
+			// Like `git apply`, a gitlink only ensures its directory: an added
+			// one is created empty, a checked-out submodule is left untouched.
+			fs::create_dir_all(repo.root().join(target))?;
+			continue;
+		}
+		// An empty directory gives way to the file, like in git.
+		if let Some(absolute) = worktree_leaf(repo.root(), target)? {
+			let _ = fs::remove_dir(absolute);
+		}
+		write_worktree_leaf(&make_worktree_parents(repo.root(), target)?, mode, &bytes)?;
+	}
+	for source in others {
+		remove_worktree_path(repo, source)?;
+	}
 	Ok(())
+}
+
+/// Whether `path` is one of `paths`, or a parent directory or child of one.
+fn overlaps_any(path: &str, paths: &BTreeSet<String>) -> bool {
+	let children = format!("{path}/");
+	paths.contains(path)
+		|| path
+			.match_indices('/')
+			.any(|(at, _)| paths.contains(&path[..at]))
+		|| paths
+			.range(children.clone()..)
+			.next()
+			.is_some_and(|next| next.starts_with(&children))
 }
 
 fn write_worktree_map(
@@ -2593,6 +2631,18 @@ pub(super) fn write_worktree_blob(
 	mode: Mode,
 	bytes: Vec<u8>,
 ) -> Result<()> {
+	let absolute = make_worktree_parents(root, path)?;
+	let bytes = if mode == Mode::SYMLINK {
+		bytes
+	} else {
+		filter.git_to_worktree(path, bytes)?
+	};
+	write_worktree_leaf(&absolute, mode, &bytes)
+}
+
+/// Create the parent directories of `path` under `root`, replacing a symlink
+/// at any of them or at the leaf, and return the absolute path.
+fn make_worktree_parents(root: &Path, path: &str) -> Result<PathBuf> {
 	let mut absolute = root.to_path_buf();
 	let mut components = Path::new(path).components().peekable();
 	while let Some(component) = components.next() {
@@ -2620,24 +2670,29 @@ pub(super) fn write_worktree_blob(
 			fs::create_dir(&absolute)?;
 		}
 	}
+	Ok(absolute)
+}
+
+/// Write worktree content `bytes` of `mode` at `absolute`.
+fn write_worktree_leaf(absolute: &Path, mode: Mode, bytes: &[u8]) -> Result<()> {
 	if mode == Mode::SYMLINK {
 		#[cfg(unix)]
 		{
 			use std::os::unix::{ffi::OsStrExt, fs::symlink};
 			// A regular file at the leaf (a file -> symlink typechange) would make
 			// symlink() fail.
-			match fs::remove_file(&absolute) {
+			match fs::remove_file(absolute) {
 				Ok(()) => {},
 				Err(err) if err.kind() == std::io::ErrorKind::NotFound => {},
 				Err(err) => return Err(err.into()),
 			}
-			symlink(std::ffi::OsStr::from_bytes(&bytes), &absolute)?;
+			symlink(std::ffi::OsStr::from_bytes(bytes), absolute)?;
 		}
 		#[cfg(not(unix))]
-		fs::write(&absolute, bytes)?;
+		fs::write(absolute, bytes)?;
 		return Ok(());
 	}
-	fs::write(&absolute, filter.git_to_worktree(path, bytes)?)?;
+	fs::write(absolute, bytes)?;
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt;
@@ -2646,7 +2701,7 @@ pub(super) fn write_worktree_blob(
 		} else {
 			0o644
 		});
-		fs::set_permissions(&absolute, permissions)?;
+		fs::set_permissions(absolute, permissions)?;
 	}
 	Ok(())
 }
@@ -4607,6 +4662,52 @@ mod tests {
 	}
 
 	#[test]
+	fn failed_smudge_filter_changes_nothing() {
+		let edit = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n";
+		let rename = section("rename", "a", "b", true);
+		let swap =
+			format!("{}{}", section("rename", "a", "z", true), section("rename", "z", "a", false));
+		let plain = "diff --git a/z b/z\n--- a/z\n+++ b/z\n@@ -1 +1 @@\n-other\n+edited\n";
+		for patch in [
+			format!("{edit}{rename}"),
+			format!("{rename}{edit}"),
+			format!("{swap}{edit}"),
+			format!("{plain}{edit}"),
+		] {
+			let temp = init(&[("a", SOURCE), ("x", b"old\n"), ("z", b"other\n")]);
+			let root = temp.path();
+			git(root, &["config", "filter.broken.clean", "cat"]);
+			git(root, &["config", "filter.broken.smudge", "false"]);
+			git(root, &["config", "filter.broken.required", "true"]);
+			fs::write(root.join(".gitattributes"), "x filter=broken\n").expect("attributes");
+			let before = snapshot(root);
+			let options = ApplyOptions::default();
+			assert!(repo(root).can_apply_patch(&patch, &options).expect("check"));
+			repo(root)
+				.apply_patch(&patch, &options)
+				.expect_err("the smudge filter fails");
+			assert_eq!(snapshot(root), before, "{patch}");
+		}
+	}
+
+	#[test]
+	fn failed_write_keeps_the_source_of_a_rename() {
+		// No filesystem takes a name this long, so only the write fails.
+		let long = "n".repeat(300);
+		let other = section("rename", "a", "b", true);
+		let failing = section("rename", "z", &long, false);
+		for patch in [format!("{other}{failing}"), format!("{failing}{other}")] {
+			let temp = init(&[("a", SOURCE), ("z", b"other\n")]);
+			repo(temp.path())
+				.apply_patch(&patch, &ApplyOptions::default())
+				.expect_err("the name is too long");
+			let read = |path: &str| fs::read(temp.path().join(path)).ok();
+			assert_eq!(read("a").as_deref(), Some(SOURCE), "{patch}");
+			assert_eq!(read("z").as_deref(), Some(b"other\n".as_slice()), "{patch}");
+		}
+	}
+
+	#[test]
 	fn blocked_creation_keeps_the_files_the_patch_moves_away() {
 		// Regression: sources were removed before the write that could not
 		// succeed. Real git loses them too, so the worktree is checked directly.
@@ -4719,10 +4820,97 @@ mod tests {
 		assert_eq!(applied, [false, true, false]);
 	}
 
+	/// Commit `selection` through its own index with a `pre-commit` hook running
+	/// `hook`, and return the notes about the shared index.
+	#[cfg(unix)]
+	fn commit_with_hook(root: &Path, selection: &str, hook: &str) -> Vec<String> {
+		use std::os::unix::fs::PermissionsExt;
+		let path = root.join(".git/hooks/pre-commit");
+		fs::create_dir_all(path.parent().expect("hooks")).expect("mkdir");
+		fs::write(&path, format!("#!/bin/sh\n{hook}\n")).expect("hook");
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+		let repository = repo(root);
+		let index = root.join(".git").join("selection.index");
+		git_with_index(root, &index, &["read-tree", "HEAD"]);
+		let cached =
+			ApplyOptions { cached: true, index_path: Some(index.clone()), ..Default::default() };
+		repository
+			.apply_patch(selection, &cached)
+			.expect("apply selection");
+		let options = crate::CommitOptions {
+			index_path: Some(index),
+			expected_head: Some(git(root, &["rev-parse", "HEAD"]).trim().to_owned()),
+			..Default::default()
+		};
+		let (_, notes) = repository
+			.commit_reconciled("selective commit", &options, selection)
+			.expect("commit");
+		notes
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn hook_changes_to_a_selected_file_reach_the_shared_index() {
+		let source = std::str::from_utf8(SOURCE).expect("UTF-8");
+		let added = format!(
+			"diff --git a/b b/b\nnew file mode 100644\n--- /dev/null\n+++ b/b\n@@ -0,0 +1,12 \
+			 @@\n+{}\n",
+			source.trim_end().replace('\n', "\n+")
+		);
+		let mut wrong = Vec::new();
+		for (kind, selection) in [
+			("add", added),
+			("rename", section("rename", "a", "b", false)),
+			("copy", section("copy", "a", "b", false)),
+		] {
+			for (hook, name) in [("git mv b c", "c"), ("echo 13 >>b && git add b", "b")] {
+				for staged in ["nothing", "the selection", "other work"] {
+					let temp = init(&[("a", SOURCE)]);
+					let root = temp.path();
+					fs::write(root.join("b"), SOURCE).expect("write");
+					if kind == "rename" {
+						fs::remove_file(root.join("a")).expect("remove");
+					}
+					match staged {
+						"the selection" => drop(git(root, &["add", "-A"])),
+						"other work" => {
+							stage(root, "b", b"theirs\n");
+							fs::write(root.join("b"), SOURCE).expect("write");
+						},
+						_ => {},
+					}
+					let notes = commit_with_hook(root, &selection, hook);
+					let committed = git(root, &["ls-tree", "--name-only", "HEAD"]);
+					let expected = if kind == "rename" {
+						format!("{name}\n")
+					} else {
+						format!("a\n{name}\n")
+					};
+					assert_eq!(committed, expected, "{kind}, {hook}");
+					let left = git(root, &[
+						"diff",
+						"--cached",
+						"--no-ext-diff",
+						"--name-status",
+						"--no-renames",
+					]);
+					let ok = if staged == "other work" {
+						!notes.is_empty() && git(root, &["cat-file", "blob", ":b"]) == "theirs\n"
+					} else {
+						notes.is_empty() && left.is_empty()
+					};
+					if !ok {
+						wrong.push(format!("{kind}, hook `{hook}`, staged {staged}: {left:?} {notes:?}"));
+					}
+				}
+			}
+		}
+		assert!(wrong.is_empty(), "{wrong:#?}");
+	}
+
 	#[cfg(unix)]
 	#[test]
 	fn selective_commit_keeps_the_source_a_hook_copied() {
-		use std::os::unix::fs::PermissionsExt;
 		let temp = tempfile::tempdir().expect("tempdir");
 		let root = temp.path();
 		let init = Command::new("git")
@@ -4744,29 +4932,10 @@ mod tests {
 		}
 		stage(root, "a", SOURCE);
 		git(root, &["commit", "-qm", "base"]);
-		let hook = root.join(".git/hooks/pre-commit");
-		fs::create_dir_all(hook.parent().expect("hooks")).expect("mkdir");
-		fs::write(&hook, "#!/bin/sh\ncp a copied && echo 13 >>a && git add a copied\n")
-			.expect("hook");
-		fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod");
 		let selection = "diff --git a/new b/new\nnew file mode 100644\n--- /dev/null\n+++ b/new\n@@ \
 		                 -0,0 +1 @@\n+new\n";
-		let repository = repo(root);
-		let index = root.join(".git").join("selection.index");
-		git_with_index(root, &index, &["read-tree", "HEAD"]);
-		let cached =
-			ApplyOptions { cached: true, index_path: Some(index.clone()), ..Default::default() };
-		repository
-			.apply_patch(selection, &cached)
-			.expect("apply selection");
-		let options = crate::CommitOptions {
-			index_path: Some(index),
-			expected_head: Some(git(root, &["rev-parse", "HEAD"]).trim().to_owned()),
-			..Default::default()
-		};
-		let (_, notes) = repository
-			.commit_reconciled("selective commit", &options, selection)
-			.expect("commit");
+		let hook = "cp a copied && echo 13 >>a && git add a copied";
+		let notes = commit_with_hook(root, selection, hook);
 		assert!(notes.is_empty(), "{notes:?}");
 		assert_eq!(git(root, &["ls-tree", "--name-only", "HEAD"]), "a\ncopied\nnew\n");
 		assert_eq!(git(root, &["diff", "--cached", "--no-ext-diff"]), "");
