@@ -170,7 +170,8 @@ type LacksFn = fn(Vec<OsString>) -> bool;
 pub struct CommandOption {
 	/// Every spelling, aliases included: `-d`, `--max-depth`, `--maxdepth`.
 	pub names:       Vec<String>,
-	/// The next word is its value when its own word holds none.
+	/// The next word is its value when its own word holds none. False when the
+	/// value may be left out (`od -w`).
 	pub takes_value: bool,
 }
 
@@ -302,12 +303,17 @@ pub fn lacks_option(name: &str, argv: Vec<OsString>) -> bool {
 /// The options the parser of the extra named `name` declares: none for any
 /// other name, and none but clap's own for an extra that reads its words
 /// itself (`awk`). `rsync`'s come from its own option table, where an alias is
-/// an option of its own.
+/// an option of its own, and `strings`' from the tables it rewrites its words
+/// by.
 #[must_use]
 pub fn command_options(name: &str) -> Vec<CommandOption> {
 	#[cfg(all(feature = "util.rsync", any(unix, windows)))]
 	if name == rsync::Rsync::NAME {
 		return rsync::command_options();
+	}
+	#[cfg(feature = "util.strings")]
+	if name == strings::Strings::NAME {
+		return strings::command_options();
 	}
 	let Some(extra) = find(name) else {
 		return Vec::new();
@@ -326,7 +332,7 @@ pub fn command_options(name: &str) -> Vec<CommandOption> {
 					.chain(longs.map(|long| format!("--{long}")))
 					.collect(),
 				takes_value: !arg.is_require_equals_set()
-					&& arg.get_num_args().is_some_and(|values| values.takes_values()),
+					&& arg.get_num_args().is_some_and(|values| values.min_values() > 0),
 			}
 		})
 		.collect()
@@ -452,6 +458,27 @@ mod tests {
 		for name in ["-a", "--archive", "-P"] {
 			assert_eq!(takes_value(name), Some(false), "{name}");
 		}
+	}
+
+	/// Failure mode: `strings` reads its short options before clap does, so
+	/// they are missing and a caller takes the value of one (`-t x`) for a
+	/// file; or a caller takes a file after an option whose value may be left
+	/// out (`od -w file`) for that value.
+	#[cfg(all(feature = "util.strings", feature = "util.od"))]
+	#[test]
+	fn command_options_list_strings_letters_and_no_optional_value() {
+		let takes_value = |command: &str, name: &str| {
+			command_options(command)
+				.into_iter()
+				.find(|option| option.names.iter().any(|known| known == name))
+				.map(|option| option.takes_value)
+		};
+		for name in ["-t", "--radix", "-n", "--bytes"] {
+			assert_eq!(takes_value("strings", name), Some(true), "{name}");
+		}
+		assert_eq!(takes_value("strings", "-a"), Some(false));
+		assert_eq!(takes_value("od", "-t"), Some(true));
+		assert_eq!(takes_value("od", "-w"), Some(false));
 	}
 
 	/// Failure mode: on macOS, `basename --foo` deferred to BSD `basename`,

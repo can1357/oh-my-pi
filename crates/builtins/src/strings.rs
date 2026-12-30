@@ -29,8 +29,11 @@ use std::{
 
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser};
 
-use crate::host::{
-	Host, SIGPIPE_EXIT_CODE, Utility, format_usage, matches_parser, os_bytes_lossy, strip_errno,
+use crate::{
+	extras::CommandOption,
+	host::{
+		Host, SIGPIPE_EXIT_CODE, Utility, format_usage, matches_parser, os_bytes_lossy, strip_errno,
+	},
 };
 
 const ALL: &str = "all";
@@ -295,6 +298,24 @@ fn normalize_argv(argv: Vec<OsString>) -> Vec<OsString> {
 	}
 	out.extend(argv[operands_from..].iter().cloned());
 	out
+}
+
+/// The options of [`LONG_OPTIONS`], each with its letters. `-o` and the digit
+/// options, which take no value, are left out.
+pub(crate) fn command_options() -> Vec<CommandOption> {
+	LONG_OPTIONS
+		.iter()
+		.map(|&(long, takes_value)| {
+			let letters = SHORT_OPTIONS.iter().filter(|&&(_, name, _)| name == long);
+			CommandOption {
+				names: letters
+					.map(|(letter, ..)| format!("-{letter}"))
+					.chain([format!("--{long}")])
+					.collect(),
+				takes_value,
+			}
+		})
+		.collect()
 }
 
 /// Whether the long option `name` (exact, or a unique prefix as `getopt_long`

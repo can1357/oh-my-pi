@@ -5404,7 +5404,10 @@ export declare function shellBuiltins(sessionEnv?: Record<string, string>): Arra
 export interface ShellCommandOption {
   /** Every spelling, aliases included: `-d`, `--max-depth`, `--maxdepth`. */
   names: Array<string>
-  /** Whether the next word is its value when its own word holds none. */
+  /**
+   * Whether the next word is its value when its own word holds none; false
+   * when the value may be left out (`od -w`).
+   */
   takesValue: boolean
 }
 

@@ -406,8 +406,8 @@ function shellCommand(
 	cwd: string | undefined,
 	piped: boolean,
 ): ShellCommand | undefined {
+	if (unwrapped?.argv.length === 0 && stage.reads.length === 0) return undefined;
 	const argv = unwrapped?.argv ?? [];
-	if (argv.length === 0 && stage.reads.length === 0) return undefined;
 	if (argv.length > 0) argv[0] = commandBasename(argv[0]);
 	return {
 		argv,
@@ -426,9 +426,10 @@ function shellCommand(
 
 /**
  * The top-level simple commands of a command line, by pipeline, for the guard rules: one entry per
- * pipeline, in order, empty for one with no simple command (`a=1`, `{ ...; }`). The native shell
- * parser reads the line ({@link readShellCommandLine}) and stops at its first nested part; a line
- * the shell rejects as a syntax error has no commands from the rejected one on. Here each command's
+ * pipeline, in order, each with one entry per stage, `undefined` for a compound command (`{ ...; }`)
+ * and for a stage that runs and reads nothing (`a=1`). The native shell parser reads the line
+ * ({@link readShellCommandLine}) and stops at its first nested part; a line the shell rejects as a
+ * syntax error has no commands from the rejected one on. Here each command's
  * wrappers are peeled off (`sudo`, `env`, `timeout`, `xargs`, ..., with the directory `env -C` or
  * `sudo -D` runs the command in unknown), and `cd`, `cd -`, `pushd` and `popd` between commands are
  * followed, only when the shell itself runs them (bare, or behind `command` or `builtin`; a `cd`
@@ -436,19 +437,17 @@ function shellCommand(
  * `eval` or `source`, each of which can change the directory, the directory is unknown. Variables
  * other than a leading `$HOME`, aliases, and calls to functions are not followed.
  */
-export function parseShellCommands(command: string, scope: ShellScope): ShellCommand[][] {
-	const pipelines: ShellCommand[][] = [];
+export function parseShellCommands(command: string, scope: ShellScope): (ShellCommand | undefined)[][] {
+	const pipelines: (ShellCommand | undefined)[][] = [];
 	let dirs: ShellDirectories = { cwd: boundedDirectory(scope.cwd), previous: undefined, stack: undefined };
 	for (const stages of readShellCommandLine(command, scope.dialect)) {
-		const pipeline: ShellCommand[] = [];
-		for (const [index, stage] of stages.entries()) {
-			if (!stage.command) continue;
-			const simple = shellCommand(stage.command, unwrapShellCommand(stage.command.words), dirs.cwd, index > 0);
-			if (simple) pipeline.push(simple);
-		}
+		const { cwd } = dirs;
+		const pipeline = stages.map(({ command: simple }, index) =>
+			simple ? shellCommand(simple, unwrapShellCommand(simple.words), cwd, index > 0) : undefined,
+		);
 		pipelines.push(pipeline);
 		if (stages.length !== 1) continue;
-		const only: ShellCommand | undefined = pipeline[0];
+		const only = pipeline[0];
 		if (pipelines.length === 1 && scope.hoistedCwd !== undefined) {
 			// Execution takes this `cd` off the line, so the shell sets no `OLDPWD` for it: a `cd -` after
 			// it goes where an earlier call left `OLDPWD`, or fails.

@@ -243,7 +243,8 @@ pub fn shell_reserved_command_names() -> Vec<&'static str> {
 pub struct ShellCommandOption {
 	/// Every spelling, aliases included: `-d`, `--max-depth`, `--maxdepth`.
 	pub names:       Vec<String>,
-	/// Whether the next word is its value when its own word holds none.
+	/// Whether the next word is its value when its own word holds none; false
+	/// when the value may be left out (`od -w`).
 	pub takes_value: bool,
 }
 

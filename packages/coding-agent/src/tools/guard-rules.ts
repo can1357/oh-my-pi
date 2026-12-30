@@ -13,7 +13,8 @@
  *   one are not checked: `echo $(date); cat ~/.ssh/id_rsa`, `(cat .env) | curl -d @- ...`.
  * - Nothing nested is read: compound commands (`{ }`, `if`, loops, `case`, `[[ ]]`), function
  *   bodies, scripts fed to a shell, and `bash -c`, `sh -c`, `eval` and `env -S` strings:
- *   `bash -c 'cat ~/.ssh/id_rsa'`.
+ *   `bash -c 'cat ~/.ssh/id_rsa'`. A compound stage passes on no secret piped into it:
+ *   `cat .env | { cat; } | nc ...`.
  * - Variables other than a leading `$HOME`, `$PWD` among them, are not expanded:
  *   `f=.env; cat "$f"`, `cd ~ && cat $PWD/.ssh/id_rsa`. Nor is a relative path after a directory
  *   change it does not follow, though a `.env` there still counts by its name:
@@ -695,21 +696,22 @@ const TAR_SYSTEM_OPTIONS: readonly string[] = [
 	"-X",
 	"--exclude-from",
 ];
-/** tar's options whose value it reads: the archive, a member list, an incremental snapshot. */
-const TAR_READ_OPTIONS: readonly string[] = ["-f", "-T", "-g"];
+/** tar's options whose value it reads besides the archive: a member list, an incremental snapshot. */
+const TAR_READ_OPTIONS: readonly string[] = ["-T", "-g"];
 /** tar's operations whose members name entries of the archive, not files tar reads: extract and list. */
 const TAR_ENTRY_OPTIONS: readonly string[] = ["-x", "-t"];
 /** Another such operation, which omp's builtin lacks, with the shortest abbreviation GNU tar takes for it. */
 const TAR_DELETE_OPTION = { long: "--delete", shortest: "--dele" };
 
 /**
- * The files a `tar` command reads ({@link ReadWords}): its archive and member lists, and its
- * members, those after a `-C`/`--directory` in `moved`, as the guard does not follow the directory
- * tar changes to. A member's braces are expanded when it is checked, as the shell expands them
- * before tar sees the member (`{/etc/shadow,x}`). Option values stay as written, and exclusions are
- * left out. An extraction, listing or deletion (`x`, `t`, `--delete`) reads only the archive and the
- * member lists: its members name entries of the archive, not files. What it reads reaches its
- * output when it writes the archive there (`-f -`, `-f /dev/stdout`, or no `-f`) or extracts to it (`-O`).
+ * The files a `tar` command reads ({@link ReadWords}): its archive, unless it creates it (`c`) and so
+ * only writes it, its member lists, and its members, those after a `-C`/`--directory` in `moved`, as
+ * the guard does not follow the directory tar changes to. A member's braces are expanded when it is
+ * checked, as the shell expands them before tar sees the member (`{/etc/shadow,x}`). Option values
+ * stay as written, and exclusions are left out. An extraction, listing or deletion (`x`, `t`,
+ * `--delete`) reads only the archive and the member lists: its members name entries of the archive,
+ * not files. What it reads reaches its output when it writes the archive there (`-f -`,
+ * `-f /dev/stdout`, or no `-f`), which an extraction or listing does not, or extracts to it (`-O`).
  */
 function tarReadWords(command: ShellCommand): ReadWords {
 	const known = commandOptions("tar", TAR_SYSTEM_OPTIONS);
@@ -718,18 +720,21 @@ function tarReadWords(command: ShellCommand): ReadWords {
 	const members: string[] = [];
 	const moved: string[] = [];
 	let entries = false;
+	let deletes = false;
+	let creates = false;
 	let changed = false;
-	// The archive (`-f`), `undefined` for tar's default, and whether `-O` sends extracted members to stdout.
-	let archive: string | undefined;
+	// The archives (`-f`), none for tar's default, and whether `-O` sends extracted members to stdout.
+	const archives: string[] = [];
 	let toStdout = false;
 	const take = (option: ShellCommandOption, value: string | undefined) => {
 		if (isOption(option, ["-C"])) changed = true;
 		if (value === undefined) return;
-		if (isOption(option, ["-f"])) archive = value;
+		if (isOption(option, ["-f"])) archives.push(value);
 		if (isOption(option, TAR_READ_OPTIONS)) words.push(value);
 	};
 	const noteFlag = (option: ShellCommandOption | undefined) => {
 		entries ||= isOption(option, TAR_ENTRY_OPTIONS);
+		creates ||= isOption(option, ["-c"]);
 		toStdout ||= isOption(option, ["-O"]);
 	};
 	let i = 0;
@@ -757,7 +762,7 @@ function tarReadWords(command: ShellCommand): ReadWords {
 				take(option, value ?? argv[++i]);
 			} else {
 				noteFlag(option);
-				entries ||= flag.startsWith(TAR_DELETE_OPTION.shortest) && TAR_DELETE_OPTION.long.startsWith(flag);
+				deletes ||= flag.startsWith(TAR_DELETE_OPTION.shortest) && TAR_DELETE_OPTION.long.startsWith(flag);
 			}
 		} else if (options && arg.startsWith("-") && arg.length > 1) {
 			for (let k = 1; k < arg.length; k++) {
@@ -772,10 +777,12 @@ function tarReadWords(command: ShellCommand): ReadWords {
 			(changed ? moved : members).push(arg);
 		}
 	}
-	// What it reads reaches its output when it writes the archive there (`-f -`, or no `-f`) or extracts to it.
-	const stdout = toStdout || archive === undefined || Object.hasOwn(STDOUT_FILES, archive);
-	if (entries) return { words, moved: [], stdout };
-	return { words: [...words, ...members], moved, stdout };
+	const archive = archives.at(-1);
+	const stdin = !creates && (archive === undefined || namesStdin(archive));
+	const stdout = toStdout || (!entries && (archive === undefined || Object.hasOwn(STDOUT_FILES, archive)));
+	if (!creates) append(words, archives);
+	if (entries || deletes) return { words, moved: [], stdin, stdout };
+	return { words: [...words, ...members], moved, stdin, stdout };
 }
 
 /**
@@ -828,14 +835,18 @@ const PATTERN_READERS: Record<
 	},
 };
 
+/** An operand `awk` takes for a variable's value, not a file (`OFS=,`). */
+const AWK_ASSIGNMENT_RE = /^[A-Za-z_]\w*=/;
+
 /**
  * The words a {@link PATTERN_READERS} command reads files from: its operands, without the first
- * when no option supplied the pattern, and a pattern file. A long option may be abbreviated
+ * when no option supplied the pattern, and a pattern file; and whether it searches its standard
+ * input, as it does when no operand names a file. A long option may be abbreviated
  * (`--reg=x`, `--cont 2`, `--rec`; {@link longOption}). A search with a pattern and no file operand
  * that reads the directory it runs in ({@link PATTERN_READERS} `walks`) reads `.`; one with no
  * pattern (`rg --files`, `rg --version`) searches nothing.
  */
-function patternReaderWords(command: ShellCommand): string[] {
+function patternReaderWords(command: ShellCommand): Pick<ReadWords, "words" | "stdin"> {
 	const { supplies, valued, suffixed = [], walks } = PATTERN_READERS[command.argv[0]];
 	const { flags, recurse } = walks === undefined || walks === "always" ? { flags: [], recurse: [] } : walks;
 	const known = commandOptions(command.argv[0], valued);
@@ -887,7 +898,8 @@ function patternReaderWords(command: ShellCommand): string[] {
 	const files = operands.slice(supplied ? 0 : 1);
 	const walksCwd = walks === "always" ? !command.fedInput : recursive;
 	if (files.length === 0 && (supplied || operands.length > 0) && walksCwd) files.push(".");
-	return [...words, ...files];
+	const searched = command.argv[0] === "awk" ? files.filter(file => !AWK_ASSIGNMENT_RE.test(file)) : files;
+	return { words: [...words, ...files], stdin: searched.length === 0 || searched.some(namesStdin) };
 }
 
 /**
@@ -1039,26 +1051,54 @@ function writingReaderWords(command: ShellCommand): { words: string[]; outputs: 
 	return { words: [...words, ...operands], outputs };
 }
 
-/** A number, maybe with a `+` or a unit (`5`, `+5`, `1K`): after an option, the option's value. */
+/** A number, maybe with a `+` or a unit (`5`, `+5`, `1K`): after an option its value, with a `+` an offset anywhere. */
 const OPTION_NUMBER_RE = /^\+?\d+[A-Za-z]*$/;
 
 /**
- * A plain reader's operands: its arguments without its options (`cat -n` names no file `-n`). An
- * option takes no word, as the guard does not know which options take one, except a number right
- * after it ({@link OPTION_NUMBER_RE}: `head -n 5`, `tail -c +1K`), which is taken for its value.
+ * A plain reader's operands: its arguments without its options (`cat -n` names no file `-n`) and the
+ * values of those its builtin declares to take one ({@link commandOptions}: `od -t x1`, `nl -b a`).
+ * After any other option, one of a program with no builtin (`less`, `xxd`) or one whose value may be
+ * left out (`od -w 16`), only a number ({@link OPTION_NUMBER_RE}) is taken for its value. Nor is a
+ * `+` offset an operand (`tail +2`). `file` says whether an operand is surely a file: not the word
+ * after an option of a program with no builtin, which may be its value (`bat -l ini`).
  */
-function readerArgs(command: ShellCommand): string[] {
+function readerArgs(command: ShellCommand): { words: string[]; file: boolean } {
+	const known = commandOptions(command.argv[0]);
 	const argv = args(command);
 	const words: string[] = [];
+	let file = false;
+	// Whether the word before is an option without a value that is not known to take this one for it.
+	let afterOption = false;
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i];
 		if (arg === "--") {
 			append(words, argv.slice(i + 1));
+			file ||= i + 1 < argv.length;
 			break;
 		}
-		if (!arg.startsWith("-") && !(OPTION_NUMBER_RE.test(arg) && argv[i - 1]?.startsWith("-"))) words.push(arg);
+		if (arg.startsWith("-") && arg.length > 1) {
+			if (arg.startsWith("--")) {
+				const attached = arg.includes("=");
+				const valued = !attached && longOption(known, arg)?.takesValue === true;
+				if (valued) i++;
+				afterOption = !attached && !valued;
+			} else {
+				// In a bundle (`-ps :`, `-ba`), the first letter that takes a value takes the rest of the
+				// word, or the next word when it ends the bundle.
+				let k = 1;
+				while (k < arg.length && !known.get(`-${arg[k]}`)?.takesValue) k++;
+				if (k === arg.length - 1) i++;
+				afterOption = k === arg.length;
+			}
+			continue;
+		}
+		if (!OPTION_NUMBER_RE.test(arg) || !(afterOption || arg.startsWith("+"))) {
+			words.push(arg);
+			file ||= known.size > 0 || !afterOption;
+		}
+		afterOption = false;
 	}
-	return words;
+	return { words, file };
 }
 
 /** A URL (`https://host/x`, `hkps://keys.example`), which names no local file. */
@@ -1084,13 +1124,15 @@ interface ReadWords {
 	 * resolves and a `.env` counts by its name ({@link sentSecret}).
 	 */
 	moved: string[];
+	/** Whether it reads its standard input: it is given no file, or one that names it (`cat header -`). */
+	stdin: boolean;
 	/** Whether what it reads reaches its standard output, rather than only a file it writes (`cp .env /tmp/x`). */
 	stdout: boolean;
 }
 
 /**
  * Compressors, which write a file next to each they are given unless told to write to stdout. What
- * they read on standard input always goes to stdout ({@link secretOutput}).
+ * they read on standard input always goes to stdout ({@link passesInput}).
  */
 const COMPRESSORS: Record<string, true> = { gzip: true, bzip2: true, xz: true };
 
@@ -1111,6 +1153,22 @@ function readerPrints(command: ShellCommand): boolean {
 	if (name === "zip") return argv.includes("-") || argv.every(arg => arg.startsWith("-"));
 	if (name === "7z") return options.includes("-so");
 	return true;
+}
+
+/**
+ * Whether a command {@link readerPrints} covers reads its standard input, given its operands `words`
+ * and whether one is surely a `file` ({@link readerArgs}): `7z` only with `-si`, `zip` with no
+ * operand but `-` or with a second `-` besides its archive's (`zip - -`), the others without a file
+ * or with one that names it.
+ */
+function readerReadsInput(command: ShellCommand, words: readonly string[], file: boolean): boolean {
+	const name = command.argv[0];
+	if (name === "7z") return args(command).some(arg => arg.startsWith("-si"));
+	if (name === "zip") {
+		const named = words.filter(namesStdin).length;
+		return named === words.length || named > 1;
+	}
+	return !file || words.some(namesStdin);
 }
 
 /** Whether a `sed` edits its files in place (`-i`, `-i.bak`, `-ni`, `--in-place`), so it prints none of them. */
@@ -1138,32 +1196,43 @@ function editsInPlace(command: ShellCommand): boolean {
  * reader's operands; never `-` (standard input) or a URL. The value of an option that names a key
  * it authenticates with is not read ({@link KEY_VALUE_OPTIONS}). What a copy, a download, a
  * `sed -i` or a `sort -o` reads does not reach its output, nor does what `cp` or `mv` reads unless
- * it copies to the output (`cp .env /dev/stdout`) ({@link readerPrints} for the others).
+ * it copies to the output (`cp .env /dev/stdout`) ({@link readerPrints} for the others). A program
+ * that is no reader (`tr`, `tee`, `jq`) names no file here and is taken to print its standard input.
  */
 function readWords(command: ShellCommand): ReadWords {
 	const name = command.argv[0];
 	let words: string[];
 	let moved: string[] = [];
+	let stdin: boolean;
 	let stdout: boolean;
 	if (name === "tar") {
-		({ words, moved, stdout } = tarReadWords(command));
+		({ words, moved, stdin, stdout } = tarReadWords(command));
 	} else if (Object.hasOwn(COPY_VALUE_OPTIONS, name)) {
 		words = copyOperands(command)
 			.slice(0, -1)
 			.filter(operand => !isRemoteOperand(operand));
+		stdin = false;
 		stdout = false;
 	} else if (Object.hasOwn(PATTERN_READERS, name)) {
-		words = patternReaderWords(command);
+		({ words, stdin } = patternReaderWords(command));
 		stdout = name !== "sed" || !editsInPlace(command);
 	} else if (Object.hasOwn(WRITING_READERS, name)) {
 		let outputs: string[];
 		({ words, outputs } = writingReaderWords(command));
-		stdout = !WRITING_READERS[name].urls && outputs.every(output => Object.hasOwn(STDOUT_FILES, output));
-	} else {
-		words = Object.hasOwn(READERS, name) ? readerArgs(command) : [];
+		const { destination, urls } = WRITING_READERS[name];
+		stdin = words.some(namesStdin) || (words.length === 0 && !destination);
+		stdout = !urls && outputs.every(output => Object.hasOwn(STDOUT_FILES, output));
+	} else if (Object.hasOwn(READERS, name)) {
+		const operands = readerArgs(command);
+		words = operands.words;
+		stdin = readerReadsInput(command, words, operands.file);
 		stdout = readerPrints(command);
+	} else {
+		words = [];
+		stdin = true;
+		stdout = true;
 	}
-	return { words: words.filter(word => word !== "-" && !URL_RE.test(word)), moved, stdout };
+	return { words: words.filter(word => word !== "-" && !URL_RE.test(word)), moved, stdin, stdout };
 }
 
 // -- credential_read ---------------------------------------------------------------------------------
@@ -1394,22 +1463,45 @@ function firstSecret(
 }
 
 /**
- * The secret a command puts on its output: the environment, or a credential or `.env` file it
- * reads, through its arguments from where it runs or as its standard input ({@link ShellCommand.stdin})
- * from where the shell opens it, when what it reads reaches its output ({@link ReadWords.stdout}):
+ * Whether what a command gets on its standard input reaches its output, by what it reads (`read`):
+ * not when it reads files instead (`sort notes.txt`) or writes to one (`sort -o /tmp/x`). A
+ * compressor prints it without `-c` too. A network command prints what it receives, not what it is
+ * given.
+ */
+function passesInput(command: ShellCommand, read: ReadWords): boolean {
+	const name = command.argv[0];
+	return read.stdin && (read.stdout || Object.hasOwn(COMPRESSORS, name)) && !Object.hasOwn(SENDERS, name);
+}
+
+/**
+ * The secret a command puts on its output, when what it reads reaches its output: the environment;
+ * its standard input ({@link passesInput}), a file from where the shell opens it
+ * ({@link ShellCommand.stdin}) or `upstream`, the secret in the pipe ({@link ShellCommand.pipedInput});
+ * or a credential or `.env` file among its arguments, from where it runs ({@link ReadWords.stdout}).
  * `cp .env /tmp/x` puts out none, and a compressor without `-c` only its standard input
  * (`gzip < .env`).
  */
-function secretOutput(command: ShellCommand, credentials: CredentialIndex): string | undefined {
+function secretOutput(
+	command: ShellCommand,
+	upstream: string | undefined,
+	credentials: CredentialIndex,
+): string | undefined {
 	if (dumpsEnvironment(command)) return "the environment";
-	const { words, moved, stdout } =
-		command.argv[0] === "source" ? { words: args(command), moved: [], stdout: true } : readWords(command);
-	if (command.stdin !== undefined && (stdout || Object.hasOwn(COMPRESSORS, command.argv[0]))) {
-		const found = sentSecret(command, command.stdin, command.shellCwd, credentials);
+	const read =
+		command.argv[0] === "source"
+			? { words: args(command), moved: [], stdin: true, stdout: true }
+			: readWords(command);
+	if (passesInput(command, read)) {
+		const piped = command.pipedInput ? upstream : undefined;
+		const found =
+			command.stdin === undefined ? piped : sentSecret(command, command.stdin, command.shellCwd, credentials);
 		if (found) return found;
 	}
-	if (!stdout) return undefined;
-	return firstSecret(command, words, command.cwd, credentials) ?? firstSecret(command, moved, undefined, credentials);
+	if (!read.stdout) return undefined;
+	return (
+		firstSecret(command, read.words, command.cwd, credentials) ??
+		firstSecret(command, read.moved, undefined, credentials)
+	);
 }
 
 /** Whether `file` names standard input ({@link STDIN_FILES}). */
@@ -1475,20 +1567,20 @@ function secretSend(
  * `secret_send` across the pipeline first, then `credential_read`. Resets the brace budget
  * ({@link braceTextLeft}) for the command line they come from.
  */
-function fixedPipelineHits(pipelines: readonly ShellCommand[][], home: string): (GuardHit | undefined)[] {
+function fixedPipelineHits(pipelines: readonly (ShellCommand | undefined)[][], home: string): (GuardHit | undefined)[] {
 	braceTextLeft = MAX_BRACE_TEXT;
 	const credentials = credentialIndex(home);
 	return pipelines.map(pipeline => {
-		// The first secret a stage before the sender being checked puts out and no stage after it diverts from the
-		// pipe; each stage is read once.
+		// The secret the stage before the sender being checked puts in the pipe, its own or one piped into it
+		// that it passes on; each stage is read once. A compound stage puts none there.
 		let upstream: string | undefined;
 		let read = 0;
 		for (const [index, sender] of pipeline.entries()) {
-			if (!Object.hasOwn(SENDERS, sender.argv[0])) continue;
+			if (!sender || !Object.hasOwn(SENDERS, sender.argv[0])) continue;
 			const earlier = () => {
 				for (; read < index; read++) {
 					const stage = pipeline[read];
-					upstream = stage.pipedOutput ? (upstream ?? secretOutput(stage, credentials)) : undefined;
+					upstream = stage?.pipedOutput ? secretOutput(stage, upstream, credentials) : undefined;
 				}
 				return upstream;
 			};
@@ -1496,7 +1588,7 @@ function fixedPipelineHits(pipelines: readonly ShellCommand[][], home: string): 
 			if (found) return found;
 		}
 		for (const reader of pipeline) {
-			const found = credentialRead(reader, credentials);
+			const found = reader && credentialRead(reader, credentials);
 			if (found) return found;
 		}
 		return undefined;
