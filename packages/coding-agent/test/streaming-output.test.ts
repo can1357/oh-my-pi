@@ -839,3 +839,42 @@ describe("OutputSink maxColumns (per-line cap)", () => {
 		expect((dumped.elidedBytes ?? 0) + dropped).toBeLessThan(dumped.totalBytes);
 	});
 });
+
+describe("OutputSink hidden-value hold", () => {
+	const HOLD_NOTICE = "[output withheld: a hidden value could not be checked within the output hold limit]\n";
+
+	/** Masks nothing and holds all input: no cut point ever releases it. */
+	function holdingSink(options: OutputSinkOptions = {}): OutputSink {
+		return new OutputSink({
+			sanitizeOutput: text => text,
+			sanitizeHoldback: (_text, from) => from,
+			spillThreshold: 1_000_000,
+			...options,
+		});
+	}
+
+	test("the hold limit counts UTF-8 bytes, not UTF-16 units", async () => {
+		const threeByte = holdingSink();
+		threeByte.push("€".repeat(65_536));
+		expect((await threeByte.dump()).output).toBe(HOLD_NOTICE);
+
+		const ascii = holdingSink();
+		ascii.push("a".repeat(65_536));
+		expect((await ascii.dump()).output).toBe("a".repeat(65_536));
+
+		const over = holdingSink();
+		over.push("a".repeat(65_537));
+		expect((await over.dump()).output).toBe(HOLD_NOTICE);
+	});
+
+	test("the withheld notice survives the column cap and a replace()", async () => {
+		const capped = holdingSink({ maxColumns: 20 });
+		capped.push("a".repeat(65_537));
+		expect((await capped.dump()).output).toBe(HOLD_NOTICE);
+
+		const replaced = holdingSink();
+		replaced.push("a".repeat(65_537));
+		replaced.replace("ok\n");
+		expect(await replaced.dump()).toMatchObject({ output: `ok\n${HOLD_NOTICE}`, truncated: true });
+	});
+});
