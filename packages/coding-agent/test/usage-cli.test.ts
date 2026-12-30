@@ -1,4 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
@@ -13,6 +15,7 @@ import {
 import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
 import { OAUTH_ORG_POLICY_BLOCK_SCOPE } from "@oh-my-pi/pi-ai/auth-storage";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { __resetDirsFromEnvForTests, logger, setAgentDir, TempDir, withFileLock } from "@oh-my-pi/pi-utils";
 import {
 	actionableDisables,
@@ -154,14 +157,16 @@ interface BreakdownOpts {
 	policy?: UsagePolicyDiagnosticsOptions;
 	/** Turns on the saved-reset expiry section with these settings. */
 	resetSettings?: Record<string, unknown>;
+	/** Registry-supplied labels, as a live session would pass them. */
+	providerDisplayName?: (id: string) => string;
 }
 
 /** Plain-text usage breakdown. */
 function breakdown(reports: UsageReport[], accounts: UsageAccountIdentity[] = [], opts: BreakdownOpts = {}): string {
-	const { now = Date.now(), redaction, disabled, policy, resetSettings } = opts;
+	const { now = Date.now(), redaction, disabled, policy, resetSettings, providerDisplayName } = opts;
 	const resetOptions = resetSettings && { settings: Settings.isolated(resetSettings), accounts: () => [] };
 	return stripVTControlCharacters(
-		formatUsageBreakdown(reports, accounts, now, redaction, disabled, policy, resetOptions),
+		formatUsageBreakdown(reports, accounts, now, redaction, disabled, policy, resetOptions, providerDisplayName),
 	);
 }
 
@@ -549,6 +554,73 @@ describe("formatUsageBreakdown", () => {
 		{ provider: "anthropic", type: "oauth", email: "dummy.secondary@example.test" },
 		{ provider: "cerebras", type: "api_key" },
 	];
+
+	it("uses the registry-supplied label over the catalog name", () => {
+		const text = breakdown(reports, accounts, {
+			now: NOW,
+			providerDisplayName: id => (id === "anthropic" ? "AnthropicConfigured" : id),
+		});
+		expect(text).toContain("AnthropicConfigured");
+		expect(text).not.toContain("Anthropic —");
+	});
+
+	it("interleaved live registries render their own labels, and reloading one leaves the other", async () => {
+		const customReport = () =>
+			makeReport("custom", "a@example.test", [makeLimit("custom:5h", 0.4, { provider: "custom", window: "5h" })]);
+
+		const modelsConfig = (name: string) => ({
+			providers: {
+				custom: {
+					name,
+					baseUrl: "https://example.test/v1",
+					auth: "none",
+					api: "openai-completions",
+					models: [{ id: "m" }],
+				},
+			},
+		});
+
+		/** A registry whose models.yaml gives provider `custom` the given label. */
+		async function registryNamed(name: string) {
+			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-usage-names-"));
+			const modelsPath = path.join(dir, "models.yaml");
+			await Bun.write(modelsPath, JSON.stringify(modelsConfig(name)));
+			const authStorage = await AuthStorage.create(":memory:");
+			const registry = new ModelRegistry(authStorage, modelsPath);
+			await registry.refresh("offline");
+			return {
+				registry,
+				async rename(next: string) {
+					await Bun.write(modelsPath, JSON.stringify(modelsConfig(next)));
+					// Force the refetch: same-second writes share an mtime, which a cache-only refresh would skip.
+					await registry.refresh("offline", { refreshCommandCredentials: true });
+				},
+				close() {
+					authStorage.close();
+					fs.rmSync(dir, { recursive: true, force: true });
+				},
+			};
+		}
+
+		const alpha = await registryNamed("AlphaLabel");
+		const beta = await registryNamed("BetaLabel");
+		try {
+			const render = (registry: ModelRegistry) =>
+				breakdown([customReport()], [], { now: NOW, providerDisplayName: registry.providerDisplayName });
+			// Interleave A → B → A: each render reads only the registry it was handed.
+			expect(render(alpha.registry)).toContain("AlphaLabel");
+			expect(render(beta.registry)).toContain("BetaLabel");
+			expect(render(alpha.registry)).toContain("AlphaLabel");
+			expect(render(alpha.registry)).not.toContain("BetaLabel");
+			await alpha.rename("AlphaRenamed");
+			// Reloading A does not bleed into B (no shared global snapshot).
+			expect(render(alpha.registry)).toContain("AlphaRenamed");
+			expect(render(beta.registry)).toContain("BetaLabel");
+		} finally {
+			alpha.close();
+			beta.close();
+		}
+	});
 
 	it("renders used-only USD spend without fabricating quota data", () => {
 		const spend = {
@@ -1086,6 +1158,14 @@ describe("formatUsageHistory", () => {
 		// Window label is appended when the limit label doesn't carry it.
 		expect(text).toContain("Session (5 Hour)");
 		expect(text).toContain("latest 40.0% · peak 95.0% · 3 snapshots");
+	});
+	it("labels providers from models config when no registry is passed", () => {
+		const entries = [0.2, 0.6].map((used, index) => historyEntry(SINCE + (index + 1) * 50 * HOUR, used));
+		const text = stripVTControlCharacters(
+			formatUsageHistory(entries, SINCE, NOW_MS, undefined, id => (id === "anthropic" ? "Claude (configured)" : id)),
+		);
+		expect(text).toContain("Claude (configured)");
+		expect(text).not.toContain("Anthropic");
 	});
 
 	it("qualifies Codex accounts that share an email the way the main view does", () => {

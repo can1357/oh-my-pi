@@ -154,6 +154,8 @@ export interface AssistantMessageModel {
 	readonly errorPinned?: Reactive<boolean>;
 	readonly cacheInvalidation?: Reactive<CacheInvalidation | undefined>;
 	readonly servedModelMismatch?: Reactive<ServedModelMismatch | undefined>;
+	/** Session registry lookup for the served-model marker's provider name. */
+	readonly providerDisplayName?: (id: string) => string;
 	readonly turnUsage?: Reactive<TurnUsageSummary | undefined>;
 	/** Usage facts to draw ({@link turnUsage}'s `turn.*` ones); the turn defaults. The copy action stays either way. */
 	readonly usageItems?: Reactive<ReadonlySet<UsageItem>>;
@@ -849,7 +851,7 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			/>
 			{() => {
 				const info = read(model.servedModelMismatch);
-				return info && <ServedModelMarker info={info} />;
+				return info && <ServedModelMarker info={info} providerDisplayName={model.providerDisplayName} />;
 			}}
 			{() => {
 				const info = read(model.cacheInvalidation);

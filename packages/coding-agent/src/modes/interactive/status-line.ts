@@ -751,7 +751,7 @@ export class SessionStatusLine implements StatusLineModel {
 				: undefined;
 
 		return {
-			...(model ? { model: statusModel(model) } : {}),
+			...(model ? { model: statusModel(model, session.modelRegistry.providerDisplayName) } : {}),
 			...(thinkingLevel ? { thinkingLevel } : {}),
 			...(session.isAutoThinking ? { autoThinking: true } : {}),
 			...(session.isAutoThinking && session.autoResolvedThinkingLevel()

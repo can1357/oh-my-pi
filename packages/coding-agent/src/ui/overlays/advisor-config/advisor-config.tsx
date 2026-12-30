@@ -376,7 +376,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				models = [];
 			}
 		}
-		return modelCatalogue(models, deps.mruOrder);
+		return modelCatalogue(models, deps.mruOrder, deps.providerDisplayName);
 	};
 	const models = computed(catalogue);
 

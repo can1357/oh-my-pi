@@ -4,7 +4,7 @@
  * "Clear all limits" once any is set), then a number field for the picked provider. Shown by the settings window as
  * an `omp.prefs.editor` child (no page control fits a per-provider map); its keys are the program's.
  */
-import { authPolicyFor, providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, providerDisplayName as catalogProviderDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import type { SettingsHost } from "../../../config/settings-defs";
 import { editLine, type LineState } from "./line-edit";
@@ -65,6 +65,7 @@ function Field(props: {
 export function createProviderLimitsEditor(
 	settings: SettingsHost,
 	providers: readonly string[],
+	providerDisplayName: ((id: string) => string) | undefined,
 	callbacks: { onChange(value: Record<string, number>): void; onClose(): void },
 ): ProviderLimitsEditor {
 	const limits = (): Record<string, number> =>
@@ -74,7 +75,7 @@ export function createProviderLimitsEditor(
 		const ids = [...new Set([...providers, ...Object.keys(current)])].sort((a, b) => a.localeCompare(b));
 		const out: Choice[] = ids.map(id => ({
 			value: id,
-			label: providerDisplayName(id),
+			label: providerDisplayName?.(id) ?? catalogProviderDisplayName(id),
 			detail: limitDetail(current[id], planLimit(id)),
 		}));
 		if (Object.keys(current).length > 0)
@@ -172,7 +173,7 @@ export function createProviderLimitsEditor(
 					const plan = planLimit(editing);
 					return (
 						<Field
-							label={`Max In-Flight Requests: ${providerDisplayName(editing)}`}
+							label={`Max In-Flight Requests: ${providerDisplayName?.(editing) ?? catalogProviderDisplayName(editing)}`}
 							description={
 								plan === undefined
 									? "Enter a positive number. Decimals round down. Clear the field to make this provider unlimited."

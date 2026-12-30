@@ -5,7 +5,7 @@
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Model } from "@oh-my-pi/pi-ai";
-import { providerDisplayName, type ProviderNames, providerNames } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName as catalogProviderDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { getEffectiveTokenCost, getModelPricingStatus, modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
@@ -128,6 +128,19 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	resolveRoleValue(value: string | undefined, models: Model[], roleLookup?: ModelRoleLookup): ResolvedModelRoleValue;
 	/** Auto-compaction point for `model`; absent hosts show no compaction fact. */
 	compactionPointFor?(model: Model): ModelCompactionPoint | undefined;
+	/**
+	 * Display label for a provider id: the host registry's configured names
+	 * over the catalog label. Absent hosts show the catalog label.
+	 */
+	providerDisplayName?(id: string): string;
+}
+
+/**
+ * The provider label a source shows: its configured name, else the catalog
+ * label (`connected-name`, `name`, then the exact id).
+ */
+export function providerLabel(source: Pick<ModelBrowserSource, "providerDisplayName"> | undefined, id: string): string {
+	return source?.providerDisplayName?.(id) ?? catalogProviderDisplayName(id);
 }
 
 /** One selectable row. `selector` is a canonical model key or a host-specific virtual key (`@smol`). */
@@ -772,9 +785,9 @@ function searchTier(query: string, id: string, selector: string): number {
 }
 
 /** Search by selector, model or provider display name, or the `free` price label. */
-export function modelSearchText(item: ModelBrowserItem): string {
+export function modelSearchText(item: ModelBrowserItem, providerName?: (id: string) => string): string {
 	const selector = `${item.provider}/${modelLabelSearchText(item)}`;
-	const name = providerDisplayName(item.provider);
+	const name = providerName ? providerName(item.provider) : catalogProviderDisplayName(item.provider);
 	return name !== item.provider ? `${name} ${selector}` : selector;
 }
 
@@ -785,7 +798,8 @@ function modelLabelSearchText({ id, model, provider }: ModelBrowserItem): string
 }
 
 interface ModelSearchEntry {
-	names: ProviderNames | undefined;
+	/** The provider label this entry's text was built with; a changed label rebuilds it. */
+	label: string;
 	text: FuzzyText;
 	/** Only time-dependent pricing needs its haystack checked again. */
 	dynamicText?: string;
@@ -795,9 +809,14 @@ interface ModelSearchEntry {
 
 /** Whole-text membership shared by the visible pane and the hub's catalog-wide counts. */
 export class ModelSearchIndex {
+	readonly #providerName: ((id: string) => string) | undefined;
 	readonly #entries = new WeakMap<ModelBrowserItem, ModelSearchEntry>();
 	#raw?: string;
 	#query?: FuzzyQuery;
+
+	constructor(providerName?: (id: string) => string) {
+		this.#providerName = providerName;
+	}
 
 	prepare(raw: string): FuzzyQuery {
 		if (raw !== this.#raw || !this.#query) {
@@ -809,11 +828,12 @@ export class ModelSearchIndex {
 
 	warm(item: ModelBrowserItem): ModelSearchEntry {
 		const entry = this.#entries.get(item);
-		const names = providerNames();
-		if (entry && entry.names === names && entry.dynamicText === undefined) return entry;
-		const raw = modelSearchText(item);
+		const label =
+			item.provider === "" ? "" : (this.#providerName?.(item.provider) ?? catalogProviderDisplayName(item.provider));
+		if (entry && entry.label === label && entry.dynamicText === undefined) return entry;
+		const raw = modelSearchText(item, this.#providerName);
 		if (entry?.dynamicText === raw) return entry;
-		const fresh: ModelSearchEntry = { names, text: new FuzzyText(raw) };
+		const fresh: ModelSearchEntry = { label, text: new FuzzyText(raw) };
 		if (item.model.cost?.timeBased) fresh.dynamicText = raw;
 		this.#entries.set(item, fresh);
 		return fresh;
@@ -844,6 +864,8 @@ export interface ModelRankOptions {
 	roles: RoleAssignments;
 	mruOrder: ReadonlyArray<string>;
 	affinity: SearchAffinity;
+	/** Provider label the ranking's haystacks carry; absent ranks match the catalog label. */
+	providerName?: (id: string) => string;
 }
 
 /** Query-independent sort keys of one candidate. */
@@ -912,7 +934,8 @@ export class ModelItemRanker {
 		const scoped = parseProviderScopedQuery(query);
 		if (scoped) this.#rankScoped(scoped, rows);
 		const queryKey = compactModelSearchText(query);
-		for (const { item, score } of index?.rank(this.items, query) ?? fuzzyRank(this.items, query, modelSearchText)) {
+		for (const { item, score } of index?.rank(this.items, query) ??
+			fuzzyRank(this.items, query, item => modelSearchText(item, this.options.providerName))) {
 			if (rows.has(item)) continue;
 			const keys = this.#keys.get(item)!;
 			rows.set(item, {

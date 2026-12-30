@@ -471,6 +471,7 @@ export class TranscriptPresenter {
 			message: signals.message,
 			obfuscator: this.#obfuscator,
 			wireRefs: this.#wireRefs,
+			providerDisplayName: this.#host.viewSession.modelRegistry.providerDisplayName,
 			transient: signals.transient,
 			finalized: signals.finalized,
 			hideThinking: display.hideThinking,

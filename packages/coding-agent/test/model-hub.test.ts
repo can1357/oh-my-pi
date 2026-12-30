@@ -3,9 +3,10 @@ import { stripVTControlCharacters } from "node:util";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
-import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { cfgCycleOrder, cfgModelPresets } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ModelHubCallbacks } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-hub";
@@ -346,6 +347,47 @@ describe("ModelHub", () => {
 		expect(frame[0]).toStartWith("╭─ Models ───────────┬");
 		// Body row (not the sidebar's "● github-…" entry) keeps the provider-qualified name.
 		expect(frame.some(line => /│ {2,}github-/.test(line))).toBe(true);
+	});
+
+	test("a live query keeps counting matches after a provider label moves to another provider", async () => {
+		const tmp = await TempDir.create("hub-names-move-");
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			const file = tmp.join("models.yml");
+			await Bun.write(file, "providers:\n  pixel: { name: Pixel Studio }\n");
+			const registry = new ModelRegistry(auth, file);
+			// Neutral ids: only the provider label matches the query.
+			const models = [makeModel("pixel", "alpha-one"), makeModel("gateway", "beta-one")];
+			const state = new ModelHubState(
+				createModelBrowserSource(Settings.isolated(), undefined, registry.providerDisplayName),
+				makeRegistry(() => models),
+				models.map(model => ({ model })),
+				{ onAssign: vi.fn(), onUnassign: vi.fn(), onCancel: vi.fn() },
+				{ initialProviderId: "pixel" },
+			);
+			try {
+				state.browser.editQuery({ text: "Studio", cursor: 6 });
+				expect(state.searchCounts?.get("pixel")).toBe(1);
+				expect(state.activeEntry().providerId).toBe("pixel");
+				// The label (and with it the query's matches) moves to gateway; pixel keeps no name.
+				await Bun.write(
+					file,
+					"providers:\n  gateway: { name: Pixel Studio }\n  pixel: { baseUrl: https://example.invalid }\n",
+				);
+				await registry.refresh("offline", { refreshCommandCredentials: true });
+				state.refreshAfterExternalMutation();
+				expect(state.browser.query).toBe("Studio");
+				expect(state.searchCounts?.get("gateway")).toBe(1);
+				expect(state.searchCounts?.get("pixel") ?? 0).toBe(0);
+				// The focused provider scope matchless now, the hub falls back to All.
+				expect(state.activeEntry().id).toBe("all");
+			} finally {
+				state.dispose();
+			}
+		} finally {
+			auth.close();
+			await tmp.remove();
+		}
 	});
 
 	describe("role chips and roles view", () => {

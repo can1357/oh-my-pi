@@ -20,7 +20,6 @@ import { batch, computed, effect, type JSXNode, type KeyEvent, onCleanup, signal
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { formatModelString } from "../../../config/model-resolver";
 import { MODEL_SPEED_TIERS, modelSpeedError } from "../../../config/service-tier";
 import {
@@ -36,6 +35,7 @@ import {
 	type ModelBrowserItem,
 	type ModelBrowserRegistry,
 	type ModelBrowserSource,
+	providerLabel,
 	providerMark,
 	type SessionModelScope,
 	sessionModelScopeWork,
@@ -314,7 +314,7 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			.sort((a, b) => a.localeCompare(b))
 			.map(provider => ({
 				id: `${PROVIDER_SCOPE}${provider}`,
-				label: providerDisplayName(provider),
+				label: providerLabel(source, provider),
 				mark: providerMark(provider),
 				count: counts.get(provider),
 			}));

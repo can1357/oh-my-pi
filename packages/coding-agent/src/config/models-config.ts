@@ -214,27 +214,57 @@ function validateEndpointType(providerName: string, config: ProviderValidationCo
 	}
 }
 
+/**
+ * Whether a provider entry carries any routing-relevant setting besides its
+ * display `name`: a label alone routes nothing. Validation, discovery and the
+ * registry's configured-provider set all share this predicate, so a
+ * label-only entry — also with empty `models`/`modelOverrides` or only dropped
+ * models — passes validation yet never disables implicit local discovery.
+ */
+export function hasProviderRoutingSettings(config: {
+	apiKey?: string;
+	auth?: ProviderAuthMode;
+	authHeader?: boolean;
+	baseUrl?: string;
+	compat?: unknown;
+	disableStrictTools?: boolean;
+	discovery?: ProviderDiscovery;
+	guardrailIdentifier?: string;
+	headers?: Record<string, string>;
+	modelOverrides?: Record<string, unknown>;
+	models?: readonly unknown[];
+	requestMetadata?: Record<string, string>;
+	remoteCompaction?: unknown;
+	/** Present in the signature because entry literals carry it; the label itself is not a setting. */
+	name?: string;
+	transport?: unknown;
+}): boolean {
+	return Boolean(
+		config.baseUrl ||
+		config.headers ||
+		config.compat ||
+		config.apiKey ||
+		config.auth === "none" ||
+		config.authHeader !== undefined ||
+		config.disableStrictTools ||
+		config.guardrailIdentifier ||
+		config.requestMetadata ||
+		config.remoteCompaction ||
+		config.transport !== undefined ||
+		(config.modelOverrides && Object.keys(config.modelOverrides).length > 0) ||
+		config.discovery ||
+		(config.models && config.models.length > 0),
+	);
+}
+
 function validateProviderHasSettings(
 	providerName: string,
 	config: ProviderValidationConfig,
 	mode: ProviderValidationMode,
 ) {
 	if (mode !== "models-config") return;
-	const hasModelOverrides = config.modelOverrides && Object.keys(config.modelOverrides).length > 0;
-	if (
-		!config.name &&
-		!config.baseUrl &&
-		!config.headers &&
-		!config.compat &&
-		!config.apiKey &&
-		config.auth !== "none" &&
-		!config.disableStrictTools &&
-		!config.guardrailIdentifier &&
-		!config.requestMetadata &&
-		!config.remoteCompaction &&
-		!hasModelOverrides &&
-		!config.discovery
-	) {
+	// Validation sees neither `authHeader` nor `transport`, so an unnamed entry with only those still fails as before.
+	if (!config.name && !hasProviderRoutingSettings(config)) {
 		throw new Error(
 			`Provider ${providerName}: must specify "name", "baseUrl", "headers", "apiKey", "auth: none", "compat", "disableStrictTools", "guardrailIdentifier", "requestMetadata", "remoteCompaction", "modelOverrides", "discovery", or "models"`,
 		);

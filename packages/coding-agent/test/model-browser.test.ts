@@ -2,7 +2,6 @@ import { afterEach, describe, expect, onTestFinished, spyOn, test, vi } from "bu
 import { Agent, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
-import { providerDisplayName, useProviderNames } from "@oh-my-pi/pi-catalog/compat/auth";
 import * as catalog from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -131,10 +130,16 @@ function rank(query: string, models: Model[], mruOrder: string[] = [], providerO
 function makeBrowser(
 	models: Model[],
 	mruOrder: string[] = [],
-	options: { roles?: RoleAssignments; providerOrder?: string[] } = {},
+	options: {
+		roles?: RoleAssignments;
+		providerOrder?: string[];
+		/** Replaces the settings-only source: pass one carrying `providerDisplayName`. */
+		source?: ModelBrowserState["source"];
+	} = {},
 ): ModelBrowserState {
 	const browser = new ModelBrowserState(
-		createModelBrowserSource(Settings.isolated({ modelProviderOrder: options.providerOrder ?? [] })),
+		options.source ??
+			createModelBrowserSource(Settings.isolated({ modelProviderOrder: options.providerOrder ?? [] })),
 	);
 	const items = buildBrowserItems(models);
 	sortModelItems(items, { mruOrder });
@@ -267,18 +272,63 @@ describe("ModelBrowser search ranking", () => {
 			const file = tmp.join("models.yml");
 			await Bun.write(file, "providers:\n  pixel: { name: Pixel Studio }\n  ollama: { name: Local Lab }\n");
 			const registry = new ModelRegistry(auth, file);
-			using _names = useProviderNames(registry.providerNames);
 			expect(registry.getDiscoverableProviders()).toContain("ollama");
-			expect(providerDisplayName("ollama")).toBe("Local Lab");
-			const browser = makeBrowser([makeModel("pixel/demo"), makeModel("other/demo")]);
+			expect(registry.providerDisplayName("ollama")).toBe("Local Lab");
+			const source = createModelBrowserSource(Settings.isolated(), undefined, registry.providerDisplayName);
+			const browser = makeBrowser([makeModel("pixel/demo"), makeModel("other/demo")], [], { source });
 			browser.setQuery("Studio");
 			expect(browser.selected()?.selector).toBe("pixel/demo");
 			expect(firstRow(browser, 120)).toContain("Pixel Studio");
 			await Bun.write(file, "providers: {}\n");
 			await registry.refresh("offline", { refreshCommandCredentials: true });
-			expect(providerDisplayName("pixel")).toBe("pixel");
-			browser.setQuery("pixel");
+			expect(registry.providerDisplayName("pixel")).toBe("pixel");
+			// The row cache and search index rebuild from the fallen-back label.
 			expect(firstRow(browser, 120)).not.toContain("Studio");
+			browser.setQuery("Studio");
+			expect(browser.visible.every(row => isSeparator(row) || row.selector !== "pixel/demo")).toBe(true);
+			browser.setQuery("pixel");
+			expect(browser.selected()?.selector).toBe("pixel/demo");
+		} finally {
+			auth.close();
+			await tmp.remove();
+		}
+	});
+
+	test("two registries naming the same provider differently stay independent in display and search", async () => {
+		const tmp = await TempDir.create("picker-names-cross-");
+		const auth = await AuthStorage.create(":memory:");
+		try {
+			const file = tmp.join("models.yml");
+			await Bun.write(file, "providers:\n  pixel: { name: Pixel Studio }\n");
+			const named = new ModelRegistry(auth, file);
+			// An explicit empty config, not undefined: undefined would read the user's real models.yml.
+			const emptyConfig = tmp.join("empty-models.yml");
+			await Bun.write(emptyConfig, "providers: {}\n");
+			const plain = new ModelRegistry(auth, emptyConfig);
+			expect(named.providerDisplayName("pixel")).toBe("Pixel Studio");
+			expect(plain.providerDisplayName("pixel")).toBe("pixel");
+			// One settings store: both browsers share the shared picker-row store,
+			// so a row cached under one registry's label must not surface in the other's picker.
+			const settings = Settings.isolated();
+			const items = buildBrowserItems([makeModel("pixel/demo")]);
+			const browser = (registry: ModelRegistry) => {
+				const state = new ModelBrowserState(
+					createModelBrowserSource(settings, undefined, registry.providerDisplayName),
+				);
+				state.setItems(items);
+				return state;
+			};
+			const namedBrowser = browser(named);
+			const plainBrowser = browser(plain);
+			const pickerLabel = (state: ModelBrowserState) => state.pickerItems(items).items[0]!.label;
+			expect(pickerLabel(namedBrowser)).toBe("Pixel Studio/demo");
+			expect(pickerLabel(plainBrowser)).toBe("pixel/demo");
+			expect(pickerLabel(namedBrowser)).toBe("Pixel Studio/demo");
+			// Searching the label only hits the registry that carries it.
+			namedBrowser.setQuery("Pixel Studio");
+			expect(namedBrowser.selected()?.selector).toBe("pixel/demo");
+			plainBrowser.setQuery("Pixel Studio");
+			expect(plainBrowser.selected()).toBeUndefined();
 		} finally {
 			auth.close();
 			await tmp.remove();

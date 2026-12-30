@@ -25,7 +25,7 @@ import {
 	TERN_LOGOS,
 	ternLogo,
 } from "../../../config/provider-icons";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { providerDisplayName as catalogProviderDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { defaultProviderMark } from "../../../modes/view-model/overlays/model-browser";
 import { cancelKbd, confirmKbd } from "../../keys/hints";
 import { editLine, type LineState } from "../settings/line-edit";
@@ -81,6 +81,8 @@ export interface ProviderIconSheetProps {
 	readonly providerId: string;
 	/** The configured value: an icon name, or an absolute picture path. */
 	readonly current: string | undefined;
+	/** Display label for a provider id; absent shows the catalog label. */
+	readonly providerDisplayName?: (id: string) => string;
 	/** Ask for a picture file: its path, or `undefined` when the user backed out. */
 	choosePicture(): Promise<string | undefined>;
 	onSave(choice: ProviderIconChoice): void;
@@ -88,6 +90,7 @@ export interface ProviderIconSheetProps {
 }
 
 export function ProviderIconSheet(props: ProviderIconSheetProps): JSXNode {
+	const providerName = (id: string): string => props.providerDisplayName?.(id) ?? catalogProviderDisplayName(id);
 	const builtIn = ternLogo(props.providerId);
 	const defaultTile: Tile = {
 		id: "default",
@@ -103,7 +106,7 @@ export function ProviderIconSheet(props: ProviderIconSheetProps): JSXNode {
 	}));
 	const logoTiles: Tile[] = TERN_LOGOS.map(id => ({
 		id: `logo:${id}`,
-		title: providerDisplayName(id),
+		title: providerName(id),
 		icon: `provider:${id}`,
 		choice: { kind: "icon", name: `provider:${id}` },
 	}));
@@ -269,11 +272,7 @@ export function ProviderIconSheet(props: ProviderIconSheetProps): JSXNode {
 						{preview}
 					</card>
 					<col key="name" gap="xs">
-						<text
-							key="provider"
-							spans={[{ s: "strong", t: providerDisplayName(props.providerId) }]}
-							wrap="none"
-						/>
+						<text key="provider" spans={[{ s: "strong", t: providerName(props.providerId) }]} wrap="none" />
 						<text key="caption" spans={() => [{ s: "muted", t: caption() }]} truncate="middle" lines={1} />
 					</col>
 				</row>

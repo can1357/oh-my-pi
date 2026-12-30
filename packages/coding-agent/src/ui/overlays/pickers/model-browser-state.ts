@@ -44,6 +44,7 @@ import {
 	nextPriceChange,
 	parseProviderScopedQuery,
 	pickerPrice,
+	providerLabel,
 	providerMark,
 	recentBlockLength,
 	type RoleAssignments,
@@ -54,7 +55,6 @@ import {
 	tieredPerf,
 	thinkingDotToken,
 } from "../../../modes/view-model/overlays/model-browser";
-import { providerDisplayName, type ProviderNames, providerNames } from "@oh-my-pi/pi-catalog/compat/auth";
 import { fuzzyHits, fuzzyRank } from "../../../utils/fuzzy";
 import type { ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { editLine, type LineState } from "../settings/line-edit";
@@ -114,7 +114,6 @@ interface PickerRowKey {
 	readonly markOverContext: boolean;
 	/** {@link providerIconsRevision}: rows hold provider marks, which a configured icon changes. */
 	readonly icons: number;
-	readonly names: ProviderNames | undefined;
 }
 
 /** Picker rows per item for one {@link PickerRowKey}, valid until a price falls due. */
@@ -124,7 +123,10 @@ interface PickerRowStore extends PickerRowKey {
 	readonly held: Map<string, HeldRole[]>;
 	readonly tiers: TieredPerf;
 	/** Each row with the service tier its perf was looked up under and the session tokens it flags (0: none). */
-	readonly rows: Map<ModelBrowserItem, { row: TspPickerItem; tier: string | undefined; overContext: number }>;
+	readonly rows: Map<
+		ModelBrowserItem,
+		{ row: TspPickerItem; tier: string | undefined; overContext: number; label: string }
+	>;
 }
 
 /**
@@ -142,7 +144,6 @@ function storeServes(store: PickerRowStore, key: PickerRowKey): boolean {
 		store.pickerNames === key.pickerNames &&
 		store.markOverContext === key.markOverContext &&
 		store.icons === key.icons &&
-		store.names === key.names &&
 		(store.until === Number.POSITIVE_INFINITY || Date.now() < store.until)
 	);
 }
@@ -199,6 +200,8 @@ export interface ModelRowView {
 	readonly selector: string;
 	readonly provider: string;
 	readonly id: string;
+	/** The provider's display label (`Team Gateway`); rows show it beside the model id. */
+	readonly providerLabel: string;
 	readonly displayName?: string;
 	readonly labelColor?: string;
 	readonly current: boolean;
@@ -703,6 +706,7 @@ export class ModelBrowserState {
 			selector: item.selector,
 			provider: item.provider,
 			id: item.id,
+			providerLabel: this.providerLabel(item.provider),
 			...(item.labelColor ? { labelColor: item.labelColor } : {}),
 			...(displayName !== undefined ? { displayName } : {}),
 			current: item.selector === this.#current(),
@@ -758,10 +762,15 @@ export class ModelBrowserState {
 
 	// ─── Picker (`picker` kind) ─────────────────────────────────────────────
 
+	/** The provider's display label: this registry's configured name, else the catalog label. */
+	providerLabel(id: string): string {
+		return providerLabel(this.source, id);
+	}
+
 	/** A picker row's label: a quick role's `@role` key, a model name, or a provider label and model id. */
 	pickerLabel(item: ModelBrowserItem): string {
 		if (item.provider === "") return item.id;
-		return this.#displayName(item) ?? `${providerDisplayName(item.provider)}/${item.id}`;
+		return this.#displayName(item) ?? `${this.providerLabel(item.provider)}/${item.id}`;
 	}
 
 	/** The row store for the inputs as they are now: this browser's, the shared one, or a fresh one. */
@@ -775,7 +784,6 @@ export class ModelBrowserState {
 			pickerNames: this.#pickerNames(),
 			markOverContext: this.#markOverContext(),
 			icons: providerIconsRevision(),
-			names: providerNames(),
 		};
 		const current = this.#pickerRows;
 		if (current && current.perf === perf && storeServes(current.store, key)) return current.store;
@@ -798,8 +806,11 @@ export class ModelBrowserState {
 	#pickerItem(item: ModelBrowserItem, store: PickerRowStore): TspPickerItem {
 		const tier = store.tiers.has(item.selector) ? this.source.serviceTierFor?.(item.model) : undefined;
 		const overContext = this.isOverContext(item) ? this.#contextTokens : 0;
+		// The row's label text moves with the provider's display name, so the cache checks it directly.
+		const providerLabel = this.providerLabel(item.provider);
 		const cached = store.rows.get(item);
-		if (cached && cached.tier === tier && cached.overContext === overContext) return cached.row;
+		if (cached && cached.tier === tier && cached.overContext === overContext && cached.label === providerLabel)
+			return cached.row;
 		const model = item.model;
 		store.until = Math.min(store.until, nextPriceChange(model));
 		const facts: Record<string, TspText | number> = {};
@@ -849,7 +860,7 @@ export class ModelBrowserState {
 			...(chips.length > 0 ? { chips } : {}),
 			...(title ? { title } : {}),
 		};
-		store.rows.set(item, { row, tier, overContext });
+		store.rows.set(item, { row, tier, overContext, label: providerLabel });
 		return row;
 	}
 
@@ -952,7 +963,7 @@ export class ModelBrowserState {
 					while (end < rest.length && (rest[end] as ModelBrowserItem).provider === provider) end++;
 					order.push({
 						group: `provider:${provider}:${start}`,
-						label: providerDisplayName(provider),
+						label: this.providerLabel(provider),
 						count: end - start,
 					});
 					push(rest.slice(start, end));
@@ -1001,11 +1012,11 @@ export class ModelBrowserState {
 	#scopedHits(item: ModelBrowserItem, provider: string, model: string): [number, number][] | undefined {
 		const name = this.#displayName(item);
 		if (name !== undefined) return fuzzyHits(name, model);
-		const providerLabel = providerDisplayName(item.provider);
+		const label = this.providerLabel(item.provider);
 		const idHits = fuzzyHits(item.id, model) ?? [];
-		const offset = providerLabel.length + 1;
+		const offset = label.length + 1;
 		const ranges = [
-			...(fuzzyHits(providerLabel, provider) ?? []),
+			...(fuzzyHits(label, provider) ?? []),
 			...idHits.map(([start, end]): [number, number] => [start + offset, end + offset]),
 		];
 		return ranges.length > 0 ? ranges : undefined;
@@ -1027,7 +1038,9 @@ export class ModelBrowserState {
 		const items = this.#items.peek();
 		const models = items.filter((row): row is ModelBrowserItem => !isSeparator(row));
 		if (this.#preserveOrder.peek()) {
-			const matches = this.#searchIndex?.rank(models, query) ?? fuzzyRank(models, query, modelSearchText);
+			const matches =
+				this.#searchIndex?.rank(models, query) ??
+				fuzzyRank(models, query, item => modelSearchText(item, this.source.providerDisplayName));
 			return this.#withSeparator(matches.map(r => r.item));
 		}
 		let cached = this.#ranker;
@@ -1039,6 +1052,7 @@ export class ModelBrowserState {
 					roles: this.#roles.peek(),
 					mruOrder: this.#mru.peek(),
 					affinity: this.#affinity,
+					providerName: this.source.providerDisplayName,
 				}),
 			};
 			this.#ranker = cached;

@@ -145,7 +145,9 @@ function modelLabel(facts: StatusFacts, options: StatusLineSegmentOptions["model
 	else if (options.display === "full") label = name !== id ? `${id} (${name})` : id;
 	if (options.showProvider && model?.provider) {
 		const provider =
-			options.display === "id" || options.display === "full" ? model.provider : providerDisplayName(model.provider);
+			options.display === "id" || options.display === "full"
+				? model.provider
+				: (model.providerName ?? providerDisplayName(model.provider));
 		label = `${provider}/${label}`;
 	}
 	// Ids and providers can come from custom configs; keep the bar on one row.

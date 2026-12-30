@@ -23,7 +23,11 @@ import { corpusStatusFacts } from "./ui/status/fixture";
 
 /** A screen standing in for a menu's view: one `picker` node. */
 const screen = (): JSXNode => jsx("picker", {});
-const settingsSession = { getAvailableThinkingLevels: () => [], getAvailableModels: () => [] };
+const settingsSession = {
+	getAvailableThinkingLevels: () => [],
+	getAvailableModels: () => [],
+	modelRegistry: { providerDisplayName: (id: string) => id },
+};
 /** Resolves theme discovery with `dark`, returning the promise the settings menu waits on. */
 function stubThemes(): Promise<string[]> {
 	const themes = Promise.resolve(["dark"]);

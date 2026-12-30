@@ -13,7 +13,6 @@
  * (`styles/pickers/model-browser`).
  */
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import { For, type JSXNode } from "@oh-my-pi/pi-tui";
 import { joinText } from "@oh-my-pi/pi-tui/text/spans";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -63,7 +62,7 @@ export function roleChipSpans(current: boolean, roles: readonly RoleChip[]): Tsp
 
 function itemLabel(browser: ModelBrowserState, item: ModelBrowserItem, showProvider: boolean): TspSpan[] {
 	const label: TspSpan[] = [];
-	if (showProvider) label.push({ s: "dim", t: `${providerDisplayName(item.provider)}/` });
+	if (showProvider) label.push({ s: "dim", t: `${browser.providerLabel(item.provider)}/` });
 	label.push(item.labelColor ? { s: item.labelColor, t: item.id } : { t: item.id });
 	if (item.selector === browser.currentSelector) label.push({ s: "success", t: ` ${glyph("status.enabled")}` });
 	return label;
