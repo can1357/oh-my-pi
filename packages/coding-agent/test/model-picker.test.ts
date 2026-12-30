@@ -40,6 +40,7 @@ function createPicker(options: {
 		getError: () => undefined,
 		getAvailable: modelsFn,
 		getAll: modelsFn,
+		getWebSearchOnly: () => [],
 	} as unknown as ModelRegistry;
 	const onPick = vi.fn<ModelPickerCallbacks["onPick"]>();
 	const onPickRole = vi.fn<(entry: ResolvedRoleModel) => void>();
