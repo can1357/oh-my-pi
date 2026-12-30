@@ -1287,7 +1287,7 @@ it("does not kill the transport or conversation when the stale-replay fallback i
 	}
 });
 
-it("keeps a parked tool call when the restore fallback replay is oversized", async () => {
+it("keeps a parked tool call when a fresh replay of a diverged transcript is oversized", async () => {
 	const harness = new Harness();
 	let callPromise: Promise<McpToolOutput> | undefined;
 	let cancelled = false;
@@ -1333,9 +1333,9 @@ it("keeps a parked tool call when the restore fallback replay is oversized", asy
 			settledEarly = output;
 		});
 		const conversationId = host.conversationId;
-		// The transcript diverges from the live ledger, so the restore scan takes the forged
-		// checkpoint; forkConversation throws (no recorded store), and the fallback replays the
-		// oversized transcript fresh. The rejection is pre-send: the parked call must survive it.
+		// The transcript diverges from the live ledger and the forged checkpoint is not restorable
+		// here, so the turn plans a fresh replay of the oversized transcript. The rejection comes
+		// from that first replay, before any state changes: the parked call must survive it.
 		const oversized = assistantMessage([{ type: "text", text: "\u00e9".repeat(75_000) }], { stopReason: "stop" });
 		const prefix: Message[] = [oversized, parked.output];
 		const forged = {
@@ -1348,7 +1348,7 @@ it("keeps a parked tool call when the restore fallback replay is oversized", asy
 			},
 		};
 		await expect(
-			harness.step([oversized, forged, readResult(parked.output, "A")], host, [READ_TOOL]),
+			harness.step([oversized, forged, user("latest request")], host, [READ_TOOL]),
 		).rejects.toThrow(/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/);
 		await new Promise(resolve => setTimeout(resolve, 0));
 		expect(settledEarly).toBeUndefined();
