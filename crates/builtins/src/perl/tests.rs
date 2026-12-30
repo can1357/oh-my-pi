@@ -19,7 +19,7 @@
 //! `/usr/bin/perl` 5.34 via `tests/corpus/regen.pl`; never edit them by hand.
 //! `PERL_CORPUS` selects cases by substring of `area/name`.
 
-use std::{fmt::Write as _, fs, path::Path};
+use std::{fmt::Write as _, fs, path::Path, time::Duration};
 
 use tokio_util::sync::CancellationToken;
 
@@ -183,6 +183,47 @@ async fn signal_default_action_ends_the_program() {
 	}
 	let at_exit = "END { print STDERR 'END' } pipe(R, W) or die; close R; print W 'buffered';";
 	assert_eq!(run(at_exit).await, (141, "END".into()));
+}
+
+/// Cancelling the second edit must not truncate it or undo the first edit.
+#[tokio::test]
+async fn cancelled_in_place_edit_preserves_the_active_file() {
+	let cwd = tempfile::tempdir().unwrap();
+	let first = cwd.path().join("first");
+	let second = cwd.path().join("second");
+	let ready = cwd.path().join("ready");
+	fs::write(&first, b"fox\n").unwrap();
+	let original = b"fox\nfox\nfox\n";
+	fs::write(&second, original).unwrap();
+
+	let script = r#"
+if ($ARGV eq "second" && $. == 3) {
+	open my $ready, ">", "ready" or die $!;
+	close $ready or die $!;
+	sleep 30;
+}
+s/fox/cat/;
+"#;
+	let cancel = CancellationToken::new();
+	let argv = ["perl", "-pi", "-e", script, "first", "second"];
+	let env = [("OMP_PERL_FALLBACK", "0")];
+	let (reached_second, (status, _, stderr)) = tokio::join!(
+		async {
+			let ready = tokio::time::timeout(Duration::from_secs(5), async {
+				while !ready.exists() {
+					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+			})
+			.await;
+			cancel.cancel();
+			ready
+		},
+		run_extra_cancellable(&argv, b"", cwd.path(), &env, Some(cancel.clone())),
+	);
+	reached_second.expect("Perl did not reach the second record of the second file");
+	assert_eq!(status, 130, "{}", String::from_utf8_lossy(&stderr));
+	assert_eq!(fs::read(first).unwrap(), b"cat\n");
+	assert_eq!(fs::read(second).unwrap(), original);
 }
 
 /// A run the shell cancels ends as perl killed by a signal does: status 130,

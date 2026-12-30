@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Cancelling `perl -i` in the embedded shell no longer truncates the file being edited ([#25082](https://github.com/can1357/oh-my-pi/issues/25082)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

@@ -326,6 +326,11 @@ fn finish_current(interp: &mut Interp<'_>) -> PResult<()> {
 		if current.borrow().is_open() { let _ = handles::close(interp, &current); }
 		current.borrow_mut().set_line_no(line);
 	}
+	if interp.is_cancelled() {
+		// ARGVOUT may contain only a prefix of the current file.
+		interp.argv_state().inplace = None;
+		return Err(Flow::Cancelled);
+	}
 	if let Some(inplace) = interp.argv_state().inplace.as_mut() {
 		if let Err(e) = inplace.finish() {
 			set_io_errno(interp, &e);
@@ -340,5 +345,5 @@ fn finish_current(interp: &mut Interp<'_>) -> PResult<()> {
 	Ok(())
 }
 
-/// Publish pending `-i` edits and restore the normal default output handle.
+/// Finish ARGV processing, discarding the pending `-i` edit on cancellation.
 pub(in crate::perl) fn finish_argv(interp: &mut Interp<'_>) -> PResult<()> { finish_current(interp) }
