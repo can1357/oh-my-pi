@@ -74,6 +74,32 @@ export async function transcriptionResponseError(
 	);
 }
 
+/** Send an authenticated multipart upload, leaving the field order and response schema to the adapter. */
+export async function postTranscriptionForm(
+	model: Model<Api>,
+	form: FormData,
+	options: TranscriptionOptions,
+	path = "/audio/transcriptions",
+): Promise<unknown> {
+	const fetchImpl = options.fetch ?? fetch;
+	const response = await withAuth(
+		options.apiKey,
+		async key => {
+			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}${path}`, {
+				method: "POST",
+				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
+				body: form,
+				signal: options.signal,
+			});
+			if (!attempt.ok) throw await transcriptionResponseError(attempt, model);
+			return attempt;
+		},
+		{ signal: options.signal },
+	);
+
+	return response.json();
+}
+
 /** Call an OpenAI/OpenRouter-compatible multipart transcription endpoint. */
 export async function transcribeOpenAI(
 	model: Model<Api>,
@@ -92,23 +118,7 @@ export async function transcribeOpenAI(
 		form.append("timestamp_granularities[]", granularity);
 	}
 
-	const fetchImpl = options.fetch ?? fetch;
-	const response = await withAuth(
-		options.apiKey,
-		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/audio/transcriptions`, {
-				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
-				body: form,
-				signal: options.signal,
-			});
-			if (!attempt.ok) throw await transcriptionResponseError(attempt, model);
-			return attempt;
-		},
-		{ signal: options.signal },
-	);
-
-	const body: unknown = await response.json();
+	const body = await postTranscriptionForm(model, form, options);
 	const parsed = upstreamResponseSchema(body);
 	if (parsed instanceof type.errors) {
 		throw new AIError.ProviderResponseError(

@@ -1,12 +1,7 @@
 import type { Api, Model } from "@oh-my-pi/pi-catalog/types";
 import { type } from "@oh-my-pi/omptype";
-import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
-import {
-	decodeTranscriptionUsage,
-	type TranscriptionOptions,
-	transcriptionResponseError,
-} from "./openai-transcriptions";
+import { decodeTranscriptionUsage, postTranscriptionForm, type TranscriptionOptions } from "./openai-transcriptions";
 import type { TranscriptionRequest, TranscriptionResult, TranscriptionWord } from "./types";
 
 const xaiWordSchema = type({
@@ -46,23 +41,7 @@ export async function transcribeXai(
 	const fileName = request.fileName?.trim() || "audio";
 	form.append("file", new File([request.audio], fileName, { type: request.mimeType }));
 
-	const fetchImpl = options.fetch ?? fetch;
-	const response = await withAuth(
-		options.apiKey,
-		async key => {
-			const attempt = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}/stt`, {
-				method: "POST",
-				headers: { Authorization: `Bearer ${key}`, Accept: "application/json" },
-				body: form,
-				signal: options.signal,
-			});
-			if (!attempt.ok) throw await transcriptionResponseError(attempt, model);
-			return attempt;
-		},
-		{ signal: options.signal },
-	);
-
-	const body: unknown = await response.json();
+	const body = await postTranscriptionForm(model, form, options, "/stt");
 	const parsed = xaiResponseSchema(body);
 	if (parsed instanceof type.errors) throw malformed(model, parsed.summary);
 	const words: TranscriptionWord[] = [];

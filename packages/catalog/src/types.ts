@@ -67,11 +67,13 @@ export const RUNNER_APIS = [
 	"xai-tts",
 	"openai-speech",
 	"xiaomi-tts",
+	"moss-tts",
 	"openai-embeddings",
 	"openrouter-rerank",
 	"openrouter-video",
 	"openai-transcriptions",
 	"xai-stt",
+	"moss-stt",
 ] as const;
 /** Kind each single-purpose runner API serves; `local-inference` hosts several kinds. */
 export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "local-inference">, ModelKind> = {
@@ -91,11 +93,13 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"xai-tts": "tts",
 	"openai-speech": "tts",
 	"xiaomi-tts": "tts",
+	"moss-tts": "tts",
 	"openai-embeddings": "embedding",
 	"openrouter-rerank": "rerank",
 	"openrouter-video": "video",
 	"openai-transcriptions": "stt",
 	"xai-stt": "stt",
+	"moss-stt": "stt",
 };
 
 const RUNNER_API_KIND_BY_API: ReadonlyMap<Api, ModelKind> = new Map(Object.entries(RUNNER_API_KINDS));
@@ -105,7 +109,7 @@ export function runnerApiKind(api: Api): ModelKind | undefined {
 	return RUNNER_API_KIND_BY_API.get(api);
 }
 
-/** Audio containers an `openai-speech`/`xai-tts` runner can be asked to return. */
+/** Audio containers a speech runner can be asked to return. */
 export const SPEECH_FORMATS = ["mp3", "wav", "pcm", "opus", "aac", "flac"] as const;
 export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
 

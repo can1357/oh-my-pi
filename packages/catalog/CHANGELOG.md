@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added MOSS-TTS 2.0 Flash and Pro Preview and MOSS Transcribe Diarize Pro, available with `MOSS_API_KEY`.
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

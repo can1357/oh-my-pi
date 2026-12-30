@@ -1,0 +1,40 @@
+// https://platform.moss.cn/docs/reference/speech and /transcriptions
+provider "moss" {
+	default-model "moss-tts-2.0-flash-preview"
+	env "MOSS_API_KEY"
+	kind-apis {
+		tts "moss-tts"
+		stt "moss-stt"
+	}
+
+	// Speech is billed per character and transcription per audio duration, not per token.
+	seed base-url="https://api.moss.cn/v1" bundle="always" {
+		model "moss-tts-2.0-flash-preview" name="MOSS-TTS 2.0 Flash Preview" api="moss-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "moss-tts-2.0-pro-preview" name="MOSS-TTS 2.0 Pro Preview" api="moss-tts" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "moss-transcribe-diarize-pro" name="MOSS Transcribe Diarize Pro" api="moss-stt" {
+			reasoning #false
+			input "audio"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
+	}
+	models "moss-tts-2.0-flash-preview" "moss-tts-2.0-pro-preview" {
+		kind "tts"
+	}
+	models "moss-transcribe-diarize-pro" {
+		kind "stt"
+	}
+}

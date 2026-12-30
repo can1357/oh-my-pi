@@ -11,6 +11,10 @@ export interface TranscriptionRequest {
 	language?: string;
 	prompt?: string;
 	temperature?: number;
+	/** Request speaker labels on MOSS segments. */
+	diarize?: boolean;
+	/** MOSS recognition hints, sent as separate terms rather than a prompt. */
+	keyterms?: string[];
 	responseFormat: TranscriptionResponseFormat;
 	timestampGranularities?: TranscriptionTimestampGranularity[];
 }
