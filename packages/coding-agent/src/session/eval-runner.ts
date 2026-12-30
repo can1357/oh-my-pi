@@ -38,6 +38,18 @@ export interface PythonExecuteOptions {
 	onRecorded?: (message: PythonExecutionMessage) => void;
 }
 
+/**
+ * Masks output the way every run in `runs` would: a value any of them hid stays masked. Output is
+ * masked through each run in turn, and streamed text is held back until no run needs it.
+ */
+function unionMasking(runs: readonly HiddenExecution[]): Pick<HiddenExecution, "mask" | "holdback"> | undefined {
+	if (runs.length <= 1) return runs[0];
+	return {
+		mask: text => runs.reduce((out, run) => run.mask(out), text),
+		holdback: (text, from) => Math.min(...runs.map(run => run.holdback(text, from))),
+	};
+}
+
 /** Owns user-initiated Python execution and retained eval-kernel lifecycle. */
 export class EvalRunner {
 	readonly #host: EvalRunnerHost;
@@ -49,8 +61,11 @@ export class EvalRunner {
 	readonly #disposeStarted = Promise.withResolvers<void>();
 	#staleKernelReleaseQueued = false;
 	#pendingKernelRelease: Promise<void> | undefined;
-	/** Masking of the last hidden run. Its values stay in the retained kernel, so later runs keep them masked too. */
-	#retainedHidden: HiddenExecution | undefined;
+	/**
+	 * Masking of every hidden run whose values the retained kernel may still hold, in run order. A later run's
+	 * output can print a value an earlier run assigned, so all of them apply until the kernels are disposed.
+	 */
+	#retainedHidden: HiddenExecution[] = [];
 
 	constructor(host: EvalRunnerHost, options: { kernelOwnerId: string }) {
 		this.#host = host;
@@ -65,8 +80,8 @@ export class EvalRunner {
 	): Promise<PythonResult> {
 		const excludeFromContext = options?.excludeFromContext === true;
 		const hidden = options?.hidden;
-		if (hidden) this.#retainedHidden = hidden;
-		const masking = hidden ?? this.#retainedHidden;
+		if (hidden) this.#retainedHidden.push(hidden);
+		const masking = unionMasking(this.#retainedHidden);
 		const recorded = hidden?.recorded ?? code;
 		const cwd = this.#host.sessionManager.getCwd();
 		this.assertExecutionAllowed();
@@ -250,6 +265,7 @@ export class EvalRunner {
 		const errors: unknown[] = [];
 		for (const result of results) if (result.status === "rejected") errors.push(result.reason);
 		if (errors.length > 0) throw new AggregateError(errors, "Failed to dispose one or more eval kernels");
+		this.#retainedHidden = [];
 	}
 
 	/** Resolves true once no eval work is active, or false as soon as disposal begins. */
