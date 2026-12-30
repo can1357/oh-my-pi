@@ -339,4 +339,44 @@ describe("Gemini web rows reach the Web role (PR 20412)", () => {
 		expect(hub.roles.smol).toBeUndefined();
 		hub.dispose();
 	});
+
+	test("the Web role's provider filter lists Google signed in, with its Vertex rows, unscoped", () => {
+		const hub = assigningWeb();
+		const google = hub.entries.find(entry => entry.id === "provider:google");
+		expect(google?.locked).toBe(false);
+		hub.clickSidebarEntry("provider:google");
+		expect(hub.candidateItems.map(item => item.selector)).toEqual([vertexSelector]);
+		hub.dispose();
+	});
+
+	test("the Web role's provider filter lists Google with its Vertex rows under a --models scope", () => {
+		const hub = new ModelHubState(
+			webSource,
+			webRegistry,
+			[{ model: models[0]! }],
+			{ onAssign: () => true, onUnassign: () => {}, onCancel: () => {} },
+		);
+		hub.clickSidebarEntry("roles");
+		const web = hub.rolesRows.findIndex(row => row.kind === "role" && row.role === "web");
+		for (let steps = 0; hub.roleIndex < web && steps < 20; steps++) hub.handleKey(keyFromRaw(DOWN));
+		hub.handleKey(keyFromRaw(ENTER));
+		expect(hub.entries.find(entry => entry.id === "provider:google")?.locked).toBe(false);
+		hub.clickSidebarEntry("provider:google");
+		expect(hub.candidateItems.map(item => item.selector)).toEqual([vertexSelector]);
+		hub.dispose();
+	});
+
+	test("a chat role's provider filter never lists the Vertex-only google rows", () => {
+		const hub = new ModelHubState(
+			webSource,
+			webRegistry,
+			models.map(model => ({ model })),
+			{ onAssign: () => true, onUnassign: () => {}, onCancel: () => {} },
+		);
+		hub.clickSidebarEntry("roles");
+		hub.handleKey(keyFromRaw(ENTER));
+		hub.clickSidebarEntry("provider:google");
+		expect(hub.candidateItems.map(item => item.selector)).not.toContain(vertexSelector);
+		hub.dispose();
+	});
 });
