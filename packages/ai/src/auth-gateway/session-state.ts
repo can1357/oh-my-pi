@@ -29,11 +29,14 @@ import { resetAccountScopedProviderSessionState } from "../provider-session-stat
 import type { Api, Context, Message, Model, ProviderSessionState } from "../types";
 
 /**
- * Default memory budget for retained sessions, in megabytes: about 400
- * conversations of 1 MB each. Small hosts need a lower one. Past it the least
- * recently used session is dropped; its next turn is sent to the provider in full.
+ * Default memory budget for retained sessions, in megabytes. Small hosts need a
+ * lower one. Past it, or past {@link MAX_SESSIONS}, the least recently used
+ * session is dropped; its next turn is sent to the provider in full.
  */
 export const AUTH_GATEWAY_SESSION_MEMORY_MB = 1024;
+
+/** Retained sessions at most: each can hold an upstream socket open, however little memory it needs. */
+const MAX_SESSIONS = 256;
 
 /**
  * Process memory a retained session costs, measured on Codex WebSocket sessions
@@ -44,12 +47,17 @@ export const AUTH_GATEWAY_SESSION_MEMORY_MB = 1024;
 const SESSION_BASE_BYTES = 128 * 1024;
 const BYTES_PER_TEXT_BYTE = 2.5;
 
-/** UTF-8 size of every string in a parsed request. */
-function textBytes(value: unknown): number {
-	if (typeof value === "string") return Buffer.byteLength(value);
-	if (value === null || typeof value !== "object") return 0;
+/** UTF-8 size of every string in a request parsed from JSON, at any nesting depth. */
+function textBytes(root: unknown): number {
 	let bytes = 0;
-	for (const child of Object.values(value)) bytes += textBytes(child);
+	const pending = [root];
+	while (pending.length > 0) {
+		const value = pending.pop();
+		if (typeof value === "string") bytes += Buffer.byteLength(value);
+		else if (value !== null && typeof value === "object") {
+			for (const child of Object.values(value)) pending.push(child);
+		}
+	}
 	return bytes;
 }
 
@@ -302,8 +310,10 @@ export class AuthGatewaySessionStateStore {
 	 * evicted.
 	 */
 	acquire(request: AuthGatewaySessionStateRequest): AuthGatewaySessionStateLease {
+		// Charged at most the whole budget, so one oversized conversation is still kept while it is the latest.
+		const estimate = SESSION_BASE_BYTES + textBytes(request.context) * BYTES_PER_TEXT_BYTE;
+		const bytes = Math.min(estimate, this.maxBytes);
 		const session = this.#claim(sessionKeys(request), request.account);
-		const bytes = SESSION_BASE_BYTES + textBytes(request.context) * BYTES_PER_TEXT_BYTE;
 		this.#bytes += bytes - session.bytes;
 		session.bytes = bytes;
 		this.#evict();
@@ -372,7 +382,7 @@ export class AuthGatewaySessionStateStore {
 	}
 
 	/**
-	 * Enforce the memory budget against entries no request is holding.
+	 * Enforce the memory budget and session limit against entries no request is holding.
 	 *
 	 * A long-running stream is exactly the entry LRU order would pick — it was
 	 * acquired when the stream opened and not touched since — so blind eviction
@@ -385,7 +395,7 @@ export class AuthGatewaySessionStateStore {
 		// Deleting during Map iteration is well-defined: the current and later
 		// keys stay consistent, so this walks least-recently-acquired first.
 		for (const session of this.#sessions.values()) {
-			if (this.#bytes <= this.maxBytes) return;
+			if (this.#bytes <= this.maxBytes && this.#sessions.size <= MAX_SESSIONS) return;
 			if (session.leases === 0) this.#drop(session, "evict");
 		}
 	}

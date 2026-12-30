@@ -330,6 +330,31 @@ describe("auth-gateway provider session state", () => {
 		expect(closed).toEqual(["b"]);
 	});
 
+	it("keeps a conversation larger than the whole budget until another one needs the room", () => {
+		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
+		const big = stateRequest("big", "x".repeat(ONE_SESSION));
+		const first = store.acquire(big);
+		first.release();
+		expect(store.acquire(big).states).toBe(first.states);
+	});
+
+	it("limits open sessions however small they are", () => {
+		const store = new AuthGatewaySessionStateStore();
+		for (let index = 0; index < 300; index++) store.acquire(stateRequest(`small-${index}`)).release();
+		expect(store.size).toBe(256);
+	});
+
+	it("measures a request nested deeper than the call stack", () => {
+		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
+		let nested: unknown = "x";
+		for (let depth = 0; depth < 200_000; depth++) nested = [nested];
+		const request = stateRequest("deep");
+		request.context.tools = [{ name: "deep", description: "", parameters: { nested } }];
+		store.acquire({ ...request, toolsJson: "" }).release();
+		store.acquire(stateRequest("next")).release();
+		expect(store.size).toBe(1);
+	});
+
 	it("leaves an entry a request is still holding alone, and closes it on release", () => {
 		const store = new AuthGatewaySessionStateStore(ONE_SESSION);
 		const closed: string[] = [];
