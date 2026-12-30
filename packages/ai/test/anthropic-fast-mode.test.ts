@@ -149,17 +149,7 @@ describe("first-party Anthropic Fast mode accounting", () => {
 		}).result();
 	}
 
-	it("publishes 2x serviceTierCost.priority only on direct Anthropic models with Fast mode pricing", () => {
-		const expectedFast: Record<string, true> = {
-			"claude-fable-5-2": true,
-			"claude-mythos-5-2": true,
-			"claude-opus-5": true,
-			"claude-opus-5-5": true,
-			"claude-opus-5-6": true,
-		};
-		for (const candidate of getBundledModels("anthropic")) {
-			expect(candidate.serviceTierCost?.priority).toBe(expectedFast[candidate.id] ? 2 : undefined);
-		}
+	it("keeps Fast mode pricing off cloud-hosted Claude and unpublished revisions", () => {
 		for (const provider of ["google-vertex", "amazon-bedrock"] as const) {
 			const claude = getBundledModels(provider).find(candidate => candidate.id.includes("opus-5"));
 			expect(claude?.serviceTierCost?.priority).toBeUndefined();
@@ -384,6 +374,43 @@ describe("first-party Anthropic Fast mode accounting", () => {
 		expect(primaryAnswered.usage.premiumRequests).toBe(1);
 		expect(primaryAnswered.usage.cost.total).toBeCloseTo(96, 6);
 	});
+
+	it.each([
+		["fast", "priority", [{ model: "claude-opus-5" }], 16],
+		["standard", undefined, [{ model: "claude-opus-5", speed: "fast" }], 8],
+	] as const)(
+		"prices usage without iterations after a fallback at the %s primary's speed",
+		async (speed, serviceTier, fallbacks, expected) => {
+			const fable = getBundledModel("anthropic", "claude-fable-5-2") as Model<"anthropic-messages">;
+			const fetch: FetchImpl = async () =>
+				sseResponse([
+					{
+						type: "message_start",
+						message: { id: "msg_fb", usage: { input_tokens: 1_000_000, output_tokens: 0, speed } },
+					},
+					{
+						type: "content_block_start",
+						index: 0,
+						content_block: {
+							type: "fallback",
+							from: { model: "claude-fable-5-2" },
+							to: { model: "claude-opus-5" },
+						},
+					},
+					{ type: "content_block_stop", index: 0 },
+					{ type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 0 } },
+					{ type: "message_stop" },
+				]);
+			const result = await streamAnthropic(fable, context, {
+				apiKey: "test-key",
+				fetch,
+				serviceTier,
+				fallbacks: [...fallbacks],
+			}).result();
+			expect(result.model).toBe("claude-opus-5");
+			expect(result.usage.cost.total).toBeCloseTo(expected, 6);
+		},
+	);
 
 	it("re-resolves serviceTier and premiumRequests at the fallback handoff before any usage delta", async () => {
 		const fable = getBundledModel("anthropic", "claude-fable-5-2") as Model<"anthropic-messages">;

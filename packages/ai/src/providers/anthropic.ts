@@ -36,7 +36,12 @@ import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import { getEnvApiKey } from "../env-api-key";
 import { OUTPUT_FALLBACK_BUFFER } from "../stream";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
-import { anthropicSendsFastMode, getPremiumServiceTierRequests, realizesPriorityServiceTier } from "../types";
+import {
+	anthropicSendsFastMode,
+	getPremiumServiceTierRequests,
+	getServiceTierCostMultiplier,
+	realizesPriorityServiceTier,
+} from "../types";
 import type {
 	AnthropicCompactionFiles,
 	AnthropicCompactionPayload,
@@ -1011,22 +1016,6 @@ function resolveAnthropicFallbackSpeed(
 	return primaryEchoedTier === "default" ? "default" : undefined;
 }
 
-/**
- * Scale resolved Anthropic token cost when Fast mode is attested for that model.
- * Prompt caching multipliers stack on top of Fast mode rates, so scaling every
- * cost component matches Anthropic's pricing card. Models without a catalog
- * `serviceTierCost.priority` entry stay at 1x rather than inventing a multiplier.
- */
-function applyAnthropicServiceTierCost(
-	model: Pick<Model<Api>, "provider" | "api" | "identity" | "compat" | "serviceTierCost">,
-	usage: Usage,
-): void {
-	if (model.provider !== "anthropic" || !realizesPriorityServiceTier("priority", model)) return;
-	const multiplier = model.serviceTierCost?.priority;
-	if (multiplier === undefined || multiplier === 1) return;
-	scaleUsageCost(usage, multiplier);
-}
-
 /** Copy a pre-warm response's usage onto `output`; its (empty) content is not kept. */
 function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, model: Model<Api>): void {
 	if (!isRecord(body) || !isRecord(body.usage)) {
@@ -1038,7 +1027,7 @@ function applyAnthropicPrewarmResponse(output: AssistantMessage, body: unknown, 
 	setAnthropicUsageCounts(output.usage, usage);
 	sumUsageTokens(output.usage);
 	calculateCost(model, output.usage, output.timestamp);
-	if (output.serviceTier === "priority") applyAnthropicServiceTierCost(model, output.usage);
+	scaleUsageCost(output.usage, getServiceTierCostMultiplier(model, output.serviceTier));
 	if (typeof body.id === "string") output.responseId = body.id;
 }
 
@@ -1411,15 +1400,15 @@ function calculateIterationTurnCost(
 		sumUsageTokens(iterationUsage);
 		const iterationModel = resolveIterationModel(requestModel, iteration.model);
 		calculateCost(iterationModel, iterationUsage, timestamp);
-		const iterationFast = isFallback
+		const iterationTier = isFallback
 			? resolveAnthropicFallbackSpeed(
 					fastMode.fallbacks,
 					iteration.model,
 					fastMode.requestSentFast,
 					fastMode.primaryEchoedTier,
-				) === "priority"
-			: fastMode.primaryEchoedTier === "priority";
-		if (iterationFast) applyAnthropicServiceTierCost(iterationModel, iterationUsage);
+				)
+			: fastMode.primaryEchoedTier;
+		scaleUsageCost(iterationUsage, getServiceTierCostMultiplier(iterationModel, iterationTier));
 		for (const key of ["input", "output", "cacheRead", "cacheWrite", "total"] as const) {
 			cost[key] += iterationUsage.cost[key];
 		}
@@ -2265,7 +2254,8 @@ const streamAnthropicOnce = (
 					})
 				) {
 					calculateCost(sourceModel, output.usage, output.timestamp);
-					if (output.serviceTier === "priority") applyAnthropicServiceTierCost(sourceModel, output.usage);
+					// Priced as the primary model, so at the primary's speed even after a fallback handoff.
+					scaleUsageCost(output.usage, getServiceTierCostMultiplier(sourceModel, primaryEchoedSpeed));
 				}
 			};
 			// Subscription slow mode (Claude Code `/low-priority`): first-party OAuth

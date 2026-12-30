@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, ServiceTier, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
 import {
 	armClaudeCacheKeepalive,
 	resetClaudeCacheKeepaliveForTesting,
@@ -898,40 +898,57 @@ describe("cache warmer rent and buy-out", () => {
 		});
 	});
 
-	test("Fast mode scales warming economics so streaming refresh count matches standard tier", async () => {
+	test("prices warming at the served tier, so Fast mode never changes how often it refreshes", async () => {
 		const opus = getBundledModel("anthropic", "claude-opus-5-6") as Model<"anthropic-messages">;
-		const baseRefreshCost = (PROMPT_TOKENS * opus.cost.cacheRead) / 1e6;
-		const standard = harness(
-			{ bridge: bridge("armed", [], { thresholdTokens: () => PROMPT_TOKENS + 1 }) },
-			{ kind: "done", usage: makeUsage({ cacheRead: PROMPT_TOKENS }, baseRefreshCost) },
-		);
-		const fast = harness(
-			{ bridge: bridge("armed", [], { thresholdTokens: () => PROMPT_TOKENS + 1 }) },
-			{ kind: "done", usage: makeUsage({ cacheRead: PROMPT_TOKENS }, baseRefreshCost * 2) },
-		);
-		start(standard, { cacheRetention: "short" }, opus);
-		start(fast, { cacheRetention: "short", serviceTier: "priority" }, opus);
+		const refreshCost = (PROMPT_TOKENS * opus.cost.cacheRead) / 1e6;
+		const reply = (serviceTier: ServiceTier | undefined) =>
+			replyFrom(opus, {
+				...makeMessage(
+					makeUsage({ cacheRead: PROMPT_TOKENS }, serviceTier === "priority" ? refreshCost * 2 : refreshCost),
+				),
+				serviceTier,
+			});
+		const warm = async (
+			requested: ServiceTier | undefined,
+			response: ServiceTier | undefined,
+			refresh: ServiceTier | undefined,
+		) => {
+			let refreshes = 0;
+			const h = harness({
+				stream: () => {
+					refreshes++;
+					const message = reply(refresh);
+					return {
+						async *[Symbol.asyncIterator]() {
+							yield { type: "done", reason: "stop", message };
+						},
+						result: () => Promise.resolve(message),
+					};
+				},
+			});
+			start(h, { cacheRetention: "short", serviceTier: requested }, opus);
+			h.warmer.onResponse(reply(response));
+			await advance(SHORT_DELAY_MS, 60);
+			expect(h.warmer.status.reason).toBe("refresh spend reached the cost of losing the cache");
+			return refreshes;
+		};
 
-		const stdDecision = standard.warmer.status.decision;
-		const fastDecision = fast.warmer.status.decision;
-		expect(fastDecision?.warmCost).toBeCloseTo((stdDecision?.warmCost ?? 0) * 2, 9);
-		expect(fastDecision?.missCost).toBeCloseTo((stdDecision?.missCost ?? 0) * 2, 9);
+		const standard = await warm(undefined, undefined, undefined);
+		expect(standard).toBeGreaterThan(10);
+		expect(await warm("priority", "priority", "priority")).toBe(standard);
+		// Requested Fast, but the account does not offer it.
+		expect(await warm("priority", undefined, undefined)).toBe(standard);
+		// Fast capacity ran out after the response.
+		expect(await warm("priority", "priority", "default")).toBe(standard);
 
-		// Bridge compaction cost scales by the same service-tier multiplier too.
-		const stdBridge = harness({ bridge: bridge("armed", []) });
-		const fastBridge = harness({ bridge: bridge("armed", []) });
-		start(stdBridge, { cacheRetention: "short" }, opus);
-		start(fastBridge, { cacheRetention: "short", serviceTier: "priority" }, opus);
-		expect(fastBridge.warmer.status.decision?.compactCost).toBeCloseTo(
-			(stdBridge.warmer.status.decision?.compactCost ?? 0) * 2,
-			9,
-		);
-
-		await advance(SHORT_DELAY_MS, 30);
-		expect(standard.replays.length).toBeGreaterThan(10);
-		expect(fast.replays.length).toBe(standard.replays.length);
-		expect(standard.warmer.status.reason).toBe("refresh spend reached the cost of losing the cache");
-		expect(fast.warmer.status.reason).toBe("refresh spend reached the cost of losing the cache");
+		const h = harness({ bridge: bridge("armed", []) });
+		start(h, { cacheRetention: "short", serviceTier: "priority" }, opus);
+		const before = h.warmer.status.decision;
+		h.warmer.onResponse(reply("priority"));
+		const after = h.warmer.status.decision;
+		expect(after?.warmCost).toBeCloseTo((before?.warmCost ?? 0) * 2, 9);
+		expect(after?.missCost).toBeCloseTo((before?.missCost ?? 0) * 2, 9);
+		expect(after?.compactCost).toBeCloseTo((before?.compactCost ?? 0) * 2, 9);
 	});
 
 	test("compacts a minute before expiry once renting stops paying", async () => {

@@ -39,11 +39,9 @@ import {
 	type AssistantMessage,
 	type AssistantMessageEvent,
 	type Context,
+	getServiceTierCostMultiplier,
 	type Model,
-	realizesPriorityServiceTier,
 	resolveCacheRetention,
-	type ServiceTier,
-	shouldSendServiceTier,
 	type SimpleStreamOptions,
 	type Usage,
 } from "@oh-my-pi/pi-ai";
@@ -225,6 +223,12 @@ function answers(message: AssistantMessage, model: Model<Api>): boolean {
 	return fallback?.type === "fallback" && fallback.from.model === model.id;
 }
 
+/** Cost factor `message` was served at; a reply from a fallback model says nothing about `run.model`'s. */
+function servedCostMultiplier(run: ActiveRun, message: AssistantMessage): number {
+	if (message.model !== run.model.id) return run.tierCostMultiplier;
+	return getServiceTierCostMultiplier(run.model, message.serviceTier);
+}
+
 /**
  * Whether replaying the request leaves its cache entry untouched. Anthropic
  * Messages and Converse budget-based reasoning derive a wire budget from
@@ -247,25 +251,9 @@ function replayOptions({ options }: CacheWarmRequest): SimpleStreamOptions {
 	return { ...options, maxTokens: 1, cacheReplay: true, acceptEmptyResponse: true };
 }
 
-function serviceTierCostMultiplier(model: Model<Api>, serviceTier: ServiceTier | undefined): number {
-	if (serviceTier !== "flex" && serviceTier !== "priority" && serviceTier !== "ultrafast") return 1;
-	if (model.provider === "anthropic") {
-		return realizesPriorityServiceTier(serviceTier, model) ? (model.serviceTierCost?.priority ?? 1) : 1;
-	}
-	if (!shouldSendServiceTier(serviceTier, model)) return 1;
-	const configured = model.serviceTierCost?.[serviceTier];
-	if (configured !== undefined) return configured;
-	if (model.provider === "openai") {
-		if (serviceTier === "flex") return 0.5;
-		if (serviceTier === "priority") return 2;
-	}
-	return 1;
-}
-
 function price(
 	model: Model<Api>,
 	tokens: Partial<Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite" | "cttl">>,
-	serviceTier?: ServiceTier,
 ): number {
 	const usage: Usage = {
 		input: 0,
@@ -276,20 +264,16 @@ function price(
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		...tokens,
 	};
-	return calculateCost(model, usage).total * serviceTierCostMultiplier(model, serviceTier);
+	return calculateCost(model, usage).total;
 }
 
 /** Price of writing `tokens` into the cache under `tier`; models without a write price bill the prompt as input. */
-function writePrice(model: Model<Api>, tier: PromptCacheTier, tokens: number, serviceTier?: ServiceTier): number {
-	if (model.cost.cacheWrite <= 0) return price(model, { input: tokens }, serviceTier);
-	return price(
-		model,
-		{
-			cacheWrite: tokens,
-			cttl: tier === "long" ? { ephemeral1h: tokens } : { ephemeral5m: tokens },
-		},
-		serviceTier,
-	);
+function writePrice(model: Model<Api>, tier: PromptCacheTier, tokens: number): number {
+	if (model.cost.cacheWrite <= 0) return price(model, { input: tokens });
+	return price(model, {
+		cacheWrite: tokens,
+		cttl: tier === "long" ? { ephemeral1h: tokens } : { ephemeral5m: tokens },
+	});
 }
 
 function modelKey(model: Model<Api>): string {
@@ -416,6 +400,8 @@ interface ActiveRun extends CacheWarmRequest {
 	entry: TrackedCacheEntry;
 	/** The request can be refreshed without changing its cache key ({@link isReplayable}). */
 	replayable: boolean;
+	/** Cost factor of the tier the provider last served this run at; 1 until a reply reports one. */
+	tierCostMultiplier: number;
 	/** Dollars the provider billed for this run's refreshes. */
 	spent: number;
 	/** Decisions taken so far; the "compact" strategy compacts at the first. */
@@ -725,6 +711,7 @@ export class CacheWarmer {
 			nextWarmAt: 0,
 			extensionOverride: false,
 			replayable: isReplayable(request.model, request.options),
+			tierCostMultiplier: 1,
 			spent: 0,
 			decisions: 0,
 			bridgeFailed: false,
@@ -735,10 +722,11 @@ export class CacheWarmer {
 
 	/**
 	 * Confirm the in-flight request's cache entry and adopt the retention tier
-	 * its response actually wrote, so the schedule follows the provider's
-	 * decision rather than a guess about the credential. A failed response, or
-	 * one that neither read nor wrote the cache, never publishes its entry; a
-	 * completed one that did neither stops warming it, as nothing was cached.
+	 * its response actually wrote and the service tier it was billed at, so the
+	 * schedule follows the provider's decisions rather than a guess about the
+	 * credential. A failed response, or one that neither read nor wrote the
+	 * cache, never publishes its entry; a completed one that did neither stops
+	 * warming it, as nothing was cached.
 	 */
 	onResponse(message: AssistantMessage): void {
 		const observed = observedPromptCacheTier(message.usage);
@@ -762,15 +750,18 @@ export class CacheWarmer {
 		const run = this.#run;
 		if (!run || run.timer === undefined) return;
 		if (!answers(message, run.model)) return;
-		if (observed === undefined || observed === run.tier) return;
-		const delayMs = this.#delayFor(run.model, observed);
+		const tier = observed ?? run.tier;
+		const tierCostMultiplier = servedCostMultiplier(run, message);
+		if (tier === run.tier && tierCostMultiplier === run.tierCostMultiplier) return;
+		const delayMs = this.#delayFor(run.model, tier);
 		if (delayMs === undefined) {
 			this.#stop("cache lifetime too short to refresh");
 			return;
 		}
 		clearTimeout(run.timer);
 		run.timer = undefined;
-		run.tier = observed;
+		run.tier = tier;
+		run.tierCostMultiplier = tierCostMultiplier;
 		run.delayMs = delayMs;
 		this.#schedule(run);
 	}
@@ -1057,6 +1048,7 @@ export class CacheWarmer {
 			// A hit proves the run's entry exists even before its own response
 			// confirmed it, and restarts its lifetime.
 			this.#touch(run, sentAt, message.usage);
+			run.tierCostMultiplier = servedCostMultiplier(run, message);
 			if (this.#validateRun(run)) this.#schedule(run);
 		} finally {
 			this.onRefreshEnd?.({
@@ -1107,11 +1099,9 @@ export class CacheWarmer {
 		}
 		if (!partial) return undefined;
 		const usage: Usage = { ...partial.usage, cost: { ...partial.usage.cost } };
-		// Providers price `usage.cost` (including service-tier multipliers and historical rates)
-		// as soon as usage arrives; only fill it in when an aborted partial left cost uncomputed.
-		if (usage.cost.total === 0 && usage.totalTokens > 0) {
-			calculateCost(run.model, usage, partial.timestamp);
-		}
+		// Providers that price usage as it arrives already applied the served tier and dated rates;
+		// the rest price at completion, which an aborted refresh never reaches.
+		if (usage.cost.total === 0) calculateCost(run.model, usage, partial.timestamp);
 		return { ...partial, usage, stopReason: "aborted" };
 	}
 
@@ -1157,11 +1147,11 @@ export class CacheWarmer {
 		if (!estimate) return undefined;
 		const model = run.model;
 		const kept = Math.min(estimate.keptTokens, promptTokens);
-		const serviceTier = run.options.serviceTier;
 		return (
-			price(model, { cacheRead: promptTokens }, serviceTier) +
-			price(model, { output: estimate.summaryTokens }, serviceTier) +
-			Math.max(0, writePrice(model, run.tier, kept, serviceTier) - price(model, { cacheRead: kept }, serviceTier))
+			run.tierCostMultiplier *
+			(price(model, { cacheRead: promptTokens }) +
+				price(model, { output: estimate.summaryTokens }) +
+				Math.max(0, writePrice(model, run.tier, kept) - price(model, { cacheRead: kept })))
 		);
 	}
 
@@ -1186,17 +1176,16 @@ export class CacheWarmer {
 	/** Prices the decision taken at `decisionAt` and makes it. */
 	#evaluate(run: ActiveRun, decisionAt: number): Evaluation {
 		const model = run.model;
-		const serviceTier = run.options.serviceTier;
 		const promptTokens = this.#deps.getPromptTokens();
-		const cacheHitCost = price(model, { cacheRead: promptTokens }, serviceTier);
-		const cacheMissCost = writePrice(model, run.tier, promptTokens, serviceTier);
+		const cacheHitCost = run.tierCostMultiplier * price(model, { cacheRead: promptTokens });
+		const cacheMissCost = run.tierCostMultiplier * writePrice(model, run.tier, promptTokens);
 		const method = this.#rentMethod(run);
 		const warmCost =
 			method === undefined
 				? 0
 				: method === "prewarm"
 					? cacheHitCost
-					: cacheHitCost + price(model, { output: this.#expectedReplayOutput(model) }, serviceTier);
+					: cacheHitCost + run.tierCostMultiplier * price(model, { output: this.#expectedReplayOutput(model) });
 		const missCost = Math.max(0, cacheMissCost - cacheHitCost);
 		const continuationProbability = run.phase === "idle" ? IDLE_CONTINUATION_PROBABILITY : 1;
 		const economicsAvailable = promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0);
