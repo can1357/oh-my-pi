@@ -648,6 +648,9 @@ function findNearestSymbolLines(lines: readonly string[], line: number, symbol: 
 	return nearest;
 }
 
+/** Longer words are data (a hash, minified code), not names to suggest. */
+const MAX_SUGGESTED_NAME_LENGTH = 100;
+
 /** For a name the file has only inside longer ones: the longer one nearest to `line`. */
 function describePartialName(lines: readonly string[], symbol: string, line = 1): string | undefined {
 	const part = symbol.toLowerCase();
@@ -655,10 +658,12 @@ function describePartialName(lines: readonly string[], symbol: string, line = 1)
 	for (const [index, text] of lines.entries()) {
 		if (nearest && Math.abs(index + 1 - line) >= Math.abs(nearest.line - line)) continue;
 		if (!text.toLowerCase().includes(part)) continue;
-		const name = text.match(/[\p{ID_Continue}$]+/gu)?.find(word => word.toLowerCase().includes(part));
+		const name = text
+			.match(/[\p{ID_Continue}$]+/gu)
+			?.find(word => word.length <= MAX_SUGGESTED_NAME_LENGTH && word.toLowerCase().includes(part));
 		if (name) nearest = { name, line: index + 1 };
 	}
-	return nearest && `only part of "${nearest.name}" on line ${nearest.line}, pass the whole name`;
+	return nearest && `only part of "${nearest.name}" on line ${nearest.line}`;
 }
 
 /**
