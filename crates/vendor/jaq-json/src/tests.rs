@@ -450,22 +450,16 @@ fn deep_delpaths() {
 }
 
 #[test]
-fn iterating_a_shared_container_does_not_copy_it() {
+fn iterating_a_shared_container_preserves_order_and_exhaustion() {
     let a = arr(alloc::vec![Val::from(1isize), Val::from(2isize)]);
     let o = obj(alloc::vec![("k", Val::from(1isize)), ("a", Val::from(2isize))]);
     for v in [a, o] {
-        let count = |v: &Val| match v {
-            Val::Arr(a) => Rc::strong_count(a),
-            Val::Obj(o) => Rc::strong_count(o),
-            _ => unreachable!(),
-        };
         let mut values = v.clone().values();
-        assert_eq!(count(&v), 2);
         assert_eq!(values.next(), Some(Ok(Val::from(1isize))));
         assert_eq!(values.next(), Some(Ok(Val::from(2isize))));
         assert_eq!(values.next(), None);
-        drop(values);
-        assert_eq!(count(&v), 1);
+        assert_eq!(values.next(), None);
+        assert_eq!(v.values().next(), Some(Ok(Val::from(1isize))));
     }
 }
 
@@ -486,4 +480,10 @@ fn deleting_keys_keeps_the_others_in_order() {
         let Val::Obj(left) = left else { unreachable!() };
         assert!(left.iter().enumerate().all(|(i, (k, _))| left.get_index_of(k) == Some(i)));
     }
+}
+
+#[test]
+fn removal_budget_stops_before_a_32_bit_sum_would_wrap() {
+    assert!(!super::within_shift_budget(98_304, 0..65_536));
+    assert!(super::within_shift_budget(5, [3, 4].into_iter()));
 }

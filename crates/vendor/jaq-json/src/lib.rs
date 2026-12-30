@@ -657,6 +657,11 @@ fn kind_rank(v: &Val) -> u8 {
     }
 }
 
+// Spend the budget instead of summing shifts: the total may not fit in usize.
+fn within_shift_budget(len: usize, mut indices: impl Iterator<Item = usize>) -> bool {
+    indices.try_fold(len, |left, i| left.checked_sub(len - i)).is_some()
+}
+
 impl Val {
     /// Construct an object value.
     pub fn obj(m: Map) -> Self {
@@ -1092,7 +1097,7 @@ impl Val {
                 Ok(Val::Arr(a))
             }
             Val::Obj(mut o) => {
-                let mut del = Vec::with_capacity(keys.len());
+                let mut del = Vec::new();
                 for k in keys {
                     if !matches!(k, Val::TStr(_) | Val::BStr(_)) {
                         return Err(err(format_args!(
@@ -1100,12 +1105,22 @@ impl Val {
                             msg::kind_name(k)
                         )));
                     }
-                    del.extend(o.get_index_of(k));
+                    if let Some(index) = o.get_index_of(k) {
+                        if keys.len() == 1 {
+                            Rc::make_mut(&mut o).shift_remove_index(index);
+                            return Ok(Val::Obj(o));
+                        }
+                        del.push(index);
+                    }
+                }
+                if del.is_empty() {
+                    return Ok(Val::Obj(o));
                 }
                 del.sort_unstable();
+                del.dedup();
                 let o_mut = Rc::make_mut(&mut o);
                 let len = o_mut.len();
-                if del.iter().map(|i| len - i).sum::<usize>() <= len {
+                if within_shift_budget(len, del.iter().copied()) {
                     del.into_iter().rev().for_each(|i| { o_mut.shift_remove_index(i); });
                 } else {
                     let mut del = del.into_iter().peekable();
