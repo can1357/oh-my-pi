@@ -116,7 +116,7 @@ export async function quarantineCorruptModelFile(message: string, cacheDir?: str
  * subprocess; the in-process seam stays {@link setLocalModelInitializer}.
  *
  * The ONNX sessions fastembed builds here from the model cache carry the
- * embedding thread budget ({@link withEmbedSessionBudget}); it is off again by
+ * embedding session budget ({@link withEmbedSessionBudget}); it is off again by
  * the time this returns, and never touches a session built from anywhere else,
  * so a consumer sharing the same onnxruntime copy keeps its own defaults.
  */

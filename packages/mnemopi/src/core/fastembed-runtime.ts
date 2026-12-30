@@ -169,9 +169,12 @@ function extraSection(value: unknown): Record<string, unknown> | undefined {
 
 /**
  * Session options for one embedding session: a bounded intra-op pool, a single
- * inter-op thread, and no thread spinning. Every value the caller set wins,
- * including inside `extra.session`, so a consumer that tunes onnxruntime itself
- * keeps its own numbers.
+ * inter-op thread, no thread spinning, and no memory patterns. Texts run one at
+ * a time at their own length (`unpadded`), so a pattern planned for one shape is
+ * rarely reused, while its extra block stays allocated: a bge-base session held
+ * about 890 MB with patterns and 610 MB without, at the same speed. Every value
+ * the caller set wins, including inside `extra.session`, so a consumer that
+ * tunes onnxruntime itself keeps its own numbers.
  */
 export function embedSessionOptions(base: OrtSessionOptions, parallelism: number): OrtSessionOptions {
 	const extra = extraSection(base.extra);
@@ -180,6 +183,7 @@ export function embedSessionOptions(base: OrtSessionOptions, parallelism: number
 		...base,
 		intraOpNumThreads: base.intraOpNumThreads ?? Math.max(1, Math.min(EMBED_INTRA_OP_THREAD_CAP, parallelism)),
 		interOpNumThreads: base.interOpNumThreads ?? 1,
+		enableMemPattern: base.enableMemPattern ?? false,
 		extra: {
 			...extra,
 			session: {
@@ -280,7 +284,8 @@ function pairedFastembedOrt(): OrtModule {
 }
 
 /**
- * Run `work` with the embedding thread budget on the ORT module paired with the
+ * Run `work` with the embedding session budget ({@link embedSessionOptions}:
+ * thread limits and no memory patterns) on the ORT module paired with the
  * loaded fastembed, for sessions built from model files under `cacheRoot`, and
  * take it off again afterwards. Budgeting is best-effort: an ORT that cannot be
  * found or loaded leaves the defaults in place rather than failing the
@@ -295,7 +300,7 @@ export async function withEmbedSessionBudget<T>(
 	try {
 		release = applyEmbedSessionBudget(loadOrt(), os.availableParallelism(), cacheRoot);
 	} catch (error) {
-		logger.debug("mnemopi: onnxruntime not budgetable; embedding sessions keep ORT thread defaults", {
+		logger.debug("mnemopi: onnxruntime not budgetable; embedding sessions keep ORT defaults", {
 			error: String(error),
 		});
 	}

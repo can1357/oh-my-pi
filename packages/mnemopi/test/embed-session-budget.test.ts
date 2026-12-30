@@ -50,6 +50,7 @@ describe("embedding session thread budget", () => {
 				{
 					intraOpNumThreads: 4,
 					interOpNumThreads: 1,
+					enableMemPattern: false,
 					extra: { session: { intra_op: { allow_spinning: "0" }, inter_op: { allow_spinning: "0" } } },
 				},
 			],
@@ -73,6 +74,7 @@ describe("embedding session thread budget", () => {
 		const options: OrtSessionOptions = {
 			intraOpNumThreads: 16,
 			interOpNumThreads: 2,
+			enableMemPattern: true,
 			graphOptimizationLevel: "all",
 			extra: {
 				session: { intra_op: { allow_spinning: "1" }, inter_op: { allow_spinning: "1" }, use_env_allocators: "1" },
