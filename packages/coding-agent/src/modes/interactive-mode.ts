@@ -1457,7 +1457,12 @@ export class InteractiveMode implements InteractiveModeContext {
 	#recorderStarting = false;
 
 	/** Command output held while a turn streams (also previewed in the `deferredCommand` slot). */
-	#pendingCommandOutput: { factory: () => JSXNode; options?: BlockOptions & { readonly live?: boolean } }[] = [];
+	#pendingCommandOutput: {
+		factory: () => JSXNode;
+		options?: BlockOptions & { readonly live?: boolean };
+		/** Deferred `!` runs issued before it, which mount above it. */
+		runsBefore: number;
+	}[] = [];
 	#pendingCommandOutputSessionId: string | undefined;
 	/** Commands (not components) shown in the preview, for the deferral hint. */
 	#pendingCommandOutputCommands = 0;
@@ -4249,9 +4254,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		const viewing = this.#viewingLineage();
 		const tangent = untrack(this.#tangents.focused);
 		const working = this.#working.kind;
-		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
+		const view = this.viewSession;
+		// During a run every new branch leaf can invalidate the trim plan. Preview only once the view is idle.
+		const pendingCompaction = hasOpenRun(view) ? undefined : view.getPendingColdCompaction?.();
 		// The preview may have started a Spotlight access probe; its answer can change the chip's method.
-		const probe = this.viewSession.spotlightAccessProbe?.();
+		const probe = view.spotlightAccessProbe?.();
 		if (probe && probe !== this.#watchedSpotlightProbe) {
 			this.#watchedSpotlightProbe = probe;
 			void probe.then(() => this.syncComposerState());
@@ -7299,13 +7306,15 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	presentCommandOutput(factory: () => JSXNode, options?: BlockOptions & { readonly live?: boolean }): void {
 		if (!this.session.isStreaming || this.shell.native()) {
+			// Deferred `!` runs were issued first. They belong to the main transcript, not a focused subagent's.
+			if (this.viewSession === this.session) this.flushPendingExecRuns();
 			this.present(factory, options);
 			return;
 		}
 		const sessionId = this.sessionManager.getSessionId();
 		if (this.#pendingCommandOutputSessionId !== sessionId) this.#resetPendingCommandOutput();
 		this.#pendingCommandOutputSessionId = sessionId;
-		this.#pendingCommandOutput.push(options ? { factory, options } : { factory });
+		this.#pendingCommandOutput.push({ factory, options, runsBefore: this.#presenter.pendingExecRunCount });
 		this.#pendingCommandOutputCommands += 1;
 		this.#syncDeferredCommandPreview();
 	}
@@ -7337,15 +7346,25 @@ export class InteractiveMode implements InteractiveModeContext {
 		return true;
 	}
 
-	/** Mount every command panel queued for the current session while the agent was streaming. */
-	flushPendingCommandOutput(): void {
+	/**
+	 * Mount every command panel queued for the current session while the agent was streaming. `withRuns` also
+	 * mounts the deferred `!` runs issued before each, in order; {@link flushPendingExecRuns} mounts the rest.
+	 */
+	flushPendingCommandOutput(withRuns = false): void {
 		if (this.#pendingCommandOutput.length === 0) return;
 		const pending = this.#pendingCommandOutput;
 		const pendingSessionId = this.#pendingCommandOutputSessionId;
 		this.#resetPendingCommandOutput();
 		this.#syncDeferredCommandPreview();
 		if (pendingSessionId !== this.sessionManager.getSessionId()) return;
-		for (const item of pending) this.present(item.factory, item.options);
+		let mounted = 0;
+		for (const item of pending) {
+			if (withRuns) {
+				this.#presenter.flushPendingExecRuns(Math.max(0, item.runsBefore - mounted));
+				mounted = item.runsBefore;
+			}
+			this.present(item.factory, item.options);
+		}
 	}
 
 	/** The Spotlight sheet of a shaped tool result: the original beside the text the model saw (or would have). */
