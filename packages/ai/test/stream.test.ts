@@ -7,6 +7,7 @@ import { type } from "@oh-my-pi/omptype";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { __resetVertexTokenCache } from "@oh-my-pi/pi-ai/providers/google-auth";
+import { MissingApiKeyError } from "@oh-my-pi/pi-ai/error";
 import { complete, stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	Api,
@@ -853,6 +854,90 @@ describe("google-vertex env auth", () => {
 		});
 		expect(seen.filter(request => request.url.startsWith("https://gateway.example.test/"))).toEqual([
 			{ url: gatewayUrl, authorization: "Bearer vertex-token" },
+		]);
+	});
+
+	it("refuses a keyless rawPredict call with only a caller Authorization header, without sending ADC", async () => {
+		const gatewayUrl =
+			"https://gateway.example.test/v1/projects/vertex-project/locations/global/publishers/anthropic/models/claude-sonnet-4-5:streamRawPredict";
+		const model = buildModel({
+			id: "claude-sonnet-4-5",
+			name: "Claude Sonnet 4.5",
+			api: "anthropic-messages",
+			provider: "google-vertex",
+			baseUrl: gatewayUrl,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		const seen: Array<{ url: string; authorization: string | null }> = [];
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			let caught: unknown;
+			let events: AsyncIterable<unknown> | undefined;
+			try {
+				events = stream(model, hello, {
+					headers: { Authorization: "Bearer caller-token" },
+					fetch: async (input, init) => {
+						const url = input instanceof Request ? input.url : input.toString();
+						const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+						seen.push({ url, authorization: headers.get("authorization") });
+						if (url === METADATA_TOKEN_URL) {
+							return new Response(JSON.stringify({ access_token: "vertex-token", expires_in: 3600 }));
+						}
+						return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+					},
+				});
+			} catch (error) {
+				caught = error;
+			}
+			if (events) for await (const _ of events) {
+			}
+			expect(caught).toBeInstanceOf(MissingApiKeyError);
+		});
+		expect(seen).toEqual([]);
+	});
+
+	it("does not validate the ambient location for a literal Vertex URL with no template (#21548)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		const seen: Array<{ url: string; authorization: string | null }> = [];
+		const abort = new AbortController();
+		await withVertexEnv(
+			{ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "a.evil.test#" },
+			async () => {
+				const events = stream(model, hello, {
+					apiKey: "explicit-token",
+					signal: abort.signal,
+					// A fetch failure is not retried here; abort so the transport backoff cannot hang the test.
+					onProviderRetry: () => abort.abort("unexpected retry"),
+					fetch: async (input, init) => {
+						const url = input instanceof Request ? input.url : input.toString();
+						const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+						seen.push({ url, authorization: headers.get("authorization") });
+						return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+					},
+				});
+				for await (const _ of events) {
+				}
+			},
+		);
+		expect(seen).toEqual([
+			{
+				url: "https://aiplatform.googleapis.com/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
+				authorization: "Bearer explicit-token",
+			},
 		]);
 	});
 
