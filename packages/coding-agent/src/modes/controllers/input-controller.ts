@@ -39,6 +39,8 @@ import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import { renderSideQuestion } from "../../session/mention-submission";
+import { expandModelMentionTags } from "../../session/model-mention-syntax";
 import type { BtwSpanMessage } from "./btw-controller";
 import { PromptDroppedError } from "../../session/agent-session";
 import type { AgentViewSession } from "../../session/agent-session-handle";
@@ -1733,7 +1735,13 @@ export class InputController {
 			}
 			// `? <question>` is the `/btw` shortcut: it runs as the slash command it stands for.
 			const btwQuestion = parseBtwShortcutInput(text);
-			if (btwQuestion) text = `/btw ${btwQuestion}`;
+			if (btwQuestion || /^\/btw\s/.test(text)) {
+				const side = renderSideQuestion(richText ?? text, {
+					obfuscator: this.ctx.session.obfuscator,
+					resolveModel: selector => this.ctx.session.resolveModelMention(selector) !== undefined,
+				}).question.trim();
+				text = btwQuestion ? "/btw " + (parseBtwShortcutInput(side) ?? btwQuestion) : side;
+			}
 
 			// An explicit address takes precedence over the viewed chat, note or tangent.
 			const address = draftAddress(text);
@@ -1780,7 +1788,10 @@ export class InputController {
 			if (this.ctx.isBtwFocused && !text.startsWith("/") && !isCommandDraft(text, richText)) {
 				if (text || richText?.length)
 					await this.#submitBtwFollowUp(
-						richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						renderSideQuestion(richText ?? text, {
+							obfuscator: this.ctx.session.obfuscator,
+							resolveModel: selector => this.ctx.session.resolveModelMention(selector) !== undefined,
+						}).question,
 						richText,
 						inputImages,
 						inputImageLinks,
@@ -2097,7 +2108,10 @@ export class InputController {
 				if (doubleEnter && submittedMode !== "loop" && canBeAside()) {
 					const sessionId = this.ctx.sessionManager.getSessionId();
 					const spanMessage: BtwSpanMessage = {
-						question: richTextToLlmText(richText ?? text, { obfuscator: this.ctx.session.obfuscator }),
+						...renderSideQuestion(richText ?? text, {
+							obfuscator: this.ctx.session.obfuscator,
+							resolveModel: selector => this.ctx.session.resolveModelMention(selector) !== undefined,
+						}),
 						images,
 						draft: { text, richText, imageLinks: inputImageLinks },
 					};
@@ -2288,7 +2302,11 @@ export class InputController {
 		if (!command?.side) return false;
 		let question: string;
 		try {
-			question = renderFileSlashCommand(command, invocation.args);
+			const args = expandModelMentionTags(
+				invocation.args,
+				agent => session.modelMentions.find(m => m.agent === agent)?.selector,
+			);
+			question = renderFileSlashCommand(command, args);
 		} catch (error) {
 			draft.restore();
 			this.ctx.showError(error instanceof Error ? error.message : String(error));

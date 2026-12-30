@@ -93,6 +93,25 @@ function branch(session: AgentSession, question = "question", sessionId?: string
 	return session.branchFromBtw(question, btwAssistant(), leafId, sessionId ?? sessionManager.getSessionId(), images);
 }
 
+it("announces promoted model chips on the new branch before the question", async () => {
+	const { session, mock } = await btwSession();
+	vi.spyOn(session.modelRegistry, "getAvailable").mockReturnValue([mock]);
+	const selector = mock.provider + "/" + mock.id;
+	const parent = session.sessionId;
+	await branch(session, "ask ^" + selector + " and ^missing/no-model");
+	expect(session.sessionId).not.toBe(parent);
+	expect(session.messages.at(-3)).toMatchObject({
+		role: "custom",
+		customType: "session-agent-notice",
+		details: { added: ["m1"] },
+	});
+	expect(session.messages.at(-2)).toMatchObject({
+		role: "user",
+		richText: ["ask ", { type: "model", agent: "m1" }, " and ^missing/no-model"],
+	});
+	expect(session.modelMentions).toHaveLength(1);
+});
+
 afterEach(async () => {
 	await disposeTestSessions();
 	vi.restoreAllMocks();

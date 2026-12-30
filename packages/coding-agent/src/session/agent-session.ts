@@ -381,6 +381,7 @@ import { endsRunOnYield, yieldItem } from "../task/yield-sections";
 import type { AgentDefinition } from "../task/types";
 import type { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
+import { composeMentionedText, extractMentionTokens } from "./mention-submission";
 import type { ModelMention } from "./model-mention-syntax";
 import { ModelMentionRegistry, type ResolvedModelMention, referencedModelAgents } from "./model-mentions";
 import { parseCommandArgs } from "../utils/command-args";
@@ -549,6 +550,7 @@ import {
 	buildReplanTitleContext,
 	buildTitleDriftTurns,
 	projectSkillPromptText,
+	readBtwInjectRichText,
 	readSkillPromptDetails,
 	CHECKPOINT_ACTIVE_REMINDER_TYPE,
 	type CustomMessage,
@@ -11830,6 +11832,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 	}
 
+	/** Side text is untrusted. Authorize only the already isolated model atoms, never parse its strings. */
+	#authorizeSideMentions(parts: readonly RichTextPart[]): readonly RichTextPart[] {
+		const obfuscator = this.#obfuscator;
+		return this.#authorizeMentions(
+			obfuscator?.obfuscates() ? obfuscateRichText(parts, obfuscator) : parts,
+			this.sessionId,
+		);
+	}
+
 	/** Switch `prelude` on for this session, telling the user when that changed it or could not. */
 	#switchOnMentionedPrelude(prelude: MentionablePrelude): boolean {
 		if (this.getEvalPreludes().some(definition => definition.name === prelude.name)) return true;
@@ -12236,12 +12247,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
 		options?: CustomPromptOptions,
 	): Promise<boolean> {
-		return this.#admitSubmission(() => this.#promptCustomMessage(message, options));
+		const generation = this.#promptGeneration;
+		return this.#admitSubmission(() => this.#promptCustomMessage(message, options, generation));
 	}
 
 	async #promptCustomMessage<T = unknown>(
 		message: Pick<CustomMessage<T>, "customType" | "content" | "display" | "details" | "attribution">,
-		options?: CustomPromptOptions,
+		options: CustomPromptOptions | undefined,
+		generation: number,
 	): Promise<boolean> {
 		const followUps = this.#createPromptFollowUps(options?.followUps);
 		try {
@@ -12251,11 +12264,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// prompts and the CLI initial message must not start during a blocking compaction.
 			const release = await this.#maintenance.waitForMaintenanceCleanup();
 			const outcome: PromptDispatchOutcome = { sessionClaimed: false };
-			if (!release) return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
 			try {
+				if (generation !== this.#promptGeneration && readBtwInjectRichText(message)) {
+					if (options?.throwOnDrop) throw new PromptDroppedError();
+					this.#reportDroppedCustomPrompt(message, options, followUps);
+					return false;
+				}
 				return await this.#dispatchCustomPrompt(message, options, outcome, followUps);
 			} finally {
-				release(outcome.sessionClaimed);
+				release?.(outcome.sessionClaimed);
 			}
 		} catch (error) {
 			// Setup threw before the prompt went live: its follow-ups go back with it.
@@ -12281,7 +12298,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const richText =
 			message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user"
 				? readSkillPromptDetails(message.details)?.richText
-				: undefined;
+				: readBtwInjectRichText(message);
 		this.#reportDroppedPrompt(
 			options?.queueChipText ?? this.#getCustomMessageTextContent(message),
 			{ images: images.length > 0 ? images : undefined, richText },
@@ -12306,11 +12323,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user"
 				? readSkillPromptDetails(message.details)
 				: undefined;
-		const textContent = projectSkillPromptText(message.content, skillDetails, this.#obfuscator);
+		const queuedDelivery = options?.queueOnly || this.isStreaming;
+		if (queuedDelivery && !options?.streamingBehavior) {
+			if (this.isStreaming) outcome.sessionClaimed = this.agent.state.isStreaming;
+			throw new AgentBusyError();
+		}
+		const source = readBtwInjectRichText(message);
+		const richText = source && this.#authorizeSideMentions(source);
+		if (richText && isRecord(message.details)) message = { ...message, details: { ...message.details, richText } };
+		const textContent = richText
+			? richTextToLlmText(richText, { obfuscator: this.#obfuscator })
+			: projectSkillPromptText(message.content, skillDetails, this.#obfuscator);
 		let keywordNotices: CustomMessage[] = [];
-		// Queued deliveries bypass the idle-turn notice injection, so a queued user
-		// skill prompt carries the session-agent notice itself, like a queued typed
-		// prompt (#14093).
 		let queuedNotices: CustomMessage[] = keywordNotices;
 		if (skillDetails) {
 			const args = skillDetails.args ?? "";
@@ -12321,19 +12345,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					? this.#takeQueuedSessionAgentNotice(textContent, options?.streamingBehavior)
 					: this.#tools.takeSessionAgentNotice();
 			queuedNotices = sessionAgentNotice ? [...keywordNotices, sessionAgentNotice] : keywordNotices;
+		} else if (richText && queuedDelivery) {
+			const notice = this.#takeQueuedSessionAgentNotice(textContent, options?.streamingBehavior);
+			if (notice) queuedNotices = [notice];
 		} else if (options?.keywordSource !== undefined) {
 			keywordNotices = queuedNotices = this.#createMagicKeywordNotices(options.keywordSource);
 		}
 
-		if (options?.queueOnly || this.isStreaming) {
-			const streamingBehavior = options?.streamingBehavior;
-			if (!streamingBehavior) {
-				// Mirrors #dispatchPrompt: busy because the agent owns a turn claims the
-				// session; busy only from queueOnly or another prompt's setup claims
-				// nothing.
-				if (this.isStreaming) outcome.sessionClaimed = this.agent.state.isStreaming;
-				throw new AgentBusyError();
-			}
+		if (queuedDelivery) {
+			const streamingBehavior = options!.streamingBehavior!;
 
 			const queued = await this.#queueCustomMessage(message, streamingBehavior, {
 				queueChipText: options?.queueChipText,
@@ -12351,7 +12371,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			return true;
 		}
 
-		const customMessage: CustomMessage<T> = {
+		const customMessage: CustomMessage = {
 			role: "custom",
 			customType: message.customType,
 			content: message.content,
@@ -19229,9 +19249,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#clearSessionScopedToolState();
 
 			this.#rehydrateCheckpointRewindState();
+			// The previous agent state still belongs to the parent. Resolve and announce against the fork only.
+			this.#syncBranchRegistries();
+			const source = composeMentionedText(
+				question,
+				extractMentionTokens(question, selector => this.resolveModelMention(selector) !== undefined),
+			).richText;
+			const richText = source && this.#authorizeSideMentions(source);
+			if (richText) {
+				const referenced = referencedModelAgents(richTextToLlmText(richText, { obfuscator: this.#obfuscator }));
+				const notice = this.#tools.takeSessionAgentNotice(
+					[],
+					referenced,
+					this.buildDisplaySessionContext().messages,
+				);
+				if (notice) this.sessionManager.appendMessage(notice);
+			}
 			this.sessionManager.appendMessage({
 				role: "user",
 				content: [{ type: "text", text: question }, ...(promotedImages ?? [])],
+				...(richText && { richText }),
 				attribution: "user",
 				timestamp: Date.now(),
 			});

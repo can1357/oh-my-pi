@@ -83,7 +83,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage, copySideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
-import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
+import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import { richTextToLlmText } from "../atoms/format";
 import type { SecretObfuscator } from "../secrets/obfuscator";
@@ -809,6 +809,29 @@ function getArrayContentImages(content: UserContentBlock[]): ImageContent[] {
 	return images ?? [];
 }
 
+export interface BtwInjectDetails {
+	readonly richText?: readonly RichTextPart[];
+	readonly __queueChipText?: string;
+}
+
+/** Only the user's BTW handoff carries model chips and masked secrets; other custom payloads stay opaque. */
+export function readBtwInjectRichText(
+	message: Pick<CustomMessage, "customType" | "attribution" | "details">,
+): BtwInjectDetails["richText"] {
+	if (message.customType !== BTW_INJECT_MESSAGE_TYPE || message.attribution !== "user") return undefined;
+	const details = message.details;
+	if (!isRecord(details) || !Array.isArray(details.richText)) return undefined;
+	return details.richText.every(
+		part =>
+			typeof part === "string" ||
+			(isRecord(part) &&
+				((part.type === "model" && typeof part.selector === "string") ||
+					(part.type === "secret" && typeof part.id === "string"))),
+	)
+		? details.richText
+		: undefined;
+}
+
 const richSteeringEnvelopes = new WeakSet<UserMessage>();
 
 function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
@@ -818,6 +841,7 @@ function wrapSteeringUserMessage(message: SteeringUserMessage): UserMessage {
 			: {
 					role: "user",
 					content: message.content,
+					richText: readBtwInjectRichText(message),
 					...(isRecord(message.details) && message.details.duringLiveCall === true
 						? { duringLiveCall: true as const }
 						: {}),
@@ -1318,8 +1342,7 @@ function convertOneContent(m: AgentMessage, interruptedNext: boolean, obfuscator
 		case "custom": {
 			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
 			if (isSteeringUserMessage(m)) {
-				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
-				return converted ? [converted] : [];
+				return convertOneContent(wrapSteeringUserMessage(m), interruptedNext, obfuscator);
 			}
 			// A user-invoked skill is the user's own turn. An agent message is a user turn
 			// authored by that agent: never tool output, never developer or system authority.
@@ -1650,7 +1673,7 @@ function convertOneCached(
 ): Message[] {
 	let key: object | undefined;
 	if (projection) {
-		if (m.role === "user" && m.richText) {
+		if ((m.role === "user" && m.richText) || (m.role === "custom" && readBtwInjectRichText(m))) {
 			key = projection;
 		} else if (m.role === "custom" && isUserInvokedSkillPrompt(m)) {
 			const details = (m as CustomMessage<SkillPromptDetails>).details;

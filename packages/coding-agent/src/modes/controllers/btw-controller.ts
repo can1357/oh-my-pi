@@ -23,6 +23,13 @@ import {
 	resolveBtwInject,
 } from "../../session/btw-history";
 import {
+	composeMentionedText,
+	type MentionedText,
+	type MentionToken,
+	mentionTokensForBtwConversation,
+	mentionTokensForBtwTurn,
+} from "../../session/mention-submission";
+import {
 	beginBtwTurn,
 	btwHistoryMessages,
 	btwPromptMessage,
@@ -90,6 +97,7 @@ interface BtwRequest extends BtwTurnStart {
 export interface BtwSpanMessage {
 	/** The text the side turn reads (rich text projected for the model). */
 	question: string;
+	mentions?: readonly MentionToken[];
 	images?: ImageContent[];
 	/** The submission as typed: sent to main in its place, or handed back to the composer. */
 	draft: { text: string; richText?: readonly RichTextPart[]; imageLinks?: readonly (string | undefined)[] };
@@ -1185,6 +1193,16 @@ export class BtwController {
 	}
 
 	/**
+	 * Compose one side message: earlier turns' selectors stay recognised in the text, while only
+	 * this turn's mentions are appended when the side answer omitted them.
+	 */
+	#composeSideText(record: BtwHistoryRecord, text: string, latest?: readonly MentionToken[]): MentionedText {
+		const isModel = (selector: string) => this.ctx.session.resolveModelMention(selector) !== undefined;
+		const current = latest ?? mentionTokensForBtwTurn(record, -1, isModel);
+		return composeMentionedText(text, mentionTokensForBtwConversation(record, current, isModel), current);
+	}
+
+	/**
 	 * Delivers an `<inject>` steer block to the main session (shared by mid-turn asides and `/btw` cards).
 	 * A dropped or refused send rolls back to `"ready"` so the user can retry.
 	 */
@@ -1197,6 +1215,7 @@ export class BtwController {
 			readonly span?: BtwSpan;
 			readonly turnIndex?: number;
 			readonly waitKey?: string;
+			readonly mentions?: readonly MentionToken[];
 		},
 	): Promise<void> {
 		const span = options?.span;
@@ -1212,7 +1231,7 @@ export class BtwController {
 		this.#injectsChanged(record);
 		let queuedMessage: AgentMessage | undefined;
 		await this.#sendToMain(
-			text,
+			this.#composeSideText(record, text, options?.mentions),
 			options?.waitKey ?? key,
 			(sent, reason) => {
 				this.#injects.set(key, sent ? "sent" : "ready");
@@ -1253,6 +1272,7 @@ export class BtwController {
 			span: request.span,
 			turnIndex: request.spanTurnIndex,
 			waitKey: `held:${key}`,
+			mentions: request.spanMessage?.mentions,
 		});
 	}
 
@@ -1312,7 +1332,7 @@ export class BtwController {
 		this.#steers.set(key, "sending");
 		this.#bumpCard(record.id);
 		await this.#sendToMain(
-			renderBtwSteerPrompt(conversation),
+			this.#composeSideText(record, renderBtwSteerPrompt(conversation)),
 			`steer:${key}`,
 			(sent, reason) => {
 				if (sent) this.#steers.set(key, "sent");
@@ -1335,7 +1355,7 @@ export class BtwController {
 	 * waits under `key`, and `dispose()` runs `cancel` for it instead.
 	 */
 	async #sendToMain(
-		text: string,
+		input: string | MentionedText,
 		key: string,
 		settle: (sent: boolean, reason?: string) => void,
 		cancel: () => void,
@@ -1354,6 +1374,7 @@ export class BtwController {
 		/** The question a side answer's text rewrites, whose magic keywords still apply. */
 		keywordSource?: string,
 	): Promise<void> {
+		const text = typeof input === "string" ? input : input.content;
 		const session = this.ctx.session;
 		if (session.hasPendingDeferredExtensions) {
 			const generation = this.#generation;
@@ -1424,6 +1445,7 @@ export class BtwController {
 					{
 						customType: BTW_INJECT_MESSAGE_TYPE,
 						content: images?.length ? [{ type: "text", text }, ...images] : text,
+						...(typeof input !== "string" && input.richText ? { details: { richText: input.richText } } : {}),
 						display: true,
 						attribution: "user",
 					},
@@ -1978,9 +2000,7 @@ export class BtwController {
 					// A span turn's block steers main the moment it closes, while the rest of the answer streams.
 					if (request.span) {
 						const key = getBtwTurnKey(request.record);
-						const resolved = this.#injects.has(key)
-							? undefined
-							: resolveBtwInject(nextAnswer, request.spanMessage?.draft.text ?? request.question);
+						const resolved = this.#injects.has(key) ? undefined : resolveBtwInject(nextAnswer, request.question);
 						if (resolved !== undefined) void this.#steerHeld(request, key, resolved.text);
 					}
 					if (!this.#isActiveRequest(request)) return;
@@ -2000,7 +2020,7 @@ export class BtwController {
 			const key = getBtwTurnKey(request.record);
 			const resolved =
 				request.injectEnabled && !this.#injects.has(key)
-					? resolveBtwInject(replyText, request.spanMessage?.draft.text ?? request.question)
+					? resolveBtwInject(replyText, request.question)
 					: undefined;
 			// Keep a placed span card live through the delivery of a steer that only closed in the final reply.
 			if (resolved !== undefined && request.span && request.spanTurnIndex !== undefined) {
