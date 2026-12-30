@@ -11,6 +11,7 @@
  */
 import { formatCompactAge, sanitizeText } from "@oh-my-pi/pi-utils";
 import { PREVIEW_LIMITS, sanitizeDisplayLines } from "../../utils/render-utils";
+import { SEARCH_PROVIDER_LABELS } from "../../web/search/provider-types";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
@@ -91,6 +92,8 @@ export type WebSearchTerm = {
 };
 
 const PROVIDER_NAMES: Readonly<Record<string, string>> = {
+	"stencil-parallel": SEARCH_PROVIDER_LABELS["stencil-parallel"],
+	"parallel-api": SEARCH_PROVIDER_LABELS["parallel-api"],
 	openai: "OpenAI",
 	xai: "xAI",
 	perplexity: "Perplexity",

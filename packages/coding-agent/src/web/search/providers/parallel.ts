@@ -4,8 +4,7 @@ import { CLIENT_IDENTITY, errorMessage, isRecord, logger, USER_AGENT } from "@oh
 import { STENCIL_CLIENT_HEADER, STENCIL_SESSION_HEADER } from "@oh-my-pi/pi-wire";
 import { callMCP } from "../../../mcp/json-rpc";
 import { peekStencilAuth, StencilCredential } from "../../../stencil/credential";
-import type { SearchResponse } from "../types";
-import { SearchProviderError } from "../../../web/search/types";
+import { SEARCH_PROVIDER_LABELS, SearchProviderError, type SearchResponse } from "../types";
 import {
 	PARALLEL_SEARCH_URL,
 	ParallelApiError,
@@ -19,6 +18,8 @@ import { clampNumResults, recencyAfterDate } from "../utils";
 import type { SearchParams } from "./base";
 import { SearchProvider } from "./base";
 import { classifyProviderHttpError, siteHosts, toSearchSources, withHardTimeout } from "./utils";
+
+type ParallelRoute = "parallel" | "stencil-parallel" | "parallel-api";
 
 const DEFAULT_NUM_RESULTS = 10;
 const MAX_NUM_RESULTS = 40;
@@ -45,8 +46,8 @@ interface ParallelSourcePolicy {
 /** The Stencil credential Cloud last refused for search in this process, and until when the route stays off for it. */
 let stencilPause: { token: string; until: number } | undefined;
 
-function stencilPaused(token: string): boolean {
-	return stencilPause !== undefined && stencilPause.token === token && Date.now() < stencilPause.until;
+function stencilPausedUntil(token: string): number | undefined {
+	return stencilPause?.token === token && Date.now() < stencilPause.until ? stencilPause.until : undefined;
 }
 
 /**
@@ -56,7 +57,7 @@ function stencilPaused(token: string): boolean {
 function stencilRouteOpen(authStorage: AuthStorage): boolean {
 	const auth = peekStencilAuth(authStorage);
 	if (auth.status === "unknown") return true;
-	return auth.status === "present" && !(auth.token && stencilPaused(auth.token));
+	return auth.status === "present" && !(auth.token && stencilPausedUntil(auth.token));
 }
 
 /**
@@ -210,25 +211,31 @@ async function searchWithPublicMcp(
 
 /**
  * Search through Stencil Cloud's `POST /v1/search` on the Stencil credential: Parallel's Search API on Stencil's key,
- * billed to the Stencil account, answering Parallel's own JSON. Undefined when no credential resolves or Cloud does
- * not serve the account now, a refusal that pauses the route for the credential ({@link stencilPauseMs}). A request
- * Cloud or Parallel rejects as invalid (400, 413, 422) throws.
+ * billed to the Stencil account. Only automatic Parallel may continue to public MCP on a Cloud refusal.
  */
 async function searchWithStencil(
 	body: string,
-	params: { signal?: AbortSignal; timeoutMs?: number; fetch?: FetchImpl },
+	params: { provider: ParallelRoute; signal?: AbortSignal; timeoutMs?: number; fetch?: FetchImpl },
 	authStorage: AuthStorage,
 	sessionId: string | undefined,
 ): Promise<ParallelSearchResult | undefined> {
+	const pinned = params.provider === "stencil-parallel";
 	let token: string | null;
 	try {
-		token = await new StencilCredential(authStorage).resolve();
+		token = await new StencilCredential(authStorage).resolve(pinned ? sessionId : undefined, params.signal);
 	} catch (error) {
+		if (pinned) throw error;
 		// A failed refresh or an unreachable Tern leaves the search to Parallel itself.
 		logger.debug("parallel: no Stencil credential for search", { error: errorMessage(error) });
 		return undefined;
 	}
-	if (!token || stencilPaused(token)) return undefined;
+	if (!token) return undefined;
+	const pausedUntil = stencilPausedUntil(token);
+	if (pausedUntil !== undefined) {
+		if (pinned)
+			throw new ParallelApiError(`Stencil Cloud search is paused until ${new Date(pausedUntil).toISOString()}.`);
+		return undefined;
+	}
 	// Stencil Cloud's `POST /v1/search`: Parallel's Search API on Stencil's key, billed to the Stencil account.
 	const response = await (params.fetch ?? fetch)(stencilCloudUrl("/v1/search", STENCIL_SEARCH_URL_ENV), {
 		method: "POST",
@@ -254,6 +261,7 @@ async function searchWithStencil(
 	const pauseMs = stencilPauseMs(status, code, response.headers.get("retry-after"));
 	if (pauseMs > 0) stencilPause = { token, until: Date.now() + pauseMs };
 	logger.debug("parallel: Stencil Cloud did not run the search", { status, code, message, pauseMs });
+	if (pinned) throw new ParallelApiError(`Stencil Cloud search failed (${status}): ${message}`, status);
 	return undefined;
 }
 
@@ -261,6 +269,7 @@ async function searchWithAuthStorage(
 	objective: string,
 	queries: string[],
 	params: {
+		provider: ParallelRoute;
 		signal?: AbortSignal;
 		timeoutMs?: number;
 		fetch?: FetchImpl;
@@ -271,12 +280,17 @@ async function searchWithAuthStorage(
 	sessionId?: string,
 	sourcePolicy?: ParallelSourcePolicy,
 ): Promise<ParallelSearchResult> {
-	const hasConfiguredAuth = authStorage.keys.source("parallel") !== undefined;
-	const apiKey = await authStorage.keys.get("parallel", sessionId, { signal: params.signal });
 	const body = searchBody(objective, queries, sourcePolicy);
+	if (params.provider === "stencil-parallel") {
+		const result = await searchWithStencil(body, params, authStorage, sessionId);
+		if (!result) throw new ParallelApiError(StencilCredential.missingMessage);
+		return result;
+	}
+	const requireKey = params.provider === "parallel-api" || authStorage.keys.source("parallel") !== undefined;
+	const apiKey = await authStorage.keys.get("parallel", sessionId, { signal: params.signal });
 	if (!apiKey) {
 		// A failed credential lookup must not admit anonymous search to the automatic chain.
-		if (hasConfiguredAuth) {
+		if (requireKey) {
 			throw new ParallelApiError(
 				"Parallel credentials could not be resolved. Check your configured API key or credential helper.",
 			);
@@ -325,6 +339,7 @@ async function searchWithAuthStorage(
 
 export async function searchParallel(
 	params: {
+		provider?: ParallelRoute;
 		query: string;
 		num_results?: number;
 		recency?: SearchParams["recency"];
@@ -337,6 +352,7 @@ export async function searchParallel(
 	authStorage: AuthStorage,
 	sessionId?: string,
 ): Promise<SearchResponse> {
+	const provider = params.provider ?? "parallel";
 	const numResults = clampNumResults(params.num_results, DEFAULT_NUM_RESULTS, MAX_NUM_RESULTS);
 	const parsed = params.parsedQuery ?? parseSearchQuery(params.query);
 	// Directives are removed only where Parallel has a native equivalent.
@@ -351,6 +367,7 @@ export async function searchParallel(
 			query,
 			[query],
 			{
+				provider,
 				signal: params.signal,
 				timeoutMs: params.timeoutMs,
 				fetch: params.fetch,
@@ -370,41 +387,53 @@ export async function searchParallel(
 			? [...result.sources.filter(scope.matches), ...result.sources.filter(source => !scope.matches(source))]
 			: result.sources;
 		return {
-			provider: "parallel",
+			provider,
 			sources: toSearchSources(ranked, numResults),
 			requestId: result.requestId,
 		};
 	} catch (err) {
 		if (err instanceof ParallelApiError) {
 			if (typeof err.statusCode === "number") {
-				const classified = classifyProviderHttpError("parallel", err.statusCode, err.message);
+				const classified = classifyProviderHttpError(provider, err.statusCode, err.message);
 				if (classified) throw classified;
 			}
-			throw new SearchProviderError("parallel", err.message, err.statusCode);
+			throw new SearchProviderError(provider, err.message, err.statusCode);
 		}
 		throw err;
 	}
 }
 
 export class ParallelProvider extends SearchProvider {
-	readonly id = "parallel";
-	readonly label = "Parallel";
+	readonly id: ParallelRoute;
+	readonly label: string;
 
-	/**
-	 * Always available: without a Parallel key, search runs on Stencil Cloud with a Stencil credential, else through
-	 * the keyless public MCP. Either way the results are Parallel's and report provider `parallel`.
-	 */
-	isAvailable(_authStorage: AuthStorage): boolean {
+	constructor(id: ParallelRoute = "parallel") {
+		super();
+		this.id = id;
+		this.label = SEARCH_PROVIDER_LABELS[id];
+	}
+
+	isAvailable(authStorage: AuthStorage): boolean {
+		if (this.id === "stencil-parallel") return peekStencilAuth(authStorage).status !== "missing";
+		if (this.id === "parallel-api") return authStorage.keys.source("parallel") !== undefined;
+		// Only automatic Parallel can also use public MCP.
 		return true;
 	}
 
+	override isExplicitlyAvailable(authStorage: AuthStorage): boolean {
+		// Let explicit Stencil searches report how to sign in rather than a generic availability error.
+		return this.id === "stencil-parallel" || this.isAvailable(authStorage);
+	}
+
 	override isKeyless(authStorage: AuthStorage): boolean {
+		if (this.id !== "parallel") return false;
 		return authStorage.keys.source("parallel") === undefined && !stencilRouteOpen(authStorage);
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
 		return searchParallel(
 			{
+				provider: this.id,
 				query: params.query,
 				num_results: params.numSearchResults ?? params.limit,
 				recency: params.recency,

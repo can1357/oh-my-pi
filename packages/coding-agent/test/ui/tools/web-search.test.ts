@@ -30,6 +30,21 @@ function searchCard(
 	return toolNode("web_search", view, bodyNodes(view?.body), "done", state);
 }
 
+test.each([
+	["stencil-parallel", "Stencil Parallel"],
+	["parallel-api", "Parallel API"],
+] as const)("the result card identifies the selected %s account", (provider, label) => {
+	createRoot(dispose => {
+		try {
+			const card = searchCard({ ...RESPONSE, provider });
+			const text = paintNode(staticEnvironment(currentTheme()), card, 100).rows.join("\n");
+			expect(Bun.stripANSI(text)).toContain(label);
+		} finally {
+			dispose();
+		}
+	});
+});
+
 test("a source card sends a muted excerpt to the native host only without a synthesized answer", () => {
 	createRoot(dispose => {
 		try {

@@ -239,6 +239,17 @@ describe("ModelRegistry", () => {
 			},
 		);
 
+		test("the Web picker lists automatic Parallel and both accounts without marking them free", () => {
+			const searches = create().getAvailable("search");
+			for (const choice of [
+				{ id: "parallel", name: "Parallel" },
+				{ id: "stencil-parallel", name: "Stencil Parallel", pricingStatus: "unknown" },
+				{ id: "parallel-api", name: "Parallel API", pricingStatus: "unknown" },
+			]) {
+				expect(searches).toContainEqual(expect.objectContaining({ provider: "web", api: "web-search", ...choice }));
+			}
+		});
+
 		test("all and kind pools expose keyless runners and authenticated TypeSafe models", () => {
 			let allowTypeSafeAuth = false;
 			const source = authStorage.keys.source.bind(authStorage.keys);

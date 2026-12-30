@@ -246,7 +246,7 @@ export type AuthStorageProtocol = {
 	/** Returns the lease id; the main thread holds the lease symbol. */
 	"sessions.restrict": RpcMethod<[provider: string, sessionId: string, identityKeys: readonly string[]], number>;
 	"sessions.unrestrict": RpcMethod<[provider: string, sessionId: string, lease: number], void>;
-	"sessions.permits": RpcMethod<[provider: string, sessionId: string, credentialId: number], boolean>;
+	"sessions.permits": RpcMethod<[provider: string, sessionId: string, credentialId: number | undefined], boolean>;
 	"sessions.release": RpcMethod<[provider: string, sessionId: string], boolean>;
 
 	"usage.reports": RpcMethod<[options?: WireUsageReportsOptions], UsageReport[] | null>;

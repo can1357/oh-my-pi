@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- The Web model picker now lists `web/stencil-parallel` and `web/parallel-api` alongside automatic `web/parallel` ([#25139](https://github.com/can1357/oh-my-pi/pull/25139) by [@mrpops2ko](https://github.com/mrpops2ko)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
