@@ -816,6 +816,44 @@ describe("google-vertex env auth", () => {
 		30_000,
 	);
 
+	it("sends the ADC token to a literal gateway baseUrl, as the documented override does (#21548)", async () => {
+		const model = buildModel({
+			id: "muse-spark-1.3",
+			name: "Muse Spark 1.3",
+			api: "openai-responses",
+			provider: "google-vertex",
+			baseUrl: "https://gateway.example.test/v1/projects/vertex-project/locations/global/publishers/meta/v1",
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 131_072,
+			maxTokens: 8_192,
+		});
+		const seen: Array<{ url: string; authorization: string | null }> = [];
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "global" }, async () => {
+			const events = stream(model, hello, {
+				apiKey: "<authenticated>",
+				fetch: async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
+					seen.push({ url, authorization: headers.get("authorization") });
+					if (url === METADATA_TOKEN_URL) {
+						return new Response(JSON.stringify({ access_token: "vertex-token", expires_in: 3600 }));
+					}
+					return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+				},
+			});
+			for await (const _ of events) {
+			}
+		});
+		expect(seen.filter(request => request.url.startsWith("https://gateway.example.test/"))).toEqual([
+			{
+				url: "https://gateway.example.test/v1/projects/vertex-project/locations/global/publishers/meta/v1/responses",
+				authorization: "Bearer vertex-token",
+			},
+		]);
+	});
+
 	it("accepts an Authorization header as the sole credential through streamSimple (#21548)", async () => {
 		const model = buildModel({
 			id: "muse-spark-1.3",

@@ -65,4 +65,8 @@ test("Vertex URL shape predicates and endpoint hosts", () => {
 		"aiplatform.us.rep.googleapis.com",
 		"europe-west4-aiplatform.googleapis.com",
 	]);
+	// A location is expanded into the URL authority: only letters, digits and `-` may reach it.
+	for (const location of ["a.evil.test#", "a.evil.test/x", "us@evil.test", "us\\evil"]) {
+		expect(() => resolveVertexEndpointHost(location)).toThrow("Invalid Vertex AI location");
+	}
 });
