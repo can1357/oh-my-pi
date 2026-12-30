@@ -77,6 +77,7 @@ function recordingPlayer(): { player: VocalizerPlayer; written: Float32Array[]; 
 function wavResult(samples: number[], sampleRate: number): speech.SpeechResult {
 	return {
 		audio: encodeWav(new Float32Array(samples), sampleRate),
+		format: "wav",
 		mimeType: "audio/wav",
 		usage: createAssistantMessage("").usage,
 	};

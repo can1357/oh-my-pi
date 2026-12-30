@@ -7,8 +7,8 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { PtySession } from "@oh-my-pi/pi-natives";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { Process, PtySession } from "@oh-my-pi/pi-natives";
+import { readLines, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { shellMounts, shellProcessCommand } from "../src/exec/shell-process";
 import type { ShellProcessSpec } from "../src/exec/shell-process-protocol";
 import type { Skill } from "../src/extensibility/skills";
@@ -177,6 +177,61 @@ describe("shell process on pipes", () => {
 			);
 
 			expect({ exitCode, printed }).toEqual({ exitCode: status, printed: "started\ntrapped\n" });
+		},
+		60_000,
+	);
+
+	it.skipIf(process.platform === "win32").each([
+		// The shell and its sleep both ignore TERM and HUP. Killing only
+		// the shell leaves the sleep running after its worker exits.
+		["SIGHUP", 129, `/bin/sh -c 'trap "" TERM HUP; sleep 30 & echo $!; wait'`],
+		["SIGTERM then SIGHUP", 143, `/bin/sh -c 'trap "" TERM HUP; sleep 30 & echo $!; wait'`],
+		// The outer shell ends at TERM and leaves the program without a parent.
+		["SIGTERM then SIGHUP", 143, `/bin/sh -c '/bin/sh -c "trap \\"\\" TERM HUP; echo \\$\\$; exec sleep 30"; true'`],
+	] as const)(
+		"%s ends the worker (%d) and a program ignoring both signals: %s",
+		async (signals, status, command) => {
+			const { application, args } = shellProcessCommand({ command });
+			const worker = Bun.spawn([application, ...args], { stdout: "pipe" });
+			let program: Process | null = null;
+			try {
+				const line = await withTimeout(readLines(worker.stdout).next(), 5_000, "program did not start");
+				program = Process.fromPid(Number(new TextDecoder().decode(line.value)));
+				if (!program) throw new Error("Program exited before hangup");
+				if (signals === "SIGTERM then SIGHUP") {
+					worker.kill("SIGTERM");
+					// Stay alive past the normal TERM grace until the terminal goes away.
+					expect(await program.waitForExit({ timeoutMs: 1_500 })).toBe(false);
+				}
+				process.kill(worker.pid, "SIGHUP");
+				expect(await withTimeout(worker.exited, 5_000, "worker survived hangup")).toBe(status);
+				expect(await program.waitForExit({ timeoutMs: 1_000 })).toBe(true);
+			} finally {
+				program?.signal(os.constants.signals.SIGKILL);
+				worker.kill("SIGKILL");
+				await worker.exited;
+			}
+		},
+		20_000,
+	);
+
+	it.skipIf(process.platform === "win32").each(["bash", "/bin/sh"])(
+		"direct SIGTERM lets %s finish an EXIT trap longer than the daemon stop deadline",
+		async program => {
+			// A bare bash runs inside the engine. An absolute path starts an OS process.
+			// The foreground program announces readiness. Killing it before the shell
+			// would start EXIT through errexit, then interrupt cleanup with TERM.
+			const script = `set -e
+cleanup() { echo cleaning; sleep 6; echo cleaned; }
+trap cleanup EXIT
+trap "exit 143" TERM
+/bin/sh -c 'echo ready; exec sleep 12'`;
+			const { exitCode, printed } = await terminate(
+				`${quotePosixArgv([program, "-c", script])}; echo after`,
+				"SIGTERM",
+			);
+
+			expect({ exitCode, printed }).toEqual({ exitCode: 143, printed: "ready\ncleaning\ncleaned\n" });
 		},
 		60_000,
 	);
@@ -380,6 +435,16 @@ describe.skipIf(process.platform === "win32")("shell process on a pseudo-termina
 
 		expect(await shell.done).toBe(3);
 		expect(shell.output()).toBe("stdio-tty\nvia-dev-tty\n");
+	}, 60_000);
+
+	it("passes an interrupt to a foreground nohup program", async () => {
+		// Only the terminal sends it: the program has to stay in the foreground group.
+		const shell = onTerminal("nohup /bin/sh -c 'echo started; exec sleep 60'", os.tmpdir());
+		await shell.seen("started");
+
+		shell.session.write("\x03");
+
+		expect(await shell.done).toBe(130);
 	}, 60_000);
 
 	it("stops at an interrupt that kills its foreground program", async () => {

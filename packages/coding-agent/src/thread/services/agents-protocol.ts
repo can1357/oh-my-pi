@@ -73,7 +73,6 @@ export type AgentLifecycleProtocol = {
 	park: RpcMethod<[id: string], void>;
 	ensureLive: RpcMethod<[id: string], AgentSessionHandle>;
 	release: RpcMethod<[id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions], boolean>;
-	releaseDescendants: RpcMethod<[rootId: string], void>;
 };
 
 /** `IrcBusApi` over the link. */
