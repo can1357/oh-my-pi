@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
 import { evalToolSandbox, PYTHON_INTEGRATION } from "../helpers/codingagen-11";
 
@@ -29,10 +30,37 @@ const CELLS = {
 	].join("\n"),
 };
 
-async function runCell(language: "js" | "py"): Promise<Record<string, unknown>> {
-	await fs.mkdir(path.join(sandbox.dir(), "sub"));
-	const session = sandbox.session({});
-	const result = await new EvalTool(session).execute("call", { language, code: CELLS[language], timeout: 60 });
+const TIMEOUT_CASES = {
+	js: ["sh('sleep 5')", "sh`sleep 5`", "sh('sleep 5', { timeout: 60 })", "sh('sleep 5', { timeout: 0 })"],
+	py: ["sh('sleep 5')", "sh('sleep 5', 60)", "sh('sleep 5', 0)"],
+};
+
+function timeoutCell(language: "js" | "py", expr: string): string {
+	if (language === "js") {
+		return [
+			"let failure = null;",
+			`try { await ${expr}; } catch (error) { failure = { name: error.name, code: error.exitCode ?? null, message: error.message }; }`,
+			"print('RESULT ' + JSON.stringify({ failure }));",
+		].join("\n");
+	}
+	return [
+		"import json",
+		"failure = None",
+		"try:",
+		`    ${expr}`,
+		"except ShellError as error:",
+		"    failure = {'name': type(error).__name__, 'code': error.exit_code, 'message': str(error)}",
+		"print('RESULT ' + json.dumps({'failure': failure}))",
+	].join("\n");
+}
+
+async function runCell(
+	session: ToolSession,
+	language: "js" | "py",
+	code: string,
+	callId = "call",
+): Promise<Record<string, unknown>> {
+	const result = await new EvalTool(session).execute(callId, { language, code, timeout: 60 });
 	const text = result.content.map(part => (part.type === "text" ? part.text : "")).join("");
 	const line = text.split("\n").find(entry => entry.startsWith("RESULT "));
 	if (!line) throw new Error(`no RESULT line in eval output:\n${text}`);
@@ -46,11 +74,25 @@ describe("eval sh helper", () => {
 		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
 			`${language}: quotes arguments, starts each command in the session cwd, and throws ShellError without backgrounding`,
 			async () => {
-				expect(await runCell(language)).toEqual({
+				await fs.mkdir(path.join(sandbox.dir(), "sub"));
+				expect(await runCell(sandbox.session({}), language, CELLS[language])).toEqual({
 					quoted: QUOTED[language],
 					cwd: await fs.realpath(sandbox.dir()),
 					failure: { name: "ShellError", code: 3, output: "boom\n" },
 				});
+			},
+		);
+
+		it.skipIf(language === "py" && !PYTHON_INTEGRATION)(
+			`${language}: reports the effective timeout in ShellError when tools.maxTimeout caps the command`,
+			async () => {
+				// One cell per case keeps each 0.25s command well below the 1s minimum eval cell timeout.
+				const session = sandbox.session({ "tools.maxTimeout": 0.25 });
+				for (const [index, expr] of TIMEOUT_CASES[language].entries()) {
+					expect(await runCell(session, language, timeoutCell(language, expr), `call-${index}`)).toEqual({
+						failure: { name: "ShellError", code: null, message: "$ sleep 5: timed out after 0.25s" },
+					});
+				}
 			},
 		);
 	}

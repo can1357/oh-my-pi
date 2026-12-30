@@ -102,12 +102,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		}
 		const { output, exitCode, timedOut, timeout } = await globalThis.__omp_call_tool__("__shell__", args);
 		if (exitCode === 0) return output;
-		const effectiveTimeout = timeout ?? args.timeout;
-		const status = timedOut
-			? effectiveTimeout > 0
-				? `timed out after ${effectiveTimeout}s`
-				: "timed out"
-			: `exited with code ${exitCode}`;
+		const status = timedOut ? `timed out after ${timeout}s` : `exited with code ${exitCode}`;
 		const error = new Error(`$ ${args.command}: ${status}${output ? `\n${output.trimEnd()}` : ""}`);
 		error.name = "ShellError";
 		error.exitCode = exitCode;

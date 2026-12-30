@@ -200,7 +200,7 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 			error: "timed out",
 			...jobStatus,
 		});
-		return { output, timedOut: true, ...(seconds > 0 ? { timeout: seconds } : {}) };
+		return { output, timedOut: true, timeout: seconds };
 	}
 	if (result.cancelled) {
 		signal?.throwIfAborted();
