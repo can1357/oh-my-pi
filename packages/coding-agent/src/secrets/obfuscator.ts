@@ -237,12 +237,14 @@ function groupClose(source: string, open: number): number {
 }
 
 /**
- * Most UTF-16 units a regex fragment can match, where an assertion counts one
- * unit for the character it may read and every other atom two (an upper bound
- * for one code point). Backreferences, nested lookarounds, unbounded
- * quantifiers and syntax not read here give {@link UNBOUNDED_SPAN}.
+ * Most UTF-16 code units a regex fragment consumes, as the engine counts them. A
+ * `u`-flag pattern reads code points, so `.`, a class and `\D \W \S` take up to two
+ * units; a braced escape takes the units of its code point, and an escaped surrogate
+ * pair is one code point. An assertion counts one unit for the character it may read.
+ * Backreferences, nested lookarounds, unbounded quantifiers and syntax not read here
+ * give {@link UNBOUNDED_SPAN}.
  */
-function fragmentSpan(source: string): number {
+function fragmentSpan(source: string, unicode: boolean): number {
 	let at = 0;
 	const bail = (): number => {
 		at = source.length;
@@ -299,11 +301,45 @@ function fragmentSpan(source: string): number {
 			return 1;
 		}
 		if (/[1-9k]/.test(next)) return bail();
-		if (next === "x" && /^[0-9a-fA-F]{2}/.test(source.slice(at + 2, at + 4))) at += 4;
-		else if (next === "u" && /^[0-9a-fA-F]{4}/.test(source.slice(at + 2, at + 6))) at += 6;
-		else if (next === "c" && /^[A-Za-z]/.test(source.slice(at + 2, at + 3))) at += 3;
-		else at += 2;
-		return 2;
+		if (next === "D" || next === "W" || next === "S") {
+			at += 2;
+			return unicode ? 2 : 1;
+		}
+		if (next === "x" && /^[0-9a-fA-F]{2}/.test(source.slice(at + 2, at + 4))) {
+			at += 4;
+			return 1;
+		}
+		if (next === "u" && /^[0-9a-fA-F]{4}/.test(source.slice(at + 2, at + 6))) {
+			at += 6;
+			// Under `u` a high-surrogate escape and the low one after it are one code point, one atom.
+			if (
+				unicode &&
+				/^[dD][89abAB]/.test(source.slice(at - 4, at)) &&
+				/^\\u[dD][c-fC-F]/.test(source.slice(at, at + 6))
+			) {
+				at += 6;
+				return 2;
+			}
+			return 1;
+		}
+		if (next === "u" && unicode && /^\{[0-9a-fA-F]+\}/.test(source.slice(at + 2))) {
+			const close = source.indexOf("}", at);
+			const codePoint = Number.parseInt(source.slice(at + 3, close), 16);
+			at = close + 1;
+			return codePoint > 0xffff ? 2 : 1;
+		}
+		if (next === "c" && /^[A-Za-z]/.test(source.slice(at + 2, at + 3))) {
+			at += 3;
+			return 1;
+		}
+		if ((next === "p" || next === "P") && unicode && source[at + 2] === "{") {
+			const close = source.indexOf("}", at);
+			if (close < 0) return bail();
+			at = close + 1;
+			return 2;
+		}
+		at += 2;
+		return 1;
 	};
 	const atom = (): number => {
 		const char = source[at]!;
@@ -312,7 +348,7 @@ function fragmentSpan(source: string): number {
 			const end = classEnd(source, at);
 			if (end < 0) return bail();
 			at = end;
-			return 2;
+			return unicode ? 2 : 1;
 		}
 		if (char === "\\") return escape();
 		if (char === "*" || char === "+" || char === "?") return bail();
@@ -320,8 +356,13 @@ function fragmentSpan(source: string): number {
 			at++;
 			return 1;
 		}
-		at += source.codePointAt(at)! > 0xffff ? 2 : 1;
-		return 2;
+		if (char === ".") {
+			at++;
+			return unicode ? 2 : 1;
+		}
+		const codePoint = source.codePointAt(at)!;
+		at += codePoint > 0xffff ? 2 : 1;
+		return codePoint > 0xffff ? 2 : 1;
 	};
 	const widest = disjunction();
 	return at < source.length ? UNBOUNDED_SPAN : widest;
@@ -331,7 +372,7 @@ function fragmentSpan(source: string): number {
  * The widest span of any lookbehind in `source`: how many units before its
  * position it reads. {@link UNBOUNDED_SPAN} when one cannot be bounded.
  */
-function regexLookbehindSpan(source: string): number {
+function regexLookbehindSpan(source: string, unicode: boolean): number {
 	let widest = 0;
 	for (let at = 0; at < source.length; at++) {
 		const char = source[at];
@@ -343,7 +384,7 @@ function regexLookbehindSpan(source: string): number {
 		} else if (char === "(" && (source.startsWith("(?<=", at) || source.startsWith("(?<!", at))) {
 			const close = groupClose(source, at);
 			if (close < 0) return UNBOUNDED_SPAN;
-			widest = Math.max(widest, fragmentSpan(source.slice(at + 4, close)));
+			widest = Math.max(widest, fragmentSpan(source.slice(at + 4, close), unicode));
 		}
 	}
 	return widest;
@@ -1066,7 +1107,10 @@ export class SecretObfuscator {
 	lookbehindSpan(): number {
 		let widest = 0;
 		for (const { regex } of this.#regexEntries) {
-			widest = Math.max(widest, regex.unicodeSets ? UNBOUNDED_SPAN : regexLookbehindSpan(regex.source));
+			widest = Math.max(
+				widest,
+				regex.unicodeSets ? UNBOUNDED_SPAN : regexLookbehindSpan(regex.source, isUnicode(regex)),
+			);
 		}
 		return widest;
 	}
