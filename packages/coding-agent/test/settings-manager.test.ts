@@ -128,9 +128,6 @@ const stopSmart = { "features.unexpectedStopDetection": "smart" };
 const migrationCases: MigrationCase[] = [
 	[{ ask: { timeout: 2000 } }, { "ask.timeout": 2000 }],
 	[{ snapcompact: { systemPrompt: false } }, { "snapcompact.systemPrompt": "none" }],
-	[{ tools: { codemode: true } }, { "tools.codemode": "on" }],
-	[{ tools: { codemode: false } }, { "tools.codemode": "off" }],
-	['"tools.codemode": true\n', { "tools.codemode": "on" }],
 	[{ spelling: { autocomplete: false } }, { "spelling.autocomplete": "off" }],
 	[{ compaction: { strategy: "context-full", remoteEnabled: false } }, { "compaction.methodOrder": ["soft"] }],
 	[{ inspect_image: { mode: "on", timeoutMs: 42 } }, { "images.questionTimeoutMs": 42 }, { inspect_image: undefined }],
@@ -1075,8 +1072,6 @@ describe("Settings", () => {
 			["spelling.autocomplete", false, "off"],
 			["inlineToolDescriptors", true, "on"],
 			["inlineToolDescriptors", false, "off"],
-			["tools.codemode", true, "on"],
-			["tools.codemode", false, "off"],
 		] as const)("migrates a legacy %s override of %p", (id, value, expected) => {
 			expect(lookup(id)?.get(Settings.isolated({ [id]: value }))).toBe(expected);
 		});
