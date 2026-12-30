@@ -655,7 +655,7 @@ function describePartialName(lines: readonly string[], symbol: string, line = 1)
 	for (const [index, text] of lines.entries()) {
 		if (nearest && Math.abs(index + 1 - line) >= Math.abs(nearest.line - line)) continue;
 		if (!text.toLowerCase().includes(part)) continue;
-		const name = text.match(/[\w$]+/g)?.find(word => word.toLowerCase().includes(part));
+		const name = text.match(/[\p{ID_Continue}$]+/gu)?.find(word => word.toLowerCase().includes(part));
 		if (name) nearest = { name, line: index + 1 };
 	}
 	return nearest && `only part of "${nearest.name}" on line ${nearest.line}, pass the whole name`;
