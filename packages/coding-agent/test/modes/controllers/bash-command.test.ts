@@ -266,8 +266,14 @@ describe("bash shortcut command", () => {
 
 	it("forwards composer keystrokes to a running PTY command until it exits (#17210)", async () =>
 		withPtyEnv(async () => {
+			// The executor only resolves this path and checks it exists; the test
+			// never spawns it, so a test-local `zsh` file keeps the test independent
+			// of whether the host has a system zsh.
+			const shellDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-zsh-"));
+			const zshPath = path.join(shellDir, "zsh");
+			await Bun.write(zshPath, "");
 			const { ctx, executeBash, run } = createCwdContext("/tmp", {
-				shellPath: "/bin/zsh",
+				shellPath: zshPath,
 				settings: { "bash.direnv": "off" },
 			});
 			// This run must take the PTY path, so its resolved shell is supported.
@@ -328,8 +334,9 @@ describe("bash shortcut command", () => {
 				});
 			});
 			const pressed: Record<string, boolean> = {};
+			let pending: Promise<void> | undefined;
 			try {
-				const pending = run("read -k 1 answer");
+				pending = run("read -k 1 answer");
 				await Promise.resolve();
 				// The executor commits to the PTY and arms key forwarding before its
 				// async direnv preflight and native start, while nothing is written.
@@ -402,7 +409,12 @@ describe("bash shortcut command", () => {
 				expect(passthrough).toBe(false);
 				expect(interceptors).toHaveLength(0);
 			} finally {
+				// Cancel a still-pending run and let it settle before restoring the
+				// native PTY spies, so the executor cannot fall through to a real shell.
+				finished.resolve({ exitCode: undefined, cancelled: true, timedOut: false });
+				if (pending) await pending;
 				vi.restoreAllMocks();
+				await fs.rm(shellDir, { recursive: true, force: true });
 			}
 		}));
 
