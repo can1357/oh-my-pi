@@ -164,7 +164,7 @@ omp say "hello world" --out /tmp/hello.wav
 
 ## Let omp create audio files
 
-Turn on `speechgen.enabled` to give omp a tool that writes speech to an audio file. Ask for it in plain language:
+Turn on `generate_media.enabled` to let omp write speech to an audio file. The same setting lets it create images and other media. Ask for it in plain language:
 
 ```text
 Read the release notes in CHANGELOG.md and save a one-minute spoken summary to summary.wav.
@@ -182,7 +182,7 @@ The tool uses the `speech` role. By default that is the local voice, which write
 | `stt.enabled` | `false` | Turns dictation on. |
 | `stt.submitTrigger` | `never` | When dictation sends the prompt. |
 | `stt.language` | `en` | Language to transcribe. |
-| `speechgen.enabled` | `false` | Lets omp write speech to audio files. |
+| `generate_media.enabled` | `false` | Lets omp write speech to audio files, and create images and other media. |
 | `tts.localVoice` | `harper` | Local voice for audio files and `omp say`. |
 | `tts.localSpeed` | `1` | Speaking rate for audio files and `omp say`, from `0.8` to `1.3`. |
 
