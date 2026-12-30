@@ -137,7 +137,7 @@ describe("provider endpoint type (models.yml `type`)", () => {
 		});
 	});
 
-	test("custom-named lm-studio discovery stamps lm-studio", async () => {
+	test("custom-named LM Studio discovery preserves tool schemas on handoffs", async () => {
 		const fetch: FetchImpl = async input =>
 			String(input) === "http://lms.example.invalid:1234/v1/models"
 				? Response.json({ data: [{ id: "local-model" }] })
@@ -154,7 +154,10 @@ describe("provider endpoint type (models.yml `type`)", () => {
 			fetch,
 		);
 		await registry.refreshProvider("desk-lms", "online");
-		expect(registry.find("desk-lms", "local-model")?.providerType).toBe("lm-studio");
+		expect(registry.find("desk-lms", "local-model")).toMatchObject({
+			providerType: "lm-studio",
+			compat: { handoffToolChoice: "omit" },
+		});
 	});
 
 	test("an explicit type applies to generic model-list discovery", async () => {
