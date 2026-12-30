@@ -287,7 +287,7 @@ export const astEditPresenter: ToolPresenter<AstEditArgs, AstEditDetails> = {
 				<ScopeStats details={details} />,
 			],
 			preview: { lines: AST_EDIT_PREVIEW_ROWS },
-			term,
+			term: details?.applied ? { ...term, lineChanges: { added, removed } } : term,
 		};
 	},
 };
