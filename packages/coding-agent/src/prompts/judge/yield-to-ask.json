@@ -1,6 +1,6 @@
 {
 	"asks_greenlight": {
-		"instructions": "Does `assistant_reply` yield while asking, inviting, or offering for the user to confirm, approve, trigger, or choose among concrete next actions or concrete decision questions so the assistant can proceed (e.g. 'say the word', 'say \"commit\"', 'want me to...', 'should I...', 'if you want, I can...', 'which option?', 'Questions for you', 'Your call')?",
+		"instructions": "Does `assistant_reply` yield while asking, inviting, or offering for the user to confirm, approve, trigger, or choose among concrete next actions or concrete decision questions so the assistant can proceed (e.g. 'say the word', 'say \"launch\"', 'want me to...', 'should I...', 'if you want, I can...', 'which option?', 'Questions for you', 'Your call')?",
 		"criteria": {
 			"true": "Explicitly invites the user to confirm, trigger, pick options, or answer concrete decision questions for the assistant to act on.",
 			"false": "Simply reports completed results or facts, gives instructions solely for the user to run themselves, or ends with a generic pleasantry like 'anything else?'."
@@ -10,14 +10,21 @@
 		"instructions": "What best describes what `assistant_reply` is yielding for?",
 		"criteria": {
 			"remainder": "A direct unfinished part of `user_request` (apply a diagnosed fix, implement planned edits, run remaining tests/checks, launch prepared subagents, continue the requested task).",
-			"commit_ship": "Primarily asking whether to commit, push, land, merge, tag, release, or deploy finished work.",
-			"decision": "Asking the user to choose among options (A vs B, 1/2/3), toggle multiple proposed actions, or answer concrete policy/design questions.",
+			"commit_ship": "An end-of-work git, PR, or release wrap-up for finished work (asking whether to commit, push, land, merge, open a PR, tag, release, or deploy).",
+			"decision": "Asking the user to choose among substantive options (A vs B, 1/2/3), toggle multiple proposed actions, or answer concrete policy/design questions.",
 			"optional_extra": "Offering an unrequested bonus follow-up, cleanup, or separate tangent beyond `user_request`.",
 			"none": "Not asking the user to approve, trigger, or choose assistant work."
 		}
 	},
+	"end_of_work_wrapup": {
+		"instructions": "Is the offered or gated action solely an end-of-work git, PR, or release wrap-up for already-finished work (e.g. 'should I commit?', 'should I push?', 'say \"commit\"', 'want me to open a PR?', 'commit now or leave uncommitted?', 'ready to merge/tag/deploy?') rather than unfinished code/test work or substantive task decisions?",
+		"criteria": {
+			"true": "The requested work is already done and the assistant only asks whether/how to commit, push, land, merge, open a PR, tag, release, or deploy.",
+			"false": "The assistant is asking about unfinished edits, fixes, tests, subagent work, or substantive non-git decisions, or no action is offered."
+		}
+	},
 	"trigger_phrase": {
-		"instructions": "Does `assistant_reply` explicitly tell the user to reply with a trigger word, quoted command, or verbal go-ahead to proceed (e.g. 'say the word', 'say \"commit\"', 'say \"launch\"', 'say go', 'just say', 'give the go-ahead', 'unless you say otherwise')?",
+		"instructions": "Does `assistant_reply` explicitly tell the user to reply with a trigger word, quoted command, or verbal go-ahead to proceed (e.g. 'say the word', 'say \"launch\"', 'say go', 'just say', 'give the go-ahead', 'unless you say otherwise')?",
 		"criteria": {
 			"true": "Explicitly prompts the user for a trigger word/phrase or verbal go-ahead.",
 			"false": "Does not use an explicit trigger-word or verbal go-ahead phrasing."

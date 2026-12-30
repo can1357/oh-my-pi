@@ -74,7 +74,7 @@ use crate::bash::{
 	event::{AssignScope, Event, EventData, EventMask, Origin, OriginChain, OriginLink},
 	fd::{FdOrigin, FdRef, FdTable},
 	fs::File,
-	host::{EnvView, Host, StdFd, Verdict},
+	host::{EnvView, ExtProc, Host, StdFd, Verdict},
 	ids::{CallId, CmdTag, Dialect, JobId, JobToken, ModeId, RunId, ToolRef, UnitId, Vpid},
 	image::Records,
 	ir::{self, Unit},
@@ -2890,6 +2890,43 @@ impl Shell {
 
 	pub(crate) fn unit_live(&self, token: JobToken) -> bool {
 		self.k.units.values().any(|u| u.token == token)
+	}
+
+	/// Take over everything this run started, before its process shell stops:
+	/// hand out the running programs, so that cancellation unwinding their
+	/// frames does not arm the spawner's independent TERM-to-KILL timer, and
+	/// attach the `nohup` trees, which have no shell left to outlive.
+	pub(crate) fn take_run_externals(&mut self, run: RunId) -> Vec<Box<dyn ExtProc>> {
+		let mut programs = Vec::new();
+		for p in &mut self.procs {
+			if p.lineage.run() != run || p.lineage.unit.is_some() {
+				continue;
+			}
+			if p.lineage.detached {
+				let attached = crate::bash::Lineage { detached: false, ..*p.lineage };
+				p.lineage.set(attached, run);
+			}
+			for scratch in p.frames.iter_mut().filter_map(|f| f.scratch.as_mut()) {
+				match std::mem::take(&mut scratch.live) {
+					Live::Ext(mut child) => {
+						child.take_custody();
+						programs.push(child);
+					},
+					other => scratch.live = other,
+				}
+			}
+		}
+		programs
+	}
+
+	/// A queued root result can precede the cancel request or a nested
+	/// shell finishing its TERM or EXIT trap. Detached trees outlive it.
+	pub(crate) fn cancellation_pending(&self, run: RunId) -> bool {
+		self.k.ctl.word() & CANCEL != 0
+			|| self
+				.procs
+				.iter()
+				.any(|p| p.trap_frames != 0 && p.lineage.run() == run && !p.lineage.detached)
 	}
 
 	/// Signal one tracked command, even when it has been disowned.
