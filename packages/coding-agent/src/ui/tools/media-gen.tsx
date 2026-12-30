@@ -8,7 +8,7 @@
  * Terminal look: `default` (`src/ui/styles/tools/default.ts`).
  */
 import { formatBytes } from "@oh-my-pi/pi-utils";
-import type { MediaGenDetails } from "../../tools/media-gen";
+import type { SavedMedia } from "../../tools/media-files";
 import { PREVIEW_LIMITS, sanitizeDisplayWarning, shortenPath } from "../../utils/render-utils";
 import type { ToolHead, ToolPresenter } from "./contract";
 import { resultText } from "./default";
@@ -54,8 +54,8 @@ function mediaHead(args: MediaGenArgs = {}): ToolHead {
 	};
 }
 
-/** Presenter of the `generate_media` tool. */
-export const mediaGenPresenter: ToolPresenter<MediaGenArgs, MediaGenDetails> = {
+/** Presenter of `generate_media` calls in saved sessions; the `media` eval prelude replaced that tool. */
+export const mediaGenPresenter: ToolPresenter<MediaGenArgs, { files?: SavedMedia[] }> = {
 	merge: true,
 	call: args => ({ head: mediaHead(args), term: { look: "default" } }),
 	result(result, state, args) {
