@@ -75,6 +75,25 @@ afterEach(() => {
 	vi.restoreAllMocks();
 });
 
+it("names the unset quick-cycle roles and tells the user where to assign them", async () => {
+	const t = createInputContext({
+		session: { settings: Settings.isolated(), cycleRoleModels: async () => undefined },
+	});
+	const settingsState = beginSettingsTest();
+	try {
+		await Settings.init({ inMemory: true });
+		await new InputController(t.ctx).cycleRoleModel();
+	} finally {
+		restoreSettingsTestState(settingsState);
+	}
+	const message = t.fn.showStatus.mock.calls.at(-1)?.[0];
+	expect(message).toContain("smol");
+	expect(message).toContain("slow");
+	expect(message).not.toContain("default");
+	expect(message).toContain("/model");
+	expect(message).toContain("Roles");
+});
+
 describe("focused subagent view slash commands", () => {
 	it("resumes the focused session for . and c", async () => {
 		for (const shortcut of [".", "c"]) {
@@ -199,6 +218,22 @@ describe("focused subagent view slash commands", () => {
 		expect(t.view.cycleRoleModels).toHaveBeenCalledTimes(1);
 		expect(main.cycleThinkingLevel).not.toHaveBeenCalled();
 		expect(main.cycleRoleModels).not.toHaveBeenCalled();
+	});
+
+	it("points a focused subagent to the main model hub when its assigned role models are unavailable", async () => {
+		const viewSettings = Settings.isolated({ modelRoles: { smol: "missing/fast", slow: "missing/strong" } });
+		const t = createFocused({ settings: viewSettings, cycleRoleModels: async () => undefined });
+		const settingsState = beginSettingsTest();
+		try {
+			await Settings.init({ inMemory: true });
+			await t.controller.cycleRoleModel("backward");
+		} finally {
+			restoreSettingsTestState(settingsState);
+		}
+		const message = t.fn.showStatus.mock.calls.at(-1)?.[0];
+		expect(message).toContain("/model");
+		expect(message).toContain("main session");
+		expect(message).not.toContain("Unset");
 	});
 
 	it.each(["/compact", "/usage reset", "/usage reset anthropic/active", "/jobs kill all", "/jobs kill job-1"])(
