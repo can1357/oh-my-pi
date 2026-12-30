@@ -83,6 +83,19 @@ describe("read range arguments", () => {
 		);
 	});
 
+	it("folds a repeated-colon list on an extensionless file before checking range arguments", async () => {
+		await Bun.write(temp.join("Makefile"), `${Array.from({ length: 40 }, (_, i) => `line ${i + 1}`).join("\n")}\n`);
+		expect(await readText({ path: "Makefile:1-3,:-3", raw: true })).toBe(
+			"line 1\nline 2\nline 3\nline 38\nline 39\nline 40\n",
+		);
+		expect(await readText({ path: "Makefile:1-3,:-3", range: "1-3,-3", raw: true })).toBe(
+			"line 1\nline 2\nline 3\nline 38\nline 39\nline 40\n",
+		);
+		await expect(readText({ path: "Makefile:1-3,:-3", limit: 5 })).rejects.toThrow(
+			"Put the line range in path instead: Makefile:1-5",
+		);
+	});
+
 	it("translates range arguments after agent-loop validation", async () => {
 		const validated = validateAgentToolArguments(
 			tool as never,

@@ -301,6 +301,18 @@ describe("McpProtocolHandler", () => {
 		}
 	});
 
+	it("keeps an opaque URI on MCP when the filesystem split leaves part of the tail on the filename", async () => {
+		const router = InternalUrlRouter.instance();
+		// `splitPathAndSel` reads this as file `custom:L5` with selector `30`, not as `custom` with `:L5:30`.
+		expect(router.canResolve("custom:L5:30")).toBe(true);
+		serveText("custom-server", "custom:L5:30", "l5 resource body");
+		expect(readText(await read("custom:L5:30"))).toContain("l5 resource body");
+
+		// A genuine selector collision stays local by default; `mcp://` still addresses the resource.
+		expect(router.canResolve("custom:img")).toBe(false);
+		expect(router.canResolve("mcp://custom:img")).toBe(true);
+	});
+
 	it("reads an opaque `name:rest` as a plain path when no MCP manager is available", async () => {
 		const temp = TempDir.createSync("omp-mcp-no-manager-");
 		try {
