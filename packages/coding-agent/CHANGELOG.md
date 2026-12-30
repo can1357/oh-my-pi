@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` for a `google/<model>` that `modelRoles.web` names, when the `google` provider has no Developer API key; the search goes to the Vertex endpoint, and the automatic web chain does not pick a Google model on that key alone ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
@@ -261,7 +265,6 @@
 
 ### Fixed
 
-- Gemini web search accepts `GOOGLE_CLOUD_API_KEY` when the `google` provider has no Developer API key, sending the search to the Vertex endpoint ([#12056](https://github.com/can1357/oh-my-pi/issues/12056), [#20412](https://github.com/can1357/oh-my-pi/pull/20412) by [@JamieJ5926](https://github.com/JamieJ5926))
 - An extension that takes over a provider registered by another extension now keeps its own request, image, web search, and discovery hooks and rules, and a rejected takeover leaves the current one untouched.
 - Pressing Escape right after approving a plan or continuing with `.` stops only that turn, instead of sometimes rewinding the session to before your last typed prompt and dropping the work since.
 
