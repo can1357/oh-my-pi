@@ -5,6 +5,9 @@
 ### Fixed
 
 - In `bash` with `set -m`, `wait $!` no longer hangs after `kill -STOP $!` stops a background pipeline, and `jobs` shows it as stopped ([#25192](https://github.com/can1357/oh-my-pi/pull/25192) by [@eggpeat](https://github.com/eggpeat))
+### Changed
+
+- `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
 ## [19.9.1] - 2026-12-30
 
