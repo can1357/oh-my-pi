@@ -34,8 +34,12 @@ import type {
 	ComputerWorkerOutbound,
 } from "@oh-my-pi/pi-coding-agent/tools/computer/protocol";
 import { ComputerSupervisor } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
+import { THREAD_SERVICES } from "@oh-my-pi/pi-coding-agent/thread/services/index";
+import { toWorkerCustomTool } from "@oh-my-pi/pi-coding-agent/thread/services/integrations";
+import type { CommitRecordsProbe } from "./fixtures/commit-records-worker";
 import { IsolatedDaemon } from "./fixtures/daemon-harness";
 import { PYTHON_INTEGRATION } from "./helpers/codingagen-11";
+import { type ServiceWorker, startServiceWorker } from "./helpers/service-worker";
 import { cleanupTempDirs, git, initRepo, tempDir } from "./helpers/tcodingagen38";
 
 const HOUR = 3_600_000;
@@ -1115,6 +1119,31 @@ describe("recorded commits", () => {
 		expect(await subjects(repo)).toEqual(["release"]);
 	}, 60_000);
 
+	it("records what a run committed before it moved to the background only in worktrees used by then", async () => {
+		const [repo, later, late] = [await repository(), await repository("later"), await repository("late")];
+		const made = path.join(root, "made");
+		await fs.mkdir(made);
+		const started = Date.now() - 10_000;
+		const end = start(repo, 10_000);
+		const endNested = watch.run(made, true);
+		await commit(later, "user's", "x.ts", 5_000);
+		await commit(late, "agent's", "x.ts", 5_000);
+		await initRepo(made);
+		await commit(made, "nested call's", "x.ts", 5_000);
+		// Moves to the background.
+		end();
+		// The session first writes here only now.
+		await wrote(path.join(later, "a.ts"));
+		// The run also wrote here before it moved, which is reported once it ends.
+		await wrote(path.join(late, "a.ts"));
+		watch.wrote(path.join(late, "a.ts"), started);
+		endNested();
+		end();
+		expect(await subjects(later)).toEqual([]);
+		expect(await subjects(late)).toEqual(["agent's"]);
+		expect(await subjects(made)).toEqual(["nested call's"]);
+	});
+
 	it("records nothing while a job that a command left in the background runs", async () => {
 		const repo = await repository();
 		const go = path.join(root, "go");
@@ -1179,5 +1208,81 @@ describe("recorded commits", () => {
 		const code = `Bun.spawnSync(["sh", "-c", ${JSON.stringify(`${COMMIT} spawned`)}], { cwd: ${JSON.stringify(repo)} });\nawait sh(${JSON.stringify(`${COMMIT} shell`)});`;
 		await new EvalTool(session(repo)).execute("call", { language: "js", code, timeout: 60 });
 		expect(await subjects(repo)).toEqual(["shell", "spawned"]);
+	}, 60_000);
+});
+
+describe("commits recorded for subagents on a worker thread", () => {
+	const workers: ServiceWorker<CommitRecordsProbe>[] = [];
+
+	async function startWorker(): Promise<CommitRecordsProbe> {
+		const url = new URL("./fixtures/commit-records-worker.ts", import.meta.url);
+		const worker = await startServiceWorker<CommitRecordsProbe>(url, [...THREAD_SERVICES]);
+		workers.push(worker);
+		return worker.probe;
+	}
+
+	afterEach(async () => {
+		await Promise.all(workers.splice(0).map(worker => worker.stop()));
+	});
+
+	it("leaves a call of a tool that a cell on the main thread defined to the subagent's cell that makes it", async () => {
+		const [repo, elsewhere] = [await repository(), await repository("elsewhere")];
+		const subagent = await startWorker();
+		const owner: ToolSession = session(repo, {
+			settings: Settings.isolated({ "bashInterceptor.enabled": false, "eval.tools.enabled": true }),
+			getToolContext: () => ({}) as AgentToolContext,
+			getToolByName: () => new BashTool(owner) as unknown as AgentTool,
+		});
+		const code = `tool(async function release() { await tool.bash(${JSON.stringify({ command: `${COMMIT} release` })}); });`;
+		await new EvalTool(owner).execute("define", { language: "js", code, timeout: 60 });
+		const [release] = createEvalCustomTools(owner, await describeEvalTools(owner, ["release"]));
+		const view = toWorkerCustomTool(release!);
+		// The tool commits in its own session's folder, which the subagent never used.
+		await subagent.callFromCell(journal.dir, elsewhere, view, false);
+		expect(await subjects(repo)).toEqual(["release"]);
+		await subagent.callFromCell(journal.dir, elsewhere, view, true);
+		expect(await git(repo, ["log", "-2", "--format=%s"])).toBe("release\nrelease\n");
+		expect(await subjects(repo)).toEqual(["release"]);
+		await subagent.call(view);
+		expect(await subjects(repo)).toEqual(["release", "release"]);
+	}, 60_000);
+
+	it.each([
+		["the main thread", "a worker"],
+		["a worker", "the main thread"],
+		["a worker", "another worker"],
+	])(
+		"records a commit made with git -C on %s in a worktree that the session only wrote in on %s",
+		async (committer, writer) => {
+			const [repo, other] = [await repository(), await repository("other")];
+			const [first, second] = [await startWorker(), await startWorker()];
+			const commitOn = async (command: string) => {
+				if (committer === "a worker") await first.run(journal.dir, repo, command);
+				else await new BashTool(session(repo)).execute("call", { command });
+			};
+			// The committing thread has read the journal before the session writes in the other worktree.
+			await commitOn("true");
+			const file = path.join(other, "a.ts");
+			if (writer === "the main thread") await wrote(file);
+			else await second.write(journal.dir, file);
+			// Not after `cd`, which the bash tool takes for the folder of the command.
+			await commitOn(`${COMMIT.replace("git", `git -C '${other}'`)} generated`);
+			expect(await subjects(other)).toEqual(["generated"]);
+		},
+		60_000,
+	);
+
+	it("does not let a run in the background claim commits in a worktree used later once a worker reads the journal", async () => {
+		const [repo, later] = [await repository(), await repository("later")];
+		const end = start(repo, 10_000);
+		await commit(later, "user's", "x.ts", 5_000);
+		// Moves to the background.
+		end();
+		await wrote(path.join(later, "a.ts"));
+		await journal.flush();
+		const subagent = await startWorker();
+		await subagent.run(journal.dir, repo, "true");
+		end();
+		expect(await subjects(later)).toEqual([]);
 	}, 60_000);
 });

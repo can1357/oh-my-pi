@@ -16,7 +16,7 @@
  * - `abort()` aborts the sender's run (fire-and-forget).
  * - `settings`: a worker sends the nearest main-backed mirror of its settings (child-local overlay
  *   values are not visible to main-side tool code); main sends its instance, which the worker mirrors.
- * - `modelRegistry`, `model`, `localProtocolOptions`, `autoApprove` cross as values/proxies.
+ * - `modelRegistry`, `model`, `localProtocolOptions`, `autoApprove`, `programmatic` cross as values/proxies.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -63,6 +63,7 @@ export interface WireToolContext {
 	readonly settings: Settings | undefined;
 	readonly localProtocolOptions: LocalProtocolOptions | undefined;
 	readonly autoApprove: boolean | undefined;
+	readonly programmatic: boolean | undefined;
 }
 
 /** Thrown by {@link ToolContextSessionView} operations that would need a synchronous cross-thread read. */
@@ -226,6 +227,7 @@ function encodeToolContext(ctx: CustomToolContext): WireToolContext {
 		settings: sendableSettings(ctx.settings),
 		localProtocolOptions: ctx.localProtocolOptions,
 		autoApprove: ctx.autoApprove,
+		programmatic: ctx.programmatic,
 	};
 }
 
@@ -258,6 +260,7 @@ function decodeToolContext(data: unknown): CustomToolContext {
 		settings,
 		localProtocolOptions: data.localProtocolOptions,
 		autoApprove: data.autoApprove,
+		programmatic: data.programmatic,
 	};
 }
 

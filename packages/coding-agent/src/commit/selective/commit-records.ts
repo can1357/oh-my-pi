@@ -12,7 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent, logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
-import { authorship, type ChangeJournal, type CommitRecord } from "./journal";
+import { authorship, ChangeJournal, type CommitRecord } from "./journal";
 
 /** Bytes read from the end of a log at most: over a thousand entries. */
 const MAX_TAIL = 256 * 1024;
@@ -52,13 +52,34 @@ function logAt(file: string): Log | undefined {
 	}
 }
 
-const watches = new WeakMap<ChangeJournal, CommitWatch>();
+/** A worktree that a session tree uses. */
+export interface UsedWorktree {
+	/** Directory of the session tree's journal. */
+	journal: string;
+	root: string;
+	/** Its own Git directory. */
+	gitDir: string;
+	/** Epoch ms since when it is in use. */
+	since: number;
+}
 
-/** Watches the worktrees of one session tree, whose agents share the journal. */
+/** As the journals, they live as long as the process. */
+const watches = new Map<ChangeJournal, CommitWatch>();
+const useListeners = new Set<(used: UsedWorktree) => void>();
+
+/**
+ * Watches the worktrees of one session tree, whose agents share the journal. Each thread has its own watch;
+ * `thread/services/commit-records.ts` tells it the worktrees in use on the others.
+ */
 export class CommitWatch {
 	readonly #journal: ChangeJournal;
 	/** Git directories of each worktree, by root. */
 	readonly #dirs = new Map<string, GitDirs>();
+	/**
+	 * Epoch ms since when the session has used each worktree, by root: the start of the earliest run that did, or
+	 * the creation of this watch, before any run on this thread, for those already in the journal.
+	 */
+	readonly #since = new Map<string, number>();
 	/** Root of the worktree around a folder. Forgotten when a run starts or ends, as it can make a repository. */
 	readonly #roots = new Map<string, string>();
 	/** Worktrees and commits that have a record. */
@@ -66,9 +87,10 @@ export class CommitWatch {
 
 	private constructor(journal: ChangeJournal) {
 		this.#journal = journal;
+		const now = Date.now();
 		// A resumed session has worktrees this process has not seen. The others keep the guess until used again.
 		journal.commitRoots().then(
-			roots => roots.forEach(root => this.#worktree(root, "root")),
+			roots => roots.forEach(root => this.#worktree(root, now, "root")),
 			error => {
 				if (!isEnoent(error)) logger.warn("Could not read this session's worktrees", { error: String(error) });
 			},
@@ -81,28 +103,50 @@ export class CommitWatch {
 		return watch;
 	}
 
+	/** The worktrees in use by all session trees, as this thread knows them. */
+	static used(): UsedWorktree[] {
+		return Array.from(watches.values(), watch => Array.from(watch.#dirs.keys(), root => watch.#used(root))).flat();
+	}
+
+	/** Call `listener` for each worktree that comes into use from now on, or turns out to be in use for longer. */
+	static onUse(listener: (used: UsedWorktree) => void): () => void {
+		useListeners.add(listener);
+		return () => useListeners.delete(listener);
+	}
+
+	/** A session tree uses a worktree on another thread. */
+	static use({ journal, root, gitDir, since }: UsedWorktree): void {
+		const watch = CommitWatch.at(ChangeJournal.at(journal));
+		// Also ends the exchange: each thread passes on only what it did not know.
+		if (watch.#dirs.get(root)?.gitDir === gitDir && watch.#since.get(root)! <= since) return;
+		// It can be a new worktree at the path of a removed one.
+		watch.#roots.delete(root);
+		watch.#worktree(root, since, "root");
+	}
+
 	/** The session wrote `file`, in a run that started at `started`. */
 	wrote(file: string, started = Date.now()): void {
-		const root = this.#worktree(file, "file");
+		const root = this.#worktree(file, started, "file");
 		if (root && !this.#recorded.has(root)) this.#journal.recordCommits(async () => this.#start(root, started));
 	}
 
 	/**
 	 * A run starts in `cwd`; call the result once it ended. If it moves to the background, call it then and at the
-	 * end: the second call only adds commits begun before the first, as the user can make the later ones.
+	 * end: the second call only adds commits begun before the first, as the user can make the later ones, and only
+	 * from worktrees in use by then. What a run wrote before the first call can be reported after it.
 	 *
 	 * A `nested` run is a call that another run makes. It claims nothing itself: the outer run, which can move to
 	 * the background without it, watches its worktree too.
 	 */
 	run(cwd: string, nested = false): () => void {
+		const started = Date.now();
 		const look = () => {
 			this.#roots.clear();
-			this.#worktree(cwd);
+			this.#worktree(cwd, started);
 		};
 		look();
 		if (nested) return look;
 		const logs = new Map(Array.from(this.#dirs.values(), headLog).map(file => [file, logAt(file)]));
-		const started = Date.now();
 		let ended = Infinity;
 		return () => {
 			const until = ended;
@@ -110,6 +154,7 @@ export class CommitWatch {
 			// The run may have made the repository.
 			look();
 			for (const [root, dirs] of this.#dirs) {
+				if (this.#since.get(root)! >= until) continue;
 				const file = headLog(dirs);
 				const log = logAt(file);
 				const before = logs.get(file);
@@ -119,35 +164,58 @@ export class CommitWatch {
 		};
 	}
 
-	/** An agent made the commit `sha` in the worktree at `dir`, by amending or `anew`. */
+	/**
+	 * omp made the commit `sha` for an agent in the worktree at `dir`, by amending or `anew`. It counts even if the
+	 * cell that asked for it is in the background.
+	 */
 	committed(dir: string, sha: string, anew: boolean): void {
 		// The run can have made the repository.
 		this.#roots.clear();
-		const root = this.#worktree(dir, "root");
+		const root = this.#worktree(dir, Date.now(), "root");
 		if (root) this.#journal.recordCommits(() => this.#record(root, sha, Date.now(), anew));
 	}
 
-	/** Root of the worktree around `place`, or at it for a `root`, watched from now on. */
-	#worktree(place: string, kind: "folder" | "file" | "root" = "folder"): string | undefined {
+	/** Root of the worktree around `place`, or at it for a `root`, watched from now on as in use since `since`. */
+	#worktree(place: string, since: number, kind: "folder" | "file" | "root" = "folder"): string | undefined {
 		// The folder of a command can be a URL.
 		if (!path.isAbsolute(place)) return undefined;
 		try {
 			const real = resolveEquivalentPath(place, { throughMissing: true });
 			const dir = kind === "file" ? path.dirname(real) : real;
-			const known = this.#roots.get(dir);
-			if (known) return known;
-			const info = vcs.gitInfo(dir);
-			if (!info) return undefined;
-			// In place of a removed worktree, Git finds the one around it, which the session may never have used.
-			if (kind === "root" ? info.repoRoot !== real : !this.#dirs.has(info.repoRoot) && !fs.existsSync(real))
-				return undefined;
-			this.#roots.set(dir, info.repoRoot);
-			this.#dirs.set(info.repoRoot, info);
-			return info.repoRoot;
+			let root = this.#roots.get(dir);
+			let news = false;
+			if (!root) {
+				const info = vcs.gitInfo(dir);
+				if (!info) return undefined;
+				root = info.repoRoot;
+				// In place of a removed worktree, Git finds the one around it, which the session may never have used.
+				if (kind === "root" ? root !== real : !this.#dirs.has(root) && !fs.existsSync(real)) return undefined;
+				this.#roots.set(dir, root);
+				news = this.#dirs.get(root)?.gitDir !== info.gitDir;
+				this.#dirs.set(root, info);
+			}
+			if (since < (this.#since.get(root) ?? Infinity)) {
+				this.#since.set(root, since);
+				news = true;
+			}
+			if (news && useListeners.size) {
+				const used = this.#used(root);
+				for (const listener of useListeners) listener(used);
+			}
+			return root;
 		} catch (error) {
 			logger.debug("Could not look up the repository of a run", { place, error: String(error) });
 			return undefined;
 		}
+	}
+
+	#used(root: string): UsedWorktree {
+		return {
+			journal: this.#journal.dir,
+			root,
+			gitDir: this.#dirs.get(root)!.gitDir,
+			since: this.#since.get(root)!,
+		};
 	}
 
 	/** The record that starts those of the worktree at `root`, once it has a log. */
@@ -190,7 +258,9 @@ export class CommitWatch {
 		// Looked up after reading: if the worktree was removed, moved or replaced, the log can be that of another one.
 		const now = vcs.gitInfo(root);
 		if (now?.repoRoot !== root || headLog(now) !== file || logAt(file)?.id !== id) return [];
-		// Log times have whole seconds and follow GIT_COMMITTER_DATE, so they only decide where the sizes do not.
+		// Log times have whole seconds and follow GIT_COMMITTER_DATE, so they only decide where the sizes do not: in the
+		// background, in a new log, which can also be that of a clone put in place, and in a worktree first used after
+		// the run started. A commit dated outside the run is missed there.
 		const bySize = known !== undefined && until === Infinity;
 		const [first, end] = [Math.floor(started / 1000), Math.floor(until / 1000)];
 		const records: CommitRecord[] = [];
