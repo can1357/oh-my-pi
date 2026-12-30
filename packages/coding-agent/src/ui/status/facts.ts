@@ -28,23 +28,19 @@ export interface StatusModel {
 	readonly id: string;
 	/** Display name (`Claude Opus`); the id stands in when absent. */
 	readonly name?: string;
-	/** Canonical provider ID; the renderer formats it according to the display mode. */
+	/** Canonical provider ID; the renderer prefixes it in `provider/model` composites. */
 	readonly provider?: string;
-	/** Friendly provider name from the session's registry; absent when no registry supplied one. */
-	readonly providerName?: string;
 	/** The model accepts a thinking level. */
 	readonly thinking: boolean;
 	readonly contextWindow?: number;
 }
 
 /** `model` as the bar names it; shared by the live bar and the next launch's prediction. */
-export function statusModel(model: Model, providerDisplayName?: (id: string) => string): StatusModel {
-	const provider = model.provider ? providerDisplayName?.(model.provider) : undefined;
+export function statusModel(model: Model): StatusModel {
 	return {
 		id: model.id,
 		...(model.name ? { name: model.name } : {}),
 		...(model.provider ? { provider: model.provider } : {}),
-		...(provider ? { providerName: provider } : {}),
 		thinking: model.thinking !== undefined,
 		...(model.contextWindow ? { contextWindow: model.contextWindow } : {}),
 	};

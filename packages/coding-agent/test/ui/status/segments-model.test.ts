@@ -43,7 +43,7 @@ describe("status line model segment", () => {
 	};
 	it.each([
 		[opus, {}, "Opus 4.8"],
-		[opus, { showProvider: true }, "Anthropic/Opus 4.8"],
+		[opus, { showProvider: true }, "anthropic/Opus 4.8"],
 		[opus, { display: "id" }, "claude-opus-4-8"],
 		[gateway, { display: "id", showProvider: true }, "openrouter/google/gemini-3.7-flash"],
 		[opus, { display: "full" }, "claude-opus-4-8 (Opus 4.8)"],

@@ -150,7 +150,7 @@ function modelRow(
 	const prefix = state.selected && view.focused ? `${theme.style("accent", symbols.symbol("nav.cursor"))} ` : "  ";
 	const providerPrefix =
 		view.providerPlacement === "prefix" && row.displayName === undefined
-			? theme.style("dim", `${row.providerLabel}/`)
+			? theme.style("dim", `${row.provider}/`)
 			: "";
 	const label = row.displayName ?? row.id;
 	const name = row.labelColor

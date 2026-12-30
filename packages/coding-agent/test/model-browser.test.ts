@@ -278,10 +278,13 @@ describe("ModelBrowser search ranking", () => {
 			const browser = makeBrowser([makeModel("pixel/demo"), makeModel("other/demo")], [], { source });
 			browser.setQuery("Studio");
 			expect(browser.selected()?.selector).toBe("pixel/demo");
-			expect(firstRow(browser, 120)).toContain("Pixel Studio");
+			expect(browser.providerLabel("pixel")).toBe("Pixel Studio");
+			expect(firstRow(browser, 120)).toContain("pixel/");
+			expect(firstRow(browser, 120)).not.toContain("Pixel Studio");
 			await Bun.write(file, "providers: {}\n");
 			await registry.refresh("offline", { refreshCommandCredentials: true });
 			expect(registry.providerDisplayName("pixel")).toBe("pixel");
+			expect(browser.providerLabel("pixel")).toBe("pixel");
 			// The row cache and search index rebuild from the fallen-back label.
 			expect(firstRow(browser, 120)).not.toContain("Studio");
 			browser.setQuery("Studio");
@@ -294,7 +297,7 @@ describe("ModelBrowser search ranking", () => {
 		}
 	});
 
-	test("two registries naming the same provider differently stay independent in display and search", async () => {
+	test("picker labels keep the provider id while provider display labels stay registry-scoped", async () => {
 		const tmp = await TempDir.create("picker-names-cross-");
 		const auth = await AuthStorage.create(":memory:");
 		try {
@@ -321,9 +324,11 @@ describe("ModelBrowser search ranking", () => {
 			const namedBrowser = browser(named);
 			const plainBrowser = browser(plain);
 			const pickerLabel = (state: ModelBrowserState) => state.pickerItems(items).items[0]!.label;
-			expect(pickerLabel(namedBrowser)).toBe("Pixel Studio/demo");
+			expect(pickerLabel(namedBrowser)).toBe("pixel/demo");
 			expect(pickerLabel(plainBrowser)).toBe("pixel/demo");
-			expect(pickerLabel(namedBrowser)).toBe("Pixel Studio/demo");
+			expect(pickerLabel(namedBrowser)).toBe("pixel/demo");
+			expect(namedBrowser.providerLabel("pixel")).toBe("Pixel Studio");
+			expect(plainBrowser.providerLabel("pixel")).toBe("pixel");
 			// Searching the label only hits the registry that carries it.
 			namedBrowser.setQuery("Pixel Studio");
 			expect(namedBrowser.selected()?.selector).toBe("pixel/demo");

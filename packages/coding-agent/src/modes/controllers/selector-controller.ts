@@ -722,7 +722,6 @@ export class SelectorController {
 			const defaultAdvisorModel = advisorRoleSel?.model;
 			const deps: AdvisorConfigDeps = {
 				getAvailableModels: () => this.ctx.session.modelRegistry.getAvailable(),
-				providerDisplayName: this.ctx.session.modelRegistry.providerDisplayName,
 				resolveModel: selector =>
 					resolveModelOverride([selector], this.ctx.session.modelRegistry, this.ctx.settings).model,
 				mruOrder: createModelBrowserSource(this.ctx.settings).mruOrder,

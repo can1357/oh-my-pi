@@ -74,7 +74,7 @@ test("an unavailable advisor model survives confirmation until a replacement is 
 
 	// Filtering by the exact selector is not a choice, even when only one model matches.
 	press(..."anthropic/claude-sonnet-4-5");
-	expect(screen()).toContain("Anthropic/claude-sonnet-4-5");
+	expect(screen()).toContain("anthropic/claude-sonnet-4-5");
 	press(enter);
 	expect(screen()).toContain(warning);
 	expect(screen()).not.toContain("unsaved");

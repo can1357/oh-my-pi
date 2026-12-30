@@ -5,7 +5,6 @@
  */
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai";
-import { providerDisplayName as catalogProviderDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Accessor } from "@oh-my-pi/pi-tui";
 import type {
 	AdvisorConfig,
@@ -65,8 +64,6 @@ export interface AdvisorConfigDeps {
 	readonly syncBacklog?: AdvisorSyncBacklog;
 	/** The advisor-role model a seeded or unset advisor uses (`provider/id`). */
 	readonly defaultModelLabel?: string;
-	/** Session registry lookup for provider display names; the catalog's stand in when absent. */
-	readonly providerDisplayName?: (id: string) => string;
 }
 
 /** Characters of an instructions preview line. */
@@ -121,7 +118,6 @@ export interface ModelEntry {
 	/** `provider/id`. */
 	readonly selector: string;
 	readonly provider: string;
-	readonly providerLabel: string;
 	readonly id: string;
 	readonly model: Model;
 	/** In the "Recent" group. */
@@ -129,11 +125,7 @@ export interface ModelEntry {
 }
 
 /** The catalogue in display order: recently used models (MRU order), then the rest by selector. */
-export function modelCatalogue(
-	models: readonly Model[],
-	mruOrder: readonly string[],
-	providerDisplayName?: (id: string) => string,
-): ModelEntry[] {
+export function modelCatalogue(models: readonly Model[], mruOrder: readonly string[]): ModelEntry[] {
 	const entries = new Map<string, ModelEntry>();
 	for (const model of models) {
 		const selector = `${model.provider}/${model.id}`;
@@ -141,7 +133,6 @@ export function modelCatalogue(
 			entries.set(selector, {
 				selector,
 				provider: model.provider,
-				providerLabel: providerDisplayName?.(model.provider) ?? catalogProviderDisplayName(model.provider),
 				id: model.id,
 				model,
 				recent: mruOrder.includes(selector),

@@ -123,10 +123,7 @@ interface PickerRowStore extends PickerRowKey {
 	readonly held: Map<string, HeldRole[]>;
 	readonly tiers: TieredPerf;
 	/** Each row with the service tier its perf was looked up under and the session tokens it flags (0: none). */
-	readonly rows: Map<
-		ModelBrowserItem,
-		{ row: TspPickerItem; tier: string | undefined; overContext: number; label: string }
-	>;
+	readonly rows: Map<ModelBrowserItem, { row: TspPickerItem; tier: string | undefined; overContext: number }>;
 }
 
 /**
@@ -767,10 +764,10 @@ export class ModelBrowserState {
 		return providerLabel(this.source, id);
 	}
 
-	/** A picker row's label: a quick role's `@role` key, a model name, or a provider label and model id. */
+	/** A picker row's label: a quick role's `@role` key, a model name, or a provider id and model id. */
 	pickerLabel(item: ModelBrowserItem): string {
 		if (item.provider === "") return item.id;
-		return this.#displayName(item) ?? `${this.providerLabel(item.provider)}/${item.id}`;
+		return this.#displayName(item) ?? `${item.provider}/${item.id}`;
 	}
 
 	/** The row store for the inputs as they are now: this browser's, the shared one, or a fresh one. */
@@ -806,11 +803,8 @@ export class ModelBrowserState {
 	#pickerItem(item: ModelBrowserItem, store: PickerRowStore): TspPickerItem {
 		const tier = store.tiers.has(item.selector) ? this.source.serviceTierFor?.(item.model) : undefined;
 		const overContext = this.isOverContext(item) ? this.#contextTokens : 0;
-		// The row's label text moves with the provider's display name, so the cache checks it directly.
-		const providerLabel = this.providerLabel(item.provider);
 		const cached = store.rows.get(item);
-		if (cached && cached.tier === tier && cached.overContext === overContext && cached.label === providerLabel)
-			return cached.row;
+		if (cached && cached.tier === tier && cached.overContext === overContext) return cached.row;
 		const model = item.model;
 		store.until = Math.min(store.until, nextPriceChange(model));
 		const facts: Record<string, TspText | number> = {};
@@ -860,7 +854,7 @@ export class ModelBrowserState {
 			...(chips.length > 0 ? { chips } : {}),
 			...(title ? { title } : {}),
 		};
-		store.rows.set(item, { row, tier, overContext, label: providerLabel });
+		store.rows.set(item, { row, tier, overContext });
 		return row;
 	}
 
@@ -1012,11 +1006,10 @@ export class ModelBrowserState {
 	#scopedHits(item: ModelBrowserItem, provider: string, model: string): [number, number][] | undefined {
 		const name = this.#displayName(item);
 		if (name !== undefined) return fuzzyHits(name, model);
-		const label = this.providerLabel(item.provider);
 		const idHits = fuzzyHits(item.id, model) ?? [];
-		const offset = label.length + 1;
+		const offset = item.provider.length + 1;
 		const ranges = [
-			...(fuzzyHits(label, provider) ?? []),
+			...(fuzzyHits(item.provider, provider) ?? []),
 			...idHits.map(([start, end]): [number, number] => [start + offset, end + offset]),
 		];
 		return ranges.length > 0 ? ranges : undefined;

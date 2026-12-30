@@ -2238,7 +2238,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			{
 				settings: statusLineHost.getSettings(),
 				facts: {
-					model: statusModel(model, this.session.modelRegistry.providerDisplayName),
+					model: statusModel(model),
 					...(thinkingLevel ? { thinkingLevel } : {}),
 					...(thinking === AUTO_THINKING ? { autoThinking: true } : {}),
 					...(fastTier ? { fastTier } : {}),

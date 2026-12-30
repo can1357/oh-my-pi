@@ -376,7 +376,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 				models = [];
 			}
 		}
-		return modelCatalogue(models, deps.mruOrder, deps.providerDisplayName);
+		return modelCatalogue(models, deps.mruOrder);
 	};
 	const models = computed(catalogue);
 
@@ -1268,7 +1268,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			recent = entry.recent;
 			rows.push({
 				id: entry.selector,
-				providerLabel: entry.providerLabel,
+				provider: entry.provider,
 				name: entry.id,
 				ctx: formatCompactCount(entry.model.contextWindow ?? 0),
 				price: modelPrice(entry.model, "/"),
@@ -1465,7 +1465,7 @@ export function AdvisorConfigOverlay(props: AdvisorConfigOverlayProps): JSXNode 
 			);
 		const hits: Record<string, [number, number][]> | undefined = query.trim() ? {} : undefined;
 		const items = catalogue.map(entry => {
-			const label = `${entry.providerLabel}/${entry.id}`;
+			const label = `${entry.provider}/${entry.id}`;
 			if (hits) {
 				const range = hitRange(label, query);
 				if (range) hits[entry.selector] = range;

@@ -101,7 +101,6 @@ function isModel(value: unknown): value is StatusModel {
 		isBoolean(value.thinking) &&
 		isOptional(value.name, isString) &&
 		isOptional(value.provider, isString) &&
-		isOptional(value.providerName, isString) &&
 		isOptional(value.contextWindow, isNumber)
 	);
 }
