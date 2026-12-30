@@ -56,6 +56,7 @@ import type {
 	PreparedExtension,
 	ProviderConfig,
 	RegisteredCommand,
+	SecretSourceResolver,
 	ShortcutConflict,
 	SourceInfo,
 	TodoBackendDefinition,
@@ -398,6 +399,17 @@ class ConcreteExtensionAPI implements ExtensionAPI, IExtensionRuntime {
 		};
 	}
 
+	registerSecretSource(source: string, resolver: SecretSourceResolver): void {
+		const name = source.trim();
+		if (name.length === 0 || name !== source) {
+			throw new Error(`registerSecretSource: "${source}" must be a non-empty trimmed source name`);
+		}
+		if (typeof resolver !== "function") {
+			throw new TypeError(`registerSecretSource: "${name}" needs a resolver function`);
+		}
+		(this.extension.secretSources ??= new Map()).set(name, resolver);
+	}
+
 	registerLinkScheme(scheme: string): void {
 		const normalized = scheme.toLowerCase();
 		if (!LINK_SCHEME_PATTERN.test(normalized)) {
@@ -562,6 +574,7 @@ function createExtension(extensionPath: string, resolvedPath: string): Extension
 		fileDeleteFallbackHandlers: [],
 		messageRenderers: new Map(),
 		composerShapes: new Map(),
+		secretSources: new Map(),
 		commands: new Map(),
 		flags: new Map(),
 		shortcuts: new Map(),

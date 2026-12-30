@@ -4494,6 +4494,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// A dialog waits for the user, not the agent: the session lets the display sleep while one is open.
 		const trackUserWait: UserWaitTracker = dialog => (hasSession ? session.waitForUser(dialog) : dialog());
 		extensionRunner.setUserWaitTracker(trackUserWait);
+		toolSession.resolveSecret = (source, request, signal) => extensionRunner.resolveSecret(source, request, signal);
+		toolSession.hasSecretSource = source => extensionRunner.hasSecretSource(source);
 
 		credentialDisabledTarget = extensionRunner;
 		for (const event of startupCredentialDisabledEvents.splice(0)) {

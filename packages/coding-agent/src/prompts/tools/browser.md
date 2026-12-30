@@ -27,6 +27,7 @@ interaction:  click(selector, {button?, count?, waitUnobscured?}) dblclick(selec
               keyDown keyUp mouseMove(x, y, {steps?, css?}) mouseDown mouseUp clickAt(x, y, {button?, count?, css?})
               wheel scroll(dx, dy) drag(from, to) highlight scrollIntoView
               select(selector, …values) → {value, label, index}  uploadFile(selector, …paths)
+secrets:      fillSecret(selector, {name, field?, reason?, source?}) → types a registered source's value into a visible password input (HTTPS/loopback CSS selector)
 waiting:      waitFor(selector) waitForSelector(selector) waitForUrl(pattern, {timeout?}) waitForText(text, {timeout?})
 {% if act %}
 intent:       act(intent, {fill?, select?, threshold?, dryRun?})  expect(condition, {threshold?}) → boolean
@@ -60,6 +61,7 @@ selectors: CSS, or aria/… text/… xpath/… pierce/… label/… placeholder/
 - Navigation and re-renders invalidate `id`/`ref` handles → re-observe before acting.
 - A cover refusal lists the banner's buttons when available: click one (e.g. `text/Accept` scoped to the refusal's selector) and retry. For transient overlays on `click`/`dblclick`, pass `waitUnobscured: ms`.
 - `<select>`: MUST use `select(selector, …values)`, NEVER `fill`. Accepts strings (value or label), `{value}`, `{label}`, or `{index}` (returns array for `multiple`).
+- `fillSecret`: types a value from a registered secret source (`ai-vault` by default; omp registers one only when the pi-ai-vault extension is enabled) into a visible, editable, top-level password input selected by a CSS selector. Pass the entry `name`, optional `field` (default `password`), `reason`, and `source`. The value does not pass through eval cell code, tool arguments, status, or tool results, but page scripts and later page reads can observe the filled field. The fill is refused on non-HTTPS pages (HTTP is allowed only for loopback hosts), for anything other than a visible editable top-level password input, or when the page origin changes while the source waits for approval. Not available inside `tab.run`; on a `BrowserElement` handle call `fillSecret({ name })`.
 - `form(selector?)`: structured fields (labels + current values), hidden inputs, submit buttons; omitted → all forms plus loose controls.
 - `extract`: without a selector, filter, or outline, returns the main article if it contains most of the page's text, otherwise the whole visible page.
 - `clickAt`/`mouseMove`/`drag` `{x, y}`: latest-screenshot coordinates; pass `{css: true}` for DOM-measured (`box`/`evaluate`) coordinates after a scaled screenshot.

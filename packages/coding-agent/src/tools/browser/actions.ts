@@ -62,6 +62,7 @@ import {
 import { assertActEnabled, describeActDecision, describeExpectVerdict } from "../act/decide";
 import { actInTab, expectInTab, type TabActOptions } from "./act";
 import { parseTabCall, tabCallBudgetSeconds } from "./tab-call";
+import { planSecretFill, runSecretFill, type SecretFillPlan } from "./secret-fill";
 import { redactUrlForLog } from "../../utils/redact-url";
 import { resolveToCwd } from "../path-utils";
 import { renderFunctionRun, renderStatusCallChain } from "../run-code";
@@ -223,10 +224,18 @@ export function describeBrowserCallBudget(
 		case "call": {
 			const method =
 				parsed.action === "run" ? "run()" : (parsed.chain ?? []).map(step => `${step.method}()`).join(".");
+			// A secret fill waits for the source's approval dialog before touching the tab; that wait is not
+			// part of the browser call's budget (the tab steps keep their own timeout in the supervisor).
+			const waitsForSecret =
+				parsed.action === "call" && (parsed.chain ?? []).some(step => step.method === "fillSecret");
 			return {
 				call: `tab.${method} on ${tab}`,
-				budgetMs: browserCallTimeoutMs(session, parsed, cellTimeoutMs),
-				cleanupMs: BROWSER_CALL_CLEANUP_MS,
+				...(waitsForSecret
+					? {}
+					: {
+							budgetMs: browserCallTimeoutMs(session, parsed, cellTimeoutMs),
+							cleanupMs: BROWSER_CALL_CLEANUP_MS,
+						}),
 			};
 		}
 		case "act":
@@ -1090,37 +1099,55 @@ async function runBrowser(
 	const { signal, print } = context;
 	const callChain = params.action === "call" ? (params.chain ?? []) : undefined;
 	let code: string | undefined;
-	if (callChain !== undefined) {
-		parseTabCall(callChain);
-	} else {
-		code = resolveBrowserRunCode(params);
-	}
 	const tab = getTab(name);
 	if (tab) {
 		details.browser = tab.browser.kind.kind;
 		details.url = tab.info.url;
 	}
+	let secretPlan: SecretFillPlan | null = null;
+	if (callChain !== undefined) {
+		secretPlan = planSecretFill(callChain);
+		if (!secretPlan) parseTabCall(callChain);
+	} else {
+		code = resolveBrowserRunCode(params);
+	}
 
 	const onNotice = print && ((text: string) => print(`${text}\n`));
-	const { displays, returnValue, screenshots } = await runInTab(
-		name,
-		callChain !== undefined
-			? {
-					callChain,
-					timeoutMs,
-					signal,
-					session,
-					waitsForDownload: callChain[0]?.method === "waitForDownload",
-					onNotice,
-				}
-			: {
-					code: code!,
-					timeoutMs,
-					signal,
-					session,
-					onNotice,
+	const result = secretPlan
+		? await runSecretFill({
+				session,
+				tab: name,
+				plan: secretPlan,
+				timeoutMs,
+				signal,
+				onNotice,
+				run: request => {
+					const common = { timeoutMs: request.timeoutMs, signal, session, onNotice: request.onNotice };
+					return "callChain" in request
+						? runInTab(name, { ...common, callChain: request.callChain })
+						: runInTab(name, { ...common, code: request.code });
 				},
-	);
+			})
+		: await runInTab(
+				name,
+				callChain !== undefined
+					? {
+							callChain,
+							timeoutMs,
+							signal,
+							session,
+							waitsForDownload: callChain[0]?.method === "waitForDownload",
+							onNotice,
+						}
+					: {
+							code: code!,
+							timeoutMs,
+							signal,
+							session,
+							onNotice,
+						},
+			);
+	const { displays, returnValue, screenshots } = result;
 
 	if (screenshots.length) details.screenshots = screenshots;
 
