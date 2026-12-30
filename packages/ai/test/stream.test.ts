@@ -409,6 +409,26 @@ describe("google-vertex env auth", () => {
 		});
 	});
 
+	it("sends a fully specified Vertex URL even when the ambient location is malformed", async () => {
+		const fullyQualified =
+			"https://us-central1-aiplatform.googleapis.com/v1/projects/vertex-project/locations/us-central1/publishers/anthropic/models/claude-sonnet-4@20250514:streamRawPredict";
+		await withVertexEnv({ GOOGLE_CLOUD_PROJECT: "vertex-project", GOOGLE_VERTEX_LOCATION: "us central1" }, async () => {
+			let sentTo: string | undefined;
+			const response = await complete({ ...vertexClaude(), baseUrl: fullyQualified }, hello, {
+				apiKey: "<authenticated>",
+				fetch: async (input, init) => {
+					const url = input instanceof Request ? input.url : input.toString();
+					if (url === METADATA_TOKEN_URL)
+						return new Response(JSON.stringify({ access_token: "vertex-token", expires_in: 3600 }));
+					sentTo = url;
+					return new Response(JSON.stringify({ error: { message: "stop after capture" } }), { status: 400 });
+				},
+			});
+			expect(response.errorMessage).not.toContain("Invalid Vertex AI location");
+			expect(sentTo).toBe(fullyQualified);
+		});
+	});
+
 	it("routes impersonated_service_account ADC through IAM to the Vertex request", async () => {
 		const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-vertex-impersonation-"));
 		const adcPath = path.join(tmpDir, "impersonated-adc.json");
