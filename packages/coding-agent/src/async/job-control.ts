@@ -376,11 +376,8 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
 
 /**
  * ` — agent://<agentId>` for a running task row whose job id is not its agent's
- * id: a workpool batch (`<agentId>-b<turn>`), a woken agent's suffixed turn
- * job, a vibe turn, a /tan clone. `agent://<jobId>` reaches no agent, and
- * {@link runningAgentsOutsideJobs} leaves the agent out of the jobless rows
- * because this job covers it, so the row is where its handle shows. Empty for
- * settled and non-task rows, rows with no agent id, and when the ids match.
+ * id, such as a workpool batch (`<agentId>-b<turn>`): `agent://<jobId>` reaches
+ * no agent, and {@link runningAgentsOutsideJobs} leaves out agents a job covers.
  */
 export function runningTaskAgentSuffix(job: Pick<JobSnapshot, "id" | "type" | "status" | "agentUrlId">): string {
 	if (job.type !== "task" || job.status !== "running" || !job.agentUrlId || job.agentUrlId === job.id) return "";
