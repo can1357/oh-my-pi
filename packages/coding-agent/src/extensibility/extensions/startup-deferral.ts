@@ -83,7 +83,8 @@ export function canBindAfterStartup(extension: Extension): boolean {
 		extension.assistantTextRenderers.length === 0 &&
 		extension.assistantThinkingRenderers.length === 0 &&
 		extension.linkSchemes.length === 0 &&
-		extension.messageRenderers.size === 0
+		extension.messageRenderers.size === 0 &&
+		(extension.autoThinkingResolvers?.length ?? 0) === 0
 	);
 }
 
