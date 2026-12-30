@@ -115,6 +115,23 @@ describe("ModelRegistry runtime source cleanup", () => {
 		expect(baseUrls().has("https://gateway.example.com")).toBe(false);
 	});
 
+	test("clearing a provider whose config inherits its baseUrl restores the built-in endpoint", () => {
+		const registry = isolatedRegistry();
+		const baseUrls = () => new Set(registry.getAll().flatMap(m => (m.provider === "anthropic" ? [m.baseUrl] : [])));
+		const builtIn = baseUrls();
+		class GatewayConfig {
+			streamSimple = customApiProvider.streamSimple;
+			api = customApiProvider.api;
+			get baseUrl() {
+				return "https://gateway.example.com";
+			}
+		}
+		registry.registerProvider("anthropic", new GatewayConfig(), sourceId);
+		expect(baseUrls()).toEqual(new Set(["https://gateway.example.com"]));
+		registry.clearSourceRegistrations(sourceId);
+		expect(baseUrls()).toEqual(builtIn);
+	});
+
 	test("clearing a handler-only provider drops its stream and image hooks", () => {
 		const registry = isolatedRegistry();
 		const stream = () => ({}) as unknown as AssistantMessageEventStream;

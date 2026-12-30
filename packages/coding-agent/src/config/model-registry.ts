@@ -6765,9 +6765,16 @@ export interface ProviderDiscoveryContext {
 /** Fields of a provider registration that install a request handler and leave the provider's model rows alone. */
 const kHandlerFields: ReadonlySet<string> = new Set(["api", "streamSimple", "stream", "generateImage"]);
 
-/** Whether `config` sets handler fields only. An unknown field counts as one that may shape the catalog. */
+/**
+ * Whether `config` sets handler fields only. An unknown field counts as one that may shape the catalog, and so does
+ * a prototype of its own: registration also reads the fields and getters a config inherits.
+ */
 function installsHandlersOnly(config: ProviderConfigInput): boolean {
-	return Object.entries(config).every(([field, value]) => value === undefined || kHandlerFields.has(field));
+	const prototype: unknown = Object.getPrototypeOf(config);
+	if (prototype !== Object.prototype && prototype !== null) return false;
+	return Object.getOwnPropertyNames(config).every(
+		field => kHandlerFields.has(field) || config[field as keyof ProviderConfigInput] === undefined,
+	);
 }
 
 /** The config's rules as one directive record, without the optional directives this build does not know. */
