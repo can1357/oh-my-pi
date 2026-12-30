@@ -22,6 +22,7 @@ import {
 import type { Page, WaitForOptions } from "puppeteer-core";
 import { rejectionOf } from "../helpers/rejection";
 import { chromiumHost } from "../helpers/Ucodingagen3";
+import { htmlUrl } from "../helpers/Ucodingagen5";
 import { chromiumAvailable } from "./chromium-probe";
 
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
@@ -231,7 +232,8 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser navigation, frames, and dialogs", 
 		const browser = await acquireBrowser({ kind: "headless", headless: true }, { cwd: process.cwd() });
 		const name = `stale-${crypto.randomUUID()}`;
 		try {
-			await acquireTab(name, browser, { url: url("one"), timeoutMs: 20_000 });
+			const target = htmlUrl('<!doctype html><div id="f" style="width:160px;height:80px;background:green"></div>');
+			await acquireTab(name, browser, { url: target, timeoutMs: 20_000 });
 			const notices: string[] = [];
 			const { returnValue } = await runInTab(name, {
 				// omp waits for a frame in its isolated world; there, none ever comes.

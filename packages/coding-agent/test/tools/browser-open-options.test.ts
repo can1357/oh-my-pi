@@ -105,6 +105,24 @@ describe("browser open options CDP helpers", () => {
 		}
 	});
 
+	it.each(["chromium", "webkit", "own", "auto", "http://127.0.0.1:9"])(
+		"rejects argv it would ignore for app %p",
+		async app => {
+			const { invoke } = browserHost();
+			const error = await rejectionOf(
+				invoke({
+					action: "open",
+					name: "managed-argv",
+					app,
+					argv: ["--user-data-dir=/tmp/should-not-be-ignored"],
+				}),
+			);
+			expect(error).toMatchObject({
+				message: expect.stringContaining("argv needs `app` to be a browser executable path"),
+			});
+		},
+	);
+
 	it("rejects insecure and a downloads folder on the relay before opening a tab", async () => {
 		// No relay listens here, so an option refused only after connecting fails differently, and no test reaches a real one.
 		const port = await findFreeCdpPort();
