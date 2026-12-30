@@ -74,11 +74,18 @@ export interface StreamRetryOptions {
 }
 
 /**
- * Error messages whose transient HTTP status (408, 429, 5xx) the transport
- * owned: it either spent its retry budget on it or declined to retry it
- * (`x-should-retry: false`, a zero-limit 429). A replay would multiply or
- * override that decision, so the provider marks them. In-band errors inside a
- * 200 stream are not marked and keep their one replay.
+ * Error messages a replay must not resend: a layer below it already spent its
+ * attempt budget on the failure or declined to retry it, or a layer above owns
+ * it. `openai-completions` and `google-interactions` mark any transient HTTP
+ * status (408, 429, 5xx) their transport returns, whether its attempts ran out
+ * (a budget can be one attempt), it declined to retry, or the server-suggested
+ * wait exceeded the cap. `google-generative-ai` and `google-vertex` mark a
+ * transient status from a continuation resume, which retries in the transport;
+ * every 429, which RetryInfo and credential rotation above the provider
+ * handle; any status with `x-should-retry: false`; a pre-response timeout; a
+ * network error on a resume's last transport attempt; and an empty answer they
+ * already retried. Other errors, such as in-band errors inside a 200 stream,
+ * are not marked and stay eligible for replay under the existing policy.
  */
 export const transportExhaustedMessages = new WeakSet<AssistantMessage>();
 
