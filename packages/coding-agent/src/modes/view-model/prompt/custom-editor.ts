@@ -156,7 +156,7 @@ function extractExplicitPathSegments(payload: string): string[] | undefined {
  * Extract image-or-other file paths from plain (un-bracketed) clipboard text.
  * Mirrors {@link extractBracketedPastePaths} for terminals/handlers that
  * already stripped the `\x1b[200~`…`\x1b[201~` markers (e.g. clipboard text
- * read directly via `pbpaste`/PowerShell).
+ * read directly from the system clipboard).
  */
 export function extractPastePathsFromText(text: string): string[] | undefined {
 	return extractExplicitPathSegments(text);

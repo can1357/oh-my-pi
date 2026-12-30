@@ -10,7 +10,12 @@ import { cfgBrowserEnabled, cfgBrowserRelay } from "@oh-my-pi/pi-coding-agent/to
 import { cfgComputerEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
-const QUIET = { "archive.enabled": false, "commit.enabled": false, "disassembler.backend": "none" } as const;
+const QUIET = {
+	"archive.enabled": false,
+	"commit.enabled": false,
+	"disassembler.backend": "none",
+	"media.enabled": false,
+} as const;
 const preludeNames = (session: AgentSession) => session.getEvalPreludes().map(definition => definition.name);
 const preludeNotices = (session: AgentSession) =>
 	session.agent.state.messages.filter(
