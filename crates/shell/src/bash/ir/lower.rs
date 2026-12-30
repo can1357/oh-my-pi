@@ -437,6 +437,9 @@ struct Lower {
 	/// substitution body: its words are [`WordKind::Text`] (no tilde
 	/// expansion).
 	text:          bool,
+	/// The command that is all of the job being lowered, or of its last stage
+	/// ([`Op::WHOLE`]).
+	whole:         Option<syn::NodeId>,
 }
 
 /// The line starts of a unit's source (unit-relative offsets), scanned on
@@ -506,6 +509,7 @@ impl Lower {
 			cond: 0,
 			features,
 			text: false,
+			whole: None,
 		}
 	}
 
@@ -579,14 +583,14 @@ impl Lower {
 					self.unit.ops[at as usize].flags |= Op::DISOWN;
 				}
 				let entry = self.here();
-				self.and_or(ao)?;
+				self.and_or(ao, true)?;
 				self.emit(Opcode::SubExit, 0, 0, ao_id);
 				let end = self.here();
 				let s = &mut self.unit.spawns[spawn as usize];
 				s.stages.push(StageIr { entry, pipe_stderr: false });
 				s.end = end;
 			} else {
-				self.and_or(ao)?;
+				self.and_or(ao, false)?;
 			}
 			if let Some(start) = start {
 				let end = self.emit(Opcode::Nop, 0, Op::LIST_END, ao_id);
@@ -596,14 +600,15 @@ impl Lower {
 		Ok(())
 	}
 
-	fn and_or(&mut self, ao: st::AndOr<'_>) -> R {
+	/// `job`: `ao` is a background job.
+	fn and_or(&mut self, ao: st::AndOr<'_>, job: bool) -> R {
 		self.node(ao.id(), NodeKind::AndOr, ao.span());
 		let rest = ao.rest();
 		let n = rest.len();
 		if n > 0 {
 			self.cond += 1;
 		}
-		self.pipeline(ao.first())?;
+		self.pipeline(ao.first(), job && n == 0)?;
 		for (i, (op, p)) in rest.enumerate() {
 			let (code, c) = match op {
 				syn::AndOrOp::And => (Opcode::BrFail, construct::AND),
@@ -613,14 +618,15 @@ impl Lower {
 			if i + 1 == n {
 				self.cond -= 1;
 			}
-			self.pipeline(p)?;
+			self.pipeline(p, false)?;
 			let end = self.here();
 			self.patch_a(br, end);
 		}
 		Ok(())
 	}
 
-	fn pipeline(&mut self, p: st::Pipeline<'_>) -> R {
+	/// `job`: `p` is all of a background job.
+	fn pipeline(&mut self, p: st::Pipeline<'_>, job: bool) -> R {
 		let pid = p.id().0;
 		self.node(p.id(), NodeKind::Pipeline, p.span());
 		let time = p.time();
@@ -631,6 +637,11 @@ impl Lower {
 			self.cond += 1;
 		}
 		let stages = p.stages();
+		// A process of its own waits to print the timing.
+		let whole = job && time.is_none();
+		if whole {
+			self.whole = stages.last().map(|cmd| cmd.id());
+		}
 		if let Some(stage) = stages.one() {
 			self.command(stage)?;
 		} else {
@@ -640,7 +651,10 @@ impl Lower {
 				stages: Vec::new(),
 				end:    0,
 			});
-			self.emit(Opcode::Spawn, spawn, 0, pid);
+			let at = self.emit(Opcode::Spawn, spawn, 0, pid);
+			if whole {
+				self.unit.ops[at as usize].flags |= Op::WHOLE;
+			}
 			let mut irs = Vec::with_capacity(stages.len());
 			for stage in stages {
 				irs.push(StageIr { entry: self.here(), pipe_stderr: stage.pipe_stderr() });
@@ -654,7 +668,10 @@ impl Lower {
 		}
 		if p.bang() {
 			self.cond -= 1;
-			self.emit(Opcode::Not, 0, 0, pid);
+			// bash and zsh do not invert a job's status.
+			if !job {
+				self.emit(Opcode::Not, 0, 0, pid);
+			}
 		}
 		if let Some(t) = time {
 			self.emit(Opcode::TimeEnd, 0, u32::from(t.posix), pid);
@@ -718,7 +735,19 @@ impl Lower {
 					stages: Vec::new(),
 					end:    0,
 				});
-				self.emit(Opcode::Spawn, spawn, 0, id);
+				let at = self.emit(Opcode::Spawn, spawn, 0, id);
+				if self.whole == Some(cid) {
+					self.unit.ops[at as usize].flags |= Op::WHOLE;
+					self.whole = body
+						.items()
+						.one()
+						.filter(|item| !matches!(item.sep(), syn::Sep::Amp | syn::Sep::Disown))
+						.filter(|item| item.and_or().rest().len() == 0)
+						.map(|item| item.and_or().first())
+						.filter(|p| !p.bang() && p.time().is_none())
+						.and_then(|p| p.stages().one())
+						.map(|cmd| cmd.id());
+				}
 				let entry = self.here();
 				self.list(body)?;
 				self.emit(Opcode::SubExit, 0, 0, id);
@@ -997,6 +1026,7 @@ impl Lower {
 				});
 				self.emit(Opcode::Spawn, spawn, 0, id);
 				let entry = self.here();
+				self.whole = Some(c.body().id());
 				self.command(c.body())?;
 				self.emit(Opcode::SubExit, 0, 0, id);
 				let end = self.here();
@@ -1038,6 +1068,7 @@ impl Lower {
 			cond:          0,
 			features:      self.features,
 			text:          false,
+			whole:         None,
 		};
 		sub.command(cmd)?;
 		sub.emit(Opcode::End, 0, 0, root);
