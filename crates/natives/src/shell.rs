@@ -427,6 +427,10 @@ pub struct ShellRunOptions<'env> {
 	pub deadline:     Option<ClassInstance<'env, ShellDeadline>>,
 	/// Abort signal for cancelling the operation.
 	pub signal:       Option<Unknown<'env>>,
+	/// Unix process shells only. Forward TERM without starting a deadline.
+	/// The normal abort signal still bounds cleanup on a subsequent hangup.
+	#[napi(ts_type = "AbortSignal")]
+	pub term_signal:  Option<Unknown<'env>>,
 	/// Filesystem for this run and the background jobs it leaves, replacing
 	/// the session's; later runs see the session's filesystem again.
 	pub filesystem:   Option<ShellFilesystem>,
@@ -546,9 +550,14 @@ impl RunTrace {
 	/// A null `unitIndices` replaces all units and the script; otherwise
 	/// retain the script and replace/append just the indexed `snapshot.units`.
 	/// All remaining `snapshot` fields replace their previous values.
-	#[napi]
-	pub fn snapshot_since(&self, since: f64) -> String {
-		self.inner.snapshot_since_json(since as u64)
+	/// Serialized off the JS thread: a busy run can replace the whole journal
+	/// between two polls.
+	#[napi(ts_return_type = "Promise<string>")]
+	pub fn snapshot_since(&self, since: f64) -> task::Promise<String> {
+		let inner = Arc::clone(&self.inner);
+		task::blocking("shell.trace.snapshot_since", (), move |_| {
+			Ok(inner.snapshot_since_json(since as u64))
+		})
 	}
 
 	/// Render directly over the borrowed native state; no snapshot or syntax
@@ -968,6 +977,10 @@ pub struct ShellRunResult {
 	/// output ended: a forward stalled past the per-chunk deadline or the
 	/// callback failed, and later output was discarded so the child could not
 	/// wedge. The exit status is still the command's own.
+	///
+	/// With `runStreams`, also set when a stream was cut off before its end:
+	/// by a read error, a cancel or timeout, or because a background job still
+	/// held it open when the command exited.
 	pub output_incomplete: bool,
 	/// With `observeJobs`: tracked units still live at the run's end. Empty
 	/// otherwise.
@@ -986,7 +999,7 @@ impl From<CoreShellRunResult> for ShellRunResult {
 			moved_cwd:         value.moved_cwd,
 			errexit:           value.errexit,
 			jobs:              value.jobs.into_iter().map(Into::into).collect(),
-			output_incomplete: false,
+			output_incomplete: value.incomplete,
 		}
 	}
 }
@@ -1053,26 +1066,8 @@ impl Shell {
 		#[napi(ts_arg_type = "((error: Error | null, chunk: string) => void) | undefined | null")]
 		on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 	) -> Result<PromiseRaw<'env, ShellRunResult>> {
-		let cancel_token = match &options.deadline {
-			Some(deadline) => {
-				task::CancelToken::with_deadline(Some(Arc::clone(&deadline.inner)), options.signal)
-			},
-			None => task::CancelToken::new(options.timeout_ms, options.signal),
-		};
+		let (run_options, cancel_token) = options.into_core();
 		let inner = Arc::clone(&self.inner);
-		let run_options = CoreShellRunOptions {
-			command:      options.command,
-			cwd:          options.cwd,
-			env:          options.env,
-			timeout_ms:   options.timeout_ms,
-			filesystem:   options.filesystem.map(ShellFilesystem::into_fs),
-			pipe_taps:    options.streams.map(|streams| Arc::clone(&streams.taps)),
-			trace:        options.trace.map(|trace| Arc::clone(&trace.inner)),
-			speech:       options.speech.map(ShellSpeech::into_host),
-			commands:     options.commands.map(ShellCommands::into_commands),
-			observe_jobs: options.observe_jobs.unwrap_or(false),
-			job_limit:    options.job_limit,
-		};
 		task::future(env, "shell.run", async move {
 			let (chunk_tx, drain_handle) = bridge_chunks(on_chunk);
 			let mut result = inner
@@ -1081,6 +1076,45 @@ impl Shell {
 				.map(Into::into)
 				.map_err(|err| Error::from_reason(err.to_string()));
 			await_drain(drain_handle, &mut result).await;
+			result
+		})
+	}
+
+	/// Run in this session with separate raw stdout and stderr buffers.
+	/// Rejects before execution when the shell was created with `process: true`.
+	/// Callbacks consume bytes synchronously, in order within each stream.
+	/// Shell redirections apply before capture. Bypasses text minimization.
+	/// Check `outputIncomplete` before trusting the bytes: a callback that
+	/// blocks for over a second after the command exits can lose the rest.
+	#[napi]
+	pub fn run_streams<'env>(
+		&self,
+		env: &'env Env,
+		options: ShellRunOptions<'env>,
+		#[napi(ts_arg_type = "(error: Error | null, chunk: Buffer) => void")]
+		on_stdout: ThreadsafeFunction<Buffer, UnknownReturnValue>,
+		#[napi(ts_arg_type = "(error: Error | null, chunk: Buffer) => void")]
+		on_stderr: ThreadsafeFunction<Buffer, UnknownReturnValue>,
+	) -> Result<PromiseRaw<'env, ShellRunResult>> {
+		let (run_options, cancel_token) = options.into_core();
+		let inner = Arc::clone(&self.inner);
+		task::future(env, "shell.runStreams", async move {
+			// At most 512 KiB queued per descriptor (eight 64 KiB reads).
+			const BYTE_QUEUE_CHUNKS: usize = 8;
+			let (stdout, out) = flume::bounded(BYTE_QUEUE_CHUNKS);
+			let (stderr, err) = flume::bounded(BYTE_QUEUE_CHUNKS);
+			let streams = omp_shell::StreamSinks { stdout: Some(stdout), stderr: Some(stderr) };
+			let drain = napi::tokio::spawn(async move {
+				let (out_ok, err_ok) =
+					tokio::join!(pump_bytes(out, on_stdout), pump_bytes(err, on_stderr));
+				out_ok && err_ok
+			});
+			let mut result = inner
+				.run_streams(run_options, streams, cancel_token.into_core())
+				.await
+				.map(Into::into)
+				.map_err(|err| Error::from_reason(err.to_string()));
+			await_drain(Some(drain), &mut result).await;
 			result
 		})
 	}
@@ -1288,6 +1322,51 @@ pub(crate) const BRIDGE_QUEUE_CHUNKS: usize = 64;
 /// background job in bounded time.
 pub(crate) const FORWARD_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
+impl ShellRunOptions<'_> {
+	fn into_core(self) -> (CoreShellRunOptions, task::CancelToken) {
+		let cancel_token = match &self.deadline {
+			Some(deadline) => {
+				task::CancelToken::with_deadline(Some(Arc::clone(&deadline.inner)), self.signal)
+			},
+			None => task::CancelToken::new(self.timeout_ms, self.signal),
+		};
+		let run_options = CoreShellRunOptions {
+			term_signal:  self
+				.term_signal
+				.map(|s| task::CancelToken::new(None, Some(s)).into_core()),
+			command:      self.command,
+			cwd:          self.cwd,
+			env:          self.env,
+			timeout_ms:   self.timeout_ms,
+			filesystem:   self.filesystem.map(ShellFilesystem::into_fs),
+			pipe_taps:    self.streams.map(|streams| Arc::clone(&streams.taps)),
+			trace:        self.trace.map(|trace| Arc::clone(&trace.inner)),
+			speech:       self.speech.map(ShellSpeech::into_host),
+			commands:     self.commands.map(ShellCommands::into_commands),
+			observe_jobs: self.observe_jobs.unwrap_or(false),
+			job_limit:    self.job_limit,
+		};
+		(run_options, cancel_token)
+	}
+}
+
+/// Forwards one descriptor's chunks, awaiting each JS callback before the next.
+/// Returns `false` when a callback failed or stalled; dropping `rx` then tells
+/// the session's reader to discard the rest, so the writer still runs to its
+/// end.
+async fn pump_bytes<T: Into<Vec<u8>> + Send>(
+	rx: flume::Receiver<T>,
+	callback: ThreadsafeFunction<Buffer, UnknownReturnValue>,
+) -> bool {
+	while let Ok(chunk) = rx.recv_async().await {
+		let forward = callback.call_async(Ok(Buffer::from(chunk.into())));
+		if !matches!(napi::tokio::time::timeout(FORWARD_STALL_TIMEOUT, forward).await, Ok(Ok(_))) {
+			return false;
+		}
+	}
+	true
+}
+
 fn bridge_chunks(
 	on_chunk: Option<ThreadsafeFunction<String, UnknownReturnValue>>,
 ) -> (Option<flume::Sender<String>>, Option<napi::tokio::task::JoinHandle<bool>>) {
@@ -1435,7 +1514,7 @@ async fn await_drain(
 		handle.await.unwrap_or(false)
 	};
 	if let Ok(result) = result {
-		result.output_incomplete = !complete;
+		result.output_incomplete |= !complete;
 	}
 }
 
@@ -1717,6 +1796,7 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
+						term_signal:  None,
 						command:      "/bin/sh -c 'printf \"%d\\n\" \"$$\"; sleep 0.5'".to_string(),
 						cwd:          None,
 						env:          None,
@@ -1771,6 +1851,7 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
+						term_signal:  None,
 						command:      "/bin/sh -c 'sleep 30 & wait'".to_string(),
 						cwd:          None,
 						env:          None,
@@ -1813,6 +1894,7 @@ mod tests {
 			shell
 				.run(
 					CoreShellRunOptions {
+						term_signal:  None,
 						command:      "{ printf 'x\\nx\\nx\\nx\\nx\\n'; sleep 30; } | { for _ in 1 2 3 \
 						               4 5; do IFS= read -r line; printf '%s\\n' \"$line\"; done; \
 						               printf 'READY\\n' >&2; read -r; }"
