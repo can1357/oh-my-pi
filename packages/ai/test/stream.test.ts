@@ -812,6 +812,8 @@ describe("google-vertex env auth", () => {
 			});
 			expect(seen.filter(request => request.url.includes("evil.test"))).toEqual([]);
 		},
+		// The refusal is a fetch failure the SDK retries with backoff before the stream errors (~15 s).
+		30_000,
 	);
 
 	it("accepts an Authorization header as the sole credential through streamSimple (#21548)", async () => {

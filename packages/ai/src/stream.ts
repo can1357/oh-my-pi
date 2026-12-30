@@ -2,6 +2,7 @@ import * as crypto from "node:crypto";
 import { Effort, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	hasVertexUrlTemplate,
+	isVertexAiDestination,
 	isVertexAnthropicRawPredictUrl,
 	isVertexExpressOpenAIUrl,
 	isVertexPublisherResponsesUrl,
@@ -432,13 +433,22 @@ function withProviderInFlightLimit<
 	return outer;
 }
 
+/** Vertex credentials (ADC or a caller key) go only to a Vertex AI host; checked on the expanded destination. */
+function assertVertexDestination(destination: string | URL | Request): void {
+	const url = destination instanceof Request ? destination.url : destination.toString();
+	if (!isVertexAiDestination(url)) {
+		throw new Error("Refusing to send Vertex credentials to a host that is not Vertex AI");
+	}
+}
+
 function createVertexAuthenticatedFetch(options: StreamOptions | undefined): FetchImpl {
 	const baseFetch = options?.fetch ?? fetch;
 	const vertexFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		const rewritten = resolveVertexRequest(input);
+		assertVertexDestination(rewritten);
 		const token = await getVertexAccessToken({ signal: options?.signal, fetch: baseFetch });
 		const headers = new Headers(init?.headers);
 		headers.set("Authorization", `Bearer ${token}`);
-		const rewritten = resolveVertexRequest(input);
 		const url = rewritten instanceof Request ? rewritten.url : rewritten.toString();
 		// Partner publishers other than Anthropic (e.g. Mistral) take OpenAI-shaped
 		// bodies, where `model` is required and `anthropic_version` is rejected.
@@ -464,8 +474,13 @@ function createVertexAuthenticatedFetch(options: StreamOptions | undefined): Fet
  */
 function createVertexTemplateRewriteFetch(options: StreamOptions | undefined): FetchImpl {
 	const baseFetch = options?.fetch ?? fetch;
-	const rewriteFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> =>
-		baseFetch(resolveVertexRequest(input), init);
+	const rewriteFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+		const rewritten = resolveVertexRequest(input);
+		const original = input instanceof Request ? input.url : input.toString();
+		// Only an env-expanded destination can leave the catalog host; a literal baseUrl is the caller's own.
+		if (hasVertexUrlTemplate(original)) assertVertexDestination(rewritten);
+		return baseFetch(rewritten, init);
+	};
 	return Object.assign(rewriteFetch, baseFetch.preconnect ? { preconnect: baseFetch.preconnect } : {});
 }
 
@@ -687,7 +702,7 @@ function streamDispatch<TApi extends Api>(
 		) !== undefined;
 	const vertexAuthenticated = isGoogleVertexAuthenticatedModel(providerModel);
 	const explicitVertexCredential = vertexAuthenticated && (explicitResponsesBearer || explicitAuthorization);
-	if (!apiKey && !explicitVertexCredential) {
+	if (!apiKey && !vertexAuthenticated) {
 		throw new AIError.MissingApiKeyError(providerModel.provider);
 	}
 	// An explicit Authorization header (any casing; `mergeHeaders` already
@@ -1279,7 +1294,8 @@ function streamSimpleRoute<TApi extends Api>(
 	// key reaches this point.
 	const apiKey =
 		(typeof requestOptions?.apiKey === "string" ? requestOptions.apiKey : undefined) || getEnvApiKey(model.provider);
-	if (!apiKey) {
+	// Vertex ADC routes take no key: metadata, env token or an Authorization header supply the credential.
+	if (!apiKey && !isGoogleVertexAuthenticatedModel(model)) {
 		throw new AIError.MissingApiKeyError(model.provider);
 	}
 

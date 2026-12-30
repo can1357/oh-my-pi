@@ -246,6 +246,19 @@ export function isVertexPublisherResponsesUrl(baseUrl: string): boolean {
 		: VERTEX_PUBLISHER_RESPONSES_URL.test(loweredHost + baseUrl.slice(prefix.length));
 }
 
+// Google Vertex AI hosts: the global, REP (`eu`/`us`) and regional `{location}-aiplatform` endpoints.
+const VERTEX_AI_HOSTNAME = /^(?:[a-z0-9-]+-)?aiplatform(?:\.(?:eu|us)\.rep)?\.googleapis\.com$/;
+
+/**
+ * Whether `url` parses as an HTTPS request to a Vertex AI host. Judged on the parsed hostname, so a `#`,
+ * `@` or `\` inside an expanded location cannot move the request to another host.
+ */
+export function isVertexAiDestination(url: string): boolean {
+	if (!URL.canParse(url)) return false;
+	const { protocol, hostname } = new URL(url);
+	return protocol === "https:" && VERTEX_AI_HOSTNAME.test(hostname);
+}
+
 /**
  * Vertex AI Anthropic raw-predict endpoints: the only publisher whose body is the
  * Messages shape, carrying `anthropic_version` instead of `model`.
