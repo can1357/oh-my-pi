@@ -198,6 +198,7 @@ export function streamGitLabDuo(
 								{
 									apiKey: directAccess.token,
 									textToolCalls: options.textToolCalls,
+									textCallLacksIntent: options.textCallLacksIntent,
 									temperature: options.temperature,
 									topP: options.topP,
 									topK: options.topK,
@@ -238,6 +239,7 @@ export function streamGitLabDuo(
 								{
 									apiKey: directAccess.token,
 									textToolCalls: options.textToolCalls,
+									textCallLacksIntent: options.textCallLacksIntent,
 									temperature: options.temperature,
 									topP: options.topP,
 									topK: options.topK,

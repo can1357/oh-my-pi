@@ -239,7 +239,7 @@ fn host_entry(name: &[u8], aliases: &[u8], addrs: impl IntoIterator<Item = Ipv4A
 
 fn login() -> Value {
 	#[cfg(unix)]
-	{ nix::unistd::User::from_uid(nix::unistd::getuid()).ok().flatten().map_or(Value::Undef, |u| Value::str(&u.name)) }
+	{ nix::unistd::User::from_uid(nix::unistd::getuid()).ok().flatten().map_or(Value::Undef, |u| Value::native(&u.name)) }
 	#[cfg(not(unix))]
 	{ Value::Undef }
 }
@@ -248,7 +248,7 @@ fn user_group(db: Db, name: Option<&PStr>, id: u32) -> Option<Entry> {
 	#[cfg(unix)]
 	{
 		use nix::unistd::{Gid, Group, Uid, User};
-		let name = name.map(PStr::to_string_lossy);
+		let name = name.map(PStr::native_lossy);
 		if matches!(db, Db::Passwd) {
 			let u = match name { Some(n) => User::from_name(&n), None => User::from_uid(Uid::from_raw(id)) }.ok()??;
 			let s = Value::bytes;
@@ -260,11 +260,11 @@ fn user_group(db: Db, name: Option<&PStr>, id: u32) -> Option<Entry> {
 			let gecos = s(u.gecos.as_bytes());
 			#[cfg(all(target_os = "android", target_pointer_width = "32"))]
 			let gecos = s(b"");
-			Some(Entry::new(vec![Value::str(&u.name), s(u.passwd.as_bytes()), Value::Int(i64::from(u.uid.as_raw())), Value::Int(i64::from(u.gid.as_raw())),
+			Some(Entry::new(vec![Value::native(&u.name), s(u.passwd.as_bytes()), Value::Int(i64::from(u.uid.as_raw())), Value::Int(i64::from(u.gid.as_raw())),
 				change, class, gecos, s(u.dir.as_os_str().as_encoded_bytes()), s(u.shell.as_os_str().as_encoded_bytes()), expire]))
 		} else {
 			let g = match name { Some(n) => Group::from_name(&n), None => Group::from_gid(Gid::from_raw(id)) }.ok()??;
-			Some(Entry::new(vec![Value::str(&g.name), Value::bytes(g.passwd.as_bytes()), Value::Int(i64::from(g.gid.as_raw())), Value::str(&g.mem.join(" "))]))
+			Some(Entry::new(vec![Value::native(&g.name), Value::bytes(g.passwd.as_bytes()), Value::Int(i64::from(g.gid.as_raw())), Value::native(&g.mem.join(" "))]))
 		}
 	}
 	#[cfg(not(unix))]

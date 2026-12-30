@@ -124,14 +124,27 @@ impl Engine {
 	/// # Errors
 	/// `Regex error: …` only when even the literal fails to compile.
 	pub fn compile(pattern: &str, ignore_case: bool, multiline: bool) -> Result<Self, String> {
+		Self::compile_with_fallback(pattern, ignore_case, multiline).map(|(engine, _)| engine)
+	}
+
+	/// [`Self::compile`], with the regex error when the whole pattern had to be
+	/// taken as literal text.
+	///
+	/// # Errors
+	/// See [`Self::compile`].
+	pub fn compile_with_fallback(
+		pattern: &str,
+		ignore_case: bool,
+		multiline: bool,
+	) -> Result<(Self, Option<String>), String> {
 		let sanitized = sanitize_braces(pattern);
 		let err = match build_rust(&sanitized, ignore_case, multiline) {
-			Ok(matcher) => return Ok(Self::Rust(matcher)),
+			Ok(matcher) => return Ok((Self::Rust(matcher), None)),
 			Err(err) => err,
 		};
 		// PCRE2 has what Rust `regex` omits: look-around, back-references.
 		if let Ok(matcher) = build_pcre(&sanitized, ignore_case) {
-			return Ok(Self::Pcre(matcher));
+			return Ok((Self::Pcre(matcher), None));
 		}
 		// A stray `(`/`)` in an otherwise valid regex (`fetchProvider(`):
 		// escape the parentheses, keep the rest a regex.
@@ -140,16 +153,20 @@ impl Engine {
 			let escaped = escape_unescaped_parentheses(&sanitized);
 			if escaped != sanitized {
 				if let Ok(matcher) = build_rust(&escaped, ignore_case, multiline) {
-					return Ok(Self::Rust(matcher));
+					return Ok((Self::Rust(matcher), None));
 				}
 				if let Ok(matcher) = build_pcre(&escaped, ignore_case) {
-					return Ok(Self::Pcre(matcher));
+					return Ok((Self::Pcre(matcher), None));
 				}
 			}
 		}
-		build_rust(&regex::escape(pattern), ignore_case, multiline)
-			.map(Self::Rust)
-			.map_err(|_| format!("Regex error: {message}"))
+		let matcher = build_rust(&regex::escape(pattern), ignore_case, multiline)
+			.map_err(|_| format!("Regex error: {message}"))?;
+		let reason = match message.rsplit_once("\nerror: ") {
+			Some((_, reason)) => reason.to_owned(),
+			None => message,
+		};
+		Ok((Self::Rust(matcher), Some(reason)))
 	}
 }
 
@@ -344,31 +361,36 @@ mod tests {
 
 	#[test]
 	fn invalid_regex_falls_back_to_literal() {
-		for (pattern, hay, miss) in [
-			("foo[bar", &b"x foo[bar y"[..], &b"foobar"[..]),
-			("+++", &b"a+++b"[..], &b"ab"[..]),
-			("fail)", &b"(1 fail)"[..], &b"failure"[..]),
+		for (pattern, hay, miss, expected_reason) in [
+			("foo[bar", &b"x foo[bar y"[..], &b"foobar"[..], Some("unclosed character class")),
+			("+++", &b"a+++b"[..], &b"ab"[..], Some("repetition operator missing expression")),
+			("fail)", &b"(1 fail)"[..], &b"failure"[..], None),
 		] {
-			let engine = Engine::compile(pattern, false, false)
+			let (engine, reason) = Engine::compile_with_fallback(pattern, false, false)
 				.unwrap_or_else(|e| panic!("`{pattern}` should fall back to literal, got: {e}"));
 			assert!(engine.is_match(hay).unwrap(), "`{pattern}` should match {hay:?}");
 			assert!(!engine.is_match(miss).unwrap(), "`{pattern}` should not match {miss:?}");
+			assert_eq!(reason.as_deref(), expected_reason, "{pattern}");
 		}
 	}
 
 	#[test]
 	fn stray_parenthesis_preserves_surrounding_regex() {
-		let engine = Engine::compile("foo.*(bar", false, false).expect("retry with escaped paren");
+		let (engine, reason) = Engine::compile_with_fallback("foo.*(bar", false, false)
+			.expect("retry with escaped paren");
 		assert!(engine.is_match(b"fooXYZ(bar").unwrap());
 		assert!(!engine.is_match(b"foobar").unwrap());
+		assert_eq!(reason, None);
 	}
 
 	#[test]
 	fn valid_regex_is_not_escaped() {
-		let engine = Engine::compile("fo+", false, false).expect("valid regex");
+		let (engine, reason) =
+			Engine::compile_with_fallback("fo+", false, false).expect("valid regex");
 		assert!(matches!(engine, Engine::Rust(_)));
 		assert!(engine.is_match(b"foooo").unwrap());
 		assert!(!engine.is_match(b"bar").unwrap());
+		assert_eq!(reason, None);
 	}
 
 	#[test]
@@ -378,10 +400,12 @@ mod tests {
 			(r"(?<=x)foo", b"xfoo", b"yfoo"),
 			(r"\b(\w+)\s+\1\b", b"same same", b"same other"),
 		] {
-			let engine = Engine::compile(pattern, false, false).expect("PCRE2 pattern");
+			let (engine, reason) =
+				Engine::compile_with_fallback(pattern, false, false).expect("PCRE2 pattern");
 			assert!(matches!(engine, Engine::Pcre(_)), "{pattern}");
 			assert!(engine.is_match(hit).unwrap(), "{pattern}");
 			assert!(!engine.is_match(miss).unwrap(), "{pattern}");
+			assert_eq!(reason, None, "{pattern}");
 		}
 	}
 

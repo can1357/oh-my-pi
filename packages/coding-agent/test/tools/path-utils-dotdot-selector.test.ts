@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
-import { splitPathAndSel } from "@oh-my-pi/pi-coding-agent/tools/details/read";
 import { parseLineRangeChunk, parseLineRanges } from "@oh-my-pi/pi-coding-agent/tools/line-ranges";
+import { splitPathAndSel } from "@oh-my-pi/pi-utils";
 import { isFilesystemSourcePath, normalizeWindowsDriveAliasPath } from "@oh-my-pi/pi-coding-agent/tools/path-utils";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 

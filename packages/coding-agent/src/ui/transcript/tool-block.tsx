@@ -48,7 +48,7 @@ import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { SecretObfuscator } from "../../secrets/obfuscator";
 import { type AgentActivityStatus, toolCallSummary } from "../../modes/view-model/overlays/agent-activity";
 import { readImageHeaderDimensions } from "../../utils/image-resize";
-import { readMediaPath } from "../../session/transcript/tool-execution";
+import { asyncJobId, readMediaPath } from "../../session/transcript/tool-execution";
 import { type ShellInspectorSource, shellVizEventAction } from "../apps/shell-visualizer/model";
 import { sanitizeDisplaySingleLine } from "../../extensibility/inventory/display-text";
 import { recentActivityLine } from "../overlays/pickers/agent-hub-model";
@@ -68,7 +68,8 @@ import { providerDisplayData, providerDisplayText } from "./provider-text";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
 import type { FileChangeCall } from "../../session/transcript/file-change-calls";
-import type { ShellRanIn } from "../tools/bash";
+import type { BashRenderContext, ShellRanIn } from "../tools/bash";
+import type { FleetView } from "../fleet/types";
 import type { WaitRun } from "../tools/wait";
 import { type FleetButton, FleetButtons } from "../fleet/thread";
 
@@ -205,6 +206,11 @@ function runningJob(result: ToolCallResult | undefined): boolean {
 	return typeof job === "object" && job !== null && "state" in job && job.state === "running";
 }
 
+/** Host-provided fields shared with the call's presenter. */
+interface ToolRenderContext extends Readonly<Record<string, unknown>> {
+	readonly fleet?: FleetView;
+}
+
 /** A tool call's live state and its presenter's view of it. */
 export class ToolCall {
 	readonly #id: Signal<string>;
@@ -231,7 +237,8 @@ export class ToolCall {
 	readonly #activityVisible = signal(true);
 	readonly #showImages = signal(true);
 	readonly #presentation = signal<ToolPresentation>("full");
-	readonly #renderContext = signal<Readonly<Record<string, unknown>> | undefined>(undefined);
+	readonly #renderContext = signal<ToolRenderContext | undefined>(undefined);
+	readonly #followed?: Accessor<BashRenderContext["followed"]>;
 	readonly #streamPreview = signal<unknown>(undefined);
 	/** Unfolded as a job's thread. */
 	readonly #thread = signal<ToolThread | undefined>(undefined);
@@ -319,6 +326,21 @@ export class ToolCall {
 				return output === undefined ? frame : { ...frame, output };
 			}),
 		);
+		// The fleet ticks for every job and on pipe polls. Only a change to this card's
+		// selected stream should rebuild its presenter and all its nested tool commands.
+		if (this.name === "bash") {
+			this.#followed = scoped(() =>
+				structural<BashRenderContext["followed"]>(previous => {
+					const details = this.#result()?.details;
+					const id = asyncJobId(details) ?? (isRecord(details) ? details.job : undefined);
+					if (typeof id !== "string") return undefined;
+					const run = this.#renderContext()?.fleet?.job(id);
+					if (run?.source === undefined) return undefined;
+					if (previous?.source === run.source && previous.output === run.output) return previous;
+					return { source: run.source, output: run.output };
+				}),
+			);
+		}
 		const renderContext = scoped(() => computed(() => this.#buildRenderContext()));
 		this.state = scoped(() => computed(() => this.#stateOf(renderContext())));
 		this.view = scoped(() => structural(() => this.#viewOf()));
@@ -624,6 +646,8 @@ export class ToolCall {
 			if (typeof timeout === "number" && Number.isFinite(timeout))
 				context.timeout = Math.max(1, Math.min(MAX_TIMEOUT_SECONDS, timeout));
 			if (this.#resolveToolCommand) context.resolveToolCommandMounted = this.#resolveToolCommand;
+			const followed = this.#followed?.();
+			if (followed) context.followed = followed;
 			const presentation = this.#shellPresentation();
 			if (presentation && this.#shell) {
 				context.shellPresentation = presentation;
@@ -657,7 +681,7 @@ export class ToolCall {
 	};
 
 	/** Tool-specific context threaded to the presenter. */
-	setRenderContext(context: Readonly<Record<string, unknown>> | undefined): void {
+	setRenderContext(context: ToolRenderContext | undefined): void {
 		this.#renderContext.set(context);
 	}
 

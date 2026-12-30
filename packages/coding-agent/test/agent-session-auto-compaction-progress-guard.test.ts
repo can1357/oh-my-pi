@@ -493,6 +493,9 @@ describe("AgentSession auto-compaction progress guard", () => {
 			if (reserve) cfgCompactionReserveTokens.set(session.settings, reserve);
 			const { resume } = spyLoop();
 			residual(tokens, window);
+			// The retry-fit check reads the same total from the breakdown.
+			const breakdown = session.getContextBreakdown()!;
+			vi.spyOn(session, "getContextBreakdown").mockReturnValue({ ...breakdown, usedTokens: tokens });
 			const notices = collectNotices();
 			const starts = countCompactionStarts();
 

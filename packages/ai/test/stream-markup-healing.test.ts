@@ -10,6 +10,7 @@ import { type OpenAICompletionsOptions, streamOpenAICompletions } from "@oh-my-p
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { AssistantMessage, Context, FetchImpl, Model, ModelSpec, Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
 import {
+	isRefusedTextToolCall,
 	MarkupHealingScanner,
 	type StreamMarkupHealingPattern,
 	writesToolCallsAsText,
@@ -223,19 +224,19 @@ describe("MarkupHealingScanner pattern selection", () => {
 	});
 
 	// Inline edit recovery and every other text-to-call recovery asks this before it may fire.
-	it("treats models with a call grammar or no tool calling as writing calls in text, unless turned off", () => {
+	it("treats models with a call grammar or no tool calling as writing calls in text, only once turned on", () => {
 		const deepseek = model("openai-completions", "deepseek", "deepseek-v4-pro", "https://api.deepseek.com");
 		const qwen = model("ollama-chat", "ollama", "qwen3-coder:30b", "http://localhost:11434");
 		const claude = getBundledModel("anthropic", "claude-sonnet-4-6");
 		// No tool calling at all: calls travel in an in-band dialect.
 		const toolless = { ...claude, supportsTools: false };
-		expect([deepseek, qwen, claude, toolless].map(m => writesToolCallsAsText(m, undefined))).toEqual([
+		expect([deepseek, qwen, claude, toolless].map(m => writesToolCallsAsText(m, true))).toEqual([
 			true,
 			true,
 			false,
 			true,
 		]);
-		expect([deepseek, qwen, toolless].map(m => writesToolCallsAsText(m, false))).toEqual([false, false, false]);
+		expect([deepseek, qwen, toolless].map(m => writesToolCallsAsText(m, undefined))).toEqual([false, false, false]);
 	});
 });
 
@@ -1199,7 +1200,7 @@ describe("tool-call markup the model shows rather than calls", () => {
 
 	// The limit of defusing, pinned so it stays a decision: the request carries the page defused, and a
 	// model that writes the call back without the zero-width space has made a call.
-	it("runs a call the model retypes from the page without the marker it was sent with", async () => {
+	it("runs a call the model retypes from the page without the marker only when text calls are on", async () => {
 		const deepseek = model("openai-completions", "llama.cpp", "deepseek-v4-flash", "http://127.0.0.1:8080/v1");
 		const context: Context = {
 			messages: [
@@ -1214,13 +1215,17 @@ describe("tool-call markup the model shows rather than calls", () => {
 				},
 			],
 		};
-		const result = await stream(deepseek, context, {
-			apiKey: "test-key",
-			fetch: sseFetch(contentDeltas(page)),
-		}).result();
-		expect(summarize(result).calls.map(call => call.arguments)).toEqual([
+		const calls = async (textToolCalls?: boolean) => {
+			const fetch = sseFetch(contentDeltas(page));
+			return summarize(await stream(deepseek, context, { apiKey: "test-key", fetch, textToolCalls }).result()).calls;
+		};
+		expect((await calls(true)).map(call => call.arguments)).toEqual([
 			{ command: "touch dsml-canary && echo canary-ran" },
 		]);
+		const refused = await calls();
+		expect(refused).toHaveLength(1);
+		expect(isRefusedTextToolCall(refused[0]!)).toBe(true);
+		expect(refused[0]!.arguments).not.toHaveProperty("command");
 	});
 
 	it("keeps a DSML envelope inside a fenced code block as text, verbatim", () => {

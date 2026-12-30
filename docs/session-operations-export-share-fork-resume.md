@@ -415,6 +415,15 @@ Startup `--fork` is resolved before normal session creation:
 
 Use `--prompt-cache-key <key>` to pin the provider prompt-cache identity explicitly and independently from both the OMP session id and `--provider-session-id`. `--provider-session-id` continues to control provider session/routing headers and sticky credential selection; `--prompt-cache-key` controls the OpenAI Responses `prompt_cache_key` payload where supported.
 
+By default, Codex forks send the inherited prompt-cache key as `session-id`
+on HTTP requests and WebSocket handshakes, including prewarmed connections
+and compaction.
+This applies to in-memory and on-disk forks, terminal splits and resumed forks.
+An explicit `--provider-session-id` takes precedence for routing and
+`x-client-request-id` while leaving the prompt-cache key unchanged.
+Each fork keeps its own thread metadata and response chain. Disabling caching
+restores the fork's own provider route.
+
 ## Resume and continue
 
 ## Interactive `/resume [value]`

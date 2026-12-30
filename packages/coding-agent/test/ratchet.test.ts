@@ -167,6 +167,106 @@ describe("ratchet gate", () => {
 		await expect(harness.gate("v1", "new model")).rejects.toThrow(/Guardrail cost_usd/);
 	});
 
+	it("reruns a candidate whose scored row is missing a guardrail metric the reference carries", async () => {
+		const harness = await ready({ hold: ["exact"] });
+		const ungraded = harness.split.test_ids[0]!;
+		await harness.writeRows(
+			"baseline",
+			() => 0.2,
+			() => ({ grade: { quality: 0.2, exact: true } }),
+		);
+		await harness.gate("baseline");
+		await harness.writeRows(
+			"v1",
+			() => 0.9,
+			id => ({ grade: id === ungraded ? { quality: 0.9 } : { quality: 0.9, exact: true } }),
+		);
+		const gate = await harness.gate("v1", "faster prompt");
+		expect(gate.decision).toBe("rerun");
+		expect(gate.reasons[0]).toContain(`${ungraded}#0: missing exact`);
+	});
+
+	it("reruns a completely missing reference guardrail before enforcing the sample floor", async () => {
+		const harness = await ready({ hold: ["exact"] });
+		await harness.writeRows(
+			"baseline",
+			() => 0.2,
+			() => ({ grade: { quality: 0.2, exact: true } }),
+		);
+		await harness.gate("baseline");
+		await harness.writeRows("v1", () => 0.9);
+		const gate = await harness.gate("v1", "new grader");
+		expect(gate.decision).toBe("rerun");
+		expect(gate.reasons[0]).toContain("missing exact");
+	});
+
+	it("reverts a candidate once a re-grade fills none of its missing metrics", async () => {
+		const harness = await ready({ hold: ["exact"] });
+		const exact = (graded: (id: string) => boolean) => (id: string) => ({
+			grade: graded(id) ? { quality: 0.9, exact: true } : { quality: 0.9 },
+		});
+		await harness.writeRows(
+			"baseline",
+			() => 0.2,
+			() => ({ grade: { quality: 0.2, exact: true } }),
+		);
+		await harness.gate("baseline");
+		await harness.writeRows("v1", () => 0.9);
+		expect((await harness.gate("v1", "new grader")).decision).toBe("rerun");
+
+		// Progress earns another try; none ends the loop.
+		const ungraded = harness.split.test_ids[0]!;
+		await harness.writeRows(
+			"v1",
+			() => 0.9,
+			exact(id => id !== ungraded),
+		);
+		expect((await harness.gate("v1", "new grader")).decision).toBe("rerun");
+		const stuck = await harness.gate("v1", "new grader");
+		expect(stuck.decision).toBe("revert");
+		expect(stuck.reasons[0]).toContain(`${ungraded}#0: missing exact`);
+		expect(stuck.best?.variant).toBe("baseline");
+	});
+
+	it("still requires numeric measurements on truncated rows without requiring grades", async () => {
+		const harness = await ready({ hold: ["latency_s"] });
+		const slot = harness.split.test_ids[0]!;
+		await harness.writeRows(
+			"baseline",
+			() => 0.2,
+			() => ({ latency_s: 1 }),
+		);
+		await harness.gate("baseline");
+		await harness.writeRows(
+			"v1",
+			() => 0.9,
+			id => (id === slot ? { status: "truncated" } : { latency_s: 1 }),
+		);
+		const gate = await harness.gate("v1", "faster prompt");
+		expect(gate.decision).toBe("rerun");
+		expect(gate.reasons[0]).toContain(`${slot}#0: missing latency_s;`);
+	});
+
+	it("supports a sparse guardrail defined on only some cases when both variants cover the same slots", async () => {
+		const harness = await ready({ hold: ["exact"] });
+		const sparseCase = harness.split.test_ids[0]!;
+		const grade = (id: string, quality: number) => (id === sparseCase ? { quality } : { quality, exact: true });
+		await harness.writeRows(
+			"baseline",
+			() => 0.2,
+			id => ({ grade: grade(id, 0.2) }),
+		);
+		expect((await harness.gate("baseline")).decision).toBe("baseline");
+		await harness.writeRows(
+			"v1",
+			() => 0.9,
+			id => ({ grade: grade(id, 0.9) }),
+		);
+		const gate = await harness.gate("v1", "faster prompt");
+		expect(gate.reasons.join(" ")).not.toContain("missing");
+		expect(gate.decision).toBe("keep");
+	});
+
 	it("does not keep a round whose slots only errored", async () => {
 		const harness = await ready();
 		await baseline(harness);
