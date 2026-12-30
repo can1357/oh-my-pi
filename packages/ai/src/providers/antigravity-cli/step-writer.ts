@@ -45,6 +45,11 @@ export class StepWriter {
 		return this.#stream.done;
 	}
 
+	/** Track local work (e.g. a managed download) so stream watchdogs do not read its silence as a provider stall. */
+	async trackLocalWork<T>(work: Promise<T>): Promise<T> {
+		return this.#stream.trackLocalWork(work);
+	}
+
 	/** Append a visible text delta, ending any open thinking block first. */
 	text(delta: string): void {
 		if (!delta || this.done) return;
