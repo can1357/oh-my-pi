@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -139,6 +139,29 @@ async function openMovedLiveSession(peer: RawPeer, session: AgentSession, cwd: s
 	expect(session.sessionId).not.toBe(handle);
 	expect(fs.existsSync(currentTranscript)).toBe(true);
 	return { handle, durableId: session.sessionId, originalTranscript, currentTranscript };
+}
+
+/**
+ * Points the lease daemon at a socket that accepts connections and never answers, so every lease request runs into its
+ * reply timeout. Returns the function that stops it and restores the daemon environment.
+ */
+async function silentLeaseDaemon(): Promise<() => void> {
+	const runtimeDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-dmn-"));
+	cleanupRoots.push(runtimeDir);
+	const previousDir = process.env[DAEMON_DIR_ENV];
+	const previousTcp = process.env[DAEMON_TCP_ENV];
+	process.env[DAEMON_DIR_ENV] = runtimeDir;
+	delete process.env[DAEMON_TCP_ENV];
+	const silentDaemon = Bun.listen({
+		unix: daemonEndpoint(),
+		socket: { open() {}, data() {}, close() {}, error() {} },
+	});
+	return () => {
+		silentDaemon.stop(true);
+		if (previousDir === undefined) delete process.env[DAEMON_DIR_ENV];
+		else process.env[DAEMON_DIR_ENV] = previousDir;
+		if (previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = previousTcp;
+	};
 }
 
 describe("ACP session/delete (#19864)", () => {
@@ -293,17 +316,7 @@ describe("ACP session/delete (#19864)", () => {
 		const sessionId = (stored.getHeader() as { id: string }).id;
 		// An open manager holds its own claim on the session, which makes the session look local; closing releases it.
 		await stored.close();
-		// A daemon whose socket accepts connections and never answers: every lease request runs into its reply timeout.
-		const runtimeDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "omp-dmn-"));
-		cleanupRoots.push(runtimeDir);
-		const previousDir = process.env[DAEMON_DIR_ENV];
-		const previousTcp = process.env[DAEMON_TCP_ENV];
-		process.env[DAEMON_DIR_ENV] = runtimeDir;
-		delete process.env[DAEMON_TCP_ENV];
-		const silentDaemon = Bun.listen({
-			unix: daemonEndpoint(),
-			socket: { open() {}, data() {}, close() {}, error() {} },
-		});
+		const restoreDaemon = await silentLeaseDaemon();
 		const peer = await connectRawPeer(async () => session);
 		try {
 			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
@@ -312,10 +325,73 @@ describe("ACP session/delete (#19864)", () => {
 			expect(fs.existsSync(transcript)).toBe(true);
 		} finally {
 			await peer.close();
-			silentDaemon.stop(true);
-			if (previousDir === undefined) delete process.env[DAEMON_DIR_ENV];
-			else process.env[DAEMON_DIR_ENV] = previousDir;
-			if (previousTcp !== undefined) process.env[DAEMON_TCP_ENV] = previousTcp;
+			restoreDaemon();
+		}
+	}, 60_000);
+
+	it("session/delete of a stored transcript replaced after listing keeps the transcript another omp process holds", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		const { cwd } = await prepareAgentDir();
+		const { session } = createTestSession({ sessionManager: "persisted" });
+		const owner = Bun.spawn([process.execPath, OWNER_SCRIPT, cwd], {
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: process.env,
+		});
+		const ownerReport = await readOwnerReport(owner);
+		const stored = await SessionManager.create(cwd);
+		await stored.ensureOnDisk();
+		await stored.appendMessage({ role: "user", content: "hello", timestamp: Date.now() } as never);
+		await stored.flush();
+		const transcript = stored.getSessionFile()!;
+		const sessionId = (stored.getHeader() as { id: string }).id;
+		await stored.close();
+		// The listing names `transcript` under its id; the file is then replaced by the transcript the other process holds.
+		const listAll = SessionManager.listAll;
+		const replaced = spyOn(SessionManager, "listAll").mockImplementation(async () => {
+			const sessions = await listAll.call(SessionManager);
+			await fs.promises.copyFile(ownerReport.transcript, transcript);
+			return sessions;
+		});
+		const peer = await connectRawPeer(async () => session);
+		try {
+			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+			const deleted = await peer.request("session/delete", { sessionId });
+			expect(deleted.error?.code).toBe(-32003);
+			expect(fs.existsSync(transcript)).toBe(true);
+		} finally {
+			replaced.mockRestore();
+			await peer.close();
+			owner.stdin.end();
+			await owner.exited;
+		}
+	});
+
+	it("session/delete of a live session while the lease daemon does not answer closes and deletes it, never refusing after the close", async () => {
+		const { cwd } = await prepareAgentDir();
+		const { session } = createTestSession({ sessionManager: "persisted" });
+		const peer = await connectRawPeer(async () => session);
+		try {
+			await peer.request("initialize", { protocolVersion: 1, clientCapabilities: {} });
+			const created = await peer.request("session/new", { cwd, mcpServers: [] });
+			expect(created.error).toBeUndefined();
+			const sessionId = created.result?.sessionId as string;
+			await session.sessionManager.flush();
+			const transcript = session.sessionManager.getSessionFile()!;
+			expect(fs.existsSync(transcript)).toBe(true);
+			const restoreDaemon = await silentLeaseDaemon();
+			try {
+				const deleted = await peer.request("session/delete", { sessionId });
+				expect(deleted.error).toBeUndefined();
+				expect(fs.existsSync(transcript)).toBe(false);
+				const afterDelete = await peer.request("session/set_mode", { sessionId, modeId: "default" });
+				expect(afterDelete.error?.code).toBe(-32002);
+			} finally {
+				restoreDaemon();
+			}
+		} finally {
+			await peer.close();
 		}
 	}, 60_000);
 
