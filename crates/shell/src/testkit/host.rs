@@ -32,9 +32,10 @@ use parking_lot::Mutex;
 use crate::{
 	bash::{
 		Budget, CallOutcome, Cx, Deadline, Event, EventSink, ExitStatus, ExtProc, File, FileKind, Fs,
-		IntrinsicId, Invocation, ModeId, NativeRef, OsHandle, PipeTap, ResolveCtx, Resolved, Shell,
-		ShellApi, Signal, SpawnFuture, SpawnSpec, StateStore, StdFd, Step, SystemTimeLike, Task,
-		Timer, ToolRef, TtyInfo, UserInfo, Verdict, fs::SeekFrom,
+		IntrinsicId, Invocation, JobToken, ModeId, NativeRef, OsHandle, PipeTap, ResolveCtx,
+		Resolved, Shell, ShellApi, Signal, SpawnFuture, SpawnSpec, StateStore, StdFd, Step,
+		SystemTimeLike, Task, Timer, ToolRef, TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo,
+		Verdict, fs::SeekFrom,
 	},
 	testkit::{memfs::MemFs, rng::Rng},
 };
@@ -307,6 +308,9 @@ pub struct FakeHost {
 	pipe_tap:    Option<Arc<dyn PipeTap>>,
 	/// [`Host::child_opens`](crate::bash::Host::child_opens) answers this.
 	child_opens: bool,
+	/// Whether background jobs are tracked
+	/// ([`Host::unit_started`](crate::bash::Host::unit_started)).
+	pub tracks:  bool,
 	/// The login database [`Host::logins`](crate::bash::Host::logins)
 	/// reports (`None`: none, `Unsupported`).
 	pub logins:  Option<crate::bash::Logins>,
@@ -343,6 +347,7 @@ impl FakeHost {
 			census:      Arc::new(Census::default()),
 			pipe_tap:    None,
 			child_opens: false,
+			tracks:      false,
 			logins:      None,
 		}
 	}
@@ -663,6 +668,14 @@ impl crate::bash::Host for FakeHost {
 
 	fn pipe_tap(&mut self, _unit: Option<crate::bash::JobToken>) -> Option<Arc<dyn PipeTap>> {
 		self.pipe_tap.clone()
+	}
+
+	fn unit_started(&mut self, unit: &UnitStart<'_>) -> UnitAdmission {
+		if !self.tracks {
+			return UnitAdmission::Untracked;
+		}
+		let io = UnitIo { stdout: None, stderr: None };
+		UnitAdmission::Tracked { token: JobToken(unit.vpid.0.into()), io }
 	}
 
 	fn child_opens(&mut self, _path: &BStr) -> bool {
