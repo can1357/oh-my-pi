@@ -198,6 +198,11 @@ export interface AgentLifecycleApi {
 	ensureLive(id: string): Promise<AgentSessionHandle>;
 	/** Dispose if live and drop timers; `tombstone` keeps a terminal `aborted` row. */
 	release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean>;
+	/**
+	 * End the spawn tree of a helper session that ends before its host: release the adopted agents with this
+	 * {@link AgentRef.ownerKey}, drop its killed ones, and from now on release any other as soon as it is adopted.
+	 */
+	releaseOwned(ownerKey: string): Promise<void>;
 	/** Tear down every adopted agent. */
 	dispose(deadlineAt?: number): Promise<void>;
 }
@@ -267,6 +272,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	readonly #revivals = new Map<string, RevivingAgent>();
 	/** In-flight reopens of killed refs, bound to the killed ref, so concurrent {@link ensureLive} calls coalesce. */
 	readonly #reopens = new Map<string, ReopeningAgent>();
+	/** Owners ended by {@link releaseOwned}: an agent of theirs that finishes later is released, not kept. */
+	readonly #endedOwners = new Set<string>();
 	/** Releases can overlap; keep the exact ref fenced until the last one finishes. */
 	readonly #releasing = new WeakMap<AgentRef, ReleaseFence>();
 	#unsubscribe: (() => void) | undefined;
@@ -336,6 +343,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
+		if (ref.ownerKey !== undefined && this.#endedOwners.has(ref.ownerKey)) {
+			void this.#releaseWithinGrace([ref]);
+			return;
+		}
 		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
 		this.#armTimer(id, adopted);
 		this.#enforceIdleCap();
@@ -824,11 +835,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#unsubscribe?.();
 		this.#disposed = true;
 		this.#unsubscribe = undefined;
-		const ids = [...new Set([...this.#adopted.keys(), ...this.#parks.keys()])];
-		// A turn still running (a revived or woken agent) is cut off by this
-		// teardown, not stopped: its session records a process exit, so
-		// `omp --restore` goes on with it.
-		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
+		const refs = this.#heldRefs();
 		// Several disposes (two hosts closing at once): the holds go at the latest deadline any of
 		// them asked for, when that dispose's own deadline fires. The waits below end on the same
 		// signal, so the holds drop in the dispatch that ends them.
@@ -841,10 +848,46 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			},
 			{ once: true },
 		);
+		await this.#releaseAll(refs, deadlineAt, deadline);
+		this.#revivals.clear();
+		this.#parks.clear();
+		this.#persistedReviverFactory = undefined;
+		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
+	}
+
+	async releaseOwned(ownerKey: string): Promise<void> {
+		this.#endedOwners.add(ownerKey);
+		const refs = this.#heldRefs().filter(ref => ref.ownerKey === ownerKey);
+		// A killed agent is no longer adopted, but could be reopened.
+		for (const ref of this.#registry.list()) {
+			if (ref.ownerKey === ownerKey && ref.status === "aborted" && !ref.session)
+				this.#registry.unregister(ref.id, ref);
+		}
+		if (refs.length > 0) await this.#releaseWithinGrace(refs);
+	}
+
+	/** The refs adopted or being parked, each once. */
+	#heldRefs(): AgentRef[] {
+		const refs = new Set<AgentRef>();
+		for (const { ref } of this.#adopted.values()) refs.add(ref);
+		for (const { ref } of this.#parks.values()) refs.add(ref);
+		return [...refs];
+	}
+
+	#releaseWithinGrace(refs: readonly AgentRef[]): Promise<void> {
+		return this.#releaseAll(refs, Date.now() + AGENT_RELEASE_GRACE_MS, AbortSignal.timeout(AGENT_RELEASE_GRACE_MS));
+	}
+
+	/** Releases `refs`, waiting no longer than `deadline`, which fires at `deadlineAt`. */
+	async #releaseAll(refs: readonly AgentRef[], deadlineAt: number, deadline: AbortSignal): Promise<void> {
+		// A turn still running (a revived or woken agent) is cut off by this
+		// teardown, not stopped: its session records a process exit, so
+		// `omp --restore` goes on with it.
+		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
 		await Promise.all(
-			ids.map(async id => {
-				const running = this.#registry.get(id)?.status === "running";
-				const release = this.release(id, undefined, running ? cutOff : undefined).then(() => {});
+			refs.map(async ref => {
+				const { id } = ref;
+				const release = this.release(id, ref, ref.status === "running" ? cutOff : undefined).then(() => {});
 				try {
 					await untilAborted(deadline, () => release);
 				} catch (error) {
@@ -858,10 +901,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				}
 			}),
 		);
-		this.#revivals.clear();
-		this.#parks.clear();
-		this.#persistedReviverFactory = undefined;
-		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
 	}
 
 	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {
