@@ -1,76 +1,89 @@
 /**
- * Spill files of worker sessions, closed by the main thread.
+ * Spill files of worker sessions, opened and closed by the main thread.
  *
  * A session's cold history sits in a spill file that is closed when its store is collected. A
  * terminated worker's heap goes away without running finalizers, while its descriptors belong to
  * the process, so every spill file still open there would stay open, and keep its disk space, until
- * omp exits. A worker therefore reports the files it opens and never closes one itself: main closes
- * each when the worker reports its store collected, and the rest once the thread has stopped.
+ * omp exits. Main therefore opens each file and registers it before the worker learns its
+ * descriptor, so no termination can fall between the two. It closes the file when the worker reports
+ * its store collected, and the rest once the thread has stopped and can no longer write to them.
  */
-import { logger } from "@oh-my-pi/pi-utils";
-import { closeSpillFile, type SpillFile, type SpillFileOwner, setSpillFileOwner } from "../../session/cold-store";
+import { closeSpillFile, openSpillFile, type SpillFile, setSpillFileHost } from "../../session/cold-store";
 import type { ThreadId } from "../identity";
+import type { WorkerThreadLink } from "../protocol";
+import { type RpcMethod, remoteClass } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
+
+/** Exported-class kind of a worker's {@link WorkerSpillFiles}. */
+const SPILL_FILES_KIND = "spill-files";
+
+/** Methods of {@link WorkerSpillFiles} a worker calls. */
+export type SpillFilesProtocol = {
+	open: RpcMethod<[dir: string], SpillFile>;
+	close: RpcMethod<[file: SpillFile], void>;
+};
+
+/** Main-thread owner of the spill files one worker has open; crosses to that worker by reference. */
+export class WorkerSpillFiles {
+	readonly #files = new Map<number, SpillFile>();
+
+	/** Open a spill file in `dir` for the worker; throws when it cannot be created. */
+	open(dir: string): SpillFile {
+		const file = openSpillFile(dir);
+		this.#files.set(file.fd, file);
+		return file;
+	}
+
+	/** Close `file`, whose store the worker collected. */
+	close(file: SpillFile): void {
+		if (this.#files.delete(file.fd)) closeSpillFile(file);
+	}
+
+	/** Close every file left; only once the worker's thread has stopped. */
+	closeAll(): void {
+		for (const file of this.#files.values()) closeSpillFile(file);
+		this.#files.clear();
+	}
+}
+
+/** Worker-side proxy of its {@link WorkerSpillFiles}. */
+export class RemoteSpillFiles extends remoteClass<SpillFilesProtocol>()({ open: "callSync", close: "notify" }) {}
 
 /** Boot globals of {@link coldStoreThreadService}. */
 export interface ColdStoreServiceGlobals {
-	/** The worker opened `file`. */
-	readonly opened: (file: SpillFile) => unknown;
-	/** The store behind descriptor `fd` was collected in the worker. */
-	readonly collected: (fd: number) => unknown;
+	/** This worker's files on main (a {@link RemoteSpillFiles} on the worker). */
+	readonly files: WorkerSpillFiles;
 }
 
-/** Spill files each running worker has open, by descriptor. */
-const openFiles = new Map<ThreadId, Map<number, SpillFile>>();
+/** Spill files of each running worker. */
+const workerFiles = new Map<ThreadId, WorkerSpillFiles>();
 
-function isColdStoreGlobals(value: unknown): value is ColdStoreServiceGlobals {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		typeof Reflect.get(value, "opened") === "function" &&
-		typeof Reflect.get(value, "collected") === "function"
-	);
+function isColdStoreGlobals(value: unknown): value is { files: unknown } {
+	return typeof value === "object" && value !== null && "files" in value;
 }
 
-/** Closes the spill files of each worker's sessions, those left when its thread stops included. */
-export const coldStoreThreadService: ThreadService = {
+/** Opens each worker's spill files on main and closes them, those left when its thread stops included. */
+export const coldStoreThreadService = {
 	name: "cold-store",
 
-	globals(peer: WorkerPeer): ColdStoreServiceGlobals {
-		const files = new Map<number, SpillFile>();
-		openFiles.set(peer.threadId, files);
-		return {
-			opened: file => {
-				files.set(file.fd, file);
-			},
-			collected: fd => {
-				const file = files.get(fd);
-				if (!file) return;
-				files.delete(fd);
-				closeSpillFile(file);
-			},
-		};
+	installMain(peer: WorkerPeer): void {
+		peer.link.exportClass<WorkerSpillFiles, SpillFilesProtocol>(
+			SPILL_FILES_KIND,
+			(value): value is WorkerSpillFiles => value instanceof WorkerSpillFiles,
+			{ open: (files, dir) => files.open(dir), close: (files, file) => files.close(file) },
+		);
 	},
 
-	onWorkerStopped(peer: WorkerPeer): void {
-		const files = openFiles.get(peer.threadId);
-		if (!files) return;
-		openFiles.delete(peer.threadId);
-		for (const file of files.values()) closeSpillFile(file);
+	globals(peer: WorkerPeer): ColdStoreServiceGlobals {
+		const files = new WorkerSpillFiles();
+		workerFiles.set(peer.threadId, files);
+		return { files };
 	},
 
 	boot(globals: unknown): void {
-		if (!isColdStoreGlobals(globals)) throw new Error("cold-store service: boot globals lack the spill file owner");
-		const report = (sent: unknown): void => {
-			// The worker may be exiting; main closes its files once it has stopped.
-			Promise.resolve(sent).catch((error: unknown) =>
-				logger.debug("Worker spill file report failed", { error: String(error) }),
-			);
-		};
-		const owner: SpillFileOwner = {
-			opened: file => report(globals.opened(file)),
-			collected: fd => report(globals.collected(fd)),
-		};
-		setSpillFileOwner(owner);
+		if (!isColdStoreGlobals(globals) || !(globals.files instanceof RemoteSpillFiles)) {
+			throw new Error("cold-store service: boot globals lack the main thread's spill files");
+		}
+		setSpillFileHost(globals.files);
 	},
-};
+} satisfies ThreadService;

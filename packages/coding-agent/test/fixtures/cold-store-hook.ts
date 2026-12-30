@@ -4,7 +4,7 @@ import { ColdStore } from "../../src/session/cold-store";
 
 /** `ping(SPILL)`: open a cold store and keep it. */
 export const SPILL = -1;
-/** `ping(DROP)`: let every store go and collect garbage. */
+/** `ping(DROP)`: let every store but the first go and collect garbage. */
 export const DROP = -2;
 
 const stores: (ColdStore | undefined)[] = [];
@@ -15,7 +15,7 @@ parentPort?.on("message", (message: unknown) => {
 	const nonce: unknown = Reflect.get(message, "a")?.[0];
 	if (nonce === SPILL) stores.push(ColdStore.open(os.tmpdir()));
 	if (nonce === DROP) {
-		stores.length = 0;
+		stores.length = 1;
 		Bun.gc(true);
 	}
 });
