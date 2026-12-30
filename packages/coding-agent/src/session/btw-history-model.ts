@@ -6,6 +6,8 @@ export interface BtwHistoryTurn {
 	question: string;
 	/** Images attached to the question, sent again with it on later follow-ups. */
 	images?: readonly ImageContent[];
+	/** The model's thinking, for display while omp runs: never saved, copied or replayed. */
+	thinking?: string;
 	answer: string;
 	status: "running" | "complete" | "cancelled" | "error" | "interrupted";
 	createdAt: number;
