@@ -4,11 +4,15 @@
 
 ### Added
 
-- Added support for serving-priority service tiers on Stencil models that expose them
-- `/usage` shows the omp pass media budget as its own 30-day limit
-- A spent omp pass media budget switches image and speech requests to another Stencil login, or names the reset time, and leaves chat models on the same login usable
-- Speech results report the audio container actually returned when it differs from the one requested
 - Set `samplingFps` on a video block to choose how many frames per second Gemini looks at. Other providers ignore it ([#24879](https://github.com/can1357/oh-my-pi/pull/24879) by [@camjac251](https://github.com/camjac251))
+
+## [19.9.0] - 2026-12-29
+
+### Added
+
+- Added support for serving-priority tiers on Stencil models that offer them.
+- `/usage` now shows the omp pass media budget as a separate 30-day limit. When that budget runs out, image and speech requests switch to another Stencil login if available or report when the budget resets. Chat remains available on the original login.
+- Speech results identify the actual audio container when it differs from the requested one.
 
 ## [19.8.16] - 2026-12-29
 
