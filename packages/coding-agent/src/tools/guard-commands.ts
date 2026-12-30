@@ -17,6 +17,7 @@ import {
 	type ShellStageCommand,
 } from "@oh-my-pi/pi-natives";
 import { commandBasename, LAUNCHERS, type LauncherSpec } from "./bash-approval-policy";
+import { normalizeWindowsDriveAliasPath } from "./path-utils";
 
 /**
  * The longest directory, in characters, {@link parseShellCommands} follows a command line into: the
@@ -106,13 +107,16 @@ const LEADING_HOME_RE = /^\$(?:\{HOME\}|HOME\b)/;
  * The absolute path a shell word names, resolved lexically against `cwd`. `~`, and `$HOME` at the
  * start of the word, expand; any other expansion makes the path unknown (`undefined`), `$PWD` too,
  * and so does a relative path when `cwd` is unknown. Expanding only a leading `$HOME` keeps a word of
- * many (`$HOME$HOME...`) from growing past the word and one directory.
+ * many (`$HOME$HOME...`) from growing past the word and one directory. On Windows, a drive alias
+ * (`/c/x`, `/mnt/c/x`) and `/tmp` name what the shell takes them for (`C:\x`).
  */
 export function resolveShellWordPath(word: string, cwd: string | undefined, home: string): string | undefined {
 	const leading = LEADING_HOME_RE.exec(word);
 	let expanded = leading ? home + word.slice(leading[0].length) : word;
 	if (expanded === "~" || expanded.startsWith("~/")) expanded = home + expanded.slice(1);
 	if (!expanded || expanded.includes("$") || expanded.startsWith("~")) return undefined;
+	// Not under WSL, where the shell takes `C:/x` for a relative path.
+	if (process.platform === "win32") expanded = normalizeWindowsDriveAliasPath(expanded);
 	if (cwd === undefined) return path.isAbsolute(expanded) ? path.resolve(expanded) : undefined;
 	return path.resolve(cwd, expanded);
 }
