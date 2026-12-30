@@ -136,6 +136,41 @@ describe("raw field selection", () => {
 		type(SELECT_ALL, "\t");
 		expect(composer.text()).toBe("/sett");
 	});
+	test("accepting a prediction completes model chips and keeps the alternatives selectable", () => {
+		const selector = "anthropic/claude-opus-5-6";
+		const model = { selector, name: "Opus" };
+		const chip = { type: "model" as const, ...model };
+		const choices = ["ask ^anthropic/opus, please", `try ^unknown then ^${selector}`];
+		const { composer, type, sent } = make({ text: "ask ^anth" });
+		composer.setRichTextParser({
+			resolveModel: id => (id === selector || id === "anthropic/opus" ? model : undefined),
+		});
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+
+		type("\t");
+		expect(composer.richText()).toEqual(["ask ", chip, ", please"]);
+		expect(rows(composer).join("")).toContain("1 more");
+		composer.undo();
+		expect(composer.text()).toBe("ask ^anth");
+		type("\x1b[C", "x");
+		composer.undo();
+		expect(rows(composer).join("")).toContain("1 more");
+		type("x");
+		expect(rows(composer).join("")).not.toContain("1 more");
+		type("\x7f");
+		expect(rows(composer).join("")).toContain("1 more");
+		type("\t", "\x1b[B", "\r");
+		expect(composer.richText()).toEqual(["try ^unknown then ", chip]);
+		expect(composer.cursor()).toBe(composer.text().length);
+		composer.relabel(() => "model");
+		expect(rows(composer).join("")).toContain("1 more");
+		composer.undo();
+		expect(composer.richText()).toEqual(["ask ", chip, ", please"]);
+		type("\t");
+		expect(composer.completing()).toBe(true);
+		type("\x1b[B", "\r", "\r");
+		expect(sent).toEqual([choices[1]]);
+	});
 	test("hides the alternate prediction hint while Tab cannot open the list", () => {
 		const { composer, type } = make({ text: "test" });
 		composer.setPredictions({ choices: () => ["test", "try again"], shown() {}, accepted() {} });
