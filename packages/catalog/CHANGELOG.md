@@ -4,7 +4,7 @@
 
 ### Added
 
-- Aptible LLM Gateway now lists chat models allowed by your key, with gateway prices and token limits.
+- Aptible LLM Gateway now lists chat models allowed by your key, with gateway prices and token limits ([#25140](https://github.com/can1357/oh-my-pi/pull/25140) by [@ravi4k](https://github.com/ravi4k)).
 
 ## [19.9.0] - 2026-12-29
 

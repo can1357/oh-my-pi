@@ -58,7 +58,7 @@
 - `grep` and `ast_grep` now head matches from web pages with the page's URL instead of a cache file name, and no longer lose matches when two jq filters (`?q=`) read one JSON URL ([#24404](https://github.com/can1357/oh-my-pi/pull/24404) by [@will-bogusz](https://github.com/will-bogusz))
 ### Added
 
-- Use `/login aptible` or `APTIBLE_LLM_KEY` to run Claude and other models through Aptible LLM Gateway.
+- Use `/login aptible` or `APTIBLE_LLM_KEY` to run Claude and other models through Aptible LLM Gateway ([#25140](https://github.com/can1357/oh-my-pi/pull/25140) by [@ravi4k](https://github.com/ravi4k)).
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
 
 ## [19.9.0] - 2026-12-29
