@@ -48,6 +48,13 @@ function recordCreation(
 	});
 }
 
+it("disables inline references in ACP even when the host enables them", async () => {
+	using dir = TempDir.createSync("pi-acp-inline-");
+	const createSession = recordCreation();
+	await factory(dir, { baseOptions: { inlineReferences: true }, createSession })(dir.path());
+	expect(createSession.mock.calls[0]?.[0].inlineReferences).toBe(false);
+});
+
 it("ignores host MCP even when base options opt in (#1234)", async () => {
 	using dir = TempDir.createSync("pi-acp-mcp-isolation-");
 	const createSession = recordCreation();

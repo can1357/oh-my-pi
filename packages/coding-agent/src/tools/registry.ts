@@ -201,6 +201,7 @@ export interface ToolSession {
 	tuiTranscript?: boolean;
 	/** Allow ordinary bash/eval calls to promote after their foreground window (default true). */
 	timedPromotion?: boolean;
+	inlineReferences?: boolean;
 	/** Inherited from the root host, including in subagents. Omitted by headless embeddings. */
 	readonly backgroundLifecycle?: "interactive" | "externalHost";
 	/** An external host that waits for shell jobs with a finite `timeout` (`-p --wait-async`). */

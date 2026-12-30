@@ -4417,6 +4417,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	get timedPromotion(): boolean {
 		return this.#evalToolSession?.timedPromotion !== false;
 	}
+	get inlineReferences(): boolean {
+		return this.#evalToolSession?.inlineReferences !== false;
+	}
 
 	/** Only a committed change of session identity retires its leftovers; scan while its shells still hold them. */
 	async #finishBashTransition(transition: BashSessionTransition, committed: boolean): Promise<void> {

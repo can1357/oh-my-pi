@@ -57,6 +57,12 @@ describe("visuals guidance in the system prompt", () => {
 		expect(await promptFor({ hasUI: true, tuiTranscript: true })).toContain(INLINE_REFERENCE_MARKER);
 		expect(await promptFor({ hasUI: true })).toContain(INLINE_REFERENCE_MARKER);
 		expect(await promptFor({ printMode: true })).not.toContain(INLINE_REFERENCE_MARKER);
-		expect(await promptFor({ taskDepth: 1 })).not.toContain(INLINE_REFERENCE_MARKER);
+		expect(await promptFor({ taskDepth: 1, inlineReferences: false })).not.toContain(INLINE_REFERENCE_MARKER);
+		expect(await promptFor({ taskDepth: 1, inlineReferences: true })).toContain(INLINE_REFERENCE_MARKER);
+		const customSystemPrompt = "Use short answers.";
+		const printed = await promptFor({ customSystemPrompt, printMode: true });
+		expect(printed).not.toContain("Inline tags");
+		expect(printed).toContain("Pass `$$SEC");
+		expect(await promptFor({ customSystemPrompt, hasUI: true })).toContain("Inline tags");
 	});
 });
