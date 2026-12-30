@@ -20,6 +20,7 @@ export * from "./context-notes";
 export * from "./debug";
 export * from "./essential-tools";
 export * from "./eval";
+export * from "./codemode";
 export * from "./eval-backends";
 export * from "./file-mutation-queue";
 export * from "./file-write-fallback";

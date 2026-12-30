@@ -455,11 +455,10 @@ async function buildResult(
 			content.unshift({ type: "text", text: "Error:" });
 		}
 	}
-	// Any JSON value is allowed. Details carry the object form their consumers
-	// expect; other values reach them through the rendered text, and `null`
-	// says nothing worth rendering.
+	// Any JSON value is allowed (MCP spec 2025-06-18): `details.structuredContent` is the
+	// programmatic contract codemode/eval read; `null`, `false`, and `0` all survive.
 	const structured = result.structuredContent;
-	if (isRecord(structured)) details.structuredContent = structured;
+	if (structured !== undefined) details.structuredContent = structured;
 	if (structured !== undefined && structured !== null && !structuredContentAlreadyInText(structured, result.content)) {
 		const rendered = formatStructuredContent(structured);
 		if (rendered.length > 0) {

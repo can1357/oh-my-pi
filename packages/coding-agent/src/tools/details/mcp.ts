@@ -77,7 +77,7 @@ export interface MCPToolDetails {
 	/** Raw content from MCP response */
 	rawContent?: MCPContent[];
 	/** Server-supplied structured data, independent of the model-facing text rendering. */
-	structuredContent?: Record<string, unknown>;
+	structuredContent?: unknown;
 	/** Structured metadata from the MCP response */
 	mcpMeta?: Record<string, unknown>;
 	/** Provider ID (e.g., "claude", "mcp-json") */

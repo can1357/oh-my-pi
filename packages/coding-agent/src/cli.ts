@@ -48,6 +48,7 @@ import { scanPrepaintArgv } from "./cli/prepaint";
 import { attachRestartSupervisor, superviseRestarts } from "./cli/restart-supervisor";
 import {
 	AUTO_UPDATE_WORKER_ARG,
+	CODEMODE_WORKER_ARG,
 	COMPUTER_WORKER_ARG,
 	PARENT_WATCHDOG_WORKER_ARG,
 	MNEMOPI_STORE_WORKER_ARG,
@@ -208,6 +209,8 @@ async function runSmokeTest(): Promise<void> {
 		await smokeTestTinyTitleWorker();
 		await smokeTestSttWorker();
 		await smokeTestJsEvalWorker();
+		const { smokeTestCodemodeWorker } = await import("./codemode/smoke");
+		await smokeTestCodemodeWorker();
 		const { smokeTestComputerWorker } = await import("./tools/computer/supervisor");
 		await smokeTestComputerWorker();
 		await smokeTestTtsWorker();
@@ -287,6 +290,12 @@ async function runWorkerEntrypoint(arg: string | undefined): Promise<boolean> {
 		const parentPort = getWorkerParentPort();
 		if (parentPort) installWorkerInbox(parentPort);
 		await import("./eval/js/worker-entry");
+		return true;
+	}
+	if (arg === CODEMODE_WORKER_ARG) {
+		// The pi-codemode worker binds `parentPort` itself at module evaluation; no inbox needed
+		// because the host posts its first message only after the worker is listening.
+		await import("./codemode/worker-entry");
 		return true;
 	}
 	if (arg === SUBAGENT_WORKER_ARG) {

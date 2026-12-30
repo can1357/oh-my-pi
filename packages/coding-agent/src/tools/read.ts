@@ -1,4 +1,4 @@
-import { isReadableUrlPath, type ReadToolDetails } from "./details/read";
+import { isReadableUrlPath, readStructuredContent, type ReadToolDetails } from "./details/read";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { notebookToEditableText } from "@oh-my-pi/pi-natives";
@@ -2582,6 +2582,14 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			delete result.details[kReadRows];
 			creditOutputRows(this, result, getEditStore(this.session), rows);
 		}
+		// Tool-owned programmatic contract, attached once at the outer boundary so it covers every
+		// read kind (filesystem, in-memory, delimited, archive, JSON, SQLite, internal-URL,
+		// directory, media) after all inner shaping and wrapper metadata have settled.
+		// Only programmatic callers pay for the second copy; direct model reads persist one copy.
+		if (programmatic) {
+			const structured = readStructuredContent(result);
+			if (structured && result.details) result.details.structuredContent = structured;
+		}
 		return result;
 	}
 
@@ -3856,8 +3864,10 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 							outputText += `\n\n[More lines in file (${formatBytes(
 								fileSize,
 							)} total; not scanned to EOF). Use ${selectorBase}:${nextOffset}- to continue]`;
+							details = { nextOffset };
+						} else {
+							details = {};
 						}
-						details = {};
 						sourcePath = absolutePath;
 					} else if (truncation?.truncated) {
 						outputText =
@@ -3870,7 +3880,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 								`${selectorBase}:raw:${lineNumber}-${lineNumber}`,
 							)}`;
 						}
-						details = { truncation: toReadTruncationStats(truncation) };
+						const outputLines = truncation.outputLines ?? displayLines.length;
+						const truncatedNextOffset = omittedSelectedLine ? undefined : startLineDisplay + outputLines;
+						details = {
+							truncation: toReadTruncationStats(truncation),
+							...(truncatedNextOffset !== undefined ? { nextOffset: truncatedNextOffset } : {}),
+						};
 						sourcePath = absolutePath;
 						truncationInfo = {
 							result: truncation,
@@ -3890,7 +3905,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						outputText += `\n\n[${
 							totalFileLines - (startLine + userLimitedLines)
 						} more lines in file. Use ${selectorBase}:${nextOffset}- to continue]`;
-						details = {};
+						details = { nextOffset };
 						sourcePath = absolutePath;
 					} else {
 						// No truncation, no user limit exceeded

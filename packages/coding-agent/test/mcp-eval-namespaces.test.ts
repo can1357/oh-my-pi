@@ -7,10 +7,10 @@ import { SkillDescriptionStore } from "@oh-my-pi/pi-coding-agent/extensibility/s
 import { resolveLocalUrlToPath } from "@oh-my-pi/pi-coding-agent/internal-urls/local-protocol";
 import {
 	EVAL_MCP_BRIDGE_NAME,
-	groupMCPNamespaces,
 	MCPEvalNamespaceCatalog,
 	mcpNamespaceValue,
 } from "@oh-my-pi/pi-coding-agent/mcp/eval-namespaces";
+import { planMCPNamespaces } from "@oh-my-pi/pi-coding-agent/mcp/namespaces";
 import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -31,9 +31,9 @@ function mcpTool(server: string, tool: string, description = `${tool} on ${serve
 	return entry;
 }
 
-describe("groupMCPNamespaces", () => {
+describe("planMCPNamespaces naming", () => {
 	it("names namespaces after the minted server half, avoiding globals either kernel already binds", () => {
-		const namespaces = groupMCPNamespaces(
+		const namespaces = planMCPNamespaces(
 			[
 				mcpTool("github", "github_search"),
 				mcpTool("github", "import"),
@@ -46,7 +46,7 @@ describe("groupMCPNamespaces", () => {
 				mcpTool("foo_bar", "b"),
 			],
 			{ taken: new Set(["linear"]), groupAbove: 0 },
-		);
+		).namespaces;
 		expect(
 			namespaces.map(namespace => ({
 				name: namespace.name,
@@ -156,7 +156,7 @@ describe("grouped MCP namespaces", () => {
 	];
 
 	it("splits a server above the threshold into prefix groups with escaped member names", () => {
-		const [namespace] = groupMCPNamespaces(grouped, { taken: new Set(), groupAbove: 3 });
+		const [namespace] = planMCPNamespaces(grouped, { taken: new Set(), groupAbove: 3 }).namespaces;
 		expect({
 			methods: namespace.methods.map(method => method.name),
 			groups: namespace.groups.map(group => [group.name, group.methods.map(method => method.name)]),
@@ -218,6 +218,9 @@ describe("mcpNamespaceValue", () => {
 		expect(
 			await value({ content: [text('{"hits":2}')], details: { rawContent: [], structuredContent: structured } }),
 		).toEqual(structured);
+		// Eval only treats record-shaped structuredContent as a bare value; text wins otherwise.
+		expect(await value({ content: [text("done")], details: { structuredContent: null } })).toBe("done");
+		expect(await value({ content: [text("done")], details: { structuredContent: [7, 9] } })).toBe("done");
 		const rawContent = [text("Player:4: local speed = 16"), text("Camera:9: local speed = 8")];
 		expect(
 			await value({
@@ -250,7 +253,15 @@ describe("mcpNamespaceValue", () => {
 			},
 			local,
 		);
-		if (typeof value !== "object" || !Array.isArray(value.images) || !Array.isArray(value.resources)) {
+		if (
+			value === null ||
+			typeof value !== "object" ||
+			Array.isArray(value) ||
+			!("images" in value) ||
+			!Array.isArray(value.images) ||
+			!("resources" in value) ||
+			!Array.isArray(value.resources)
+		) {
 			throw new Error(`expected a media result, got ${JSON.stringify(value)}`);
 		}
 		expect(value.text).toBe("caption");

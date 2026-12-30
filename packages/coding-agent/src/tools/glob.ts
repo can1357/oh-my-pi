@@ -1,4 +1,4 @@
-import { type GlobToolDetails, globSearchPath } from "./details/glob";
+import { type GlobToolDetails, globSearchPath, globStructuredContent } from "./details/glob";
 import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import * as fs from "node:fs";
 import { type } from "@oh-my-pi/omptype";
@@ -212,6 +212,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 		onUpdate?: AgentToolUpdateCallback<GlobToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<GlobToolDetails>> {
+		const programmatic = context?.programmatic === true;
 		const earlier = earlierCalls(context, signal, OBSERVED_BY.read);
 		if (earlier) await earlier;
 		const undeclared = Object.keys(params).filter(key => !GLOB_ARGUMENTS.has(key));
@@ -372,7 +373,9 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					if (missingPathsNote) parts.push(missingPathsNote);
 					// Zero results is useless regardless of notices: the follow-up
 					// call has already corrected course by the time compaction runs.
-					return toolResult(details).text(parts.join("\n")).useless().done();
+					const builder = toolResult(details).text(parts.join("\n")).useless();
+					if (programmatic) builder.structuredContent(globStructuredContent(details));
+					return builder.done();
 				}
 
 				const listLimit = applyListLimit(files, { limit: effectiveLimit });
@@ -416,6 +419,7 @@ export class GlobTool implements AgentTool<typeof findSchema, GlobToolDetails> {
 					resultBuilder.truncation(truncation, { direction: "head" });
 				}
 
+				if (programmatic) resultBuilder.structuredContent(globStructuredContent(details));
 				return resultBuilder.done();
 			};
 

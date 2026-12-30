@@ -1,3 +1,4 @@
+import type { AgentTool } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import { mcpToolNameParts } from "./tool-names";
 
@@ -154,4 +155,221 @@ export function namespacedMCPToolNames(tools: readonly { readonly name: string }
 /** `mcp-<base>`: bash command of a namespaced server. */
 export function mcpCommandName(base: string): string {
 	return `mcp-${base}`;
+}
+
+/**
+ * Lowercase identifiers a namespace global must not take: either language's keywords, runtime
+ * globals, Python builtins, the modules and helpers eval preludes bind, and the fixed
+ * `help://eval/<topic>` doc topics. Sanitized server names are lowercase, so camelCase globals
+ * cannot collide. Reserved even while a prelude is disabled, so a namespace keeps its name
+ * across toggles.
+ */
+export const RESERVED_NAMESPACES: ReadonlySet<string> = new Set([
+	...PYTHON_KEYWORDS,
+	// JavaScript reserved words.
+	..."arguments break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof undefined var void while with yield".split(
+		" ",
+	),
+	// JavaScript runtime and eval realm globals.
+	..."atob btoa close console crypto exports fetch fs global location module navigator performance process require self webcrypto".split(
+		" ",
+	),
+	// Python builtins.
+	..."abs aiter all anext any ascii bin bool breakpoint bytearray bytes callable chr classmethod compile complex copyright credits delattr dict dir divmod enumerate exec exit filter float format frozenset getattr globals hasattr hash help hex id input int isinstance issubclass iter len license list locals map max memoryview min next object oct open ord pow print property quit range repr reversed round set setattr slice sorted staticmethod str sum super tuple type vars zip".split(
+		" ",
+	),
+	// Modules the Python prelude binds as kernel globals.
+	..."asyncio collections contextvars inspect json math os re time types typing unquote urllib".split(" "),
+	// Eval prelude helpers (both languages) and fixed doc topics.
+	..."agent agents budget completion env helpers judge judge_batch log output phase read sh tool wait workpool write".split(
+		" ",
+	),
+	// Built-in eval preludes (SDK `getEvalPreludes`), reserved while disabled too, so a
+	// namespace keeps its name across toggles.
+	..."archive browser commit computer dsm media ratchet".split(" "),
+]);
+
+/** `<namespace>.<name>(args)` runs registry tool `tool`. */
+export interface MCPNamespaceMethod {
+	readonly name: string;
+	readonly tool: AgentTool;
+}
+
+/** One namespace over the tools of one sanitized MCP server name. */
+export interface MCPNamespace {
+	readonly name: string;
+	/** Original server names, sorted; several when distinct names sanitize alike. */
+	readonly servers: readonly string[];
+	/** Root methods, sorted by name. */
+	readonly methods: readonly MCPNamespaceMethod[];
+	/** Prefix groups (`<namespace>.<group>.<method>`), sorted by name; empty when flat. */
+	readonly groups: readonly MCPNamespaceGroup[];
+}
+
+/** `<namespace>.<name>`: a prefix group of methods, sorted by name. */
+export interface MCPNamespaceGroup {
+	readonly name: string;
+	readonly methods: readonly MCPNamespaceMethod[];
+}
+
+/** A method name valid in both languages: no leading digit, no Python keyword (JS allows keywords as properties). */
+export function methodName(tool: string): string {
+	const name = /^\d/.test(tool) ? `_${tool}` : tool;
+	return PYTHON_KEYWORDS.has(name) ? `${name}_` : name;
+}
+
+/** Members as methods named by {@link methodName}, sorted; a name escaping makes collide keeps the first. */
+export function escapeMethods(members: readonly MCPTreeMember<AgentTool>[], scope: string): MCPNamespaceMethod[] {
+	const methods = new Map<string, AgentTool>();
+	for (const member of members) {
+		const method = methodName(member.name);
+		const existing = methods.get(method);
+		if (existing) {
+			logger.warn("MCP eval namespace method collision; keeping the first tool", {
+				namespace: scope,
+				method,
+				kept: existing.name,
+				ignored: member.tool.name,
+			});
+			continue;
+		}
+		methods.set(method, member.tool);
+	}
+	return [...methods]
+		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
+		.map(([method, tool]) => ({ name: method, tool }));
+}
+
+/**
+ * Namespace names for every sanitized base. A base that is free (not reserved, not digit-led,
+ * not in `taken`) keeps its name; the others gain `mcp_` (digit-led) or `_mcp`, numbered until
+ * unique. `taken` is the caller's already-bound global set (eval's enabled prelude exports;
+ * codemode passes an empty set — its names live under `tools`, not the global realm). Bases are
+ * deduped and sorted before assignment so numbering is deterministic.
+ */
+export function assignMCPNamespaceNames(
+	bases: readonly string[],
+	taken: ReadonlySet<string>,
+): ReadonlyMap<string, string> {
+	const sorted = [...new Set(bases)].sort();
+	const free = sorted.filter(base => !/^\d/.test(base) && !RESERVED_NAMESPACES.has(base) && !taken.has(base));
+	const assigned = new Set([...free, ...taken]);
+	const names = new Map<string, string>();
+	for (const base of sorted) {
+		let name = base;
+		if (!free.includes(base)) {
+			const stem = /^\d/.test(base) ? `mcp_${base}` : `${base}_mcp`;
+			name = stem;
+			for (let suffix = 2; assigned.has(name) || RESERVED_NAMESPACES.has(name); suffix++) name = `${stem}${suffix}`;
+			assigned.add(name);
+		}
+		names.set(base, name);
+	}
+	return names;
+}
+
+/** A connecting server whose tools are not registered yet, named as its base's namespace. */
+export interface MCPPendingNamespace {
+	readonly name: string;
+	/** Raw server names sharing this sanitized base. */
+	readonly servers: readonly string[];
+}
+
+/** One planned namespace surface: actual namespaces, pending servers, and both routing maps. */
+export interface MCPNamespacePlan {
+	readonly namespaces: readonly MCPNamespace[];
+	readonly pending: readonly MCPPendingNamespace[];
+	/** `<namespace>__<method>` or `<namespace>__<group>__<method>` → registry name */
+	readonly aliases: ReadonlyMap<string, string>;
+	/** registry tool name → final namespace name */
+	readonly namespaceOf: ReadonlyMap<string, string>;
+}
+
+/**
+ * One namespace plan over `tools`' MCP entries: the namespaces (named, methods escaped, prefix
+ * groups applied), the connecting servers not yet in the registry, and the two routing maps
+ * (`<namespace>__<method>` aliases to registry names, and registry name → namespace).
+ *
+ * Names are assigned for **all** actual bases plus all pending bases before any
+ * `minServerSize` selection, so suffix numbering is stable whether or not a server is grouped;
+ * only after assignment are actual namespaces filtered by `minServerSize`
+ * (`undefined`/`<= 0` selects all). Pending records are always produced: before connection,
+ * discovery must advertise the name the server's tools will get.
+ *
+ * `taken` is the caller's surface-specific already-bound global set: eval passes its enabled
+ * prelude exports, codemode an empty set.
+ */
+export function planMCPNamespaces(
+	tools: readonly AgentTool[],
+	options: {
+		taken?: ReadonlySet<string>;
+		groupAbove: number;
+		/** Select actual namespaces only when tree.size > this; undefined/0 selects all. */
+		minServerSize?: number;
+		/** Raw connecting server names with no already-registered tools. */
+		pendingServers?: readonly string[];
+	},
+): MCPNamespacePlan {
+	const taken = options.taken ?? new Set<string>();
+	const trees = buildMCPServerTrees(tools, { groupAbove: options.groupAbove });
+
+	// Raw connecting servers with no registered tools, deduped by sanitized base; several raw
+	// names sanitizing to one base share one pending record (sorted).
+	const pendingByBase = new Map<string, MCPPendingNamespace>();
+	for (const server of options.pendingServers ?? []) {
+		const base = mcpToolNameParts(server, "pending").server;
+		const existing = pendingByBase.get(base);
+		if (existing) {
+			if (!existing.servers.includes(server)) {
+				pendingByBase.set(base, { name: existing.name, servers: [...existing.servers, server].sort() });
+			}
+			continue;
+		}
+		pendingByBase.set(base, { name: base, servers: [server] });
+	}
+
+	// Assign names for every base at once — actual and pending — before any filtering.
+	const names = assignMCPNamespaceNames([...trees.map(tree => tree.base), ...pendingByBase.keys()], taken);
+
+	const minSize = options.minServerSize;
+	const selected = new Set(
+		minSize === undefined || minSize <= 0
+			? trees.map(tree => tree.base)
+			: trees.filter(tree => tree.size > minSize).map(tree => tree.base),
+	);
+
+	const namespaces: MCPNamespace[] = [];
+	const aliases = new Map<string, string>();
+	const namespaceOf = new Map<string, string>();
+	const callableNames = new Set(tools.map(tool => tool.name));
+	for (const tree of trees) {
+		const name = names.get(tree.base)!;
+		if (!selected.has(tree.base)) continue;
+		const namespace: MCPNamespace = {
+			name,
+			servers: [...tree.servers],
+			methods: escapeMethods(tree.members, name),
+			groups: tree.groups.map(group => ({
+				name: group.name,
+				methods: escapeMethods(group.members, `${name}.${group.name}`),
+			})),
+		};
+		namespaces.push(namespace);
+		// Aliases target the original registry name; the first tool claiming an alias wins.
+		for (const method of namespace.methods) {
+			namespaceOf.set(method.tool.name, name);
+			const alias = `${name}__${method.name}`;
+			if (!callableNames.has(alias)) aliases.set(alias, method.tool.name);
+		}
+		for (const group of namespace.groups) {
+			for (const method of group.methods) {
+				namespaceOf.set(method.tool.name, name);
+				const alias = `${name}__${group.name}__${method.name}`;
+				if (!callableNames.has(alias)) aliases.set(alias, method.tool.name);
+			}
+		}
+	}
+
+	const pending = [...pendingByBase.values()].map(entry => ({ ...entry, name: names.get(entry.name)! }));
+	return { namespaces, pending, aliases, namespaceOf };
 }

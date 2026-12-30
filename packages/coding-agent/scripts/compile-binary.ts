@@ -6,6 +6,7 @@ import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/script
 import { author } from "../package.json" with { type: "json" };
 import { buildDocsIndexPayload } from "./generate-docs-index";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
+import { embeddedCodemodeFiles } from "./embed-codemode-wasm";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
 import { brandWindowsExecutable, type WindowsBranding } from "./windows-branding";
@@ -69,6 +70,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			files: {
 				...(options.native ? await embeddedAddonFiles(options.native) : {}),
 				...(await embeddedRelayExtensionFiles()),
+				...(await embeddedCodemodeFiles()),
 			},
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),

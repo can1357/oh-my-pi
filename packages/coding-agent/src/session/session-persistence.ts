@@ -671,17 +671,15 @@ function stripReplayedReasoningSignatures(entry: FileEntry): FileEntry {
 }
 
 /**
- * Spilled MCP text already includes the rendered structured payload in its
- * artifact. Keep the live object for eval, but omit the duplicate from the
- * serialized top-level tool result. Never mutate the in-memory message.
+ * A spilled result's artifact already includes the rendered structured payload (MCP structured
+ * content, built-in read/bash text). Keep the live object for codemode/eval, but omit the
+ * duplicate from the serialized tool result. Never mutate the in-memory message.
  */
-function stripSpilledMcpStructuredContent(entry: FileEntry): FileEntry {
+function stripSpilledStructuredContent(entry: FileEntry): FileEntry {
 	if (entry.type !== "message" || entry.message.role !== "toolResult") return entry;
 	const details = entry.message.details;
 	if (
 		!isRecord(details) ||
-		typeof details.serverName !== "string" ||
-		typeof details.mcpToolName !== "string" ||
 		!Object.hasOwn(details, "structuredContent") ||
 		!isRecord(details.meta) ||
 		!isRecord(details.meta.truncation) ||
@@ -717,7 +715,7 @@ function stripWaitBashWidgets(entry: FileEntry): FileEntry {
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
 	if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) return entry;
 	const projected = externalizeCursorHistoryRecords(
-		stripWaitBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
+		stripWaitBashWidgets(stripSpilledStructuredContent(stripReplayedReasoningSignatures(entry))),
 		blobStore,
 	);
 	try {

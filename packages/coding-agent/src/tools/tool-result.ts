@@ -6,7 +6,7 @@ import type { LimitsInput, TruncationMetaInput, TruncationSummaryOptions } from 
 import { outputMeta } from "./output-meta";
 
 type ToolContent = UserContentBlock[];
-type DetailsWithMeta = { meta?: OutputMeta };
+type DetailsWithMeta = { meta?: OutputMeta; structuredContent?: unknown };
 
 export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 	#details: TDetails;
@@ -85,6 +85,11 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 	/** Marks the result contextually useless — compaction may elide it once consumed. */
 	useless(value = true): this {
 		this.#useless = value;
+		return this;
+	}
+	/** Attach the tool-owned programmatic result contract (`details.structuredContent`) for codemode/eval consumers. */
+	structuredContent(value: unknown): this {
+		this.#details.structuredContent = value;
 		return this;
 	}
 

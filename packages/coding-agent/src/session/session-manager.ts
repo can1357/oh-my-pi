@@ -498,7 +498,9 @@ function entryUsage(entry: SessionEntry): Usage | undefined {
 	if (entry.type !== "message") return undefined;
 	const message = entry.message;
 	if (message.role === "assistant") return message.usage;
-	if (message.role === "toolResult" && message.toolName === "task") return taskUsageFrom(message.details);
+	if (message.role === "toolResult" && (message.toolName === "task" || message.toolName === "codemode")) {
+		return taskUsageFrom(message.details);
+	}
 	return undefined;
 }
 
@@ -5853,7 +5855,11 @@ export class SessionManager {
 	static #resetInheritedUsageCost(history: SessionEntry[]): void {
 		for (const entry of history) {
 			resetUsageCost(entryUsage(entry));
-			if (entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "task") {
+			if (
+				entry.type === "message" &&
+				entry.message.role === "toolResult" &&
+				(entry.message.toolName === "task" || entry.message.toolName === "codemode")
+			) {
 				resetTaskResultBilling(entry.message.details);
 			}
 		}

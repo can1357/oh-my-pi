@@ -44,8 +44,8 @@ const text = (value: string) => ({ type: "text" as const, text: value });
 /** The `details` an eval consumer sees for a tool result. */
 function evalDetails(name: string, args: Record<string, unknown>, result: CustomToolResult<MCPToolDetails>) {
 	const value = bridgeValueFromToolResult(name, args, result);
-	if (typeof value !== "object" || !("details" in value)) throw new Error("missing tool details");
-	return { value, details: value.details as MCPToolDetails };
+	if (value === null || typeof value !== "object" || !("details" in value)) throw new Error("missing tool details");
+	return { value, details: (value.details ?? {}) as MCPToolDetails };
 }
 
 /** On-disk session with a spill-configured tool context; closed via `await using`. */
@@ -75,15 +75,25 @@ const wrapMcp = (result: MCPToolCallResult) =>
 
 describe("MCP bridge structuredContent", () => {
 	it("accepts structured content that is not an object", async () => {
-		// The modern revision allows any JSON value here, `null` included.
+		// The modern revision allows any JSON value here, `null` included; the details
+		// contract keeps it (`undefined` alone means the server sent none).
 		const empty = await build({ content: [text("done")], structuredContent: null });
 		const listed = await build({ content: [text("two ids")], structuredContent: [7, 9] });
 
 		expect(empty.isError).toBeFalsy();
 		expect(empty.content).toEqual([text("done")]);
-		expect(empty.details?.structuredContent).toBeUndefined();
+		expect(empty.details?.structuredContent).toBeNull();
 		expect(listed.isError).toBeFalsy();
 		expect(listed.content).toEqual([text("two ids"), text("```json\n[\n  7,\n  9\n]\n```")]);
+	});
+
+	it("keeps non-record structured values (arrays, null) in details for programmatic consumers", async () => {
+		const arrayed = await build({ content: [text("two ids")], structuredContent: [7, 9] });
+		expect(arrayed.details?.structuredContent).toEqual([7, 9]);
+		const nulled = await build({ content: [text("done")], structuredContent: null });
+		expect(nulled.details?.structuredContent).toBeNull();
+		const zeroed = await build({ content: [text("zero")], structuredContent: 0 });
+		expect(zeroed.details?.structuredContent).toBe(0);
 	});
 
 	it("surfaces structuredContent when content is a minimal ack or carries distinct/partial data", async () => {
@@ -152,7 +162,7 @@ describe("MCP bridge structuredContent", () => {
 		do {
 			const args = next === undefined ? {} : { cursor: next };
 			const page = evalDetails(tool.name, args, await tool.execute("page", args, undefined, {} as CustomToolContext))
-				.details.structuredContent!;
+				.details.structuredContent! as Record<string, unknown>;
 			items.push(...(page.items as string[]));
 			next = page.next_cursor as string | null;
 			if (items.length > 2) throw new Error("pagination did not terminate");
@@ -218,7 +228,7 @@ describe("MCP bridge structuredContent", () => {
 		expect(await Bun.file(artifactPath!).text()).toContain(renderedPayload);
 	});
 
-	it("persists unspilled MCP data and spilled non-MCP detail collisions", async () => {
+	it("persists unspilled MCP data; a spill strips structuredContent from the persisted copy only", async () => {
 		await using session = await spillSession("mcp-structured-boundaries-", {
 			"tools.artifactSpillThreshold": 1,
 			"tools.artifactHeadBytes": 0,
@@ -257,8 +267,12 @@ describe("MCP bridge structuredContent", () => {
 				timestamp: Date.now(),
 			});
 		}
+		// Unspilled MCP structured data persists.
 		expect((await session.persisted("small-page")).details.structuredContent).toEqual({ next_cursor: "λ" });
-		expect((await session.persisted("sdk-page")).details.structuredContent).toEqual(collision);
+		// A spilled result's artifact already holds the rendered structured payload, so the
+		// persisted copy drops the duplicate; the in-memory result keeps it for live consumers.
+		expect((await session.persisted("sdk-page")).details).not.toHaveProperty("structuredContent");
+		expect(spilled.details?.structuredContent).toEqual(collision);
 	});
 });
 

@@ -432,6 +432,9 @@ export function outputMeta(): OutputMetaBuilder {
 function appendOutputNotice(content: UserContentBlock[], meta: OutputMeta | undefined): UserContentBlock[] {
 	const notice = formatOutputNotice(meta);
 	if (!notice) return content;
+	// A tool may already have rendered this exact notice into its last text block; do not
+	// append the same notice twice.
+	if (content.some(block => block.type === "text" && block.text.endsWith(notice))) return content;
 
 	const result = [...content];
 	for (let i = result.length - 1; i >= 0; i--) {

@@ -223,6 +223,11 @@ export class SessionStatsTracker {
 			} else if (message.role === "toolResult" && message.toolName === "task") {
 				const usage = taskToolUsage(message.details);
 				if (usage) addUsage(usage);
+			} else if (message.role === "toolResult" && message.toolName === "codemode") {
+				// Nested `task` calls run through the eval bridge and emit no toolResult of their own;
+				// the outer codemode result carries their aggregated usage.
+				const usage = taskToolUsage(message.details);
+				if (usage) addUsage(usage);
 			}
 		}
 		forEachActiveModelUsage(this.#host.sessionManager.getBranchView(), addUsage);
@@ -274,7 +279,7 @@ export class SessionStatsTracker {
 				userMessages++;
 			} else if (message.role === "toolResult") {
 				toolResults++;
-				if (message.toolName === "task") {
+				if (message.toolName === "task" || message.toolName === "codemode") {
 					const usage = taskToolUsage(message.details);
 					if (usage) addUsage(usage);
 				} else if (message.toolName === "edit" && message.isError) {

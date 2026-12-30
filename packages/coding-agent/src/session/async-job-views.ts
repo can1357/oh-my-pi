@@ -144,7 +144,8 @@ export function inspectAsyncJob(
 	if (!job || job.foreground || !inJobTree(job, rootId, jobTreeParents(manager))) return undefined;
 	const details = job.latestDetails;
 	const reported = typeof details?.exitCode === "number" ? details.exitCode : undefined;
-	// Bash reports only non-zero exits; a completed command exited 0.
+	// A completed bash job exited 0 when no status was recorded (results persisted before
+	// `details.exitCode` carried zero).
 	const exitCode = reported ?? (job.type === "bash" && job.status === "completed" ? 0 : undefined);
 	const output = job.status === "running" ? job.progressText : (job.resultText ?? job.errorText ?? job.progressText);
 	return {

@@ -35,6 +35,8 @@ import type { SkillsSettings } from "../extensibility/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
 import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { EvalPreludeDefinition } from "../eval/preludes";
+import type { CodemodeCatalogSnapshot } from "../codemode/catalog";
+import type { ToolPresentationPartition } from "./tool-presentation";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
 import type { CustomTool } from "../extensibility/custom-tools/types";
@@ -469,10 +471,14 @@ export interface AgentSessionConfig {
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** Whether enabled MCP tools present as eval namespaces (`mcp.evalNamespaces`); read at every apply. */
 	bindsMcpToEval?: () => boolean;
+	/** Whether `tools.codemode` is `only`: direct tool declarations collapse into `codemode`; read at every apply. */
+	codemodeOnly?: () => boolean;
+	/** The live codemode catalog snapshot the prompt surface commits; undefined while codemode is inactive. */
+	codemodeSnapshot?: () => CodemodeCatalogSnapshot | undefined;
 	/** Live `mcp.namespaceThreshold`: MCP servers with more tools present as one namespace (0 disables). */
 	mcpNamespaceThreshold?: () => number;
-	/** MCP tools of the initial slate presented as eval namespace methods. */
-	evalBoundToolNames?: Iterable<string>;
+	/** Presentation layers of the construction slate (the SDK's initial partition). */
+	initialPresentation?: ToolPresentationPartition;
 	/** Accessor for live MCP server instructions. */
 	getMcpServerInstructions?: () => Map<string, string> | undefined;
 	/** Installs a host-owned MCP instructions source; see {@link AgentSession.setMcpServerInstructionsSource}. */

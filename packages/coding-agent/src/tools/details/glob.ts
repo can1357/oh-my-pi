@@ -25,6 +25,31 @@ export interface GlobToolDetails {
 	 * skipped these and continued with the surviving entries; surfaced as a
 	 * non-fatal warning in the renderer and in the model-facing text. */
 	missingPaths?: string[];
+	/** Tool-owned programmatic result, attached at the result builder boundary. */
+	structuredContent?: GlobStructuredContent;
+}
+
+/** Tool-owned programmatic glob result (`details.structuredContent`), the contract codemode/eval read. */
+export interface GlobStructuredContent {
+	/** Returned/limited file list. */
+	files: string[];
+	/** Number of files returned (the limited count, not the full scan size). */
+	count: number;
+	/** True when results were cut by the result limit or output truncation. */
+	truncated: boolean;
+	/** True when the scan hit the tool deadline: an incomplete set, not a verified answer. */
+	timedOut?: boolean;
+}
+
+/** Project final glob details onto {@link GlobStructuredContent} (returned/limited count). */
+export function globStructuredContent(details: GlobToolDetails): GlobStructuredContent {
+	const files = details.files ?? [];
+	return {
+		files,
+		count: details.fileCount ?? files.length,
+		truncated: details.truncated === true,
+		...(details.timedOut ? { timedOut: true } : {}),
+	};
 }
 
 /**

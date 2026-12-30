@@ -49,8 +49,8 @@ import {
 	setActiveSkills,
 	withExplicitSkills,
 } from "../extensibility/skills";
-import { isEvalNamespaceTool } from "../mcp/eval-namespaces";
-import { namespacedMCPToolNames } from "../mcp/namespaces";
+import { partitionToolPresentation, type ToolPresentationPartition } from "./tool-presentation";
+import type { CodemodeCatalogSnapshot } from "../codemode/catalog";
 import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-bridge";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
@@ -83,7 +83,6 @@ import { supportsVideoRead } from "../tools/video-read";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
 import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
 import {
-	isMountableAsToolCommand,
 	listUngroupedToolCommands,
 	mountedMCPCommands,
 	planToolCommandPromptDocs,
@@ -269,8 +268,12 @@ interface SessionToolsOptions {
 	bindsMcpToEval?: () => boolean;
 	/** Live `mcp.namespaceThreshold`: MCP servers with more tools present as one namespace (0 disables). */
 	mcpNamespaceThreshold?: () => number;
-	/** Eval-bound names of the construction slate ({@link SessionTools.getEvalBoundToolNames}). */
-	evalBoundToolNames?: Iterable<string>;
+	/** Whether `tools.codemode` is `only`: direct declarations collapse into `codemode`; read at every apply. */
+	codemodeOnly?: () => boolean;
+	/** The live codemode catalog snapshot for the prompt surface; undefined when codemode is inactive. */
+	codemodeSnapshot?: () => CodemodeCatalogSnapshot | undefined;
+	/** Presentation layers of the construction slate (the SDK's initial partition). */
+	initialPresentation?: ToolPresentationPartition;
 	toolCommands?: ToolCommandState;
 	setActiveToolNames?: (names: Iterable<string>) => void;
 	baseSystemPrompt: string[];
@@ -499,6 +502,8 @@ interface PromptSurface {
 	sessionAgents: readonly AgentDefinition[];
 	/** Tool names the eval description lists as callable from cells. */
 	evalToolNames: readonly string[];
+	/** The committed codemode catalog the provider description advertises; undefined when inactive. */
+	codemode?: CodemodeCatalogSnapshot;
 	/** Per-call model roles the task/eval descriptions advertise (mid-session role edits). */
 	perCallModelAdvertisement: PerCallModelAdvertisement;
 	/** MCP server instructions the system prompt's instructions section renders, by server. */
@@ -747,9 +752,13 @@ export class SessionTools {
 	#enabledToolNames = new Set<string>();
 	/** Enabled MCP tools presented only as eval namespace methods: neither top-level nor a tool command. */
 	#evalBoundNames = new Set<string>();
+	/** Enabled tools hidden from direct declarations (`codemode: only`): callable through scripts only. */
+	#hiddenToolNames = new Set<string>();
 	/** Enabled mountable tools presented top-level only because `bash`, the command transport, is not enabled. */
 	#transportDemotedNames = new Set<string>();
 	#bindsMcpToEval: SessionToolsOptions["bindsMcpToEval"];
+	#codemodeOnly: SessionToolsOptions["codemodeOnly"];
+	#codemodeSnapshot: SessionToolsOptions["codemodeSnapshot"];
 	/**
 	 * Tool command names the current base system prompt renders in its catalog
 	 * (the last rebuild's {@link BuildSystemPromptResult.toolCommandCatalogNames}). Consulted
@@ -852,6 +861,8 @@ export class SessionTools {
 		this.#modelInstructions = options.modelInstructions;
 		this.#getMcpServerInstructions = options.getMcpServerInstructions;
 		this.#bindsMcpToEval = options.bindsMcpToEval;
+		this.#codemodeOnly = options.codemodeOnly;
+		this.#codemodeSnapshot = options.codemodeSnapshot;
 		this.#mcpNamespaceThreshold = options.mcpNamespaceThreshold;
 		this.#toolCommands = options.toolCommands;
 		if (this.#toolCommands && this.#toolCommands.tools !== this.#toolRegistry) {
@@ -878,9 +889,16 @@ export class SessionTools {
 		// no tools and the prompt rebuild without `read` empties the skill list.
 		for (const tool of host.agent.state.tools) this.#enabledToolNames.add(tool.name);
 		for (const name of this.#toolCommands?.mountedNames ?? []) this.#enabledToolNames.add(name);
-		for (const name of options.evalBoundToolNames ?? []) {
+		for (const name of options.initialPresentation?.evalBound ?? []) {
 			this.#evalBoundNames.add(name);
 			this.#enabledToolNames.add(name);
+		}
+		for (const name of options.initialPresentation?.hidden ?? []) {
+			this.#hiddenToolNames.add(name);
+			this.#enabledToolNames.add(name);
+		}
+		for (const name of options.initialPresentation?.transportDemoted ?? []) {
+			this.#transportDemotedNames.add(name);
 		}
 		this.#presentedMounts = this.#collectPresentedMounts();
 		this.#promptSurface = this.#derivePromptSurface();
@@ -1192,16 +1210,26 @@ export class SessionTools {
 		return (this.#promptSurfaceScope.getStore() ?? this.#promptSurface).evalToolNames;
 	}
 
+	/**
+	 * The codemode catalog the provider description advertises (see {@link #promptSurface}); the
+	 * candidate inside a rebuild frame. Frozen at the last committed surface: tools enabled since
+	 * stay callable from scripts and ride roster notices until a rebuild absorbs them.
+	 */
+	get advertisedCodemodeSnapshot(): CodemodeCatalogSnapshot | undefined {
+		return (this.#promptSurfaceScope.getStore() ?? this.#promptSurface).codemode;
+	}
+
 	/** Derives the candidate surface without publishing it. */
 	#derivePromptSurface(): PromptSurface {
 		return {
 			hiddenSkillNames: this.#restoredPromptHiddenSkillNames ?? this.#hiddenSkillNames,
 			skillHintVisible: cfgSkillful.get(this.#host.settings) === true && this.#promptSkills.length > 0,
-			findHintVisible: this.getEnabledToolNames().includes("find"),
+			findHintVisible: this.getEnabledToolNames().includes("find") && !this.#hiddenToolNames.has("find"),
 			evalPreludes: this.#host.evalPreludes(),
 			sessionAgents: this.#host.sessionAgents(),
 			// Eval-bound tools stay callable by name; their namespaces advertise them.
 			evalToolNames: this.getEvalBridgeToolNames().filter(name => !this.#evalBoundNames.has(name)),
+			codemode: this.#codemodeSnapshot?.(),
 			perCallModelAdvertisement: getPerCallModelAdvertisement(
 				this.#host.settings,
 				this.#host.model(),
@@ -1291,6 +1319,11 @@ export class SessionTools {
 	/** Enabled MCP tools presented as eval namespace methods (`mcp.evalNamespaces`); the SDK builds their preludes. */
 	getEvalBoundToolNames(): string[] {
 		return [...this.#evalBoundNames];
+	}
+
+	/** Enabled tools hidden from direct declarations (`codemode: only`); still callable through scripts. */
+	getHiddenToolNames(): string[] {
+		return [...this.#hiddenToolNames];
 	}
 
 	/** Whether the edit tool is registered. */
@@ -1894,13 +1927,6 @@ export class SessionTools {
 			const tool = this.#toolRegistry.get(name);
 			return tool ? [{ name, tool }] : [];
 		});
-		// Tool commands run inside the `bash` tool: mounting engages only while it
-		// is enabled and a tool that can run them is still there; every mountable
-		// tool presents top-level otherwise.
-		const commandTransportActive =
-			this.#toolCommands !== undefined &&
-			toolCommandHostAvailable(this.#builtInToolNames, this.#hasNativeTool) &&
-			selectedTools.some(({ name }) => name === "bash");
 		const isPresentationPinned = (name: string): boolean =>
 			this.#presentationPinnedToolNames?.has(name) === true || this.#runtimeSelectedToolNames?.has(name) === true;
 		// The setting, not a pin, decides MCP presentation: with `eval` (essential, so
@@ -1909,38 +1935,32 @@ export class SessionTools {
 		// bash command while leaving the top-level list.
 		const evalSelected = selectedTools.some(({ name }) => name === "eval");
 		const exclusive = evalSelected && this.#bindsMcpToEval?.() === true;
-		const namespaced = namespacedMCPToolNames(
-			selectedTools.map(({ tool }) => tool),
-			this.#mcpNamespaceThreshold?.() ?? 0,
-		);
-		const evalBound = new Set(
-			evalSelected
-				? selectedTools
-						.filter(({ name, tool }) => isEvalNamespaceTool(tool) && (exclusive || namespaced.has(name)))
-						.map(({ name }) => name)
-				: [],
-		);
-		const mountEligible = selectedTools.filter(
-			({ name, tool }) =>
-				this.#toolCommands !== undefined &&
-				!(exclusive && evalBound.has(name)) &&
-				!isPresentationPinned(name) &&
-				isMountableAsToolCommand(tool),
-		);
-		const mountNames = new Set(commandTransportActive ? mountEligible.map(({ name }) => name) : []);
-		const transportDemotedNames = new Set(
-			commandTransportActive ? [] : mountEligible.filter(({ name }) => !evalBound.has(name)).map(({ name }) => name),
-		);
+		// A restore that leaves plan mode builds the roster plan mode is leaving for, while plan state still guards `write`.
+		const planModeEnabled = !leavingPlanMode && this.#host.planModeEnabled();
+		const partition = partitionToolPresentation(selectedTools, {
+			commandTransportConfigured: this.#toolCommands !== undefined,
+			commandTransportAvailable:
+				this.#toolCommands !== undefined && toolCommandHostAvailable(this.#builtInToolNames, this.#hasNativeTool),
+			evalSelected,
+			exclusiveEvalNamespaces: exclusive,
+			mcpNamespaceThreshold: this.#mcpNamespaceThreshold?.() ?? 0,
+			codemodeOnly: this.#codemodeOnly?.() === true,
+			planModeEnabled,
+			isPresentationPinned,
+		});
+		const commandTransportActive = partition.commandTransportActive;
+		const evalBound = partition.evalBound;
+		const codemodeHidden = partition.hidden;
+		const mountNames = partition.mounted;
+		const transportDemotedNames = partition.transportDemoted;
 		const tools: AgentTool[] = [];
 		const validToolNames: string[] = [];
 		for (const { name, tool } of selectedTools) {
-			if (mountNames.has(name) || evalBound.has(name)) continue;
+			if (mountNames.has(name) || evalBound.has(name) || codemodeHidden.has(name)) continue;
 			tools.push(this.#wrapToolForAcpPermission(tool));
 			validToolNames.push(name);
 		}
 		if (!commandTransportActive) {
-			// A restore that leaves plan mode builds the roster plan mode is leaving for, while plan state still guards `write`.
-			const planModeEnabled = !leavingPlanMode && this.#host.planModeEnabled();
 			for (const name of SPECIAL_TOOL_NAMES) {
 				const special = this.#toolRegistry.get(name);
 				if (!special || !specialToolApplies(name, { tools, planModeEnabled })) continue;
@@ -1954,10 +1974,12 @@ export class SessionTools {
 		const previousActiveToolNames = this.getActiveToolNames();
 		const previousEnabledToolNames = this.#enabledToolNames;
 		const previousEvalBoundNames = this.#evalBoundNames;
+		const previousHiddenToolNames = this.#hiddenToolNames;
 		const previousTransportDemotedNames = this.#transportDemotedNames;
-		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound]);
-		this.#evalBoundNames = evalBound;
-		this.#transportDemotedNames = transportDemotedNames;
+		this.#enabledToolNames = new Set([...validToolNames, ...mountNames, ...evalBound, ...codemodeHidden]);
+		this.#evalBoundNames = new Set(evalBound);
+		this.#hiddenToolNames = new Set(codemodeHidden);
+		this.#transportDemotedNames = new Set(transportDemotedNames);
 		this.#setMountedNames(mountNames);
 		this.#setActiveToolNames?.(validToolNames);
 
@@ -1991,6 +2013,7 @@ export class SessionTools {
 			this.#setActiveToolNames?.(previousActiveToolNames);
 			this.#enabledToolNames = previousEnabledToolNames;
 			this.#evalBoundNames = previousEvalBoundNames;
+			this.#hiddenToolNames = previousHiddenToolNames;
 			this.#transportDemotedNames = previousTransportDemotedNames;
 			throw error;
 		}
@@ -2000,6 +2023,7 @@ export class SessionTools {
 			this.#setActiveToolNames?.(previousActiveToolNames);
 			this.#enabledToolNames = previousEnabledToolNames;
 			this.#evalBoundNames = previousEvalBoundNames;
+			this.#hiddenToolNames = previousHiddenToolNames;
 			this.#transportDemotedNames = previousTransportDemotedNames;
 			return;
 		}

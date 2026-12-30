@@ -627,6 +627,7 @@ export async function buildInMemoryTextResult(
 			outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
 		}
 		outputText += `\n\n[${remaining} more lines in ${options.entityLabel}. Use :${nextOffset}- to continue]`;
+		details.nextOffset = nextOffset;
 	} else {
 		if (!allLines) {
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, endLine - startLine);

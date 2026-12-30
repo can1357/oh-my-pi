@@ -1,5 +1,7 @@
-import type { ToolFileTargets } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolResult, ToolFileTargets } from "@oh-my-pi/pi-agent-core";
+import type { TextContent } from "@oh-my-pi/pi-ai";
 import type { SummaryResult } from "@oh-my-pi/pi-natives";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { formatNumberedLine } from "../hashline-format";
 import { parseLineRanges } from "../line-ranges";
 import type { OutputRows } from "../../edit/store";
@@ -45,6 +47,12 @@ export interface ReadToolDetails extends Pick<ToolFileTargets, "readTarget"> {
 	/** Full source line count when the read reached EOF and the count is exact. */
 	totalLines?: number;
 	/**
+	 * 1-based line number to pass as the next read's selector when this page stopped before the
+	 * end of the source (a limited page, an unscanned window, or a byte-capped truncation).
+	 * Programmatic callers (eval, codemode) read this instead of parsing the display notice.
+	 */
+	nextOffset?: number;
+	/**
 	 * Whether the text's rows carry line-number prefixes (`N:` hashline, `N|` line numbers). Set where a
 	 * file read is formatted; a raw read sets `false`. Snapcompact reads it to tell a `12:` prefix from content.
 	 */
@@ -57,6 +65,8 @@ export interface ReadToolDetails extends Pick<ToolFileTargets, "readTarget"> {
 		startLine: number;
 		lineNumbers?: Array<number | null>;
 	};
+	/** Tool-owned programmatic result, projected at the outer result boundary. */
+	structuredContent?: ReadStructuredContent;
 	summary?: { lines: number; elidedSpans: number; elidedLines: number };
 	/** Number of unresolved git conflicts surfaced by this read (TUI uses for inline `⚠ N` badge). */
 	conflictCount?: number;
@@ -70,6 +80,49 @@ export interface ReadToolDetails extends Pick<ToolFileTargets, "readTarget"> {
 	 * delimited part has no linkable fs path. Lets the TUI hyperlink each grouped row the same way a standalone read row is.
 	 */
 	displayReadTargetLinks?: Array<string | null>;
+}
+/**
+ * Tool-owned programmatic read result (`details.structuredContent`), the contract codemode and
+ * eval read instead of parsing display text. A single projection covers every read kind:
+ * filesystem, in-memory, delimited, archive, JSON, SQLite, internal-URL, directory, and media.
+ */
+export interface ReadStructuredContent {
+	/** The final model-facing text: display shaping applied, text blocks joined with `\n`. */
+	text: string;
+	/** True when the text is a partial view (page boundary, byte cap, or column cap). */
+	truncated: boolean;
+	/** 1-based line number for the next read's selector, when this page stopped before EOF. */
+	nextOffset?: number;
+}
+
+/**
+ * Project a final read result onto {@link ReadStructuredContent}. Call at the outer result
+ * boundary, after inner shaping, wrapper metadata, and display-target stamping have settled.
+ */
+export function readStructuredContent(result: AgentToolResult<ReadToolDetails>): ReadStructuredContent | undefined {
+	const details = result.details;
+	if (!details) return undefined;
+	const text = (result.content ?? [])
+		.filter((block): block is TextContent => block.type === "text")
+		.map(block => block.text)
+		.join("\n");
+	const truncation = details.truncation?.truncated === true;
+	const meta = details.meta;
+	const metaTruncation = isRecord(meta?.truncation) ? meta.truncation : undefined;
+	const limits = isRecord(meta?.limits) ? meta.limits : undefined;
+	const columnTruncated = limits?.columnTruncated !== undefined && limits.columnTruncated !== null;
+	const nextOffset =
+		typeof details.nextOffset === "number"
+			? details.nextOffset
+			: typeof metaTruncation?.nextOffset === "number"
+				? metaTruncation.nextOffset
+				: undefined;
+	const truncated = truncation || metaTruncation !== undefined || columnTruncated || nextOffset !== undefined;
+	return {
+		text,
+		truncated,
+		...(nextOffset !== undefined ? { nextOffset } : {}),
+	};
 }
 
 /** Recognize HTTP URLs and www-prefixed external read targets. */

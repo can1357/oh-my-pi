@@ -211,8 +211,7 @@ import {
 } from "./mcp";
 import { elicitHandler } from "./mcp/elicitation";
 import { parseMCPToolName } from "./tools/details/mcp";
-import { isEvalNamespaceTool, MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
-import { namespacedMCPToolNames } from "./mcp/namespaces";
+import { MCPEvalNamespaceCatalog } from "./mcp/eval-namespaces";
 import { mapPromptArguments, missingRequiredPromptArguments } from "./mcp/prompt-args";
 import { scopeMCPManager } from "./mcp/server-scope";
 import { MCP_CONNECTION_STATUS_EVENT_CHANNEL, type McpConnectionStatusEvent } from "./mcp/startup-events";
@@ -466,8 +465,12 @@ import {
 	cfgToolsCommands,
 	cfgToolsCommandDocs,
 	cfgToolsCommandInline,
+	cfgToolsCodemode,
 	cfgSessionToolGates,
 } from "./tools/settings";
+import { partitionToolPresentation } from "./session/tool-presentation";
+import type { CodemodeCatalogSnapshot } from "./codemode/catalog";
+import { buildCodemodeSnapshot } from "./codemode/runtime";
 import { cfgToolsFormat } from "./session/context-settings";
 import { textToolCallsAllowed } from "./session/text-tool-call-consent";
 import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings";
@@ -3166,6 +3169,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolByName: name => session?.getToolByName(name),
 			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
+			getEvalBridgeToolNames: () => session?.getEvalBridgeToolNames() ?? [],
 			agentRegistry,
 			// The global lifecycle releases through AgentRegistry.global(); wiring it
 			// onto a caller-supplied registry would report a cancel while releasing an
@@ -3323,10 +3327,23 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// with more than `mcp.namespaceThreshold` tools (auto-namespaced). The catalog is built with the
 		// skill description catalog below; until then (and before any MCP tool exists) no namespace is listed.
 		const bindsMcpToEval = (): boolean => !restrictToolNames && cfgMcpEvalNamespaces.get(settings);
+		const codemodeOnly = (): boolean => !restrictToolNames && cfgToolsCodemode.get(settings) === "only";
 		const mcpNamespaceThreshold = (): number => (restrictToolNames ? 0 : cfgMcpNamespaceThreshold.get(settings));
 		// oxlint-disable-next-line prefer-const -- captured by getEvalPreludes before assignment
 		let mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 		let initialEvalBoundToolNames: readonly string[] = [];
+		// The construction slate's enabled names, supplied explicitly while the pre-AgentSession
+		// catalog is rendered; once the session exists it is the only tool source.
+		let initialEnabledToolNames: readonly string[] = [];
+		// The live codemode catalog the prompt surface commits: undefined while codemode is
+		// inactive. Before SessionTools owns the snapshot, render from the construction registry;
+		// `toolSession.mcpManager` is read at call time, so a manager attached after construction is seen.
+		const codemodeSnapshot = (): CodemodeCatalogSnapshot | undefined =>
+			activeToolNames.has("codemode")
+				? hasSession
+					? buildCodemodeSnapshot(toolSession)
+					: buildCodemodeSnapshot(toolSession, initialEnabledToolNames, name => toolRegistry.get(name))
+				: undefined;
 		const getEvalPreludes = (): readonly EvalPreludeDefinition[] => {
 			if (restrictToolNames || !toolRegistry.has("eval") || !activeToolNames.has("eval")) return [];
 			const builtins: EvalPreludeDefinition[] = [];
@@ -3377,6 +3394,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// SessionTools owns the advertised snapshot; before it exists the base
 		// prompt is built from, and therefore advertises, the live set.
 		toolSession.getAdvertisedEvalPreludes = () => session?.getAdvertisedEvalPreludes() ?? getEvalPreludes();
+		// Same distinction for codemode: the frozen snapshot once SessionTools owns it, else the
+		// initial slate's catalog.
+		toolSession.getAdvertisedCodemodeSnapshot = () => session?.getAdvertisedCodemodeSnapshot() ?? codemodeSnapshot();
 
 		// Wire process-wide internal URL singletons owned by their real classes.
 		// Top-level sessions that bind process state install the active snapshots;
@@ -5415,49 +5435,40 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// constructed and attached. Startup failure therefore leaves it revivable.
 		hasRegistered = options.expectedAgentRef === undefined || options.expectedAgentRef === null;
 
-		// With `eval` selected, MCP tools of every server (`mcp.evalNamespaces`, exclusive) or of
-		// servers above `mcp.namespaceThreshold` present as eval namespace methods (same rule as
-		// `SessionTools` applies on every later change). Only exclusive binding keeps them off bash;
-		// auto-namespaced tools still mount as their server's command.
-		const initialEvalSelected = initialToolNames.includes("eval");
-		const initialEvalExclusive = initialEvalSelected && bindsMcpToEval();
-		if (initialEvalSelected) {
-			const namespaced = namespacedMCPToolNames(
-				initialToolNames.flatMap(name => {
-					const tool = toolRegistry.get(name);
-					return tool ? [tool] : [];
-				}),
-				mcpNamespaceThreshold(),
-			);
-			initialEvalBoundToolNames = initialToolNames.filter(
-				name => isEvalNamespaceTool(toolRegistry.get(name)) && (initialEvalExclusive || namespaced.has(name)),
-			);
-		}
-		const initialEvalBound = new Set(initialEvalBoundToolNames);
-		if (initialEvalExclusive) initialToolNames = initialToolNames.filter(name => !initialEvalBound.has(name));
-		// Partition the initial enabled set for the command transport. Tool instances
-		// remain in the canonical map; only presentation names move between layers.
-		// Tools run as commands inside the `bash` tool, so mounting engages only
-		// when `bash` starts enabled and a tool that can run them is still there.
-		const commandTransportActive =
-			toolSession.toolCommands !== undefined && commandHostAvailable() && initialToolNames.includes("bash");
-		if (toolSession.toolCommands) {
-			const topLevelToolNames: string[] = [];
-			const mountedNames: string[] = [];
-			for (const name of initialToolNames) {
+		// One presentation partition for the construction slate, the same function every later
+		// apply uses: eval-bound MCP tools, `codemode: only` hidden names, tool command mounts,
+		// and the effective command transport all come out of one decision.
+		const initialPresentation = partitionToolPresentation(
+			initialToolNames.flatMap(name => {
 				const tool = toolRegistry.get(name);
-				const explicitlyRequested = presentationPinnedToolNames?.has(name) === true;
-				if (tool && commandTransportActive && !explicitlyRequested && isMountableAsToolCommand(tool))
-					mountedNames.push(name);
-				else topLevelToolNames.push(name);
-			}
+				return tool ? [{ name, tool }] : [];
+			}),
+			{
+				commandTransportConfigured: toolSession.toolCommands !== undefined,
+				commandTransportAvailable: toolSession.toolCommands !== undefined && commandHostAvailable(),
+				evalSelected: initialToolNames.includes("eval"),
+				exclusiveEvalNamespaces: initialToolNames.includes("eval") && bindsMcpToEval(),
+				mcpNamespaceThreshold: mcpNamespaceThreshold(),
+				codemodeOnly: codemodeOnly(),
+				planModeEnabled: toolSession.getPlanModeState?.()?.enabled === true,
+				isPresentationPinned: name => presentationPinnedToolNames?.has(name) === true,
+			},
+		);
+		initialEvalBoundToolNames = [...initialPresentation.evalBound];
+		initialEnabledToolNames = [
+			...initialPresentation.topLevel,
+			...initialPresentation.mounted,
+			...initialPresentation.evalBound,
+			...initialPresentation.hidden,
+		];
+		initialToolNames = [...initialPresentation.topLevel];
+		if (toolSession.toolCommands) {
 			toolSession.toolCommands.mountedNames.clear();
-			for (const name of mountedNames) toolSession.toolCommands.mountedNames.add(name);
-			initialToolNames = topLevelToolNames;
+			for (const name of initialPresentation.mounted) toolSession.toolCommands.mountedNames.add(name);
 		}
-		initialToolNames = initialToolNames.filter(name => !initialEvalBound.has(name));
 		// Without the command transport, the special tools present top-level.
-		if (!commandTransportActive) {
+		const initialSpecialToolNames: string[] = [];
+		if (!initialPresentation.commandTransportActive) {
 			const topLevelTools = initialToolNames.flatMap(name => {
 				const tool = toolRegistry.get(name);
 				return tool ? [tool] : [];
@@ -5466,8 +5477,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			for (const name of SPECIAL_TOOL_NAMES) {
 				if (toolRegistry.has(name) && specialToolApplies(name, { tools: topLevelTools, planModeEnabled })) {
 					initialToolNames.push(name);
+					initialSpecialToolNames.push(name);
 				}
 			}
+		}
+		if (initialSpecialToolNames.length > 0) {
+			initialEnabledToolNames = [...new Set([...initialEnabledToolNames, ...initialSpecialToolNames])];
 		}
 
 		setSessionActiveToolNames(initialToolNames);
@@ -6464,8 +6479,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			toolCommands: toolSession.toolCommands,
 			presentationPinnedToolNames,
 			bindsMcpToEval,
+			codemodeOnly,
+			codemodeSnapshot,
 			mcpNamespaceThreshold,
-			evalBoundToolNames: initialEvalBoundToolNames,
+			initialPresentation,
 			setActiveToolNames: setSessionActiveToolNames,
 			ensureGoalRegistered,
 			reconcileSettingsGatedTools,

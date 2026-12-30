@@ -9,6 +9,7 @@ export const BUILTIN_TOOL_NAMES = [
 	"ask",
 	"debug",
 	"eval",
+	"codemode",
 	"github",
 	"gitlab",
 	"glob",
@@ -54,6 +55,10 @@ export const BUILTIN_TOOL_HELP: Record<BuiltinToolName, BuiltinToolHelp> = {
 		detectedWhen: "a native judge model is available",
 	},
 	eval: { summary: "Run Python/JS cells with browser, computer, and binary-analysis helpers", defaultState: "on" },
+	codemode: {
+		summary: "Run JavaScript in a sandbox that calls other tools; only its output reaches the context",
+		defaultState: "off",
+	},
 	task: { summary: "Launch subagents for parallel work", defaultState: "on" },
 	wait: { summary: "Wait for background jobs", defaultState: "on" },
 	todo: { summary: "Track a todo list", defaultState: "on" },

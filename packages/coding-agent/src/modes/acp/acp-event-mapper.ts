@@ -172,6 +172,7 @@ export function mapToolKind(toolName: string, args?: unknown): ToolKind {
 		case "shell":
 		case "exec":
 		case "eval":
+		case "codemode":
 			return "execute";
 		case "grep":
 		case "glob":
@@ -605,6 +606,14 @@ function buildToolStartText(toolName: string, args: unknown): string | undefined
 	if (toolName === "eval") {
 		return buildEvalStartText(args);
 	}
+	if (toolName === "codemode") {
+		// `codemode`'s script is the raw function body, so the start text shows it verbatim.
+		const code =
+			typeof args === "object" && args !== null && !Array.isArray(args) && "code" in args
+				? (args as { code?: unknown }).code
+				: undefined;
+		return typeof code === "string" && code.length > 0 ? limitText(code) : undefined;
+	}
 	return undefined;
 }
 
@@ -674,6 +683,11 @@ function buildToolTitle(toolName: string, args: unknown, intentLabel: string | u
 	if (toolName === "eval") {
 		const evalText = buildEvalStartText(args);
 		if (evalText) return evalText;
+	}
+	if (toolName === "codemode") {
+		// The script itself is the call's subject, like an eval cell's source.
+		const codeText = buildToolStartText(toolName, args);
+		if (codeText) return codeText;
 	}
 	if (intentLabel) return intentLabel;
 

@@ -345,6 +345,21 @@ describe("ACP event mapper", () => {
 		expect(update.content).toEqual([text(update.title)]);
 	});
 
+	it("maps a codemode call to an execute tool call carrying its script", () => {
+		const args = { code: "return await tools.bash({ command: 'printf hi' });" };
+		const update = one(start("codemode", args));
+		expect(update).toMatchObject({
+			title: args.code,
+			kind: "execute",
+			rawInput: args,
+			content: [text(args.code)],
+		});
+		// An empty script has nothing to show as start text.
+		const empty = one(start("codemode", { code: "" }));
+		expect(empty.content ?? []).toEqual([]);
+		expect(mapToolKind("codemode")).toBe("execute");
+	});
+
 	it.each([
 		[
 			{

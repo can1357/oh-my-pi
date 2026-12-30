@@ -38,7 +38,7 @@ import namespaceHint from "../prompts/tools/mcp-namespace-hint.md" with { type: 
 import namespaceJavascript from "./eval-namespace.js" with { type: "text" };
 import namespacePython from "./eval-namespace.py" with { type: "text" };
 import type { MCPManagerApi } from "./manager";
-import { buildMCPServerTrees, type MCPTreeMember, mcpToolRoute, PYTHON_KEYWORDS } from "./namespaces";
+import { type MCPNamespace, type MCPNamespaceMethod, mcpToolRoute, planMCPNamespaces } from "./namespaces";
 
 /** Eval bridge op a namespace method calls with an {@link MCPNamespaceCall}. */
 export const EVAL_MCP_BRIDGE_NAME = "__mcp__";
@@ -49,129 +49,9 @@ const MAX_LISTED_RESOURCES = 100;
 /** Resource catalog the docs list; the live MCP manager, which changes as discovery settles. */
 export type MCPResourceSource = Pick<MCPManagerApi, "getServerResources" | "ensureServerResources">;
 
-/**
- * Lowercase identifiers a namespace global must not take: either language's
- * keywords, runtime globals, Python builtins, the modules and helpers the eval
- * preludes bind, and the fixed `help://eval/<topic>` doc topics. Sanitized
- * server names are lowercase, so camelCase globals cannot collide.
- */
-const RESERVED_NAMESPACES = new Set([
-	...PYTHON_KEYWORDS,
-	// JavaScript reserved words.
-	..."arguments break case catch class const continue debugger default delete do else enum eval export extends false finally for function if implements import in instanceof interface let new null package private protected public return static super switch this throw true try typeof undefined var void while with yield".split(
-		" ",
-	),
-	// JavaScript runtime and eval realm globals.
-	..."atob btoa close console crypto exports fetch fs global location module navigator performance process require self webcrypto".split(
-		" ",
-	),
-	// Python builtins.
-	..."abs aiter all anext any ascii bin bool breakpoint bytearray bytes callable chr classmethod compile complex copyright credits delattr dict dir divmod enumerate exec exit filter float format frozenset getattr globals hasattr hash help hex id input int isinstance issubclass iter len license list locals map max memoryview min next object oct open ord pow print property quit range repr reversed round set setattr slice sorted staticmethod str sum super tuple type vars zip".split(
-		" ",
-	),
-	// Modules the Python prelude binds as kernel globals.
-	..."asyncio collections contextvars inspect json math os re time types typing unquote urllib".split(" "),
-	// Eval prelude helpers (both languages) and fixed doc topics.
-	..."agent agents budget completion env helpers judge judge_batch log output phase read sh tool wait workpool write".split(
-		" ",
-	),
-	// Built-in eval preludes (SDK `getEvalPreludes`), reserved while disabled too, so a
-	// namespace keeps its name across toggles.
-	..."archive browser commit computer dsm media ratchet".split(" "),
-]);
-
 /** Whether a registry entry presents as an eval namespace method under `mcp.evalNamespaces`. */
 export function isEvalNamespaceTool(tool: object | undefined): boolean {
 	return mcpToolRoute(tool) !== undefined;
-}
-
-/** `<namespace>.<name>(args)` runs registry tool `tool`. */
-export interface MCPNamespaceMethod {
-	readonly name: string;
-	readonly tool: AgentTool;
-}
-
-/** One eval global over the tools of one sanitized MCP server name. */
-export interface MCPNamespace {
-	readonly name: string;
-	/** Original server names, sorted; several when distinct names sanitize alike. */
-	readonly servers: readonly string[];
-	/** Root methods, sorted by name. */
-	readonly methods: readonly MCPNamespaceMethod[];
-	/** Prefix groups (`<namespace>.<group>.<method>`), sorted by name; empty when flat. */
-	readonly groups: readonly MCPNamespaceGroup[];
-}
-
-/** `<namespace>.<name>`: a prefix group of methods, sorted by name. */
-export interface MCPNamespaceGroup {
-	readonly name: string;
-	readonly methods: readonly MCPNamespaceMethod[];
-}
-
-/** A method name valid in both languages: no leading digit, no Python keyword (JS allows keywords as properties). */
-function methodName(tool: string): string {
-	const name = /^\d/.test(tool) ? `_${tool}` : tool;
-	return PYTHON_KEYWORDS.has(name) ? `${name}_` : name;
-}
-
-/**
- * Group MCP registry entries into namespaces named after their sanitized
- * server (the `<server>` of `mcp__<server>_<tool>`). A name that is reserved,
- * starts with a digit, or is in `taken` (other preludes' globals) gains an
- * `_mcp` suffix (`fetch` → `fetch_mcp`), numbered until unique. Tools without
- * an MCP route are ignored; a method name two tools share keeps the first by
- * registry name. Servers with more than `groupAbove` tools split into prefix groups.
- */
-export function groupMCPNamespaces(
-	tools: readonly AgentTool[],
-	options: { taken: ReadonlySet<string>; groupAbove: number },
-): MCPNamespace[] {
-	const { taken } = options;
-	const trees = new Map(buildMCPServerTrees(tools, { groupAbove: options.groupAbove }).map(tree => [tree.base, tree]));
-	const bases = [...trees.keys()].sort();
-	const free = new Set(bases.filter(base => !/^\d/.test(base) && !RESERVED_NAMESPACES.has(base) && !taken.has(base)));
-	const assigned = new Set([...free, ...taken]);
-	return bases.map(base => {
-		let name = base;
-		if (!free.has(base)) {
-			const stem = /^\d/.test(base) ? `mcp_${base}` : `${base}_mcp`;
-			name = stem;
-			for (let suffix = 2; assigned.has(name) || RESERVED_NAMESPACES.has(name); suffix++) name = `${stem}${suffix}`;
-			assigned.add(name);
-		}
-		const tree = trees.get(base)!;
-		return {
-			name,
-			servers: [...tree.servers],
-			methods: escapeMethods(tree.members, `${name}`),
-			groups: tree.groups.map(group => ({
-				name: group.name,
-				methods: escapeMethods(group.members, `${name}.${group.name}`),
-			})),
-		};
-	});
-}
-
-/** Members as methods named by {@link methodName}, sorted; a name escaping makes collide keeps the first. */
-function escapeMethods(members: readonly MCPTreeMember<AgentTool>[], scope: string): MCPNamespaceMethod[] {
-	const methods = new Map<string, AgentTool>();
-	for (const member of members) {
-		const method = methodName(member.name);
-		const existing = methods.get(method);
-		if (existing) {
-			logger.warn("MCP eval namespace method collision; keeping the first tool", {
-				namespace: scope,
-				method,
-				kept: existing.name,
-				ignored: member.tool.name,
-			});
-			continue;
-		}
-		methods.set(method, member.tool);
-	}
-	return [...methods]
-		.sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))
-		.map(([method, tool]) => ({ name: method, tool }));
 }
 
 function sameMethods(left: readonly MCPNamespaceMethod[], right: readonly MCPNamespaceMethod[]): boolean {
@@ -351,7 +231,7 @@ export class MCPEvalNamespaceCatalog {
 			this.#built.clear();
 			return [];
 		}
-		const namespaces = groupMCPNamespaces(tools, options);
+		const namespaces = planMCPNamespaces(tools, { taken: options.taken, groupAbove: options.groupAbove }).namespaces;
 		const stale = namespaces.filter(namespace => {
 			const built = this.#built.get(namespace.name);
 			return !built || !sameNamespace(built.namespace, namespace);

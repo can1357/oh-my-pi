@@ -8,6 +8,7 @@ import type { AsyncJobManagerApi } from "../async/job-manager";
 import type { NotifyBatch } from "../async/notify";
 import type { Rule } from "../capability/rule";
 import type { EffectiveExtensionRoots } from "../capability/types";
+import type { CodemodeCatalogSnapshot } from "../codemode/catalog";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
@@ -63,6 +64,7 @@ import { type CheckpointState, CheckpointTool, type CompletedRewindState, Rewind
 import { ContextNotesTool, NewContextTool } from "./context-notes";
 import { DebugTool } from "./debug";
 import { EvalTool } from "./eval";
+import { CodemodeTool } from "./codemode";
 import { resolveEvalBackends } from "./eval-backends";
 import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
@@ -101,6 +103,7 @@ import {
 	cfgGrepEnabled,
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
+	cfgToolsCodemode,
 	cfgToolsCommands,
 	cfgWebSearchEnabled,
 } from "./settings";
@@ -417,6 +420,10 @@ export interface ToolSession {
 	getToolContext?: () => AgentToolContext | undefined;
 	/** Tool names the eval description advertises as callable from cells; frozen with the cached prompt prefix. */
 	getAdvertisedEvalToolNames?: () => readonly string[];
+	/** Every enabled name the eval bridge accepts, including eval-bound MCP tools the eval description omits. */
+	getEvalBridgeToolNames?: () => readonly string[];
+	/** The codemode catalog snapshot frozen into the provider-visible codemode description. */
+	getAdvertisedCodemodeSnapshot?: () => CodemodeCatalogSnapshot | undefined;
 	/** Return whether a built-in tool is active in this turn's tool set. */
 	isToolActive?: (name: string) => boolean;
 	/** Update the active built-in tool predicate when a session changes tools mid-run. */
@@ -660,6 +667,7 @@ export const BUILTIN_TOOLS: Record<BuiltinToolName, ToolFactory> = {
 	ask: AskTool.createIf,
 	debug: DebugTool.createIf,
 	eval: s => new EvalTool(s),
+	codemode: s => new CodemodeTool(s),
 	github: GithubTool.createIf,
 	gitlab: GitlabTool.createIf,
 	glob: s => new GlobTool(s, { rootPathAlias: true }),
@@ -872,6 +880,11 @@ async function buildBuiltinToolPlan(
 		if (name === "edit") return !editDisabled;
 		if (name === "bash") return editDisabled || cfgBashEnabled.get(session.settings);
 		if (name === "eval") return allowEval;
+		// The setting enables codemode by default, but an explicit request (`--tools codemode`,
+		// an agent's tool list) turns it on even while `tools.codemode` is `off`.
+		if (name === "codemode") {
+			return cfgToolsCodemode.get(session.settings) !== "off" || requestedTools?.includes("codemode") === true;
+		}
 		if (name === "debug") return cfgDebugEnabled.get(session.settings);
 		if (name === "todo")
 			return session.prewalkOwnsTodo === true || (!includeYield && cfgTodoEnabled.get(session.settings));

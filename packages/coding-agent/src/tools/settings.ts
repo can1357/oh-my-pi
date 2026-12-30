@@ -1490,6 +1490,63 @@ export const cfgToolsCommandInline = register({
 	},
 });
 
+export const cfgToolsCodemode = register({
+	id: "tools.codemode",
+	type: "enum",
+	values: ["off", "on", "only"] as const,
+	default: "off",
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Code Mode",
+		description:
+			"Add the sandboxed `codemode` tool: one JavaScript script calls other tools in a QuickJS VM and only its output reaches the context. `only` hides the direct tool declarations so the model routes through `codemode`; `on` keeps them beside it.",
+		options: [
+			{ value: "off", label: "Off", description: "No `codemode` tool." },
+			{ value: "on", label: "On", description: "Add `codemode` beside the direct tools." },
+			{ value: "only", label: "Only", description: "Collapse direct tool declarations into `codemode`." },
+		],
+	},
+});
+
+export const cfgToolsCodemodeMaxToolCalls = register({
+	id: "tools.codemodeMaxToolCalls",
+	type: "number",
+	default: 100,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Code Mode Max Tool Calls",
+		description:
+			"Maximum nested tool calls one `codemode` script may make before further calls fail inside the script (0 = no limit).",
+		options: [
+			{ value: "0", label: "No limit" },
+			{ value: "25", label: "25 calls" },
+			{ value: "100", label: "100 calls" },
+			{ value: "500", label: "500 calls" },
+		],
+	},
+});
+
+export const cfgToolsCodemodeMaxWorkers = register({
+	id: "tools.codemodeMaxWorkers",
+	type: "number",
+	default: 2,
+	ui: {
+		tab: "tools",
+		group: "Discovery & MCP",
+		label: "Code Mode Max Workers",
+		description:
+			"Maximum concurrent root `codemode` workers across the process. Scripts started below a worker holder (nested `task` subagents) do not count against this cap.",
+		options: [
+			{ value: "1", label: "1 worker" },
+			{ value: "2", label: "2 workers" },
+			{ value: "4", label: "4 workers" },
+			{ value: "8", label: "8 workers" },
+		],
+	},
+});
+
 export const cfgToolsCommandNotices = register({
 	id: "tools.commandNotices",
 	type: "boolean",
@@ -1564,6 +1621,7 @@ export const cfgBuiltinToolGates = combine({
 	autolearn: cfgAutolearnEnabled,
 	bash: cfgBashEnabled,
 	checkpoint: cfgCheckpointEnabled,
+	codemode: cfgToolsCodemode,
 	contextManagement: cfgCompactionExperimentalContextManagement,
 	debug: cfgDebugEnabled,
 	editMode: cfgEditMode,
@@ -1586,4 +1644,5 @@ export const cfgBuiltinToolGates = combine({
 export const cfgSessionToolGates = combine({
 	builtins: cfgBuiltinToolGates,
 	toolCommands: cfgToolsCommands,
+	codemode: cfgToolsCodemode,
 });
