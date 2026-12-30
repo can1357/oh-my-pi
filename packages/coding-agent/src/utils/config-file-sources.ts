@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isProjectTrusted } from "@oh-my-pi/pi-utils";
 import { getConfigDirPaths } from "../config";
 import { type ClaudePluginRoot, getPreloadedPluginRoots } from "../discovery/helpers";
 
@@ -54,7 +55,7 @@ export function configFileSources<T>(
 		}
 	};
 
-	const project = options.project ?? true;
+	const project = (options.project ?? true) && isProjectTrusted();
 	if (project) {
 		addDir(cwd);
 		for (const dir of getConfigDirPaths("", { user: false, project: true, cwd })) addDir(dir);

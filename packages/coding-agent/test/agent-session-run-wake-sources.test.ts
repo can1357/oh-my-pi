@@ -137,6 +137,22 @@ describe("AgentSession run held open by a child agent or an owned job", () => {
 		expect(runEvents).toEqual(["pause:true", "end"]);
 	});
 
+	it("names children that wait on each other in a ring and on Main once no other child can wake it", async () => {
+		const ring = ["A", "B", "C"];
+		for (const [i, id] of ring.entries()) {
+			registerRunningChild(id);
+			// A reply wait of a subagent ends on a message from the peer it asked or from its parent.
+			const awaited = [ring[(i + 1) % ring.length]!, "Main"];
+			cleanup.push(registry.awaits.hold(id, awaited, { interruptible: true, message: true }));
+		}
+		await promptUntilIdle("Hand out the work, then wait");
+
+		expect(modelCalls).toBe(2);
+		const [notice, ...rest] = stallNotices();
+		expect(rest).toEqual([]);
+		for (const id of ring) expect(notice).toContain(`\`${id}\``);
+	});
+
 	it("does not let Main silently end a turn while a child waits on its promise and nothing wakes it", async () => {
 		registerRunningChild();
 		// Main's only job is the child's own task, which cannot finish while the child waits on Main.

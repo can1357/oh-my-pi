@@ -69,11 +69,15 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	"fireworks-nexus": true,
 };
 
-function stencilCacheScope(baseUrl: string, apiKey: string | undefined): string {
+/**
+ * A `/login` access token rotates on every refresh, so it is scoped by its account
+ * subject; an opaque `sk-omp-…` key names one workspace and is scoped by itself.
+ */
+function stencilCacheScope(baseUrl: string, apiKey = ""): string {
 	return new Bun.CryptoHasher("sha256")
 		.update(baseUrl)
 		.update("\0")
-		.update(apiKey ?? "")
+		.update(jwtCredentialSubject(apiKey) ?? apiKey)
 		.digest("hex");
 }
 
@@ -84,7 +88,7 @@ function stencilCacheScope(baseUrl: string, apiKey: string | undefined): string 
  * another gateway's or token's rows must never serve this one. `apiKey` is the
  * configured value (a literal, env name, or `!command`), never resolved, so
  * startup can name the namespace without running a command. Stencil instead
- * uses the resolved bearer: the same configured env name can switch workspaces.
+ * uses the resolved credential: the same configured env name can switch workspaces.
  * Distinct from the provider's own namespace, which holds its direct roster.
  */
 export function resolvePiNativeModelCacheProviderId(
@@ -94,6 +98,16 @@ export function resolvePiNativeModelCacheProviderId(
 	const baseUrl = scope.baseUrl.trim().replace(/\/+$/, "");
 	if (providerId === "stencil") return `stencil:pi-native-v2:${stencilCacheScope(baseUrl, scope.apiKey)}`;
 	return `${providerId}:pi-native-v1:${Bun.hash(`${scope.apiKey ?? ""}\u0000${baseUrl}`).toString(36)}`;
+}
+
+/**
+ * The part of a credential-scoped namespace every credential of the provider shares;
+ * `undefined` when `cacheProviderId` is not scoped by credential.
+ */
+export function sharedModelCachePrefix(providerId: string, cacheProviderId: string): string | undefined {
+	if (!isCredentialScopedModelCacheProvider(providerId)) return undefined;
+	const end = cacheProviderId.lastIndexOf(":");
+	return end === -1 ? undefined : cacheProviderId.slice(0, end + 1);
 }
 
 /** Whether a provider's model-cache namespace requires its resolved credential. */

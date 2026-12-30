@@ -255,6 +255,7 @@ describe("LiteLLM provider discovery", () => {
 			api: "openai-completions",
 			provider: "fireworks",
 			reasoning: true,
+			input: ["text"],
 			compat: {
 				wireModelIdMode: "fireworks",
 				toolSchemaFlavor: "moonshot-mfjs",

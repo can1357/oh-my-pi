@@ -25,6 +25,8 @@ export interface SpeechRequest {
 
 export interface SpeechResult {
 	audio: Uint8Array;
+	/** Container of `audio`: the requested one, unless the bytes are recognizably another (a model with a fixed output). */
+	format: SpeechFormat;
 	mimeType: string;
 	usage: Usage;
 }
@@ -33,4 +35,6 @@ export interface SpeechOptions {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
 	signal?: AbortSignal;
+	/** Conversation the request belongs to; sent to Stencil Cloud for attribution. */
+	sessionId?: string;
 }

@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## [19.8.16] - 2026-12-29
+
+### Fixed
+
+- Cancelling conversation compaction no longer triggers a follow-up summary request ([#24620](https://github.com/can1357/oh-my-pi/pull/24620) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.8.15] - 2026-12-27
+
+### Added
+
+- `Agent.carryWireTools()` can now redefine declared tools on supported providers. The original tool definitions remain available in `WireTools.superseded`.
+- Added `transformSideProviderContext` to customize provider context for requests made outside the main agent loop ([#24267](https://github.com/can1357/oh-my-pi/pull/24267) by [@Xytronix](https://github.com/Xytronix)).
+- Context usage estimates now include audio and video sent to the model ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715)).
+
+### Fixed
+
+- Soft compaction now preserves the original conversation when a history or turn summary is blank ([#24351](https://github.com/can1357/oh-my-pi/pull/24351) by [@iFwu](https://github.com/iFwu)).
+- Shake and tool-output pruning presets now preserve answered `ask` calls and their results ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

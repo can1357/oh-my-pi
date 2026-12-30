@@ -44,9 +44,14 @@ afterEach(() => {
 function setup(
 	readImage: () => Promise<{ data: Uint8Array; mimeType: string } | null> = async () => null,
 	readMacFileUrls: () => Promise<string[]> = async () => [],
+	autoFileThreshold = 0,
 ) {
 	const ctx = createInteractiveModeContext({
-		settings: Settings.isolated({ "paste.largeMenuThreshold": 20, "images.noAutoResize": true }),
+		settings: Settings.isolated({
+			"paste.largeMenuThreshold": 20,
+			"paste.autoFileThreshold": autoFileThreshold,
+			"images.noAutoResize": true,
+		}),
 		session: { prewarmModelConnection: () => {} },
 	});
 	const submitted: string[] = [];
@@ -77,18 +82,30 @@ describe("paste then Enter", () => {
 		expect(submitted).toEqual([`${LARGE} `]);
 	});
 
-	it("in a later read lets the open menu take the Enter", async () => {
-		const { ctx, term, submitted, enter } = setup();
-		const menu = new ExtensionUiController(ctx);
-		const opened = vi.spyOn(ctx, "showHookSelector").mockImplementation((...args) => menu.showHookSelector(...args));
-		term.paste(LARGE);
-		await Promise.resolve();
-		expect(opened).toHaveBeenCalledTimes(1);
-		// It picks the first action instead of submitting the draft.
-		enter(false);
-		expect(await opened.mock.results[0]?.value).toBe("Attach as a wrapped block");
-		expect(submitted).toEqual([]);
-	});
+	it.each([
+		[0, "Attach as a wrapped block"],
+		[20, "Attach as local file"],
+	])(
+		"in a later read lets the open menu take the Enter (file threshold %p: %p)",
+		async (autoFileThreshold, action) => {
+			const { ctx, term, submitted, enter } = setup(undefined, undefined, autoFileThreshold);
+			const menu = new ExtensionUiController(ctx);
+			const picks: Promise<string | undefined>[] = [];
+			vi.spyOn(ctx, "showHookSelector").mockImplementation((...args) => {
+				const pick = menu.showHookSelector(...args);
+				picks.push(pick);
+				// The controller sees a cancelled menu, so picking the file writes none.
+				return pick.then(() => undefined);
+			});
+			term.paste(LARGE);
+			await Promise.resolve();
+			expect(picks).toHaveLength(1);
+			// It picks the first action instead of submitting the draft.
+			enter(false);
+			expect(await picks[0]).toBe(action);
+			expect(submitted).toEqual([]);
+		},
+	);
 });
 
 describe("keys typed during an image paste", () => {

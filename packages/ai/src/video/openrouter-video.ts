@@ -3,6 +3,7 @@ import { type } from "@oh-my-pi/omptype";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { mergeHeaders } from "../providers/anthropic-headers";
+import { mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
 import type {
 	VideoAudioReference,
@@ -19,6 +20,8 @@ export interface VideoOptions {
 	apiKey: ApiKey;
 	fetch?: FetchImpl;
 	signal?: AbortSignal;
+	/** Conversation the request belongs to; sent to Stencil Cloud for attribution. */
+	sessionId?: string;
 }
 
 /** Non-2xx response from an OpenRouter video endpoint. */
@@ -142,17 +145,19 @@ async function authenticatedFetch(
 		async key => {
 			const response = await fetchImpl(`${videoBaseUrl(model)}${path}`, {
 				...init,
-				// A configured Authorization (any case) replaces the bearer.
 				headers: mergeHeaders(
+					// A configured Authorization (any case) replaces the bearer.
 					{ Authorization: `Bearer ${key}` },
-					model.headers,
-					await model.resolveHeaders?.(options.signal),
+					await mediaRequestHeaders(model, options.sessionId, options.signal),
 					{ Accept: "application/json" },
 					init?.headers,
 				),
 				signal: options.signal,
 			});
-			if (!response.ok) throw await responseError(response, model);
+			if (!response.ok) {
+				const body = response.clone();
+				throw mediaRequestError(model, await responseError(response, model), await body.text());
+			}
 			return response;
 		},
 		{ signal: options.signal },

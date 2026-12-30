@@ -232,6 +232,18 @@ function variantsFor(id: StatusLineSegmentId): readonly SegmentVariantSpec[] {
 				{ label: "likely cached (inferred)", facts: { promptCache: GALLERY_PROMPT_CACHE.likelyWarm } },
 				{ label: "not cached — expired", facts: { promptCache: GALLERY_PROMPT_CACHE.coldExpired } },
 				{ label: "not cached — model changed", facts: { promptCache: GALLERY_PROMPT_CACHE.coldModel } },
+				{
+					label: "untracked lifetime — last reply hit",
+					facts: { promptCache: GALLERY_PROMPT_CACHE.persistentHit },
+				},
+				{
+					label: "untracked lifetime — last reply missed",
+					facts: { promptCache: GALLERY_PROMPT_CACHE.persistentMiss },
+				},
+				{
+					label: "untracked lifetime — unverified",
+					facts: { promptCache: GALLERY_PROMPT_CACHE.persistentUnverified },
+				},
 				{ label: "hidden (nothing to report)" },
 			];
 		case "subagents":

@@ -213,6 +213,12 @@ const MAX_PREFIX_REGEX_MEMO = 4096;
 /** Distinct shared-values contents remembered at once; see {@link SecretObfuscator.sharedEpoch}. */
 const MAX_SHARED_EPOCHS = 64;
 
+/** Max per-batch sequential scan entries tracked for collect→redact replay without Map hashing. */
+const MAX_BATCH_REPLAY = 8192;
+
+/** Max UTF-16 code units per configured-literal probe; keeps the regex small enough for JIT compilation. */
+const MAX_LITERAL_PROBE_LEN = 12;
+
 /**
  * Batches a {@link TextScan} may sit unread before it is dropped. A request
  * runs a few batches over the same history, so history texts stay cached
@@ -226,6 +232,8 @@ const SCAN_RETENTION_BATCHES = 8;
  * it can change.
  */
 interface TextScan {
+	/** Also the cache key; checked before reusing a collect pass's scan in order. */
+	readonly text: string;
 	/** Batch that last read this entry; idle entries are swept. */
 	batch: number;
 	/** Regex values in the raw text (a pure function of the text: regex entries never change). */
@@ -286,6 +294,38 @@ function gateableProbes(regex: RegExp, probes: readonly string[]): readonly stri
 /** One search for any of `probes`, in `regex`'s case mode. */
 function probeDetector(regex: RegExp, probes: readonly string[]): RegExp {
 	return buildLiteralDetector(probes, regex.ignoreCase ? (isUnicode(regex) ? "iu" : "i") : undefined)!;
+}
+
+/**
+ * Short distinguishing UTF-16 substring of `literal`, never splitting a surrogate pair.
+ * Suffixes avoid shared secret prefixes (`sk-...`, `https://...`); midpoints avoid
+ * shared PEM headers and footers on long literals.
+ */
+function literalProbe(literal: string): string {
+	if (literal.length <= MAX_LITERAL_PROBE_LEN) return literal;
+	let start =
+		literal.length <= 64 ? literal.length - MAX_LITERAL_PROBE_LEN : (literal.length - MAX_LITERAL_PROBE_LEN) >> 1;
+	if (start > 0 && (literal.charCodeAt(start) & 0xfc00) === 0xdc00) start--;
+	let end = Math.min(literal.length, start + MAX_LITERAL_PROBE_LEN);
+	if (end < literal.length && (literal.charCodeAt(end) & 0xfc00) === 0xdc00) end++;
+	return literal.slice(start, end);
+}
+
+/** Only short probes enter the regex trie. A probe hit alone never confirms a longer literal. */
+function compileConfiguredLiteralTest(literals: readonly string[]): (text: string) => boolean {
+	if (literals.length <= 2)
+		return text => {
+			for (const literal of literals) if (text.includes(literal)) return true;
+			return false;
+		};
+	const probes = [...new Set(literals.map(literalProbe))];
+	const matches = compileLiteralTest(probes);
+	if (literals.every(literal => literal.length <= MAX_LITERAL_PROBE_LEN)) return matches;
+	return text => {
+		if (!matches(text)) return false;
+		for (const literal of literals) if (text.includes(literal)) return true;
+		return false;
+	};
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -355,7 +395,7 @@ export class SecretObfuscator {
 	#streamLiterals: readonly string[] | undefined;
 	#cleanDetector: ((text: string) => boolean) | undefined;
 	/** Configured literals only, excluding the placeholder sentinel. */
-	#configuredLiteralDetector: RegExp | null | undefined;
+	#configuredLiteralTest: ((text: string) => boolean) | undefined;
 	#literalCachePlainVersion = -1;
 	#literalCacheReplaceVersion = -1;
 
@@ -380,9 +420,14 @@ export class SecretObfuscator {
 		sizeCalculation: (_, text) => text.length,
 	});
 	#batchScans: BatchScans | undefined;
+	/** Collect and redact usually walk the same fields in order. Cleared at the outermost batch exit. */
+	readonly #batchReplay: TextScan[] = [];
+	#batchReplayCursor = 0;
 	/** Shared-values {@link SecretValueSet.contentKey} → epoch, so equal sets from different batches share memoized outputs. */
 	readonly #epochByContent = new Map<string, number>();
 	#epochCount = 0;
+	#lastEpochKey: string | undefined;
+	#lastEpoch = 0;
 
 	/** Placeholder ranges and expanded scan view of the last text `#collectRegexMatches` scanned. */
 	#lastRegexScan: RegexScanMemo | undefined;
@@ -669,7 +714,7 @@ export class SecretObfuscator {
 		this.#sortedPlainEntries = undefined;
 		this.#cleanDetector = undefined;
 		this.#streamLiterals = undefined;
-		this.#configuredLiteralDetector = undefined;
+		this.#configuredLiteralTest = undefined;
 		this.#literalCachePlainVersion = plainVersion;
 		this.#literalCacheReplaceVersion = replaceVersion;
 	}
@@ -697,10 +742,8 @@ export class SecretObfuscator {
 
 	#hasConfiguredLiteral(text: string): boolean {
 		this.#syncLiteralCaches();
-		if (this.#configuredLiteralDetector === undefined) {
-			this.#configuredLiteralDetector = buildLiteralDetector(this.#configuredLiterals) ?? null;
-		}
-		return this.#configuredLiteralDetector?.test(text) ?? false;
+		this.#configuredLiteralTest ??= compileConfiguredLiteralTest(this.#configuredLiterals);
+		return this.#configuredLiteralTest(text);
 	}
 
 	/**
@@ -709,11 +752,15 @@ export class SecretObfuscator {
 	 */
 	#mayNeedRedaction(text: string): boolean {
 		this.#syncLiteralCaches();
-		this.#cleanDetector ??= compileLiteralTest(
-			["$$", ...this.#configuredLiterals, ...this.#rawProbes],
-			this.#caselessProbes,
-			this.#caselessMode,
-		);
+		if (this.#cleanDetector === undefined) {
+			const literalProbes = new Set<string>();
+			for (const literal of this.#configuredLiterals) literalProbes.add(literalProbe(literal));
+			this.#cleanDetector = compileLiteralTest(
+				["$$", ...literalProbes, ...this.#rawProbes],
+				this.#caselessProbes,
+				this.#caselessMode,
+			);
+		}
 		return this.#cleanDetector(text);
 	}
 
@@ -916,7 +963,7 @@ export class SecretObfuscator {
 	 * Reuse batch and large standalone results while the registry and shared values are unchanged.
 	 */
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string {
-		if (!this.obfuscates()) return text;
+		if (text.length === 0 || !this.obfuscates()) return text;
 		const sharedValues = sharedRegexSecretValues ?? EMPTY_SECRET_VALUES;
 		const scan = this.#scanText(text);
 		const revision = this.#revision.value;
@@ -946,13 +993,19 @@ export class SecretObfuscator {
 		if (values.size === 0) return 0;
 		if (!(values instanceof SecretValueSet)) return undefined;
 		const key = values.contentKey;
+		if (key === this.#lastEpochKey) return this.#lastEpoch;
 		let epoch = this.#epochByContent.get(key);
 		if (epoch === undefined) {
 			// Epochs only grow, so a cleared key gets a fresh epoch and never aliases an old one.
-			if (this.#epochByContent.size >= MAX_SHARED_EPOCHS) this.#epochByContent.clear();
+			if (this.#epochByContent.size >= MAX_SHARED_EPOCHS) {
+				this.#epochByContent.clear();
+				this.#lastEpochKey = undefined;
+			}
 			epoch = ++this.#epochCount;
 			this.#epochByContent.set(key, epoch);
 		}
+		this.#lastEpochKey = key;
+		this.#lastEpoch = epoch;
 		return epoch;
 	}
 
@@ -1047,6 +1100,8 @@ export class SecretObfuscator {
 			return run();
 		} finally {
 			this.#batchScans = undefined;
+			this.#batchReplay.length = 0;
+			this.#batchReplayCursor = 0;
 			if (batch.generation % SCAN_RETENTION_BATCHES === 0) {
 				const oldest = batch.generation - SCAN_RETENTION_BATCHES;
 				for (const [text, scan] of batch.entries) {
@@ -1670,6 +1725,7 @@ export class SecretObfuscator {
 	}
 
 	collectRegexSecretValuesForObfuscation(text: string): ReadonlySet<string> {
+		if (text.length === 0) return EMPTY_SECRET_VALUES;
 		const values = this.#collectStandalone(text, this.#scanText(text));
 		// Never expose a mutable cached set to callers.
 		return values.size ? new Set(values) : EMPTY_SECRET_VALUES;
@@ -1677,6 +1733,7 @@ export class SecretObfuscator {
 
 	/** Collect shared values and report whether this text could change at the current revision. */
 	collectTextForObfuscation(text: string, shared: SecretValueSet): boolean {
+		if (text.length === 0) return false;
 		const scan = this.#scanText(text);
 		const values = this.#collectStandalone(text, scan);
 		for (const value of values) shared.add(value);
@@ -1691,19 +1748,41 @@ export class SecretObfuscator {
 		const literalVersion = this.#literalVersion;
 		const batch = this.#batchScans;
 		const entries = batch?.entries ?? (cacheStandaloneScan(text) ? this.#standaloneScans : undefined);
-		const cached = entries?.get(text);
-		if (cached !== undefined) {
-			if (batch) cached.batch = batch.generation;
-			if (cached.literalVersion !== literalVersion) {
-				cached.literalVersion = literalVersion;
-				cached.hasLiteral = this.#hasConfiguredLiteral(text);
+		let scan: TextScan | undefined;
+		if (batch) {
+			// A repeated prefix, reordered fields or nested batch may change the traversal.
+			// The cursor is only a hint: always check the text, then the literal version below.
+			const order = this.#batchReplay;
+			if (order[this.#batchReplayCursor]?.text === text) scan = order[this.#batchReplayCursor++];
+			else if (order[0]?.text === text) {
+				scan = order[0];
+				this.#batchReplayCursor = 1;
+			} else {
+				this.#batchReplayCursor = 0;
 			}
-			return cached;
 		}
+		const replayed = scan !== undefined;
+		scan ??= entries?.get(text);
+		if (!scan) {
+			scan = this.#scanFresh(text, literalVersion, batch?.generation ?? 0);
+			entries?.set(text, scan);
+		} else {
+			if (batch) scan.batch = batch.generation;
+			if (scan.literalVersion !== literalVersion) {
+				scan.literalVersion = literalVersion;
+				scan.hasLiteral = this.#hasConfiguredLiteral(text);
+			}
+		}
+		if (batch && !replayed && this.#batchReplay.length < MAX_BATCH_REPLAY) this.#batchReplay.push(scan);
+		return scan;
+	}
+
+	#scanFresh(text: string, literalVersion: number, generation: number): TextScan {
 		// Clean text (the common case) is ruled out in one combined pass.
 		const mayNeedRedaction = this.#mayNeedRedaction(text);
 		const scan: TextScan = {
-			batch: batch?.generation ?? 0,
+			text,
+			batch: generation,
 			initialValues: EMPTY_SECRET_VALUES,
 			redactionEntries: this.#unprobedRedactionEntries,
 			hasPlaceholderCandidate: mayNeedRedaction && text.includes("$$"),
@@ -1716,7 +1795,6 @@ export class SecretObfuscator {
 			output: undefined,
 		};
 		scan.initialValues = this.#collectRegexSecretValues(text, mayNeedRedaction, scan);
-		entries?.set(text, scan);
 		return scan;
 	}
 
