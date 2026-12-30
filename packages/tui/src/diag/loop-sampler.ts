@@ -59,14 +59,20 @@ const TOP_LIMIT = 4;
 // they close over, alive until drained.
 let runningSamplers = 0;
 // Outstanding holdLoopSampling() calls; while nonzero, samplers leave the
-// shared buffer to the profile holder.
+// profiler and its buffer to the profile holder.
 let holds = 0;
+// Whether the last sampler stopped under a hold, so the final release pauses
+// the profiler in its place.
+let pauseDeferred = false;
 
 /**
  * Yields the shared JSC sampling profiler to another consumer (e.g. an
  * inspector CPU profile): until the returned release runs, samplers neither
- * drain nor discard, so the holder keeps every sample. Release restarts
- * sampling at the loop sampler's interval, since the holder's stop halts it.
+ * start, pause, drain nor discard it, so the holder keeps every sample. The
+ * final release restarts sampling at the loop sampler's interval while a
+ * sampler runs, since the holder's stop halts it; if the last sampler stopped
+ * during the hold, it pauses the profiler instead, which a holder that never
+ * stopped its profile would otherwise leave running.
  */
 export function holdLoopSampling(): () => void {
 	holds++;
@@ -74,12 +80,34 @@ export function holdLoopSampling(): () => void {
 	return () => {
 		if (released) return;
 		released = true;
-		if (--holds > 0 || runningSamplers === 0) return;
-		startSamplingProfiler(undefined, SAMPLE_INTERVAL_US);
-		samplingProfilerStackTraces();
+		if (--holds > 0) return;
+		const pause = pauseDeferred;
+		pauseDeferred = false;
+		// Never throw: the holder releases in its own error path and in the `finally`
+		// that returns its profile, and a throw here would replace either outcome.
+		// A failed call is not retried; a failed restart skips the clear.
+		try {
+			if (runningSamplers > 0) {
+				startProfiler();
+				samplingProfilerStackTraces();
+			} else if (pause) {
+				pauseProfiler();
+			}
+		} catch {}
 	};
 }
 const SAMPLE_INTERVAL_US = 10_000;
+
+function startProfiler(): void {
+	startSamplingProfiler(undefined, SAMPLE_INTERVAL_US);
+}
+
+// bun:jsc has no stop call; profile() pauses the shared profiler and clears its
+// buffer once its callback returns. Keep its sampling interval: returning to
+// Bun's 1 ms default here costs idle CPU on Windows.
+function pauseProfiler(): void {
+	profile(() => {}, SAMPLE_INTERVAL_US);
+}
 
 /**
  * The bun:jsc-backed sampler, or null when sampling is disabled: by env
@@ -97,15 +125,14 @@ export function createJscLoopSampler(): LoopSampler | null {
 		start(): void {
 			if (running) return;
 			running = true;
-			if (runningSamplers++ === 0) startSamplingProfiler(undefined, SAMPLE_INTERVAL_US);
+			if (runningSamplers++ === 0 && holds === 0) startProfiler();
 		},
 		stop(): void {
 			if (!running) return;
 			running = false;
-			// bun:jsc has no stop call; profile() pauses the shared profiler and
-			// clears its buffer once its callback returns. Keep its sampling interval:
-			// returning to Bun's 1 ms default here costs idle CPU on Windows.
-			if (--runningSamplers === 0) profile(() => {}, SAMPLE_INTERVAL_US);
+			if (--runningSamplers > 0) return;
+			if (holds === 0) pauseProfiler();
+			else pauseDeferred = true;
 		},
 		discard(): void {
 			if (holds === 0) samplingProfilerStackTraces();

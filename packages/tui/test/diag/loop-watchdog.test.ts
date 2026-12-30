@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
+import * as path from "node:path";
 import {
 	createJscLoopSampler,
 	type LoopSample,
@@ -362,6 +363,70 @@ describe("LoopWatchdog with the JSC sampler", () => {
 			});
 		},
 	);
+});
+
+describe("holdLoopSampling", () => {
+	// The profiler and the sampler counts are process-wide: each scenario runs in a fresh process.
+	const fixture = path.join(import.meta.dir, "../fixtures/loop-sampler-hold.ts");
+	async function runScenario(scenario: string): Promise<unknown> {
+		const proc = Bun.spawn([process.execPath, "--no-env-file", "--no-install", fixture, scenario], {
+			env: { ...process.env, PI_LOOP_SAMPLER: "1" },
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 4_000,
+			killSignal: "SIGKILL",
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(exitCode, stderr).toBe(0);
+		return JSON.parse(stdout);
+	}
+
+	test("keeps an inspector profile's samples when the first sampler starts and the last stops", async () => {
+		expect(await runScenario("inspector-profile")).toEqual({
+			callsWhileHeld: [0, 0],
+			named: ["blockWhileSamplerRuns", "blockAfterSamplerStops"],
+		});
+	});
+
+	test("keeps the profiler held until the last of nested holds is released", async () => {
+		expect(await runScenario("nested-holds")).toEqual({
+			callsWhileHeld: [0, 0],
+			callsAfterRelease: [1, 1],
+			intervalUs: 10_000,
+			sampled: true,
+		});
+	});
+
+	test("pauses the profiler at the final release when the last sampler stopped under the hold", async () => {
+		// A holder can release without stopping its profile, as the inspector does when its start fails.
+		expect(await runScenario("deferred-pause")).toEqual({
+			pausesWhileHeld: 0,
+			pausesAtRelease: 1,
+			samplesAfterRelease: 0,
+			pausesAtLaterRelease: 0,
+		});
+	});
+
+	test("restarts the profiler at release when a sampler stopped and started again under the hold", async () => {
+		expect(await runScenario("stop-and-start-under-hold")).toEqual({
+			callsWhileHeld: [0, 0],
+			callsAtRelease: [1, 0],
+			sampled: true,
+		});
+	});
+
+	test.each([
+		{ failing: "pause", calls: ["pause"] },
+		{ failing: "restart", calls: ["restart"] },
+		{ failing: "clear", calls: ["restart", "clear"] },
+	])("releases without throwing or retrying when the $failing call fails", async ({ failing, calls }) => {
+		// The inspector releases in its error path and in the `finally` that returns its profile: a throw would replace either.
+		expect(await runScenario(`release-fault-${failing}`)).toEqual({ releaseThrew: false, calls });
+	});
 });
 
 describe("summarizeBlock", () => {
