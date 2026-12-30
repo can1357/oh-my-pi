@@ -951,28 +951,16 @@ export const cfgLaunchOwnerNotifications = register({
 	default: true,
 });
 
-export const cfgSpeechgenEnabled = register({
-	id: "speechgen.enabled",
+export const cfgMediaEnabled = register({
+	id: "media.enabled",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "tools",
 		group: "Available Tools",
-		label: "Speech Generation",
-		description: "Enable the tts tool for on-device (Phonon) or xAI Grok Voice speech-file synthesis",
-	},
-});
-
-export const cfgGenerateImageEnabled = register({
-	id: "generate_image.enabled",
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "tools",
-		group: "Available Tools",
-		label: "Generate Image",
+		label: "Media",
 		description:
-			"Enable the generate_image tool (text-to-image generation and editing). Mounted as a tool command when tools.commands is on.",
+			"Enable media in eval: images, speech and transcription, audio, video, 3D meshes, and hosted jobs. Available actions depend on local models and provider logins",
 	},
 });
 
@@ -1597,7 +1585,5 @@ export const cfgBuiltinToolGates = combine({
 /** Settings that add or remove the built-in tools they gate (`AgentSession.reconcileBuiltinTools`). */
 export const cfgSessionToolGates = combine({
 	builtins: cfgBuiltinToolGates,
-	generateImage: cfgGenerateImageEnabled,
-	speechgen: cfgSpeechgenEnabled,
 	toolCommands: cfgToolsCommands,
 });
