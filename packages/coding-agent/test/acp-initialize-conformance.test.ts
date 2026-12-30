@@ -42,6 +42,7 @@ describe("ACP initialize conformance", () => {
 					resume: expect.any(Object),
 					close: expect.any(Object),
 					delete: expect.any(Object),
+					title: {},
 				}),
 			}),
 		);
