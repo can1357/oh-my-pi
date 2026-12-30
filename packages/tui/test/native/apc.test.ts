@@ -116,6 +116,7 @@ describe("TSP framing", () => {
 		{ ev: "uncomment", sf: "s:1", id: "a.doc" },
 		{ ev: "change", sf: "s:1", id: "a.doc" },
 		{ ev: "change", sf: "s:1", id: "a.prefs", item: "mode", value: "fast", text: null },
+		{ ev: "change", sf: "s:1", id: "a.slider", value: 0.6, item: null },
 		{ ...picture, value: { mime: "image/gif", data: "QUJD", w: 640, h: 480 } },
 		{ ...picture, value: { mime: "image/png", data: 5, w: 640, h: 480 } },
 		{ ...picture, value: { mime: "image/png", data: "QUJD", w: "640", h: 480 } },

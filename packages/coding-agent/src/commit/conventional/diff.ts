@@ -438,7 +438,8 @@ function sectionIsWhitespaceOnly(section: string): boolean {
 }
 function splitLines(text: string): string[] {
 	if (!text) return [];
-	const lines = text.split(/\r\n|\n|\r/);
+	// A bare carriage return is part of a changed line, not the end of one.
+	const lines = text.split(/\r?\n/);
 	if (lines.at(-1) === "") lines.pop();
 	return lines;
 }
