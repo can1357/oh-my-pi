@@ -11,68 +11,65 @@
  */
 import type { TspKind, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 
-const PUA = /[\u{E000}-\u{F8FF}\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]/u;
+// Reject ordinary text with a code-unit search. Only BMP private use or a high
+// surrogate for planes 15/16 warrants running the Unicode matcher.
+const POSSIBLE_ICON = /[\uE000-\uF8FF\uDB80-\uDBFF]/;
 const PUA_RUNS = /[\u{E000}-\u{F8FF}\u{F0000}-\u{FFFFD}\u{100000}-\u{10FFFD}]+/gu;
+const ICON_STYLE = /(?:^| )icon(?: |$)/;
 
-/** `TspText` props per kind (besides the structured ones handled below). */
-const TEXT_FIELDS: Partial<Record<TspKind, readonly string[]>> = {
-	text: ["spans"],
-	shimmer: ["spans"],
-	seg: ["spans"],
-	card: ["head", "meta"],
-	section: ["head"],
-	overlay: ["head"],
-	rule: ["label"],
-	spinner: ["label"],
-	progress: ["label"],
-	list: ["empty"],
-	item: ["label", "detail", "value"],
-	editor: ["prompt"],
-	input: ["prompt"],
-};
-
-function withIcon(s: string | undefined): string {
-	if (s === undefined || s.length === 0) return "icon";
-	return s.split(" ").includes("icon") ? s : `${s} icon`;
+function withIcon(style: string | undefined): string {
+	if (!style) return "icon";
+	return ICON_STYLE.test(style) ? style : `${style} icon`;
 }
 
 /** Spans with every PUA run split into an `icon` span; the same array when there is none. */
 export function normalizeIconSpans(spans: readonly TspSpan[]): readonly TspSpan[] {
-	let found = false;
-	for (const span of spans) {
-		if (PUA.test(span.t)) {
-			found = true;
-			break;
-		}
-	}
-	if (!found) return spans;
-	const pieces: { span: TspSpan; icon: boolean }[] = [];
-	for (const span of spans) {
+	let out: TspSpan[] | undefined;
+	let afterIcon = false;
+	for (let i = 0; i < spans.length; i++) {
+		const span = spans[i]!;
+		const text = span.t;
+		if (!text) continue;
 		let at = 0;
-		for (const match of span.t.matchAll(PUA_RUNS)) {
-			if (match.index > at) pieces.push({ span: { ...span, t: span.t.slice(at, match.index) }, icon: false });
-			pieces.push({ span: { ...span, t: match[0], s: withIcon(span.s) }, icon: true });
-			at = match.index + match[0].length;
+		if (POSSIBLE_ICON.test(text)) {
+			for (const match of text.matchAll(PUA_RUNS)) {
+				if (!out) {
+					out = [];
+					for (let j = 0; j < i; j++) if (spans[j]!.t) out.push(spans[j]!);
+				}
+				// Drop one padding space on either side, including across span boundaries.
+				if (match.index > at) {
+					const start = afterIcon && text[at] === " " ? at + 1 : at;
+					const end = text[match.index - 1] === " " ? match.index - 1 : match.index;
+					if (end > start) out.push({ ...span, t: text.slice(start, end) });
+				} else {
+					const prev = out.at(-1);
+					if (prev?.t.endsWith(" ")) {
+						if (prev.t.length === 1) out.pop();
+						else out[out.length - 1] = { ...prev, t: prev.t.slice(0, -1) };
+					}
+				}
+				out.push({ ...span, t: match[0], s: withIcon(span.s) });
+				afterIcon = true;
+				at = match.index + match[0].length;
+			}
 		}
-		if (at < span.t.length) pieces.push({ span: at === 0 ? span : { ...span, t: span.t.slice(at) }, icon: false });
+		if (out && at < text.length) {
+			if (afterIcon && text[at] === " ") at++;
+			if (at < text.length) out.push(at === 0 ? span : { ...span, t: text.slice(at) });
+			afterIcon = false;
+		}
 	}
-	// The terminal spaces icons itself: drop the one space on each side that padded them.
-	for (let i = 0; i < pieces.length; i++) {
-		if (!pieces[i]!.icon) continue;
-		const prev = pieces[i - 1];
-		if (prev && !prev.icon && prev.span.t.endsWith(" ")) prev.span = { ...prev.span, t: prev.span.t.slice(0, -1) };
-		const next = pieces[i + 1];
-		if (next && !next.icon && next.span.t.startsWith(" ")) next.span = { ...next.span, t: next.span.t.slice(1) };
-	}
-	const out: TspSpan[] = [];
-	for (const piece of pieces) if (piece.span.t.length > 0) out.push(piece.span);
-	return out;
+	return out ?? spans;
 }
 
 /** A `TspText` with icons normalized; plain strings with icons become spans. */
 export function normalizeIconText(text: TspText): TspText {
-	if (typeof text === "string") return PUA.test(text) ? normalizeIconSpans([{ t: text }]) : text;
-	return normalizeIconSpans(text);
+	if (typeof text !== "string") return normalizeIconSpans(text);
+	if (!POSSIBLE_ICON.test(text)) return text;
+	const spans = [{ t: text }];
+	const normalized = normalizeIconSpans(spans);
+	return normalized === spans ? text : normalized;
 }
 
 function isText(value: unknown): value is TspText {
@@ -101,83 +98,94 @@ function normalizeTree(node: TreeNodeLike): TreeNodeLike {
 	return label === node.label && children === node.children ? node : { ...node, label, children };
 }
 
+/** Direct text fields, apart from the structured collections below. */
+const TEXT_FIELDS: Partial<Record<TspKind, readonly string[]>> = {
+	text: ["spans"],
+	shimmer: ["spans"],
+	seg: ["spans"],
+	card: ["head", "meta"],
+	section: ["head"],
+	overlay: ["head"],
+	rule: ["label"],
+	spinner: ["label"],
+	progress: ["label"],
+	list: ["empty"],
+	item: ["label", "detail", "value"],
+	editor: ["prompt"],
+	input: ["prompt"],
+};
+
+function normalizeFields(
+	props: Readonly<Record<string, unknown>>,
+	fields: readonly string[],
+): Readonly<Record<string, unknown>> {
+	let out: Record<string, unknown> | undefined;
+	for (const key of fields) {
+		const value = props[key];
+		if (!isText(value)) continue;
+		const next = normalizeIconText(value);
+		if (next !== value) (out ??= { ...props })[key] = next;
+	}
+	return out ?? props;
+}
+
+function normalizeTableRow(row: { cells?: Record<string, unknown> }): { cells?: Record<string, unknown> } {
+	const cells = row.cells;
+	if (!cells) return row;
+	let nextCells: Record<string, unknown> | undefined;
+	for (const col in cells) {
+		const value = cells[col];
+		if (!isText(value)) continue;
+		const normalized = normalizeIconText(value);
+		if (normalized !== value) (nextCells ??= { ...cells })[col] = normalized;
+	}
+	return nextCells ? { ...row, cells: nextCells } : row;
+}
+
 /** Props with every `TspText` field's icons normalized; the same object when nothing changed. */
 export function normalizeIconProps(
 	kind: TspKind,
 	props: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> {
-	let out: Record<string, unknown> | undefined;
-	const put = (key: string, value: unknown): void => {
-		if (value === props[key]) return;
-		out ??= { ...props };
-		out[key] = value;
-	};
-	// A plain `text` label holding an icon becomes spans.
-	if ((kind === "text" || kind === "shimmer") && typeof props.text === "string" && PUA.test(props.text)) {
-		const { text, ...rest } = props;
-		out = { ...rest, spans: normalizeIconSpans([{ t: text }]) };
+	if ((kind === "text" || kind === "shimmer") && typeof props.text === "string") {
+		const spans = normalizeIconText(props.text);
+		if (typeof spans !== "string") {
+			const { text: _text, ...rest } = props;
+			return { ...rest, spans };
+		}
 	}
-	for (const key of TEXT_FIELDS[kind] ?? []) {
-		const value = (out ?? props)[key];
-		if (isText(value)) put(key, normalizeIconText(value));
-	}
+	const fields = TEXT_FIELDS[kind];
+	if (fields) return normalizeFields(props, fields);
 	switch (kind) {
 		case "tabs":
 		case "kv": {
 			const items = props.items;
-			if (!Array.isArray(items)) break;
-			put(
-				"items",
-				mapSame(items as readonly Record<string, unknown>[], item => {
-					let next = item;
-					for (const field of kind === "tabs" ? ["label"] : ["k", "v"]) {
-						const value = item[field];
-						if (!isText(value)) continue;
-						const normalized = normalizeIconText(value);
-						if (normalized !== value) next = { ...next, [field]: normalized };
-					}
-					return next;
-				}),
-			);
-			break;
+			if (!Array.isArray(items)) return props;
+			const keys = kind === "tabs" ? ["label"] : ["k", "v"];
+			const next = mapSame(items, item => normalizeFields(item, keys));
+			return next === items ? props : { ...props, items: next };
 		}
 		case "table": {
+			let out: Record<string, unknown> | undefined;
 			const cols = props.cols;
 			if (Array.isArray(cols)) {
-				put(
-					"cols",
-					mapSame(cols as readonly Record<string, unknown>[], col => {
-						if (!isText(col.head)) return col;
-						const head = normalizeIconText(col.head);
-						return head === col.head ? col : { ...col, head };
-					}),
-				);
+				const next = mapSame(cols, col => normalizeFields(col, ["head"]));
+				if (next !== cols) (out ??= { ...props }).cols = next;
 			}
 			const rows = props.rows;
 			if (Array.isArray(rows)) {
-				put(
-					"rows",
-					mapSame(rows as readonly { cells?: Record<string, unknown> }[], row => {
-						const cells = row.cells;
-						if (!cells) return row;
-						let nextCells: Record<string, unknown> | undefined;
-						for (const col in cells) {
-							const value = cells[col];
-							if (!isText(value)) continue;
-							const normalized = normalizeIconText(value);
-							if (normalized !== value) (nextCells ??= { ...cells })[col] = normalized;
-						}
-						return nextCells ? { ...row, cells: nextCells } : row;
-					}),
-				);
+				const next = mapSame(rows as readonly { cells?: Record<string, unknown> }[], normalizeTableRow);
+				if (next !== rows) (out ??= { ...props }).rows = next;
 			}
-			break;
+			return out ?? props;
 		}
 		case "tree": {
 			const nodes = props.nodes;
-			if (Array.isArray(nodes)) put("nodes", mapSame(nodes as readonly TreeNodeLike[], normalizeTree));
-			break;
+			if (!Array.isArray(nodes)) return props;
+			const next = mapSame(nodes as readonly TreeNodeLike[], normalizeTree);
+			return next === nodes ? props : { ...props, nodes: next };
 		}
+		default:
+			return props;
 	}
-	return out ?? props;
 }

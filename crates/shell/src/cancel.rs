@@ -32,7 +32,7 @@ impl TryFrom<u8> for AbortReason {
 	}
 }
 
-#[derive(Default)]
+#[derive(Debug, Default)]
 struct Flag {
 	reason:   AtomicU8,
 	notifier: Notify,
@@ -165,7 +165,7 @@ impl Deadline {
 	}
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CancelToken {
 	deadline: Option<Arc<Deadline>>,
 	flag:     Option<Arc<Flag>>,

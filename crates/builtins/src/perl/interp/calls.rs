@@ -1,5 +1,7 @@
 //! Calls and compile-time effects (perlsub, perlmod, perlobj, perlfunc).
 
+use std::ops::ControlFlow;
+
 use super::{vars::Slot, *};
 
 /// A Perl subroutine body with its lexical environment and persistent pad.
@@ -36,55 +38,23 @@ impl Drop for PerlBody {
 	}
 }
 
-/// A new @_ that has not had its array identity observed. No code can suspend
-/// with this representation installed; deferred work sees the exact remaining aliases.
-pub(super) enum PrefixArg { Empty, Number(Num), Cell(Sv) }
-
-impl PrefixArg {
-	pub(super) fn value(&self) -> Option<Value> {
-		match self {
-			Self::Empty => Some(Value::Undef),
-			Self::Number(n) => Some(n.into_value()),
-			Self::Cell(sv) if !sv.has_read_magic() => Some(sv.get()),
-			Self::Cell(_) => None,
-		}
-	}
-	fn into_array(self, pool: &mut Vec<Av>) -> Av {
-		let av = pool.pop().unwrap_or_else(|| new_av(Vec::new()));
-		{
-			let mut elems = av.elems_mut();
-			match self {
-				Self::Number(n) => if let Some(sv) = elems.first() { sv.set(n.into_value()); sv.set_pos(None); }
-					else { elems.push(new_sv(n.into_value())); },
-				Self::Cell(sv) => if let Some(cell) = elems.first_mut() { *cell = sv; } else { elems.push(sv); },
-				Self::Empty => elems.clear(),
-			}
-		}
-		av
-	}
-}
-
-enum InvokeArgs {
-	Single(PrefixArg),
+/// Arguments on their way into a call's `@_`.
+pub(super) enum InvokeArgs {
+	/// An explicit argument list.
 	Explicit(Vec<Sv>),
-	Prepared(Av), // an explicit list assembled directly in the call's own array
-	Shared(Av, bool), // true when this is a tail call following an explicit argument list
-}
-/// A callback-free prefix of an explicit argument list has already captured
-/// its aliases. Continue at the first deferred item; never evaluate the prefix again.
-enum PendingArgs<'a> {
-	List { array: Av, location: &'a Location, remaining: &'a [Expr] },
-	Other,
+	/// An explicit list assembled directly in the call's own array.
+	Prepared(Av),
+	/// The caller's `@_`; true when this is a tail call following an explicit argument list.
+	Shared(Av, bool),
 }
 
 impl InvokeArgs {
 	fn has_args(&self) -> bool { !matches!(self, Self::Shared(_, false)) }
 	fn into_array(self, pool: &mut Vec<Av>) -> Av {
 		match self {
-			Self::Single(arg) => arg.into_array(pool),
 			Self::Explicit(args) => {
 				let array = pool.pop().unwrap_or_else(|| new_av(Vec::new()));
-				if args.is_empty() { array.elems_mut().clear(); } else { array.replace_elems(args); }
+				if !args.is_empty() { array.replace_elems(args); }
 				array
 			}
 			Self::Prepared(array) | Self::Shared(array, _) => array,
@@ -92,14 +62,31 @@ impl InvokeArgs {
 	}
 	fn into_vec(self) -> Vec<Sv> {
 		match self {
-			Self::Single(PrefixArg::Empty) => Vec::new(),
-			Self::Single(PrefixArg::Number(n)) => vec![new_sv(n.into_value())],
-			Self::Single(PrefixArg::Cell(sv)) => vec![sv],
 			Self::Explicit(args) => args,
 			Self::Prepared(array) => array.replace_elems(Vec::new()),
 			Self::Shared(array, _) => array.elems().clone(),
 		}
 	}
+}
+
+/// A Perl sub whose body is running, with the caller state its exit restores.
+struct Activation {
+	body: Rc<PerlBody>,
+	address: usize,
+	args: Av,
+	outer_pad: usize,
+	last_match: Option<Rc<rx::MatchState>>,
+	persistent: Rc<RefCell<Persistent>>,
+}
+
+/// How a call starts.
+enum Begun {
+	/// The callee needed no Perl body: its result, and the argument array it used.
+	Finished(PResult<Ret>, Option<Av>),
+	/// The callee has no definition; an AUTOLOAD may take the arguments.
+	Undefined(InvokeArgs),
+	/// The callee's frame is in place; run its body, then `leave_body`.
+	Body(Activation),
 }
 
 impl Interp<'_> {
@@ -245,7 +232,7 @@ impl Interp<'_> {
 	fn define_code(&mut self, qualified: &str, imp: CodeImpl, proto: Option<PStr>) {
 		let g = self.definition_glob(qualified);
 		self.install_code_body(&g, imp, proto);
-		self.mark_package_changed(&g.pkg);
+		self.code_changed(&g);
 	}
 
 	/// Call a Perl or native code value with aliased argument cells.
@@ -256,25 +243,100 @@ impl Interp<'_> {
 	/// Sync entry for native callbacks and coercion paths: drives the async
 	/// evaluator on the blocking worker, spilling recursion to the heap queue.
 	pub fn call_sub(&mut self, cv: &Cv, args: Vec<Sv>, cx: Cx) -> PResult<Ret> {
+		if self.has_headroom() { return self.call_direct(cv.clone(), InvokeArgs::Explicit(args), cx); }
 		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
 		unsafe { crate::deep::run(self.call_sub_async(cv, args, cx)) }
 	}
 
 	async fn call_sub_kind(&mut self, mut cv: Cv, mut args: InvokeArgs, cx: Cx, as_lvalue: bool) -> PResult<Ret> {
+		if !as_lvalue && self.has_headroom() { return self.call_direct(cv, args, cx); }
 		self.check_headroom();
 		self.enter_depth()?;
 		let result = loop {
-			if let Err(flow) = self.poll() { break Err(flow); }
-			let imp = cv.body.borrow().clone();
 			let explicit = args.has_args();
-			let out = match imp {
-				CodeImpl::Undefined => {
-					let name = cv.name.borrow().clone().unwrap_or_else(|| Rc::from("__ANON__"));
+			let (result, array) = match self.begin_call(&cv, args, cx, as_lvalue) {
+				Begun::Finished(result, array) => (result, array),
+				Begun::Undefined(args) => {
+					let name = Self::undefined_name(&cv);
 					break Box::pin(self.call_undefined(&name, args, cx)).await;
 				}
-				CodeImpl::Constant(values) => break Ok(if cx == Cx::List { Ret::Many(values.to_vec()) }
+				Begun::Body(active) => {
+					let bound = if let Some(signature) = &active.body.signature { self.bind_signature(signature, &active.args, &cv).await } else { Ok(()) };
+					let result = match bound {
+						Err(flow) => Err(flow),
+						Ok(()) if as_lvalue => Box::pin(self.run_lvalue_body(&active.body.block, cx)).await,
+						Ok(()) => self.run_statements_async(&active.body.block, cx).await,
+					};
+					self.leave_body(active, result)
+				}
+			};
+			match self.finish_call(result, array, cx, explicit) {
+				ControlFlow::Break(result) => break result,
+				ControlFlow::Continue((next, shared)) => { cv = next; args = shared; }
+			}
+		};
+		self.depth -= 1;
+		if let Ok(ret) = &result { self.track_ret(ret); }
+		result
+	}
+
+	/// `call_sub_kind` for an rvalue call while the native stack has room (see [`super::direct`]).
+	pub(super) fn call_direct(&mut self, mut cv: Cv, mut args: InvokeArgs, cx: Cx) -> PResult<Ret> {
+		self.enter_depth()?;
+		let result = loop {
+			let explicit = args.has_args();
+			let (result, array) = match self.begin_call(&cv, args, cx, false) {
+				Begun::Finished(result, array) => (result, array),
+				Begun::Undefined(args) => {
+					let name = Self::undefined_name(&cv);
+					// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
+					break unsafe { crate::deep::run(self.call_undefined(&name, args, cx)) };
+				}
+				Begun::Body(active) => {
+					let bound = if let Some(signature) = &active.body.signature {
+						// SAFETY: as above.
+						unsafe { crate::deep::run(self.bind_signature(signature, &active.args, &cv)) }
+					} else { Ok(()) };
+					let result = bound.and_then(|()| self.run_statements(&active.body.block, cx));
+					self.leave_body(active, result)
+				}
+			};
+			match self.finish_call(result, array, cx, explicit) {
+				ControlFlow::Break(result) => break result,
+				ControlFlow::Continue((next, shared)) => { cv = next; args = shared; }
+			}
+		};
+		self.depth -= 1;
+		if let Ok(ret) = &result { self.track_ret(ret); }
+		result
+	}
+
+	fn undefined_name(cv: &Cv) -> Rc<str> { cv.name.borrow().clone().unwrap_or_else(|| Rc::from("__ANON__")) }
+
+	/// The result of a finished callee, or the sub and arguments its `goto &sub` continues with.
+	#[inline(always)]
+	fn finish_call(&mut self, result: PResult<Ret>, array: Option<Av>, cx: Cx, explicit: bool) -> ControlFlow<PResult<Ret>, (Cv, InvokeArgs)> {
+		match result {
+			Ok(v) | Err(Flow::Return(v)) => {
+				if let Some(av) = array { self.recycle_args(av); }
+				ControlFlow::Break(Ok(v.in_context(cx)))
+			}
+			Err(Flow::Goto(GotoTarget::Sub(next))) =>
+				ControlFlow::Continue((next, InvokeArgs::Shared(self.tail_args.take().or(array).expect("goto from an active sub"), explicit))),
+			Err(flow) => ControlFlow::Break(Err(flow)),
+		}
+	}
+
+	/// Run a callee that is not a Perl body, or set up the frame of one that is.
+	#[inline(always)]
+	fn begin_call(&mut self, cv: &Cv, args: InvokeArgs, cx: Cx, as_lvalue: bool) -> Begun {
+			if let Err(flow) = self.poll() { return Begun::Finished(Err(flow), None); }
+			let imp = cv.body.borrow().clone();
+			match imp {
+				CodeImpl::Undefined => Begun::Undefined(args),
+				CodeImpl::Constant(values) => Begun::Finished(Ok(if cx == Cx::List { Ret::Many(values.to_vec()) }
 				else if values.len() > 1 { Ret::One(Value::Int(values.len() as i64)) }
-				else { Ret::One(values.first().cloned().unwrap_or(Value::Undef)) }),
+				else { Ret::One(values.first().cloned().unwrap_or(Value::Undef)) }), None),
 				CodeImpl::Native(callback) => {
 					let av = args.into_array(&mut self.arg_arrays);
 					let native_args = av.elems().clone();
@@ -283,101 +345,66 @@ impl Interp<'_> {
 					let result = callback(self, native_args, cx);
 					self.eval_contexts.pop();
 					self.active_subs.pop();
-					(result, Some(av))
+					Begun::Finished(result, Some(av))
 				}
 				CodeImpl::Perl(body) => {
-					if as_lvalue && !self.code_is_lvalue(&cv, body.lvalue) { break Err(self.die_msg("Can't modify non-lvalue subroutine call")); }
-					let address = Rc::as_ptr(&cv) as usize;
+					if as_lvalue && !self.code_is_lvalue(cv, body.lvalue) {
+						return Begun::Finished(Err(self.die_msg("Can't modify non-lvalue subroutine call")), None);
+					}
+					let address = Rc::as_ptr(cv) as usize;
 					if self.enter_sub_depth(address) {
 						let msg = cv.name.borrow().as_deref().map_or_else(|| "Deep recursion on anonymous subroutine".to_owned(),
 							|name| format!("Deep recursion on subroutine \"{name}\""));
 						self.warn_category("recursion", msg);
 						if let Some(flow) = self.take_pending() {
 							self.leave_sub_depth(address);
-							break Err(flow);
+							return Begun::Finished(Err(flow), None);
 						}
 					}
-					let prefix = !as_lvalue && body.signature.is_none() && self.quiet_statement();
-					let mut array = match args {
-						InvokeArgs::Single(arg) if prefix => { self.prefix_arg = Some(arg); None }
-						args => Some(args.into_array(&mut self.arg_arrays)),
-					};
-					let outer = self.enter_pad(&body.pad);
-					let mut origin = Some(CallerEnv {
+					let explicit = args.has_args();
+					let args = args.into_array(&mut self.arg_arrays);
+					let outer_pad = self.enter_pad(&body.pad);
+					let name = cv.name.borrow().clone().unwrap_or_else(|| body.anon_name.get_or_init(|| Rc::from(format!("{}::__ANON__", body.package))).clone());
+					let env = CallerEnv {
 						location: self.loc.clone(),
 						package: std::mem::replace(&mut self.package, body.package.clone()),
 						hints: std::mem::replace(&mut self.active_hints, body.hints.clone()),
-					});
-					let outermost = self.active_subs.is_empty();
-					if let Some(av) = &array { self.active_subs.push((cv.clone(), av.clone(), cx)); }
+					};
+					self.frames.push(CallFrame { kind: FrameKind::Sub { name, explicit, args: args.clone() }, env, cx, outer: self.active_subs.is_empty() });
+					self.active_subs.push((cv.clone(), args.clone(), cx));
 					self.eval_contexts.push((cx, as_lvalue));
 					self.push_scope();
 					if let Some(id) = body.lexical_register { self.put_resolved_pad(id, Slot::Code(cv.clone())); }
-
-					// Only callbacks can inspect caller records, touch match state or
-					// use the persistent pad. Build those parts at the first suspension,
-					// not for every invocation of a wholly ready subroutine.
-					let mut cursor = stmt::Statements::new(&body.block, cx, 0, Ret::no_value(cx));
-					let step = if prefix { self.run_quiet(&mut cursor) } else { Ok(stmt::Step::Poll) };
-					let singleton = self.prefix_arg.take();
-					let mut saved = None;
-					let result = match step {
-						Ok(stmt::Step::Done) => Ok(cursor.result),
-						Err(flow) => Err(flow),
-						Ok(step) => {
-							let av = array.get_or_insert_with(|| {
-								let av = singleton.expect("deferred singleton argument").into_array(&mut self.arg_arrays);
-								self.active_subs.push((cv.clone(), av.clone(), cx));
-								av
-							});
-							let name = cv.name.borrow().clone().unwrap_or_else(|| body.anon_name.get_or_init(|| Rc::from(format!("{}::__ANON__", body.package))).clone());
-							self.frames.push(CallFrame { kind: FrameKind::Sub { name, explicit, args: av.clone() },
-								env: origin.take().unwrap(), cx, outer: outermost });
-							saved = Some((self.last_match.clone(), std::mem::replace(&mut self.persistent, body.persistent.clone())));
-							let bound = if let Some(signature) = &body.signature { self.bind_signature(signature, av, &cv).await } else { Ok(()) };
-							match bound {
-								Err(flow) => Err(flow),
-								Ok(()) if as_lvalue => Box::pin(self.run_lvalue_body(&body.block, cx)).await,
-								Ok(()) => self.resume_statements(cursor, step).await,
-							}
-						}
-					};
-					self.pop_scope().await;
-					// A destructor runs under caller hints/package but still sees the
-					// callee's `caller` record. Only that case needs additional Rc owners.
-					let result = if self.scope_cleanup_needed() {
-						let env = origin.as_ref().unwrap_or_else(|| &self.frames.last().unwrap().env);
-						self.package = env.package.clone();
-						self.active_hints = env.hints.clone();
-						self.finish_scope(result)
-					} else { result };
-					let env = origin.unwrap_or_else(|| self.frames.pop().unwrap().env);
-					self.package = env.package;
-					self.active_hints = env.hints;
-					if let Some((last_match, persistent)) = saved {
-						self.last_match = last_match;
-						self.persistent = persistent;
-					}
-					self.eval_contexts.pop();
-					if array.is_some() { self.active_subs.pop(); }
-					self.leave_pad(outer);
-					self.loc = env.location;
-					self.leave_sub_depth(address);
-					(result, array)
+					let last_match = self.last_match.clone();
+					let persistent = std::mem::replace(&mut self.persistent, body.persistent.clone());
+					Begun::Body(Activation { body, address, args, outer_pad, last_match, persistent })
 				}
-			};
-			match out.0 {
-				Ok(v) | Err(Flow::Return(v)) => {
-					if let Some(av) = out.1 { self.recycle_args(av); }
-					break Ok(v.in_context(cx));
-				}
-				Err(Flow::Goto(GotoTarget::Sub(next))) => { cv = next; args = InvokeArgs::Shared(self.tail_args.take().or(out.1).expect("goto from an active sub"), explicit); }
-				Err(flow) => break Err(flow),
 			}
-		};
-		self.depth -= 1;
-		if let Ok(ret) = &result { self.track_ret(ret); }
-		result
+	}
+
+	/// Unwind the frame `begin_call` set up, on every exit path of the body.
+	#[inline(always)]
+	fn leave_body(&mut self, active: Activation, result: PResult<Ret>) -> (PResult<Ret>, Option<Av>) {
+		self.pop_scope();
+		// A destructor runs under caller hints/package but still sees the
+		// callee's `caller` record. Only that case needs additional Rc owners.
+		let result = if self.scope_cleanup_needed() {
+			let env = &self.frames.last().expect("active sub frame").env;
+			self.package = env.package.clone();
+			self.active_hints = env.hints.clone();
+			self.finish_scope(result)
+		} else { result };
+		let env = self.frames.pop().expect("active sub frame").env;
+		self.package = env.package;
+		self.active_hints = env.hints;
+		self.loc = env.location;
+		self.last_match = active.last_match;
+		self.persistent = active.persistent;
+		self.eval_contexts.pop();
+		self.active_subs.pop();
+		self.leave_pad(active.outer_pad);
+		self.leave_sub_depth(active.address);
+		(result, Some(active.args))
 	}
 
 	/// Most calls cannot possibly be the 100th activation of their CV. Maintain the
@@ -409,17 +436,21 @@ impl Interp<'_> {
 		// An escaped argument array, including a weak reference, a bless, tie or
 		// address-keyed registration, must keep exactly its old identity and contents.
 		if Rc::get_mut(&mut av).is_none()
-			|| av.blessed.borrow().is_some() || av.tie().is_some() { return; }
+			|| av.blessed.borrow().is_some() || av.is_tied() { return; }
 		{
 			let mut elems = av.elems_mut();
 			if elems.capacity() > 32 { return; }
-			// A single anonymous number can supply both the vector and the scalar of
-			// the next arithmetic argument. Never prolong the life of a referent.
-			if !matches!(elems.as_slice(), [sv] if value::recyclable_number(sv)) {
-				elems.clear();
-			}
+			elems.clear();
 		}
 		self.arg_arrays.push(av);
+	}
+
+	/// An empty array for the next call's `@_`.
+	pub(super) fn argument_array(&mut self) -> Av { self.arg_arrays.pop().unwrap_or_else(|| new_av(Vec::new())) }
+
+	/// The `@_` a call without an argument list passes on (`&f;`).
+	pub(super) fn inherited_args(&mut self) -> InvokeArgs {
+		InvokeArgs::Shared(self.active_subs.last().map(|(_, av, _)| av.clone()).unwrap_or_else(|| self.av("main::_")), false)
 	}
 
 	/// An lvalue sub's result: a reference to the returned scalar container (scalar context); in list context one
@@ -541,7 +572,7 @@ impl Interp<'_> {
 	/// Fully qualified name on the currently executing CV, including native calls.
 	pub fn current_sub_name(&self) -> Option<Rc<str>> { self.active_subs.last()?.0.name.borrow().clone() }
 
-	async fn call_undefined(&mut self, name: &str, args: InvokeArgs, cx: Cx) -> PResult<Ret> {
+	pub(super) async fn call_undefined(&mut self, name: &str, args: InvokeArgs, cx: Cx) -> PResult<Ret> {
 		let qualified = self.qualify(name);
 		let (pkg, func) = qualified.rsplit_once("::").unwrap_or(("main", name));
 		if func != "AUTOLOAD" && let Some(cv) = self.named_code(&format!("{pkg}::AUTOLOAD")) && !matches!(*cv.body.borrow(), CodeImpl::Undefined) {
@@ -551,51 +582,13 @@ impl Interp<'_> {
 		Err(self.die_msg(format!("Undefined subroutine &{qualified} called")))
 	}
 
-	fn prepare_args<'a>(&mut self, call: &'a Call, inherit: bool, proto: Option<&PStr>) -> Result<InvokeArgs, PendingArgs<'a>> {
-		if call.slot.is_some() || proto.is_some() { return Err(PendingArgs::Other); }
-		let Some(args) = &call.args else {
-			return Ok(if inherit {
-				let av = self.active_subs.last().map(|(_, av, _)| av.clone()).unwrap_or_else(|| self.av("main::_"));
-				InvokeArgs::Shared(av, false)
-			} else { InvokeArgs::Single(PrefixArg::Empty) });
-		};
-		let mut arg = ungroup(args);
-		if let ExprKind::List(items) = &arg.kind {
-			if let [one] = items.as_slice() { arg = ungroup(one); }
-			else {
-				let array = self.arg_arrays.pop().unwrap_or_else(|| new_av(Vec::new()));
-				let mut elems = array.elems_mut();
-				elems.clear();
-				elems.reserve(items.len());
-				let consumed = self.ready_aliases(items, &mut elems);
-				drop(elems);
-				return if consumed == items.len() { Ok(InvokeArgs::Prepared(array)) }
-				else { Err(PendingArgs::List { array, location: &arg.location, remaining: &items[consumed..] }) };
-			}
+	pub(super) async fn call_args(&mut self, call: &Call, inherit: bool, proto: Option<&PStr>) -> PResult<InvokeArgs> {
+		if call.slot.is_some() || proto.is_some() { return Box::pin(self.call_args_special(call, inherit, proto)).await; }
+		match &call.args {
+			Some(args) => self.eval_aliases_async(args).await.map(InvokeArgs::Explicit),
+			None if inherit => Ok(self.inherited_args()),
+			None => Ok(InvokeArgs::Explicit(Vec::new())),
 		}
-		if let Some(sv) = self.plain_alias(arg) { return Ok(InvokeArgs::Single(PrefixArg::Cell(sv))); }
-		self.plain_numeric_expr(arg).map(|n| InvokeArgs::Single(PrefixArg::Number(n))).ok_or(PendingArgs::Other)
-	}
-
-	async fn call_args(&mut self, call: &Call, inherit: bool, proto: Option<&PStr>) -> PResult<InvokeArgs> {
-		match self.prepare_args(call, inherit, proto) {
-			Ok(args) => Ok(args),
-			Err(pending) => self.deferred_args(pending, call, inherit, proto).await,
-		}
-	}
-
-	async fn deferred_args(&mut self, pending: PendingArgs<'_>, call: &Call, inherit: bool, proto: Option<&PStr>) -> PResult<InvokeArgs> {
-		if let PendingArgs::List { array, location, remaining } = pending {
-			// No RefCell borrow crosses an argument callback.
-			let mut cells = array.replace_elems(Vec::new());
-			self.at_location(location, async |this| this.deferred_aliases(remaining, &mut cells).await).await?;
-			array.replace_elems(cells);
-			return Ok(InvokeArgs::Prepared(array));
-		}
-		if call.slot.is_none() && proto.is_none() && let Some(args) = &call.args {
-			return self.eval_aliases_async(args).await.map(InvokeArgs::Explicit);
-		}
-		Box::pin(self.call_args_special(call, inherit, proto)).await
 	}
 
 	async fn call_args_special(&mut self, call: &Call, inherit: bool, proto: Option<&PStr>) -> PResult<InvokeArgs> {
@@ -607,10 +600,7 @@ impl Interp<'_> {
 			out.push(new_sv(Value::Ref(Ref::Code(self.make_sub(&sub, None, self.capture_pad(Some(b)))))));
 		}
 		let Some(args) = &call.args else {
-			if inherit {
-				let arr = self.active_subs.last().map(|(_, arr, _)| arr.clone()).unwrap_or_else(|| self.av("main::_"));
-				return Ok(InvokeArgs::Shared(arr, false));
-			}
+			if inherit { return Ok(self.inherited_args()); }
 			if proto.is_some_and(|p| p.bytes.starts_with(b"_")) { out.push(self.topic()); }
 			return Ok(InvokeArgs::Explicit(out));
 		};
@@ -690,7 +680,7 @@ impl Interp<'_> {
 		self.named_code(&format!("CORE::GLOBAL::{}", b.name()))
 	}
 
-	fn named_code_at(&mut self, e: &Expr, name: &str) -> Option<Cv> {
+	pub(super) fn named_code_at(&mut self, e: &Expr, name: &str) -> Option<Cv> {
 		if let Some(Slot::Code(cv)) = self.pad_slot_at(e, Sigil::Code, name) { return Some(cv.clone()); }
 		if let Some(glob) = self.cached_glob_at(e, name) { return glob.code.borrow().clone(); }
 		self.lookup_code(&self.qualify(name))
@@ -704,7 +694,7 @@ impl Interp<'_> {
 					return self.call_sub_kind(cv, args, cx, false).await;
 				}
 				if *origin == BuiltinOrigin::Global { return Err(self.die_msg(format!("Undefined subroutine &CORE::GLOBAL::{} called", b.name()))); }
-				if let Some(result) = self.core_call(*b, call, cx).await { return result; }
+				if Self::evaluated_here(*b) { return self.core_builtin(*b, call, cx).await; }
 				func::call(self, *b, call, cx)
 			}
 			CallTarget::Named(..) | CallTarget::Code(..) => unreachable!("dispatched by eval_operation"),
@@ -719,15 +709,13 @@ impl Interp<'_> {
 				};
 				let dynamic = if let Method::Dynamic(e) = method { Some(self.eval_scalar_async(e).await?) } else { None };
 				let mut args = self.call_args(call, false, None).await?.into_vec();
+				args.insert(0, invocant);
 				match (method, dynamic) {
-					(Method::Name(name), _) => self.invoke_method(invocant, name, args, cx),
-					(_, Some(Value::Ref(Ref::Code(cv)))) => {
-						args.insert(0, invocant);
-						self.call_sub_async(&cv, args, cx).await
-					}
+					(Method::Name(name), _) => self.invoke_method(name, args, cx),
+					(_, Some(Value::Ref(Ref::Code(cv)))) => self.call_sub_async(&cv, args, cx).await,
 					(_, Some(value)) => {
 						let name = self.stringify(&value)?;
-						self.invoke_method(invocant, &name.to_string_lossy(), args, cx)
+						self.invoke_method(&name.to_string_lossy(), args, cx)
 					}
 					_ => Err(self.die_msg("Invalid method call")),
 				}
@@ -735,16 +723,8 @@ impl Interp<'_> {
 		}
 	}
 
-	pub(super) fn named_operation<'a>(&'a mut self, e: &'a Expr, call: &'a Call, name: &'a str, amp: bool, cx: Cx, on_stack: bool) -> eval::Operation<'a> {
-		match self.prepare_args(call, amp, call.prototype.as_ref()) {
-			Ok(args) => if let Some(cv) = self.named_code_at(e, name) { eval::Operation::start(on_stack, self.call_sub_kind(cv, args, cx, false)) }
-				else { eval::Operation::start(on_stack, self.call_undefined(name, args, cx)) },
-			Err(pending) => eval::Operation::start(on_stack, self.eval_named_call(e, call, name, amp, cx, pending)),
-		}
-	}
-
-	async fn eval_named_call(&mut self, e: &Expr, call: &Call, name: &str, amp: bool, cx: Cx, pending: PendingArgs<'_>) -> PResult<Ret> {
-		let args = self.deferred_args(pending, call, amp, call.prototype.as_ref()).await?;
+	pub(super) async fn eval_named_call(&mut self, e: &Expr, call: &Call, name: &str, amp: bool, cx: Cx) -> PResult<Ret> {
+		let args = self.call_args(call, amp, call.prototype.as_ref()).await?;
 		if let Some(cv) = self.named_code_at(e, name) { self.call_sub_kind(cv, args, cx, false).await }
 		else { self.call_undefined(name, args, cx).await }
 	}
@@ -801,14 +781,12 @@ impl Interp<'_> {
 		Ok(self.call_sub_kind(cv, args, Cx::List, true).await?.list())
 	}
 
-	async fn core_call(&mut self, b: Builtin, call: &Call, cx: Cx) -> Option<PResult<Ret>> {
+	/// Builtins the evaluator implements itself (`core_builtin`); the others live in `func` and `rx`.
+	pub(super) fn evaluated_here(b: Builtin) -> bool {
 		use Builtin as B;
-		Some(match b {
-			B::Defined | B::Scalar | B::Undef | B::Exists | B::Delete | B::Wantarray | B::Next | B::Last | B::Redo | B::Return | B::Goto |
+		matches!(b, B::Defined | B::Scalar | B::Undef | B::Exists | B::Delete | B::Wantarray | B::Next | B::Last | B::Redo | B::Return | B::Goto |
 			B::Exit | B::Dump | B::Die | B::Warn | B::Eval | B::Evalbytes | B::Require | B::Do | B::Caller | B::Bless | B::Prototype |
-			B::Break | B::Continue | B::Map | B::Grep | B::Sort | B::Import | B::Tie | B::Tied | B::Untie | B::Lock => self.core_builtin(b, call, cx).await,
-			_ => return None,
-		})
+			B::Break | B::Continue | B::Map | B::Grep | B::Sort | B::Import | B::Tie | B::Tied | B::Untie | B::Lock)
 	}
 
 	async fn core_builtin(&mut self, b: Builtin, call: &Call, cx: Cx) -> PResult<Ret> {
@@ -1354,7 +1332,7 @@ impl parser::ParseHooks for Interp<'_> {
 			let body = self.perl_body(sub, self.compile_pad_snapshot(), Rc::default(), Rc::from(pkg));
 			cv.body.replace(body);
 			self.apply_code_attributes(&cv, sub);
-			self.mark_package_changed(&g.pkg);
+			self.code_changed(&g);
 		}
 		// Attributes other than the built-in ones go through `use attributes PKG, \&sub, ATTRS` (MODIFY_CODE_ATTRIBUTES).
 		let custom: Vec<Value> = sub.attributes.iter().filter(|attr| !matches!(attr.name.as_ref(), "lvalue" | "method" | "const" | "prototype"))
