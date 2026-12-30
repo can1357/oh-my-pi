@@ -47,6 +47,8 @@ export const RUN_WATCH_INTERVAL_DEFAULT = 3;
 export const RUN_WATCH_INTERVAL_SLOW = 15;
 export const RUN_WATCH_FAST_WINDOW_MS = 60_000;
 export const RUN_WATCH_NO_RUNS_GIVE_UP_MS = 90_000;
+/** How long a passed run may keep listing unfinished jobs before the watch reports the mismatch. */
+export const RUN_WATCH_UNFINISHED_JOBS_GIVE_UP_MS = 90_000;
 export const RUN_WATCH_MAX_POLL_FAILURES = 5;
 export const RUN_WATCH_GRACE_DEFAULT = 5;
 export const RUN_WATCH_TAIL_DEFAULT = 15;
@@ -181,7 +183,7 @@ export function getRunOutcome(value: string | undefined): "success" | "failure" 
 }
 
 export function getRunSnapshotOutcome(run: GhRunSnapshot): "success" | "failure" | "pending" {
-	if (run.status !== "completed") {
+	if (run.status !== "completed" || isPassedRunWithUnfinishedJobs(run)) {
 		return "pending";
 	}
 
@@ -220,6 +222,32 @@ export function getRunCollectionSignature(runs: GhRunSnapshot[]): string {
 
 export function isFailedJob(job: GhRunJobSnapshot): boolean {
 	return job.conclusion !== undefined && JOB_FAILURE_CONCLUSIONS.has(job.conclusion);
+}
+
+function isUnfinishedJob(job: GhRunJobSnapshot): boolean {
+	return job.status !== undefined && job.status !== "completed";
+}
+
+/** GitHub serves runs and jobs separately, so a run can read as passed while its job list still shows work. */
+/** Whether every run has passed and at least one of them still lists unfinished jobs. */
+function hasOnlyUnfinishedJobsLeft(runs: GhRunSnapshot[]): boolean {
+	return (
+		runs.some(isPassedRunWithUnfinishedJobs) &&
+		runs.every(run => getRunSnapshotOutcome(run) === "success" || isPassedRunWithUnfinishedJobs(run))
+	);
+}
+
+function isPassedRunWithUnfinishedJobs(run: GhRunSnapshot): boolean {
+	return run.status === "completed" && getRunOutcome(run.conclusion) === "success" && run.jobs.some(isUnfinishedJob);
+}
+
+/** Final line for passed runs whose jobs never all finished, or undefined when none disagree. */
+function describeUnfinishedJobs(runs: GhRunSnapshot[]): string | undefined {
+	const count = runs
+		.filter(isPassedRunWithUnfinishedJobs)
+		.reduce((total, run) => total + run.jobs.filter(isUnfinishedJob).length, 0);
+	if (count === 0) return undefined;
+	return `GitHub reports success, but still lists ${count} unfinished ${count === 1 ? "job" : "jobs"}. Results may be incomplete.`;
 }
 
 export const GH_RATE_LIMIT_ERROR_PATTERN = /rate limit|HTTP 429|abuse detection/i;
@@ -405,7 +433,7 @@ export function formatRunWatchResult(
 		lines.push("Run failed.");
 	} else if (getRunOutcome(run.conclusion) === "success") {
 		lines.push("");
-		lines.push("All jobs passed.");
+		lines.push(describeUnfinishedJobs([run]) ?? "All jobs passed.");
 	} else {
 		lines.push("");
 		lines.push("Run completed without successful jobs, but no failed job logs were available.");
@@ -484,7 +512,10 @@ export function formatCommitRunWatchResult(
 		lines.push("All workflow runs for this commit passed.");
 	} else {
 		lines.push("");
-		lines.push("Workflow runs for this commit did not complete successfully.");
+		lines.push(
+			(outcome === "pending" ? describeUnfinishedJobs(runs) : undefined) ??
+				"Workflow runs for this commit did not complete successfully.",
+		);
 	}
 
 	return lines.join("\n").trim();
@@ -635,12 +666,13 @@ export async function fetchRunsForCommit(
 				// observed non-completed evicts its entry — when the re-run
 				// completes, `status` flips back to "completed" and a stale
 				// entry would serve the FIRST attempt's jobs and logs forever.
+				// A list that still shows unfinished jobs is not stable yet.
 				const completed = run.status === "completed";
 				if (!completed) completedRunJobsCache?.delete(run.id);
 				let jobs = completed ? completedRunJobsCache?.get(run.id) : undefined;
 				if (!jobs) {
 					jobs = await fetchRunJobs(cwd, repo, run.id, signal);
-					if (completed) completedRunJobsCache?.set(run.id, jobs);
+					if (completed && !jobs.some(isUnfinishedJob)) completedRunJobsCache?.set(run.id, jobs);
 				}
 				return normalizeRunSnapshot(run, jobs);
 			}),
@@ -786,6 +818,19 @@ export async function executeRunWatch(
 	const currentIntervalSeconds = () =>
 		Date.now() - watchStartMs < RUN_WATCH_FAST_WINDOW_MS ? RUN_WATCH_INTERVAL_DEFAULT : RUN_WATCH_INTERVAL_SLOW;
 	const pollFailures = new PollFailureBackoff(signal);
+	let unfinishedJobsSinceMs: number | undefined;
+	/**
+	 * Whether to keep polling for the jobs of passed runs. Every poll must ask, or the give-up clock never resets.
+	 * The clock runs only once every run has settled, so a run that passes late still gets the full limit.
+	 */
+	const awaitsUnfinishedJobs = (runs: GhRunSnapshot[]): boolean => {
+		if (!hasOnlyUnfinishedJobsLeft(runs)) {
+			unfinishedJobsSinceMs = undefined;
+			return false;
+		}
+		unfinishedJobsSinceMs ??= Date.now();
+		return Date.now() - unfinishedJobsSinceMs < RUN_WATCH_UNFINISHED_JOBS_GIVE_UP_MS;
+	};
 	if (runReference.runId !== undefined) {
 		const runId = runReference.runId;
 		let pollCount = 0;
@@ -813,6 +858,7 @@ export async function executeRunWatch(
 
 			let failedJobs = run.jobs.filter(isFailedJob);
 			const runCompleted = run.status === "completed";
+			const awaitingJobs = awaitsUnfinishedJobs([run]);
 
 			if (failedJobs.length > 0) {
 				if (!runCompleted && graceSeconds > 0) {
@@ -872,9 +918,10 @@ export async function executeRunWatch(
 				);
 			}
 
-			if (runCompleted) {
+			if (runCompleted && !awaitingJobs) {
 				const finalDetails = buildRunWatchDetails(repo, run, {
 					state: "completed",
+					note: describeUnfinishedJobs([run]),
 				});
 				return buildTextResult(formatRunWatchResult(repo, run, [], tail), run.url, finalDetails);
 			}
@@ -939,6 +986,7 @@ export async function executeRunWatch(
 			details,
 		});
 
+		const awaitingJobs = awaitsUnfinishedJobs(runs);
 		const outcome = getRunCollectionOutcome(runs);
 		if (outcome === "failure") {
 			let failedPairs = runs.flatMap(run => run.jobs.filter(isFailedJob).map(job => ({ run, job })));
@@ -1001,6 +1049,16 @@ export async function executeRunWatch(
 		}
 
 		settledSuccessSignature = undefined;
+		if (hasOnlyUnfinishedJobsLeft(runs) && !awaitingJobs) {
+			return buildTextResult(
+				formatCommitRunWatchResult(repo, headSha, branch, runs, [], tail),
+				undefined,
+				buildCommitRunWatchDetails(repo, headSha, branch, runs, {
+					state: "completed",
+					note: describeUnfinishedJobs(runs),
+				}),
+			);
+		}
 		if (!everSawRuns && Date.now() - watchStartMs >= RUN_WATCH_NO_RUNS_GIVE_UP_MS) {
 			// A repo with no Actions configured (or Actions disabled) never
 			// produces a run for this commit; give up with a clear message

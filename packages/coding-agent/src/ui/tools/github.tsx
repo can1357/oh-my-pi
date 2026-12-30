@@ -61,6 +61,8 @@ export interface GithubWatch {
 	readonly headSha?: string;
 	readonly run?: GithubRun;
 	readonly runs?: readonly GithubRun[];
+	/** Why the watch waits or, once completed, what its result leaves open. */
+	readonly note?: string;
 	/** Log tails of failed jobs (or why a tail is missing). */
 	readonly failedLogs?: readonly GithubFailedLog[];
 }
@@ -138,6 +140,8 @@ export type GithubTerm = {
 	/** The output was empty (`no output`). */
 	readonly empty?: string;
 	readonly runs?: readonly GithubTermRun[];
+	/** What a finished watch leaves open, under the runs. */
+	readonly note?: string;
 	/** Failed jobs' log tails, in a `failed logs` section under the runs. */
 	readonly failedLogs?: readonly GithubTermFailedLog[];
 	readonly error?: string;
@@ -360,11 +364,13 @@ function watchView(watch: GithubWatch, title: string, state: ToolViewState, fail
 		jobs: (run.jobs ?? []).map(termJob),
 	}));
 	const failedLogs = (watch.failedLogs ?? []).map(termFailedLog);
+	const note = watch.state === "completed" ? watch.note : undefined;
 	return {
 		label: label(title, [subject]),
 		...(failed ? { tone: "error" as const } : {}),
 		body: [
 			...termRuns.map(run => <RunSection run={run} expanded={state.expanded} />),
+			note ? <text spans={[{ s: "warning", t: note }]} wrap="word" /> : undefined,
 			failedLogs.length > 0 ? <FailedLogs logs={failedLogs} /> : undefined,
 		],
 		term: {
@@ -373,6 +379,7 @@ function watchView(watch: GithubWatch, title: string, state: ToolViewState, fail
 			title,
 			subject,
 			runs: termRuns,
+			...(note ? { note } : {}),
 			...(failedLogs.length > 0 ? { failedLogs } : {}),
 			...(failed ? { error: "" } : {}),
 		} satisfies GithubTerm,
