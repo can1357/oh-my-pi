@@ -227,6 +227,7 @@ fn a_suspended_loop_takes_the_rest_of_the_loop_with_it() -> io::Result<()> {
 		"[1]  + suspended  sleep 100",
 		"[1]  + killed     for i in 1 2; do; sleep 100; echo it$i; done",
 	]);
+	drop(pty);
 
 	let (ours, real) = both(|pty| {
 		suspend(pty)?;
