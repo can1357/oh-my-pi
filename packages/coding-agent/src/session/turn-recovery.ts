@@ -572,6 +572,7 @@ export class TurnRecovery {
 	#malformedFunctionCallRetryCount = 0;
 	#streamStallContinueCount = 0;
 	#acceptTerminalEmptyStopForPrompt = false;
+	#disposableWake: Extract<AgentMessage, { role: "custom" }> | undefined;
 	// Three fields sit near the word "serve" and are deliberately distinct:
 	// `#activeRetryFallback.served` gates the one-shot `retry_fallback_succeeded`
 	// event for the current arm, `#fallbackRouted` says how the CURRENT model was
@@ -793,7 +794,7 @@ export class TurnRecovery {
 		this.#yieldAskCount = 0;
 		this.#malformedFunctionCallRetryCount = 0;
 		this.#streamStallContinueCount = 0;
-		this.#acceptTerminalEmptyStopForPrompt = false;
+		this.setAcceptTerminalEmptyStop(false);
 		this.#activeFallbackCreditRedemption = undefined;
 	}
 
@@ -803,9 +804,10 @@ export class TurnRecovery {
 		this.#lastPrecisePrediction = undefined;
 	}
 
-	/** Sets whether one terminal empty stop is accepted for the current prompt. */
-	setAcceptTerminalEmptyStop(accept: boolean): void {
+	/** Sets whether one terminal empty stop is accepted, and identifies the disposable wake, if any. */
+	setAcceptTerminalEmptyStop(accept: boolean, disposableWake?: Extract<AgentMessage, { role: "custom" }>): void {
 		this.#acceptTerminalEmptyStopForPrompt = accept;
+		this.#disposableWake = accept ? disposableWake : undefined;
 	}
 
 	/** Consumes any queued Anthropic fallback credit handle for the retry turn. */
@@ -1467,9 +1469,7 @@ export class TurnRecovery {
 			return undefined;
 		}
 
-		if (this.#acceptTerminalEmptyStopForPrompt && assistantMessage.stopReason === "stop") {
-			this.#acceptTerminalEmptyStopForPrompt = false;
-			this.#discardAcceptedTerminalEmptyStop(assistantMessage);
+		if (this.#acceptTerminalEmptyStop(assistantMessage)) {
 			this.#emptyStopRetryCount = 0;
 			return undefined;
 		}
@@ -1558,7 +1558,29 @@ export class TurnRecovery {
 			maxRetries: EMPTY_STOP_MAX_RETRIES,
 		});
 	}
+	#acceptTerminalEmptyStop(assistantMessage: AssistantMessage): boolean {
+		if (!this.#acceptTerminalEmptyStopForPrompt || assistantMessage.stopReason !== "stop") return false;
+		const disposableWake = this.#disposableWake;
+		this.setAcceptTerminalEmptyStop(false);
+		this.#discardAcceptedTerminalEmptyStop(assistantMessage, disposableWake);
+		return true;
+	}
+
 	async #handleUnexpectedAssistantStop(assistantMessage: AssistantMessage): Promise<boolean> {
+		// Signed reasoning is valid provider history, so a thinking-only stop can bypass the empty-stop guard.
+		if (
+			this.#acceptTerminalEmptyStopForPrompt &&
+			assistantMessage.content.every(
+				block =>
+					block.type === "thinking" ||
+					block.type === "redactedThinking" ||
+					(block.type === "text" && !hasNonWhitespace(block.text)),
+			) &&
+			this.#acceptTerminalEmptyStop(assistantMessage)
+		) {
+			this.#unexpectedStopRetryCount = 0;
+			return false;
+		}
 		const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
 		if (mode === "none") {
 			return false;
@@ -2100,7 +2122,10 @@ export class TurnRecovery {
 		this.#host.agent.appendMessage(assistantMessage);
 	}
 
-	#discardAcceptedTerminalEmptyStop(assistantMessage: AssistantMessage): void {
+	#discardAcceptedTerminalEmptyStop(
+		assistantMessage: AssistantMessage,
+		disposableWake: Extract<AgentMessage, { role: "custom" }> | undefined,
+	): void {
 		const branch = this.#host.sessionManager.getBranchView();
 		const branchIndex = branch.findLastIndex(
 			entry =>
@@ -2112,17 +2137,20 @@ export class TurnRecovery {
 		// A branch entry's parent is the entry before it on the branch.
 		const parentEntry =
 			branchEntry?.parentId === null || branchEntry?.parentId === undefined ? undefined : branch[branchIndex - 1];
-		const prunePrompt = parentEntry?.type === "custom_message";
-
 		this.removeAssistantMessageFromActiveContext(assistantMessage, "accepted-terminal-empty-stop");
+		if (!branchEntry) return;
+
 		const messages = this.#host.agent.state.messages;
 		const promptIndex = lastContextIndex(messages);
-		if (prunePrompt && messages[promptIndex]?.role === "custom") {
-			this.#host.agent.replaceMessages(messages.toSpliced(promptIndex, 1));
-		}
+		const pruneWake =
+			disposableWake !== undefined &&
+			messages[promptIndex] === disposableWake &&
+			parentEntry?.type === "custom_message" &&
+			parentEntry.customType === disposableWake.customType &&
+			Date.parse(parentEntry.timestamp) === disposableWake.timestamp;
+		if (pruneWake) this.#host.agent.replaceMessages(messages.toSpliced(promptIndex, 1));
 
-		if (!branchEntry) return;
-		this.#cutBranchBefore(branch, prunePrompt ? branchIndex - 1 : branchIndex);
+		this.#cutBranchBefore(branch, pruneWake ? branchIndex - 1 : branchIndex);
 		this.#host.sessionManager.appendCustomEntry("accepted-terminal-empty-stop");
 	}
 

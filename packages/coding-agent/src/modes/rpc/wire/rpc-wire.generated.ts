@@ -1852,6 +1852,8 @@ export interface PromptParams {
 	/** Images attached to the message. */
 	images?: ImageContent[];
 	streamingBehavior?: StreamingBehavior;
+	/** Allow a fresh turn to complete without an assistant reply. Incompatible with streamingBehavior. */
+	acceptTerminalEmptyStop?: boolean;
 }
 
 export interface SteerParams {

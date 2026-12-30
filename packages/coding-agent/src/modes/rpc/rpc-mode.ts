@@ -325,18 +325,22 @@ export function resolveRpcSkillInvocation(session: RpcSkillCommandSession, text:
 export async function runRpcSkillCommand(
 	session: RpcSkillCommandSession,
 	invocation: RpcSkillInvocation,
-	streamingBehavior: "steer" | "followUp" = "steer",
-	prebuilt?: BuiltSkillPromptMessage,
-	onPromptAdmitted?: () => void,
-	images?: ImageContent[],
-	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
+	options: {
+		streamingBehavior?: "steer" | "followUp";
+		prebuilt?: BuiltSkillPromptMessage;
+		onPromptAdmitted?: () => void;
+		images?: ImageContent[];
+		onPromptQueued?: (queued: readonly AgentMessage[]) => void;
+		acceptTerminalEmptyStop?: boolean;
+	} = {},
 ): Promise<boolean> {
-	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
-	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
-		streamingBehavior,
+	const built = options.prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
+	return session.promptCustomMessage(createSkillPromptMessage(built, options.images), {
+		streamingBehavior: options.acceptTerminalEmptyStop ? undefined : (options.streamingBehavior ?? "steer"),
+		acceptTerminalEmptyStop: options.acceptTerminalEmptyStop,
 		queueChipText: built.details.prompt,
-		onPromptAdmitted,
-		onPromptQueued,
+		onPromptAdmitted: options.onPromptAdmitted,
+		onPromptQueued: options.onPromptQueued,
 		throwOnDrop: true,
 	});
 }
@@ -379,6 +383,7 @@ export async function dispatchRpcSkillPrompt(input: {
 	session: RpcSkillCommandSession;
 	message: string;
 	streamingBehavior: "steer" | "followUp" | undefined;
+	acceptTerminalEmptyStop?: boolean;
 	results: RpcPromptResults;
 	onError: (error: Error) => void;
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
@@ -405,18 +410,17 @@ export async function dispatchRpcSkillPrompt(input: {
 		startPrompt: onPromptAdmitted => {
 			// A skill prompt always goes to the model, so it reaches the agent when it is admitted.
 			const start = (onReachedAgent?: () => void, giveBack?: () => void) =>
-				runRpcSkillCommand(
-					input.session,
-					invocation,
-					input.streamingBehavior ?? "steer",
-					built,
-					() => {
+				runRpcSkillCommand(input.session, invocation, {
+					streamingBehavior: input.streamingBehavior,
+					prebuilt: built,
+					onPromptAdmitted: () => {
 						onReachedAgent?.();
 						onPromptAdmitted();
 					},
-					input.images,
-					queued => input.results.queued(input.ticket, queued, giveBack),
-				);
+					images: input.images,
+					onPromptQueued: queued => input.results.queued(input.ticket, queued, giveBack),
+					acceptTerminalEmptyStop: input.acceptTerminalEmptyStop,
+				});
 			return input.loopCapture ? input.loopCapture(input.message, start) : start();
 		},
 		results: input.results,
@@ -434,7 +438,7 @@ export async function tryRunRpcSkillCommand(
 ): Promise<RpcSkillCommandResult | false> {
 	const invocation = resolveRpcSkillInvocation(session, text);
 	if (!invocation) return false;
-	await runRpcSkillCommand(session, invocation, streamingBehavior, undefined, undefined, images);
+	await runRpcSkillCommand(session, invocation, { streamingBehavior, images });
 	return { agentInvoked: true };
 }
 
@@ -1848,7 +1852,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// A build the loop left behind stops before rendering, which can write to the transcript.
 			const built = await buildRpcSkillPrompt(session, invocation, () => !stale());
 			if (built === "cancelled") return null;
-			return () => runRpcSkillCommand(session, invocation, "steer", built);
+			return () => runRpcSkillCommand(session, invocation, { prebuilt: built });
 		},
 	});
 	// A continuation abandoned while waiting leaves nothing to end the activity stretch: re-check settlement.
@@ -2376,6 +2380,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							session,
 							message: text,
 							streamingBehavior,
+							acceptTerminalEmptyStop: command.acceptTerminalEmptyStop === true,
 							results: promptResults,
 							onError: onPromptError(command.id, "prompt"),
 							extensionUserMessageTracker,
@@ -2491,7 +2496,12 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							session.prompt(text, {
 								images,
 								typedText,
-								...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
+								...(command.type === "prompt"
+									? {
+											streamingBehavior: command.streamingBehavior,
+											acceptTerminalEmptyStop: command.acceptTerminalEmptyStop === true,
+										}
+									: {}),
 								onPromptAdmitted,
 								onPromptReachedAgent,
 								// A queued prompt the host takes back is no longer the loop prompt.
@@ -2535,6 +2545,9 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// =================================================================
 
 			case "prompt": {
+				if (command.acceptTerminalEmptyStop === true && command.streamingBehavior !== undefined) {
+					return error(id, "prompt", "acceptTerminalEmptyStop cannot be combined with streamingBehavior");
+				}
 				// Taken before any dispatch so a builtin that schedules a turn (e.g. `/retry`)
 				// cannot start its run ahead of the prompt's event-stream position.
 				const ticket = promptResults.begin(id);

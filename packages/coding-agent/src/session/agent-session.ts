@@ -1196,7 +1196,13 @@ type PromptDispatchOutcome = { sessionClaimed: boolean };
 
 type CustomPromptOptions = Pick<
 	PromptOptions,
-	"streamingBehavior" | "toolChoice" | "onPromptAdmitted" | "onPromptQueued" | "followUps" | "throwOnDrop"
+	| "streamingBehavior"
+	| "toolChoice"
+	| "onPromptAdmitted"
+	| "onPromptQueued"
+	| "followUps"
+	| "throwOnDrop"
+	| "acceptTerminalEmptyStop"
 > & {
 	/** What the user typed, when the message rewrites it: magic keywords apply from this text. */
 	keywordSource?: string;
@@ -3539,7 +3545,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (boundary === "work") queued.push(() => this.#takeImageDescriptionNotice() ?? null);
 			const thunks: AsideMessage[] = queued.map(entry => () => {
 				const message = typeof entry === "function" ? entry() : entry;
-				if (message) hasDelivery = true;
+				if (message) {
+					hasDelivery = true;
+					if (isUserAuthoredQueuedMessage(message)) this.#recovery.setAcceptTerminalEmptyStop(false);
+				}
 				return message;
 			});
 			// A guide follows work, or rides an actual delivery; a stale queued entry cannot extend the turn.
@@ -7666,6 +7675,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#openRun();
 		const end: LoopEnd = { event, activeMessages, yielded: !options?.continuing, paused: false };
 		this.#loopEnd = end;
+		if (end.yielded) this.#recovery.setAcceptTerminalEmptyStop(false);
 		if (options?.continuing) this.#pauseLoop(end);
 		this.#scheduleRunCheck();
 	}
@@ -12485,6 +12495,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			commit: () => {
 				const additional = preparation.commit();
 				if (additional === undefined) return undefined;
+				// This work did not opt in, even if the run started with an informational prompt.
+				this.#recovery.setAcceptTerminalEmptyStop(false);
 				// A rewritten request may have lost the word that its notice still carries.
 				const noticed = messages.some(m => m.role === "custom" && m.customType === "chillax-notice");
 				this.#models.applyChillax(noticed ? "chillax" : promptText);
@@ -12688,13 +12700,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		expandedText: string,
 		options?: Pick<
 			PromptOptions,
-			"toolChoice" | "images" | "skipCompactionCheck" | "solutionSpace" | "onPromptAdmitted"
+			| "toolChoice"
+			| "images"
+			| "skipCompactionCheck"
+			| "solutionSpace"
+			| "onPromptAdmitted"
+			| "acceptTerminalEmptyStop"
 		> & {
 			prependMessages?: AgentMessage[];
 			/** See {@link CustomPromptOptions}. */
 			keywordSource?: string;
 			skipPostPromptRecoveryWait?: boolean;
-			acceptTerminalEmptyStop?: boolean;
 			/** Follow-ups held until this run goes live; queued behind it then. */
 			followUpBatch?: PromptFollowUps;
 			/** The client prompt's own run (`#prompt`): its claim admits parked steers. */
@@ -12747,7 +12763,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.#todo.resetCycle();
 			this.#resetPromptMaintenanceState();
-			this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 
 			// Validate model
 			const model = this.model;
@@ -13037,6 +13052,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
+					this.#recovery.setAcceptTerminalEmptyStop(options?.acceptTerminalEmptyStop === true);
 					// `agent.prompt` claims streaming synchronously before its
 					// first await: this callback fires exactly when this run
 					// goes live (never on a busy-retry that waits behind an
@@ -14133,7 +14149,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (acceptTerminalEmptyStop) {
 				this.#resetPromptMaintenanceState();
 			}
-			this.#recovery.setAcceptTerminalEmptyStop(acceptTerminalEmptyStop);
 			const prepared = await this.#prepareUserAuthoredWake(message, setupAbort.signal, sessionGeneration);
 			if (!prepared) return false;
 			// Like a user prompt on a kept-alive subagent, this turn has no task executor
@@ -14144,6 +14159,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
+			this.#recovery.setAcceptTerminalEmptyStop(
+				acceptTerminalEmptyStop,
+				message.attribution === "user" ? undefined : message,
+			);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
 			// prompt must keep parking through it — waking on this claim
