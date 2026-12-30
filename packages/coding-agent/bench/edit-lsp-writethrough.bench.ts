@@ -66,6 +66,7 @@ function makeDeferred(label: string) {
 			},
 			signal: controller.signal,
 			finalize: (_d: unknown) => {},
+			release: () => {},
 		},
 		controller,
 	};

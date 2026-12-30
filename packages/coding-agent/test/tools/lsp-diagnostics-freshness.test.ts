@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
@@ -157,11 +158,20 @@ function deferred() {
 		onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => late.resolve(diagnostics),
 		signal: new AbortController().signal,
 		finalize: () => {},
+		release: () => {},
 	};
 	return { late: late.promise, start: () => handle };
 }
 
 const hasMessage = (messages: string[] | undefined, part: string) => messages?.some(m => m.includes(part)) ?? false;
+
+function toolBatchContext(
+	batchId: string,
+	calls: Array<{ id: string; name: string }>,
+	index: number,
+): AgentToolContext {
+	return { toolCall: { batchId, index, total: calls.length, toolCalls: calls } } as AgentToolContext;
+}
 
 describe("LSP diagnostics freshness", () => {
 	let tempDir: TempDir;
@@ -511,7 +521,12 @@ describe("LSP diagnostics freshness", () => {
 		vi.spyOn(lspClient, "sendRequest").mockResolvedValue({ kind: "full", items: [createDiagnostic("pull error")] });
 		const onDeferredDiagnostics = vi.fn();
 		const deferredController = new AbortController();
-		const handle = { onDeferredDiagnostics, signal: deferredController.signal, finalize: () => {} };
+		const handle = {
+			onDeferredDiagnostics,
+			signal: deferredController.signal,
+			finalize: () => {},
+			release: () => {},
+		};
 
 		const inline = await writethroughOf(false, true)(
 			filePath,
@@ -579,6 +594,29 @@ describe("LSP diagnostics freshness", () => {
 		return { session, queued: queued.promise };
 	}
 
+	function batchDiagnosticsSession(
+		onSave: (client: LspClient, uri: string) => void,
+		formatOnWrite: boolean,
+		queueDeferredDiagnostics?: (entry: DeferredDiagnosticsEntry) => void,
+	) {
+		const client = mockLspServer(cwd, onSave, true);
+		const session: ToolSession = {
+			cwd,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({
+				"lsp.formatOnWrite": formatOnWrite,
+				"lsp.diagnosticsOnWrite": true,
+				"lsp.diagnosticsOnEdit": true,
+				"lsp.diagnosticsDeduplicate": false,
+			}),
+			enableLsp: true,
+			queueDeferredDiagnostics,
+		};
+		return { client, session };
+	}
+
 	it("returns the write tool result before slow diagnostics and queues them for the agent", async () => {
 		const filePath = file("write-tool.ts");
 		const { session, queued } = lateDiagnosticsSession("lsp.diagnosticsOnWrite");
@@ -604,6 +642,108 @@ describe("LSP diagnostics freshness", () => {
 		const late = await queued;
 		expect(late.isStale()).toBe(false);
 		expect(hasMessage(late.messages, "tool deferred error")).toBe(true);
+	});
+
+	it("keeps slow batch diagnostics inline when the edit session has no late-diagnostics queue", async () => {
+		const realSleep = Bun.sleep.bind(Bun);
+		const clock = installVirtualTime();
+		const { session } = batchDiagnosticsSession((client, uri) => {
+			const name = path.basename(uri);
+			clock.in(2000, () => publishDiagnostics(client, uri, [createDiagnostic(`inline ${name}`)], null));
+		}, false);
+		const earlier = file("inline-a.ts");
+		const edited = file("inline-c.ts");
+		await Bun.write(edited, FORMATTED);
+		const calls = [
+			{ id: "write-a", name: "write" },
+			{ id: "edit-c", name: "edit" },
+		];
+		await new WriteTool(session).execute(
+			"write-a",
+			{ path: earlier, content: UNFORMATTED },
+			undefined,
+			undefined,
+			toolBatchContext("inline-batch", calls, 0),
+		);
+		const result = await new EditTool(session, "replace").execute(
+			"edit-c",
+			{
+				path: edited,
+				old_string: "export const value = 1;",
+				new_string: "export const value=1",
+			},
+			undefined,
+			undefined,
+			toolBatchContext("inline-batch", calls, 1),
+		);
+		clock.advance(2000);
+		await realSleep(0);
+
+		expect(result.isError).not.toBe(true);
+		expect(hasMessage(result.details?.diagnostics?.messages, "inline inline-a.ts")).toBe(true);
+		expect(hasMessage(result.details?.diagnostics?.messages, "inline inline-c.ts")).toBe(true);
+	});
+
+	it("delivers late diagnostics for every file in a formatted batch ending in an edit", async () => {
+		const realSleep = Bun.sleep.bind(Bun);
+		const clock = installVirtualTime();
+		const queued: DeferredDiagnosticsEntry[] = [];
+		const { client, session } = batchDiagnosticsSession(
+			(mockClient, uri) => {
+				const name = path.basename(uri);
+				clock.in(2000, () => publishDiagnostics(mockClient, uri, [createDiagnostic(`formatted ${name}`)], null));
+			},
+			true,
+			entry => {
+				queued.push(entry);
+			},
+		);
+		client.serverCapabilities = { documentFormattingProvider: true };
+		vi.spyOn(lspClient, "sendRequest").mockResolvedValue([
+			{
+				range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } },
+				newText: FORMATTED,
+			},
+		]);
+		const earlier = file("formatted-a.ts");
+		const edited = file("formatted-c.ts");
+		await Bun.write(edited, FORMATTED);
+		const calls = [
+			{ id: "write-a", name: "write" },
+			{ id: "edit-c", name: "edit" },
+		];
+		await new WriteTool(session).execute(
+			"write-a",
+			{ path: earlier, content: UNFORMATTED },
+			undefined,
+			undefined,
+			toolBatchContext("formatted-batch", calls, 0),
+		);
+		const result = await new EditTool(session, "replace").execute(
+			"edit-c",
+			{
+				path: edited,
+				old_string: "export const value = 1;",
+				new_string: "export const value=1",
+			},
+			undefined,
+			undefined,
+			toolBatchContext("formatted-batch", calls, 1),
+		);
+		const inlineMessages = result.details?.diagnostics?.messages;
+		clock.advance(2000);
+		await realSleep(0);
+
+		expect(result.isError).not.toBe(true);
+		expect(hasMessage(inlineMessages, "formatted formatted-a.ts")).toBe(false);
+		expect(hasMessage(inlineMessages, "formatted formatted-c.ts")).toBe(false);
+		expect(queued.map(entry => path.basename(entry.path)).sort()).toEqual(["formatted-a.ts", "formatted-c.ts"]);
+		for (const entry of queued) {
+			expect(entry.isStale()).toBe(false);
+			expect(hasMessage(entry.messages, `formatted ${path.basename(entry.path)}`)).toBe(true);
+		}
+		expect(await Bun.file(earlier).text()).toBe(FORMATTED);
+		expect(await Bun.file(edited).text()).toBe(FORMATTED);
 	});
 
 	it("suppresses TypeScript project diagnostics for orphan files but keeps syntax errors", async () => {

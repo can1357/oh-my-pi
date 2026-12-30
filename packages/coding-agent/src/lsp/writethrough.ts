@@ -117,6 +117,8 @@ export type WritethroughDeferredHandle = {
 	onDeferredDiagnostics: (diagnostics: FileDiagnosticsResult) => void;
 	signal: AbortSignal;
 	finalize: (diagnostics: FileDiagnosticsResult | undefined) => void;
+	/** Release this handle's pending slot when its fetch settles without delivery. */
+	release: () => void;
 };
 
 export interface WritethroughResult {
@@ -423,7 +425,8 @@ async function fetchDiagnosticsWithDeferral(args: {
 					deferred.onDeferredDiagnostics(diagnostics);
 				}
 			})
-			.catch(() => {});
+			.catch(() => {})
+			.finally(() => deferred.release());
 	}
 	return DIAGNOSTICS_DEFERRED;
 }
@@ -485,7 +488,7 @@ async function runLspWritethrough(
 	if (!enableFormat && !enableDiagnostics) {
 		await commitFinalWrite();
 		await notifyWriteCommitted();
-		deferred?.finalize(undefined);
+		deferred?.release();
 		return { finalContent, diagnostics: undefined };
 	}
 
@@ -496,7 +499,7 @@ async function runLspWritethrough(
 	if (servers.length === 0) {
 		await commitFinalWrite();
 		await notifyWriteCommitted();
-		deferred?.finalize(undefined);
+		deferred?.release();
 		return { finalContent, diagnostics: undefined };
 	}
 	const { lspServers, customLinterServers } = splitServers(servers);
@@ -637,7 +640,7 @@ async function runLspWritethrough(
 					waitMs: options.deferredWaitMs,
 					signal: deferred.signal,
 					callback: deferred.onDeferredDiagnostics,
-				});
+				}).finally(() => deferred.release());
 			}
 		}
 		// The write above committed even though the operation budget elapsed:
@@ -683,7 +686,8 @@ async function runLspWritethrough(
 	}
 
 	if (!deferredPending) {
-		deferred?.finalize(diagnostics);
+		if (diagnostics) deferred?.finalize(diagnostics);
+		else deferred?.release();
 	}
 
 	return {
@@ -715,7 +719,7 @@ async function flushWritethroughBatch(
 			content = await fs.promises.readFile(entry.dst, "utf8");
 		} catch (error) {
 			if (isEnoent(error)) {
-				bundle?.finalize(undefined);
+				bundle?.release();
 				continue;
 			}
 			// A brokered write may deny read-back even after the write succeeds.

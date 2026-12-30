@@ -578,7 +578,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 	readonly strict = true;
 
 	readonly #editMode?: EditMode;
-	readonly #deferredDiagnostics: DeferredDiagnostics;
+	readonly #deferredDiagnostics: DeferredDiagnostics | undefined;
 	readonly #sessions = new Map<string, OpenEditSession>();
 
 	constructor(
@@ -586,7 +586,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 		mode?: EditMode,
 	) {
 		this.#editMode = mode;
-		this.#deferredDiagnostics = new DeferredDiagnostics(session);
+		this.#deferredDiagnostics = session.queueDeferredDiagnostics ? new DeferredDiagnostics(session) : undefined;
 		// A call that streamed its arguments but never executed (blocked, denied) is closed by nothing
 		// else, and an open native session roots the resolver that captures this tool and its session.
 		// Over the map alone: the session keeps this callback until it ends, and must not keep a tool
@@ -884,13 +884,13 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			);
 			if (outcome.isError && batch?.flush) {
 				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal, destination =>
-					this.#deferredDiagnostics.begin(destination),
+					this.#deferredDiagnostics?.begin(destination),
 				);
 			}
 		} catch (error) {
 			if (batch?.flush) {
 				await flushLspWritethroughBatch(batch.id, this.session.cwd, signal, destination =>
-					this.#deferredDiagnostics.begin(destination),
+					this.#deferredDiagnostics?.begin(destination),
 				);
 			}
 			throw error;
@@ -1347,7 +1347,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			const diagnostics =
 				request.flushLsp && request.lspBatchId
 					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal, destination =>
-							this.#deferredDiagnostics.begin(destination),
+							this.#deferredDiagnostics?.begin(destination),
 						)
 					: undefined;
 			return {
@@ -1387,7 +1387,7 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 			const diagnostics =
 				request.flushLsp && request.lspBatchId
 					? await flushLspWritethroughBatch(request.lspBatchId, this.session.cwd, signal, destination =>
-							this.#deferredDiagnostics.begin(destination),
+							this.#deferredDiagnostics?.begin(destination),
 						)
 					: undefined;
 			return {
@@ -1438,8 +1438,9 @@ export class EditTool implements AgentTool<TInput>, FileTouchingTool {
 					}
 				: undefined,
 			destination => {
-				if (destination === request.path) began = true;
-				return this.#deferredDiagnostics.begin(destination);
+				const deferred = this.#deferredDiagnostics?.begin(destination);
+				if (destination === request.path && deferred) began = true;
+				return deferred;
 			},
 		);
 
