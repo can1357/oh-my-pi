@@ -45,51 +45,35 @@ function parsePngMetadata(header: Uint8Array): ImageMetadata | null {
 	return { mimeType: "image/png", width, height };
 }
 
-function parseJpegMetadata(header: Uint8Array): ImageMetadata | null {
-	if (!magicEquals(header, 0, JPEG_MAGIC)) return null;
-	if (header.length < 4) return { mimeType: "image/jpeg" };
+function parseJpegMetadata(byteAt: (offset: number) => number | undefined): ImageMetadata {
+	const readUint16 = (offset: number) => {
+		const high = byteAt(offset);
+		const low = byteAt(offset + 1);
+		return high === undefined || low === undefined ? undefined : (high << 8) | low;
+	};
 
-	const view = new DataView(header.buffer, header.byteOffset, header.byteLength);
 	let offset = 2;
-	while (offset + 9 < header.length) {
-		if (header[offset] !== 0xff) {
-			offset += 1;
-			continue;
-		}
+	while (byteAt(offset++) === 0xff) {
+		let marker = byteAt(offset++);
+		// Marker prefixes can be padded with any number of 0xff bytes.
+		while (marker === 0xff) marker = byteAt(offset++);
+		if (marker === undefined || marker === 0 || marker === 0xd9 || marker === 0xda) break;
+		if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
 
-		let markerOffset = offset + 1;
-		while (markerOffset < header.length && header[markerOffset] === 0xff) {
-			markerOffset += 1;
-		}
-		if (markerOffset >= header.length) break;
-
-		const marker = header[markerOffset];
-		const segmentOffset = markerOffset + 1;
-		if (marker === 0xd8 || marker === 0xd9 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-			offset = segmentOffset;
-			continue;
-		}
-		if (segmentOffset + 1 >= header.length) break;
-
-		const segmentLength = view.getUint16(segmentOffset, false);
-		if (segmentLength < 2) break;
+		const segmentLength = readUint16(offset);
+		if (segmentLength === undefined || segmentLength < 2) break;
 
 		const isStartOfFrame = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
 		if (isStartOfFrame) {
-			if (segmentOffset + 7 >= header.length) break;
-			const height = view.getUint16(segmentOffset + 3, false);
-			const width = view.getUint16(segmentOffset + 5, false);
-			const channels = header[segmentOffset + 7];
-			return {
-				mimeType: "image/jpeg",
-				width,
-				height,
-				channels: Number.isFinite(channels) ? channels : undefined,
-				hasAlpha: false,
-			};
+			if (segmentLength < 8) break;
+			const height = readUint16(offset + 3);
+			const width = readUint16(offset + 5);
+			const channels = byteAt(offset + 7);
+			if (width === undefined || height === undefined || channels === undefined) break;
+			return { mimeType: "image/jpeg", width, height, channels, hasAlpha: false };
 		}
 
-		offset = segmentOffset + segmentLength;
+		offset += segmentLength;
 	}
 
 	return { mimeType: "image/jpeg" };
@@ -140,9 +124,28 @@ function parseWebpMetadata(header: Uint8Array): ImageMetadata | null {
 }
 
 export function parseImageMetadata(header: Uint8Array): ImageMetadata | null {
-	return (
-		parsePngMetadata(header) ?? parseJpegMetadata(header) ?? parseGifMetadata(header) ?? parseWebpMetadata(header)
-	);
+	if (magicEquals(header, 0, JPEG_MAGIC)) return parseJpegMetadata(offset => header[offset]);
+	return parsePngMetadata(header) ?? parseGifMetadata(header) ?? parseWebpMetadata(header);
+}
+
+/** Read image metadata directly from base64 without decoding the pixel data or skipped JPEG segments. */
+export function parseBase64ImageMetadata(data: string): ImageMetadata | null {
+	// 44 base64 chars yield 33 bytes; every non-JPEG header needs at most 30.
+	let window = Buffer.from(data.slice(0, 44), "base64");
+	if (!magicEquals(window, 0, JPEG_MAGIC)) return parseImageMetadata(window);
+
+	let start = 0;
+	return parseJpegMetadata(offset => {
+		if (offset >= start + window.length) {
+			// A quartet encodes three bytes. Start on its boundary and cache enough for a SOF header.
+			const group = Math.floor(offset / 3);
+			const encoded = 4 * group;
+			if (encoded >= data.length) return undefined;
+			start = 3 * group;
+			window = Buffer.from(data.slice(encoded, encoded + 16), "base64");
+		}
+		return window[offset - start];
+	});
 }
 
 /** Still images in a HEIF (ISO BMFF) container, which the image pipeline cannot decode itself. */

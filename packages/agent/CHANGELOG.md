@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Photos with large JPEG metadata and images with unknown dimensions no longer get million-token estimates that can block compaction ([#25046](https://github.com/can1357/oh-my-pi/issues/25046)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Fixed
