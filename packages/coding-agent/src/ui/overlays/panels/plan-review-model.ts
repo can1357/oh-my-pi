@@ -14,6 +14,7 @@ import type { Accessor, TextEdit } from "@oh-my-pi/pi-tui";
 import { signal, untrack } from "@oh-my-pi/pi-tui";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import { APPROVE_ARM_MS } from "../../../modes/view-model/overlays/approval-dialog";
 import type {
 	PlanReviewAnnotationState,
 	PlanReviewOverlayChoice,
@@ -79,6 +80,8 @@ export interface PlanReviewOptions {
 	readonly cancelKey?: string;
 	/** Key id that opens the external editor (none by default). */
 	readonly externalEditorKey?: string;
+	/** Clock (ms), for the arming delay. */
+	readonly now?: () => number;
 }
 
 /** The terminal the review is drawn on. */
@@ -192,6 +195,8 @@ export class PlanReviewModel {
 	#undo: UndoEntry[] = [];
 	/** A delete or undo moves the body to the Contents cursor's section once, when next drawn. */
 	#pendingScrub = false;
+	#now: () => number;
+	#openedAt: number;
 	#seq = 0;
 	#rev = 0;
 
@@ -201,6 +206,8 @@ export class PlanReviewModel {
 		readonly callbacks: PlanReviewCallbacks,
 		readonly terminal: PlanReviewTerminal,
 	) {
+		this.#now = options.now ?? (() => Date.now());
+		this.#openedAt = this.#now();
 		this.choices = options.options;
 		this.refine = options.refine;
 		this.promptTitle = options.promptTitle;
@@ -757,18 +764,23 @@ export class PlanReviewModel {
 		return { label: entry.kind === "refine" ? entry.label : "Save" };
 	}
 
+	/** Whether the opening guard has elapsed so Enter or Approve may commit an approval choice. */
+	#armed(): boolean {
+		return this.#now() - this.#openedAt >= APPROVE_ARM_MS;
+	}
+
 	#commit(id: string, label: string): void {
 		this.committed = true;
 		this.committedLabel = label;
 		this.callbacks.onPick(id);
 	}
 
-	#runEntry(index: number): void {
+	#runEntry(index: number, options?: { fromKey?: boolean }): void {
 		const entry = this.entries()[index];
 		if (!entry || this.isDisabled(index)) return;
 		if (entry.kind === "save") this.callbacks.onSave?.(this.content());
 		else if (entry.kind === "refine") this.#commit(entry.id, entry.label);
-		else this.#commit(entry.choice.id, entry.choice.label);
+		else if (!options?.fromKey || this.#armed()) this.#commit(entry.choice.id, entry.choice.label);
 	}
 
 	#runMain(): void {
@@ -776,6 +788,7 @@ export class PlanReviewModel {
 			this.#commit(this.refine.id, this.refine.label);
 			return;
 		}
+		if (!this.#armed()) return;
 		const choice = this.choices.find(candidate => candidate.disabled === undefined);
 		if (choice) this.#commit(choice.id, choice.label);
 	}
@@ -955,7 +968,7 @@ export class PlanReviewModel {
 			return;
 		}
 		if (isDownKey(id, text)) return this.#moveSelection(1);
-		if (id === "enter") return this.#runEntry(this.selected);
+		if (id === "enter") return this.#runEntry(this.selected, { fromKey: true });
 		this.#scrollKey(id, text);
 	}
 
@@ -1321,6 +1334,7 @@ export class PlanReviewModel {
 			const i = act.startsWith("tier:") ? Number(act.slice(5)) : -1;
 			if (Number.isInteger(i) && i >= 0) this.#moveSlider(i - this.sliderIndex);
 		} else if (act === "approve") {
+			if (!this.#armed()) return;
 			const choice = this.choices.find(candidate => candidate.disabled === undefined);
 			if (choice) this.#commit(choice.id, choice.label);
 		} else if (act === "refine") {
