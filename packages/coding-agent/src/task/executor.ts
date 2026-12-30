@@ -760,6 +760,8 @@ export interface ExecutorOptions {
 	 * and the agent's transcript places it.
 	 */
 	rootSessionId?: string;
+	/** `instanceKey` of the top-level session the agent ends with (`AgentRef.ownerKey`). */
+	ownerKey?: string;
 	/** Same-type siblings share a cache route without sharing conversation state. */
 	parentPromptCacheKey?: string;
 	/** This spawn's place among the subagents its parent starts together; its first request writes or awaits their shared head. */
@@ -6259,6 +6261,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 					parentSessionKey: options.parentSessionKey,
 					// The child's own spawns join the same main session's tree; a warm revive builds from this spec too.
 					rootSessionId: options.rootSessionId,
+					ownerKey: options.ownerKey,
 					agentId: id,
 					agentDisplayName: agent.name,
 					agentName: agent.name,
