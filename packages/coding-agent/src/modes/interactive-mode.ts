@@ -7306,6 +7306,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	 */
 	presentCommandOutput(factory: () => JSXNode, options?: BlockOptions & { readonly live?: boolean }): void {
 		if (!this.session.isStreaming || this.shell.native()) {
+			// Deferred `!` runs were issued first. They belong to the main transcript, not a focused subagent's.
+			if (this.viewSession === this.session) this.flushPendingExecRuns();
 			this.present(factory, options);
 			return;
 		}

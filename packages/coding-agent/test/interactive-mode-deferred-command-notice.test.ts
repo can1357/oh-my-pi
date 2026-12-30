@@ -80,7 +80,11 @@ describe("InteractiveMode deferred command preview", () => {
 		expect(transcript().match(/Deferred Output/g)).toHaveLength(1);
 	});
 
-	it("mounts `!` runs and command panels in the order they were issued", async () => {
+	it.each([
+		["a terminal", false],
+		["Tern", true],
+	])("mounts `!` runs and command panels in the order they were issued in %s", async (_where, native) => {
+		vi.spyOn(h.mode.shell, "native").mockReturnValue(native);
 		const run = (output: string) => {
 			const exec = new ExecRun({ kind: "bash", source: "echo" });
 			h.mode.presentExecRun(exec, { deferred: true });
