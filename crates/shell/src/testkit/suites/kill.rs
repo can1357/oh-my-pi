@@ -122,6 +122,18 @@ fn a_signal_to_a_jobs_pid_reaches_its_subshell_or_last_stage() {
 		("hold | ( trap 'echo last; exit 7' TERM; spin ) &", "kill $p", "last\nst=7\n"),
 		("hold | { trap 'echo last; exit 7' TERM; spin; } &", "kill $p", "last\nst=7\n"),
 		("coproc ( trap 'exit 2' TERM; spin );", "kill $p", "st=2\n"),
+		// A job is no pipeline of the shell's own (`lastpipe`), and its status is
+		// not inverted.
+		(
+			"shopt -s lastpipe; hold | ( trap 'echo last; exit 7' TERM; spin ) &",
+			"kill $p",
+			"last\nst=7\n",
+		),
+		("! hold | ( trap 'exit 7' TERM; spin ) &", "kill $p", "st=7\n"),
+		// The job goes on until every stage has ended, and by then `$!` may name
+		// none.
+		("{ hold; echo x >/left; } | spin &", "kill -KILL $p", "st=137\nleft\n"),
+		("{ hold; echo x >/left; } | : &", "kill $p || echo gone", "gone\nst=0\nleft\n"),
 		("( trap '' TERM; spin ) &", "kill $p; delay; kill -KILL $p", "st=137\n"),
 		(
 			"( spin beat ) &",
@@ -149,7 +161,8 @@ fn a_signal_to_a_jobs_pid_reaches_its_subshell_or_last_stage() {
 			host.countdown("delay", 8, 0);
 			let script = format!(
 				"beat() {{ echo x >/beat; }}; spin() {{ for ((n = 0; n < 99; n++)); do $1; delay; \
-				 done; }}; {job} p=$!; delay; {signals}; wait $p; echo st=$?"
+				 done; }}; {job} p=$!; delay; {signals}; wait $p; echo st=$?; [[ -s /left ]] && echo \
+				 left"
 			);
 			let result = run_script(host, script.as_bytes(), &[], fault);
 			assert_eq!(result.stdout.as_bstr(), expected.as_bytes().as_bstr(), "{fault:?}: {job}");

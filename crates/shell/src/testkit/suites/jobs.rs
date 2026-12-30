@@ -188,6 +188,22 @@ fn reported_and_waited_jobs_leave_the_table() {
 	);
 }
 
+/// bash ignores the `!` of a background job, except that `set -e` spares it.
+#[test]
+fn a_negated_job_keeps_its_status() {
+	for (script, expected) in [
+		("! false & wait $!; echo st=$?", "st=1\n"),
+		("! ( exit 3 ) & wait $!; echo st=$?", "st=3\n"),
+		("! : | { exit 4; } & wait $!; echo st=$?", "st=4\n"),
+		("! false && : & wait $!; echo st=$?", "st=0\n"),
+		("{ ! :; } & wait $!; echo st=$?", "st=1\n"),
+		("set -e; ! { false; echo on; } & wait $!; echo st=$?", "on\nst=0\n"),
+	] {
+		let (out, err, status) = run(script);
+		assert_eq!((out.as_str(), err.as_str(), status), (expected, "", 0), "{script}");
+	}
+}
+
 /// bash forks once for `( … ) &`, so `$!` is the subshell's own pid. Failure
 /// modes of running it in the job's vproc: the status it starts with counts
 /// as its failure, the job reports one the subshell already reported (`ERR`),

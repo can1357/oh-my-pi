@@ -4049,8 +4049,8 @@ fn bang_stage(unit: &Unit, entry: u32) -> Option<BangStage> {
 	if code(entry) == Some(Opcode::Exec) && code(entry + 1) == Some(Opcode::SubExit) {
 		return Some(BangStage::Lone);
 	}
-	// `time` and `!` wrap the pipeline's spawn: `[TimeStart] Spawn …
-	// [Not] [TimeEnd]`, then the job's `SubExit`.
+	// `time` wraps the pipeline's spawn: `[TimeStart] Spawn … [TimeEnd]`,
+	// then the job's `SubExit`.
 	let at = if code(entry) == Some(Opcode::TimeStart) {
 		entry + 1
 	} else {
@@ -4062,10 +4062,8 @@ fn bang_stage(unit: &Unit, entry: u32) -> Option<BangStage> {
 		&& spawn.kind == SpawnKind::Pipeline
 	{
 		let mut end = spawn.end;
-		for wrap in [Opcode::Not, Opcode::TimeEnd] {
-			if code(end) == Some(wrap) {
-				end += 1;
-			}
+		if code(end) == Some(Opcode::TimeEnd) {
+			end += 1;
 		}
 		if code(end) == Some(Opcode::SubExit) {
 			return Some(BangStage::Pipeline);
@@ -4086,20 +4084,6 @@ fn bang_stage(unit: &Unit, entry: u32) -> Option<BangStage> {
 			|w| matches!(w.parts.as_slice(), [ir::Part::Lit(name)] if name.as_slice() == b"exec"),
 		);
 	(group && exec).then_some(BangStage::Exec)
-}
-
-/// Whether the pipeline started at `pc` is all of a background job.
-pub(super) fn is_pipeline_job(unit: &Unit, pc: u32) -> bool {
-	// The job starts one op earlier under `time`.
-	let entry = pc
-		.checked_sub(1)
-		.filter(|&at| unit.ops[at as usize].code == Opcode::TimeStart)
-		.unwrap_or(pc);
-	bang_stage(unit, entry) == Some(BangStage::Pipeline)
-		&& unit
-			.spawns
-			.iter()
-			.any(|s| s.kind == SpawnKind::Background && s.stages[0].entry == entry)
 }
 
 /// The pipeline a background job's body is ([`BangStage::Pipeline`])
@@ -4160,9 +4144,8 @@ fn stage_node(unit: &Unit, info: &ir::SpawnIr, i: usize) -> Option<u32> {
 /// `Spawn`: start children; wait for subshells and pipelines.
 fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: Op) -> Flow {
 	let info = &unit.spawns[op.a as usize];
-	// A last stage the job runs itself (`lastpipe`) still needs a child: the
-	// job goes on after it.
-	if op.flags & Op::WHOLE != 0 && top_frame(vp).kind == FrameKind::Subshell {
+	let whole = op.flags & Op::WHOLE != 0;
+	if whole && info.kind == SpawnKind::Subshell {
 		let frame = top_frame(vp);
 		let line = (unit.line + end_line(unit, op.node)).saturating_sub(frame.line_shift);
 		frame.subshell_line = Some(line);
@@ -4331,16 +4314,17 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 			SpawnKind::Pipeline => {
 				let n = info.stages.len();
 				let tap = cx.host.pipe_tap(vp.lineage.unit);
-				// `lastpipe` without job control: the last stage runs here. zsh
-				// runs it in the current shell but under sh emulation
-				// (`execcmd_exec`'s `last1 == 2 && input &&
+				// `lastpipe` without job control: the last stage runs here, unless
+				// the pipeline is a job. zsh runs it in the current shell but
+				// under sh emulation (`execcmd_exec`'s `last1 == 2 && input &&
 				// EMULATION(EMULATE_SH)`).
-				let lastpipe = if unit.mode.dialect() == Dialect::Zsh {
-					vp.mode != ModeId::ZshSh
-				} else {
-					state::option(&mut k.root, cx.store, vp, OptId::Lastpipe).unwrap_or(false)
-						&& !job_control(k, cx, vp)
-				};
+				let lastpipe = !whole
+					&& if unit.mode.dialect() == Dialect::Zsh {
+						vp.mode != ModeId::ZshSh
+					} else {
+						state::option(&mut k.root, cx.store, vp, OptId::Lastpipe).unwrap_or(false)
+							&& !job_control(k, cx, vp)
+					};
 				let mut stdin = vp.fds.get(0).cloned();
 				for (i, stage) in info.stages.iter().enumerate() {
 					if lastpipe && i + 1 == n {
@@ -4412,6 +4396,9 @@ fn spawn(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, unit: &Arc<Unit>, op: 
 						.map(|(&child, s)| (child, s.entry))
 						.collect();
 					retarget_bang(k, vp.vpid, unit, &stages);
+				}
+				if whole && let Some(&last) = children.last() {
+					k.pid_owners.push((vp.vpid.0, last, vp.vpid));
 				}
 				k.emit_op(cx, vp, op.node, EventData::Pipeline { stages: &children });
 			},
