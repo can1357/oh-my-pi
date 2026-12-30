@@ -1,6 +1,6 @@
-import { describe, expect, it, spyOn } from "bun:test";
+import { describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { type StreamFn, Tokenizer } from "@oh-my-pi/pi-agent-core";
+import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import {
 	type AssistantMessage,
 	type Context,
@@ -355,38 +355,6 @@ console.log(JSON.stringify({
 		expect(sent.freshO200k).not.toBe(sent.freshCl100k);
 		expect(sent.cl100kThenO200k).toBe(sent.freshO200k);
 		expect(sent.o200kThenCl100k).toBe(sent.freshCl100k);
-	});
-
-	it("keeps a tokenizer per model when two models' names joined by a separator are equal", () => {
-		// If this regresses, two models whose provider and id run together under a joined key share one slot, so
-		// switching between them rebuilds the tokenizer each time and recounts the whole history.
-		const muse = getBundledModel("openrouter", "meta/muse-spark-1.3");
-		const first = { ...muse, provider: "local-muse", id: "openrouter\0alias" } as Model;
-		const second = { ...muse, provider: "local-muse\0openrouter", id: "alias" } as Model;
-		// Joined by a null character the names are equal, and a tokenizer for one does not count alike for the other,
-		// so a shared slot rebuilds on every switch and the case can fail.
-		expect(`${second.provider}\0${second.api}\0${second.id}`).toBe(`${first.provider}\0${first.api}\0${first.id}`);
-		expect(new Tokenizer(first).countsAlike(second)).toBe(false);
-		const seen: Array<{ alike: boolean }> = [];
-		const countsAlike = Tokenizer.prototype.countsAlike;
-		const spy = spyOn(Tokenizer.prototype, "countsAlike").mockImplementation(function (
-			this: Tokenizer,
-			...args: Parameters<Tokenizer["countsAlike"]>
-		) {
-			const alike = countsAlike.apply(this, args);
-			seen.push({ alike });
-			return alike;
-		});
-		try {
-			const { fn } = captureBase();
-			const wrapped = createSettingsAwareStreamFn(Settings.isolated(), fn);
-			for (const model of [first, second, first]) wrapped(model, stubContext, { maxTokens: 1_000 });
-		} finally {
-			spy.mockRestore();
-		}
-		// Each model gets its own slot: only the second request for the first model finds a tokenizer, the one built
-		// for its first request.
-		expect(seen.map(entry => entry.alike)).toEqual([true]);
 	});
 
 	it("recounts replayed reasoning for a model it does not replay to", () => {

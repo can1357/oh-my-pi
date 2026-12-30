@@ -195,12 +195,6 @@ function reasoningPayload(message: AgentMessage): "none" | "encrypted" | "opaque
 	return encrypted ? "encrypted" : "none";
 }
 
-/** Identity of the reader whose replayed reasoning a {@link Tokenizer} counts; equal keys count it alike. */
-export function reasoningReplayKey(model: TokenizerModel | null | undefined): string {
-	const reader = reasoningReplayReader(model);
-	return reader ? `${reader.api}\0${reader.provider}\0${reader.id}` : "";
-}
-
 /** Request state a {@link Tokenizer} counts for, beyond its model. */
 export interface TokenizerOptions {
 	/**
@@ -430,7 +424,6 @@ export class Tokenizer {
 	readonly #opaqueReplayPolicy: "none" | "optional" | "always";
 	/** Claude's own API and prefix-bound hosts keep another model's signature from their deployment. */
 	readonly #readsDeploymentSignatures: boolean;
-	readonly reasoningReplayKey: string;
 	/** How the reader bills replayed signed thinking (catalog `thinking-replay-tokens`). */
 	readonly thinkingReplayTokens: ThinkingReplayTokens;
 	/** Whether the counted request replays native Responses history; see {@link TokenizerOptions}. */
@@ -478,7 +471,6 @@ export class Tokenizer {
 		this.#dropsCompletionsThinking = completionsDropsOwnThinking(model);
 		this.#opaqueReplayPolicy = opaqueReplayPolicy(model);
 		this.#readsDeploymentSignatures = readsDeploymentSignatures(model);
-		this.reasoningReplayKey = reasoningReplayKey(model);
 		this.thinkingReplayTokens = resolveThinkingReplayTokens(model ?? {});
 		this.nativeHistoryReplay = options?.nativeHistoryReplay ?? true;
 		this.#counter = createMessageCounter(messageCounterOptions(this.#encoding, this.#frameBilling, this.#model));
@@ -864,7 +856,6 @@ export class Tokenizer {
 			sendsAudio(model) === this.#sendsAudio &&
 			videoBudget(model) === this.#videoBudget &&
 			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
-			reasoningReplayKey(model) === this.reasoningReplayKey &&
 			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&
 			rebuiltThinkingTurns(model) === this.#rebuiltThinkingTurns &&
 			resolveThinkingReplayTokens(model ?? {}) === this.thinkingReplayTokens &&
