@@ -20,7 +20,12 @@ import type {
 	ToolChoice,
 	AnthropicFallbackCreditHandle,
 } from "@oh-my-pi/pi-ai";
-import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReason } from "@oh-my-pi/pi-ai";
+import {
+	calculateRateLimitBackoffMs,
+	isAnthropicModelCreditsRequired,
+	isBillingCapUsageLimit,
+	parseRateLimitReason,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -3739,7 +3744,10 @@ export class TurnRecovery {
 		if (!staleOpenAIResponsesReplayError && recordedUsageLimitOutcome) {
 			const rotated = recordedUsageLimitOutcome.switchedCredential && !retryBudgetExhausted;
 			let restored = false;
-			if (!rotated) {
+			// Model-only `credits_required` (`exhausted_included_allowance: false`) means
+			// the account's included allowance is still intact — redeeming a quota reset
+			// cannot unlock a model that requires paid usage credits.
+			if (!rotated && !isAnthropicModelCreditsRequired(errorMessage)) {
 				const resetAbortController = this.#armRetryWait();
 				const startedAtMs = Date.now();
 				const unblockAtMs = parsedRetryAfterMs === undefined ? undefined : startedAtMs + parsedRetryAfterMs;

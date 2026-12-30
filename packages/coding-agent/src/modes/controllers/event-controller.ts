@@ -1,5 +1,10 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type ImageContent,
+	isAnthropicModelCreditsRequired,
+	type ToolResultMessage,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
@@ -344,13 +349,19 @@ function mergeRules(rules: readonly NotificationRule[], added: readonly Notifica
  * throttle; the raw text stays in the transcript message and logs.
  */
 function usageLimitLabel(errorMessage: string, provider?: string, baseUrl?: string): string {
-	const resetMs = extractProviderRetryHint(provider, errorMessage, baseUrl);
+	const resetMs = isAnthropicModelCreditsRequired(errorMessage)
+		? undefined
+		: extractProviderRetryHint(provider, errorMessage, baseUrl);
 	const reset = resetMs !== undefined && resetMs > 0 ? `; resets in ${formatDuration(resetMs)}` : "";
-	return `${usageLimitSubject(provider)}${reset}`;
+	return `${usageLimitSubject(provider, errorMessage)}${reset}`;
 }
 
 /** {@link usageLimitLabel} without its reset time: `Anthropic account usage limit reached`. */
-function usageLimitSubject(provider?: string): string {
+function usageLimitSubject(provider?: string, errorMessage?: string): string {
+	if (isAnthropicModelCreditsRequired(errorMessage)) {
+		const prefix = provider ? `${provider.charAt(0).toUpperCase()}${provider.slice(1)} model` : "Model";
+		return `${prefix} requires paid usage credits (included allowance not exhausted)`;
+	}
 	const subject = provider ? `${provider.charAt(0).toUpperCase()}${provider.slice(1)} account` : "Account";
 	return `${subject} usage limit reached`;
 }
@@ -3751,16 +3762,18 @@ export class EventController {
 				? AIError.is(event.errorId, AIError.Flag.UsageLimit)
 				: AIError.isUsageLimit(event.errorMessage);
 		const startedAt = Date.now();
+		const modelCreditsRequired = isAnthropicModelCreditsRequired(event.errorMessage);
 		// A usage limit's reset counts down with the row instead of freezing at its first reading.
-		const resetMs = usageLimit
-			? extractProviderRetryHint(
-					provider,
-					event.errorMessage,
-					model?.provider === provider ? model?.baseUrl : undefined,
-				)
-			: undefined;
+		const resetMs =
+			usageLimit && !modelCreditsRequired
+				? extractProviderRetryHint(
+						provider,
+						event.errorMessage,
+						model?.provider === provider ? model?.baseUrl : undefined,
+					)
+				: undefined;
 		const reason = previewLine(
-			sanitizeText(usageLimit ? usageLimitSubject(provider) : event.errorMessage),
+			sanitizeText(usageLimit ? usageLimitSubject(provider, event.errorMessage) : event.errorMessage),
 			TRUNCATE_LENGTHS.CONTENT,
 		);
 		// Replaces the turn's row with the countdown.

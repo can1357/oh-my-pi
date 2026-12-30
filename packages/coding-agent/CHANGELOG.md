@@ -7,6 +7,10 @@
 - Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
 - Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
 
+### Fixed
+
+- Model-only Anthropic `credits_required` errors now show a paid usage credits notice instead of "account usage limit reached" and skip quota reset redemption, while sibling credential rotation and fail-fast handling remain intact ([#24895](https://github.com/can1357/oh-my-pi/pull/24895), [#24295](https://github.com/can1357/oh-my-pi/issues/24295)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added

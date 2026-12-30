@@ -4,6 +4,7 @@ import { classify, Flag, is, isUsageLimit, retriable } from "@oh-my-pi/pi-ai/err
 import {
 	calculateRateLimitBackoffMs,
 	is402BillingCapBody,
+	isAnthropicModelCreditsRequired,
 	isBillingCapUsageLimit,
 	isConcurrencyCapExclusion,
 	isModelScopedLimitText,
@@ -212,7 +213,7 @@ describe("parseRateLimitReason", () => {
 		[ACCOUNT_RATE_LIMIT, "QUOTA_EXHAUSTED"],
 		[MONTHLY_SPEND, "QUOTA_EXHAUSTED"],
 		[CREDITS_REQUIRED, "QUOTA_EXHAUSTED"],
-		[CREDITS_REQUIRED_MODEL_ONLY, "UNKNOWN"],
+		[CREDITS_REQUIRED_MODEL_ONLY, "QUOTA_EXHAUSTED"],
 		[OPENCODE_BALANCE, "QUOTA_EXHAUSTED"],
 		[OPENCODE_GO_WINDOW, "QUOTA_EXHAUSTED"],
 		[XAI_CREDITS, "QUOTA_EXHAUSTED"],
@@ -238,6 +239,25 @@ describe("parseRateLimitReason", () => {
 		expect(parseRateLimitReason("500 Failed to fetch usage credits from billing service")).not.toBe(
 			"QUOTA_EXHAUSTED",
 		);
+	});
+
+	it("detects model-only Anthropic credits_required from an unexhausted included allowance", () => {
+		expect(isAnthropicModelCreditsRequired(CREDITS_REQUIRED_MODEL_ONLY)).toBe(true);
+		expect(
+			isAnthropicModelCreditsRequired(
+				'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required", exhausted_included_allowance: false}}}',
+			),
+		).toBe(true);
+		expect(isAnthropicModelCreditsRequired(CREDITS_REQUIRED)).toBe(false);
+		expect(
+			isAnthropicModelCreditsRequired(
+				'429 {"type":"error","error":{"type":"rate_limit_error","message":"Usage credits are required for this model.","details":{"error_code":"credits_required","exhausted_included_allowance":true}}}',
+			),
+		).toBe(false);
+		expect(isAnthropicModelCreditsRequired('429 {"error":{"details":{"exhausted_included_allowance":false}}}')).toBe(
+			false,
+		);
+		expect(isAnthropicModelCreditsRequired(undefined)).toBe(false);
 	});
 
 	const tooMany = "Too many requests";
@@ -339,6 +359,7 @@ describe("isUsageLimit", () => {
 		["OpenCode Go balance", OPENCODE_BALANCE, true],
 		["OpenCode Go window", OPENCODE_GO_WINDOW, true],
 		["Anthropic monthly spend (#4787)", MONTHLY_SPEND, true],
+		["Anthropic model-only credits_required", withStatus(CREDITS_REQUIRED_MODEL_ONLY, 429), true],
 		// #13090: Google's "spending cap" wording.
 		["monthly spending cap", "Google API error (429): Your project has exceeded its monthly spending cap.", true],
 		["quota reached", "quota reached", true],
@@ -491,7 +512,7 @@ describe("isUsageLimitOutcome", () => {
 		[402, CONCURRENT_REACHED, true],
 		[429, CONCURRENT_REACHED, false],
 		[429, CREDITS_REQUIRED, true],
-		[429, CREDITS_REQUIRED_MODEL_ONLY, false],
+		[429, CREDITS_REQUIRED_MODEL_ONLY, true],
 		[500, "500 Failed to fetch usage credits from billing service", false],
 		[429, "429 Usage credits are limited per minute for this workspace", false],
 		...[
@@ -509,10 +530,19 @@ describe("isUsageLimitOutcome", () => {
 		expect(matchesUsageLimitText("Cursor USAGE_PRICING_REQUIRED_CHANGEABLE: Switch to a different model")).toBe(
 			false,
 		);
-		expect(matchesUsageLimitText(CREDITS_REQUIRED_MODEL_ONLY)).toBe(false);
-		expect(isBillingCapUsageLimit(429, CREDITS_REQUIRED_MODEL_ONLY)).toBe(false);
 		expect(matchesUsageLimitText("500 Failed to fetch usage credits from billing service")).toBe(false);
 		expect(calculateRateLimitBackoffMs(parseRateLimitReason(TPM_EXHAUSTED))).toBeLessThanOrEqual(60_000);
+	});
+
+	it("keeps usage-limit, quota, and billing-cap verdicts for model-only Anthropic credits_required", () => {
+		const handled = http(CREDITS_REQUIRED_MODEL_ONLY, 429);
+		const id = classify(handled);
+		expect(is(id, Flag.UsageLimit)).toBe(true);
+		expect(isUsageLimit(handled)).toBe(true);
+		expect(isUsageLimitOutcome(429, CREDITS_REQUIRED_MODEL_ONLY)).toBe(true);
+		expect(matchesUsageLimitText(CREDITS_REQUIRED_MODEL_ONLY)).toBe(true);
+		expect(isBillingCapUsageLimit(429, CREDITS_REQUIRED_MODEL_ONLY)).toBe(true);
+		expect(parseRateLimitReason(CREDITS_REQUIRED_MODEL_ONLY)).toBe("QUOTA_EXHAUSTED");
 	});
 
 	it("model-scopes only Devin's per-model rate limit, not its free-model limit of unstated breadth", () => {
