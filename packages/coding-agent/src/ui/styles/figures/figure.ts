@@ -84,7 +84,7 @@ defineRolePainter("text", "omp.figure.pending", (node, cx) => {
 /** A frame's `[Visit]` link to its page (a local page by its `file:` URL), drawn where the terminal draws links. */
 const VISIT = "[Visit]";
 
-function paintEmbed(node: UiNode, cx: PaintContext): Block {
+export function paintEmbed(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<EmbedTerm>(node);
 	const picture = node.kind === "image" ? propsOf<{ blob: string; w: number; h: number }>(node) : term.still;
 	const label = sanitizeText(term.label ?? "").replace(/\s+/g, " ");

@@ -33,13 +33,21 @@ export class SubagentSpawnSignal {
 	#reported = 0;
 
 	/**
+	 * A new assistant message begins. The agent loop announces it as `message_start`, so the
+	 * stream's own `start` event reaches {@link observe} only when a stream restarts in place.
+	 */
+	reset(): void {
+		this.#calls.clear();
+		this.#reported = 0;
+	}
+
+	/**
 	 * Feed one streamed assistant event; returns the number of spawns the message's tool
 	 * calls are expected to make whenever it grows, else `undefined`.
 	 */
 	observe(event: AssistantMessageEvent): number | undefined {
 		if (event.type === "start") {
-			this.#calls.clear();
-			this.#reported = 0;
+			this.reset();
 			return undefined;
 		}
 		if (event.type !== "toolcall_start" && event.type !== "toolcall_delta") return undefined;

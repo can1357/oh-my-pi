@@ -275,6 +275,9 @@ export class PythonKernel extends BaseKernel {
 			interruptPayload: msgId => JSON.stringify({ type: "interrupt", id: msgId }),
 			interruptEscalationMs: INTERRUPT_ESCALATION_MS,
 			shutdownGraceMs: SHUTDOWN_GRACE_MS,
+			// `_serve_windows` reads stdin only between cells and `interrupt()` signals a process-wide
+			// event: hold queued cells on the host so cancelling one never signals the active cell.
+			serializeExecutions: () => process.platform === "win32",
 			buildPayload: (code, msgId, opts) =>
 				JSON.stringify({
 					id: msgId,

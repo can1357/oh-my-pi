@@ -12,13 +12,13 @@
  */
 import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { sanitizeDisplayLine, sanitizeDisplayText } from "../../../extensibility/inventory/display-text";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import type { BtwHistoryRecord, BtwHistoryTurn } from "../../../session/btw-history-model";
 import { getBtwLatestTurn } from "../../../session/btw-history-model";
 import { BtwImages, btwQuestionText } from "./btw-question";
 import "../../styles/panels/btw-history-panel";
-import { BtwInjectAnswer } from "./btw-answer";
+import { BtwInjectAnswer, sideMarkdown, type SideAnswerSecrets, SideText } from "./btw-answer";
+import { SideFigures } from "./btw-figures";
 import {
 	type BtwHistoryModel,
 	DATE_FORMAT,
@@ -98,7 +98,7 @@ function HistoryList(props: { readonly model: BtwHistoryModel }): JSXNode {
 					const detail: TspSpan[] = [{ s: "mono", t: listStamp(record.createdAt, now) }];
 					if (followUps > 0) detail.push({ t: ` · ${followUps} follow-up${followUps === 1 ? "" : "s"}` });
 					// The topic is markdown: its `code` reads as mono, without the backticks.
-					const label = sanitizeDisplayLine(topicLabel(record))
+					const label = topicLabel(record, model.options.obfuscator)
 						.split(/`([^`]+)`/)
 						.flatMap((part, index): TspSpan[] =>
 							part ? [index % 2 === 1 ? { s: "mono", t: part } : { t: part }] : [],
@@ -122,7 +122,12 @@ function Turn(props: {
 	readonly showImages?: Accessor<boolean>;
 	readonly index: number;
 	readonly block: InjectBlock | undefined;
+	readonly sendAction?: string;
+	readonly sendKey?: string;
 	readonly topicCreatedAt: number;
+	readonly obfuscator?: SideAnswerSecrets;
+	readonly figures?: SideFigures;
+	readonly scope: string;
 }): JSXNode {
 	const { turn, index, block } = props;
 	// A follow-up asked on the topic's day needs only its time.
@@ -144,9 +149,25 @@ function Turn(props: {
 	// A failed turn with no text says only why it failed.
 	if (turn.answer.trim() || !turn.error) {
 		answer = block ? (
-			<BtwInjectAnswer parts={block.parts} state={block.state} stream={stream} />
+			<BtwInjectAnswer
+				parts={block.parts}
+				state={block.state}
+				stream={stream}
+				fallbackText={btwQuestionText(turn)}
+				sendAction={props.sendAction}
+				sendKey={props.sendKey}
+				obfuscator={props.obfuscator}
+				figures={props.figures}
+				scope={props.scope}
+			/>
 		) : turn.answer.trim() ? (
-			<md text={sanitizeDisplayText(turn.answer)} stream={stream} />
+			<SideText
+				text={turn.answer}
+				stream={stream}
+				obfuscator={props.obfuscator}
+				figures={props.figures}
+				scope={props.scope}
+			/>
 		) : (
 			<text role="omp.btw.pending" spans={[{ s: "dim", t: stream ? "Thinking…" : "No answer text." }]} />
 		);
@@ -154,7 +175,7 @@ function Turn(props: {
 	return (
 		<col key={`turn-${index}`} role="omp.btw.turn">
 			<md
-				text={sanitizeDisplayText(btwQuestionText(turn))}
+				{...sideMarkdown(btwQuestionText(turn), props.obfuscator)}
 				role={index === 0 ? "omp.btw.question" : "omp.btw.followup"}
 			/>
 			{props.showImages && <BtwImages images={turn.images} showImages={props.showImages} />}
@@ -202,19 +223,33 @@ function Composer(props: { readonly model: BtwHistoryModel; readonly composer: F
 	);
 }
 
-function Thread(props: { readonly model: BtwHistoryModel; readonly record: BtwHistoryRecord }): JSXNode {
+function Thread(props: {
+	readonly model: BtwHistoryModel;
+	readonly record: BtwHistoryRecord;
+	readonly figures?: SideFigures;
+}): JSXNode {
 	const { model, record } = props;
+	const turns = displayTurns(record);
+	const canInject = model.canInject(record);
 	return (
 		<col key="thread" role="omp.btw.thread">
-			{displayTurns(record).map((turn, index) => (
-				<Turn
-					turn={turn}
-					showImages={model.options.showImages}
-					index={index}
-					block={model.injectBlock(record, turn, index)}
-					topicCreatedAt={record.createdAt}
-				/>
-			))}
+			{turns.map((turn, index) => {
+				const isLatest = index === turns.length - 1;
+				return (
+					<Turn
+						turn={turn}
+						showImages={model.options.showImages}
+						index={index}
+						block={model.injectBlock(record, turn, index)}
+						sendAction={isLatest && canInject ? "inject" : undefined}
+						sendKey={isLatest && canInject ? model.injectKey : undefined}
+						topicCreatedAt={record.createdAt}
+						obfuscator={model.options.obfuscator}
+						figures={props.figures}
+						scope={`${record.id}/${index}`}
+					/>
+				);
+			})}
 			{model.composer && <Composer model={model} composer={model.composer} />}
 		</col>
 	);
@@ -243,7 +278,7 @@ function Actions(props: { readonly model: BtwHistoryModel; readonly record: BtwH
 	return (
 		<row key="actions" role="omp.actions" align="center" gap="sm">
 			{running && <Button label="Stop answer" act="stop" shortcut={hides ? "x" : cancelKey} />}
-			{model.canInject(record) && <Button label="Inject into main" act="inject" shortcut={model.injectKey} />}
+			{model.canInject(record) && <Button label="Send as steer" act="inject" shortcut={model.injectKey} />}
 			{model.canBranch(record) && <Button label="Branch to chat" act="branch" shortcut="b" />}
 			{model.canCopy(record) && [
 				<Button label={copied ? "Copy again" : "Copy answer"} act="copy-answer" shortcut="c" />,
@@ -259,8 +294,10 @@ function Actions(props: { readonly model: BtwHistoryModel; readonly record: BtwH
 
 export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSXNode {
 	const { model } = props;
+	const figures = model.options.figures && new SideFigures(model.options.figures);
 	return () => {
 		model.rev();
+		figures?.track();
 		return untrack(() => {
 			const record = model.selected();
 			return (
@@ -290,7 +327,7 @@ export function BtwHistoryPanel(props: { readonly model: BtwHistoryModel }): JSX
 								min={{ w: 0 }}
 								scroll={model.nativeScroll}
 							>
-								<Thread model={model} record={record} />
+								<Thread model={model} record={record} figures={figures} />
 							</col>
 						</row>
 					) : (

@@ -20,7 +20,7 @@ import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { $env, isRecord, logger, Snowflake, stringifyJsonLine, toError } from "@oh-my-pi/pi-utils";
-import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
+import { modelPresetsState } from "../../config/model-presets";
 import { COMPUTER_PRELUDE } from "../../eval/mentionable-preludes";
 import {
 	type ExtensionAskDialogQuestion,
@@ -61,6 +61,7 @@ import {
 } from "../view-model/prompt/word-completion";
 import { requestTextPrediction, textPredictionBackend } from "../../predict/client";
 import { type AgentSession, type NavigateTreeResult, SessionBusyError } from "../../session/agent-session";
+import { computeSessionContextCategories } from "../../session/context-view";
 import type { AgentSessionHandle } from "../../session/agent-session-handle";
 import { agentMesh } from "../../irc/mesh";
 import { disposeLocalMcpHost } from "../../mcp/host/local";
@@ -2307,13 +2308,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	// `--no-ui` hosts show no dialogs, so they cannot approve a plan (see `setPlanMode` below).
 	const hostFeatures: Record<SlashCommandHostFeature, boolean> = { plan: !options.headless, loop: true, goal: true };
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
-	const reloadPluginState = async () => {
-		const cwd = session.sessionManager.getCwd();
-		const projectPath = await resolveActiveProjectRegistryPath(cwd);
-		clearPluginRootsAndCaches(projectPath ? [projectPath] : undefined);
-		await session.refreshSkillsAndCommands();
-		await emitAvailableCommandsUpdate();
-	};
 	const emitAvailableCommandsUpdate = async () => {
 		output({ type: "available_commands_update", commands: await getAvailableCommands() });
 	};
@@ -2409,7 +2403,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 							cwd: session.sessionManager.getCwd(),
 							output: commandOutput => output({ type: "command_output", text: commandOutput }),
 							refreshCommands: emitAvailableCommandsUpdate,
-							reloadPlugins: reloadPluginState,
+							reloadPlugins: restartExtensions =>
+								session.reloadSources(restartExtensions, { refreshCommands: emitAvailableCommandsUpdate }),
 							mcpManager: options.mcpManager,
 							reconnectMcpServer: options.mcpManager
 								? async (mcpName, selected) => {
@@ -2897,6 +2892,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 						examples: tool.examples,
 					})),
 					contextUsage: session.getContextUsage(),
+					modelPresets: modelPresetsState(session.settings),
+					compactionBoundaries: session.compactionBoundaries,
 					goal: session.getGoalModeState() ?? null,
 					loop: loopController.state,
 				};
@@ -3273,6 +3270,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				await session.hydratePersistedSubagents();
 				const stats = session.getSessionStats();
 				return success(id, "get_session_stats", stats);
+			}
+
+			case "get_context_breakdown": {
+				const breakdown = computeSessionContextCategories(session);
+				if (!breakdown) {
+					return error(
+						id,
+						"get_context_breakdown",
+						"Context usage is unavailable: no model is selected or its context window is unknown",
+					);
+				}
+				return success(id, "get_context_breakdown", breakdown);
 			}
 
 			case "get_session_lease": {

@@ -9,7 +9,7 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { AuthGatewayTunnel, AuthGatewayTunnelSocket } from "@oh-my-pi/pi-ai/auth-gateway";
 import { isContextOverflow } from "@oh-my-pi/pi-ai/error";
-import { TUNNEL_SUBPROTOCOL } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
+import { TUNNEL_MIN_BUN_VERSION, TUNNEL_SUBPROTOCOL } from "@oh-my-pi/pi-ai/providers/delta-tunnel-frame";
 import { configureProviderStoreResponses } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -551,7 +551,8 @@ describe("createSettingsAwareStreamFn", () => {
 	});
 });
 
-describe("providers.deltaTunnel", () => {
+// `tunnelFetch` stays on HTTP on Bun older than TUNNEL_MIN_BUN_VERSION (package engines still permit 1.4.4).
+describe.skipIf(Bun.semver.order(Bun.version, TUNNEL_MIN_BUN_VERSION) < 0)("providers.deltaTunnel", () => {
 	const chatReply = [
 		{ id: "c1", choices: [{ index: 0, delta: { role: "assistant", content: "ok" } }] },
 		{ id: "c1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] },

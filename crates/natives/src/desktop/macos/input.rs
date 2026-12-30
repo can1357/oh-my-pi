@@ -1051,6 +1051,7 @@ fn element_keys(
 		send()?;
 		return Ok(ElementDelivery::Delivered);
 	};
+	control::check()?;
 	control::intervention::check_press()?;
 	let deadline = Instant::now() + ELEMENT_FOCUS_TIMEOUT;
 	keys_after_focus(
@@ -1932,7 +1933,7 @@ fn keys_reach(
 /// and Chromium ignores its clicks, until it believes it is active. The
 /// application-activated event `AppKit` builds for a real activation gives it
 /// that belief, and [`activate_then_await`] waits until an inactive
-/// application reports it; a press and release just outside the window's
+/// application reports it; a press and release outside the window's
 /// frame then make exactly `wid` key among its windows without reaching any
 /// of its controls.
 /// `WindowServer`'s front process and key-focus application, which route the
@@ -1981,22 +1982,8 @@ pub(super) fn make_key_in_background(
 	still_behind_user(pid, wid, visit)?;
 	let is_key =
 		|| key_without_press(wid, ax::focused_window_id(pid), || ax::window_content(pid, window));
-	let location = std::cell::LazyCell::new(|| activating_press(window));
 	let press = |event_type: CGEventType, number: i64| -> CoreResult<()> {
-		let (location, local) = *location;
-		let event = mouse_event(source, event_type, location, CGMouseButton::Left)?;
-		skylight::set_fields(&event, &[
-			(FIELD_MOUSE_EVENT_NUMBER, number),
-			(FIELD_CLICK_STATE, 1),
-			(FIELD_PRESSURE, 255),
-			(FIELD_BUTTON_NUMBER, 0),
-			(FIELD_SUBTYPE, SUBTYPE_TOUCH),
-			(FIELD_WINDOW_NUMBER, i64::from(wid)),
-			(FIELD_WINDOW_CONTEXT, context),
-			(FIELD_WINDOW_UNDER_POINTER, i64::from(wid)),
-			(FIELD_WINDOW_UNDER_POINTER_THAT_CAN_HANDLE, i64::from(wid)),
-		])?;
-		skylight::set_window_location(&event, local)?;
+		let event = activating_press(source, wid, window, context, event_type, number)?;
 		skylight::post_activation(pid, &event)
 	};
 	activating_presses(purpose, focus_in_overlay, is_key, press)?;
@@ -2146,11 +2133,39 @@ const fn left_background(front: Option<libc::pid_t>, pid: libc::pid_t) -> bool {
 	}
 }
 
-/// Global and window-local points of the press that makes a window key: one
-/// point beyond its top-left corner, outside its frame.
-fn activating_press(window: &DesktopWindow) -> (CGPoint, CGPoint) {
-	let local = CGPoint::new(-1.0, -1.0);
-	(CGPoint::new(f64::from(window.x) + local.x, f64::from(window.y) + local.y), local)
+/// Window-local point of the presses sent outside a window's frame: the one
+/// that makes it key and [`background_left_click`]'s first. A resizable
+/// window takes a press just outside its frame as the start of a resize, and
+/// on macOS 27 it takes the point from this stamp: the window followed the
+/// next press's location, or replayed the press to the view the input reached.
+const OUTSIDE_WINDOW: CGPoint = CGPoint::new(-10_000.0, -10_000.0);
+
+/// The press (`event_type` down) or release that makes window `wid` key: one
+/// point beyond its top-left corner on the screen, stamped clear of its
+/// resize edge.
+fn activating_press(
+	source: &CGEventSource,
+	wid: u32,
+	window: &DesktopWindow,
+	context: i64,
+	event_type: CGEventType,
+	number: i64,
+) -> CoreResult<CFRetained<CGEvent>> {
+	let location = CGPoint::new(f64::from(window.x) - 1.0, f64::from(window.y) - 1.0);
+	let event = mouse_event(source, event_type, location, CGMouseButton::Left)?;
+	skylight::set_fields(&event, &[
+		(FIELD_MOUSE_EVENT_NUMBER, number),
+		(FIELD_CLICK_STATE, 1),
+		(FIELD_PRESSURE, 255),
+		(FIELD_BUTTON_NUMBER, 0),
+		(FIELD_SUBTYPE, SUBTYPE_TOUCH),
+		(FIELD_WINDOW_NUMBER, i64::from(wid)),
+		(FIELD_WINDOW_CONTEXT, context),
+		(FIELD_WINDOW_UNDER_POINTER, i64::from(wid)),
+		(FIELD_WINDOW_UNDER_POINTER_THAT_CAN_HANDLE, i64::from(wid)),
+	])?;
+	skylight::set_window_location(&event, OUTSIDE_WINDOW)?;
+	Ok(event)
 }
 
 /// Waits until `pid` reports `wid` as its focused window; the application
@@ -4018,10 +4033,11 @@ fn background_left_click(
 	post(CGEventType::MouseMoved, target, local, 2, 0, flags)?;
 	control::wait(Duration::from_millis(15))?;
 	before_press(false)?;
-	post(CGEventType::LeftMouseDown, offscreen, offscreen, 1, 1, unmodified)?;
+	post(CGEventType::LeftMouseDown, offscreen, OUTSIDE_WINDOW, 1, 1, unmodified)?;
 	let result = control::wait(Duration::from_millis(1));
-	let release =
-		control::cleanup(|| post(CGEventType::LeftMouseUp, offscreen, offscreen, 2, 1, unmodified));
+	let release = control::cleanup(|| {
+		post(CGEventType::LeftMouseUp, offscreen, OUTSIDE_WINDOW, 2, 1, unmodified)
+	});
 	skylight::after_cleanup(result, release)?;
 	control::wait(Duration::from_millis(100))?;
 	let count = count.max(1);
@@ -5386,7 +5402,11 @@ fn uncover(
 		match covering()? {
 			None => return Ok(()),
 			Some(owner) if Instant::now() >= deadline => {
-				let raise = raise_error.map_or_default(|error| format!(" ({error})"));
+				let raise = raise_error.map_or_default(|error| match error.code {
+					// The hit-test has settled what the app's reply left open.
+					ErrorCode::AxUnconfirmed => " (raising it did not uncover it)".to_owned(),
+					_ => format!(" ({error})"),
+				});
 				return Err(DesktopError::input_failed(format!(
 					"window {wid} stays covered by process {} at the takeover input point{raise}, so \
 					 the input would land on the covering window; no input was sent",
@@ -5553,23 +5573,10 @@ fn global_pointer(source: &CGEventSource, event: PointerEvent) -> CoreResult<()>
 			let (cg_button, down, up, _, number) = button_types(button);
 			warp_pointer(point)?;
 			let result = with_global_modifiers(source, modifiers, |flags| {
-				if flags != CGEventFlags::empty() {
-					// Primes cursor tracking with the modifiers down so a modified
-					// press extends the existing selection.
-					post_global_mouse(
-						source,
-						CGEventType::MouseMoved,
-						CGMouseButton::Left,
-						point,
-						0,
-						0,
-						flags,
-					)?;
-					control::wait(Duration::from_millis(12))?;
-				}
-				global_click_presses(
+				global_click(
 					count,
 					aimed_row_check(&PointerEvent::Click { x, y, button, count, modifiers }),
+					|| arrive(source, point, flags),
 					|pressed, click_state| {
 						post_global_mouse(
 							source,
@@ -5607,6 +5614,7 @@ fn global_pointer(source: &CGEventSource, event: PointerEvent) -> CoreResult<()>
 			warp_pointer(point)?;
 			let flags = held_flags(&keys);
 			with_held_keys(source, &keys, KEY_GAP, post_global, || {
+				arrive(source, point, flags)?;
 				control::bounded_hold(duration, |pressed| {
 					post_global_mouse(
 						source,
@@ -5625,13 +5633,26 @@ fn global_pointer(source: &CGEventSource, event: PointerEvent) -> CoreResult<()>
 	}
 }
 
-/// Recheck the aimed row immediately before every takeover press, retaining
-/// the release of each press that already went out.
-fn global_click_presses(
+/// Tells the target the pointer is at `point`, with `flags` held, and lets it
+/// handle that before a press there. A warp generates no mouse move, and an
+/// app that places a press where it last saw the pointer move, such as
+/// Blender, would press somewhere else; a modified press also extends the
+/// existing selection only after a move with the modifiers down.
+fn arrive(source: &CGEventSource, point: CGPoint, flags: CGEventFlags) -> CoreResult<()> {
+	post_global_mouse(source, CGEventType::MouseMoved, CGMouseButton::Left, point, 0, 0, flags)?;
+	control::wait(Duration::from_millis(12))
+}
+
+/// Takeover click: the pointer's arrival ([`arrive`]), then `count` presses.
+/// Rechecks the aimed row immediately before every press, retaining the
+/// release of each press that already went out.
+fn global_click(
 	count: u32,
 	before_press: impl Fn(bool) -> CoreResult<()>,
+	arrive: impl FnOnce() -> CoreResult<()>,
 	post: impl Fn(bool, i64) -> CoreResult<()>,
 ) -> CoreResult<()> {
+	arrive()?;
 	button_presses(count, || before_press(true), post)
 }
 
@@ -8704,6 +8725,46 @@ mod tests {
 	}
 
 	#[test]
+	fn presses_sent_outside_a_window_stay_off_its_resize_edge() {
+		// On the resize edge, macOS 27 resizes the window or replays the press.
+		type GetWindowLocation = unsafe extern "C" fn(*mut CGEvent) -> CGPoint;
+		let window_location: GetWindowLocation =
+			super::super::route::symbol(c"CGEventGetWindowLocation").expect("window location getter");
+		let stamp = |event: &CGEvent| {
+			// SAFETY: `event` is a live CGEvent.
+			unsafe { window_location(std::ptr::from_ref::<CGEvent>(event).cast_mut()) }
+		};
+		let source = source().expect("event source");
+		let window = background_window("Electron");
+		let activating = [(CGEventType::LeftMouseDown, 1), (CGEventType::LeftMouseUp, 2)].map(
+			|(event_type, number)| {
+				let event = activating_press(&source, 42, &window, 0, event_type, number);
+				stamp(&event.expect("activating press"))
+			},
+		);
+		assert!(activating.iter().all(|at| at.x < -100.0 && at.y < -100.0), "{activating:?}");
+		let presses = std::cell::RefCell::new(Vec::new());
+		background_left_click(
+			&source,
+			7,
+			42,
+			&window,
+			(10.0, 10.0, 1),
+			CGEventFlags::empty(),
+			|_| Ok(()),
+			|_, event: &CGEvent| {
+				if CGEvent::r#type(Some(event)) != CGEventType::MouseMoved {
+					presses.borrow_mut().push(stamp(event));
+				}
+				Ok(())
+			},
+		)
+		.expect("click");
+		let target = window_local(&window, 10.0, 10.0);
+		assert_eq!(*presses.borrow(), [activating[0], activating[1], target, target]);
+	}
+
+	#[test]
 	fn background_left_clicks_carry_the_time_they_are_posted() {
 		// A Chromium page whose click handler calls `history.pushState` lost its
 		// renderer to a click dated in the first second after boot.
@@ -9582,16 +9643,31 @@ mod tests {
 	fn row_action_takeover_rechecks_each_press() {
 		let lands = Cell::new(true);
 		let posted = std::cell::RefCell::new(Vec::new());
-		let error = global_click_presses(2, row_press_check(|| lands.get()), |pressed, state| {
-			posted.borrow_mut().push((pressed, state));
+		let arrive = || {
+			posted.borrow_mut().push(("arrive", 0));
+			Ok(())
+		};
+		let press = |pressed: bool, state: i64| {
+			posted
+				.borrow_mut()
+				.push((if pressed { "press" } else { "release" }, state));
 			if !pressed {
 				lands.set(false);
 			}
 			Ok(())
-		})
-		.unwrap_err();
+		};
+		let error = global_click(2, row_press_check(|| lands.get()), arrive, press).unwrap_err();
 		assert_eq!(error.code, crate::desktop::error::ErrorCode::InputFailed);
-		assert_eq!(*posted.borrow(), [(true, 1), (false, 1)]);
+		assert_eq!(*posted.borrow(), [("arrive", 0), ("press", 1), ("release", 1)]);
+		// The move can shift the rows, so the first press is checked after it.
+		lands.set(true);
+		let shift = || {
+			lands.set(false);
+			Ok(())
+		};
+		let press = |_: bool, _: i64| -> CoreResult<()> { panic!("pressed another row") };
+		let error = global_click(1, row_press_check(|| lands.get()), shift, press).unwrap_err();
+		assert_eq!(error.code, crate::desktop::error::ErrorCode::StaleRef);
 	}
 
 	#[test]

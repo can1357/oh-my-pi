@@ -9,6 +9,7 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import {
 	type ExtensionFactory,
 	ExtensionRunner,
@@ -19,6 +20,7 @@ import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { DEFAULT_COMPACTION_METHOD_ORDER } from "@oh-my-pi/pi-coding-agent/session/compaction";
 import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "../src/session/compaction/labels";
 import {
 	cfgCompactionEnabled,
@@ -27,9 +29,11 @@ import {
 	cfgCompactionMethodOrder,
 } from "@oh-my-pi/pi-coding-agent/session/context-settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { fileToolSession } from "./helpers/Ucodingagen24";
 
 const HANDOFF_SECRET = "HANDOFF_SECRET_TOKEN_12345";
 const HANDOFF_ARTIFACTS = new Bun.Glob("**/handoff-*.md");
@@ -257,6 +261,59 @@ describe("AgentSession handoff", () => {
 		expect(await Bun.file(sessionFile!).text()).toContain(JSON.stringify(handoffText));
 		expect(countEvents("auto_compaction_start")).toBe(0);
 		expect(countEvents("auto_compaction_end")).toBe(0);
+	});
+
+	it("marks only applied edits as modified in the handoff, including a partially rejected batch", async () => {
+		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "sloppy" }));
+		session.agent.setTools([new ReadTool(tools), new EditTool(tools, "sloppy")]);
+		for (const file of ["one.txt", "two.txt", "three.txt"]) await Bun.write(tempDir.join(file), "old\n");
+		const edit = (input: string) => ({ type: "toolCall" as const, name: "edit", arguments: { input } });
+		useMock([
+			{ content: [{ type: "toolCall", name: "read", arguments: { path: "one.txt:1" } }] },
+			{ content: [edit("@@:open one.txt\n@@:find\nold\n@@:rep\nnew")] },
+			{
+				content: [
+					edit("@@:open two.txt\n@@:find\nold\n@@:rep\nnew\n@@:open three.txt\n@@:find\nmissing\n@@:rep\nnew"),
+				],
+			},
+			{ content: ["Done"] },
+		]);
+		await session.prompt("Update the files");
+		mockHandoff();
+		const result = await session.compact(undefined, { mode: "handoff" });
+		expect(result.summary).toContain("one.txt (RW)");
+		expect(result.summary).toContain("two.txt (Write)");
+		expect(lastCompaction().details).toEqual({ readFiles: [], modifiedFiles: ["one.txt", "two.txt"] });
+	});
+
+	it("lists a wrapped direct edit path once, by its file name, in the handoff", async () => {
+		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "replace" }));
+		session.agent.setTools([new EditTool(tools, "replace")]);
+		await Bun.write(tempDir.join("one.txt"), "old\n");
+		const args = { path: "[one.txt]", old_string: "old", new_string: "new" };
+		useMock([{ content: [{ type: "toolCall", name: "edit", arguments: args }] }, { content: ["Done"] }]);
+		await session.prompt("Update the file");
+		expect(await Bun.file(tempDir.join("one.txt")).text()).toBe("new\n");
+		mockHandoff();
+		await session.compact(undefined, { mode: "handoff" });
+		expect(lastCompaction().details).toEqual({ readFiles: [], modifiedFiles: ["one.txt"] });
+	});
+
+	it("records deleted files and both ends of a move in the handoff even without changed lines", async () => {
+		const tools = fileToolSession(tempDir.path(), Settings.isolated({ "edit.mode": "apply_patch" }));
+		session.agent.setTools([new EditTool(tools, "apply_patch")]);
+		await Bun.write(tempDir.join("old.txt"), "old\n");
+		await Bun.write(tempDir.join("obsolete.txt"), "");
+		const input =
+			"*** Begin Patch\n*** Update File: old.txt\n*** Move to: new.txt\n*** Delete File: obsolete.txt\n*** End Patch";
+		useMock([{ content: [{ type: "toolCall", name: "edit", arguments: { input } }] }, { content: ["Done"] }]);
+		await session.prompt("Move and remove the files");
+		mockHandoff();
+		await session.compact(undefined, { mode: "handoff" });
+		expect(lastCompaction().details).toEqual({
+			readFiles: [],
+			modifiedFiles: ["new.txt", "obsolete.txt", "old.txt"],
+		});
 	});
 
 	it("applies the handoff before the next tool-loop request without losing its result or queued input", async () => {
@@ -611,15 +668,7 @@ describe("AgentSession handoff", () => {
 
 		session.setAutoCompactionEnabled(true);
 
-		expect(cfgCompactionMethodOrder.get(session.settings)).toEqual([
-			"remote",
-			"snapcompact",
-			"handoff",
-			"spotlight",
-			"shake",
-			"smolscan",
-			"soft",
-		]);
+		expect(cfgCompactionMethodOrder.get(session.settings)).toEqual(DEFAULT_COMPACTION_METHOD_ORDER);
 		expect(session.autoCompactionEnabled).toBe(true);
 	});
 

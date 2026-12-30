@@ -219,6 +219,7 @@ fn set_order(i: &mut Interp<'_>, class: &str, order: &str) -> PResult<Ret> {
 	if !matches!(order, "c3" | "dfs") { return Err(i.die_msg(format!("Invalid mro name: '{order}'"))); }
 	if !i.has_package(class) { i.hv(&format!("{class}::")); }
 	i.hv("mro::MRO").entries_mut().insert(key(class), new_sv(Value::str(order)));
+	i.mark_package_changed(class);
 	Ok(Ret::empty())
 }
 fn key(name: &str) -> HKey { HKey::new(&PStr::from_str(name)) }
@@ -326,7 +327,7 @@ pub(super) fn autodie_result(i: &mut Interp<'_>, name: &str, result: PResult<Ret
 	let message = format!("Can't {name}: '{}' at {} line {}\n", errno.to_pstr().to_string_lossy(), loc.file, loc.line);
 	for (keyname, v) in [("message", Value::str(&message)), ("errno", errno), ("context", Value::str(context)),
 		("function", Value::str(&format!("CORE::{name}"))), ("return", value), ("package", Value::str(&package)),
-		("file", Value::str(&loc.file)), ("line", Value::Int(loc.line.into()))]
+		("file", Value::native(&loc.file)), ("line", Value::Int(loc.line.into()))]
 	{ h.entries_mut().insert(key(keyname), new_sv(v)); }
 	let exception = Ref::Hash(h);
 	exception.bless(Rc::from(if name == "system" { "autodie::exception::system" } else { "autodie::exception" }));
