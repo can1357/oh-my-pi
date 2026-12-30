@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a macOS crash when pasting from the clipboard ([#25121](https://github.com/can1357/oh-my-pi/issues/25121)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
