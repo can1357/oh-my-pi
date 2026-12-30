@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import * as ai from "@oh-my-pi/pi-ai";
+import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import type { CompactionMethod } from "@oh-my-pi/pi-coding-agent/session/compaction/types";
 import { cfgCompactionMethodOrder } from "@oh-my-pi/pi-coding-agent/session/context-settings";
@@ -140,6 +141,23 @@ describe("automatic compaction method chain", () => {
 		expect(state.stopHooks).toBe(stops);
 	});
 
+	it("keeps follow-up turns blocked when the final reply lands in the speculation grace band", async () => {
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		const responses = [
+			{ ...toolCallResponse("noop", {}, "a-0"), usage: { input: 150_000 } },
+			{ content: ["done"], usage: { input: 105_000 } },
+		];
+		const state = await start(["soft"], responses, undefined, false);
+
+		await state.session.prompt("one");
+		await state.session.waitForIdle();
+		// The pass at the tool boundary failed, so the turn's end runs the blocking pass again rather than
+		// leaving a background summary to stand in for it.
+		expect(state.passesBefore).toEqual([1, 2]);
+		expect(state.notices).toEqual([FAILED]);
+		expect(state.stopHooks).toBe(0);
+	});
+
 	it("sends a prompt that takes context over the ceiling", async () => {
 		const state = await start(["shake"], [{ content: ["done"], usage: { input: 190_000 } }]);
 
@@ -234,6 +252,31 @@ describe("automatic compaction method chain", () => {
 		// The rescue moved the large result out of context, so the pass succeeded.
 		expect(JSON.stringify(state.session.messages)).not.toContain(words(50_000).slice(-200));
 		expect(state.notices).toEqual([]);
+	});
+
+	it("shortens text before it removes images when shake frees too little", async () => {
+		const image: ImageContent = { type: "image", data: "iVBORw0KGgo", mimeType: "image/png" };
+		const responses = [...overTrigger("a", 1).slice(0, 1), { content: ["done"], usage: { input: 1_000 } }];
+		const state = await start(["shake", "soft"], responses, manager => {
+			manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+			manager.appendMessage(assistantMessage("first answer"));
+		});
+		const [tool] = state.session.agent.state.tools;
+		vi.spyOn(tool!, "execute").mockResolvedValue({ content: [{ type: "text", text: words(50_000) }, image] });
+		vi.spyOn(state.session, "shake").mockResolvedValueOnce({
+			mode: "elide",
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 5_000,
+		});
+
+		await state.session.prompt("one");
+		await state.session.waitForIdle();
+
+		const sent = JSON.stringify(state.session.messages);
+		expect(sent).toContain(image.data);
+		expect(sent).not.toContain(words(50_000).slice(-200));
+		expect(state.methods).toEqual(["shake", "context-full"]);
 	});
 
 	it("gives a model that replaced the measured one mid-run its own pass at the next step", async () => {

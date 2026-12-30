@@ -10,6 +10,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { GLOBAL_SCOPE } from "../../src/daemon/protocol";
 import { readStoredUnits } from "../../src/daemon/store";
+import { shellProcessCommand } from "../../src/exec/shell-process";
+import { quotePosixArgv } from "../../src/utils/shell-quote";
 import { type DaemonConn, pidAlive, shProc, TestDaemon, until } from "../fixtures/daemon-proc-harness";
 
 let daemon: TestDaemon | undefined;
@@ -86,6 +88,24 @@ describe.skipIf(process.platform === "win32")("daemon store", () => {
 		expect(readStoredUnits(missing)).toEqual([]);
 		expect(fs.existsSync(missing)).toBe(false);
 	});
+
+	it("crash recovery lets a leftover shell service handle TERM once", async () => {
+		const { daemon: d, conn, root } = await startDaemon();
+		const handler = path.join(import.meta.dir, "../fixtures/service-term-handler.ts");
+		const command = quotePosixArgv([process.execPath, handler, "150"]);
+		const { unit } = await conn.openProc("leftover", {
+			...shellProcessCommand({ command, cwd: root }),
+			cwd: root,
+			env: { PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: root },
+			pty: false,
+			ready: { log: "^ready$", timeoutMs: 5_000 },
+		});
+		await d.kill();
+		expect(pidAlive(unit.pids[0])).toBe(true);
+		await d.spawn();
+		expect(await Bun.file(path.join(root, "cleaned")).text()).toBe("1");
+		expect(pidAlive(unit.pids[0])).toBe(false);
+	}, 30_000);
 
 	it("after a daemon crash and restart, a live pipe unit is reported exited and its orphan killed, while a hold: detached unit is re-adopted with its log kept", async () => {
 		const { daemon: d, conn, root } = await startDaemon();

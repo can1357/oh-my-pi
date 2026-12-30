@@ -206,6 +206,32 @@ describe("executeBash", () => {
 		expect(result.trace?.status).toBe(0);
 	});
 
+	it("drops a live update that lands after the run settled", async () => {
+		const release = path.join(tempDir, "release");
+		const nativeSnapshotSince = piNatives.RunTrace.prototype.snapshotSince;
+		const settled = Promise.withResolvers<void>();
+		const poll = vi.spyOn(piNatives.RunTrace.prototype, "snapshotSince").mockImplementation(async function (
+			this: piNatives.RunTrace,
+			since,
+		) {
+			const update = await nativeSnapshotSince.call(this, since);
+			// The run ends only once this update is in flight.
+			fs.writeFileSync(release, "");
+			await settled.promise;
+			return update;
+		});
+		const frames: ShellTrace[] = [];
+		const result = await run(`/bin/sh -c ${shellQuote(awaitRelease(release))}`, {
+			onTrace: trace => frames.push(trace),
+		});
+		settled.resolve();
+		expect(poll).toHaveBeenCalledTimes(1);
+		// The executor awaited this promise first, so it has handled the update once this resumes.
+		await poll.mock.results[0]!.value;
+		expect(result.trace?.status).toBe(0);
+		expect(frames).toEqual([result.trace!]);
+	});
+
 	it("keeps live replay frames exact and independent across coalesced output and journal eviction", async () => {
 		const releases = ["one", "two", "three"].map(name => path.join(tempDir, name));
 		const first = `printf first; ${awaitRelease(releases[0]!)}; printf second; ${awaitRelease(releases[1]!)}`;
