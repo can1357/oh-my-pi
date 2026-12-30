@@ -386,6 +386,23 @@ describe("image requests by catalog model", () => {
 		expect(text).toContain("(1774x887, quality low)");
 	});
 
+	it("skips image models that would silently return an opaque picture", async () => {
+		const cutout = encodeRawPng(new Uint8Array(4 * 2 * 4), 4, 2, 4).toBase64();
+		const { run, requests } = imageClient(
+			{ models: [first, codexImage, codexCarrier], settings: imageRole(first, codexImage) },
+			() => codexResponse(completed([imageItem(cutout)])),
+		);
+		expect((await run({ background: "transparent" })).details.provider).toBe("openai-codex");
+		expect(requests).toHaveLength(1);
+
+		const onlyOpaque = imageClient({ models: [first], settings: imageRole(first) });
+		await expect(onlyOpaque.run({ background: "transparent" })).rejects.toThrow(
+			/deepinfra\/first-image \(no transparent background\)/,
+		);
+		expect(onlyOpaque.requests).toEqual([]);
+		expect((await onlyOpaque.run({ background: "opaque" })).details.provider).toBe("deepinfra");
+	});
+
 	it("fails when Codex returns no image", async () => {
 		await expect(codexClient(() => codexResponse(completed([]))).run()).rejects.toThrow(/returned no image/);
 	});

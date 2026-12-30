@@ -318,11 +318,21 @@ async function streamToFile(body: ReadableStream<Uint8Array>, file: string): Pro
 }
 
 /** The first saved images as content blocks sized for a model; other files, and images that do not decode, are left out. */
-export async function inlineImages(files: readonly SavedMedia[]): Promise<ImageContent[]> {
+export async function inlineImages(
+	files: readonly SavedMedia[],
+	previews?: readonly ImageContent[],
+): Promise<ImageContent[]> {
 	const images: ImageContent[] = [];
-	for (const { path: file, size } of files) {
+	for (const [index, { path: file, size }] of files.entries()) {
 		if (images.length === MAX_INLINE_IMAGES) break;
 		if (size > MAX_INLINE_IMAGE_BYTES) continue;
+		const preview = previews?.[index];
+		if (preview) {
+			if (Buffer.byteLength(preview.data, "base64") > MAX_INLINE_IMAGE_BYTES) continue;
+			const image = await resizeImage(preview);
+			if (!image.decodeFailed) images.push({ type: "image", data: image.data, mimeType: image.mimeType });
+			continue;
+		}
 		const source = Bun.file(file);
 		const mimeType = parseImageMetadata(await source.slice(0, MEDIA_SNIFF_BYTES).bytes())?.mimeType;
 		if (!mimeType) continue;

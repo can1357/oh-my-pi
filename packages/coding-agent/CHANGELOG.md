@@ -10,7 +10,7 @@
 ### Added
 
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
-- `generate_image` takes `background: "transparent"` for logos, icons and cutouts of existing pictures, including on a ChatGPT login, and `quality` for OpenAI image models. Image models that cannot return transparency are skipped. ([#24622](https://github.com/can1357/oh-my-pi/pull/24622) by [@camjac251](https://github.com/camjac251))
+- `media.image.gen` and `media.image.edit` accept `background` and `quality` on OpenAI image models. Use `background: "transparent"` for logos, icons and cutouts, including with a ChatGPT login. ([#24622](https://github.com/can1357/oh-my-pi/pull/24622) by [@camjac251](https://github.com/camjac251))
 
 ## [19.9.0] - 2026-12-29
 

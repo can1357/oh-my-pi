@@ -173,6 +173,7 @@ function surface({ image, speechTts, speechStt, openrouterVideo, kinds }: MediaA
 		groups,
 		flags: {
 			image_model_required: image === "explicit" && !hostedImage,
+			role_image: image !== undefined,
 			hosted_image: hostedImage,
 			hosted_video: hostedVideo,
 			openrouter_video: openrouterVideo,

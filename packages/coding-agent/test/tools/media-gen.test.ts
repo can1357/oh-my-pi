@@ -59,6 +59,7 @@ describe("media guide", () => {
 		expect(topics.media).toContain("help://eval/media.image");
 		expect(topics.media).not.toMatch(/media\.(job|audio|mesh)|removeBg|speak/);
 		expect(topics["media.image"]).toContain("`model` is required");
+		expect(topics["media.image"]).toContain('background: "transparent"');
 		expect(topics["media.image"]).not.toContain("removeBg");
 		expect(topics["media.video"]).toContain("media.video.gen");
 		expect(topics["media.video"]).not.toContain("media.video.edit");
@@ -80,6 +81,8 @@ describe("media guide", () => {
 		expect(topics["media.job"]).toContain("media.job.submit(");
 		expect(topics["media.mesh"]).toContain("media.mesh.rig(");
 		expect(topics["media.image"]).toContain("media.image.removeBg(");
+		// Hosted models ignore it, so a session with only those is not told about it.
+		expect(topics["media.image"]).not.toContain('background: "transparent"');
 		expect(topics["media.audio"]).toContain("media.audio.fromVideo(");
 	});
 });
