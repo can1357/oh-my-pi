@@ -6037,8 +6037,13 @@ export interface ShellSpeechVoice {
  */
 export interface ShellStageCommand {
   words: Array<string>
-  /** Targets of `<` and `<>`. */
+  /** Targets of `<` and `<>`, on any descriptor. */
   reads: Array<string>
+  /**
+   * The one of `reads` that is its standard input once all redirections are
+   * applied.
+   */
+  stdin?: string
   /** Whether an input redirection gives it input. */
   input: boolean
   /**

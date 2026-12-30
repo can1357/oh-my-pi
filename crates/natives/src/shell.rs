@@ -345,8 +345,11 @@ fn approval_dialect(name: Option<&str>) -> ApprovalDialect {
 #[derive(Debug, Clone)]
 pub struct ShellStageCommand {
 	pub words:          Vec<String>,
-	/// Targets of `<` and `<>`.
+	/// Targets of `<` and `<>`, on any descriptor.
 	pub reads:          Vec<String>,
+	/// The one of `reads` that is its standard input once all redirections are
+	/// applied.
+	pub stdin:          Option<String>,
 	/// Whether an input redirection gives it input.
 	pub input:          bool,
 	/// Whether a redirection of descriptor 0 replaces the input a pipe would
@@ -366,6 +369,7 @@ impl From<CoreStageCommand> for ShellStageCommand {
 		Self {
 			words:          v.words,
 			reads:          v.reads,
+			stdin:          v.stdin,
 			input:          v.input,
 			stdin_replaced: v.stdin_replaced,
 			piped_output:   v.piped_output,

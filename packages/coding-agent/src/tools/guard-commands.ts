@@ -35,8 +35,10 @@ export interface ShellCommand {
 	 * guard does not read (`env -S '...'`).
 	 */
 	argv: string[];
-	/** Targets of `<` and `<>` input redirections. */
+	/** Targets of `<` and `<>` input redirections, on any descriptor. */
 	reads: string[];
+	/** The one of `reads` its standard input is, once its redirections are applied (not for `3< file`). */
+	stdin: string | undefined;
 	/** Whether an earlier stage of its pipeline, or an input redirection (`<`, `<>`, `<&`), gives it input. */
 	fedInput: boolean;
 	/**
@@ -360,6 +362,7 @@ function shellCommand(
 	return {
 		argv,
 		reads: stage.reads,
+		stdin: stage.stdin,
 		fedInput: piped || stage.input,
 		pipedInput: piped && !stage.stdinReplaced,
 		pipedOutput: stage.pipedOutput,

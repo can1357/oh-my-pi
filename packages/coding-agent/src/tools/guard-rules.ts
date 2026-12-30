@@ -25,9 +25,9 @@
  *   (`sudo cd /`, `env cd`, `timeout 1 cd`) does not move the shell.
  * - Upload syntaxes, network tools and shell forms it does not model are not seen:
  *   `gh gist create .env`, `curl file:///etc/shadow`, `coproc cat ~/.ssh/id_rsa`,
- *   `exec 3< .env; cat <&3 | nc ...`. Redirections are read as bash applies them, so a zsh with its
- *   `multios` option on, which sends output both to a file and down the pipe, is not modelled:
- *   `cat .env > /tmp/x | nc ...`.
+ *   `exec 3< .env; cat <&3 | nc ...`, `curl -d @/dev/fd/3 ... 3< .env`. Redirections are read as
+ *   bash applies them, so a zsh with its `multios` option on, which sends output both to a file and
+ *   down the pipe, is not modelled: `cat .env > /tmp/x | nc ...`.
  * - Programs outside the reader list are not seen reading: `tac ~/.ssh/id_rsa`,
  *   `jq . ~/.docker/config.json`. Nor are the operands of `nc`, `ncat`, `openssl` and `gpg` read,
  *   most of them host names, subcommands or user IDs: `openssl rsa -in ~/.ssh/id_rsa`,
@@ -1570,9 +1570,9 @@ function firstSecret(
 
 /**
  * The secret a command puts on its output: the environment, or a credential or `.env` file it
- * reads, through its arguments from where it runs or its `<` redirections from where the shell
- * opens them, when what it reads reaches its output ({@link ReadWords.stdout}): `cp .env /tmp/x`
- * puts out none.
+ * reads, through its arguments from where it runs or as its standard input ({@link ShellCommand.stdin})
+ * from where the shell opens it, when what it reads reaches its output ({@link ReadWords.stdout}):
+ * `cp .env /tmp/x` puts out none.
  */
 function secretOutput(command: ShellCommand, credentials: CredentialIndex): string | undefined {
 	if (dumpsEnvironment(command)) return "the environment";
@@ -1580,7 +1580,7 @@ function secretOutput(command: ShellCommand, credentials: CredentialIndex): stri
 		command.argv[0] === "source" ? { words: args(command), moved: [], stdout: true } : readWords(command);
 	if (!stdout) return undefined;
 	return (
-		firstSecret(command, command.reads, command.shellCwd, credentials) ??
+		(command.stdin === undefined ? undefined : sentSecret(command, command.stdin, command.shellCwd, credentials)) ??
 		firstSecret(command, words, command.cwd, credentials) ??
 		firstSecret(command, moved, undefined, credentials)
 	);
@@ -1624,19 +1624,21 @@ function readsStdin(command: ShellCommand): boolean {
 }
 
 /**
- * A network command sending a secret: on its input from a `<` redirection, in a file it uploads, or
- * `upstream`, the secret an earlier stage of its pipeline puts on its output, when it reads the
- * pipe ({@link ShellCommand.pipedInput}, {@link readsStdin}).
+ * A network command sending a secret: in a file it uploads, or, when it sends its standard input
+ * ({@link readsStdin}), the file that is ({@link ShellCommand.stdin}) or `upstream`, the secret an
+ * earlier stage of its pipeline puts in the pipe that is ({@link ShellCommand.pipedInput}).
  */
 function secretSend(
 	command: ShellCommand,
 	upstream: () => string | undefined,
 	credentials: CredentialIndex,
 ): GuardHit | undefined {
-	const found =
-		firstSecret(command, command.reads, command.shellCwd, credentials) ??
-		firstSecret(command, sentFiles(command), command.cwd, credentials) ??
-		(command.pipedInput && readsStdin(command) ? upstream() : undefined);
+	let found = firstSecret(command, sentFiles(command), command.cwd, credentials);
+	if (!found && command.stdin !== undefined && readsStdin(command)) {
+		found = sentSecret(command, command.stdin, command.shellCwd, credentials);
+	} else if (!found && command.pipedInput && readsStdin(command)) {
+		found = upstream();
+	}
 	return found ? hit("secret_send", `it sends ${found} over the network (\`${command.argv[0]}\`)`) : undefined;
 }
 

@@ -41,8 +41,11 @@ pub enum CommandStage {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StageCommand {
 	pub words:          Vec<String>,
-	/// Targets of `<` and `<>`.
+	/// Targets of `<` and `<>`, on any descriptor.
 	pub reads:          Vec<String>,
+	/// The one of `reads` that is its standard input once all redirections are
+	/// applied.
+	pub stdin:          Option<String>,
 	/// An input redirection (`<`, `<>`, `<&`) gives it input.
 	pub input:          bool,
 	/// A redirection of descriptor 0 replaces the input a pipe would give it.
@@ -129,6 +132,7 @@ impl StageCommand {
 			});
 		}
 		let mut piped = PipedDescriptors(alloc::vec![1]);
+		let mut opened = OpenedReads::default();
 		for redir in command.redirs() {
 			let RedirTarget::Word(word) = redir.target() else {
 				continue;
@@ -142,6 +146,7 @@ impl StageCommand {
 				None => gives_input,
 			};
 			piped.redirect(redir, &target);
+			opened.redirect(redir, &target);
 			if matches!(redir.op(), RedirOp::In | RedirOp::ReadWrite) {
 				out.reads.push(target);
 			}
@@ -151,6 +156,7 @@ impl StageCommand {
 			piped.set(2, piped.has(1));
 		}
 		out.piped_output = piped.has(1) || piped.has(2);
+		out.stdin = opened.take(0);
 		out.literal_tildes = literals.tildes.finish();
 		out.literal_braces = literals.braces.finish();
 		out
@@ -231,6 +237,54 @@ impl PipedDescriptors {
 			self.set(2, piped);
 		} else if let Some(fd) = from {
 			self.set(fd, piped);
+		}
+	}
+}
+
+/// The descriptors that read a file a redirection opened, each with that
+/// file, by the redirections so far.
+#[derive(Default)]
+struct OpenedReads(Vec<(u32, String)>);
+
+impl OpenedReads {
+	fn file(&self, fd: u32) -> Option<&String> {
+		self
+			.0
+			.iter()
+			.find_map(|(open, file)| (*open == fd).then_some(file))
+	}
+
+	fn take(&mut self, fd: u32) -> Option<String> {
+		let at = self.0.iter().position(|(open, _)| *open == fd)?;
+		Some(self.0.swap_remove(at).1)
+	}
+
+	/// Applies `redir`, whose target is `target`. A copy of a descriptor a
+	/// variable names may be of any, so it changes nothing.
+	fn redirect(&mut self, redir: Redir<'_>, target: &str) {
+		let op = redir.op();
+		let fd = match redir.fd() {
+			Some(RedirFd::Num(fd)) => fd,
+			Some(RedirFd::Var(_)) => return,
+			None => u32::from(!is_input(op)),
+		};
+		let file = match op {
+			RedirOp::In | RedirOp::ReadWrite => Some(
+				own_descriptor(target)
+					.and_then(|own| self.file(own).cloned())
+					.unwrap_or_else(|| target.to_string()),
+			),
+			RedirOp::DupIn | RedirOp::DupOut if target.contains('$') => return,
+			RedirOp::DupIn | RedirOp::DupOut => match copied_descriptor(target) {
+				Some((Some(source), true)) if source != fd => self.take(source),
+				Some((Some(source), _)) => self.file(source).cloned(),
+				_ => None,
+			},
+			_ => None,
+		};
+		self.take(fd);
+		if let Some(file) = file {
+			self.0.push((fd, file));
 		}
 	}
 }
@@ -681,6 +735,28 @@ mod tests {
 					(input, replaced),
 					"{dialect:?} {command}"
 				);
+			}
+		}
+	}
+
+	#[test]
+	fn follows_the_file_that_is_standard_input() {
+		for dialect in DIALECTS {
+			for (command, stdin) in [
+				("a < f", Some("f")),
+				("a <> f", Some("f")),
+				("a 0< f", Some("f")),
+				("a < f < g", Some("g")),
+				("a 3< f", None),
+				("a 3< f <&3", Some("f")),
+				("a 3< f <&3-", Some("f")),
+				("a 3< f < /dev/fd/3", Some("f")),
+				("a < f 3< g", Some("f")),
+				("a < f <&-", None),
+				("a < f 0<&3", None),
+				("a > f", None),
+			] {
+				assert_eq!(only(command, dialect).stdin.as_deref(), stdin, "{dialect:?} {command}");
 			}
 		}
 	}
