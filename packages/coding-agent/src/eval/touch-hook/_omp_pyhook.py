@@ -62,6 +62,8 @@ _SKIPPED_PART = re.compile(
 )
 _POSIX_PARENT = re.compile(r"(?:^|/)\.\.(?:/|\Z)")
 _POLICY_FILE = re.compile(r"{0}\.git(?:ignore)?(?:{0})?\Z".format(re.escape(os.sep)), re.I if os.name == "nt" else 0)
+# A Windows named pipe or device (`\\.\pipe\x`, `\\server\pipe\x`, `\\.\COM1`), but not `\\.\C:\file`.
+_WINDOWS_DEVICE = re.compile(r"\\\\(?:\.\\(?![a-z]:(?:\\|\Z))|(?:\?\\UNC\\)?[^\\]+\\pipe\\)", re.I)
 
 if bytes is str:  # Python 2: use native bytes on Unix, Unicode on Windows.
     _MODES = (str, unicode)  # noqa: F821
@@ -391,6 +393,9 @@ def _touch(channel_path, route, path, dir_fd, sync, directory_op):
             path = os.path.join(os.getcwd(), path)
     else:
         path = os.path.normpath(path) if absolute else os.path.abspath(path)
+    if os.name == "nt" and _WINDOWS_DEVICE.match(path):
+        # Inspecting a pipe opens it, which can take its only instance before the caller connects.
+        return
     skip = _skipped(path)
     policy_write = _POLICY_FILE.search(path) and (not skip or not _skipped(os.path.dirname(path)))
     if skip and not policy_write:
