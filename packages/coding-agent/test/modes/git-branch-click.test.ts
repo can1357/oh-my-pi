@@ -208,7 +208,7 @@ it("offers a recorded commit of a file nobody journaled, and not a pulled one of
 	await Bun.write(file, "mine\n");
 	journal.recordChange({ agent: "Main", tool: "write", path: file, before: "a\n", after: "mine\n" });
 	watch.wrote(file);
-	const end = watch.run({ agent: "Main" }, current);
+	const end = watch.run(current);
 	await Bun.write(path.join(current, "VERSION"), "2\n");
 	await runGit(current, ["add", "VERSION"]);
 	await runGit(current, ["commit", "-qm", "release"]);

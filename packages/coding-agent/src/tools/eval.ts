@@ -427,12 +427,13 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 		const emitToolUpdate: EmitUpdate | undefined = onUpdate
 			? (text, details) => onUpdate({ content: [{ type: "text", text }], details })
 			: undefined;
+		const endCommits = session.trackCommits?.(session.cwd);
 		const run = (
 			runSignal: AbortSignal | undefined,
 			emitUpdate: EmitUpdate | undefined,
 			journal?: LineJournal,
 		): Promise<AgentToolResult<EvalToolDetails | undefined>> => {
-			const execution = this.#runCell(session, cell, runSignal, emitUpdate, journal);
+			const execution = this.#runCell(session, cell, runSignal, emitUpdate, journal).finally(() => endCommits?.());
 			return session.trackEvalExecution?.(execution, sessionAbortController) ?? execution;
 		};
 
@@ -554,6 +555,7 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 				}
 		}
 		backgrounded = true;
+		endCommits?.();
 		autoBgManager.backgroundJob(jobId, { foregroundWindowSpent: waitResult.kind === "elapsed" && !detachRequested });
 		// "steer": a queued message arrived mid-wait; background the cell so it injects promptly.
 		return backgroundStartResult(waitResult.kind === "steer" || detachRequested ? "incoming message" : undefined);
@@ -660,7 +662,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 
 			const startTime = Date.now();
 			let result: ExecutorBackendResult;
-			const endCommits = session.trackCommits?.(session.cwd);
 			try {
 				result = await backend.execute(cell.code, {
 					cwd: session.cwd,
@@ -695,7 +696,6 @@ export class EvalTool implements AgentTool<typeof evalSchema> {
 					},
 				});
 			} finally {
-				endCommits?.();
 				idle?.dispose();
 				// Publish the cell's last live state before its final output replaces it.
 				flushUpdate();

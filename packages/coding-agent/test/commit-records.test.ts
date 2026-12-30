@@ -81,17 +81,17 @@ async function commitDated(repo: string, message: string, file: string, date: st
 	await dateAuthor(repo, date);
 }
 
-/** Start a run of `agent` as if `ago` ms back. */
-function start(repo: string, agent: string, ago: number): () => void {
+/** Start a run as if `ago` ms back. */
+function start(repo: string, ago: number): () => void {
 	const clock = vi.spyOn(Date, "now").mockReturnValue(Date.now() - ago);
-	const end = watch.run({ agent }, repo);
+	const end = watch.run(repo);
 	clock.mockRestore();
 	return end;
 }
 
-/** Do `work` as a run of `agent` that started `ago` ms back. */
-async function run(repo: string, work: () => Promise<unknown>, agent = "Main", ago = 0): Promise<void> {
-	const end = start(repo, agent, ago);
+/** Do `work` as a run that started `ago` ms back. */
+async function run(repo: string, work: () => Promise<unknown>, ago = 0): Promise<void> {
+	const end = start(repo, ago);
 	await work();
 	end();
 }
@@ -115,15 +115,11 @@ async function subjects(repo: string): Promise<string[]> {
 	return (await sessionCommits(changes, repo, commits)).map(({ subject }) => subject);
 }
 
-/** Agent of each recorded commit, by subject. */
-async function owners(repo: string): Promise<Record<string, string | undefined>> {
+/** Subjects of the recorded commits, first recorded first, also of those `repo` no longer lists. */
+async function recorded(repo: string): Promise<string[]> {
 	const { commits } = await journal.readAll();
 	const made = commits.filter(({ sha }) => sha);
-	return Object.fromEntries(
-		await Promise.all(
-			made.map(async ({ sha, agent }) => [(await git(repo, ["log", "-1", "--format=%s", sha!])).trim(), agent]),
-		),
-	);
+	return Promise.all(made.map(async ({ sha }) => (await git(repo, ["log", "-1", "--format=%s", sha!])).trim()));
 }
 
 function session(cwd: string, extra: Partial<ToolSession> = {}): ToolSession {
@@ -133,7 +129,7 @@ function session(cwd: string, extra: Partial<ToolSession> = {}): ToolSession {
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
 		settings: Settings.isolated({ "bashInterceptor.enabled": false }),
-		trackCommits: (dir, agent = { agent: "Main" }) => watch.run(agent, dir),
+		trackCommits: dir => watch.run(dir),
 		...extra,
 	};
 }
@@ -141,7 +137,7 @@ function session(cwd: string, extra: Partial<ToolSession> = {}): ToolSession {
 const COMMIT = "git -c user.name=T -c user.email=t@example.com commit -q --allow-empty -m";
 
 describe("recorded commits", () => {
-	it("lists the user's own commits of session files, without an agent, and nobody else's", async () => {
+	it("lists the user's own commits of session files, and nobody else's", async () => {
 		const repo = await repository();
 		await wrote(path.join(repo, "a.ts"));
 		await commitAs(repo, "Else <else@example.com>", "other person", "a.ts");
@@ -151,7 +147,7 @@ describe("recorded commits", () => {
 		await commit(repo, "user's, no session file", "x.ts");
 		await run(repo, () => commit(repo, "agent's", "a.ts"));
 		expect(await subjects(repo)).toEqual(["agent's", "user's"]);
-		expect(await owners(repo)).toEqual({ "agent's": "Main" });
+		expect(await recorded(repo)).toEqual(["agent's"]);
 	});
 
 	it("takes the user's identity from the repository's own config, as Git stores it", async () => {
@@ -211,7 +207,7 @@ describe("recorded commits", () => {
 		await Bun.sleep(0);
 		await run(root, () => commit(repo, "resumed", "2.ts"));
 		expect(await subjects(repo)).toEqual(["resumed", "while closed", "before closing"]);
-		expect(await owners(repo)).toEqual({ "before closing": "Main", resumed: "Main" });
+		expect(await recorded(repo)).toEqual(["before closing", "resumed"]);
 	});
 
 	it.each(["removed", "no worktree any more"])(
@@ -267,7 +263,7 @@ describe("recorded commits", () => {
 			await git(repo, ["reset", "-q", "--hard", "HEAD~1"]);
 			await git(repo, ["merge", "-q", "side"]).catch(() => {});
 		});
-		expect(await owners(repo)).toEqual({});
+		expect(await recorded(repo)).toEqual([]);
 		expect(await subjects(repo)).toEqual([]);
 	});
 
@@ -317,9 +313,9 @@ describe("recorded commits", () => {
 		expect((await git(repo, ["rev-list", "--count", "HEAD"])).trim()).toBe("2");
 	});
 
-	/** Merge the branch `task` as the work of the subagent `Sub`, whose first own commit follows `baseSha`. */
+	/** Merge the branch `task` as the work of a subagent, whose first own commit follows `baseSha`. */
 	async function mergeSubagent(repo: string, baseSha: string): Promise<void> {
-		const end = watch.run({ agent: "Sub", parent: "Main" }, repo);
+		const end = watch.run(repo);
 		await mergeTaskBranches(repo, [{ branchName: "task", taskId: "Sub", description: "work", baseSha }]);
 		end();
 	}
@@ -332,7 +328,7 @@ describe("recorded commits", () => {
 		await git(repo, ["checkout", "-q", "main"]);
 		await commit(repo, "meanwhile", "m.ts", HOUR / 3);
 		await mergeSubagent(repo, baseSha);
-		expect(await owners(repo)).toEqual({ "subagent's": "Sub" });
+		expect(await recorded(repo)).toEqual(["subagent's"]);
 		expect(await subjects(repo)).toEqual(["subagent's"]);
 		await git(repo, ["checkout", "-q", "task"]);
 		expect(await subjects(repo)).toEqual([]);
@@ -368,7 +364,7 @@ describe("recorded commits", () => {
 			await git(repo, ["cherry-pick", "side"]);
 			await git(repo, ["revert", "--no-edit", "HEAD"]);
 		});
-		expect(await owners(repo)).toEqual({ picked: "Main", 'Revert "picked"': "Main" });
+		expect(await recorded(repo)).toEqual(["picked", 'Revert "picked"']);
 	});
 
 	it("keeps judging by files where Git keeps no log", async () => {
@@ -401,19 +397,6 @@ describe("recorded commits", () => {
 		expect(await subjects(repo)).toEqual(["guessed"]);
 	});
 
-	it("leaves a commit unattributed when two agents could have made it", async () => {
-		const repo = await repository();
-		const endA = watch.run({ agent: "A" }, repo);
-		await commit(repo, "only A", "1.ts");
-		const endB = watch.run({ agent: "B" }, repo);
-		await commit(repo, "A or B", "2.ts");
-		endA();
-		await commit(repo, "only B", "3.ts");
-		endB();
-		expect(await owners(repo)).toEqual({ "only A": "A", "A or B": undefined, "only B": "B" });
-		expect(await subjects(repo)).toEqual(["only B", "A or B", "only A"]);
-	});
-
 	it("lists a commit made by a script that changes no file of the session", async () => {
 		const repo = await repository();
 		await wrote(path.join(repo, "a.ts"));
@@ -430,8 +413,8 @@ describe("recorded commits", () => {
 		await git(repo, ["checkout", "-q", "main"]);
 		await commit(repo, "user's old", "o.ts", HOUR / 2);
 		await commitAs(repo, "Else <else@example.com>", "theirs", "t.ts", HOUR / 4);
-		// Something that runs for long, such as a development server.
-		const endServer = start(repo, "Main", HOUR);
+		// Something that runs for long.
+		const endLong = start(repo, HOUR);
 		await run(repo, async () => {
 			await git(repo, ["checkout", "-q", "release"]);
 			await git(repo, ["cherry-pick", "-n", "main~1"]);
@@ -439,7 +422,7 @@ describe("recorded commits", () => {
 			await git(repo, ["cherry-pick", "main"]);
 			await git(repo, ["commit", "-q", "--amend", "-m", "theirs, reworded"]);
 		});
-		endServer();
+		endLong();
 		expect(await subjects(repo)).toEqual(["theirs, reworded", "user's old"]);
 		await git(repo, ["checkout", "-q", "main"]);
 		expect(await subjects(repo)).toEqual([]);
@@ -459,7 +442,6 @@ describe("recorded commits", () => {
 				await git(repo, ["cherry-pick", "main"]);
 				await git(repo, ["commit", "-q", "--amend", "-m", "theirs, reworded"]);
 			},
-			"Main",
 			HOUR,
 		);
 		expect(await subjects(repo)).toEqual(["theirs, reworded"]);
@@ -474,7 +456,7 @@ describe("recorded commits", () => {
 
 	it("follows a commit through an amend when a merge and another run began during its hook", async () => {
 		const repo = await repository();
-		const ends = ["Sub", "A", "B"].map(agent => watch.run({ agent }, repo));
+		const ends = Array.from({ length: 3 }, () => watch.run(repo));
 		// Git took the time before the hook, and adds the log entry after it.
 		await commit(repo, "work", "w.ts", 10_000);
 		for (const end of ends) end();
@@ -566,7 +548,7 @@ describe("recorded commits", () => {
 			agent: "worker",
 			isolation: { requested: true },
 		});
-		expect(await owners(nested)).toEqual({ "changes from isolated task(s)": "Sub" });
+		expect(await recorded(nested)).toEqual(["changes from isolated task(s)"]);
 	});
 
 	it("records in linked worktrees, submodules and a repository made during the run", async () => {
@@ -627,7 +609,7 @@ describe("recorded commits", () => {
 		// Removed before the run.
 		await replace(first, second, "fb");
 		await run(repo, () => commitAs(second, "Else <else@example.com>", "theirs", "b.ts"));
-		expect(await owners(repo)).toEqual({});
+		expect(await recorded(repo)).toEqual([]);
 
 		// Removed during the run, after a commit there.
 		await replace(second, first, "fc");
@@ -636,7 +618,7 @@ describe("recorded commits", () => {
 			await replace(first, second, "fd");
 			await commitAs(second, "Else <else@example.com>", "theirs too", "d.ts");
 		});
-		expect(await owners(repo)).toEqual({});
+		expect(await recorded(repo)).toEqual([]);
 
 		// Removed after the run, before its log was read.
 		await replace(second, first, "fe");
@@ -646,7 +628,7 @@ describe("recorded commits", () => {
 		await replace(first, second, "ff");
 		await commitAs(second, "Else <else@example.com>", "theirs again", "f.ts");
 		resolve([]);
-		expect(await owners(repo)).toEqual({});
+		expect(await recorded(repo)).toEqual([]);
 
 		// Removed during the run, and its place has a worktree again, with another Git directory.
 		await replace(second, first, "fi");
@@ -656,7 +638,7 @@ describe("recorded commits", () => {
 			expect(await gitDir(first)).not.toBe(reused);
 			await commitAs(second, "Else <else@example.com>", "theirs once more", "h.ts");
 		});
-		expect(await owners(repo)).toEqual({});
+		expect(await recorded(repo)).toEqual([]);
 
 		// The new one is recorded as itself, also when it is around the place of the old one.
 		const outer = path.join(root, "outer/proj");
@@ -679,7 +661,7 @@ describe("recorded commits", () => {
 			await git(repo, ["worktree", "remove", linked]);
 			await commitAs(repo, "Else <else@example.com>", "theirs", "b.ts");
 		});
-		expect(await owners(repo)).toEqual({});
+		expect(await recorded(repo)).toEqual([]);
 
 		// The shell reports the files it deleted with the worktree.
 		await git(repo, ["worktree", "add", "-q", "--detach", linked]);
@@ -689,7 +671,7 @@ describe("recorded commits", () => {
 			watch.wrote(file);
 			await commitAs(repo, "Else <else@example.com>", "theirs too", "c.ts");
 		});
-		expect(await owners(repo)).toEqual({});
+		expect(await recorded(repo)).toEqual([]);
 	});
 
 	it.each(["linked worktree", "clone", "clone whose folder stayed"])(
@@ -709,7 +691,7 @@ describe("recorded commits", () => {
 
 			// A command that starts there uses the repository.
 			await run(repo, () => commit(repo, "agent's", "c.ts"));
-			expect(await owners(repo)).toEqual({ "agent's": "Main" });
+			expect(await recorded(repo)).toEqual(["agent's"]);
 		},
 	);
 
@@ -722,7 +704,7 @@ describe("recorded commits", () => {
 				await commit(inner, "in inner", "b.ts");
 				const sha = (await git(inner, ["rev-parse", "HEAD"])).trim();
 				await fs.rm(how === "removed" ? inner : path.join(inner, ".git"), { recursive: true });
-				watch.committed({ agent: "Main" }, inner, sha, true);
+				watch.committed(inner, sha, true);
 			});
 			expect((await journal.readAll()).commits.filter(({ sha }) => sha)).toEqual([]);
 		},
@@ -740,11 +722,11 @@ describe("recorded commits", () => {
 				await git(repo, ["worktree", "move", dir, target]);
 			};
 			await run(repo, () => commitAndMove(from, "moved", to));
-			expect(await owners(repo)).toEqual({});
+			expect(await recorded(repo)).toEqual([]);
 			await run(to, () => commit(to, "after the move", "b.ts"));
 			const { commits } = await journal.readAll();
 			expect(commits.filter(({ sha }) => sha).map(commit => commit.root)).toEqual([to]);
-			expect(await owners(repo)).toEqual({ "after the move": "Main" });
+			expect(await recorded(repo)).toEqual(["after the move"]);
 		},
 	);
 
@@ -757,14 +739,14 @@ describe("recorded commits", () => {
 		await commitAs(repo, "Else <else@example.com>", "theirs", "t.ts", HOUR / 2);
 		await git(repo, ["checkout", "-q", "main"]);
 		await run(linked, async () => {});
-		// Something that runs for long, such as a development server.
-		const endServer = start(repo, "Main", HOUR);
+		// Something that runs for long.
+		const endLong = start(repo, HOUR);
 		await run(repo, () => git(repo, ["merge", "-q", "--ff-only", "upstream"]));
 		await run(linked, async () => {
 			await git(linked, ["cherry-pick", "main"]);
 			await git(linked, ["commit", "-q", "--amend", "-m", "theirs, for the release"]);
 		});
-		endServer();
+		endLong();
 		expect(await subjects(linked)).toEqual(["theirs, for the release"]);
 		expect(await subjects(repo)).toEqual([]);
 	});
@@ -788,7 +770,7 @@ describe("recorded commits", () => {
 			await wrote(path.join(inner, "a.ts"));
 			await initRepo(inner);
 			await commit(inner, "in the new repository", "b.ts");
-			watch.committed({ agent: "Main" }, inner, (await git(inner, ["rev-parse", "HEAD"])).trim(), true);
+			watch.committed(inner, (await git(inner, ["rev-parse", "HEAD"])).trim(), true);
 		});
 		const { commits } = await journal.readAll();
 		expect(commits.filter(({ sha }) => sha).map(commit => commit.root)).toEqual([inner]);
@@ -808,7 +790,7 @@ describe("recorded commits", () => {
 			}
 			await commit(repo, "agent's", "b.ts");
 		});
-		expect(await owners(repo)).toEqual({ "agent's": "Main" });
+		expect(await recorded(repo)).toEqual(["agent's"]);
 	});
 
 	it("records nothing from a clone put over the repository before its log was read", async () => {
@@ -820,7 +802,7 @@ describe("recorded commits", () => {
 		await fs.rename(repo, path.join(root, "old"));
 		await fs.rename(clone, repo);
 		resolve([]);
-		expect(await owners(repo)).toEqual({});
+		expect(await recorded(repo)).toEqual([]);
 	});
 
 	it("records a commit of a run in which Git dropped old entries from the log", async () => {
@@ -830,7 +812,7 @@ describe("recorded commits", () => {
 			await git(repo, ["reflog", "expire", "--expire=30.minutes.ago", "--expire-unreachable=now", "HEAD"]);
 			for (const file of ["3.ts", "4.ts", "5.ts", "6.ts", "7.ts"]) await commit(repo, file, file);
 		});
-		expect(Object.keys(await owners(repo))).toEqual(["3.ts", "4.ts", "5.ts", "6.ts", "7.ts"]);
+		expect(await recorded(repo)).toEqual(["3.ts", "4.ts", "5.ts", "6.ts", "7.ts"]);
 	});
 
 	it("goes on judging commits by files where the file system does not identify the log", async () => {
@@ -887,25 +869,6 @@ describe("recorded commits", () => {
 		60_000,
 	);
 
-	it("ends the run of a terminal command that could not be prepared", async () => {
-		const repo = await repository();
-		const file = path.join(root, "file");
-		await Bun.write(file, "");
-		const ended = vi.fn();
-		const tool = new BashTool(
-			session(repo, {
-				hasUI: true,
-				trackCommits: () => ended,
-				// The folder for local:// cannot be made below a file.
-				localProtocolOptions: { getArtifactsDir: () => file, getSessionId: () => "session" },
-			}),
-		);
-		const context = { hasUI: true, ui: { custom: vi.fn() } } as unknown as AgentToolContext;
-		const input = { command: "true", pty: true };
-		await expect(tool.execute("call", input, undefined, undefined, context)).rejects.toThrow("ENOTDIR");
-		expect(ended).toHaveBeenCalledTimes(1);
-	});
-
 	it("records a bash commit made with git -C in a worktree the session wrote in", async () => {
 		const [repo, other] = [await repository(), await repository("other")];
 		await wrote(path.join(other, "a.ts"));
@@ -915,23 +878,68 @@ describe("recorded commits", () => {
 		expect([await subjects(repo), await subjects(other)]).toEqual([["here"], ["there"]]);
 	});
 
-	it("records a commit of a background job that outlives its run", async () => {
+	it.each(["bash", "eval"])(
+		"records the commits of a %s call only until it moves to the background",
+		async kind => {
+			const repo = await repository();
+			await wrote(path.join(repo, "a.ts"));
+			const [ready, go] = [path.join(root, "ready"), path.join(root, "go")];
+			const command = `${COMMIT} foreground; touch '${ready}'; while [ ! -e '${go}' ]; do sleep 0.05; done; ${COMMIT} background`;
+			const asyncJobManager = new AsyncJobManager({});
+			const steering = new AbortController();
+			const context = { toolCall: { steeringSignal: steering.signal } } as unknown as AgentToolContext;
+			const owner = session(repo, { asyncJobManager });
+			try {
+				const call =
+					kind === "bash"
+						? new BashTool(owner).execute("call", { command, timeout: 60 }, undefined, undefined, context)
+						: new EvalTool(owner).execute(
+								"call",
+								{ language: "js", code: `await sh(${JSON.stringify(command)});`, timeout: 60 },
+								undefined,
+								undefined,
+								context,
+							);
+				while (!nodeFs.existsSync(ready)) await Bun.sleep(20);
+				// A queued message moves the call to the background.
+				steering.abort();
+				await call;
+				await commit(repo, "user's, no session file", "x.ts");
+				await commit(repo, "user's", "a.ts");
+				await Bun.write(go, "");
+				await Promise.all(asyncJobManager.getAllJobs().map(job => job.promise));
+				expect(await git(repo, ["log", "-1", "--format=%s"])).toBe("background\n");
+				expect(await subjects(repo)).toEqual(["user's", "foreground"]);
+			} finally {
+				await Bun.write(go, "");
+				await asyncJobManager.dispose();
+			}
+		},
+		60_000,
+	);
+
+	it("records nothing while a job that a command left in the background runs", async () => {
 		const repo = await repository();
+		const go = path.join(root, "go");
 		const asyncJobManager = new AsyncJobManager({});
 		try {
 			const tool = new BashTool(session(repo, { asyncJobManager }));
-			await tool.execute("call", { command: `(sleep 1; ${COMMIT} late) &`, timeout: 30 });
-			expect(await subjects(repo)).toEqual([]);
+			const command = `(while [ ! -e '${go}' ]; do sleep 0.05; done; ${COMMIT} job) &`;
+			await tool.execute("call", { command, timeout: 30 });
+			await commit(repo, "user's", "x.ts");
+			await Bun.write(go, "");
 			await Promise.all(asyncJobManager.getAllJobs().map(job => job.promise));
-			expect(await subjects(repo)).toEqual(["late"]);
+			expect(await git(repo, ["log", "-1", "--format=%s"])).toBe("job\n");
+			expect(await subjects(repo)).toEqual([]);
 		} finally {
+			await Bun.write(go, "");
 			await asyncJobManager.dispose();
 		}
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"follows a commit through an amend when its hook outlives the command that began it",
-		async () => {
+	it.skipIf(process.platform === "win32").each(["left in", "moved to"])(
+		"follows a commit through an amend when its hook runs on in a command %s the background",
+		async how => {
 			const repo = await repository();
 			const [hooked, go] = [path.join(root, "hooked"), path.join(root, "go")];
 			const hooks = path.join(root, "hooks");
@@ -944,9 +952,18 @@ describe("recorded commits", () => {
 			const asyncJobManager = new AsyncJobManager({});
 			try {
 				const tool = new BashTool(session(repo, { asyncJobManager }));
-				// The job starts at least a second after Git took the time of the commit.
+				const steering = new AbortController();
+				const context = { toolCall: { steeringSignal: steering.signal } } as unknown as AgentToolContext;
+				// The command is in the background at least a second after Git took the time of the commit.
 				const wait = `while [ ! -e '${hooked}' ]; do sleep 0.05; done; sleep 1`;
-				await tool.execute("call", { command: `${COMMIT} work & ${wait}`, timeout: 30 });
+				const command = how === "left in" ? `${COMMIT} work & ${wait}` : `${COMMIT} work`;
+				const call = tool.execute("call", { command, timeout: 30 }, undefined, undefined, context);
+				if (how === "moved to") {
+					while (!nodeFs.existsSync(hooked)) await Bun.sleep(20);
+					await Bun.sleep(1000);
+					steering.abort();
+				}
+				await call;
 				expect(await subjects(repo)).toEqual([]);
 				await Bun.write(go, "");
 				await Promise.all(asyncJobManager.getAllJobs().map(job => job.promise));

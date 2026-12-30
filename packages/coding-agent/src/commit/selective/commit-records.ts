@@ -1,9 +1,10 @@
 /**
  * Records the commits an agent's runs make (bash, eval, merging a subagent) in the session's change journal,
  * from the entries Git appends to the HEAD log of the worktrees the session wrote in and the run's own.
- * What a service or another tool commits, such as autoresearch, is only recorded while such a run is active.
+ * A run in the background no longer counts: the user works beside it, and the log does not tell who made a commit.
+ * What a service or another tool commits, such as autoresearch, is only recorded while a run counts.
  *
- * Both ends of a run only compare file sizes; a log that grew is read later, on the journal's queue, if
+ * Its start and end only compare file sizes; a log that grew is read later, on the journal's queue, if
  * the worktree is still there. Without a log file (`core.logAllRefUpdates=false`, reftable), `sessionCommits`
  * goes on judging commits by their files.
  */
@@ -11,7 +12,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { isEnoent, logger, resolveEquivalentPath } from "@oh-my-pi/pi-utils";
-import { authorship, type ChangeJournal, type CommitRecord, type JournalAgent } from "./journal";
+import { authorship, type ChangeJournal, type CommitRecord } from "./journal";
 
 /** Bytes read from the end of a log at most: over a thousand entries. */
 const MAX_TAIL = 256 * 1024;
@@ -22,13 +23,6 @@ const MAX_TAIL = 256 * 1024;
  */
 const COMMIT_ENTRY =
 	/^[0-9a-f]+ ([0-9a-f]+) .*> (\d+) [+-]\d+\t(?:commit(?: \((?:initial|amend|cherry-pick)\))?|revert|cherry-pick(?!: fast-forward$)|am)(?::|$)/;
-
-interface Run {
-	owner: JournalAgent;
-	started: number;
-	/** Each log when the run started, by path; one found later is missing. */
-	logs: Map<string, Log | undefined>;
-}
 
 /** Git directories of a worktree. */
 interface GitDirs {
@@ -67,7 +61,6 @@ export class CommitWatch {
 	readonly #dirs = new Map<string, GitDirs>();
 	/** Root of the worktree around a folder. Forgotten when a run starts or ends, as it can make a repository. */
 	readonly #roots = new Map<string, string>();
-	readonly #runs = new Set<Run>();
 	/** Worktrees and commits that have a record. */
 	readonly #recorded = new Set<string>();
 
@@ -94,36 +87,38 @@ export class CommitWatch {
 		if (root && !this.#recorded.has(root)) this.#journal.recordCommits(async () => this.#start(root, started));
 	}
 
-	/** A run of `owner` starts in `cwd`; call the result once it ended. */
-	run(owner: JournalAgent, cwd: string): () => void {
+	/**
+	 * A run starts in `cwd`; call the result once it ended. If it moves to the background, call it then and at the
+	 * end: the second call only adds commits begun before the first, as the user can make the later ones.
+	 */
+	run(cwd: string): () => void {
 		this.#roots.clear();
 		this.#worktree(cwd);
 		const logs = new Map(Array.from(this.#dirs.values(), headLog).map(file => [file, logAt(file)]));
-		const run: Run = { owner, started: Date.now(), logs };
-		this.#runs.add(run);
+		const started = Date.now();
+		let ended = Infinity;
 		return () => {
-			this.#runs.delete(run);
+			const until = ended;
+			ended = Math.min(ended, Date.now());
 			// The run may have made the repository.
 			this.#roots.clear();
 			this.#worktree(cwd);
-			// Those still going could have made the same commits.
-			const runs = [run, ...this.#runs];
 			for (const [root, dirs] of this.#dirs) {
 				const file = headLog(dirs);
 				const log = logAt(file);
 				const before = logs.get(file);
 				if (log && (log.id !== before?.id || log.size !== before.size))
-					this.#journal.recordCommits(() => this.#read(root, file, log, runs));
+					this.#journal.recordCommits(() => this.#read(root, file, log, before, started, until));
 			}
 		};
 	}
 
-	/** `owner` made the commit `sha` in the worktree at `dir`, by amending or `anew`. */
-	committed(owner: JournalAgent, dir: string, sha: string, anew: boolean): void {
+	/** An agent made the commit `sha` in the worktree at `dir`, by amending or `anew`. */
+	committed(dir: string, sha: string, anew: boolean): void {
 		// The run can have made the repository.
 		this.#roots.clear();
 		const root = this.#worktree(dir, "root");
-		if (root) this.#journal.recordCommits(() => this.#record(root, sha, Date.now(), anew, owner));
+		if (root) this.#journal.recordCommits(() => this.#record(root, sha, Date.now(), anew));
 	}
 
 	/** Root of the worktree around `place`, or at it for a `root`, watched from now on. */
@@ -160,7 +155,7 @@ export class CommitWatch {
 	 * The record of the commit `sha`. It is new work if `anew`, or if authored at that time (epoch ms), the one in
 	 * the log: Git takes both at once, before it runs hooks or an editor, while a copy or amend keeps its author date.
 	 */
-	async #record(root: string, sha: string, started: number, anew: number | boolean, owner?: JournalAgent) {
+	async #record(root: string, sha: string, started: number, anew: number | boolean) {
 		const key = `${root}\0${sha}`;
 		if (this.#recorded.has(key)) return [];
 		this.#recorded.add(key);
@@ -171,34 +166,33 @@ export class CommitWatch {
 		// An amended merge.
 		if (details ? details.parents.length > 1 : await repo.resolveRef(`${sha}^2`)) return [];
 		const date = Date.parse(details?.author.date ?? "");
-		const record: CommitRecord = { type: "commit", at: Date.now(), root, sha, ...owner };
+		const record: CommitRecord = { type: "commit", at: Date.now(), root, sha };
 		if (details && (anew === true || anew === date)) record.authorship = authorship(details.author.name, date);
 		return [...this.#start(root, started), record];
 	}
 
-	/** Records of the commits the first of `runs` can have made in `root`, by the log `file` as of `log`. */
-	async #read(root: string, file: string, { id, size }: Log, runs: readonly Run[]): Promise<CommitRecord[]> {
+	/**
+	 * Records of the commits in `root` that a run from `started` to `until` (epoch ms) began, by the log `file` as of
+	 * `log`; `before` is that log when the run started.
+	 */
+	async #read(root: string, file: string, { id, size }: Log, before: Log | undefined, started: number, until: number) {
 		// Git writes a new file when it drops old entries.
-		const before = ({ logs }: Run) => (logs.get(file)?.id === id ? logs.get(file)!.size : undefined);
-		let at = Math.max(0, size - MAX_TAIL, before(runs[0]!) ?? 0);
+		const known = before?.id === id ? before.size : undefined;
+		const from = Math.max(0, size - MAX_TAIL, known ?? 0);
 		// One character per byte.
-		const tail = await Bun.file(file).slice(at, size).bytes();
+		const tail = await Bun.file(file).slice(from, size).bytes();
 		// Looked up after reading: if the worktree was removed, moved or replaced, the log can be that of another one.
 		const now = vcs.gitInfo(root);
 		if (now?.repoRoot !== root || headLog(now) !== file || logAt(file)?.id !== id) return [];
+		// Log times have whole seconds and follow GIT_COMMITTER_DATE, so they only decide where the sizes do not.
+		const bySize = known !== undefined && until === Infinity;
+		const [first, end] = [Math.floor(started / 1000), Math.floor(until / 1000)];
 		const records: CommitRecord[] = [];
 		for (const line of Buffer.from(tail).toString("latin1").split("\n")) {
-			const start = at;
-			at += line.length + 1;
-			const [, sha, seconds] = COMMIT_ENTRY.exec(line) ?? [];
-			// Log times have whole seconds and follow GIT_COMMITTER_DATE, so they only decide without a size.
-			const possible = runs.filter(run =>
-				before(run) === undefined ? Number(seconds) >= Math.floor(run.started / 1000) : start >= before(run)!,
-			);
-			if (!sha || possible[0] !== runs[0]) continue;
-			const owners = new Map(possible.map(({ owner }) => [owner.agent, owner]));
-			const owner = owners.size === 1 ? possible[0].owner : undefined;
-			records.push(...(await this.#record(root, sha, runs[0]!.started, Number(seconds) * 1000, owner)));
+			const [, sha, time] = COMMIT_ENTRY.exec(line) ?? [];
+			const seconds = Number(time);
+			if (!sha || (!bySize && (seconds < first || seconds >= end))) continue;
+			records.push(...(await this.#record(root, sha, started, seconds * 1000)));
 		}
 		return records;
 	}

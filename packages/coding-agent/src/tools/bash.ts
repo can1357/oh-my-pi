@@ -1318,12 +1318,11 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			signal: AbortSignal | undefined;
 			sanitizeOutput?: (text: string) => string;
 			/** `urlmap` commands for the session's URL paths ({@link shellMounts}). */
-			mounts: Promise<string>;
+			mounts: string;
 		},
 	): Promise<BashInteractiveResult> {
-		const mounts = await run.mounts;
 		const seed = await this.#sessionSeed(run.sessionId, run.hostCwd, run.signal);
-		const script = mounts + seed.script;
+		const script = run.mounts + seed.script;
 		const source = script ? path.join(os.tmpdir(), `omp-shell-seed-${crypto.randomUUID()}.sh`) : undefined;
 		// Set from the pty's start callback; a holder keeps the type from narrowing to `undefined`.
 		const board: { entry?: BoardEntry } = {};
@@ -1735,6 +1734,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			awaitingApproval: () => verdictWait(deadline),
 		};
 
+		const endCommits = this.session.trackCommits?.(options.commandCwd);
 		const jobId = manager.register(
 			"bash",
 			label,
@@ -1790,7 +1790,6 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 				if (notifier) runSignal.addEventListener("abort", () => notifier.stop(), { once: true });
 				const commandSignal = toolCommandSignal(runSignal);
 				const wallTimeStart = performance.now();
-				const endCommits = this.session.trackCommits?.(options.commandCwd);
 				try {
 					const result = await executeBash(options.command, {
 						cwd: options.commandCwd,
@@ -1811,6 +1810,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 							sanitize: sanitizeOutput,
 							notify,
 							notifyAllowance,
+							endCommits,
 						}),
 						signal: runSignal,
 						gitGuard: cfgBashGitGuard.get(this.session.settings),
@@ -1963,6 +1963,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 			notices,
 			background: () => {
 				backgrounded = true;
+				endCommits?.();
 			},
 			toolCommands: () => toolCommandRecorder.list(),
 		};
@@ -2398,7 +2399,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 					sessionEnv,
 					timeoutMs,
 					signal,
-					mounts: shellMounts(sessionResolveContext(this.session, { signal }), approvalTier),
+					mounts: await shellMounts(sessionResolveContext(this.session, { signal }), approvalTier),
 					sanitizeOutput,
 				}).finally(() => endCommits?.())
 			: // executeBash runs its OWN direnv preflight internally — pass the RAW
@@ -2422,6 +2423,7 @@ export class BashTool implements AgentTool<BashToolSchema, BashToolDetails> {
 						sanitize: sanitizeOutput,
 						notify,
 						notifyAllowance: notify ? new NotifyAllowance(timeoutMs !== undefined) : undefined,
+						endCommits,
 					}),
 					gitGuard: cfgBashGitGuard.get(this.session.settings),
 					ovnfs: ovnfsCommand(this.session.settings),

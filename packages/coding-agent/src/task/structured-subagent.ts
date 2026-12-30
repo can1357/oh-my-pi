@@ -1165,21 +1165,20 @@ export async function runStructuredSubagent(request: StructuredSubagentRequest):
 		) {
 			const { repoRoot } = isolationContext;
 			// Branch mode picks the subagent's commits onto this worktree.
-			const parentAgentId = request.session.getAgentId?.() ?? MAIN_AGENT_ID;
-			const owner = { agent: result.id, parent: parentAgentId };
-			const track = (dir: string) => request.session.trackCommits?.(dir, owner);
-			const endCommits = track(repoRoot);
+			const endCommits = request.session.trackCommits?.(repoRoot);
 			const outcome = await mergeIsolatedChanges({
 				result,
 				repoRoot,
 				mergeMode: policy.mergeMode,
 				recordFileChange: change => request.session.recordFileChange?.(change),
-				parentAgentId,
+				parentAgentId: request.session.getAgentId?.() ?? MAIN_AGENT_ID,
 			}).finally(() => endCommits?.());
 			mergeSummary = outcome.summary;
 			changesApplied = outcome.changesApplied;
 			if (outcome.changesApplied !== false) {
-				const ends = result.nestedPatches?.map(({ relativePath }) => track(path.join(repoRoot, relativePath)));
+				const ends = result.nestedPatches?.map(({ relativePath }) =>
+					request.session.trackCommits?.(path.join(repoRoot, relativePath)),
+				);
 				const nestedPatchSummary = await applyEligibleNestedPatches({
 					result,
 					repoRoot: isolationContext.repoRoot,

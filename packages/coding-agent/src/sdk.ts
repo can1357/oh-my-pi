@@ -3217,9 +3217,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				});
 				CommitWatch.at(journal).wrote(change.path, change.started);
 			},
-			trackCommits: (cwd, agent = journalAgent) => {
+			trackCommits: cwd => {
 				const journal = changeJournal();
-				return journal ? CommitWatch.at(journal).run(agent, cwd) : () => {};
+				return journal ? CommitWatch.at(journal).run(cwd) : () => {};
 			},
 			getTodoPhases: () => session.getTodoPhases(),
 			setTodoPhases: phases => session.setTodoPhases(phases),

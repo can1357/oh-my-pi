@@ -85,7 +85,7 @@ export interface ChangeRecord extends JournalAgent {
 }
 
 /** A commit an agent's run made in a worktree. */
-export interface CommitRecord extends Partial<JournalAgent> {
+export interface CommitRecord {
 	type: "commit";
 	/** Epoch ms when the commit was recorded. */
 	at: number;

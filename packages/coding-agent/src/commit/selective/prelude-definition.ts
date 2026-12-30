@@ -210,10 +210,10 @@ export function createCommitPrelude(session: ToolSession): HostEvalPreludeDefini
 						signal,
 					},
 				);
-				const { artifactsDir, agent } = context();
+				const { artifactsDir } = context();
 				if (artifactsDir) {
 					const watch = CommitWatch.at(ChangeJournal.at(artifactsDir));
-					watch.committed({ agent }, draft.root, outcome.sha, !outcome.amended);
+					watch.committed(draft.root, outcome.sha, !outcome.amended);
 				}
 				drafts.delete(draft.id);
 				const remaining = await draftFor(context(signal, draft.root), scope);
