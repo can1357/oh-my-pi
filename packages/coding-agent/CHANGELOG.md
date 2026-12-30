@@ -12,11 +12,11 @@
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 ### Added
 
-- RPC hosts can list the issues and pull requests of the session's repository, or its GitLab merge requests, with `get_forge_items`.
+- RPC hosts can list the issues and pull requests of the session's repository, or its GitLab merge requests, with `get_forge_items` ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
 
 ### Fixed
 
-- In a checkout hosted elsewhere, `gh` and `glab` failures now say that no remote is on a host they know, instead of asking you to sign in.
+- In a checkout hosted elsewhere, `gh` and `glab` failures now say that no remote is on a host they know, instead of asking you to sign in ([#25183](https://github.com/can1357/oh-my-pi/pull/25183) by [@pasquale95](https://github.com/pasquale95)).
 
 ## [19.9.1] - 2026-12-30
 
