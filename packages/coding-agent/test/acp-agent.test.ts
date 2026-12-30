@@ -2628,24 +2628,31 @@ describe("ACP agent", () => {
 		expect(chunkTexts(harness)).not.toContain(SILENT_ABORT_MARKER);
 	});
 
-	const todoPhases = (tasks: Array<{ content: string; status: string }>, name = "Work") =>
-		tasks.length > 0 ? [{ name, tasks }] : [];
-
-	it("emits ACP plan updates from live todo results", async () => {
+	it("distinguishes abandoned and completed todos in live ACP plans without changing the ACP status", async () => {
 		const { harness, sessionId, session } = await openSession();
 		const todoEnd = (toolCallId: string, tasks: Array<{ content: string; status: string }>) => ({
 			type: "tool_execution_end",
 			toolCallId,
 			toolName: "todo",
 			isError: false,
-			result: { content: [{ type: "text", text: "updated" }], details: { phases: todoPhases(tasks) } },
+			result: {
+				content: [{ type: "text", text: "updated" }],
+				details: { phases: tasks.length > 0 ? [{ name: "Work", tasks }] : [] },
+			},
 		});
 		scriptPrompt(session, () =>
 			session.emit(
 				todoEnd("todo_1", [
 					{ content: "Fix bug", status: "in_progress" },
 					{ content: "Run tests", status: "completed" },
+					{ content: "Publish", status: "abandoned" },
 				]),
+				{
+					type: "todo_reminder",
+					todos: [{ content: "Fix bug", status: "in_progress" }],
+					attempt: 1,
+					maxAttempts: 3,
+				},
 				todoEnd("todo_empty", []),
 				{ type: "agent_end", messages: [] },
 			),
@@ -2656,8 +2663,24 @@ describe("ACP agent", () => {
 			{
 				sessionUpdate: "plan",
 				entries: [
-					{ content: "Fix bug", priority: "medium", status: "in_progress" },
-					{ content: "Run tests", priority: "medium", status: "completed" },
+					{
+						content: "Fix bug",
+						priority: "medium",
+						status: "in_progress",
+						_meta: { phase: "Work", originalStatus: "in_progress" },
+					},
+					{
+						content: "Run tests",
+						priority: "medium",
+						status: "completed",
+						_meta: { phase: "Work", originalStatus: "completed" },
+					},
+					{
+						content: "Publish",
+						priority: "medium",
+						status: "completed",
+						_meta: { phase: "Work", originalStatus: "abandoned" },
+					},
 				],
 			},
 			{ sessionUpdate: "plan", entries: [] },
@@ -2665,15 +2688,31 @@ describe("ACP agent", () => {
 		expectAcpNotifications(harness.updates);
 	});
 
-	it("replays todo tool results as ACP plan updates", async () => {
+	it("keeps identically named todos in different phases distinguishable on ACP replay", async () => {
 		const { updates } = await replay([
 			toolResult("todo_replay", "todo", "updated", {
-				phases: todoPhases([{ content: "Restore plan", status: "pending" }], "Replay"),
+				phases: [
+					{ name: "Build", tasks: [{ content: "Verify", status: "abandoned" }] },
+					{ name: "Release", tasks: [{ content: "Verify", status: "pending" }] },
+				],
 			}),
 		]);
 		expect(updates).toContainEqual({
 			sessionUpdate: "plan",
-			entries: [{ content: "Restore plan", priority: "medium", status: "pending" }],
+			entries: [
+				{
+					content: "Verify",
+					priority: "medium",
+					status: "completed",
+					_meta: { phase: "Build", originalStatus: "abandoned" },
+				},
+				{
+					content: "Verify",
+					priority: "medium",
+					status: "pending",
+					_meta: { phase: "Release", originalStatus: "pending" },
+				},
+			],
 		});
 	});
 

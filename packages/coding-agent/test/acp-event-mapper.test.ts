@@ -171,12 +171,50 @@ describe("ACP event mapper", () => {
 				update: {
 					sessionUpdate: "plan",
 					entries: [
-						{ content: "a", priority: "medium", status: "completed" },
-						{ content: "b", priority: "medium", status: "in_progress" },
+						{
+							content: "a",
+							priority: "medium",
+							status: "completed",
+							_meta: { phase: "Work", originalStatus: "completed" },
+						},
+						{
+							content: "b",
+							priority: "medium",
+							status: "in_progress",
+							_meta: { phase: "Work", originalStatus: "in_progress" },
+						},
 					],
 				},
 			},
 		]);
+	});
+
+	it("uses pending as a fallback without reporting it as the original todo status", () => {
+		const phases = [
+			{ name: "Build", tasks: [{ content: "Compile", status: "unknown" }] },
+			{ tasks: [{ content: "Test" }, { content: "Publish", status: "pending" }] },
+		];
+		const updates = map(end("todo", { content: [], details: { phases } }));
+		const plan = updates.find(({ update }) => update.sessionUpdate === "plan");
+		expect(plan?.update).toStrictEqual({
+			sessionUpdate: "plan",
+			entries: [
+				{ content: "Compile", priority: "medium", status: "pending", _meta: { phase: "Build" } },
+				{ content: "Test", priority: "medium", status: "pending" },
+				{ content: "Publish", priority: "medium", status: "pending", _meta: { originalStatus: "pending" } },
+			],
+		});
+	});
+
+	it("keeps the full plan on a todo reminder and clears it on auto-clear", () => {
+		const updates = map({
+			type: "todo_reminder",
+			todos: [{ content: "Verify", status: "pending" }],
+			attempt: 1,
+			maxAttempts: 3,
+		});
+		expect(updates.some(({ update }) => update.sessionUpdate === "plan")).toBe(false);
+		expect(map({ type: "todo_auto_clear" })[0]!.update).toEqual({ sessionUpdate: "plan", entries: [] });
 	});
 
 	it("emits final assistant text only when no text delta streamed", () => {
