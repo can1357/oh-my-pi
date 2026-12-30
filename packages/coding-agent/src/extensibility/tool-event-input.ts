@@ -6,14 +6,18 @@ const LEGACY_HASHLINE_FILE_PREFIX = "¶";
 const HASHLINE_FILE_TAG_RE = /#[0-9a-fA-F]{4}$/u;
 const WHITE_SPACE_CHAR_RE = /^\p{White_Space}$/u;
 
-interface ToolEventInputResolver {
+/** The parts of a tool that shape the input its extension/hook events carry. */
+interface ToolEventInputSource {
 	name: string;
+	/** The edit tool's active edit format. */
+	mode?: string;
+	approvalTargets?: (args: unknown) => readonly string[];
 	resolveEventInput?: (input: string) => string;
 }
 
 /** Resolves mode-specific textual tool input before extension/hook event normalization. */
 export function resolveToolEventInput(
-	tool: ToolEventInputResolver,
+	tool: ToolEventInputSource,
 	input: Record<string, unknown>,
 ): Record<string, unknown> {
 	if (tool.name !== "edit" || typeof tool.resolveEventInput !== "function") return input;
@@ -82,20 +86,37 @@ function extractHashlinePaths(input: string): string[] {
 	return paths;
 }
 
-/** Adds derived compatibility fields to tool event input without changing tool execution parameters. */
-export function normalizeToolEventInput(toolName: string, input: Record<string, unknown>): Record<string, unknown> {
-	if (toolName !== "edit" || stringField(input, "path")) return input;
+/**
+ * Files an edit payload names as targets. The active edit mode decides how the payload is read, never
+ * its text: a row that is a file header in one format is file text in another. Move destinations are
+ * included, except those of hashline `MV`.
+ */
+function editPayloadPaths(tool: ToolEventInputSource, payload: string): string[] {
+	if (tool.mode === undefined || tool.mode === "hashline" || !tool.approvalTargets) {
+		return extractHashlinePaths(payload);
+	}
+	return [...new Set(tool.approvalTargets({ input: payload }))];
+}
 
-	// Hashline edit mode: the only authoritative target list is the parsed
-	// `[PATH#TAG]` (or legacy `¶PATH#TAG`) headers inside the patch.
-	// Trusting a passthrough `_path` here would let a model-supplied field
-	// override the real edit target and bypass extension path allowlists.
+/**
+ * Adds derived compatibility fields to tool event input without changing tool execution parameters.
+ * An `edit` payload gets `paths`, the files it targets, and `path` when that is a single file.
+ */
+export function normalizeToolEventInput(
+	tool: ToolEventInputSource,
+	input: Record<string, unknown>,
+): Record<string, unknown> {
+	if (tool.name !== "edit" || stringField(input, "path")) return input;
+
+	// Textual edit modes: the only authoritative target list is the one inside
+	// the payload. Trusting a passthrough `_path` here would let a model-supplied
+	// field override the real edit target and bypass extension path allowlists.
 	const rawInput = stringField(input, "input") ?? stringField(input, "_input");
 	if (rawInput !== undefined) {
-		const hashlinePaths = extractHashlinePaths(rawInput);
-		if (hashlinePaths.length === 0) return input;
-		if (hashlinePaths.length === 1) return { ...input, path: hashlinePaths[0], paths: hashlinePaths };
-		return { ...input, paths: hashlinePaths };
+		const paths = editPayloadPaths(tool, rawInput);
+		if (paths.length === 0) return input;
+		if (paths.length === 1) return { ...input, path: paths[0], paths };
+		return { ...input, paths };
 	}
 
 	// Replace/patch modes: `path` is the real parameter; some hosts forward
