@@ -490,6 +490,16 @@ type PendingRetryError = {
 /** How a retry saga's pending error entries are annotated when it closes. */
 type RetryErrorCompletion = { status: "recovered"; supersedingMessage: AssistantMessage } | { status: "superseded" };
 
+/**
+ * An assistant reply's end as {@link TurnRecovery.noteReplyEnded} took it, as its `message_end` arrived and before
+ * anything the session awaits for that event: what its settle ({@link TurnRecovery.onAssistantSettledSuccessfully})
+ * reads, however late that settle runs.
+ */
+export interface ReplyEnd {
+	/** The reply's place in the order replies ended. */
+	readonly order: number;
+}
+
 /** The `auto_retry_end` a closing retry saga publishes; its `retryErrors` come from the close itself. */
 type RetrySagaEnd = Omit<Extract<AgentSessionEvent, { type: "auto_retry_end" }>, "type" | "retryErrors">;
 
@@ -521,6 +531,15 @@ export class TurnRecovery {
 	readonly #unexpectedStopJudgeTimeoutMs: number;
 	#retryAbortController: AbortController | undefined;
 	#retryAttempt = 0;
+	/**
+	 * How many assistant replies the session saw end ({@link noteReplyEnded}), and how many had ended when the
+	 * retry saga's latest attempt began. A reply's settle work ({@link onAssistantSettledSuccessfully}) runs after
+	 * its `message_end` notifications and its write, which the agent loop does not wait for, so a reply that asked
+	 * for a tool can settle after the run ran the tool, met a failure and began an attempt. Only a reply that ended
+	 * after that attempt began answers it.
+	 */
+	#repliesEnded = 0;
+	#repliesEndedAtAttempt = 0;
 	/**
 	 * `abortRetry()` reached an open saga outside a wait (before its backoff, with its
 	 * continuation queued, or with the retried request in flight): no further attempt
@@ -851,12 +870,21 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Takes the end of an assistant reply ({@link ReplyEnd}) for {@link onAssistantSettledSuccessfully}: its place
+	 * in the order replies ended. The session calls this as the reply's `message_end` arrives, before anything it
+	 * awaits for that event, so a retry attempt that begins meanwhile does not change it.
+	 */
+	noteReplyEnded(): ReplyEnd {
+		return { order: ++this.#repliesEnded };
+	}
+
+	/**
 	 * Records which model produced this turn, re-arms the one-shot Responses
 	 * request-body-timeout recovery, marks an active fallback as having served,
 	 * then closes a successful retry saga and annotates recovered persisted
-	 * errors.
+	 * errors. `ended` is the reply's end as {@link noteReplyEnded} took it.
 	 */
-	async onAssistantSettledSuccessfully(message: AssistantMessage): Promise<void> {
+	async onAssistantSettledSuccessfully(message: AssistantMessage, ended: ReplyEnd): Promise<void> {
 		if (!assistantTurnProducedOutput(message)) {
 			return;
 		}
@@ -896,6 +924,13 @@ export class TurnRecovery {
 			});
 		}
 		if (this.#retryAttempt === 0) {
+			return;
+		}
+		// A reply that ended before the saga's latest attempt began is not that attempt's answer: its notifications
+		// or its write held its settle while the run went on to the failure the attempt retries. Closing the saga here
+		// would leave the attempt's scheduled retry no saga to run for: it would be skipped, and the prompt would end
+		// with no retry sent. The saga stays open for the attempt's own answer.
+		if (ended.order <= this.#repliesEndedAtAttempt) {
 			return;
 		}
 		await this.#closeRetrySaga(
@@ -3614,6 +3649,8 @@ export class TurnRecovery {
 			this.#retryContinuation++;
 		}
 		this.#retryAttempt++;
+		// A reply that ended before this point settles as an older one (onAssistantSettledSuccessfully).
+		this.#repliesEndedAtAttempt = this.#repliesEnded;
 		this.#genericAbortStreak =
 			message.errorMessage !== undefined && Object.hasOwn(GENERIC_ABORT_MESSAGES, message.errorMessage)
 				? this.#genericAbortStreak + 1

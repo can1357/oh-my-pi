@@ -413,7 +413,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		])("%s", async (_label, between, second) => {
 			const recovery = rec({ shakeSucceeds: true });
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe("handled-retry");
-			if (between) await recovery.onAssistantSettledSuccessfully(settled(between));
+			if (between) await recovery.onAssistantSettledSuccessfully(settled(between), recovery.noteReplyEnded());
 			expect(await recovery.handleResponsesRequestBodyReadTimeout(timeoutTurn())).toBe(second);
 		});
 	});
