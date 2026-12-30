@@ -1203,6 +1203,11 @@ describe("auth-gateway OpenAI Responses route", () => {
 		{ name: "an OpenAI file id", block: fileImage, error: "require a Responses-compatible upstream model" },
 		{ name: "an input_file", block: file, error: "input_file blocks require a Responses-compatible" },
 		{ name: "an image URL its API has no field for", block: urlImage, error: "Image URLs are not supported" },
+		{
+			name: "an inline image on a text-only model",
+			block: dataImage,
+			error: "requires an upstream model that accepts images",
+		},
 	])("rejects a message with $name before dispatch", async ({ block, error }) => {
 		await using gw = await startMockGateway({ provider: "openai", id: "mock/media" });
 		for (const role of ["user", "developer", "system"]) {

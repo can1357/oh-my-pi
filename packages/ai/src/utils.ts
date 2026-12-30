@@ -787,7 +787,10 @@ export function getOpenAIResponsesHistoryItems(
 /** Whether a native Responses message item carries an `input_file`, which generic message `content` cannot hold. */
 export function hasOpenAIResponsesInputFile(items: ReadonlyArray<Record<string, unknown>>): boolean {
 	return items.some(
-		item => Array.isArray(item?.content) && item.content.some(part => isRecord(part) && part.type === "input_file"),
+		item =>
+			(item?.role === "user" || item?.role === "developer" || item?.role === "system") &&
+			Array.isArray(item.content) &&
+			item.content.some(part => isRecord(part) && part.type === "input_file"),
 	);
 }
 

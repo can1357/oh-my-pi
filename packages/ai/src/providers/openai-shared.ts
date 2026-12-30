@@ -2709,7 +2709,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				options.nativeHistory?.replay ||
 				(historyItems !== undefined &&
 					(historyItems.some(item => item?.type === "compaction" || item?.type === "compaction_summary") ||
-						hasOpenAIResponsesInputFile(historyItems)));
+						(historyItems.length === 1 && hasOpenAIResponsesInputFile(historyItems))));
 			if (historyItems && shouldReplayPayloadItems) {
 				const sanitizedItems = sanitizeOpenAIResponsesHistoryItemsForReplay(
 					filterReasoning(historyItems, dropEncryptedReasoning),
