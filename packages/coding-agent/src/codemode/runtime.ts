@@ -147,6 +147,8 @@ export interface CodemodeNestedCall {
 	usage?: unknown;
 }
 
+export type CodemodeFailureKind = "script" | "timeout" | "aborted" | "sandbox";
+
 export interface CodemodeToolDetails {
 	calls: CodemodeNestedCall[];
 	/** Aggregated usage of nested `task` calls; also read by session stats. */
@@ -159,6 +161,8 @@ export interface CodemodeToolDetails {
 	maxToolCalls?: number;
 	/** Set when the script's own output passed `max_output_tokens`: the budget that applied. */
 	outputTruncated?: { maxOutputTokens: number };
+	/** Why the script failed, when `isError` is set. */
+	failureKind?: CodemodeFailureKind;
 }
 
 /** Nested call budget for one script: `tools.codemodeMaxToolCalls`, 0 meaning unlimited. */
@@ -526,7 +530,7 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 					text: `Script failed\nScript error:\n${error instanceof Error ? error.message : String(error)}`,
 				},
 			],
-			details: { calls: [] },
+			details: { calls: [], failureKind: "script" },
 			isError: true,
 		};
 	}
@@ -563,7 +567,13 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 				...(notice ? [{ type: "text" as const, text: notice }] : []),
 				{ type: "text", text: `Script error:\n${error}\n\nThe script did not start.` },
 			],
-			details: { calls: [], ...(notice ? { notice } : {}), maxToolCalls },
+			details: {
+				calls: [],
+				failureKind:
+					admission === "aborted" ? "aborted" : deadline <= CODEMODE_WORKER_WAIT_MS ? "timeout" : "sandbox",
+				...(notice ? { notice } : {}),
+				maxToolCalls,
+			},
 			isError: true,
 		};
 	}
@@ -879,6 +889,7 @@ async function executeCodemodeInner(options: ExecuteCodemodeOptions): Promise<Ag
 			maxToolCalls,
 			...(outputTruncated ? { outputTruncated } : {}),
 			...(outputMetaTruncation ? { meta: outputMetaTruncation } : {}),
+			...(result.ok ? {} : { failureKind: result.error.kind }),
 		},
 		...(result.ok ? {} : { isError: true }),
 	};

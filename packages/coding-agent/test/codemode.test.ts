@@ -191,6 +191,7 @@ describe("codemode", () => {
 		expect(output).toContain("Script timed out");
 		// 300 ms clamps up to the tool's 1 s minimum and reports the clamp like eval and bash.
 		expect(result.details?.notice).toBe("[timeout clamped: 0.3s → 1s]");
+		expect(result.details?.failureKind).toBe("timeout");
 	}, 30_000);
 
 	it("defaults to the declared 30 s deadline and caps it with tools.maxTimeout", async () => {

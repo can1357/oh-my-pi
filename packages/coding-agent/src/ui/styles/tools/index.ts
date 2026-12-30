@@ -27,6 +27,7 @@ import "./irc";
 import "./read-url";
 import "./read";
 import "./eval";
+import "./codemode";
 import "./ast-grep";
 import "./ast-edit";
 import "./edit";
