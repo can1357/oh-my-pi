@@ -105,7 +105,7 @@ describe("browser open options CDP helpers", () => {
 		}
 	});
 
-	it.each(["chromium", "own", undefined])("rejects argv it would ignore for app %p", async app => {
+	it.each(["chromium", "own", "auto"])("rejects argv it would ignore for app %p", async app => {
 		const { invoke } = browserHost();
 		const error = await rejectionOf(
 			invoke({
