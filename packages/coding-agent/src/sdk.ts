@@ -3152,8 +3152,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			},
 			getPromptCacheEntry: () => session?.promptCacheEntry,
 			hasWakeAfterTurn: () => session?.hasWakeAfterTurn() ?? false,
-			getToolByName: name => session?.getToolByName(name) ?? toolRegistry.get(name),
-			getToolForEvalBridge: name => session?.getToolForEvalBridge(name) ?? toolRegistry.get(name),
+			getToolByName: name => session?.getToolByName(name),
+			getToolForEvalBridge: name => session?.getToolForEvalBridge(name),
 			recordBridgedToolResult: (name, result) => session?.recordBridgedToolResult(name, result),
 			getAdvertisedEvalToolNames: () => session?.getAdvertisedEvalToolNames() ?? [],
 			getEvalBridgeToolNames: () => session?.getEvalBridgeToolNames() ?? [],
@@ -3306,15 +3306,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// oxlint-disable-next-line prefer-const -- captured by getEvalPreludes before assignment
 		let mcpNamespaces: MCPEvalNamespaceCatalog | undefined;
 		let initialEvalBoundToolNames: readonly string[] = [];
-		// The construction slate's enabled names, for the pre-AgentSession codemode catalog fallback:
-		// the bridge closures below return `[]` until `session` exists.
+		// The construction slate's enabled names, supplied explicitly while the pre-AgentSession
+		// catalog is rendered; once the session exists it is the only tool source.
 		let initialEnabledToolNames: readonly string[] = [];
 		// The live codemode catalog the prompt surface commits: undefined while codemode is
-		// inactive. `initialEnabledToolNames` is only the pre-session fallback; `toolSession.mcpManager`
-		// is read at call time, so a manager attached after construction is seen.
+		// inactive. Before SessionTools owns the snapshot, render from the construction registry;
+		// `toolSession.mcpManager` is read at call time, so a manager attached after construction is seen.
 		const codemodeSnapshot = (): CodemodeCatalogSnapshot | undefined =>
 			activeToolNames.has("codemode")
-				? buildCodemodeSnapshot(toolSession, hasSession ? undefined : initialEnabledToolNames)
+				? hasSession
+					? buildCodemodeSnapshot(toolSession)
+					: buildCodemodeSnapshot(toolSession, initialEnabledToolNames, name => toolRegistry.get(name))
 				: undefined;
 		const getEvalPreludes = (): readonly EvalPreludeDefinition[] => {
 			if (restrictToolNames || !toolRegistry.has("eval") || !activeToolNames.has("eval")) return [];

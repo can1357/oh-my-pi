@@ -10,7 +10,7 @@
  */
 import { Worker } from "node:worker_threads";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import type { AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { isRecord, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
 	CodemodeSandboxBase,
@@ -380,12 +380,16 @@ async function awaitPendingConnections(
 const CODEMODE_CHARS_PER_TOKEN = 4;
 
 /**
- * The tools a script may call, minus `codemode` itself. `namesOverride` is only the
- * pre-AgentSession fallback (the SDK's initial enabled set): the bridge closures return nothing
- * before a session exists. Entries are filtered through {@link isEvalBridgeToolCallable} so an
- * override can never expose a bridge-refused tool.
+ * The tools a script may call, minus `codemode` itself. `namesOverride` and `toolLookup` are
+ * explicit pre-AgentSession inputs (the SDK's construction slate and registry): once a session
+ * exists, the session is the only source. Entries are filtered through
+ * {@link isEvalBridgeToolCallable} so an override can never expose a bridge-refused tool.
  */
-export function collectCodemodeCallables(session: ToolSession, namesOverride?: readonly string[]): CodemodeCallable[] {
+export function collectCodemodeCallables(
+	session: ToolSession,
+	namesOverride?: readonly string[],
+	toolLookup?: (name: string) => AgentTool | undefined,
+): CodemodeCallable[] {
 	// The eval description's list omits eval-bound MCP tools (`mcp.evalNamespaces` exclusive, or
 	// servers above `mcp.namespaceThreshold` with `eval` selected) because their namespaces
 	// advertise them. Codemode has no eval prelude carrying those namespaces, so it must see the
@@ -395,7 +399,9 @@ export function collectCodemodeCallables(session: ToolSession, namesOverride?: r
 	for (const name of names) {
 		if (name === CODEMODE_TOOL_NAME) continue;
 		const tool =
-			session.getToolForEvalBridge?.(name) ?? session.getToolByName?.(name) ?? session.toolRegistry?.get(name);
+			toolLookup !== undefined
+				? toolLookup(name)
+				: (session.getToolForEvalBridge?.(name) ?? session.getToolByName?.(name));
 		if (!tool || !isEvalBridgeToolCallable(tool)) continue;
 		callables.push({ tool, description: tool.description });
 	}
@@ -431,8 +437,9 @@ function connectingServerNames(session: ToolSession, callables: readonly Codemod
 export function buildCodemodeSnapshot(
 	session: ToolSession,
 	namesOverride?: readonly string[],
+	toolLookup?: (name: string) => AgentTool | undefined,
 ): CodemodeCatalogSnapshot {
-	const callables = collectCodemodeCallables(session, namesOverride);
+	const callables = collectCodemodeCallables(session, namesOverride, toolLookup);
 	return buildCodemodeCatalog(
 		callables,
 		resolveCodemodeNamespaceThreshold(session),
