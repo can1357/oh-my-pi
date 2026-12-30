@@ -1599,11 +1599,19 @@ async function runLoopBody(
 				const turnMessages = messagesToEmit;
 				messagesToEmit = [];
 				if (pendingMessages.length > 0) {
-					for (const message of pendingMessages) {
-						currentContext.messages.push(message);
-						newMessages.push(message);
-						turnMessages.push(message);
-						(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+					let adoptedCount = 0;
+					try {
+						for (const message of pendingMessages) {
+							currentContext.messages.push(message);
+							newMessages.push(message);
+							turnMessages.push(message);
+							(message as CommittableAsideMessage)[ASIDE_MESSAGE_COMMIT]?.();
+							adoptedCount++;
+						}
+					} catch (error) {
+						// A throwing commit hook may leave its receipt unsettled.
+						pendingMessages = pendingMessages.slice(adoptedCount);
+						throw error;
 					}
 					pendingMessages = [];
 					// New input is progress.
