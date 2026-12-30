@@ -287,6 +287,7 @@ async function captureVertexRequest<TApi extends Api>(
 	const captured = Promise.withResolvers<CapturedRequest>();
 	const events = stream(model, context, {
 		...options,
+		apiKey: "<authenticated>",
 		fetch: async (input, init) => {
 			const url = input instanceof Request ? input.url : input.toString();
 			const headers = input instanceof Request ? input.headers : new Headers(init?.headers);
@@ -892,8 +893,9 @@ describe("google-vertex env auth", () => {
 			} catch (error) {
 				caught = error;
 			}
-			if (events) for await (const _ of events) {
-			}
+			if (events)
+				for await (const _ of events) {
+				}
 			expect(caught).toBeInstanceOf(MissingApiKeyError);
 		});
 		expect(seen).toEqual([]);

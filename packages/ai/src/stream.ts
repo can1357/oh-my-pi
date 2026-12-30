@@ -117,6 +117,20 @@ function isGoogleVertexAuthenticatedModel(model: Model<Api>): boolean {
 }
 
 /**
+ * The one Vertex route that authenticates without an API key: the
+ * `openai-responses` transport on a Vertex partner-publisher Responses URL.
+ * rawPredict and express routes keep the generic apiKey requirement.
+ */
+function isKeylessVertexResponsesModel(model: Model<Api>): boolean {
+	return (
+		model.provider === "google-vertex" &&
+		model.api === "openai-responses" &&
+		usesVertexAdcAuth(model) &&
+		isVertexPublisherResponsesUrl(model.baseUrl)
+	);
+}
+
+/**
  * Apply live leaked-thinking healing unless the request reaches the model's official endpoint
  * ({@link reachesOfficialEndpoint}): official Anthropic / OpenAI / Codex endpoints return structured
  * thinking blocks and never leak reasoning idioms into the visible text channel. `context` is the
@@ -500,16 +514,17 @@ function resolveVertexRequest(input: string | URL | Request): string | URL | Req
 	const { project, location } = values;
 
 	const rewriteUrl = (url: string): string => {
-		const host = resolveVertexEndpointHost(location);
-		const rewritten = hasVertexUrlTemplate(url)
-			? url
-					.replace("https://{location}-aiplatform.googleapis.com", `https://${host}`)
-					.replace("https://%7Blocation%7D-aiplatform.googleapis.com", `https://${host}`)
-					.replaceAll("{project}", encodeURIComponent(project))
-					.replaceAll("%7Bproject%7D", encodeURIComponent(project))
-					.replaceAll("{location}", encodeURIComponent(location))
-					.replaceAll("%7Blocation%7D", encodeURIComponent(location))
-			: url;
+		let rewritten = url;
+		if (hasVertexUrlTemplate(url)) {
+			const host = resolveVertexEndpointHost(location);
+			rewritten = url
+				.replace("https://{location}-aiplatform.googleapis.com", `https://${host}`)
+				.replace("https://%7Blocation%7D-aiplatform.googleapis.com", `https://${host}`)
+				.replaceAll("{project}", encodeURIComponent(project))
+				.replaceAll("%7Bproject%7D", encodeURIComponent(project))
+				.replaceAll("{location}", encodeURIComponent(location))
+				.replaceAll("%7Blocation%7D", encodeURIComponent(location));
+		}
 		return rewritten
 			.replace(":streamRawPredict/v1/messages", ":streamRawPredict")
 			.replace(":streamRawPredict/chat/completions", ":streamRawPredict");
@@ -688,7 +703,7 @@ function streamDispatch<TApi extends Api>(
 		) !== undefined;
 	const vertexAuthenticated = isGoogleVertexAuthenticatedModel(providerModel);
 	const explicitVertexCredential = vertexAuthenticated && (explicitResponsesBearer || explicitAuthorization);
-	if (!apiKey && !vertexAuthenticated) {
+	if (!apiKey && !isKeylessVertexResponsesModel(providerModel)) {
 		throw new AIError.MissingApiKeyError(providerModel.provider);
 	}
 	// An explicit Authorization header (any casing; `mergeHeaders` already
@@ -1280,8 +1295,8 @@ function streamSimpleRoute<TApi extends Api>(
 	// key reaches this point.
 	const apiKey =
 		(typeof requestOptions?.apiKey === "string" ? requestOptions.apiKey : undefined) || getEnvApiKey(model.provider);
-	// Vertex ADC routes take no key: metadata, env token or an Authorization header supply the credential.
-	if (!apiKey && !isGoogleVertexAuthenticatedModel(model)) {
+	// Vertex partner-publisher Responses takes no key: metadata, env token or an Authorization header supplies the credential.
+	if (!apiKey && !isKeylessVertexResponsesModel(model)) {
 		throw new AIError.MissingApiKeyError(model.provider);
 	}
 
