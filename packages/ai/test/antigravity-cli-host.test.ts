@@ -1265,6 +1265,79 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 	});
 });
 
+describe("AgyHost failed cancellation drains", () => {
+	it("kills agy when it never confirms a cancellation and replays the supplied transcript instead of failing the waiting step", async () => {
+		const holdLimitMs = 1_000;
+		const cancelTimeoutMs = 60;
+		// A changed conversation abandons the parked turn; the tool result resumes it in the same process.
+		for (const supplied of ["another conversation", "actual file body"] as const) {
+			const harness = new Harness();
+			const prompts: ContentBlock[] = [];
+			const host = new AgyHost({
+				holdLimitMs,
+				cancelTimeoutMs,
+				startupTimeoutMs: 500,
+				announcementTimeoutMs: 30,
+				schedule: harness.schedule,
+				startTransport: options => {
+					// The first agy never answers its prompt, not even once cancelled.
+					const unresponsive = harness.transports.length === 0;
+					const sessionId = crypto.randomUUID();
+					const connection = {
+						signal: new AbortController().signal,
+						initialize: async () => ({}),
+						newSession: async () => ({ sessionId, configOptions: [] }),
+						loadSession: async () => ({ configOptions: [] }),
+						closeSession: async () => ({}),
+						setSessionConfigOption: async () => ({ configOptions: [] }),
+						prompt: async (params: { sessionId: string; prompt: ContentBlock[] }) => {
+							prompts.push(...params.prompt);
+							if (unresponsive) {
+								options.onUpdate({
+									sessionId: params.sessionId,
+									update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "mcp_ide-tools_read" },
+								});
+								void options.onCall("read", { path: "a" }, params.sessionId);
+								return new Promise<never>(() => {});
+							}
+							harness.emitText(options, params.sessionId, "done");
+							return { stopReason: "end_turn" };
+						},
+						cancel: async () => {},
+					} as unknown as AgyConnection;
+					const transport = new FakeTransport(connection);
+					harness.transports.push(transport);
+					return Promise.resolve(transport);
+				},
+			});
+			try {
+				const messages: Message[] = [user("read a")];
+				const parked = await harness.step(messages, host, [READ_TOOL]);
+				// omp's tool outlives the hold limit, so the host cancels agy's prompt; agy stays silent.
+				harness.timers.find(timer => timer.delayMs === holdLimitMs && !timer.cancelled)!.callback();
+				const resumed = harness.step(
+					supplied === "actual file body"
+						? [...messages, parked.output, readResult(parked.output, supplied)]
+						: [user(supplied)],
+					host,
+					[READ_TOOL],
+				);
+				await Bun.sleep(0);
+				harness.timers.find(timer => timer.delayMs === cancelTimeoutMs && !timer.cancelled)!.callback();
+
+				const finished = await resumed;
+				expect(finished.output.stopReason).toBe("stop");
+				expect(harness.transports.map(transport => transport.closed)).toEqual([true, false]);
+				const replayed = prompts.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
+				expect(replayed).toContain(supplied);
+			} finally {
+				host.close();
+				fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+			}
+		}
+	});
+});
+
 describe("AgyHost on-disk conversations", () => {
 	/** An agy-shaped store, as agy creates one for a new conversation. */
 	function createStore(geminiDir: string, id: string): void {

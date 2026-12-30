@@ -391,13 +391,12 @@ export class AgyHost implements ProviderSessionState {
 				plan = planTurn(context.messages, undefined, recordedLedger, hasConversation);
 			}
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
+			const pending = this.#pending;
+			// A credential-only restart can load the same native conversation once its prompt settles.
+			if (pending && (!this.#process || processMoves || credentialChanged)) this.#detach(pending);
+			if (pending && !(await this.#drainPending(pending, step)))
+				plan = planTurn(context.messages, undefined, recordedLedger, hasConversation);
 			if (!this.#process || processMoves || credentialChanged) {
-				// A credential-only restart can load the same native conversation once its prompt settles.
-				const pending = this.#pending;
-				if (pending) {
-					this.#detach(pending);
-					if (pending.drain) await this.#setup(pending.drain);
-				}
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
 			let loadId: string | undefined;
@@ -448,8 +447,6 @@ export class AgyHost implements ProviderSessionState {
 			await this.#setup(this.#configure(model, options.reasoning));
 			step.controller.signal.throwIfAborted();
 			if (plan.kind === "resume") {
-				const pending = this.#pending;
-				if (pending?.drain) await this.#setup(pending.drain);
 				if (plan.toolResult && (!pending || pending.state === "detached")) {
 					this.#releasePending();
 					this.#prompt(model.id, [...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
@@ -552,6 +549,23 @@ export class AgyHost implements ProviderSessionState {
 	#requireProcess(): AgyProcess {
 		if (!this.#process) throw new Error("Antigravity CLI process is unavailable");
 		return this.#process;
+	}
+
+	/**
+	 * Settle a parked call's cancellation drain before its conversation continues in this step.
+	 * False when agy never confirmed the cancellation: it was killed, so the caller replans from
+	 * the supplied transcript instead of resuming the live conversation.
+	 */
+	async #drainPending(pending: PendingCall, step: ActiveStep): Promise<boolean> {
+		if (!pending.drain) return true;
+		try {
+			await this.#setup(pending.drain);
+			return true;
+		} catch (error) {
+			if (step.controller.signal.aborted) throw error;
+			this.#stopProcess();
+			return false;
+		}
 	}
 
 	#cancelIdleStop(): void {
@@ -898,7 +912,11 @@ export class AgyHost implements ProviderSessionState {
 				),
 			);
 		});
-		void pending.drain.catch(error => this.#fail(error));
+		// A failed drain means agy never confirmed the cancellation: kill it so the conversation
+		// reseeds, without failing a step that is waiting on this drain in order to do so.
+		void pending.drain.catch(() => {
+			if (this.#pending === pending) this.#stopProcess();
+		});
 	}
 
 	/** cancel() writes a notification; only the outstanding prompt's cancelled response acknowledges it. */
