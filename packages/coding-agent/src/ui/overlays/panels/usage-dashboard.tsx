@@ -672,7 +672,8 @@ function accountLabel(report: UsageReport, projectId: string | undefined, index:
 		pick(projectId) ??
 		`account ${index + 1}`;
 	const org = pick(metadata?.orgName);
-	return sanitizeDisplayLine(org && !org.includes(identity) ? `${identity} (${org})` : identity);
+	const adds = org && org !== identity && org !== `${identity}'s Organization`;
+	return sanitizeDisplayLine(adds ? `${identity} (${org})` : identity);
 }
 
 const LIMIT_COLUMNS: TspTableColumn[] = [
