@@ -1,4 +1,4 @@
-/** Local files going into and coming out of `generate_media`. */
+/** Local files going into and coming out of media generation. */
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
@@ -31,21 +31,57 @@ const URL_KEY = /(?:^|_)ur[il]s?$/i;
 const FILE_KEY = /(?:^|_)(?:path|file|image|video|audio|mask)s?$/i;
 const REMOTE_URL = /^https?:/i;
 
+/** How a schema field treats local file paths during upload resolution. */
+export type FileFieldPolicy = "strict" | "opportunistic";
+
+/** Dotted path of `key` under `base`, or `key` at the root. */
+function childPath(base: string, key: string): string {
+	return base ? `${base}.${key}` : key;
+}
+
+/** Schema field path without array indices (`loras[0].path` → `loras.path`). */
+function basePathOf(path: string): string {
+	return path.replace(/\[\d+\]/g, "");
+}
+
+/** Field key of a path, ignoring array indices (`image_urls[0]` → `image_urls`). */
+function keyOfPath(path: string): string {
+	const base = basePathOf(path);
+	const dot = base.lastIndexOf(".");
+	return dot === -1 ? base : base.slice(dot + 1);
+}
+
 /**
  * `input` with every local file path in a media field uploaded and replaced by its URL. Remote URLs and
- * all other values pass through; data URIs are refused, since a job body is capped at 1 MiB.
+ * all other values pass through; data URIs are refused, since a job body is capped at 1 MiB. When
+ * `fileFields` is given, only paths tagged in it are resolved (with the existing key heuristics as a
+ * fallback when it is omitted, e.g. for `heal: false` submissions).
  */
 export async function resolveMediaInput(
 	input: Record<string, unknown>,
 	client: MediaClient,
 	cwd: string,
 	signal?: AbortSignal,
+	fileFields?: ReadonlyMap<string, FileFieldPolicy>,
 ): Promise<Record<string, unknown>> {
 	const urls = new Map<string, string>();
 
-	const fileUrl = async (key: string, value: string): Promise<string> => {
+	const policyFor = (fieldPath: string): FileFieldPolicy | undefined => {
+		if (fileFields) {
+			const exact = fileFields.get(fieldPath);
+			if (exact) return exact;
+			const base = basePathOf(fieldPath);
+			return base === fieldPath ? undefined : fileFields.get(base);
+		}
+		const key = keyOfPath(fieldPath);
+		if (URL_KEY.test(key)) return "strict";
+		if (FILE_KEY.test(key)) return "opportunistic";
+		return undefined;
+	};
+
+	const fileUrl = async (fieldPath: string, value: string, policy: FileFieldPolicy): Promise<string> => {
 		if (/^data:/i.test(value)) {
-			throw new ToolError(`${key} holds a data URI; save the file and pass its path instead.`);
+			throw new ToolError(`${fieldPath} holds a data URI; save the file and pass its path instead.`);
 		}
 		const file = await resolveReadPath(value, cwd);
 		const known = urls.get(file);
@@ -54,22 +90,22 @@ export async function resolveMediaInput(
 		try {
 			stat = await fs.stat(file);
 		} catch (error) {
-			if (!URL_KEY.test(key)) return value;
-			if (isEnoent(error)) throw new ToolError(`Input file not found: ${value} (${key})`);
+			if (policy === "opportunistic") return value;
+			if (isEnoent(error)) throw new ToolError(`Input file not found: ${value} (${fieldPath})`);
 			throw error;
 		}
 		const special = stat.isDirectory() ? "directory" : specialFileKind(stat);
 		if (special) {
-			if (!URL_KEY.test(key)) return value;
-			throw new ToolError(`Cannot send '${value}' (${key}): it is a ${special}, not a regular file.`);
+			if (policy === "opportunistic") return value;
+			throw new ToolError(`Cannot send '${value}' (${fieldPath}): it is a ${special}, not a regular file.`);
 		}
-		if (stat.size > MAX_UPLOAD_BYTES) throw new ToolError(`Input file is over 512 MiB: ${value} (${key})`);
+		if (stat.size > MAX_UPLOAD_BYTES) throw new ToolError(`Input file is over 512 MiB: ${value} (${fieldPath})`);
 		const header = await Bun.file(file).slice(0, MEDIA_SNIFF_BYTES).bytes();
 		const contentType = mediaInputMime(header, path.extname(file));
 		if (!contentType) {
 			throw new ToolError(
-				`Cannot send '${value}' (${key}): inputs are PNG, JPEG, WebP or GIF images, MP4, WebM or MOV video, ` +
-					"MP3, WAV, OGG, FLAC, M4A or AAC audio, and GLB, OBJ or STL models.",
+				`Cannot send '${value}' (${fieldPath}): inputs are PNG, JPEG, WebP or GIF images, MP4, WebM or MOV video, ` +
+					"MP3, WAV, OGG, FLAC, M4A or AAC audio, and GLB, OBJ, PLY or STL models.",
 			);
 		}
 		const url = await client.upload(file, contentType, stat.size, signal);
@@ -77,24 +113,74 @@ export async function resolveMediaInput(
 		return url;
 	};
 
-	const resolve = async (key: string, value: unknown): Promise<unknown> => {
+	const hasDescendantPolicy = (fieldPath: string): boolean => {
+		if (!fileFields) return false;
+		const dotPrefix = `${fieldPath}.`;
+		const arrayPrefix = `${fieldPath}[`;
+		for (const key of fileFields.keys()) {
+			if (key.startsWith(dotPrefix) || key.startsWith(arrayPrefix)) return true;
+		}
+		return false;
+	};
+
+	const isFileWrapper = (fieldPath: string, record: Record<string, unknown>): "path" | "url" | undefined => {
+		let only: string | undefined;
+		let count = 0;
+		for (const key in record) {
+			if (!Object.hasOwn(record, key)) continue;
+			only = key;
+			count++;
+		}
+		if (count !== 1 || (only !== "path" && only !== "url")) return undefined;
+		if (typeof record[only] !== "string") return undefined;
+		if (fileFields) {
+			if (fileFields.has(fieldPath)) return only;
+			if (hasDescendantPolicy(fieldPath)) return undefined;
+			if (fieldPath.includes("[")) return undefined;
+			return only;
+		}
+		// Without schema tags, an explicit `{ path }` on a plain field is a file wrapper, but an array item
+		// object (`loras[0] = { path: "…" }`) is a schema object unless its key is a URL-ish field.
+		if (fieldPath.includes("[")) {
+			const key = keyOfPath(fieldPath);
+			return URL_KEY.test(key) ? only : undefined;
+		}
+		return only;
+	};
+
+	const resolve = async (fieldPath: string, value: unknown): Promise<unknown> => {
 		if (typeof value === "string") {
-			const media = value !== "" && !REMOTE_URL.test(value) && (URL_KEY.test(key) || FILE_KEY.test(key));
-			return media ? fileUrl(key, value) : value;
+			if (value === "" || REMOTE_URL.test(value)) return value;
+			const policy = policyFor(fieldPath);
+			return policy ? fileUrl(fieldPath, value, policy) : value;
 		}
 		if (Array.isArray(value)) {
 			const items: unknown[] = [];
-			for (const item of value) items.push(await resolve(key, item));
+			for (let index = 0; index < value.length; index++) {
+				items.push(await resolve(`${fieldPath}[${index}]`, value[index]));
+			}
 			return items;
 		}
-		return isRecord(value) ? resolveRecord(value) : value;
-	};
-	const resolveRecord = async (record: Record<string, unknown>): Promise<Record<string, unknown>> => {
+		if (!isRecord(value)) return value;
+		if (fieldPath !== "") {
+			const wrapper = isFileWrapper(fieldPath, value);
+			if (wrapper) {
+				const inner = value[wrapper];
+				if (typeof inner === "string") {
+					if (inner === "" || REMOTE_URL.test(inner)) return inner;
+					const policy = wrapper === "path" ? "strict" : (policyFor(fieldPath) ?? "strict");
+					return fileUrl(fieldPath, inner, policy);
+				}
+			}
+		}
 		const resolved: Record<string, unknown> = {};
-		for (const key in record) resolved[key] = await resolve(key, record[key]);
+		for (const key in value) {
+			if (Object.hasOwn(value, key)) resolved[key] = await resolve(childPath(fieldPath, key), value[key]);
+		}
 		return resolved;
 	};
-	return resolveRecord(input);
+	const result = await resolve("", input);
+	return isRecord(result) ? result : input;
 }
 
 /** A generated file saved to disk. */

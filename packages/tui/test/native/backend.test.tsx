@@ -651,6 +651,24 @@ describe("native reconciler", () => {
 		expect([...h.doc().settled].sort()).toEqual(["main/a", "main/b", "main/c"]);
 	});
 
+	it("settles rows that left their live wrapper for main, so they never block eviction", async () => {
+		let wrapper!: UiNode;
+		const block = (
+			<card key="welcome" ref={node => (wrapper = node)}>
+				<text key="a" text="a" />
+				<text key="b" text="b" />
+			</card>
+		);
+		const inline = signal(false);
+		const h = await mount(() => ({ main: () => (inline() ? wrapper.children() : block) }));
+		h.run(() => inline.set(true));
+		expect([...h.doc().settled]).toEqual([]);
+		h.run(() => {
+			for (const row of wrapper.children()) settle(row);
+		});
+		expect([...h.doc().settled].sort()).toEqual(["main/welcome/a", "main/welcome/b"]);
+	});
+
 	it("leaves a moved block unsettled when a live one takes its place in the same frame", async () => {
 		const live = signal(false);
 		const row = (key: string, done = true) => <text key={key} ref={done ? settle : undefined} text={key} />;
@@ -1746,6 +1764,29 @@ describe("native events", () => {
 			{ type: "hold", key: "", held: "ctrl+space", on: true },
 			{ type: "hold", key: "", held: "ctrl+space", on: false },
 		]);
+	});
+
+	it("updates reactive text when the addressed control commits a numeric value without an item", async () => {
+		const value = signal(0.5);
+		const h = await mount(() => ({
+			main: [
+				<text key="bound" text={() => `Bound value: ${value()}`} />,
+				<el
+					key="control"
+					onChange={event => {
+						if (!("item" in event) && typeof event.value === "number") value.set(event.value);
+					}}
+				/>,
+			],
+		}));
+		h.tern.input({
+			type: "tsp",
+			verb: "e",
+			params: {},
+			body: '{"ev":"change","sf":"s:t","id":"main/control","value":0.6}',
+		});
+		h.settle();
+		expect(h.doc().tree("main/bound").p).toMatchObject({ text: "Bound value: 0.6" });
 	});
 
 	it("routes document editing, source and comment events to their distinct UI events", async () => {
