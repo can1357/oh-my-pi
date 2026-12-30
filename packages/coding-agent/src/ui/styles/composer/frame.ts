@@ -112,6 +112,7 @@ function paintComposer(node: UiNode, cx: PaintContext): Block {
 		const textFirst = Array.isArray(rendered);
 		if (block.cursor?.row === i) {
 			cursor = {
+				...block.cursor,
 				row: rows.length + (textFirst ? 0 : rendered.textRow),
 				col: side + gutterWidth + block.cursor.col,
 			};
