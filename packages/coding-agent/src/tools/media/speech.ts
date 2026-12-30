@@ -306,6 +306,11 @@ function readString(params: Params, ...names: readonly string[]): string | undef
 	return trimmed === "" ? undefined : trimmed;
 }
 
+/** Where a `media.speech` call saves its output, under any accepted option name. */
+export function speechOutputPath(params: Params): string | undefined {
+	return readString(params, ...OUTPUT_ALIASES) ?? mediaOutputOption(params);
+}
+
 const BOOL_WORDS: Readonly<Record<string, boolean>> = {
 	true: true,
 	"1": true,
@@ -3135,7 +3140,7 @@ async function runSpeak(
 ): Promise<MediaActionOutcome> {
 	const settingsInstance = ctx.settings ?? defaultSettings;
 	const cwd = ctx.sessionManager.getCwd();
-	const outputPath = readString(params, ...OUTPUT_ALIASES) ?? mediaOutputOption(params);
+	const outputPath = speechOutputPath(params);
 	const textValue = readParam(params, "text");
 	if (typeof textValue !== "string" || textValue.trim() === "") throw new ToolError("Speech needs text to say.");
 	const text = textValue;
@@ -3218,7 +3223,7 @@ async function runTranscribe(
 ): Promise<MediaActionOutcome> {
 	const settingsInstance = ctx.settings ?? defaultSettings;
 	const cwd = ctx.sessionManager.getCwd();
-	const outputPath = readString(params, ...OUTPUT_ALIASES) ?? mediaOutputOption(params);
+	const outputPath = speechOutputPath(params);
 	const audioValue = audioInputValue(params);
 	if (audioValue === undefined) {
 		throw new ToolError(
@@ -3293,7 +3298,7 @@ async function runDialogue(
 	signal: AbortSignal | undefined,
 ): Promise<MediaActionOutcome> {
 	const cwd = ctx.sessionManager.getCwd();
-	const outputPath = readString(params, ...OUTPUT_ALIASES) ?? mediaOutputOption(params);
+	const outputPath = speechOutputPath(params);
 	const turns = parseDialogueTurns(params);
 	const opts: DialogueOptions = { ...parseCommonOptions(params, outputPath), turns };
 	const selector = readString(params, "model");
@@ -3356,7 +3361,7 @@ async function runConvert(
 	signal: AbortSignal | undefined,
 ): Promise<MediaActionOutcome> {
 	const cwd = ctx.sessionManager.getCwd();
-	const outputPath = readString(params, ...OUTPUT_ALIASES) ?? mediaOutputOption(params);
+	const outputPath = speechOutputPath(params);
 	const audioValue = audioInputValue(params);
 	if (audioValue === undefined)
 		throw new ToolError("Voice conversion needs audio: a local file path, { path }, or https URL.");

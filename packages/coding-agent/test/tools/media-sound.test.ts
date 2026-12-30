@@ -247,6 +247,56 @@ describe("media.sound", () => {
 		]);
 	});
 
+	test.each(["hum.wav", "./hum.wav", undefined])(
+		"fetch keeps its source even for an unrelated ID (outputPath: %s)",
+		async outputPath => {
+			await gen({ outputPath: "hum.wav" });
+			const original = await fs.readFile(inCwd("hum.wav"));
+			await Bun.write(inCwd("hum-2.wav"), "another take");
+			const { text, details } = await fetchClip(taskId(8), { audio: "hum.wav", outputPath });
+			expect(savedFile(details)).toBe(inCwd("hum-3.wav"));
+			expect(text).toContain("hum-3.wav");
+			expect(text).toContain("kept hum.wav");
+			expect(await fs.readFile(inCwd("hum.wav"))).toEqual(original);
+			expect(await Bun.file(inCwd("hum-2.wav")).text()).toBe("another take");
+			const samples = await samplesOf("hum-3.wav");
+			expect(samples[0]).toBeCloseTo(0.1, 3);
+			expect(samples.at(-1)).toBeCloseTo(0.8, 3);
+		},
+	);
+
+	test.skipIf(process.platform === "win32")("fetch preserves a symlink to the earlier clip", async () => {
+		await gen({ outputPath: "hum.wav" });
+		await fs.symlink("hum.wav", inCwd("alias.wav"));
+		const { details } = await fetchClip(taskId(8), { audio: "hum.wav", outputPath: "alias.wav" });
+		expect(savedFile(details)).not.toBe(inCwd("alias.wav"));
+		expect(await fs.readlink(inCwd("alias.wav"))).toBe("hum.wav");
+		expect(await samplesOf("hum.wav")).toHaveLength(FRAMES);
+	});
+
+	test("rejects corrupt voice previews before replacing a file", async () => {
+		await Bun.write(inCwd("voice.wav"), "original");
+		ctx.fetch = async () => Response.json({ result: { content: [{ type: "audio", data: "YmFk" }] } });
+		await expect(call("sound.preview", ["voice_a", { outputPath: "voice.wav" }])).rejects.toThrow("WAVE");
+		expect(await Bun.file(inCwd("voice.wav")).text()).toBe("original");
+	});
+
+	test.each(["gen", "extend"])("%s warns when the saved clip has no task ID", async action => {
+		await gen({ outputPath: "hum.wav" });
+		ctx.fetch = async (input, init) => {
+			const response = await fetchImpl(input, init);
+			if (!String(init?.body).includes('_audio"')) return response;
+			const message = (await response.json()) as { result: { content: unknown[] } };
+			message.result.content.pop();
+			return Response.json(message);
+		};
+		const options = { outputPath: "new.wav" };
+		const { text, details } = await (action === "gen" ? gen(options) : extend("hum.wav", options));
+		expect(text).toMatch(/saved.*cannot be extended or fetched again/i);
+		expect(details).not.toHaveProperty("jobId");
+		expect(await samplesOf("new.wav")).toHaveLength(action === "gen" ? FRAMES : 2 * FRAMES);
+	});
+
 	test("a pending extension joins the earlier clip once, when fetched", async () => {
 		await gen({ outputPath: "hum.wav" });
 		const link = (extension: string, url: string) => ({
@@ -282,14 +332,14 @@ describe("media.sound", () => {
 		// The service says to append the file by hand; it is already joined, but its other notes still matter.
 		const joined = await followAdvice(waiting.text);
 		expect(joined.details).toMatchObject({ status: "succeeded", text: "The ending was shortened." });
-		const pcm = await samplesOf("hum.wav");
+		expect(savedFile(joined.details)).toBe(inCwd("hum-2.wav"));
+		const pcm = await samplesOf("hum-2.wav");
 		expect(pcm).toHaveLength(2 * FRAMES);
 		expect(pcm[0]).toBeCloseTo(0.1, 3);
 		expect(pcm.at(-1)).toBeCloseTo(0.5, 3);
 
-		const before = await fs.readFile(inCwd("hum.wav"));
-		await expect(followAdvice(waiting.text)).rejects.toThrow("already ends with this clip");
-		expect(await fs.readFile(inCwd("hum.wav"))).toEqual(before);
+		expect(await samplesOf("hum.wav")).toHaveLength(FRAMES);
+		await expect(fetchClip(taskId(2), { audio: "hum-2.wav" })).rejects.toThrow("already ends with this clip");
 	});
 
 	test("never loses the clip an extension continues when its download failed", async () => {
@@ -311,10 +361,12 @@ describe("media.sound", () => {
 		expect(calls).toHaveLength(0);
 		expect(await fs.readFile(inCwd("hum.wav"))).toEqual(before);
 
-		// Both answers name a call that adds the new part instead of replacing the clip.
-		await followAdvice(failure);
-		expect(await samplesOf("hum.wav")).toHaveLength(2 * FRAMES);
-		await expect(followAdvice(refusal)).rejects.toThrow("already ends with this clip");
+		for (const advice of [failure, refusal]) {
+			const joined = await followAdvice(advice);
+			expect(savedFile(joined.details)).not.toBe(inCwd("hum.wav"));
+			expect(decodeWav(await fs.readFile(savedFile(joined.details))).pcm).toHaveLength(2 * FRAMES);
+			expect(await fs.readFile(inCwd("hum.wav"))).toEqual(before);
+		}
 	});
 
 	test("recovers a clip that was to replace a file without touching that file", async () => {
@@ -345,7 +397,7 @@ describe("media.sound", () => {
 		await expect(gen({ outputPath: "a.wav" })).rejects.toThrow("check media.sound.clips() before generating again");
 		ctx.fetch = loseReplyTo("sound.extend_audio");
 		await expect(extend("hum.wav", { outputPath: "hum.wav" })).rejects.toThrow(
-			/check media\.sound\.clips\(\).*fetch\("<its ID>", \{"audio":"hum\.wav","outputPath":"hum\.wav"\}\)/,
+			/check media\.sound\.clips\(\).*fetch\("<its ID>", \{"audio":"hum\.wav"\}\)/,
 		);
 		// Looking up the clip to extend comes before the paid request, so nothing can have been made.
 		ctx.fetch = loseReplyTo("sound.get_audio_result");

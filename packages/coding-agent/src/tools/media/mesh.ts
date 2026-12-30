@@ -787,6 +787,15 @@ function canonicalizeRecord(raw: Record<string, unknown>): {
 	return { options, loose };
 }
 
+/** Where a `media.mesh` call saves its output, under any accepted option name, also in an options object as `input`. */
+export function meshOutputPath(params: Record<string, unknown>): string | undefined {
+	const named = mediaOutputOption(params);
+	if (named !== undefined) return named;
+	const input = params.input ?? (Array.isArray(params.args) ? params.args[0] : undefined);
+	const { outputPath } = canonicalizeRecord(isRecord(input) ? { ...input, ...params } : params).options;
+	return typeof outputPath === "string" && outputPath !== "" ? outputPath : undefined;
+}
+
 function collectExtra(extraValue: unknown, loose: Record<string, unknown>): Record<string, unknown> {
 	const out: Record<string, unknown> = { ...loose };
 	if (extraValue !== undefined && extraValue !== null) {

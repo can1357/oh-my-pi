@@ -12,16 +12,20 @@ import {
 	SoundLostReplyError,
 	type SoundVoice,
 } from "@oh-my-pi/pi-ai/sound";
-import { isEnoent, toError, untilAborted } from "@oh-my-pi/pi-utils";
+import { toError, untilAborted } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { isAuthenticated, type ModelRegistry } from "../../config/model-registry";
 import { settings as globalSettings, type Settings } from "../../config/settings";
 import { joinWav, type Pcm16Wav, readPcm16Wav } from "../../tts/wav";
-import { writeBytesAtomically } from "../../utils/atomic-file";
-import { withFileMutationQueue } from "../file-mutation-queue";
-import { freePath, mediaDestination } from "../media-files";
-import { formatPathRelativeToCwd, resolveReadPath, resolveToCwd } from "../path-utils";
+import {
+	type CheckedMediaTarget,
+	mediaDestination,
+	saveMediaBytes,
+	type SavedMediaBytes,
+	statIfExists,
+} from "../media-files";
+import { formatPathRelativeToCwd, resolveReadPath } from "../path-utils";
 import { cfgMediaSoundEnabled } from "../settings";
 import { ToolError } from "../tool-errors";
 import { parseDurationSeconds } from "./heal";
@@ -110,22 +114,9 @@ export function soundModel(
 		.find(model => model.api === "openai-codex-sound" && (!offline || model.provider === sessionModel?.provider));
 }
 
-/** Absolute paths a call names, so restricted folders cover them wherever the session runs. */
-export function mediaSoundPaths(params: Params, cwd: string): string[] {
-	const resolved = [params.audio, params.outputPath].map(value => {
-		const named = unwrapFileInput(value);
-		if (named === undefined) return undefined;
-		try {
-			return resolveToCwd(named, cwd);
-		} catch {
-			// An internal URL names no local folder.
-			return undefined;
-		}
-	});
-	const output = resolved[1];
-	// Saving over a symlink replaces the link itself, so its own folder counts as well as the one it points to.
-	if (output !== undefined) resolved.push(path.dirname(output));
-	return resolved.filter(named => named !== undefined);
+/** Where a `media.sound` call saves its clip; a joined clip without a path of its own goes next to the earlier one. */
+export function soundOutputPath(action: MediaSoundAction, { audio, outputPath }: Params): string | undefined {
+	return unwrapFileInput(outputPath) ?? (action === "fetch" ? unwrapFileInput(audio) : undefined);
 }
 
 function checked<T>(action: MediaSoundAction, parsed: T | type.errors): T {
@@ -144,27 +135,8 @@ function parseSeconds(name: string, value: number | string): number {
 	return seconds;
 }
 
-async function statIfExists(filePath: string): Promise<Stats | undefined> {
-	try {
-		return await fs.stat(filePath);
-	} catch (error) {
-		if (isEnoent(error)) return undefined;
-		throw error;
-	}
-}
-
-/** Where a call saves its clip. */
-interface SoundOutput {
-	/** Path for a clip that goes by `name` where the caller chose no file name. */
-	place(name: string): Promise<string>;
-	/** The path checked before the request. */
-	target: string;
-	/** The file at `target` then; saving may replace that version and no other. */
-	replaces: Stats | undefined;
-}
-
 /** Resolve and check the destination before anything is generated, so a bad path never costs a generation. */
-async function prepareOutput(outputPath: string | undefined, cwd: string, callId: string): Promise<SoundOutput> {
+async function prepareOutput(outputPath: string | undefined, cwd: string, callId: string): Promise<CheckedMediaTarget> {
 	const destination = await mediaDestination(outputPath, cwd, callId);
 	const place = (name: string) => destination(name.replace(/[^\w-]+/g, "_"), 0, ".wav");
 	const target = await place("sound");
@@ -177,52 +149,17 @@ async function prepareOutput(outputPath: string | undefined, cwd: string, callId
 		throw new ToolError(`Cannot use the folder of outputPath (${toError(error).message}): ${outputPath ?? parent}`);
 	}
 	assertNotHeldOpen(target);
-	return { place, target, replaces: await statIfExists(target) };
+	return { place, path: target, existing: await statIfExists(target), keep: false };
 }
 
-/** Where a clip was saved, and whether that is because the file at the checked path had changed. */
-interface SavedClip {
-	path: string;
-	keptChange: boolean;
-}
-
-/**
- * Save a clip that goes by `name` in one step. A file that appeared or changed since the check
- * stays, and the clip gets a free name next to it. A replaced file keeps its permissions, or stays if the call is
- * aborted.
- */
-async function saveWav(
-	{ place, target, replaces }: SoundOutput,
-	name: string,
-	bytes: Uint8Array,
-	signal: AbortSignal | undefined,
-): Promise<SavedClip> {
-	// By folder, since parallel calls may also pick the same free name.
-	return withFileMutationQueue(path.dirname(target), async () => {
-		const existing = (await statIfExists(target)) ?? replaces;
-		const mode = existing ? existing.mode & 0o777 : 0o666 & ~process.umask();
-		const saved: SavedClip = { path: target, keptChange: false };
-		await writeBytesAtomically(target, bytes, mode, async () => {
-			saved.path = await place(name);
-			const now = await statIfExists(target);
-			const changed =
-				now !== undefined &&
-				(now.ino !== replaces?.ino || now.size !== replaces.size || now.mtimeMs !== replaces.mtimeMs);
-			if (changed && saved.path === target) {
-				const { dir, name: stem, ext } = path.parse(target);
-				saved.path = await freePath(dir, stem, ext);
-			}
-			saved.keptChange = changed;
-			signal?.throwIfAborted();
-			return saved.path;
-		});
-		return saved;
-	});
-}
-
-function keptChangeNote({ target }: SoundOutput, cwd: string): string {
-	const shown = formatPathRelativeToCwd(target, cwd);
-	return `${shown} changed while this call ran, so that file was kept and this one was saved next to it.`;
+/** Say why a file was not saved at the path that was asked for, if it was not. */
+function siblingNote(target: CheckedMediaTarget, saved: SavedMediaBytes, cwd: string): string | undefined {
+	const shown = formatPathRelativeToCwd(target.path, cwd);
+	if (target.keep)
+		return saved.path === target.path ? undefined : `fetch kept ${shown} and saved the joined clip next to it.`;
+	if (saved.changed)
+		return `${shown} changed while this call ran, so that file was kept and this one was saved next to it.`;
+	return undefined;
 }
 
 function samplesDigest(parts: readonly Pcm16Wav[]): string {
@@ -233,6 +170,9 @@ function samplesDigest(parts: readonly Pcm16Wav[]): string {
 
 /** An earlier clip that new audio is joined onto. */
 interface EarlierClip {
+	path: string;
+	/** The file as it was before it was read. */
+	stat: Stats;
 	wav: Pcm16Wav;
 	seconds: number;
 	taskId: string;
@@ -254,7 +194,7 @@ async function loadEarlierClip(source: string, cwd: string): Promise<EarlierClip
 	if (!taskId || digest !== samplesDigest([wav])) {
 		throw new ToolError(`Only an unmodified WAV saved by media.sound can be extended: ${source}`);
 	}
-	return { wav, seconds: wav.samples.length / (wav.sampleRate * wav.channels * 2), taskId };
+	return { path: resolved, stat, wav, seconds: wav.samples.length / (wav.sampleRate * wav.channels * 2), taskId };
 }
 
 function validateTimedRows(name: string, rows: readonly { start?: number; end?: number }[] | undefined): void {
@@ -298,18 +238,33 @@ interface FetchFiles {
 
 /** What a call saves, checked before the service is asked. */
 interface Delivery {
-	output: SoundOutput;
+	target: CheckedMediaTarget;
 	earlier?: EarlierClip;
 	/** What `fetch` needs to finish the same job if this call does not. */
 	recovery: FetchFiles;
 }
 
-async function prepareDelivery(files: FetchFiles, cwd: string, callId: string): Promise<Delivery> {
+async function prepareDelivery(
+	action: "gen" | "extend" | "fetch",
+	files: FetchFiles,
+	cwd: string,
+	callId: string,
+): Promise<Delivery> {
 	const { audio, outputPath } = files;
-	const output = await prepareOutput(outputPath, cwd, callId);
 	const earlier = audio === undefined ? undefined : await loadEarlierClip(audio, cwd);
-	// Without an earlier clip `fetch` replaces no file, so it needs a new place for the clip.
-	return { output, earlier, recovery: output.replaces && !earlier ? {} : files };
+	const target = await prepareOutput(outputPath ?? (action === "fetch" ? earlier?.path : undefined), cwd, callId);
+	if (!earlier) {
+		// `fetch` replaces no file, so it needs a new place for a clip that was to replace one.
+		return { target, recovery: target.existing ? {} : files };
+	}
+	const { existing } = target;
+	// Links and other spellings of one path count too.
+	const sameFile =
+		target.path === earlier.path || (existing?.ino === earlier.stat.ino && existing.dev === earlier.stat.dev);
+	if (!sameFile) return { target, earlier, recovery: files };
+	// Any clip can be fetched, and the service does not say which one an extension continues, so a wrong ID must not
+	// cost the earlier clip.
+	return { target: { ...target, existing: earlier.stat, keep: action === "fetch" }, earlier, recovery: { audio } };
 }
 
 /** The `fetch` call for a clip, in a form both JavaScript and Python accept. */
@@ -404,7 +359,7 @@ async function runSound(
 	const deliver = async (
 		model: Model,
 		clip: SoundClip,
-		{ output, earlier, recovery }: Delivery,
+		{ target, earlier, recovery }: Delivery,
 	): Promise<MediaActionOutcome> => {
 		const { audio, taskId } = clip;
 		if (!audio) {
@@ -416,14 +371,14 @@ async function runSound(
 				...(taskId && { jobId: taskId }),
 			});
 		}
-		let saved: SavedClip;
+		let saved: SavedMediaBytes;
 		let wav: Uint8Array;
 		let seconds: number;
 		try {
 			const added = readPcm16Wav(audio);
 			const parts: [Pcm16Wav, ...Pcm16Wav[]] = earlier ? [earlier.wav, added] : [added];
 			({ wav, seconds } = joinWav(parts, taskId && `omp media.sound ${taskId} ${samplesDigest(parts)}`));
-			saved = await saveWav(output, taskId ?? "sound", wav, signal);
+			saved = await saveMediaBytes(target, taskId ?? "sound", wav, signal);
 		} catch (error) {
 			const advice = taskId
 				? ` The clip was still made: fetch it with ${fetchCall(taskId, recovery)}; do not generate again.`
@@ -433,7 +388,13 @@ async function runSound(
 		const shown = formatPathRelativeToCwd(saved.path, cwd);
 		const contents = earlier ? ", the earlier clip followed by its extension" : "";
 		const lines = [`Saved ${seconds.toFixed(1)} s of audio to ${shown}${contents}${taskId ? ` (${taskId})` : ""}.`];
-		if (saved.keptChange) lines.push(keptChangeNote(output, cwd));
+		const sibling = siblingNote(target, saved, cwd);
+		if (sibling) lines.push(sibling);
+		if (!taskId) {
+			lines.push(
+				"The service gave no task ID, so this clip was saved but cannot be extended or fetched again later.",
+			);
+		}
 		const note = earlier ? clip.note?.replace(EXTENSION_ONLY_NOTE, "").trim() : clip.note;
 		if (note) lines.push(note);
 		return reply(model, lines, {
@@ -444,9 +405,14 @@ async function runSound(
 			...(note && { text: note }),
 		});
 	};
-	const generate = async (request: SoundParams, seconds: number, audio?: string): Promise<MediaActionOutcome> => {
+	const generate = async (
+		action: "gen" | "extend",
+		request: SoundParams,
+		seconds: number,
+		audio?: string,
+	): Promise<MediaActionOutcome> => {
 		validateRequest(request);
-		const delivery = await prepareDelivery({ audio, outputPath: request.outputPath }, cwd, callId);
+		const delivery = await prepareDelivery(action, { audio, outputPath: request.outputPath }, cwd, callId);
 		const { earlier } = delivery;
 		// A saved clip's length counts in the 0.1 s steps of a request, so stray samples do not refuse a full one.
 		if (earlier) {
@@ -482,12 +448,12 @@ async function runSound(
 	switch (action) {
 		case "gen": {
 			const { duration, ...request } = checked(action, genSchema(given));
-			return generate(request, parseSeconds("duration", duration));
+			return generate(action, request, parseSeconds("duration", duration));
 		}
 		case "extend": {
 			if (given.voice !== undefined) throw new ToolError("Omit voice: an extension keeps the voice of its clip.");
 			const { audio, after = DEFAULT_EXTENSION_SECONDS, ...request } = checked(action, extendSchema(given));
-			return generate(request, parseSeconds("after", after), unwrapFileInput(audio));
+			return generate(action, request, parseSeconds("after", after), unwrapFileInput(audio));
 		}
 		case "voices": {
 			const { query, source, limit = DEFAULT_VOICE_RESULTS } = checked(action, voicesSchema(given));
@@ -499,12 +465,20 @@ async function runSound(
 		}
 		case "preview": {
 			const { voice, outputPath } = checked(action, previewSchema(given));
-			const output = await prepareOutput(outputPath, cwd, callId);
+			const target = await prepareOutput(outputPath, cwd, callId);
 			const { client, model } = await connect();
 			const audio = await client.previewVoice(voice);
-			const saved = await saveWav(output, voice, audio, signal);
+			try {
+				readPcm16Wav(audio);
+			} catch (error) {
+				throw new ToolError(
+					`The preview of ${voice} cannot be used (${toError(error).message}); nothing was saved.`,
+				);
+			}
+			const saved = await saveMediaBytes(target, voice, audio, signal);
 			const lines = [`Saved the preview of ${voice} to ${formatPathRelativeToCwd(saved.path, cwd)}.`];
-			if (saved.keptChange) lines.push(keptChangeNote(output, cwd));
+			const sibling = siblingNote(target, saved, cwd);
+			if (sibling) lines.push(sibling);
 			return reply(model, lines, {
 				files: [{ path: saved.path, size: audio.length, contentType: "audio/wav" }],
 			});
@@ -522,12 +496,12 @@ async function runSound(
 		case "fetch": {
 			const { id, outputPath, ...params } = checked(action, fetchSchema(given));
 			const audio = unwrapFileInput(params.audio);
-			const delivery = await prepareDelivery({ audio, outputPath }, cwd, callId);
+			const delivery = await prepareDelivery(action, { audio, outputPath }, cwd, callId);
 			if (delivery.earlier?.taskId === id) throw new ToolError(`${audio} already ends with this clip.`);
-			if (outputPath !== undefined && !delivery.earlier && delivery.output.replaces) {
+			if (outputPath !== undefined && !delivery.earlier && delivery.target.existing) {
 				// It may be the clip this one extends, which the service leaves out of an extension.
 				throw new ToolError(
-					`${outputPath} already exists. If this clip extends it, use ${fetchCall(id, { audio: outputPath, outputPath })}; otherwise choose another outputPath.`,
+					`${outputPath} already exists. If this clip extends it, use ${fetchCall(id, { audio: outputPath })}; it saves both parts next to that file. Otherwise choose another outputPath.`,
 				);
 			}
 			const { client, model } = await connect();

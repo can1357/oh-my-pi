@@ -442,6 +442,11 @@ function normalizeVideoParams(action: MediaVideoAction, raw: Record<string, unkn
 	return params;
 }
 
+/** Where a `media.video` call saves its output, under any accepted option name. */
+export function videoOutputPath(action: MediaVideoAction, params: Record<string, unknown>): string | undefined {
+	return stringOrUndefined(normalizeVideoParams(action, params).outputPath);
+}
+
 /** Split `gen`'s `audio` option into generated-audio boolean and driving-audio file input. */
 function genAudioParts(params: Params): { audioFile: unknown; generateAudio: boolean | undefined } {
 	const generateAudio = params.generateAudio !== undefined ? booleanOf(params.generateAudio) : undefined;

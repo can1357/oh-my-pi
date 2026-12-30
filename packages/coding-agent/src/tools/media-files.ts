@@ -8,6 +8,7 @@ import type { FetchImpl, ImageContent } from "@oh-my-pi/pi-ai";
 import { isEnoent, isRecord, parseImageMetadata } from "@oh-my-pi/pi-utils";
 import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import type { MediaClient, MediaOutput } from "../stencil/media-client";
+import { writeBytesAtomically } from "../utils/atomic-file";
 import { resizeImage } from "../utils/image-resize";
 import {
 	generatedMediaExtension,
@@ -15,6 +16,7 @@ import {
 	MEDIA_SNIFF_BYTES,
 	mediaInputMime,
 } from "../utils/media-mime";
+import { withFileMutationQueue } from "./file-mutation-queue";
 import { resolveReadPath, resolveToCwd, specialFileKind } from "./path-utils";
 import { ToolError } from "./tool-errors";
 
@@ -231,7 +233,7 @@ export async function mediaDestination(
 }
 
 /** `stem + extension` in `dir`, numbered when that file exists. */
-export async function freePath(dir: string, stem: string, extension: string): Promise<string> {
+async function freePath(dir: string, stem: string, extension: string): Promise<string> {
 	for (let n = 1; ; n++) {
 		const candidate = path.join(dir, `${stem}${n === 1 ? "" : `-${n}`}${extension}`);
 		if (!(await fs.exists(candidate))) return candidate;
@@ -330,4 +332,64 @@ export async function inlineImages(files: readonly SavedMedia[]): Promise<ImageC
 		if (!image.decodeFailed) images.push({ type: "image", data: image.data, mimeType: image.mimeType });
 	}
 	return images;
+}
+
+/** `fs.stat`, or `undefined` when nothing is there. */
+export async function statIfExists(filePath: string): Promise<Stats | undefined> {
+	try {
+		return await fs.stat(filePath);
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+}
+
+/** A destination checked before a long request, to be filled once with {@link saveMediaBytes}. */
+export interface CheckedMediaTarget {
+	/** Path for an output that goes by `name` where the caller chose no file name. */
+	place(name: string): Promise<string>;
+	/** The path that was checked. */
+	path: string;
+	/** The file at `path` then. */
+	existing: Stats | undefined;
+	/** Whether that file must stay, so the output always goes next to it. */
+	keep: boolean;
+}
+
+/** Where an output was saved, and whether the file at the checked path had changed and was left alone. */
+export interface SavedMediaBytes {
+	path: string;
+	changed: boolean;
+}
+
+/**
+ * Save `bytes` as the output `name` in one step. Only the version of a file seen when `target` was checked is
+ * replaced, and only if `target.keep` allows it; otherwise the output gets a free name next to it. A replaced file
+ * keeps its permissions, or stays when `signal` aborts.
+ */
+export async function saveMediaBytes(
+	target: CheckedMediaTarget,
+	name: string,
+	bytes: Uint8Array,
+	signal?: AbortSignal,
+): Promise<SavedMediaBytes> {
+	const { existing } = target;
+	const { dir, name: stem, ext } = path.parse(target.path);
+	// By folder, since parallel calls may also pick the same free name.
+	return withFileMutationQueue(dir, async () => {
+		const model = (await statIfExists(target.path)) ?? existing;
+		const mode = model ? model.mode & 0o777 : 0o666 & ~process.umask();
+		const saved: SavedMediaBytes = { path: target.path, changed: false };
+		await writeBytesAtomically(target.path, bytes, mode, async () => {
+			saved.path = await target.place(name);
+			const now = await statIfExists(target.path);
+			saved.changed =
+				now !== undefined &&
+				(now.ino !== existing?.ino || now.size !== existing.size || now.mtimeMs !== existing.mtimeMs);
+			if (saved.path === target.path && (saved.changed || target.keep)) saved.path = await freePath(dir, stem, ext);
+			signal?.throwIfAborted();
+			return saved.path;
+		});
+		return saved;
+	});
 }

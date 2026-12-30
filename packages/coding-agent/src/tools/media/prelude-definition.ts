@@ -1,4 +1,5 @@
 /** Eval's media namespace. Both kernels and the reference index use the same session-specific action list. */
+import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isRecord, prompt, truncate } from "@oh-my-pi/pi-utils";
 import type { HostEvalPreludeDefinition } from "../../eval/preludes";
@@ -10,18 +11,19 @@ import soundGuide from "../../prompts/tools/media-sound.md" with { type: "text" 
 import speechGuide from "../../prompts/tools/media-speech.md" with { type: "text" };
 import videoGuide from "../../prompts/tools/media-video.md" with { type: "text" };
 import indexGuide from "../../prompts/tools/media.md" with { type: "text" };
+import { resolveToCwd } from "../path-utils";
 import { ternShowsMedia } from "../tern-media";
 import { ToolError } from "../tool-errors";
-import { MEDIA_AUDIO_ACTIONS, runMediaAudioAction } from "./audio";
-import { MEDIA_IMAGE_ACTIONS, runMediaImageAction } from "./image";
+import { audioOutputPath, MEDIA_AUDIO_ACTIONS, runMediaAudioAction } from "./audio";
+import { imageOutputPath, MEDIA_IMAGE_ACTIONS, runMediaImageAction } from "./image";
 import { MEDIA_JOB_ACTIONS, runMediaJobAction } from "./job";
-import { MEDIA_MESH_ACTIONS, runMediaMeshAction } from "./mesh";
+import { MEDIA_MESH_ACTIONS, meshOutputPath, runMediaMeshAction } from "./mesh";
 import mediaJavascript from "./prelude.js" with { type: "text" };
 import mediaPython from "./prelude.py" with { type: "text" };
-import { MEDIA_SOUND_ACTIONS, mediaSoundPaths, runMediaSoundAction } from "./sound";
-import { MEDIA_SPEECH_ACTIONS, runMediaSpeechAction } from "./speech";
-import { type MediaAvailability, type MediaContext, offersMedia } from "./types";
-import { MEDIA_VIDEO_ACTIONS, runMediaVideoAction } from "./video";
+import { MEDIA_SOUND_ACTIONS, runMediaSoundAction, soundOutputPath } from "./sound";
+import { MEDIA_SPEECH_ACTIONS, runMediaSpeechAction, speechOutputPath } from "./speech";
+import { type MediaAvailability, type MediaContext, mediaOutputOption, offersMedia, unwrapFileInput } from "./types";
+import { MEDIA_VIDEO_ACTIONS, runMediaVideoAction, videoOutputPath } from "./video";
 
 /** Session dependencies; refresh on invocation or help reads, not in the hot prelude listing path. */
 export interface MediaPreludeHost {
@@ -42,6 +44,8 @@ type Runner<A> = (
 interface Method {
 	group: string;
 	positions: readonly string[];
+	/** The path the call saves to, read the way its runner reads it. */
+	outputPath(params: Params): string | undefined;
 	invoke(
 		params: Params,
 		available: MediaAvailability,
@@ -59,9 +63,15 @@ function register<A extends string>(
 	actions: readonly A[],
 	positions: Record<NoInfer<A>, string[]>,
 	run: Runner<A>,
+	outputPath: (action: A, params: Params) => string | undefined,
 ): void {
 	for (const action of actions) {
-		methods.set(`${group}.${action}`, { group, positions: positions[action], invoke: run.bind(undefined, action) });
+		methods.set(`${group}.${action}`, {
+			group,
+			positions: positions[action],
+			outputPath: outputPath.bind(undefined, action),
+			invoke: run.bind(undefined, action),
+		});
 	}
 }
 
@@ -79,6 +89,7 @@ register(
 		vectorize: ["image"],
 	},
 	runMediaImageAction,
+	(_action, params) => imageOutputPath(params),
 );
 register(
 	"speech",
@@ -90,6 +101,7 @@ register(
 		convert: ["audio"],
 	},
 	runMediaSpeechAction,
+	(_action, params) => speechOutputPath(params),
 );
 register(
 	"audio",
@@ -104,6 +116,7 @@ register(
 		extend: ["audio", "prompt"],
 	},
 	runMediaAudioAction,
+	(_action, params) => audioOutputPath(params),
 );
 register(
 	"sound",
@@ -117,6 +130,7 @@ register(
 		fetch: ["id"],
 	},
 	(action, params, _available, callId, ctx, signal) => runMediaSoundAction(action, params, callId, ctx, signal),
+	soundOutputPath,
 );
 register(
 	"mesh",
@@ -128,6 +142,7 @@ register(
 		motion: ["prompt"],
 	},
 	runMediaMeshAction,
+	(_action, params) => meshOutputPath(params),
 );
 register(
 	"video",
@@ -141,6 +156,7 @@ register(
 		interpolate: ["video"],
 	},
 	runMediaVideoAction,
+	videoOutputPath,
 );
 register(
 	"job",
@@ -154,6 +170,8 @@ register(
 		cancel: ["id"],
 	},
 	(action, params, _available, _callId, ctx, signal) => runMediaJobAction(action, params, ctx, signal),
+	// The others save nothing.
+	(action, params) => (action === "run" || action === "get" ? mediaOutputOption(params) : undefined),
 );
 
 /** `audio` includes speech models like Kokoro and Gemini TTS as well as sound and music. */
@@ -262,6 +280,16 @@ function bindArguments(op: string, method: Method, args: readonly unknown[], kwa
 /** Methods that only look something up; every other one may spend credits or write files. */
 const READ_METHODS: ReadonlySet<unknown> = new Set(["job.models", "job.schema", "sound.voices", "sound.clips"]);
 
+/** Absolute path of a file a call names; `undefined` when it names none or an internal URL, which is no local file. */
+function localPath(named: string | undefined, cwd: string): string | undefined {
+	if (named === undefined) return undefined;
+	try {
+		return resolveToCwd(named, cwd);
+	} catch {
+		return undefined;
+	}
+}
+
 function describeCall(parameters: unknown): string {
 	if (!isRecord(parameters) || typeof parameters.op !== "string") return "media";
 	const method = methods.get(parameters.op);
@@ -316,9 +344,16 @@ export function createMediaPrelude(host: MediaPreludeHost): HostEvalPreludeDefin
 			if (!isRecord(parameters) || typeof parameters.op !== "string" || !Array.isArray(parameters.args)) return;
 			const { op, args, kwargs } = parameters;
 			const method = methods.get(op);
-			if (method?.group !== "sound") return;
+			if (!method || READ_METHODS.has(op)) return;
 			const params = bindArguments(op, method, args, isRecord(kwargs) ? kwargs : {});
-			return mediaSoundPaths(params, host.context().sessionManager.getCwd());
+			const cwd = host.context().sessionManager.getCwd();
+			const output = localPath(method.outputPath(params), cwd);
+			// Saving over a symlink replaces the link itself, so its own folder counts as well as the one it points to.
+			const paths = output === undefined ? [] : [output, path.dirname(output)];
+			// The hosted groups do not report the files they read.
+			const input = method.group === "sound" ? localPath(unwrapFileInput(params.audio), cwd) : undefined;
+			if (input !== undefined) paths.push(input);
+			return paths;
 		},
 		async invoke(parameters, { signal, toolCallId, onMedia }) {
 			if (!isRecord(parameters) || typeof parameters.op !== "string" || !Array.isArray(parameters.args))

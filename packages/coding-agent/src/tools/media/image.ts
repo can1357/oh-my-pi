@@ -477,6 +477,12 @@ function readBoxes(raw: RawParams): Array<Record<string, unknown>> | undefined {
 	return boxes;
 }
 
+/** Where a `media.image` call saves its output, under any accepted option name. */
+export function imageOutputPath(raw: RawParams): string | undefined {
+	const named = mediaOutputOption(raw) ?? (typeof raw.path === "string" ? raw.path : undefined);
+	return named?.trim() || undefined;
+}
+
 function readRequest(action: MediaImageAction, params: RawParams): ImageRequest {
 	const adjustments: string[] = [];
 	const note: Note = message => adjustments.push(message);
@@ -696,9 +702,7 @@ function readRequest(action: MediaImageAction, params: RawParams): ImageRequest 
 
 	const modelRaw = stringOption(raw.model, "model");
 	const model = modelRaw?.trim() === "" ? undefined : modelRaw?.trim();
-	const outputPath = (
-		mediaOutputOption(raw) ?? (typeof raw.path === "string" && raw.path.trim() !== "" ? raw.path : undefined)
-	)?.trim();
+	const outputPath = imageOutputPath(raw);
 	const silent = booleanOption(raw.silent, "silent", note) ?? false;
 
 	let extra: RawParams | undefined;
@@ -754,7 +758,7 @@ function readRequest(action: MediaImageAction, params: RawParams): ImageRequest 
 		changes,
 		style,
 		model,
-		outputPath: outputPath === "" ? undefined : outputPath,
+		outputPath,
 		silent,
 		extra,
 		adjustments,
