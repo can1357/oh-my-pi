@@ -77,6 +77,14 @@ describe("InputTokenizer reassembly", () => {
 		],
 	]);
 
+	it.each(["\x07", "\x1b\\"])("finds a short string's end when the read before it ended on its ESC (%j)", end => {
+		const long = `\x1b]5522;type=read:status=DATA;${"A".repeat(200)}${end}`;
+		const done = `\x1b]5522;type=read:status=DONE${end}`;
+		const { tokenizer, run } = setup();
+		run(long.slice(0, 150), `${long.slice(150)}\x1b`, done.slice(1), [long, done]);
+		expect(tokenizer.pending).toBe("");
+	});
+
 	it("decodes UTF-8 split inside a code point across byte reads", () => {
 		const { tokenizer, log } = setup();
 		for (const byte of new TextEncoder().encode("é🙂")) tokenizer.process(new Uint8Array([byte]));
