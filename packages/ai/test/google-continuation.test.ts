@@ -161,11 +161,11 @@ const connectionReset = (): Response => {
 
 const tokens = (bodies: { continuationToken?: unknown }[]) => bodies.map(body => body.continuationToken);
 
-function streamWithoutWaits(fetch: FetchImpl): Promise<AssistantMessage> {
+function streamWithoutWaits(fetch: FetchImpl, maxRetryDelayMs = 0): Promise<AssistantMessage> {
 	return streamGoogle(genaiModel, context, {
 		apiKey: "k",
 		fetch,
-		maxRetryDelayMs: 0,
+		maxRetryDelayMs,
 		providerRetryWait: async () => {},
 	}).result();
 }
@@ -182,6 +182,19 @@ describe("Google continuation resume vs the stream replay", () => {
 
 		expect(result.stopReason).toBe("error");
 		expect(tokens(bodies)).toEqual([undefined, ...Array(CONTINUATION_MAX_ATTEMPTS).fill("tok-1")]);
+	});
+
+	it("does not resend the turn after a resume gets a Retry-After past the retry cap", async () => {
+		const { fetch, bodies } = bodyFetch(body =>
+			body.continuationToken === undefined
+				? sseResponse(emptyFirstSegment)
+				: new Response("overloaded", { status: 503, headers: { "retry-after": "120" } }),
+		);
+		const result = await streamWithoutWaits(fetch, 1000);
+
+		// The transport returns this 503 at once, without a retry, because its wait exceeds the cap.
+		expect(result.stopReason).toBe("error");
+		expect(tokens(bodies)).toEqual([undefined, "tok-1"]);
 	});
 
 	it("still replays the turn when a resume fails before its transport retries are spent", async () => {
