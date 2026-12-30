@@ -1210,7 +1210,7 @@ export class OutputSink {
 		this.#heldBytes = 0;
 		this.#fruitlessHeldLength = 0;
 		this.#withheld = true;
-		this.#accept(WITHHELD_NOTICE);
+		this.#accept(WITHHELD_NOTICE, undefined, undefined, true);
 	}
 
 	/** Mask and accept whatever input is still held; nothing more will complete it. */
@@ -1238,11 +1238,14 @@ export class OutputSink {
 		return whole.slice(at);
 	}
 
-	/** Store one chunk ready to be retained and hand it to the live preview. */
-	#accept(chunk: string, inline?: string, emitInline?: boolean): void {
+	/**
+	 * Store one chunk ready to be retained and hand it to the live preview. `uncapped`
+	 * keeps the text whole past the per-line column cap (the withheld notice).
+	 */
+	#accept(chunk: string, inline?: string, emitInline?: boolean, uncapped = false): void {
 		const inlineChunk = inline ?? chunk;
 
-		this.#store(chunk, inlineChunk, inline !== undefined);
+		this.#store(chunk, inlineChunk, inline !== undefined, uncapped);
 
 		// Throttled onChunk: coalesce chunks arriving inside the throttle window.
 		// A timer flushes quiet tails at the throttle boundary; dump() catches a
@@ -1261,7 +1264,7 @@ export class OutputSink {
 	}
 
 	/** Count, cap, mirror, and retain one sanitized chunk. */
-	#store(chunk: string, inlineChunk: string, substituted: boolean): void {
+	#store(chunk: string, inlineChunk: string, substituted: boolean, uncapped: boolean): void {
 		const rawBytes = Buffer.byteLength(chunk, "utf-8");
 		this.#totalBytes += rawBytes;
 		// Line the chunk starts on, as numbered in the artifact; 0 when the capped
@@ -1277,7 +1280,7 @@ export class OutputSink {
 		// Per-line column cap. State persists across chunks so a mid-line split
 		// still respects the budget. Operates on the inline chunk; the complete
 		// chunk is mirrored to the artifact before any cap is applied.
-		const capped = this.#maxColumns > 0 ? this.#applyColumnCap(inlineChunk, firstLine) : inlineChunk;
+		const capped = this.#maxColumns > 0 && !uncapped ? this.#applyColumnCap(inlineChunk, firstLine) : inlineChunk;
 		const cappedBytes = capped === inlineChunk ? inlineBytes : Buffer.byteLength(capped, "utf-8");
 		const cappedThisChunk = cappedBytes < inlineBytes;
 		if (substituted) this.#truncated = true;
@@ -1668,8 +1671,10 @@ export class OutputSink {
 		// The artifact keeps the replaced stream, so later line numbers no longer match it.
 		this.#columnCutLinesUnmapped = true;
 		const capped = this.#maxColumns > 0 ? this.#applyColumnCap(text, 0) : text;
-		this.#buffer = capped;
-		this.#bufferBytes = Buffer.byteLength(capped, "utf-8");
+		// The withheld notice stays past the column cap, so the replaced output still says it was withheld.
+		const kept = this.#withheld ? capped + WITHHELD_NOTICE : capped;
+		this.#buffer = kept;
+		this.#bufferBytes = Buffer.byteLength(kept, "utf-8");
 		this.#tailUntrimmed = false;
 		this.#head = "";
 		this.#headBytes = 0;
@@ -1679,7 +1684,7 @@ export class OutputSink {
 		this.#totalBytes = Buffer.byteLength(text, "utf-8");
 		this.#totalLines = countNewlines(text);
 		this.#sawData = text.length > 0;
-		this.#truncated = false;
+		this.#truncated = this.#withheld;
 		this.#pendingChunk = "";
 		this.#pendingCarriageReturn = false;
 	}
