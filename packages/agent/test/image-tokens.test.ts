@@ -21,6 +21,21 @@ function pngWithSize(width: number, height: number): string {
 	return bytes.toString("base64");
 }
 
+/** JPEG header with `segments` large APP5 blocks before its baseline or progressive SOF. */
+function jpegWithMetadata(width: number, height: number, segments: number, marker: number): string {
+	const app = Buffer.alloc(65_004, 0x41);
+	app.writeUInt32BE(0xffe5_fdea, 0);
+	const sof = Buffer.from([0xff, marker, 0, 11, 8, 0, 0, 0, 0, 1, 1, 0x11, 0]);
+	sof.writeUInt16BE(height, 5);
+	sof.writeUInt16BE(width, 7);
+	return Buffer.concat([
+		Buffer.from([0xff, 0xd8]),
+		...Array.from({ length: segments }, () => app),
+		sof,
+		Buffer.from([0xff, 0xd9]),
+	]).toString("base64");
+}
+
 const userImages = (content: ImageContent[]): UserMessage => ({ role: "user", content, timestamp: 0 });
 
 function reader(provider: "anthropic" | "google" | "openai-codex", id: string): Model {
@@ -73,6 +88,58 @@ describe("image pricing by the reading model", () => {
 		expect(large.local).toBe(18_750);
 		// Both histories serialize to the same text, so the difference is the image price alone.
 		expect(large.remote - tiny.remote).toBe(large.local - tiny.local);
+	});
+});
+
+describe("original-detail image estimates on GPT-6.3 Astra", () => {
+	const tokenizer = new Tokenizer(reader("openai-codex", "gpt-6.3-astra"));
+	const mimeType = "image/jpeg";
+
+	test.each([
+		[16, 16, 2, 0xc0, 2],
+		[4096, 2304, 6, 0xc2, 11_060],
+	])("prices a %d×%d JPEG with %d APP5 segments from its SOF", (width, height, segments, marker, tokens) => {
+		const data = jpegWithMetadata(width, height, segments, marker);
+		const local = tokenizer.countMessage(userImages([{ type: "image", data, mimeType }]));
+		const remote = countResponsesHistoryTokens(
+			[{ type: "input_image", image_url: `data:${mimeType};base64,${data}` }],
+			tokenizer,
+		);
+		expect(local).toBe(tokens);
+		expect(remote).toBe(tokens);
+	});
+
+	test("bounds URL-backed images at auto detail without downloading them", () => {
+		const url = "https://example.test/phone.jpg";
+		expect(tokenizer.countMessage(userImages([{ type: "image", data: "", mimeType, url }]))).toBe(12_000);
+		expect(countResponsesHistoryTokens([{ type: "input_image", image_url: url, detail: "auto" }], tokenizer)).toBe(
+			12_000,
+		);
+	});
+
+	test("bounds provider file references at explicit original detail", () => {
+		const id = "file_example";
+		const image: ImageContent = {
+			type: "image",
+			data: "",
+			mimeType,
+			detail: "original",
+			providerFile: { provider: "openai", id },
+		};
+		expect(tokenizer.countMessage(userImages([image]))).toBe(12_000);
+		expect(countResponsesHistoryTokens([{ type: "input_image", file_id: id, detail: "original" }], tokenizer)).toBe(
+			12_000,
+		);
+	});
+
+	test("uses the bounded estimate for a truncated APP5 segment", () => {
+		const data = Buffer.from([0xff, 0xd8, 0xff, 0xe5, 0xfd, 0xea]).toString("base64");
+		expect(tokenizer.countMessage(userImages([{ type: "image", mimeType, data }]))).toBe(12_000);
+	});
+
+	test("keeps the low-detail pixel limit and the high-detail patch budget for unknown dimensions", () => {
+		expect(tokenizer.imageTokens(null, "low")).toBe(308);
+		expect(tokenizer.imageTokens(null, "high")).toBe(3000);
 	});
 });
 

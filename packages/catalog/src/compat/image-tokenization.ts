@@ -167,6 +167,12 @@ export function fitLongEdge(size: ImageSize, maxEdge: number): ImageSize {
 
 const OPENAI_PATCH_PX = 32;
 
+// Retain the large-image estimate for rules with a resize budget. For OpenAI
+// levels without a budget, use the historical 12k-token estimate (10k patches
+// at 1.2 tokens each) instead of assuming a maximum-size square.
+const UNKNOWN_IMAGE_SIZE: ImageSize = { width: 65_535, height: 65_535 };
+const UNKNOWN_OPENAI_PATCH_BUDGET = 10_000;
+
 /** 32px patches `size` covers, counting partial patches whole. */
 function openAiPatchCount({ width, height }: ImageSize): number {
 	return Math.ceil(width / OPENAI_PATCH_PX) * Math.ceil(height / OPENAI_PATCH_PX);
@@ -284,19 +290,25 @@ function deepseekResize(size: ImageSize, rule: DeepSeekPatchTokenization): Image
 	};
 }
 
-/** Billed input tokens for one image of `size` under `rule`; only `openai-patch` reads `detail`. */
-export function imageTokens(rule: ImageTokenization, size: ImageSize, detail?: ImageDetail): number {
+/** Billed input tokens for known dimensions, or a bounded estimate for unknown dimensions; only `openai-patch` reads `detail`. */
+export function imageTokens(rule: ImageTokenization, size: ImageSize | null, detail?: ImageDetail): number {
 	switch (rule.regime) {
 		case "fixed":
 			return rule.tokens;
-		case "openai-patch":
-			return Math.ceil(openAiPatches(size, rule[openAiLevel(rule, detail)]) * rule.multiplier);
+		case "openai-patch": {
+			const sizing = rule[openAiLevel(rule, detail)];
+			const patches =
+				size === null && sizing.patchBudget === undefined
+					? Math.min(Math.ceil(sizing.maxEdge / OPENAI_PATCH_PX) ** 2, UNKNOWN_OPENAI_PATCH_BUDGET)
+					: openAiPatches(size ?? UNKNOWN_IMAGE_SIZE, sizing);
+			return Math.ceil(patches * rule.multiplier);
+		}
 		case "anthropic-patch": {
-			const { width, height } = anthropicResize(size, rule.maxEdge, rule.maxTokens);
+			const { width, height } = anthropicResize(size ?? UNKNOWN_IMAGE_SIZE, rule.maxEdge, rule.maxTokens);
 			return anthropicPatches(width) * anthropicPatches(height);
 		}
 		case "deepseek-patch":
-			return deepseekGridTokens(deepseekResize(size, rule), rule);
+			return deepseekGridTokens(deepseekResize(size ?? UNKNOWN_IMAGE_SIZE, rule), rule);
 	}
 }
 
