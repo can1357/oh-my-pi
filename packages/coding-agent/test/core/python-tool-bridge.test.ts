@@ -1,4 +1,6 @@
 import { afterAll, describe, expect, it } from "bun:test";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { isEvalTimeoutControlEvent } from "@oh-my-pi/pi-coding-agent/eval/bridge-timeout";
 import {
@@ -7,7 +9,7 @@ import {
 	registerPyToolBridge,
 } from "@oh-my-pi/pi-coding-agent/eval/py/tool-bridge";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { runPrelude } from "../eval/py/run-prelude";
 
@@ -53,6 +55,35 @@ function register(tools: AgentTool[], emitStatus?: (event: { op: string }) => vo
 describe("Python tool bridge HTTP server", () => {
 	afterAll(async () => {
 		await disposePyToolBridge();
+	});
+
+	it("does not log a session's calls under the session that started the server", async () => {
+		await disposePyToolBridge();
+		using dir = TempDir.createSync("pi-tool-bridge-log-context-");
+		logger.setTransports({ console: false, file: dir.path() });
+		const { callTool, unregister } = register([
+			fakeTool("probe", async () => {
+				logger.warn("bridge probe");
+				return text("ok");
+			}),
+		]);
+		try {
+			await logger.withContext({ sessionId: "first" }, () => ensurePyToolBridge());
+			await logger.withContext({ sessionId: "second" }, () => callTool("probe"));
+			logger.flush();
+
+			const [logName] = await fs.readdir(dir.path());
+			const probes = (await Bun.file(path.join(dir.path(), logName)).text())
+				.trim()
+				.split("\n")
+				.map(line => JSON.parse(line) as { message: string; sessionId?: string })
+				.filter(record => record.message === "bridge probe");
+			expect(probes).toHaveLength(1);
+			expect(probes[0].sessionId).toBeUndefined();
+		} finally {
+			unregister();
+			logger.setTransports({ file: true });
+		}
 	});
 
 	it("dispatches calls to the registered ToolSession and returns the tool value, dropping undeclared intent", async () => {

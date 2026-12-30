@@ -7,6 +7,7 @@
  * spawned subagent.
  */
 import { expect, it, vi } from "bun:test";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -32,6 +33,11 @@ function weakRefToLiveSession(id: string): WeakRef<AgentSession> {
 	return new WeakRef(localSession(session));
 }
 
+/** The live session's journal, observed weakly (outside the test body). */
+function weakRefToLiveJournal(id: string): WeakRef<object> {
+	return new WeakRef(localSession(AgentRegistry.global().get(id)?.session).sessionManager);
+}
+
 /** Makes a settings write in the live session's own overlay, then observes the overlay weakly (outside the test body). */
 function writeAndObserveLiveSettings(id: string): WeakRef<Settings> {
 	const session = localSession(AgentRegistry.global().get(id)?.session);
@@ -42,8 +48,11 @@ function writeAndObserveLiveSettings(id: string): WeakRef<Settings> {
 /**
  * Runs `AGENT_ID` to a finished keep-alive state; `release` drops the mock's session-bound recordings.
  * `offline` runs under `models.offline`, which installs a dispatch-model guard on the session spec.
+ * `onModelCall` runs inside each model call, in the async context of the subagent's run.
  */
-async function runKeptAliveSubagent(opts: { offline?: boolean } = {}): Promise<{ release(): void; close(): void }> {
+async function runKeptAliveSubagent(
+	opts: { offline?: boolean; onModelCall?: () => void } = {},
+): Promise<{ release(): void; close(): void }> {
 	const cwd = workspace.join("home", "work");
 	const artifactsDir = workspace.join("artifacts");
 
@@ -51,10 +60,12 @@ async function runKeptAliveSubagent(opts: { offline?: boolean } = {}): Promise<{
 	authStorage.keys.setRuntime("mock", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage);
 	const mock = createMockModel({
-		handler: context =>
-			(context.tools ?? []).some(tool => tool.name === "yield")
+		handler: context => {
+			opts.onModelCall?.();
+			return (context.tools ?? []).some(tool => tool.name === "yield")
 				? { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] }
-				: { content: ["label"] },
+				: { content: ["label"] };
+		},
 	});
 	const catalogAvailable = modelRegistry.getAvailable.bind(modelRegistry);
 	const availableSpy = vi
@@ -119,6 +130,29 @@ it.each([
 	},
 	30_000,
 );
+
+it("releases a parked subagent's session while something its run started still holds the run's async context", async () => {
+	// Process-wide helpers a run starts first (the eval bridge server, idle sweeps) outlive it
+	// and keep the async context they were created in, as a snapshot does.
+	const contexts: unknown[] = [];
+	const run = await runKeptAliveSubagent({
+		onModelCall: () => {
+			contexts.push(AsyncLocalStorage.snapshot());
+		},
+	});
+	try {
+		const sessionRef = weakRefToLiveSession(AGENT_ID);
+		const journalRef = weakRefToLiveJournal(AGENT_ID);
+		await AgentLifecycleManager.global().park(AGENT_ID);
+		run.release();
+		expect(await collected(sessionRef, COLLECT_DEADLINE_MS)).toBe(true);
+		expect(await collected(journalRef, COLLECT_DEADLINE_MS)).toBe(true);
+		// Read after collection, so the contexts were held throughout.
+		expect(contexts.length).toBeGreaterThan(0);
+	} finally {
+		run.close();
+	}
+}, 40_000);
 
 it("parks without retaining the run's settings overlay and revives with the settings it wrote", async () => {
 	const run = await runKeptAliveSubagent();

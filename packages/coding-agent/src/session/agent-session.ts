@@ -875,6 +875,27 @@ const AGENT_START_POLICY_MAX_ATTEMPTS = 3;
  * after, while a hung server costs at most 1.5s.
  */
 export const MCP_DISCOVERY_TURN_WAIT_MS = 1500;
+
+/**
+ * Names the session on every record its work writes; the getter follows every
+ * re-key (new session, resume, fork, relocation off a contended file).
+ *
+ * Any timer, socket or server started under the context keeps it for as long as
+ * it lives, so it must not keep the session: the manager is held weakly, and the
+ * getter is built here because a closure made in the constructor shares a scope
+ * with ones that capture `this`.
+ */
+function sessionLogContext(sessionManager: SessionManager): { readonly sessionId: string } {
+	let sessionId = sessionManager.getSessionId();
+	const ref = new WeakRef(sessionManager);
+	return {
+		get sessionId() {
+			sessionId = ref.deref()?.getSessionId() ?? sessionId;
+			return sessionId;
+		},
+	};
+}
+
 /** Marks work running inside the deferred extension load so it never waits on itself. */
 const deferredExtensionLoadScope = new AsyncLocalStorage<true>();
 /**
@@ -3801,14 +3822,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// tool_execution_start, and the wrapper's approval gate.
 		this.agent.beforeToolCall = (ctx, signal) => this.#beforeToolCall(ctx, signal);
 		this.agent.providerSessionState = this.#providerSessionState;
-		// Records this session's work writes name it; the getter follows every
-		// re-key (new session, resume, fork, relocation off a contended file).
-		const sessionManager = this.sessionManager;
-		this.agent.logContext = {
-			get sessionId() {
-				return sessionManager.getSessionId();
-			},
-		};
+		this.agent.logContext = sessionLogContext(this.sessionManager);
 		this.#syncAgentSessionId();
 		this.#todo.syncFromBranch();
 		this.#syncBranchRegistries();
