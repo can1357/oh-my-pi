@@ -876,6 +876,7 @@ return out.join(" | ");`,
 		expect(codemode.name).toBe("codemode");
 		expect(codemode.loadMode).toBe("essential");
 		expect(codemode.description).toContain("tools.<name>");
+		expect(codemode.description).toContain("do not declare a local variable named `api`");
 		expect(codemode.description).toContain("read");
 	});
 

@@ -151,6 +151,7 @@ export function codemodeDescription(
 	const budget = maxToolCalls > 0 ? ` One script may make at most ${maxToolCalls} nested tool calls.` : "";
 	const parts = [
 		CODEMODE_DESCRIPTION,
+		"`api()` is a global helper; do not declare a local variable named `api` (write `const surface = await api()`), because a local `api` shadows the global and fails before initialization.",
 		`A script without \`// @options: {"timeout_ms": …}\` stops after ${defaultSec}s; a requested timeout clamps to 1–3600s. Output beyond \`// @options: {"max_output_tokens": N}\` (default ${CODEMODE_DEFAULT_MAX_OUTPUT_TOKENS}; 0 = unlimited) is middle-elided; a persistent session spills the full text to a \`local://\` artifact.${ceiling}${budget}`,
 	];
 	if (snapshot?.section) parts.push(`## codemode\n\n${snapshot.section}`);

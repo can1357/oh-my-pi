@@ -12,7 +12,8 @@
 ## Behavior
 
 - The input is the raw body of an async function (`code`). No code fence, no JSON wrapper.
-- Scripts call tools as `await tools.<name>(args)`, use `ALL_TOOLS`, `text()`, `image()`, `exit()`, `store(key, value)` / `load(key)`, and `console.*`.
+- Scripts call tools as `await tools.<name>(args)`, use `ALL_TOOLS`, `api()`, `text()`, `image()`, `exit()`, `store(key, value)` / `load(key)`, and `console.*`.
+- `api()` is a global discovery helper; never declare a local `api` (use `const surface = await api()`), because the local shadows the global and fails with `ReferenceError: api is not initialized`.
 - Nested calls run through the same bridge as `eval` `tool.*`: argument validation, the approval gate (`tools.approvalMode`, `tools.approval.<tool>`), extension `tool_call` hooks, and ACP permission all apply exactly as for a direct call. A denial rejects the promise inside the script.
 - Structured tools resolve to data in scripts: `read` → `{ text, truncated, nextOffset? }`, `grep` → `{ matches, count, files, truncated }`, `glob` → `{ files, count, truncated, timedOut? }`, `bash` → `{ output, exit_code, timed_out }` (`exit_code` is `number | null`: `null` when the command has no exit status yet, e.g. a background start or a timeout). The value is each tool's `details.structuredContent` — the tool-owned programmatic contract built-ins, MCP servers, and extension tools may all set. A tool without one resolves to its text. An error result that carries `structuredContent` resolves to that value (so a non-zero `bash` exit returns `exit_code` instead of rejecting); an error result without one rejects the promise.
 - Nested results never enter the transcript. Only `text()`, `console.*`, `image()` and the returned value are returned to the model.
