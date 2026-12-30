@@ -329,10 +329,18 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 	manifest.files = [
 		"native/index.js",
 		"native/index.d.ts",
+		"native/browser.js",
+		"native/browser.d.ts",
+		"native/wasm.js",
+		"native/wasm.d.ts",
 		"native/clipboard.js",
 		"native/clipboard.d.ts",
+		"native/clipboard.browser.js",
+		"native/clipboard.browser.d.ts",
 		"native/desktop.js",
 		"native/desktop.d.ts",
+		"native/desktop.browser.js",
+		"native/desktop.browser.d.ts",
 		"native/desktop-adapter.js",
 		"native/desktop-adapter.d.ts",
 		"native/version-sentinel.js",
@@ -341,12 +349,20 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
 		"native/loader-state.d.ts",
 		"native/file-poll.js",
 		"native/file-poll.d.ts",
+		"native/file-poll.browser.js",
+		"native/file-poll.browser.d.ts",
 		"native/path.js",
 		"native/path.d.ts",
+		"native/path.browser.js",
+		"native/path.browser.d.ts",
 		"native/sqlite-locks.js",
 		"native/sqlite-locks.d.ts",
+		"native/sqlite-locks.browser.js",
+		"native/sqlite-locks.browser.d.ts",
 		"native/vcs.js",
 		"native/vcs.d.ts",
+		"native/vcs.browser.js",
+		"native/vcs.browser.d.ts",
 		"native/embedded-addon.js",
 		"README.md",
 		"THIRD-PARTY-NOTICES.txt",
@@ -366,12 +382,10 @@ export async function prepareNativeCorePackage(pkgDir: string, write: boolean): 
  *
  * The tarball is handed to `npm publish` — not `bun publish` — because only the
  * npm CLI performs the OIDC trusted-publishing token exchange; `bun publish`
- * has no OIDC support (oven-sh/bun#22423). In CI with `id-token: write` granted
- * and `NODE_AUTH_TOKEN` set, npm tries OIDC per package and silently falls back
- * to the configured token when the package has no matching trusted publisher —
- * which also covers a package's first-ever publish. npm auto-enables provenance
- * only on the OIDC path, so we never pass `--provenance` (it would hard-fail the
- * token fallback).
+ * has no OIDC support (oven-sh/bun#22423). In CI that exchange is the only
+ * credential: a package without this repo's trusted publisher
+ * (scripts/setup-npm-trust.ts) fails to publish. npm enables provenance by
+ * itself on that path.
  */
 export interface PackedTarball {
 	name: string;
