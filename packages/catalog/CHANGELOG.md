@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added MOSS-TTS 2.0 Flash and Pro Preview and MOSS Transcribe Diarize Pro, available with `MOSS_API_KEY`.
+- Added MOSS-TTS 2.0 Flash and Pro Preview and MOSS Transcribe Diarize Pro, available with `MOSS_API_KEY` ([#25038](https://github.com/can1357/oh-my-pi/pull/25038) by [@xiyihan0](https://github.com/xiyihan0))
 
 ## [19.9.0] - 2026-12-29
 
