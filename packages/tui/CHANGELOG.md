@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Resizing the terminal during fullscreen search now keeps the selected result, and keeps it on screen, instead of jumping to another one ([#24609](https://github.com/can1357/oh-my-pi/pull/24609) by [@camjac251](https://github.com/camjac251)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Fixed
