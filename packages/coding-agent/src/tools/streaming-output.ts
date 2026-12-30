@@ -35,13 +35,14 @@ export const ARTIFACT_DEFAULT_HEAD_BYTES = 3 * 1024 * 1024;
 const ARTIFACT_TAIL_MAX_SLACK_BYTES = 4 * 1024 * 1024;
 
 /**
- * Raw input a masking sink may hold back while no cut point releases it. Past
- * this the rest of the output is withheld: a value could otherwise be held
- * without bound before the inline caps, the artifact and the preview see any of it.
+ * Raw input, in UTF-8 bytes, a masking sink may hold back while no cut point
+ * releases it. Past this the rest of the output is withheld: a value could
+ * otherwise be held without bound before the inline caps, the artifact and the
+ * preview see any of it.
  */
-const INPUT_MASK_HOLD_CHARS = 64 * 1024;
+const INPUT_MASK_HOLD_BYTES = 64 * 1024;
 
-/** Stands in for the output withheld past {@link INPUT_MASK_HOLD_CHARS}. */
+/** Stands in for the output withheld past {@link INPUT_MASK_HOLD_BYTES}. */
 const WITHHELD_NOTICE = "[output withheld: a hidden value could not be checked within the output hold limit]\n";
 
 const NL = "\n";
@@ -1038,11 +1039,13 @@ export class OutputSink {
 	readonly #inputMask?: { mask: (text: string) => string; holdback: (text: string, from: number) => number };
 	/** Input `#inputMask` is holding until it can be masked. */
 	#held = "";
+	/** UTF-8 bytes of `#held`, kept within {@link INPUT_MASK_HOLD_BYTES}. */
+	#heldBytes = 0;
 	/** Tail of the released raw input, so lookbehind still sees what preceded `#held`. */
 	#context = "";
 	/** Length of `#held` at the last scan that released nothing; 0 after a release. */
 	#fruitlessHeldLength = 0;
-	/** Set once held input passed {@link INPUT_MASK_HOLD_CHARS}: every later chunk is dropped. */
+	/** Set once held input passed {@link INPUT_MASK_HOLD_BYTES}: every later chunk is dropped. */
 	#withheld = false;
 	#privateArtifactChunks?: string[];
 	readonly #spillThreshold: number;
@@ -1161,6 +1164,7 @@ export class OutputSink {
 		if (input) {
 			if (inline === undefined) {
 				this.#held += chunk;
+				this.#heldBytes += Buffer.byteLength(chunk, "utf-8");
 				const released = this.#releaseHeld(chunk);
 				if (released === undefined) {
 					this.#checkHold();
@@ -1189,9 +1193,10 @@ export class OutputSink {
 			return undefined;
 		}
 		this.#fruitlessHeldLength = 0;
-		const released = this.#maskReleased(this.#held.slice(0, end));
+		const raw = this.#held.slice(0, end);
+		this.#heldBytes -= Buffer.byteLength(raw, "utf-8");
 		this.#held = this.#held.slice(end);
-		return released;
+		return this.#maskReleased(raw);
 	}
 
 	/**
@@ -1200,8 +1205,9 @@ export class OutputSink {
 	 * value. The notice stands in for the withheld output.
 	 */
 	#checkHold(): void {
-		if (this.#held.length <= INPUT_MASK_HOLD_CHARS) return;
+		if (this.#heldBytes <= INPUT_MASK_HOLD_BYTES) return;
 		this.#held = "";
+		this.#heldBytes = 0;
 		this.#fruitlessHeldLength = 0;
 		this.#withheld = true;
 		this.#accept(WITHHELD_NOTICE);
@@ -1212,6 +1218,7 @@ export class OutputSink {
 		if (!this.#inputMask || !this.#held) return;
 		const held = this.#held;
 		this.#held = "";
+		this.#heldBytes = 0;
 		this.#fruitlessHeldLength = 0;
 		this.#accept(this.#maskReleased(held));
 	}
