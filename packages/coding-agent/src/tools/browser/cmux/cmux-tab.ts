@@ -1267,7 +1267,8 @@ export class CmuxTab implements InProcessRunTab {
 		let records = (await this.#responseRecordsAfter(0))
 			.map(cmuxRequestRecord)
 			.filter(record => matchesRequest(record, options));
-		if (limit !== undefined) records = records.slice(-limit);
+		// `slice(-0)` would keep every record.
+		if (limit !== undefined) records = limit === 0 ? [] : records.slice(-limit);
 		if (options.clear) await this.clearRequests();
 		return records;
 	}
