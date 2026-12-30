@@ -10,13 +10,14 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { isColdStowed, readColdTransiently } from "@oh-my-pi/pi-coding-agent/session/cold-store";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as settingsStream from "@oh-my-pi/pi-coding-agent/session/settings-stream-fn";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { GrepTool } from "@oh-my-pi/pi-coding-agent/tools/grep";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 import { seededRandom } from "@oh-my-pi/pi-utils/seeded-random";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
@@ -786,4 +787,38 @@ describe("snapcompact archive read by another model", () => {
 			expect(seen).toEqual(atRequest);
 		},
 	);
+
+	it("keeps a superseded fallback compaction preserveData stowed while rendering its archive for another model", async () => {
+		using dir = TempDir.createSync("omp-snapcompact-cold-");
+		const sessionManager = SessionManager.create(dir.path(), dir.path());
+		harness.onDispose(() => sessionManager.close());
+		const seeded = await seedArchive(sessionManager);
+		const keptReply = sessionManager.getEntries().at(-1);
+		if (!keptReply) throw new Error("expected seeded reply");
+		sessionManager.appendCompaction("remote summary", undefined, keptReply.id, 200_000, {
+			preserveData: {
+				openaiRemoteCompaction: {
+					provider: "openai",
+					replacementHistory: [{ type: "compaction", encrypted_content: "enc-payload" }],
+					compactionItem: { type: "compaction", encrypted_content: "enc-payload" },
+				},
+			},
+		});
+		const first = sessionManager.getEntries().find(entry => entry.type === "compaction");
+		if (first?.type !== "compaction") throw new Error("expected seeded compaction");
+		expect(isColdStowed(first, "preserveData")).toBe(true);
+		const { session } = startSession(sessionManager, gpt);
+
+		const deepseekContext = sessionManager.buildSessionContext({ model: deepseek });
+		await session.convertMessagesToLlm(deepseekContext.messages, undefined, deepseek);
+		expect(isColdStowed(first, "preserveData")).toBe(true);
+
+		const claudeContext = sessionManager.buildSessionContext({ model: claude });
+		await session.convertMessagesToLlm(claudeContext.messages, undefined, claude);
+		expect(isColdStowed(first, "preserveData")).toBe(true);
+		const preserved = readColdTransiently(() => snapcompact.getPreservedArchive(first.preserveData));
+		expect(preserved?.frames).toHaveLength(seeded.archive.frames.length);
+		expect(preserved?.text).toBe(seeded.archive.text);
+		expect(isColdStowed(first, "preserveData")).toBe(true);
+	});
 });

@@ -17,13 +17,14 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { legacyTextToRichText } from "../../../atoms";
 import { readArgsCollapseIntoGroup } from "../../../session/transcript/read-tool-group";
-import { imageContent, textContent } from "../../../session/transcript/transcript-entry";
+import { detachColdMessage, imageContent, textContent } from "../../../session/transcript/transcript-entry";
 import "../../tools";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { UserMessage } from "../../transcript/messages/user-message";
 import { ReadGroup, ReadGroupBlock } from "../../transcript/read-group";
 import { fileChangeCalls } from "../../../session/transcript/file-change-calls";
-import { jobFrameResult, type JobResultData } from "../../../session/transcript/tool-execution";
+import { readColdTransiently } from "../../../session/cold-store";
+import { jobFrameResult, type JobResultLookup } from "../../../session/transcript/tool-execution";
 import { fileChangeToolCall, ToolBlock, ToolCall } from "../../transcript/tool-block";
 
 /** What ^O expands. */
@@ -35,7 +36,7 @@ interface Expandable {
 function TurnBlocks(props: {
 	readonly messages: readonly AgentMessage[];
 	/** The last frames of jobs that settled after their calls returned, by call id: they supersede those results. */
-	readonly jobResults: ReadonlyMap<string, JobResultData> | undefined;
+	readonly jobResults: JobResultLookup | undefined;
 	readonly expanded: Accessor<boolean>;
 	/** Takes each tool card and read group created. */
 	readonly onExpandable: (item: Expandable) => void;
@@ -103,23 +104,25 @@ export class TurnViews {
 	readonly #views = new Map<string, Accessor<readonly UiNode[]>>();
 	readonly #expanded = signal(false);
 	readonly #expandables: Expandable[] = [];
-	readonly #jobResults: ReadonlyMap<string, JobResultData> | undefined;
+	readonly #jobResults: JobResultLookup | undefined;
 
-	/** `jobResults`: the last frames of jobs that settled after their calls returned (`jobResults` of the session's entries). */
-	constructor(jobResults?: ReadonlyMap<string, JobResultData>) {
+	/** `jobResults`: the last frames of jobs that settled after their calls returned (`jobResults` or `lazyJobResults`). */
+	constructor(jobResults?: JobResultLookup) {
 		this.#jobResults = jobResults;
 	}
 
 	/** The blocks of the turn keyed `key` drawing `messages`. */
 	blocks(key: string, messages: readonly AgentMessage[]): readonly UiNode[] {
-		return this.nodes(key, () => (
-			<TurnBlocks
-				messages={messages}
-				jobResults={this.#jobResults}
-				expanded={this.#expanded}
-				onExpandable={item => this.#expandables.push(item)}
-			/>
-		));
+		return this.nodes(key, () =>
+			readColdTransiently(() => (
+				<TurnBlocks
+					messages={messages.map(detachColdMessage)}
+					jobResults={this.#jobResults}
+					expanded={this.#expanded}
+					onExpandable={item => this.#expandables.push(item)}
+				/>
+			)),
+		);
 	}
 
 	/** The nodes `view` builds, built once per `key`. */

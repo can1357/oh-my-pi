@@ -516,21 +516,29 @@ async function renderLiveTranscript(
 		const content = await session.renderTranscript(options);
 		if (content !== null) return { content, note: "Source: live session" };
 	} else if (isAgentViewSession(session)) {
-		const transcript = session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
+		const transcript = readColdTransiently(
+			() => session.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages,
+		);
 		if (transcript.length > 0) {
-			return { content: renderTranscriptMessages(transcript, options).text, note: "Source: live session" };
+			return {
+				content: readColdTransiently(() => renderTranscriptMessages(transcript, options).text),
+				note: "Source: live session",
+			};
 		}
 	}
 	if (sessionFile) {
 		const persisted = await loadSessionTranscriptReadOnly(sessionFile, storage);
 		if (persisted.length > 0) {
 			return {
-				content: renderTranscriptMessages(persisted, options).text,
+				content: readColdTransiently(() => renderTranscriptMessages(persisted, options).text),
 				note: `Source: session file (read-only, ${status})`,
 			};
 		}
 	}
-	return { content: renderTranscriptMessages(session.messages, options).text, note: "Source: live session" };
+	return {
+		content: readColdTransiently(() => renderTranscriptMessages(session.messages, options).text),
+		note: "Source: live session",
+	};
 }
 
 /**
@@ -545,17 +553,19 @@ export function formatCurrentBranchFullHistory(
 	entries: readonly SessionEntry[],
 	options: { includeThinking: boolean } = { includeThinking: true },
 ): string {
-	const lines = [
-		"# Current branch — full history",
-		"",
-		"Source: caller-bound live session branch. Context-window boundaries are retained below; this view never uses a registry or on-disk fallback.",
-		"",
-	];
-	for (const entry of entries) {
-		renderRawEntry(lines, entry, options.includeThinking);
-		lines.push("");
-	}
-	return `${lines.join("\n").trim()}\n`;
+	return readColdTransiently(() => {
+		const lines = [
+			"# Current branch — full history",
+			"",
+			"Source: caller-bound live session branch. Context-window boundaries are retained below; this view never uses a registry or on-disk fallback.",
+			"",
+		];
+		for (const entry of entries) {
+			renderRawEntry(lines, entry, options.includeThinking);
+			lines.push("");
+		}
+		return `${lines.join("\n").trim()}\n`;
+	});
 }
 
 /**
@@ -718,12 +728,14 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 			// A view option reads the branch as `history://<id>` does, compacted turns included.
 			const options = historyViewOptions(url, "# Current branch", reader);
 			const summaryThinking = (options.detail.thinking ?? "omit") !== "omit";
-			let view = renderTranscriptMessages(branchTranscriptMessages(branch, summaryThinking), options);
-			// A budget can settle `thinking:auto` on omit; archived reasoning in summaries goes with it.
-			if (summaryThinking && view.detail.thinking === "omit") {
-				view = renderTranscriptMessages(branchTranscriptMessages(branch, false), options);
-			}
-			content = view.text;
+			content = readColdTransiently(() => {
+				let view = renderTranscriptMessages(branchTranscriptMessages(branch, summaryThinking), options);
+				// A budget can settle `thinking:auto` on omit; archived reasoning in summaries goes with it.
+				if (summaryThinking && view.detail.thinking === "omit") {
+					view = renderTranscriptMessages(branchTranscriptMessages(branch, false), options);
+				}
+				return view.text;
+			});
 			note = "Source: caller-bound live session branch (transcript view)";
 		} else {
 			content = formatCurrentBranchFullHistory(branch, {

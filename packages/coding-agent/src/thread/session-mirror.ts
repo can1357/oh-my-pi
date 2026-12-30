@@ -23,6 +23,7 @@
  */
 import type { AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Effort, ImageContent, Model, ServiceTierByFamily, ToolResultMessage, UsageReport } from "@oh-my-pi/pi-ai";
+import { readColdTransiently } from "../session/cold-store";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { IrcMessage } from "../irc/irc-types";
 import type { TodoPhase } from "../tools/details/todo";
@@ -624,9 +625,11 @@ function wire(value: unknown): unknown {
 	let copy: Record<string, unknown> | undefined = plain ? undefined : {};
 	for (const key in value) {
 		if (!Object.hasOwn(value, key)) continue;
-		const item: unknown = Reflect.get(value, key);
+		const descriptor = Object.getOwnPropertyDescriptor(value, key);
+		const accessor = descriptor !== undefined && !("value" in descriptor);
+		const item: unknown = accessor ? Reflect.get(value, key) : descriptor?.value;
 		const next = wire(item);
-		if (next !== item && !copy) {
+		if ((accessor || next !== item) && !copy) {
 			copy = {};
 			for (const prior in value) {
 				if (prior === key) break;
@@ -652,6 +655,6 @@ export function toWireData<T>(value: T): T {
 			result = item;
 		},
 	};
-	sink.put(wire(value));
+	readColdTransiently(() => sink.put(wire(value)));
 	return result;
 }

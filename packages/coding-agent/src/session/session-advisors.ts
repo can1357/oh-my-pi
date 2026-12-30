@@ -22,7 +22,6 @@ import {
 	getAnthropicCompactionPayload,
 	isOpenAiRemoteCompactionApi,
 	NativeCompactionError,
-	prepareCompaction,
 	type SessionMessageEntry,
 	shouldCompact,
 	shouldUseProviderNativeCompaction,
@@ -112,7 +111,7 @@ import {
 } from "../thinking/levels";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ClientBridge } from "./client-bridge";
-import { resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction";
+import { prepareSessionCompaction, resolveCompactionMethodOrder, resolveMethodSettings } from "./compaction";
 import {
 	type CustomMessage,
 	type CustomMessagePayload,
@@ -2913,7 +2912,7 @@ export class SessionAdvisors {
 		// history only for an eligible native writer, independently of whether the
 		// advisor reader itself can create a new compaction. Without such a writer,
 		// the empty-candidate failure above preserves the existing history.
-		const preparation = prepareCompaction(
+		const preparation = prepareSessionCompaction(
 			pathEntries,
 			compactionSettings,
 			hasNativeHistory ? candidates[0] : advisorModel,

@@ -19,6 +19,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { scheduler } from "node:timers/promises";
 import { isPromise } from "node:util/types";
+import { readColdTransiently } from "./cold-store";
 
 import {
 	type AfterToolCallContext,
@@ -2917,15 +2918,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		);
 		this.sessionManager = config.sessionManager;
 		// Only a recorded approval may turn a draft file into an execution reference.
-		for (const entry of this.sessionManager.getBranch().reverse()) {
-			if (entry.type !== "mode_change") continue;
-			if (entry.mode === "plan" || entry.mode === "plan_paused") break;
-			if (typeof entry.data?.approvedPlanFilePath === "string") {
-				this.#planReferencePath = entry.data.approvedPlanFilePath;
-				this.#planReferenceApproved = true;
-				break;
+		readColdTransiently(() => {
+			for (const entry of this.sessionManager.getBranch().reverse()) {
+				if (entry.type !== "mode_change") continue;
+				if (entry.mode === "plan" || entry.mode === "plan_paused") break;
+				if (entry.mode !== "none") continue;
+				if (typeof entry.data?.approvedPlanFilePath === "string") {
+					this.#planReferencePath = entry.data.approvedPlanFilePath;
+					this.#planReferenceApproved = true;
+					break;
+				}
 			}
-		}
+		});
 		this.settings = config.settings;
 		this.#restoreSamplingOverrides();
 		this.#ownsCostGate = config.costGate === undefined;
@@ -5267,16 +5271,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#isTangent(id: string): boolean {
 		if (this.#asyncJobManager?.getAllJobs().some(job => job.request !== undefined && job.agentId === id)) return true;
-		return this.sessionManager
-			.getBranch()
-			.some(
-				entry =>
-					entry.type === "custom_message" &&
-					(entry.customType === TAN_RESULT_MESSAGE_TYPE ||
-						entry.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) &&
-					isRecord(entry.details) &&
-					entry.details.agentId === id,
-			);
+		return readColdTransiently(() =>
+			this.sessionManager
+				.getBranch()
+				.some(
+					entry =>
+						entry.type === "custom_message" &&
+						(entry.customType === TAN_RESULT_MESSAGE_TYPE ||
+							entry.customType === BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE) &&
+						isRecord(entry.details) &&
+						entry.details.agentId === id,
+				),
+		);
 	}
 
 	/**
@@ -8248,16 +8254,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const memo = this.#persistedHeadMemo;
 		if (memo?.branch.deref() === branch && memo.length === branch.length && memo.key === key) return memo.head;
 		let head: PersistedHead | undefined;
-		for (let index = branch.length - 1; index >= 0; index--) {
-			const entry = branch[index]!;
-			if (entry.type === "reset_boundary") break;
-			if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
-			const found = persistedHeadOf(entry.data);
-			if (found?.modelKey === key) {
-				head = found;
-				break;
+		readColdTransiently(() => {
+			for (let index = branch.length - 1; index >= 0; index--) {
+				const entry = branch[index]!;
+				if (entry.type === "reset_boundary") break;
+				if (entry.type !== "custom" || entry.customType !== COMMITTED_HEAD_CUSTOM_TYPE) continue;
+				const found = persistedHeadOf(entry.data);
+				if (found?.modelKey === key) {
+					head = found;
+					break;
+				}
 			}
-		}
+		});
 		this.#persistedHeadMemo = { branch: new WeakRef(branch), length: branch.length, key, head };
 		return head;
 	}
@@ -10839,8 +10847,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	async renderTranscript(options: TranscriptViewOptions): Promise<string> {
 		await this.settleInFlightMessagePersistence();
-		const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
-		return renderTranscriptMessages(transcript.length > 0 ? transcript : this.messages, options).text;
+		return readColdTransiently(() => {
+			const transcript = this.buildTranscriptSessionContext({ keepInFlightToolCalls: true }).messages;
+			return renderTranscriptMessages(transcript.length > 0 ? transcript : this.messages, options).text;
+		});
 	}
 
 	#obfuscateTextForProvider(text: string | undefined): string | undefined {
@@ -11184,24 +11194,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const branch = this.sessionManager.getBranchView();
 		// /clear cancels checkpoints as well as clearing messages, including on resume.
 		const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
-		for (let i = start; i < branch.length; i++) {
-			const entry = branch[i]!;
-			if (entry.type === "message") messageCount++;
-			if (isSuccessfulCheckpointEntry(entry)) {
-				completed = undefined;
-				pending = {
-					entryId: entry.id,
-					startedAt: checkpointStartedAtFromEntry(entry) ?? entry.timestamp,
-					messageCount,
-				};
-				continue;
+		readColdTransiently(() => {
+			for (let i = start; i < branch.length; i++) {
+				const entry = branch[i]!;
+				if (entry.type === "message") messageCount++;
+				if (isSuccessfulCheckpointEntry(entry)) {
+					completed = undefined;
+					pending = {
+						entryId: entry.id,
+						startedAt: checkpointStartedAtFromEntry(entry) ?? entry.timestamp,
+						messageCount,
+					};
+					continue;
+				}
+				const completedFromEntry = completedRewindFromEntry(entry);
+				if (completedFromEntry) {
+					completed = completedFromEntry;
+					pending = undefined;
+				}
 			}
-			const completedFromEntry = completedRewindFromEntry(entry);
-			if (completedFromEntry) {
-				completed = completedFromEntry;
-				pending = undefined;
-			}
-		}
+		});
 		if (pending) {
 			this.#checkpointState = {
 				checkpointEntryId: pending.entryId,
