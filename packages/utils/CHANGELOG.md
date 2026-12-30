@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed file slices returning empty content when virtual filesystem metadata resolves asynchronously ([#24828](https://github.com/can1357/oh-my-pi/pull/24828) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
@@ -11,7 +15,6 @@
 
 ### Fixed
 
-- Fixed file slices returning empty content when virtual filesystem metadata resolves asynchronously ([#24828](https://github.com/can1357/oh-my-pi/pull/24828) by [@eggpeat](https://github.com/eggpeat)).
 - Fixed `ssh://` host listings rejecting read selectors such as `ssh://:raw` or `ssh://:1-10` ([#24969](https://github.com/can1357/oh-my-pi/pull/24969) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.16] - 2026-12-29
