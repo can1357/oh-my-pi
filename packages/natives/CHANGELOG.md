@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `$_` never changing in the embedded shell, and `&&` lists losing `$_` and `PIPESTATUS` between their commands when output minimization is on ([#24634](https://github.com/can1357/oh-my-pi/issues/24634), [#25115](https://github.com/can1357/oh-my-pi/pull/25115) by [@ArcueidMP](https://github.com/ArcueidMP)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
