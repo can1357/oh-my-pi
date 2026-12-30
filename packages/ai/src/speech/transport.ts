@@ -1,11 +1,19 @@
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, Usage } from "@oh-my-pi/pi-catalog/types";
+import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
+import { mediaRequestError, mediaRequestHeaders } from "../utils/media-request";
 import { SPEECH_FORMAT_MIME_TYPES, type SpeechFormat, type SpeechOptions, type SpeechResult } from "./types";
 
 const SPEECH_TIMEOUT_MS = 60_000;
+
+/**
+ * Stencil Cloud holds a request up to 120 s for its queued job, then names the job still running. Giving
+ * up earlier would lose a job that is billed anyway.
+ */
+const STENCIL_SPEECH_TIMEOUT_MS = 150_000;
 
 /** Status of a 2xx JSON body that reports no 4xx/5xx status of its own: a bad gateway. */
 const UNREPORTED_ERROR_BODY_STATUS = 502;
@@ -38,6 +46,19 @@ export function jsonBodyError(label: string, text: string, headers: Headers): Sp
 	);
 }
 
+/** Container named by the leading bytes of encoded audio, or `undefined` when they name none. */
+function sniffSpeechFormat(audio: Uint8Array): SpeechFormat | undefined {
+	if (audio.length < 12) return undefined;
+	const magic = String.fromCharCode(audio[0]!, audio[1]!, audio[2]!, audio[3]!);
+	if (magic === "RIFF") return "wav";
+	if (magic === "fLaC") return "flac";
+	if (magic === "OggS") return "opus";
+	if (magic.startsWith("ID3")) return "mp3";
+	// MPEG audio frame sync; the two layer bits are zero only for ADTS AAC.
+	if (audio[0] === 0xff && (audio[1]! & 0xe0) === 0xe0) return (audio[1]! & 0x06) === 0 ? "aac" : "mp3";
+	return undefined;
+}
+
 export async function postSpeechRequest(
 	model: Model<Api>,
 	path: string,
@@ -47,18 +68,19 @@ export async function postSpeechRequest(
 	/** Audio and reported usage from a 2xx body, for a wire that answers JSON instead of raw audio. */
 	decodeJsonBody?: (text: string, headers: Headers) => { audio: Uint8Array; usage: Usage },
 ): Promise<SpeechResult> {
-	const timeoutSignal = AbortSignal.timeout(SPEECH_TIMEOUT_MS);
+	const timeoutSignal = AbortSignal.timeout(
+		model.provider === STENCIL_PROVIDER ? STENCIL_SPEECH_TIMEOUT_MS : SPEECH_TIMEOUT_MS,
+	);
 	const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 	const fetchImpl = options.fetch ?? fetch;
 	const label = `${model.provider}/${model.id}`;
 	const decoded = await withAuth(
 		options.apiKey,
 		async key => {
-			const configuredHeaders = model.resolveHeaders ? await model.resolveHeaders(signal) : model.headers;
 			const response = await fetchImpl(`${model.baseUrl.replace(/\/+$/, "")}${path}`, {
 				method: "POST",
 				headers: {
-					...configuredHeaders,
+					...(await mediaRequestHeaders(model, options.sessionId, signal)),
 					Authorization: `Bearer ${key}`,
 					"Content-Type": "application/json",
 					"User-Agent": USER_AGENT,
@@ -68,12 +90,14 @@ export async function postSpeechRequest(
 			});
 			if (!response.ok) {
 				const detail = await response.text();
-				throw new SpeechApiError(
-					`${label} speech API failed (${response.status}): ${detail.slice(0, 300)}`,
-					response.status,
-					{
-						headers: response.headers,
-					},
+				throw mediaRequestError(
+					model,
+					new SpeechApiError(
+						`${label} speech API failed (${response.status}): ${detail.slice(0, 300)}`,
+						response.status,
+						{ headers: response.headers },
+					),
+					detail,
 				);
 			}
 			if (decodeJsonBody) return decodeJsonBody(await response.text(), response.headers);
@@ -95,5 +119,7 @@ export async function postSpeechRequest(
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 	};
 	calculateCost(model, usage);
-	return { audio: decoded.audio, mimeType: SPEECH_FORMAT_MIME_TYPES[format], usage };
+	// Raw PCM has no header, so its samples could pass for a frame sync.
+	const served = format === "pcm" ? format : (sniffSpeechFormat(decoded.audio) ?? format);
+	return { audio: decoded.audio, format: served, mimeType: SPEECH_FORMAT_MIME_TYPES[served], usage };
 }

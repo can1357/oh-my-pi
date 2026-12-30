@@ -348,6 +348,21 @@ describe("Anthropic on-demand compaction response", () => {
 		expect(requests).toBe(1);
 	});
 
+	it("advertises inline tools for a replayed block whose tool changes define one", async () => {
+		const define = { type: "tool_definition", definition: { name: "search", input_schema: { type: "object" } } };
+		for (const [tool, advertised] of [
+			[define, true],
+			[{ type: "tool_reference", name: "search" }, false],
+		] as const) {
+			const { result } = await streamMocked([
+				() => compactionStream("compaction", [{ type: "tool_addition", tool }]),
+			]);
+			// The tool is gone since, so nothing else in the request defines one.
+			const next = await captureRequest(model, {}, [result, user("Continue", 2)]);
+			expect(next.beta.includes("inline-tools-2026-09-15")).toBe(advertised);
+		}
+	});
+
 	it("keeps signed tool_changes and replays them byte-identical", async () => {
 		const { result } = await streamMocked([() => compactionStream("compaction", SIGNED_TOOL_CHANGES)]);
 		expect(result.providerPayload).toMatchObject({ signature: SIGNATURE, toolChanges: SIGNED_TOOL_CHANGES });

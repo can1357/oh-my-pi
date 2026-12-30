@@ -219,6 +219,7 @@ fn set_order(i: &mut Interp<'_>, class: &str, order: &str) -> PResult<Ret> {
 	if !matches!(order, "c3" | "dfs") { return Err(i.die_msg(format!("Invalid mro name: '{order}'"))); }
 	if !i.has_package(class) { i.hv(&format!("{class}::")); }
 	i.hv("mro::MRO").entries_mut().insert(key(class), new_sv(Value::str(order)));
+	i.mark_package_changed(class);
 	Ok(Ret::empty())
 }
 fn key(name: &str) -> HKey { HKey::new(&PStr::from_str(name)) }
