@@ -1,4 +1,4 @@
-import { $env } from "@oh-my-pi/pi-utils";
+import { $env, isRecord } from "@oh-my-pi/pi-utils";
 import type { ResponseInput, ResponseInputItem } from "./providers/openai-responses-wire";
 import { isMalformedToolCallName, redactSensitiveCredentials } from "./providers/transform-messages";
 export { normalizeToolCallId } from "./providers/transform-messages";
@@ -782,6 +782,13 @@ export function getOpenAIResponsesHistoryItems(
 	fallbackProvider?: string,
 ): Array<Record<string, unknown>> | undefined {
 	return getOpenAIResponsesHistoryPayload(providerPayload, currentProvider, fallbackProvider)?.items;
+}
+
+/** Whether a native Responses message item carries an `input_file`, which generic message `content` cannot hold. */
+export function hasOpenAIResponsesInputFile(items: ReadonlyArray<Record<string, unknown>>): boolean {
+	return items.some(
+		item => Array.isArray(item?.content) && item.content.some(part => isRecord(part) && part.type === "input_file"),
+	);
 }
 
 /**

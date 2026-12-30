@@ -75,6 +75,7 @@ import {
 	withCors,
 } from "./http";
 import { responseFormatUnsupported, structuredResponseFormat, withResponseFormat } from "./response-format";
+import { responsesMediaRejection } from "./responses-media";
 import { handleEmbeddings } from "./routes/embeddings";
 import { handleImageEdits, handleImageGenerations } from "./routes/images";
 import { handleRerank } from "./routes/rerank";
@@ -558,26 +559,9 @@ async function handleFormatEndpoint(
 		return route.module.formatError(400, "invalid_request_error", responseFormatUnsupported(model));
 	}
 
-	const supportsOpenAIImageFileReferences =
-		model.api === "openai-responses" ||
-		model.api === "azure-openai-responses" ||
-		model.api === "openai-codex-responses";
-	if (
-		route.label === "openai-responses" &&
-		!supportsOpenAIImageFileReferences &&
-		parsed.context.messages.some(
-			message =>
-				message.role === "toolResult" &&
-				message.content.some(
-					block => block.type === "image" && block.providerFile?.provider === "openai" && block.providerFile.id,
-				),
-		)
-	) {
-		return route.module.formatError(
-			400,
-			"invalid_request_error",
-			"OpenAI image file IDs in tool outputs require a Responses-compatible upstream model",
-		);
+	if (route.module === openaiResponses) {
+		const mediaRejection = responsesMediaRejection(model, parsed.context);
+		if (mediaRejection) return route.module.formatError(400, "invalid_request_error", mediaRejection);
 	}
 
 	// Sticky credential id: honour the client's `prompt_cache_key` when

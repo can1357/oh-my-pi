@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Images in `user`, `developer` and `system` messages sent to the auth gateway's `/v1/responses` now reach Anthropic, Google, Bedrock and Chat Completions models instead of being dropped. An `input_file`, image URL or OpenAI file id that the target model's API cannot carry is refused with a `400` ([#25053](https://github.com/can1357/oh-my-pi/issues/25053)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

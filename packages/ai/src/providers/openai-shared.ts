@@ -88,6 +88,7 @@ export type { OpenAIPromptCacheOptions } from "../types";
 import {
 	getOpenAIResponsesHistoryItems,
 	getOpenAIResponsesHistoryPayload,
+	hasOpenAIResponsesInputFile,
 	normalizeResponsesToolCallId,
 	normalizeSystemPrompts,
 	resolveCacheRetention,
@@ -2365,7 +2366,7 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 		/**
 		 * Replay same-provider native history. `false` marks a cold provider
 		 * session (#489): native items are withheld except remote-compaction
-		 * history and assistant turns that carry no server-issued state
+		 * history, input messages with files, and assistant turns that carry no server-issued state
 		 * ({@link isColdReplayableResponsesTurn}); other turns are rebuilt from
 		 * message content.
 		 */
@@ -2703,14 +2704,12 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 			const historyItems = options.nativeHistory
 				? getOpenAIResponsesHistoryItems(providerPayload, options.model.provider)
 				: undefined;
+			// `content` cannot rebuild compaction items or files, so they replay on a cold session too.
 			const shouldReplayPayloadItems =
 				options.nativeHistory?.replay ||
-				(historyItems?.some(item => {
-					if (!item || typeof item !== "object") return false;
-					const candidate = item as { type?: unknown };
-					return candidate.type === "compaction" || candidate.type === "compaction_summary";
-				}) ??
-					false);
+				(historyItems !== undefined &&
+					(historyItems.some(item => item?.type === "compaction" || item?.type === "compaction_summary") ||
+						hasOpenAIResponsesInputFile(historyItems)));
 			if (historyItems && shouldReplayPayloadItems) {
 				const sanitizedItems = sanitizeOpenAIResponsesHistoryItemsForReplay(
 					filterReasoning(historyItems, dropEncryptedReasoning),
