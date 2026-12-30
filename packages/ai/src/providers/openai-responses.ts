@@ -2190,7 +2190,7 @@ function applyResponsesStableEffort(
 	const reasoning = params.reasoning;
 	if (!reasoning || !("effort" in reasoning)) return;
 	const effort = reasoning.effort;
-	if (effort === undefined || effort === null || effort === "none") return;
+	if (!effort || !isResponsesStableEffort(effort)) return;
 	const sessionId = getOpenAIResponsesRoutingSessionId(options);
 	if (!sessionId) return;
 	const fallbackBaseUrl = (model.baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");

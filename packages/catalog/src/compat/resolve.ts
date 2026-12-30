@@ -1309,7 +1309,13 @@ function resolvePersistentThinking(
 ): ThinkingConfig | undefined {
 	const offered = thinking.efforts.includes(Effort.Persistent);
 	if (!offered && !spec.supportsPersistentThinking) return thinking;
-	const wire = spec.api === "openai-codex-responses" ? rule.effortMap?.[Effort.Persistent] : undefined;
+	// A copied effort list is not proof that a Responses endpoint accepts the Codex dialect.
+	const wire =
+		spec.api === "openai-codex-responses"
+			? rule.effortMap?.[Effort.Persistent]
+			: spec.api === "openai-responses" && spec.supportsPersistentThinking === true
+				? "disabled"
+				: undefined;
 	if (wire !== undefined && spec.supportsPersistentThinking !== false) {
 		if (offered && thinking.effortMap?.[Effort.Persistent] === wire) return thinking;
 		return {

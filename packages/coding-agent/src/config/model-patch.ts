@@ -254,6 +254,7 @@ export interface ModelPatch {
 	api?: Api;
 	kind?: ModelKind;
 	reasoning?: boolean;
+	supportsPersistentThinking?: boolean;
 	thinking?: ThinkingConfig;
 	input?: InputModality[];
 	imageInputDecoder?: Model<Api>["imageInputDecoder"];
@@ -294,6 +295,11 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	const result = { ...base };
 	if (patch.name !== undefined) result.name = patch.name;
 	if (patch.api !== undefined) result.api = patch.api;
+	if (patch.supportsPersistentThinking !== undefined) {
+		result.supportsPersistentThinking = patch.supportsPersistentThinking;
+	} else if (transport === "replace" || result.api !== base.api) {
+		delete result.supportsPersistentThinking;
+	}
 	if (patch.kind !== undefined) {
 		result.kind = patch.kind;
 		result.kindConfig = patch.kind;
@@ -376,7 +382,8 @@ export function applyModelPatch(base: Model<Api>, patch: ModelPatch, transport: 
 	if (
 		patch.thinking !== undefined &&
 		built.thinking !== undefined &&
-		!patch.thinking.efforts.includes(Effort.Persistent)
+		!patch.thinking.efforts.includes(Effort.Persistent) &&
+		!built.thinking.efforts.includes(Effort.Persistent)
 	) {
 		// Config-authored capability metadata owns the explicit surface; build
 		// first so non-reasoning and wire-disabled models still suppress it.
