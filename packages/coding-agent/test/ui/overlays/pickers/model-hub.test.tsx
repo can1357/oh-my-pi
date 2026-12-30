@@ -94,6 +94,7 @@ function makeHub(hubSource: ModelHubSource, items: Model[], callbacks: Partial<M
 const ENTER = "\r";
 const DOWN = "\x1b[B";
 const RIGHT = "\x1b[C";
+const LEFT = "\x1b[D";
 
 describe("model hub flows the corpus does not record", () => {
 	test("Enter on a model offers its roles, assigning one offers its thinking levels", () => {
@@ -376,6 +377,18 @@ describe("Gemini web rows reach the Web role (PR 20412)", () => {
 		hub.handleKey(keyFromRaw(ENTER));
 		hub.clickSidebarEntry("provider:google");
 		expect(hub.candidateItems.map(item => item.selector)).not.toContain(vertexSelector);
+		hub.dispose();
+	});
+
+	test("typing a query in the Web role counts the Vertex rows and the keyboard provider hop reaches Google", () => {
+		const hub = assigningWeb();
+		for (const ch of "gemini-2.5-flash") hub.handleKey(keyFromRaw(ch));
+		expect(hub.searchCounts?.get("google")).toBe(1);
+		hub.handleKey(keyFromRaw(LEFT));
+		for (let steps = 0; hub.activeEntryId !== "provider:google" && steps < 40; steps++) {
+			hub.handleKey(keyFromRaw(DOWN));
+		}
+		expect(hub.activeEntryId).toBe("provider:google");
 		hub.dispose();
 	});
 });
