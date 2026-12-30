@@ -254,6 +254,8 @@ struct Spec {
 	min: usize,
 	max: usize,
 	target: Option<Ref>,
+	/// The array or hash created in a scalar `target` by this call's first value.
+	container: std::cell::OnceCell<Ref>,
 }
 
 fn option_spec(src: &str, target: Option<Ref>) -> Result<(Spec, Vec<&str>), &'static str> {
@@ -262,7 +264,7 @@ fn option_spec(src: &str, target: Option<Ref>) -> Result<(Spec, Vec<&str>), &'st
 	if names.iter().any(|s| s.is_empty() || !s.chars().all(|c| c.is_alphanumeric() || "_-?".contains(c))) {
 		return Err("Error in option spec");
 	}
-	let mut spec = Spec { name: names[0].to_owned(), kind: Kind::Flag, shape: Shape::Scalar, optional: None, increment_default: false, min: 1, max: 1, target };
+	let mut spec = Spec { name: names[0].to_owned(), kind: Kind::Flag, shape: Shape::Scalar, optional: None, increment_default: false, min: 1, max: 1, target, container: Default::default() };
 	let suffix = &src[split..];
 	match suffix {
 		"" => return Ok((spec, names)),
@@ -489,6 +491,13 @@ fn dispatch(interp: &mut Interp<'_>, av: &Av, stream: &mut VecDeque<Sv>, cv: &cr
 	}
 }
 
+/// Point a scalar destination at a new, empty array or hash.
+fn fresh_container(interp: &mut Interp<'_>, cell: &Sv, shape: Shape) -> PResult<Ref> {
+	let target = if shape == Shape::Array { Ref::Array(new_av(Vec::new())) } else { Ref::Hash(crate::perl::value::new_hv()) };
+	interp.write_sv(cell, Value::Ref(target.clone()))?;
+	Ok(target)
+}
+
 struct Sink<'a> { spec: &'a Spec, link: Option<&'a Hv>, package: &'a str, given: &'a str }
 impl Sink<'_> {
 	fn store(&self, interp: &mut Interp<'_>, av: &Av, stream: &mut VecDeque<Sv>, key: Option<PStr>, mut value: Value, count: bool) -> PResult<bool> {
@@ -502,20 +511,23 @@ impl Sink<'_> {
 			return dispatch(interp, av, stream, cv, args);
 		}
 		let target = match &spec.target {
+			// The first value replaces whatever the scalar held; later ones join it.
+			Some(Ref::Scalar(cell)) if spec.shape != Shape::Scalar => match spec.container.get() {
+				Some(target) => target.clone(),
+				None => {
+					let target = fresh_container(interp, cell, spec.shape)?;
+					spec.container.get_or_init(|| target).clone()
+				}
+			},
 			Some(target) => target.clone(),
 			None if let Some(h) = self.link => {
 				let cell = h.entries_mut().entry(hash_key(&spec.name)).or_insert_with(|| new_sv(Value::Undef)).clone();
-				if spec.shape == Shape::Scalar { Ref::Scalar(cell) }
-				else { match (spec.shape, interp.read_sv(&cell)?) {
+				match (spec.shape, interp.read_sv(&cell)?) {
+					(Shape::Scalar, _) => Ref::Scalar(cell),
 					(Shape::Array, Value::Ref(Ref::Array(a))) => Ref::Array(a),
 					(Shape::Hash, Value::Ref(Ref::Hash(h))) => Ref::Hash(h),
-					(shape, _) => {
-						let target = if shape == Shape::Array { Ref::Array(new_av(Vec::new())) }
-						else { Ref::Hash(crate::perl::value::new_hv()) };
-						interp.write_sv(&cell, Value::Ref(target.clone()))?;
-						target
-					}
-				} }
+					(shape, _) => fresh_container(interp, &cell, shape)?,
+				}
 			}
 			None => {
 				let name = format!("{}::opt_{}", self.package, spec.name.replace('-', "_"));
