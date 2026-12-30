@@ -666,7 +666,11 @@ describe("ModelRegistry", () => {
 		});
 
 		test("custom Responses providers can disable configuration_update and declare prompt-cache breakpoints", () => {
-			const compat = { supportsConfigurationUpdate: false, supportsPromptCacheBreakpoints: true };
+			const compat = {
+				supportsConfigurationUpdate: false,
+				supportsPromptCacheBreakpoints: true,
+				supportsObfuscationOptOut: true,
+			};
 			const registry = create({
 				"astra-proxy": {
 					...customProvider("openai-responses", "https://proxy.example.com/v1", {

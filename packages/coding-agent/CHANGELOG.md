@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `compat.supportsObfuscationOptOut: false` in `models.yml` stops omp sending `stream_options` on Responses requests, for proxies that reject it.
+
 ### Changed
 
 - Fuzzy search in large lists like the model picker is faster as you type, with the same result order ([#24820](https://github.com/can1357/oh-my-pi/pull/24820) by [@wraithen0](https://github.com/wraithen0)).
