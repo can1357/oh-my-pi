@@ -613,9 +613,6 @@ behavior {
 		model "web/mojeek"
 		model "web/public"
 	}
-	role-defaults "sound" {
-		model "openai-codex/sound"
-	}
 	role-defaults "speech" {
 		model "local/phonon-31m"
 		model "xai/grok-tts"

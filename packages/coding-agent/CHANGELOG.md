@@ -10,7 +10,7 @@
 ### Added
 
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
-- Added a `generate_sound` tool that makes sound effects, ambience, music and speech with OpenAI Sound, using a paid ChatGPT login. It can also extend clips, reopen past ones, and find or preview voices; turn it on with `generate_sound.enabled` ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
+- Added `media.sound` to eval, which makes sound effects, ambience, music and speech with OpenAI Sound on a paid ChatGPT login. It can also extend clips, fetch past ones, and find or preview voices; turn it on with `media.sound.enabled` ([#24226](https://github.com/can1357/oh-my-pi/pull/24226) by [@camjac251](https://github.com/camjac251))
 
 ## [19.9.0] - 2026-12-29
 

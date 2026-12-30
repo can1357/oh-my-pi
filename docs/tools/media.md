@@ -9,6 +9,7 @@ Read `help://eval/media` for the live index. It lists only the methods supported
 | `help://eval/media.image` | `gen`, `edit`, `removeBg`, `upscale`, `inpaint`, `erase`, `outpaint`, `vectorize` |
 | `help://eval/media.speech` | `speak`, `transcribe`, `dialogue`, `convert` |
 | `help://eval/media.audio` | `sfx`, `music`, `separate`, `isolate`, `fromVideo`, `edit`, `extend` |
+| `help://eval/media.sound` | `gen`, `extend`, `voices`, `preview`, `clips`, `fetch` (off by default, see [OpenAI Sound](#openai-sound)) |
 | `help://eval/media.mesh` | `gen`, `retexture`, `rig`, `motion` |
 | `help://eval/media.video` | `gen`, `edit`, `extend`, `upscale`, `lipsync`, `interpolate` |
 | `help://eval/media.job` | `models`, `schema`, `run`, `submit`, `get`, `cancel` |
@@ -47,7 +48,7 @@ print(transcript["text"])
 
 ## Hosted jobs
 
-Hosted actions need a Stencil login and a model available on the omp pass. Use `media.job` for raw model inputs, new operations and cross-cell scheduling. Discovery and schema lookup request read approval; all other methods use write approval under `media`.
+Hosted actions need a Stencil login and a model available on the omp pass. Use `media.job` for raw model inputs, new operations and cross-cell scheduling. Discovery and schema lookup request read approval; all other hosted methods use write approval under `media`.
 
 ```js
 const page = await media.job.models("flux", { category: "text-to-image" });
@@ -64,3 +65,30 @@ const result = await media.job.get(ticket, { outputPath: "vase.png" });
 - `run(model, input, options?)` submits, waits and saves. `submit(model, input)` returns a handle containing `jobId`, `model` and `status` without waiting. Both adapt field names, types and units to the live schema by default. `heal: false` preserves raw fields; file upload and the guard against inline binary responses still apply.
 - `get(id, { wait: false })` polls once, saving outputs if already complete. The default waits. `cancel(id)` requests cancellation and returns the resulting status. Both accept the handle itself. Aborting `run` cancels its job; aborting `get` leaves the earlier job running.
 - **Runs can be billed even if the connection drops.** When a failure names a job, use `get` to recover it, not another `run` or `submit`. A pricing refusal before submission means nothing ran. If a download fails, the error includes the output links and job ID.
+
+## OpenAI Sound
+
+`media.sound` makes sound effects, ambience, instrumental music and speech, together in one clip if you like, as 48 kHz stereo WAV files. It is off by default and needs:
+
+- `media.sound.enabled` set to `true`, with `media.enabled` left on.
+- A ChatGPT login (`/login openai-codex`) on a paid plan. An OpenAI API key cannot use Sound.
+
+It changes nothing about `media.audio` and `media.speech`, which never use Sound. Every generation counts against the plan's Sound limits. omp learns of a limit only when the service refuses a request, and does not switch accounts for it. Clips and voices belong to the login that made them.
+
+```js
+const { files: [hum] } = await media.sound.gen("a low engine hum in a metal hallway", { duration: 5, outputPath: "hum.wav" });
+await media.sound.extend(hum, "the same hum, then a heavy door slams", { after: 4, outputPath: "hum-long.wav" });
+```
+
+- `gen(prompt, options)` needs `duration`, 0.1 to 180 seconds in 0.1 s steps. Options: `voice`, `transcript`, `transcriptMode`, `sections`, `genres`, `instruments` and `keywords` (up to five each), `language`, `seed`, `sampling` and `retryId`. Unknown options are errors.
+- `extend(audio, prompt, options)` continues a clip that `media.sound` saved, for `after` more seconds (default 15), and saves both parts as one file of up to 180 seconds. It keeps the clip's voice. A saved clip carries its task ID and a digest of its audio, and the service continues its own copy, so a clip that was made louder, trimmed or otherwise edited is refused.
+- `voices(query, { source, limit })` lists your saved voices, then OpenAI's catalog. A query ranks them by whole words in their description. `preview(voice)` saves a catalog voice's sample; saved voices have none.
+- `clips({ cursor })` lists past clips, 20 at a time. `fetch(id, options)` saves one again without generating it. To fetch an extension, pass the clip it continues as `audio`, or you get only the new part. Without `audio`, `fetch` refuses to replace a file. It also refuses to add the same extension twice.
+
+`transcript` is a list of `{ text, start, end }` in seconds from the start of the new audio. Without times a line applies to the whole clip, and that clip cannot be extended. `transcriptMode` says whether lines are exact words (`"transcript"`, the default) or prose about vocal sounds (`"description"`). `sections` is a list of `{ description, label, start, end }`. `sampling` takes `steps` (1 to 128), `guidance` (0 to 5, or phases of `{ until, scale }`), `noise` (0 to 100) and `transcript` (phases of `{ until, keep }`). Phases run up to and including step `until`, in increasing order, and the last one ends at `steps`.
+
+**A generation can count even if the connection drops.** The output folder, file and earlier clip are checked before anything is requested, and a failed or cancelled save leaves an existing file as it was. If a clip was made but not saved, the error gives the `fetch` call that gets it. If the reply was lost, check `clips()` before generating again. A request waits up to three minutes and its download up to 90 seconds; the cell timeout pauses meanwhile. A clip that is not ready returns `status: "running"` and no files.
+
+`voices` and `clips` request read approval; the other methods use write approval under `media`. [Restricted folders](../approval-mode.md#restricted-folders) cover the `audio` and `outputPath` a `media.sound` call names, wherever the session runs.
+
+Sound cannot sing, imitate a named artist or take your own recordings as input. omp cannot create voices with it, because OpenAI offers no way to delete one.

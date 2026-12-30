@@ -964,6 +964,19 @@ export const cfgMediaEnabled = register({
 	},
 });
 
+export const cfgMediaSoundEnabled = register({
+	id: "media.sound.enabled",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "tools",
+		group: "Available Tools",
+		label: "OpenAI Sound",
+		description:
+			"Add media.sound to eval: sound effects, music and speech made by OpenAI Sound. Needs Media and a paid ChatGPT login, and counts against that plan's limits",
+	},
+});
+
 export const cfgComputerEnabled = register({
 	id: "computer.enabled",
 	type: "boolean",

@@ -6,6 +6,7 @@ import audioGuide from "../../prompts/tools/media-audio.md" with { type: "text" 
 import imageGuide from "../../prompts/tools/media-image.md" with { type: "text" };
 import jobGuide from "../../prompts/tools/media-job.md" with { type: "text" };
 import meshGuide from "../../prompts/tools/media-mesh.md" with { type: "text" };
+import soundGuide from "../../prompts/tools/media-sound.md" with { type: "text" };
 import speechGuide from "../../prompts/tools/media-speech.md" with { type: "text" };
 import videoGuide from "../../prompts/tools/media-video.md" with { type: "text" };
 import indexGuide from "../../prompts/tools/media.md" with { type: "text" };
@@ -17,6 +18,7 @@ import { MEDIA_JOB_ACTIONS, runMediaJobAction } from "./job";
 import { MEDIA_MESH_ACTIONS, runMediaMeshAction } from "./mesh";
 import mediaJavascript from "./prelude.js" with { type: "text" };
 import mediaPython from "./prelude.py" with { type: "text" };
+import { MEDIA_SOUND_ACTIONS, mediaSoundPaths, runMediaSoundAction } from "./sound";
 import { MEDIA_SPEECH_ACTIONS, runMediaSpeechAction } from "./speech";
 import { type MediaAvailability, type MediaContext, offersMedia } from "./types";
 import { MEDIA_VIDEO_ACTIONS, runMediaVideoAction } from "./video";
@@ -104,6 +106,19 @@ register(
 	runMediaAudioAction,
 );
 register(
+	"sound",
+	MEDIA_SOUND_ACTIONS,
+	{
+		gen: ["prompt"],
+		extend: ["audio", "prompt"],
+		voices: ["query"],
+		preview: ["voice"],
+		clips: [],
+		fetch: ["id"],
+	},
+	(action, params, _available, callId, ctx, signal) => runMediaSoundAction(action, params, callId, ctx, signal),
+);
+register(
 	"mesh",
 	MEDIA_MESH_ACTIONS,
 	{
@@ -142,7 +157,7 @@ register(
 );
 
 /** `audio` includes speech models like Kokoro and Gemini TTS as well as sound and music. */
-function surface({ image, speechTts, speechStt, openrouterVideo, kinds }: MediaAvailability) {
+function surface({ image, speechTts, speechStt, openrouterVideo, sound, kinds }: MediaAvailability) {
 	const hostedImage = kinds.includes("image");
 	const hostedVideo = kinds.includes("video");
 	const audio = kinds.includes("audio");
@@ -165,6 +180,7 @@ function surface({ image, speechTts, speechStt, openrouterVideo, kinds }: MediaA
 			}
 		}),
 		audio: audio ? MEDIA_AUDIO_ACTIONS : [],
+		sound: sound ? MEDIA_SOUND_ACTIONS : [],
 		mesh: kinds.includes("3d") ? MEDIA_MESH_ACTIONS : [],
 		video: hostedVideo ? MEDIA_VIDEO_ACTIONS : openrouterVideo ? ["gen"] : [],
 		job: kinds.length ? MEDIA_JOB_ACTIONS : [],
@@ -192,6 +208,7 @@ const guides: Record<string, string> = {
 	image: imageGuide,
 	speech: speechGuide,
 	audio: audioGuide,
+	sound: soundGuide,
 	mesh: meshGuide,
 	video: videoGuide,
 	job: jobGuide,
@@ -242,6 +259,9 @@ function bindArguments(op: string, method: Method, args: readonly unknown[], kwa
 	return params;
 }
 
+/** Methods that only look something up; every other one may spend credits or write files. */
+const READ_METHODS: ReadonlySet<unknown> = new Set(["job.models", "job.schema", "sound.voices", "sound.clips"]);
+
 function describeCall(parameters: unknown): string {
 	if (!isRecord(parameters) || typeof parameters.op !== "string") return "media";
 	const method = methods.get(parameters.op);
@@ -291,8 +311,15 @@ export function createMediaPrelude(host: MediaPreludeHost): HostEvalPreludeDefin
 			return python;
 		},
 		exports: ["media"],
-		approval: parameters =>
-			isRecord(parameters) && (parameters.op === "job.models" || parameters.op === "job.schema") ? "read" : "write",
+		approval: parameters => (isRecord(parameters) && READ_METHODS.has(parameters.op) ? "read" : "write"),
+		approvalRestrictionPaths(parameters) {
+			if (!isRecord(parameters) || typeof parameters.op !== "string" || !Array.isArray(parameters.args)) return;
+			const { op, args, kwargs } = parameters;
+			const method = methods.get(op);
+			if (method?.group !== "sound") return;
+			const params = bindArguments(op, method, args, isRecord(kwargs) ? kwargs : {});
+			return mediaSoundPaths(params, host.context().sessionManager.getCwd());
+		},
 		async invoke(parameters, { signal, toolCallId, onMedia }) {
 			if (!isRecord(parameters) || typeof parameters.op !== "string" || !Array.isArray(parameters.args))
 				throw new ToolError("Expected a media method and arguments.");

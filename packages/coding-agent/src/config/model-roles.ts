@@ -80,13 +80,6 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 		section: "kind",
 		accepts: model => modelKind(model) === "tts",
 	},
-	sound: {
-		tag: "SOUND",
-		name: "Sound generation",
-		color: "accent",
-		section: "kind",
-		accepts: model => modelKind(model) === "sound",
-	},
 	dictation: {
 		tag: "DICTATION",
 		name: "Dictation",

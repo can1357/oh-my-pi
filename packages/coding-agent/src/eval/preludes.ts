@@ -99,6 +99,8 @@ export interface EvalPreludeDefinition {
 	guidance?: string;
 	/** Approval tier or argument-dependent approval decision for host calls. */
 	approval?: ToolApproval;
+	/** Absolute paths a host call touches outside the session's directory, matched against `tools.restrictedFolders`. */
+	approvalRestrictionPaths?(parameters: unknown): readonly string[] | undefined;
 	/** Live availability predicate. Omission means enabled. */
 	enabled?: () => boolean;
 	/**
@@ -199,9 +201,14 @@ async function approvePreludeInvocation(
 	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
 		context.context ?? (settings ? { settings } : undefined),
 	);
-	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
+	const subject: Pick<EvalPreludeDefinition, "name" | "approval" | "approvalRestrictionPaths"> = {
+		name: definition.name,
+	};
 	if (definition.approval !== undefined) subject.approval = definition.approval;
-	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
+	// A restricted folder matches a prelude by the session's directory, plus any paths the prelude reports.
+	if (definition.approvalRestrictionPaths) {
+		subject.approvalRestrictionPaths = definition.approvalRestrictionPaths.bind(definition);
+	}
 	const resolved = resolveApproval(
 		subject,
 		parameters,

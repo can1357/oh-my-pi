@@ -7,6 +7,7 @@ import type { Settings } from "../../config/settings";
 import type { MediaKind } from "../../stencil/media-roster";
 import { imageAvailability } from "../media-image";
 import { speechAvailability } from "../media-speech";
+import { soundModel } from "./sound";
 import { sttAvailability } from "./speech";
 import type { MediaAvailability } from "./types";
 import { openrouterVideoAvailable } from "./video";
@@ -23,6 +24,7 @@ export function mediaAvailability(
 		speechTts: speechAvailability(settings, registry, model),
 		speechStt: sttAvailability(settings, registry, model),
 		openrouterVideo: openrouterVideoAvailable(settings, registry, model),
+		sound: soundModel(settings, registry, model) !== undefined,
 		kinds: cfgOffline.get(settings) && model?.provider !== STENCIL_PROVIDER ? [] : kinds,
 	};
 }

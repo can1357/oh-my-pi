@@ -18,8 +18,8 @@ function patched(fields: Record<number, number>): Uint8Array {
 
 describe("PCM16 WAV files", () => {
 	test("joins parts in order and keeps the comment", () => {
-		const { wav, seconds } = joinWav([clip(1, -1), clip(2, -2, 3, -3)], "omp generate_sound audiogen_abc");
-		expect(readPcm16Wav(wav)).toEqual({ ...clip(1, -1, 2, -2, 3, -3), comment: "omp generate_sound audiogen_abc" });
+		const { wav, seconds } = joinWav([clip(1, -1), clip(2, -2, 3, -3)], "omp media.sound audiogen_abc");
+		expect(readPcm16Wav(wav)).toEqual({ ...clip(1, -1, 2, -2, 3, -3), comment: "omp media.sound audiogen_abc" });
 		expect(seconds).toBe(3 / 48_000);
 		expect(new DataView(wav.buffer).getUint32(4, true)).toBe(wav.length - 8);
 	});
