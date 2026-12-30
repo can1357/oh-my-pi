@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Direct Anthropic Fast mode turns now report the served priority tier, count as premium requests, and reflect Anthropic's 2x Fast mode pricing without attributing primary Fast speed to unattested server-side fallbacks ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
+- Several long replies streaming at once through `omp auth-gateway` to omp clients no longer use up its memory ([#24919](https://github.com/can1357/oh-my-pi/issues/24919))
+- `omp auth-gateway serve` now limits conversations kept between turns by memory (1 GB by default) as well as to 256, and drops the least recently used past it ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
+- When a provider rejects an API key, auth broker clients can now retry with another stored key for that provider ([#24936](https://github.com/can1357/oh-my-pi/pull/24936) by [@DragonFSKY](https://github.com/DragonFSKY)).
+- Azure OpenAI Responses no longer replays a request after a transient HTTP error response that its transport already retried or chose not to retry ([#24960](https://github.com/can1357/oh-my-pi/pull/24960) by [@sjawhar](https://github.com/sjawhar))
+- Provider retries no longer treat a non-400 client error as Aliyun's flaky multimodal gateway error because its message matches that error's text ([#24977](https://github.com/can1357/oh-my-pi/pull/24977) by [@sjawhar](https://github.com/sjawhar))
+- The auth broker no longer retries background refreshes for logins without a refresh token or warns that an access-only MCP login has expired based on a guessed lifetime ([#24999](https://github.com/can1357/oh-my-pi/issues/24999)).
+- Mistral requests no longer emit orphaned or duplicate assistant bridge messages when empty user or developer messages follow tool results ([#25009](https://github.com/can1357/oh-my-pi/pull/25009) by [@eggpeat](https://github.com/eggpeat))
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
