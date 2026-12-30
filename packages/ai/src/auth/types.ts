@@ -30,6 +30,8 @@ export type ApiKeyCredential = {
 	type: "api_key";
 	key: string;
 	source?: "login";
+	/** Z.AI Team monitoring scope saved with this key, not used for inference. */
+	zaiTeam?: { orgId: string; projectId: string };
 };
 
 /** Stored OAuth token and provider account identity. */

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp usage` now shows Z.AI Team Plan limits for API keys saved with `ZAI_ORGANIZATION_ID` and `ZAI_PROJECT_ID` at login. Cached quotas stay separate across keys and projects ([#24736](https://github.com/can1357/oh-my-pi/pull/24736) by [@xandr0s](https://github.com/xandr0s)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added

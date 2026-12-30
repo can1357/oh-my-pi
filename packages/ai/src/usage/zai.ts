@@ -216,12 +216,27 @@ async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): 
 	if (!token) return null;
 
 	const baseUrl = normalizeZaiBaseUrl(params.baseUrl);
-	const url = `${baseUrl}${QUOTA_PATH}`;
+	let url = `${baseUrl}${QUOTA_PATH}`;
 	const headers: Record<string, string> = {
 		Authorization: token,
 		"Content-Type": "application/json",
 		"User-Agent": USER_AGENT,
 	};
+
+	// ZCode scopes both monitor calls to the project. Without type=2 the quota
+	// endpoint still checks the personal plan, even with a Team Plan key.
+	if (baseUrl === DEFAULT_ENDPOINT && credential.type === "api_key") {
+		const organization = credential.orgId?.trim();
+		const project = credential.projectId?.trim();
+		if (organization && project) {
+			url += "?type=2";
+			headers["bigmodel-organization"] = organization;
+			headers["bigmodel-project"] = project;
+		} else if (organization || project) {
+			ctx.logger?.warn("ZAI Team usage requires both an organization and a project");
+			return null;
+		}
+	}
 
 	let payload: ZaiQuotaPayload | null = null;
 	try {
@@ -376,7 +391,7 @@ async function fetchZaiUsage(params: UsageFetchParams, ctx: UsageFetchContext): 
 /** Fetches the account-wide quota windows for ZAI credentials. */
 export const zaiUsageProvider: UsageProvider = {
 	id: "zai",
-	cacheVersion: 2,
+	cacheVersion: 3,
 	fetchUsage: fetchZaiUsage,
 	supports: params =>
 		params.provider === "zai" &&

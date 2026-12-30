@@ -1,6 +1,6 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { providerPauseReason, providerPauseRevision } from "../registry/oauth";
-import { logger } from "@oh-my-pi/pi-utils";
+import { $env, logger } from "@oh-my-pi/pi-utils";
 import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
@@ -66,7 +66,12 @@ export function credentialDisabledEvent(
 export function authCredentialEquals(left: AuthCredential, right: AuthCredential): boolean {
 	if (left.type !== right.type) return false;
 	if (left.type === "api_key") {
-		return right.type === "api_key" && left.key === right.key;
+		return (
+			right.type === "api_key" &&
+			left.key === right.key &&
+			left.zaiTeam?.orgId === right.zaiTeam?.orgId &&
+			left.zaiTeam?.projectId === right.zaiTeam?.projectId
+		);
 	}
 	if (right.type !== "oauth") return false;
 	return (
@@ -159,6 +164,13 @@ export class CredentialPool implements CredentialsApi {
 	/** Persist a login-entered API key. */
 	async storeLoginApiKey(provider: string, key: string): Promise<void> {
 		const credential: ApiKeyCredential = { type: "api_key", key, source: "login" };
+		if (provider === "zai") {
+			const orgId = $env.ZAI_ORGANIZATION_ID?.trim();
+			const projectId = $env.ZAI_PROJECT_ID?.trim();
+			if (orgId && projectId) credential.zaiTeam = { orgId, projectId };
+			else if (orgId || projectId)
+				throw new Error("Z.AI Team login requires both ZAI_ORGANIZATION_ID and ZAI_PROJECT_ID");
+		}
 		const stored = await this.#store.upsertAuthCredential(provider, credential);
 		this.replace(
 			provider,

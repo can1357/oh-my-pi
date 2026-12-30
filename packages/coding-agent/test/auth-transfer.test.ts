@@ -50,6 +50,24 @@ it.each([[false], [true]])(
 	},
 );
 
+it("keeps personal and Team Z.AI keys distinct across a transfer", async () => {
+	using dir = TempDir.createSync("omp-zai-transfer-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("test.db"));
+	try {
+		const team = { ...apiKey, key: "test-team", zaiTeam: { orgId: "org", projectId: "project" } };
+		await store.upsertAuthCredential("zai", apiKey);
+		await store.upsertAuthCredential("zai", team);
+		const doc = parseAuthExport(JSON.stringify(exportAuthCredentials(store)));
+		await store.deleteAuthCredentials("zai", "clear before import");
+		await importAuthCredentials(store, doc);
+		expect(store.listAuthCredentials("zai").map(row => row.credential)).toEqual(
+			expect.arrayContaining([apiKey, team]),
+		);
+	} finally {
+		store.close();
+	}
+});
+
 it("rejects a credential with a broker-owned refresh token", () => {
 	const doc = JSON.stringify({
 		version: 1,

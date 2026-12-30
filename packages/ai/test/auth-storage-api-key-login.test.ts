@@ -5,6 +5,7 @@ import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import * as devinCliModule from "@oh-my-pi/pi-ai/registry/oauth/devin-cli";
 import { serializeAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
+import { withEnv } from "./helpers";
 import { diskAuthFixture } from "./helpers/uai1";
 
 function countCredentialRows(dbPath: string, provider: string): number {
@@ -35,6 +36,31 @@ describe("AuthStorage api-key login upsert", () => {
 		getEnvApiKeySpy = vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 	});
 	afterEach(() => vi.restoreAllMocks());
+
+	it("saves Team scope only on the Z.AI key being logged in and clears it on personal re-login", async () => {
+		const login = (key: string, orgId?: string, projectId?: string) =>
+			withEnv({ ZAI_ORGANIZATION_ID: orgId, ZAI_PROJECT_ID: projectId }, async () => {
+				await fixture.auth.oauth.login("zai", {
+					onAuth: () => {},
+					onPrompt: async () => key,
+					fetch: async () => Response.json({ choices: [] }),
+				});
+			});
+		await login("personal-test-key");
+		await login("team-test-key", "org", "team");
+		const stored = () => fixture.store.listAuthCredentials("zai").map(row => row.credential);
+		expect(stored()).toEqual(
+			expect.arrayContaining([
+				{ type: "api_key", key: "personal-test-key", source: "login" },
+				{ type: "api_key", key: "team-test-key", source: "login", zaiTeam: { orgId: "org", projectId: "team" } },
+			]),
+		);
+		await expect(login("team-test-key", "org")).rejects.toThrow("ZAI_PROJECT_ID");
+		expect(stored()).toContainEqual(expect.objectContaining({ zaiTeam: { orgId: "org", projectId: "team" } }));
+		await login("team-test-key");
+		expect(stored()).toHaveLength(2);
+		expect(stored()).toContainEqual({ type: "api_key", key: "team-test-key", source: "login" });
+	});
 
 	it("reuses the stored api-key row when re-login returns the same key", async () => {
 		const controller = {

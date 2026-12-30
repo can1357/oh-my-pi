@@ -16,6 +16,7 @@ import { alibabaTokenPlanUsageProvider } from "@oh-my-pi/pi-ai/usage/alibaba-tok
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
 import { googleAiUltraUsageProvider } from "@oh-my-pi/pi-ai/usage/google-ai-ultra";
 import { stencilUsageProvider } from "@oh-my-pi/pi-ai/usage/stencil";
+import { zaiUsageProvider } from "@oh-my-pi/pi-ai/usage/zai";
 import { serializeAlibabaTokenPlanCredential } from "@oh-my-pi/pi-catalog/wire/alibaba-token-plan";
 
 const claude = claudeUsage.claudeUsageProvider;
@@ -116,6 +117,38 @@ function oauthRow(id: number, email: string, expires = Date.now() + 3_600_000): 
 function apiKeyRow(id: number, provider: string, key: string): StoredAuthCredential {
 	return { id, provider, credential: { type: "api_key", key }, disabledCause: null };
 }
+
+it("isolates persisted Z.AI quotas by plan, organization, project and resolved key", async () => {
+	const row = apiKeyRow(1, "zai", "key-a");
+	const store = makeStore([row]);
+	const readings = [1, 2, 3, 4, 5];
+	const usageFetch = routedFetch(url => {
+		if (url.pathname.endsWith("/model-usage")) return Response.json({});
+		const currentValue = readings.shift();
+		if (!currentValue) return new Response(null, { status: 503 });
+		return Response.json({
+			success: true,
+			data: {
+				limits: [{ type: "CREDIT_LIMIT", unit: 3, number: 5, usage: 100, currentValue }],
+			},
+		});
+	});
+	const read = async (key: string, projectId?: string, orgId = "org") => {
+		row.credential = { type: "api_key", key, ...(projectId && { zaiTeam: { orgId, projectId } }) };
+		const storage = await open(store, { provider: zaiUsageProvider, usageFetch });
+		const reports = await storage.usage.reports();
+		close(storage);
+		return reports?.[0]?.limits[0]?.amount.used;
+	};
+	expect(await read("key-a")).toBe(1);
+	expect(await read("key-a", "A")).toBe(2);
+	expect(await read("key-a", "B")).toBe(3);
+	expect(await read("key-a", "B", "other")).toBe(4);
+	expect(await read("key-b", "B")).toBe(5);
+	expect(await read("key-a", "C")).toBeUndefined();
+	expect(await read("key-a", "B")).toBe(3);
+	expect(await read("key-a")).toBe(1);
+});
 
 const TIER_LABELS = { opus: "Opus", fable: "Fable" };
 
