@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { describe, expect, it, spyOn } from "bun:test";
 import {
 	buildTransformedCodexRequestBody,
 	convertCodexResponsesMessages,
@@ -11,6 +11,7 @@ import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-w
 import type { AssistantMessage, AssistantMessageEvent, Context, ModelSpec, ToolCall } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { logger } from "@oh-my-pi/pi-utils";
 import capturedCodex0154Tools from "./fixtures/codex-0154-additional-tools.json" with { type: "json" };
 import { createCodexModel } from "./helpers";
 import { assistant, eventsFor, readSse, type SseFrame, startMockGateway, streamOf, usage } from "./helpers/tai7";
@@ -1126,6 +1127,95 @@ describe("auth-gateway OpenAI Responses route", () => {
 		expect(response.status).toBe(200);
 		expect(response.headers.get("content-type")).toContain("application/json");
 		expect(await response.json()).toMatchObject({ object: "response", status: "completed" });
+	});
+
+	// #25050: these were answered 200 with the tool dropped and the choice relaxed to "auto".
+	it.each([
+		{ named: "web_search_preview", choice: { type: "web_search_preview" } },
+		{
+			named: "file_search",
+			choice: { type: "allowed_tools", mode: "required", tools: [{ type: "file_search" }] },
+		},
+		{ named: "web_search", choice: "required" },
+	])("rejects a tool_choice only a hosted tool can satisfy: $choice", async ({ named, choice }) => {
+		await using gw = await startMockGateway({ provider: "openai", id: "mock/hosted" });
+		const response = await gw.post("/v1/responses", {
+			model: "mock/hosted",
+			input: "search the web",
+			tools: [{ type: "web_search" }],
+			tool_choice: choice,
+		});
+		expect(response.status).toBe(400);
+		expect(await response.json()).toMatchObject({
+			error: { type: "invalid_request_error", message: expect.stringMatching(new RegExp(`: ${named}$`)) },
+		});
+		expect(gw.mock.calls).toHaveLength(0);
+	});
+
+	it.each([
+		{ choice: "required", forwarded: "required" },
+		{
+			choice: {
+				type: "allowed_tools",
+				mode: "required",
+				tools: [{ type: "web_search" }, { type: "function", name: "lookup" }],
+			},
+			forwarded: "auto",
+		},
+		{ choice: { type: "allowed_tools", mode: "auto", tools: [{ type: "web_search" }] }, forwarded: "auto" },
+	])("serves a hosted tool declared next to a function: $choice", async ({ choice, forwarded }) => {
+		await using gw = await startMockGateway({
+			provider: "openai",
+			id: "mock/mixed",
+			responses: [{ content: ["ok"] }],
+		});
+		const response = await gw.post("/v1/responses", {
+			model: "mock/mixed",
+			input: "hi",
+			tools: [{ type: "web_search" }, { type: "function", name: "lookup" }],
+			tool_choice: choice,
+		});
+		expect(response.status).toBe(200);
+		expect(gw.mock.calls).toHaveLength(1);
+		expect(gw.mock.calls[0]!.context.tools?.map(tool => tool.name)).toEqual(["lookup"]);
+		expect(gw.mock.calls[0]!.options).toMatchObject({ toolChoice: forwarded });
+	});
+
+	it("keeps tool_choice required when additional_tools can satisfy it", () => {
+		const parsed = parseRequest({
+			model: "gpt-6-astra",
+			input: [
+				capturedCodex0154Tools.additional_tools[0]!,
+				{ type: "message", role: "user", content: "create add.sh" },
+			],
+			tools: [{ type: "web_search" }],
+			tool_choice: "required",
+		});
+		expect(parsed.options.toolChoice).toBe("required");
+	});
+
+	it("serves a request that only declares a hosted tool and logs the drop once", async () => {
+		await using gw = await startMockGateway({
+			provider: "openai",
+			id: "mock/declared",
+			responses: [{ content: ["ok"] }, { content: ["ok"] }],
+		});
+		// A type no other test declares: the warning is deduplicated per process.
+		const toolType = "web_search_declared_only";
+		const warn = spyOn(logger, "warn");
+		try {
+			for (let turn = 0; turn < 2; turn++) {
+				const response = await gw.post("/v1/responses", {
+					model: "mock/declared",
+					input: "hi",
+					tools: [{ type: toolType }],
+				});
+				expect(response.status).toBe(200);
+			}
+			expect(warn.mock.calls.filter(([, context]) => context?.toolType === toolType)).toHaveLength(1);
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	it("preserves the native computer tool, forced choice, and include in stream options", async () => {
