@@ -38,7 +38,7 @@ function isArkJsonAst(value: unknown): boolean {
 	);
 }
 
-function parseArkObjectKey(key: string): { name: string; description?: string } {
+export function parseArkObjectKey(key: string): { name: string; description?: string } {
 	const match = /^(.*?)\s*\/\*\*\s*([\s\S]*?)\s*\*\/\s*$/.exec(key);
 	if (!match) return { name: key };
 	return { name: match[1].trim(), description: match[2].trim() };
@@ -273,7 +273,7 @@ function normalizeArkPropertyComments(node: unknown): void {
 			if (parsed.description) {
 				propertySchema = withArkKeyDescription(propertySchema, parsed.description);
 				delete properties[key];
-				properties[targetKey] = propertySchema;
+				Object.defineProperty(properties, targetKey, { value: propertySchema, enumerable: true, writable: true, configurable: true });
 			}
 			normalizeArkPropertyComments(propertySchema);
 		}

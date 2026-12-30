@@ -4260,7 +4260,7 @@ function planAnthropicThinking(
 }
 
 /** Property names Claude accepts at the top level of `input_schema`; it does not check nested ones. */
-const CLAUDE_PROPERTY_NAME = /^[a-zA-Z0-9_.-]{1,64}$/;
+export const CLAUDE_PROPERTY_NAME = /^[a-zA-Z0-9_.-]{1,64}$/;
 
 /** Verdicts by parameter schema, so each tool is checked, and its omission logged, once. */
 const claudeServesParameters = new WeakMap<object, boolean>();

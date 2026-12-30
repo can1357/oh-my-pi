@@ -29,6 +29,8 @@ import type { ImageContent, Usage } from "@oh-my-pi/pi-ai/types";
 import { ConfigurationError, ProviderResponseError, ValidationError } from "@oh-my-pi/pi-ai/error";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { withEnv } from "./helpers";
+import { messageEnd, messageStart, textBlock, toolUseBlock } from "./helpers/tai10-anthropic";
+import { chatSse, responsesSse } from "./helpers/tai12";
 import { captureFetch } from "./helpers/uai9";
 
 const LEVELS = ["low", "medium", "high", "xhigh", "max"] as const;
@@ -1707,34 +1709,14 @@ describe("chat judgment backend images", () => {
 function anthropicReply(
 	blocks: Array<{ type: "text"; text: string } | { type: "tool_use"; name: string; input: object }>,
 ): Response {
-	const content = blocks.map((block, index) =>
+	const content = blocks.flatMap((block, index) =>
 		block.type === "text"
-			? [
-					{ type: "content_block_start", index, content_block: { type: "text", text: "" } },
-					{ type: "content_block_delta", index, delta: { type: "text_delta", text: block.text } },
-					{ type: "content_block_stop", index },
-				]
-			: [
-					{
-						type: "content_block_start",
-						index,
-						content_block: { type: "tool_use", id: `toolu_${index}`, name: block.name, input: {} },
-					},
-					{
-						type: "content_block_delta",
-						index,
-						delta: { type: "input_json_delta", partial_json: JSON.stringify(block.input) },
-					},
-					{ type: "content_block_stop", index },
-				],
+			? textBlock(index, block.text)
+			: toolUseBlock(index, `toolu_${index}`, block.name, JSON.stringify(block.input)),
 	);
 	const stopReason = blocks.some(block => block.type === "tool_use") ? "tool_use" : "end_turn";
-	const events = [
-		{ type: "message_start", message: { id: "msg_judgment", usage: { input_tokens: 10, output_tokens: 0 } } },
-		...content.flat(),
-		{ type: "message_delta", delta: { stop_reason: stopReason }, usage: { input_tokens: 10, output_tokens: 1 } },
-		{ type: "message_stop" },
-	];
+	const events = [messageStart("msg_judgment"), ...content, ...messageEnd(stopReason)];
+	// The Anthropic SDK reads the typed `event:` line, which the shared `data:`-only SSE builder omits.
 	const body = events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
 	return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
 }
@@ -1867,29 +1849,27 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 		expect(result.answers.tier).toMatchObject({ type: "choice", choice: "high" });
 	});
 
-	it("keeps the keyword path for an openai-completions judge with forced tool choice: the first request carries no tools and no tool choice", async () => {
-		const requests: Array<{ tools?: unknown; tool_choice?: unknown }> = [];
-		// Shared capture decodes gzip/zstd bodies (via requestBodyText) before parsing.
-		const { fetch: sharedFetch } = captureFetch(request => {
-			requests.push(request.body as { tools?: unknown; tool_choice?: unknown });
-			const chunk = { object: "chat.completion.chunk", created: 0, model: "gpt-4o-mini", id: "chatcmpl-judgment" };
-			const choices = [{ index: 0, delta: { content: "high" }, finish_reason: "stop" }];
-			const stream = `data: ${JSON.stringify({ ...chunk, choices })}\n\ndata: [DONE]\n\n`;
-			return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
-		});
-		const fetch = sharedFetch as typeof globalThis.fetch;
-		const chat = model("gpt-4o-mini", "openai-completions", "openai", "https://api.openai.com/v1", {
-			compat: { supportsForcedToolChoice: true },
-		});
-		const result = await new TextJudge(chatTextBackend(chat, { apiKey: "test-key", fetch })).judge({
-			state: { text: "a request" },
-			questions: { tier },
-		});
-		expect(requests).toHaveLength(1);
-		expect(requests[0].tools).toBeUndefined();
-		expect(requests[0].tool_choice).toBeUndefined();
-		expect(result.answers.tier).toMatchObject({ type: "choice", choice: "high" });
-	});
+	it.each([
+		["openai-completions", chatSse],
+		["openai-responses", responsesSse],
+	] as const)(
+		"keeps Claude on the keyword path over %s: the first request carries no tools and no tool choice",
+		async (api, reply) => {
+			const requests: Array<{ tools?: unknown; tool_choice?: unknown }> = [];
+			const { fetch } = captureFetch(request => {
+				requests.push(request.body as { tools?: unknown; tool_choice?: unknown });
+				return reply("high");
+			});
+			const routed = model("claude-haiku-5-5", api, "openrouter", "https://openrouter.example/v1", {});
+			const result = await new TextJudge(
+				chatTextBackend(routed, { apiKey: "test-key", fetch: fetch as typeof globalThis.fetch }),
+			).judge({ state: { text: "a request" }, questions: { tier } });
+			expect(requests).toHaveLength(1);
+			expect(requests[0].tools).toBeUndefined();
+			expect(requests[0].tool_choice).toBeUndefined();
+			expect(result.answers.tier).toMatchObject({ type: "choice", choice: "high" });
+		},
+	);
 
 	it("stops sending the answer schema on later judgments once the provider has rejected it", async () => {
 		const transport = recordAnthropic((_index, body) =>
@@ -1925,6 +1905,34 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 			}),
 		).judge({ state: { text: "a third request" }, questions: { tier } });
 		expect(transport.requests[3].tools?.[0]?.name).toBe("submit_judgment_answers");
+	});
+
+	it("sends a different answer schema on the same model and host after one schema was refused", async () => {
+		const transport = recordAnthropic((_index, body) => {
+			if (body.tools?.[0].input_schema.properties.tier) {
+				return new Response(
+					JSON.stringify({
+						type: "error",
+						error: { type: "invalid_request_error", message: "tools.0.input_schema is not supported" },
+					}),
+					{ status: 400, headers: { "content-type": "application/json" } },
+				);
+			}
+			return body.tools
+				? anthropicReply([{ type: "tool_use", name: "submit_judgment_answers", input: { ok: "yes" } }])
+				: anthropicReply([{ type: "text", text: "high" }]);
+		});
+		const host = "https://schema-scope.example";
+		await new TextJudge(chatTextBackend(claudeAt(host), { apiKey: "test-key", fetch: transport.fetch })).judge({
+			state: { text: "a request" },
+			questions: { tier },
+		});
+		const second = await new TextJudge(
+			chatTextBackend(claudeAt(host), { apiKey: "test-key", fetch: transport.fetch }),
+		).judge({ state: { text: "another request" }, questions: { ok } });
+		// Request 2 is the second judgment's first request: it carries the `ok` schema, not the refused `tier` one.
+		expect(transport.requests[2].tools?.[0].input_schema.properties).toHaveProperty("ok");
+		expect(second.answers.ok).toMatchObject({ type: "noul", noul: 1 });
 	});
 
 	it("surfaces a context-length 400 from the first request without sending a second request", async () => {
@@ -1994,9 +2002,30 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 		expect(result.answers.ok).toMatchObject({ type: "noul", noul: 1 });
 	});
 
-	it("falls back to the keyword path when a comment-suffixed id contains an answer-line delimiter", async () => {
-		// The `: ` inside the comment is an answer-line separator to a first-cut parser,
-		// so the literal id can only be recovered by matching the id itself.
+	it("answers a delimiter-bearing question id from the structured tool arguments", async () => {
+		// Claude refuses `risk:level` as a parameter name, so it is declared as the alias `q0` with the id as description.
+		// The reply is not parseable as text, so only a structured read of the tool arguments can answer it.
+		const transport = recordAnthropic((_index, body) =>
+			body.tools
+				? anthropicReply([{ type: "tool_use", name: "submit_judgment_answers", input: { q0: "high", ok: "yes" } }])
+				: anthropicReply([{ type: "text", text: "unparseable" }]),
+		);
+		const result = await new TextJudge(
+			chatTextBackend(claude(), { apiKey: "test-key", fetch: transport.fetch }),
+		).judge({
+			state: { text: "a request" },
+			questions: { "risk:level": tier, ok },
+		});
+		expect(transport.requests).toHaveLength(1);
+		const properties = transport.requests[0].tools?.[0].input_schema.properties ?? {};
+		expect(Object.keys(properties).sort()).toEqual(["ok", "q0"]);
+		expect(properties.q0).toMatchObject({ description: "risk:level" });
+		expect(result.answers["risk:level"]).toMatchObject({ type: "choice", choice: "high" });
+		expect(result.answers.ok).toMatchObject({ type: "noul", noul: 1 });
+	});
+
+	it("answers a comment-suffixed id that contains an answer-line delimiter from the structured tool arguments", async () => {
+		// Wire normalization renames this id to `risk`; the answer comes back under that key, so the comment's `: ` never reaches the text parser.
 		const delimited = "risk /** note: check */" as const;
 		const transport = recordAnthropic((_index, body) =>
 			body.tools
@@ -2009,7 +2038,8 @@ describe("Claude judgment first-attempt structured output (#21003)", () => {
 			state: { text: "a request" },
 			questions: { [delimited]: risk, ok },
 		});
-		expect(transport.requests[0].tools).toBeUndefined();
+		expect(transport.requests).toHaveLength(1);
+		expect(transport.requests[0].tools?.[0].input_schema.properties).toHaveProperty("risk");
 		expect(result.answers[delimited]).toMatchObject({ type: "score", score: 2 });
 		expect(result.answers.ok).toMatchObject({ type: "noul", noul: 1 });
 	});

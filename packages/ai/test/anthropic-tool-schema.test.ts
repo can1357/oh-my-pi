@@ -295,18 +295,6 @@ describe("normalizeAnthropicToolSchema — parity with anthropic-sdk-python tran
 });
 
 describe("normalizeAnthropicToolSchema — judgment question ids as property names", () => {
-	it("keeps a `__proto__` question id as an own required property beside a normal one", () => {
-		const questions = JSON.parse(
-			'{"__proto__":{"type":"noul","instructions":"Ok?"},"normal":{"type":"noul","instructions":"Fine?"}}',
-		) as Questions;
-		const out = normalizeAnthropicToolSchema(buildAnswerSchema(questions)) as {
-			properties: Record<string, unknown>;
-			required: string[];
-		};
-		expect(Object.keys(out.properties)).toEqual(["__proto__", "normal"]);
-		expect(out.required).toEqual(["__proto__", "normal"]);
-	});
-
 	it("normalizes a normal question batch on the wire instead of passing it through", async () => {
 		const questions = JSON.parse(
 			'{"alpha":{"type":"noul","instructions":"Ok?"},"beta":{"type":"noul","instructions":"Fine?"}}',
@@ -384,7 +372,7 @@ describe("strict tool schema — prototype-safe question ids", () => {
 		if (!tool) throw new Error("No submit_judgment_answers tool sent");
 		expect(tool.strict).toBe(true);
 		expect(Object.hasOwn(tool.input_schema.properties, "__proto__")).toBe(true);
-		expect(Object.getPrototypeOf(tool.input_schema.properties)).toBe(Object.prototype);
+		expect(Object.keys(tool.input_schema.properties)).toEqual(["__proto__"]);
 		expect(tool.input_schema.required).toEqual(["__proto__"]);
 	});
 

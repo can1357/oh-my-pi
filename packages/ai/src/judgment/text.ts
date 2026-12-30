@@ -47,6 +47,11 @@ export interface TextPrompt {
 
 export interface TextCompletion {
 	text: string;
+	/**
+	 * Answers the backend read from a structured reply, keyed by question id. When set, `text` is not parsed
+	 * for answers, so an id that contains a separator character round-trips unchanged.
+	 */
+	answers?: ReadonlyMap<string, string>;
 	/** Omitted by backends that do not meter tokens (on-device workers). */
 	usage?: Usage;
 }
@@ -358,7 +363,8 @@ export class TextJudge implements Judge {
 			const completion = await this.#backend.complete(textPrompt, options);
 			try {
 				const replies =
-					ids.length === 1 ? new Map([[ids[0], completion.text]]) : splitAnswerLines(completion.text, ids);
+					completion.answers ??
+					(ids.length === 1 ? new Map([[ids[0], completion.text]]) : splitAnswerLines(completion.text, ids));
 				const answers: Record<string, Answer> = idMap();
 				for (const id of ids) {
 					const reply = replies.get(id);
