@@ -327,6 +327,7 @@ describe("antigravity-cli planTurn", () => {
 		expect(planTurn([...held, user("next")], undefined).kind).toBe("restore");
 		const plan = planTurn(rebuilt, ledger);
 		expect(plan.kind).toBe("fresh");
+		if (plan.kind !== "fresh") throw new Error("expected a fresh plan");
 		expect(plan).toEqual({ kind: "fresh", replay: rebuilt });
 	});
 
@@ -352,6 +353,7 @@ describe("antigravity-cli planTurn", () => {
 			checkpoint: checkpoint.checkpoint,
 			replay: [rebuilt[rebuilt.length - 1]!],
 		});
+		if (plan.kind !== "restore") throw new Error("expected a restore plan");
 		expect(() => replayPrompt(plan.replay)).not.toThrow();
 	});
 
