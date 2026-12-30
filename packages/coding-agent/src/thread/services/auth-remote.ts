@@ -200,6 +200,7 @@ class RemoteCredentials
 			list: "callSync",
 			has: "callSync",
 			hasOAuth: "callSync",
+			isSealed: "callSync",
 			hasSubscription: "callSync",
 			getOAuth: "callSync",
 			set: "call",

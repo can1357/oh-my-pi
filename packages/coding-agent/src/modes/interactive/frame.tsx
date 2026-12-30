@@ -180,12 +180,15 @@ export class AppFrame {
 	/**
 	 * In Tern, whether a dialog is drawn in the dock (`omp.dock.dialog`, the card rising out of the composer,
 	 * which folds under it while it holds the keys): the dialog in {@link editorArea} unless it is a sheet
-	 * hoisted over the pane (a picker, an overlay), or a waiting tool approval.
+	 * hoisted over the pane (a picker, an overlay), a waiting ask or a waiting tool approval.
 	 */
 	readonly dialogInPlace: Accessor<boolean> = computed(() => {
 		if (!this.shell.native()) return false;
 		const dialog = this.editorArea();
-		return (dialog !== undefined && !floats(dialog)) || this.shell.dock.slot("approval").occupied();
+		const { dock } = this.shell;
+		return (
+			(dialog !== undefined && !floats(dialog)) || dock.slot("ask").occupied() || dock.slot("approval").occupied()
+		);
 	});
 	/** The line the drawn bar shows (its nodes read through it); undefined while no bar is drawn. */
 	#barLine: Signal<StatusLineView> | undefined;
@@ -685,8 +688,9 @@ export class AppFrame {
 		dock.slot("widgetsBelow").set(() => <HookWidgets model={hud.widgets} placement="belowEditor" />);
 		dock.slot("composer").set(() => (
 			<col key="composer" transition="layout">
-				{/* A waiting tool approval shares the composer's column, over the editor that takes its typing. */}
-				{() => this.#approvalView()}
+				{/* What waits on the user shares the composer's column, over the editor that takes its typing. */}
+				{() => (this.shell.native() ? this.#waitingView("ask") : undefined)}
+				{() => (this.shell.native() ? this.#waitingView("approval") : dock.slot("approval").view())}
 				{() => this.#dialogView()}
 				{() => (this.shell.native() ? this.composer.node : (this.editorArea() ?? this.composer.node))}
 				{/* Tern draws omp's composer with its own bar: the terminal status bar is the terminal's. */}
@@ -715,16 +719,16 @@ export class AppFrame {
 	}
 
 	/**
-	 * A waiting tool approval over the composer: in Tern it rises out of the composer as the other dialogs do
-	 * (`omp.dock.dialog`, the composer folded to its draft row under it); the terminal draws it as it is.
+	 * What waits on the user in dock slot `name`, in Tern: it rises out of the composer as the other dialogs do
+	 * (`omp.dock.dialog`, the composer folded to its draft row under it). Each slot animates on its own key, as
+	 * an ask, an approval and a dialog can stand over the composer together.
 	 */
-	#approvalView(): JSXNode {
-		const approval = this.shell.dock.slot("approval");
-		if (!this.shell.native()) return approval.view();
-		if (!approval.occupied()) return undefined;
+	#waitingView(name: "ask" | "approval"): JSXNode {
+		const slot = this.shell.dock.slot(name);
+		if (!slot.occupied()) return undefined;
 		return (
-			<col key="approval" role="omp.dock.dialog" motionKey="dialog">
-				{approval.view()}
+			<col key={name} role="omp.dock.dialog" motionKey={name}>
+				{slot.view()}
 			</col>
 		);
 	}

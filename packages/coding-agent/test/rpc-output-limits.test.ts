@@ -1,4 +1,4 @@
-import { afterEach, expect, it, mock, spyOn } from "bun:test";
+import { afterEach, expect, it, mock, spyOn, vi } from "bun:test";
 import * as fs from "node:fs";
 import { Writable } from "node:stream";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -98,24 +98,38 @@ it("fails close when a connected reader stops draining and removes its spool", a
 
 it("lets close finish for a reader that keeps draining slowly past the stall deadline in total", async () => {
 	const chunks: Buffer[] = [];
+	let wrote = Promise.withResolvers<() => void>();
 	const sink = new Writable({
 		highWaterMark: 1,
 		write(chunk, _encoding, callback) {
 			chunks.push(Buffer.from(chunk));
-			setTimeout(callback, 10);
+			wrote.resolve(callback);
 		},
 	});
 	const failures: Error[] = [];
-	// Real timers: the deadline under test is the writer's own timer, raced against real file reads.
-	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs: 100 });
+	const closeStallMs = 100;
+	const writer = new RpcOutputWriter(sink, error => failures.push(error), { closeStallMs });
 	// Lines over the 64 KiB read block: every one takes at least one separate write.
 	const lines = Array.from({ length: 20 }, (_, i) => `${String(i).padStart(2, "0")}${"x".repeat(70 * 1024)}\n`);
+	const output = lines.join("");
+	// The spool reads are real and take no time on this clock; only the reader's slowness counts toward the deadline.
+	vi.useFakeTimers();
 	try {
 		writer.write(lines);
-		await writer.close();
-		expect(Buffer.concat(chunks).toString()).toBe(lines.join(""));
+		const closing = writer.close();
+		for (let drained = 0; drained < output.length;) {
+			const acknowledge = await Promise.race([wrote.promise, closing]);
+			if (!acknowledge) throw new Error("close finished before its output was drained");
+			wrote = Promise.withResolvers();
+			drained += chunks.at(-1)!.length;
+			vi.advanceTimersByTime(closeStallMs - 1);
+			acknowledge();
+		}
+		await closing;
+		expect(Buffer.concat(chunks).toString()).toBe(output);
 		expect(failures).toEqual([]);
 	} finally {
+		vi.useRealTimers();
 		sink.destroy();
 	}
 });
