@@ -15,7 +15,7 @@
  *   members compile to inline predicates
  */
 import { MISSING, OmpErrors } from "./errors";
-import { canRefineUnionFailure, materializeDefault, unionFail, walk } from "./interp";
+import { canRefineUnionFailure, materializeDefault, unionFail, walk, writeOutputProperty } from "./interp";
 import { expectedOf, hasMorph, type IR, type MorphContext, type PropIR, type TupleIR } from "./ir";
 
 type ObjectIR = Extract<IR, { k: "object" }>;
@@ -633,19 +633,26 @@ class Builder {
 		return { ...this.#tupleIndexes(node, v, requiredPrefix), requiredPrefix };
 	}
 
-	/** Fill `target` with a validated default (factory output revalidated per call). */
-	emitDefaultFill(val: IR, def: unknown, isFactory: boolean, target: string, segs: PathSeg[], errors: string): void {
+	/** Emit a validated default through the output's assignment expression. */
+	emitDefaultFill(
+		val: IR,
+		def: unknown,
+		isFactory: boolean,
+		assign: (value: string) => string,
+		segs: PathSeg[],
+		errors: string,
+	): void {
 		if (isFactory && typeof def === "function") {
 			const candidate = this.next("d");
 			const resolved = this.next("t");
 			const label = this.next("L");
 			this.push(`const ${candidate}=${this.ref(def)}();let ${resolved};${label}:{`);
 			this.emitCollectProduce(val, candidate, segs, resolved, errors, label);
-			this.push(`${target}=${resolved};}`);
+			this.push(`${assign(resolved)};}`);
 		} else {
 			// Static defaults were prevalidated at construction; MD clones
 			// mutable payloads so callers cannot alias the schema's copy.
-			this.push(`${target}=${litSource(def) ?? `MD(${this.ref(def)})`};`);
+			this.push(`${assign(litSource(def) ?? `MD(${this.ref(def)})`)};`);
 		}
 	}
 
@@ -798,7 +805,14 @@ class Builder {
 					if (index >= requiredPrefix) {
 						if (item.hasDefault) {
 							this.push("}else{");
-							this.emitDefaultFill(item.val, item.def, item.defFactory === true, output, itemSegs, errors);
+							this.emitDefaultFill(
+								item.val,
+								item.def,
+								item.defFactory === true,
+								value => `${output}=${value}`,
+								itemSegs,
+								errors,
+							);
 							this.push("}");
 						} else {
 							this.push("}");
@@ -859,11 +873,14 @@ class Builder {
 					const present = `${this.lit(prop.key)} in ${v}`;
 					const propSegs: PathSeg[] = [...segs, { s: prop.key }];
 					const input = this.access(v, prop.key);
-					const output = this.access(object, prop.key);
+					const assign = (value: string): string =>
+						prop.key === "__proto__"
+							? `${this.ref(writeOutputProperty)}(${object},"__proto__",${value})`
+							: `${this.access(object, prop.key)}=${value}`;
 					const label = this.next("L");
 					this.push(`if(!(${present})){`);
 					if (prop.hasDefault) {
-						this.emitDefaultFill(prop.val, prop.def, prop.defFactory === true, output, propSegs, errors);
+						this.emitDefaultFill(prop.val, prop.def, prop.defFactory === true, assign, propSegs, errors);
 					} else if (!prop.opt) {
 						this.push(this.appendError(errors, this.error(propSegs, expectedOf(prop.val), "M")));
 					}
@@ -872,10 +889,10 @@ class Builder {
 						const temporary = this.next("t");
 						this.push(`let ${temporary};`);
 						this.emitCollectProduce(prop.val, input, propSegs, temporary, errors, label);
-						this.push(`${output}=${temporary};`);
+						this.push(`${assign(temporary)};`);
 					} else {
 						this.emitCollectCheck(prop.val, input, propSegs, errors);
-						if (fresh) this.push(`${output}=${input};`);
+						if (fresh) this.push(`${assign(input)};`);
 					}
 					this.push("}}");
 				}
@@ -887,7 +904,7 @@ class Builder {
 						const temporary = this.next("t");
 						this.push(`let ${temporary};`);
 						this.emitCollectProduce(node.index, `${v}[${key}]`, [...segs, { d: key }], temporary, errors, label);
-						this.push(`${object}[${key}]=${temporary};`);
+						this.push(`${this.ref(writeOutputProperty)}(${object},${key},${temporary});`);
 					} else {
 						this.emitCollectCheck(node.index, `${v}[${key}]`, [...segs, { d: key }], errors);
 					}

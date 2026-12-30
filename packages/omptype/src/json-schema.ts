@@ -305,7 +305,12 @@ function emitObject(
 		if (prop.hasDefault) {
 			propertySchema.default = prop.defFactory ? (prop.def as () => unknown)() : prop.def;
 		}
-		properties[key] = propertySchema;
+		Object.defineProperty(properties, key, {
+			value: propertySchema,
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
 		if (filled(prop)) required.push(key);
 	}
 	const schema: JsonSchema = { type: "object", properties };
