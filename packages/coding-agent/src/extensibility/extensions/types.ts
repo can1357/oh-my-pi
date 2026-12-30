@@ -1903,6 +1903,8 @@ export interface AgentViewChangedEvent {
 export interface FinalToolCallEvent extends ToolEventIdentity {
 	type: "tool_call_final";
 	toolName: string;
+	/** Matches this call's broker approval, if any. A cached or session grant does not carry a previous id. */
+	approvalId?: string;
 	input: Record<string, unknown>;
 	/** The tool runs with named secrets that `input` shows as placeholders. */
 	masked: boolean;

@@ -568,6 +568,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			throw error;
 		}
 
+		let approvalId: string | undefined;
 		if (approvalCheck.required) {
 			const safetyChecks = pendingSafetyChecks.length > 0;
 			// Cached grants (folder and persistent choices), restricted folders and provider safety checks have
@@ -585,6 +586,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			try {
 				const askBroker = (ui: ApprovalUI | undefined, brokerSignal: AbortSignal | undefined) => {
 					if (acpApprovals) checkApprovalContext();
+					approvalId = crypto.randomUUID();
 					return this.runner.approvalBroker.request(
 						ui,
 						() => {
@@ -605,7 +607,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						{
 							subject: {
 								sessionId: context?.sessionManager?.getSessionId() ?? "",
-								approvalId: crypto.randomUUID(),
+								approvalId,
 								toolName: this.tool.name,
 								toolCallId,
 								...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
@@ -709,6 +711,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						type: "tool_call_final",
 						toolName,
 						toolCallId,
+						...(approvalId !== undefined && { approvalId }),
 						...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 						input: normalizeToolEventInput(
 							this.tool,

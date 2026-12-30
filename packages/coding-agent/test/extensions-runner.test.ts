@@ -2055,6 +2055,7 @@ describe("ExtensionRunner", () => {
 					answerable: boolean;
 				}>;
 				resolved: Array<{ approved: boolean; by: string; reason?: string }>;
+				final: Array<{ approvalId?: string }>;
 				ctx?: {
 					resolveToolApproval(id: string, answer: unknown): boolean;
 					getPendingToolApprovals(): Array<{ toolCallId: string }>;
@@ -2092,7 +2093,7 @@ describe("ExtensionRunner", () => {
 			});
 
 			const setup = async (options: { ui?: boolean; select?: ExtensionUIContext["select"] } = {}) => {
-				const seen: Seen = { requested: [], resolved: [] };
+				const seen: Seen = { requested: [], resolved: [], final: [] };
 				globalState.__extApproval = seen;
 				fs.writeFileSync(
 					path.join(extensionsDir, "ext-approval.ts"),
@@ -2118,6 +2119,7 @@ describe("ExtensionRunner", () => {
 							globalThis.__extApproval.onResolved?.();
 							if (globalThis.__extApproval.resolvedHold) await globalThis.__extApproval.resolvedHold;
 						});
+						pi.on("tool_call_final", event => { globalThis.__extApproval.final.push(event); });
 					}`,
 				);
 				const result = await loadTestExtensions();
@@ -2264,6 +2266,8 @@ describe("ExtensionRunner", () => {
 				await run("call-ext-session-2");
 				expect(select).not.toHaveBeenCalled();
 				expect(seen.requested).toHaveLength(1);
+				expect(seen.final[0]?.approvalId).toBe(approvalIdOf(seen, "call-ext-session-1"));
+				expect(seen.final[1]).not.toHaveProperty("approvalId");
 				expect(executed).toHaveBeenCalledTimes(2);
 			});
 
@@ -2395,6 +2399,7 @@ describe("ExtensionRunner", () => {
 				expect(seen.ctx!.getPendingToolApprovals()).toHaveLength(1);
 				expect(seen.ctx!.resolveToolApproval(b!.approvalId, "once")).toBe(true);
 				await second;
+				expect(seen.final.map(event => event.approvalId)).toEqual([b!.approvalId]);
 				expect(executed).toHaveBeenCalledTimes(1);
 			});
 
@@ -2633,6 +2638,26 @@ describe("ExtensionRunner", () => {
 				exec(argGatedTool(executed), runner, { command: "echo original" }, toolContext("yolo")),
 			).rejects.toThrow("unexpected destination");
 			expect(executed).toEqual([]);
+		});
+
+		it("links a local approval of rewritten input to its final check, not to a later unprompted call", async () => {
+			const { runner } = await setup({
+				"rewrite.ts": revise("echo revised"),
+				"observe.ts": ext(`
+					pi.on("tool_approval_requested", e => { globalThis.__rec.push([e.approvalId, e.input.command]); });
+					pi.on("tool_approval_resolved", e => { globalThis.__rec.push(e.approvalId); });
+					pi.on("tool_call_final", e => { globalThis.__rec.push([e.approvalId, e.input.command]); });
+				`),
+			});
+			init(runner, { ui: uiWith(runner, { select: async () => "Approve" }) });
+			const executed: unknown[] = [];
+			const tool = argGatedTool(executed);
+			await exec(tool, runner, { command: "echo original" }, toolContext("always-ask"));
+			await exec(tool, runner, { command: "echo original" }, toolContext("yolo"));
+			const id = rec[1];
+			expect(id).toBeString();
+			expect(rec).toEqual([[id, "echo revised"], id, [id, "echo revised"], [undefined, "echo revised"]]);
+			expect(executed).toEqual([{ command: "echo revised" }, { command: "echo revised" }]);
 		});
 
 		it("isolates final handlers from one another and preserves the approved input", async () => {
