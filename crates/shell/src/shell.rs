@@ -1786,11 +1786,12 @@ async fn run_shell_command_single(
 }
 
 /// The source of a chain segment whose failure must not trip `set -e`: the
-/// left side of `&&`, where bash ignores errexit. `&& :` puts the segment in
-/// that position without changing its status, and the braces keep a trailing
-/// comment from swallowing it.
+/// left side of `&&`, where bash ignores errexit. The empty loop puts the
+/// segment in that position and, unlike `:`, leaves the next segment its `$_`
+/// and `PIPESTATUS` and prints nothing under `set -x`. The braces keep a
+/// trailing comment from swallowing it.
 fn errexit_suppressed(command: &str) -> String {
-	format!("{{ {command}\n}} && :")
+	format!("{{ {command}\n}} && for _ in; do :; done")
 }
 
 async fn run_shell_command_segmented_chain(

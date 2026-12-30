@@ -410,7 +410,15 @@ pub fn exec(
 			},
 			Stage::Finish => {
 				k.forget_deferral(vp.vpid);
-				return finish(k, vp, cx, op);
+				let last = st(vp).argv.pop();
+				let flow = finish(k, vp, cx, op);
+				// A `return` or `exit` leaves `$_` to the command it ends.
+				if unit.mode.dialect() == crate::bash::ids::Dialect::Bash
+					&& matches!(flow, Flow::Next | Flow::Break { .. })
+				{
+					bind_last_arg(k, vp, cx, last);
+				}
+				return flow;
 			},
 		}
 	}
@@ -488,6 +496,7 @@ fn assignment_statement(
 			return Some(Flow::Discard(1));
 		}
 	}
+	bind_last_arg(k, vp, cx, None);
 	vp.status = 0;
 	vp.pipestatus.clear();
 	vp.pipestatus.push(0);
@@ -625,6 +634,7 @@ fn plain_statement(
 	};
 	if let (Ok(outcome), Ok(())) = (&res, written) {
 		state::drop_scope(&mut k.root, cx.store, vp);
+		bind_last_arg(k, vp, cx, argv.pop());
 		vp.status = outcome.status;
 		vp.pipestatus.clear();
 		vp.pipestatus.push(outcome.status);
@@ -1403,6 +1413,14 @@ fn zsh_last_arg(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>) {
 		KeyBuf::Misc(MiscKey::LastArg),
 		last.map(Record::Misc),
 	);
+}
+
+/// bash `bind_lastarg`: `$_` is the last word of the simple command that just
+/// ended (empty without one). No assignment of the script's, so it is stored
+/// as it is: not exported, even under `set -a`, and not traced.
+fn bind_last_arg(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, last: Option<BString>) {
+	let var = Var::scalar(last.unwrap_or_default(), Attrs::NONE);
+	state::store_var(&mut k.root, cx.store, vp, b"_", Some(var), Level::Dynamic);
 }
 
 /// zsh's `noglob` precommand modifier among the leading precommand words

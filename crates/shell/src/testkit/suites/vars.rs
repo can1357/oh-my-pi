@@ -15,6 +15,40 @@ fn run(src: &str) -> (String, String) {
 	)
 }
 
+/// `$_` is the last word of the simple command before it, whichever way that
+/// command ran and ended.
+#[test]
+fn last_arg_follows_each_simple_command() {
+	let (out, err) = run(
+		r#"f() { echo "call:$_"; local _=mine; true inner; }
+g() { return 3; }
+true a 'two words'; echo "builtin:$_"
+f arg; echo "function:$_"
+g ret; echo "return:$_"
+false b || echo "failed:$_"
+true ''; echo "empty:$_"
+true c; v=$_; echo "assignment:$v:$_"
+true d; > /dev/null; echo "redirection:$_"
+for i in 1 2; do true "$i"; continue; done; echo "continue:$_"
+true e; (true sub); echo "subshell:$_"
+set -a; true x; declare -p _"#,
+	);
+	assert_eq!(out.lines().collect::<Vec<_>>(), [
+		"builtin:two words",
+		"call:builtin:two words",
+		"function:arg",
+		"return:ret",
+		"failed:b",
+		"empty:",
+		"assignment:c:",
+		"redirection:",
+		"continue:continue",
+		"subshell:e",
+		"declare -- _=\"x\"",
+	]);
+	assert_eq!(err, "");
+}
+
 #[test]
 fn background_children_keep_each_loop_value() {
 	let (out, err) = run("for h in alpha beta; do ( echo \"bg:$h\" ) & done; wait");

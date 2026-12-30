@@ -2109,6 +2109,27 @@ async fn segmented_chain_carries_changes_to_run_variables() {
 	let _ = std::fs::remove_dir_all(&root);
 }
 
+/// What keeps the left side of `&&` from tripping `set -e` runs between two
+/// commands of the script, which must see nothing of it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn segmented_and_chain_leaves_no_trace_between_its_commands() {
+	let root = unique_temp_dir("chain-between");
+	let settings = root.join("minimizer.toml");
+	for (command, expected) in [
+		("mkdir -p a/b && cd $_ && pwd", format!("{}/a/b\n", root.display())),
+		("/bin/mkdir -p c && cd $_ && pwd", format!("{}/c\n", root.display())),
+		("true | false | true && echo ${PIPESTATUS[*]}", "0 1 0\n".to_owned()),
+		("set -x; true a && true b", "+ true a\n+ true b\n".to_owned()),
+	] {
+		let minimizer = printf_minimizer(&settings, None);
+		let (result, output) =
+			run_command_capture(command, Some(&root), Some(minimizer), CancelToken::default()).await;
+		assert_eq!((result.exit_code, output), (Some(0), expected), "{command}");
+	}
+	let _ = std::fs::remove_dir_all(&root);
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
 async fn segmented_chain_exceeding_aggregate_capture_cap_stays_raw() {
