@@ -17,6 +17,7 @@ import type {
 	AgentMessage,
 	AgentTool,
 	AgentToolContext,
+	AgentToolUpdateCallback,
 	EarlierToolCall,
 	StreamFn,
 	ToolCallContext,
@@ -185,6 +186,24 @@ async function runLoop(setup: LoopSetup = {}) {
 	const events: AgentEvent[] = [];
 	for await (const event of loop.stream) events.push(event);
 	return { ...loop, events, messages: await loop.stream.result() };
+}
+
+/** Keep the loop's strong bindings out of the scope that retains the tool's update callback. */
+async function completedLoopRefs(
+	id: string,
+	backgroundTool: AgentTool,
+	onDetachedToolUpdate: AgentLoopConfig["onDetachedToolUpdate"],
+) {
+	const previous = createUserMessage("previous turn");
+	const turn = createAssistantMessage([call(backgroundTool.name, {}, id)], "toolUse");
+	const { stream } = startLoop({
+		messages: [previous],
+		tools: [backgroundTool],
+		streamFn: scriptedStream(completed(turn)),
+		onDetachedToolUpdate,
+	});
+	await stream.result();
+	return { previous: new WeakRef(previous), stream: new WeakRef(stream) };
 }
 
 function eventsOf<T extends AgentEvent["type"]>(events: AgentEvent[], type: T): Extract<AgentEvent, { type: T }>[] {
@@ -3103,6 +3122,43 @@ describe("agentLoop passive additionalContext", () => {
 		expect(late.args).toEqual({ value: token });
 		expect(toolResultText(late.partialResult)).toBe(`detached ${token}`);
 		expect(JSON.stringify({ events, messages, detached })).not.toContain(secret);
+	});
+
+	it("delivers late tool updates without retaining completed streams or their prior history", async () => {
+		const updates: AgentToolUpdateCallback<unknown, TSchema>[] = [];
+		const detached: AgentEvent[] = [];
+		const background = tool({
+			name: "background",
+			async execute(_id, _params, _signal, onUpdate) {
+				if (onUpdate) updates.push(onUpdate);
+				return { content: [{ type: "text", text: "started" }] };
+			},
+		});
+		const runs = [];
+		for (let i = 0; i < 8; i++) {
+			const refs = await completedLoopRefs(`job-${i}`, background, event => {
+				detached.push(event);
+			});
+			runs.push(refs);
+		}
+		expect(updates).toHaveLength(runs.length);
+
+		// End the task between dereferences. Bun's conservative stack scan can pin the last run dropped.
+		let live = runs.length;
+		for (let turn = 0; turn < 20 && live > 1; turn++) {
+			await macrotask();
+			Bun.gc(true);
+			live = runs.filter(({ previous, stream }) => previous.deref() || stream.deref()).length;
+		}
+		expect(live).toBeLessThanOrEqual(1);
+
+		for (const [i, update] of updates.entries()) {
+			update({ content: [{ type: "text", text: `finished ${i}` }] });
+		}
+		const late = eventsOf(detached, "tool_execution_update");
+		expect(late.map(event => [event.toolCallId, toolResultText(event.partialResult)])).toEqual(
+			runs.map((_, i) => [`job-${i}`, `finished ${i}`]),
+		);
 	});
 
 	it("afterToolCall overrides content and isError on the emitted tool result", async () => {
