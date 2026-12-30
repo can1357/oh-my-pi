@@ -61,12 +61,15 @@ interface TestSession {
 }
 
 interface SessionOptions {
-	beforeAgentStartSystemPrompt?: string[];
+	/** The `before_agent_start` override: a full replacement, or one built from the base the hook gets. */
+	beforeAgentStartSystemPrompt?: string[] | ((base: string[]) => string[]);
 	sessionManager?: SessionManager;
 	/** Runs after a request captured its prompt, before its reply starts. */
 	beforeRequest?: () => Promise<void>;
 	/** Prompt-cache key inherited from the session a fork was taken from. */
 	forkPromptCacheKey?: string;
+	/** The first reply calls `read`, so its turn sends a second request without preparing policy again. */
+	firstReplyCallsTool?: boolean;
 	/** Replies report prompt-cache usage, so the model's cache is warm after them. Default true. */
 	cached?: boolean;
 	/** A task subagent's session instead of the main one. */
@@ -99,7 +102,13 @@ function newSession(options: SessionOptions = {}): TestSession {
 			createMockModel({
 				id: candidate.id,
 				provider: candidate.provider,
-				responses: Array.from({ length: 4 }, () => ({ content: ["ok"], usage })),
+				responses: Array.from({ length: 4 }, (_, index) => ({
+					content:
+						index === 0 && options.firstReplyCallsTool
+							? [{ type: "toolCall" as const, name: "read", arguments: { value: "file" } }]
+							: ["ok"],
+					usage,
+				})),
 			}),
 		]),
 	);
@@ -152,7 +161,10 @@ function newSession(options: SessionOptions = {}): TestSession {
 		providerPromptCacheKeySource: options.forkPromptCacheKey ? "fork" : undefined,
 		extensionRunner: options.beforeAgentStartSystemPrompt
 			? ({
-					emitBeforeAgentStart: async () => ({ systemPrompt: options.beforeAgentStartSystemPrompt }),
+					emitBeforeAgentStart: async (_prompt: string, _images: unknown, base: string[]) => {
+						const override = options.beforeAgentStartSystemPrompt;
+						return { systemPrompt: typeof override === "function" ? override(base) : override };
+					},
 					emit: async () => undefined,
 				} as unknown as ExtensionRunner)
 			: undefined,
@@ -896,6 +908,34 @@ describe("tool roster changes against a warm prompt cache", () => {
 		expect(harness.wireTools[1]).toEqual(BOTH);
 		expect(requestText(harness)).not.toContain(NOTICE_HEADER);
 		expect(notices(harness)).toHaveLength(0);
+	});
+
+	it("holds later roster changes when a constant per-turn override moved only with its folded base", async () => {
+		// One change per request of the first turn: the first folds for free (no reply yet), the
+		// second lands on a warm cache.
+		const changes = [
+			() => roster(harness),
+			() => {
+				harness.changePromptInputs(";late");
+				return roster(harness, READ);
+			},
+		];
+		const harness = fixture({
+			beforeAgentStartSystemPrompt: base => ["CONTROL-LINE", ...base],
+			firstReplyCallsTool: true,
+			beforeRequest: async () => changes.shift()?.(),
+		});
+		await roster(harness, READ);
+		await harness.session.prompt("first");
+		await harness.session.prompt("second");
+		await harness.session.prompt("third");
+
+		const started = ["CONTROL-LINE", "tools:read"];
+		const folded = ["CONTROL-LINE", "tools:read,bash"];
+		// The next preparation picks the folded base up once; the later change stays held.
+		expect(harness.systemPrompts).toEqual([started, started, folded, folded]);
+		expect(harness.wireTools).toEqual([READ, BOTH, BOTH, BOTH]);
+		expect(requestText(harness, 2)).toContain(REMOVED_NOTICE);
 	});
 
 	it("keeps a warm head while a retained worker goes pooled, idle and pooled again", async () => {

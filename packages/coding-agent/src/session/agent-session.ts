@@ -1782,8 +1782,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#persistedHeadMemo:
 		| { branch: WeakRef<object>; length: number; key: string; head: PersistedHead | undefined }
 		| undefined;
-	/** The previous turn's `before_agent_start` system-prompt override, if it had one. */
-	#lastTurnSystemPromptOverride: string[] | undefined;
+	/** The previous turn's `before_agent_start` system-prompt override and the base its hook was given, if it had one. */
+	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
 	#autolearnCaptureAbortController: AbortController | undefined;
 	#autolearnCaptureTask: Promise<void> | undefined;
 	#isDisposed = false;
@@ -8323,7 +8323,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * An extension moved the request prefix itself: a `before_agent_start` system-prompt override
-	 * that differs from the previous turn's, or a `context` hook that rewrote messages already sent.
+	 * that differs from the previous turn's for the same base, or a `context` hook that rewrote
+	 * messages already sent.
 	 * The break happens anyway, so it is a forced event: held head changes fold with it.
 	 */
 	noteExtensionPrefixRewrite(event: "before_agent_start" | "context", extensions: readonly string[] = []): void {
@@ -8331,15 +8332,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		logger.debug("Extension rewrote the request prefix", { event, extensions });
 	}
 
-	/** Compares a turn's `before_agent_start` override with the previous turn's. */
-	#noteTurnSystemPromptOverride(override: string[] | undefined): void {
+	/**
+	 * Compares a turn's `before_agent_start` override with the previous turn's. One built from a base
+	 * that folded since only delivers that fold: the prefix moves, but no further fold is forced. A
+	 * forced one would commit a base this override does not carry, and the next turn would move again.
+	 */
+	#noteTurnSystemPromptOverride(prompt: string[] | undefined, base: string[]): void {
 		const previous = this.#lastTurnSystemPromptOverride;
-		this.#lastTurnSystemPromptOverride = override;
-		const same =
-			override === undefined
-				? previous === undefined
-				: previous !== undefined && samePromptBlocks(previous, override);
-		if (!same) this.noteExtensionPrefixRewrite("before_agent_start");
+		this.#lastTurnSystemPromptOverride = prompt && { prompt, base };
+		if (!prompt && !previous) return;
+		if (prompt && previous) {
+			if (samePromptBlocks(previous.prompt, prompt)) return;
+			if (!samePromptBlocks(previous.base, base)) {
+				this.#prefixEpoch++;
+				return;
+			}
+		}
+		this.noteExtensionPrefixRewrite("before_agent_start");
 	}
 
 	/** Recheck access after a context rebuild rather than replaying a stale tool or branch hint. */
@@ -12665,7 +12674,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// No await may separate ownership validation from publishing memory and policy.
 					if (!isCurrent() || !overrideIsCurrent()) return undefined;
 					if (basePreparation.commit?.() === false) return undefined;
-					this.#noteTurnSystemPromptOverride(result?.systemPrompt);
+					this.#noteTurnSystemPromptOverride(result?.systemPrompt, basePreparation.systemPrompt);
 					if (result?.systemPrompt !== undefined) {
 						this.#tools.setTurnSystemPromptOverride(result.systemPrompt, basePreparation.systemPrompt);
 					} else {
