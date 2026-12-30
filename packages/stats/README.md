@@ -7,7 +7,7 @@ Local observability dashboard for AI usage statistics.
 - **Session log parsing**: Reads JSONL session logs from `~/.omp/agent/sessions/`
 - **SQLite aggregation**: Stats storage in `bun:sqlite`, with hourly rollups so any range queries in milliseconds
 - **Live web dashboard**: Opens instantly, ingests sessions in the background (newest first) and streams progress and updates to the page
-- **Incremental sync**: Only processes new/modified log entries; a watcher re-syncs transcripts as they are written
+- **Incremental sync**: Only processes new/modified log entries; a watcher, and a poll of recent transcripts, re-sync them as they are written
 
 ## Metrics Tracked
 

@@ -329,13 +329,14 @@ const CODEX_WEBSOCKET_RETRY_BUDGET = Number($env.PI_CODEX_WEBSOCKET_RETRY_BUDGET
 const CODEX_WEBSOCKET_RETRY_DELAY_MS = Number($env.PI_CODEX_WEBSOCKET_RETRY_DELAY_MS || CODEX_RETRY_DELAY_MS);
 const CODEX_WEBSOCKET_TRANSPORT_ERROR_PREFIX = "Codex websocket transport error";
 // The native-lane steering rejection is replayable: the session stops steering
-// first, so the replay cannot trip it again. `upstream_stream_truncated` is a
-// gateway's in-band stand-in for a cut upstream stream — the same failure as an
-// EOF before the terminal event, which already retries.
+// first, so the replay cannot trip it again. `upstream_stream_truncated` and
+// `upstream_stream_break` are gateways' in-band stand-ins for a cut upstream
+// stream — the same failure as an EOF before the terminal event, which already retries.
 const CODEX_RETRYABLE_EVENT_CODES = new Set([
 	"model_error",
 	"server_error",
 	"internal_error",
+	"upstream_stream_break",
 	"upstream_stream_truncated",
 	AIError.CODEX_NATIVE_LANE_STEER_REJECTED_CODE,
 ]);
@@ -2847,6 +2848,13 @@ class CodexStreamProcessor {
 		const endTurn = response && "end_turn" in response ? response.end_turn : undefined;
 
 		populateResponsesUsageFromResponse(output, usage);
+		if (
+			usage?.input_tokens &&
+			usage.input_tokens_details?.cached_tokens === undefined &&
+			usage.prompt_cache_hit_tokens === undefined
+		) {
+			output.usage.cacheReadMissing = true;
+		}
 		if (response && "input_transformations" in response) {
 			recordResponsesInputTransformations(output, response.input_transformations);
 		}

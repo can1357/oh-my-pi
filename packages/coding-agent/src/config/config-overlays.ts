@@ -6,13 +6,15 @@
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils/fs-error";
 import { expandTilde } from "@oh-my-pi/pi-utils/path";
+import { configBaseDir } from "@oh-my-pi/pi-utils/project-trust";
 import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { YAML } from "bun";
 
 /** Overlay files in merge order: `PI_CONFIG_FILES` entries, then `files` (the `--config` values), resolved against `cwd`. */
 export function configOverlayPaths(cwd: string, files: readonly string[] = []): string[] {
 	const env = process.env.PI_CONFIG_FILES?.split(path.delimiter).filter(Boolean) ?? [];
-	return [...env, ...files].map(file => path.resolve(cwd, expandTilde(file)));
+	const base = configBaseDir(cwd);
+	return [...env, ...files].map(file => path.resolve(base, expandTilde(file)));
 }
 
 /**

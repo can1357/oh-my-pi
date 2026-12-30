@@ -168,4 +168,15 @@ describe("generateFileMentionMessages path resolution", () => {
 
 		expect(messages).toHaveLength(0);
 	});
+
+	test("says why a mentioned recording or video was not attached", async () => {
+		const cwd = await createTempDir();
+		await Bun.write(path.join(cwd, "broken.mp4"), "not a video");
+		await Bun.write(path.join(cwd, "empty.mp3"), "");
+		const skipped: string[] = [];
+		await mentionedFiles(["broken.mp4", "empty.mp3"], cwd, { onMediaSkipped: message => skipped.push(message) });
+		expect(skipped).toHaveLength(2);
+		expect(skipped[0]).toMatch(/^broken\.mp4 was not attached: (Could not probe video|Audio and video need ffprobe)/);
+		expect(skipped[1]).toStartWith("empty.mp3 was not attached: ");
+	});
 });
