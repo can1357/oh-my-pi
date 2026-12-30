@@ -484,7 +484,10 @@ function resolveVertexRequest(input: string | URL | Request): string | URL | Req
 
 	const rewriteUrl = (url: string): string => {
 		let rewritten = url;
-		if (url.includes("{location}-aiplatform.googleapis.com") || url.includes("%7Blocation%7D-aiplatform.googleapis.com")) {
+		if (
+			url.includes("{location}-aiplatform.googleapis.com") ||
+			url.includes("%7Blocation%7D-aiplatform.googleapis.com")
+		) {
 			const host = resolveVertexEndpointHost(location);
 			rewritten = rewritten
 				.replace("https://{location}-aiplatform.googleapis.com", `https://${host}`)

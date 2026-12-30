@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- A Vertex request to a fixed-host URL with only `{project}` in its template is no longer refused when `GOOGLE_VERTEX_LOCATION` is malformed; the location is checked only when the `{location}-aiplatform` host is expanded
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
