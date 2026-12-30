@@ -701,6 +701,7 @@ describe("async speculative compaction", () => {
 		});
 		// The live loop holds the call while its tool runs.
 		agent.replaceMessages([...sessionManager.buildSessionContext().messages, pending]);
+		// A handoff replays the live turn, so its request carries the conversation's service tier.
 		expect(maintenance.bridgeCompactionEstimate(80_000)).toEqual({ summaryTokens: 5_000, keptTokens: 5_001 });
 
 		expect(await maintenance.startBridgeCompaction()).toBe("armed");
@@ -753,6 +754,21 @@ describe("async speculative compaction", () => {
 			extensionRunner: { hasHandlers: (event: string) => event === "session_before_compact" } as never,
 		});
 		expect(hooked.bridgeCompactionEstimate(80_000)).toBeUndefined();
+	});
+
+	it("prices a provider-native bridge at the tier it sends, not the one the live turns ran at", async () => {
+		// A native compaction builds its own stream options and sends no service tier: after a Fast turn
+		// it still bills at Standard, so its buy-out must not double with the conversation's.
+		const pending = appendPendingToolCall();
+		const native = { ...model, api: "openai-responses" as const, provider: "openai", id: "gpt-5" };
+		model = native;
+		maintenance = createMaintenance({ methodOrder: ["remote"] });
+		agent.replaceMessages([...sessionManager.buildSessionContext().messages, pending]);
+		expect(maintenance.bridgeCompactionEstimate(80_000)).toMatchObject({ summaryTierCostMultiplier: 1 });
+
+		// A handoff replays the live turn and forwards its tier, so it is priced at the conversation's.
+		const handoff = createMaintenance({ methodOrder: ["handoff"] });
+		expect(handoff.bridgeCompactionEstimate(80_000)).not.toHaveProperty("summaryTierCostMultiplier");
 	});
 
 	it.each([

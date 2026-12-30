@@ -351,6 +351,13 @@ export interface CacheBridgeEstimate {
 	summaryTokens: number;
 	/** Prompt tokens of the compacted context the next request re-writes. */
 	keptTokens: number;
+	/**
+	 * Cost factor the bridge's own request is billed at, when that is not the conversation's served factor:
+	 * provider-native compaction builds its own stream options and sends no service tier, so it bills at the
+	 * model's standard speed even after a Fast turn. Omitted when the request is shaped as one more turn
+	 * over the live one (a handoff) and therefore carries the conversation's tier.
+	 */
+	summaryTierCostMultiplier?: number;
 }
 
 /**
@@ -1147,12 +1154,15 @@ export class CacheWarmer {
 		if (!estimate) return undefined;
 		const model = run.model;
 		const kept = Math.min(estimate.keptTokens, promptTokens);
-		return (
-			run.tierCostMultiplier *
-			(price(model, { cacheRead: promptTokens }) +
-				price(model, { output: estimate.summaryTokens }) +
-				Math.max(0, writePrice(model, run.tier, kept) - price(model, { cacheRead: kept })))
-		);
+		// The bridge's own request is priced at the tier it is actually sent at; only the prefix rewrite the
+		// next live turn sends carries the conversation's served tier.
+		const requestMultiplier = estimate.summaryTierCostMultiplier ?? run.tierCostMultiplier;
+		const readAndSummary =
+			requestMultiplier *
+			(price(model, { cacheRead: promptTokens }) + price(model, { output: estimate.summaryTokens }));
+		const rewrite =
+			run.tierCostMultiplier * Math.max(0, writePrice(model, run.tier, kept) - price(model, { cacheRead: kept }));
+		return readAndSummary + rewrite;
 	}
 
 	#validateRun(run: ActiveRun): boolean {

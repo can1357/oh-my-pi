@@ -57,13 +57,15 @@ import {
 	readToolSupersedeKey,
 } from "@oh-my-pi/pi-agent-core/compaction/pruning";
 import type { ProtectedToolMatcher } from "@oh-my-pi/pi-agent-core/compaction/tool-protection";
-import type {
-	AssistantMessage,
-	CodexCompactionContext,
-	Context,
-	Message,
-	Model,
-	ProviderSessionState,
+import {
+	type AssistantMessage,
+	type CodexCompactionContext,
+	type Context,
+	anthropicForcesFastMode,
+	getServiceTierCostMultiplier,
+	type Message,
+	type Model,
+	type ProviderSessionState,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
@@ -522,6 +524,15 @@ const NO_METHODS: ReadonlySet<CompactionMethod> = new Set();
 
 /** Summary output a bridge compaction is priced at (measured remote summaries run ~3–5k tokens). */
 const BRIDGE_SUMMARY_TOKENS = 5_000;
+
+/**
+ * Cost factor a bridge compaction's own request bills at. It is built by the compaction transport, not by
+ * the live turn, and that transport sends no service tier, so the request is served at the model's
+ * standard speed — except on a fast-mode SKU, which sends Fast mode on every request whatever the tier.
+ */
+function bridgeSummaryTierCostMultiplier(model: Model): number {
+	return getServiceTierCostMultiplier(model, anthropicForcesFastMode(model) ? "priority" : undefined);
+}
 
 /**
  * Index of the newest assistant message whose tool calls have not all been answered by a later tool result,
@@ -3145,12 +3156,25 @@ export class SessionMaintenance {
 	 * Cost inputs for bridging a `promptTokens` prompt with compaction, or undefined when no bridge-capable
 	 * method can run now. The compacted context is sized from this session's latest compaction
 	 * (`tokensAfter`), else as the keep-recent budget plus the summary, never above the prompt.
+	 *
+	 * A handoff is shaped as one more turn over the live request and forwards its service tier, so it is
+	 * priced at the conversation's. A provider-native compaction builds its own stream options without one
+	 * (the remote method's side stream adds none), so it is served at the model's standard speed and priced
+	 * there — a Fast conversation must not inflate the buy-out it is weighed against.
 	 */
 	bridgeCompactionEstimate(promptTokens: number): CacheBridgeEstimate | undefined {
-		if (!this.#bridgeMethod()) return undefined;
+		const method = this.#bridgeMethod();
+		if (!method) return undefined;
 		const latest = this.#host.sessionManager.getLatestCompaction();
 		const keptTokens = latest?.tokensAfter ?? this.#compactionSettings.keepRecentTokens + BRIDGE_SUMMARY_TOKENS;
-		return { summaryTokens: BRIDGE_SUMMARY_TOKENS, keptTokens: Math.min(keptTokens, promptTokens) };
+		const model = this.#model;
+		return {
+			summaryTokens: BRIDGE_SUMMARY_TOKENS,
+			keptTokens: Math.min(keptTokens, promptTokens),
+			...(method === "handoff" || model === undefined
+				? {}
+				: { summaryTierCostMultiplier: bridgeSummaryTierCostMultiplier(model) }),
+		};
 	}
 
 	/**

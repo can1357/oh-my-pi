@@ -804,7 +804,8 @@ function bridge(
 	return {
 		strategy: () => "auto",
 		thresholdTokens: () => 50_000,
-		estimate: () => ({ summaryTokens: 5_000, keptTokens: 20_000 }),
+		// The default is a provider-native compaction: its own request carries no service tier.
+		estimate: () => ({ summaryTokens: 5_000, keptTokens: 20_000, summaryTierCostMultiplier: 1 }),
 		compact: async () => {
 			compactions.push(Date.now());
 			return outcome;
@@ -948,7 +949,19 @@ describe("cache warmer rent and buy-out", () => {
 		const after = h.warmer.status.decision;
 		expect(after?.warmCost).toBeCloseTo((before?.warmCost ?? 0) * 2, 9);
 		expect(after?.missCost).toBeCloseTo((before?.missCost ?? 0) * 2, 9);
-		expect(after?.compactCost).toBeCloseTo((before?.compactCost ?? 0) * 2, 9);
+		// Provider-native compaction builds its own request without a service tier: it stays at Standard
+		// speed after a Fast turn, and only the prefix rewrite it is weighed against is billed at 2x.
+		const bridgeRequest = (PROMPT_TOKENS * opus.cost.cacheRead + 5_000 * opus.cost.output) / 1e6;
+		expect(after?.compactCost).toBeCloseTo(2 * (before?.compactCost ?? 0) - bridgeRequest, 9);
+
+		// A handoff replays the live turn, so it carries the served tier and all of its cost doubles.
+		const handoff = harness({
+			bridge: bridge("armed", [], { estimate: () => ({ summaryTokens: 5_000, keptTokens: 20_000 }) }),
+		});
+		start(handoff, { cacheRetention: "short", serviceTier: "priority" }, opus);
+		const handoffBefore = handoff.warmer.status.decision;
+		handoff.warmer.onResponse(reply("priority"));
+		expect(handoff.warmer.status.decision?.compactCost).toBeCloseTo((handoffBefore?.compactCost ?? 0) * 2, 9);
 	});
 
 	test("compacts a minute before expiry once renting stops paying", async () => {
@@ -1084,7 +1097,7 @@ describe("cache warmer rent and buy-out", () => {
 				},
 				estimate: tokens => {
 					estimates.push(tokens);
-					return { summaryTokens: 5_000, keptTokens: 20_000 };
+					return { summaryTokens: 5_000, keptTokens: 20_000, summaryTierCostMultiplier: 1 };
 				},
 			}),
 		});
