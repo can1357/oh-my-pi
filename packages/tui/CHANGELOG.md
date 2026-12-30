@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Resuming a long session shows the end of the conversation and accepts input right away, while older messages fill the scrollback in the background; over a slow connection the screen used to stay blank until the whole transcript had been sent ([#25125](https://github.com/can1357/oh-my-pi/issues/25125)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Fixed

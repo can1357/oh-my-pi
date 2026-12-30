@@ -197,7 +197,8 @@ describe("rendering performance regressions", () => {
 	it("cuts space-padded wide Markdown PTY output bytes by >40% while preserving cells and bg trailing spaces", () => {
 		const width = 160;
 		const height = 50;
-		const doc = makeMarkdownCorpus(14 * 1024);
+		// Under 64 KiB of rows: a longer batch is written in chunks, each redrawing the screen.
+		const doc = makeMarkdownCorpus(6 * 1024);
 		const mdRows = renderMarkdown(doc, width, { theme, paddingX: 1, codeFrame: true });
 		const rawRowBytes = mdRows.reduce((sum, row) => sum + Buffer.byteLength(row, "utf8"), 0);
 
