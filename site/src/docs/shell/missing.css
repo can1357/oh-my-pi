@@ -1,0 +1,84 @@
+/* Ways back from a missing page: four link plates, four tiles by two, flush under the shared 404. */
+
+.dx-ways {
+   display: grid;
+   grid-template-columns: repeat(4, minmax(0, 1fr));
+   grid-auto-rows: calc(2 * var(--u));
+   width: calc(16 * var(--u));
+   margin: 0 auto;
+}
+
+.dx-way {
+   position: relative;
+   display: flex;
+   flex-direction: column;
+   gap: 0.5rem;
+   min-width: 0;
+   margin: 1px;
+   padding: 1rem 1.25rem;
+   overflow: clip;
+   border-radius: var(--r-tile);
+   background: var(--pane);
+   box-shadow: inset 0 1px 0 var(--key-top);
+   color: var(--ink);
+   text-decoration: none;
+}
+
+.dx-way-section {
+   color: var(--ink-3);
+}
+
+.dx-way-title {
+   font-size: var(--t-xl);
+   font-weight: 600;
+   line-height: 1;
+   letter-spacing: -0.04em;
+   transition: color var(--dur-hover) var(--ease);
+}
+
+.dx-way:hover .dx-way-title {
+   color: var(--blue-ink);
+}
+
+.dx-way-line {
+   max-width: 18rem;
+   color: var(--ink-3);
+   font-size: var(--t-ui);
+   line-height: 1.4;
+}
+
+.dx-way-arrow {
+   position: absolute;
+   right: 1rem;
+   bottom: 1rem;
+   color: var(--ink-4);
+   transition:
+      color var(--dur-hover) var(--ease),
+      transform var(--dur-hover) var(--ease-out);
+}
+
+.dx-way:hover .dx-way-arrow {
+   color: var(--blue);
+   transform: translateX(2px);
+}
+
+/* The standalone page sits under the floating bar and ends a tile above the footer. */
+.dx-lost {
+   padding: var(--u) 0;
+}
+
+@media (max-width: 1079px) {
+   .dx-ways {
+      grid-template-columns: minmax(0, 1fr);
+      grid-auto-rows: auto;
+      width: 100%;
+   }
+
+   .dx-way {
+      padding-right: 3rem;
+   }
+
+   .dx-lost {
+      padding-top: 4.5rem;
+   }
+}
