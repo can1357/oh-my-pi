@@ -62,10 +62,10 @@ import {
 	type CodexCompactionContext,
 	type Context,
 	anthropicForcesFastMode,
-	getServiceTierCostMultiplier,
 	type Message,
 	type Model,
 	type ProviderSessionState,
+	type ServiceTier,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { providerManagesServerContext } from "@oh-my-pi/pi-ai/provider-session-state";
@@ -524,15 +524,6 @@ const NO_METHODS: ReadonlySet<CompactionMethod> = new Set();
 
 /** Summary output a bridge compaction is priced at (measured remote summaries run ~3–5k tokens). */
 const BRIDGE_SUMMARY_TOKENS = 5_000;
-
-/**
- * Cost factor a bridge compaction's own request bills at. It is built by the compaction transport, not by
- * the live turn, and that transport sends no service tier, so the request is served at the model's
- * standard speed — except on a fast-mode SKU, which sends Fast mode on every request whatever the tier.
- */
-function bridgeSummaryTierCostMultiplier(model: Model): number {
-	return getServiceTierCostMultiplier(model, anthropicForcesFastMode(model) ? "priority" : undefined);
-}
 
 /**
  * Index of the newest assistant message whose tool calls have not all been answered by a later tool result,
@@ -3159,21 +3150,28 @@ export class SessionMaintenance {
 	 *
 	 * A handoff is shaped as one more turn over the live request and forwards its service tier, so it is
 	 * priced at the conversation's. A provider-native compaction builds its own stream options without one
-	 * (the remote method's side stream adds none), so it is served at the model's standard speed and priced
-	 * there — a Fast conversation must not inflate the buy-out it is weighed against.
+	 * (the remote method's side stream adds none), so it is billed at Standard — and on Anthropic after a turn
+	 * served at Fast (`servedTier: "priority"`) its Standard request cannot read the live Fast-speed cache
+	 * entry. A fast-mode SKU sends `speed: "fast"` on every request and reports no service tier on replies,
+	 * so its native bridge shares the conversation's factor and cache entry like any other turn on it.
 	 */
-	bridgeCompactionEstimate(promptTokens: number): CacheBridgeEstimate | undefined {
+	bridgeCompactionEstimate(promptTokens: number, servedTier?: ServiceTier): CacheBridgeEstimate | undefined {
 		const method = this.#bridgeMethod();
 		if (!method) return undefined;
 		const latest = this.#host.sessionManager.getLatestCompaction();
 		const keptTokens = latest?.tokensAfter ?? this.#compactionSettings.keepRecentTokens + BRIDGE_SUMMARY_TOKENS;
 		const model = this.#model;
+		if (method === "handoff" || model === undefined || anthropicForcesFastMode(model)) {
+			return { summaryTokens: BRIDGE_SUMMARY_TOKENS, keptTokens: Math.min(keptTokens, promptTokens) };
+		}
+		// Anthropic does not share cached prefixes across speeds: a Standard native bridge misses a Fast entry.
+		const readsPromptCache =
+			servedTier !== "priority" || model.api !== "anthropic-messages" || model.provider !== "anthropic";
 		return {
 			summaryTokens: BRIDGE_SUMMARY_TOKENS,
 			keptTokens: Math.min(keptTokens, promptTokens),
-			...(method === "handoff" || model === undefined
-				? {}
-				: { summaryTierCostMultiplier: bridgeSummaryTierCostMultiplier(model) }),
+			summaryTierCostMultiplier: 1,
+			...(readsPromptCache ? {} : { readsPromptCache: false }),
 		};
 	}
 

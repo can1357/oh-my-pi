@@ -804,8 +804,14 @@ function bridge(
 	return {
 		strategy: () => "auto",
 		thresholdTokens: () => 50_000,
-		// The default is a provider-native compaction: its own request carries no service tier.
-		estimate: () => ({ summaryTokens: 5_000, keptTokens: 20_000, summaryTierCostMultiplier: 1 }),
+		// The default is an Anthropic provider-native compaction: its own request carries no service tier,
+		// bills at Standard, and misses a Fast-speed live cache entry.
+		estimate: (_tokens, servedTier) => ({
+			summaryTokens: 5_000,
+			keptTokens: 20_000,
+			summaryTierCostMultiplier: 1,
+			...(servedTier === "priority" ? { readsPromptCache: false } : {}),
+		}),
 		compact: async () => {
 			compactions.push(Date.now());
 			return outcome;
@@ -949,10 +955,16 @@ describe("cache warmer rent and buy-out", () => {
 		const after = h.warmer.status.decision;
 		expect(after?.warmCost).toBeCloseTo((before?.warmCost ?? 0) * 2, 9);
 		expect(after?.missCost).toBeCloseTo((before?.missCost ?? 0) * 2, 9);
-		// Provider-native compaction builds its own request without a service tier: it stays at Standard
-		// speed after a Fast turn, and only the prefix rewrite it is weighed against is billed at 2x.
-		const bridgeRequest = (PROMPT_TOKENS * opus.cost.cacheRead + 5_000 * opus.cost.output) / 1e6;
-		expect(after?.compactCost).toBeCloseTo(2 * (before?.compactCost ?? 0) - bridgeRequest, 9);
+		// Provider-native compaction goes out at Standard speed: Anthropic does not share cache across
+		// speeds, so it misses the Fast entry ($0.40 cold input + $0.10 summary at 1x, plus $0.192 rewrite at 2x).
+		expect(after?.compactCost).toBeCloseTo(0.692, 9);
+
+		// Standard after Standard reads the live cache entry at 1x instead: $0.02 read + $0.10 summary + $0.096 rewrite.
+		const standardAfterStandard = harness({ bridge: bridge("armed", []) });
+		start(standardAfterStandard, { cacheRetention: "short", serviceTier: "priority" }, opus);
+		standardAfterStandard.warmer.onResponse(reply("default"));
+		expect(standardAfterStandard.warmer.status.decision?.compactCost).toBeCloseTo(0.216, 9);
+		expect(standardAfterStandard.warmer.status.decision?.compactCost).toBeCloseTo(before?.compactCost ?? 0, 9);
 
 		// A handoff replays the live turn, so it carries the served tier and all of its cost doubles.
 		const handoff = harness({
@@ -962,6 +974,24 @@ describe("cache warmer rent and buy-out", () => {
 		const handoffBefore = handoff.warmer.status.decision;
 		handoff.warmer.onResponse(reply("priority"));
 		expect(handoff.warmer.status.decision?.compactCost).toBeCloseTo((handoffBefore?.compactCost ?? 0) * 2, 9);
+	});
+
+	test("prices a forced-Fast SKU's warming and native bridge costs with one factor and its shared cache", () => {
+		// Every request on a fast-mode SKU sends speed: "fast" (native compaction included) and reports no
+		// serviceTier on replies, so even with a priority price entry its served factor stays 1 everywhere.
+		const forcedFast = makeModel({
+			id: "claude-fast-sku",
+			compat: { fastMode: true },
+			serviceTierCost: { priority: 2 },
+		});
+		const h = harness({ bridge: bridge("armed", []) });
+		start(h, { cacheRetention: "short", serviceTier: "priority" }, forcedFast);
+		const before = h.warmer.status.decision;
+		h.warmer.onResponse(replyFrom(forcedFast, makeMessage(makeUsage({ cacheRead: PROMPT_TOKENS }))));
+		const after = h.warmer.status.decision;
+		expect(after?.warmCost).toBeCloseTo(before?.warmCost ?? 0, 9);
+		expect(after?.missCost).toBeCloseTo(before?.missCost ?? 0, 9);
+		expect(after?.compactCost).toBeCloseTo(before?.compactCost ?? 0, 9);
 	});
 
 	test("compacts a minute before expiry once renting stops paying", async () => {

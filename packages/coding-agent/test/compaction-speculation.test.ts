@@ -764,11 +764,45 @@ describe("async speculative compaction", () => {
 		model = native;
 		maintenance = createMaintenance({ methodOrder: ["remote"] });
 		agent.replaceMessages([...sessionManager.buildSessionContext().messages, pending]);
-		expect(maintenance.bridgeCompactionEstimate(80_000)).toMatchObject({ summaryTierCostMultiplier: 1 });
+		expect(maintenance.bridgeCompactionEstimate(80_000, "priority")).toMatchObject({ summaryTierCostMultiplier: 1 });
+		expect(maintenance.bridgeCompactionEstimate(80_000, "priority")).not.toHaveProperty("readsPromptCache");
 
 		// A handoff replays the live turn and forwards its tier, so it is priced at the conversation's.
 		const handoff = createMaintenance({ methodOrder: ["handoff"] });
-		expect(handoff.bridgeCompactionEstimate(80_000)).not.toHaveProperty("summaryTierCostMultiplier");
+		expect(handoff.bridgeCompactionEstimate(80_000, "priority")).toEqual({ summaryTokens: 5_000, keptTokens: 5_001 });
+	});
+
+	it("prices a Standard native bridge after a Fast Anthropic turn as a cold prompt, and a fast-mode SKU at one factor", () => {
+		// Anthropic does not share cached prefixes between Fast and Standard: a native compaction sends no
+		// service tier, so after a Fast turn it misses the live Fast entry and pays uncached input instead.
+		useModel("anthropic", "claude-opus-5-6", ["remote"]);
+		expect(maintenance.bridgeCompactionEstimate(80_000, "priority")).toEqual({
+			summaryTokens: 5_000,
+			keptTokens: 5_001,
+			summaryTierCostMultiplier: 1,
+			readsPromptCache: false,
+		});
+		// Served Standard (even if Fast was requested) leaves a Standard entry the bridge does read.
+		expect(maintenance.bridgeCompactionEstimate(80_000, "default")).toEqual({
+			summaryTokens: 5_000,
+			keptTokens: 5_001,
+			summaryTierCostMultiplier: 1,
+		});
+
+		// A fast-mode SKU sends speed: "fast" on native compaction too and reports no serviceTier on replies,
+		// so its bridge reads the Fast cache and carries no multiplier override away from the warmer's factor.
+		const fastSku = getBundledModel<"anthropic-messages">("anthropic", "claude-opus-5-6");
+		model = {
+			...fastSku,
+			contextWindow: CONTEXT_WINDOW,
+			compat: { ...fastSku.compat, fastMode: true },
+			serviceTierCost: { priority: 2 },
+		};
+		maintenance = createMaintenance({ methodOrder: ["remote"] });
+		expect(maintenance.bridgeCompactionEstimate(80_000, "priority")).toEqual({
+			summaryTokens: 5_000,
+			keptTokens: 5_001,
+		});
 	});
 
 	it.each([
