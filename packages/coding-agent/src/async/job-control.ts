@@ -378,7 +378,7 @@ export function runningTaskProgressSuffix(job: JobSnapshot, options: { duration:
  * job, a vibe turn, a /tan clone. `agent://<jobId>` reaches no agent, and
  * {@link runningAgentsOutsideJobs} leaves the agent out of the jobless rows
  * because this job covers it, so the row is where its handle shows. Empty for
- * any other row, where `agent://<jobId>` already names the agent.
+ * settled and non-task rows, rows with no agent id, and when the ids match.
  */
 export function runningTaskAgentSuffix(job: Pick<JobSnapshot, "id" | "type" | "status" | "agentUrlId">): string {
 	if (job.type !== "task" || job.status !== "running" || !job.agentUrlId || job.agentUrlId === job.id) return "";
