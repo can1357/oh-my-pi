@@ -1815,6 +1815,8 @@ export type TspEvent =
 	| { ev: "change"; sf: string; id: string; value: TspPicture }
 	/** An edited pasted-text attachment chip (`omp.composer.chip` `kind="paste"`): `value` replaces its text. */
 	| { ev: "change"; sf: string; id: string; value: string }
+	/** The user committed a `slider` value. */
+	| { ev: "change"; sf: string; id: string; value: number }
 	/** The user edited a `doc` (~300 ms after typing pauses, and when editing ends): `text` is its full new source. */
 	| { ev: "change"; sf: string; id: string; text: string }
 	/**
