@@ -207,6 +207,72 @@ async fn cancelled_run_skips_end_blocks() {
 }
 
 #[tokio::test]
+async fn interrupted_in_place_edit_preserves_the_active_file_and_backup() {
+	const ORIGINAL: &[u8] = b"one\ntwo\nthree\n";
+	const BACKUP: &[u8] = b"older backup\n";
+	let cwd = tempfile::tempdir().unwrap();
+	let first = cwd.path().join("first");
+	let first_backup = cwd.path().join("first.bak");
+	let active = cwd.path().join("active");
+	let active_backup = cwd.path().join("active.bak");
+	let env = [("OMP_PERL_FALLBACK", "0")];
+
+	for (stop, expected_status) in [("die \"stop\\n\"", 255), ("exit 3", 3), ("exit 0", 0)] {
+		fs::write(&first, b"one\n").unwrap();
+		fs::write(&active, ORIGINAL).unwrap();
+		fs::write(&active_backup, BACKUP).unwrap();
+		let script = format!("s/o/O/g; {stop} if $. == 3;");
+		let (status, ..) = run_extra_bytes(&["perl", "-i.bak", "-pe", &script, "first", "active"], b"", cwd.path(), &env).await;
+		assert_eq!(status, expected_status, "{stop}");
+		assert_eq!(fs::read(&active).unwrap(), ORIGINAL, "{stop}");
+		assert_eq!(fs::read(&active_backup).unwrap(), BACKUP, "{stop}");
+		assert_eq!(fs::read(&first).unwrap(), b"One\n", "{stop}");
+		assert_eq!(fs::read(&first_backup).unwrap(), b"one\n", "{stop}");
+	}
+}
+
+#[tokio::test]
+async fn successful_shutdown_publishes_an_edit_after_reading_the_last_record() {
+	let cwd = tempfile::tempdir().unwrap();
+	let path = cwd.path().join("input");
+	fs::write(&path, b"one\ntwo\n").unwrap();
+	let argv = ["perl", "-i", "-ne", "s/o/O/g; print; exit 0 if $. == 2;", "input"];
+	let (status, ..) = run_extra_bytes(&argv, b"", cwd.path(), &[("OMP_PERL_FALLBACK", "0")]).await;
+	assert_eq!(status, 0);
+	assert_eq!(fs::read(&path).unwrap(), b"One\ntwO\n");
+}
+
+#[tokio::test]
+async fn cancelled_in_place_edit_preserves_the_active_file_and_backup() {
+	use std::time::{Duration, Instant};
+
+	let cwd = tempfile::tempdir().unwrap();
+	let active = cwd.path().join("input");
+	let backup = cwd.path().join("input.bak");
+	fs::write(&active, b"one\ntwo\nthree\n").unwrap();
+	fs::write(&backup, b"older backup\n").unwrap();
+
+	let cancel = CancellationToken::new();
+	let trigger = cancel.clone();
+	let marker = cwd.path().join("ready");
+	let watcher = std::thread::spawn(move || {
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while !marker.exists() && Instant::now() < deadline {
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		trigger.cancel();
+		marker.exists()
+	});
+	let script = "s/o/O/g; if ($. == 2) { open my $ready, '>', 'ready' or die; close $ready; sleep 10; }";
+	let argv = ["perl", "-i.bak", "-pe", script, "input"];
+	let (status, ..) = run_extra_cancellable(&argv, b"", cwd.path(), &[("OMP_PERL_FALLBACK", "0")], Some(cancel)).await;
+	assert!(watcher.join().unwrap(), "Perl did not reach the second input line");
+	assert_eq!(status, 130);
+	assert_eq!(fs::read(&active).unwrap(), b"one\ntwo\nthree\n");
+	assert_eq!(fs::read(&backup).unwrap(), b"older backup\n");
+}
+
+#[tokio::test]
 async fn env_replacement_preserves_file_bytes() {
 	let cwd = tempfile::tempdir().unwrap();
 	let path = cwd.path().join("u.txt");

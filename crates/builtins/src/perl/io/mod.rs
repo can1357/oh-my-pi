@@ -666,15 +666,18 @@ impl Handle {
 	}
 
 	/// Whether the stream has ended (or cannot be read). Does not consume a byte.
-	pub fn eof(&mut self) -> bool {
+	pub fn eof(&mut self) -> bool { self.try_eof().unwrap_or(true) }
+
+	/// Peek for EOF without treating an I/O failure as a complete read.
+	pub(super) fn try_eof(&mut self) -> io::Result<bool> {
 		if self.mode.read && self.output.len() == 0 && self.shared_input.is_none()
 			&& matches!(&self.resource, Resource::Owned(device) if !matches!(device, Device::Scalar(_)))
 			&& self.input.unread() != 0
-		{ return false; }
+		{ return Ok(false); }
 		self.with_input(|input, source| match &*source.device {
 			Device::Scalar(scalar) if input.unread() == 0 => scalar.eof(),
 			_ => Ok(input.peek(source)?.is_empty()),
-		}).unwrap_or(true)
+		})
 	}
 
 	fn with_buffer<T>(&self, get: impl FnOnce(&Input) -> T) -> T {

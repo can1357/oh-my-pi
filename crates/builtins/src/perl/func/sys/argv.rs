@@ -4,7 +4,7 @@ use std::{cell::RefCell, io::Write as _, rc::Rc};
 
 use crate::perl::{
 	ast::{Builtin, Call, Expr, ExprKind, Readline}, interp::{Cx, Flow, Interp, PResult, Ret, SpecialGlob},
-	io::{Handle, Io, Layers, OpenTarget, RecordSep, ShellSpec, TwoArgTarget},
+	io::{Handle, InPlace, Io, Layers, OpenTarget, RecordSep, ShellSpec, TwoArgTarget},
 	value::{PStr, Value},
 };
 
@@ -127,7 +127,7 @@ fn empty(cx: Cx) -> Ret { if cx == Cx::List { Ret::Many(Vec::new()) } else { one
 /// loop (`local *ARGV; local *ARGVOUT`), as Perl keeps it on the glob.
 pub(super) struct Suspended {
 	argv: Io,
-	inplace: Option<crate::perl::io::InPlace>,
+	inplace: Option<InPlace>,
 	started: bool,
 	select_saved: Option<Io>,
 }
@@ -142,7 +142,7 @@ fn sync_argv(interp: &mut Interp<'_>, active: Option<Io>) -> PResult<Option<Io>>
 	if active.as_ref().is_some_and(&is_visible) { return Ok(active); }
 	if let Some(at) = interp.sys.argv_outer.iter().rposition(|s| is_visible(&s.argv)) {
 		// Back in the outer scope: publish whatever the inner loop left, then resume.
-		finish_current(interp)?;
+		finish_current(interp, Edit::Publish)?;
 		let mut stack = std::mem::take(&mut interp.sys.argv_outer);
 		let Some(resumed) = stack.drain(at..).next() else { return Ok(None); };
 		interp.sys.argv_outer = stack;
@@ -184,12 +184,12 @@ fn read_argv(interp: &mut Interp<'_>, safe: bool, cx: Cx) -> PResult<Ret> {
 				},
 			},
 		};
-		if !current.borrow().is_open() { finish_current(interp)?; continue; }
+		if !current.borrow().is_open() { finish_current(interp, Edit::Publish)?; continue; }
 		interp.set_last_read(current.clone());
 		match record(interp, &current, &sep, cx)? {
 			Some(s) if cx != Cx::List => return Ok(one(Value::Str(s))),
 			Some(s) => records.push(Value::Str(s)),
-			None => finish_current(interp)?,
+			None => finish_current(interp, Edit::Publish)?,
 		}
 	}
 	if cx == Cx::List { Ok(Ret::Many(records)) } else { Ok(empty(cx)) }
@@ -209,7 +209,7 @@ fn advance_to_data(interp: &mut Interp<'_>, safe: bool) -> PResult<bool> {
 		// stream's final EOF. A later readline must still see it once.
 		let argv = interp.av("main::ARGV");
 		if interp.array_len(&argv)? == 0 { return Ok(false); }
-		finish_current(interp)?;
+		finish_current(interp, Edit::Publish)?;
 	}
 }
 
@@ -244,11 +244,11 @@ fn next_file(interp: &mut Interp<'_>, safe: bool) -> PResult<Option<Io>> {
 		let output = handles::layers_with_default(interp, WRITE, Layers::default());
 		let opened = if interp.argv_state().ext.is_some() {
 			let mut inplace = interp.argv_state().inplace.take().unwrap_or_else(|| {
-				crate::perl::io::InPlace::new(interp.argv_state().ext.as_deref().unwrap_or_default())
+				InPlace::new(interp.argv_state().ext.as_deref().unwrap_or_default())
 			});
 			let cwd = interp.resolve_path(b".");
 			let reuse = interp.find_glob("main::ARGVOUT").and_then(|gv| gv.io.borrow().clone());
-			let r = path(interp, &name.bytes).and_then(|p| inplace.advance_resolved(interp.host(), p, &name.bytes, &cwd, input, output, reuse));
+			let r = path(interp, &name.bytes).and_then(|p| inplace.open_resolved(interp.host(), p, &name.bytes, &cwd, input, output, reuse));
 			interp.argv_state().inplace = Some(inplace);
 			r.map(|(h, out)| (h, Some(out)))
 		} else {
@@ -320,25 +320,36 @@ fn install_argv(interp: &mut Interp<'_>, mut h: Handle) -> Io {
 	io
 }
 
-fn finish_current(interp: &mut Interp<'_>) -> PResult<()> {
+enum Edit { Publish, Discard }
+
+fn finish_current(interp: &mut Interp<'_>, edit: Edit) -> PResult<()> {
 	if let Some(current) = interp.argv_state().current.take() {
 		let line = current.borrow().line_no();
 		if current.borrow().is_open() { let _ = handles::close(interp, &current); }
 		current.borrow_mut().set_line_no(line);
 	}
+	let publish = matches!(edit, Edit::Publish) && !interp.is_cancelled();
+	let mut result = Ok(());
 	if let Some(inplace) = interp.argv_state().inplace.as_mut() {
-		if let Err(e) = inplace.finish() {
-			set_io_errno(interp, &e);
-			return Err(interp.die_msg(format!("Can't rename in-place work file: {e}")));
-		}
+		if publish { result = inplace.finish(); }
+		else { inplace.discard(); }
 	}
 	if let Some(saved) = interp.sys.argv_select_saved.take()
 		&& handles::named(interp, "ARGVOUT").is_some_and(|out| Rc::ptr_eq(&out, &interp.selected()))
 	{
 		interp.set_selected(saved);
 	}
-	Ok(())
+	result.map_err(|err| {
+		set_io_errno(interp, &err);
+		interp.die_msg(format!("Can't rename in-place work file: {err}"))
+	})
 }
 
-/// Publish pending `-i` edits and restore the normal default output handle.
-pub(in crate::perl) fn finish_argv(interp: &mut Interp<'_>) -> PResult<()> { finish_current(interp) }
+/// Finalize ARGV on interpreter shutdown without replacing an unfinished input file.
+pub(in crate::perl) fn finish_argv(interp: &mut Interp<'_>, successful: bool) -> PResult<()> {
+	let argv = interp.argv_state();
+	let complete = successful
+		&& argv.inplace.as_ref().is_some_and(InPlace::is_pending)
+		&& argv.current.as_ref().is_some_and(|io| io.borrow_mut().try_eof().unwrap_or(false));
+	finish_current(interp, if complete { Edit::Publish } else { Edit::Discard })
+}

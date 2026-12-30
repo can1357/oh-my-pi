@@ -9,14 +9,13 @@ use super::{Handle, Io, Layers, OpenMode, bad_fd, input_path};
 struct Pending {
 	fs: BlockingFs,
 	path: PathBuf,
+	backup: Option<(PathBuf, omp_vfs::Permissions)>,
 	output: Io,
 	bytes: Rc<RefCell<Vec<u8>>>,
 }
 
-/// State for Perl's `-i[extension]` when reading files via ARGV. Each `advance`
-/// yields the input and the corresponding `ARGVOUT`; select the latter as the
-/// default print handle. Treat `-`/empty ARGV as ordinary stdin/stdout in the
-/// interpreter, not as edits. Call `finish` when leaving the ARGV loop.
+/// Staged `-i[extension]` output for one ARGV file. An edit and its backup are
+/// published by `finish`, never by opening the input or dropping the transaction.
 pub(in crate::perl) struct InPlace {
 	extension: Vec<u8>,
 	pending: Option<Pending>,
@@ -28,22 +27,11 @@ impl InPlace {
 		Self { extension: extension.to_vec(), pending: None }
 	}
 
-	/// Publish the previous edit, then open the next ARGV file (already resolved
-	/// through the interpreter's cwd) and write any backup before selecting its
-	/// output. On failure the new source is not edited.
+	/// Open the resolved ARGV file and stage its output, after the previous edit is finalized.
 	/// Keep its original spelling for the full-path `*` extension substitution.
-	/// `reuse` is ARGVOUT's current IO slot: when it is not open, the output is opened into that
-	/// same object (perl reopens the glob's IO), so a selection or localized `*ARGVOUT` keeps tracking it.
+	/// Reuse a closed ARGVOUT slot so a selection or localized `*ARGVOUT` keeps tracking it.
 	#[allow(clippy::too_many_arguments)]
-	pub fn advance_resolved(
-		&mut self, host: &mut Host, resolved: PathBuf, spelling: &[u8], cwd: &Path, input_layers: Layers, output_layers: Layers, reuse: Option<Io>,
-	) -> io::Result<(Handle, Io)> {
-		self.finish()?;
-		self.advance_at(host, resolved, spelling, cwd, input_layers, output_layers, reuse)
-	}
-
-	#[allow(clippy::too_many_arguments)]
-	fn advance_at(
+	pub fn open_resolved(
 		&mut self, host: &Host, resolved: PathBuf, spelling: &[u8], cwd: &Path, input_layers: Layers, output_layers: Layers, reuse: Option<Io>,
 	) -> io::Result<(Handle, Io)> {
 		let meta = host.fs().metadata(&resolved)?;
@@ -51,13 +39,13 @@ impl InPlace {
 			return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
 		}
 		let input = Handle::from_file(host.fs().open(&resolved)?, OpenMode::READ, input_layers);
-		if let Some(backup) = backup_name(spelling, &self.extension) {
+		let backup = if let Some(backup) = backup_name(spelling, &self.extension) {
 			let backup = host.resolve(absolute_path(cwd, &input_path(&backup)?));
 			let same_file = host.fs().symlink_metadata(&backup).is_ok_and(|other| meta.same_file(&other));
-			if resolved != backup && !same_file {
-				backup_file(host.fs(), &resolved, &backup, meta.permissions())?;
-			}
-		}
+			(resolved != backup && !same_file).then(|| (backup, meta.permissions()))
+		} else {
+			None
+		};
 		let bytes = Rc::new(RefCell::new(Vec::new()));
 		let handle = Handle::in_place(output_layers, Rc::clone(&bytes));
 		let output = match reuse {
@@ -67,11 +55,22 @@ impl InPlace {
 			},
 			_ => Rc::new(RefCell::new(handle)),
 		};
-		self.pending = Some(Pending { fs: host.fs().clone(), path: resolved, output: Rc::clone(&output), bytes });
+		self.pending = Some(Pending { fs: host.fs().clone(), path: resolved, backup, output: Rc::clone(&output), bytes });
 		Ok((input, output))
 	}
 
-	/// Close ARGVOUT and atomically publish its bytes at the original name.
+	/// Whether there is an edit to publish or discard, rather than ordinary ARGV input.
+	pub fn is_pending(&self) -> bool { self.pending.is_some() }
+
+	/// Close ARGVOUT without publishing its bytes or touching an existing backup.
+	pub fn discard(&mut self) {
+		if let Some(pending) = self.pending.take() && let Ok(mut output) = pending.output.try_borrow_mut() {
+			output.discard_output();
+			if output.is_open() { let _ = output.close(); }
+		}
+	}
+
+	/// Close ARGVOUT, save the requested backup, and atomically replace the original.
 	/// On an error, the original stays intact.
 	pub fn finish(&mut self) -> io::Result<()> {
 		if let Some(pending) = self.pending.take() {
@@ -81,6 +80,9 @@ impl InPlace {
 			}
 			drop(output);
 			let bytes = pending.bytes.try_borrow().map_err(|_| bad_fd())?;
+			if let Some((backup, permissions)) = pending.backup {
+				backup_file(&pending.fs, &pending.path, &backup, permissions)?;
+			}
 			atomic_write::replace(&pending.fs, &pending.path, &bytes, "perl")?;
 		}
 		Ok(())
@@ -140,14 +142,14 @@ mod tests {
 	#[test]
 	fn finish_preserves_original_as_backup_even_after_manual_close() {
 		let dir = tempfile::tempdir().unwrap();
-		let (mut host, _) = Host::for_test("perl", Vec::new(), dir.path());
+		let (host, _) = Host::for_test("perl", Vec::new(), dir.path());
 		let source = host.resolve("source");
 		let backup = host.resolve("source.bak");
 		host.fs().write(&source, b"before\n").unwrap();
 		let mut inplace = InPlace::new(b".bak");
 		let cwd = host.cwd().to_path_buf();
 		let (mut input, output) =
-			inplace.advance_resolved(&mut host, source.clone(), b"source", &cwd, Layers::raw(), Layers::raw(), None).unwrap();
+			inplace.open_resolved(&host, source.clone(), b"source", &cwd, Layers::raw(), Layers::raw(), None).unwrap();
 		assert_eq!(input.read_record(&super::super::RecordSep::default()).unwrap().unwrap().bytes, b"before\n");
 		{
 			let mut output = output.borrow_mut();
