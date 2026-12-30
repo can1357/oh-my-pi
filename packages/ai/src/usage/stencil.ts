@@ -10,6 +10,7 @@ import { CLIENT_IDENTITY } from "@oh-my-pi/pi-utils";
 import { STENCIL_CLIENT_HEADER } from "@oh-my-pi/pi-wire";
 import { ProviderHttpError } from "../error";
 import {
+	type CredentialRankingStrategy,
 	MEDIA_USAGE_TIER,
 	type UsageCredential,
 	type UsageFetchContext,
@@ -263,4 +264,31 @@ export const stencilUsageProvider: UsageProvider = {
 		params.provider === STENCIL_PROVIDER &&
 		Boolean(params.credential.type === "oauth" ? params.credential.accessToken : params.credential.apiKey),
 	validatesCredentials: true,
+};
+
+/**
+ * Ranks omp pass logins by the 5-hour and weekly windows every plan-metered request shares, and lets a
+ * live report lift the account-wide block a `plan_limit` refusal left. The media budget is metered
+ * apart: spent, it neither blocks a login nor keeps its block.
+ */
+export const stencilRankingStrategy: CredentialRankingStrategy = {
+	healsGlobalBlocks: true,
+	findWindowLimits(report) {
+		return {
+			primary: report.limits.find(limit => limit.scope.windowId === "5h"),
+			secondary: report.limits.find(limit => limit.scope.windowId === "7d"),
+		};
+	},
+	scopeLimits(report) {
+		return report.limits.filter(limit => limit.scope.shared === true);
+	},
+	healableBlockScopes(report) {
+		// Either window can be behind the block, so a report without both proves nothing.
+		const { primary, secondary } = this.findWindowLimits(report);
+		return primary && secondary ? [{ blockScope: "", limits: [primary, secondary] }] : [];
+	},
+	windowDefaults: {
+		primaryMs: WINDOWS["5h"].durationMs,
+		secondaryMs: WINDOWS["7d"].durationMs,
+	},
 };
