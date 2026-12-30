@@ -24,6 +24,7 @@ import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { resolveToolCommand, type ToolCommandState } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { wrapToolWithMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
+import { quotePosixArgv } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import { IsolatedDaemon, isAlive, waitFor } from "./fixtures/daemon-harness";
 
@@ -177,6 +178,46 @@ describe.skipIf(process.platform === "win32")("tool commands in the bash tool", 
 			await daemon.dispose();
 		}
 	});
+
+	it.each([
+		["attached", false],
+		["nohup", false],
+		["nohup", true],
+		["wrapped", false],
+		["wrapped", true],
+		["timeout", false],
+	] as const)(
+		"stopping a named service sends its %s program one TERM and waits for cleanup (pty: %s)",
+		async (mode, pty) => {
+			await using daemon = await IsolatedDaemon.create();
+			const settings = Settings.isolated({ "launch.enabled": true, "bashInterceptor.enabled": false });
+			const tool = new BashTool(bashSession([], { settings }));
+			const handler = path.join(import.meta.dir, "fixtures", "service-term-handler.ts");
+			const program = quotePosixArgv([process.execPath, handler, "2000"]);
+			const commands = {
+				attached: program,
+				nohup: `nohup ${program}`,
+				// The wrapper ends at its TERM, long before the program's cleanup.
+				// `timeout` ends at once too, and must not kill what the stop still waits for.
+				timeout: `trap "echo stopping" TERM; timeout 60 ${program}`,
+				wrapped: quotePosixArgv(["/bin/sh", "-c", `${program}; true`]),
+			};
+			const launched = await tool.execute("test-launch", {
+				name: "cleanup",
+				command: commands[mode],
+				pty,
+				ready: { log: "^ready$", timeout: 5 },
+			});
+			const pid = launched.details?.service?.pid;
+			if (!pid) throw new Error("Service did not start");
+			daemon.track(pid);
+
+			const stopped = await run(tool, "o2ctl services stop cleanup");
+			expect(stopped.result.isError).not.toBe(true);
+			expect(await Bun.file(path.join(cwd, "cleaned")).text()).toBe("1");
+		},
+		30_000,
+	);
 
 	it("records mounted commands and their parsed arguments in invocation order", async () => {
 		const executed: unknown[] = [];

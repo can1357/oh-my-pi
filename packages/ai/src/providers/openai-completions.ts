@@ -48,7 +48,7 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 } from "../types";
-import { parseServiceTier } from "../types";
+import { getServiceTierCostMultiplier, parseServiceTier } from "../types";
 import {
 	normalizeSystemPrompts,
 	normalizeToolCallId,
@@ -124,6 +124,7 @@ import { servedModelFromOpenRouterReasoning } from "./anthropic-signature";
 import { resolveCopilotRequestIdentity, wrapFetchForCopilotFallback } from "./github-copilot-headers";
 import { applyCopilotUsageFrame, markMissingCopilotUsageFrame } from "./github-copilot-billing";
 import { getNativeFinishReasonError } from "./native-finish-reason";
+import { withArgumentGrammar } from "./grammar";
 import { recordStencilServedTier, stripStencilBodySpeed } from "./stencil-speed";
 import {
 	applyChatCompletionsReasoningParams,
@@ -2086,9 +2087,7 @@ const streamOpenAICompletionsOnce = (
 			// Usage and the tier echo can arrive in either order, so the label and the price settle together here.
 			if (model.provider === "fireworks-nexus" && activeRequestParams?.service_tier === "priority") {
 				output.serviceTier = servedServiceTier ? parseServiceTier(servedServiceTier) : "priority";
-				if (output.serviceTier === "priority") {
-					scaleUsageCost(output.usage, model.serviceTierCost?.priority ?? 1);
-				}
+				scaleUsageCost(output.usage, getServiceTierCostMultiplier(model, output.serviceTier));
 			}
 
 			if (streamMarkupHealing) {
@@ -2972,28 +2971,26 @@ export function convertMessages(
 	}
 
 	let lastRole: string | null = null;
-
-	for (let i = 0; i < transformedMessages.length; i++) {
-		const msg = transformedMessages[i];
-		// Some providers (e.g. Mistral/Devstral) don't allow user messages directly after tool results
-		// Insert a synthetic assistant message to bridge the gap
-		if (
-			compat.requiresAssistantAfterToolResult &&
-			lastRole === "toolResult" &&
-			(msg.role === "user" || msg.role === "developer")
-		) {
+	// Some providers (e.g. Mistral/Devstral) don't allow user messages directly after tool results.
+	// Emit the bridge only when a non-empty user or developer message is actually sent.
+	const pushAssistantAfterToolResult = (): void => {
+		if (compat.requiresAssistantAfterToolResult && lastRole === "toolResult") {
 			params.push({
 				role: "assistant",
 				content: "I have processed the tool results.",
 			});
 		}
+	};
 
+	for (let i = 0; i < transformedMessages.length; i++) {
+		const msg = transformedMessages[i];
 		const devAsUser = !compat.supportsDeveloperRole;
 		if (msg.role === "user" || msg.role === "developer") {
 			const role = !devAsUser && msg.role === "developer" ? "developer" : "user";
 			if (typeof msg.content === "string") {
 				const text = msg.content.toWellFormed();
 				if (text.trim().length === 0) continue;
+				pushAssistantAfterToolResult();
 				params.push({
 					role: role,
 					content: text,
@@ -3037,6 +3034,7 @@ export function convertMessages(
 					} satisfies ChatCompletionContentPartText);
 				}
 				if (content.length === 0) continue;
+				pushAssistantAfterToolResult();
 				params.push({
 					role: "user",
 					content,
@@ -3521,8 +3519,11 @@ function convertTools(
 					: "none"
 				: "mixed";
 
+	// The retry after a refused tool schema overrides strict mode with "none"; grammars go with it.
+	const sendsGrammars = compat.supportsArgumentGrammars && toolStrictModeOverride !== "none";
 	const wireTools: ChatCompletionTool[] = [];
 	let anyStrictEmitted = false;
+	let anyGrammarEmitted = false;
 	for (const { tool, baseParameters, parameters, strict } of adaptedTools) {
 		const includeStrict = toolStrictMode === "all_strict" || (toolStrictMode === "mixed" && strict);
 		// `strict: false` is semantically distinct from omitted `strict` on some
@@ -3543,12 +3544,17 @@ function convertTools(
 			continue;
 		}
 		if (includeStrict) anyStrictEmitted = true;
+		const constrainedParameters =
+			sendsGrammars && tool.customFormat
+				? withArgumentGrammar(emittedParameters, tool.customFormat)
+				: emittedParameters;
+		if (constrainedParameters !== emittedParameters) anyGrammarEmitted = true;
 		wireTools.push({
 			type: "function",
 			function: {
 				name: tool.name,
 				description: tool.description || "",
-				parameters: emittedParameters,
+				parameters: constrainedParameters,
 				// Only include strict if provider supports it. Some reject unknown fields.
 				...(includeStrict ? { strict: true } : includeExplicitFalse ? { strict: false } : {}),
 			},
@@ -3558,7 +3564,7 @@ function convertTools(
 	return {
 		tools: wireTools,
 		toolStrictMode,
-		strictToolsApplied: wireTools.length > 0 && anyStrictEmitted,
+		strictToolsApplied: anyStrictEmitted || anyGrammarEmitted,
 	};
 }
 

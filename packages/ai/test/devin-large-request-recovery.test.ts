@@ -95,7 +95,7 @@ describe("streamDevin large request recovery", () => {
 			ctx(user("u".repeat(HUGE)), user("small notice/companion", "developer")),
 			false,
 		],
-	])("opaque trailer on %s: overflow=%p", async (_label, context, overflow) => {
+	])("opaque trailer on %s", async (_label, context, overflow) => {
 		const result = await runTrailerError(context);
 		expect(AIError.is(result.errorId, AIError.Flag.ContextOverflow)).toBe(overflow);
 		if (!overflow) expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);

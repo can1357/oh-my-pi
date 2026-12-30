@@ -121,7 +121,7 @@ function mcpCall(toolName: string, args: Record<string, unknown> = {}, providerI
  */
 function passthroughRunner(onCall: (toolName: string) => unknown = () => {}): ExtensionRunner {
 	return {
-		hasHandlers: () => true,
+		hasHandlers: (event: string) => event === "tool_call" || event === "tool_result",
 		consumeToolCallEmitted: () => false,
 		continuesSession: () => true,
 		runScoped<T>(fn: () => T): T {
