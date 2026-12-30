@@ -37,6 +37,13 @@ it("parses booldeck cards with side labels, questions, and verdicts, leaving the
 	expect(formAnswers(form, { badge: false }).map(answer => answer.answer)).toEqual(["", "Ignore"]);
 });
 
+it("distinguishes generated labels, explicit labels and nested legends", () => {
+	const form = parseHtmlForm(
+		`<form><fieldset><legend>Where?</legend><p>Frozen.</p><input name="target"></fieldset><fieldset><legend>Outer</legend><fieldset><legend>Inner</legend><p>Info</p><input type="radio" name="x" value="y"></fieldset></fieldset><fieldset><legend>Details</legend><label>reason<textarea name="reason"></textarea></label></fieldset></form>`,
+	);
+	const questions = fieldQuestions(form);
+	expect(form.fields.map(field => questions.get(field))).toEqual(["Where?", "Inner", "reason"]);
+});
 it("uses a lone fieldset's legend as its question and keeps paragraphs as context", () => {
 	const single = parseHtmlForm(`<form><fieldset><legend>Roll the importer out?</legend>
 		<p>It is ready.</p><p>The policy page changes first.</p>

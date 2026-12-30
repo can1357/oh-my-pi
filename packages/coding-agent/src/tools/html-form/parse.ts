@@ -42,6 +42,7 @@ export interface TextField {
 	/** The `<input type>` (`text`, `number`, `url`, …); `textarea` for textareas. */
 	type: string;
 	multiline: boolean;
+	generatedLabel?: boolean;
 	label: FormSpan[];
 	value: string;
 	placeholder: string;
@@ -56,7 +57,7 @@ export interface TextField {
 }
 
 /** Any control the user answers. */
-export type FormField = ChoiceField | TextField;
+export type FormField = (ChoiceField | TextField) & { loneLegend?: FormSpan[] };
 
 /**
  * One yes/no question of a `<booldeck>` deck ({@link HtmlForm.cards}): the user swipes it right (`true`), left
@@ -482,12 +483,15 @@ class FormBuilder {
 		} else {
 			this.#startSection(legend ? this.#spansOf(legend) : [], true);
 		}
+		const start = this.#fields.length;
 		this.#fieldsetDepth++;
 		for (const child of fieldset.childNodes) {
 			if (child !== legend) this.#walk(child, undefined);
 		}
 		this.#flush(false);
 		this.#fieldsetDepth--;
+		// Nested fieldsets share a display section. Preserve the nearest legend.
+		if (legend && this.#fields.length === start + 1) this.#fields[start]!.loneLegend ??= this.#spansOf(legend);
 		if (this.#fieldsetDepth === 0) this.#startSection([], false);
 	}
 
@@ -655,6 +659,7 @@ class FormBuilder {
 				type: "textarea",
 				multiline: true,
 				label: label.length > 0 ? label : this.#nameLabel(name),
+				generatedLabel: label.length === 0,
 				value: (control.textContent ?? "").replace(/^\r?\n/, ""),
 				placeholder: placeholderAttr(control),
 				required,
@@ -706,6 +711,7 @@ class FormBuilder {
 			type,
 			multiline: false,
 			label: label.length > 0 ? label : this.#nameLabel(name),
+			generatedLabel: label.length === 0,
 			value: value ?? "",
 			placeholder: placeholderAttr(control),
 			required,

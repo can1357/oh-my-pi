@@ -165,17 +165,13 @@ export function defaultFormData(form: HtmlForm): HtmlFormData {
 }
 
 /**
- * The question each field answers: its own label, else the text block right
- * before it (`<p>Which database?</p>` above a radio group), else its section
- * title, else a lone option's label (a single checkbox), else its name.
+ * Prefer an explicit label, then the nearest lone fieldset legend, then
+ * the preceding caption, section title, single option or generated label.
  */
 export function fieldQuestions(form: HtmlForm): Map<FormField, string> {
 	const questions = new Map<FormField, string>();
 	for (const section of form.sections) {
 		const title = spansText(section.title);
-		// In a titled fieldset with one control, the legend names that control;
-		// paragraphs below it are context, not a replacement question.
-		const loneFieldset = section.fieldset && section.blocks.filter(block => block.kind === "field").length === 1;
 		let caption = "";
 		for (const block of section.blocks) {
 			if (block.kind === "field") {
@@ -183,7 +179,18 @@ export function fieldQuestions(form: HtmlForm): Map<FormField, string> {
 				const own = spansText(field.label);
 				const lone =
 					field.kind === "choice" && field.options.length === 1 ? spansText(field.options[0]!.label) : "";
-				questions.set(field, flattenLine(own || (loneFieldset ? title || caption : caption || title) || lone || field.name));
+				questions.set(
+					field,
+					flattenLine(
+						(field.kind === "text" && field.generatedLabel ? "" : own) ||
+							spansText(field.loneLegend ?? []) ||
+							caption ||
+							title ||
+							lone ||
+							own ||
+							field.name,
+					),
+				);
 				caption = "";
 				continue;
 			}
