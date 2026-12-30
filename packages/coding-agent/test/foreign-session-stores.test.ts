@@ -310,6 +310,24 @@ describe("ClaudeSessionStore", () => {
 		}
 	});
 
+	it.skipIf(!canDenyReads)(
+		"lists a readable .projects session when the projects container is unreadable",
+		async () => {
+			const cwd = path.join(tempRoot, "sibling");
+			const id = "33333333-3333-4333-8333-333333333333";
+			await writeJsonl(claudeSessionPath(cwd, id, claudeRoot, ".projects"), [claudeUser("Sibling", { cwd })]);
+			const projects = path.join(claudeRoot, "projects");
+			await fs.mkdir(projects, { recursive: true });
+			await fs.chmod(projects, 0o000);
+			try {
+				const sessions = await new ClaudeSessionStore(claudeRoot).list();
+				expect(sessions.map(session => session.id)).toEqual([id]);
+			} finally {
+				await fs.chmod(projects, 0o755);
+			}
+		},
+	);
+
 	it.skipIf(!canDenyReads)("lists the readable sessions when one project directory is unreadable", async () => {
 		const good = path.join(tempRoot, "good");
 		await writeJsonl(claudeSessionPath(good, "good"), [claudeUser(".", { cwd: good })]);
