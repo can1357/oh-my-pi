@@ -10,7 +10,7 @@
  * Terminal look: `eval` (`src/ui/styles/tools/eval.ts`), fed by {@link EvalTerm}.
  */
 
-import type { JSXNode } from "@oh-my-pi/pi-tui";
+import { type JSXNode, nativeSupports } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { splitAroundViews } from "@oh-my-pi/pi-utils/view-split";
@@ -28,6 +28,7 @@ import {
 } from "../../tools/details/eval";
 import { formatEvalCodeForDisplay } from "../../tools/eval-format";
 import { type OutputMeta, stripOutputNotice } from "../../tools/output-meta-format";
+import { InlineMedia } from "../transcript/messages/image";
 import { contextStats, thinkingToken } from "./agent-common";
 import type { ToolHead, ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { resultText } from "./default";
@@ -509,6 +510,10 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 		...(!frozen && details?.async?.state === "running" ? { jobId: details.async.jobId } : {}),
 		...(details?.meta ? { meta: details.meta } : {}),
 	};
+	const previews =
+		details?.mediaPaths && nativeSupports("media")
+			? details.mediaPaths.map((path, i) => <InlineMedia nodeKey={`media-${i}`} path={path} />)
+			: undefined;
 	const cellResults = details?.cells;
 	if (cellResults && cellResults.length > 0) {
 		const languages = cellResults.map(cell => cell.language ?? details?.language ?? "python");
@@ -573,7 +578,7 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 		});
 		return {
 			head: evalHead(cellResults[0]!.title, languages, cellResults.length, details, frozen),
-			body: boxes,
+			body: previews ? [...boxes, ...previews] : boxes,
 			preview: "children",
 			term: {
 				look: "eval",
@@ -612,7 +617,7 @@ function resultView(result: ToolResult<EvalToolDetails>, state: ToolViewState, a
 			details,
 			frozen,
 		),
-		body: runs.map((run, i) => <CellBox cell={run} index={i} total={runs.length} />),
+		body: [runs.map((run, i) => <CellBox cell={run} index={i} total={runs.length} />), previews],
 		preview: "children",
 		term: {
 			look: "eval",

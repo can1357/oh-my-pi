@@ -6,11 +6,10 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { CustomToolContext } from "@oh-my-pi/pi-coding-agent/extensibility/custom-tools";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { refreshMediaKinds } from "@oh-my-pi/pi-coding-agent/stencil/media-roster";
-import { type MediaGenDetails, mediaGenTool } from "@oh-my-pi/pi-coding-agent/tools/media-gen";
-import type { ImageParams } from "@oh-my-pi/pi-coding-agent/tools/media-image";
+import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context";
+import { generateImageMedia, type ImageParams } from "@oh-my-pi/pi-coding-agent/tools/media-image";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { hasFsCode, removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -66,16 +65,13 @@ interface ContextOptions {
 	credentials?: Record<string, string | undefined>;
 }
 
-function createContext(options: ContextOptions): CustomToolContext {
+function createContext(options: ContextOptions): MediaContext {
 	return {
 		fetch: options.fetch,
 		sessionManager: SessionManager.inMemory("/tmp"),
 		modelRegistry: createRegistry(options.models, options.credentials),
 		model: options.activeModel,
 		settings: options.settings ?? Settings.isolated(),
-		isIdle: () => true,
-		hasQueuedMessages: () => false,
-		abort: () => {},
 	};
 }
 
@@ -102,13 +98,10 @@ function hostedResponse(): Response {
 	);
 }
 
-const imageOnlyTool = mediaGenTool({ image: "default", speech: [], kinds: [] })!;
-
-async function generate(ctx: CustomToolContext, params: Partial<ImageParams> = {}) {
-	const result = await imageOnlyTool.execute("image", { subject: "a lighthouse", ...params }, undefined, ctx);
-	const details = result.details as MediaGenDetails | undefined;
-	generatedImagePaths.push(...(details?.imagePaths ?? []));
-	return { content: result.content, details };
+async function generate(ctx: MediaContext, params: Partial<ImageParams> = {}) {
+	const outcome = await generateImageMedia({ subject: "a lighthouse", ...params }, ctx, undefined);
+	generatedImagePaths.push(...outcome.details.imagePaths);
+	return outcome;
 }
 
 function imageRole(primary: Model<Api>, fallback?: Model<Api>): Settings {
@@ -233,13 +226,13 @@ describe("image requests by catalog model", () => {
 			// Without a hosted roster the tool has no `job` op to point at.
 			const unlisted = await failure();
 			expect(unlisted).toContain("job_9");
-			expect(unlisted).not.toContain("generate_media");
+			expect(unlisted).not.toContain("media.job");
 			const listed: FetchImpl = async input =>
 				Response.json({
 					data: new URL(String(input)).searchParams.get("kind") === "image" ? [mediaRow("image")] : [],
 				});
 			await refreshMediaKinds({ authStorage: ctx.modelRegistry.authStorage, sessionId: undefined, fetch: listed });
-			expect(await failure()).toContain("generate_media op=job id=job_9");
+			expect(await failure()).toContain('media.job.get("job_9")');
 		} finally {
 			if (saved === undefined) delete process.env.STENCIL_CLOUD_URL;
 			else process.env.STENCIL_CLOUD_URL = saved;
@@ -329,7 +322,7 @@ describe("image requests by catalog model", () => {
 			expect.objectContaining({ type: "text" }),
 			{ type: "image", data: PNG_DATA, mimeType: "image/webp" },
 		]);
-		expect(result.details).toMatchObject({ op: "image", imagePaths: [expect.any(String)] });
+		expect(result.details).toMatchObject({ imagePaths: [expect.any(String)] });
 	});
 
 	it("uses the selected Gemini catalog id and base URL", async () => {
@@ -435,17 +428,14 @@ describe("image requests by catalog model", () => {
 						return imageResponse();
 					},
 				});
-				const loading = imageOnlyTool
-					.execute(
-						"special-image",
-						{ subject: "edit", model: "deepinfra/test-image", images: [{ path: fifo }] },
-						undefined,
-						ctx,
-					)
-					.then(
-						() => undefined,
-						error => error,
-					);
+				const loading = generateImageMedia(
+					{ subject: "edit", model: "deepinfra/test-image", images: [{ path: fifo }] },
+					ctx,
+					undefined,
+				).then(
+					() => undefined,
+					error => error,
+				);
 				const outcome = await Promise.race([loading, Bun.sleep(1_500).then(() => "HUNG" as const)]);
 				if (outcome === "HUNG") {
 					try {
