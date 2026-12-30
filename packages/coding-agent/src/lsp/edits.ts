@@ -1,8 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isEexist, isEnoent, logger } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { type FileSnapshot, readSnapshot } from "../commit/selective/journal";
-import { formatPathRelativeToCwd } from "../tools/path-utils";
+import { formatPathRelativeToCwd, specialFileKind } from "../tools/path-utils";
 import type { FileChangeReport } from "../tools/registry";
 import { ToolError } from "../tools/tool-errors";
 import type {
@@ -179,16 +179,14 @@ export interface RenameReferenceEdit {
 /**
  * Apply a rename's reference edits and then move `source` → `dest` as one unit.
  *
- * The reference edits (import/usage rewrites in other files) must be written
- * before the move so their positions match the pre-move file contents, but a
- * failed move must not leave those files half-rewritten: each edited file is
- * snapshotted first, and if `mkdir`/`rename` throws, every snapshot is restored
- * before the error propagates. A failed move therefore leaves the source,
- * destination, and every reference file exactly as they were.
+ * All reference edits are prepared against their pre-move snapshots before any
+ * writes. If a write or move fails, every attempted reference write is rolled
+ * back, including a write that may have partially completed before throwing.
+ * Reference paths sharing a filesystem identity use one snapshot and edit batch.
  *
  * `recordFileChange` receives the edits and the move once both are on disk; a rolled-back rename reports nothing.
  *
- * @throws the original `mkdir`/`rename` error, after rolling back the edits.
+ * @throws the original error, or an AggregateError retaining it and any rollback failures.
  */
 export async function applyEditsThenRename(
 	references: RenameReferenceEdit[],
@@ -196,22 +194,65 @@ export async function applyEditsThenRename(
 	dest: string,
 	recordFileChange?: RecordFileChange,
 ): Promise<void> {
-	const backups: Array<{ filePath: string; original: string }> = [];
-	const edited: FileChangeReport[] = [];
+	const editsByFile = new Map<string, RenameReferenceEdit>();
 	for (const { filePath, edits } of references) {
-		backups.push({ filePath, original: await readTextFromDisk(filePath) });
-		await applyJournaledTextEdits(filePath, edits, recordFileChange && (change => edited.push(change)));
+		if (edits.length === 0) continue;
+		const resolved = await fs.realpath(filePath);
+		const stat = await fs.stat(resolved, { bigint: true });
+		const kind = specialFileKind(stat);
+		if (kind) throw new Error(`Cannot open '${filePath}': it is a ${kind}, not a regular file or directory.`);
+		const identity = stat.ino === 0n ? `path:${resolved}` : `${stat.dev}:${stat.ino}`;
+		const pending = editsByFile.get(identity);
+		if (pending) pending.edits.push(...edits);
+		else editsByFile.set(identity, { filePath: resolved, edits: [...edits] });
 	}
-	const moved = recordFileChange ? await snapshotFiles(source) : [];
+	const prepared: Array<{ filePath: string; original: Uint8Array; updated: string; before?: FileSnapshot }> = [];
+	const decoder = new TextDecoder();
+	for (const { filePath, edits } of editsByFile.values()) {
+		const original = await Bun.file(filePath).bytes();
+		const before = recordFileChange && (await readSnapshot(filePath));
+		prepared.push({ filePath, original, updated: applyTextEditsToString(decoder.decode(original), edits), before });
+	}
+	let attempted = 0;
+	let moved: FileContents[] = [];
 	try {
+		for (const { filePath, updated } of prepared) {
+			attempted++;
+			await Bun.write(filePath, updated);
+		}
+		if (recordFileChange) moved = await snapshotFiles(source);
 		await fs.mkdir(path.dirname(dest), { recursive: true });
 		await fs.rename(source, dest);
 	} catch (err) {
-		await Promise.all(backups.map(({ filePath, original }) => Bun.write(filePath, original)));
+		const rollbackErrors: Error[] = [];
+		for (let i = attempted - 1; i >= 0; i--) {
+			const { filePath, original } = prepared[i];
+			try {
+				await Bun.write(filePath, original);
+			} catch (rollbackError) {
+				rollbackErrors.push(
+					new Error(`Failed to restore reference file ${filePath}: ${toError(rollbackError).message}`, {
+						cause: rollbackError,
+					}),
+				);
+			}
+		}
+		if (rollbackErrors.length > 0) {
+			const details = [toError(err).message, ...rollbackErrors.map(error => error.message)].join("\n");
+			throw new AggregateError(
+				[err, ...rollbackErrors],
+				`LSP rename failed and reference rollback failed:\n${details}`,
+				{
+					cause: err,
+				},
+			);
+		}
 		throw err;
 	}
 	if (recordFileChange) {
-		for (const change of edited) recordFileChange(change);
+		for (const { filePath, updated, before } of prepared) {
+			if (before) recordFileChange({ path: filePath, tool: "lsp", before: before.text, after: updated });
+		}
 		journalMove(moved, source, dest, [], recordFileChange);
 	}
 }

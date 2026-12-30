@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -23,6 +23,7 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { LspParams } from "@oh-my-pi/pi-coding-agent/tools/details/lsp";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import type { FakeLspOptions } from "../fixtures/fake-lsp-server";
+import { SYMLINKS_USABLE } from "../helpers/symlink-support";
 
 const EXT = ".lsp-checkout";
 const FILE = `target${EXT}`;
@@ -350,4 +351,68 @@ it.each(["file", "directory"] as const)("uses resolved rename URIs for a %s in a
 	expect(state.didClose).toEqual([oldUri]);
 	expect(await Bun.file(newPath).text()).toBe(SOURCE);
 	expect(await Bun.file(opened).exists()).toBe(false);
+});
+
+it.skipIf(process.platform === "win32" || !SYMLINKS_USABLE)(
+	"follows a raw rename reference through a directory symlink before traversing its parent",
+	async () => {
+		const targetDir = path.join(checkout, "other", "child");
+		const intended = path.join(checkout, "other", `ref${EXT}`);
+		const lexical = path.join(checkout, "src", `ref${EXT}`);
+		const symlink = path.join(checkout, "src", "link");
+		await fs.mkdir(targetDir, { recursive: true });
+		await fs.symlink(targetDir, symlink, "dir");
+		await Bun.write(intended, "target()\n");
+		await Bun.write(lexical, "target()\n");
+		await configureServer({
+			capabilities: FOLDER_CHANGES,
+			responses: {
+				"workspace/willRenameFiles": {
+					changes: {
+						[`${symlink}/../ref${EXT}`]: [{ range: location(intended, 0, 0).range, newText: "renamed" }],
+					},
+				},
+			},
+		});
+
+		const output = await executeConfigured({ action: "rename_file", new_name: `renamed${EXT}` });
+		expect(output).toContain("Renamed");
+		expect(await Bun.file(intended).text()).toBe("renamed()\n");
+		expect(await Bun.file(lexical).text()).toBe("target()\n");
+	},
+);
+
+it("includes the write error and failed restore path and reason in a rename tool failure", async () => {
+	await configureServer({
+		capabilities: FOLDER_CHANGES,
+		responses: {
+			"workspace/willRenameFiles": {
+				changes: { [fileToUri(otherFile)]: [{ range: location(otherFile, 0, 0).range, newText: "renamed" }] },
+			},
+		},
+	});
+	const realWrite = Bun.write.bind(Bun);
+	let attempted = false;
+	const writeSpy = spyOn(Bun, "write").mockImplementation(async (target, content) => {
+		if (typeof content !== "string" && !(content instanceof Uint8Array)) throw new TypeError("Expected file data");
+		if (target === otherFile) {
+			if (attempted) throw new Error("reference restoration failed");
+			attempted = true;
+			await realWrite(otherFile, "partial");
+			throw new Error("reference write failed");
+		}
+		return realWrite(target, content);
+	});
+	try {
+		const error: unknown = await executeConfigured({ action: "rename_file", new_name: `renamed${EXT}` }).catch(
+			error => error,
+		);
+		if (!(error instanceof Error)) throw new Error(`Expected rename_file to fail, got ${error}`);
+		expect(error.message).toContain("reference write failed");
+		expect(error.message).toContain(otherFile);
+		expect(error.message).toContain("reference restoration failed");
+		expect(await Bun.file(queriedFile).text()).toBe(SOURCE);
+	} finally {
+		writeSpy.mockRestore();
+	}
 });
