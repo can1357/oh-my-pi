@@ -6,6 +6,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { quotePosixArgument } from "@oh-my-pi/pi-coding-agent/utils/shell-quote";
 
 // Real RPC launch through runRootCommand's guard (main.ts builds
 // `waitShellJobs: parsedArgs.waitAsync === true && !isInteractive`); only the
@@ -36,10 +37,10 @@ const cwd = process.cwd();
 
 const gatePath = path.join(cwd, "wait-async-first-agent-end.gate");
 fs.rmSync(gatePath, { force: true });
-const gateArg = `'${gatePath.replace(/'/g, "'\\''")}'`;
+const gateArg = quotePosixArgument(gatePath);
 const donePath = path.join(cwd, "wait-async-job-done.txt");
 fs.rmSync(donePath, { force: true });
-const doneArg = `'${donePath.replace(/'/g, "'\\''")}'`;
+const doneArg = quotePosixArgument(donePath);
 const jobCommand = `(while ! test -f ${gateArg}; do sleep 0.05; done; echo JOB_DONE_42 | tee ${doneArg}) & sleep 0.3`;
 
 registerMockApi();
@@ -76,14 +77,14 @@ const mock = createMockModel({
 });
 
 const capturePath = path.join(cwd, "wait-async-capture.json");
-const writeCapture = (patch: Record<string, unknown>) => {
+const writeCapture = async (patch: Record<string, unknown>) => {
 	let current: Record<string, unknown> = {};
 	try {
-		current = JSON.parse(fs.readFileSync(capturePath, "utf8")) as Record<string, unknown>;
+		current = (await Bun.file(capturePath).json()) as Record<string, unknown>;
 	} catch {
 		// First capture.
 	}
-	fs.writeFileSync(capturePath, JSON.stringify({ ...current, ...patch }));
+	await Bun.write(capturePath, JSON.stringify({ ...current, ...patch }));
 };
 
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
@@ -101,7 +102,7 @@ await runRootCommand(parsed, rawArgs, {
 	settings,
 	discoverAuthStorage: async () => authStorage,
 	createAgentSession: async (options = {}) => {
-		writeCapture({ waitShellJobs: options.waitShellJobs === true, waitAsync: parsed.waitAsync === true });
+		await writeCapture({ waitShellJobs: options.waitShellJobs === true, waitAsync: parsed.waitAsync === true });
 		const result = await createAgentSession({
 			...options,
 			model: mock.model,
