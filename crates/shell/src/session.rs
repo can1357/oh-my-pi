@@ -38,10 +38,11 @@
 //!
 //! **Cancellation.** A cancelled run is stopped through the engine's
 //! [`ControlHandle::cancel`](crate::bash::ControlHandle::cancel): first `TERM`
-//! (signal traps run, externals get `TERM`, status 143), then, if the run
-//! has not ended after [`TERM_GRACE`], `KILL` (no traps, status 137).
-//! Unwinding drops the externals the run waits for; the spawner sends their
-//! process groups `TERM` and `KILL` after [`TERM_GRACE`] in the background.
+//! (signal traps run, externals get `TERM`, status 143), then `KILL` after
+//! [`TERM_GRACE`]. A direct `SIGTERM` to a Unix process shell only forwards
+//! `TERM`. A hangup still starts the grace period, even after `SIGTERM`.
+//! That process owns its stop: every process it runs, `nohup`'s included, gets
+//! one `TERM`, and the run ends once they are all gone.
 //! The cancel request reaches the engine only from the driver, while the run
 //! it targets is still in flight, so a late cancel never leaks into the next
 //! command. What `nohup` started ([`crate::tools`]) is detached: neither a
@@ -63,11 +64,12 @@
 
 use std::{
 	future::poll_fn,
+	pin::Pin,
 	sync::{
 		Arc, Weak,
 		atomic::{AtomicBool, AtomicU8, Ordering},
 	},
-	task::{Wake, Waker},
+	task::{Context, Wake, Waker},
 	time::{Duration, Instant},
 };
 
@@ -78,13 +80,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
 	bash::{
-		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, Fs, ImageDiff, JobToken,
-		Lineage, LiveJob, MemStore, PipeTap, Profile, RestoreError, RestoreOpts, RunId, Script,
-		Shell, ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
+		Budget, CallId, Cx, Engine, EngineConfig, EventMask, EventSink, ExtProc, Fs, ImageDiff,
+		JobToken, Lineage, LiveJob, MemStore, PipeTap, Profile, RestoreError, RestoreOpts, RunId,
+		Script, Shell, ShellError, ShellInit, Signal, StateStore, Step, ToolCall, UnitId, VprocSel,
 		store::{BlobSlot, Key, MiscKey, OptId, Record, Table},
 	},
+	cancel::CancelToken,
 	commands::SessionCommands,
 	host::{PiHost, SpawnObserver, TERM_GRACE},
+	proctree::{KILL_SIGNAL, Process, TERM_SIGNAL},
 	sys::{OutputDecoding, Sessions},
 	taps::PipeTaps,
 	tools::{ToolCalls, ToolConfig},
@@ -806,7 +810,7 @@ impl Session {
 		stdio: RunStdio,
 		cancel: CancellationToken,
 	) -> Result<RunOutcome, SessionError> {
-		self.run_in_group(options, stdio, cancel, None).await
+		self.run_in_group(options, stdio, cancel, None, None).await
 	}
 
 	pub(crate) async fn run_in_group(
@@ -815,6 +819,7 @@ impl Session {
 		stdio: RunStdio,
 		cancel: CancellationToken,
 		group: Option<Arc<std::sync::OnceLock<RunId>>>,
+		process_term: Option<&CancelToken>,
 	) -> Result<RunOutcome, SessionError> {
 		if let Some(cwd) = &options.cwd
 			&& !is_absolute(cwd)
@@ -824,7 +829,9 @@ impl Session {
 		let jobs = self.jobs.as_ref().ok_or(SessionError::Closed)?;
 		let level = Arc::new(CancelLevel::default());
 		let (reply_tx, reply_rx) = flume::bounded(1);
-		let job = Job { options, stdio, group, cancel: Arc::clone(&level), reply: reply_tx };
+		let owns_stop = process_term.is_some();
+		let job =
+			Job { options, stdio, group, owns_stop, cancel: Arc::clone(&level), reply: reply_tx };
 		jobs
 			.send(Request::Run(Box::new(job)))
 			.map_err(|_| SessionError::Closed)?;
@@ -832,20 +839,31 @@ impl Session {
 		let mut guard = CancelOnDrop { level: &level, waker: &self.waker, armed: true };
 		let reply = reply_rx.recv_async();
 		tokio::pin!(reply);
+		let stop = async {
+			if let Some(term) = process_term {
+				// Forward TERM once, whichever signal came first. Only a
+				// hangup, interrupt or explicit cancellation starts the timer.
+				tokio::select! {
+					_ = term.wait() => {},
+					() = cancel.cancelled() => {},
+				}
+				guard.raise(CancelLevel::TERM);
+				cancel.cancelled().await;
+			} else {
+				cancel.cancelled().await;
+				guard.raise(CancelLevel::TERM);
+			}
+		};
 		let outcome = tokio::select! {
 			r = &mut reply => Some(r),
-			() = cancel.cancelled() => None,
-		};
-		let outcome = if let Some(r) = outcome {
-			Some(r)
-		} else {
-			guard.raise(CancelLevel::TERM);
-			if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
-				Some(r)
-			} else {
-				guard.raise(CancelLevel::KILL);
-				tokio::time::timeout(KILL_WAIT, &mut reply).await.ok()
-			}
+			() = stop => {
+				if let Ok(r) = tokio::time::timeout(TERM_GRACE, &mut reply).await {
+					Some(r)
+				} else {
+					guard.raise(CancelLevel::KILL);
+					tokio::time::timeout(KILL_WAIT, &mut reply).await.ok()
+				}
+			},
 		};
 		guard.armed = false;
 		drop(guard);
@@ -1010,11 +1028,103 @@ enum Request {
 
 /// One command for the driver.
 struct Job {
-	options: RunOptions,
-	group:   Option<Arc<std::sync::OnceLock<RunId>>>,
-	stdio:   RunStdio,
-	cancel:  Arc<CancelLevel>,
-	reply:   flume::Sender<RunOutcome>,
+	options:   RunOptions,
+	group:     Option<Arc<std::sync::OnceLock<RunId>>>,
+	stdio:     RunStdio,
+	/// A process shell's run: a cancel signals and awaits every process it
+	/// started ([`Stopping`]) instead of leaving them to the spawner.
+	owns_stop: bool,
+	cancel:    Arc<CancelLevel>,
+	reply:     flume::Sender<RunOutcome>,
+}
+
+/// Resolves once a process has exited.
+type Exit = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// What a stopped process shell signalled and still waits for.
+#[derive(Default)]
+struct Stopping {
+	programs:    Vec<Box<dyn ExtProc>>,
+	/// What ran below `programs` at the `TERM`, each with its exit. A program
+	/// that ends first (`sh -c 'server; …'`) leaves them cleaning up.
+	descendants: Vec<(Process, Exit)>,
+}
+
+impl Stopping {
+	fn is_empty(&self) -> bool {
+		self.programs.is_empty() && self.descendants.is_empty()
+	}
+
+	/// Send `TERM` to `programs` and everything below them, once each. A script
+	/// hears of it before the program it waits for: with `set -e`, losing that
+	/// program first can start `EXIT`, which `TERM` would then interrupt.
+	fn term(&mut self, programs: Vec<Box<dyn ExtProc>>) {
+		// The stages of a job-controlled pipeline share a group: one signal
+		// reaches them all.
+		let mut groups = Vec::new();
+		for mut program in programs {
+			// Taken before any trap starts helpers, which get no signal.
+			let descendants = live_descendants(program.as_ref());
+			let group = program.pgid().and_then(|id| i32::try_from(id).ok());
+			// Members of its group get the program's own signal.
+			let reached: Vec<bool> = descendants
+				.iter()
+				.map(|p| group.is_some() && p.group_id() == group)
+				.collect();
+			if group.is_none_or(|id| !groups.contains(&id)) {
+				let _ = program.signal(Signal::Term);
+				let _ = program.cont();
+				groups.extend(group);
+			}
+			// Ordered leaves first.
+			for (process, reached) in descendants.into_iter().zip(reached).rev() {
+				if !reached {
+					let _ = process.signal(TERM_SIGNAL);
+				}
+				let pinned = process.clone();
+				let exit: Exit = Box::pin(async move {
+					let _ = pinned.wait_for_exit(None, CancelToken::default()).await;
+				});
+				self.descendants.push((process, exit));
+			}
+			self.programs.push(program);
+		}
+	}
+
+	/// `KILL` what is left, with `programs` started since the `TERM`.
+	fn kill(&mut self, programs: Vec<Box<dyn ExtProc>>) {
+		self.programs.extend(programs);
+		for program in &mut self.programs {
+			let descendants = live_descendants(program.as_ref());
+			let _ = program.signal(Signal::Kill);
+			for process in descendants {
+				let _ = process.signal(KILL_SIGNAL);
+			}
+		}
+		for (process, _) in &self.descendants {
+			for below in process.live_descendants() {
+				let _ = below.signal(KILL_SIGNAL);
+			}
+			let _ = process.signal(KILL_SIGNAL);
+		}
+	}
+
+	/// Let go of what has exited; the waker rings at the next exit.
+	fn poll(&mut self, cx: &mut Context<'_>) {
+		self
+			.programs
+			.retain_mut(|program| program.poll_wait(cx).is_pending());
+		self
+			.descendants
+			.retain_mut(|(_, exit)| exit.as_mut().poll(cx).is_pending());
+	}
+}
+
+fn live_descendants(program: &dyn ExtProc) -> Vec<Process> {
+	i32::try_from(program.pid())
+		.ok()
+		.and_then(Process::from_pid)
+		.map_or_default(|p| p.live_descendants())
 }
 
 /// The driver task's state: the shell and everything it is stepped with.
@@ -1119,7 +1229,7 @@ impl Driver {
 
 	/// Run one job to completion and send its outcome.
 	async fn run(&mut self, job: Job) {
-		let Job { options, stdio, group, cancel, reply } = job;
+		let Job { options, stdio, group, owns_stop, cancel, reply } = job;
 		let RunOptions {
 			command,
 			mut env,
@@ -1182,6 +1292,8 @@ impl Driver {
 		self.shell.reset_root_stdio(&mut self.host);
 		self.children.set_active(true);
 		let mut applied = 0;
+		let mut stopping = Stopping::default();
+		let mut root_status = None;
 		let status = loop {
 			while let Ok(request) = self.jobs.try_recv() {
 				match request {
@@ -1192,12 +1304,24 @@ impl Driver {
 			self.service_units();
 			let wanted = cancel.get();
 			if wanted > applied {
-				applied = wanted;
 				let sig = if wanted >= CancelLevel::KILL {
 					Signal::Kill
 				} else {
 					Signal::Term
 				};
+				if owns_stop {
+					let programs = self.shell.take_run_externals(run);
+					let spawns = self.host.spawn_log();
+					for program in &programs {
+						spawns.disown(program.pid());
+					}
+					if sig == Signal::Kill {
+						stopping.kill(programs);
+					} else {
+						stopping.term(programs);
+					}
+				}
+				applied = wanted;
 				for token in self.host.units.live_in(origin) {
 					if sig == Signal::Kill {
 						self.shell.signal_unit(token, sig);
@@ -1208,16 +1332,35 @@ impl Driver {
 				self.shell.control().cancel(sig);
 			}
 			self.poll_tools();
-			match self.step(Budget::default()) {
-				Step::Done { run: done, status } if done == run => break status,
+			let step = self.step(Budget::default());
+			let blocked = matches!(step, Step::Blocked | Step::Paused);
+			let idle = matches!(step, Step::Idle);
+			match step {
+				Step::Done { run: done, status } if done == run => root_status = Some(status),
 				Step::Done { run, status } => self.on_done(run, status),
 				Step::Call { id, call } => self.on_call(id, call),
 				Step::Yield => tokio::task::yield_now().await,
-				Step::Blocked | Step::Paused => self.wait().await,
-				Step::SuspendReady => {},
-				// Unreachable while the run is queued (its `Done` is reported
-				// before `Idle`); end the run rather than spin.
-				Step::Idle => break 1,
+				Step::Idle if stopping.is_empty() => break root_status.unwrap_or(1),
+				Step::Blocked | Step::Paused | Step::SuspendReady | Step::Idle => {},
+			}
+			if !stopping.is_empty() {
+				let waker = Waker::from(Arc::clone(&self.bell));
+				stopping.poll(&mut Context::from_waker(&waker));
+			}
+			// A process shell exits as soon as we reply: first let this run's
+			// traps and everything it signalled finish.
+			if let Some(status) = root_status
+				&& stopping.is_empty()
+				&& !(owns_stop && applied == CancelLevel::TERM && self.shell.cancellation_pending(run))
+			{
+				break status;
+			}
+			if blocked {
+				self.wait().await;
+			} else if idle {
+				// Only `stopping` is left. `wait` would return at once: an idle
+				// shell does not park its control handle.
+				self.idle().await;
 			}
 		};
 		if applied > 0 {
