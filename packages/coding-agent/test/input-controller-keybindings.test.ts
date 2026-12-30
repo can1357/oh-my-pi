@@ -795,7 +795,7 @@ describe("InputController image paste into an image-accepting prompt", () => {
 
 			osc(t, ["type=read:status=OK"], DATA(".", base64("text/plain text/html")), ["type=read:status=DONE"]);
 			expect(
-				t.fn.shell.host.driver.writeRaw.mock.calls.some(([data]) => data.includes(`type=read;${base64(mime)}`)),
+				t.fn.shell.host.driver.writeRaw.mock.calls.some(([data]) => data.endsWith(`;${base64(mime)}\x07`)),
 				`requests ${mime}`,
 			).toBe(true);
 

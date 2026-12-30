@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Sending a message while a pasted image never finishes loading no longer locks the composer: Esc or Ctrl+C takes the message back unsent, and a paste the terminal stops sending is given up after 30 seconds ([#24111](https://github.com/can1357/oh-my-pi/pull/24111) by [@taylorsmithgg](https://github.com/taylorsmithgg)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

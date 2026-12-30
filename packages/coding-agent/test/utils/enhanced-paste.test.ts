@@ -11,12 +11,13 @@ const DOT = b64(".");
 const PASTE_EVENT = b64("Paste event");
 
 /** A controller recording what it writes and pastes; unexpected native/HTML pastes are recorded too. */
-function harness(options: { acceptsHtml?: boolean; nativeAvailable?: boolean } = {}) {
+function harness(options: { acceptsHtml?: boolean; nativeAvailable?: boolean; showIds?: boolean } = {}) {
 	const writes: string[] = [];
 	const pasted: string[] = [];
 	const images: Promise<ImageContent | null>[] = [];
 	const controller = new EnhancedPasteController({
-		write: data => writes.push(data),
+		// A read's id is random.
+		write: data => writes.push(options.showIds ? data : data.replace(/:id=[\w-]+/, "")),
 		pasteText: text => pasted.push(`text:${text}`),
 		pasteImage: (image, mimeType) => {
 			pasted.push(`image:${mimeType}`);
@@ -27,6 +28,7 @@ function harness(options: { acceptsHtml?: boolean; nativeAvailable?: boolean } =
 			pasted.push(`html:${html}`);
 		},
 		showStatus: message => pasted.push(`status:${message}`),
+		readLost: (_image, reason) => pasted.push(`lost:${reason}`),
 		pasteNative: () => {
 			pasted.push("native");
 			return options.nativeAvailable ?? false;
@@ -69,6 +71,97 @@ describe("EnhancedPasteController", () => {
 		controller.handleInput(packet("type=read:status=EIO"));
 		expect(await images[0]).toBeNull();
 		expect(pasted).toEqual(["image:image/png", "status:Enhanced paste failed: EIO"]);
+	});
+
+	it("keeps the late answer to a cancelled read out of the next one", async () => {
+		const { controller, writes, pasted, images, exchange } = harness({ showIds: true });
+		const png = b64("image/png");
+		const requestId = () => /:id=([\w.+-]+)/.exec(writes.at(-1)!)![1]!;
+		const reply = (id: string, status: string, payload?: string) =>
+			controller.handleInput(packet(`type=read:status=${status}:id=${id}`, payload));
+
+		exchange("", [[png]]);
+		const old = requestId();
+		controller.abandon();
+		exchange("", [[png]]);
+		const current = requestId();
+		expect(current).not.toBe(old);
+
+		// Answers interleave, the old one's end and failure included.
+		reply(old, "OK");
+		reply(old, `DATA:mime=${png}`, b64("old"));
+		reply(current, "OK");
+		reply(current, `DATA:mime=${png}`, b64("new-"));
+		reply(old, "DONE");
+		reply(old, "EIO");
+		// A paste event carries no id: it does not end the read.
+		exchange("", [[png]]);
+		reply(current, `DATA:mime=${png}`, b64("image"));
+		reply(current, "DONE");
+
+		expect(await images[0]).toBeNull();
+		expect(await images[1]).toEqual({ type: "image", data: b64("new-image"), mimeType: "image/png" });
+		expect(pasted).toEqual(["image:image/png", "image:image/png"]);
+	});
+
+	describe("from a terminal that repeats no id", () => {
+		const png = b64("image/png");
+		const LOST = "lost:Paste dropped: the terminal may still be sending a cancelled one";
+
+		it.each([
+			["whole", ["OK", "DATA", "DONE"]],
+			["its rest", ["DATA", "DONE"]],
+			["its end", ["DONE"]],
+			["its failure", ["EIO"]],
+		])("takes no answer for the next read while a cancelled one may come (%s)", async (_name, late) => {
+			const { controller, pasted, images, exchange } = harness();
+			exchange("", [[png]]);
+			controller.abandon();
+			exchange("", [[png]]);
+			for (const status of late)
+				if (status === "DATA") controller.handleInput(packet(`type=read:status=DATA:mime=${png}`, b64("old")));
+				else controller.handleInput(packet(`type=read:status=${status}`));
+			expect(await images[1]).toBeNull();
+			// The dropped read's own answer is no new paste.
+			exchange("", [[png, b64("new")]]);
+			expect(pasted).toEqual(["image:image/png", "image:image/png", LOST]);
+
+			// Both are answered: the next paste is told apart again.
+			exchange("", [[png]]);
+			exchange("", [[png, b64("next")]]);
+			expect(await images[2]).toEqual({ type: "image", data: b64("next"), mimeType: "image/png" });
+		});
+
+		it("still drops the next read when the cancelled answer comes amid its listing", async () => {
+			const { controller, pasted, images, exchange } = harness();
+			exchange("", [[png]]);
+			controller.abandon();
+			exchange("", [[png], [png, b64("old")]]);
+			controller.handleInput(packet("type=read:status=DONE"));
+			expect(await images[1]).toBeNull();
+			expect(pasted).toEqual(["image:image/png", "image:image/png", LOST]);
+		});
+
+		it("takes the next read's answer when no read was cancelled", async () => {
+			const { controller, images, exchange } = harness();
+			exchange("", [[png]]);
+			controller.handleInput(packet("type=read:status=EIO"));
+			exchange("", [[png]]);
+			exchange("", [[png, b64("new")]]);
+			expect(await images[1]).toEqual({ type: "image", data: b64("new"), mimeType: "image/png" });
+		});
+	});
+
+	it("does not take a late answer for a paste event", () => {
+		const { controller, writes, pasted, exchange } = harness({ showIds: true });
+		const png = b64("image/png");
+		exchange("", [[png]]);
+		const id = /:id=([\w.+-]+)/.exec(writes.at(-1)!)![1]!;
+		controller.abandon();
+		for (const status of ["OK", `DATA:mime=${png}`, "DONE"])
+			controller.handleInput(packet(`type=read:status=${status}:id=${id}`));
+		expect(writes).toHaveLength(1);
+		expect(pasted).toEqual(["image:image/png"]);
 	});
 
 	it("falls back to text/plain and carries primary-selection location into the read request", () => {

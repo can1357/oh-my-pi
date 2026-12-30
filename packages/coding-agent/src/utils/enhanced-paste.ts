@@ -11,6 +11,11 @@ const TEXT_MIME_TYPE = "text/plain";
 const HTML_MIME_TYPE = "text/html";
 /** Kitty's "give me the list of available MIME types" sentinel — see `TARGETS_MIME` in `kitty/clipboard.py`. */
 const MIME_LISTING_TARGET = ".";
+/**
+ * Longest a read may go without a packet before the paste is given up: the terminal may never
+ * answer, and a packet torn in transit (its DONE included) is lost.
+ */
+const READ_STALL_MS = 30_000;
 
 type PasteReadKind = "image" | "text" | "html" | "richText";
 
@@ -29,6 +34,8 @@ interface PasteListingState {
 
 interface PasteReadState {
 	phase: "reading";
+	/** Sent with the request; the terminal repeats it in every answer to it. */
+	id: string;
 	kind: PasteReadKind;
 	mimeType: string;
 	chunks: string[];
@@ -54,6 +61,8 @@ export interface EnhancedPasteHandlers {
 	pasteRichText?(json: string): void | Promise<void>;
 	acceptsRichText?(): boolean;
 	showStatus(message: string): void;
+	/** A read is given up on for `reason`; the paste is dropped next. `image`: what `pasteImage` got for it. */
+	readLost(image: Promise<ImageContent | null> | undefined, reason: string): void;
 	/**
 	 * Paste from the system clipboard when the terminal's regular clipboard listing offers no
 	 * supported MIME type (e.g. macOS TIFF-only screenshots). Returns false
@@ -114,6 +123,15 @@ function choosePasteMime(
 
 export class EnhancedPasteController {
 	#state: PasteState | undefined;
+	/** The terminal repeats request ids, as the protocol asks: an answer without one is then a paste event. */
+	#echoesId = false;
+	/**
+	 * Reads given up on that may still be answered without an id. Until they are, no such answer can be
+	 * told from the current read's, so none is taken.
+	 */
+	#unanswered = 0;
+	/** Gives up on the read in progress ({@link READ_STALL_MS}). */
+	#stallTimer: NodeJS.Timeout | undefined;
 	#handlers: EnhancedPasteHandlers;
 
 	constructor(handlers: EnhancedPasteHandlers) {
@@ -121,18 +139,40 @@ export class EnhancedPasteController {
 	}
 
 	enable(): void {
+		this.#echoesId = false; // It may be another terminal than before.
 		this.#handlers.write("\x1b[?5522h");
 	}
 
 	disable(): void {
 		this.#handlers.write("\x1b[?5522l");
-		this.#abandon();
+		this.abandon();
 	}
 
 	/** Drop the paste in progress; an image already handed over gets none. */
-	#abandon(): void {
+	abandon(): void {
+		if (this.#state?.phase === "reading" && !this.#echoesId) this.#unanswered++;
+		this.#drop();
+	}
+
+	#drop(): void {
+		clearTimeout(this.#stallTimer);
 		if (this.#state?.phase === "reading") this.#state.image?.resolve(null);
 		this.#state = undefined;
+	}
+
+	#giveUp(reason: string): void {
+		this.#handlers.readLost(this.#state?.phase === "reading" ? this.#state.image?.promise : undefined, reason);
+		this.abandon();
+	}
+
+	/** Wait {@link READ_STALL_MS} from now for the read's next packet. */
+	#awaitPacket(): void {
+		clearTimeout(this.#stallTimer);
+		this.#stallTimer = setTimeout(
+			() => this.#giveUp("Paste timed out: the terminal stopped sending it"),
+			READ_STALL_MS,
+		);
+		this.#stallTimer.unref();
 	}
 
 	handleInput(data: string): boolean {
@@ -146,7 +186,17 @@ export class EnhancedPasteController {
 		const type = packet.metadata.get("type");
 		if (type !== "read") return;
 
+		// Only the read in progress takes answers: those to one given up on may still come, between its own.
+		const id = packet.metadata.get("id");
+		if (id !== undefined) {
+			this.#echoesId = true;
+			this.#unanswered = 0;
+		}
+		const reading = this.#state?.phase === "reading" ? this.#state.id : undefined;
+		if (id !== reading && (id !== undefined || this.#echoesId)) return;
+
 		const status = packet.metadata.get("status");
+		if (this.#unanswered > 0 && id === undefined && this.#takeUnmatched(status)) return;
 		if (status === "OK") {
 			this.#handleOk(packet);
 			return;
@@ -160,13 +210,34 @@ export class EnhancedPasteController {
 			return;
 		}
 		if (status) {
-			this.#abandon();
+			this.#drop();
 			this.#handlers.showStatus(`Enhanced paste failed: ${status}`);
 		}
 	}
 
+	/** A packet without an id while a read given up on may still be answered: false when it may be a paste event's. */
+	#takeUnmatched(status: string | undefined): boolean {
+		const reading = this.#state?.phase === "reading";
+		if (reading) this.#giveUp("Paste dropped: the terminal may still be sending a cancelled one");
+		const failed = status !== undefined && status !== "OK" && status !== "DATA" && status !== "DONE";
+		// A paste event never fails, and its DONE finds its listing: this ends an answer.
+		if (failed || (status === "DONE" && !this.#state)) {
+			this.#unanswered--;
+			return true;
+		}
+		if (status === "DONE" && this.#state?.phase === "listing" && this.#state.mimes.length === 0) {
+			// An empty answer or an empty clipboard: neither pastes, and the read may still be answered.
+			this.#state = undefined;
+			return true;
+		}
+		return reading;
+	}
+
 	#handleOk(packet: Osc5522Packet): void {
-		if (this.#state?.phase === "reading") return;
+		if (this.#state?.phase === "reading") {
+			this.#awaitPacket();
+			return;
+		}
 		const loc = packet.metadata.get("loc");
 		this.#state = {
 			phase: "listing",
@@ -204,10 +275,17 @@ export class EnhancedPasteController {
 				}
 				return;
 			}
+			// A listing names a type without data: this is the late answer to a read already given up on, from
+			// a terminal that does not repeat its id. Without a type listed yet, the OK was that answer's too.
+			if (packet.payload) {
+				if (state.mimes.length === 0) this.#state = undefined;
+				return;
+			}
 			state.mimes.push(mimeType);
 			return;
 		}
 
+		this.#awaitPacket();
 		if (state.mimeType === mimeType && packet.payload) {
 			state.chunks.push(packet.payload);
 		}
@@ -221,6 +299,7 @@ export class EnhancedPasteController {
 			return;
 		}
 		this.#state = undefined;
+		clearTimeout(this.#stallTimer);
 		const bytes = Buffer.concat(state.chunks.map(chunk => Buffer.from(chunk, "base64")));
 		if (bytes.byteLength === 0) {
 			state.image?.resolve(null);
@@ -259,18 +338,20 @@ export class EnhancedPasteController {
 
 		const reading: PasteReadState = {
 			phase: "reading",
+			id: crypto.randomUUID(),
 			kind: selected.kind,
 			mimeType: selected.mimeType,
 			chunks: [],
 		};
 		this.#state = reading;
+		this.#awaitPacket();
 		if (selected.kind === "image") {
 			reading.image = Promise.withResolvers<ImageContent | null>();
 			void this.#handlers.pasteImage(reading.image.promise, selected.mimeType);
 		}
 
 		const encodedMime = Buffer.from(selected.mimeType, "utf8").toString("base64");
-		const metadata = ["type=read"];
+		const metadata = ["type=read", `id=${reading.id}`];
 		if (state.loc) metadata.push(`loc=${state.loc}`);
 		if (state.pw) {
 			metadata.push(`pw=${state.pw}`, `name=${PASTE_EVENT_NAME_BASE64}`);

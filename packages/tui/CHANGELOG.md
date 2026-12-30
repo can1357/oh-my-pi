@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed pasted images that sometimes never finished loading: when a read ended on the first byte of the terminal's next message, a short message after a long one was missed ([#24111](https://github.com/can1357/oh-my-pi/pull/24111) by [@taylorsmithgg](https://github.com/taylorsmithgg)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed
