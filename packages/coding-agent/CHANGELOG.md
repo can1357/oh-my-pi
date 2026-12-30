@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `omp models PROVIDER --kind` now lists LiteLLM speech, transcription, embedding, image, and rerank models under their own kinds instead of dropping them ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
@@ -17,7 +21,6 @@
 
 ### Fixed
 
-- `omp models PROVIDER --kind` now lists LiteLLM speech, transcription, embedding, image, and rerank models under their own kinds instead of dropping them ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
 - Prompt-cache warming now weighs refreshes and compaction at the price of the speed you were actually served, and keeps the billed Fast mode cost when a refresh is cancelled ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 - Subagents start faster when an extension only registers a stream handler for a provider: the model catalog is no longer rebuilt for each one ([#24398](https://github.com/can1357/oh-my-pi/pull/24398) by [@iliaal](https://github.com/iliaal)).
 - Print, RPC and other non-interactive sessions start with less CPU and memory: cached model lists of providers you have no credential for are built only when something reads them ([#24276](https://github.com/can1357/oh-my-pi/pull/24276) by [@iliaal](https://github.com/iliaal)).
