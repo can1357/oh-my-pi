@@ -86,8 +86,7 @@ pub(super) fn load(interp: &mut Interp<'_>, module: &str) -> PResult<()> {
 			isa(interp, module, &["IO::Handle", "IO::Seekable", "Exporter"]);
 			seek_constants(interp, module);
 			for name in FILE_EXPORTS.iter().copied().filter(|name| name.starts_with("O_")) {
-				let code = interp.glob(&format!("Fcntl::{name}")).code.borrow().clone();
-				interp.glob(&format!("IO::File::{name}")).code.replace(code);
+				super::super::alias(interp, &format!("Fcntl::{name}"), &format!("IO::File::{name}"), b'&');
 			}
 			define(interp, module, &[("new", new_file), ("open", open), ("binmode", binmode), ("new_tmpfile", new_tmpfile)]);
 			export(interp, module, FILE_EXPORTS, &[]);

@@ -144,6 +144,8 @@ The interactive `services` namespace reaches the same project-scoped registry as
 - `o2ctl services stop <name>` stops the service and its process tree. For an adopted service, the daemon signals the tree rather than assuming the process leads a group.
 - `o2ctl services detach <name>` removes an adopted service from the registry without signalling its process. It does not change the original shell's lifetime rules and is not the `detached` hold mode.
 
+On Unix, the shell sends every process it runs one `SIGTERM`, `nohup` programs included, and exits once they and the scripts' `TERM` and `EXIT` traps are done. The daemon allows up to **5 seconds** for `o2ctl services stop` and **2 seconds** for restart, replacement, eviction, idle stop and daemon exit. A daemon that starts after a crash allows a leftover service half a second. At the deadline it sends `SIGKILL` to remaining processes. Sending `SIGTERM` directly to the shell starts no deadline. The sender decides whether to escalate.
+
 #### `o2ctl mcp`
 
 The `mcp` namespace (`src/o2ctl/mcp.ts`) mounts MCP servers on the session's shared MCP manager for this process only; nothing is written to any `mcp.json`. See [Mounting servers at runtime](mcp-runtime-lifecycle.md#mounting-servers-at-runtime).
@@ -174,7 +176,7 @@ The `mcp` namespace (`src/o2ctl/mcp.ts`) mounts MCP servers on the session's sha
 
 Session-level bang-command executions pass the session ID captured when execution starts, preserving result ownership across a branch or session transition.
 
-Tool calls use the initiating session’s persistent shell even when a command outlasts its foreground window. Variables, functions and shell options carry across calls. A session key isolates shell state; without one, reuse falls back to shell config/snapshot/env.
+Tool calls use the initiating session’s persistent shell even when a command outlasts its foreground window. Variables, functions and shell options carry across calls. The variables omp sets for each call (`CI`, `PAGER`, …) do not: a command may change them for its own rest (`export CI=no; npm test`), and the next call starts from omp's values again. A session key isolates shell state; without one, reuse falls back to shell config/snapshot/env.
 Concurrent commands on one session run on separate shells. A busy session gives the next command a fork of its state before the running command. `jobs` in the fork leaves out the session's background jobs until they end, then shows them with their exit status, marked `(from another session)`. Only the session's own shell can `wait` for one still running; in the fork, `wait` says that it runs in another session, and `kill` signals just the program it runs (a pipeline's last one). At completion, changes to variables, functions, aliases, options and traps carry back; if both calls set one name, the last finisher wins. Jobs stay in the shell that created them, so later calls' `wait`, `jobs` and `%N` miss a surviving fork job, and the result that left it running says so. It is still waitable and cancellable through its own `proc://` ID.
 
 `exit`, errexit (`set -e`), and a stray top-level `return`/`break` end the command, not the native session; `exit` and errexit mark the tool result with `[ended by exit/errexit]`, which names how the call ended without claiming what was left, so the model can tell the abort from a plain exit status. A timeout, cancellation, or failed run quarantines the session and the next call starts a fresh one.
@@ -248,8 +250,10 @@ The per-command child environment is then built by `buildNonInteractiveEnv()` (`
 - terminal/credential prompts reduced (`TERM=dumb`, `GIT_TERMINAL_PROMPT=0`, `GCM_INTERACTIVE=never`, `SSH_ASKPASS` set to the resolved `false` executable or `"false"`, `NO_COLOR=1`, `CI=true` unless `PI_BASH_NO_CI`/`CLAUDE_BASH_NO_CI` is set),
 - `PYTHONUNBUFFERED=2`, so Python output reaches the preview as it is written. `2` marks the value as the agent's: the shell passes it only to a Python launcher it starts (`python`, `python3`, `python3.N`, `pypy3`, `py`, `uv`, `uvx`, or a script whose `#!` line runs one), and omp's Python hooks (the file-change hook's `sitecustomize`, a warm interpreter) drop it from that program's environment, so the processes it starts do not inherit it. A value the command sets itself (`PYTHONUNBUFFERED=1 make`) reaches every program; after `unset PYTHONUNBUFFERED`, none does,
 - package-manager/tooling automation flags for non-interactive behavior (npm/pnpm/yarn/pip/cargo/terraform/gh, …),
-- locale pinned to `LANG=C.UTF-8`/`LC_ALL=C.UTF-8` (byte-order collation, `C` numbers and messages, UTF-8 text) over any inherited locale, unless the caller or direnv env sets `LANG` or an `LC_*` variable; macOS ships no `C.UTF-8`, so there `LANG` and every `LC_*` category are `C` except `LC_CTYPE=en_US.UTF-8`, under an empty `LC_ALL`; user `!` commands keep the inherited locale, with the UTF-8 default applied on Windows only when none is set,
+- locale pinned to `LANG=C.UTF-8`/`LC_ALL=C.UTF-8` (byte-order collation, `C` numbers and messages, UTF-8 text) over any inherited locale, unless the caller or direnv env sets `LANG` or an `LC_*` variable; macOS ships no `C.UTF-8`, so there `LANG` and every `LC_*` category are `C` except `LC_CTYPE=en_US.UTF-8`, and `LC_ALL` stays unset (blank when omp inherited one); user `!` commands keep the inherited locale, with the UTF-8 default applied on Windows only when none is set,
 - on Windows, Python UTF-8 stdio defaults (`PYTHONIOENCODING`, `PYTHONUTF8`) are added when neither is inherited or passed.
+
+Without seccomp file tracking (macOS, Windows), the shell adds the hook that reports what a launched Python, Node or Bun changes to `PYTHONPATH`, `NODE_OPTIONS` and `BUN_OPTIONS` of each program it starts, on top of the program's own values. The shell's variables never show it, and `unset PI_TOUCH_HOOK` launches the rest of the command without it.
 
 ## Streaming and cancellation
 
