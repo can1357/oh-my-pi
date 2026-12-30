@@ -350,12 +350,11 @@ describe("Gemini web rows reach the Web role (PR 20412)", () => {
 	});
 
 	test("the Web role's provider filter lists Google with its Vertex rows under a --models scope", () => {
-		const hub = new ModelHubState(
-			webSource,
-			webRegistry,
-			[{ model: models[0]! }],
-			{ onAssign: () => true, onUnassign: () => {}, onCancel: () => {} },
-		);
+		const hub = new ModelHubState(webSource, webRegistry, [{ model: models[0]! }], {
+			onAssign: () => true,
+			onUnassign: () => {},
+			onCancel: () => {},
+		});
 		hub.clickSidebarEntry("roles");
 		const web = hub.rolesRows.findIndex(row => row.kind === "role" && row.role === "web");
 		for (let steps = 0; hub.roleIndex < web && steps < 20; steps++) hub.handleKey(keyFromRaw(DOWN));
