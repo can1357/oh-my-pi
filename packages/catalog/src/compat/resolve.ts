@@ -711,6 +711,8 @@ function resolveOpenAICompletionsPolicy(
 	const reasoningCapable = compatReasoning(spec, axes);
 	const d = detectOpenAI(spec, facts, reasoningCapable);
 	const compat = detectOpenAICompat(spec, d, reasoningCapable);
+	// Accept the handoff override only on direct Chat Completions, not the dual OpenRouter adapter.
+	if (spec.api === "openai-completions") compat.handoffToolChoice = undefined;
 	applyWireAxes(compat, axes.wire, "openai-completions");
 	applyCompatOverrides(compat, spec.compat);
 	overlayEffortMapAxis(compat, axes, spec.compat);

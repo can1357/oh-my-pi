@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Set `compat.handoffToolChoice: omit` in `models.yml` to preserve the cached prompt on Chat Completions servers that strip tool definitions under `none` ([#24607](https://github.com/can1357/oh-my-pi/pull/24607) by [@ultravioletcatastrophe](https://github.com/ultravioletcatastrophe)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

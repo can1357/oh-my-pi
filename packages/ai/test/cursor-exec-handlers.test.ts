@@ -816,6 +816,19 @@ describe("Cursor exec dispatch", () => {
 		expect(turn.state.resolvedMcpToolCallIds.has("call-mcp-1")).toBe(true);
 	});
 
+	it("marks a streamed MCP call resolved only when its matching exec frame is handled", async () => {
+		const turn = execTurn();
+		turn.update(mcpCallStarted("envelope", "search", "web_search"));
+		expect(turn.toolCalls()[0][kCursorExecResolved]).toBeUndefined();
+		await turn.dispatch(mcpArgs("search", "web_search"), {
+			handlers: { mcp: async args => result(args.toolCallId, args.toolName, "found") },
+		});
+		turn.update({ case: "toolCallCompleted", value: { callId: "envelope" } });
+		turn.update({ case: "textDelta", value: { text: "## Goal\nShip the fix." } });
+		expect(turn.toolCalls().map(block => block[kCursorExecResolved])).toEqual([true]);
+		expect(turn.collected).toMatchObject([{ toolCallId: "search", toolName: "web_search" }]);
+	});
+
 	it("leaves an MCP call unpaired when no mcp handler is installed", async () => {
 		// Pairing exception: without an `mcp` handler `agent-loop.ts` runs the call locally and pairs its own result.
 		const turn = execTurn();

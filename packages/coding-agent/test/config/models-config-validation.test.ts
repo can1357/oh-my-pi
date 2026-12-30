@@ -44,6 +44,11 @@ describe("ModelsConfigSchema compat overrides", () => {
 	const compatConfig = (api: string, at: "provider" | "model", compat: Record<string, unknown>) =>
 		providerWith(at === "provider" ? { api, compat, models: [{ id: "m" }] } : { models: [{ id: "m", api, compat }] });
 
+	test("rejects auto instead of silently changing handoff tool selection", () => {
+		const config = compatConfig("openai-completions", "provider", { handoffToolChoice: "auto" });
+		expect(schemaErrors(config)).toContainEqual(expect.stringMatching(/^providers\.p\.compat\.handoffToolChoice:/));
+	});
+
 	test.each<[string, string, "provider" | "model"]>([
 		["supportsThinkingBindingControls", "bedrock-converse-stream", "model"],
 		["statefulResponses", "openai-responses", "provider"],

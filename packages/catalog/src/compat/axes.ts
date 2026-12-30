@@ -184,6 +184,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"supports-long-prompt-cache-retention": wire("supportsLongPromptCacheRetention", [...OAI, "bedrock"]),
 	"supports-multiple-system-messages": wire("supportsMultipleSystemMessages", ["openai"]),
 	"supports-named-tool-choice": wire("supportsNamedToolChoice", OAI),
+	"handoff-tool-choice": wire("handoffToolChoice", ["openai"], "scalar", ["none", "omit"]),
 	"supports-obfuscation-opt-out": wire("supportsObfuscationOptOut", ["openai-responses"]),
 	"harmony-leak-mitigation": wire("harmonyLeakMitigation", ["openai-responses"]),
 	"supports-penalty-and-stop-params": wire("supportsPenaltyAndStopParams", OAI),
