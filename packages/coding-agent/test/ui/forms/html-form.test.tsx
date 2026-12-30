@@ -374,7 +374,7 @@ test("native password input keeps its masked cursor at the caret across keystrok
 		parseHtmlForm(`<form><label>Secret <input type="password" name="pw"></label></form>`),
 		{ onSubmit: noop, onCancel: noop },
 	);
-	ui.shell.dock.slot("ask").set(() => (card = resolveChildren(HtmlFormDialog({ model }))()[0]!));
+	ui.shell.dock.slot("composer").set(() => (card = resolveChildren(HtmlFormDialog({ model }))()[0]!));
 	ui.shell.focus(card!);
 
 	const field = () => ui.node("input");
