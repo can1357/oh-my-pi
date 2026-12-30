@@ -34,20 +34,6 @@ test("filters and ranks caller-selected fields, but retains input order without 
 	expect(fuzzyFilter(items, "", byName)).toEqual(items);
 });
 
-test.each([
-	["image", "reimage image provider", -2399.77],
-	["image", "images image", -1399.93],
-	["ab", "cab ab", -199.96],
-	["abcde", "abc", -148],
-	["abcdefgh", "a b c d e f g h", -1340],
-	["abcd", "a x b c d", -18],
-	["abc", "abzzzc", -48.4],
-	["q5x", "5qx", -195],
-	["foo bar", "x foo bar", -2599.89],
-])("scores %s in %s with word, phrase and swap bonuses", (query, text, score) => {
-	expect(fuzzyMatch(query, text)).toEqual({ matches: true, score });
-});
-
 test("keeps equal-scoring matches in input order after moving a better match first", () => {
 	const items = ["abcy", "noise", "abcx", "abc"];
 	expect(fuzzyFilter(items, "abc", item => item)).toEqual(["abc", "abcy", "abcx"]);

@@ -169,8 +169,8 @@ function buildAlphanumericSwapQueries(queryLower: string): string[] {
 		const current = queryLower[i];
 		const next = queryLower[i + 1];
 		const isAlphaNumSwap =
-			(current && /\d/.test(current) && next && /[a-z]/.test(next)) ||
-			(next && /\d/.test(next) && current && /[a-z]/.test(current));
+			(current && /[a-z]/.test(current) && next && /\d/.test(next)) ||
+			(current && /\d/.test(current) && next && /[a-z]/.test(next));
 		if (!isAlphaNumSwap) continue;
 		const swapped = queryLower.slice(0, i) + next + current + queryLower.slice(i + 2);
 		variants.push(swapped);
