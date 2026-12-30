@@ -275,7 +275,7 @@ Spotlight accepts JSON with no `Content-Encoding`, `identity`, or a single `zstd
 
 There is no raw provider passthrough path. All supported model routes go through `pi-ai` provider logic so credential-specific request shaping, OAuth refresh-on-auth-error, and provider quirks stay centralized.
 
-`idleTimeout` on the underlying `Bun.serve` is set to `255 s` so long thinking-budget calls do not get killed by Bun’s default idle timeout.
+The HTTP listener has a `255 s` idle timeout. While an admitted `/v1/responses` stream is open, the gateway sends SSE comments every 15 seconds so a quiet provider does not idle out the connection. Comments are not model progress and do not change provider deadlines.
 
 ## Usage cache: server-side 5-min jitter + client-side 15 s single-flight
 

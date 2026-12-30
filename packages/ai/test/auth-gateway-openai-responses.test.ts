@@ -1,4 +1,4 @@
-import { describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
 	buildTransformedCodexRequestBody,
 	convertCodexResponsesMessages,
@@ -9,11 +9,21 @@ import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/prov
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import type { AssistantMessage, AssistantMessageEvent, Context, ModelSpec, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import capturedCodex0154Tools from "./fixtures/codex-0154-additional-tools.json" with { type: "json" };
 import { createCodexModel } from "./helpers";
-import { assistant, eventsFor, readSse, type SseFrame, startMockGateway, streamOf, usage } from "./helpers/tai7";
+import {
+	assistant,
+	eventsFor,
+	rawStream,
+	readSse,
+	type SseFrame,
+	startMockGateway,
+	streamOf,
+	usage,
+} from "./helpers/tai7";
 
 const responsesModel = (id: string, spec: Partial<ModelSpec<"openai-responses">> = {}) =>
 	buildModel({
@@ -1086,6 +1096,130 @@ describe("openai-responses encodeStream", () => {
 			{ response: { status: "incomplete", incomplete_details: { reason: "max_output_tokens" } } },
 		]);
 	});
+});
+
+describe("OpenAI Responses SSE keepalive", () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("keeps the stream alive through initial and mid-response silence without changing its events", async () => {
+		const upstream = new AssistantMessageEventStream();
+		const final = responsesAssistant([{ type: "text", text: "prefix suffix" }], {
+			usage: usage({ input: 7, output: 2, totalTokens: 9 }),
+		});
+		const stream = encodeStream(upstream, "gpt-5");
+		const reader = stream.getReader();
+		const decoder = new TextDecoder();
+		const chunks: string[] = [];
+		const readThroughIdleWindow = async () => {
+			// More than the gateway's 255 s socket idle window.
+			for (let i = 0; i < 18; i++) {
+				const next = reader.read();
+				vi.advanceTimersByTime(15_000);
+				const chunk = await Promise.race([next, Promise.resolve(undefined)]);
+				const comment = decoder.decode(chunk?.value);
+				expect(comment).toMatch(/^: [^\n]+\n\n$/);
+				chunks.push(comment);
+			}
+		};
+
+		try {
+			await readThroughIdleWindow();
+			for (const event of eventsFor(final)) {
+				if (event.type !== "text_delta") {
+					upstream.push(event);
+					continue;
+				}
+				upstream.push({ ...event, delta: "prefix" });
+				for (let i = 0; i < 5; i++) chunks.push(decoder.decode((await reader.read()).value));
+				expect(chunks.at(-1)).toContain('"delta":"prefix"');
+				await readThroughIdleWindow();
+				upstream.push({ ...event, delta: " suffix" });
+			}
+			for (let next = await reader.read(); !next.done; next = await reader.read()) {
+				chunks.push(decoder.decode(next.value));
+			}
+		} finally {
+			upstream.end();
+			reader.releaseLock();
+		}
+		const frames = await readSse(new Response(chunks.join("")).body!);
+		expect(frames.slice(0, -1).map(frame => frame.event)).toEqual([
+			"response.created",
+			"response.in_progress",
+			"response.output_item.added",
+			"response.content_part.added",
+			"response.output_text.delta",
+			"response.output_text.delta",
+			"response.output_text.done",
+			"response.content_part.done",
+			"response.output_item.done",
+			"response.completed",
+		]);
+		expect(frames.slice(0, -1).map(frame => frame.data.sequence_number)).toEqual(
+			frames.slice(0, -1).map((_, index) => index),
+		);
+		expect(framesOf(frames, "response.output_text.delta").map(frame => frame.delta)).toEqual(["prefix", " suffix"]);
+		expect(framesOf(frames, "response.completed")).toMatchObject([
+			{
+				response: {
+					output: [{ content: [{ text: "prefix suffix" }] }],
+					usage: { input_tokens: 7, output_tokens: 2, total_tokens: 9 },
+				},
+			},
+		]);
+		expect(frames.at(-1)?.raw).toBe("[DONE]");
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it.each(["error event", "iterator rejection"])("stops keepalives and reports a provider %s", async failure => {
+		const message = responsesAssistant([], { stopReason: "error", errorMessage: "upstream failed" });
+		const source = rawStream(
+			{
+				async *[Symbol.asyncIterator]() {
+					await Promise.resolve();
+					if (failure === "iterator rejection") throw new Error("upstream failed");
+					yield { type: "error", reason: "error", error: message };
+				},
+			},
+			message,
+		);
+		const frames = await readSse(encodeStream(source, "gpt-5"));
+		expect(frames.map(frame => frame.event)).not.toContain("response.completed");
+		expect(framesOf(frames, "response.failed")).toMatchObject([
+			{ response: { status: "failed", error: { message: "upstream failed" } } },
+		]);
+		expect(frames.at(-1)?.raw).toBe("[DONE]");
+		expect(vi.getTimerCount()).toBe(0);
+	});
+
+	it.each(["reader cancellation", "signal abort", "pre-aborted signal"])(
+		"stops keepalives on %s without waiting for upstream",
+		async reason => {
+			const upstream = new AssistantMessageEventStream();
+			const controller = new AbortController();
+			if (reason === "pre-aborted signal") controller.abort(reason);
+			const reader = encodeStream(upstream, "gpt-5", undefined, {
+				signal: controller.signal,
+				onCancel: cancelReason => controller.abort(cancelReason),
+			}).getReader();
+
+			try {
+				if (reason === "reader cancellation") await reader.cancel(reason);
+				if (reason === "signal abort") controller.abort(reason);
+
+				expect(controller.signal.reason).toBe(reason);
+				expect(vi.getTimerCount()).toBe(0);
+				expect(await reader.read()).toEqual({ done: true, value: undefined });
+			} finally {
+				upstream.end();
+			}
+		},
+	);
 });
 
 describe("auth-gateway OpenAI Responses route", () => {

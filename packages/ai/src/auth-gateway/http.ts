@@ -111,6 +111,19 @@ export async function beginGatewayJsonRequest(
 	};
 }
 
+/** Sends SSE comments at 15 s intervals without queuing them behind unread data; the encoder clears the timer. */
+export function startSseKeepalive(
+	controller: ReadableStreamDefaultController<Uint8Array>,
+	encoder: TextEncoder,
+	{ immediate = false } = {},
+): NodeJS.Timeout {
+	const write = () => {
+		if ((controller.desiredSize ?? 0) > 0) controller.enqueue(encoder.encode(": keepalive\n\n"));
+	};
+	if (immediate) write();
+	return setInterval(write, 15_000);
+}
+
 /** OpenAI wire error body: `{ error: { message, type } }`. */
 export function openAIErrorResponse(status: number, type: string, message: string): Response {
 	return new Response(JSON.stringify({ error: { message, type } }), {

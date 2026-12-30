@@ -28,6 +28,7 @@
  */
 
 import { WIRE_OPTION_KEYS } from "../auth-gateway/caller-options";
+import { startSseKeepalive } from "../auth-gateway/http";
 import type { AuthGatewayStreamControl } from "../auth-gateway/types";
 import * as AIError from "../error";
 import type { AssistantMessageEventStream, Context, SimpleStreamOptions } from "../types";
@@ -116,13 +117,6 @@ export function parseRequest(body: unknown, _headers?: Headers): PiNativeParsedR
 
 const SSE_ENCODER = new TextEncoder();
 const SSE_DONE = SSE_ENCODER.encode("data: [DONE]\n\n");
-// SSE comment frame, skipped by the client's parser. Sent once up front so the
-// status line and headers leave Bun.serve before the first event, then on an
-// interval so a model thinking for minutes keeps bytes on the wire: Bun fetch,
-// proxies, and server idle timers otherwise cut the silent connection
-// (issue #17363).
-const SSE_KEEPALIVE = SSE_ENCODER.encode(": keepalive\n\n");
-const STREAM_KEEPALIVE_INTERVAL_MS = 15_000;
 
 /**
  * Ship every {@link AssistantMessageEvent} verbatim, SSE-framed.
@@ -144,15 +138,9 @@ export function encodeStream(
 ): ReadableStream<Uint8Array> {
 	let cancelled = control?.signal?.aborted === true;
 	let keepaliveTimer: NodeJS.Timeout | undefined;
-	const stopKeepalive = () => {
-		if (keepaliveTimer !== undefined) {
-			clearInterval(keepaliveTimer);
-			keepaliveTimer = undefined;
-		}
-	};
 	const markCancelled = () => {
 		cancelled = true;
-		stopKeepalive();
+		clearInterval(keepaliveTimer);
 	};
 	control?.signal?.addEventListener("abort", markCancelled, { once: true });
 	return new ReadableStream<Uint8Array>({
@@ -162,19 +150,8 @@ export function encodeStream(
 					controller.close();
 					return;
 				}
-				controller.enqueue(SSE_KEEPALIVE);
-				keepaliveTimer = setInterval(() => {
-					try {
-						if (cancelled) {
-							stopKeepalive();
-							return;
-						}
-						controller.enqueue(SSE_KEEPALIVE);
-					} catch {
-						// Controller already closed/errored (client gone); stop the timer.
-						stopKeepalive();
-					}
-				}, STREAM_KEEPALIVE_INTERVAL_MS);
+				// Flush headers before the provider's first event (#17363).
+				keepaliveTimer = startSseKeepalive(controller, SSE_ENCODER, { immediate: true });
 				for await (const event of events) {
 					if (cancelled) return;
 					controller.enqueue(SSE_ENCODER.encode(`data: ${JSON.stringify(event)}\n\n`));
@@ -201,7 +178,7 @@ export function encodeStream(
 					controller.close();
 				}
 			} finally {
-				stopKeepalive();
+				clearInterval(keepaliveTimer);
 				control?.signal?.removeEventListener("abort", markCancelled);
 			}
 		},

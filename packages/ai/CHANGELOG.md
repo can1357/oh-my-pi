@@ -19,6 +19,10 @@
 - `/usage` now shows the omp pass media budget as a separate 30-day limit. When that budget runs out, image and speech requests switch to another Stencil login if available or report when the budget resets. Chat remains available on the original login.
 - Speech results identify the actual audio container when it differs from the requested one.
 
+### Fixed
+
+- The auth gateway keeps streaming `/v1/responses` connections open while the provider is quiet, including before its first event ([#24940](https://github.com/can1357/oh-my-pi/issues/24940)).
+
 ## [19.8.16] - 2026-12-29
 
 ### Added
