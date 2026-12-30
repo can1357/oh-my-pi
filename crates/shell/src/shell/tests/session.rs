@@ -2109,6 +2109,23 @@ async fn segmented_chain_carries_changes_to_run_variables() {
 	let _ = std::fs::remove_dir_all(&root);
 }
 
+/// bash gives a program it starts its own path as `_`, whatever the shell's
+/// `$_` is; `env -i` still starts it with nothing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn external_program_finds_itself_in_its_environment() {
+	for (command, expected) in [
+		("true tag; /usr/bin/printenv _; echo \"$? $_\"", "/usr/bin/printenv\n0 _\n"),
+		("cd /usr/bin; _=mine ./printenv _", "./printenv\n"),
+		("true tag; env A=1 /usr/bin/printenv _", "/usr/bin/printenv\n"),
+		("env -i /usr/bin/printenv _; echo $?", "1\n"),
+		("env -i A=1 env", "A=1\n"),
+	] {
+		let (result, output) = run_command_capture(command, None, None, CancelToken::default()).await;
+		assert_eq!((result.exit_code, output.as_str()), (Some(0), expected), "{command}");
+	}
+}
+
 /// What keeps the left side of `&&` from tripping `set -e` runs between two
 /// commands of the script, which must see nothing of it.
 #[cfg(unix)]

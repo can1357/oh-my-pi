@@ -1441,7 +1441,13 @@ fn bind_last_arg(
 	if plain {
 		let var = Some(Var::scalar(last, Attrs::NONE));
 		state::store_var(&mut k.root, cx.store, vp, b"_", var, Level::Dynamic);
-	} else if let Err(d) = assign_now(k, vp, cx, b"_", None, false, AssignValue::Scalar(last)) {
+		return;
+	}
+	let mask = k.mask;
+	k.mask = mask.without(crate::bash::event::EventKind::Assign);
+	let assigned = assign_now(k, vp, cx, b"_", None, false, AssignValue::Scalar(last));
+	k.mask = mask;
+	if let Err(d) = assigned {
 		k.diag(cx, vp, line, d);
 	}
 }
@@ -5430,6 +5436,19 @@ fn build_env(k: &Kernel, cx: &mut Cx<'_>, vp: &Vproc) -> Result<EnvView, StoreEr
 				pairs.retain(|(n, _)| n != name);
 				pairs.push((name.clone(), v.clone()));
 			}
+		}
+		// bash `put_command_name_into_env`: a program or script finds itself
+		// in `_`, as written or where `PATH` had it. `exec` adds none.
+		let own = match &e.target {
+			_ if e.exec_as.is_some() => None,
+			Some(Target::External(path) | Target::Script(path)) if !names_path(k, &e.argv[0]) => {
+				Some(path)
+			},
+			Some(Target::External(_) | Target::Script(_) | Target::SelfShell) => e.argv.first(),
+			_ => None,
+		};
+		if let Some(own) = own {
+			pairs.push((BString::from("_"), own.clone()));
 		}
 	}
 	Ok(EnvView::new(pairs))

@@ -401,6 +401,10 @@ fn script(mut command: ShellCommand, program: &Program, env_names: &[BString]) -
 		},
 		Program::Builtin => source.extend_from_slice(b"command -- \"$@\""),
 		Program::Path(path) => {
+			if plain {
+				// `exec` leaves out the `_` the shell gives a program it starts.
+				sets.insert(0, (BString::from("_"), os_bytes(path.as_os_str())));
+			}
 			let argv0 = command
 				.presented_argv0()
 				.map_or_else(|| args[0].clone(), os_bytes);
