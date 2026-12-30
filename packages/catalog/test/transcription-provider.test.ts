@@ -11,6 +11,7 @@ test.each([
 			"openai/gpt-4o-transcribe",
 			"microsoft/mai-transcribe-1.5",
 			"microsoft/mai-transcribe-2",
+			"microsoft/mai-transcribe-2.5",
 			"openai/gpt-transcribe",
 			"openai/whisper-large-v3-turbo",
 			"nvidia/nemotron-3.5-transcribe",
