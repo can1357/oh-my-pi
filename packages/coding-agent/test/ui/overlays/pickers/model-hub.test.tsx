@@ -283,4 +283,29 @@ describe("Gemini web rows reach the Web role (PR 20412)", () => {
 		expect(hub.candidateItems.map(item => item.selector)).not.toContain(vertexSelector);
 		hub.dispose();
 	});
+
+	test("a scope without Google still resolves a saved Web google model, so Clear can clear it", () => {
+		const saved: ModelHubSource = {
+			...webSource,
+			getGlobalModelRole: role => (role === "web" ? vertexSelector : undefined),
+			getModelRole: role => (role === "web" ? vertexSelector : undefined),
+			resolveRoleValue: (value, pool) => {
+				const model = pool.find(entry => `${entry.provider}/${entry.id}` === value);
+				return model ? { model, thinkingLevel: undefined } : {};
+			},
+		};
+		const hub = new ModelHubState(
+			saved,
+			webRegistry,
+			models.map(model => ({ model })),
+			{
+				onAssign: () => true,
+				onUnassign: () => {},
+				onCancel: () => {},
+			},
+		);
+		expect(hub.roles.web?.autoSelected).toBe(false);
+		expect(hub.roles.web?.model?.id).toBe("gemini-2.5-flash");
+		hub.dispose();
+	});
 });

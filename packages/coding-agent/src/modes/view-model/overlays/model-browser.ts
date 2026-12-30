@@ -727,7 +727,7 @@ export function* sessionModelScopeWork(
 		...key,
 		scoped: key.scoped && [...key.scoped],
 		roleModels,
-		allModels: key.scoped ? roleModels : key.catalogRevision ? key.allModels : [...key.allModels],
+		allModels: key.catalogRevision && !key.scoped ? key.allModels : [...key.allModels],
 		mruOrder: [...key.mruOrder],
 	};
 	const scope = yield* scopeFromInputs(settings, snapshot);
