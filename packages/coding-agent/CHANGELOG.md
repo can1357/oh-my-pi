@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- In supported versions of Tern, `^` model mentions show the model maker’s logo in the composer and sent messages, even when another provider hosts the model ([#24701](https://github.com/can1357/oh-my-pi/pull/24701) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Fixed
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
