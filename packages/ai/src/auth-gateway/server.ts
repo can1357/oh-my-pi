@@ -982,7 +982,8 @@ function scopeRouteOptions(opts: AuthGatewayRouteOptions, client: AuthGatewayCli
  * two routers in one process never share (or tear down) each other's.
  */
 export function createAuthGatewayRouter(hostOpts: AuthGatewayRouteOptions): AuthGatewayRouter {
-	const sessionStates = new AuthGatewaySessionStateStore();
+	const { sessionMemoryMb } = hostOpts;
+	const sessionStates = new AuthGatewaySessionStateStore(sessionMemoryMb && sessionMemoryMb * 1024 * 1024);
 	const route = async (req: Request, peer: string, client?: AuthGatewayClientScope): Promise<Response> => {
 		const pathname = new URL(req.url).pathname;
 		const opts = client ? scopeRouteOptions(hostOpts, client) : hostOpts;
