@@ -204,7 +204,10 @@ describe("llama.cpp Qwen4 thinking switch", () => {
 
 	it("keeps a nested whenThinking pin on the top-level switch when thinking is on", async () => {
 		expectFields(
-			await send({ reasoning: Effort.High }, { whenThinking: { reasoningDisableMode: "qwen-enable-thinking-false" } }),
+			await send(
+				{ reasoning: Effort.High },
+				{ whenThinking: { reasoningDisableMode: "qwen-enable-thinking-false" } },
+			),
 			{ enable_thinking: true, chat_template_kwargs: { preserve_thinking: true, reasoning_effort: "high" } },
 		);
 	});
