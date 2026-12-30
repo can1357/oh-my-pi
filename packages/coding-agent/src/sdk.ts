@@ -58,7 +58,7 @@ import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
-import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
+import { INTENT_FIELD, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
 import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi/snapcompact";
 import { discoverAdvisorConfigs } from "./advisor/config";
 import { cfgAdvisorEnabled } from "./advisor/settings";
@@ -6616,9 +6616,21 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			invalidateMedia();
 			refreshMediaRoster();
 			cfgMediaEnabled.listen(session, () => refreshMediaRoster());
-			let stencilAuth = peekStencilAuth(authStorage).status;
+			const stencilAuthKey = (): string => {
+				const auth = peekStencilAuth(authStorage);
+				if (auth.status !== "present") return auth.status;
+				const logins = authStorage.credentials
+					.list(STREAM_AUTH_PROVIDER)
+					.map(({ id, credential }) => [
+						id,
+						credential.type,
+						credential.type === "oauth" ? credential.access : credential.key,
+					]);
+				return JSON.stringify([auth.token ?? "", logins]);
+			};
+			let stencilAuth = stencilAuthKey();
 			unsubscribeMediaCredentials = authStorage.credentials.onGeneration(() => {
-				const status = peekStencilAuth(authStorage).status;
+				const status = stencilAuthKey();
 				const loggedIn = status !== stencilAuth && status !== "missing";
 				stencilAuth = status;
 				invalidateMedia();
