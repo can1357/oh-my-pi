@@ -143,16 +143,32 @@ export function loadPerfReport(dir: string, days: number, now = Date.now()): Per
 	}
 	try {
 		db.run("PRAGMA busy_timeout = 2000");
-		return queryReport(db, days, now);
+		const summary = new StackSummarizer();
+		const rows = db
+			.query<StackTime, [string, string]>(
+				`SELECT thread, stack, sum(self_us) AS us
+				 FROM stacks WHERE day >= ? AND stack != ?
+				 GROUP BY thread, stack`,
+			)
+			.iterate(new Date(reportSince(days, now)).toISOString().slice(0, 10), OTHER_STACK);
+		for (const row of rows) summary.add(row);
+		return queryReport(db, days, now, summary);
 	} finally {
 		db.close();
 	}
 }
 
-function queryReport(db: Database, days: number, now: number): PerfReport | undefined {
-	// Stacks are stored by UTC date. Use those same dates for window denominators and stalls.
-	const since = (Math.floor(now / DAY_MS) - days + 1) * DAY_MS;
-	const sinceDay = new Date(since).toISOString().slice(0, 10);
+/**
+ * Epoch ms a report over the `days` before `now` begins at. Stacks are stored by UTC date, so window
+ * denominators and stalls start on those same dates.
+ */
+export function reportSince(days: number, now: number): number {
+	return (Math.floor(now / DAY_MS) - days + 1) * DAY_MS;
+}
+
+/** The report of `db` over the `days` before `now`, whose stacks were added to `summary`; undefined without windows. */
+export function queryReport(db: Database, days: number, now: number, summary: StackSummarizer): PerfReport | undefined {
+	const since = reportSince(days, now);
 	const threads = db
 		.query<PerfThreadStats, [number]>(
 			`SELECT thread, count(*) AS windows, sum(wall_ms) AS sampledMs, sum(busy_ms) AS busyMs
@@ -160,14 +176,7 @@ function queryReport(db: Database, days: number, now: number): PerfReport | unde
 		)
 		.all(since);
 	if (threads.length === 0) return undefined;
-	const stacks = db
-		.query<StackTime, [string, string]>(
-			`SELECT thread, stack, sum(self_us) AS us
-			 FROM stacks WHERE day >= ? AND stack != ?
-			 GROUP BY thread, stack`,
-		)
-		.iterate(sinceDay, OTHER_STACK);
-	const { eaters, files, hotPaths, byTotal } = summarizeStacks(stacks);
+	const { eaters, files, hotPaths, byTotal } = summary.finish();
 	const durations = db
 		.query<{ ms: number }, [number]>("SELECT ms FROM stalls WHERE at >= ? ORDER BY ms")
 		.all(since)
@@ -236,7 +245,8 @@ function frameInfo(frame: string): FrameInfo {
 	return { tier: "own", file, token };
 }
 
-interface StackTime {
+/** On-CPU time of one folded stack on one thread. */
+export interface StackTime {
 	thread: string;
 	stack: string;
 	us: number;
@@ -260,15 +270,23 @@ function compressedPath(tokens: string[]): string {
 	return tokens.join(" → ");
 }
 
-function summarizeStacks(rows: Iterable<StackTime>): StackSummary {
-	const functions = new Map<string, FrameTime>();
-	const paths = new Map<string, PerfHotPath>();
-	const seen = new Set<FrameTime>();
-	const chain: FrameTime[] = [];
-	const tokens: string[] = [];
-	for (const { thread, stack, us } of rows) {
+/** Attributes the time of the stacks it is given to own-code callsites, files and call paths. */
+export class StackSummarizer {
+	readonly #functions = new Map<string, FrameTime>();
+	readonly #paths = new Map<string, PerfHotPath>();
+	readonly #seen = new Set<FrameTime>();
+	readonly #chain: FrameTime[] = [];
+	readonly #tokens: string[] = [];
+
+	/** Count one stack; the same stack may come in several rows. */
+	add({ thread, stack, us }: StackTime): void {
+		const functions = this.#functions;
+		const paths = this.#paths;
+		const seen = this.#seen;
+		const chain = this.#chain;
+		const tokens = this.#tokens;
 		const ms = us / 1e3;
-		if (ms <= 0) continue;
+		if (ms <= 0) return;
 		chain.length = 0;
 		let own: FrameTime | undefined;
 		let dep: FrameTime | undefined;
@@ -285,7 +303,7 @@ function summarizeStacks(rows: Iterable<StackTime>): StackSummary {
 			else if (stat.info.tier === "dep") dep = stat;
 		}
 		const leaf = chain.at(-1);
-		if (!leaf) continue;
+		if (!leaf) return;
 		const owner = own ?? dep ?? leaf;
 		owner.ownMs += ms;
 		const via = leaf.info.tier === "dep" ? leaf.info.file.slice("node_modules/".length) : leaf.info.token;
@@ -315,40 +333,43 @@ function summarizeStacks(rows: Iterable<StackTime>): StackSummary {
 		else paths.set(key, { thread, path, ms });
 	}
 
-	const ranked = Array.from(functions.values()).sort((a, b) => b.ownMs - a.ownMs);
-	const files = new Map<string, PerfFileStats>();
-	for (const stat of ranked) {
-		if (!stat.ownMs) break;
-		const file = stat.info.file;
-		const key = `${stat.thread}\0${file}`;
-		const entry = files.get(key);
-		if (entry) entry.ownMs += stat.ownMs;
-		else files.set(key, { file, thread: stat.thread, ownMs: stat.ownMs, topFrame: stat.frame });
-	}
-	const eaters = ranked.slice(0, TOP_EATERS).filter(row => row.ownMs >= 1);
-	for (const eater of eaters) {
-		if (!eater.leaves) continue;
-		let max = 0;
-		for (const [label, ms] of eater.leaves) {
-			if (ms > max && ms >= eater.ownMs * MIN_VIA_SHARE) {
-				eater.via = label;
-				max = ms;
+	/** The heaviest of everything added. */
+	finish(): StackSummary {
+		const ranked = Array.from(this.#functions.values()).sort((a, b) => b.ownMs - a.ownMs);
+		const files = new Map<string, PerfFileStats>();
+		for (const stat of ranked) {
+			if (!stat.ownMs) break;
+			const file = stat.info.file;
+			const key = `${stat.thread}\0${file}`;
+			const entry = files.get(key);
+			if (entry) entry.ownMs += stat.ownMs;
+			else files.set(key, { file, thread: stat.thread, ownMs: stat.ownMs, topFrame: stat.frame });
+		}
+		const eaters = ranked.slice(0, TOP_EATERS).filter(row => row.ownMs >= 1);
+		for (const eater of eaters) {
+			if (!eater.leaves) continue;
+			let max = 0;
+			for (const [label, ms] of eater.leaves) {
+				if (ms > max && ms >= eater.ownMs * MIN_VIA_SHARE) {
+					eater.via = label;
+					max = ms;
+				}
 			}
 		}
+		return {
+			eaters,
+			byTotal: ranked
+				.filter(row => row.info.tier === "own" && row.totalMs >= 1)
+				.sort((a, b) => b.totalMs - a.totalMs)
+				.slice(0, TOP_INCLUSIVE),
+			files: Array.from(files.values())
+				.sort((a, b) => b.ownMs - a.ownMs)
+				.slice(0, TOP_FILES),
+			hotPaths: Array.from(this.#paths.values())
+				.sort((a, b) => b.ms - a.ms)
+				.slice(0, TOP_PATHS),
+		};
 	}
-	return {
-		eaters,
-		byTotal: ranked
-			.filter(row => row.info.tier === "own" && row.totalMs >= 1)
-			.sort((a, b) => b.totalMs - a.totalMs)
-			.slice(0, TOP_INCLUSIVE),
-		files: Array.from(files.values())
-			.sort((a, b) => b.ownMs - a.ownMs)
-			.slice(0, TOP_FILES),
-		hotPaths: Array.from(paths.values())
-			.sort((a, b) => b.ms - a.ms)
-			.slice(0, TOP_PATHS),
-	};
 }
 
 /** Nearest-rank percentile of ascending `sorted`; 0 when empty. */

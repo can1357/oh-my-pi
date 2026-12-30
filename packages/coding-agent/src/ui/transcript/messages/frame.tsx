@@ -17,7 +17,9 @@ import { computed, type JSXNode, type Reactive, untrack } from "@oh-my-pi/pi-tui
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import type { TspTone } from "@oh-my-pi/pi-wire";
 import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../../session/transcript/messages";
+import type { SecretObfuscator } from "../../../secrets/obfuscator";
 import { cardExpansion } from "../expansion";
+import { providerDisplayText, providerMarkdown } from "../provider-text";
 
 /** The message a frame shows. */
 export interface FramedMessage {
@@ -43,6 +45,8 @@ export interface MessageFrameProps {
 	/** Clamp the body to this many lines while collapsed (and make the card collapsible). */
 	readonly collapseAfterLines?: number;
 	readonly renderer?: FrameRenderer;
+	/** Names the secrets of the text omp draws itself; a renderer's nodes stay as they are. */
+	readonly obfuscator?: () => SecretObfuscator | undefined;
 	readonly expanded: Reactive<boolean>;
 	readonly onToggle?: (expanded: boolean) => void;
 }
@@ -112,7 +116,7 @@ export function MessageFrame(props: MessageFrameProps): JSXNode {
 				})}
 				onToggle={toggle}
 			>
-				<md text={text} />
+				<md {...providerMarkdown(text, props.obfuscator?.())} />
 			</card>
 		));
 	};
@@ -123,10 +127,11 @@ export function CustomMessageBlock(props: {
 	message: FramedMessage & { readonly role?: string };
 	expanded: Reactive<boolean>;
 	renderer?: FrameRenderer;
+	obfuscator?: () => SecretObfuscator | undefined;
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
 	if (props.message.customType === LIVE_DELEGATION_MESSAGE_TYPE) {
-		const text = replaceTabs(messageText(props.message.content));
+		const text = providerDisplayText(replaceTabs(messageText(props.message.content)), props.obfuscator?.());
 		return (
 			<col role="omp.custom.delegation">
 				<text
@@ -147,6 +152,7 @@ export function CustomMessageBlock(props: {
 			role={hook ? "omp.hook" : "omp.custom"}
 			icon={hook ? "icon.extensionHook" : "icon.package"}
 			renderer={props.renderer}
+			obfuscator={props.obfuscator}
 			expanded={props.expanded}
 			onToggle={props.onToggle}
 		/>
@@ -170,6 +176,7 @@ export function HookMessageBlock(props: {
 	message: FramedMessage;
 	expanded: Reactive<boolean>;
 	renderer?: FrameRenderer;
+	obfuscator?: () => SecretObfuscator | undefined;
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
 	return (
@@ -178,6 +185,7 @@ export function HookMessageBlock(props: {
 			role="omp.hook"
 			collapseAfterLines={HOOK_COLLAPSED_LINES}
 			renderer={props.renderer}
+			obfuscator={props.obfuscator}
 			expanded={props.expanded}
 			onToggle={props.onToggle}
 		/>

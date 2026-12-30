@@ -212,7 +212,7 @@ test("live speech and delegations read as differently colored italic text in bot
 test("assistant Markdown masks placeholders in prose and inline code in both renderers", async () => {
 	const obfuscator = new SecretObfuscator([], "K".repeat(43));
 	const named = obfuscator.registerNamedSecret("deploy-token", "never-shown-secret-value");
-	const unknown = "$$C2FFEE$$";
+	const unknown = "$$C2FFEE7KQ4M2$$";
 	const partial = "$$C2FFE$";
 	const message = signal(
 		assistant([{ type: "text", text: `Both \`echo ${named}\` and ${unknown}, then ${partial}` }], 10),

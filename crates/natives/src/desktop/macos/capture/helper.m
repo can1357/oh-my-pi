@@ -418,7 +418,7 @@ static void Request(NSDictionary *request, dispatch_block_t done) {
 	}
 	if (!valid) { Failure(@"InvalidTarget", @"Malformed native capture request"); done(); return; }
 	if (!CGPreflightScreenCaptureAccess()) {
-		Failure(@"PermissionDenied", @"Screen Recording permission is not granted"); done(); return;
+		Failure(@"NotGranted", @"Screen Recording permission is not granted"); done(); return;
 	}
 	if (@available(macOS 14.0, *)) {
 		if (request[@"exactSample"]) {

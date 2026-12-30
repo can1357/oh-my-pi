@@ -6,7 +6,7 @@ import * as path from "node:path";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { clearCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
-import { streamSimple } from "@oh-my-pi/pi-ai/stream";
+import { __providerInFlightForTesting, streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type { Context } from "@oh-my-pi/pi-ai/types";
 import {
 	__physicalTargetSegmentsForTesting,
@@ -1544,6 +1544,8 @@ describe("Settings", () => {
 			registerMockApi();
 			const firstStarted = Promise.withResolvers<void>();
 			const releaseFirst = Promise.withResolvers<void>();
+			// The second request either queues behind the limit or, if the limit is ignored, reaches the provider.
+			const secondArrived = Promise.withResolvers<"queued" | "dispatched">();
 			let active = 0;
 			let maxActive = 0;
 			let calls = 0;
@@ -1555,7 +1557,7 @@ describe("Settings", () => {
 					if (call === 1) {
 						firstStarted.resolve();
 						await releaseFirst.promise;
-					}
+					} else secondArrived.resolve("dispatched");
 					active--;
 					return { content: [`reply ${call}`] };
 				},
@@ -1566,15 +1568,20 @@ describe("Settings", () => {
 
 			const firstResult = streamSimple(mock.model, context).result();
 			await firstStarted.promise;
-			const second = streamSimple(mock.model, context);
-			await Bun.sleep(20);
+			__providerInFlightForTesting.setWaitObserver(() => secondArrived.resolve("queued"));
+			try {
+				const second = streamSimple(mock.model, context);
 
-			expect(cfgProvidersMaxInFlightRequests.get(settings)).toEqual({ openai: 1 });
-			expect(mock.calls).toHaveLength(1);
+				expect(await secondArrived.promise).toBe("queued");
+				expect(cfgProvidersMaxInFlightRequests.get(settings)).toEqual({ openai: 1 });
+				expect(mock.calls).toHaveLength(1);
 
-			releaseFirst.resolve();
-			await Promise.all([firstResult, second.result()]);
-			expect(maxActive).toBe(1);
+				releaseFirst.resolve();
+				await Promise.all([firstResult, second.result()]);
+				expect(maxActive).toBe(1);
+			} finally {
+				__providerInFlightForTesting.setWaitObserver(undefined);
+			}
 		});
 
 		it.each([
