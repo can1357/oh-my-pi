@@ -18,10 +18,13 @@ async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
 }
 
 describe("isUnexpectedSocketCloseMessage", () => {
-	it.each(["Socket is closed", "Error: Socket is closed.", "The socket connection was closed unexpectedly"])(
-		"recognizes %s",
-		message => expect(isUnexpectedSocketCloseMessage(message)).toBe(true),
-	);
+	it.each([
+		"Socket is closed",
+		"Error: Socket is closed.",
+		"The socket connection was closed unexpectedly",
+		"connection lost after 41.0s, 32.0MB request body, no response received (ECONNRESET)",
+		"connection lost after 2.0s, no response received (ECONNRESET)",
+	])("recognizes %s", message => expect(isUnexpectedSocketCloseMessage(message)).toBe(true));
 
 	it("does not match socket wording embedded in an application error", () => {
 		expect(isUnexpectedSocketCloseMessage("validation failed because socket is closed to remote control")).toBe(
@@ -157,7 +160,8 @@ it.each([
 	["429 rests until 2099-09-01T09:44:51Z (quota)", "2099-09-01T09:44:51Z", undefined],
 ] as const)("parses %j with expected UTC conversion %s", (body, target, options) => {
 	const hint = extractRetryHint(undefined, body, options);
-	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(100);
+	// Time passes between the two clock reads. A wrong zone or date is off by hours.
+	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(minute);
 });
 
 it("only trusts an absolute reset over a relative hint when its timezone is known", () => {
@@ -186,12 +190,12 @@ it.each([
 	["Rate limited (retry-after: 2099-10-21 07:28:00Z)", "2099-10-21T07:28:00Z"],
 ] as const)("parses body retry-after date %j as UTC %s", (body, target) => {
 	const hint = extractRetryHint(undefined, body);
-	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(100);
+	expect(Math.abs((hint ?? NaN) - (Date.parse(target) - Date.now()))).toBeLessThan(minute);
 });
 
 it("parses obsolete asctime Retry-After headers in GMT regardless of host timezone", () => {
 	const hint = extractRetryHint(new Headers({ "retry-after": "Sun Nov  6 08:49:37 2099" }));
-	expect(Math.abs((hint ?? NaN) - (Date.parse("2099-11-06T08:49:37Z") - Date.now()))).toBeLessThan(100);
+	expect(Math.abs((hint ?? NaN) - (Date.parse("2099-11-06T08:49:37Z") - Date.now()))).toBeLessThan(minute);
 });
 
 it("clamps elapsed retry-after HTTP dates and accepts delimited numeric values without matching garbage", () => {

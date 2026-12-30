@@ -91,6 +91,12 @@ export interface AgentRef {
 	parentId?: string;
 	/** Identity of the live spawner, independent of its registry name. */
 	parentSessionKey?: string;
+	/**
+	 * `instanceKey` of the top-level session whose spawn tree this agent belongs to, at any depth; the agent ends with
+	 * it. Undefined for a top-level session and for an agent restored from disk. Main thread only: not mirrored to
+	 * workers.
+	 */
+	readonly ownerKey?: string;
 	status: AgentStatus;
 	/** Null exactly when parked/aborted. */
 	session: AgentSessionHandle | null;
@@ -167,6 +173,8 @@ export interface RegisterInput {
 	parentId?: string;
 	/** Live identity of the session that spawned this agent. */
 	parentSessionKey?: string;
+	/** See {@link AgentRef.ownerKey}. */
+	ownerKey?: string;
 	session: AgentSessionHandle | null;
 	sessionFile?: string | null;
 	/** Backend of a restored transcript without an attached session. */
@@ -293,6 +301,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			kind: input.kind,
 			parentId: input.parentId,
 			parentSessionKey: input.parentSessionKey,
+			ownerKey: input.ownerKey,
 			status: input.status ?? "running",
 			session: input.session,
 			sessionFile: input.sessionFile ?? null,
@@ -356,6 +365,7 @@ export class AgentRegistry implements AgentRegistryApi {
 			kind: current.kind,
 			parentId: current.parentId,
 			parentSessionKey: current.parentSessionKey,
+			ownerKey: current.ownerKey,
 			session: null,
 			sessionFile: current.sessionFile,
 			sessionStorage: agentTranscriptStorage(current),
