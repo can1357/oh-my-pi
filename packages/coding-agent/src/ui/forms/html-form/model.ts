@@ -141,6 +141,16 @@ function boxKey(box: TextBox): string {
 	return box.kind === "note" ? "note" : `${box.kind}:${box.field}`;
 }
 
+/** Map a bullet (code-point) offset back to a UTF-16 offset in `text`. */
+function unmaskCursor(text: string, cursor: number): number {
+	let i = 0;
+	for (let count = 0; count < cursor && i < text.length; count++) {
+		const cp = text.codePointAt(i)!;
+		i += cp > 0xffff ? 2 : 1;
+	}
+	return i;
+}
+
 function emptyAnswer(field: FormField): FieldAnswer {
 	const text = field.kind === "text" ? field.value : "";
 	const checked = field.kind === "choice" ? field.options.flatMap((o, i) => (o.checked ? [i] : [])) : [];
@@ -367,7 +377,7 @@ export class HtmlFormModel {
 		const active = this.#activeBox();
 		if (!active || boxKey(box) !== boxKey(active)) return;
 		const field = box.kind === "text" ? this.field(box.field) : undefined;
-		const apply = field?.kind === "text" && field.type === "password" ? applyMaskedEdit : applyEdit;
+		const secret = field?.kind === "text" && field.type === "password";
 		const line = this.#line(box);
 		const document = this.#document(box);
 		if (document) {
@@ -375,8 +385,9 @@ export class HtmlFormModel {
 			if (edit.from === edit.to && !edit.text) this.#editBox(box, { document, cursor: edit.cursor });
 			else this.#splice(box, edit.from, edit.to, edit.text, edit.cursor);
 		} else {
-			const next = apply(line, edit);
-			if (next) this.#editBox(box, next);
+			const next = secret ? applyMaskedEdit(line, edit) : applyEdit(line, edit);
+			if (next)
+				this.#editBox(box, secret ? { text: next.text, cursor: unmaskCursor(next.text, next.cursor) } : next);
 		}
 	}
 
