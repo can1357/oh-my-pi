@@ -291,6 +291,27 @@ describe("InputController keybinding setup", () => {
 		expect(t.editor.text()).toBe("");
 	});
 
+	it("keeps every separator of a pasted Windows path whose component starts with a shell metacharacter", async () => {
+		// Win+Shift+S puts `…\ScreenClip\{GUID}.png` on the clipboard and Windows Terminal pastes it as text.
+		for (const path of [
+			"C:\\Users\\me\\AppData\\Local\\Packages\\MicrosoftWindows.Client.Core_cw5n1h2txyewy\\TempState\\ScreenClip\\{1E235524-FEE4-4754-BDFB-140A3026D598}.png",
+			"\\\\server\\share\\(1)\\[draft]\\$shot.png",
+			'"C:\\My Pictures\\(2026)\\shot 1.png"',
+		]) {
+			const t = createContext();
+			deliverPastesToComposer(t);
+			const pasted = nextCall(t.fn.shell.paste);
+			const controller = new InputController(t.ctx);
+			const attach = vi.spyOn(controller, "handleImagePathPaste").mockResolvedValue();
+			controller.setupKeyHandlers();
+
+			enhancedTextPaste(t, path);
+			await pasted;
+			expect(attach).toHaveBeenCalledWith(path.replace(/^"|"$/g, ""));
+			expect(t.editor.text()).toBe("");
+		}
+	});
+
 	it("collapses a large enhanced text paste into the chip a bracketed paste makes", async () => {
 		const text = Array.from({ length: 12 }, (_, i) => `line ${i}`).join("\n");
 		const bracketed = wired();
