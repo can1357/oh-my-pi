@@ -323,6 +323,7 @@ describe("composer completion sources", () => {
 			source: createModelBrowserSource(Settings.isolated()),
 			registry: {
 				getAll: () => [model],
+				getWebSearchOnly: () => [],
 				getAvailable: () => (discovered ? [model] : []),
 				getError: () => undefined,
 				retryUnavailableDiscovery: () => (discovered ? undefined : discovery.promise),

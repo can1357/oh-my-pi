@@ -60,6 +60,7 @@ const registry: ModelHubRegistry = {
 	getError: () => undefined,
 	getAvailable: () => models,
 	getAll: () => models,
+	getWebSearchOnly: () => [],
 	authStorage: { keys: { source: () => undefined }, credentials: { list: () => [] } },
 	getDiscoverableProviders: () => [],
 	getProviderDiscoveryState: () => undefined,
@@ -231,7 +232,12 @@ describe("Gemini web rows reach the Web role (PR 20412)", () => {
 			accepts: model => (role === "web" ? model.webSearch !== undefined : model.webSearch === undefined),
 		}),
 	};
-	const webRegistry: ModelHubRegistry = { ...registry, getAll: () => [...models, vertex], getAvailable: () => models };
+	const webRegistry: ModelHubRegistry = {
+		...registry,
+		getAll: () => [...models, vertex],
+		getAvailable: () => models,
+		getWebSearchOnly: () => [vertex],
+	};
 	const vertexSelector = "google/gemini-2.5-flash";
 
 	let savedKey: string | undefined;
@@ -246,11 +252,16 @@ describe("Gemini web rows reach the Web role (PR 20412)", () => {
 
 	/** A hub assigning the Web role, opened through the Roles view as a user does. */
 	function assigningWeb() {
-		const hub = new ModelHubState(webSource, webRegistry, models.map(model => ({ model })), {
-			onAssign: () => true,
-			onUnassign: () => {},
-			onCancel: () => {},
-		});
+		const hub = new ModelHubState(
+			webSource,
+			webRegistry,
+			models.map(model => ({ model })),
+			{
+				onAssign: () => true,
+				onUnassign: () => {},
+				onCancel: () => {},
+			},
+		);
 		hub.clickSidebarEntry("roles");
 		const web = hub.rolesRows.findIndex(row => row.kind === "role" && row.role === "web");
 		for (let steps = 0; hub.roleIndex < web && steps < 20; steps++) hub.handleKey(keyFromRaw(DOWN));

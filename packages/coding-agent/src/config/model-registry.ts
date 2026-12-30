@@ -106,6 +106,7 @@ import { groupModelCandidates, resolveProviderModelReference } from "../config/m
 import { generateCodexAttestation } from "../live/attestation";
 import type { AuthStorage } from "../session/auth-storage";
 import { redactUrlForLog } from "../utils/redact-url";
+import { geminiModelAvailable } from "../web/search/providers/gemini-availability";
 import { END_SLICE, runSlicedWork } from "../utils/sliced-work";
 import type { SearchParams } from "../web/search/providers/base";
 import type { SearchResponse } from "../web/search/types";
@@ -5691,6 +5692,23 @@ export class ModelRegistry {
 	getAvailable(kind: ModelKind | "all" = "chat"): Model<Api>[] {
 		if (this.#mirrorFullSnapshotPending) this.#ensureFullSnapshot();
 		return this.getAvailableForProviders(new Set(this.#knownStaticProviders()), kind);
+	}
+
+	/**
+	 * Google models Gemini web search takes on GOOGLE_CLOUD_API_KEY alone. `getAvailable` lists `google` only with a
+	 * Developer API key, so these are not in it. Only the Web role takes them (webCandidatePool, the model browser).
+	 * A provider the disabledProviders setting lists stays out.
+	 */
+	getWebSearchOnly(): Model<Api>[] {
+		const disabled = getDisabledProviderIdsFromSettings(this.#settings);
+		const listed = new Set(this.getAvailable("all").map(model => `${model.provider}/${model.id}`));
+		return this.getAll("all").filter(
+			model =>
+				model.provider === "google" &&
+				!disabled.has(model.provider) &&
+				!listed.has(`${model.provider}/${model.id}`) &&
+				geminiModelAvailable(this.authStorage, model),
+		);
 	}
 
 	/**

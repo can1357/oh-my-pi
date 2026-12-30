@@ -41,9 +41,9 @@ import {
 	type ModelRoleLookup,
 	type ResolvedModelRoleValue,
 	type RoleAssignments,
+	scopedResolutionPool,
 	scopedRolePool,
 } from "../../../modes/view-model/overlays/model-browser";
-import { geminiModelAvailable } from "../../../web/search/providers/gemini-availability";
 import { type FrontierChart, frontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import type {
 	ModelHubCallbacks,
@@ -236,6 +236,8 @@ export class ModelHubState {
 	#roles: RoleAssignments = {};
 	readonly #searchIndex = new ModelSearchIndex();
 	#availableItems: ModelBrowserItem[] = [];
+	/** The Web role's Vertex-only rows, listed only while the Web role is assigned (see availableItems). */
+	#webRows: ModelBrowserItem[] = [];
 	#recentItems: ModelBrowserItem[] = [];
 	#recentSelectors: ReadonlySet<string> = new Set();
 	#candidateItems: ModelBrowserItem[] = [];
@@ -411,8 +413,12 @@ export class ModelHubState {
 		return this.#modelKindTab;
 	}
 
+	/**
+	 * The models the picker lists: the scope's available models, plus the Web role's Vertex-only rows while the Web
+	 * role is assigned. The terminal and the native picker both read this list, so filters and records agree.
+	 */
 	get availableItems(): readonly ModelBrowserItem[] {
-		return this.#availableItems;
+		return this.#assignedRole() === "web" ? [...this.#availableItems, ...this.#webRows] : this.#availableItems;
 	}
 
 	get candidateItems(): readonly ModelBrowserItem[] {
@@ -718,6 +724,7 @@ export class ModelHubState {
 		);
 		this.#configError = scope.error;
 		this.#roles = scope.roles;
+		this.#webRows = buildBrowserItems(this.registry.getWebSearchOnly());
 		this.#buildRolesRows();
 
 		const { mruOrder } = scope;
@@ -885,14 +892,14 @@ export class ModelHubState {
 					break;
 				}
 				this.browser.setShowProvider(false);
-				this.#setCandidateItems(this.#availableItems.filter(item => item.provider === entry.providerId));
+				this.#setCandidateItems(this.availableItems.filter(item => item.provider === entry.providerId));
 				break;
 			case "roles":
 				this.#roleIndex = Math.min(this.#roleIndex, Math.max(0, this.#rolesRows.length - 1));
 				break;
 			default:
 				this.browser.setShowProvider(true);
-				this.#setCandidateItems(this.#availableItems);
+				this.#setCandidateItems(this.availableItems);
 				break;
 		}
 	}
@@ -904,41 +911,25 @@ export class ModelHubState {
 	 * `accepts` is `acceptsTinyOrChat`), so a model is eligible when any chat-section role accepts
 	 * it — not only `default`. Kind-section models (image, judge, …) stay out. Regression: #20897.
 	 */
+	/** The role being assigned: a role row, or a fallback entry of a role chain. */
+	#assignedRole(): string | undefined {
+		const assigning = this.#assigning;
+		if (assigning?.kind === "role") return assigning.role;
+		if (assigning?.kind === "fallback" && !assigning.role.includes("/")) return assigning.role;
+		return undefined;
+	}
+
 	#setCandidateItems(items: ReadonlyArray<ModelBrowserItem>): void {
 		const assigning = this.#assigning;
-		const role =
-			assigning?.kind === "role" || (assigning?.kind === "fallback" && !assigning.role.includes("/"))
-				? assigning.role
-				: undefined;
+		const role = this.#assignedRole();
 		const chatFallback = assigning?.kind === "fallback" || assigning?.kind === "fallbackKey";
 		this.#candidateItems =
 			role !== undefined
-				? [...items, ...(role === "web" ? this.#webSearchOnlyItems() : [])].filter(item =>
-						this.source.getRoleInfo(role).accepts(item.model),
-					)
+				? items.filter(item => this.source.getRoleInfo(role).accepts(item.model))
 				: chatFallback
 					? items.filter(item => this.#acceptedByChatSectionRole(item.model))
 					: [...items];
 		this.#applyModelKind();
-	}
-
-	/**
-	 * Google models Gemini web search takes on GOOGLE_CLOUD_API_KEY alone. The registry lists `google` only with a
-	 * Developer API key, so the Web role's rows add these, as webCandidatePool (web/search/index.ts) does. Chat roles
-	 * never see them.
-	 */
-	#webSearchOnlyItems(): ModelBrowserItem[] {
-		const listed = new Set(this.#availableItems.map(item => item.selector));
-		const models = this.registry
-			.getAll("all")
-			.filter(
-				model =>
-					model.provider === "google" &&
-					!this.source.disabledProviders.includes(model.provider) &&
-					!listed.has(`${model.provider}/${model.id}`) &&
-					geminiModelAvailable(this.registry.authStorage, model),
-			);
-		return buildBrowserItems(models);
 	}
 
 	/** True when any chat-section role accepts `model` (chat or tiny kinds today). */
@@ -1137,8 +1128,12 @@ export class ModelHubState {
 	#roleForScope(role: string, scope: ModelRoleSelectionScope): ResolvedModelRoleValue {
 		const value = scope === "project" ? this.source.getProjectModelRole(role) : this.source.getGlobalModelRole(role);
 		const allModels = this.scoped
-			? scopedRolePool(
+			? scopedResolutionPool(
 					this.#scopedModels.map(entry => entry.model),
+					scopedRolePool(
+						this.#scopedModels.map(entry => entry.model),
+						this.registry,
+					),
 					this.registry,
 				)
 			: this.registry.getAll("all");
@@ -1470,7 +1465,7 @@ export class ModelHubState {
 	#startBrowsing(): void {
 		this.#focus = "list";
 		this.browser.setShowProvider(true);
-		this.#setCandidateItems(this.#availableItems);
+		this.#setCandidateItems(this.availableItems);
 		this.browser.setQuery("");
 	}
 

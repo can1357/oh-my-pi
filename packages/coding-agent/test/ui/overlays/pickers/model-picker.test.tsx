@@ -13,6 +13,7 @@ function registry(models: Model[], refresh: () => Promise<boolean>): ModelPicker
 		getError: () => undefined,
 		getAvailable: () => models,
 		getAll: () => models,
+		getWebSearchOnly: () => [],
 		refreshIfStale: refresh,
 		onCatalogLanded: () => () => {},
 	};
@@ -90,4 +91,3 @@ test("agent picker keeps suffix queries searchable and applies both modifiers wi
 		term.dispose();
 	}
 });
-

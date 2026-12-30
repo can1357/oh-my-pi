@@ -159,6 +159,8 @@ export interface ModelBrowserRegistry {
 	getError(): unknown;
 	getAvailable(kind?: ModelKind | "all"): Model[];
 	getAll(kind?: ModelKind | "all"): Model[];
+	/** Google models only the Web role takes (ModelRegistry.getWebSearchOnly). */
+	getWebSearchOnly(): Model[];
 }
 
 /** Resolved role assignment as displayed by the browser and the hub. */
@@ -337,6 +339,19 @@ export function scopedRolePool(scoped: ReadonlyArray<Model>, registry: ModelBrow
 		pool.push(model);
 	}
 	return pool;
+}
+
+/**
+ * The pool a `--models` scope's saved role values resolve against: the scope pool plus the Web role's Vertex-only
+ * rows. Those rows are chat-kind, so they stay out of the scope's auto-selection and chat listing (roleModels).
+ */
+export function scopedResolutionPool(
+	scoped: ReadonlyArray<Model>,
+	pool: ReadonlyArray<Model>,
+	registry: ModelBrowserRegistry,
+): Model[] {
+	const webOnly = registry.getWebSearchOnly().filter(model => !scoped.some(entry => modelsAreEqual(entry, model)));
+	return [...pool, ...webOnly];
 }
 
 /** Wrap raw models into browser items. */
@@ -573,7 +588,12 @@ function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyA
 	if (scopedModels.length > 0) {
 		try {
 			const pool = scopedRolePool(scopedModels, registry);
-			return { scoped: scopedModels, allModels: pool, roleModels: pool, error: undefined };
+			return {
+				scoped: scopedModels,
+				allModels: scopedResolutionPool(scopedModels, pool, registry),
+				roleModels: pool,
+				error: undefined,
+			};
 		} catch (cause) {
 			return { scoped: scopedModels, allModels: scopedModels, roleModels: scopedModels, error: errorMessage(cause) };
 		}
