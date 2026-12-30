@@ -21,6 +21,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
@@ -2557,6 +2558,60 @@ describe("ExtensionRunner", () => {
 				if (target?.includes(".md")) expect((await call).content).toEqual([{ type: "text", text: "ok" }]);
 				else await expect(call).rejects.toThrow(`Blocked: ${target}`);
 				expect(rec).toEqual([{ path: target ?? null, paths }]);
+			});
+		}
+
+		const bracketedSwap =
+			"@@:find\npublic enum State\n@@:rep\n[JsonConverter(typeof(StateConverter))]\npublic enum State\n";
+		const editModeCases: Array<{
+			name: string;
+			mode: "sloppy" | "apply_patch" | "magic";
+			input: string;
+			paths: string[];
+		}> = [
+			{
+				name: "a sloppy edit whose new text has a bracketed row",
+				mode: "sloppy",
+				input: `@@:open src/A.cs\n${bracketedSwap}`,
+				paths: ["src/A.cs"],
+			},
+			{
+				name: "a sloppy edit of two files",
+				mode: "sloppy",
+				input: `@@:open src/A.cs\n${bracketedSwap}@@:open "src/B all"\n@@:find\na\n@@:rep\nb\n`,
+				paths: ["src/A.cs", "src/B all"],
+			},
+			{
+				name: "an apply_patch move",
+				mode: "apply_patch",
+				input: "*** Begin Patch\n*** Update File: src/A.cs\n*** Move to: src/B.cs\n@@\n-a\n+b\n*** End Patch",
+				paths: ["src/A.cs", "src/B.cs"],
+			},
+			{
+				name: "a magic edit",
+				mode: "magic",
+				input: "# src/A.cs\nAdd this above the enum:\n[JsonConverter(typeof(StateConverter))]\n",
+				paths: ["src/A.cs"],
+			},
+		];
+		for (const { name, mode, input, paths } of editModeCases) {
+			it(`reports the edit tool's own targets to tool_call handlers for ${name}`, async () => {
+				const { runner } = await setup({
+					"edit-paths.ts": ext(`pi.on("tool_call", async event => {
+						globalThis.__rec.push({ path: event.input.path ?? null, paths: event.input.paths });
+						return { block: true, reason: "recorded" };
+					});`),
+				});
+				const session: ToolSession = {
+					cwd: tempDir.path(),
+					hasUI: false,
+					getSessionFile: () => null,
+					getSessionSpawns: () => null,
+					settings: Settings.isolated({ "edit.mode": mode }),
+				};
+				const edit = new ExtensionToolWrapper(new EditTool(session), runner);
+				await expect(edit.execute("call", { input })).rejects.toThrow("recorded");
+				expect(rec).toEqual([{ path: paths.length === 1 ? paths[0] : null, paths }]);
 			});
 		}
 
