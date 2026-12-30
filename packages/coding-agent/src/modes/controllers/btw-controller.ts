@@ -318,6 +318,16 @@ export class BtwController {
 	setViewReady(ready: boolean): void {
 		this.#transitioning = !ready;
 		if (!ready) {
+			// The parked prefix cannot retain a card whose streaming row will be rebuilt.
+			const stream = this.ctx.streaming?.block;
+			if (stream) {
+				const blocks = untrack(this.ctx.shell.transcript.blocks);
+				const start = blocks.indexOf(stream);
+				for (const card of this.#cardOrder.peek()) {
+					if (card.focusedAgentId !== undefined || card.detached || !card.duringReply || !card.block) continue;
+					if (start >= 0 && blocks.includes(card.block, start + 1)) this.#removeBlock(card);
+				}
+			}
 			this.#focus.set(undefined);
 			this.#historyOverlay?.close();
 			this.#visible = false;
@@ -2207,12 +2217,12 @@ export class BtwController {
 		}
 	}
 
-	/** Resolve all missing cards against one replay snapshot. A reply includes its tools up to the next user turn. */
+	/** Resolve missing cards against one replay snapshot. Only tool results connect consecutive replies. */
 	#insertionPoint(
 		shown: ReadonlySet<TranscriptBlock>,
 	): (card: SideCardView, next?: TranscriptBlock) => TranscriptBlock | undefined {
 		const positions = new Map<string, number>();
-		const anchors: { at: number; block: TranscriptBlock; reply: boolean }[] = [];
+		const anchors: { at: number; block: TranscriptBlock; role: string }[] = [];
 		for (const entry of this.#sessionManager.getBranch()) {
 			if (entry.type === "message") {
 				const block = this.ctx.transcriptBlocks.get(entry.message);
@@ -2221,7 +2231,7 @@ export class BtwController {
 					anchors.push({
 						at: entry.message.timestamp,
 						block,
-						reply: role === "assistant" || role === "toolResult",
+						role,
 					});
 			}
 			positions.set(entry.id, anchors.length);
@@ -2229,7 +2239,7 @@ export class BtwController {
 		const streaming = this.ctx.streaming;
 		const message = streaming?.message.peek();
 		if (streaming && message && shown.has(streaming.block)) {
-			anchors.push({ at: message.timestamp, block: streaming.block, reply: true });
+			anchors.push({ at: message.timestamp, block: streaming.block, role: "assistant" });
 		}
 		return (card, next) => {
 			let index = card.leafId === null ? undefined : positions.get(card.leafId);
@@ -2242,7 +2252,13 @@ export class BtwController {
 				if (next) return next;
 				return anchors.find(anchor => anchor.at > card.sentAt)?.block;
 			}
-			if (card.duringReply) while (anchors[index]?.reply) index++;
+			if (card.duringReply) {
+				if (anchors[index]?.role === "assistant") index++;
+				while (anchors[index]?.role === "toolResult") {
+					index++;
+					if (anchors[index]?.role === "assistant") index++;
+				}
+			}
 			return anchors[index]?.block;
 		};
 	}

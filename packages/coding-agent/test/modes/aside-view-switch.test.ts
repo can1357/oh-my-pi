@@ -14,6 +14,44 @@ useControllerEnv();
 beforeAll(() => initTheme());
 afterEach(disposeTestSessions);
 
+it.each([false, true])(
+	"restores an aside between consecutive replies when main finishes streaming offscreen (park=%p)",
+	async park => {
+		const h = await createModeHarness({ startTerminal: true });
+		const { mode, session } = h;
+		const worker = createTestSession();
+		spyOn(AgentLifecycleManager.global(), "ensureLive").mockResolvedValue(worker.session);
+		const first = createAssistantMessage("first reply");
+		const second = createAssistantMessage("second reply");
+		const answer = createAssistantMessage("aside answer");
+		spyOn(session, "runEphemeralTurn").mockResolvedValue({
+			replyText: "aside answer",
+			assistantMessage: answer,
+			messages: [answer],
+		});
+		try {
+			await session.sessionManager.appendMessage({ role: "user", content: "request", timestamp: Date.now() });
+			await mode.renderInitialMessages();
+			mode.initialChatRendered = park;
+			session.agent.state.isStreaming = true;
+			await mode.eventController.handleEvent({ type: "message_start", message: first });
+			expect(await mode.askBtwWhileWorking({ question: "side question", draft: { text: "side question" } })).toBe(
+				true,
+			);
+			await mode.focusAgentSession("Worker");
+			await session.sessionManager.appendMessage(first);
+			await session.sessionManager.appendMessage(second);
+			session.agent.state.isStreaming = false;
+			await mode.unfocusSession();
+			const labels = ["first reply", "side question", "second reply"];
+			const rows = mode.shell.transcript.blocks().map(block => nodeText(block.node));
+			expect(rows.flatMap(row => labels.filter(label => row.includes(label)))).toEqual(labels);
+		} finally {
+			await h.dispose();
+		}
+	},
+);
+
 it("restores a parked main card after an agent replay fails", async () => {
 	const h = await createModeHarness({ startTerminal: true });
 	const { mode } = h;
