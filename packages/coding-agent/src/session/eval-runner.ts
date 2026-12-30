@@ -49,6 +49,8 @@ export class EvalRunner {
 	readonly #disposeStarted = Promise.withResolvers<void>();
 	#staleKernelReleaseQueued = false;
 	#pendingKernelRelease: Promise<void> | undefined;
+	/** Masking of the last hidden run. Its values stay in the retained kernel, so later runs keep them masked too. */
+	#retainedHidden: HiddenExecution | undefined;
 
 	constructor(host: EvalRunnerHost, options: { kernelOwnerId: string }) {
 		this.#host = host;
@@ -63,6 +65,8 @@ export class EvalRunner {
 	): Promise<PythonResult> {
 		const excludeFromContext = options?.excludeFromContext === true;
 		const hidden = options?.hidden;
+		if (hidden) this.#retainedHidden = hidden;
+		const masking = hidden ?? this.#retainedHidden;
 		const recorded = hidden?.recorded ?? code;
 		const cwd = this.#host.sessionManager.getCwd();
 		this.assertExecutionAllowed();
@@ -78,8 +82,8 @@ export class EvalRunner {
 				});
 				this.assertExecutionAllowed();
 				if (hookResult?.result) {
-					const supplied = hidden
-						? { ...hookResult.result, output: hidden.mask(hookResult.result.output) }
+					const supplied = masking
+						? { ...hookResult.result, output: masking.mask(hookResult.result.output) }
 						: hookResult.result;
 					this.recordPythonResult(recorded, supplied, options);
 					return supplied;
@@ -93,8 +97,8 @@ export class EvalRunner {
 				interpreter: cfgPythonInterpreter.get(this.#host.settings)?.trim() || undefined,
 				settings: this.#host.settings,
 				onChunk,
-				sanitizeOutput: hidden?.mask,
-				sanitizeHoldback: hidden?.holdback,
+				sanitizeOutput: masking?.mask,
+				sanitizeHoldback: masking?.holdback,
 				signal: abortController.signal,
 				toolSession: this.#host.evalToolSession,
 			});

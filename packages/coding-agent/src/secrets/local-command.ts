@@ -6,7 +6,7 @@
 import { flattenRichText, type RichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToLlmText } from "../atoms/format";
 import { SECRET_MENTION_RE } from "../atoms/parse";
-import type { SecretObfuscator } from "./obfuscator";
+import { INPUT_MASK_CONTEXT_CHARS, type SecretObfuscator } from "./obfuscator";
 import { isMintedPlaceholderShape, PLACEHOLDER_RE } from "./placeholder";
 
 type SecretAtom = Extract<RichTextPart, { type: "secret" }>;
@@ -80,6 +80,28 @@ export function hasSecretChips(rich: RichText): boolean {
 	return found;
 }
 
+/** The placeholders a masked draft holds with the values they stand for, longest value first. */
+function carriedPlaceholders(obfuscator: SecretObfuscator, masked: string): [string, string][] {
+	const found = new Map<string, string>();
+	for (const match of masked.matchAll(new RegExp(PLACEHOLDER_RE.source, "g"))) {
+		const value = obfuscator.deobfuscate(match[0]);
+		if (value !== match[0]) found.set(value, match[0]);
+	}
+	return [...found].sort((a, b) => b[0].length - a[0].length);
+}
+
+/** `end` lowered so that no occurrence of `value` straddles it and none is still arriving before it. */
+function cutBeforeValue(text: string, value: string, from: number, end: number): number {
+	let cut = end;
+	for (let at = text.indexOf(value, from); at !== -1 && at < cut; at = text.indexOf(value, at + 1)) {
+		if (at + value.length > cut) cut = at;
+	}
+	for (let at = Math.max(from, text.length - value.length + 1); at < cut; at++) {
+		if (value.startsWith(text.slice(at))) return at;
+	}
+	return cut;
+}
+
 /** Put the real value of every chip, `@s:<id>` and placeholder back into a command draft. */
 export async function resolveLocalDraft(rich: RichText, session: LocalDraftSession): Promise<LocalDraft> {
 	// Saved secrets this session has not used yet are loaded first: that can replace the obfuscator.
@@ -132,6 +154,7 @@ export async function resolveLocalDraft(rich: RichText, session: LocalDraftSessi
 				const id = pieces[i + 1]!;
 				const secret = values.get(id);
 				if (secret !== undefined) restored.push(secret);
+				else unresolved = true;
 				out += `${pieces[i]}${secret ?? `@s:${id}`}${restorePlaceholders(pieces[i + 2]!)}`;
 			}
 			return out;
@@ -158,18 +181,37 @@ export async function resolveLocalDraft(rich: RichText, session: LocalDraftSessi
 	if (!obfuscator) return { kind: "plain" };
 	// Forced, so values stay masked with obfuscation switched off too.
 	const mask = (value: string) => obfuscator.withOutputRedaction(() => obfuscator.obfuscate(value));
-	if (restored.length === 0 && mask(text) === text) return { kind: "plain" };
+	const masked = mask(text);
+	if (restored.length === 0 && masked === text) return { kind: "plain" };
 	if (restored.some(value => mask(value) === value)) {
 		return { kind: "refused", reason: "Nothing ran: a hidden value in this command cannot be masked." };
 	}
+	// Output is masked as it streams, with only INPUT_MASK_CONTEXT_CHARS of released context: a lookbehind reading further cannot be checked.
+	if (obfuscator.lookbehindSpan() > INPUT_MASK_CONTEXT_CHARS) {
+		return {
+			kind: "refused",
+			reason: "Nothing ran: a secrets rule looks back further than hidden output can be checked.",
+		};
+	}
+	// A rule finds its value in the draft only with the context there; output and history have none. Each value the draft masked is therefore carried in as the placeholder it got.
+	const carried = carriedPlaceholders(obfuscator, masked);
+	const maskOutput = (value: string): string => {
+		let out = value;
+		for (const [secret, placeholder] of carried) out = out.replaceAll(secret, placeholder);
+		return mask(out);
+	};
 	return {
 		kind: "hidden",
 		text,
-		mask,
+		mask: maskOutput,
 		hide: code => ({
-			recorded: mask(code),
-			mask,
-			holdback: (text, from) => obfuscator.withOutputRedaction(() => obfuscator.streamPrefixEnd(text, from)),
+			recorded: maskOutput(code),
+			mask: maskOutput,
+			holdback: (text, from) => {
+				let end = obfuscator.withOutputRedaction(() => obfuscator.streamPrefixEnd(text, from));
+				for (const [secret] of carried) end = cutBeforeValue(text, secret, from, end);
+				return end;
+			},
 		}),
 	};
 }

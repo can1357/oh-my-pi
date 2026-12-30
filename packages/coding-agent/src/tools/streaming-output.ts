@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import type { AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import { formatBytes, materializeString, sanitizeText } from "@oh-my-pi/pi-utils";
+import { INPUT_MASK_CONTEXT_CHARS } from "../secrets/obfuscator";
 import { sanitizeWithOptionalSixelPassthrough } from "../utils/sixel-passthrough";
 import { formatRawOutputNotice } from "./output-meta-format";
 import type { ToolSession } from "./registry";
@@ -33,8 +34,15 @@ export const ARTIFACT_DEFAULT_HEAD_BYTES = 3 * 1024 * 1024;
 /** Upper bound on how far the rolling artifact tail may outgrow its budget between trims. */
 const ARTIFACT_TAIL_MAX_SLACK_BYTES = 4 * 1024 * 1024;
 
-/** Released raw input kept as masking context (UTF-16 code units); a lookbehind cannot see further back. */
-const INPUT_MASK_CONTEXT_CHARS = 4096;
+/**
+ * Raw input a masking sink may hold back while no cut point releases it. Past
+ * this the rest of the output is withheld: a value could otherwise be held
+ * without bound before the inline caps, the artifact and the preview see any of it.
+ */
+const INPUT_MASK_HOLD_CHARS = 64 * 1024;
+
+/** Stands in for the output withheld past {@link INPUT_MASK_HOLD_CHARS}. */
+const WITHHELD_NOTICE = "[output withheld: a hidden value could not be checked within the output hold limit]\n";
 
 const NL = "\n";
 
@@ -106,7 +114,8 @@ export interface OutputSinkOptions {
 	 * `from` in `text`, can be cut and masked now (a value still arriving stays
 	 * held). Text before `from` is already released raw input, given as context
 	 * (the last {@link INPUT_MASK_CONTEXT_CHARS} characters of it). The sink then
-	 * masks at its input, so no cap or window ever cuts an unmasked value.
+	 * masks at its input, so no cap or window ever cuts an unmasked value. Input
+	 * still held past its budget is withheld, and a notice stands in for it.
 	 */
 	sanitizeHoldback?: (text: string, from: number) => number;
 	/**
@@ -1033,6 +1042,8 @@ export class OutputSink {
 	#context = "";
 	/** Length of `#held` at the last scan that released nothing; 0 after a release. */
 	#fruitlessHeldLength = 0;
+	/** Set once held input passed {@link INPUT_MASK_HOLD_CHARS}: every later chunk is dropped. */
+	#withheld = false;
 	#privateArtifactChunks?: string[];
 	readonly #spillThreshold: number;
 	readonly #headLimit: number;
@@ -1143,25 +1154,19 @@ export class OutputSink {
 	 * `emitInline: false` keeps that representation out of the live callback.
 	 */
 	push(chunk: string, options?: { inline?: string; emitInline?: boolean }): void {
-		if (this.#finalized) return;
+		if (this.#finalized || this.#withheld) return;
 		chunk = sanitizeWithOptionalSixelPassthrough(chunk, text => sanitizeText(this.#normalizeCarriageReturns(text)));
 		let inline = options?.inline === undefined ? undefined : sanitizeText(options.inline);
 		const input = this.#inputMask;
 		if (input) {
 			if (inline === undefined) {
 				this.#held += chunk;
-				// A scan costs the whole held text. After one that released nothing,
-				// text without whitespace (no new cut point) waits until it doubles.
-				if (this.#held.length < 2 * this.#fruitlessHeldLength && !/\s/.test(chunk)) return;
-				const from = this.#context.length;
-				const end = input.holdback(this.#context + this.#held, from) - from;
-				if (end === 0) {
-					this.#fruitlessHeldLength = this.#held.length;
+				const released = this.#releaseHeld(chunk);
+				if (released === undefined) {
+					this.#checkHold();
 					return;
 				}
-				this.#fruitlessHeldLength = 0;
-				chunk = this.#maskReleased(this.#held.slice(0, end));
-				this.#held = this.#held.slice(end);
+				chunk = released;
 			} else {
 				this.#flushHeld();
 				chunk = this.#maskReleased(chunk);
@@ -1169,6 +1174,37 @@ export class OutputSink {
 			}
 		}
 		this.#accept(chunk, inline, options?.emitInline);
+		this.#checkHold();
+	}
+
+	/** Masked text the hold releases now, or undefined when no cut point releases any of it. */
+	#releaseHeld(chunk: string): string | undefined {
+		// A scan costs the whole held text. After one that released nothing,
+		// text without whitespace (no new cut point) waits until it doubles.
+		if (this.#held.length < 2 * this.#fruitlessHeldLength && !/\s/.test(chunk)) return undefined;
+		const from = this.#context.length;
+		const end = this.#inputMask!.holdback(this.#context + this.#held, from) - from;
+		if (end === 0) {
+			this.#fruitlessHeldLength = this.#held.length;
+			return undefined;
+		}
+		this.#fruitlessHeldLength = 0;
+		const released = this.#maskReleased(this.#held.slice(0, end));
+		this.#held = this.#held.slice(end);
+		return released;
+	}
+
+	/**
+	 * Withholds the rest of the output once held input passes its budget: no cut
+	 * point inside it released any of it, and releasing it unchecked could split a
+	 * value. The notice stands in for the withheld output.
+	 */
+	#checkHold(): void {
+		if (this.#held.length <= INPUT_MASK_HOLD_CHARS) return;
+		this.#held = "";
+		this.#fruitlessHeldLength = 0;
+		this.#withheld = true;
+		this.#accept(WITHHELD_NOTICE);
 	}
 
 	/** Mask and accept whatever input is still held; nothing more will complete it. */
