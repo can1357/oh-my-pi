@@ -658,7 +658,7 @@ async function unreadableImageReason(image: ImageContent): Promise<string | null
  * receives. Provider-file references displace inline bytes only on an API that
  * understands that provider's reference shape; another API falls back to data.
  * Two producers make the empty reference-backed shape:
- *   - `openai-responses-server.ts` `functionOutputContent()` represents a
+ *   - `openai-responses-server.ts` `inputImageContent()` represents a
  *     native `input_image` URL / file id as `{ data: "", url }` or
  *     `{ data: "", providerFile }`;
  *   - `blob-broker/service.ts` `frameSink` publishes lazy snapcompact frames as
@@ -779,11 +779,10 @@ async function replaceUnreadableNativeItem(
 /**
  * `undefined` when no replayed item carries an undecodable image.
  *
- * A corrupt image can bypass the generic `content` view entirely:
- * `openai-responses-server.ts` `inputContentParts()` retains only text for the
- * generic view and keeps the raw native item on `providerPayload`, which
- * `openai-shared.ts` `convertConversationMessages()` then replays verbatim in
- * place of that content. So the payload has to be walked in its own right.
+ * Checking the generic `content` view is not enough: `openai-responses-server.ts`
+ * `parseRequest()` also keeps the raw native item on `providerPayload`, which
+ * `openai-shared.ts` `buildResponsesInput()` then replays verbatim in place of
+ * that content. So the payload has to be walked in its own right.
  *
  * Rewriting the offending part in place — rather than dropping the payload — is
  * what keeps this safe: payload items also carry `compaction` /
@@ -831,8 +830,8 @@ async function dropUnreadableFromMessage(message: Message, model: Model): Promis
 	switch (message.role) {
 		case "user":
 		case "developer": {
-			// Both views matter, and they can disagree: a native input image is
-			// stripped out of generic content and survives only on the payload.
+			// Both views matter: a Responses upstream is sent the payload, any
+			// other one the generic content.
 			const content = Array.isArray(message.content)
 				? await replaceUnreadableContent(message.content, model)
 				: undefined;

@@ -8,12 +8,30 @@ import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { encodeResponse, encodeStream, parseRequest } from "@oh-my-pi/pi-ai/providers/openai-responses-server";
 import { buildResponsesInput } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import type { ResponseInput } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
-import type { AssistantMessage, AssistantMessageEvent, Context, ModelSpec, ToolCall } from "@oh-my-pi/pi-ai/types";
+import type {
+	Api,
+	AssistantMessage,
+	AssistantMessageEvent,
+	Context,
+	Model,
+	ModelSpec,
+	ToolCall,
+} from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import capturedCodex0154Tools from "./fixtures/codex-0154-additional-tools.json" with { type: "json" };
 import { createCodexModel } from "./helpers";
-import { assistant, eventsFor, readSse, type SseFrame, startMockGateway, streamOf, usage } from "./helpers/tai7";
+import {
+	assistant,
+	eventsFor,
+	readSse,
+	type SseFrame,
+	startGateway,
+	startMockGateway,
+	streamOf,
+	usage,
+} from "./helpers/tai7";
 
 const responsesModel = (id: string, spec: Partial<ModelSpec<"openai-responses">> = {}) =>
 	buildModel({
@@ -445,6 +463,30 @@ describe("openai-responses parseRequest", () => {
 		expect(replay.some(item => item.type === "function_call_output")).toBe(false);
 	});
 
+	it("keeps message images and files on a Responses session that cannot replay native history yet", () => {
+		const image = { type: "input_image", image_url: "data:image/png;base64,cmVk", detail: "high" };
+		const file = { type: "input_file", file_id: "file_report" };
+		const model = responsesModel("gpt-5.6-sol");
+		const { context } = parseRequest({
+			model: model.id,
+			input: [
+				{ type: "message", role: "user", content: [image] },
+				{ type: "message", role: "user", content: [file] },
+			],
+		});
+		const input = buildResponsesInput({
+			model,
+			context,
+			strictResponsesPairing: true,
+			supportsImageDetailOriginal: true,
+			nativeHistory: { replay: false, filterReasoning: false },
+		});
+		expect(input).toMatchObject([
+			{ role: "user", content: [image] },
+			{ role: "user", content: [file] },
+		]);
+	});
+
 	it("parses GA computer tools, calls, screenshot refs, forced choice, and include losslessly", () => {
 		const imageUrl = "https://example.invalid/capture/%E2%98%83.png?sig=a%2Fb+c&raw=✓";
 		const safetyChecks = [{ id: "safe_1", code: "confirm_domain", message: "Open example.invalid?" }];
@@ -553,11 +595,19 @@ describe("openai-responses parseRequest", () => {
 		};
 		const parsed = parseRequest({ model: "gpt-5.4", input: [nativeItem] });
 		expect(parsed.context.systemPrompt).toBeUndefined();
-		// The text carrier holds no `[image:` / `[file:` placeholders.
+		const reference = { type: "image", data: "", mimeType: "application/octet-stream" };
 		expect(parsed.context.messages).toMatchObject([
 			{
 				role: carrier,
-				content: text,
+				content: [
+					{ type: "text", text },
+					{
+						...reference,
+						detail: "original",
+						providerFile: { provider: "openai", id: "file_image_电脑/%2F" },
+					},
+					{ ...reference, detail: "auto", url: "https://example.invalid/image?sig=a%2Fb+✓" },
+				],
 				providerPayload: { type: "openaiResponsesHistory", items: [nativeItem], dt: true },
 			},
 		]);
@@ -1105,6 +1155,69 @@ describe("auth-gateway OpenAI Responses route", () => {
 		expect(await response.json()).toMatchObject({
 			error: { message: expect.stringContaining("require a Responses-compatible upstream model") },
 		});
+		expect(gw.mock.calls).toHaveLength(0);
+	});
+
+	const png = "cmVk";
+	const dataImage = { type: "input_image", image_url: `data:image/png;base64,${png}` };
+	const urlImage = { type: "input_image", image_url: "https://assets.example.invalid/red.png" };
+	const fileImage = { type: "input_image", file_id: "file_image_123" };
+	const file = { type: "input_file", filename: "report.pdf", file_data: "data:application/pdf;base64,JVBERi0=" };
+	const question = { type: "input_text", text: "What colour is it?" };
+	/** The body the gateway sends `model`'s provider for one message, which that provider then refuses. */
+	const upstreamBody = async (model: Model<Api>, role: string, content: unknown[]) => {
+		await using gw = await startGateway({
+			keys: { [model.provider]: "test-key" },
+			resolveModel: () => model,
+			upstream: () => Response.json({ error: { type: "invalid_request_error", message: "stop" } }, { status: 400 }),
+		});
+		const response = await gw.post("/v1/responses", { model: model.id, input: [{ type: "message", role, content }] });
+		await response.text();
+		return JSON.stringify(gw.calls[0]?.json);
+	};
+	const claude = getBundledModel<"anthropic-messages">("anthropic", "claude-sonnet-4-5");
+
+	it.each(["user", "developer", "system"])("sends a %s message's images to a Claude model", async role => {
+		const body = await upstreamBody(claude, role, [question, dataImage, urlImage]);
+		expect(body).toContain(question.text);
+		expect(body).toContain(JSON.stringify({ type: "base64", media_type: "image/png", data: png }));
+		expect(body).toContain(JSON.stringify({ type: "url", url: urlImage.image_url }));
+	});
+
+	it("sends an image-only user message to a Claude model", async () => {
+		expect(await upstreamBody(claude, "user", [dataImage])).toContain(
+			JSON.stringify({ type: "base64", media_type: "image/png", data: png }),
+		);
+	});
+
+	it.each([
+		["openai", responsesModel("gpt-5.6-sol")],
+		["openrouter", buildModel({ ...responsesModel("vendor/model"), api: "openrouter", provider: "openrouter" })],
+	] as const)("replays message files natively to %s", async (_name, model) => {
+		expect(await upstreamBody(model, "user", [question, file, dataImage])).toContain(
+			JSON.stringify([question, file, dataImage]).slice(1, -1),
+		);
+	});
+
+	it.each([
+		{ name: "an OpenAI file id", block: fileImage, error: "require a Responses-compatible upstream model" },
+		{ name: "an input_file", block: file, error: "input_file blocks require a Responses-compatible" },
+		{ name: "an image URL its API has no field for", block: urlImage, error: "Image URLs are not supported" },
+		{
+			name: "an inline image on a text-only model",
+			block: dataImage,
+			error: "requires an upstream model that accepts images",
+		},
+	])("rejects a message with $name before dispatch", async ({ block, error }) => {
+		await using gw = await startMockGateway({ provider: "openai", id: "mock/media" });
+		for (const role of ["user", "developer", "system"]) {
+			const response = await gw.post("/v1/responses", {
+				model: "mock/media",
+				input: [{ type: "message", role, content: [question, block] }],
+			});
+			expect(response.status).toBe(400);
+			expect(await response.json()).toMatchObject({ error: { message: expect.stringContaining(error) } });
+		}
 		expect(gw.mock.calls).toHaveLength(0);
 	});
 

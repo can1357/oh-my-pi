@@ -161,19 +161,52 @@ type InputBlockUnion =
 	| OpenAIResponsesInputImageBlock
 	| OpenAIResponsesInputFileBlock;
 
-/** Walk an input message's content array and retain only text for the generic view.
- * Native image/file references are preserved on the message provider payload. */
-function inputContentParts(blocks: OpenAIResponsesInputContent[] | string | undefined): string | TextContent[] {
+/**
+ * Convert an `input_image` block: a data URI becomes inline bytes; an image URL
+ * or OpenAI file id becomes a reference with empty `data`. `undefined` when the
+ * block names no source.
+ */
+function inputImageContent(block: {
+	image_url?: unknown;
+	file_id?: unknown;
+	detail?: unknown;
+}): ImageContent | undefined {
+	const detail: Pick<ImageContent, "detail"> =
+		block.detail === "auto" || block.detail === "low" || block.detail === "high" || block.detail === "original"
+			? { detail: block.detail }
+			: {};
+	const reference: ImageContent = { type: "image", data: "", mimeType: "application/octet-stream", ...detail };
+	const url = asString(block.image_url);
+	if (url) {
+		const decoded = decodeDataUri(url);
+		return decoded ? { type: "image", ...decoded, ...detail } : { ...reference, url };
+	}
+	const id = asString(block.file_id);
+	return id ? { ...reference, providerFile: { provider: "openai", id } } : undefined;
+}
+
+/**
+ * Convert an input message's content to generic text and image parts.
+ *
+ * `input_file` has no generic form: it survives only on the message's provider
+ * payload, and the gateway route rejects it for upstreams that do not replay that.
+ */
+function inputContentParts(
+	blocks: OpenAIResponsesInputContent[] | string | undefined,
+): string | (TextContent | ImageContent)[] {
 	if (typeof blocks === "string") return blocks;
 	if (!blocks) return [];
-	const parts: TextContent[] = [];
+	const parts: (TextContent | ImageContent)[] = [];
 	for (const raw of blocks) {
 		const block = raw as InputBlockUnion;
 		if (block.type === "input_text" || block.type === "text") {
 			parts.push({ type: "text", text: block.text });
+		} else if (block.type === "input_image") {
+			const image = inputImageContent(block);
+			if (image) parts.push(image);
 		}
 	}
-	return parts.length === 1 ? parts[0].text : parts;
+	return parts.length === 1 && parts[0].type === "text" ? parts[0].text : parts;
 }
 
 type OutputBlockUnion =
@@ -319,28 +352,8 @@ function functionOutputContent(output: string | readonly unknown[] | undefined):
 		}
 		if (blockType === "input_image") {
 			flushLegacyText();
-			const imageUrl = asString(raw.image_url) || undefined;
-			const decoded = imageUrl ? decodeDataUri(imageUrl) : undefined;
-			const detail =
-				raw.detail === "auto" || raw.detail === "low" || raw.detail === "high" || raw.detail === "original"
-					? raw.detail
-					: undefined;
-			if (decoded) {
-				content.push({ type: "image", ...decoded, ...(detail ? { detail } : {}) });
-			} else {
-				const referenceImage: ImageContent = {
-					type: "image",
-					data: "",
-					mimeType: "application/octet-stream",
-					...(detail ? { detail } : {}),
-				};
-				if (imageUrl) {
-					content.push({ ...referenceImage, url: imageUrl });
-				} else {
-					const fileId = asString(raw.file_id) || undefined;
-					if (fileId) content.push({ ...referenceImage, providerFile: { provider: "openai", id: fileId } });
-				}
-			}
+			const image = inputImageContent(raw);
+			if (image) content.push(image);
 		}
 	}
 	flushLegacyText();
@@ -387,7 +400,10 @@ export function parseRequest(body: unknown, headers?: Headers): ParsedRequest {
 				switch (msg.role) {
 					case "system": {
 						const content = inputContentParts(msg.content as OpenAIResponsesInputContent[] | string | undefined);
-						const flat = typeof content === "string" ? content : content.map(part => part.text).join("");
+						const flat =
+							typeof content === "string"
+								? content
+								: content.map(part => (part.type === "text" ? part.text : "")).join("");
 						const hasNativeRefs =
 							Array.isArray(msg.content) &&
 							msg.content.some(part => part.type === "input_image" || part.type === "input_file");

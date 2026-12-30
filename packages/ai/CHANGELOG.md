@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The auth gateway's `/v1/responses` now forwards message images to compatible models and returns `400` for attachments it cannot translate instead of silently dropping them ([#25053](https://github.com/can1357/oh-my-pi/issues/25053)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
