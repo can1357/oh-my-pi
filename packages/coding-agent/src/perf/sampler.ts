@@ -16,10 +16,11 @@
  */
 import { agentPauseGate } from "@oh-my-pi/pi-agent-core";
 import { getPerfDir, logger } from "@oh-my-pi/pi-utils";
-import { effect } from "../config/registry";
+import { effect, effectsSettings } from "../config/registry";
 import { pingPerfDaemon } from "../daemon/modules/perf";
 import type { AgentSessionEvent } from "../session/agent-session-events";
 import { captureWindow } from "./capture";
+import { perfPushTarget } from "./digest";
 import { PERF_CHANNEL, type PerfChannelMessage, type PerfWindow } from "./protocol";
 import { cfgDevPerfSampling } from "./settings";
 import { appendWal, walPath } from "./wal";
@@ -166,7 +167,10 @@ class PerfSampler {
 		const now = Date.now();
 		if (now - this.#lastPingAt < PING_INTERVAL_MS) return;
 		this.#lastPingAt = now;
-		pingPerfDaemon(getPerfDir()).catch(error => logger.debug("perf: daemon ping failed", { error: String(error) }));
+		const settings = effectsSettings();
+		pingPerfDaemon(getPerfDir(), settings && perfPushTarget(settings)).catch(error =>
+			logger.debug("perf: daemon ping failed", { error: String(error) }),
+		);
 	}
 
 	#record(window: PerfWindow): void {

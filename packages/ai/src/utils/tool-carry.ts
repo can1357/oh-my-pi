@@ -1,5 +1,5 @@
 import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
-import type { Model } from "../types";
+import type { AssistantMessage, Model } from "../types";
 
 /**
  * Whether `model` sends Responses `additional_tools` items: the OpenAI Responses API on a host the
@@ -26,4 +26,29 @@ export function sendsAdditionalTools(model: Model): boolean {
 export function carriesToolChanges(model: Model): boolean {
 	const compat = model.compat as { supportsMidConversationToolChanges?: boolean } | undefined;
 	return compat?.supportsMidConversationToolChanges === true || sendsAdditionalTools(model);
+}
+
+/**
+ * The catalog's `tool-redefinition` for `model` where it carries tool changes, at the provider's own
+ * endpoint: a proxy could drop the new definition with a 200 and leave the model on the old one,
+ * which no rejection latch would notice.
+ */
+export function toolRedefinition(model: Model): "any" | "added" | undefined {
+	if (!carriesToolChanges(model) || (model.baseUrl && !isCatalogEndpointUrl(model, model.baseUrl))) return undefined;
+	return (model.compat as { toolRedefinition?: "any" | "added" } | undefined)?.toolRedefinition;
+}
+
+/**
+ * Which tools a carried change may redefine (new schema or description under the same name) for
+ * `model` over a transcript ({@link toolRedefinition}). The others keep their definition until the
+ * head folds.
+ */
+export function redefinableTools(model: Model, messages: readonly object[]): (name: string) => boolean {
+	const scope = toolRedefinition(model);
+	if (scope !== "added") return () => scope === "any";
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const { responsesToolControls } = messages[index] as Partial<AssistantMessage>;
+		if (responsesToolControls) return name => !responsesToolControls.declared.includes(name);
+	}
+	return () => true;
 }

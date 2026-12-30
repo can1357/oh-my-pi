@@ -1,7 +1,7 @@
 //! N-API wrappers and streaming support for jsdiff-compatible diff primitives.
 //!
 //! The Myers, line, word, and structured-patch implementation lives in
-//! `omp-diff`. This module preserves JavaScript's UTF-16 code units at the
+//! `stencil-diff`. This module preserves JavaScript's UTF-16 code units at the
 //! N-API boundary and owns the incremental [`DiffStream`] state.
 //!
 //! # Example
@@ -14,9 +14,11 @@
 
 use std::{fs::File, io::Read, path::PathBuf, sync::Arc};
 
+use gix_imara_diff::{Algorithm, Diff, InternedInput};
 use napi::{JsString, bindgen_prelude::*};
 use napi_derive::napi;
 use parking_lot::Mutex;
+use stencil_diff::{Change, HunkLine, Run, diff_line_tokens, line_tokens_utf16};
 use xutf::{DecodeError, Incomplete, REPLACEMENT_CHARACTER};
 
 use crate::{js, task};
@@ -93,7 +95,7 @@ pub struct DiffStreamProgress {
 	pub too_large:           bool,
 }
 
-/// Exact line-diff output produced when a [`DiffStream`] finishes.
+/// Line-diff output produced when a [`DiffStream`] finishes.
 #[napi(object)]
 pub struct DiffStreamResult {
 	/// Line-token Myers runs used to align the complete files.
@@ -121,15 +123,22 @@ pub fn diff_lines(old_text: JsString, new_text: JsString) -> Result<Vec<DiffChan
 }
 
 fn diff_lines_impl(old_text: &[u16], new_text: &[u16]) -> Vec<DiffChange> {
-	omp_diff::diff_lines_u16(old_text, new_text)
+	let old = line_tokens_utf16(old_text);
+	let new = line_tokens_utf16(new_text);
+	let runs = diff_line_tokens(&old, &new);
+	stencil_diff::build_changes(&runs, &old, &new, |tokens| tokens.concat())
 		.into_iter()
-		.map(|change| DiffChange {
-			value:   change.value.into(),
-			count:   change.count,
-			added:   change.added,
-			removed: change.removed,
-		})
+		.map(diff_change)
 		.collect()
+}
+
+fn diff_change(change: Change<Vec<u16>>) -> DiffChange {
+	DiffChange {
+		value:   change.value.into(),
+		count:   change.count,
+		added:   change.added,
+		removed: change.removed,
+	}
 }
 
 /// Diff `oldText.split("\n")` against `newText.split("\n")` with jsdiff
@@ -142,8 +151,9 @@ fn diff_lines_impl(old_text: &[u16], new_text: &[u16]) -> Vec<DiffChange> {
 pub fn diff_line_runs(old_text: JsString, new_text: JsString) -> Result<Vec<DiffRun>> {
 	let old_text = js::utf16(old_text)?;
 	let new_text = js::utf16(new_text)?;
-	let (old_ids, new_ids) = line_ids(&old_text, &new_text);
-	Ok(diff_runs(omp_diff::myers_diff(&old_ids, &new_ids)))
+	let old = split_lines(&old_text);
+	let new = split_lines(&new_text);
+	Ok(diff_runs(diff_line_tokens(&old, &new)))
 }
 
 /// [`diff_line_runs`] bounded to `max_edits` added or removed lines.
@@ -160,18 +170,17 @@ pub fn diff_line_runs_within(
 ) -> Result<Option<Vec<DiffRun>>> {
 	let old_text = js::utf16(old_text)?;
 	let new_text = js::utf16(new_text)?;
-	let (old_ids, new_ids) = line_ids(&old_text, &new_text);
-	Ok(omp_diff::myers_diff_within(&old_ids, &new_ids, max_edits as usize).map(diff_runs))
+	let old = split_lines(&old_text);
+	let new = split_lines(&new_text);
+	Ok(stencil_diff::diff_line_tokens_bounded(&old, &new, max_edits as usize).map(diff_runs))
 }
 
-/// Interned ids of `text.split("\n")` for both sides.
-fn line_ids(old_text: &[u16], new_text: &[u16]) -> (Vec<u32>, Vec<u32>) {
-	let old_tokens: Vec<&[u16]> = old_text.split(|&unit| unit == LF).collect();
-	let new_tokens: Vec<&[u16]> = new_text.split(|&unit| unit == LF).collect();
-	omp_diff::intern(&old_tokens, &new_tokens)
+/// Unlike `diffLines`, `text.split("\n")` always includes the final field.
+fn split_lines(text: &[u16]) -> Vec<&[u16]> {
+	text.split(|&unit| unit == LF).collect()
 }
 
-fn diff_runs(runs: Vec<omp_diff::Run>) -> Vec<DiffRun> {
+fn diff_runs(runs: Vec<Run>) -> Vec<DiffRun> {
 	runs
 		.into_iter()
 		.map(|run| DiffRun { count: run.count, added: run.added, removed: run.removed })
@@ -343,8 +352,9 @@ impl DiffStreamState {
 	}
 }
 
-/// Incrementally ingests old/new text and computes an exact line diff on a
-/// worker thread once both sides finish.
+/// Incrementally ingests old/new text and computes a line diff on a worker
+/// thread once both sides finish, with the limits of
+/// [`structured_patch_hunks`].
 ///
 /// Complete lines are observable during ingestion. Only equal leading lines
 /// are declared stable before EOF; future input can change Myers alignment
@@ -472,7 +482,7 @@ impl DiffStream {
 		}))
 	}
 
-	/// Compute exact Myers runs and unified hunks off the JavaScript thread.
+	/// Compute line runs and unified hunks off the JavaScript thread.
 	#[napi]
 	pub fn finish(&self, context: Option<u32>) -> Result<task::Promise<DiffStreamResult>> {
 		let state = self.state.lock();
@@ -534,20 +544,9 @@ fn read_file_into_stream(
 }
 
 fn stream_result(old_text: &[u16], new_text: &[u16], context: Option<u32>) -> DiffStreamResult {
-	let old_tokens = omp_diff::line_tokens_u16(old_text);
-	let new_tokens = omp_diff::line_tokens_u16(new_text);
-	let runs = omp_diff::line_runs_u16(old_text, new_text);
-	let exposed_runs = runs
-		.iter()
-		.map(|run| DiffRun { count: run.count, added: run.added, removed: run.removed })
-		.collect();
-	let hunks =
-		omp_diff::structured_patch_hunks_from_runs_u16(context, &old_tokens, &new_tokens, &runs)
-			.into_iter()
-			.map(patch_hunk)
-			.collect();
+	let (hunks, runs) = hunks_and_runs(old_text, new_text, context);
 	DiffStreamResult {
-		runs: exposed_runs,
+		runs: diff_runs(runs),
 		hunks,
 		old_ends_newline: old_text.last() == Some(&LF),
 		new_ends_newline: new_text.last() == Some(&LF),
@@ -561,6 +560,11 @@ fn stream_result(old_text: &[u16], new_text: &[u16], context: Option<u32>) -> Di
 /// Unified-diff hunks with jsdiff
 /// `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`
 /// semantics. `context` defaults to 4 like jsdiff.
+///
+/// Past 5,120 added plus removed lines, the hunks still turn the old text into
+/// the new one, but they can differ from jsdiff's. Files with moved or repeated
+/// blocks can then show noticeably more changed lines, and distant edits in
+/// them can end up in one hunk.
 #[napi]
 pub fn structured_patch_hunks(
 	old_text: JsString,
@@ -569,28 +573,100 @@ pub fn structured_patch_hunks(
 ) -> Result<Vec<PatchHunk>> {
 	let old_text = js::utf16(old_text)?;
 	let new_text = js::utf16(new_text)?;
-	Ok(structured_patch_hunks_impl(&old_text, &new_text, context))
+	Ok(hunks_and_runs(&old_text, &new_text, context).0)
 }
 
-fn structured_patch_hunks_impl(
+/// Most added plus removed lines [`line_runs`] diffs exactly.
+const MAX_EXACT_EDITS: usize = 5_120;
+
+/// Line runs matching jsdiff up to [`MAX_EXACT_EDITS`]. The exact diff takes
+/// time quadratic in the edits, so larger ones use a Myers diff with cost
+/// limits like git's.
+fn line_runs(old: &[&[u16]], new: &[&[u16]]) -> Vec<Run> {
+	let mut input = InternedInput::default();
+	input.update_before(old.iter().copied());
+	input.update_after(new.iter().copied());
+	// Most large rewrites are known to be past the limit without the exact diff.
+	if min_edits(&input) <= MAX_EXACT_EDITS
+		&& let Some(runs) =
+			stencil_diff::diff_line_tokens_bounded(&input.before, &input.after, MAX_EXACT_EDITS)
+	{
+		return runs;
+	}
+	cost_limited_runs(&input)
+}
+
+/// A lower bound on the added plus removed lines of any diff: how often each
+/// line occurs more on one side than on the other.
+fn min_edits(input: &InternedInput<&[u16]>) -> usize {
+	let mut surplus = vec![0_i32; input.interner.num_tokens() as usize];
+	for token in &input.before {
+		surplus[token.0 as usize] += 1;
+	}
+	for token in &input.after {
+		surplus[token.0 as usize] -= 1;
+	}
+	surplus
+		.iter()
+		.map(|count| count.unsigned_abs() as usize)
+		.sum()
+}
+
+fn cost_limited_runs(input: &InternedInput<&[u16]>) -> Vec<Run> {
+	let mut runs = Vec::new();
+	let mut push = |count: u32, added, removed| {
+		if count > 0 {
+			runs.push(Run { count, added, removed });
+		}
+	};
+	let mut old_pos = 0;
+	for hunk in Diff::compute(Algorithm::Myers, input).hunks() {
+		push(hunk.before.start - old_pos, false, false);
+		push(hunk.before.end - hunk.before.start, false, true);
+		push(hunk.after.end - hunk.after.start, true, false);
+		old_pos = hunk.before.end;
+	}
+	push(input.before.len() as u32 - old_pos, false, false);
+	runs
+}
+
+fn hunks_and_runs(
 	old_text: &[u16],
 	new_text: &[u16],
 	context: Option<u32>,
-) -> Vec<PatchHunk> {
-	omp_diff::structured_patch_hunks_u16(old_text, new_text, context)
+) -> (Vec<PatchHunk>, Vec<Run>) {
+	let old = line_tokens_utf16(old_text);
+	let new = line_tokens_utf16(new_text);
+	let runs = line_runs(&old, &new);
+	let hunks = stencil_diff::structured_patch_hunk_rows(context, &old, &new, &runs)
 		.into_iter()
-		.map(patch_hunk)
-		.collect()
+		.map(|hunk| PatchHunk {
+			old_start: hunk.old_start,
+			old_lines: hunk.old_lines,
+			new_start: hunk.new_start,
+			new_lines: hunk.new_lines,
+			lines:     hunk.lines.into_iter().map(patch_line).collect(),
+		})
+		.collect();
+	(hunks, runs)
 }
 
-fn patch_hunk(hunk: omp_diff::Hunk) -> PatchHunk {
-	PatchHunk {
-		old_start: hunk.old_start,
-		old_lines: hunk.old_lines,
-		new_start: hunk.new_start,
-		new_lines: hunk.new_lines,
-		lines:     hunk.lines.into_iter().map(Utf16String::from).collect(),
-	}
+fn patch_line(line: HunkLine<'_, [u16]>) -> Utf16String {
+	let (prefix, text) = match line {
+		HunkLine::Context(text) => (b' ', text),
+		HunkLine::Removed(text) => (b'-', text),
+		HunkLine::Added(text) => (b'+', text),
+		HunkLine::NoNewlineAtEof => {
+			return "\\ No newline at end of file"
+				.encode_utf16()
+				.collect::<Vec<_>>()
+				.into();
+		},
+	};
+	let mut out = Vec::with_capacity(1 + text.len());
+	out.push(u16::from(prefix));
+	out.extend_from_slice(text);
+	out.into()
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -610,15 +686,57 @@ pub fn diff_words(old_text: JsString, new_text: JsString) -> Result<Vec<DiffChan
 }
 
 fn diff_words_impl(old_text: &[u16], new_text: &[u16]) -> Vec<DiffChange> {
-	omp_diff::diff_words_u16(old_text, new_text)
+	stencil_diff::word_changes_utf16(old_text, new_text, is_word_char)
 		.into_iter()
-		.map(|change| DiffChange {
-			value:   change.value.into(),
-			count:   change.count,
-			added:   change.added,
-			removed: change.removed,
-		})
+		.map(diff_change)
 		.collect()
+}
+
+/// Extend jsdiff's Latin class to keep words in other spaced scripts intact.
+fn is_word_char(ch: char) -> bool {
+	let cp = u32::from(ch);
+	stencil_diff::is_word_char(ch)
+		|| (!is_unspaced_script(cp) && (ch.is_alphanumeric() || is_word_mark(cp)))
+}
+
+/// Scripts written without spaces between words: Thai, Lao, Myanmar, Khmer,
+/// the Tai scripts, CJK ideographs and symbols, kana, Bopomofo, and Yi.
+const fn is_unspaced_script(cp: u32) -> bool {
+	matches!(cp,
+		0x0E00..=0x0EFF // Thai, Lao
+		| 0x1000..=0x109F // Myanmar
+		| 0x1780..=0x17FF // Khmer
+		| 0x1950..=0x19FF // Tai Le, New Tai Lue, Khmer Symbols
+		| 0x1A20..=0x1AAF // Tai Tham
+		| 0x2E80..=0x2FDF // CJK and Kangxi radicals
+		| 0x3000..=0x31FF // CJK symbols, kana, Bopomofo, kanbun
+		| 0x3400..=0x4DBF // CJK Extension A
+		| 0x4E00..=0x9FFF // CJK Unified Ideographs
+		| 0xA000..=0xA4CF // Yi
+		| 0xA9E0..=0xA9FF // Myanmar Extended-B
+		| 0xAA60..=0xAADF // Myanmar Extended-A, Tai Viet
+		| 0xF900..=0xFAFF // CJK Compatibility Ideographs
+		| 0xFF66..=0xFF9F // halfwidth katakana
+		| 0x16FE0..=0x16FFF // ideographic symbols
+		| 0x1AFF0..=0x1B16F // kana supplements
+		| 0x20000..=0x3FFFF) // CJK Extensions B and later
+}
+
+/// Combining marks and joiners that sit inside words but are not `Alphabetic`
+/// (the std predicate behind [`char::is_alphanumeric`]): generic combining
+/// diacritics, Cyrillic titlo marks, ZWNJ/ZWJ, the nukta and virama of the
+/// Brahmic blocks U+0900–U+0D7F, and the Sinhala virama.
+const fn is_word_mark(cp: u32) -> bool {
+	matches!(cp,
+		0x0300..=0x036F
+		| 0x0483..=0x0489
+		| 0x1AB0..=0x1AFF
+		| 0x1DC0..=0x1DFF
+		| 0x200C..=0x200D
+		| 0x20D0..=0x20FF
+		| 0xFE20..=0xFE2F
+		| 0x0DCA) // Sinhala virama
+		|| (matches!(cp, 0x0900..=0x0D7F) && matches!(cp & 0x7F, 0x3C | 0x4D))
 }
 
 #[cfg(test)]
@@ -627,6 +745,155 @@ mod tests {
 
 	fn u16s(text: &str) -> Vec<u16> {
 		text.encode_utf16().collect()
+	}
+
+	#[test]
+	fn line_tokens_keep_terminators_and_unpaired_surrogates() {
+		let mut text = vec![b'a' as u16; 64];
+		text.extend([0xd800, b'\r' as u16, LF, LF, b'z' as u16]);
+		assert_eq!(
+			line_tokens_utf16(&text),
+			text.split_inclusive(|&unit| unit == LF).collect::<Vec<_>>()
+		);
+		let text = format!("{}\r\n\nz", "a".repeat(64));
+		assert_eq!(stencil_diff::line_tokens(&text), text.split_inclusive('\n').collect::<Vec<_>>());
+		assert!(line_tokens_utf16(&[]).is_empty());
+		assert!(stencil_diff::line_tokens("").is_empty());
+	}
+
+	#[test]
+	fn line_runs_are_exact_up_to_the_edit_limit() {
+		let limited = |old: &[&[u16]], new: &[&[u16]]| {
+			let mut input = InternedInput::default();
+			input.update_before(old.iter().copied());
+			input.update_after(new.iter().copied());
+			cost_limited_runs(&input)
+		};
+		let lines: Vec<Vec<u16>> = (0..9_000).map(|i| u16s(&format!("line {i}\n"))).collect();
+		// The two diffs align reordered lines differently.
+		let old: Vec<&[u16]> = lines[..400].iter().map(Vec::as_slice).collect();
+		let mut new: Vec<&[u16]> = (0..400).map(|i| old[i * 171 % 400]).collect();
+		let reordered: u32 = diff_line_tokens(&old, &new)
+			.iter()
+			.filter(|run| run.added || run.removed)
+			.map(|run| run.count)
+			.sum();
+		// Every line only the new side has costs exactly one more edit.
+		let added = MAX_EXACT_EDITS - reordered as usize;
+		new.extend(lines[400..400 + added].iter().map(Vec::as_slice));
+		let exact = diff_line_tokens(&old, &new);
+		assert_ne!(exact, limited(&old, &new));
+		assert_eq!(line_runs(&old, &new), exact);
+
+		new.push(&lines[400 + added]);
+		assert_ne!(diff_line_tokens(&old, &new), limited(&old, &new));
+		assert_eq!(line_runs(&old, &new), limited(&old, &new));
+	}
+
+	#[test]
+	fn word_diff_dedupes_boundary_whitespace() {
+		let words = |old: &str, new: &str| -> Vec<(String, bool, bool)> {
+			diff_words_impl(&u16s(old), &u16s(new))
+				.into_iter()
+				.map(|change| {
+					(String::from_utf16(&change.value).unwrap(), change.added, change.removed)
+				})
+				.collect()
+		};
+		assert_eq!(words("foo bar baz", "foo qux baz"), vec![
+			("foo ".into(), false, false),
+			("bar".into(), false, true),
+			("qux".into(), true, false),
+			(" baz".into(), false, false),
+		]);
+		// Asymmetric whitespace around replacement
+		assert_eq!(words("foo  bar\tbaz", "foo   qux\t\tbaz"), vec![
+			("foo  ".into(), false, false),
+			("bar".into(), false, true),
+			(" qux\t".into(), true, false),
+			("\tbaz".into(), false, false),
+		]);
+		// Pure insertion between keeps
+		assert_eq!(words("foo baz", "foo bar baz"), vec![
+			("foo ".into(), false, false),
+			("bar ".into(), true, false),
+			("baz".into(), false, false),
+		]);
+		// Pure deletion between keeps, at start, and at end
+		assert_eq!(words("foo bar baz", "foo baz"), vec![
+			("foo ".into(), false, false),
+			("bar ".into(), false, true),
+			("baz".into(), false, false),
+		]);
+		assert_eq!(words("foo bar", "bar"), vec![
+			("foo ".into(), false, true),
+			("bar".into(), false, false),
+		]);
+		assert_eq!(words("foo bar", "foo"), vec![
+			("foo".into(), false, false),
+			(" bar".into(), false, true),
+		]);
+	}
+
+	#[test]
+	fn word_diff_keeps_non_latin_words_whole() {
+		let changed = |old: &str, new: &str| -> Vec<(String, bool)> {
+			diff_words_impl(&u16s(old), &u16s(new))
+				.into_iter()
+				.filter(|change| change.added || change.removed)
+				.map(|change| (String::from_utf16(&change.value).unwrap(), change.added))
+				.collect()
+		};
+		// Cyrillic, Greek, and Devanagari with a virama (not `Alphabetic`) inside
+		// the word.
+		assert_eq!(
+			changed("Первый кот сидит у окна.", "Первый кит сидит у окна."),
+			vec![("кот".into(), false), ("кит".into(), true),]
+		);
+		assert_eq!(changed("μια μικρή γάτα", "μια μεγάλη γάτα"), vec![
+			("μικρή".into(), false),
+			("μεγάλη".into(), true),
+		]);
+		assert_eq!(
+			changed("नमस्ते दुनिया", "नमस्कार दुनिया"),
+			vec![("नमस्ते".into(), false), ("नमस्कार".into(), true),]
+		);
+		// A decomposed accent stays in its word.
+		assert_eq!(changed("le cafe\u{301}", "le cafe"), vec![
+			("cafe\u{301}".into(), false),
+			("cafe".into(), true),
+		]);
+		// Unspaced scripts stay one token per character.
+		assert_eq!(changed("我喜欢猫", "我喜欢狗"), vec![
+			("猫".into(), false),
+			("狗".into(), true)
+		]);
+	}
+
+	#[test]
+	fn unpaired_surrogates_diff_as_distinct_content() {
+		let old = [0x61, 0xd800, LF];
+		let new = [0x61, 0xd801, LF];
+		let shaped: Vec<(Vec<u16>, bool, bool)> = diff_lines_impl(&old, &new)
+			.into_iter()
+			.map(|change| (change.value.to_vec(), change.added, change.removed))
+			.collect();
+		assert_eq!(shaped, vec![(old.to_vec(), false, true), (new.to_vec(), true, false)]);
+	}
+
+	#[test]
+	fn word_scan_keeps_lone_surrogate_before_astral_pair_separate() {
+		let old: Vec<u16> = [0xd800, 0xd83d, 0xde80].to_vec();
+		let new: Vec<u16> = [0xd800, 0x78].to_vec();
+		let shaped: Vec<(Vec<u16>, bool, bool)> = diff_words_impl(&old, &new)
+			.into_iter()
+			.map(|change| (change.value.to_vec(), change.added, change.removed))
+			.collect();
+		assert_eq!(shaped, vec![
+			(vec![0xd800], false, false),
+			(vec![0xd83d, 0xde80], false, true),
+			(vec![0x78], true, false),
+		]);
 	}
 
 	#[test]
@@ -664,16 +931,14 @@ mod tests {
 		let old = u16s("a\nb\nc\n");
 		let new = u16s("a\nx\nc\n");
 		let result = stream_result(&old, &new, Some(3));
-		let exact = structured_patch_hunks_impl(&old, &new, Some(3));
-		assert_eq!(result.hunks.len(), exact.len());
+		assert_eq!(result.hunks.len(), 1);
 		assert_eq!(result.runs.iter().map(|run| run.count).sum::<u32>(), 4);
 		let streamed_lines: Vec<Vec<u16>> = result.hunks[0]
 			.lines
 			.iter()
 			.map(|line| line.to_vec())
 			.collect();
-		let exact_lines: Vec<Vec<u16>> = exact[0].lines.iter().map(|line| line.to_vec()).collect();
-		assert_eq!(streamed_lines, exact_lines);
+		assert_eq!(streamed_lines, [u16s(" a"), u16s("-b"), u16s("+x"), u16s(" c")]);
 	}
 
 	#[test]

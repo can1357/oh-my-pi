@@ -28,8 +28,9 @@
  *   account-scoped: a stored response belongs to the account that created it.
  *   Strict-tools / reasoning-effort fallbacks, replay warmup and the chaining
  *   circuit breaker are endpoint-scoped and stay.
- * - **OpenAI Completions** — strict-tools and reasoning-effort fallbacks only;
- *   both endpoint-scoped. Nothing to reset.
+ * - **OpenAI Completions** — strict-tools and reasoning-effort fallbacks, and
+ *   `prefixDroppedThinkingBlocks` (blocks a rejected replay made the client
+ *   strip, per routing session); none account-scoped. Nothing to reset.
  * - **Codex** — already sub-keys its WebSocket sessions by account id AND
  *   bearer (`getCodexWebSocketSessionKey`), so a switch naturally lands on a
  *   fresh transport session while the old one stays reachable for teardown.
