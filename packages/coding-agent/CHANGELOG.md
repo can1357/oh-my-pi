@@ -2,9 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Live voice sessions now hold delegated results, progress and agent updates while you speak, judged from partial transcripts as they arrive, and send them in order once your turn has ended (15 s at most), so the voice answers you instead of reading a result over you. Updates also wait until the voice has stopped speaking. Set `live.holdContextWhileUserSpeaks` to `false` to send them at once. Route switches now also send a held answer as an update and drop control results of the old media, with or without the hold ([#22382](https://github.com/can1357/oh-my-pi/pull/22382) by [@svnscha](https://github.com/svnscha))
+- Updates relayed to the voice during a `/live` call now arrive as a session notice rather than caller speech, and name the agent that messaged the session only when that one agent alone fed the update ([#23747](https://github.com/can1357/oh-my-pi/pull/23747) by [@svnscha](https://github.com/svnscha))
+
 ### Fixed
 
 - An ACP session that an extension moved to a new conversation shows as one entry in the client's list, and opening, renaming or forking it uses that conversation ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- Fixed `/live` losing the real answer when other agents message the session during a run. The first final reply to a request stays its answer, and later replies in the same run are spoken as updates after it. Progress messages and failed attempts are never the answer ([#23746](https://github.com/can1357/oh-my-pi/pull/23746) by [@svnscha](https://github.com/svnscha))
+- Fixed `/live` voice calls running the same request twice when the voice model repeats a delegation before you speak again. The repeat now starts no second agent turn and is closed without a second readout of the answer, as long as no speech from you was detected in between and the answer is under a minute old with no agent update since. Anything detected between two identical requests, any other request in between, or a stale answer makes the repeat run ([#23745](https://github.com/can1357/oh-my-pi/pull/23745) by [@svnscha](https://github.com/svnscha))
 - Reviewers that finish while a security scan is stopping no longer stay behind after it, and SDK sessions with `bindProcessState: false` and no `agentId` no longer end the host's subagents ([#24945](https://github.com/can1357/oh-my-pi/pull/24945) by [@Xytronix](https://github.com/Xytronix))
 
 - `omp auth-broker migrate --include-oauth` now moves OAuth logins to the broker instead of leaving a second active copy locally, finishes moves that were cut short, and reports a login whose refresh token no longer works as failed instead of uploaded. This also works with brokers that run an older version

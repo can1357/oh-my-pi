@@ -391,6 +391,7 @@ describe("live transport on a custom endpoint", () => {
 				messages: [],
 				isStreaming: false,
 				isRunActive: false,
+				peekPendingInvoker: () => undefined,
 				sessionManager: { appendCustomEntry: () => "" },
 				subscribe: (listener: (event: unknown) => void) => {
 					emitSessionEvent = listener;
