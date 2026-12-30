@@ -22,7 +22,7 @@ Does not cover:
 - [`src/slash-commands/builtin-registry.ts`](../packages/coding-agent/src/slash-commands/builtin-registry.ts)
 - [`src/modes/controllers/command-controller.ts`](../packages/coding-agent/src/modes/controllers/command-controller.ts)
 - [`src/modes/controllers/input-controller.ts`](../packages/coding-agent/src/modes/controllers/input-controller.ts)
-- [`src/session/session-handoff.ts`](../packages/coding-agent/src/session/session-handoff.ts)
+- [`src/session/compaction/handoff.ts`](../packages/coding-agent/src/session/compaction/handoff.ts)
 - [`src/session/session-maintenance.ts`](../packages/coding-agent/src/session/session-maintenance.ts)
 - [`src/session/agent-session.ts`](../packages/coding-agent/src/session/agent-session.ts)
 - [`packages/agent/src/compaction/compaction.ts`](../packages/agent/src/compaction/compaction.ts)
@@ -56,13 +56,19 @@ Does not cover:
 - Deobfuscates the returned handoff text.
 - For auto-triggered generations with `compaction.handoffSaveToDisk`, writes a timestamped `handoff-*.md` artifact under the session's artifacts directory.
 
-`generateHandoffFromContext(...)` lives in `packages/agent/src/compaction/compaction.ts` next to summarization. It issues an OTEL-instrumented `completeSimple`-equivalent oneshot against the caller-built `Context`, overriding the supplied stream options with clamped compaction reasoning, `toolChoice: "none"`, and `maxTokens: MAX_SUMMARY_TOKENS` (the summary output cap, so a server without its own limit cannot stream forever).
+`generateHandoffFromContext(...)` lives in `packages/agent/src/compaction/compaction.ts` next to summarization. It issues an OTEL-instrumented `completeSimple`-equivalent oneshot against the caller-built `Context`. It keeps the live turn's reasoning when shaped as a conversation turn, otherwise clamps compaction reasoning, and sets `maxTokens: MAX_SUMMARY_TOKENS` so a server without its own limit cannot stream forever.
 
 Before the oneshot, the prepared context (handoff instruction, system prompt, and tool schemas included) is counted locally against the model's context window (`countContextOverrun` in `packages/agent/src/output-budget.ts`). A request that leaves no room for the transport's minimum fitted output fails without network I/O. The count carries no tokenizer margin, so a near-full request is still sent.
 
-If a provider rejects explicit `toolChoice: "none"` because it supports only automatic tool choice, the function retries once with `toolChoice: "auto"`. Tools remain present for cache-prefix compatibility, but returned tool-call blocks are ignored; only text blocks are joined.
+Tool definitions stay in the request. The handoff never dispatches a returned tool call. It discards any response that ends with `stopReason: "toolUse"` or contains an unresolved call, even if the text already contains `## Goal`.
 
-Each tool-choice lane also opts into the shared transient oneshot retry policy (three attempts, 500ms base backoff, honoring provider retry timing). This is separate from the session's `auto_retry_*` lifecycle.
+Cursor can resolve a tool call and finish the document in the same response. The handoff checks the final response, not the initial streaming events: a streamed MCP call starts unmarked, and Cursor marks it resolved when its execution channel handles the call. A call left for an external executor remains unresolved. One resolved call does not excuse another pending call.
+
+- Isolated requests start with `toolChoice: "none"` by default. If the provider explicitly rejects it because only automatic tool choice is supported, retry once with `"auto"`.
+- Some Chat Completions servers remove tool definitions from the rendered prompt under `"none"`, invalidating the cached prefix. With `compat.handoffToolChoice: omit` in [models.yml](models.md), an isolated Chat Completions handoff without a custom transport omits `tool_choice` instead. If a tool request interrupts it, retry once with `"none"` if tools are present and the API accepts tool choice.
+- These fallbacks never chain. A live-session handoff requests `"none"` and is never resent.
+
+Isolated requests also use the shared transient oneshot retry policy (three attempts, 500ms base backoff, honoring provider retry timing). This is separate from the session's `auto_retry_*` lifecycle.
 
 ```ts
 await generateHandoffFromContext(context, model, {
@@ -79,9 +85,7 @@ Important generation properties:
 
 - The request shares the live provider cache prefix because the `Context` is built by the identical transform + normalization pipeline the loop uses, and routed with the same `promptCacheKey` the turn used.
 - The handoff instruction is a trailing `user` message, not a developer message, so the cached prefix remains aligned with the prior turn (the trailing message is the only divergence point).
-- `toolChoice: "none"` prevents intentional tool dispatch on normal providers; the compatibility retry uses `"auto"` only after an explicit-tool-choice rejection.
-- Returned assistant content is filtered to text blocks and joined with `\n`; tool-call blocks are ignored.
-- `stopReason === "error"` after the compatibility retry throws a generation error.
+- Only a completed reply's text blocks are joined with `\n`. A failed retry never contributes text to the handoff.
 
 Capture is direct from the oneshot response; no agent-loop events or latest-assistant-message scan are involved.
 

@@ -12,10 +12,15 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as ai from "@oh-my-pi/pi-ai";
 import { Effort } from "@oh-my-pi/pi-ai";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { completionsModel, deltaStream } from "../../ai/test/helpers/tai8";
+import { cursorAssistant } from "../../ai/test/helpers/tai9";
 import { createAssistantMessage } from "./helpers";
 
 const model = getBundledModel("anthropic", "claude-sonnet-4-5");
+const chatSpec = { provider: "custom", id: "local-chat", baseUrl: "http://127.0.0.1:1234/v1" };
+const chatModel = completionsModel({ ...chatSpec, compat: { handoffToolChoice: "omit" } });
 const reply = (text: string, stopReason: AssistantMessage["stopReason"] = "stop") =>
 	createAssistantMessage([{ type: "text", text }], stopReason);
 const errorReply = (errorMessage: string): AssistantMessage => ({
@@ -81,7 +86,6 @@ describe("handoff helpers", () => {
 		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(
 			createAssistantMessage([
 				{ type: "text", text: "## Goal\nContinue" },
-				{ type: "toolCall", id: "call_1", name: "read", arguments: {} },
 				{ type: "text", text: "## Next Steps\n1. Run the focused test" },
 			]),
 		);
@@ -133,12 +137,125 @@ describe("handoff helpers", () => {
 		expect(options).toMatchObject({ ...routing, toolChoice: "none", reasoning: Effort.Medium });
 	});
 
+	test("an unset Chat Completions handoff disables tool calls without removing the schemas", async () => {
+		const bodies: unknown[] = [];
+		const document = await generateHandoffFromContext(handoffContext(), completionsModel(chatSpec), {
+			streamOptions: {
+				...routing,
+				toolChoice: "auto",
+				fetch: async (_url, init) => {
+					bodies.push(JSON.parse(String(init?.body)));
+					return deltaStream([{ content: "## Goal\nContinue" }]);
+				},
+			},
+		});
+		expect(document).toBe("## Goal\nContinue");
+		expect(bodies).toMatchObject([
+			{ tool_choice: "none", tools: [{ type: "function", function: { name: probeTool.name } }] },
+		]);
+	});
+
+	test("a custom transport keeps none even on an engine configured to omit", async () => {
+		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("## Goal\nContinue"));
+		await generateHandoffFromContext(
+			handoffContext(),
+			{ ...chatModel, transport: "pi-native" },
+			{ streamOptions: routing },
+		);
+		expect(spy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual(["none"]);
+	});
+
+	test("discards a partial Goal and retries with none without changing the cached context", async () => {
+		const bodies: Record<string, unknown>[] = [];
+		const document = await generateHandoffFromContext(handoffContext(), chatModel, {
+			streamOptions: {
+				...routing,
+				fetch: async (_url, init) => {
+					bodies.push(JSON.parse(String(init?.body)));
+					if (bodies.length === 1) {
+						return deltaStream(
+							[
+								{ content: "## Goal\nLet me check first." },
+								{
+									tool_calls: [
+										{
+											index: 0,
+											id: "call_probe",
+											type: "function",
+											function: { name: probeTool.name, arguments: "{}" },
+										},
+									],
+								},
+							],
+							"tool_calls",
+						);
+					}
+					return deltaStream([{ content: "## Goal\nComplete handoff" }]);
+				},
+			},
+		});
+		expect(document).toBe("## Goal\nComplete handoff");
+		expect(bodies.map(body => body.tool_choice)).toEqual([undefined, "none"]);
+		expect(bodies[1]).toEqual({ ...bodies[0], tool_choice: "none" });
+	});
+
+	const call = { type: "toolCall", id: "call_probe", name: probeTool.name, arguments: {} } as const;
+	const interrupted = createAssistantMessage([{ type: "text", text: "## Goal\nIncomplete" }, call], "stop");
+	const autoOnly = errorReply("400 Bad Request: Only a tool_choice of 'auto' is supported for this model");
+
+	const cursor = getBundledModel("cursor", "default");
+	const resolvedSearch = { ...call, id: "search", name: "web_search", [kCursorExecResolved]: true } as const;
+
+	test("accepts a complete document after Cursor resolved a search in the same response", async () => {
+		const text = "## Goal\nShip the fix.\n\n## Next Steps\nRun the tests.";
+		const completeImpl = vi.fn(async () => cursorAssistant([resolvedSearch, { type: "text", text }]));
+		const document = await generateHandoffFromContext(handoffContext(), cursor, {
+			streamOptions: routing,
+			completeImpl,
+		});
+		expect(document).toBe(text);
+		expect(completeImpl).toHaveBeenCalledTimes(1);
+	});
+
+	test("a resolved Cursor search does not excuse a later unresolved call on a normal stop", async () => {
+		const completeImpl = async () => cursorAssistant([resolvedSearch, ...interrupted.content]);
+		await expect(
+			generateHandoffFromContext(handoffContext(), cursor, { streamOptions: routing, completeImpl }),
+		).rejects.toThrow("tool call");
+	});
+
+	test("rejects a tool call on the auto-only retry even with a normal stop", async () => {
+		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValueOnce(autoOnly).mockResolvedValue(interrupted);
+		await expect(generateHandoffFromContext(handoffContext(), model, { streamOptions: routing })).rejects.toThrow(
+			"tool call",
+		);
+		expect(spy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual(["none", "auto"]);
+	});
+
+	test("a tool-only reply followed by an auto-only rejection never escalates to a third request", async () => {
+		const spy = vi
+			.spyOn(ai, "completeSimple")
+			.mockResolvedValueOnce(createAssistantMessage([call], "toolUse"))
+			.mockResolvedValue(autoOnly);
+		await expect(
+			generateHandoffFromContext(handoffContext(), chatModel, { streamOptions: routing }),
+		).rejects.toMatchObject({ status: 400 });
+		expect(spy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual([undefined, "none"]);
+	});
+
+	test("rejects a tool-use stop without replaying a request when tool_choice is unsupported", async () => {
+		const unsupported = { ...chatModel, compat: { ...chatModel.compat, supportsToolChoice: false } };
+		const completeImpl = vi.fn(async () => reply("## Goal\nPartial", "toolUse"));
+		await expect(
+			generateHandoffFromContext(handoffContext(), unsupported, { streamOptions: routing, completeImpl }),
+		).rejects.toThrow("tool call");
+		expect(completeImpl).toHaveBeenCalledTimes(1);
+	});
+
 	test("generateHandoffFromContext retries auto-only tool_choice rejection with live tools", async () => {
 		const spy = vi
 			.spyOn(ai, "completeSimple")
-			.mockResolvedValueOnce(
-				errorReply("400 Bad Request: Only a tool_choice of 'auto' is supported for this model; param=tool_choice"),
-			)
+			.mockResolvedValueOnce(autoOnly)
 			.mockResolvedValueOnce(reply("## Goal\nRecovered on retry"));
 		const context = handoffContext();
 
@@ -156,13 +273,9 @@ describe("handoff helpers", () => {
 	});
 
 	test("generateHandoffFromContext never retries with callable tools on the live session", async () => {
-		const spy = vi
-			.spyOn(ai, "completeSimple")
-			.mockResolvedValue(
-				errorReply("400 Bad Request: Only a tool_choice of 'auto' is supported for this model; param=tool_choice"),
-			);
+		const spy = vi.spyOn(ai, "completeSimple").mockResolvedValue(autoOnly);
 		await expect(
-			generateHandoffFromContext(handoffContext(), model, { streamOptions: routing, liveSession: true }),
+			generateHandoffFromContext(handoffContext(), chatModel, { streamOptions: routing, liveSession: true }),
 		).rejects.toThrow("tool_choice");
 		expect(spy.mock.calls.map(([, , options]) => options?.toolChoice)).toEqual(["none"]);
 	});

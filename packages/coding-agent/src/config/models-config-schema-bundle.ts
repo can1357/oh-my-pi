@@ -4,6 +4,7 @@ import { STANDARD_EFFORTS, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort"
 import {
 	MODEL_KINDS,
 	MODEL_TOKENIZERS,
+	type OpenAICompat,
 	type OpenAIReasoningDisableMode,
 	type OpenAIReasoningFormat,
 	RUNNER_API_KINDS,
@@ -153,6 +154,9 @@ export const getModelsConfigSchemaBundle = once(() => {
 
 	const OpenAICompatSchema = type({
 		...OpenAICompatFields,
+		"handoffToolChoice?": type.enumerated(
+			...axisValues<NonNullable<OpenAICompat["handoffToolChoice"]>>("handoff-tool-choice"),
+		),
 		"whenThinking?": OpenAICompatFieldsSchema,
 	});
 
