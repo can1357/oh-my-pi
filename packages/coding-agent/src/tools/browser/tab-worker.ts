@@ -4618,7 +4618,7 @@ export class WorkerCore {
 						},
 					};
 				} catch (error) {
-					await handle.dispose().catch(() => undefined);
+					await disposeActionHandle(handle, signal);
 					throw error;
 				}
 			},

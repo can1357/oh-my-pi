@@ -2440,6 +2440,7 @@ async function catchChooserInput(
 	cellSignal: AbortSignal | undefined,
 ): Promise<ElementHandle | null> {
 	let timer: NodeJS.Timeout | undefined;
+	let failing = false;
 	const creating = page.createCDPSession();
 	const session = await untilAborted(signal, () => creating).catch(error => {
 		// An abort does not stop the attach; detach the session once it arrives.
@@ -2473,11 +2474,22 @@ async function catchChooserInput(
 			throw new ToolError("Node is not a file input element");
 		}
 		return input;
+	} catch (error) {
+		failing = true;
+		throw error;
 	} finally {
 		clearTimeout(timer);
 		// The relay serves every session of a tab from one debugger attachment, so detaching alone leaves it on.
-		await session.send("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => undefined);
-		await session.detach().catch(() => undefined);
+		// On failure the page may be stuck, where awaiting the disable would hold the abort past its deadline and
+		// keep the detach queued behind it; tidy up without waiting on it, as clickElement does.
+		const disable = session.send("Page.setInterceptFileChooserDialog", { enabled: false }).catch(() => undefined);
+		if (failing) {
+			void disable;
+			void session.detach().catch(() => undefined);
+		} else {
+			await disable;
+			await session.detach().catch(() => undefined);
+		}
 	}
 }
 

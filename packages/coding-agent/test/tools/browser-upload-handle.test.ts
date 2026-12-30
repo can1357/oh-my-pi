@@ -70,4 +70,59 @@ await wait(async () => (await tab.evaluate(() => window.log.length)) >= 1, { tim
 return await tab.evaluate(() => window.log);`);
 		expect(received).toEqual([{ id: "trigger-input", files: ["beta.txt:beta"] }]);
 	}, 60_000);
+
+	test("delivers a drop-zone handle upload after a click that leaves under the chooser wait on the action deadline", async () => {
+		await using tab = await fixture.open();
+		const received = await tab.run<{
+			uploadMs: number;
+			log: Array<{ id: string; files: string[] }>;
+		}>(`await tab.evaluate(() => {
+	document.getElementById("drop").addEventListener("mousedown", () => {
+		for (const end = performance.now() + 7750; performance.now() < end; );
+	}, { once: true });
+});
+const started = Date.now();
+await (await tab.waitFor("#drop")).uploadFile("alpha.txt");
+const uploadMs = Date.now() - started;
+await wait(async () => (await tab.evaluate(() => window.log.length)) >= 1, { timeout: 5000 }).catch(() => undefined);
+return { uploadMs, log: await tab.evaluate(() => window.log) };`);
+		// Finished only because the post-click chooser wait ran past the 8 s action deadline.
+		expect(received.uploadMs).toBeGreaterThan(8000);
+		expect(received.log).toEqual([{ id: "drop", files: ["alpha.txt:alpha"] }]);
+	}, 60_000);
+
+	test("times out an upload on a page stuck past the action deadline and keeps the tab usable", async () => {
+		for (const upload of [
+			'await (await tab.waitFor("#drop")).uploadFile("alpha.txt");',
+			'await tab.uploadFile("#drop", "alpha.txt");',
+		]) {
+			await using tab = await fixture.open();
+			const received = await tab.run<{
+				outcome: string;
+				elapsedMs: number;
+				log: Array<{ id: string; files: string[] }>;
+			}>(`await tab.evaluate(() => {
+	document.getElementById("drop").addEventListener("mousedown", () => {
+		for (const end = performance.now() + 12000; performance.now() < end; );
+	}, { once: true });
+});
+const started = Date.now();
+let outcome;
+try {
+	${upload}
+	outcome = "delivered";
+} catch (error) {
+	outcome = error instanceof Error ? error.message : String(error);
+}
+const elapsedMs = Date.now() - started;
+// Once the loop ends, the same tab must still answer and run a later chooser upload cleanly.
+await tab.evaluate(() => true);
+await tab.uploadFile("#trigger", "alpha.txt");
+await wait(async () => (await tab.evaluate(() => window.log.length)) >= 1, { timeout: 2000 }).catch(() => undefined);
+return { outcome, elapsedMs, log: await tab.evaluate(() => window.log) };`);
+			expect(received.outcome).toContain("timed out after 8000ms");
+			expect(received.elapsedMs).toBeLessThan(11_000);
+			expect(received.log).toEqual([{ id: "trigger-input", files: ["alpha.txt:alpha"] }]);
+		}
+	}, 60_000);
 });
