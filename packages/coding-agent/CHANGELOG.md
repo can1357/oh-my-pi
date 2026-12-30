@@ -59,6 +59,7 @@
 ### Added
 
 - ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
+- `omp session reload --all` runs `/reload keep` in local TUI and RPC sessions started with `session.allowCrossInstanceReload` enabled in the current profile. It waits for turns, compaction, session switches and dialogs to finish ([#24765](https://github.com/can1357/oh-my-pi/pull/24765) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.9.0] - 2026-12-29
 

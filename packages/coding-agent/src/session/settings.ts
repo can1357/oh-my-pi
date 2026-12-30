@@ -43,6 +43,21 @@ const EMPTY_STRING_ARRAYS_RECORD: Record<string, string[]> = {};
 const EMPTY_STRING_RECORD: Record<string, string> = {};
 const DEFAULT_TOOL_CALL_LOOP_EXEMPT_TOOLS: string[] = ["wait", "vibe_wait"];
 
+/** Allow this profile's main sessions to receive local reload requests. */
+export const cfgSessionAllowCrossInstanceReload = register({
+	id: "session.allowCrossInstanceReload",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Startup & Updates",
+		label: "Allow Cross-Instance Reload",
+		description:
+			"Let omp session reload --all restart extensions in this profile. Requires cross-instance messaging. Enable before starting a session. Project settings cannot grant this permission",
+		condition: "crossInstanceReloadNotProject",
+	},
+});
+
 /** Scope of the resume picker's current-folder list. */
 export const cfgSessionWorktreeScope = register({
 	id: "session.worktreeScope",

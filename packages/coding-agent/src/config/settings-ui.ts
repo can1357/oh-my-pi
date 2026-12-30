@@ -7,6 +7,7 @@ import { cfgPlanAutosave, cfgPlanEnabled } from "../plan-mode/settings";
 import {
 	cfgDefaultThinkingLevel,
 	cfgRetryUsageAwareFallback,
+	cfgSessionAllowCrossInstanceReload,
 	normalizeProviderMaxInFlightRequests,
 	validateProviderMaxInFlightRequests,
 } from "../session/settings";
@@ -52,6 +53,7 @@ const CONDITIONS: Record<string, () => boolean> = {
 	perCallModelAllowNotProject: whenSettings(s => cfgTaskPerCallModelAllow.provenance(s) !== "project"),
 	unpausedProvidersNotProject: whenSettings(s => cfgAuthUnpausedProviders.provenance(s) !== "project"),
 	textToolCallsNotProject: whenSettings(s => cfgToolsTextToolCalls.provenance(s) !== "project"),
+	crossInstanceReloadNotProject: whenSettings(s => cfgSessionAllowCrossInstanceReload.provenance(s) !== "project"),
 	lspProjectConfigNotProject: whenSettings(s => cfgLspProjectConfig.provenance(s) !== "project"),
 	lspLocalBinariesNotProject: whenSettings(s => cfgLspLocalBinaries.provenance(s) !== "project"),
 	lspWorkspaceDiagnosticsNotProject: whenSettings(s => cfgLspWorkspaceDiagnostics.provenance(s) !== "project"),

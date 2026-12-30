@@ -19,6 +19,7 @@ import type { ExtensionRows } from "../../../src/extensibility/extensions/render
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
+import type { OverlayHandle } from "../../../src/ui/shell";
 import { initTheme } from "../../../src/ui/theme/service";
 import * as externalEditor from "../../../src/utils/external-editor";
 import {
@@ -196,6 +197,10 @@ describe("ExtensionUiController form dialog", () => {
 		expect(h.composerFocused()).toBe(true);
 		expect(h.controller.composerAsk()).toBe("skip");
 		expect(h.controller.askHoldsKeys()).toBe(false);
+		Object.defineProperty(h.ctx, "isBtwFocused", { configurable: true, value: true });
+		expect(h.controller.composerAsk()).toBeUndefined();
+		expect(h.controller.hasPendingDialog).toBe(true);
+		Object.defineProperty(h.ctx, "isBtwFocused", { configurable: true, value: false });
 		h.composer.setText("/model");
 		expect(h.controller.composerAsk()).toBe("pending");
 		expect(h.controller.focusAsk()).toBe(true);
@@ -204,6 +209,7 @@ describe("ExtensionUiController form dialog", () => {
 		expect(await pending).toEqual({ data: { db: "sqlite" } });
 		expect(h.composer.text()).toBe("/model");
 		expect(h.controller.composerAsk()).toBeUndefined();
+		expect(h.controller.hasPendingDialog).toBe(false);
 	});
 });
 
@@ -539,8 +545,10 @@ describe("ExtensionUiController custom view", () => {
 		expect(handle.isFocused()).toBe(true);
 		h.ctx.shell.focus(h.composer.field);
 		expect(handle.isFocused()).toBe(false);
+		expect(h.controller.hasPendingDialog).toBe(true);
 		handle.close();
 		expect(handle.closed).toBe(true);
+		expect(h.controller.hasPendingDialog).toBe(false);
 		expect(h.ctx.shell.overlays.open()).toBe(false);
 	});
 
@@ -616,11 +624,32 @@ describe("ExtensionUiController custom view", () => {
 		}
 	});
 
+	it("stops waiting for a replaced inline view even if its extension never answers", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const original = h.ctx.showEditorAreaDialog.bind(h.ctx);
+		let current: OverlayHandle | undefined;
+		h.ctx.showEditorAreaDialog = (view, options) => {
+			current?.close();
+			current = original(view, options);
+			return current;
+		};
+		void ui.custom(() => ({ render: () => ["first"] }));
+		await flushMicrotasks();
+		expect(h.controller.hasPendingDialog).toBe(true);
+		const next = h.controller.showHookSelector("Replacement", ["OK"]);
+		await flushMicrotasks();
+		h.press("enter");
+		expect(await next).toBe("OK");
+		expect(h.controller.hasPendingDialog).toBe(false);
+	});
+
 	it("rejects when a custom factory fails, leaving the composer in place", async () => {
 		const h = makeHarness();
 		const ui = await h.init();
 		const failure = new Error("custom factory failed");
 		await expect(ui.custom(() => Promise.reject(failure))).rejects.toBe(failure);
+		expect(h.controller.hasPendingDialog).toBe(false);
 		expect(h.ctx.showEditorAreaDialog).not.toHaveBeenCalled();
 		expect(h.composerFocused()).toBe(true);
 	});
@@ -632,9 +661,11 @@ describe("ExtensionUiController custom view", () => {
 		const factory = Promise.withResolvers<ExtensionRows>();
 		const rows = { render: () => ["late"], dispose: vi.fn() };
 		const pending = ui.custom(() => factory.promise, { signal: abort.signal });
+		expect(h.controller.hasPendingDialog).toBe(true);
 		h.composer.setText("draft typed while factory is pending");
 		abort.abort();
 		await expect(pending).rejects.toBe(abort.signal.reason);
+		expect(h.controller.hasPendingDialog).toBe(false);
 		factory.resolve(rows);
 		await flushMicrotasks();
 		expect(rows.dispose).toHaveBeenCalledTimes(1);
