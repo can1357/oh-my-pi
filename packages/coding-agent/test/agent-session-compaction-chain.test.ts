@@ -141,6 +141,23 @@ describe("automatic compaction method chain", () => {
 		expect(state.stopHooks).toBe(stops);
 	});
 
+	it("keeps follow-up turns blocked when the final reply lands in the speculation grace band", async () => {
+		vi.spyOn(compactionModule, "compact").mockRejectedValue(new Error("400 invalid request"));
+		const responses = [
+			{ ...toolCallResponse("noop", {}, "a-0"), usage: { input: 150_000 } },
+			{ content: ["done"], usage: { input: 105_000 } },
+		];
+		const state = await start(["soft"], responses, undefined, false);
+
+		await state.session.prompt("one");
+		await state.session.waitForIdle();
+		// The pass at the tool boundary failed, so the turn's end runs the blocking pass again rather than
+		// leaving a background summary to stand in for it.
+		expect(state.passesBefore).toEqual([1, 2]);
+		expect(state.notices).toEqual([FAILED]);
+		expect(state.stopHooks).toBe(0);
+	});
+
 	it("sends a prompt that takes context over the ceiling", async () => {
 		const state = await start(["shake"], [{ content: ["done"], usage: { input: 190_000 } }]);
 
