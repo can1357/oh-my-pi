@@ -127,12 +127,17 @@ pub fn disasm(unit: &Unit) -> String {
 	}
 	for (pc, op) in unit.ops.iter().enumerate() {
 		let _ = write!(out, "{pc:04} {} a={} b={} @{}", op.code, op.a, op.b, op.node);
+		let cat = if op.code == Opcode::Spawn {
+			" whole"
+		} else {
+			" cat"
+		};
 		for (flag, name) in [
 			(Op::COND, " cond"),
 			(Op::CONTEXT, " ctx"),
 			(Op::SYNTAX, " syntax"),
 			(Op::SELECT, " select"),
-			(Op::CAT, " cat"),
+			(Op::CAT, cat),
 			(Op::NEGATED, " negated"),
 			(Op::MULTI, " multi"),
 			(Op::DISOWN, " disown"),
@@ -217,6 +222,7 @@ pub fn asm(text: &str) -> Result<Unit, AsmError> {
 							"syntax" => Op::SYNTAX,
 							"select" => Op::SELECT,
 							"cat" => Op::CAT,
+							"whole" => Op::WHOLE,
 							"negated" => Op::NEGATED,
 							"multi" => Op::MULTI,
 							"disown" => Op::DISOWN,
@@ -319,6 +325,16 @@ mod tests {
 			let text = disasm(&u);
 			let back = asm(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
 			assert_eq!(back, u, "{text}");
+		}
+	}
+
+	#[test]
+	fn a_flag_bit_is_named_for_its_opcode() {
+		for (src, spawn) in [("( : $(< f) ) &", true), (": $(< f)", false)] {
+			let text = disasm(&unit(src.as_bytes()));
+			assert_eq!(text.matches(" whole\n").count(), usize::from(spawn), "{text}");
+			assert_eq!(text.matches(" cat\n").count(), 1, "{text}");
+			assert_eq!(disasm(&asm(&text).unwrap()), text);
 		}
 	}
 
