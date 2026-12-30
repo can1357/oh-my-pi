@@ -15,7 +15,7 @@
 - Added the `supportsArgumentGrammars` compatibility flag for Chat Completions hosts that enforce `x-grammar` constraints on string tool arguments.
 - Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, plus `step-5` and `deepseek-v4.1-flash` on `stepfun`. Step 5 Preview reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
 - Added the `supportsArgumentGrammars` compat flag for chat-completions hosts that hold a tool's string argument to a grammar sent as `x-grammar` in its schema.
-- Added OpenLux (`openlux`) as a built-in OpenAI-compatible gateway provider. Its chat models are discovered from the key's `/v1/models`; sign in with `/login openlux` or set `OPENLUX_API_KEY`.
+- Added OpenLux (`openlux`) as a built-in OpenAI-compatible gateway provider. Its chat models are discovered from the key's `/v1/models`; sign in with `/login openlux` or set `OPENLUX_API_KEY` ([#25047](https://github.com/can1357/oh-my-pi/pull/25047) by [@openlux-dev](https://github.com/openlux-dev)).
 - Added StepFun China (`stepfun-cn`) and Step Plan (`stepfun-plan`, `stepfun-plan-cn`) providers, plus the `step-5` and `deepseek-v4.1-flash` models on `stepfun`. Step 5 Preview reports its documented 64K output limit and 0.1 cache-read price ([#24500](https://github.com/can1357/oh-my-pi/pull/24500) by [@RND332](https://github.com/RND332)).
 
 ### Fixed
