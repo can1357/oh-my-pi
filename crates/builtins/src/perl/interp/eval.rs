@@ -7,8 +7,6 @@ use super::{vars::Slot, *};
 const DEPTH_LIMIT: u32 = 8192;
 const PURE_LEVELS: u8 = 4;
 const STACK_CHECK_EVERY: u32 = if cfg!(debug_assertions) { 1 } else { 4 };
-// Allow for a compound assignment above the bounded arithmetic subtree.
-const PURE_LIMIT: u32 = DEPTH_LIMIT - PURE_LEVELS as u32 - 1;
 
 pub(super) enum Operation<'a> {
 	Ready(PResult<Ret>),
@@ -48,13 +46,14 @@ impl Interp<'_> {
 
 	/// Evaluate an expression in the context supplied by its parent.
 	pub async fn eval_async(&mut self, e: &Expr, cx: Cx) -> PResult<Ret> {
-		if let Some(value) = self.eval_immediate(e, cx) { return Ok(Ret::One(value)); }
+		if self.has_headroom() { return self.direct(e, cx); }
 		self.eval_deferred(e, cx, 1).await
 	}
 
 	/// Sync entry for native callbacks and coercion paths: drives the async
 	/// evaluator on the blocking worker, spilling recursion to the heap queue.
 	pub fn eval(&mut self, e: &Expr, cx: Cx) -> PResult<Ret> {
+		if self.has_headroom() { return self.direct(e, cx); }
 		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
 		unsafe { crate::deep::run(self.eval_async(e, cx)) }
 	}
@@ -62,85 +61,49 @@ impl Interp<'_> {
 	/// A statement and its expression share a poll: there is no Perl code between
 	/// their entries, but both levels count towards the language recursion limit.
 	pub(super) async fn eval_deferred(&mut self, e: &Expr, cx: Cx, levels: u32) -> PResult<Ret> {
-		let outer_depth = self.depth;
-		if levels == 2 && outer_depth >= DEPTH_LIMIT { return Err(self.die_msg("Deep recursion limit exceeded")); }
+		let e = ungroup(e);
+		let at = self.depth;
 		let saved = self.enter_location(&e.location);
-		let mut node = e;
-		let mut levels = levels;
-		let mut checkpoint = false;
-		let mut cx = cx;
-		let mut pair = None;
-		let mut immediate_right = false;
-		let result = loop {
-			let at = self.depth;
-			if at > DEPTH_LIMIT - levels { break Err(self.die_msg("Deep recursion limit exceeded")); }
-			if let Some(flow) = self.take_pending() { break Err(flow); }
+		let result = if at > DEPTH_LIMIT - levels { Err(self.die_msg("Deep recursion limit exceeded")) }
+		else if let Some(flow) = self.take_pending() { Err(flow) }
+		else {
 			self.depth += levels;
-			checkpoint |= at.is_multiple_of(DESCEND_EVERY) || levels == 2 && (at + 1).is_multiple_of(DESCEND_EVERY);
-			// Groups and plain conditions have no work to do after the chosen operand.
-			// Walk these tails without returning through suspended poll frames.
-			let tail = match &node.kind {
-				ExprKind::Group(inner) | ExprKind::Unary(Unary::Plus, inner) => Some(&**inner),
-				ExprKind::Conditional(cond, yes, no) => self.plain_truth(cond).map(|v| if v { &**yes } else { &**no }),
-				_ => None,
-			};
-			// A ready left operand needs only one saved value, not a second
-			// coroutine/driver for the right operand. Limit fusion to one pair;
-			// deeper subtrees use the same general binary operator implementation.
-			if pair.is_none() && let ExprKind::Binary(Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Mod | Binary::Pow, lhs, rhs) = &node.kind
-				&& let Some(left) = self.eval_immediate(lhs, Cx::Scalar) {
-				pair = Some((node, left, self.depth, cx));
-				cx = Cx::Scalar;
-				if let Some(right) = self.eval_immediate(rhs, cx) {
-					immediate_right = true;
-					break Ok(Ret::One(right));
-				}
-				node = rhs;
-				self.statement_location(&node.location);
-				levels = 1;
-				continue;
-			}
-			if let Some(next) = tail {
-				if let Some(v) = self.eval_immediate(next, cx) { break Ok(Ret::One(v)); }
-				self.statement_location(&next.location);
-				node = next;
-				levels = 1;
-				continue;
-			}
-			let check = if checkpoint { 0 } else { at };
-			let result = match self.eval_operation(node, cx) {
+			let checkpoint = (at..at + levels).any(|depth| depth.is_multiple_of(DESCEND_EVERY));
+			let result = match self.eval_operation(e, cx) {
 				Operation::Ready(result) => result,
-				Operation::Deferred(child) => descend(check, child).await,
+				Operation::Deferred(child) => descend(if checkpoint { 0 } else { at }, child).await,
 			};
-			break if let Some(flow) = self.take_pending() { Err(flow) } else { result };
+			self.finish_expression(result, cx)
 		};
-		let mut result = if immediate_right { result } else { self.finish_expression(result, cx) };
-		if let Some((parent, left, depth, parent_cx)) = pair {
-			let ExprKind::Binary(op, lhs, rhs) = &parent.kind else { unreachable!("saved arithmetic operand") };
-			self.depth = depth;
-			self.statement_location(&parent.location);
-			if let Ok(right) = result {
-				let right = right.scalar();
-				result = if let (Some(a), Some(b)) = (plain_num(&left), plain_num(&right)) {
-					match numeric_binary(*op, a, b, self.active_hints.integer) {
-						Ok(value) => Ok(Ret::One(value)),
-						Err(message) => descend(0, async { Err(self.die_msg(message)) }).await,
-					}
-				} else {
-					// After resuming an operand we are back on the parent's poll
-					// stack. Coercion, overload and DIE hooks need a fresh checkpoint.
-					descend(0, async { self.binary_pair_values(*op, lhs, left, rhs, right) }).await
+		self.depth = at;
+		self.leave_location(&e.location, saved);
+		result
+	}
+
+	/// Run one node through the async evaluator; its operands come back to the direct tier.
+	#[inline(never)]
+	pub(super) fn suspend(&mut self, e: &Expr, cx: Cx) -> PResult<Ret> {
+		let e = ungroup(e);
+		let saved = self.enter_location(&e.location);
+		let result = if let Some(flow) = self.take_pending() { Err(flow) }
+		else {
+			self.enter_depth().and_then(|()| {
+				let result = match self.eval_operation(e, cx) {
+					Operation::Ready(result) => result,
+					// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
+					Operation::Deferred(child) => unsafe { crate::deep::run(child) },
 				};
-			}
-			result = if let Some(flow) = self.take_pending() { Err(flow) } else { self.finish_expression(result, parent_cx) };
-		}
-		self.depth = outer_depth;
+				self.depth -= 1;
+				self.finish_expression(result, cx)
+			})
+		};
 		self.leave_location(&e.location, saved);
 		result
 	}
 
 	#[inline]
 	fn finish_expression(&mut self, mut result: PResult<Ret>, cx: Cx) -> PResult<Ret> {
+		if let Some(flow) = self.take_pending() { return Err(flow); }
 		if let Ok(ret) = &mut result {
 			ret.apply_context(cx);
 			if matches!(ret, Ret::One(Value::Ref(Ref::Regexp(_)))) { self.track_ret(ret); }
@@ -148,46 +111,9 @@ impl Interp<'_> {
 		result
 	}
 
-	/// Execute bounded, callback-free operations without entering a recursive evaluator frame.
-	/// A miss must have no side effects: coercions that can warn or die use the deferred evaluator.
+	/// Whether literals evaluate to themselves (no `overload::constant` handler applies here).
 	#[inline]
-	pub(super) fn eval_immediate(&mut self, e: &Expr, cx: Cx) -> Option<Value> {
-		if let ExprKind::Conditional(cond, yes, no) = &e.kind {
-			if self.pending.is_some() || self.depth >= PURE_LIMIT - 2 { return None; }
-			let branch = if self.plain_truth(cond)? { yes } else { no };
-			// One branch only; nested conditions use the iterative deferred path.
-			return self.immediate_node(branch, cx).filter(|v| !matches!(v, Value::Ref(Ref::Regexp(_))));
-		}
-		self.immediate_node(e, cx)
-	}
-
-	#[inline]
-	fn immediate_node(&mut self, e: &Expr, cx: Cx) -> Option<Value> {
-		match &e.kind {
-			// These operations need an lvalue, a regex, or short-circuit evaluation:
-			// no bounded arithmetic/string probe can handle them.
-			ExprKind::Binary(Binary::Assign | Binary::Bind(_) | Binary::And | Binary::Or | Binary::DefinedOr
-				| Binary::AssignOp(Compound::Concat), _, _) => None,
-			ExprKind::Binary(..) => self.try_plain_binary(e, cx),
-			ExprKind::Select(base, Select::ArrayElement(false), key) if self.pending.is_none() && self.depth < PURE_LIMIT =>
-				self.plain_array_operand(base, key, Self::plain_element_value, |n| Some(n.into_value())),
-			ExprKind::Call(Call { target: CallTarget::Builtin(b @ (Builtin::Shift | Builtin::Pop), origin), args: None, .. }) =>
-				self.plain_remove_arg(*b, *origin),
-			ExprKind::Int(_) | ExprKind::UInt(_) | ExprKind::Float(_) | ExprKind::String(_) | ExprKind::Variable(Sigil::Scalar, _) => self.eval_leaf(e),
-			_ => None,
-		}
-	}
-
-	/// None leaves the interpreter untouched; a successful compound assignment has updated its cell.
-	#[inline]
-	pub(super) fn try_plain_binary(&self, e: &Expr, cx: Cx) -> Option<Value> {
-		let ExprKind::Binary(op, a, b) = &e.kind else { return None; };
-		if self.pending.is_some() || self.depth >= PURE_LIMIT { return None; }
-		match *op {
-			Binary::AssignOp(c) => self.plain_compound(c, a, b, cx),
-			op => self.plain_binary_expr(op, a, b),
-		}
-	}
+	pub(super) fn plain_literals(&self) -> bool { self.in_constant || self.active_hints.constant_overloads.is_empty() }
 
 	#[inline(always)]
 	fn leaf_cell(&self, e: &Expr) -> Option<&Sv> {
@@ -219,57 +145,21 @@ impl Interp<'_> {
 	/// Borrow an existing, untied named array's element for a callback-free read.
 	/// Misses (including holes, `our` aliases and overloaded indices) use normal selection.
 	#[inline]
-	fn plain_array_operand<T>(&self, base: &Expr, key: &Expr, read: impl FnOnce(&Sv) -> Option<T>, number: impl FnOnce(Num) -> Option<T>) -> Option<T> {
+	fn plain_array_operand<T>(&self, base: &Expr, key: &Expr, read: impl FnOnce(&Sv) -> Option<T>) -> Option<T> {
 		let ExprKind::Int(index) = &key.kind else { return None; };
-		if !self.in_constant && !self.active_hints.constant_overloads.is_empty() { return None; }
+		if !self.plain_literals() { return None; }
 		let ExprKind::Variable(_, name) = &base.kind else { return None; };
 		let av = match self.pad_slot_at(base, Sigil::Array, name) {
 			Some(Slot::Array(av)) => av,
-			None if matches!(name.as_ref(), "_" | "main::_") => {
-				if let Some(arg) = &self.prefix_arg {
-					if !matches!(*index, 0 | -1) { return None; }
-					return match arg {
-						calls::PrefixArg::Cell(sv) => read(sv),
-						calls::PrefixArg::Number(n) => number(*n),
-						calls::PrefixArg::Empty => None,
-					};
-				}
-				&self.active_subs.last()?.1
-			}
+			None if matches!(name.as_ref(), "_" | "main::_") => &self.active_subs.last()?.1,
 			_ => return None,
 		};
-		if av.tie().is_some() { return None; }
+		if av.is_tied() { return None; }
 		let elems = av.elems();
 		let index = if *index < 0 { (elems.len() as i64).checked_add(*index)? } else { *index };
 		let sv = elems.get(usize::try_from(index).ok()?)?;
 		if Rc::ptr_eq(sv, &self.hole) { return None; }
 		read(sv)
-	}
-
-	fn plain_element_value(sv: &Sv) -> Option<Value> {
-		if sv.has_read_magic() { return None; }
-		let value = sv.get();
-		// The deferred evaluator enrolls regexp results in destructor tracking.
-		(!matches!(value, Value::Ref(Ref::Regexp(_)))).then_some(value)
-	}
-
-	fn plain_remove_arg(&mut self, b: Builtin, origin: BuiltinOrigin) -> Option<Value> {
-		if self.pending.is_some() || self.depth >= PURE_LIMIT || !self.builtin_uses_core(b, origin)
-			|| !self.active_hints.autodie.is_empty() { return None; }
-		if let Some(arg) = &mut self.prefix_arg {
-			let value = arg.value()?;
-			if matches!(value, Value::Ref(Ref::Regexp(_))) { return None; }
-			*arg = calls::PrefixArg::Empty;
-			return Some(value);
-		}
-		if !self.isa_globs.is_empty() { return None; }
-		let av = &self.active_subs.last()?.1;
-		if av.tie().is_some() || modules::readonly_array(self, av) { return None; }
-		let mut elems = av.elems_mut();
-		let Some(sv) = (if b == Builtin::Shift { elems.first() } else { elems.last() }) else { return Some(Value::Undef); };
-		let value = Self::plain_element_value(sv)?;
-		if b == Builtin::Shift { elems.remove(0); } else { elems.pop(); }
-		Some(value)
 	}
 
 	/// An explicit, callback-free scalar operand of print/split. Do not fetch a magical
@@ -283,21 +173,23 @@ impl Interp<'_> {
 	/// Evaluate a pure arithmetic tree under the current pad, topic and hints. Only arithmetic roots
 	/// qualify: returning a bare scalar as a number would lose its string facet or its identity.
 	pub(super) fn plain_numeric_expr(&self, e: &Expr) -> Option<Num> {
-		if self.pending.is_some() || self.depth >= PURE_LIMIT || !matches!(&e.kind, ExprKind::Binary(..)) { return None; }
+		if self.pending.is_some() || !matches!(&e.kind, ExprKind::Binary(..)) { return None; }
 		self.plain_number_at(e, PURE_LEVELS)
 	}
 
+	/// A plain number read from a variable, constant-index element or literal, or computed from
+	/// those by at most `remaining` levels of arithmetic. A miss has no side effects.
 	#[inline(always)]
-	fn plain_number_at(&self, e: &Expr, remaining: u8) -> Option<Num> {
+	pub(super) fn plain_number_at(&self, e: &Expr, remaining: u8) -> Option<Num> {
 		match &e.kind {
 			ExprKind::Variable(Sigil::Scalar, name) => plain_num(&*self.numeric_cell(e, name)?.plain_value()?),
 			ExprKind::Select(base, Select::ArrayElement(false), key) =>
-				self.plain_array_operand(base, key, |sv| plain_num(&*sv.plain_value()?), Some),
+				self.plain_array_operand(base, key, |sv| plain_num(&*sv.plain_value()?)),
 			ExprKind::Group(inner) | ExprKind::Unary(Unary::Plus, inner) if remaining != 0 =>
 				self.plain_number_at(inner, remaining - 1),
 			ExprKind::Binary(op @ (Binary::Add | Binary::Sub | Binary::Mul | Binary::Div | Binary::Mod | Binary::Pow), a, b) if remaining != 0 =>
 				self.plain_arithmetic(*op, a, b, remaining - 1),
-			_ if !self.in_constant && !self.active_hints.constant_overloads.is_empty() => None,
+			_ if !self.plain_literals() => None,
 			ExprKind::Int(n) => Some(Num::Int(*n)),
 			ExprKind::UInt(n) => Some(Num::UInt(*n)),
 			ExprKind::Float(n) => Some(Num::Float(*n)),
@@ -311,64 +203,23 @@ impl Interp<'_> {
 	}
 
 	/// Only lends storage to a non-reentrant, interpreter-independent operation.
-	fn with_leaf_text<T>(&self, e: &Expr, f: impl FnOnce(&PStr) -> T) -> Option<T> {
+	pub(super) fn with_leaf_text<T>(&self, e: &Expr, f: impl FnOnce(&PStr) -> T) -> Option<T> {
 		match &e.kind {
-			ExprKind::String(s) if self.in_constant || self.active_hints.constant_overloads.is_empty() => Some(f(s)),
+			ExprKind::String(s) if self.plain_literals() => Some(f(s)),
 			ExprKind::Variable(..) => Some(f(self.leaf_cell(e)?.plain_value()?.as_pstr()?)),
 			_ => None,
 		}
 	}
 
-	fn plain_binary_expr(&self, op: Binary, a: &Expr, b: &Expr) -> Option<Value> {
-		use Binary::*;
-		match op {
-			Add | Sub | Mul | Div | Mod | Pow | Eq | Ne | Lt | Le | Gt | Ge | Cmp => {
-				numeric_binary(op, self.plain_number_at(a, PURE_LEVELS - 1)?, self.plain_number_at(b, PURE_LEVELS - 1)?, self.active_hints.integer).ok()
-			}
-			Concat | StrEq | StrNe | StrLt | StrLe | StrGt | StrGe | StrCmp => self.with_leaf_text(a, |left| {
-				self.with_leaf_text(b, |right| {
-					if op == Concat {
-						let mut result = PStr::new(Vec::with_capacity(left.bytes.len().saturating_add(right.bytes.len())), false);
-						result.push(left);
-						result.push(right);
-						Value::Str(result)
-					} else {
-						comparison(op, Some(if self.active_hints.bytes { left.bytes.cmp(&right.bytes) } else { left.cmp(right) }))
-					}
-				})
-			})?,
-			_ => None,
+	/// Compare or join two strings in place.
+	pub(super) fn text_binary(&self, op: Binary, left: &PStr, right: &PStr) -> Value {
+		if op == Binary::Concat {
+			let mut result = PStr::new(Vec::with_capacity(left.bytes.len().saturating_add(right.bytes.len())), false);
+			result.push(left);
+			result.push(right);
+			return Value::Str(result);
 		}
-	}
-
-	fn plain_compound(&self, compound: Compound, left: &Expr, right: &Expr, cx: Cx) -> Option<Value> {
-		let op = match compound {
-			Compound::Add | Compound::Sub | Compound::Mul | Compound::Div | Compound::Mod | Compound::Pow => compound_op(compound),
-			_ => return None,
-		};
-		// A compound assignment's shortcut for direct lexical lvalues does not apply to the global topic.
-		let rhs = self.plain_number_at(right, PURE_LEVELS)?;
-		let owned;
-		let cell: &Sv = match &left.kind {
-			ExprKind::Variable(Sigil::Scalar, name) => match self.pad_slot_at(left, Sigil::Scalar, name) {
-				Some(Slot::Scalar(cell)) => cell,
-				_ => match self.cached_package_slot(left, Sigil::Scalar, name) {
-					Some(Slot::Scalar(cell)) => { owned = cell; &owned }
-					_ => return None,
-				},
-			},
-			ExprKind::Select(base, Select::ArrayElement(false), key) => {
-				owned = self.plain_array_operand(base, key, |sv| Some(sv.clone()), |_| None)?;
-				&owned
-			}
-			_ => return None,
-		};
-		let old = plain_num(&*cell.plain_value()?)?;
-		if self.is_readonly_sv(cell) { return None; }
-		let n = arithmetic(op, old, rhs, self.active_hints.integer).ok()?;
-		cell.set_number(n);
-		cell.set_pos(None);
-		Some(if cx == Cx::Void { Value::Undef } else { n.into_value() })
+		comparison(op, Some(if self.active_hints.bytes { left.bytes.cmp(&right.bytes) } else { left.cmp(right) }))
 	}
 
 	/// A native callback may enter another interpreter driver before the async
@@ -396,22 +247,6 @@ impl Interp<'_> {
 		result
 	}
 
-	/// Leaves that cannot fail, warn, recurse or run Perl code (literals without constant overloading, plain
-	/// lexical scalars), evaluated without the per-node bookkeeping of `eval`. Their value is the same in every
-	/// context.
-	#[inline]
-	fn eval_leaf(&mut self, e: &Expr) -> Option<Value> {
-		if self.pending.is_some() { return None; }
-		match &e.kind {
-			ExprKind::Int(n) if self.in_constant || self.active_hints.constant_overloads.is_empty() => Some(Value::Int(*n)),
-			ExprKind::UInt(n) if self.in_constant || self.active_hints.constant_overloads.is_empty() => Some(Value::UInt(*n)),
-			ExprKind::Float(n) if self.in_constant || self.active_hints.constant_overloads.is_empty() => Some(Value::Num(*n)),
-			ExprKind::String(s) if self.in_constant || self.active_hints.constant_overloads.is_empty() => Some(Value::Str(s.clone())),
-			ExprKind::Variable(Sigil::Scalar, name) => self.with_scalar_leaf(e, name, |sv| sv.get()),
-			_ => None,
-		}
-	}
-
 	/// Runs `f` with `loc` as the current location, restoring the previous one afterwards. Nested nodes usually
 	/// share their parent's location, which then needs no copying.
 	#[inline]
@@ -431,25 +266,26 @@ impl Interp<'_> {
 	}
 
 	#[inline]
-	fn enter_location(&mut self, loc: &Location) -> Option<Location> {
+	pub(super) fn enter_location(&mut self, loc: &Location) -> Option<Location> {
 		(self.loc.line != loc.line || !Rc::ptr_eq(&self.loc.file, &loc.file)).then(|| std::mem::replace(&mut self.loc, loc.clone()))
 	}
 
 	#[inline]
-	fn leave_location(&mut self, loc: &Location, saved: Option<Location>) {
+	pub(super) fn leave_location(&mut self, loc: &Location, saved: Option<Location>) {
 		if let Some(old) = saved { self.loc = old; }
 		else if self.loc.line != loc.line || !Rc::ptr_eq(&self.loc.file, &loc.file) { self.loc = loc.clone(); }
 	}
 
 	/// Evaluate an expression, requesting a scalar result.
 	pub async fn eval_scalar_async(&mut self, e: &Expr) -> PResult<Value> {
-		if let Some(value) = self.eval_immediate(e, Cx::Scalar) { return Ok(value); }
+		if self.has_headroom() { return self.direct_scalar(e, Cx::Scalar); }
 		self.eval_deferred(e, Cx::Scalar, 1).await.map(Ret::scalar)
 	}
 
 	/// Sync entry for native callbacks and coercion paths: drives the async
 	/// evaluator on the blocking worker, spilling recursion to the heap queue.
 	pub fn eval_scalar(&mut self, e: &Expr) -> PResult<Value> {
+		if self.has_headroom() { return self.direct_scalar(e, Cx::Scalar); }
 		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
 		unsafe { crate::deep::run(self.eval_scalar_async(e)) }
 	}
@@ -458,6 +294,7 @@ impl Interp<'_> {
 
 	/// Sync entry for native callbacks and coercion paths.
 	pub fn eval_list(&mut self, e: &Expr) -> PResult<Vec<Value>> {
+		if self.has_headroom() { return self.direct(e, Cx::List).map(Ret::list); }
 		// SAFETY: interpreter recursion awaits one child directly to completion; it never selects, cancels, or polls those futures independently.
 		unsafe { crate::deep::run(self.eval_list_async(e)) }
 	}
@@ -468,9 +305,9 @@ impl Interp<'_> {
 		// Keep plentiful native headroom for the nested driver and synchronous
 		// callbacks. With less headroom (or unknown stack bounds) only the heap
 		// driver polls this expression. Debug frames always take the latter path.
-		let on_stack = !cfg!(debug_assertions) && crate::stack::remaining().is_some_and(|left| left > 768 * 1024);
+		let on_stack = self.has_headroom();
 		match &e.kind {
-			ExprKind::Call(call @ Call { target: CallTarget::Named(name, amp), .. }) => self.named_operation(e, call, name, *amp, cx, on_stack),
+			ExprKind::Call(call @ Call { target: CallTarget::Named(name, amp), .. }) => Operation::start(on_stack, self.eval_named_call(e, call, name, *amp, cx)),
 			ExprKind::Call(call @ Call { target: CallTarget::Code(code, amp), .. }) => Operation::start(on_stack, self.eval_code_call(call, code, *amp, cx)),
 			ExprKind::Call(call) => Operation::start(on_stack, self.eval_call(call, cx)),
 			ExprKind::Conditional(cond, yes, no) => Operation::start(on_stack, async move {
@@ -537,7 +374,7 @@ impl Interp<'_> {
 				for item in earlier { self.eval_async(item, Cx::Void).await?; }
 				return self.eval_async(last, cx).await;
 			}
-			ExprKind::Group(_) | ExprKind::Unary(Unary::Plus, _) => unreachable!("tail operand traversed by eval_deferred"),
+			ExprKind::Group(_) | ExprKind::Unary(Unary::Plus, _) => unreachable!("stripped by the caller of eval_operation"),
 			ExprKind::Declare(kind, class, target, attrs) => return self.read_declaration(*kind, class.as_ref(), target, attrs, e as *const Expr as usize, cx).await,
 			ExprKind::Unary(op, operand) => return self.unary(*op, operand, cx).await,
 			ExprKind::Binary(Binary::Bind(neg), a, b) => return rx::bind_expr(self, a, b, *neg, cx),
@@ -622,6 +459,40 @@ impl Interp<'_> {
 		result.map(Ret::scalar)
 	}
 
+	/// `++`/`--` on a plain integer or undefined cell: neither a copied old scalar nor a magic STORE.
+	/// Post-decrement preserves an undefined old value.
+	#[inline]
+	pub(super) fn step_integer(op: Unary, cell: &Sv) -> Option<Value> {
+		use Unary::*;
+		let (n, undef) = match *cell.plain_value()? { Value::Int(n) => (n, false), Value::Undef => (0, true), _ => return None };
+		if cell.readonly() { return None; }
+		let next = if matches!(op, PreInc | PostInc) { n.checked_add(1) } else { n.checked_sub(1) }?;
+		cell.set_number(Num::Int(next));
+		cell.set_pos(None);
+		Some(match op { PostDec if undef => Value::Undef, PostInc | PostDec => Value::Int(n), _ => Value::Int(next) })
+	}
+
+	/// `++`/`--` on any cell.
+	pub(super) fn step_cell(&mut self, op: Unary, cell: &Sv, cx: Cx) -> PResult<Value> {
+		use Unary::*;
+		let old = self.read_sv(cell)?;
+		let plus = matches!(op, PreInc | PostInc);
+		let next = if matches!(&old, Value::Ref(_))
+			&& let Some(value) = self.overload_inc(plus, &old, cx != Cx::Void && matches!(op, PostInc | PostDec))? { value }
+		else if plus { ops::incr(&old) } else { ops::decr(&old) };
+		// sv_inc/sv_dec: an NV beyond 2**53 can no longer change by 1.
+		if let Value::Num(was) = old {
+			const LIMIT: f64 = 9_007_199_254_740_992.0;
+			if plus && was >= LIMIT { self.warn_category("imprecision", format!("Lost precision when incrementing {was:.6} by 1")); }
+			if !plus && was <= -LIMIT { self.warn_category("imprecision", format!("Lost precision when decrementing {was:.6} by 1")); }
+		}
+		let result = if matches!(op, PostInc | PostDec) {
+			if op == PostInc && old.is_undef() { Value::Int(0) } else { old }
+		} else { next.clone() };
+		self.write_sv(cell, next)?;
+		Ok(result)
+	}
+
 	async fn unary(&mut self, op: Unary, operand: &Expr, cx: Cx) -> PResult<Ret> {
 		use Unary::*;
 		if op == Reference { return self.reference(operand, cx).await; }
@@ -631,35 +502,8 @@ impl Interp<'_> {
 				ExprKind::Variable(Sigil::Scalar, name) if let Some(Slot::Scalar(sv)) = self.pad_slot_at(target, Sigil::Scalar, name) => sv.clone(),
 				_ => self.eval_lvalue_async(operand).await?,
 			};
-			// Repeated counters (including a newly vivified undef hash element) need neither a
-			// copied old scalar nor a magic STORE. Post-decrement preserves an undef old value.
-			let count = cell.plain_value().and_then(|v| match *v {
-				Value::Int(n) => Some((n, false)), Value::Undef => Some((0, true)), _ => None,
-			});
-			if let Some((n, undef)) = count && !self.is_readonly_sv(&cell)
-				&& let Some(next) = if matches!(op, PreInc | PostInc) { n.checked_add(1) } else { n.checked_sub(1) } {
-				cell.set_number(Num::Int(next));
-				cell.set_pos(None);
-				return Ok(Ret::One(match op {
-					PostDec if undef => Value::Undef, PostInc | PostDec => Value::Int(n), _ => Value::Int(next),
-				}));
-			}
-			let old = self.read_sv(&cell)?;
-			let plus = matches!(op, PreInc | PostInc);
-			let next = if matches!(&old, Value::Ref(_))
-				&& let Some(value) = self.overload_inc(plus, &old, cx != Cx::Void && matches!(op, PostInc | PostDec))? { value }
-			else if plus { ops::incr(&old) } else { ops::decr(&old) };
-			// sv_inc/sv_dec: an NV beyond 2**53 can no longer change by 1.
-			if let Value::Num(was) = old {
-				const LIMIT: f64 = 9_007_199_254_740_992.0;
-				if plus && was >= LIMIT { self.warn_category("imprecision", format!("Lost precision when incrementing {was:.6} by 1")); }
-				if !plus && was <= -LIMIT { self.warn_category("imprecision", format!("Lost precision when decrementing {was:.6} by 1")); }
-			}
-			let result = if matches!(op, PostInc | PostDec) {
-				if op == PostInc && old.is_undef() { Value::Int(0) } else { old }
-			} else { next.clone() };
-			self.write_sv(&cell, next)?;
-			return Ok(Ret::One(result));
+			if let Some(value) = Self::step_integer(op, &cell) { return Ok(Ret::One(value)); }
+			return self.step_cell(op, &cell, cx).map(Ret::One);
 		}
 		let v = if op == Minus && let ExprKind::Bareword(word) = &ungroup(operand).kind { Value::str(word) }
 		else { self.eval_scalar_async(operand).await? };
@@ -747,7 +591,7 @@ impl Interp<'_> {
 		self.binary_pair_values(op, left, a, right, b)
 	}
 
-	fn binary_pair_values(&mut self, op: Binary, left: &Expr, mut a: Value, right: &Expr, b: Value) -> PResult<Ret> {
+	pub(super) fn binary_pair_values(&mut self, op: Binary, left: &Expr, mut a: Value, right: &Expr, b: Value) -> PResult<Ret> {
 		if op == Binary::Concat && let (Value::Str(x), Some(y)) = (&mut a, b.as_pstr()) {
 			x.push(y);
 			return Ok(Ret::One(a));
@@ -756,8 +600,9 @@ impl Interp<'_> {
 		self.binary_values_named(op, &a, &b, names).map(Ret::One)
 	}
 
+	/// Whether `value` as the left operand of `op` leaves the right one to be evaluated.
 	#[inline]
-	fn short_circuit(&mut self, op: Binary, value: &Value) -> PResult<bool> {
+	pub(super) fn short_circuit(&mut self, op: Binary, value: &Value) -> PResult<bool> {
 		match op {
 			Binary::And => self.truthy(value), Binary::Or => Ok(!self.truthy(value)?),
 			Binary::DefinedOr => Ok(value.is_undef()), _ => Ok(true),
@@ -772,48 +617,8 @@ impl Interp<'_> {
 		self.eval_truth(e).await
 	}
 
-	fn plain_truth(&self, e: &Expr) -> Option<bool> {
-		use Binary::*;
-		match &e.kind {
-			ExprKind::Variable(Sigil::Scalar, _) => {
-				let v = self.leaf_cell(e)?.plain_value()?;
-				(!matches!(&*v, Value::Ref(_))).then(|| v.truthy())
-			}
-			ExprKind::Binary(Add | Sub | Mul | Div | Mod | Pow, ..) if self.depth < PURE_LIMIT =>
-				Some(self.plain_number_at(e, PURE_LEVELS)?.into_value().truthy()),
-			ExprKind::Binary(op @ (Eq | Ne | Lt | Le | Gt | Ge), lhs, rhs) if self.depth < PURE_LIMIT => {
-				let a = self.plain_number_at(lhs, PURE_LEVELS - 1)?;
-				let b = self.plain_number_at(rhs, PURE_LEVELS - 1)?;
-				let order = if self.active_hints.integer { Some(a.wrapping_iv().cmp(&b.wrapping_iv())) } else { ops::num_cmp(a, b) };
-				Some(comparison_truth(*op, order))
-			}
-			_ => None,
-		}
-	}
-
 	pub(super) async fn eval_truth(&mut self, e: &Expr) -> PResult<bool> {
-		use Binary::*;
-		if self.pending.is_none() {
-			match &e.kind {
-				// A scalar match returns only Perl's true/false value, even when matching
-				// runs callbacks. Keep its location, depth and deferred exceptions, but don't
-				// materialize an evaluator result or test it for list/regexp/overload magic.
-				ExprKind::Regex(re) if matches!(re.kind, RegexKind::Match(_)) => {
-					return self.at_location(&e.location, async move |this| this.nested(async move |this| {
-						let result = rx::eval_regex(this, re, None, false, Cx::Scalar);
-						if let Some(flow) = this.take_pending() { return Err(flow); }
-						result.map(|ret| ret.scalar().truthy())
-					}).await).await;
-				}
-				ExprKind::Variable(Sigil::Scalar, _) => if let Some(v) = self.plain_truth(e) { return Ok(v); },
-				ExprKind::Binary(Eq | Ne | Lt | Le | Gt | Ge, ..) if self.depth < PURE_LIMIT => {
-					if let Some(v) = self.plain_truth(e) { return Ok(v); }
-					let v = self.eval_deferred(e, Cx::Scalar, 1).await?.scalar();
-					return self.truthy(&v);
-				}
-				_ => {}
-			}
-		}
+		if self.has_headroom() { return self.direct_truth(e); }
 		let v = self.eval_scalar_async(e).await?;
 		self.truthy(&v)
 	}
@@ -860,33 +665,44 @@ impl Interp<'_> {
 	/// `.=` on a plain string cell appends to its buffer (perl's in-place concatenation) instead of copying the
 	/// string; None when the general path must handle it (magic, overloading, undef operands, warnings).
 	async fn append_in_place(&mut self, cell: &Sv, right: &Expr, cx: Cx) -> PResult<Option<Value>> {
-		let plain = |this: &Self| matches!(cell.plain_value().as_deref(), Some(Value::Str(_))) && !this.is_readonly_sv(cell);
-		if !plain(self) { return Ok(None); }
-		// Literal and lexical string RHSs cannot change the target. Do not allocate a temporary RHS
-		// buffer or recheck the target. If the cells alias, the failed mutable borrow takes the copying path.
-		if self.pending.is_none() && self.depth < DEPTH_LIMIT && let Some(Some(result)) = self.with_leaf_text(right, |piece| {
+		if !Self::appendable(cell) { return Ok(None); }
+		if let Some(result) = self.append_leaf(cell, right, cx) { return Ok(Some(result)); }
+		let rhs = self.eval_scalar_async(right).await?;
+		self.append_value(cell, rhs, cx).map(Some)
+	}
+
+	/// Whether `.=` can extend the cell's own buffer.
+	#[inline]
+	pub(super) fn appendable(cell: &Sv) -> bool {
+		matches!(cell.plain_value().as_deref(), Some(Value::Str(_))) && !cell.readonly()
+	}
+
+	/// Append a literal or lexical string to an `appendable` cell. Neither can change the target, so there is
+	/// no temporary buffer; if the cells alias, the failed mutable borrow leaves it to `append_value`.
+	pub(super) fn append_leaf(&mut self, cell: &Sv, right: &Expr, cx: Cx) -> Option<Value> {
+		if self.pending.is_some() { return None; }
+		let result = self.with_leaf_text(right, |piece| {
 			let mut raw = cell.try_value_mut().ok()?;
 			let Value::Str(s) = &mut *raw else { return None; };
 			s.push(piece);
 			Some(if cx == Cx::Void { Value::Undef } else { Value::Str(s.clone()) })
-		}) {
-			cell.set_pos(None);
-			return Ok(Some(result));
-		}
-		let rhs = self.eval_scalar_async(right).await?;
-		let piece = match &rhs {
-			Value::Str(_) | Value::Int(_) | Value::UInt(_) | Value::Num(_) => rhs,
-			_ => return self.compound_rhs(Compound::Concat, cell, rhs, cx).map(Some),
-		};
-		// Evaluating the right side may have changed the cell (`$x .= ($x = ...)`): recheck.
-		if !plain(self) { return self.compound_rhs(Compound::Concat, cell, piece, cx).map(Some); }
-		let Ok(mut value) = cell.try_value_mut() else { return self.compound_rhs(Compound::Concat, cell, piece, cx).map(Some) };
-		let Value::Str(s) = &mut *value else { drop(value); return self.compound_rhs(Compound::Concat, cell, piece, cx).map(Some) };
-		match &piece { Value::Str(p) => s.push(p), other => s.push(&other.to_pstr()) }
-		let result = if cx == Cx::Void { Value::Undef } else { Value::Str(s.clone()) };
-		drop(value);
+		})??;
 		cell.set_pos(None);
-		Ok(Some(result))
+		Some(result)
+	}
+
+	/// Append an evaluated right side to a cell that was `appendable` before that evaluation.
+	pub(super) fn append_value(&mut self, cell: &Sv, rhs: Value, cx: Cx) -> PResult<Value> {
+		// Evaluating the right side may have changed the cell (`$x .= ($x = ...)`): recheck.
+		if matches!(rhs, Value::Str(_) | Value::Int(_) | Value::UInt(_) | Value::Num(_)) && Self::appendable(cell)
+			&& let Ok(mut value) = cell.try_value_mut() && let Value::Str(s) = &mut *value {
+			s.push_value(&rhs);
+			let result = if cx == Cx::Void { Value::Undef } else { Value::Str(s.clone()) };
+			drop(value);
+			cell.set_pos(None);
+			return Ok(result);
+		}
+		self.compound_rhs(Compound::Concat, cell, rhs, cx)
 	}
 
 	pub(super) async fn compound_cell(&mut self, compound: Compound, cell: &Sv, right: &Expr) -> PResult<Value> {
@@ -906,7 +722,7 @@ impl Interp<'_> {
 	}
 
 	/// Stores `old OP rhs` into `cell`; the result is returned when `keep` (else undef, saving a copy).
-	fn combine_compound(&mut self, op: Binary, cell: &Sv, old: Value, rhs: Value, keep: bool) -> PResult<Value> {
+	pub(super) fn combine_compound(&mut self, op: Binary, cell: &Sv, old: Value, rhs: Value, keep: bool) -> PResult<Value> {
 		use Binary as B;
 		// The RHS may have called Perl or rebound/tied the target. Use the saved
 		// LHS value, but only a currently ordinary writable cell can take a raw store.
@@ -1174,8 +990,8 @@ impl Interp<'_> {
 		if v.is_undef() && self.warn_on("uninitialized") {
 			let message = name.map_or_else(|| format!("Use of uninitialized value in {op}"), |name| format!("Use of uninitialized value ${name} in {op}"));
 			self.warn_category("uninitialized", message);
-		} else if let Value::Str(s) = v && self.warn_on("numeric") && !v.is_numeric_string() {
-			self.warn_category("numeric", format!("Argument \"{}\" isn't numeric in {op}", s.to_string_lossy()));
+		} else if matches!(v, Value::Str(_) | Value::Glob(_)) && self.warn_on("numeric") && !v.is_numeric_string() {
+			self.warn_category("numeric", format!("Argument \"{}\" isn't numeric in {op}", v.to_pstr().to_string_lossy()));
 		}
 		if let Some(flow) = self.take_pending() { return Err(flow); }
 		self.numify(v)
@@ -1199,11 +1015,7 @@ impl Interp<'_> {
 			}
 			_ => {}
 		}
-		let joined = parts.iter().filter(|part| match part {
-			QuotePart::Literal(s) => !s.is_empty(),
-			QuotePart::Expr(..) => true,
-			_ => false,
-		}).take(2).count() > 1;
+		let joined = joins(parts);
 		let mut output = PStr::default();
 		let mut changes = Vec::new();
 		let mut once = None;
@@ -1285,7 +1097,7 @@ impl Interp<'_> {
 		Ok(output)
 	}
 
-	fn interpolation_value(&mut self, e: &Expr, v: Value, context: &str) -> PResult<PStr> {
+	pub(super) fn interpolation_value(&mut self, e: &Expr, v: Value, context: &str) -> PResult<PStr> {
 		if v.is_undef() && self.warn_on("uninitialized") {
 			let name = match &e.kind { ExprKind::Variable(Sigil::Scalar, n) => format!(" ${n}"), _ => String::new() };
 			self.warn_category("uninitialized", format!("Use of uninitialized value{name} in {context}"));
@@ -1294,16 +1106,29 @@ impl Interp<'_> {
 	}
 }
 
+/// Whether an interpolated string joins several pieces (undef warnings then name a concatenation).
+fn joins(parts: &[QuotePart]) -> bool {
+	parts.iter().filter(|part| match part {
+		QuotePart::Literal(s) => !s.is_empty(),
+		QuotePart::Expr(..) => true,
+		_ => false,
+	}).take(2).count() > 1
+}
+
+/// The operation an undef warning names for a string interpolation without case changes.
+pub(super) fn quote_op(parts: &[QuotePart]) -> &'static str { interpolation_op(InterpMode::String, joins(parts), None, None) }
+
 /// Only representations that can be used numerically without a conversion, warning or Perl callback.
 #[inline]
-fn plain_num(value: &Value) -> Option<Num> {
+pub(super) fn plain_num(value: &Value) -> Option<Num> {
 	match value {
 		Value::Int(n) => Some(Num::Int(*n)), Value::UInt(n) => Some(Num::UInt(*n)),
 		Value::Num(n) => Some(Num::Float(*n)), Value::Dual(d) => Some(d.num), _ => None,
 	}
 }
 
-fn numeric_binary(op: Binary, a: Num, b: Num, integer: bool) -> Result<Value, &'static str> {
+#[inline]
+pub(super) fn numeric_binary(op: Binary, a: Num, b: Num, integer: bool) -> Result<Value, &'static str> {
 	use Binary::*;
 	match op {
 		Eq | Ne | Lt | Le | Gt | Ge | Cmp => {
@@ -1349,7 +1174,7 @@ fn operand_name(e: &Expr) -> Option<&str> {
 	if let ExprKind::Variable(Sigil::Scalar, name) = &ungroup(e).kind { Some(name) } else { None }
 }
 
-fn compound_op(compound: Compound) -> Binary {
+pub(super) fn compound_op(compound: Compound) -> Binary {
 	use Compound as C;
 	use Binary as B;
 	match compound {
@@ -1370,7 +1195,7 @@ fn comparison(op: Binary, order: Option<Ordering>) -> Value {
 }
 
 #[inline]
-fn comparison_truth(op: Binary, order: Option<Ordering>) -> bool {
+pub(super) fn comparison_truth(op: Binary, order: Option<Ordering>) -> bool {
 	use Binary::*;
 	use Ordering::*;
 	match op {
