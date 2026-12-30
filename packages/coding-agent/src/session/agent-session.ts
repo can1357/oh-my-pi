@@ -2909,6 +2909,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
+		this.#settingsWorkspaceDirectories = new Set(config.settingsWorkspaceDirectories);
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
 			if (entry.type !== "mode_change") continue;
@@ -4354,10 +4355,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Keeps workspace roots, the auto-QA prompt note, and the held power assertion in step with live settings. */
 	#watchWorkspaceAndPowerSettings(): void {
-		const configured = configuredWorkspaceDirectories(this, this.sessionManager.getCwd());
-		this.#settingsWorkspaceDirectories = new Set(
-			this.sessionManager.getAdditionalDirectories().filter(directory => configured.has(directory)),
-		);
 		this.#autoQaEnabled = isAutoQaEnabled(this.settings);
 		cfgPowerSleepPrevention.listen(this, () => {
 			// Swap the held assertion for the new mode mid-prompt; idle sessions
@@ -18840,6 +18837,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (freshDefaults && !options?.keepModel) this.#prewalk.releaseHandoff();
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);
+			if (switchingToDifferentSession) this.#settingsWorkspaceDirectories.clear();
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back

@@ -302,6 +302,7 @@ import { kUsageLimitRequestProvider } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { extractSessionInit, SessionManager } from "./session/session-manager";
+import { normalizeAdditionalWorkspaceDirectory } from "./session/session-workspace";
 import { customSessionStorage } from "./session/session-storage";
 import { cfgOffline } from "./config/auxiliary-model-policy";
 import { SHAPE_RULE } from "./spotlight/shape";
@@ -722,8 +723,10 @@ function logMCPLoadErrors(errors: MCPLoadResult["errors"]): void {
 export interface CreateAgentSessionOptions {
 	/** Working directory for project-local discovery. Default: getProjectDir() */
 	cwd?: string;
-	/** Additional workspace directories beyond cwd (multi-root), absolute or cwd-relative. */
+	/** Additional workspace directories beyond cwd (multi-root), absolute, cwd-relative, or SSH URLs. */
 	additionalDirectories?: string[];
+	/** Include configured workspace directories alongside explicit additionalDirectories (CLI startup). */
+	includeConfiguredWorkspaceDirectories?: boolean;
 	/** Global config directory. Default: ~/.omp/agent */
 	agentDir?: string;
 	/** Spawns to allow. Default: "*" */
@@ -2545,15 +2548,22 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	if (path.resolve(agentDir) !== path.resolve(getAgentDir())) {
 		sessionManager.setRecapJournalPath(getHistoryDbPath(agentDir));
 	}
-	const configuredDirs = options.additionalDirectories ?? [
-		...configuredWorkspaceDirectories(settings, sessionManager.getCwd()),
-	];
-	if (configuredDirs.length > 0) {
-		// Merge with any roots restored from the session header (resume/fork), not replace.
-		const existing = sessionManager.getAdditionalDirectories();
-		const merged = [...new Set([...existing, ...configuredDirs])];
-		await sessionManager.setAdditionalDirectories(merged);
+	const workspaceCwd = sessionManager.getCwd();
+	// Restored roots and explicit launch roots belong to the session independently of settings.
+	const roots = new Set(sessionManager.getAdditionalDirectories());
+	for (const directory of options.additionalDirectories ?? []) {
+		const normalized = normalizeAdditionalWorkspaceDirectory(directory, workspaceCwd);
+		if (normalized !== workspaceCwd) roots.add(normalized);
 	}
+	const settingsWorkspaceDirectories = new Set<string>();
+	if (options.additionalDirectories === undefined || options.includeConfiguredWorkspaceDirectories) {
+		for (const directory of configuredWorkspaceDirectories(settings, workspaceCwd)) {
+			if (roots.has(directory)) continue;
+			roots.add(directory);
+			settingsWorkspaceDirectories.add(directory);
+		}
+	}
+	if (roots.size > 0) await sessionManager.setAdditionalDirectories([...roots]);
 	const providerSessionId = options.providerSessionId ?? sessionManager.getSessionId();
 	const taskPromptCacheKey = options.taskPromptCacheKey ?? sessionManager.getHeader()?.taskPromptCacheKey;
 	if (taskPromptCacheKey !== undefined) await sessionManager.setTaskPromptCacheKey(taskPromptCacheKey);
@@ -6361,6 +6371,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			serviceTierByFamily: initialServiceTierByFamily,
 			sessionManager,
 			settings,
+			settingsWorkspaceDirectories,
 			additionalExtensionPaths: options.additionalExtensionPaths,
 			extensionRoots: buildSessionExtensionRoots,
 			preparedExtensions: extensionsResult.preparedExtensions,

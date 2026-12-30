@@ -28,16 +28,20 @@ it("lists /add-dir and live workspace.additionalDirectories roots in the system 
 		const [cliDir, addedDir, settingDir] = ["cli", "added", "setting"].map(name => path.join(dir.path(), name));
 		for (const d of [cliDir, addedDir, settingDir]) fs.mkdirSync(d, { recursive: true });
 		const model = createMockModel({ id: "text", handler: () => ({ content: ["ok"] }) });
+		const restoredUri = "ssh://fixture/~/restored";
 		const settings = Settings.isolated({
 			"compaction.enabled": false,
 			"todo.enabled": false,
 			"retry.enabled": false,
 		});
+		cfgWorkspaceAdditionalDirectories.set(settings, [restoredUri, cliDir, settingDir]);
 		const sessionManager = SessionManager.inMemory(dir.path());
+		await sessionManager.addWorkspaceDirectory(restoredUri);
 		const { session } = await createAgentSession({
 			cwd: dir.path(),
 			agentDir: dir.path(),
 			additionalDirectories: [cliDir],
+			includeConfiguredWorkspaceDirectories: true,
 			authStorage: auth,
 			modelRegistry: new ModelRegistry(auth, path.join(dir.path(), "models.yml")),
 			model,
@@ -61,6 +65,14 @@ it("lists /add-dir and live workspace.additionalDirectories roots in the system 
 			await session.runToolRegistryMutation(async () => {});
 		};
 		try {
+			expect(sessionManager.getAdditionalDirectories()).toEqual([restoredUri, cliDir, settingDir]);
+			await setSettingDirs([]);
+			expect(sessionManager.getAdditionalDirectories()).toEqual([restoredUri, cliDir]);
+			const startupCleared = await lastSystemPrompt();
+			expect(startupCleared).toContain(restoredUri);
+			expect(startupCleared).toContain(cliDir);
+			expect(startupCleared).not.toContain(settingDir);
+			await sessionManager.removeWorkspaceDirectory(restoredUri);
 			await sessionManager.addWorkspaceDirectory(addedDir);
 			await session.proposeHeadRefresh();
 			expect(sessionManager.getAdditionalDirectories()).toEqual([cliDir, addedDir]);
