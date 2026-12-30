@@ -2,20 +2,46 @@
 
 ## [Unreleased]
 
-### Added
+## [19.9.1] - 2026-12-30
 
-- Read selected Finder files with `readMacFileUrlsFromClipboard()` and keep original Linux clipboard image encodings with `readImageFromClipboard({ preserveEncoding: true })`.
+### Breaking Changes
 
-### Changed
-
-- SVG and PDF previews can draw text on machines without installed fonts, and PDF extraction recognizes headings, lists, and tables from page layout.
+- `RunTrace.snapshotSince()` now returns a promise and serializes the update off the JS thread.
 
 ### Fixed
 
-- Fixed `computer` letter shortcuts such as `ctrl+c` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
-- Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
-- PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
-- Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
+- On Windows, file change tracking no longer opens named pipes and devices that a tracked program or shell command is about to open ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).
+- Pressing Enter now opens URLs typed by the `computer` tool into Helium's address bar on macOS ([#24950](https://github.com/can1357/oh-my-pi/pull/24950) by [@krax1337](https://github.com/krax1337)).
+- The embedded direnv builtin now reads a watch list from direnv releases before 2.32.3, which name the fields `Path`, `Modtime` and `Exists`. An `.envrc` whose `watch_file` ran one of those releases re-executed on every command instead of being reused ([#24972](https://github.com/can1357/oh-my-pi/pull/24972) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed async WASM initialization staying stuck on the first error, so a later call can retry with a different source ([#24825](https://github.com/can1357/oh-my-pi/pull/24825) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.9.0] - 2026-12-29
+
+### Added
+
+- On Unix, use `Shell.run({ termSignal })` to forward `SIGTERM` and `Process.terminate({ group: true, rootForwardsTerm: true })` to enforce the shutdown deadline for the process group ([#24644](https://github.com/can1357/oh-my-pi/issues/24644), [#24944](https://github.com/can1357/oh-my-pi/pull/24944) by [@ArcueidMP](https://github.com/ArcueidMP)).
+- Added `Shell.runStreams()` to read stdout and stderr as separate byte streams while preserving shell session state ([#24340](https://github.com/can1357/oh-my-pi/pull/24340) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
+
+### Changed
+
+- `structuredPatchHunks()` and `DiffStream` are significantly faster for diffs with more than 5,120 additions and deletions combined. These large diffs may report more changed lines in files with moved or repeated blocks ([#24896](https://github.com/can1357/oh-my-pi/pull/24896) by [@Xytronix](https://github.com/Xytronix)).
+
+## [19.8.16] - 2026-12-29
+
+### Added
+
+- Read Finder file selections from the macOS clipboard with `readMacFileUrlsFromClipboard()`, and preserve original clipboard image formats on Linux with `readImageFromClipboard({ preserveEncoding: true })`.
+
+### Changed
+
+- SVG and PDF previews now render text even when no fonts are installed. PDF extraction also recognizes headings, lists, and tables from the page layout.
+- Linux accessibility queries with `ax()` and `find()` now read Chrome windows about 15% faster and gedit windows about 8% faster ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
+
+### Fixed
+
+- Fixed letter shortcuts such as `ctrl+c` in `computer` on Wayland when a non-Latin keyboard layout is active and a Latin layout is also configured ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz)).
+- PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error if they are cancelled or time out before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
+- Built-in `pgrep` now includes the calling host process if it matches and ancestor processes are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.8.15] - 2026-12-27
 
@@ -2325,40 +2351,4 @@
 
 - Fixed background bash jobs pinning the JS main thread at ~200% CPU when the child process emits output in many tiny writes (printf-style progress, llama-cli token streams). `pi_shell`'s pipe reader forwarded every chunk through a separate `ThreadsafeFunction::call` per kernel `read(2)`, so a chatty child produced millions of cross-thread napi callbacks that the JS main thread had to drain serially — even after the child exited, the queue kept the process saturated for seconds. The bridge now greedily coalesces every chunk already in the mpsc queue into a single batched call (capped at 64 KiB) before crossing into JS, collapsing 1-byte writes into one napi dispatch and bringing the steady-state callback rate back to the JS event-loop's throughput.
 
-## [15.5.9] - 2026-05-28
-
-### Changed
-
-- Changed native addon extraction to skip re-extracting cached `.node` files when their size already matches embedded archive metadata
-- Changed standalone binaries to embed native addons as a compressed tarball and unpack them into the versioned native cache on first run instead of embedding each `.node` file uncompressed.
-
-### Fixed
-
-- Fixed CI native addon builds retaining ELF debug and symbol sections in release artifacts; stripped builds are now verified to reject `.debug_*`, `.zdebug_*`, `.symtab`, and `.strtab` sections.
-
-### Security
-
-- Hardened embedded addon archive extraction by rejecting unsafe entry names and non-file archive entries before writing binaries to disk
-
-## [15.5.4] - 2026-05-27
-
-### Added
-
-- Added `Hashline` class with methods to format headers, parse/apply hashline edits, split inputs, compute diffs, generate previews, and recover from stale hashes
-- Added `HashlineChunker` class to stream UTF-8 text into numbered hashline chunks incrementally
-- Added `HashlineCursorKind`, `HashlineEditKind`, and `HashlineTokenKind` exports for hashline cursor/edit/token discrimination
-- Added `unfoldUntilLines` and `unfoldLimitLines` options to `SummaryOptions` to control BFS unfold visibility with an optional hard cap
-
-## [15.5.0] - 2026-05-26
-
-### Fixed
-
-- Fixed bash heredocs (`<<`) and here-strings (`<<<`) deadlocking the shell on Windows past ~4 KiB and on macOS past 16-64 KiB. `brush_core::interp::setup_open_file_with_contents` wrote the entire body into an anonymous pipe synchronously before handing the reader to the next command; once the body exceeded the OS pipe buffer the writer blocked forever and the `bash` tool timed out at the hard 305 s ceiling without ever launching the consumer. The Linux fast path still uses `F_SETPIPE_SZ` to grow the pipe in-place; every other OS-threaded platform (and Linux bodies above `pipe-max-size`) now decouples the write onto a fire-and-forget thread that terminates naturally on drain or `BrokenPipe`; no-thread targets keep the upstream synchronous path so heredocs do not fail at thread spawn.
-
-## [15.3.2] - 2026-05-25
-
-### Fixed
-
-- Fixed `matchesKey` claiming `ctrl+m`/`ctrl+j`/`ctrl+i`/`ctrl+h`/`ctrl+[` for the single bytes terminals emit for Enter/Tab/Backspace/Escape in legacy mode. Pressing Enter no longer triggers a `ctrl+m` binding; the named keys now own those bytes and the colliding `ctrl+<letter>` combinations only match when the terminal disambiguates via the Kitty keyboard protocol or `modifyOtherKeys`. The same gate now also applies to `ctrl+alt+<letter>` legacy `ESC + <ctrl-char>` sequences (e.g. `\x1b\r` is Alt+Enter, not Ctrl+Alt+M). ([#1354](https://github.com/can1357/oh-my-pi/issues/1354))
-
-Older entries are archived in [packages/natives/CHANGELOG.md@21aadb78be87](https://github.com/can1357/oh-my-pi/blob/21aadb78be870891f7b11c4e1ff56960fa249eb2/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@f2525b3517ba](https://github.com/can1357/oh-my-pi/blob/f2525b3517ba84a4bbc58d16df137c32b4c7d4c7/packages/natives/CHANGELOG.md).

@@ -12,12 +12,13 @@ import { type Accessor, type JSXNode, type ScrollRequest, signal, untrack } from
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
 import { formatNumber, sanitizeText } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import type {
-	ContextCategoryId,
-	ContextThinkingGroup,
-	ContextViewCategory,
-	ContextViewData,
-	ContextViewEntry,
+import {
+	allocateUsage,
+	type ContextCategoryId,
+	type ContextThinkingGroup,
+	type ContextViewCategory,
+	type ContextViewData,
+	type ContextViewEntry,
 } from "../../../session/context-view-model";
 import { PREVIEW_LIMITS, shortenEmbeddedPaths, shortenPath } from "../../../utils/render-utils";
 import { replaceTabs } from "../../../utils/text-width";
@@ -226,41 +227,6 @@ export interface OverviewRow {
 	readonly child?: boolean;
 	readonly tokenColumn: string;
 	readonly shareColumn: string;
-}
-
-/** Largest-remainder split of `total` by `weights`. */
-function allocateTokens(weights: readonly number[], total: number): number[] | undefined {
-	const sum = weights.reduce((value, weight) => value + weight, 0);
-	if (!(sum > 0) || !Number.isFinite(sum)) return undefined;
-	const shares = weights.map((weight, index) => {
-		const exact = (total * weight) / sum;
-		return { index, tokens: Math.floor(exact), remainder: exact - Math.floor(exact) };
-	});
-	const remaining = total - shares.reduce((value, share) => value + share.tokens, 0);
-	const ranked = shares.toSorted((a, b) => b.remainder - a.remainder || a.index - b.index);
-	for (let index = 0; index < remaining; index++) ranked[index]!.tokens++;
-	return shares.map(share => share.tokens);
-}
-
-/** Current usage attributed to categories by weight, then each share to its children. */
-export function allocateUsage(
-	categories: readonly ContextViewCategory[],
-	usage: number,
-): Map<ContextViewCategory, number> | undefined {
-	const allocation = new Map<ContextViewCategory, number>();
-	const allocate = (siblings: readonly ContextViewCategory[], total: number): boolean => {
-		const shares = allocateTokens(
-			siblings.map(category => category.tokens),
-			total,
-		);
-		if (!shares) return false;
-		siblings.forEach((category, index) => {
-			allocation.set(category, shares[index]!);
-			if (category.children) allocate(category.children, shares[index]!);
-		});
-		return true;
-	};
-	return allocate(categories, usage) ? allocation : undefined;
 }
 
 function formatShare(tokens: number, window: number): string {
