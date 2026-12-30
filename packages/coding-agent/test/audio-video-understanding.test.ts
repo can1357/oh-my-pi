@@ -384,9 +384,14 @@ describeMedia("client-side video_read and native audio understanding", () => {
 
 		const audioFallback = await makeTool(nonMediaModel).execute("r2", { path: wavAudioPath });
 		expect(audioFallback.content.some(b => b.type === "audio")).toBe(false);
-		expect(audioFallback.content[0]?.type === "text" && audioFallback.content[0].text).toContain(
-			"does not support native audio input",
-		);
+		expect(resultText(audioFallback)).toContain("configured input list does not include audio");
+		expect(resultText(audioFallback)).toContain("models.yml");
+
+		const messages = await makeTool({ ...nonMediaModel, api: "anthropic-messages" }).execute("messages", {
+			path: wavAudioPath,
+		});
+		expect(resultText(messages)).toContain("Audio was not sent");
+		expect(resultText(messages)).not.toContain("models.yml");
 
 		const videoRes = await makeTool(astraModel).execute("r3", { path: avVideoPath });
 		const videoBlock = videoRes.content.find((b): b is VideoReferenceContent => b.type === "video");
