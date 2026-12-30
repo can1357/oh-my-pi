@@ -376,7 +376,7 @@ describe("strict tool schema — prototype-safe question ids", () => {
 		expect(tool.input_schema.required).toEqual(["__proto__"]);
 	});
 
-	it.each([
+	it.each<[string, string, boolean | "dropped" | undefined]>([
 		[
 			"drops the tool when a question id holds `$`, which Claude refuses as a parameter name",
 			'{"type":"object","properties":{"allOf":{"type":"string"},"$ref":{"type":"string"}},"required":["allOf","$ref"]}',
