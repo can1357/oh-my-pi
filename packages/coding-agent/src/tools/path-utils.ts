@@ -342,7 +342,7 @@ export function isInternalUrlPath(filePath: string): boolean {
  * not a tool input: use {@link resolveShellDirectory}.
  */
 export function resolveToCwd(filePath: string, cwd: string): string {
-	return resolveDirectory(filePath, cwd, true);
+	return resolveDirectory(filePath, cwd, { aliasWorkspaceRoot: true });
 }
 
 /**
@@ -352,10 +352,14 @@ export function resolveToCwd(filePath: string, cwd: string): string {
  * is the filesystem root. Explicit tool path inputs keep the workspace alias.
  */
 export function resolveShellDirectory(filePath: string, cwd: string): string {
-	return resolveDirectory(filePath, cwd, false);
+	return resolveDirectory(filePath, cwd, { aliasWorkspaceRoot: false });
 }
 
-function resolveDirectory(filePath: string, cwd: string, aliasWorkspaceRoot: boolean, collapseSpaces = true): string {
+function resolveDirectory(
+	filePath: string,
+	cwd: string,
+	{ aliasWorkspaceRoot, collapseSpaces = true }: { aliasWorkspaceRoot: boolean; collapseSpaces?: boolean },
+): string {
 	const expanded = normalizeWindowsDriveAliasPath(expandFilePath(filePath, collapseSpaces));
 	assertNotInternalUrl(expanded, filePath);
 	if (aliasWorkspaceRoot && /^\/+$/.test(expanded)) return cwd;
@@ -1326,7 +1330,7 @@ export async function partitionExistingPaths(
  */
 function* readPathCandidates(resolved: string, filePath: string, cwd: string): Generator<string> {
 	if (filePath.search(UNICODE_SPACES) !== -1) {
-		const literal = resolveDirectory(filePath, cwd, true, false);
+		const literal = resolveDirectory(filePath, cwd, { aliasWorkspaceRoot: true, collapseSpaces: false });
 		if (literal !== resolved) {
 			yield literal;
 			const literalUnescaped = tryShellEscapedPath(literal);
@@ -1365,8 +1369,8 @@ export async function resolveReadPath(filePath: string, cwd: string): Promise<st
 	return resolved;
 }
 
-/** {@link resolveReadPath} for {@link probeLiteralPathExistsSync}; blocks the event loop on every probe. */
-function resolveReadPathSync(filePath: string, cwd: string): string {
+/** Synchronous read resolution for approval and ACP callbacks. Each filesystem probe blocks the event loop. */
+export function resolveReadPathSync(filePath: string, cwd: string): string {
 	const resolved = resolveToCwd(filePath, cwd);
 	for (const candidate of readPathCandidates(resolved, filePath, cwd)) {
 		if (fileExistsSync(candidate)) return candidate;

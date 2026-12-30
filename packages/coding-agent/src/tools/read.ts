@@ -114,6 +114,7 @@ import {
 	formatPathRelativeToCwd,
 	probeLiteralPathExists,
 	resolveReadPath,
+	resolveReadPathSync,
 	specialFileKind,
 	splitDelimitedPathEntry,
 	splitMixedUrlPathList,
@@ -1627,7 +1628,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			// only from inside this machine or network, so it is gated like a file.
 			if (isApprovalPublicUrl(selectorless)) return undefined;
 		}
-		const key = approvalTargetKey(this.session.cwd, selectorless);
+		const key = approvalTargetKey(this.session.cwd, selectorless, resolveReadPathSync);
 		if (key === undefined) return undefined;
 		// A directory read lists that folder itself, so it keys as the folder grant: approving it
 		// covers the folder's own entries, and a parent folder's grant never authorizes reading a

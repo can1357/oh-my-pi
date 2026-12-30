@@ -71,7 +71,7 @@ export function approvalTargetNamesFile(target: string): boolean {
 }
 
 /** One tool argument's approval-cache key (raw text when unresolvable), or `undefined` when blank. */
-export function approvalTargetKey(cwd: string, target: string): string | undefined {
+export function approvalTargetKey(cwd: string, target: string, resolvePath = resolveToCwd): string | undefined {
 	// Trimming only tests for blank input: surrounding spaces are real filename bytes.
 	const trimmed = target.trim();
 	if (trimmed.length === 0) return undefined;
@@ -80,7 +80,7 @@ export function approvalTargetKey(cwd: string, target: string): string | undefin
 	if (router.canHandle(normalized)) return normalized;
 	if (isReadableUrlPath(trimmed)) return trimmed;
 	try {
-		return approvalCacheKeyForPath(resolveToCwd(target, cwd));
+		return approvalCacheKeyForPath(resolvePath(target, cwd));
 	} catch {
 		return target;
 	}
