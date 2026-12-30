@@ -2,9 +2,11 @@
 
 ## [Unreleased]
 
-### Added
+## [19.9.0] - 2026-12-29
 
-- The `generate_image` view shows the requested background and quality. ([#24622](https://github.com/can1357/oh-my-pi/pull/24622) by [@camjac251](https://github.com/camjac251))
+### Changed
+
+- Media generation now displays the prompt and generated images, matching the image generation experience in older sessions.
 
 ## [19.5.1] - 2026-12-11
 

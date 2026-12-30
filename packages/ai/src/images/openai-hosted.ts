@@ -11,10 +11,10 @@ import { prompt, readSseJson, USER_AGENT } from "@oh-my-pi/pi-utils";
 import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { applySessionHeader } from "../providers/inference-headers";
+import { modelHeaders } from "../utils/media-request";
 import {
 	errorMessage,
 	ImageApiError,
-	modelHeaders,
 	resolveOpenAIImageSize,
 	sniffBase64ImageMimeType,
 	toDataUrl,

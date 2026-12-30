@@ -16,6 +16,9 @@ import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationRes
 export const XAI_MAX_EDIT_IMAGES = 3;
 export const STENCIL_MAX_EDIT_IMAGES = 5;
 
+/** Id prefix of the models Stencil Cloud runs on fal. */
+const STENCIL_FAL_PREFIX = "fal/";
+
 /** Aspect ratios of the non-square sizes; a square reply would be stretched to them. */
 const SIZE_ASPECT_RATIOS: Record<string, string> = { "1536x1024": "3:2", "1024x1536": "2:3" };
 
@@ -45,22 +48,32 @@ export async function generateOpenAIImage(
 	if (isGptImage && request.background) renderOptions.background = request.background;
 	if (isGptImage && request.quality) renderOptions.quality = request.quality;
 	const generationBody: Record<string, unknown> = {
-		...(isXAI || isStencil
+		...(isStencil && model.id.startsWith(STENCIL_FAL_PREFIX)
 			? {
+					// Each fal model has its own controls, and Cloud refuses one the model lacks: send only the caller's.
 					model: wireModelId,
 					prompt: request.prompt,
-					aspect_ratio: request.aspectRatio ?? sizeAspectRatio ?? "1:1",
-					resolution: resolveXAIResolution(request.imageSize),
 					n: count,
-					...(isGptImage ? {} : { response_format: "b64_json" }),
+					response_format: "b64_json",
+					...(request.aspectRatio !== undefined && { aspect_ratio: request.aspectRatio }),
+					...(request.imageSize !== undefined && { size: request.imageSize }),
 				}
-			: {
-					model: wireModelId,
-					prompt: request.prompt,
-					n: count,
-					...(isGptImage ? {} : { response_format: "b64_json" }),
-					...(size ? { size } : {}),
-				}),
+			: isXAI || isStencil
+				? {
+						model: wireModelId,
+						prompt: request.prompt,
+						aspect_ratio: request.aspectRatio ?? sizeAspectRatio ?? "1:1",
+						resolution: resolveXAIResolution(request.imageSize),
+						n: count,
+						...(isGptImage ? {} : { response_format: "b64_json" }),
+					}
+				: {
+						model: wireModelId,
+						prompt: request.prompt,
+						n: count,
+						...(isGptImage ? {} : { response_format: "b64_json" }),
+						...(size ? { size } : {}),
+					}),
 		...renderOptions,
 		...extraBody,
 	};
