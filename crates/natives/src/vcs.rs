@@ -307,13 +307,15 @@ pub struct VcsCommitHookSession {
 	pub tool_call_id: String,
 }
 
-/// Published private-index commit and any shared-index entries left staged.
+/// Published private-index commit with index and hook diagnostics.
 #[napi(object)]
 pub struct VcsReconciledCommit {
 	/// Published commit's object ID.
 	pub sha:         String,
 	/// Staged changes left in the shared index or publication warnings.
 	pub index_notes: Vec<String>,
+	/// Bounded, interleaved stdout and stderr from successful commit hooks.
+	pub hook_output: String,
 }
 /// Patch application options.
 #[napi(object)]
@@ -1488,19 +1490,24 @@ impl VcsGitRepo {
 		})
 	}
 
-	/// Publish a private-index commit after preparing the shared index.
+	/// Publish a private-index commit, reconciling the shared index if a
+	/// selection is supplied.
 	#[napi]
 	pub fn commit_reconciled(
 		&self,
 		message: String,
 		options: VcsCommitOptions,
-		selection: String,
+		selection: Option<String>,
 		signal: Option<Unknown>,
 	) -> Promise<VcsReconciledCommit> {
 		let options = options.into();
 		blocking("vcs.commitReconciled", self.inner.clone(), signal, move |r| {
-			let (sha, index_notes) = r.commit_reconciled(&message, &options, &selection)?;
-			Ok(VcsReconciledCommit { sha, index_notes })
+			let outcome = r.commit_reconciled(&message, &options, selection.as_deref())?;
+			Ok(VcsReconciledCommit {
+				sha:         outcome.sha,
+				index_notes: outcome.index_notes,
+				hook_output: outcome.hook_output,
+			})
 		})
 	}
 

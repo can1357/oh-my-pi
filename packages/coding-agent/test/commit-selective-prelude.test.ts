@@ -72,6 +72,29 @@ describe("commit draft output in eval", () => {
 			expect(await run("await d.show()")).toBe(shown);
 		});
 
+		it.skipIf(process.platform === "win32" || (language === "py" && !PYTHON_INTEGRATION))(
+			`${language}: prints and returns passing hook stdout and stderr`,
+			async () => {
+				const { cwd, run } = await start(language);
+				await git(cwd, ["config", "core.hooksPath", ".git/hooks"]);
+				const hook = path.join(cwd, ".git", "hooks", "pre-commit");
+				const output = "stdout: 1 warning in note.txt\nstderr: 1 warning in note.txt";
+				await Bun.write(
+					hook,
+					"#!/bin/sh\necho 'stdout: 1 warning in note.txt'\necho 'stderr: 1 warning in note.txt' >&2\n",
+				);
+				await fs.chmod(hook, 0o755);
+				await Bun.write(path.join(cwd, "note.txt"), "change\n");
+				await run(`${declare}d = ${draft}\nawait d.take("note.txt", ${silent})`);
+
+				const text = await run(`${declare}receipt = await d.commit("feat: add note")`);
+				expect(text).toContain(`${output}\n\nRemaining:`);
+				const field = language === "js" ? "receipt.hookOutput" : "receipt['hookOutput']";
+				expect(await run(`print(${field})`)).toContain(output);
+				expect(await git(cwd, ["show", "HEAD:note.txt"])).toBe("change\n");
+			},
+		);
+
 		integration(`${language}: printing a committed draft shows only what remains`, async () => {
 			const { cwd, run } = await start(language);
 			await Bun.write(path.join(cwd, "note.txt"), "note\n");
@@ -92,7 +115,15 @@ describe("commit draft output in eval", () => {
 			const remaining = { id: expect.any(String), head: sha, scope: ["Main"] };
 			const values: unknown = JSON.parse(await run(inspect));
 			expect(values).toEqual({
-				receipt: { sha, parent: null, subject: "feat: add note", paths: ["note.txt"], indexNotes: [], remaining },
+				receipt: {
+					sha,
+					parent: null,
+					subject: "feat: add note",
+					paths: ["note.txt"],
+					indexNotes: [],
+					hookOutput: "",
+					remaining,
+				},
 				details: remaining,
 			});
 

@@ -348,6 +348,19 @@ pub struct CommitOptions {
 	pub hook_session:  Option<CommitHookSession>,
 }
 
+/// Published private-index commit with diagnostics from index reconciliation
+/// and hooks.
+#[derive(Debug)]
+pub struct ReconciledCommit {
+	/// Published commit's object ID.
+	pub sha:         String,
+	/// Staged changes left in the shared index or publication warnings.
+	pub index_notes: Vec<String>,
+	/// Bounded, interleaved stdout and stderr from hooks that exited
+	/// successfully.
+	pub hook_output: String,
+}
+
 /// OMP metadata passed to commit hooks without changing the host environment.
 #[derive(Debug, Clone)]
 pub struct CommitHookSession {
