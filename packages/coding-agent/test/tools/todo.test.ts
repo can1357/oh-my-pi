@@ -376,6 +376,8 @@ describe("TodoTool lenient argument shapes", () => {
 		// An empty list is a filled-in unused param.
 		[{ op: "append", phase: "Work", items: ["Second"], list: [] }, work, "append", [["Work", ["First", "Second"]]]],
 		[{ items: ["Only"] }, [], "init", [["Tasks", ["Only"]]]],
+		[{ op: "init", phase: "", items: ["First"] }, [], "init", [["Tasks", ["First"]]]],
+		[{ op: "init", list: [{ phase: "", items: ["A"] }, { phase: "Tasks", items: ["B"] }] }, [], "init", [["Tasks", ["A", "B"]]]],
 	])("accepts %j", async (args, initial, op, expected) => {
 		const result = await setup(initial).run(args);
 		expect(result.isError).toBeUndefined();
@@ -386,16 +388,6 @@ describe("TodoTool lenient argument shapes", () => {
 	it.each([
 		[{ op: "init" }, ["Missing list for init operation"]],
 		[{ op: "init", tasks: ["a", "b"] }, ['unknown field "tasks"', 'list: [{"phase"']],
-		[
-			{
-				op: "init",
-				list: [
-					{ phase: "", items: ["A"] },
-					{ phase: "Tasks", items: ["B"] },
-				],
-			},
-			['Duplicate phase "Tasks"'],
-		],
 		[{ task: "Something" }, ["Invalid todo arguments", "op"]],
 		[{ items: ["Second"] }, []], // ambiguous with existing todos: replace or append
 		[{ op: "append", phase: "Work", items: [] }, ["Missing items for append operation"]],
