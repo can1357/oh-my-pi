@@ -58,7 +58,7 @@ import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { isProjectTrusted } from "@oh-my-pi/pi-utils/project-trust";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
-import { INTENT_FIELD, STREAM_AUTH_PROVIDER } from "@oh-my-pi/pi-wire";
+import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { DEFAULT_FRAME_DATA_BYTES_BUDGET, frameDataBytesBudget } from "@oh-my-pi/snapcompact";
 import { discoverAdvisorConfigs } from "./advisor/config";
 import { cfgAdvisorEnabled } from "./advisor/settings";
@@ -339,7 +339,7 @@ import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-
 import { createSpeculativeToolExecutionConfig } from "./speculation/host";
 import { closeAllConnections } from "./ssh/connection-manager";
 import { peekStencilAuth } from "./stencil/credential";
-import { knownMediaKinds, refreshMediaKinds } from "./stencil/media-roster";
+import { knownMediaKinds, mediaLoginKey, type MediaRosterScope, refreshMediaKinds } from "./stencil/media-roster";
 import {
 	type BuildSystemPromptResult,
 	buildSystemPrompt as buildSystemPromptInternal,
@@ -3310,10 +3310,12 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		 * roster or setting changes. Help reads and calls also pick up runtime key overrides.
 		 */
 		let mediaCapabilities: MediaAvailability | undefined;
+		/** The auth context Cloud answers for: the store and session whose Stencil credential is sent. */
+		const mediaScope = (): MediaRosterScope => ({ authStorage, sessionId: sessionManager.getSessionId() });
 		const availableMedia = (options?: { refresh: boolean }): MediaAvailability => {
 			if (!options?.refresh && mediaCapabilities) return mediaCapabilities;
 			const loggedIn = peekStencilAuth(authStorage).status !== "missing";
-			const kinds = (loggedIn && knownMediaKinds(settings.getStorage())) || [];
+			const kinds = (loggedIn && knownMediaKinds(mediaScope(), settings.getStorage())) || [];
 			mediaCapabilities = mediaAvailability(settings, modelRegistry, session?.model ?? model, kinds);
 			return mediaCapabilities;
 		};
@@ -6609,32 +6611,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			const refreshMediaRoster = (force = false): void => {
 				if (!cfgMediaEnabled.get(settings) || !toolRegistry.has("eval")) return;
 				if (peekStencilAuth(authStorage).status === "missing") return;
-				const cloud = { authStorage, sessionId: sessionManager.getSessionId() };
-				void refreshMediaKinds(cloud, settings.getStorage(), force).then(invalidateMedia);
+				void refreshMediaKinds(mediaScope(), settings.getStorage(), force).then(invalidateMedia);
 			};
 			// Logins and catalogs may have landed while the session was being built.
 			invalidateMedia();
 			refreshMediaRoster();
 			cfgMediaEnabled.listen(session, () => refreshMediaRoster());
-			const stencilAuthKey = (): string => {
-				const auth = peekStencilAuth(authStorage);
-				if (auth.status !== "present") return auth.status;
-				const logins = authStorage.credentials
-					.list(STREAM_AUTH_PROVIDER)
-					.map(({ id, credential }) => [
-						id,
-						credential.type,
-						credential.type === "oauth" ? credential.access : credential.key,
-					]);
-				return JSON.stringify([auth.token ?? "", logins]);
-			};
-			let stencilAuth = stencilAuthKey();
+			let stencilLogin = mediaLoginKey(authStorage);
 			unsubscribeMediaCredentials = authStorage.credentials.onGeneration(() => {
-				const status = stencilAuthKey();
-				const loggedIn = status !== stencilAuth && status !== "missing";
-				stencilAuth = status;
+				const login = mediaLoginKey(authStorage);
+				const switched = login !== stencilLogin && login !== "missing";
+				stencilLogin = login;
 				invalidateMedia();
-				if (loggedIn) refreshMediaRoster(true);
+				if (switched) refreshMediaRoster(true);
 			});
 			session.addDisposer(
 				modelRegistry.onCatalogLanded(() => {

@@ -2910,13 +2910,14 @@ function hostsAnyKind(available: MediaAvailability, kinds: readonly MediaKind[])
 
 /** Record an auth/HTTP candidate failure; rethrow aborts, local failures and uncertain/paid jobs. */
 function recordCandidateFailure(
+	ctx: MediaContext,
 	error: unknown,
 	signal: AbortSignal | undefined,
 	local: boolean,
 	label: string,
 	failures: string[],
 ): void {
-	if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error);
+	if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error, ctx);
 	if (signal?.aborted || local || !(error instanceof MissingApiKeyError || error instanceof ProviderHttpError))
 		throw error;
 	failures.push(`${label}: ${error.message}`);
@@ -3194,6 +3195,7 @@ async function runSpeak(
 				: await speakHostedModel(target.id, run);
 		} catch (error) {
 			recordCandidateFailure(
+				ctx,
 				error,
 				signal,
 				target.kind === "model" && target.model.api === "local-inference",
@@ -3272,6 +3274,7 @@ async function runTranscribe(
 			return mergeOutcomeAdjustments(outcome, skipped);
 		} catch (error) {
 			recordCandidateFailure(
+				ctx,
 				error,
 				signal,
 				target.kind === "model" && target.model.api === "local-inference",
@@ -3337,7 +3340,7 @@ async function runDialogue(
 					signal,
 				});
 			} catch (error) {
-				recordCandidateFailure(error, signal, false, modelId, failures);
+				recordCandidateFailure(ctx, error, signal, false, modelId, failures);
 			}
 		}
 	} finally {
@@ -3415,7 +3418,7 @@ async function runConvert(
 					{ ...(outputPath !== undefined && { outputPath }), cwd, signal },
 				);
 			} catch (error) {
-				recordCandidateFailure(error, signal, false, modelId, failures);
+				recordCandidateFailure(ctx, error, signal, false, modelId, failures);
 			}
 		}
 		throw new ToolError(

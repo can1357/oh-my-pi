@@ -231,7 +231,11 @@ describe("image requests by catalog model", () => {
 				Response.json({
 					data: new URL(String(input)).searchParams.get("kind") === "image" ? [mediaRow("image")] : [],
 				});
-			await refreshMediaKinds({ authStorage: ctx.modelRegistry.authStorage, sessionId: undefined, fetch: listed });
+			await refreshMediaKinds({
+				authStorage: ctx.modelRegistry.authStorage,
+				sessionId: ctx.sessionManager.getSessionId(),
+				fetch: listed,
+			});
 			expect(await failure()).toContain('media.job.get("job_9")');
 		} finally {
 			if (saved === undefined) delete process.env.STENCIL_CLOUD_URL;
