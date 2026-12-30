@@ -667,12 +667,12 @@ async function elicitFormFromAcpClient(
 	});
 	cancelRequest = request.cancel;
 	request.promise.then(finish, error => {
-			// Caller may already have moved on via abort/timeout; suppress noise.
-			if (settled) return;
-			logger.warn("ACP elicitation failed", { acpSessionId: sessionId, method, error });
-			const reason = error instanceof Error ? error.message : String(error);
-			settle(() => reject(new Error(`ACP client failed the ${method} elicitation: ${reason}`, { cause: error })));
-		});
+		// Caller may already have moved on via abort/timeout; suppress noise.
+		if (settled) return;
+		logger.warn("ACP elicitation failed", { acpSessionId: sessionId, method, error });
+		const reason = error instanceof Error ? error.message : String(error);
+		settle(() => reject(new Error(`ACP client failed the ${method} elicitation: ${reason}`, { cause: error })));
+	});
 	const response = await promise;
 	if (!response) return undefined;
 	if (isAcceptedElicitation(response) && response.content) return response.content;

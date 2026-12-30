@@ -67,7 +67,10 @@ export interface Client {
 	waitForTerminalExit?(params: { sessionId: string; terminalId: string }): MaybePromise<WaitForTerminalExitResponse>;
 	killTerminal?(params: { sessionId: string; terminalId: string }): MaybePromise<TerminalActionResponse | void>;
 	releaseTerminal?(params: { sessionId: string; terminalId: string }): MaybePromise<TerminalActionResponse | void>;
-	unstable_createElicitation?(params: CreateElicitationRequest): MaybePromise<CreateElicitationResponse>;
+	unstable_createElicitation?(
+		params: CreateElicitationRequest,
+		options?: { signal?: AbortSignal },
+	): MaybePromise<CreateElicitationResponse>;
 	unstable_completeElicitation?(params: CompleteElicitationNotification): MaybePromise<void>;
 	extMethod?(method: string, params: Record<string, unknown>): MaybePromise<Record<string, unknown>>;
 	extNotification?(method: string, params: Record<string, unknown>): MaybePromise<void>;
@@ -361,7 +364,8 @@ async function dispatchClient(
 				params as { sessionId: string; terminalId: string },
 			);
 		case "elicitation/create":
-			return invokeRequired(client, client.unstable_createElicitation, method, params as CreateElicitationRequest);
+			if (!client.unstable_createElicitation) throw RequestError.methodNotFound(method);
+			return client.unstable_createElicitation(params as CreateElicitationRequest, { signal });
 		case "elicitation/complete":
 			return invokeRequired(
 				client,

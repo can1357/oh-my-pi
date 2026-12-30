@@ -54,7 +54,6 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-coding-agent/utils/render-utils";
 import { getAgentDir, getConfigRootDir, setAgentDir } from "@oh-my-pi/pi-utils";
 import type {
-	AgentSideConnection,
 	ClientCapabilities,
 	CreateElicitationRequest,
 	CreateElicitationResponse,
@@ -64,6 +63,7 @@ import type {
 	Validator,
 } from "@oh-my-pi/pi-utils/acp";
 import {
+	AgentSideConnection,
 	ClientSideConnection,
 	ndJsonStream,
 	RequestError,
@@ -615,7 +615,10 @@ async function createHarness(options: HarnessOptions = {}): Promise<AgentHarness
 			options.permissionHandler?.(request);
 			return { promise: Promise.resolve({ outcome: { outcome: "cancelled" } }), cancel: () => {} };
 		},
-		unstable_createElicitation: options.elicitationHandler,
+		unstable_createElicitationWithCancel: (req: CreateElicitationRequest) => ({
+			promise: options.elicitationHandler!(req),
+			cancel: () => {},
+		}),
 		signal: abortController.signal,
 		closed: Promise.withResolvers<void>().promise,
 	} as unknown as AgentSideConnection;
@@ -4013,7 +4016,7 @@ describe("ACP elicitation bridge", () => {
 			unstable_createElicitationWithCancel: (req: CreateElicitationRequest) => {
 				calls.push(req);
 				return {
-					promise: typeof response === "function" ? response(req) : response,
+					promise: Promise.resolve(typeof response === "function" ? response(req) : response),
 					cancel: () => cancellations.push(req),
 				};
 			},
@@ -4443,6 +4446,44 @@ describe("ACP elicitation bridge", () => {
 		);
 	});
 
+	it.each(["timeout", "abort"])("cancels the active client form over ACP on %s", async mode => {
+		const inbound = new TransformStream<Uint8Array>();
+		const outbound = new TransformStream<Uint8Array>();
+		const started = Promise.withResolvers<AbortSignal | undefined>();
+		const stopped = Promise.withResolvers<void>();
+		new ClientSideConnection(
+			() => ({
+				sessionUpdate: async () => {},
+				requestPermission: async () => ({ outcome: { outcome: "cancelled" } }),
+				unstable_createElicitation: async (_req, options) => {
+					const signal = options?.signal;
+					signal?.addEventListener("abort", () => stopped.resolve(), { once: true });
+					started.resolve(signal);
+					await stopped.promise;
+					return { action: "cancel" };
+				},
+			}),
+			ndJsonStream(inbound.writable, outbound.readable),
+		);
+		const connection = new AgentSideConnection(
+			() => ({
+				initialize: ({ protocolVersion }) => ({ protocolVersion }),
+				newSession: async () => ({ sessionId: "acp-session" }),
+				prompt: async () => ({ stopReason: "end_turn" }),
+				cancel: async () => {},
+			}),
+			ndJsonStream(outbound.writable, inbound.readable),
+		);
+		const ctx = createAcpExtensionUiContext(connection, () => "acp-session", FORM_CAPABILITIES);
+		const controller = new AbortController();
+		const pending = ctx.select("X", ["a"], mode === "timeout" ? { timeout: 50 } : { signal: controller.signal });
+		const signal = await started.promise;
+		if (mode === "abort") controller.abort();
+		expect(await pending).toBeUndefined();
+		expect(signal).toBeDefined();
+		await stopped.promise;
+		expect(signal?.aborted).toBe(true);
+	});
 	it("resolves to the stub fallback when dialogOptions.signal aborts mid-flight", async () => {
 		const pendingResponse = Promise.withResolvers<CreateElicitationResponse>();
 		const { ctx, calls, cancellations } = bridge(() => pendingResponse.promise);
