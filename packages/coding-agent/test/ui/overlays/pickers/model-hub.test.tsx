@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type {
@@ -205,5 +205,71 @@ describe("model hub fallback chains reject non-chat models (#20897)", () => {
 		roleKeyed.press("f"); // a brand-new chain key for the highlighted `default` role
 		expect(roleKeyed.hub.candidateItems.map(item => item.model.id)).toEqual(["claude-sonnet-4-5"]);
 		roleKeyed.hub.dispose();
+	});
+});
+
+describe("Gemini web rows reach the Web role (PR 20412)", () => {
+	const vertex = buildModel({
+		id: "gemini-2.5-flash",
+		name: "gemini-2.5-flash",
+		api: "google-generative-ai",
+		provider: "google",
+		baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+		reasoning: false,
+		input: ["text"],
+		cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 200_000,
+		maxTokens: 8192,
+		webSearch: "gemini",
+	});
+	const webSource: ModelHubSource = {
+		...source,
+		knownRoleIds: ["default", "web"],
+		getRoleInfo: role => ({
+			name: role,
+			section: role === "web" ? "kind" : "chat",
+			accepts: model => (role === "web" ? model.webSearch !== undefined : model.webSearch === undefined),
+		}),
+	};
+	const webRegistry: ModelHubRegistry = { ...registry, getAll: () => [...models, vertex], getAvailable: () => models };
+	const vertexSelector = "google/gemini-2.5-flash";
+
+	let savedKey: string | undefined;
+	beforeEach(() => {
+		savedKey = process.env.GOOGLE_CLOUD_API_KEY;
+		process.env.GOOGLE_CLOUD_API_KEY = "test-key";
+	});
+	afterEach(() => {
+		if (savedKey === undefined) delete process.env.GOOGLE_CLOUD_API_KEY;
+		else process.env.GOOGLE_CLOUD_API_KEY = savedKey;
+	});
+
+	/** A hub assigning the Web role, opened through the Roles view as a user does. */
+	function assigningWeb() {
+		const hub = new ModelHubState(webSource, webRegistry, models.map(model => ({ model })), {
+			onAssign: () => true,
+			onUnassign: () => {},
+			onCancel: () => {},
+		});
+		hub.clickSidebarEntry("roles");
+		const web = hub.rolesRows.findIndex(row => row.kind === "role" && row.role === "web");
+		for (let steps = 0; hub.roleIndex < web && steps < 20; steps++) hub.handleKey(keyFromRaw(DOWN));
+		hub.handleKey(keyFromRaw(ENTER));
+		return hub;
+	}
+
+	test("the native catalogue reads the Web role's Vertex rows from the same list the terminal lists", () => {
+		const hub = assigningWeb();
+		expect(hub.assigning).toEqual({ kind: "role", role: "web" });
+		expect(hub.availableItems.map(item => item.selector)).toContain(vertexSelector);
+		hub.dispose();
+	});
+
+	test("a provider sidebar scope does not list the Web rows of another provider", () => {
+		const hub = assigningWeb();
+		expect(hub.candidateItems.map(item => item.selector)).toContain(vertexSelector);
+		hub.clickSidebarEntry("provider:anthropic");
+		expect(hub.candidateItems.map(item => item.selector)).not.toContain(vertexSelector);
+		hub.dispose();
 	});
 });
