@@ -47,6 +47,7 @@ import { providerDisplayText } from "../../transcript/provider-text";
 import { terminalPaddingX } from "../terminal-padding";
 import { expandKeyLabel } from "../../keys/hints";
 import { hexFg, paddedText, propsOf, termOf } from "./fill";
+import { THINKING_TEXT_STYLE } from "./thinking";
 import { paintRichTextChips } from "./user";
 import { imageLink } from "../tools/file-common";
 import type { HeadlineProgress } from "../../transcript/messages/assistant-message";
@@ -177,7 +178,7 @@ function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean):
 	}
 	const paddingX = terminalPaddingX();
 	const textStyle = thinking
-		? "thinkingText em"
+		? THINKING_TEXT_STYLE
 		: theme.has("assistantMessageText")
 			? "assistantMessageText"
 			: undefined;
