@@ -1634,14 +1634,17 @@ export class BtwController {
 			this.#historyOverlay?.close();
 			this.#hideInline();
 			this.#focus.set(undefined);
-			// Retain the open spans' cards; clear other session cards/stores.
-			const kept = new Set([...this.#spans.values()].flatMap(span => [...span.cards]));
-			for (const card of new Set([...this.#cards.values(), ...this.#cardOrder.peek()])) {
-				if (card.detached || kept.has(card) || (!end && this.#requestFor(card.id))) continue;
-				if (card.sessionId !== this.#sessionManager.getSessionId()) this.#dropCard(card);
-				else {
-					card.detached = true;
-					this.#cards.delete(card.id);
+			// A view or store switch keeps every card: #returns scopes restoration by view and session. Only
+			// a session end closes stores and detaches cards, never an unstarted card history cannot restore.
+			if (end) {
+				const kept = new Set([...this.#spans.values()].flatMap(span => [...span.cards]));
+				for (const card of new Set([...this.#cards.values(), ...this.#cardOrder.peek()])) {
+					if (card.detached || kept.has(card)) continue;
+					if (card.sessionId !== this.#sessionManager.getSessionId()) this.#dropCard(card);
+					else if (!card.unstarted) {
+						card.detached = true;
+						this.#cards.delete(card.id);
+					}
 				}
 			}
 			if (end) {
