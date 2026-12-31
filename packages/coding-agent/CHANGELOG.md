@@ -14,6 +14,7 @@
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
+- `omp --restore` now answers extension messages that started a turn if omp crashed before saving the first reply ([#25071](https://github.com/can1357/oh-my-pi/issues/25071)).
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
 
 ## [19.9.1] - 2026-12-30

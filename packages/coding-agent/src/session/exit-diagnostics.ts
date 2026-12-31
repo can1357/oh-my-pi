@@ -139,11 +139,15 @@ export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
 	return false;
 }
 
+function isCustomPrompt(entry: SessionEntry): boolean {
+	return entry.type === "custom_message" && entry.opensTurn === true && !entry.excludeFromContext;
+}
+
 /** The branch's last tool batch since its last user prompt: its assistant entry's index and call ids. */
 function lastToolBatch(entries: readonly SessionEntry[]): { index: number; callIds: string[] } | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "reset_boundary") break;
+		if (entry.type === "reset_boundary" || isCustomPrompt(entry)) break;
 		if (entry.type !== "message") continue;
 		const message = entry.message;
 		if (message.role === "user") return undefined;
@@ -169,35 +173,40 @@ export interface InterruptedTurnOptions {
 	assumeExit?: boolean;
 }
 
-/** A turn its process left unfinished: the branch's last message and when the process ended. */
+/** Model and exit information for closing an unfinished turn. */
 interface UnfinishedTurn {
-	tail: AgentMessage;
 	previousAssistant: AssistantMessage | undefined;
 	recordedAt: string;
 }
 
 /**
- * Index of the branch's tail: its last `message` entry, or -1. An eval runtime snapshot
+ * Index of the branch's last message or turn-opening custom prompt, or -1. An eval runtime snapshot
  * that follows a completed answer (an assistant `stop`) is not the tail when nothing
  * that could start a turn came after that answer: an idle context rebuild (compaction,
  * pruning) persists one after a finished turn without starting another, so the answer
  * is the tail. Any other snapshot stays the tail, so a request that overflow recovery
- * was retrying (after Esc and `/retry`) still counts as unfinished, and so does a custom
- * message prompt (an extension's `triggerTurn`, which is a `custom_message` entry, not a
- * `message`) before or after the snapshot. A custom message after an answer with no
- * snapshot is not the tail, as before. A command the user ran (`!`, `$`) is never the
+ * was retrying (after Esc and `/retry`) still counts as unfinished. For older entries
+ * without turn intent, retain the snapshot heuristic: a custom message could have been
+ * a prompt, but cannot establish that on its own. A command the user ran (`!`, `$`) is never the
  * tail: it neither starts nor ends a turn, so a turn that had finished before it stays
  * finished (`!omp update` then `/restart` reruns nothing). A `/clear` boundary ends the
  * scan like such a finished answer: earlier entries never form the tail.
  */
 function findTailIndex(entries: readonly SessionEntry[]): number {
 	let snapshotIndex = -1;
-	let customPrompt = false;
+	let possiblePrompt = false;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "reset_boundary") return customPrompt ? snapshotIndex : -1;
+		if (entry.type === "reset_boundary") return possiblePrompt ? snapshotIndex : -1;
 		if (entry.type === "custom_message") {
-			if (entry.customType !== EVAL_STATE_CONTEXT_TYPE && !entry.excludeFromContext) customPrompt = true;
+			if (isCustomPrompt(entry)) return index;
+			if (
+				entry.opensTurn === undefined &&
+				entry.customType !== EVAL_STATE_CONTEXT_TYPE &&
+				!entry.excludeFromContext
+			) {
+				possiblePrompt = true;
+			}
 			continue;
 		}
 		if (entry.type !== "message") continue;
@@ -207,7 +216,7 @@ function findTailIndex(entries: readonly SessionEntry[]): number {
 			continue;
 		}
 		const finished = entry.message.role === "assistant" && entry.message.stopReason === "stop";
-		return snapshotIndex >= 0 && (customPrompt || !finished) ? snapshotIndex : index;
+		return snapshotIndex >= 0 && (possiblePrompt || !finished) ? snapshotIndex : index;
 	}
 	return snapshotIndex;
 }
@@ -235,16 +244,16 @@ function findUnfinishedTurn(
 	}
 
 	const tailIndex = findTailIndex(entries);
-	const tailEntry = tailIndex >= 0 ? entries[tailIndex] : undefined;
-	const tail: AgentMessage | undefined = tailEntry?.type === "message" ? tailEntry.message : undefined;
-	if (!tail) return undefined;
+	if (tailIndex < 0) return undefined;
+	const tailEntry = entries[tailIndex]!;
+	const tail = tailEntry.type === "message" ? tailEntry.message : undefined;
 	if (!exit || tailIndex > exitIndex) {
 		if (!options?.assumeExit) return undefined;
 		exit = { reason: "restore", kind: "process_exit", recordedAt: new Date().toISOString() };
 	} else if (exit.kind === "normal" && !exit.pendingToolCalls?.length) {
 		return undefined;
 	}
-	if (tail.role === "assistant" && !tail.content.some(isToolCallContent)) return undefined;
+	if (tail?.role === "assistant" && !tail.content.some(isToolCallContent)) return undefined;
 
 	let previousAssistant: AssistantMessage | undefined;
 	for (let index = tailIndex; index >= 0; index--) {
@@ -255,12 +264,12 @@ function findUnfinishedTurn(
 		break;
 	}
 	if (
-		tail.role === "toolResult" &&
+		tail?.role === "toolResult" &&
 		(previousAssistant?.stopReason === "error" || previousAssistant?.stopReason === "aborted")
 	) {
 		return undefined;
 	}
-	return { tail, previousAssistant, recordedAt: exit.recordedAt };
+	return { previousAssistant, recordedAt: exit.recordedAt };
 }
 
 /** Whether `message` is the record exit recovery closed an unfinished turn with. */
@@ -364,7 +373,7 @@ export function createInterruptedTurnAbortMessage(
 export function sessionExitFollowsLastMessage(entries: readonly SessionEntry[]): boolean {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "message" || entry.type === "reset_boundary") return false;
+		if (entry.type === "message" || entry.type === "reset_boundary" || isCustomPrompt(entry)) return false;
 		if (readSessionExit(entry)) return true;
 	}
 	return false;
@@ -378,9 +387,9 @@ export function createInterruptedToolResults(
 	let tail: AgentMessage | undefined;
 	let assistant: AssistantMessage | undefined;
 	for (let index = entries.length - 1; index >= 0; index--) {
-		const entry = entries[index];
-		if (entry?.type === "reset_boundary") break;
-		if (entry?.type !== "message") continue;
+		const entry = entries[index]!;
+		if (entry.type === "reset_boundary" || isCustomPrompt(entry)) break;
+		if (entry.type !== "message") continue;
 		tail ??= entry.message;
 		if (entry.message.role === "assistant") {
 			assistant = entry.message;
