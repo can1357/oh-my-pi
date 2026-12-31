@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extension models with a custom `api` can set `wireApi` so image budgets and prompt-cache warming treat them like that built-in api ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

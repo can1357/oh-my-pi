@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Custom-api models can set `wireApi` to the built-in api their requests follow, so their `compat` resolves as it does for that api ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

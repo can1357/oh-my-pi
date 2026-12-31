@@ -688,6 +688,18 @@ describe("countMessage replayed thinking", () => {
 		if (thinking) expect(tokenizer.countMessage(signedTurn(from, thinking, stop), floored)).toBe(VISIBLE_TOKENS);
 	});
 
+	test("charges a relayed Claude model's own turn like the built-in model's", () => {
+		// An extension transport sends Anthropic Messages under its own api and records its turns under that api.
+		const relayed: Model = { ...opus, api: "acme-relay-api", provider: "acme-relay", wireApi: "anthropic-messages" };
+		const tokenizer = new Tokenizer(relayed);
+		expect(tokenizer.countMessage(signedTurn(relayed, VISIBLE))).toBe(OUTPUT_TOKENS);
+		expect(tokenizer.countLatestTurn(signedTurn(relayed, VISIBLE))).toBe(
+			new Tokenizer(opus).countLatestTurn(signedTurn(opus, VISIBLE)),
+		);
+		// The Anthropic wire's deployment rule: another Claude model's turn on the same relay keeps its signature.
+		expect(tokenizer.countMessage(signedTurn({ ...relayed, id: "claude-opus-5" }, VISIBLE))).toBe(OUTPUT_TOKENS);
+	});
+
 	test.each([
 		// A signature is bound to the deployment that minted it.
 		["a turn from another host", bedrockOpus, opus],
@@ -774,6 +786,13 @@ describe("countMessage replayed thinking", () => {
 		expect(keptSignature(model, turn)).toBe(kept);
 		expect(new Tokenizer(model).countMessage(turn)).toBe(VISIBLE_TOKENS + (kept ? 1000 : 0));
 		expect(new Tokenizer(model).countMessage(turn, floored)).toBe(VISIBLE_TOKENS);
+	});
+
+	test("charges the signature of another model's turn on the same relay as the Anthropic wire keeps it", () => {
+		// An extension transport sends Anthropic Messages for every model under its own api and records turns under it.
+		const relayed: Model = { ...glm, api: "acme-relay-api", provider: "acme-relay", wireApi: "anthropic-messages" };
+		const turn = signedTurn({ ...relayed, id: "glm-5.2" }, VISIBLE);
+		expect(new Tokenizer(relayed).countMessage(turn)).toBe(VISIBLE_TOKENS + 1000);
 	});
 });
 

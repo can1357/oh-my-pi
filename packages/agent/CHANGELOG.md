@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Token counts for a custom-api model with `wireApi` match the built-in api it names ([#23412](https://github.com/can1357/oh-my-pi/pull/23412) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

@@ -93,6 +93,7 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import {
 	type Effort,
+	modelWireApi,
 	SERVICE_TIER_UNAVAILABLE_FEATURE,
 	serviceTierFamily,
 	streamSimple,
@@ -8127,7 +8128,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// A server-side fallback retags the reply with the served model; the cache entry is the requested one's.
 		const model = this.#modelRegistry.find(reply.provider, requestedModelId(reply));
 		if (!model) return undefined;
-		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
+		const isOAuth = modelWireApi(model) === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
 		const requestedTier = resolvePromptCacheTier(
 			model,
 			{ cacheRetention: configuredCacheRetention(this.settings) },
@@ -8204,7 +8205,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = this.#modelRegistry.find(provider, modelId);
 		if (!model) return false;
 		if (isPromptCachePersistent(model)) return true;
-		const isOAuth = model.api === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
+		const isOAuth = modelWireApi(model) === "anthropic-messages" && this.#modelRegistry.isUsingOAuth(model);
 		const tier = observedPromptCacheTier(observed.reply.usage) ?? resolvePromptCacheTier(model, undefined, isOAuth);
 		if (tier === undefined) return false;
 		let expiresAt = Math.max(observed.reply.timestamp, observed.warmedAt) + promptCacheTtlMs(model, tier);

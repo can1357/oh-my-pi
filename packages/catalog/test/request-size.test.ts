@@ -85,6 +85,21 @@ describe("image-count-budget", () => {
 	] as const)("%s %s/%s carries %p images", (provider, api, baseUrl, id, images) => {
 		expect(budgets(provider, api, baseUrl, id).images).toBe(images);
 	});
+
+	test("a custom api on MiniMax gets the official Messages count only when its wireApi names that wire", () => {
+		const images = (wireApi?: Api) =>
+			resolveImageCountBudget(
+				buildModel(
+					spec("acme-relay-api", "minimax", "MiniMax-M4", {
+						baseUrl: "https://api.minimax.io/anthropic",
+						wireApi,
+					}),
+				),
+				true,
+			);
+		expect(images()).toBeUndefined();
+		expect(images("anthropic-messages")).toBe(200);
+	});
 });
 
 describe("inline-image-byte-budget", () => {
@@ -108,5 +123,17 @@ describe("inline-image-byte-budget", () => {
 		}
 		expect(codex("https://codex-proxy.example/backend-api")).toMatchObject({ official: false, bytes: undefined });
 		expect(codex("https://chatgpt.com/backend-api-proxy").official).toBe(false);
+	});
+
+	test("a custom api on the Anthropic API carries that wire's budgets only when its wireApi names it", () => {
+		const relay = (wireApi?: Api) => {
+			const model = buildModel(
+				spec("acme-relay-api", "anthropic", "claude-opus-5-5", { baseUrl: ANTHROPIC_API, wireApi }),
+			);
+			return [resolveInlineImageByteBudget(model, true), resolveRequestBodyByteLimit(model, true)];
+		};
+		expect(relay()).toEqual([undefined, undefined]);
+		expect(relay("anthropic-messages")).toEqual([120_000_000, 128_000_000]);
+		expect(relay()).toEqual([undefined, undefined]);
 	});
 });
