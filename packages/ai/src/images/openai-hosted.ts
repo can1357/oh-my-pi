@@ -193,7 +193,9 @@ export async function generateHostedImage(
 		tools: [tool],
 		tool_choice: { type: "image_generation" },
 		store: false,
-		...(stream ? { instructions: codexInstructions.trim(), stream: true } : {}),
+		...(stream
+			? { instructions: prompt.render(codexInstructions, { count: request.count ?? 1 }).trim(), stream: true }
+			: {}),
 	};
 	const fetchImpl = options.fetch ?? fetch;
 	return withAuth(
