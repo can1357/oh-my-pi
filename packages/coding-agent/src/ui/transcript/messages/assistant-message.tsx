@@ -152,6 +152,8 @@ export interface AssistantMessageModel {
 	readonly errorExpanded?: Reactive<boolean>;
 	/** The same error is pinned above the composer (the terminal then keeps only the expanded inline copy). */
 	readonly errorPinned?: Reactive<boolean>;
+	/** Session recovery owns the error: neither the terminal nor Tern draws it. */
+	readonly errorHeld?: Reactive<boolean>;
 	readonly cacheInvalidation?: Reactive<CacheInvalidation | undefined>;
 	readonly servedModelMismatch?: Reactive<ServedModelMismatch | undefined>;
 	readonly turnUsage?: Reactive<TurnUsageSummary | undefined>;
@@ -912,6 +914,7 @@ function errorPart(message: AssistantMessage, model: AssistantMessageModel): Err
 		};
 	}
 	if (presentation.kind !== "full" || !assistantShowsError(message)) return undefined;
+	if (model.errorHeld !== undefined && read(model.errorHeld)) return undefined;
 	const preview = providerDisplayText(presentation.text, obfuscator);
 	if (message.stopReason === "aborted") return { kind: "abort", text: preview };
 	const { code, detail } = errorParts(preview);
