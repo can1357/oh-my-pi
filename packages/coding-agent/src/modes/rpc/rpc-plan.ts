@@ -32,6 +32,7 @@ export const RPC_PLAN_REFINE_OPTION = "Refine plan";
 const PREVIEW_LINES = 12;
 const NO_PLAN = "No plan to review yet. The agent writes it to a local://<slug>-plan.md file in plan mode.";
 const REVIEW_BUSY = "The agent is working. Wait for it to finish, or stop it, before reviewing the plan.";
+const REVIEW_OPEN = "A plan review is already open.";
 
 /** The approval select the controller asks the host to show. */
 export interface RpcPlanApprovalRequest {
@@ -59,6 +60,7 @@ export type RpcPlanSession = Pick<
 	| "setPlanProposalHandler"
 	| "setPlanReferencePath"
 	| "markPlanReferenceSent"
+	| "resetPlanReferenceSent"
 	| "awaitUserBeforePlanDecision"
 	| "sendPlanModeContext"
 	| "getEnabledToolNames"
@@ -275,7 +277,7 @@ export class RpcPlanController {
 	 *
 	 * @param execute starts the turn that carries out an approved plan
 	 * @param signal closes the review
-	 * @returns asks the host and applies the answer; a turn that starts meanwhile closes the review
+	 * @returns asks the host and applies the answer; a turn that starts before the answer closes the review
 	 */
 	async prepareReview(
 		execute: (approvedPrompt: string) => Promise<void>,
@@ -287,7 +289,8 @@ export class RpcPlanController {
 		const epoch = this.#epoch;
 		const ended = () => this.#epoch !== epoch || session.getPlanModeState() !== state;
 		const assertIdle = () => {
-			if (this.#review || session.isStreaming || session.isCompacting) throw new Error(REVIEW_BUSY);
+			if (this.#review) throw new Error(REVIEW_OPEN);
+			if (session.isStreaming || session.isCompacting) throw new Error(REVIEW_BUSY);
 		};
 		assertIdle();
 
@@ -309,7 +312,8 @@ export class RpcPlanController {
 				verdict = await this.#askApproval(
 					{ planFilePath, planContent, title: resolvePlanTitle({ planContent, planFilePath }).title },
 					ended,
-					signal ? AbortSignal.any([signal, turn.signal]) : turn.signal,
+					signal,
+					turn.signal,
 				);
 			} finally {
 				unsubscribe();
@@ -317,6 +321,7 @@ export class RpcPlanController {
 			if (typeof verdict === "string") return;
 			// Leaving plan mode took a while: a Stop or another transcript meanwhile must not get the plan's work.
 			if (signal?.aborted || session.sessionManager.getSessionId() !== sessionId) {
+				session.resetPlanReferenceSent();
 				throw new Error("the plan was approved, but stopped before its work started.");
 			}
 			await execute(verdict.approvedPrompt);
@@ -374,28 +379,27 @@ export class RpcPlanController {
 
 		const verdict = await this.#askApproval({ planFilePath, planContent, title: resolvedTitle }, ended, signal);
 		if (verdict === "ended") return notApproved(replanning());
-		if (verdict !== "refused") {
-			// This result delivers the plan to the running turn.
-			session.markPlanReferenceSent();
-			return { content: [{ type: "text", text: verdict.approvedPrompt }], details };
-		}
+		if (verdict !== "refused") return { content: [{ type: "text", text: verdict.approvedPrompt }], details };
 		// The agent waits for the user's feedback on the plan just reviewed.
 		session.awaitUserBeforePlanDecision();
 		return notApproved(true);
 	}
 
 	/**
-	 * Asks the host to approve a plan. An approval leaves plan mode; any other answer keeps planning on this plan.
+	 * Asks the host to approve a plan. An approval leaves plan mode and counts the plan as delivered, which is then up
+	 * to the caller; any other answer keeps planning on this plan.
 	 *
 	 * @param plan the plan to approve
 	 * @param ended whether the plan mode the plan belongs to is over
-	 * @param signal closes the approval
+	 * @param signal closes the approval, and drops an approval that is not applied yet
+	 * @param unanswered closes the approval only while it has no answer
 	 * @returns how it went
 	 */
 	async #askApproval(
 		{ planFilePath, planContent, title }: ReviewedPlan,
 		ended: () => boolean,
 		signal?: AbortSignal,
+		unanswered?: AbortSignal,
 	): Promise<PlanVerdict> {
 		const session = this.#session;
 		const planFileOptions = this.#planFileOptions();
@@ -412,7 +416,7 @@ export class RpcPlanController {
 					options: [RPC_PLAN_APPROVE_OPTION, RPC_PLAN_REFINE_OPTION],
 					planFilePath: resolvePlanFilePath(planFilePath, planFileOptions),
 				},
-				signal ? AbortSignal.any([signal, review.signal]) : review.signal,
+				AbortSignal.any([review.signal, signal, unanswered].filter(closes => closes !== undefined)),
 			);
 		} finally {
 			if (this.#review === review) this.#review = undefined;
@@ -427,7 +431,14 @@ export class RpcPlanController {
 			if (ended()) return "ended";
 			if (signal?.aborted) return "refused";
 			session.setPlanReferencePath(planFilePath);
-			await this.#exit(planFilePath);
+			// Before plan mode ends: a prompt sent from then on would add its own copy of the plan.
+			session.markPlanReferenceSent();
+			try {
+				await this.#exit(planFilePath);
+			} catch (error) {
+				session.resetPlanReferenceSent();
+				throw error;
+			}
 			await autosaveApprovedPlan({
 				settings: session.settings,
 				cwd: session.sessionManager.getCwd(),

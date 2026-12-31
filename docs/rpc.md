@@ -523,10 +523,12 @@ agent's `propose`. Approving it leaves plan mode and starts a turn that carries
 out the plan; any other answer keeps plan mode on and starts nothing. If that
 turn cannot start, a `notice` with `source: "plan"` says why, and the next prompt
 carries the plan. The `/plan-review` prompt
-returns at once. A turn that starts meanwhile, `abort`, `/plan off` or a session
-change closes the review without approving. It is refused, with the reason as
-`command_output`, while plan mode is off, without a plan, while the agent is
-working, and for a `--no-ui` host.
+returns at once. A turn that starts before the answer, `abort`, `/plan off` or a
+session change closes the review without approving. A turn that starts after an
+approval keeps running, and the plan's turn follows it. `/plan-review` is refused,
+with the reason as `command_output`, while plan mode is off, without a plan,
+while the agent is working, while a review is already open, and for a `--no-ui`
+host.
 
 Prompting `/goal <objective>` creates a goal and runs the objective as the
 goal's first turn; `/goal set <objective>` replaces the active goal the same

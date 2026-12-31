@@ -1892,8 +1892,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	/** Starts the turn that carries out a plan approved through `/plan-review`; settles once it is admitted. */
 	const executeApprovedPlan = async (approvedPrompt: string): Promise<void> => {
 		const admitted = Promise.withResolvers<void>();
-		// The prompt holds the plan as approved, so the session must not add its own copy.
-		session.markPlanReferenceSent();
 		const run = session
 			.prompt(approvedPrompt, {
 				synthetic: true,
@@ -1905,7 +1903,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			})
 			.catch((cause: unknown) => {
 				// The turn never carried the plan: the next prompt does.
-				session.markPlanReferenceSent(false);
+				session.resetPlanReferenceSent();
 				output({ type: "notice", level: "error", message: toError(cause).message, source: "plan" });
 			});
 		await Promise.race([admitted.promise, run]);

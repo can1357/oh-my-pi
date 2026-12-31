@@ -134,6 +134,29 @@ describe("RPC /plan-review", () => {
 		expect((await rpc.transcript()).split("first draft step")).toHaveLength(2);
 	}, 30_000);
 
+	test("a prompt right after the approval does not discard it", async () => {
+		const rpc = await start();
+		const review = await rpc.openReview();
+		rpc.answer(review, { value: "Approve and execute" });
+		await rpc.prompt("also do X");
+		await rpc.frame(
+			"the plan's turn",
+			f => f.type === "message_end" && JSON.stringify(f.message).includes("Plan approved."),
+		);
+		expect(await rpc.planning()).toBe(false);
+		const transcript = await rpc.transcript();
+		expect(transcript).toContain("also do X");
+		expect(transcript.split("first draft step")).toHaveLength(2);
+	}, 30_000);
+
+	test("a second review is refused while one is open", async () => {
+		const rpc = await start();
+		await rpc.openReview();
+		const from = rpc.frames.length;
+		await rpc.prompt("/plan-review");
+		expect((await rpc.frame("the refusal", f => f.type === "command_output", from)).text).toContain("already open");
+	}, 30_000);
+
 	test.each([
 		["Refine", { value: "Refine plan" }],
 		["a dismissal", { cancelled: true }],

@@ -105,6 +105,9 @@ describe("RPC plan mode", () => {
 			markPlanReferenceSent: () => {
 				referenceSent = true;
 			},
+			resetPlanReferenceSent: () => {
+				referenceSent = false;
+			},
 			getPlanModeState: () => planState,
 			setPlanModeState: state => {
 				planState = state;
@@ -248,7 +251,7 @@ describe("RPC plan mode", () => {
 	});
 
 	test("a review hands over the plan as approved, whatever happens to the file afterwards", async () => {
-		const { controller, session, planPath, releaseRestore, nextApproval, referenceSent } = await setup({
+		const { controller, session, planPath, releaseRestore, nextApproval } = await setup({
 			holdRestore: true,
 		});
 		await controller.setEnabled(true);
@@ -267,14 +270,30 @@ describe("RPC plan mode", () => {
 		expect(execute).toHaveBeenCalledTimes(1);
 		expect(execute.mock.calls[0]![0]).toContain("step 20");
 		expect(execute.mock.calls[0]![0]).not.toContain("changed after the approval");
-		// Only the turn that carries the plan may mark it delivered.
-		expect(referenceSent()).toBe(false);
+	});
+
+	test("a prompt sent while an approved plan mode ends does not get its own copy of the plan", async () => {
+		const { controller, session, nextApproval, planning, referenceSent } = await setup();
+		await controller.setEnabled(true);
+		// The session adds the plan to a prompt once plan mode is off, unless it counts as delivered.
+		const due: boolean[] = [];
+		session.proposeHeadRefresh = async () => {
+			due.push(!planning() && !referenceSent());
+		};
+		const review = await controller.prepareReview(async () => {});
+		const shown = nextApproval();
+		const reviewed = review();
+		(await shown).answer(RPC_PLAN_APPROVE_OPTION);
+		await reviewed;
+		expect(planning()).toBe(false);
+		expect(due).toEqual([false]);
 	});
 
 	test("a review approved right before a session switch starts no work in the new transcript", async () => {
-		const { controller, session, releaseRestore, switchTranscript, nextApproval, planning } = await setup({
-			holdRestore: true,
-		});
+		const { controller, session, releaseRestore, switchTranscript, nextApproval, planning, referenceSent } =
+			await setup({
+				holdRestore: true,
+			});
 		await controller.setEnabled(true);
 		const execute = vi.fn(async (_approvedPrompt: string) => {});
 		const review = await controller.prepareReview(execute);
@@ -288,6 +307,8 @@ describe("RPC plan mode", () => {
 		await switchTranscript();
 		releaseRestore();
 		await expect(reviewed).rejects.toThrow("stopped before its work started");
+		// Nothing carried the plan, so it stays due.
+		expect(referenceSent()).toBe(false);
 		expect(execute).not.toHaveBeenCalled();
 		expect(planning()).toBe(false);
 	});
