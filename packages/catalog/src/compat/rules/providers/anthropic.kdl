@@ -154,20 +154,43 @@ provider "anthropic" {
 			// (https://platform.claude.com/docs/en/build-with-claude/fallback-credit).
 			// Fable 5, 5.1, and 5.2 → Opus 4.8 and Opus 5.
 			fallback-credit-targets "claude-opus-4-8" "claude-opus-5"
+			// Fast mode bills 2x standard token rates across the full context window
+			// (https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing).
+			revision "=5.2" {
+				service-tier-cost {
+					priority 2
+				}
+			}
 		}
 		family "mythos" {
 			server-side-fallback-models "claude-opus-5"
+			revision "=5.2" {
+				service-tier-cost {
+					priority 2
+				}
+			}
 		}
 		family "opus" {
 			// https://platform.claude.com/docs/en/models/opus-5-6/migration-guide#fallback-models
+			// Fast mode bills 2x standard token rates on the published Opus 5/5.5/5.6 revisions
+			// (https://platform.claude.com/docs/en/about-claude/pricing#fast-mode-pricing).
 			revision "=5.6" {
 				fallback-credit-targets "claude-opus-4-8" "claude-opus-5" "claude-opus-5-5"
+				service-tier-cost {
+					priority 2
+				}
 			}
 			revision "=5.5" {
 				fallback-credit-targets "claude-opus-4-8" "claude-opus-5"
+				service-tier-cost {
+					priority 2
+				}
 			}
 			revision "=5" {
 				fallback-credit-targets "claude-opus-4-8"
+				service-tier-cost {
+					priority 2
+				}
 			}
 		}
 		family "sonnet" {

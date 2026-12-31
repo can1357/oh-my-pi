@@ -709,7 +709,10 @@ export class Setting<T, Id extends string = string> extends Derived<T> {
 		const warned = settings.warnState.invalid;
 		if (!warned.has(this.id) || !Bun.deepEquals(warned.get(this.id), raw)) {
 			warned.set(this.id, raw);
-			logger.warn("Settings: ignoring invalid value, using the default", { setting: this.id, value: raw });
+			logger.warn("Settings: ignoring invalid value, using the default", {
+				setting: this.id,
+				value: this.isCredential ? "[redacted]" : raw,
+			});
 		}
 		return this.default;
 	}

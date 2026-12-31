@@ -741,6 +741,8 @@ export interface RoleModelCycle {
 export interface ContextUsageBreakdown {
 	contextWindow: number;
 	anchored: boolean;
+	/** The reply whose billed usage `usedTokens` rests on, also through an in-flight snapshot; absent for a local count. */
+	anchor?: AssistantMessage;
 	usedTokens: number;
 	systemPromptTokens: number;
 	systemToolsTokens: number;
@@ -852,6 +854,8 @@ export interface EphemeralTurnOptions {
 	maxContextBytes?: number;
 	/** Awaited in order; a delivery failure rejects the side turn and aborts the request. */
 	onTextDelta?: (delta: string) => void | Promise<void>;
+	/** Thinking as it streams, a blank line between blocks. Awaited like `onTextDelta`. */
+	onThinkingDelta?: (delta: string) => void | Promise<void>;
 	/**
 	 * Receives the provider's message for every side turn it billed, as soon as the
 	 * provider settles it (including an error event that never returns a reply), so

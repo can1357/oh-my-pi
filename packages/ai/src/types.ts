@@ -233,8 +233,8 @@ function isOpenAIServiceTierModel(model: ServiceTierModel): boolean {
  * Classify a model into the service-tier family whose knob governs it, or
  * `undefined` when the model exposes no serving-priority control.
  *
- * OpenRouter models are classified by id namespace (`anthropic/`, `google/`,
- * `openai/`); Claude on Bedrock/Vertex (api `anthropic-messages`) is the
+ * OpenRouter and Stencil models are classified by id namespace (`anthropic/`,
+ * `google/`, `openai/`); Claude on Bedrock/Vertex (api `anthropic-messages`) is the
  * anthropic family even though its provider is `amazon-bedrock`/`google-vertex`.
  * Custom OpenAI-compatible relays that serve OpenAI model ids are OpenAI family
  * too unless the provider owns a separate tier control (Fireworks) or rejects
@@ -248,7 +248,7 @@ export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | 
 			: undefined;
 	}
 	const provider = model.provider;
-	if (provider === "openrouter") {
+	if (provider === "openrouter" || provider === "stencil") {
 		if (model.identity.class === "anthropic") return "anthropic";
 		if (model.identity.class === "gemini") return "google";
 		if (model.identity.class === "openai") return "openai";
@@ -463,6 +463,23 @@ export function getPremiumServiceTierRequests(
 		provider === "google-vertex"
 		? 1
 		: 0;
+}
+
+/**
+ * Factor by which the tier a turn was served at scales `model`'s standard token
+ * cost. Published prices come from the catalog's `serviceTierCost`; the OpenAI
+ * API otherwise bills Flex at half price and Priority at 2x. Every other tier
+ * stays at 1x rather than an invented multiplier.
+ */
+export function getServiceTierCostMultiplier(
+	model: Pick<Model, "provider" | "serviceTierCost">,
+	servedTier: ServiceTier | undefined,
+): number {
+	if (servedTier !== "flex" && servedTier !== "priority" && servedTier !== "ultrafast") return 1;
+	const published = model.serviceTierCost?.[servedTier];
+	if (published !== undefined) return published;
+	if (model.provider !== "openai") return 1;
+	return servedTier === "flex" ? 0.5 : servedTier === "priority" ? 2 : 1;
 }
 
 /** Parse a provider-reported `service_tier` echo into a known tier, or `undefined` for anything else. */
@@ -1869,6 +1886,11 @@ export interface ContextSnapshot {
 	 */
 	compactionEpoch?: number;
 	lastMessageTimestamp?: number;
+	/**
+	 * Snapcompact archive frames the request carried once every image limit had applied, never overstated. Absent when
+	 * its archive had none to send, or when that was not recorded.
+	 */
+	archiveFrames?: number;
 }
 
 /** A received Anthropic frame or SDK event. Only structural metadata is retained. */
