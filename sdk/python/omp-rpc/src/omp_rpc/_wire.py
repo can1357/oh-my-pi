@@ -246,6 +246,8 @@ class ImageContent(TypedDict):
     detail: NotRequired[Literal["auto", "low", "high", "original"]]
     url: NotRequired[str]
     providerFile: NotRequired[JsonObject]
+    original: NotRequired[str]
+    """Ref (`blob:sha256:<hex>`) of the full-quality picture `data` was shrunk from, in the agent's blob store."""
 
 
 class AudioContent(TypedDict):

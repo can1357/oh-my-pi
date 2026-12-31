@@ -657,6 +657,13 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				"Cursor stream ended before turnEnded",
 			].map((e): Row => [`premature close: ${e}`, gateway(e), [call()], [synthetic()], "stream-stall"]),
 			[
+				"WebSocket dropped after text and an unexecuted call",
+				gateway("websocket closed (1006)"),
+				[TEXT, call()],
+				[synthetic()],
+				"stream-stall",
+			],
+			[
 				"premature close without a result",
 				gateway("OpenAI completions stream closed before a finish_reason was received"),
 				[call()],
@@ -809,6 +816,8 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		"Stream closed with error code NGHTTP2_INTERNAL_ERROR",
 		"OpenAI responses stream closed before a terminal response event was received",
 		"The socket connection was closed unexpectedly before the response completed",
+		"websocket closed (1006)",
+		"tunnel response was cut short",
 		// A proxy that cuts the upstream stream substitutes an in-band error frame for the missing terminal event.
 		"Anthropic stream envelope error: error frame received before message_stop (type=server_error code=upstream_stream_truncated): [upstream stream truncated (no completion event; 0 text chars)]",
 	])("resumes committed text after %s", errorMessage => {
@@ -841,6 +850,8 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			[stalledTextTurn([{ type: "text", text: "Reading it now" }, call()]), "committed"],
 			[stalledTextTurn([THINK]), "committed"],
 			[stalledTextTurn(undefined, "500 Internal Server Error"), "committed"],
+			// omp closed this socket itself.
+			[stalledTextTurn(undefined, "websocket closed (released)"), "committed"],
 		];
 		for (const [message, textOutput] of cases) {
 			const { recovery, messages, continues } = continuationHost(message, { textOutput });
