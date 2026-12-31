@@ -8,8 +8,10 @@
  */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { computed, createRoot, effect, type Reactive, read, signal } from "@oh-my-pi/pi-tui/reactive";
+import { nativeRendering } from "@oh-my-pi/pi-tui/host";
 import { getBlob, registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { TspImageProps } from "@oh-my-pi/pi-wire";
+import { loadOriginalImage, parseBlobRef } from "../../../session/blob-store";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 
 /** An image content part (base64 bytes). */
@@ -17,12 +19,30 @@ export interface ImagePart {
 	readonly type?: "image";
 	readonly data: string;
 	readonly mimeType: string;
+	/** Blob ref of the picture `data` was shrunk from (`ImageContent.original`). */
+	readonly original?: string;
 }
 
 const blobIds = new Map<string, string>();
 
-/** The blob id of a base64 payload (registered once). */
+/** The blob id of the picture behind ref `original` (registered once); `undefined` once its bytes are gone. */
+function originalBlob(original: string): string | undefined {
+	const id = parseBlobRef(original);
+	if (!id) return undefined;
+	if (getBlob(id)) return id;
+	const bytes = loadOriginalImage(original);
+	if (!bytes) return undefined;
+	const header = readImageHeaderDimensions(bytes);
+	return header && registerBlob(bytes, header.mimeType);
+}
+
+/**
+ * The blob id of an image (registered once): on a native host the picture it was shrunk from, sharp
+ * at any zoom, else its base64 payload.
+ */
 export function imageBlob(image: ImagePart): string {
+	const original = image.original && nativeRendering() ? originalBlob(image.original) : undefined;
+	if (original) return original;
 	const cacheKey = `${image.mimeType}:${image.data.length}:${Bun.hash(image.data)}`;
 	let id = blobIds.get(cacheKey);
 	if (id === undefined || !getBlob(id)) {
