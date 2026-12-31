@@ -20,6 +20,7 @@ cp permission-gate.ts ~/.omp/agent/extensions/
 | ------------------------ | ---------------------------------------------------------------------------- |
 | `permission-gate.ts`     | Prompts for confirmation before dangerous bash commands (rm -rf, sudo, etc.) |
 | `protected-paths.ts`     | Blocks writes to protected paths (.env, .git/, node_modules/)                |
+| `kaizen-guardrail.ts`    | Policy guardrail: injects a KAIZEN prompt, blocks verification shortcuts and asks TypeSafe Nouls about commands, edits and final reports |
 | `confirm-destructive.ts` | Confirms before destructive session actions (clear, switch, branch)          |
 | `dirty-repo-guard.ts`    | Prevents session changes with uncommitted git changes                        |
 
