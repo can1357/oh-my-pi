@@ -289,6 +289,8 @@ export interface AssistantView {
 	readonly rewound: Signal<boolean>;
 	/** The turn-ending error is pinned above the composer (the inline copy is suppressed while it shows). */
 	readonly errorPinned: Signal<boolean>;
+	/** Session recovery owns the turn-ending error: nothing draws it until the outcome is known. */
+	readonly errorHeld: Signal<boolean>;
 	/** Show the whole turn-ending error. */
 	readonly errorExpanded: Signal<boolean>;
 	/** The provider request the reply streams from, while the connection line follows it. */
