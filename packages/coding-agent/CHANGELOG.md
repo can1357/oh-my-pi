@@ -4,7 +4,7 @@
 
 ### Added
 
-- Gemini models from extension providers and custom `models.yml` providers can list `serviceTiers`, so `/fast`, `/slow` and `tier.google` work through a gateway.
+- Gemini models from extension providers and custom `models.yml` providers can list `serviceTiers`, so `/fast`, `/slow` and `tier.google` work through a gateway ([#25245](https://github.com/can1357/oh-my-pi/pull/25245) by [@shgew](https://github.com/shgew)).
 
 ### Changed
 
