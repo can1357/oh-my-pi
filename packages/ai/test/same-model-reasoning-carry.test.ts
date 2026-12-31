@@ -183,7 +183,7 @@ describe("same-model reasoning carry", () => {
 		// so it has no native slot to carry into either.
 		const noSlot = target("openai-completions", "custom-k3", "kimi-k3", {
 			thinkingFormat: "openai",
-			requiresReasoningContentForToolCalls: false,
+			replayReasoningContent: false,
 		});
 		const ownSource: Source = { provider: "custom-k3", api: "openai-completions", model: "kimi-k3" };
 		expect(

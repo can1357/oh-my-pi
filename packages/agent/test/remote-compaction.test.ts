@@ -14,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-agent-core/compaction";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import {
+	buildCompactionV2ReplacementHistory,
 	buildCompactionV2Request,
 	buildOpenAiNativeHistory,
 	CONTEXT_WINDOW_TRUNCATED_OUTPUT_MESSAGE,
@@ -2871,6 +2872,25 @@ describe("Responses Lite remote compaction", () => {
 		expect(v2.body.input?.at(-1)).toEqual({ type: "compaction_trigger" });
 	});
 
+	test("V1 and V2 compaction of a fork route to the inherited cache session but keep the fork's identity", async () => {
+		const model = makeCodexLiteModel();
+		const sessionId = "fork-session";
+		const cacheAffinitySessionId = "parent-session";
+		const { fetch, requests } = recordFetch();
+		const options = { fetch, providerSessionState: new Map(), codexCompaction: TEST_CODEX_COMPACTION };
+
+		await requestOpenAiRemoteCompaction(model, CODEX_RESIDENCY_TOKEN, INPUT, "compact instructions", undefined, {
+			...options,
+			sessionId,
+			cacheAffinitySessionId,
+		});
+		const request = { ...liteRequest(model, sessionId), cacheAffinitySessionId };
+		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, request, undefined, options);
+
+		expect(requests.map(({ headers }) => headers.get("session-id"))).toEqual(["parent-session", "parent-session"]);
+		expect(requests[1].body.client_metadata).toMatchObject({ session_id: sessionId });
+	});
+
 	test.each([false, true])(
 		"V2 compaction matches the normal turn's shape on a Lite-flagged model (Lite session: %s)",
 		async responsesLite => {
@@ -4352,6 +4372,36 @@ describe("compact() remote compaction", () => {
 			expect(result.preserveData?.openaiRemoteCompaction).toMatchObject({ retainedImageCount: 1 });
 		},
 	);
+
+	test.each([
+		[
+			"head cut",
+			`${"a".repeat(422)}😡${"b".repeat(884)}`,
+			217,
+			`${"a".repeat(422)}…110 tokens truncated…${"b".repeat(423)}`,
+		],
+		[
+			"tail cut",
+			`${"a".repeat(884)}😡${"b".repeat(422)}`,
+			217,
+			`${"a".repeat(423)}…110 tokens truncated…${"b".repeat(422)}`,
+		],
+		["prefix-only cut", `aaa😡${"b".repeat(100)}`, 1, "aaa"],
+		[
+			"cuts beside whole pairs",
+			`${"a".repeat(421)}😡${"b".repeat(462)}😡${"c".repeat(421)}`,
+			217,
+			`${"a".repeat(421)}😡…110 tokens truncated…😡${"c".repeat(421)}`,
+		],
+	])("keeps surrogate pairs whole when truncating V2 retained text: %s", (_name, text, budget, expected) => {
+		const { replacementHistory } = buildCompactionV2ReplacementHistory(
+			[{ role: "user", content: [{ type: "input_text", text }] }],
+			{ type: "compaction", encrypted_content: "enc_v2" },
+			budget,
+		);
+
+		expect(textsOf(replacementHistory)).toEqual([expected]);
+	});
 
 	test("retains custom turns the host marks as user-written in V2 replacement history", async () => {
 		const iso = (n: number) => new Date(n).toISOString();

@@ -1,4 +1,4 @@
-/** Regression: the agent-hub chat transcript must not render SILENT_ABORT_MARKER, or any error line, for a silent abort. */
+/** The agent-hub chat transcript: no SILENT_ABORT_MARKER or error line for a silent abort, and math in a stored prompt. */
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { afterEach, beforeEach, expect, it } from "bun:test";
 import * as fs from "node:fs";
@@ -10,6 +10,7 @@ import { agentTranscriptSource } from "@oh-my-pi/pi-coding-agent/modes/agent-hub
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SILENT_ABORT_MARKER } from "@oh-my-pi/pi-coding-agent/session/messages";
 import type { SessionObserverRegistry } from "@oh-my-pi/pi-coding-agent/task/session-observer-registry";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { AgentTranscriptViewer } from "../src/ui/overlays/panels/agent-transcript-viewer";
 import { AgentTranscriptViewerModel } from "../src/ui/overlays/panels/agent-transcript-viewer-model";
@@ -30,8 +31,8 @@ afterEach(() => {
 	removeSyncWithRetries(tmpDir);
 });
 
-/** Render the hub transcript of a JSONL session holding a user turn and `assistant`. */
-function renderTranscript(assistant: Partial<AssistantMessage>): string {
+/** Render the hub transcript of a JSONL session holding the user turn `prompt` and `assistant`. */
+function renderTranscript(assistant: Partial<AssistantMessage>, prompt = "hello"): string {
 	const timestamp = new Date().toISOString();
 	const sessionFile = path.join(tmpDir, "session.jsonl");
 	const entries = [
@@ -41,7 +42,7 @@ function renderTranscript(assistant: Partial<AssistantMessage>): string {
 			id: "u",
 			parentId: null,
 			timestamp,
-			message: { role: "user", content: "hello", timestamp: Date.now() },
+			message: { role: "user", content: prompt, timestamp: Date.now() },
 		},
 		{
 			type: "message",
@@ -109,4 +110,10 @@ it("renders a real error with an Error: line", () => {
 	expect(renderTranscript({ stopReason: "error", errorMessage: "Connection timed out" })).toContain(
 		"Error: Connection timed out",
 	);
+});
+
+it("draws math in a prompt stored as text, and masks a secret beside it", () => {
+	const text = stripEscapes(renderTranscript({}, "In $$2026$$ use $$BILLING_Q7KQ4M2XZ9AB$$ now"));
+	expect(text).toContain("In 2026 use 🔒 now");
+	expect(text).not.toMatch(/BILLING|Q7KQ/);
 });

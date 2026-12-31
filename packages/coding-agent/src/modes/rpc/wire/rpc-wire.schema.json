@@ -617,6 +617,17 @@
 				"clientOmit": []
 			},
 			{
+				"name": "get_context_breakdown",
+				"doc": "What fills the context window, by the categories of the `/context` panel. Counts every message, so request it when it is shown instead of polling. Fails when no model is selected or its context window is unknown.",
+				"params": null,
+				"result": "ContextCategoryBreakdown",
+				"nullable": false,
+				"unwrap": null,
+				"timeoutMs": null,
+				"completion": null,
+				"clientOmit": []
+			},
+			{
 				"name": "get_session_lease",
 				"doc": "Which of these sessions a running process (this one included) owns, probed without taking ownership. Ids in neither list are free; `unknown` could not be probed.",
 				"params": "GetSessionLeaseParams",
@@ -980,6 +991,10 @@
 					"type": "object",
 					"properties": {},
 					"additionalProperties": {}
+				},
+				"original": {
+					"type": "string",
+					"description": "Ref (`blob:sha256:<hex>`) of the full-quality picture `data` was shrunk from, in the agent's blob store."
 				}
 			},
 			"required": [
@@ -1248,6 +1263,10 @@
 				"aiuMissing": {
 					"type": "boolean",
 					"description": "The model reports AI credits and this call's billing frame never arrived."
+				},
+				"cacheReadMissing": {
+					"type": "boolean",
+					"description": "The provider omitted the cache-read count. Zero is not an observed miss."
 				},
 				"tokensMissing": {
 					"type": "boolean",
@@ -2522,6 +2541,31 @@
 				"percent"
 			]
 		},
+		"CompactionBoundaries": {
+			"type": "object",
+			"properties": {
+				"thresholdPercent": {
+					"type": "number",
+					"description": "Where automatic compaction runs."
+				},
+				"speculationPercent": {
+					"anyOf": [
+						{
+							"type": "number"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where omp starts preparing the summary in the background; null when it prepares none."
+				}
+			},
+			"required": [
+				"thresholdPercent",
+				"speculationPercent"
+			],
+			"description": "Automatic compaction positions, in percent (0-100) of the context window."
+		},
 		"QueuedMessagesState": {
 			"type": "object",
 			"properties": {
@@ -2863,6 +2907,32 @@
 			],
 			"description": "One configured advisor: its name, runtime status, and resolved model."
 		},
+		"ModelPresetsState": {
+			"type": "object",
+			"properties": {
+				"names": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					}
+				},
+				"active": {
+					"anyOf": [
+						{
+							"type": "string"
+						},
+						{
+							"type": "null"
+						}
+					]
+				}
+			},
+			"required": [
+				"names",
+				"active"
+			],
+			"description": "Saved model presets (sorted, project-layer presets included) and the active one; `active` is `null` when the session is on none or holds edits of its own."
+		},
 		"SessionState": {
 			"type": "object",
 			"properties": {
@@ -3048,6 +3118,26 @@
 				},
 				"contextUsage": {
 					"$ref": "#/$defs/ContextUsage"
+				},
+				"modelPresets": {
+					"$ref": "#/$defs/ModelPresetsState",
+					"description": "Saved model presets and the active one; `active` is `null` when none.",
+					"default": {
+						"names": [],
+						"active": null
+					}
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where automatic compaction runs; null when no automatic compaction would run or the window is unknown.",
+					"default": null
 				},
 				"goal": {
 					"anyOf": [
@@ -3749,6 +3839,78 @@
 				"cost"
 			]
 		},
+		"ContextCategory": {
+			"enum": [
+				"system-prompt",
+				"instruction-files",
+				"skills",
+				"built-in-tools",
+				"custom-tools",
+				"user-messages",
+				"assistant-messages",
+				"assistant-thinking",
+				"tool-calls",
+				"tool-output"
+			],
+			"type": "string"
+		},
+		"ContextCategoryUsage": {
+			"type": "object",
+			"properties": {
+				"id": {
+					"$ref": "#/$defs/ContextCategory"
+				},
+				"label": {
+					"type": "string"
+				},
+				"tokens": {
+					"type": "integer"
+				}
+			},
+			"required": [
+				"id",
+				"label",
+				"tokens"
+			]
+		},
+		"ContextCategoryBreakdown": {
+			"type": "object",
+			"properties": {
+				"contextWindow": {
+					"type": "integer"
+				},
+				"usedTokens": {
+					"type": "integer"
+				},
+				"autoCompactBufferTokens": {
+					"type": "integer",
+					"description": "Tokens kept free above the configured compaction threshold."
+				},
+				"freeTokens": {
+					"type": "integer",
+					"description": "What is left of the window after the used tokens and the buffer."
+				},
+				"categories": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ContextCategoryUsage"
+					},
+					"description": "Every category in display order, empty ones included. Their estimates are scaled to add up to `usedTokens`."
+				},
+				"thresholdTokens": {
+					"type": "integer",
+					"description": "The configured compaction threshold; absent when `compaction.enabled` is off. Automatic compaction also needs a method that works with the active model, or notes-based rollover."
+				}
+			},
+			"required": [
+				"contextWindow",
+				"usedTokens",
+				"autoCompactBufferTokens",
+				"freeTokens",
+				"categories"
+			],
+			"description": "Context usage by the categories of the `/context` panel."
+		},
 		"MessagesPage": {
 			"type": "object",
 			"properties": {
@@ -3923,6 +4085,17 @@
 					"properties": {},
 					"additionalProperties": {},
 					"description": "Raw `AgentProgress` record."
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Latest positions from the subagent's progress frames; absent until its session reports."
 				},
 				"parentToolCallId": {
 					"type": "string"
@@ -5377,6 +5550,17 @@
 				},
 				"assignment": {
 					"type": "string"
+				},
+				"compactionBoundaries": {
+					"anyOf": [
+						{
+							"$ref": "#/$defs/CompactionBoundaries"
+						},
+						{
+							"type": "null"
+						}
+					],
+					"description": "Where the subagent's own session compacts; null when no automatic compaction would run or its window is unknown, absent until its session reports."
 				},
 				"sessionFile": {
 					"type": "string"

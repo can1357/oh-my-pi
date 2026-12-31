@@ -1292,7 +1292,7 @@ def _emit_view(text: str, view: dict, site: str | None, small: bool) -> None:
 
 
 def _emit_image(image: dict) -> None:
-    """Emit an image payload ``{mimeType, data(base64), detail?, url?, providerFile?}``."""
+    """Emit an image payload ``{mimeType, data(base64), detail?, url?, providerFile?, original?}``."""
     rid = _CURRENT_RID.get()
     if rid is None:
         return
@@ -1309,14 +1309,14 @@ def _image_base64(data: Any) -> str | None:
 
 
 def _image_payload(value: Any) -> dict | None:
-    """Image payload of a ``{mimeType, data, detail?, url?, providerFile?}`` dict."""
+    """Image payload of a ``{mimeType, data, detail?, url?, providerFile?, original?}`` dict."""
     if not isinstance(value, dict) or not isinstance(value.get("mimeType"), str):
         return None
     data = _image_base64(value.get("data"))
     if data is None:
         return None
     image = {"mimeType": value["mimeType"], "data": data}
-    for key in ("detail", "url", "providerFile"):
+    for key in ("detail", "url", "providerFile", "original"):
         if key in value:
             image[key] = value[key]
     return image
@@ -1873,6 +1873,19 @@ def _register_sync_helpers(*helpers: Callable[..., Any]) -> None:
         _SYNC_HELPERS[helper.__name__] = helper
 
 
+def _current_run_id() -> str | None:
+    """The executing cell or tool call a bridge call belongs to, if any.
+
+    A task keeps the id of the cell that started it after that cell ended. Plain
+    threads (ThreadPoolExecutor) do not inherit the ContextVar: fall back to the
+    request currently executing, the same target fd-1 capture uses.
+    """
+    rid = _CURRENT_RID.get()
+    if rid is None:
+        return _STATE.capture_rid
+    return rid if rid in _STATE.executing_tasks or rid in _TOOL_CALLS else None
+
+
 def _install_builtins(ns: dict) -> None:
     ns["__omp_emit_status"] = _emit_status
     ns["__omp_register_sync_helpers"] = _register_sync_helpers
@@ -1881,9 +1894,7 @@ def _install_builtins(ns: dict) -> None:
     ns["__omp_magic_async"] = __omp_magic_async
     ns["__omp_magic_cell"] = __omp_magic_cell
     ns["__omp_shell"] = __omp_shell
-    # Plain threads (ThreadPoolExecutor) do not inherit the ContextVar: fall back
-    # to the request currently executing, the same target fd-1 capture uses.
-    ns["__omp_current_run_id__"] = lambda: _CURRENT_RID.get() or _STATE.capture_rid
+    ns["__omp_current_run_id__"] = _current_run_id
     ns["__omp_skip_echo__"] = _skip_echo
 
 

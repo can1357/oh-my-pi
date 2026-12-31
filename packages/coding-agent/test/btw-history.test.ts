@@ -8,7 +8,11 @@ import {
 	BtwHistoryStore,
 	type BtwHistoryTurn,
 	getBtwCopyText,
+	getBtwInject,
+	getBtwRecordInject,
+	resolveBtwInject,
 } from "@oh-my-pi/pi-coding-agent/session/btw-history";
+import { splitBtwInject } from "@oh-my-pi/pi-coding-agent/session/btw-inject";
 import { acquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
 
 const MAX_DATE = 8.64e15;
@@ -60,6 +64,9 @@ describe("BtwHistoryStore", () => {
 		const newerB = record("newer-b", { createdAt: 10, updatedAt: 11 });
 		const newerA = record("newer-a", { createdAt: 10, updatedAt: 12, status: "error", error: "Connection lost" });
 		for (const entry of [first, newerB, newerA]) await store.upsert(entry);
+		// Thinking shows while omp runs, and is never written: older builds reject the key.
+		await store.upsert({ ...newerB, thinking: "Hmm" });
+		expect(store.getRecords().find(entry => entry.id === newerB.id)?.thinking).toBe("Hmm");
 		await store.upsert({ ...first, answer: "Revised answer", updatedAt: 20 });
 		await store.flush();
 		expect(await reopen()).toEqual([newerA, newerB, { ...first, answer: "Revised answer", updatedAt: 20 }]);
@@ -453,5 +460,57 @@ describe("BtwHistoryStore", () => {
 			expect((await fs.stat(historyDir)).mode & 0o777).toBe(0o700);
 			expect((await fs.stat(entryPath("first"))).mode & 0o777).toBe(0o600);
 		}
+	});
+});
+
+describe("splitBtwInject and verbatim steer resolution", () => {
+	it("parses self-closing <inject/>, <inject />, and empty <inject></inject> as verbatim closed blocks", () => {
+		for (const answer of [
+			"<inject/>Got it, I'll add the timeout.",
+			"<inject /> Got it.",
+			"<inject></inject> On it.",
+			"<inject>   </inject> On it.",
+		]) {
+			const parts = splitBtwInject(answer);
+			expect(parts).toMatchObject({ closed: true, verbatim: true, before: "" });
+			expect(resolveBtwInject(answer, "also add a timeout")).toEqual({
+				text: "also add a timeout",
+				verbatim: true,
+			});
+			expect(getBtwInject(answer, "also add a timeout")).toBe("also add a timeout");
+		}
+	});
+
+	it("resolves getBtwRecordInject against the latest turn's question for verbatim <inject/>", () => {
+		const rec = record("r1", {
+			question: "don't touch foo.ts",
+			answer: "<inject/>Understood, leaving foo.ts alone.",
+		});
+		expect(getBtwRecordInject(rec)).toBe("don't touch foo.ts");
+	});
+
+	it("flags populated <inject> matching the user's question as verbatim and distinct slices as non-verbatim", () => {
+		expect(resolveBtwInject("<inject>add a timeout</inject> Done.", "add a timeout")).toEqual({
+			text: "add a timeout",
+			verbatim: true,
+		});
+		expect(resolveBtwInject("<inject>Add a timeout.</inject> Because X.", "why X? also add a timeout")).toEqual({
+			text: "Add a timeout.",
+			verbatim: false,
+		});
+	});
+
+	it("picks whichever closed form (<inject/> vs <inject>...</inject>) appears last", () => {
+		expect(splitBtwInject("Mentioned <inject>old</inject> then <inject/>Final.")).toMatchObject({
+			closed: true,
+			verbatim: true,
+			after: "Final.",
+		});
+		expect(splitBtwInject("Mentioned <inject/> then <inject>Only this</inject> Done.")).toMatchObject({
+			closed: true,
+			verbatim: false,
+			inject: "Only this",
+			after: " Done.",
+		});
 	});
 });

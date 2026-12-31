@@ -6,7 +6,8 @@
  *   and prose in `assistantMessageText` when the theme sets it. Spoken replies use
  *   plain text with accent and italic styling.
  * - Thinking: italic Markdown in `thinkingText`, set off from what follows
- *   by a blank row. Hidden thinking draws nothing; while it streams, a
+ *   by a blank row. A live run of bare headlines ends in a bold one whose idle
+ *   dots fill to `...` as the next comes due. Hidden thinking draws nothing; while it streams, a
  *   pulsing `✻ Thinking` line (with tokens and speed when known) follows
  *   the reply.
  * - Images: drawn one cell in where the terminal draws images, else
@@ -46,14 +47,23 @@ import { providerDisplayText } from "../../transcript/provider-text";
 import { terminalPaddingX } from "../terminal-padding";
 import { expandKeyLabel } from "../../keys/hints";
 import { hexFg, paddedText, propsOf, termOf } from "./fill";
+import { THINKING_TEXT_STYLE } from "./thinking";
 import { paintRichTextChips } from "./user";
 import { imageLink } from "../tools/file-common";
+import type { HeadlineProgress } from "../../transcript/messages/assistant-message";
 import type { RequestRow, RequestTerm } from "../../transcript/messages/request-line";
 
 /** Facets of the hidden-thinking pulse. */
 const PULSE_FRAMES = ["✻", "✼", "❉", "❊", "✺", "✹", "✸", "✶"] as const;
 /** Mean dwell of a pulse frame (ms). */
 const PULSE_FRAME_MS = 150;
+/** Most idle dots after a live thought's last headline. */
+const HEADLINE_DOTS = 3;
+/** Time between headlines until a thought has shown its own (ms): the mean measured over real sessions. */
+const HEADLINE_GAP_MS = 2200;
+/** Bounds of one measured gap (ms): a burst or a stall must not make the dots race or freeze. */
+const HEADLINE_GAP_MIN_MS = 900;
+const HEADLINE_GAP_MAX_MS = 6000;
 /** Speed (tok/s) at which the speed badge reaches the full accent. */
 const SPEED_MAX = 200;
 
@@ -66,6 +76,7 @@ interface ProseTerm {
 	chips?: readonly RichTextTermChip[];
 	links?: ReadonlyMap<string, string>;
 	deferFigures?: boolean;
+	headlines?: HeadlineProgress;
 }
 
 interface SectionTerm {
@@ -112,8 +123,11 @@ interface ReplyFrame {
 // The markdown renderer already reuses the settled paragraphs of the open block. Earlier message
 // blocks (often the entire thinking trace) are *not* streams: keep their final render with the node.
 const kCompleted = Symbol("omp.assistant.completed-markdown");
+const kHeadlinePace = Symbol("omp.assistant.headline-pace");
 
 interface MarkdownNode extends UiNode {
+	/** A live headline run: its finished titles, when the last one finished, and the running mean between them. */
+	[kHeadlinePace]?: { titles: number; since: number; gap: number };
 	[kCompleted]?: {
 		source: string;
 		width: number;
@@ -127,15 +141,44 @@ interface MarkdownNode extends UiNode {
 	};
 }
 
+/**
+ * How many idle dots follow a live run's last headline; none while it is typed. They start a third of
+ * the mean gap after the title and are all there as the next title comes due, then cycle.
+ */
+function headlineDots(child: MarkdownNode, cx: PaintContext, { titles, open }: HeadlineProgress): number {
+	if (cx.reduceMotion || cx.spinnerInterval <= 0) return open ? 0 : HEADLINE_DOTS;
+	// Read while a title is typed too: the clock only ticks for its readers, and the pause must start on time.
+	const now = cx.now();
+	const done = open ? titles - 1 : titles;
+	const pace = (child[kHeadlinePace] ??= { titles: done, since: now, gap: HEADLINE_GAP_MS });
+	if (done !== pace.titles) {
+		if (pace.titles > 0 && done > pace.titles) {
+			const gap = (now - pace.since) / (done - pace.titles);
+			pace.gap = (pace.gap + Math.min(HEADLINE_GAP_MAX_MS, Math.max(HEADLINE_GAP_MIN_MS, gap))) / 2;
+		}
+		pace.titles = done;
+		pace.since = now;
+	}
+	if (open) return 0;
+	const beat = Math.floor(((now - pace.since) * HEADLINE_DOTS) / pace.gap);
+	return beat <= 0 ? 0 : ((beat - 1) % HEADLINE_DOTS) + 1;
+}
+
 function markdownRows(child: MarkdownNode, cx: PaintContext, thinking: boolean): ReplyFrame {
 	const props = propsOf<{ text: string; stream: boolean }>(child);
 	const term = termOf<ProseTerm>(child);
 	const { width, theme, hyperlinks } = cx;
 	const text = term.source ?? props.text ?? "";
-	const source = term.chips?.length ? paintRichTextChips(theme, text, term.chips, hyperlinks) : text;
+	const prose = term.chips?.length ? paintRichTextChips(theme, text, term.chips, hyperlinks) : text;
+	let source = prose;
+	if (term.headlines) {
+		const dots = headlineDots(child, cx, term.headlines);
+		// Dots not shown yet keep their cells, so the last word never wraps back and forth as they cycle.
+		source = `${prose}${".".repeat(dots)}**${"\u00a0".repeat(HEADLINE_DOTS - dots)}`;
+	}
 	const paddingX = terminalPaddingX();
 	const textStyle = thinking
-		? "thinkingText em"
+		? THINKING_TEXT_STYLE
 		: theme.has("assistantMessageText")
 			? "assistantMessageText"
 			: undefined;
