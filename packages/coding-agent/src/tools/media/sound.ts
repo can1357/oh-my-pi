@@ -25,7 +25,7 @@ import {
 	type SavedMediaBytes,
 	statIfExists,
 } from "../media-files";
-import { formatPathRelativeToCwd, resolveReadPath } from "../path-utils";
+import { formatPathRelativeToCwd, resolveToCwd } from "../path-utils";
 import { cfgMediaSoundEnabled } from "../settings";
 import { ToolError } from "../tool-errors";
 import { parseDurationSeconds } from "./heal";
@@ -169,7 +169,8 @@ interface EarlierClip {
 }
 
 async function loadEarlierClip(source: string, cwd: string): Promise<EarlierClip> {
-	const resolved = await resolveReadPath(source, cwd);
+	// Approval checks the path as written, so the forgiving lookup of `read` could open a file it never saw.
+	const resolved = resolveToCwd(source, cwd);
 	const stat = await statIfExists(resolved);
 	if (!stat) throw new ToolError(`Clip to extend not found: ${source}`);
 	if (!stat.isFile()) throw new ToolError(`audio is not a file: ${source}`);
@@ -427,7 +428,10 @@ async function runSound(
 		case "extend": {
 			if (given.voice !== undefined) throw new ToolError("Omit voice: an extension keeps the voice of its clip.");
 			const { audio, after = DEFAULT_EXTENSION_SECONDS, ...request } = checked(action, extendSchema(given));
-			return generate(action, request, parseSeconds("after", after), unwrapFileInput(audio));
+			const clip = unwrapFileInput(audio);
+			// Without a clip to continue, the service would make a new one.
+			if (clip === undefined) throw new ToolError("audio cannot be empty.");
+			return generate(action, request, parseSeconds("after", after), clip);
 		}
 		case "voices": {
 			const { query, source, limit = DEFAULT_VOICE_RESULTS } = checked(action, voicesSchema(given));

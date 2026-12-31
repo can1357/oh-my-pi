@@ -19,7 +19,7 @@ Shown for JS; Python uses snake_case keywords (`output_path`, `transcript_mode`,
   - Save an existing clip again. Takes an ID or an earlier result, and generates nothing. For an extension, pass the clip it continues as `audio`, or only the new part is saved. The joined clip goes next to `audio` unless `outputPath` names another file; `audio` itself is never replaced. Without `audio`, no file is replaced.
   - The service does not say which clip an extension continues, so check that the ID and `audio` belong together: any two clips are joined.
 
-`gen`, `extend` and `fetch` return `{ files, model, provider, jobId, status, seconds?, text? }`. With `status: "running"`, `files` is empty: `fetch` the clip later.
+`gen`, `extend` and `fetch` return `{ files, model, provider, jobId?, status, seconds?, text? }`. With `status: "running"`, `files` is empty: `fetch` the clip later, and find its ID with `clips()` if `jobId` is missing.
 
 ## Example
 ```js

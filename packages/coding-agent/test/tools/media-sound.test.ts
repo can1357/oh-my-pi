@@ -187,6 +187,7 @@ describe("media.sound", () => {
 			await expect(gen({ outputPath: "a.wav", ...options })).rejects.toThrow(message);
 		}
 		const badClips: [string, string][] = [
+			[" ", "audio cannot be empty"],
 			["existing-dir.wav", "is not a file"],
 			["missing.wav", "not found"],
 			["notes.wav", "Not a WAVE file"],
@@ -508,7 +509,7 @@ describe("media.sound", () => {
 
 	test("asks before touching a restricted folder outside the session's, however the path is given", async () => {
 		await gen({ outputPath: "hum.wav" });
-		const restricted = TempDir.createSync("@omp-media-sound-restricted-");
+		const restricted = TempDir.createSync("@omp-media-sound restricted-");
 		try {
 			await fs.copyFile(inCwd("hum.wav"), path.join(restricted.path(), "hum.wav"));
 			ctx.settings = Settings.isolated({
@@ -525,6 +526,8 @@ describe("media.sound", () => {
 			]) {
 				await expect(blocked()).rejects.toThrow("requires approval");
 			}
+			// Approval looks at this path as written, so no other file may be read for it.
+			await expect(extend(inside.replaceAll(" ", "\\ "), { outputPath: "long.wav" })).rejects.toThrow("not found");
 			expect(calls).toHaveLength(0);
 			await gen({ outputPath: "allowed.wav" });
 			expect(calls).toHaveLength(1);
