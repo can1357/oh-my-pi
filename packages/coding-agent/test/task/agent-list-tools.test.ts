@@ -19,7 +19,8 @@ function createSession(cwd: string, settings: Settings): ToolSession {
 
 function agentLines(tool: TaskTool): (name: string) => string {
 	const lines = tool.description.split("\n");
-	return name => lines.find(entry => entry.startsWith(`- \`${name}\``)) ?? "";
+	// The agent list follows the input descriptions, which also include a `task` entry.
+	return name => lines.findLast(entry => entry.startsWith(`- \`${name}\``)) ?? "";
 }
 
 describe("task description agent tool grants", () => {
@@ -74,6 +75,30 @@ describe("task description agent tool grants", () => {
 		cfgFindEnabled.override(settings, "on");
 		cfgGrepEnabled.override(settings, true);
 		expect(tool.description).toContain("(tools: read, find, grep, web_search)");
+	});
+
+	it("advertises the enabled plan-mode grants instead of each agent's normal tools", () => {
+		const settings = Settings.isolated({
+			"find.enabled": "on",
+			"grep.enabled": false,
+			"glob.enabled": true,
+			"web_search.enabled": true,
+			"astGrep.enabled": true,
+		});
+		const session = createSession("/tmp/omp-agent-plan-tools", settings);
+		session.getPlanModeState = () => ({ enabled: true, planFilePath: "local://PLAN.md" });
+		const tool = TaskTool.withAgents(session, [
+			taskAgent,
+			{ ...taskAgent, name: "reviewer", tools: ["read", "find", "bash", "lsp", "ast_grep"] },
+		]);
+		const line = agentLines(tool);
+		expect(line("reviewer")).toContain("(tools: read, glob, web_search, ast_grep)");
+		expect(line("task")).toContain("(tools: read, glob, web_search)");
+
+		session.getPlanModeState = () => undefined;
+		const normal = agentLines(tool);
+		expect(normal("reviewer")).toContain("find");
+		expect(normal("task")).not.toContain("tools:");
 	});
 
 	it("checks the native judge for auto-find even when the parent only exposes task", () => {

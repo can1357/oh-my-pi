@@ -67,6 +67,7 @@ import { repairTaskParams } from "./repair-args";
 import {
 	invalidModelSelectorReason,
 	normalizeModelSelector,
+	planModeAgentTools,
 	renderSubagentUserPrompt,
 	resolveEffectiveSubagentPolicy,
 	runStructuredSubagent,
@@ -201,6 +202,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 		return resolveModelOverride(models, lookup, settings).model ?? parent;
 	};
 	const renderedAgents = filteredAgents.map(agent => {
+		const tools = options.planMode ? planModeAgentTools(agent) : agent.tools;
 		const configured = configuredAgentModels(
 			agent,
 			Object.hasOwn(overrides, agent.name) ? overrides[agent.name] : undefined,
@@ -224,7 +226,7 @@ function renderDescription(options: TaskDescriptionOptions): string {
 				configured.models?.length === 1 &&
 				configured.models[0] === agent.model?.[0],
 			readOnly: isReadOnlyAgent(agent),
-			tools: agent.tools?.filter(name => {
+			tools: tools?.filter(name => {
 				if (name === "yield") return false;
 				if (isBuiltinToolEnabled(child, name)) return true;
 				if (options.planMode && !session.allowRestrictedExtensionTools) return false;
