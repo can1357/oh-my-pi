@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Auto-learn captures on OpenAI Responses and OpenRouter Responses hosts that replay native history now keep inherited reasoning items so prompt caches stay reusable across captures ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+- Auto-learn captures on OpenAI Responses and OpenRouter Responses hosts that replay native history now keep inherited reasoning items so prompt caches stay reusable across captures ([#25214](https://github.com/can1357/oh-my-pi/pull/25214) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.9.1] - 2026-12-30
 
