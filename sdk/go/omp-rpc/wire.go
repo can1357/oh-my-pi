@@ -156,6 +156,8 @@ type ImageContent struct {
 	Detail       *ImageContentDetail        `json:"detail,omitempty"`
 	URL          *string                    `json:"url,omitempty"`
 	ProviderFile map[string]json.RawMessage `json:"providerFile,omitempty"`
+	// Ref (`blob:sha256:<hex>`) of the full-quality picture `data` was shrunk from, in the agent's blob store.
+	Original *string `json:"original,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -174,6 +176,7 @@ func (v *ImageContent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("detail", &out.Detail)
 	d.optional("url", &out.URL)
 	d.optional("providerFile", &out.ProviderFile)
+	d.optional("original", &out.Original)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
