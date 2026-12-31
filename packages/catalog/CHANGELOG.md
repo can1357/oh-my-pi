@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added the `bf16` provider with eleven bundled 1M-context models and smart routers plus live pricing and availability for the configured API key ([#22418](https://github.com/can1357/oh-my-pi/pull/22418) by [@FiendSaws](https://github.com/FiendSaws)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

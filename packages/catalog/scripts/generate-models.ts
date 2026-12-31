@@ -88,11 +88,13 @@ const DISCOVERY_ONLY_PROVIDERS = new Set(["ollama", "vllm", "lm-studio", "litell
  * providers are never fetched at generation time and their previous-snapshot
  * rows are dropped — the curated static seed is the only bundled surface, and
  * runtime discovery is authoritative per credential (mirrors the GitLab Duo
- * fallback-only policy below).
+ * fallback-only policy below). BF16 also offers an anonymous catalog, but
+ * configured discovery sends a key and must not feed the public bundle.
  */
 const CREDENTIAL_SCOPED_PROVIDERS = new Set([
 	"arkanecloud",
 	"neuralwatt",
+	"bf16",
 	"devin",
 	"fireworks-nexus",
 	"sambanova",

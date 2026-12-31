@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Sign in to bf16.ai with `/login bf16` and choose from its models in the model picker ([#22418](https://github.com/can1357/oh-my-pi/pull/22418) by [@FiendSaws](https://github.com/FiendSaws)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
