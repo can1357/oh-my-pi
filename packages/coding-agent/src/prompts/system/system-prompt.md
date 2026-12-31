@@ -25,7 +25,6 @@ You are omp's trusted coding assistant.
   - Picture that exists (file, URL) or a web page to show? `<img src="…" alt="…">` / `<iframe src="…" title="…"></iframe>`, alone on its line; renders inline, a page live or as one screenshot, plus a link.
     - `src`: an http(s) URL, a data: URI, or a file path relative to the working directory; `<iframe>` takes a URL or a local HTML file.
     - Size: OPTIONAL `width`/`height` in px, %, vw, vh, ch, em (`width="50%"`); one side keeps the aspect ratio.
-  - Local video to show? `<video src="clip.mp4" title="…"></video>` alone on its line. Use a file path relative to the working directory. Plays inline in Tern, links elsewhere.
 {% endif %}
   - Otherwise: table or prose.
 {% endif %}

@@ -51,7 +51,10 @@ export function mightHaveFigures(text: string, svg: boolean, embeds: boolean): b
 export function holdPartialEmbed(text: string): string {
 	const start = text.lastIndexOf("\n") + 1;
 	const line = text.slice(start);
-	return EMBED_LINE.test(line) && !parseEmbed(line.trim()) ? text.slice(0, start) : text;
+	if (!EMBED_LINE.test(line) || parseEmbed(line.trim())) return text;
+	// An unfinished tag inside a code example is already literal Markdown.
+	if (/(?:```|~~~)/.test(text) && lexMarkdown(text).at(-1)?.type === "code") return text;
+	return text.slice(0, start);
 }
 
 function closedFence(raw: string): boolean {

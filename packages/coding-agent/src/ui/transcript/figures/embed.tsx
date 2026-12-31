@@ -62,9 +62,17 @@ function decodeEntities(text: string): string {
 	return text.replace(/&(amp|lt|gt|quot|apos|#39);/g, (_match, name: string) => ENTITIES[name] ?? _match);
 }
 
-function attribute(tag: string, name: string): string | undefined {
-	const match = new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i").exec(tag);
-	return match ? decodeEntities(match[1] ?? match[2] ?? match[3] ?? "") : undefined;
+/** Consume whole attributes in order so a quoted title cannot supply another attribute. */
+function attributes(tag: string): Map<string, string> {
+	const values = new Map<string, string>();
+	const attr = /\s+([^\s"'<>/=]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+)))?/y;
+	attr.lastIndex = tag.search(/\s/);
+	for (let match = attr.exec(tag); match; match = attr.exec(tag)) {
+		const name = match[1]!.toLowerCase();
+		const value = match[2] ?? match[3] ?? match[4];
+		if (value !== undefined && !values.has(name)) values.set(name, decodeEntities(value));
+	}
+	return values;
 }
 
 function pixels(value: string | undefined): number | undefined {
@@ -78,15 +86,15 @@ export function parseEmbed(html: string): Embed | undefined {
 	const img = /^<img\b[^>]*\/?>$/i.test(source);
 	const video = /^<video\s[^>]*(?:\/>|>[ \t]*<\/video>)$/i.test(source);
 	if (!img && !video && !/^<iframe\b[^>]*>\s*(?:<\/iframe>)?$/i.test(source)) return undefined;
-	const tag = source.slice(0, source.indexOf(">") + 1);
-	const src = attribute(tag, "src");
+	const attrs = attributes(source);
+	const src = attrs.get("src");
 	if (!src) return undefined;
-	const w = pixels(attribute(tag, "width"));
-	const h = pixels(attribute(tag, "height"));
+	const w = pixels(attrs.get("width"));
+	const h = pixels(attrs.get("height"));
 	return {
 		kind: img ? "img" : video ? "video" : "iframe",
 		src,
-		label: attribute(tag, img ? "alt" : "title") ?? "",
+		label: attrs.get(img ? "alt" : "title") ?? "",
 		...(w !== undefined || h !== undefined ? { size: { ...(w ? { w } : {}), ...(h ? { h } : {}) } } : {}),
 	};
 }
@@ -106,6 +114,8 @@ export type EmbedTerm = {
 	/** The terminal draws a visit link for a page, even without a live native web node. */
 	readonly page?: boolean;
 	readonly label: string;
+	/** Destination to print when a titled video cannot be linked. */
+	readonly videoSrc?: string;
 	/** Why it is not shown (`couldn't load: …`). */
 	readonly error?: string;
 	/** A frame's captured still. */
@@ -266,7 +276,11 @@ export function EmbedFigure(
 			) {
 				return <InlineMedia nodeKey={props.nodeKey} path={target.file} />;
 			}
-			const term: EmbedTerm = { label, link: target };
+			const term: EmbedTerm = {
+				label,
+				link: target,
+				videoSrc: target && label !== embed.src ? embed.src : undefined,
+			};
 			return <text key={props.nodeKey} role="omp.embed" spans={[{ t: label, href: target?.url }]} term={term} />;
 		}
 		const page = embed.kind === "iframe" ? url() : undefined;
