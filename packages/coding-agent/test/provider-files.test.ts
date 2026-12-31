@@ -260,6 +260,31 @@ describe("provider-native file clients", () => {
 		});
 	});
 
+	test("uploads for Anthropic models discovered with a versioned base URL", async () => {
+		const wire = scriptedFetch([
+			Response.json({ id: "file_1", mime_type: "image/png", size_bytes: 4, expires_at: null }),
+		]);
+		const client = createAnthropicFileClient(
+			{ ...anthropicModel, baseUrl: "https://api.anthropic.com/v1" },
+			"secret",
+			wire.fetch,
+		);
+		const handle = await client?.upload({ bytes: new Uint8Array([1, 2, 3, 4]), mimeType: "image/png" });
+		expect(handle?.id).toBe("file_1");
+		expect(wire.requests.map(request => request.url)).toEqual(["https://api.anthropic.com/v1/files"]);
+	});
+
+	test("keeps images off Anthropic's Files API when ANTHROPIC_BASE_URL sends requests to a gateway", () => {
+		const previous = Bun.env.ANTHROPIC_BASE_URL;
+		Bun.env.ANTHROPIC_BASE_URL = "https://anthropic-proxy.example.test";
+		try {
+			expect(createAnthropicFileClient(anthropicModel, "secret")).toBeNull();
+		} finally {
+			if (previous === undefined) delete Bun.env.ANTHROPIC_BASE_URL;
+			else Bun.env.ANTHROPIC_BASE_URL = previous;
+		}
+	});
+
 	test("all clients reject compatible-looking non-official endpoints before network access", () => {
 		let requestCount = 0;
 		const forbiddenFetch: FetchImpl = async () => {

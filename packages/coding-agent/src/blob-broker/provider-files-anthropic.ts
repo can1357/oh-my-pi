@@ -1,4 +1,6 @@
 import type { Model } from "@oh-my-pi/pi-ai";
+import { resolvesToOfficialAnthropicEndpoint } from "@oh-my-pi/pi-ai/providers/anthropic-compaction";
+import { isAnthropicMessagesModel } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { resolveAnthropicApiVersion } from "@oh-my-pi/pi-catalog/compat/anthropic";
 import { isAnthropicOAuthToken } from "@oh-my-pi/pi-catalog/utils";
 import type { ProviderFileClient, ProviderFileHandle, ProviderFileUploadRequest } from "./provider-file-types";
@@ -12,24 +14,6 @@ interface AnthropicFileMetadata {
 	mime_type: string;
 	size_bytes: number;
 	expires_at?: string | null;
-}
-
-function isOfficialAnthropicBaseUrl(baseUrl: string): boolean {
-	try {
-		const url = new URL(baseUrl);
-		return (
-			url.protocol === "https:" &&
-			url.hostname === "api.anthropic.com" &&
-			url.port === "" &&
-			(url.pathname === "" || url.pathname === "/") &&
-			url.search === "" &&
-			url.hash === "" &&
-			url.username === "" &&
-			url.password === ""
-		);
-	} catch {
-		return false;
-	}
 }
 
 function authHeaders(credential: string): Readonly<Record<string, string>> {
@@ -97,8 +81,8 @@ export function createAnthropicFileClient(
 ): ProviderFileClient | null {
 	if (
 		model.provider !== "anthropic" ||
-		model.api !== "anthropic-messages" ||
-		!isOfficialAnthropicBaseUrl(model.baseUrl)
+		!isAnthropicMessagesModel(model) ||
+		!resolvesToOfficialAnthropicEndpoint(model)
 	) {
 		return null;
 	}
