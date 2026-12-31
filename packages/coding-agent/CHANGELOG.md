@@ -38,6 +38,8 @@
 - Fixed intermittent timeouts when reading multiple PDF pages using Chromium as a fallback renderer.
 - In Chromium, links that don’t open a page, such as downloads and `mailto:` links, no longer delay the next browser call while the current page is loading. Click and `tab.check()` timeouts for hidden checkboxes and radio buttons now suggest a label selector when one uniquely identifies the label ([#24662](https://github.com/can1357/oh-my-pi/pull/24662) by [@will-bogusz](https://github.com/will-bogusz), [#21724](https://github.com/can1357/oh-my-pi/pull/21724) by [@will-bogusz](https://github.com/will-bogusz)).
 - The Codex cache indicator, its tooltip, and `/session` now show actual cache usage for the last reply rather than predicting a hit on the next request ([#23211](https://github.com/can1357/oh-my-pi/pull/23211) by [@will-bogusz](https://github.com/will-bogusz)).
+- A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
+- In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 
 ## [19.9.1] - 2026-12-30
 
@@ -165,6 +167,7 @@
 
 ### Fixed
 
+- Tern shows screenshots from tools and eval cells at full quality instead of the smaller, recompressed copy sent to the model.
 - Provider-discovered models stay available in `/model` and `^` mentions during sign-in token rotation or account switches, until a fresh model list is fetched.
 - The `perl` builtin now preserves regex match variables after matching `if` and `unless` conditions and restores them after postfix `for` loops. It also fixes `Getopt::Long` array and hash options passed via scalar references and supports `Exporter` tag helpers used by modules such as `Text::Balanced`.
 - The `perl` builtin uses system Perl for programs that call `fork` or load `threads` or `B`. If system Perl cannot be used, `fork` raises an error instead of returning `undef`.
