@@ -22,7 +22,7 @@ import { assertNotHeldOpen } from "@oh-my-pi/pi-utils/held-file";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../../config/model-registry";
 import { resolveModelRoleValue, resolveRoleChain, type RoleChainCandidate } from "../../config/model-resolver";
-import { roleCandidatePool } from "../../config/model-roles";
+import { formatModelRoleAlias, roleCandidatePool } from "../../config/model-roles";
 import { settings as defaultSettings, type Settings } from "../../config/settings";
 import { cfgRetryFallbackChains } from "../../session/settings";
 import { sttClient } from "../../stt/asr-client";
@@ -3159,7 +3159,12 @@ function chooseTargets(
 		const route = resolveMediaRoute(op, { model: selector }, available, routeCtx);
 		return { targets: [toTarget(route ?? { kind: "catalog", model: selector })] };
 	}
+	const role = action === "speak" ? "speech" : "dictation";
 	const { routes, refusal } = roleRoutes(op, available, routeCtx);
+	// The fallback chain of an unset role follows the default model it is a fallback for, even when it lists that model.
+	if (routes.length > 0 && !settingsInstance.getModelRole(role)?.trim()) {
+		routes.unshift({ kind: "catalog", model: formatModelRoleAlias(role) });
+	}
 	const listed = new Map<string, SpeechTarget>();
 	for (const route of routes) {
 		try {
@@ -3171,9 +3176,7 @@ function chooseTargets(
 		}
 	}
 	const others = defaults().filter(target => !listed.has(targetLabel(target)));
-	const configured = settingsInstance.getModelRole(action === "speak" ? "speech" : "dictation")?.trim();
-	// The fallback chain of an unset role follows the default model it is a fallback for.
-	return { targets: configured ? [...listed.values(), ...others] : [...others, ...listed.values()], refusal };
+	return { targets: [...listed.values(), ...others], refusal };
 }
 
 /**

@@ -393,6 +393,17 @@ describe("speech role", () => {
 		expect((await run("speak", { text: "Hi" })).model).toBe("local/phonon-31m");
 		expect(submitted).toEqual([]);
 	});
+
+	it("speaks on this device before the fallback chain of an unset role, even when the chain lists that model", async () => {
+		mockLocalSpeech();
+		await auth.credentials.set("xai", [{ type: "api_key", key: "sk-xai" }]);
+		registry = new ModelRegistry(auth);
+		register({ apiKey: "sk-acme", mediaJobs: jobs() });
+		const settings = roles({}, { speech: ["xai/grok-tts", "acme/say", "local/phonon-31m"] });
+		expect((await run("speak", { text: "Hi" }, settings)).model).toBe("local/phonon-31m");
+		expect(requests).toEqual([]);
+		expect(submitted).toEqual([]);
+	});
 });
 
 describe("dictation role", () => {
@@ -442,5 +453,17 @@ describe("dictation role", () => {
 		expect((await run("transcribe", { audio }, roles({ dictation: role }))).model).toBe(local);
 		await expect(run("transcribe", { audio }, roles({ dictation: role }, { dictation: [] }))).rejects.toThrow(role);
 		expect(new Set(requests.map(url => new URL(url).hostname))).toEqual(new Set([new URL(openai.baseUrl).hostname]));
+	});
+
+	it("transcribes on this device before the fallback chain of an unset role, even when the chain lists that model", async () => {
+		spyOn(sttClient, "transcribe").mockResolvedValue("heard locally");
+		await auth.credentials.set("openai", [{ type: "api_key", key: "sk-openai" }]);
+		registry = new ModelRegistry(auth);
+		register({ apiKey: "sk-acme", mediaJobs: jobs() });
+		const settings = roles({}, { dictation: ["openai/gpt-4o-transcribe", "acme/hear", "local/fluid-speech-pro"] });
+		const heard = await run("transcribe", { audio: await writeClip() }, settings);
+		expect(heard.model).toBe("local/fluid-speech-pro");
+		expect(requests).toEqual([]);
+		expect(submitted).toEqual([]);
 	});
 });
