@@ -1408,6 +1408,12 @@ export interface ImageContent {
 	 * turn differs byte-wise).
 	 */
 	url?: string;
+	/**
+	 * Blob ref (`blob:sha256:<hex>`) of the picture `data` was shrunk or
+	 * re-encoded from, for showing it to the user at full quality. Providers
+	 * ignore it: the model sees `data`.
+	 */
+	original?: string;
 }
 
 /** Audio input block carried in user or tool-result messages for native audio models. */
