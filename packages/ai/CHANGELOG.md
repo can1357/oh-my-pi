@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Antigravity CLI no longer stalls during setup or large tool calls when the local MCP bridge reply exceeds the loopback socket buffer ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Antigravity CLI no longer stalls during setup or large tool calls when the local MCP bridge reply exceeds the loopback socket buffer ([#25288](https://github.com/can1357/oh-my-pi/pull/25288) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.9.1] - 2026-12-30
 
