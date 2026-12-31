@@ -7,7 +7,8 @@ const snowflake = seedModels("snowflake");
 const row = (id: string) => snowflake.find(model => model.id === id)!;
 
 // Live Cortex probes: Opus 4.7+/Sonnet 5 accept xhigh and max; Opus 4.6 and Sonnet 4.6 reject xhigh;
-// GPT-5.x before 5.2 documents minimal..high; a GPT-5.2+ row keeps the OpenAI lineage ladder.
+// GPT-5.x before 5.2 documents minimal..high; GPT-5.2 and 5.4 keep the OpenAI lineage ladder. The
+// Responses docs stop at high, and no GPT-5.6+ row could be tested above it.
 test.each([
 	["claude-opus-5-5", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]],
 	["claude-sonnet-5-5", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]],
@@ -16,7 +17,8 @@ test.each([
 	["claude-opus-4-6", [Effort.Low, Effort.Medium, Effort.High, Effort.Max]],
 	["claude-sonnet-4-6", [Effort.Low, Effort.Medium, Effort.High]],
 	["openai-gpt-5.1", [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High]],
-	["openai-gpt-6.2-sol", [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]],
+	["openai-gpt-5.6-luna", [Effort.Low, Effort.Medium, Effort.High]],
+	["openai-gpt-6.2-sol", [Effort.Low, Effort.Medium, Effort.High]],
 ])("%s resolves the effort ladder Cortex accepts", (id, efforts) => {
 	expect(buildModel(row(id)).thinking?.efforts).toEqual(efforts);
 });
@@ -56,6 +58,7 @@ test("every Responses row stays off configuration updates and hosted tools and c
 		expect(model.compat.supportsConfigurationUpdate, model.id).toBe(false);
 		expect(model.hostedImage, model.id).not.toBe(true);
 		expect(model.imageModel, model.id).toBeFalsy();
+		expect(model.webSearch, model.id).toBeUndefined();
 		const tier = model.cost.longContext;
 		expect(tier, model.id).toBeDefined();
 		expect(tier?.inputThreshold, model.id).toBe(272000);
