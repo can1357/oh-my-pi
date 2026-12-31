@@ -1292,7 +1292,7 @@ def _emit_view(text: str, view: dict, site: str | None, small: bool) -> None:
 
 
 def _emit_image(image: dict) -> None:
-    """Emit an image payload ``{mimeType, data(base64), detail?, url?, providerFile?}``."""
+    """Emit an image payload ``{mimeType, data(base64), detail?, url?, providerFile?, original?}``."""
     rid = _CURRENT_RID.get()
     if rid is None:
         return
@@ -1309,14 +1309,14 @@ def _image_base64(data: Any) -> str | None:
 
 
 def _image_payload(value: Any) -> dict | None:
-    """Image payload of a ``{mimeType, data, detail?, url?, providerFile?}`` dict."""
+    """Image payload of a ``{mimeType, data, detail?, url?, providerFile?, original?}`` dict."""
     if not isinstance(value, dict) or not isinstance(value.get("mimeType"), str):
         return None
     data = _image_base64(value.get("data"))
     if data is None:
         return None
     image = {"mimeType": value["mimeType"], "data": data}
-    for key in ("detail", "url", "providerFile"):
+    for key in ("detail", "url", "providerFile", "original"):
         if key in value:
             image[key] = value[key]
     return image
