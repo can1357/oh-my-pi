@@ -76,6 +76,8 @@ export function relativeDurationBound(trimmed: string, now: Date): Date | undefi
 	} else {
 		bound.setUTCFullYear(bound.getUTCFullYear() - count);
 	}
+	// Date rolls missing days into the following month. Day zero steps back to the target month's end.
+	if (bound.getUTCDate() < now.getUTCDate()) bound.setUTCDate(0);
 	return bound;
 }
 

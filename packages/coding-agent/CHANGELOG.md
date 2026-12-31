@@ -16,6 +16,10 @@
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
 
+### Fixed
+
+- GitHub and GitLab searches now use the last valid day of the target month when subtracting months or years from dates like March 31 or February 29 ([#24446](https://github.com/can1357/oh-my-pi/pull/24446) by [@jorgoose](https://github.com/jorgoose))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
