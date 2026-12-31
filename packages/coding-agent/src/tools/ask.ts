@@ -40,7 +40,6 @@ import {
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
 import { disambiguateDisplayLabels } from "../utils/render-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
-import { guardOperator } from "../guard/settings";
 import { deepWalkStrings } from "../secrets/placeholder-scan";
 import type { AskSubmission, AskToolDetails } from "./details/ask";
 import { ToolError } from "./tool-errors";
@@ -753,7 +752,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		});
 		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
 		const result: AgentToolResult<AskToolDetails> = { content: [{ type: "text", text }, ...imageBlocks], details };
-		if (!answered.timedOut && !context.autoApprove && guardOperator.enabled.get(this.session.settings)) {
+		if (!answered.timedOut && !context.autoApprove) {
 			const submission = deepWalkStrings(
 				{ toolCallId, answers: details.answers, notes: details.notes },
 				this.session.obfuscate ?? (value => value),

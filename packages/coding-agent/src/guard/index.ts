@@ -15,6 +15,7 @@ import {
 	entriesSince,
 	guardDelegation,
 	hasMovedOn,
+	isBookkeeping,
 	readInSlices,
 	standingEntries,
 	type GuardContextSources,
@@ -82,7 +83,7 @@ export function createGuardExtension(host: GuardHost) {
 		const same =
 			stands === standing &&
 			entriesSince(last, length, entries)?.every(
-				entry => entry.type === "model_usage" || (entry.type === "message" && entry.message.role !== "user"),
+				entry => isBookkeeping(entry) || (entry.type === "message" && entry.message.role !== "user"),
 			);
 		if (!inherited || !same) inherited = guardDelegation(now);
 		last = entries.at(-1);
@@ -163,7 +164,9 @@ export function createGuardExtension(host: GuardHost) {
 				signal?.throwIfAborted();
 				if (session !== ctx.sessionManager.getHeader()) return guardFailure({ kind: "changed" });
 				if (!cached) judgment = { ...judgment, rationale: guardRationale(host.redact(judgment.rationale)) };
-				if (await hasMovedOn(input, before, current, event.toolCallId)) {
+				const movedOn = await hasMovedOn(input, before, current, event.toolCallId);
+				signal?.throwIfAborted();
+				if (movedOn) {
 					if (judgment.outcome === "allow") continue;
 				} else if (judgment.source === "model") {
 					if (!cached) {
@@ -232,7 +235,7 @@ export function createGuardExtension(host: GuardHost) {
 						approved.delete(event.toolCallId);
 						if (key === callKey(event)) return;
 					}
-					const judgment = await decide(event, ctx);
+					const judgment = await decide(event, ctx, event.signal);
 					if (!judgment || judgment.outcome === "allow") return;
 					if (judgment.outcome === "ask" && ctx.hasUI && ctx.agent.kind === "main") {
 						if (

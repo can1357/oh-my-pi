@@ -200,6 +200,73 @@ describe("guard at execution", () => {
 		expect(model.requests.some(({ context }) => context.includes("Stop now."))).toBe(again);
 	});
 
+	it("ends a review with its cancelled call, and counts no denial", async () => {
+		let cancel: AbortController | undefined;
+		const model = scriptedModel(() => {
+			if (!cancel) return answer();
+			cancel.abort();
+			return denial("Too late.");
+		});
+		const { run, ran } = await gate(model);
+		for (let i = 0; i < 3; i++) {
+			cancel = new AbortController();
+			await expect(run(args, undefined, undefined, cancel.signal)).rejects.toThrow();
+		}
+		await Bun.sleep(0);
+		expect(model.requests).toHaveLength(3);
+		cancel = undefined;
+		await run(args);
+		expect(ran).toEqual([args]);
+	});
+
+	it("counts no denial for a call cancelled while guard reads what happened during the review", async () => {
+		let cancel: AbortController | undefined;
+		let reading = false;
+		const model = scriptedModel(() => {
+			if (!cancel) return answer();
+			if (model.requests.length % 4 === 0) {
+				const meanwhile = {
+					type: "text",
+					get text() {
+						if (reading) cancel?.abort();
+						return "Meanwhile.";
+					},
+				};
+				void agent(meanwhile)(session);
+				reading = true;
+			}
+			return denial("Too late.");
+		});
+		const { run, ran, session } = await gate(model);
+		for (let i = 0; i < 3; i++) {
+			reading = false;
+			cancel = new AbortController();
+			await expect(run(args, undefined, undefined, cancel.signal)).rejects.toThrow();
+			expect(cancel.signal.aborted).toBe(true);
+		}
+		expect(model.requests).toHaveLength(12);
+		cancel = undefined;
+		await run(args);
+		expect(ran).toEqual([args]);
+	});
+
+	it("rechecks an in-flight allow after a person speaks to the subagent itself", async () => {
+		const started = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<string>();
+		const model = scriptedModel(({ context }) => {
+			started.resolve();
+			return context.includes("Stop now.") ? denial("Stopped.") : held.promise;
+		});
+		const { run, ran, session } = await gate(model, { delegation: () => undefined });
+		await record(session, user("Publish it.", { attribution: "agent" }));
+		const pending = run(args);
+		await started.promise;
+		await record(session, user("Stop now.", { attribution: "user" }));
+		held.resolve(answer());
+		await expect(pending).rejects.toThrow("Stopped.");
+		expect(ran).toEqual([]);
+	});
+
 	it("rechecks an in-flight allow after the root user speaks to a running subagent", async () => {
 		const root = SessionManager.inMemory("/work");
 		userSays(root, "Build only.");
@@ -363,6 +430,7 @@ it("hands subagents a new record of the root when its user or the rules change, 
 	await record(root, user("Build it."), agent("Deploy it too?"));
 	const first = delegation();
 	expect(first?.entries.map(({ text }) => text)).toEqual(["Build it."]);
+	root.appendCustomEntry("tool_execution_start", { toolName: "bash" });
 	await record(root, finished("bash", { command: "make" }), agent("Deploy it as well?"));
 	expect(delegation()).toBe(first);
 

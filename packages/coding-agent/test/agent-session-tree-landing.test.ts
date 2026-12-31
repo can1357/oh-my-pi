@@ -92,3 +92,39 @@ it("lands an off-branch tool-call pick on the newest answer when sibling results
 		await ctx.cleanup();
 	}
 });
+
+it("lands an off-branch form pick on the newest answer the user submitted", async () => {
+	const ctx = await createTestSession({ inMemory: true });
+	try {
+		const { session, sessionManager } = ctx;
+		const root = sessionManager.appendMessage(userMsg("deploy it"));
+		const question = sessionManager.appendMessage({
+			...assistantMsg("where to?"),
+			content: [{ type: "toolCall", id: "form", name: "ask", arguments: { html: "<form></form>" } }],
+			stopReason: "toolUse",
+		});
+		const submit = (target: string) => {
+			sessionManager.branch(question);
+			const answers = [{ name: "target", question: "Where to?", answer: target }];
+			sessionManager.appendAskSubmission({ toolCallId: "form", answers });
+			return sessionManager.appendMessage({
+				role: "toolResult",
+				toolCallId: "form",
+				toolName: "ask",
+				content: [{ type: "text", text: target }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+		};
+		submit("staging");
+		const newest = submit("production");
+		sessionManager.branch(root);
+		sessionManager.appendMessage(assistantMsg("active branch reply"));
+
+		expect(await session.navigateTree(question)).toMatchObject({ cancelled: false });
+
+		expect(sessionManager.getLeafId()).toBe(newest);
+	} finally {
+		await ctx.cleanup();
+	}
+});

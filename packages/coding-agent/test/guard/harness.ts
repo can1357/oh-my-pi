@@ -79,7 +79,7 @@ export function submitForm(
 		cwd: "/work",
 		hasUI: true,
 		sessionManager,
-		settings: Settings.isolated({ "guard.enabled": true, "ask.notify": "off" }),
+		settings: Settings.isolated({ "ask.notify": "off" }),
 		getSessionFile: () => null,
 		getSessionSpawns: () => null,
 		obfuscate,

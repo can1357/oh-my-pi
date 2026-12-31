@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
-import type { ToolCall } from "@oh-my-pi/pi-ai";
+import type { MessageAttribution, ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, prompt, sanitizeText, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
 import helperNote from "../prompts/guard/helper.md" with { type: "text" };
@@ -74,7 +74,7 @@ export interface GuardContextSources {
 	instructionFiles: readonly GuardInstructionFile[];
 	operatorInstructions?: string;
 	settings: Settings;
-	/** A subagent's user-role messages are a parent agent's assignment, never the user's own words. */
+	/** A subagent's user-role messages are its parent's, unless marked as typed by a person. */
 	subagent: boolean;
 	/** What a subagent inherited from the session that spawned it; `undefined` in a root session. */
 	delegation: GuardDelegation | undefined;
@@ -209,6 +209,13 @@ export async function readInSlices<T>(work: Iterator<void, T>): Promise<T> {
 	}
 }
 
+/** Whether `entry` is the host's bookkeeping, such as a bill or a tool's start, which no reviewer is shown. */
+export const isBookkeeping = (entry: SessionEntry): boolean =>
+	entry.type === "model_usage" ||
+	(entry.type === "custom" &&
+		entry.customType !== ASK_SUBMISSION &&
+		entry.customType !== TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE);
+
 /** What `branch` gained since `last` was the last of its `read` entries, or `undefined` when it is another branch. */
 export function entriesSince(
 	last: SessionEntry | undefined,
@@ -234,9 +241,10 @@ function* readConversation(sources: GuardContextSources, pendingId?: string): Ge
 	let epoch = entries[reset]?.id ?? "";
 	let lastWrite = "";
 	let pending = false;
-	const said = (entry: SessionEntry, text: string | undefined): void => {
+	const said = (entry: SessionEntry, text: string | undefined, attribution: MessageAttribution | undefined): void => {
 		if (!text?.trim()) return;
-		if (subagent) {
+		// A person can type to a subagent too. What its parent sends is marked as an agent's.
+		if (subagent && attribution !== "user") {
 			conversation.push({ author: "assistant", label: "assignment from the parent agent", text });
 			return;
 		}
@@ -273,7 +281,7 @@ function* readConversation(sources: GuardContextSources, pendingId?: string): Ge
 		} else if (entry.type === "custom" && entry.customType === TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE) {
 			if (isRecord(entry.data) && entry.data.by === "local" && entry.data.approved === true) approved(entry.data);
 		} else if (entry.type === "custom_message") {
-			said(entry, titleTextFromSkillPrompt({ role: "custom", ...entry }));
+			said(entry, titleTextFromSkillPrompt({ role: "custom", ...entry }), entry.attribution);
 		} else if (entry.type === "message") {
 			const message = entry.message;
 			if (!pending && message.role !== "toolResult") steps.push(conversation.length);
@@ -282,7 +290,7 @@ function* readConversation(sources: GuardContextSources, pendingId?: string): Ge
 				const text = contentText(message.content);
 				if (!subagent && (message.attribution === "agent" || message.parentIrc)) {
 					if (text.trim()) conversation.push({ author: "assistant", label: "message from another agent", text });
-				} else said(entry, text);
+				} else said(entry, text, message.parentIrc ? "agent" : message.attribution);
 			} else if (message.role === "assistant") {
 				for (const block of message.content) {
 					if (block.type === "toolCall") {
@@ -341,9 +349,9 @@ export async function hasMovedOn(
 	let read = input.entriesRead;
 	for (;;) {
 		const now = current();
-		// A review itself only adds its bill, so most need no second walk of a long session.
+		// Most reviews end with nothing new but bookkeeping, and need no second walk of a long session.
 		if (
-			entriesSince(before.entries[read - 1], read, now.entries)?.every(({ type }) => type === "model_usage") &&
+			entriesSince(before.entries[read - 1], read, now.entries)?.every(isBookkeeping) &&
 			standingInstructions(now) === standingInstructions(before)
 		) {
 			return false;

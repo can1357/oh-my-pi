@@ -1909,6 +1909,8 @@ export interface FinalToolCallEvent extends ToolEventIdentity {
 	input: Record<string, unknown>;
 	/** The tool runs with named secrets that `input` shows as placeholders. */
 	masked: boolean;
+	/** Aborts when the call is cancelled, so that a check elsewhere can stop too. Absent when the call has no signal. */
+	signal?: AbortSignal;
 }
 
 interface ToolCallEventBase extends ToolEventIdentity {

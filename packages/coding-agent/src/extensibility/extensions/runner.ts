@@ -2931,7 +2931,13 @@ export class ExtensionRunner {
 		for (const ext of this.extensions.slice()) {
 			if (this.#suspendedExtensions.has(ext)) continue;
 			for (const handler of ext.handlers.get("tool_call_final") ?? []) {
-				const result = await this.#runToolCallHandler(handler, structuredClone(event), ctx, ext, signal);
+				const result = await this.#runToolCallHandler(
+					handler,
+					{ ...structuredClone(event), signal },
+					ctx,
+					ext,
+					signal,
+				);
 				if (result?.block) return result;
 			}
 		}

@@ -16365,9 +16365,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				next =
 					children.findLast(
 						child =>
-							child.type === "message" &&
-							child.message.role === "toolResult" &&
-							pending.has(child.message.toolCallId),
+							(child.type === "message" &&
+								child.message.role === "toolResult" &&
+								pending.has(child.message.toolCallId)) ||
+							// A form's answer is recorded just ahead of its result.
+							(child.type === "custom" &&
+								child.customType === ASK_SUBMISSION &&
+								isRecord(child.data) &&
+								typeof child.data.toolCallId === "string" &&
+								pending.has(child.data.toolCallId)),
 					) ?? (children.length === 1 ? children[0] : undefined);
 			}
 			if (!next) break;
