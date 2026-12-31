@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Asking many `/btw` questions or sending many asides in one session no longer keeps a copy of the conversation in memory for each of them with OpenAI Responses and Codex models
+- Asking many `/btw` questions or sending many asides in one session no longer keeps a copy of the conversation in memory for each of them with OpenAI Responses and Codex models ([#25208](https://github.com/can1357/oh-my-pi/pull/25208) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.9.1] - 2026-12-30
 
