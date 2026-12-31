@@ -6,6 +6,10 @@
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
+### Fixed
+
+- The git plugin update test, which runs two real `bun install`s, now has a 60-second timeout instead of 5 seconds ([#23307](https://github.com/can1357/oh-my-pi/pull/23307) by [@sjawhar](https://github.com/sjawhar))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
