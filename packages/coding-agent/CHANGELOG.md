@@ -10,7 +10,7 @@
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
-- When two windows write to the same session, remote compaction in the second window now uses the same prompt-cache key as the conversation.
+- When two windows write to the same session, remote compaction in the second window now uses the same prompt-cache key as the conversation ([#25230](https://github.com/can1357/oh-my-pi/pull/25230) by [@MinaseSuzune](https://github.com/MinaseSuzune)).
 
 ## [19.9.1] - 2026-12-30
 
