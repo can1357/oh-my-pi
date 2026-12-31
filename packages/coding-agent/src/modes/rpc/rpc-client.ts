@@ -1124,7 +1124,8 @@ export class RpcClient {
 
 	/**
 	 * One page of the append-history, newest page first. For the page before it, pass the first
-	 * entry's id as `before` while `hasMore` is true, and keep the first page's `leafId`.
+	 * entry's id as `before` while `hasMore` is true, and keep the first page's `leafId`. A page
+	 * with `truncated` holds one cut entry, so check it before reading more than the tree fields.
 	 */
 	async getEntriesPage(options: RpcEntriesOptions = {}): Promise<RpcEntriesResult> {
 		const response = await this.#send({

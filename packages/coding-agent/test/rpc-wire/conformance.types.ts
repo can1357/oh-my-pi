@@ -23,7 +23,8 @@ import type {
 	LoopConditionConfig,
 	LoopLimitRuntime,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/status-line/loop";
-import type { RpcEntriesResult } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import type { RpcEntriesResult, RpcTruncatedEntry } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
+import type { SessionEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { RpcMessagesPage } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-messages";
 import type { RpcModelPickerRole, RpcModelPickerRow } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-model-picker";
 import type {
@@ -303,6 +304,8 @@ export type State = Assert<
 		contextCategories: Same<ContextCategoryId, Wire.ContextCategory>;
 		messagesPage: Outbound<RpcMessagesPage, Wire.MessagesPage>;
 		sessionEntriesFlags: Outbound<Omit<RpcEntriesResult, "entries">, Omit<Wire.SessionEntries, "entries">>;
+		// A cut entry must not pass for a complete one: clients narrow on `truncated` first.
+		truncatedEntryIsPartial: RpcTruncatedEntry extends SessionEntry ? false : true;
 		openSession: Outbound<RpcOpenSessionResult, Wire.OpenSessionResult>;
 		abortAndRestoreQueue: Outbound<RpcAbortAndRestoreQueueResult, Wire.AbortAndRestoreQueueResult>;
 		restoredQueuedMessage: Outbound<RestoredQueuedMessage, Wire.RestoredQueuedMessage>;

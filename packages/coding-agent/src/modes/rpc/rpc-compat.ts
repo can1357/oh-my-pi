@@ -1,5 +1,6 @@
 import { stringifyJsonLine } from "@oh-my-pi/pi-utils/json";
 import type { SessionEntry } from "../../session/session-entries";
+import type { SessionManager } from "../../session/session-manager";
 import { shrinkRecordToFit } from "./rpc-frame";
 import { DEFAULT_RPC_MESSAGE_PAGE_LIMIT, MAX_RPC_MESSAGE_PAGE_BYTES, MAX_RPC_MESSAGE_PAGE_LIMIT } from "./rpc-messages";
 
@@ -23,19 +24,35 @@ export interface RpcEntriesOptions {
 	limit?: number;
 }
 
-export interface RpcEntriesResult {
-	entries: SessionEntry[];
+interface RpcEntriesBase {
 	leafId: string | null;
 	/** Older entries remain before this page; set only on paged reads. */
 	hasMore?: boolean;
-	/** The page's only entry was too large for one response, so its content was cut. */
-	truncated?: true;
 }
 
-function indexOfCursor(entries: readonly SessionEntry[], id: string, code: RpcEntriesCursorErrorCode): number {
-	const index = entries.findIndex(entry => entry.id === id);
-	if (index === -1) throw new RpcEntriesCursorError(id, code);
-	return index;
+export interface RpcFullEntries extends RpcEntriesBase {
+	entries: SessionEntry[];
+	truncated?: false;
+}
+
+/** An entry cut to fit one response: other fields can be missing or hold cut values of another type. */
+export type RpcTruncatedEntry = Pick<SessionEntry, "type" | "id" | "parentId" | "timestamp"> & Record<string, unknown>;
+
+/** The page's only entry was too large for one response, so its content was cut. */
+export interface RpcTruncatedEntries extends RpcEntriesBase {
+	entries: [RpcTruncatedEntry];
+	truncated: true;
+}
+
+export type RpcEntriesResult = RpcFullEntries | RpcTruncatedEntries;
+
+/** The canonical history that `get_entries` reads. */
+export type RpcEntriesSource = Pick<SessionManager, "getEntriesView" | "getEntryPosition" | "getLeafId">;
+
+function positionOfCursor(source: RpcEntriesSource, id: string, code: RpcEntriesCursorErrorCode): number {
+	const position = source.getEntryPosition(id);
+	if (position === undefined) throw new RpcEntriesCursorError(id, code);
+	return position;
 }
 
 /**
@@ -56,18 +73,19 @@ function indexOfCursor(entries: readonly SessionEntry[], id: string, code: RpcEn
  * cut to fit, so it cannot block the pages behind it.
  */
 export function selectRpcEntries(
-	entries: readonly SessionEntry[],
-	leafId: string | null,
+	source: RpcEntriesSource,
 	{ since, before, limit }: RpcEntriesOptions,
 	maxEntryBytes: number,
 ): RpcEntriesResult {
-	const start = since === undefined ? 0 : indexOfCursor(entries, since, "unknown_since") + 1;
+	const entries = source.getEntriesView();
+	const leafId = source.getLeafId();
+	const start = since === undefined ? 0 : positionOfCursor(source, since, "unknown_since") + 1;
 	if (before === undefined && limit === undefined) return { entries: entries.slice(start), leafId };
 
 	const maxCount = limit ?? DEFAULT_RPC_MESSAGE_PAGE_LIMIT;
 	if (!Number.isSafeInteger(maxCount) || maxCount < 1 || maxCount > MAX_RPC_MESSAGE_PAGE_LIMIT)
 		throw new Error(`RPC entries page limit must be between 1 and ${MAX_RPC_MESSAGE_PAGE_LIMIT}`);
-	const end = before === undefined ? entries.length : indexOfCursor(entries, before, "unknown_before");
+	const end = before === undefined ? entries.length : positionOfCursor(source, before, "unknown_before");
 
 	// Always take one entry, even above the page budget, so paging advances.
 	const maxPageBytes = Math.min(MAX_RPC_MESSAGE_PAGE_BYTES, maxEntryBytes);
@@ -85,6 +103,7 @@ export function selectRpcEntries(
 
 	// Clients rebuild the active path from these fields, so they survive any cut.
 	const { type, id, parentId, timestamp } = entries[first];
-	const entry = shrinkRecordToFit(entries[first], { type, id, parentId, timestamp }, maxEntryBytes);
-	return { entries: [entry as unknown as SessionEntry], leafId, hasMore, truncated: true };
+	const treeFields = { type, id, parentId, timestamp };
+	const entry = { ...shrinkRecordToFit(entries[first], treeFields, maxEntryBytes), ...treeFields };
+	return { entries: [entry], leafId, hasMore, truncated: true };
 }

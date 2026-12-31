@@ -693,6 +693,9 @@ export function conversationTip(
  */
 export class SessionEntryIndex {
 	#entriesById = new Map<string, SessionEntry>();
+	/** Append position of each entry in the manager's `#entries`; a repeated id keeps its first. */
+	#positions = new Map<string, number>();
+	#insertCount = 0;
 	#children = new Map<string | null, SessionEntry[]>();
 	#labels = new Map<string, string>();
 	#leaf: string | null = null;
@@ -731,6 +734,8 @@ export class SessionEntryIndex {
 
 	clear(): void {
 		this.#entriesById.clear();
+		this.#positions.clear();
+		this.#insertCount = 0;
 		this.#children.clear();
 		this.#withUserTurn.clear();
 		this.#labels.clear();
@@ -753,6 +758,8 @@ export class SessionEntryIndex {
 		const previousLeaf = this.#leaf;
 		const isNew = !this.#entriesById.has(entry.id);
 		this.#entriesById.set(entry.id, entry);
+		if (isNew) this.#positions.set(entry.id, this.#insertCount);
+		this.#insertCount++;
 		// Late usage is physically last but replays to the active leaf captured at append time.
 		const nextLeaf = sessionEntryLeafId(entry);
 		this.#leaf = nextLeaf;
@@ -812,6 +819,11 @@ export class SessionEntryIndex {
 
 	get(id: string): SessionEntry | undefined {
 		return this.#entriesById.get(id);
+	}
+
+	/** Position of entry `id` in append order. */
+	position(id: string): number | undefined {
+		return this.#positions.get(id);
 	}
 
 	/**
@@ -5250,6 +5262,11 @@ export class SessionManager {
 
 	getEntry(id: string): SessionEntry | undefined {
 		return this.#index.get(id);
+	}
+
+	/** Position of entry `id` in {@link getEntriesView}. */
+	getEntryPosition(id: string): number | undefined {
+		return this.#index.position(id);
 	}
 
 	/** The active leaf's place in the session tree ({@link SessionEntryIndex.treePosition}). */

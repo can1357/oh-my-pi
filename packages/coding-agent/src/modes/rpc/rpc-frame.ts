@@ -104,7 +104,9 @@ function serializedFrameBytes(json: string): number {
 
 function shrinkString(value: string, cap: number): string {
 	if (value.length <= cap) return value;
-	const headLength = Math.max(0, cap - STRING_ELISION_RESERVE);
+	let headLength = Math.max(0, cap - STRING_ELISION_RESERVE);
+	// Half a surrogate pair is an escape that strict JSON decoders refuse.
+	if ((value.charCodeAt(headLength - 1) & 0xfc00) === 0xd800) headLength--;
 	return `${value.slice(0, headLength)}\n…[${value.length - headLength} chars elided for RPC frame]`;
 }
 

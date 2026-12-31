@@ -3,6 +3,7 @@ import * as path from "node:path";
 import {
 	type RpcEntriesOptions,
 	type RpcEntriesResult,
+	type RpcEntriesSource,
 	selectRpcEntries,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-compat";
 import { MAX_RPC_FRAME_BYTES } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-frame";
@@ -10,7 +11,7 @@ import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import { RpcWordPredictor } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import type { TextPrediction } from "@oh-my-pi/pi-coding-agent/predict/client";
 import type { SessionEntry, SessionTreeNode } from "@oh-my-pi/pi-coding-agent/session/session-entries";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionEntryIndex, SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { isRecord, readJsonl, TempDir } from "@oh-my-pi/pi-utils";
 import { userMessage } from "./helpers/agent-session-8";
@@ -30,7 +31,16 @@ const select = (
 	leafId: string | null,
 	options: RpcEntriesOptions,
 	maxEntryBytes = MAX_RPC_FRAME_BYTES,
-): RpcEntriesResult => selectRpcEntries(entries, leafId, options, maxEntryBytes);
+): RpcEntriesResult => {
+	const index = new SessionEntryIndex();
+	index.rebuild(entries);
+	const source: RpcEntriesSource = {
+		getEntriesView: () => entries,
+		getEntryPosition: id => index.position(id),
+		getLeafId: () => leafId,
+	};
+	return selectRpcEntries(source, options, maxEntryBytes);
+};
 
 describe("RPC Pi-compatible get_entries slice", () => {
 	test.each([
@@ -124,13 +134,25 @@ describe("RPC get_entries pages", () => {
 		expect(select([a, huge], "e2", { before: "e2" })).toEqual({ entries: [a], leafId: "e2", hasMore: false });
 	});
 
+	test("a cut never leaves half an emoji, which strict JSON decoders of clients refuse", () => {
+		const [entry] = chain(1);
+		// Emoji at both parities: wherever the cut falls, one of them is on it.
+		for (const pad of ["", "x"]) {
+			const page = select([{ ...entry, data: pad + "😀".repeat(400_000) } as SessionEntry], "e1", { limit: 1 });
+			if (!page.truncated) throw new Error("Expected a cut entry");
+			const { data } = page.entries[0];
+			expect(data).toContain("chars elided");
+			expect((data as string).isWellFormed()).toBe(true);
+		}
+	});
+
 	test("entries that fit a response only one at a time are all read, uncut", () => {
 		const entries = chain(3);
 		const maxBytes = Buffer.byteLength(JSON.stringify(entries[2])) + 10;
 		const pages = [select(entries, "e3", { limit: 3 }, maxBytes)];
 		while (pages[0].hasMore)
 			pages.unshift(select(entries, "e3", { before: pages[0].entries[0].id, limit: 3 }, maxBytes));
-		expect(pages.flatMap(page => page.entries)).toEqual(entries);
+		expect(pages.flatMap<unknown>(page => page.entries)).toEqual(entries);
 		expect(pages.some(page => page.truncated)).toBe(false);
 	});
 
@@ -231,9 +253,16 @@ describe("RPC durable history (persisted SessionManager)", () => {
 			expect(shape(second.getTree())).toEqual(treeShape);
 			expect(second.getLeafId()).toBe(d);
 			// The exact algorithm Orca runs: delta since a durable cursor on reloaded state.
-			const delta = select(second.getEntries(), second.getLeafId(), { since: b });
+			const delta = selectRpcEntries(second, { since: b }, MAX_RPC_FRAME_BYTES);
 			expect(delta.entries.map(entry => entry.id)).toEqual([c, d]);
 			expect(delta.leafId).toBe(d);
+			// Cursors follow entries appended after the reload, and ones removed before them.
+			const e = second.appendCustomEntry("step", { n: 5 });
+			const beforeE = () =>
+				selectRpcEntries(second, { before: e, limit: 2 }, MAX_RPC_FRAME_BYTES).entries.map(entry => entry.id);
+			expect(beforeE()).toEqual([c, d]);
+			await second.discardEntryDurably(c);
+			expect(beforeE()).toEqual([b, d]);
 		} finally {
 			await second.close();
 		}

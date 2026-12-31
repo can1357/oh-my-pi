@@ -2939,15 +2939,18 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "get_entries": {
-				const leafId = session.sessionManager.getLeafId();
-				const envelope = success(id, "get_entries", { entries: [], leafId, hasMore: false, truncated: true });
+				const envelope = success(id, "get_entries", {
+					entries: [],
+					leafId: session.sessionManager.getLeafId(),
+					hasMore: false,
+					truncated: false,
+				});
 				try {
 					return success(
 						id,
 						"get_entries",
 						selectRpcEntries(
-							session.sessionManager.getEntries(),
-							leafId,
+							session.sessionManager,
 							command,
 							frameEncoder.maxIntactFrameBytes - encodedBytes(envelope),
 						),

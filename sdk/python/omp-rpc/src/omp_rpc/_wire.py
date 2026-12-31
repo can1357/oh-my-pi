@@ -4106,7 +4106,7 @@ class WireClient:
         params: dict[str, object] = {}
         return required(expect_object(self._command("get_available_commands", params), "get_available_commands"), "commands", array(parse_available_slash_command), "get_available_commands")
 
-    def get_entries(self, *, since: str | None = None, before: str | None = None, limit: int | None = None) -> SessionEntries:
+    def get_entries(self, since: str | None = None, *, before: str | None = None, limit: int | None = None) -> SessionEntries:
         """Read the append-history; with `since`, only entries strictly after that durable entry id. `before` or `limit` reads one page, newest first."""
         params: dict[str, object] = {}
         if since is not None:

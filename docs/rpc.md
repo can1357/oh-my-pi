@@ -1176,8 +1176,11 @@ Pass `before` or `limit` to read it in pages, newest page first:
   `code: "unknown_before"`.
 - Paging works while the session is streaming, and new entries never shift older
   pages. `leafId` is the live leaf on every page, so keep the one from the first
-  page: a later one can name an entry you have not read. Read newer entries with
-  `since` afterwards.
+  page to rebuild the active branch: a later one can name an entry you have not
+  read.
+- To read newer entries afterwards, pass the id of the last entry of the first
+  page as `since`, not its `leafId`: the leaf can be an older entry, and `since`
+  would then return entries you already have.
 - An entry above 768 KiB comes alone in its page. If it does not fit in one
   response either, its long strings, arrays and objects are cut and the page has
   `truncated: true`; `type`, `id`, `parentId` and `timestamp` are always intact.
