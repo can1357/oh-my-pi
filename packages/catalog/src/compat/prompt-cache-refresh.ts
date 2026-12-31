@@ -1,4 +1,4 @@
-import type { Model } from "../types";
+import { type Model, modelWireApi } from "../types";
 import { isCatalogEndpointUrl } from "./catalog-endpoint";
 import { resolveCatalogPolicy } from "./catalog-policy";
 
@@ -12,9 +12,11 @@ export type PromptCacheRefresh = "prewarm" | "replay";
  * "prewarm" (`max_tokens: 0`) qualifies only on the provider's own endpoint:
  * a gateway or proxy reusing the provider id may reject it. "replay" is an
  * ordinary request, so any base URL qualifies (Bedrock URLs are per-region).
+ * A custom-api model follows the rules of the wire its requests take ({@link modelWireApi}).
  */
 export function promptCacheRefresh(model: Model): PromptCacheRefresh | undefined {
-	const refresh = resolveCatalogPolicy(model).promptCacheRefresh;
+	const api = modelWireApi(model);
+	const refresh = resolveCatalogPolicy(api === model.api ? model : { ...model, api }).promptCacheRefresh;
 	if (refresh === "prewarm") return isCatalogEndpointUrl(model, model.baseUrl) ? "prewarm" : undefined;
 	return refresh === "replay" ? "replay" : undefined;
 }

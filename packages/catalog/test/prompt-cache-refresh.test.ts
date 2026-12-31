@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { promptCacheRefresh } from "@oh-my-pi/pi-catalog/compat/prompt-cache-refresh";
+import type { Api } from "@oh-my-pi/pi-catalog/types";
 import { spec } from "./helpers/ucatalog2";
 
 test("prompt-cache refresh method per endpoint", () => {
@@ -28,12 +29,19 @@ test("prompt-cache refresh method per endpoint", () => {
 	expect(promptCacheRefresh(openrouter)).toBeUndefined();
 
 	// Only Messages has a request that refreshes without generating.
-	const stencil = (api: "anthropic-messages" | "openai-completions") =>
+	const stencil = (api: Api, wireApi?: Api) =>
 		promptCacheRefresh(
 			buildModel(
-				spec(api, "stencil", "anthropic/claude-opus-5-6", { baseUrl: "https://cloud.stencil.so", reasoning: true }),
+				spec(api, "stencil", "anthropic/claude-opus-5-6", {
+					baseUrl: "https://cloud.stencil.so",
+					reasoning: true,
+					wireApi,
+				}),
 			),
 		);
 	expect(stencil("anthropic-messages")).toBe("prewarm");
 	expect(stencil("openai-completions")).toBeUndefined();
+	// A relay under a custom api refreshes as the wire it names.
+	expect(stencil("acme-relay-api", "anthropic-messages")).toBe("prewarm");
+	expect(stencil("acme-relay-api")).toBeUndefined();
 });

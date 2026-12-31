@@ -8,6 +8,12 @@ const imageBudgetCache = new Map<string, number | null>();
 const IMAGE_BUDGET_CACHE_MAX = 8192;
 onCascadeRulesChange(() => imageBudgetCache.clear());
 
+/** Catalog policy of the wire `model`'s requests take ({@link modelWireApi}). */
+function wirePolicy(model: Model): ReturnType<typeof resolveCatalogPolicy> {
+	const api = modelWireApi(model);
+	return resolveCatalogPolicy(api === model.api ? model : { ...model, api });
+}
+
 /**
  * Maximum encoded inline-image bytes retained per request for a deployment with a documented body-size limit.
  * The axis is a host contract: a rerouted endpoint (proxy, gateway) imposes its own limit, so the budget applies
@@ -45,8 +51,7 @@ export function resolveInlineMediaByteBudget(model: Model, budgetedHost: boolean
  */
 export function resolveRequestBodyByteLimit(model: Model, budgetedHost: boolean): number | undefined {
 	if (!budgetedHost) return undefined;
-	const api = modelWireApi(model);
-	const value = resolveCatalogPolicy(api === model.api ? model : { ...model, api }).requestBodyByteLimit;
+	const value = wirePolicy(model).requestBodyByteLimit;
 	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
@@ -59,7 +64,7 @@ export function resolveRequestBodyByteLimit(model: Model, budgetedHost: boolean)
  */
 export function resolveImageCountBudget(model: Model, budgetedHost: boolean): number | undefined {
 	if (model.imageCountBudget !== undefined) return model.imageCountBudget;
-	const policy = resolveCatalogPolicy(model);
+	const policy = wirePolicy(model);
 	const value = (budgetedHost && policy.officialImageCountBudget) || policy.imageCountBudget;
 	return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined;
 }

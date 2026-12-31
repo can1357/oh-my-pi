@@ -85,6 +85,21 @@ describe("image-count-budget", () => {
 	] as const)("%s %s/%s carries %p images", (provider, api, baseUrl, id, images) => {
 		expect(budgets(provider, api, baseUrl, id).images).toBe(images);
 	});
+
+	test("a custom api on MiniMax gets the official Messages count only when its wireApi names that wire", () => {
+		const images = (wireApi?: Api) =>
+			resolveImageCountBudget(
+				buildModel(
+					spec("acme-relay-api", "minimax", "MiniMax-M4", {
+						baseUrl: "https://api.minimax.io/anthropic",
+						wireApi,
+					}),
+				),
+				true,
+			);
+		expect(images()).toBeUndefined();
+		expect(images("anthropic-messages")).toBe(200);
+	});
 });
 
 describe("inline-image-byte-budget", () => {
