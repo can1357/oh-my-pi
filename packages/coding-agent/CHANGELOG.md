@@ -4,12 +4,6 @@
 
 ### Changed
 
-- `/reload` and `/reload keep` re-import extension modules and report load failures without restarting the session. Extensions receive `session_shutdown` with `reason: "reload"` before the replacement starts. ([#15774](https://github.com/can1357/oh-my-pi/pull/15774) by [@mvid](https://github.com/mvid))
-- `/reload` and `/reload keep` also pick up edited, added and removed standalone custom tools and extension shortcuts; an extension or tool that fails to load keeps running its previous version
-- `/extended-context` now applies to the current session only and no longer changes other running omp instances; set the saved default with Extended Context in `/settings`
-- Changing or resetting a setting in `/settings` now takes effect even when a command or launch flag had overridden it for the session
-- `/reload` during a reply waits until the agent yields instead of interrupting running extension tools
-- On Claude models that accept tool changes mid-conversation, tools changed by a reload, setting or MCP server reach the model at once without a prompt cache break, also with `/reload keep`; on GPT-5.4 and later (OpenAI API, Stencil Cloud, OpenCode Go) this works for tools added mid-conversation
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 - Main and each subagent can now answer their own `/btw` at the same time; switching between them no longer blocks or stops a running answer
 - With `steeringTarget: aside`, messages to a focused, working subagent are now answered as asides too, and steer that subagent only when it must act; press `Enter` twice quickly to steer it directly
@@ -21,11 +15,6 @@
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
 - Streaming SVG figures, ask previews, replaced embeds, closed forms and closed image views (reads, shell results, messages, gallery thumbnails and draft attachments) no longer leave their drawn pictures in memory, while open views keep theirs even under cache pressure ([#24487](https://github.com/can1357/oh-my-pi/pull/24487) by [@eggpeat](https://github.com/eggpeat))
-- Headline-only thinking (OpenAI reasoning summaries) now reads as one paragraph in the terminal, `Reading the parser... Checking tests...`, instead of one bold line per headline. While the model thinks, the current headline is bold and its dots fill in at the pace headlines arrive
-- Aligned shell visualization rows flush left and moved timing, annotations, effect glyphs, and status markers to the right
-- Changed the selected shell visualization row marker to a trailing ◀ and muted effect glyphs while another leaf runs
-- Large pastes are never saved to a `local://` file without asking. Pastes over `paste.autoFileThreshold` lines (2000 by default) now open the large-paste menu with “Attach as local file” first and selected.
-- Questions in Tern rise out of the composer like approvals and secret prompts, with the answer count beside Cancel and Submit, instead of a card at the end of the chat.
 
 ## [19.9.1] - 2026-12-30
 
