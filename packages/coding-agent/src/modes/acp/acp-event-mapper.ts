@@ -865,7 +865,7 @@ function extractToolCallContent(value: unknown, options: AcpEventMapperOptions):
 	if (!fallbackText) {
 		return content;
 	}
-	if (hasEquivalentTextContent(content, fallbackText)) {
+	if (hasFallbackTextContent(content, fallbackText)) {
 		return content;
 	}
 	return [...content, textToolCallContent(fallbackText)];
@@ -1070,6 +1070,19 @@ function textToolCallContent(text: string): ToolCallContent {
 
 function hasEquivalentTextContent(content: ToolCallContent[], text: string): boolean {
 	return content.some(item => item.type === "content" && item.content.type === "text" && item.content.text === text);
+}
+
+/**
+ * Fallback text is normalized (trimmed) while structured blocks stay verbatim,
+ * so the fallback copy of a block can differ only in surrounding whitespace.
+ * Only that comparison may ignore whitespace: structured blocks that differ
+ * only in whitespace are distinct output and must all survive merging.
+ */
+function hasFallbackTextContent(content: ToolCallContent[], text: string): boolean {
+	const normalized = text.trim();
+	return content.some(
+		item => item.type === "content" && item.content.type === "text" && item.content.text.trim() === normalized,
+	);
 }
 
 function extractReadableText(value: unknown): string | undefined {
