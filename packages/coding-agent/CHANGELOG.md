@@ -10,7 +10,7 @@
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
-- Large audio and images attached with an `@` mention now survive saving and reopening a session, and sessions already damaged by this work again without the broken attachment ([#25027](https://github.com/can1357/oh-my-pi/issues/25027))
+- Large audio and images attached with an `@` mention now survive saving and reopening a session, and sessions already damaged by this work again without the broken attachment ([#25229](https://github.com/can1357/oh-my-pi/pull/25229) by [@alecswang](https://github.com/alecswang))
 
 ## [19.9.1] - 2026-12-30
 
