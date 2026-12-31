@@ -13,6 +13,7 @@ import {
 	Transcript,
 	type TranscriptBlock,
 } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { nativeShell } from "../../helpers/native-shell";
 
 /** The node Tern receives for a single-node block. */
 const content = (block: TranscriptBlock): UiNode => block.native()[0]!;
@@ -436,5 +437,37 @@ describe("Shell", () => {
 		expect(settled).toEqual(["stop", "start"]);
 
 		await shell.stop();
+	});
+
+	it("leaves the mouse to Tern and captures it in a plain terminal", async () => {
+		const POINTER_TRACKING = "\x1b[?1003h";
+		const term = memoryTerminal({ columns: 80, rows: 24 });
+		const plain = new Shell();
+		plain.setInlineMouse("any");
+		await plain.start({ theme: currentTheme, native: false, driver: term.options });
+		expect(term.output.join("")).toContain(POINTER_TRACKING);
+		await plain.stop();
+
+		const written: string[] = [];
+		const shell = new Shell();
+		shell.setInlineMouse("any");
+		await using _ui = await nativeShell(shell, {
+			start: driver =>
+				shell.start({
+					theme: currentTheme,
+					screen: () => "fullscreen",
+					driver: {
+						...driver,
+						sink: {
+							...driver.sink!,
+							write: data => {
+								written.push(data);
+								return driver.sink!.write(data);
+							},
+						},
+					},
+				}),
+		});
+		expect(written.join("")).not.toContain(POINTER_TRACKING);
 	});
 });
