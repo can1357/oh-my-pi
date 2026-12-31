@@ -160,6 +160,7 @@ export const blockRangeAt = (...args) => callWasmExport("blockRangeAt", args);
 export const chromiumDeviceId = (...args) => callWasmExport("chromiumDeviceId", args);
 export const chromiumExit = (...args) => callWasmExport("chromiumExit", args);
 export const chromiumProcesses = (...args) => callWasmExport("chromiumProcesses", args);
+export const classifyLeadingCdHoist = (...args) => callWasmExport("classifyLeadingCdHoist", args);
 export const closeDesktopEventTaps = (...args) => callWasmExport("closeDesktopEventTaps", args);
 export const copyToClipboard = (...args) => callWasmExport("copyToClipboard", args);
 export const cosineSimilarityPairs = (...args) => callWasmExport("cosineSimilarityPairs", args);

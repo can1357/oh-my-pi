@@ -1131,7 +1131,8 @@ export declare class Shell {
   /**
    * Whether hoisting a leading `cd <target>` matches this shell's current
    * state (`OLDPWD`/`PWD` writable, `cd` not shadowed or disabled, and no
-   * `CDPATH` lookup for a relative target). Never blocks on a running command.
+   * `CDPATH` lookup for a relative target). Never blocks on a running
+   * command.
    */
   canHoistCd(target: string): boolean
   /**
@@ -2248,7 +2249,8 @@ export declare function chromiumProcesses(executable: string, binaryName: string
 
 /**
  * Classifies a command starting with `cd <path> &&` using the native shell
- * parser so working-directory hoisting preserves list and background semantics.
+ * parser so working-directory hoisting preserves list and background
+ * semantics.
  */
 export declare function classifyLeadingCdHoist(command: string, dialect?: 'bash' | 'zsh'): 'and-chain' | 'list' | 'do-not-hoist'
 
