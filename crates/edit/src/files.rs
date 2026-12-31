@@ -16,7 +16,7 @@
 //! the answer: the engine itself never walks.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	fs::FileType,
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -80,6 +80,13 @@ impl FileRead {
 /// ending of the removed line at the same index, else the first ending its
 /// removed run had, else the nearest original ending. An inserted line takes
 /// the nearest original ending. A line with no newline is written with none.
+///
+/// A copy of a line is ambiguous when the edit removed or added an identical
+/// line next to it and the copies disagree on their endings: nothing says
+/// which copy survived. Every copy of such a token in the edited window gets
+/// the file's first ending, which is what upstream writes. Lines whose copies
+/// agree keep their endings. The window is the changed region plus the runs
+/// of changed tokens around it, so the work stays linear in the edit size.
 fn restore_untouched_line_endings(
 	before_raw: &str,
 	before_lf: &str,
@@ -107,8 +114,9 @@ fn restore_untouched_line_endings(
 		.take_while(|(old_line, new_line)| old_line == new_line)
 		.count();
 	let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
+	let mut kept = vec![""; new.len()];
 	for index in 0..prefix {
-		push_line(out, new[index], endings[index]);
+		kept[index] = endings[index];
 	}
 	let mut runs = diff_line_tokens(&old[prefix..old_end], &new[prefix..new_end])
 		.into_iter()
@@ -118,7 +126,7 @@ fn restore_untouched_line_endings(
 		if !run.added && !run.removed {
 			let count = run.count as usize;
 			for offset in 0..count {
-				push_line(out, new[new_at + offset], endings[old_at + offset]);
+				kept[new_at + offset] = endings[old_at + offset];
 			}
 			old_at += count;
 			new_at += count;
@@ -149,7 +157,7 @@ fn restore_untouched_line_endings(
 			.find(|ending| !ending.is_empty());
 		for (offset, index) in added.clone().enumerate() {
 			let line = new[index];
-			let ending = if line.ends_with('\n') {
+			kept[index] = if line.ends_with('\n') {
 				removed_endings
 					.get(offset)
 					.copied()
@@ -159,12 +167,47 @@ fn restore_untouched_line_endings(
 			} else {
 				""
 			};
-			push_line(out, line, ending);
 		}
 		new_at = added.end;
 	}
 	for offset in 0..suffix {
-		push_line(out, new[new_end + offset], endings[old_end + offset]);
+		kept[new_end + offset] = endings[old_end + offset];
+	}
+
+	// Tokens the edit touched, and the runs of them that border the edit. Their
+	// copies in the old window are the only candidates for a surviving copy.
+	let changed: HashSet<&str> = old[prefix..old_end]
+		.iter()
+		.chain(new[prefix..new_end].iter())
+		.copied()
+		.collect();
+	let back = old[..prefix]
+		.iter()
+		.rev()
+		.take_while(|token| changed.contains(*token))
+		.count();
+	let forward = old[old_end..]
+		.iter()
+		.take_while(|token| changed.contains(*token))
+		.count();
+	let window = prefix - back..old_end + forward;
+	let mut seen: HashMap<&str, &str> = HashMap::new();
+	let mut mixed: HashSet<&str> = HashSet::new();
+	for index in window {
+		let (token, ending) = (old[index], endings[index]);
+		let first = *seen.entry(token).or_insert(ending);
+		if first != ending {
+			mixed.insert(token);
+		}
+	}
+	let file_ending = nearest_ending(&endings, 0);
+	for index in prefix - back..new_end + forward {
+		if mixed.contains(new[index]) {
+			kept[index] = file_ending;
+		}
+	}
+	for (index, &line) in new.iter().enumerate() {
+		push_line(out, line, kept[index]);
 	}
 }
 
@@ -601,10 +644,52 @@ mod tests {
 	}
 
 	#[test]
-	fn restore_untouched_line_endings_keeps_surviving_duplicate_ending() {
+	fn restore_untouched_line_endings_falls_back_when_a_duplicate_could_survive() {
+		// Replacing the first "old" leaves one "old"; which copy it is cannot be
+		// told, so it gets the file's first ending.
 		let mut out = String::new();
 		restore_untouched_line_endings("old\nold\r\n", "old\nold\n", "new\nold\n", &mut out);
-		assert_eq!(out, "new\nold\r\n");
+		assert_eq!(out, "new\nold\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_deleting_the_first_of_two_blanks_takes_first_ending() {
+		// Reviewer input: the deleted blank is the CRLF one, so the surviving
+		// blank's ending is ambiguous and gets the file's first ending.
+		let mut out = String::new();
+		restore_untouched_line_endings(
+			"header\r\n\n\r\nbody\r\n",
+			"header\n\n\nbody\n",
+			"header\n\nbody\n",
+			&mut out,
+		);
+		assert_eq!(out, "header\r\n\r\nbody\r\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_deleting_the_second_of_two_blanks_takes_first_ending() {
+		let mut out = String::new();
+		restore_untouched_line_endings(
+			"header\r\n\r\n\nbody\r\n",
+			"header\n\n\nbody\n",
+			"header\n\nbody\n",
+			&mut out,
+		);
+		assert_eq!(out, "header\r\n\r\nbody\r\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_inserting_a_duplicate_line_takes_first_ending() {
+		let mut out = String::new();
+		restore_untouched_line_endings("y\r\ny\nz\n", "y\ny\nz\n", "y\ny\ny\nz\n", &mut out);
+		assert_eq!(out, "y\r\ny\r\ny\r\nz\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_inserting_a_duplicate_with_one_ending_keeps_it() {
+		let mut out = String::new();
+		restore_untouched_line_endings("x\r\ny\nz\r\n", "x\ny\nz\n", "x\ny\ny\nz\n", &mut out);
+		assert_eq!(out, "x\r\ny\ny\nz\r\n");
 	}
 
 	#[test]
