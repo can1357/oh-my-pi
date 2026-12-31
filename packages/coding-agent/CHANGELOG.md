@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- `omp images purge` deletes files uploaded to a provider when credentials come from an auth broker, instead of skipping them
+- `omp images purge` deletes files uploaded to a provider when credentials come from an auth broker, instead of skipping them ([#25250](https://github.com/can1357/oh-my-pi/pull/25250) by [@joswha](https://github.com/joswha))
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 
