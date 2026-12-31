@@ -962,30 +962,36 @@ export async function realPathOf(filePath: string): Promise<string> {
 	return (await resolveSyscallTarget(filePath, true)) ?? path.resolve(filePath);
 }
 
+/** Whether `client`'s server loads folders announced with `workspace/didChangeWorkspaceFolders`. */
+function acceptsWorkspaceFolders(client: LspClient): boolean {
+	if (client.config.workspaceFolderChanges === false) return false;
+	return Boolean(client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications);
+}
+
 /**
  * The checkout to add to `client`'s workspace before it opens `filePath`: the one holding
  * the file (symlinks resolved), when it is not the checkout holding the client's root.
  * Some servers do not load another checkout on their own (rust-analyzer finds no
  * references there), nested worktrees and checkouts included. Only servers that
- * accept `workspace/didChangeWorkspaceFolders` get one.
+ * load added folders ({@link acceptsWorkspaceFolders}) get one.
  */
 async function workspaceFolderToAdd(
 	client: LspClient,
 	filePath: string,
 	canonical = false,
 ): Promise<string | undefined> {
-	if (!client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
+	if (!acceptsWorkspaceFolders(client)) return undefined;
 	return canonical ? foreignCheckoutForRealPath(client.cwd, filePath) : foreignCheckout(client, filePath);
 }
 
 /**
  * The checkout holding `filePath` when the server cannot be told about it: it is
- * not the checkout of the client's root and the server does not accept
- * `workspace/didChangeWorkspaceFolders`. The server may still discover the
- * checkout's project when it opens the file.
+ * not the checkout of the client's root and the server does not load added folders
+ * ({@link acceptsWorkspaceFolders}). The server may still discover the checkout's
+ * project when it opens the file.
  */
 export async function unservedCheckout(client: LspClient, filePath: string): Promise<string | undefined> {
-	if (client.serverCapabilities?.workspace?.workspaceFolders?.changeNotifications) return undefined;
+	if (acceptsWorkspaceFolders(client)) return undefined;
 	return foreignCheckout(client, filePath);
 }
 

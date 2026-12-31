@@ -2036,28 +2036,31 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						)) as WorkspaceEdit | null;
 					} while (result && (await openEditedDocuments(client, result, signal)));
 
-					if (!result) {
-						output = "Rename returned no edits";
-					} else {
+					const shouldApply = apply !== false;
+					let changes: string[] = [];
+					if (result) {
 						answer = result;
-						const shouldApply = apply !== false;
-						if (shouldApply) {
-							const applied = await applyWorkspaceEditWithLsp(result, this.session.cwd, {
-								signal,
-								recordFileChange: this.session.recordFileChange,
-							});
-							output = `Applied rename:\n${applied.map(a => `  ${a}`).join("\n")}`;
-							// Whatever still names the old symbol was not renamed.
-							const leftover = symbolName
-								? await missingOccurrencesNote(symbolName, client, targetFile!, [], this.session.cwd, signal, {
-										where: "remain after the rename",
-									})
-								: undefined;
-							if (leftover) output += `\n${leftover}`;
-						} else {
-							const preview = formatWorkspaceEdit(result, this.session.cwd);
-							output = `Rename preview:\n${preview.map(p => `  ${p}`).join("\n")}`;
-						}
+						changes = shouldApply
+							? await applyWorkspaceEditWithLsp(result, this.session.cwd, {
+									signal,
+									recordFileChange: this.session.recordFileChange,
+								})
+							: formatWorkspaceEdit(result, this.session.cwd);
+					}
+					if (changes.length === 0) {
+						output = "Rename returned no edits";
+						success = !shouldApply;
+						break;
+					}
+					output = `${shouldApply ? "Applied rename" : "Rename preview"}:\n${changes.map(c => `  ${c}`).join("\n")}`;
+					if (shouldApply) {
+						// Whatever still names the old symbol was not renamed.
+						const leftover = symbolName
+							? await missingOccurrencesNote(symbolName, client, targetFile!, [], this.session.cwd, signal, {
+									where: "remain after the rename",
+								})
+							: undefined;
+						if (leftover) output += `\n${leftover}`;
 					}
 					break;
 				}
