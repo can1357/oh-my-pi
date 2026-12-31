@@ -49,7 +49,8 @@ export interface WorkPoolBatch {
 	id: string;
 	agentId: string;
 	items: WorkPoolItem[];
-	jobId: string;
+	/** Only a successful registration owns a job; its id may differ from the batch id. */
+	jobId?: string;
 	startedAt: number;
 	status: "running" | "completed" | "failed" | "cancelled";
 	output?: string;
@@ -130,8 +131,7 @@ export class WorkPool {
 	#nextAgentIndex = 1;
 	#lastCardTs = 0;
 	#dispatchChain: Promise<void> = Promise.resolve();
-	#poolJobStarted = false;
-	readonly #drainWaiters: PromiseWithResolvers<void>[] = [];
+	readonly #drained = Promise.withResolvers<void>();
 	readonly #freshQueue: WorkPoolItem[] = [];
 
 	constructor(session: ToolSession, options: WorkPoolCreateOptions) {
@@ -161,37 +161,36 @@ export class WorkPool {
 	push(texts: string[]): string[] {
 		if (this.closed) throw new ToolError(`workpool ${this.name} is closed`);
 		if (texts.length === 0) return [];
-		const queued: WorkPoolItem[] = [];
-		for (const text of texts) {
+		this.#ensurePoolJob();
+		return texts.map(text => {
 			const seq = this.#nextSeq++;
 			const item: WorkPoolItem = { id: `${this.name}#${seq}`, seq, text, status: "queued" };
 			this.items.push(item);
-			queued.push(item);
-		}
-		this.#ensurePoolJob();
-		for (const item of queued) this.#queueDispatch(item);
-		return queued.map(item => item.id);
+			this.#queueDispatch(item);
+			return item.id;
+		});
 	}
 
 	#ensurePoolJob(): void {
-		if (this.#poolJobStarted) return;
+		if (this.items.length > 0) return;
 		const manager = this.session.asyncJobManager;
 		if (!manager) throw new ToolError("workpool() needs the session's async job manager; unavailable here");
 		if (manager.getJob(this.name)) throw new ToolError(`workpool job id "${this.name}" already exists`);
-		this.#poolJobStarted = true;
 		const id = manager.register(
 			"task",
 			this.name,
 			async ({ signal }) => {
 				const onAbort = (): void => {
 					this.close();
-					for (const batch of this.batches) manager.cancel(batch.jobId, { ownerId: this.ownerId });
+					for (const batch of this.batches) {
+						if (batch.jobId) manager.cancel(batch.jobId, { ownerId: this.ownerId });
+					}
 				};
 				if (signal.aborted) onAbort();
 				else signal.addEventListener("abort", onAbort, { once: true });
 				try {
-					await this.#waitForDrain();
-					const batchIds = this.batches.map(batch => batch.jobId);
+					await this.#drained.promise;
+					const batchIds = this.batches.flatMap(batch => (batch.jobId ? [batch.jobId] : []));
 					await Promise.allSettled(
 						batchIds.flatMap(batchId => {
 							const job = manager.getJob(batchId);
@@ -200,7 +199,6 @@ export class WorkPool {
 					);
 					manager.consumeJobResults(batchIds);
 					manager.unwatchJobs(batchIds);
-					this.closed = true;
 					const { completed, failed, cancelled } = this.#itemCounts();
 					const summary = `Pool \`${this.name}\` drained: ${completed} completed, ${failed} failed, ${cancelled} cancelled.`;
 					const cancelledPool = signal.aborted || cancelled === this.items.length;
@@ -218,20 +216,10 @@ export class WorkPool {
 		}
 	}
 
-	async #waitForDrain(): Promise<void> {
-		if (this.#isDrained()) return;
-		const waiter = Promise.withResolvers<void>();
-		this.#drainWaiters.push(waiter);
-		await waiter.promise;
-	}
-
-	#isDrained(): boolean {
-		return !this.items.some(item => item.status === "queued" || item.status === "running");
-	}
-
 	#notifyDrained(): void {
-		if (!this.#isDrained()) return;
-		for (const waiter of this.#drainWaiters.splice(0)) waiter.resolve();
+		if (this.items.some(item => item.status === "queued" || item.status === "running")) return;
+		this.closed = true;
+		this.#drained.resolve();
 	}
 
 	#queueDispatch(item: WorkPoolItem): void {
@@ -242,10 +230,16 @@ export class WorkPool {
 				if (item.status === "queued") {
 					item.status = "failed";
 					item.dispatchError = message;
+					if (this.freshAgents) this.#dispatchNextFresh();
 				}
 				logger.warn("workpool: item dispatch failed", { pool: this.name, item: item.id, error: message });
 				this.#notifyDrained();
 			});
+	}
+
+	#dispatchNextFresh(): void {
+		const next = this.#freshQueue.shift();
+		if (next) this.#queueDispatch(next);
 	}
 
 	#contextLoad(agent: WorkPoolAgent): number {
@@ -336,7 +330,6 @@ export class WorkPool {
 			id,
 			agentId: agent.id,
 			items,
-			jobId: id,
 			startedAt: Date.now(),
 			status: "running",
 		};
@@ -346,11 +339,24 @@ export class WorkPool {
 			item.batchId = batch.id;
 		}
 		agent.state = "running";
-		agent.jobId = batch.jobId;
 		this.batches.push(batch);
-		const message = this.#batchMessage(batch);
-		if (agent.turns > 0) this.#card("batch", agent.id, message);
-		this.#startTurn(agent, batch, message);
+		try {
+			const message = this.#batchMessage(batch);
+			if (agent.turns > 0) this.#card("batch", agent.id, message);
+			this.#startTurn(agent, batch, message);
+		} catch (error) {
+			// No job will settle this batch. A rejected follow-up never touched the idle session.
+			batch.status = "failed";
+			batch.output = error instanceof Error ? error.message : String(error);
+			for (const item of items) item.status = "failed";
+			if (agent.turns > 0) {
+				agent.turns++;
+				agent.state = "idle";
+			} else {
+				this.#removeAgent(agent);
+			}
+			this.#notifyDrained();
+		}
 	}
 
 	#batchMessage(batch: WorkPoolBatch): string {
@@ -441,14 +447,14 @@ export class WorkPool {
 
 	async #settleTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<string> {
 		await this.#finishTurn(agent, batch, result);
-		const delivery = this.#renderTurnResult(agent, batch, result);
+		const delivery = this.#renderTurnResult(agent, batch);
 		if (batch.status !== "completed") throw new Error(delivery);
 		return delivery;
 	}
 
 	async #finishTurn(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): Promise<void> {
 		batch.status = result.aborted ? "cancelled" : result.exitCode !== 0 || result.error ? "failed" : "completed";
-		batch.output = result.output;
+		batch.output = result.output.trim() ? result.output : result.error || result.abortReason || result.output;
 		const failedItems = new Set<string>();
 		for (const yielded of result.extractedToolData?.yield ?? []) {
 			if (!isRecord(yielded) || yielded.status !== "success" || typeof yielded.error !== "string") continue;
@@ -462,7 +468,7 @@ export class WorkPool {
 		agent.jobId = undefined;
 		const ref = AgentRegistry.global().get(agent.id);
 		// Retained idle workers can wake through IRC, so clear the runtime schema and cached inline declaration together.
-		// A refresh failure must not strand the pool in #waitForDrain(): items are
+		// A refresh failure must not strand the pool: items are
 		// already terminal, so keep the turn result, drop the worker instead of
 		// reusing it with a stale keyed declaration, and still notify drain.
 		let yieldCleared = true;
@@ -497,29 +503,27 @@ export class WorkPool {
 				}
 			}
 		}
-		if (this.freshAgents) {
-			agent.state = "dead";
-			const index = this.agents.indexOf(agent);
-			if (index !== -1) this.agents.splice(index, 1);
-			const next = this.#freshQueue.shift();
-			if (next) this.#queueDispatch(next);
-			this.#notifyDrained();
-			return;
-		}
-		if (yieldCleared && ref && (ref.status === "idle" || ref.status === "parked")) {
+		if (!this.freshAgents && yieldCleared && ref && (ref.status === "idle" || ref.status === "parked")) {
 			this.#drain(agent);
 		} else {
-			agent.state = "dead";
-			const stranded = agent.queue.splice(0);
-			const index = this.agents.indexOf(agent);
-			if (index !== -1) this.agents.splice(index, 1);
-			for (const item of stranded) {
-				item.agentId = undefined;
-				item.batchId = undefined;
-				this.#queueDispatch(item);
-			}
+			this.#removeAgent(agent);
+			this.#notifyDrained();
 		}
-		this.#notifyDrained();
+	}
+
+	#removeAgent(agent: WorkPoolAgent): void {
+		agent.state = "dead";
+		const index = this.agents.indexOf(agent);
+		if (index !== -1) this.agents.splice(index, 1);
+		if (this.freshAgents) {
+			this.#dispatchNextFresh();
+			return;
+		}
+		for (const item of agent.queue.splice(0)) {
+			item.agentId = undefined;
+			item.batchId = undefined;
+			this.#queueDispatch(item);
+		}
 	}
 
 	#renderAggregateResult(summary: string): string {
@@ -536,14 +540,14 @@ export class WorkPool {
 			}
 			const output = batch.output?.trim();
 			if (output) lines.push("", output);
-			lines.push(`Transcript: history://${batch.agentId} · full output: agent://${batch.agentId}`);
+			if (batch.jobId) lines.push(`Transcript: history://${batch.agentId} · full output: agent://${batch.agentId}`);
 		}
 		return lines.join("\n");
 	}
 
-	#renderTurnResult(agent: WorkPoolAgent, batch: WorkPoolBatch, result: TurnOutcome): string {
+	#renderTurnResult(agent: WorkPoolAgent, batch: WorkPoolBatch): string {
 		const remaining = this.items.filter(item => item.status === "queued" || item.status === "running").length;
-		const output = result.output.trim() || result.error || result.abortReason || "(no output)";
+		const output = batch.output?.trim() || "(no output)";
 		const renderedOutput =
 			output.length <= DELIVERY_OUTPUT_LIMIT
 				? output

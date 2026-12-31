@@ -47,8 +47,9 @@ function makeSession(
 	concurrency = 2,
 	freshAgents = false,
 	deliveries?: Array<{ id: string; text: string }>,
+	maxRunningJobs?: number,
 ): ToolSession {
-	const manager = new AsyncJobManager({});
+	const manager = new AsyncJobManager({ maxRunningJobs });
 	if (deliveries) {
 		manager.registerDeliverySink("Main", (id, text) => {
 			deliveries.push({ id, text });
@@ -445,6 +446,112 @@ describe("WorkPool dispatch", () => {
 		expect(deliveries[0]?.text).toContain("0 completed, 1 failed, 0 cancelled");
 		expect(deliveries[0]?.text).toContain("[preflight#1] failed");
 		expect(deliveries[0]?.text).toContain("Cannot reserve worker");
+	});
+
+	it("accepts a new push after a frozen project rejected the pool job", async () => {
+		const session = makeSession();
+		const manager = session.asyncJobManager!;
+		stubFirstTurns();
+		const workpool = pool(session, "frozen");
+		manager.freezeProjectJobs("Main");
+		expect(() => workpool.push(["refused"])).toThrow("frozen");
+		manager.thawProjectJobs("Main");
+		expect(workpool.peek().pending).toBe(0);
+		workpool.push(["accepted"]);
+		await finishPool(session, workpool);
+		expect(workpool.status().items.completed).toBe(1);
+	});
+
+	it("reports a rejected worker without consuming an unrelated job with the requested batch id", async () => {
+		const deliveries: Array<{ id: string; text: string }> = [];
+		const session = makeSession([], 2, false, deliveries, 1);
+		const manager = session.asyncJobManager!;
+		manager.watchJobs(["cap-2-b1"]);
+		manager.publishCompleted("task", "unrelated", { text: "other result" }, { id: "cap-2-b1", ownerId: "Main" });
+		const first = Promise.withResolvers<void>();
+		stubFirstTurns(() => first.promise);
+		const workpool = pool(session, "cap");
+		workpool.push(["one", "two"]);
+		await until(() => workpool.batches.length === 2);
+		first.resolve();
+		expect(workpool.peek().batches[1]).toMatchObject({ id: "cap-2-b1", status: "failed", items: ["cap#2"] });
+		await finishPool(session, workpool);
+
+		expect(workpool.peek().pending).toBe(0);
+		expect(workpool.status().agents.some(agent => agent.state === "running")).toBe(false);
+		expect(deliveries[0]?.text).toContain("1 completed, 1 failed, 0 cancelled");
+		expect(deliveries[0]?.text).toContain("[cap#2] failed");
+		expect(deliveries[0]?.text).toContain("Background job limit reached");
+		expect(manager.isJobResultConsumed("cap-2-b1")).toBe(false);
+	});
+
+	it("fails an entire rejected follow-up batch without failing the previous turn", async () => {
+		const deliveries: Array<{ id: string; text: string }> = [];
+		const session = makeSession([], 1, false, deliveries, 1);
+		const first = Promise.withResolvers<void>();
+		stubFirstTurns(() => first.promise);
+		const workpool = pool(session, "handoff");
+		workpool.push(["one", "two", "three"]);
+		await until(() => workpool.agents[0]?.queue.length === 2);
+		first.resolve();
+		await until(() => workpool.batches.length === 2);
+		expect(workpool.items.map(item => item.status)).toEqual(["completed", "failed", "failed"]);
+		await finishPool(session, workpool);
+		expect(session.asyncJobManager?.getJob("handoff-1-b1")?.status).toBe("completed");
+		expect(workpool.status().agents.some(agent => agent.state === "running")).toBe(false);
+		expect(workpool.peek().batches[1]?.output).toContain("Background job limit reached");
+		expect(deliveries[0]?.text).toContain("1 completed, 2 failed, 0 cancelled");
+		expect(deliveries[0]?.text).toContain("Background job limit reached");
+	});
+
+	it("continues the fresh queue when reserving the next worker fails", async () => {
+		const cards: CustomMessage[] = [];
+		const deliveries: Array<{ id: string; text: string }> = [];
+		const session = makeSession(cards, 1, true, deliveries);
+		const first = Promise.withResolvers<void>();
+		stubFirstTurns(() => first.promise);
+		const workpool = pool(session, "fresh");
+		workpool.push(["one", "two", "three"]);
+		await until(() => cards.filter(card => cardMode(card) === "queued").length === 2);
+		vi.spyOn(structured, "reserveStructuredSubagentId").mockRejectedValueOnce(new Error("Cannot reserve worker"));
+		first.resolve();
+		await until(() => workpool.items[2]?.status !== "queued");
+		await finishPool(session, workpool);
+
+		expect(workpool.items.map(item => item.status)).toEqual(["completed", "failed", "completed"]);
+		expect(deliveries[0]?.text).toContain("[fresh#2] failed");
+		expect(deliveries[0]?.text).toContain("Cannot reserve worker");
+		expect(deliveries[0]?.text).toContain("[fresh#3] completed");
+	});
+
+	it("keeps the failure reason when a worker returns no output", async () => {
+		const deliveries: Array<{ id: string; text: string }> = [];
+		const session = makeSession([], 1, false, deliveries);
+		const failed = execution("empty-1", "");
+		failed.result.exitCode = 1;
+		failed.result.error = "Worker unavailable";
+		vi.spyOn(structured, "runStructuredSubagent").mockResolvedValueOnce(failed);
+		const workpool = pool(session, "empty");
+		workpool.push(["one"]);
+		await finishPool(session, workpool);
+
+		expect(workpool.peek().batches[0]).toMatchObject({ status: "failed", output: "Worker unavailable" });
+		expect(deliveries[0]?.text).toContain("Worker unavailable");
+	});
+
+	it("reports every item and a cancelled card when closed immediately after push", async () => {
+		const cards: CustomMessage[] = [];
+		const deliveries: Array<{ id: string; text: string }> = [];
+		const session = makeSession(cards, 1, false, deliveries);
+		const workpool = pool(session, "dropped");
+		workpool.push(["one", "two"]);
+		workpool.close();
+		await finishPool(session, workpool);
+
+		expect(deliveries[0]?.text).toContain("0 completed, 0 failed, 2 cancelled");
+		expect(deliveries[0]?.text).toContain("[dropped#1] cancelled");
+		expect(deliveries[0]?.text).toContain("[dropped#2] cancelled");
+		expect(cards.map(cardMode).at(-1)).toBe("cancelled");
 	});
 
 	it("close drops queued items but lets the in-flight turn finish", async () => {
