@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `omp session reload --all` runs `/reload keep` in local TUI and RPC sessions started with `session.allowCrossInstanceReload` enabled in the current profile. It waits for turns, compaction, session switches and dialogs to finish ([#24765](https://github.com/can1357/oh-my-pi/pull/24765) by [@wolfiesch](https://github.com/wolfiesch))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
@@ -109,10 +113,6 @@
 - Killing an `&` job or a subagent now tells the agent once how it ended, with its last output, instead of also listing it as running or completed and sending a completion notice later ([#24422](https://github.com/can1357/oh-my-pi/pull/24422) by [@will-bogusz](https://github.com/will-bogusz))
 - SnapCompact keeps background job results and matching output lines from jobs and services in archived history ([#23394](https://github.com/can1357/oh-my-pi/pull/23394) by [@will-bogusz](https://github.com/will-bogusz))
 - `grep` and `ast_grep` now head matches from web pages with the page's URL instead of a cache file name, and no longer lose matches when two jq filters (`?q=`) read one JSON URL ([#24404](https://github.com/can1357/oh-my-pi/pull/24404) by [@will-bogusz](https://github.com/will-bogusz))
-### Added
-
-- ACP clients receive automatic session titles and live title changes, and can rename sessions with `session/set_title` ([#23021](https://github.com/can1357/oh-my-pi/pull/23021) by [@Phoenix-](https://github.com/Phoenix-))
-- `omp session reload --all` runs `/reload keep` in local TUI and RPC sessions started with `session.allowCrossInstanceReload` enabled in the current profile. It waits for turns, compaction, session switches and dialogs to finish ([#24765](https://github.com/can1357/oh-my-pi/pull/24765) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.9.0] - 2026-12-29
 
