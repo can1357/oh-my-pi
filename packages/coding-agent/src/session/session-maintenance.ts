@@ -602,10 +602,13 @@ function handoffSummaryFromDocument(
 }
 
 type AutoCompactionOptions = NonNullable<Parameters<SessionMaintenance["runAutoCompaction"]>[2]>;
+type SpeculationOptions = { startIfIdle: boolean };
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMaintenanceHost {
 	agent: Agent;
+	printMode?: boolean;
+	hasPendingPrintWake(): boolean;
 	sessionManager: SessionManager;
 	settings: Settings;
 	modelRegistry: ModelRegistry;
@@ -3020,7 +3023,7 @@ export class SessionMaintenance {
 	 * A turn that jumps past the threshold before a run armed is handled by
 	 * {@link deferThresholdCompactionToSpeculation}'s grace band instead.
 	 */
-	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number): void {
+	maybeStartSpeculativeCompaction(contextTokens: number, contextWindow: number, options?: SpeculationOptions): void {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return;
 		const settings = this.#compactionSettings;
 		if (this.#compactionFailed()) {
@@ -3031,7 +3034,7 @@ export class SessionMaintenance {
 			this.#maybeQueueExperimentalNotesReminder(contextTokens, contextWindow);
 			return;
 		}
-		if (!this.#allowsSpeculation(settings)) return;
+		if (options?.startIfIdle === false || !this.#allowsSpeculation(settings)) return;
 		if (this.isCompacting || this.isBackgroundCompacting) return;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
 		if (contextTokens >= thresholdTokens) return; // real maintenance owns it now
@@ -3197,8 +3200,8 @@ export class SessionMaintenance {
 	 * the threshold pass keeps serving the user instead of blocking on a
 	 * synchronous summarization — the speculation finishes in the background
 	 * and the next maintenance boundary splices it in for free. Returns true
-	 * while deferral is in effect (a run was live, or one was started here);
-	 * the caller MUST skip its blocking compaction then.
+	 * while deferral is in effect; the caller MUST skip its blocking compaction
+	 * then. With `startIfIdle` off, a fresh run waits for the next prompt.
 	 *
 	 * Deferral ends — and the blocking pass resumes — once context grows past
 	 * `threshold + lead`, clamped to keep {@link SPECULATION_LEAD_MIN_TOKENS}
@@ -3210,7 +3213,11 @@ export class SessionMaintenance {
 	 * has failed: each turn end then owes the configured pass again, and
 	 * automatic follow-up turns stay blocked until one gets under the trigger.
 	 */
-	deferThresholdCompactionToSpeculation(contextTokens: number, contextWindow: number): boolean {
+	deferThresholdCompactionToSpeculation(
+		contextTokens: number,
+		contextWindow: number,
+		options?: SpeculationOptions,
+	): boolean {
 		if (contextWindow <= 0 || this.#host.isDisposed()) return false;
 		const settings = this.#compactionSettings;
 		if (this.#usesExperimentalContextManagement()) return false;
@@ -3243,7 +3250,7 @@ export class SessionMaintenance {
 			}
 			return true; // still summarizing in the background
 		}
-		this.#startSpeculationRun(contextTokens, method);
+		if (options?.startIfIdle !== false) this.#startSpeculationRun(contextTokens, method);
 		return true;
 	}
 
@@ -4983,13 +4990,22 @@ export class SessionMaintenance {
 			shouldCompact: shouldThresholdCompact,
 			contextPromotionEnabled: cfgContextPromotionEnabled.get(this.#host.settings) === true,
 		});
+		// A holding job can wake print before its follow-up has reached the agent queue.
+		const terminalTextAnswer = isTerminalTextAssistantAnswer(assistantMessage);
+		const finalPrintAnswer =
+			this.#host.printMode === true &&
+			terminalTextAnswer &&
+			!this.#host.agent.hasQueuedMessages() &&
+			!(this.#goalModeState?.enabled && this.#goalModeState.goal.status === "active") &&
+			!this.#host.hasPendingPrintWake();
+		const speculation = finalPrintAnswer ? { startIfIdle: false } : undefined;
 		if (shouldThresholdCompact) {
 			// Grace band: a live (or just-started) background speculation absorbs
 			// the blocking summarization; the session stays responsive and the
 			// armed result lands at the next boundary. Deferral delays promotion
 			// by at most the band — the eventual real pass still promotes first.
-			if (this.deferThresholdCompactionToSpeculation(postMaintenanceContextTokens, contextWindow)) {
-				logger.debug("Post-turn threshold deferred to speculative compaction", {
+			if (this.deferThresholdCompactionToSpeculation(postMaintenanceContextTokens, contextWindow, speculation)) {
+				logger.debug("Post-turn threshold deferred", {
 					postMaintenanceContextTokens,
 					contextWindow,
 				});
@@ -5002,7 +5018,7 @@ export class SessionMaintenance {
 					autoContinue,
 					triggerContextTokens: postMaintenanceContextTokens,
 					phase: "pre_turn",
-					terminalTextAnswer: isTerminalTextAssistantAnswer(assistantMessage),
+					terminalTextAnswer,
 				});
 			}
 			logger.debug("Auto-compaction threshold satisfied but context promotion took over", {
@@ -5011,7 +5027,7 @@ export class SessionMaintenance {
 				model: `${assistantMessage.provider}/${assistantMessage.model}`,
 			});
 		} else {
-			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow);
+			this.maybeStartSpeculativeCompaction(contextTokens, contextWindow, speculation);
 		}
 		return COMPACTION_CHECK_NONE;
 	}

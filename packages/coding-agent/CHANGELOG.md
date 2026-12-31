@@ -5,6 +5,10 @@
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
+- Main and each subagent can now answer their own `/btw` at the same time; switching between them no longer blocks or stops a running answer
+- With `steeringTarget: aside`, messages to a focused, working subagent are now answered as asides too, and steer that subagent only when it must act; press `Enter` twice quickly to steer it directly
+- Mid-turn asides left undecided when the agent is stopped now stay in the transcript marked "Not sent" instead of being put back in the editor in front of your draft
+- The inline `^` model selector shows the thinking levels of the highlighted model as soon as it opens; `Shift+←/→` steps them ([#23744](https://github.com/can1357/oh-my-pi/pull/23744) by [@Unravl](https://github.com/Unravl))
 
 ### Fixed
 
@@ -12,6 +16,7 @@
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Automatic compaction no longer throws away a `smolscan` result it already paid for when a later summarizer has nothing to summarize; the remaining methods still run, and the held result is committed when none of them succeeds ([#25016](https://github.com/can1357/oh-my-pi/pull/25016) by [@eggpeat](https://github.com/eggpeat))
 - Cancelling automatic compaction as a skipped summarizer finishes no longer continues to fallback methods or saves a held smolscan result ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
 
 ## [19.9.1] - 2026-12-30
 
