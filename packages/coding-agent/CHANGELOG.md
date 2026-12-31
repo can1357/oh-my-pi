@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Extension OAuth providers can set `oauth.refreshOnUseOnly` so idle logins refresh only behind a request that uses them ([#23406](https://github.com/can1357/oh-my-pi/pull/23406) by [@Xytronix](https://github.com/Xytronix)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

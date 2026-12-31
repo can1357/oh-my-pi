@@ -72,8 +72,8 @@ async function updateChangelog(cwd: string, args: CommitCommandArgs): Promise<vo
 	const authStorage = await discoverAuthStorage(undefined, { settings });
 	try {
 		const registry = new ModelRegistry(authStorage);
+		await loadCliExtensionProviders(registry, settings, cwd, { discoverModels: false });
 		await registry.refresh();
-		await loadCliExtensionProviders(registry, settings, cwd);
 		const primary = await resolvePrimaryModel(args.model, settings, registry);
 		await runChangelogFlow({
 			cwd,

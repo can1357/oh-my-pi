@@ -51,8 +51,8 @@ async function runAgenticCommitWithAuth(
 ): Promise<{ usedFallback: boolean }> {
 	process.stdout.write("● Resolving model...\n");
 	const modelRegistry = new ModelRegistry(authStorage);
+	await loadCliExtensionProviders(modelRegistry, settings, cwd, { discoverModels: false });
 	await modelRegistry.refresh();
-	await loadCliExtensionProviders(modelRegistry, settings, cwd);
 	const stagedFilesPromise = (async () => {
 		let stagedFiles = await repo.changedFiles({ cached: true });
 		if (stagedFiles.length === 0) {

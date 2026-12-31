@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- OAuth providers can set `refreshOnUseOnly` so an idle login refreshes only behind a request that uses it ([#23406](https://github.com/can1357/oh-my-pi/pull/23406) by [@Xytronix](https://github.com/Xytronix)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

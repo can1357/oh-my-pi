@@ -13,6 +13,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthStorage } from "../auth-storage";
 import { isDefinitiveOAuthFailure } from "../error/auth-classify";
+import { refreshesOnUseOnly } from "../registry/oauth";
 import { DEFAULT_REFRESH_INTERVAL_MS, DEFAULT_REFRESH_SKEW_MS } from "./types";
 
 export interface AuthBrokerRefresherOptions {
@@ -89,8 +90,10 @@ export class AuthBrokerRefresher {
 			await this.#storage.credentials.reload();
 			const deadline = this.#now() + this.#refreshSkewMs;
 			const targets: number[] = [];
-			for (const { id, credential } of this.#storage.credentials.list()) {
+			for (const { id, provider, credential } of this.#storage.credentials.list()) {
 				if (credential.type !== "oauth" || !credential.refresh) continue;
+				// Left to the refresh behind the next request that uses the account.
+				if (refreshesOnUseOnly(provider)) continue;
 				const expires = credential.expires;
 				if (!Number.isFinite(expires) || expires > deadline) continue;
 				targets.push(id);

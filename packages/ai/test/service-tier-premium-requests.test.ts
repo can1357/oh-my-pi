@@ -73,6 +73,11 @@ describe("serviceTierOffersByAccount", () => {
 		});
 	});
 
+	it("has no verdict for an account discovery did not ask", () => {
+		const accountAccess = { asked: { serviceTiers: ["priority"] }, idle: { unasked: true } } as const;
+		expect(serviceTierOffersByAccount({ ...codex, accountAccess }, "ultrafast")).toEqual({ asked: false });
+	});
+
 	it("has no verdict when discovery recorded no per-account tier list", () => {
 		expect(serviceTierOffersByAccount({ ...codex, accountAccess: { a: {}, b: {} } }, "ultrafast")).toBeUndefined();
 		expect(serviceTierOffersByAccount(codex, "ultrafast")).toBeUndefined();

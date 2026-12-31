@@ -5,6 +5,7 @@
  * the keys) or a `picker` Tern hoists into `layer`, and the composer opens again when it closes.
  */
 import { describe, expect, it, vi } from "bun:test";
+import { registerOAuthProvider, unregisterOAuthProvider } from "@oh-my-pi/pi-ai/oauth";
 import type { TspNode, TspPickerProps } from "@oh-my-pi/pi-wire";
 import { DEBUG_TOOLS, type DebugTool } from "../src/debug/menu";
 import { executeBuiltinSlashCommand } from "../src/slash-commands/builtin-registry";
@@ -176,6 +177,48 @@ describe("inline selectors in a Tern terminal", () => {
 		ui.type(ESCAPE);
 		expect(has(ui, "picker")).toBe(false);
 		expect(has(ui, "editor")).toBe(true);
+	});
+
+	it.each([
+		["that refreshes only on use without refreshing it", true, 0],
+		["without the flag after refreshing it", false, 1],
+	])("the login and logout pickers show an expired login %s", async (_label, refreshOnUseOnly, exchanges) => {
+		const id = "acme-picker";
+		let exchanged = 0;
+		registerOAuthProvider({
+			id,
+			name: "Acme picker",
+			sourceId: "test",
+			refreshOnUseOnly,
+			login: async () => {
+				throw new Error("no login in tests");
+			},
+			refreshToken: async credentials => {
+				exchanged++;
+				return { ...credentials, access: "fresh", expires: Date.now() + 3_600_000 };
+			},
+		});
+		try {
+			for (const mode of ["logout", "login"] as const) {
+				exchanged = 0;
+				await h.authStorage.credentials.set(id, {
+					type: "oauth",
+					access: "stale",
+					refresh: "refresh",
+					expires: Date.now() - 3_600_000,
+				});
+				await using ui = await nativeShell(h.mode.shell);
+				await h.mode.showOAuthSelector(mode);
+				const dot = () => sheet(ui).items!.find(item => item.id === id)?.dot;
+				for (let i = 0; i < 100 && dot() === "pending"; i++) await Bun.sleep(5);
+				expect(dot()).toBe("success");
+				expect(exchanged).toBe(exchanges);
+				ui.type(ESCAPE);
+			}
+		} finally {
+			unregisterOAuthProvider(id);
+			await h.authStorage.credentials.remove(id);
+		}
 	});
 
 	it("/logout lists the signed-in provider, then its accounts, each as a hoisted picker", async () => {

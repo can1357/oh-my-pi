@@ -94,6 +94,14 @@ export function getOAuthProvider(id: OAuthProviderId): OAuthProviderInterface | 
 }
 
 /**
+ * Whether `provider`'s login refreshes a grant only behind a request about to use it
+ * ({@link OAuthProviderInterface.refreshOnUseOnly}).
+ */
+export function refreshesOnUseOnly(provider: string): boolean {
+	return customOAuthProviders.get(provider)?.refreshOnUseOnly === true;
+}
+
+/**
  * Why `provider` is paused by its auth rules (`disabled "<reason>"`), or
  * undefined when it may be reached. An extension that registers its own OAuth
  * login under the paused id, or listing it in {@link setUnpausedProviders},
