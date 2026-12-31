@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- ACP clients no longer see a bash command's output twice when it ends with a newline ([#25029](https://github.com/can1357/oh-my-pi/pull/25029) by [@jimmyallinai](https://github.com/jimmyallinai))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

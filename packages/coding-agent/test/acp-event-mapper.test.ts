@@ -489,6 +489,37 @@ describe("ACP event mapper", () => {
 		expect(one(end("bash", "hello from stdout")).content).toEqual([text("hello from stdout")]);
 	});
 
+	it("does not duplicate tool output that only differs by trailing whitespace", () => {
+		const withNewline = one(end("bash", { content: [{ type: "text", text: "hi\n" }] }), {
+			getToolArgs: () => ({ command: "echo hi" }),
+		});
+		expect(withNewline.content).toEqual([text("$ echo hi"), text("hi\n")]);
+
+		const withoutNewline = one(end("bash", { content: [{ type: "text", text: "hi" }] }), {
+			getToolArgs: () => ({ command: "printf hi" }),
+		});
+		expect(withoutNewline.content).toEqual([text("$ printf hi"), text("hi")]);
+
+		const distinct = one(end("bash", { content: [{ type: "text", text: "hi\n" }], message: "different" }), {
+			getToolArgs: () => ({ command: "echo hi" }),
+		});
+		expect(distinct.content).toEqual([text("$ echo hi"), text("hi\n"), text("different")]);
+
+		// Structured blocks that differ only in surrounding whitespace are
+		// distinct output; only the trimmed fallback copy is deduplicated.
+		const structured = one(
+			end("bash", {
+				content: [
+					{ type: "text", text: "hi\n" },
+					{ type: "text", text: " hi" },
+				],
+				message: "different",
+			}),
+			{ getToolArgs: () => ({ command: "echo hi" }) },
+		);
+		expect(structured.content).toEqual([text("$ echo hi"), text("hi\n"), text(" hi"), text("different")]);
+	});
+
 	it("does not serialize a wait progress envelope into content text", () => {
 		const partialResult = {
 			content: [{ type: "text", text: "" }],
