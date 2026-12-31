@@ -431,7 +431,7 @@ describe("isolated auto-learn capture", () => {
 	const replayCases: ReadonlyArray<{
 		label: string;
 		api: "openai-responses" | "openrouter";
-		history: "native" | "native-payload-only" | "signature-only" | "cross-model";
+		history: "native" | "native-payload-only" | "signature-only" | "cross-model" | "encrypted-reasoning-floor";
 		connectionBound: boolean;
 		sourceCold?: boolean;
 		expectSourceReasoning: boolean;
@@ -479,6 +479,13 @@ describe("isolated auto-learn capture", () => {
 			sourceCold: true,
 			expectSourceReasoning: false,
 		},
+		{
+			label: "openai-responses encrypted-reasoning floor across models",
+			api: "openai-responses",
+			history: "encrypted-reasoning-floor",
+			connectionBound: false,
+			expectSourceReasoning: false,
+		},
 	];
 	for (const { label, api, history, connectionBound, sourceCold, expectSourceReasoning } of replayCases) {
 		it(`keeps inherited ${label} aligned with primary and stable after a capture tool round`, async () => {
@@ -495,10 +502,10 @@ describe("isolated auto-learn capture", () => {
 				maxTokens: 8_192,
 			});
 			const model = connectionBound
-				? ({
+				? {
 						...baseModel,
 						compat: { ...baseModel.compat, connectionBoundNativeHistory: true },
-					} as typeof baseModel)
+					}
 				: baseModel;
 			const sourceReasoning = {
 				type: "reasoning" as const,
@@ -574,6 +581,67 @@ describe("isolated auto-learn capture", () => {
 							]),
 				timestamp: 1,
 			};
+			const recoveryMessages: AgentMessage[] = [];
+			if (history === "encrypted-reasoning-floor") {
+				// The marker suppresses earlier blobs only; later same-model history must still replay.
+				const floorPayload = createOpenAIResponsesHistoryPayload(model.provider, [
+					{
+						type: "message",
+						id: "msg_floor",
+						role: "assistant",
+						status: "completed",
+						content: [{ type: "output_text", text: "Recovered without refused reasoning", annotations: [] }],
+					},
+				]);
+				floorPayload.encryptedReasoningFloor = true;
+				const freshReasoning = {
+					...sourceReasoning,
+					id: "rs_fresh",
+					encrypted_content: "enc_fresh",
+				};
+				recoveryMessages.push(
+					{ role: "user", content: "Try another model", timestamp: 4 },
+					{
+						role: "assistant",
+						api,
+						provider: model.provider,
+						model: "other-model",
+						content: [{ type: "text", text: "Recovered without refused reasoning" }],
+						providerPayload: floorPayload,
+						usage: ZERO_USAGE,
+						stopReason: "stop",
+						timestamp: 5,
+					},
+					{ role: "user", content: "Switch back", timestamp: 6 },
+					{
+						role: "assistant",
+						api,
+						provider: model.provider,
+						model: model.id,
+						content: [
+							{
+								type: "thinking",
+								thinking: "Fresh reasoning",
+								thinkingSignature: JSON.stringify(freshReasoning),
+							},
+							{ type: "text", text: "Fresh answer" },
+						],
+						providerPayload: createOpenAIResponsesHistoryPayload(model.provider, [
+							freshReasoning,
+							{
+								type: "message",
+								id: "msg_fresh",
+								role: "assistant",
+								status: "completed",
+								content: [{ type: "output_text", text: "Fresh answer", annotations: [] }],
+							},
+						]),
+						usage: ZERO_USAGE,
+						stopReason: "stop",
+						timestamp: 7,
+					},
+				);
+			}
 			const sourceAgent = source(model, [readTool, learnTool], { providerSessionState: sourceProviderState }, [
 				sourceUserMessage,
 				sourceAssistant,
@@ -585,6 +653,7 @@ describe("isolated auto-learn capture", () => {
 					isError: false,
 					timestamp: 3,
 				},
+				...recoveryMessages,
 			]);
 			const original = structuredClone(sourceAgent.state.messages);
 			type RecordedRequest = {
@@ -646,7 +715,11 @@ describe("isolated auto-learn capture", () => {
 						systemPrompt: sourceAgent.state.systemPrompt,
 						messages: convertToLlm([
 							...sourceAgent.state.messages,
-							{ role: "user", content: "Follow-up prompt", timestamp: 4 },
+							{
+								role: "user",
+								content: "Follow-up prompt",
+								timestamp: history === "encrypted-reasoning-floor" ? 8 : 4,
+							},
 						]),
 					},
 					{
@@ -709,11 +782,22 @@ describe("isolated auto-learn capture", () => {
 				}
 			} else {
 				expect(JSON.stringify(second.input)).not.toContain("enc_source");
-				if (sourceCold || history === "cross-model") {
+				if (sourceCold || history === "cross-model" || history === "encrypted-reasoning-floor") {
 					expect(first.input.slice(0, -1)).toEqual(primary.input.slice(0, -1));
 				}
 				if (connectionBound || sourceCold) {
 					expect(JSON.stringify(first.input)).not.toContain("Inspect source (native)");
+				}
+				if (history === "encrypted-reasoning-floor") {
+					expect(JSON.stringify(primary.input)).not.toContain("enc_source");
+					expect(JSON.stringify(first.input)).not.toContain("enc_source");
+					expect(first.input).toContainEqual(
+						expect.objectContaining({
+							type: "reasoning",
+							encrypted_content: "enc_fresh",
+							summary: [],
+						}),
+					);
 				}
 			}
 			expect(second.input.slice(first.input.length)).toContainEqual(
