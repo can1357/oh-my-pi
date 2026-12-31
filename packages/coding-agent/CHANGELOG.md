@@ -4,7 +4,7 @@
 
 ### Added
 
-- `/tan` now works in RPC mode: RPC clients can start a background agent and follow it as a subagent.
+- `/tan` now works in RPC mode: RPC clients can start a background agent and follow it as a subagent. ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
 
 ### Changed
 
