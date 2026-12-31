@@ -8,7 +8,7 @@
 
 ### Fixed
 
-- Top-level classes in synchronous JS `eval` cells keep their own name while static fields run and remain available to later cells ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
+- Top-level classes in synchronous JS `eval` cells keep their own name while static fields run and remain available to later cells ([#25207](https://github.com/can1357/oh-my-pi/pull/25207) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.9.1] - 2026-12-30
 
