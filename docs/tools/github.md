@@ -201,6 +201,8 @@ Worktree and metadata behavior:
 
 Push target resolution reads the `branch.<name>.ompPrHeadRef`, `pushRemote`/`remote`, `ompPrUrl`, `ompPrMaintainerCanModify`, and `ompPrIsCrossRepository` git-config keys written by `pr_checkout`. If the current checked-out branch matches the target branch, the source ref is `HEAD`; otherwise it pushes `refs/heads/<branch>`. The refspec is `HEAD:refs/heads/<headRef>` or `refs/heads/<branch>:refs/heads/<headRef>`.
 
+For all dated searches, `since` and `until` preserve UTC time to the second for minute and hour offsets (`15m`, `12h`) and ISO datetimes. Day, week, month and year offsets use the UTC calendar date.
+
 ### `search_issues`
 
 | Aspect          | Value                                                                                                                                        |
