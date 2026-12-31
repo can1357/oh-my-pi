@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed a hang on macOS when stopping the system appearance observer immediately after starting it ([#25228](https://github.com/can1357/oh-my-pi/pull/25228) by [@lanzhi-lee](https://github.com/lanzhi-lee)).
+
+## [19.9.1] - 2026-12-30
+
+### Breaking Changes
+
+- `RunTrace.snapshotSince()` now returns a promise and serializes the update off the JS thread.
+
+### Fixed
+
+- On Windows, file change tracking no longer opens named pipes and devices that a tracked program or shell command is about to open ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).
+- Pressing Enter now opens URLs typed by the `computer` tool into Helium's address bar on macOS ([#24950](https://github.com/can1357/oh-my-pi/pull/24950) by [@krax1337](https://github.com/krax1337)).
+- The embedded direnv builtin now reads a watch list from direnv releases before 2.32.3, which name the fields `Path`, `Modtime` and `Exists`. An `.envrc` whose `watch_file` ran one of those releases re-executed on every command instead of being reused ([#24972](https://github.com/can1357/oh-my-pi/pull/24972) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed async WASM initialization staying stuck on the first error, so a later call can retry with a different source ([#24825](https://github.com/can1357/oh-my-pi/pull/24825) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.0] - 2026-12-29
 
 ### Added
@@ -2338,28 +2355,4 @@
 
 - Fixed background bash jobs pinning the JS main thread at ~200% CPU when the child process emits output in many tiny writes (printf-style progress, llama-cli token streams). `pi_shell`'s pipe reader forwarded every chunk through a separate `ThreadsafeFunction::call` per kernel `read(2)`, so a chatty child produced millions of cross-thread napi callbacks that the JS main thread had to drain serially — even after the child exited, the queue kept the process saturated for seconds. The bridge now greedily coalesces every chunk already in the mpsc queue into a single batched call (capped at 64 KiB) before crossing into JS, collapsing 1-byte writes into one napi dispatch and bringing the steady-state callback rate back to the JS event-loop's throughput.
 
-## [15.5.9] - 2026-05-28
-
-### Changed
-
-- Changed native addon extraction to skip re-extracting cached `.node` files when their size already matches embedded archive metadata
-- Changed standalone binaries to embed native addons as a compressed tarball and unpack them into the versioned native cache on first run instead of embedding each `.node` file uncompressed.
-
-### Fixed
-
-- Fixed CI native addon builds retaining ELF debug and symbol sections in release artifacts; stripped builds are now verified to reject `.debug_*`, `.zdebug_*`, `.symtab`, and `.strtab` sections.
-
-### Security
-
-- Hardened embedded addon archive extraction by rejecting unsafe entry names and non-file archive entries before writing binaries to disk
-
-## [15.5.4] - 2026-05-27
-
-### Added
-
-- Added `Hashline` class with methods to format headers, parse/apply hashline edits, split inputs, compute diffs, generate previews, and recover from stale hashes
-- Added `HashlineChunker` class to stream UTF-8 text into numbered hashline chunks incrementally
-- Added `HashlineCursorKind`, `HashlineEditKind`, and `HashlineTokenKind` exports for hashline cursor/edit/token discrimination
-- Added `unfoldUntilLines` and `unfoldLimitLines` options to `SummaryOptions` to control BFS unfold visibility with an optional hard cap
-
-Older entries are archived in [packages/natives/CHANGELOG.md@efb1e1729eda](https://github.com/can1357/oh-my-pi/blob/efb1e1729eda22ceb295032e3826de07b09545c2/packages/natives/CHANGELOG.md).
+Older entries are archived in [packages/natives/CHANGELOG.md@f2525b3517ba](https://github.com/can1357/oh-my-pi/blob/f2525b3517ba84a4bbc58d16df137c32b4c7d4c7/packages/natives/CHANGELOG.md).
