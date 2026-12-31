@@ -68,6 +68,11 @@ describe("ACP editor file access", () => {
 		expect((await fs.readdir(editor)).sort()).toEqual(["a.txt"]);
 		expect((await fs.readdir(cwd)).sort()).toEqual(["a.txt", "new.txt"]);
 		expect(updates).toHaveLength(1);
+		expect(updates[0]?.update).toMatchObject({
+			sessionUpdate: "agent_message_chunk",
+			_meta: { notice: "warning" },
+			content: { type: "text", text: expect.stringContaining("Your editor can't see") },
+		});
 	});
 
 	it("still goes through an editor that shares omp's disk, leaving no probe file", async () => {

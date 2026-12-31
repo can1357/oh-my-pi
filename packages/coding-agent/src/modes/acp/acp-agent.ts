@@ -3281,6 +3281,7 @@ export class AcpAgent implements Agent {
 				sessionId,
 				update: {
 					sessionUpdate: "agent_message_chunk",
+					_meta: { notice: "warning" },
 					content: {
 						type: "text",
 						text: `MCP server "${name}" failed to connect: ${message}. Its tools are unavailable ${recovery}.`,

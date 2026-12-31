@@ -62,6 +62,7 @@ async function probeSharedFilesystem(
 		sessionId,
 		update: {
 			sessionUpdate: "agent_message_chunk",
+			_meta: { notice: "warning" },
 			messageId: crypto.randomUUID(),
 			content: {
 				type: "text",

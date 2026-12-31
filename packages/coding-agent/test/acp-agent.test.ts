@@ -4592,6 +4592,8 @@ describe("ACP agent MCP server configuration (late-connecting servers)", () => {
 		expect(await reauthAfterFailure(harness, created.sessionId, "broken")).toContain(
 			"stdio servers manage their own credentials",
 		);
+		const warning = harness.updates.find(n => chunkText(n).includes(`MCP server "broken" failed to connect`));
+		expect(warning?.update).toMatchObject({ sessionUpdate: "agent_message_chunk", _meta: { notice: "warning" } });
 	}, 15_000);
 
 	it("keeps an HTTP server with an expired client bearer reauthable through the real manager", async () => {
