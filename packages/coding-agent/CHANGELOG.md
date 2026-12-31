@@ -6,6 +6,10 @@
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
+### Fixed
+
+- After a selective commit, renames and pre-commit hook changes no longer leave the staging area with old or missing files that the next commit would revert or delete. Files with other staged changes keep them and are named in a note ([#25126](https://github.com/can1357/oh-my-pi/pull/25126) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

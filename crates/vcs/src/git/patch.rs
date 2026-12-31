@@ -16,15 +16,20 @@ use std::{
 };
 
 use gix::{
-	bstr::{BStr, ByteSlice},
+	bstr::{BStr, BString, ByteSlice},
 	index::entry::{Flags, Mode, Stage, Stat},
-	merge::tree::TreatAsUnresolved,
+	merge::{
+		blob::{BuiltinDriver, Platform, Resolution, ResourceKind, pipeline::Mode as PipelineMode},
+		tree::TreatAsUnresolved,
+	},
 	objs::tree::EntryKind,
 	refs::transaction::PreviousValue,
+	worktree::stack::state::attributes::Source,
 };
 
 use super::{
 	GitRepo,
+	diff::push_sparse_dir,
 	filter::WorktreeFilter,
 	mutate::update_reference,
 	open::{load_index_at, load_index_or_head, lock_index, status_with_index, write_index_to_lock},
@@ -159,144 +164,162 @@ impl GitRepo {
 	}
 
 	/// Prepare the shared index before publishing a selective commit. The
-	/// caller holds the returned lock across the HEAD compare-and-swap.
+	/// caller holds the returned lock across the HEAD compare-and-swap; there is
+	/// none when the index stays as it is.
+	/// Each path is settled by itself, by merging what the commit does to it
+	/// into its staged entry; `selected_tree` is the commit before its hooks.
 	pub(super) fn prepare_commit_index(
 		repo: &gix::Repository,
-		selection: &str,
-		hook_patch: &str,
-		parent_commit: Option<gix::hash::ObjectId>,
-	) -> Result<(gix::lock::File, Vec<String>)> {
-		let selection = parse_patch(selection).map_err(ApplyFailure::into_error)?;
-		let hook_patches = if hook_patch.is_empty() {
-			Vec::new()
-		} else {
-			parse_patch(hook_patch).map_err(ApplyFailure::into_error)?
-		};
+		parent_tree: gix::ObjectId,
+		selected_tree: gix::ObjectId,
+		committed_tree: gix::ObjectId,
+	) -> Result<(Option<gix::lock::File>, Vec<String>)> {
+		if parent_tree == committed_tree && selected_tree == committed_tree {
+			return Ok((None, Vec::new()));
+		}
 		let lock = lock_index(repo, None).map_err(|err| {
 			Error::backend("git commit: could not lock the shared index; commit not published", err)
 		})?;
-		let index = load_index_or_head(repo, "git commit read shared index")?;
+		let mut index = load_index_or_head(repo, "git commit read shared index")?;
 		super::mutate::reject_unmerged_index(&index, "git commit")?;
-		let mut state = index_state_map(&index);
-		// The locked index as read, untouched by this loop: rename evidence must
-		// come from it, not from entries this selection already applied. Built
-		// only for a patch that fails both apply tests.
-		let mut original_index = None;
-		let mut kept = BTreeSet::new();
-		// Read only for a moved path: the parent commit holds the blob a
-		// staged `git mv` left under the new path.
-		let mut parent_tree = None;
-		for patch in selection.iter().chain(&hook_patches) {
-			let paths = [patch.old_path.as_deref(), patch.new_path.as_deref()];
-			if paths.iter().flatten().any(|path| kept.contains(path)) {
-				continue;
-			}
-			let options = ApplyOptions { cached: true, ..Default::default() };
-			let patches = std::slice::from_ref(patch);
-			match apply_patches_to_map(repo, &mut state, patches, &options) {
-				Ok(()) => continue,
-				Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => {},
-				Err(err) => return Err(err),
-			}
-			// The selected change may already be staged. Test its reverse on
-			// just the affected entries without changing the real update.
-			let mut affected = paths
-				.into_iter()
-				.flatten()
-				.filter_map(|path| {
-					state
-						.get_key_value(path)
-						.map(|(path, entry)| (path.clone(), entry.clone()))
-				})
-				.collect();
-			let reverse = ApplyOptions { reverse: true, ..options };
-			match apply_patches_to_map(repo, &mut affected, patches, &reverse) {
-				Ok(()) => continue,
-				Err(Error::PatchFailed { .. } | Error::Conflict { .. }) => {},
-				Err(err) => return Err(err),
-			}
-			// A staged `git mv` of a selected path fails both tests: the
-			// forward patch sees the entry already at the new path, the
-			// reverse does not find the edited content there. If the index
-			// staged only the rename, adopting the committed blob loses no
-			// staged edits. Per-path selections emit deletions and additions
-			// separately, so match a selected deletion to a unique removed
-			// parent entry and a unique added index entry with its blob and mode.
-			// Otherwise keep the staged destination as-is (issue #20298).
-			let original = &*original_index.get_or_insert_with(|| index_state_map(&index));
-			let is_same_path_conflict = patch.old_path.is_some() && patch.old_path == patch.new_path;
-			if !is_same_path_conflict
-				&& let Some(new_path) = patch.new_path.as_deref()
-				&& let Some(parent) = parent_commit
-				&& let Some(staged) = original.get(new_path)
-				&& !staged.intent_to_add
-				&& state.get(new_path) == Some(staged)
-			{
-				if parent_tree.is_none() {
-					let tree = super::mutate::commit_tree(repo, &parent)?;
-					parent_tree = Some(tree_map(repo, tree)?);
-				}
-				let old_tree = parent_tree.as_ref().expect("parent tree loaded");
-				let own_old = patch.old_path.as_deref();
-				let matches_staged =
-					|entry: &FileEntry| entry.id == staged.id && entry.mode == staged.mode;
-				let mut deleted = old_tree
-					.iter()
-					.filter(|(path, entry)| !original.contains_key(*path) && matches_staged(entry));
-				let renamed = !old_tree.contains_key(new_path)
-					&& deleted.next().is_some_and(|(source, _)| match own_old {
-						Some(old) => old == source.as_str(),
-						None => selection.iter().any(|other| {
-							other.new_path.is_none() && other.old_path.as_ref() == Some(source)
-						}),
-					})
-					&& deleted.next().is_none()
-					&& !original.iter().any(|(path, entry)| {
-						path != new_path
-							&& !entry.intent_to_add
-							&& matches_staged(entry)
-							&& !old_tree.contains_key(path)
-					});
-				if renamed {
-					// Text patches carry no `index` line, so the committed blob
-					// is reconstructed by applying the patch to its parent
-					// preimage; this yields the same blob the commit tree holds.
-					let committed = (|| {
-						let mut probe = BTreeMap::new();
-						if let Some(old_path) = patch.old_path.as_deref()
-							&& let Some(base) = old_tree.get(old_path)
-						{
-							probe.insert(old_path.to_owned(), base.clone());
-						}
-						let forward = ApplyOptions { cached: true, ..Default::default() };
-						apply_patches_to_map(repo, &mut probe, std::slice::from_ref(patch), &forward)?;
-						Ok::<_, Error>(
-							patch
-								.new_path
-								.as_deref()
-								.and_then(|path| probe.get(path).cloned()),
-						)
-					})()
-					.ok()
-					.flatten();
-					if let Some(entry) = committed {
-						state.insert(new_path.to_owned(), entry);
-						continue;
-					}
-				}
-			}
-			kept.extend(paths.into_iter().flatten());
-		}
-		let notes = kept
-			.into_iter()
-			.map(|path| {
-				format!(
-					"{path}: its shared-index entry holds someone else's staged changes and was left \
-					 as is; inspect `git diff --cached` before committing it."
-				)
+		let parent = tree_index(repo, parent_tree)?;
+		let committed = tree_index(repo, committed_tree)?;
+		let before_hooks = (selected_tree != committed_tree)
+			.then(|| tree_index(repo, selected_tree))
+			.transpose()?;
+		let (parent, committed) = (index_files(&parent), index_files(&committed));
+		let before_hooks = before_hooks.as_deref().map(index_files);
+		let selection = before_hooks.as_ref().unwrap_or(&committed);
+		let changed: BTreeSet<&BStr> = parent
+			.keys()
+			.chain(selection.keys())
+			.chain(committed.keys())
+			.copied()
+			.filter(|path| {
+				let entry = committed.get(path);
+				parent.get(path) != entry || selection.get(path) != entry
 			})
 			.collect();
-		Ok((prepare_index_map(repo, &state, None, Some(&index), lock)?, notes))
+		let expanded = expand_sparse_dirs(repo, &mut index, parent_tree, &changed)?;
+		let mut state = index_files(&index);
+		// The files of the directories that stay collapsed are staged as they
+		// are in the parent.
+		for entry in index
+			.entries()
+			.iter()
+			.filter(|entry| entry.mode.is_sparse())
+		{
+			let dir = entry.path(&index);
+			state.remove(dir);
+			let files = parent
+				.range(dir..)
+				.take_while(|(path, _)| path.starts_with(dir));
+			state.extend(files.map(|(path, entry)| (*path, entry.clone())));
+		}
+		// Fails the commit only if a file has to be merged.
+		let cache = &mut merge_cache(repo, &index);
+		let mut settled = BTreeMap::new();
+		let mut notes = BTreeMap::new();
+		for path in changed {
+			// `git add -N` only promises a path: nothing is staged there.
+			let staged = state.get(path).filter(|entry| !entry.intent_to_add);
+			let (base, selected, committed_entry) =
+				(parent.get(path), selection.get(path), committed.get(path));
+			if staged == committed_entry {
+				continue;
+			}
+			let result = if let Some(entry) = staged
+					&& staged != base
+					// The selection or a hook made the move.
+					&& [selection, &committed]
+						.into_iter()
+						.any(|tree| is_same_move(path, entry, &state, &parent, tree))
+			{
+				committed_entry.cloned()
+			} else {
+				// A file the selection only moved here has no change that could
+				// conflict with other work on it.
+				let moved = staged.is_some()
+					&& base.is_none()
+					&& parent
+						.iter()
+						.any(|(source, old)| Some(old) == selected && !selection.contains_key(source));
+				let base = if moved { selected } else { base };
+				let merged =
+					merge_entry(repo, cache, path, base, staged, selected).and_then(|merged| {
+						match merge_entry(repo, cache, path, selected, merged.as_ref(), committed_entry) {
+							Err(Error::Conflict { .. }) if committed_entry.is_some() => Ok(merged),
+							result => result,
+						}
+					});
+				match merged {
+					// Not even the hooks' changes: they may need the selection.
+					Err(Error::Conflict { .. }) => staged.cloned(),
+					merged => merged?,
+				}
+			};
+			if result.as_ref() != committed_entry {
+				notes.insert(
+					path,
+					format!(
+						"{path}: the shared index still holds someone else's staged changes to it; \
+						 inspect `git diff --cached` before committing it."
+					),
+				);
+			}
+			if result.as_ref() != staged {
+				// A file outside the sparse checkout would look deleted there
+				// without this flag.
+				let skipped = expanded.iter().any(|dir| path.starts_with(dir))
+					|| index
+						.entry_by_path(path)
+						.is_some_and(|entry| entry.flags.contains(Flags::SKIP_WORKTREE));
+				let flags = if skipped {
+					Flags::EXTENDED | Flags::SKIP_WORKTREE
+				} else {
+					Flags::empty()
+				};
+				settled.insert(path, result.map(|entry| (entry, flags)));
+			}
+		}
+		if settled.is_empty() {
+			return Ok((None, notes.into_values().collect()));
+		}
+		index.remove_entries(|_, path, _| settled.contains_key(path));
+		// The index written here is newer, so racy stats are dropped, as in
+		// `prepare_index_map`. Nothing else changes in the entries that stay.
+		let racy_from = index.timestamp();
+		for entry in index.entries_mut() {
+			if entry.stat.is_racy(racy_from, Default::default()) {
+				entry.stat = Stat::default();
+			}
+		}
+		settled.retain(|path, entry| {
+			let mut parents = path.find_iter("/").map(|at| path[..at].as_bstr());
+			let blocked = entry.is_some()
+				&& (index.path_is_directory(path)
+					|| parents.any(|dir| index.entry_by_path(dir).is_some()));
+			if blocked {
+				notes.insert(
+					path,
+					format!(
+						"{path}: committed, but missing from the shared index because someone else's \
+						 staged changes are in its way; the next `git commit` deletes it unless you \
+						 stage it again."
+					),
+				);
+			}
+			!blocked
+		});
+		for (path, entry) in settled {
+			if let Some((FileEntry { id, mode, .. }, flags)) = entry {
+				index.dangerously_push_entry(Stat::default(), id, flags, mode, path);
+			}
+		}
+		index.sort_entries();
+		index.remove_tree();
+		let lock = write_index_to_lock(&index, lock, Default::default(), "git write index")?;
+		Ok((Some(lock), notes.into_values().collect()))
 	}
 
 	/// Stage selected hunks from a supplied or freshly generated worktree diff.
@@ -1714,6 +1737,136 @@ fn merge_patch_bytes(
 	blob_bytes(repo, entry.id)
 }
 
+/// Whether `staged` is an unedited file of the parent that both the index and
+/// `tree` moved to the new path `path`. It then holds no work of its own, and
+/// the commit's version replaces it (issue #20298). A file whose old path is
+/// still in use, or with several possible old or new paths, does not count.
+fn is_same_move(
+	path: &BStr,
+	staged: &FileEntry,
+	index: &BTreeMap<&BStr, FileEntry>,
+	parent: &BTreeMap<&BStr, FileEntry>,
+	tree: &BTreeMap<&BStr, FileEntry>,
+) -> bool {
+	if parent.contains_key(path) || !tree.contains_key(path) {
+		return false;
+	}
+	let mut sources = parent
+		.iter()
+		.filter(|(source, entry)| *entry == staged && !index.contains_key(*source))
+		.map(|(source, _)| source);
+	let (Some(source), None) = (sources.next(), sources.next()) else {
+		return false;
+	};
+	!tree.contains_key(source)
+		&& !index.iter().chain(tree).any(|(other, entry)| {
+			entry == staged && *other != path && parent.get(other) != Some(entry)
+		})
+}
+
+/// Merge the change from `base` to `theirs` into `ours`, where `None` is an
+/// absent file. Fails with [`Error::Conflict`] when the two do not go together.
+fn merge_entry(
+	repo: &gix::Repository,
+	cache: &mut Result<Platform>,
+	path: &BStr,
+	base: Option<&FileEntry>,
+	ours: Option<&FileEntry>,
+	theirs: Option<&FileEntry>,
+) -> Result<Option<FileEntry>> {
+	if ours == base {
+		return Ok(theirs.cloned());
+	}
+	if ours == theirs || base == theirs {
+		return Ok(ours.cloned());
+	}
+	if let (Some(base), Some(ours), Some(theirs)) = (base, ours, theirs)
+		&& [base, ours, theirs]
+			.iter()
+			.all(|entry| matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE))
+		&& let Some(id) = merge_blobs(repo, cache, path, base.id, ours.id, theirs.id)?
+	{
+		let mode = if ours.mode == base.mode {
+			theirs.mode
+		} else {
+			ours.mode
+		};
+		return Ok(Some(FileEntry::new(id, mode)));
+	}
+	Err(Error::Conflict { paths: vec![path.to_string()] })
+}
+
+/// Settings for [`merge_blobs`], with the attributes from `index`.
+fn merge_cache(repo: &gix::Repository, index: &gix::index::State) -> Result<Platform> {
+	let failed = |err| Error::backend("git read merge settings", err);
+	let mut cache = repo
+		.merge_resource_cache(Default::default())
+		.map_err(failed)?;
+	// `merge.renormalize` would run the filters on the staged content, which
+	// must keep every line that the commit did not change.
+	cache.filter_mode = PipelineMode::ToGit;
+	// By default these come from the index on disk, where a collapsed sparse
+	// directory hides its `.gitattributes`.
+	cache.attr_stack = repo
+		.attributes_only(index, Source::IdMapping)
+		.map_err(failed)?
+		.detach();
+	Ok(cache)
+}
+
+/// Merge three versions of the file at `path` by lines. `None` when both sides
+/// changed the same lines, or a file that is binary or has `-merge` set. Other
+/// merge drivers are not used: `union` or a custom one would settle a conflict
+/// by mixing the two sides or dropping one.
+fn merge_blobs(
+	repo: &gix::Repository,
+	cache: &mut Result<Platform>,
+	path: &BStr,
+	base: gix::ObjectId,
+	ours: gix::ObjectId,
+	theirs: gix::ObjectId,
+) -> Result<Option<gix::ObjectId>> {
+	if ours == base || ours == theirs {
+		return Ok(Some(theirs));
+	}
+	if theirs == base {
+		return Ok(Some(ours));
+	}
+	let failed = |err| Error::backend("git merge staged changes", err);
+	let cache = cache
+		.as_mut()
+		.map_err(|err| Error::backend("git merge staged changes", err.to_string()))?;
+	for (id, kind) in [
+		(base, ResourceKind::CommonAncestorOrBase),
+		(ours, ResourceKind::CurrentOrOurs),
+		(theirs, ResourceKind::OtherOrTheirs),
+	] {
+		cache
+			.set_resource(id, EntryKind::Blob, path, kind, &repo.objects)
+			.map_err(failed)?;
+	}
+	let merge = cache
+		.prepare_merge(&repo.objects, repo.blob_merge_options().map_err(failed)?)
+		.map_err(failed)?;
+	if merge.configured_driver() == Err(BuiltinDriver::Binary) {
+		return Ok(None);
+	}
+	let mut merged = Vec::new();
+	let (_, resolution) = merge.builtin_merge(
+		BuiltinDriver::Text,
+		&mut merged,
+		&mut gix::diff::blob::InternedInput::default(),
+		Default::default(),
+	);
+	if resolution != Resolution::Complete {
+		return Ok(None);
+	}
+	repo
+		.write_blob(&merged)
+		.map(|id| Some(id.detach()))
+		.map_err(|err| Error::backend("git write merged blob", err))
+}
+
 fn resolve_object(repo: &gix::Repository, spec: &str) -> Result<gix::ObjectId> {
 	repo
 		.rev_parse_single(spec)
@@ -1827,30 +1980,85 @@ fn index_map_at(
 }
 
 fn index_state_map(index: &gix::index::State) -> BTreeMap<String, FileEntry> {
-	let mut map = BTreeMap::new();
-	for entry in index.entries() {
-		if entry.stage() == gix::index::entry::Stage::Unconflicted {
-			let path = entry.path(index);
-			map.insert(path.to_str_lossy().into_owned(), FileEntry {
+	index_files(index)
+		.into_iter()
+		.map(|(path, entry)| (path.to_str_lossy().into_owned(), entry))
+		.collect()
+}
+
+/// The entries of `index` by their exact path, which need not be UTF-8.
+fn index_files(index: &gix::index::State) -> BTreeMap<&BStr, FileEntry> {
+	index
+		.entries()
+		.iter()
+		.filter(|entry| entry.stage() == Stage::Unconflicted)
+		.map(|entry| {
+			(entry.path(index), FileEntry {
 				id:            entry.id,
 				mode:          entry.mode,
 				intent_to_add: entry.flags.contains(Flags::INTENT_TO_ADD),
-			});
+			})
+		})
+		.collect()
+}
+
+/// Replace each collapsed directory of a sparse index that holds one of `paths`
+/// or staged changes by its files, and return those directories. The others
+/// are the same as in `parent_tree` and stay collapsed.
+fn expand_sparse_dirs(
+	repo: &gix::Repository,
+	index: &mut gix::index::State,
+	parent_tree: gix::ObjectId,
+	paths: &BTreeSet<&BStr>,
+) -> Result<Vec<BString>> {
+	let (mut dirs, mut trees) = (Vec::new(), Vec::new());
+	if !index.is_sparse() {
+		return Ok(dirs);
+	}
+	let op = "git commit expand shared index";
+	let parent = repo
+		.find_tree(parent_tree)
+		.map_err(|err| Error::backend(op, err))?;
+	for entry in index
+		.entries()
+		.iter()
+		.filter(|entry| entry.mode.is_sparse())
+	{
+		let dir = entry.path(index);
+		let changed = paths
+			.range(dir..)
+			.next()
+			.is_some_and(|path| path.starts_with(dir));
+		if changed
+			|| parent
+				.lookup_entry(dir.trim_end_with(|c| c == '/').split_str("/"))
+				.map_err(|err| Error::backend(op, err))?
+				.is_none_or(|old| old.object_id() != entry.id)
+		{
+			dirs.push(dir.to_owned());
+			trees.push(entry.id);
 		}
 	}
-	map
+	if dirs.is_empty() {
+		return Ok(dirs);
+	}
+	index.remove_entries(|_, path, _| dirs.binary_search_by(|dir| dir.as_bstr().cmp(path)).is_ok());
+	for (dir, tree) in dirs.iter().zip(trees) {
+		push_sparse_dir(repo, index, dir.as_ref(), tree, op)?;
+	}
+	index.sort_entries();
+	Ok(dirs)
+}
+
+fn tree_index(repo: &gix::Repository, tree: gix::ObjectId) -> Result<gix::index::File> {
+	repo
+		.index_from_tree(&tree)
+		.map_err(|err| Error::backend("git read tree", err))
 }
 
 fn tree_map(repo: &gix::Repository, tree: gix::ObjectId) -> Result<BTreeMap<String, FileEntry>> {
-	let index = repo
-		.index_from_tree(&tree)
-		.map_err(|err| Error::backend("git read tree", err))?;
-	let mut map = BTreeMap::new();
-	for entry in index.entries() {
-		let path = entry.path(&index);
-		map.insert(path.to_str_lossy().into_owned(), FileEntry::new(entry.id, entry.mode));
-	}
-	Ok(map)
+	let index = tree_index(repo, tree)?;
+	Ok(index_state_map(&index))
 }
 
 /// The worktree content, in blob form, of the paths `patches` read: each
@@ -2599,16 +2807,12 @@ mod tests {
 				})
 				.expect("apply selection");
 			let (_, notes) = repository
-				.commit_reconciled(
-					"selective commit",
-					&crate::CommitOptions {
-						index_path: Some(index),
-						expected_head: Some(expected_head),
-						no_verify: true,
-						..Default::default()
-					},
-					&selection,
-				)
+				.commit_reconciled("selective commit", &crate::CommitOptions {
+					index_path: Some(index),
+					expected_head: Some(expected_head),
+					no_verify: true,
+					..Default::default()
+				})
 				.unwrap_or_else(|error| panic!("{label}: {error}"));
 			assert_eq!(git(root, &["show", "HEAD:new.txt"]), "committed\n", "{label}");
 			if label == "unique move" {
@@ -2680,7 +2884,7 @@ mod tests {
 			..Default::default()
 		};
 		let (sha, notes) = repository
-			.commit_reconciled("selective commit", &options, selection)
+			.commit_reconciled("selective commit", &options)
 			.expect("commit on reftable");
 		assert!(notes.is_empty(), "{notes:?}");
 		assert_eq!(git(root, &["rev-parse", "HEAD"]).trim(), sha);
@@ -2689,7 +2893,7 @@ mod tests {
 		assert_eq!(git(root, &["diff", "--cached", "--name-only"]), "");
 
 		// The draft's HEAD is gone now: publishing it again must refuse.
-		let stale = repository.commit_reconciled("again", &options, selection);
+		let stale = repository.commit_reconciled("again", &options);
 		assert!(matches!(stale, Err(Error::HeadMoved { .. })), "{stale:?}");
 
 		// Drafts capture worktree bytes in their git form: the clean conversion

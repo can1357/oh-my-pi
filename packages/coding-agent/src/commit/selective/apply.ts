@@ -194,19 +194,18 @@ export async function commitSelection(
 				);
 			}
 			try {
-				const commitOptions = {
-					indexPath,
-					expectedHead: head ?? undefined,
-					amend: request.amend ?? false,
-					noVerify: request.noVerify ?? false,
-					allowEmpty: request.allowEmpty ?? false,
-					hookSession: context.hookSession,
-				};
-				// An empty selection has no patch to reconcile; the private index already holds HEAD's tree.
-				committed =
-					patches.length > 0
-						? await repo.commitReconciled(message, commitOptions, joined, context.signal)
-						: { sha: await repo.commitCreate(message, commitOptions, context.signal), indexNotes: [] };
+				committed = await repo.commitReconciled(
+					message,
+					{
+						indexPath,
+						expectedHead: head ?? undefined,
+						amend: request.amend ?? false,
+						noVerify: request.noVerify ?? false,
+						allowEmpty: request.allowEmpty ?? false,
+						hookSession: context.hookSession,
+					},
+					context.signal,
+				);
 				base = head;
 			} catch (error) {
 				if (!(vcs.isVcsError(error) && error.code === "HeadMoved") || attempt >= HEAD_RACE_ATTEMPTS) throw error;
