@@ -16,12 +16,12 @@ import {
 } from "@oh-my-pi/pi-catalog/provider-models";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
 
-/** Row mirrors live `GET https://api.aesoteric.ai/v1/models` (2026-12-20). */
+/** Row mirrors live `GET https://api.aesoteric.ai/v1/models` (2026-12-31). */
 const DEEPSEEK_ROW = {
 	id: "DeepSeek-V4.1-Flash-1214-aeso",
 	object: "model",
 	created: 1677610602,
-	owned_by: "openai",
+	owned_by: "aesoteric",
 	description:
 		"Liberated reasoning model with tool calling and image input. Built on DeepSeek V4.1 Flash for coding agents and apps that need unrestricted answers.",
 	pricing: {
@@ -155,6 +155,29 @@ describe("Aesoteric discovery", () => {
 		]);
 		expect(freeModels[0]?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
 		expect(freeModels[0] && getModelPricingStatus(freeModels[0])).toBe("free");
+
+		tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-aesoteric-free-"));
+		const resolvedFree = await resolveProviderModels(
+			{
+				...aesotericModelManagerOptions({
+					apiKey: "sk-aeso-test",
+					fetch: async () =>
+						Response.json({
+							object: "list",
+							data: [
+								{
+									...DEEPSEEK_ROW,
+									pricing: { prompt: "0", completion: "0", input_cache_read: "0", input_cache_write: "0" },
+								},
+							],
+						}),
+				}),
+				cacheDbPath: path.join(tempDir, "models.db"),
+			},
+			"online",
+		);
+		expect(resolvedFree.models[0]?.cost).toEqual({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+		expect(resolvedFree.models[0] && getModelPricingStatus(resolvedFree.models[0])).toBe("free");
 	});
 
 	test("classifies live pricing status across free, paid, and absent/invalid non-seeded cards", async () => {
