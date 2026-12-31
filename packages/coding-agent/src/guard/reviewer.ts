@@ -4,7 +4,7 @@ import noteTemplate from "../prompts/guard/note.md" with { type: "text" };
 import policyPrompt from "../prompts/guard/policy.md" with { type: "text" };
 import questionTemplate from "../prompts/guard/question.md" with { type: "text" };
 import type { GuardReviewContext } from "./context";
-import type { GuardAuthorization, GuardModelStatus, GuardRisk, GuardVerdict } from "./types";
+import type { GuardAuthorization, GuardJudgment, GuardModelStatus, GuardRisk } from "./types";
 
 export interface GuardCompletionRequest {
 	/** The same for every review, as is most of `history`: a provider can reuse both from its cache. */
@@ -28,12 +28,9 @@ export interface GuardModel {
 	complete(request: GuardCompletionRequest, signal: AbortSignal): Promise<GuardCompletion>;
 }
 
-/** A verdict before the extension adds timing and masks named secrets in its rationale. */
-export type GuardJudgment = Omit<GuardVerdict, "durationMs">;
-
 /** Messages supplied by the reviewer rather than the model. */
 export type GuardNote =
-	| { kind: "invalid" | "cancelled" | "changed" | "status-no-model" }
+	| { kind: "invalid" | "changed" | "status-no-model" }
 	/** Stands in for the rationale of a model that gave none. */
 	| { kind: "unexplained-allow"; risk: GuardRisk }
 	| { kind: "unexplained-deny" }

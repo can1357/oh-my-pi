@@ -1,6 +1,6 @@
 /** What the reviewer is shown about a call, and whose words it may take for the user's. */
 import { describe, expect, it } from "bun:test";
-import { type GuardDelegation, guardDelegation } from "@oh-my-pi/pi-coding-agent/guard/context";
+import { type GuardDelegation, guardDelegation, readInSlices } from "@oh-my-pi/pi-coding-agent/guard/context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { agent, call, type Event, form, ran, record, result, skill, text, user } from "./events";
@@ -71,6 +71,54 @@ describe("the conversation the reviewer reads", () => {
 		const answers = questions.map((question, n) => [{ question, answer: `Never: reason ${n}.` }]);
 		expect(said).toEqual(["Use staging only.", ...answers, "Use local logs.", "Run the unit tests."]);
 		expect(context).not.toMatch(/The user allowed publishing|On a branch the user left/);
+	});
+
+	it("shows what a compaction moved to disk without bringing it back into memory", async () => {
+		using directory = TempDir.createSync("guard-cold-history-");
+		const session = SessionManager.create(directory.path(), directory.path());
+		await record(
+			session,
+			user("Build it."),
+			...times(3, n => ran("bash", { command: `build ${n}` }, `output ${n}\n`.repeat(400))),
+		);
+		const kept = session.appendMessage({ role: "user", content: "Go on.", timestamp: Date.now() });
+		session.appendCompaction("Built it.", undefined, kept, 100);
+		const onDisk = () =>
+			session
+				.getBranchView()
+				.filter(
+					entry =>
+						entry.type === "message" &&
+						Object.getOwnPropertyDescriptor(entry.message, "content")?.get !== undefined,
+				).length;
+		expect(onDisk()).toBe(3);
+
+		const { entries } = await review({ session });
+		expect(entries.filter(({ author }) => author === "tool").map(({ text }) => text)).toEqual(
+			[0, 1, 2].map(n => `output ${n}\n`.repeat(400)),
+		);
+		guardDelegation(sources(session));
+		expect(onDisk()).toBe(3);
+	});
+
+	it("is read for one review at a time, so that parallel ones leave the UI its turns", async () => {
+		const slices: string[] = [];
+		function* work(name: string) {
+			for (let step = 0; step < 3; step++) {
+				slices.push(name);
+				if (name === "broken") throw new Error("unreadable");
+				for (const end = performance.now() + 10; performance.now() < end;);
+				yield;
+			}
+			return name;
+		}
+		const reads = ["one", "broken", "two"].map(name => readInSlices(work(name)));
+		expect(await Promise.allSettled(reads)).toMatchObject([
+			{ value: "one" },
+			{ reason: { message: "unreadable" } },
+			{ value: "two" },
+		]);
+		expect(slices).toEqual(["one", "one", "one", "broken", "two", "two", "two"]);
 	});
 
 	it("keeps the user's words and names the tool of a late result after far more work than fits", async () => {

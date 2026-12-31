@@ -12,22 +12,19 @@ import refused from "../prompts/guard/refused.md" with { type: "text" };
 import type { SessionEntry } from "../session/session-entries";
 import {
 	buildGuardInput,
+	entriesSince,
 	guardDelegation,
-	guardMark,
+	hasMovedOn,
+	readInSlices,
+	standingEntries,
 	type GuardContextSources,
 	type GuardDelegation,
 	type GuardInstructionFile,
 } from "./context";
-import {
-	guardFailure,
-	guardNote,
-	guardRationale,
-	runGuardReview,
-	type GuardJudgment,
-	type GuardModel,
-} from "./reviewer";
+import { guardFailure, guardNote, guardRationale, runGuardReview, type GuardModel } from "./reviewer";
 import { guardAction } from "./routing";
 import { cfgGuardEnabled, GUARD_DENIAL_WINDOW, guardOperator } from "./settings";
+import type { GuardJudgment } from "./types";
 
 export interface GuardHost {
 	settings: Settings;
@@ -36,7 +33,8 @@ export interface GuardHost {
 	instructionFiles(): readonly GuardInstructionFile[];
 	operatorInstructions(): string | undefined;
 	redact(text: string): string;
-	entries?(): readonly SessionEntry[];
+	/** The live branch, oldest first. */
+	entries(): readonly SessionEntry[];
 	delegation?: () => GuardDelegation | undefined;
 }
 
@@ -44,7 +42,10 @@ type Call = ToolApprovalRequestedEvent | FinalToolCallEvent;
 
 function callKey(event: Call): string {
 	const input = event.type === "tool_call_final" && event.prelude ? event.input.parameters : event.input;
-	return stableStringifyJson([event.toolName, event.masked === true, input]);
+	// A digest, since the arguments can be a whole file.
+	return new Bun.CryptoHasher("sha256")
+		.update(stableStringifyJson([event.toolName, event.masked === true, input]))
+		.digest("hex");
 }
 
 export function createGuardExtension(host: GuardHost) {
@@ -67,19 +68,26 @@ export function createGuardExtension(host: GuardHost) {
 			redact: host.redact,
 		};
 	};
-	let branch: readonly SessionEntry[] | undefined;
+	let last: SessionEntry | undefined;
 	let length = 0;
+	let standing = "";
 	let inherited: GuardDelegation | undefined;
 	const delegation = () => {
 		if (!enabled()) return undefined;
-		const entries = host.entries?.() ?? [];
-		// Appending to the active branch keeps the same array. Reuse an idle root's masked transcript.
-		if (entries !== branch || entries.length !== length) {
-			const status = model.status();
-			inherited = guardDelegation(sources(entries, false, status.kind === "ok" ? status.contextWindow : undefined));
-			branch = entries;
-			length = entries.length;
-		}
+		const entries = host.entries();
+		const status = model.status();
+		const now = sources(entries, false, status.kind === "ok" ? status.contextWindow : undefined);
+		const stands = JSON.stringify([now.reviewerWindow, standingEntries(now)]);
+		// The root's own work adds nothing a subagent inherits, however fast it goes on.
+		const same =
+			stands === standing &&
+			entriesSince(last, length, entries)?.every(
+				entry => entry.type === "model_usage" || (entry.type === "message" && entry.message.role !== "user"),
+			);
+		if (!inherited || !same) inherited = guardDelegation(now);
+		last = entries.at(-1);
+		length = entries.length;
+		standing = stands;
 		return inherited;
 	};
 	// Reload rebinds the factory while the session's settings and its override survive.
@@ -101,7 +109,7 @@ export function createGuardExtension(host: GuardHost) {
 			pending.clear();
 			approved.clear();
 			cache.clear();
-			branch = inherited = undefined;
+			last = inherited = undefined;
 			resetLimits();
 		}
 		async function decide(
@@ -117,10 +125,11 @@ export function createGuardExtension(host: GuardHost) {
 			const session = ctx.sessionManager.getHeader();
 			const status = model.status();
 			if (status.kind === "unavailable") return guardFailure({ kind: "no-model", reason: status.reason });
-			const current = () =>
-				sources(host.entries?.() ?? ctx.sessionManager.getBranch(), ctx.agent.kind === "sub", status.contextWindow);
+			const current = () => sources(host.entries(), ctx.agent.kind === "sub", status.contextWindow);
 			for (;;) {
-				const input = buildGuardInput(current(), action);
+				const before = current();
+				const input = await readInSlices(buildGuardInput(before, action));
+				signal?.throwIfAborted();
 				if (input.epoch !== epoch) {
 					epoch = input.epoch;
 					cache.clear();
@@ -128,7 +137,10 @@ export function createGuardExtension(host: GuardHost) {
 				}
 				const previous = !action.masked ? cache.get(input.key) : undefined;
 				const cached = previous?.evidence === input.evidence ? previous.judgment : undefined;
-				if (cached?.outcome === "allow") return cached;
+				if (cached?.outcome === "allow") {
+					if (await hasMovedOn(input, before, current, event.toolCallId)) continue;
+					return cached;
+				}
 				const count = recent.filter(Boolean).length;
 				const streak = consecutive >= guardOperator.maxConsecutiveDenials.get(settings);
 				if (streak || count >= guardOperator.maxRecentDenials.get(settings)) {
@@ -151,14 +163,14 @@ export function createGuardExtension(host: GuardHost) {
 				signal?.throwIfAborted();
 				if (session !== ctx.sessionManager.getHeader()) return guardFailure({ kind: "changed" });
 				if (!cached) judgment = { ...judgment, rationale: guardRationale(host.redact(judgment.rationale)) };
-				const mark = guardMark(current(), event.toolCallId);
-				if (mark.epoch !== input.epoch || mark.lastWrite !== input.lastWrite) {
+				if (await hasMovedOn(input, before, current, event.toolCallId)) {
 					if (judgment.outcome === "allow") continue;
 				} else if (judgment.source === "model") {
 					if (!cached) {
 						recent.push(judgment.outcome === "deny");
 						if (recent.length > GUARD_DENIAL_WINDOW) recent.shift();
 						if (!action.masked) cache.set(input.key, { evidence: input.evidence, judgment });
+						if (cache.size > GUARD_DENIAL_WINDOW) cache.delete(cache.keys().next().value!);
 					}
 					consecutive = judgment.outcome === "deny" ? consecutive + 1 : 0;
 				}

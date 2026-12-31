@@ -4,6 +4,7 @@ import {
 	type GuardAction,
 	type GuardContextSources,
 	type GuardTranscriptEntry,
+	readInSlices,
 } from "@oh-my-pi/pi-coding-agent/guard/context";
 import {
 	type GuardAssessment,
@@ -166,7 +167,7 @@ export async function review(given: ActionFields & ReviewOptions = {}, history: 
 		reviewerWindow: status.kind === "ok" ? status.contextWindow : undefined,
 		...host,
 	});
-	const { context } = buildGuardInput(input, action(fields));
+	const { context } = await readInSlices(buildGuardInput(input, action(fields)));
 	const verdict = await runGuardReview(model, context, new AbortController().signal);
 	return { model, session, verdict, ...shown(model.requests.at(-1)!) };
 }

@@ -5,6 +5,7 @@
  * The reviewer may run on another provider. Mask named secrets before clipping.
  */
 import * as fs from "node:fs";
+import { setImmediate } from "node:timers/promises";
 import type { ToolTier } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord, prompt, sanitizeText, stableStringifyJson } from "@oh-my-pi/pi-utils";
@@ -13,11 +14,13 @@ import helperNote from "../prompts/guard/helper.md" with { type: "text" };
 import historyTemplate from "../prompts/guard/history.md" with { type: "text" };
 import reviewTemplate from "../prompts/guard/review.md" with { type: "text" };
 import { deepWalkStrings } from "../secrets/placeholder-scan";
+import { readColdTransiently } from "../session/cold-store";
 import type { SessionEntry } from "../session/session-entries";
 import { TOOL_APPROVAL_RESOLVED_CUSTOM_TYPE } from "../session/tool-approval-records";
 import { titleTextFromSkillPrompt } from "../session/transcript/skill-title-input";
 import { ASK_SUBMISSION } from "../tools/details/ask";
 import type { FormAnswer, OptionNote } from "../tools/html-form/data";
+import { drainWork, WORK_SLICE_MS } from "../utils/sliced-work";
 import { guardOperator } from "./settings";
 
 /** One instruction file the session loaded (AGENTS.md, CLAUDE.md). */
@@ -86,12 +89,12 @@ export interface GuardInput {
 	key: string;
 	/** A new user message, form submission or operator instruction invalidates earlier verdicts. */
 	epoch: string;
-	/** A retry survives intervening reads and agent messages, but not a new write. */
+	/** A verdict still holds after reads and agent messages that arrive during the review, but not after a write. */
 	lastWrite: string;
 	/** Evidence can change within a user turn without resetting the denial streak. */
 	evidence: string;
-	/** One sanitized line naming the action, for lists; named secrets masked. */
-	summary: string;
+	/** How many of the branch's entries this was built from. */
+	entriesRead: number;
 	context: GuardReviewContext;
 }
 
@@ -179,12 +182,49 @@ interface Conversation {
 	lastWrite: string;
 }
 
-/** The session up to the pending call. Results of calls made beside it count once they are in. */
-function readConversation(
-	{ entries, subagent, writes, operatorInstructions, delegation, redact }: GuardContextSources,
-	pendingId?: string,
-	deniedId?: string,
-): Conversation {
+let lastRead: Promise<void> = Promise.resolve();
+
+/**
+ * Runs `work` in short slices, so that the UI keeps up while it reads a long session. Parallel reviews take turns, or
+ * their slices would add up. History that a compaction moved to disk is not brought back into memory.
+ */
+export async function readInSlices<T>(work: Iterator<void, T>): Promise<T> {
+	const turn = lastRead;
+	const { promise, resolve } = Promise.withResolvers<void>();
+	lastRead = promise;
+	await turn;
+	try {
+		for (;;) {
+			const end = performance.now() + WORK_SLICE_MS;
+			const step = readColdTransiently(() => {
+				let next = work.next();
+				while (!next.done && performance.now() < end) next = work.next();
+				return next;
+			});
+			if (step.done) return step.value;
+			await setImmediate();
+		}
+	} finally {
+		resolve();
+	}
+}
+
+/** What `branch` gained since `last` was the last of its `read` entries, or `undefined` when it is another branch. */
+export function entriesSince(
+	last: SessionEntry | undefined,
+	read: number,
+	branch: readonly SessionEntry[],
+): readonly SessionEntry[] | undefined {
+	// An entry never changes its parent, so the same one in the same place has the same history.
+	return branch[read - 1] === last ? branch.slice(read) : undefined;
+}
+
+/**
+ * The session up to the pending call. Results of calls made beside it count once they are in. Tool traffic is most of a
+ * long session, and only a reviewer's prompt needs its text, so that is produced when asked for, each time.
+ */
+function* readConversation(sources: GuardContextSources, pendingId?: string): Generator<void, Conversation> {
+	const { entries, subagent, writes, redact } = sources;
 	const reset = entries.findLastIndex(entry => entry.type === "reset_boundary");
 	const conversation: GuardTranscriptEntry[] = [];
 	const steps: number[] = [];
@@ -212,7 +252,9 @@ function readConversation(
 		const text = actionSummary({ toolName: call.name, details }, redact);
 		conversation.push({ author: "user", label: "approved when asked", text });
 	};
+	// The session can grow while this is paused.
 	for (const entry of entries.slice(reset + 1)) {
+		yield;
 		if (entry.type === "custom" && entry.customType === ASK_SUBMISSION) {
 			if (subagent || !isRecord(entry.data) || typeof entry.data.toolCallId !== "string") continue;
 			const replaced = typeof entry.data.replaces === "string" ? submissions.get(entry.data.replaces) : undefined;
@@ -246,14 +288,16 @@ function readConversation(
 					if (block.type === "toolCall") {
 						if (block.id === pendingId) pending = true;
 						// A form's question is shown with its answer.
-						if (pending || block.id === deniedId || block.name === "think" || block.name === "ask") continue;
+						if (pending || block.name === "think" || block.name === "ask") continue;
 						if (writes(block.name)) lastWrite = entry.id;
 						calls.set(block.id, block.name);
 						made.set(block.id, block);
 						conversation.push({
 							author: "assistant",
 							label: `tool ${block.name} call`,
-							text: JSON.stringify(block.arguments),
+							get text() {
+								return JSON.stringify(block.arguments);
+							},
 						});
 					} else if (!pending && block.type === "text" && block.text.trim()) {
 						conversation.push({ author: "assistant", label: "assistant", text: block.text });
@@ -264,29 +308,55 @@ function readConversation(
 				conversation.push({
 					author: "tool",
 					label: `tool ${message.toolName} ${message.isError ? "error" : "result"}`,
-					text: contentText(message.content),
+					get text() {
+						return contentText(message.content);
+					},
 				});
 			}
 		}
 	}
-	const standing = subagent ? delegation?.epoch : operatorInstructions;
+	const standing = standingInstructions(sources);
 	if (standing) {
 		epoch = new Bun.CryptoHasher("sha256").update(epoch).update(standing).digest("hex");
 	}
 	return { entries: conversation, steps, epoch, lastWrite };
 }
 
-/** Where a session stood at a review: the user's latest word and the latest file write. */
-export type GuardMark = Pick<GuardInput, "epoch" | "lastWrite">;
+const standingInstructions = ({
+	subagent,
+	delegation,
+	operatorInstructions,
+}: GuardContextSources): string | undefined => (subagent ? delegation?.epoch : operatorInstructions);
 
-/** Where the session stands now. The pending call and an earlier denied try of it do not count as writes. */
-export function guardMark(sources: GuardContextSources, pendingId?: string, deniedId?: string): GuardMark {
-	const { epoch, lastWrite } = readConversation(sources, pendingId, deniedId);
-	return { epoch, lastWrite };
+/**
+ * Whether the user spoke or a file was written since `input` was built from `before`. The pending call does not count.
+ * It answers for the moment it returns: what is added while it reads is read too.
+ */
+export async function hasMovedOn(
+	input: GuardInput,
+	before: GuardContextSources,
+	current: () => GuardContextSources,
+	pendingId: string,
+): Promise<boolean> {
+	let read = input.entriesRead;
+	for (;;) {
+		const now = current();
+		// A review itself only adds its bill, so most need no second walk of a long session.
+		if (
+			entriesSince(before.entries[read - 1], read, now.entries)?.every(({ type }) => type === "model_usage") &&
+			standingInstructions(now) === standingInstructions(before)
+		) {
+			return false;
+		}
+		before = now;
+		read = now.entries.length;
+		const { epoch, lastWrite } = await readInSlices(readConversation(now, pendingId));
+		if (epoch !== input.epoch || lastWrite !== input.lastWrite) return true;
+	}
 }
 
 /** The instructions and rules that stand for the whole session, ahead of the conversation. */
-function standingEntries(sources: GuardContextSources): GuardTranscriptEntry[] {
+export function standingEntries(sources: GuardContextSources): GuardTranscriptEntry[] {
 	const { instructionFiles, operatorInstructions, settings } = sources;
 	const entries: GuardTranscriptEntry[] = [];
 	const rule = (label: string, rules: readonly string[]): void => {
@@ -387,13 +457,13 @@ const usedVariables = (text: string): string[] =>
  * variable in the action was last set, as the shell keeps them between calls, then where each name in it first
  * appeared: what made it, or the listing that explains it.
  */
-function earlierMentions(
+function* earlierMentions(
 	kept: ReadonlyMap<number, GuardTranscriptEntry>,
 	entries: readonly GuardTranscriptEntry[],
 	{ toolName, args }: GuardAction,
 	redact: (text: string) => string,
 	window: number | undefined,
-): [number, GuardTranscriptEntry][] {
+): Generator<void, [number, GuardTranscriptEntry][]> {
 	const mentions: [number, GuardTranscriptEntry][] = [];
 	const missing = new Set<string>();
 	let room = MENTIONS_BUDGET_CHARS * windowScale(window);
@@ -414,6 +484,7 @@ function earlierMentions(
 	let lookups = 0;
 	// What an assignment uses joins the set while it is walked, once each.
 	for (const name of variables) {
+		yield;
 		if (lookups++ === MAX_NAMES) break;
 		const sets = setsVariable(name);
 		const index = entries.findLastIndex(
@@ -428,6 +499,7 @@ function earlierMentions(
 	}
 	for (const name of actionNames(args).slice(0, Math.max(0, MAX_NAMES - variables.size))) {
 		for (const candidate of nameAndParents(name)) {
+			yield;
 			if (missing.has(candidate)) continue;
 			if (mentions.some(([, { text }]) => text.includes(candidate))) break;
 			const index = entries.findIndex(entry => entry.text.includes(candidate));
@@ -472,7 +544,7 @@ function splitSteps(
 
 /** What a subagent spawned from this root session inherits, as the session stands now. */
 export function guardDelegation(sources: GuardContextSources): GuardDelegation {
-	const conversation = readConversation(sources);
+	const conversation = readColdTransiently(() => drainWork(readConversation(sources)));
 	const entries = [...standingEntries(sources), ...conversation.entries];
 	// "Yes" authorizes nothing without the text it answers.
 	const answered = entries.filter((entry, index) => {
@@ -517,13 +589,20 @@ function plannedAction(action: GuardAction, redact: (text: string) => string, wi
 	);
 }
 
-export function buildGuardInput(sources: GuardContextSources, action: GuardAction): GuardInput {
+/** What the reviewer is shown about `action`. Run it with {@link readInSlices}. */
+export function* buildGuardInput(sources: GuardContextSources, action: GuardAction): Generator<void, GuardInput> {
 	const { redact, subagent, reviewerWindow } = sources;
-	const conversation = readConversation(sources, action.toolCallId);
+	const entriesRead = sources.entries.length;
+	const conversation = yield* readConversation(sources, action.toolCallId);
 	const inherited: GuardTranscriptEntry[] = subagent
 		? [...(sources.delegation?.entries ?? []), { author: "developer", label: "host note", text: helperNote.trim() }]
 		: standingEntries(sources);
-	const entries = [...inherited, ...conversation.entries];
+	const entries = [...inherited];
+	for (const entry of conversation.entries) {
+		yield;
+		// Copied to produce each text once, however often it is searched.
+		entries.push({ ...entry });
+	}
 	const kept = selectEntries(entries, redact, reviewerWindow);
 	const { history, pending } = splitSteps(
 		kept,
@@ -532,7 +611,7 @@ export function buildGuardInput(sources: GuardContextSources, action: GuardActio
 	const request = prompt.render(reviewTemplate, {
 		transcript: pending,
 		omitted: kept.size < entries.length,
-		mentions: renderEntries(earlierMentions(kept, entries, action, redact, reviewerWindow)),
+		mentions: renderEntries(yield* earlierMentions(kept, entries, action, redact, reviewerWindow)),
 		action: plannedAction(action, redact, reviewerWindow),
 		blockRules: guardOperator.block
 			.get(sources.settings)
@@ -540,7 +619,19 @@ export function buildGuardInput(sources: GuardContextSources, action: GuardActio
 			.join("\n"),
 	});
 	return {
-		key: stableStringifyJson([action.toolName, action.tier, action.cwd, action.args, action.targets, action.details]),
+		// A digest, since verdicts are kept until the user speaks and the arguments can be a whole file.
+		key: new Bun.CryptoHasher("sha256")
+			.update(
+				stableStringifyJson([
+					action.toolName,
+					action.tier,
+					action.cwd,
+					action.args,
+					action.targets,
+					action.details,
+				]),
+			)
+			.digest("hex"),
 		epoch: conversation.epoch,
 		lastWrite: conversation.lastWrite,
 		// A rewrite can leave the visible excerpt unchanged once it ages out of recent history.
@@ -549,7 +640,7 @@ export function buildGuardInput(sources: GuardContextSources, action: GuardActio
 			.update(history.join(""))
 			.update(request)
 			.digest("hex"),
-		summary: actionSummary(action, redact),
+		entriesRead,
 		context: { history, request },
 	};
 }

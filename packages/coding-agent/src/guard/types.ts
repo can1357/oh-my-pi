@@ -6,16 +6,16 @@ export type GuardOutcome = "allow" | "deny" | "ask";
  * How a verdict was reached. With `timeout` and `failure` the reviewer could not judge and the call failed
  * closed; `breaker` is a denial limit.
  */
-export type GuardVerdictSource = "model" | "cache" | "breaker" | "timeout" | "failure";
+export type GuardVerdictSource = "model" | "breaker" | "timeout" | "failure";
 
-export interface GuardVerdict {
+/** Named secrets in `rationale` are masked before anyone but the reviewer sees it. */
+export interface GuardJudgment {
 	readonly outcome: GuardOutcome;
 	readonly source: GuardVerdictSource;
 	readonly rationale: string;
 	readonly risk?: GuardRisk;
 	readonly authorization?: GuardAuthorization;
 	readonly model?: string;
-	readonly durationMs: number;
 }
 
 export type GuardModelStatus =

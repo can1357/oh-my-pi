@@ -5,8 +5,10 @@ import {
 	testSetExtensionHandlerTimeoutMs,
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { guardDelegation } from "@oh-my-pi/pi-coding-agent/guard/context";
+import { createGuardExtension } from "@oh-my-pi/pi-coding-agent/guard/index";
+import { cfgGuardEnvironment } from "@oh-my-pi/pi-coding-agent/guard/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { agent, call, ran as finished, record, user } from "./events";
+import { agent, call, ran as finished, record, result, user } from "./events";
 import { gate } from "./gate";
 import { answer, denial, scriptedModel, shown, sources, userSays } from "./harness";
 
@@ -167,6 +169,37 @@ describe("guard at execution", () => {
 		expect(model.requests).toHaveLength(1);
 	});
 
+	it.each<[string, (session: SessionManager, elsewhere: string) => unknown, boolean]>([
+		["the user speaks", session => userSays(session, "Stop now."), true],
+		["another call writes a file", session => record(session, result("write", "Stop now.")), true],
+		["the session moves to another branch", (session, elsewhere) => session.branch(elsewhere), true],
+		["the agent only reads", session => record(session, result("read", "Stop now.")), false],
+	])("reviews an in-flight allow again only if it may no longer hold: %s", async (_name, happen, again) => {
+		const started = Promise.withResolvers<void>();
+		const held = Promise.withResolvers<string>();
+		const model = scriptedModel(({ context }) => {
+			started.resolve();
+			return context.includes("Stop now.") ? denial("Stopped.") : held.promise;
+		});
+		const { run, session } = await gate(model);
+		userSays(session, "Build it.");
+		const start = session.getLeafId()!;
+		userSays(session, "Stop now.");
+		const elsewhere = session.getLeafId()!;
+		session.branch(start);
+		await record(
+			session,
+			agent(call("write", { path: "a.sh" }), call("read", { path: "b.sh" }), call("probe", args)),
+		);
+		const pending = run(args, undefined, "probe");
+		await started.promise;
+		await happen(session, elsewhere);
+		held.resolve(answer());
+		if (again) await expect(pending).rejects.toThrow("Stopped.");
+		else await pending;
+		expect(model.requests.some(({ context }) => context.includes("Stop now."))).toBe(again);
+	});
+
 	it("rechecks an in-flight allow after the root user speaks to a running subagent", async () => {
 		const root = SessionManager.inMemory("/work");
 		userSays(root, "Build only.");
@@ -313,4 +346,31 @@ describe("no verdict", () => {
 			expect(ran).not.toContainEqual({ command: "make publish" });
 		},
 	);
+});
+
+it("hands subagents a new record of the root when its user or the rules change, not while it works", async () => {
+	const root = SessionManager.inMemory("/work");
+	const settings = Settings.isolated({ "guard.enabled": true });
+	const { delegation } = createGuardExtension({
+		model: scriptedModel(answer()),
+		settings,
+		redact: text => text,
+		getTool: () => undefined,
+		entries: () => root.getBranchView(),
+		instructionFiles: () => [],
+		operatorInstructions: () => undefined,
+	});
+	await record(root, user("Build it."), agent("Deploy it too?"));
+	const first = delegation();
+	expect(first?.entries.map(({ text }) => text)).toEqual(["Build it."]);
+	await record(root, finished("bash", { command: "make" }), agent("Deploy it as well?"));
+	expect(delegation()).toBe(first);
+
+	userSays(root, "Yes.");
+	const answered = delegation();
+	expect(answered?.entries.map(({ text }) => text)).toEqual(["Build it.", "Deploy it as well?", "Yes."]);
+	cfgGuardEnvironment.override(settings, ["Staging is disposable."]);
+	expect(delegation()?.entries.map(({ text }) => text)).toContain("Staging is disposable.");
+	root.appendResetBoundary();
+	expect(delegation()?.entries.map(({ text }) => text)).toEqual(["Staging is disposable."]);
 });

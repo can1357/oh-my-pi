@@ -43,7 +43,10 @@ export async function gate(model: ScriptedModel, options: Options = {}) {
 		}),
 		approval: "exec",
 	};
-	const tools = new Map([[probe.name, probe]]);
+	const tools = new Map<string, AgentTool>([
+		[probe.name, probe],
+		["write", { ...stubTool("write"), effect: "write" }],
+	]);
 	const resolved: ToolApprovalResolvedEvent[] = [];
 	const guard = createGuardExtension({
 		model,
@@ -51,6 +54,7 @@ export async function gate(model: ScriptedModel, options: Options = {}) {
 		delegation,
 		redact,
 		getTool: name => tools.get(name),
+		entries: () => session.getBranchView(),
 		instructionFiles: () => [],
 		operatorInstructions: () => undefined,
 	});
