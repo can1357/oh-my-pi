@@ -1265,6 +1265,22 @@ describe("Agent", () => {
 		expect(calls.map(call => pick(call.options))).toEqual(expected);
 	});
 
+	it("sends the current session id and metadata if dispatch moves the session", async () => {
+		const { agent, mock } = mockAgent([{ content: ["ok"] }], {}, { sessionId: "origin" });
+		agent.setMetadataResolver(() => ({ user_id: "origin" }));
+		agent.setOnModelCallDispatch(() => {
+			agent.sessionId = "sibling";
+			agent.promptCacheKey = "origin";
+			agent.setMetadataResolver(() => ({ user_id: "sibling" }));
+		});
+		await agent.prompt("continue");
+		expect(mock.calls[0]?.options).toMatchObject({
+			sessionId: "sibling",
+			promptCacheKey: "origin",
+			metadata: { user_id: "sibling" },
+		});
+	});
+
 	it.each<{ label: string; options: AgentOptions; expected: SimpleStreamOptions }>([
 		{
 			label: "distinct provider session id and prompt cache key",

@@ -2464,9 +2464,6 @@ async function streamAssistantResponse(
 		? seedApiKeyResolver(resolvedCredential ?? resolvedApiKey, requestApiKey)
 		: requestApiKey;
 
-	// Re-resolve metadata after credential selection so the per-request value
-	// reflects the credential actually used, not the snapshot from AgentLoopConfig construction.
-	const resolvedMetadata = config.metadataResolver ? config.metadataResolver(model.provider) : config.metadata;
 	const effectiveTemperature =
 		harmonyRetryAttempt > 0 && config.temperature !== undefined ? config.temperature + 0.05 : config.temperature;
 	// Owned tool calling sends no native tools, so any tool_choice would error.
@@ -2581,7 +2578,8 @@ async function streamAssistantResponse(
 				textToolCalls: config.getTextToolCalls?.(model) ?? config.textToolCalls,
 				textCallLacksIntent,
 				apiKey,
-				metadata: resolvedMetadata,
+				// Both credential selection and the dispatch hook can rebind the request's session.
+				metadata: config.metadataResolver ? config.metadataResolver(model.provider) : config.metadata,
 				toolChoice: effectiveToolChoice,
 				reasoning: effectiveReasoning,
 				disableReasoning: effectiveDisableReasoning,

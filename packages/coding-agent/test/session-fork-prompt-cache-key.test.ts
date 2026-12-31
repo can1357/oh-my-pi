@@ -11,8 +11,9 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
-import { mockSessionStream } from "./helpers/Ucodingagen10";
+import { mockResponsesWire, mockSessionStream } from "./helpers/Ucodingagen10";
 import { codexResponseEvents, createCodexTestModel, createCodexTestToken } from "../../ai/test/helpers/tai5";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
@@ -218,6 +219,43 @@ describe("provider prompt-cache key session affinity", () => {
 		expect(requests.at(-1)?.input.at(-1)?.type).toBe("compaction_trigger");
 		expect(requests.at(-1)?.prompt_cache_key).toBe(parent);
 		expect(handshakes).toHaveLength(opened);
+	});
+
+	it.each([true, false])("does not revive a fork key on a move (write during SDK startup: %p)", async early => {
+		await using kit = new LeanSessionKit("omp-moved-fork-", { keys: ["openai"] });
+		const { cwd, manager: seed } = await forkFixture(kit.dir);
+		seed.appendModelChange("openai/gpt-4o-mini");
+		const fork = seed.getSessionId();
+		const file = seed.getSessionFile()!;
+		await seed.close();
+		const storage = new FileSessionStorage();
+		const claim = storage.claimSession.bind(storage);
+		vi.spyOn(storage, "claimSession").mockImplementation((id, path, options) =>
+			id === fork ? null : claim(id, path, options),
+		);
+		const manager = await SessionManager.open(file, cwd, storage, { suppressBreadcrumb: true });
+		const requests: [unknown, string | undefined][] = [];
+		mockResponsesWire("ok", ({ key, options }) => requests.push([key, options?.sessionId]));
+		// The explicit model opts out of the ancestor's key. A tier write moves the file before subscription.
+		const session = await kit.start({
+			cwd,
+			sessionManager: manager,
+			model: OPENAI_TEST_MODEL,
+			openAIServiceTier: early ? null : undefined,
+		});
+		if (!early) manager.appendCustomEntry("session_activation");
+		const sibling = manager.getSessionId();
+		expect(sibling).not.toBe(fork);
+		await session.prompt("Continue");
+		expect(requests).toEqual([[fork, sibling]]);
+		const siblingFile = manager.getSessionFile()!;
+		await session.dispose();
+		const reopened = await SessionManager.open(siblingFile, cwd, undefined, { suppressBreadcrumb: true });
+		try {
+			expect(reopened.getHeader()?.providerPromptCacheKey).toBe(fork);
+		} finally {
+			await reopened.close();
+		}
 	});
 
 	it("initializes a full fork with child request lineage and parent prompt-cache affinity", async () => {

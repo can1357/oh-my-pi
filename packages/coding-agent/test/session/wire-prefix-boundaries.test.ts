@@ -11,6 +11,8 @@ import { extractOpenAIWireCacheRoot, freezeOpenAIWirePrefix } from "@oh-my-pi/pi
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { CacheWarmer } from "@oh-my-pi/pi-coding-agent/session/cache-warmer";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { cfgTextVerbosity } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import { useSessionHarness } from "../helpers/agent-session-9";
@@ -155,6 +157,54 @@ describe("wire-prefix and cursor boundaries", () => {
 
 	afterEach(() => {
 		vi.restoreAllMocks();
+	});
+
+	test("keeps chat and remote compaction on the same cache key when another writer forces a sibling file", async () => {
+		const server = startMockResponsesServer("response.completed");
+		harness.defer(() => server.stop());
+		const model = buildModel({
+			id: "gpt-6-luna",
+			name: "gpt-6-luna",
+			api: "openai-responses",
+			provider: "custom-proxy",
+			baseUrl: `${server.url}/v1`,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 400000,
+			maxTokens: 128000,
+			preferWebsockets: false,
+			remoteCompaction: { enabled: true, v2StreamingEnabled: true },
+		});
+		const dir = harness.dir.path();
+		const seed = SessionManager.create(dir, dir);
+		await seed.ensureOnDisk();
+		const original = seed.getSessionId();
+		const originalFile = seed.getSessionFile()!;
+		await seed.close();
+		const storage = new FileSessionStorage();
+		const claim = storage.claimSession.bind(storage);
+		vi.spyOn(storage, "claimSession").mockImplementation((id, file, options) =>
+			id === original ? null : claim(id, file, options),
+		);
+		const manager = await SessionManager.open(originalFile, dir, storage, { suppressBreadcrumb: true });
+		const { session } = harness.create({
+			model,
+			sessionManager: manager,
+			streamFn: ai.streamSimple,
+			settings: { "compaction.methodOrder": ["remote"], "compaction.keepRecentTokens": 1 },
+		});
+		// Let the turn itself make the first write, after the agent loop has started.
+		await session.prompt("Before compaction");
+		const sibling = manager.getSessionId();
+		expect(sibling).not.toBe(original);
+		await session.compact();
+		await session.prompt("After compaction");
+		expect(server.frames[1]?.body.input).toContainEqual(expect.objectContaining({ type: "compaction_trigger" }));
+		expect(server.frames.map(frame => [frame.body.prompt_cache_key, frame.headers["x-session-id"]])).toEqual([
+			[original, sibling],
+			[original, sibling],
+			[original, sibling],
+		]);
 	});
 
 	test("real AgentSession -> wire-frame parity matrix across proxy Responses, official-breakpoint Responses, and Codex", async () => {

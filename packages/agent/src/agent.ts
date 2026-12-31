@@ -2375,15 +2375,15 @@ export class Agent {
 			serviceTier: this.#serviceTier,
 			interruptMode: this.#interruptMode,
 			detachSignal: detachController.signal,
-			sessionId: this.#sessionId,
 			deadline: this.#deadline,
-			// Read at each model call: a host that commits a model switch in a before-model-call hook
-			// drops a key the switched request no longer shares before that request goes out.
+			// Persisting the first turn can move the session just before dispatch. Read its identity together.
+			get sessionId() {
+				return agent.#sessionId;
+			},
 			get promptCacheKey() {
 				return agent.#promptCacheKey;
 			},
-			metadata: this.#metadataResolver ? undefined : this.#metadata,
-			metadataResolver: this.#metadataResolver,
+			metadataResolver: provider => agent.metadataForProvider(provider),
 			preferWebsockets: this.#preferWebsockets,
 			convertToLlm: this.#convertToLlm,
 			transformProviderContext: this.#transformProviderContext,

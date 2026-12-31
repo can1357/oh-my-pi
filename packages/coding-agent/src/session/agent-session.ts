@@ -4094,8 +4094,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#tools.reconcileHead()));
 		// Model and thinking changes are committed by the call that sends them, not when they are picked.
 		this.addDisposer(this.agent.addBeforeModelCallHook(() => this.#commitRequestShape()));
-		// A session that moves to another file gets a new id for the same list: no list write tells the todo backend.
-		this.addDisposer(this.sessionManager.onPersistenceNotice(() => this.#mirrorTodoPhases()));
+		this.addDisposer(
+			this.sessionManager.onPersistenceNotice(({ to }) => {
+				// Startup writes can move the file before we subscribe. Only follow the current sibling.
+				if (to !== this.sessionFile) return;
+				if (this.#providerSessionId === undefined && this.#freshProviderSessionId === undefined) {
+					if (this.agent.promptCacheKey === undefined) this.#adoptInheritedProviderPromptCacheKey();
+					// This is still the same conversation: don't run session-switch cleanup.
+					this.#syncAgentSessionId(undefined, false);
+					this.#memory.rekeyForCurrentSessionId();
+				}
+				// The same list now has a new id, but no list write tells the todo backend.
+				this.#mirrorTodoPhases();
+			}),
+		);
 		// A request past the cap mid-run stops the run before it is sent: no turn opens, nothing is billed.
 		// The gate is registered only while a cap is set: any before-model-call gate also turns a user abort
 		// before the next request into a clean stop, which leaves no interrupted turn for `/retry`.
