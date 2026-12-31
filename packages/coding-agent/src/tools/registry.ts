@@ -110,6 +110,7 @@ import { cfgEditMode } from "../edit/settings";
 import { cfgCompactionExperimentalContextManagement } from "../session/context-settings";
 import { cfgPythonInterpreter } from "../eval/settings";
 import { cfgExternalThinking } from "../session/settings";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import { cfgGoalEnabled } from "../goals/settings";
 import { cfgLspEnabled } from "../lsp/settings";
 import { cfgMcpNamespaceThreshold } from "../mcp/settings";
@@ -468,6 +469,8 @@ export interface ToolSession {
 	obfuscate?: (text: string) => string;
 	/** Get the current session model object (provider/api capabilities), regardless of how it was chosen. */
 	getActiveModel?: () => Model | undefined;
+	/** Thinking level for a spawn that inherits this session's model when its agent sets none. */
+	inheritedThinkingLevel?: ConfiguredThinkingLevel;
 	/** The session's effective thinking level (the resolved level under `auto`); subagent spawns never exceed it. */
 	getThinkingLevel?: () => ThinkingLevel | undefined;
 	/** Get the session's live per-family service tiers (undefined = none). Source of truth for subagent `tier.subagent: inherit`. */

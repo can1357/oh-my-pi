@@ -55,6 +55,31 @@ export interface ConfigCandidate {
 }
 
 /**
+ * Directories searched for project config, nearest first: `cwd` up to the repo root (or home outside a repo).
+ * Empty in an untrusted project.
+ */
+export function projectConfigDirs(cwd: string): string[] {
+	if (!isProjectTrusted()) return [];
+	let repoRoot: string | null = null;
+	try {
+		repoRoot = vcs.repo(cwd)?.root() ?? null;
+	} catch (err) {
+		logger.debug("Failed to resolve VCS root for config discovery", { err: String(err) });
+	}
+	const stop = repoRoot ?? os.homedir();
+	const dirs: string[] = [];
+	let current = cwd;
+	while (true) {
+		dirs.push(current);
+		if (current === stop) break;
+		const parent = path.dirname(current);
+		if (parent === current) break;
+		current = parent;
+	}
+	return dirs;
+}
+
+/**
  * Walk the watchdog/advisor config search path — the user agent dir plus every
  * directory from `cwd` up to the repo root (or home), probing both `<F>` and
  * `.omp/<F>` for each given filename — and return the readable candidates with
@@ -68,16 +93,8 @@ export async function collectConfigCandidates(
 	agentDir: string | undefined,
 	filenames: string[],
 ): Promise<ConfigCandidate[]> {
-	const home = os.homedir();
 	const resolvedAgentDir = agentDir ?? getAgentDir();
 	const userPaths = new Set<string>();
-	let repoRoot: string | null = null;
-	try {
-		repoRoot = vcs.repo(cwd)?.root() ?? null;
-	} catch (err) {
-		logger.debug("Failed to resolve VCS root for config discovery", { err: String(err) });
-	}
-
 	const candidates = new Set<string>();
 
 	// 1. User level: ~/.omp/<F> (or active profile agent dir)
@@ -90,16 +107,11 @@ export async function collectConfigCandidates(
 	}
 
 	// 2. Project levels (both standalone and native config .omp/): walk up from cwd to repoRoot / home
-	let current = cwd;
-	while (isProjectTrusted()) {
+	for (const dir of projectConfigDirs(cwd)) {
 		for (const filename of filenames) {
-			candidates.add(path.resolve(current, ".omp", filename));
-			candidates.add(path.resolve(current, filename));
+			candidates.add(path.resolve(dir, ".omp", filename));
+			candidates.add(path.resolve(dir, filename));
 		}
-		if (current === (repoRoot ?? home)) break;
-		const parent = path.dirname(current);
-		if (parent === current) break;
-		current = parent;
 	}
 
 	const items: ConfigCandidate[] = [];
