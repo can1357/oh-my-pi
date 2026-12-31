@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed long prompts sent from Tern being lost and their JSON typed into the composer when part of the message arrived late ([#25279](https://github.com/can1357/oh-my-pi/issues/25279)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed
