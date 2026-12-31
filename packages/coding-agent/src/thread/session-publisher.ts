@@ -792,7 +792,7 @@ export const SESSION_HOST_SERVE: RpcServe<SessionPublisher, SessionHostProtocol>
 	ensureOnDisk: async publisher => settle(publisher, publisher.session.sessionManager.ensureOnDisk()),
 	getArtifactPath: (publisher, id) => publisher.session.sessionManager.getArtifactPath(id),
 	resume: async publisher => settle(publisher, publisher.session.resume()),
-	retry: async publisher => settle(publisher, publisher.session.retry()),
+	retry: async (publisher, failureKey) => settle(publisher, publisher.session.retry(failureKey)),
 	abortRetry: publisher => {
 		publisher.session.abortRetry();
 		publisher.schedule();

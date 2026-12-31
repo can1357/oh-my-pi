@@ -12,7 +12,13 @@ import { extractTextContent } from "../../commit/utils";
 import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
-import { type AgentViewSession, hasOpenRun, isLocalAgentSession } from "../../session/agent-session-handle";
+import {
+	type AgentViewSession,
+	hasOpenRun,
+	isLocalAgentSession,
+	kManuallyRetried,
+} from "../../session/agent-session-handle";
+import { sessionMessagePersistenceKey } from "../../session/turn-persistence";
 import { compactionLabel } from "../../session/compaction/labels";
 import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { journalCompletion } from "../../session/model-usage-journal";
@@ -318,18 +324,10 @@ function renderArgsWithIntent(args: unknown, intent: string | undefined): unknow
 	return { ...args, [INTENT_FIELD]: intent };
 }
 
-/** Identity of a reply across retries: when it was sent, by which model, how it ended. */
+/** Identity of a rendered reply across retries and transcript rebuilds. */
 function messagePersistenceKey(view: AssistantView): string | undefined {
 	const message = view.message.peek();
-	if (!message) return undefined;
-	return [
-		"assistant",
-		message.timestamp,
-		message.provider,
-		message.model,
-		message.responseId ?? "",
-		message.stopReason,
-	].join(":");
+	return message && sessionMessagePersistenceKey(message);
 }
 
 /** Merge rules into a TTSR list, deduped by name. */
@@ -661,6 +659,7 @@ export class EventController {
 			},
 			auto_retry_start: e => this.#handleAutoRetryStart(e),
 			auto_retry_end: e => this.#handleAutoRetryEnd(e),
+			manual_retry_start: async e => this.#hideManuallyRetriedError(e.failureKey),
 			// The cache details show a refresh in flight; its hit moves the entry's expiry, a miss turns it cold.
 			cache_warming_start: async () => {
 				this.ctx.statusLine.refresh();
@@ -1923,6 +1922,36 @@ export class EventController {
 		if (mainRunning || !viewRunning) this.#heldMainStatus = undefined;
 		if (!mainRunning && !viewRunning && wasMainRunning) setRunStatus({ state: "idle" });
 		this.#syncTerminalProgress();
+	}
+
+	/** Whether a manual retry already replaced this failure in the viewed session's live transcript. */
+	wasManuallyRetried(message: AssistantMessage): boolean {
+		if (message.stopReason !== "error" && message.stopReason !== "aborted") return false;
+		const retried = this.ctx.viewSession[kManuallyRetried];
+		if (!retried) return false;
+		const key = sessionMessagePersistenceKey(message);
+		return key !== undefined && retried.has(key);
+	}
+
+	#hideManuallyRetriedError(failureKey: string): void {
+		(this.ctx.viewSession[kManuallyRetried] ??= new Set()).add(failureKey);
+		batch(() => {
+			if (this.#pinnedError && sessionMessagePersistenceKey(this.#pinnedError.message) === failureKey) {
+				this.#pinnedErrorComponent?.errorHeld.set(true);
+				this.#pinnedError = undefined;
+				this.#pinnedErrorComponent = undefined;
+				this.#restorePinnedErrorInline = true;
+				this.ctx.clearPinnedError();
+				return;
+			}
+			const blocks = this.ctx.shell.transcript.blocks();
+			for (let i = blocks.length - 1; i >= 0; i--) {
+				const entry = this.ctx.transcriptEntry(blocks[i]!);
+				if (entry?.kind !== "assistant" || messagePersistenceKey(entry.view) !== failureKey) continue;
+				entry.view.errorHeld.set(true);
+				break;
+			}
+		});
 	}
 
 	#trackRetrySupersededAssistantComponent(component: AssistantView | undefined): void {

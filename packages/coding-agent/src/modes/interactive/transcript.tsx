@@ -155,6 +155,8 @@ export interface PresenterHost {
 	openSpotlight?(spotlight: SpotlightDetails, reduced: string): void;
 	/** A reply's transcript action (`retry`, `copy-answer`, …). */
 	onAssistantAction?(act: string, message: AssistantMessage | undefined, copyText?: string): void;
+	/** Keep manually retried errors hidden when the live transcript is rebuilt. */
+	wasManuallyRetried?(message: AssistantMessage): boolean;
 	/** The session's fleet: task rows unfold as threads, prose references to its items become chips. */
 	readonly fleet?: FleetView;
 	/** What message faces read (prompts, custom messages, summaries). */
@@ -406,6 +408,7 @@ export class TranscriptPresenter {
 		const transcript = this.#host.shell.transcript;
 		const linkTargets = options?.linkTargets ?? this.#host.linkTargets();
 		const offset = options?.contentOffset;
+		const errorHeld = !!(message && this.#host.wasManuallyRetried?.(message));
 		if (transcript.repairing && !options?.before && message) {
 			const block = transcript.reuse(assistantKey(message, offset), candidate => {
 				const entry = this.transcriptEntry(candidate);
@@ -428,7 +431,7 @@ export class TranscriptPresenter {
 				if (!options?.spoken) this.#reuseAssistantReaction(block);
 				view.rewound.set(false);
 				view.errorPinned.set(false);
-				view.errorHeld.set(false);
+				view.errorHeld.set(errorHeld);
 				view.request.set(undefined);
 				// Canonical results arrive after their reply. Collect them until commit so removed or
 				// changed media disappears, without invalidating unchanged Markdown/image subtrees.
@@ -463,7 +466,7 @@ export class TranscriptPresenter {
 			turnUsage: signal<TurnUsageSummary | undefined>(undefined, { equals: Bun.deepEquals }),
 			rewound: signal(false),
 			errorPinned: signal(false),
-			errorHeld: signal(false),
+			errorHeld: signal(errorHeld),
 			errorExpanded: signal(false),
 			request: signal<RequestTrace | undefined>(undefined),
 		};

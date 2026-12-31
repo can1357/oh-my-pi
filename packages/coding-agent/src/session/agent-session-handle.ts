@@ -333,8 +333,12 @@ export interface TemporaryModelOptions {
 	speed?: ModelSpeed;
 }
 
+/** Live transcript errors replaced by manual retry; kept per viewed session across rebuilds. */
+export const kManuallyRetried = Symbol("omp.manuallyRetried");
+
 /** Extra surface the TUI reads on a focused subagent (`ctx.viewSession`). */
 export interface AgentViewSession extends AgentSessionHandle {
+	[kManuallyRetried]?: Set<string>;
 	/** Child checkout used by this session's internal URLs. */
 	readonly activeRepoRoot?: string;
 	/** Agent loop pause flag, live state, and pending tool results. */
@@ -469,8 +473,8 @@ export interface AgentViewSession extends AgentSessionHandle {
 	withdrawQueuedInput(): Promise<RestoredQueuedMessage[]>;
 	/** Resume an interrupted turn. */
 	resume(): Promise<void>;
-	/** Retry the last failed turn. */
-	retry(): Promise<boolean>;
+	/** Retry the last failed turn, optionally requiring it to match the selected reply's persistence key. */
+	retry(failureKey?: string): Promise<boolean>;
 	/** Cancel a pending retry. */
 	abortRetry(): void;
 	/** Cancel an in-progress compaction. */

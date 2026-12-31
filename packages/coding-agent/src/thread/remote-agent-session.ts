@@ -877,8 +877,9 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("resume");
 	}
 
-	retry(): Promise<boolean> {
-		return this.#command("retry");
+	/** Ask the home session to retry its last failed turn, constrained to the selected reply if supplied. */
+	retry(failureKey?: string): Promise<boolean> {
+		return this.#command("retry", failureKey);
 	}
 
 	abortRetry(): void {

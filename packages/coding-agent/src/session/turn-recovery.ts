@@ -4598,45 +4598,47 @@ export class TurnRecovery {
 	 * them.
 	 *
 	 * `replayTools: false` never replays: the model answers from the failed results.
+	 * `failureKey` restricts the retry to the reply selected in the transcript.
 	 *
 	 * @returns true if retry was initiated, false if no failed turn to retry or agent is busy
 	 */
-	async retry(prunedTerminalFailure?: AssistantMessage, options?: { replayTools?: boolean }): Promise<boolean> {
+	async retry(
+		prunedTerminalFailure?: AssistantMessage,
+		options?: { replayTools?: boolean; failureKey?: string },
+	): Promise<boolean> {
 		if (this.#host.isStreaming() || this.#host.isCompacting() || this.isRetrying) return false;
 
-		const replayTools = options?.replayTools !== false;
 		const messages = this.#host.agent.state.messages;
 		const activeTurnEnd = prunedTerminalFailure ? undefined : retryableAssistantTurnEnd(messages);
-		if (activeTurnEnd !== undefined) {
-			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
-			if (replayStart !== undefined) {
-				await this.#stripForToolReplay(messages, replayStart);
-			} else {
-				// Remove the failed/aborted assistant message plus its synthetic tool
-				// results (same as auto-retry does before re-attempting), keeping the
-				// trailing context deliveries the continuation is sent with.
-				this.#host.agent.replaceMessages([
-					...messages.slice(0, activeTurnEnd - 1),
-					...messages.slice(conversationEnd(messages)),
-				]);
-			}
-		} else if (!prunedTerminalFailure) {
-			// A restored session already dropped the failed assistant turn (and its
-			// paired synthetic tool results) from provider context, so the persisted
-			// display transcript is the source of truth for a retryable failed tail.
-			if (retryableAssistantTurnEnd(this.#retryTranscript()) === undefined) return false;
-			// The boundary is already gone from active context; when the intact
-			// failed batch is still the tail, replay the tools directly.
-			const replayStart = replayTools ? toolReplayStart(messages) : undefined;
-			if (replayStart !== undefined) await this.#stripForToolReplay(messages, replayStart);
+		let failed = prunedTerminalFailure ?? (activeTurnEnd === undefined ? undefined : messages[activeTurnEnd - 1]);
+		if (!failed) {
+			// Restored sessions omit failed turns from provider context; read the
+			// retry target from the persisted display transcript instead.
+			const transcript = this.#retryTranscript();
+			const end = retryableAssistantTurnEnd(transcript);
+			if (end === undefined) return false;
+			failed = transcript[end - 1];
+		}
+		if (failed.role !== "assistant") return false;
+		const failureKey = sessionMessagePersistenceKey(failed);
+		if (options?.failureKey !== undefined && options.failureKey !== failureKey) return false;
+
+		const replayStart =
+			!prunedTerminalFailure && options?.replayTools !== false ? toolReplayStart(messages) : undefined;
+		if (replayStart !== undefined) {
+			await this.#stripForToolReplay(messages, replayStart);
+		} else if (activeTurnEnd !== undefined) {
+			// Keep any trailing context deliveries when removing the failure and
+			// the synthetic results paired with its unrun tool calls.
+			this.#host.agent.replaceMessages([
+				...messages.slice(0, activeTurnEnd - 1),
+				...messages.slice(conversationEnd(messages)),
+			]);
 		}
 
-		// Reset retry budget for a fresh attempt
 		this.#retryAttempt = 0;
-
-		// Re-attempt the turn
 		this.#host.scheduleAgentContinue({ source: "manual-retry", delayMs: 1 });
-
+		if (failureKey !== undefined) await this.#host.emitSessionEvent({ type: "manual_retry_start", failureKey });
 		return true;
 	}
 	/**

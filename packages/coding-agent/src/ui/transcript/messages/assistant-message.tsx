@@ -266,6 +266,7 @@ type Part =
 	  }
 	| { kind: "image"; image: ImageContent; tool: boolean; path?: string }
 	| { kind: "reads"; media: ReadonlyMap<string, ToolResultMedia> }
+	| { kind: "requestNote"; label: string }
 	| { kind: "error"; error: ErrorPart };
 
 /** The turn-ending error part. */
@@ -728,6 +729,11 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 							out.set(`r${id}:${n}`, { kind: "image", image, tool: true, path: mediaPath });
 					});
 		}
+		// A split reply keeps its request note on its first block, before any error card.
+		if (offset === 0 && finalized && !flag(model.errorHeld, false)) {
+			const label = requestNote(current.raw);
+			if (label) out.set("request-note", { kind: "requestNote", label });
+		}
 		const error = errorPart(displayed, model);
 		if (error) out.set("error", { kind: "error", error });
 		return out;
@@ -748,12 +754,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 				hasVisibleText(block) ||
 				(block.type === "thinking" && canonicalizeMessage(block.thinking) !== ""),
 		) ?? false;
-	// A reply split around tool calls keeps its request's note on its first block.
-	const note = computed(() => {
-		const message = reply()?.raw;
-		if (!message || !flag(model.finalized, false) || (model.contentOffset ?? 0) > 0) return undefined;
-		return requestNote(message);
-	});
 	const rewound = (): boolean => flag(model.rewound, false);
 	const actions = (): boolean => flag(model.actions, false);
 	const usage = (): TurnUsageSummary | undefined => read(model.turnUsage);
@@ -856,10 +856,6 @@ export function AssistantMessageBlock(props: { model: AssistantMessageModel }): 
 			{() => {
 				const info = read(model.cacheInvalidation);
 				return info && <CacheMissMarker info={info} />;
-			}}
-			{() => {
-				const label = note();
-				return label && <RequestNote label={label} />;
 			}}
 			{() => rewound() && <badge key="rewound" text="↺ rewound" tone="muted" role="omp.assistant.rewound-tag" />}
 			{() => {
@@ -1203,6 +1199,12 @@ function ReplyPart(props: {
 				term={{ tool: initial.tool, mime: initial.image.mimeType }}
 			/>
 		);
+	}
+	if (kind === "requestNote") {
+		return () => {
+			const part = props.part();
+			return part?.kind === "requestNote" && <RequestNote label={part.label} />;
+		};
 	}
 	if (kind === "error") return <ErrorPartNode part={props.part} />;
 	return undefined;

@@ -457,7 +457,7 @@ export type SessionHostProtocol = {
 	ensureOnDisk: RpcMethod<[], void>;
 	getArtifactPath: RpcMethod<[id: string], string | null>;
 	resume: RpcMethod<[], void>;
-	retry: RpcMethod<[], boolean>;
+	retry: RpcMethod<[failureKey?: string], boolean>;
 	abortRetry: RpcMethod<[], void>;
 	abortCompaction: RpcMethod<[reason?: unknown], void>;
 	setModelTemporary: RpcMethod<

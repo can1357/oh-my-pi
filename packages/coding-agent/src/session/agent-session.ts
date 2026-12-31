@@ -17494,12 +17494,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#recovery.hasAbortedToolCallTail(this.#prunedTerminalFailure);
 	}
 
-	/** Retry the last failed assistant turn when the session is idle. */
-	retry(): Promise<boolean> {
-		return this.#retry();
+	/** Retry the last failed assistant turn when idle, optionally requiring the selected failure. */
+	retry(failureKey?: string): Promise<boolean> {
+		return this.#retry(failureKey === undefined ? undefined : { failureKey });
 	}
 
-	async #retry(options?: { replayTools?: boolean }): Promise<boolean> {
+	async #retry(options?: { replayTools?: boolean; failureKey?: string }): Promise<boolean> {
 		const didRetry = await this.#recovery.retry(this.#prunedTerminalFailure, options);
 		// A manual retry is the user resuming the run they interrupted, so it lifts the
 		// interrupt's auto-resume suppression the same way a typed prompt does.
