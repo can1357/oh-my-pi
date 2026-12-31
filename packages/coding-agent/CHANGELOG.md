@@ -4,7 +4,7 @@
 
 ### Added
 
-- `/usage` shows provider-reported plan names and Mistral Vibe monthly/weekly allowances. Details also lists this machine's trailing-30-day request and token totals by model from local stats history; these observed totals are not plan-wide quota shares or list-price costs. Ordinary Mistral API keys are no longer shown as missing Vibe quota accounts.
+- `/usage` shows provider-reported plan names and Mistral Vibe monthly/weekly allowances. Details also lists this machine's trailing-30-day request and token totals by model from local stats history; these observed totals are not plan-wide quota shares or list-price costs. Ordinary Mistral API keys are no longer shown as missing Vibe quota accounts ([#25246](https://github.com/can1357/oh-my-pi/pull/25246) by [@juleshrd](https://github.com/juleshrd)).
 
 ### Changed
 
