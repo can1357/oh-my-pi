@@ -2178,12 +2178,12 @@ export interface ModelSpec<TApi extends Api = Api> extends Omit<
 
 /**
  * The model facts the catalog policy cascade reads: the resolve-target inputs
- * (`providerType ?? provider`, the request adapter, the wire model id, the
+ * (`providerType ?? provider`, the request adapter, transport, wire model id,
  * reasoning flag) plus the unverified-thinking correction applied before the
  * cascade. Callers holding a reduced model view — request adapters that only
  * need policy — supply exactly these instead of asserting a full `Model`.
  */
 export type CatalogPolicyInputs = Pick<
 	ModelSpec<Api>,
-	"provider" | "providerType" | "api" | "id" | "reasoning" | "requestModelId" | "thinking"
+	"provider" | "providerType" | "api" | "transport" | "id" | "reasoning" | "requestModelId" | "thinking"
 >;

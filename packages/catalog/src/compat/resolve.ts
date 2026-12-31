@@ -1464,6 +1464,7 @@ function buildResolveTarget(
 	const target: ResolveTarget = {
 		provider: providerType,
 		api: spec.api,
+		transport: spec.transport,
 		class: identity.class,
 		model: policyModelId(spec),
 		reasoning: Boolean(spec.reasoning),

@@ -47,6 +47,16 @@ describe("cascade rank precedence", () => {
 		expect(resolve(cascade, { api: "google-vertex" }).wire).toEqual({});
 	});
 
+	test("a transport-specific API path overrides the direct path only behind the gateway", () => {
+		const cascade = compile(`
+			on-api "api" { judgment-base-path "/v1" }
+			on-api "api" transport="pi-native" { judgment-base-path "/alpha" }
+		`);
+		expect(resolve(cascade).catalog.judgmentBasePath).toBe("/v1");
+		expect(resolve(cascade, { transport: "pi-native" }).catalog.judgmentBasePath).toBe("/alpha");
+		expect(resolve(cascade, { api: "other", transport: "pi-native" }).catalog.judgmentBasePath).toBeUndefined();
+	});
+
 	test("priority breaks intentional equal-specificity overlap; without it the conflict throws", () => {
 		const overlap = (priority: string) =>
 			compile(`class "cls" {
