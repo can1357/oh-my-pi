@@ -1,6 +1,6 @@
-import { Route, Router, useBeforeLeave, useLocation } from '@solidjs/router';
+import { Route, Router, useBeforeLeave, useIsRouting, useLocation } from '@solidjs/router';
 import { flipTheme, Toaster } from '@stencil-hq/ui';
-import { createEffect, onCleanup, onMount, type ParentProps } from 'solid-js';
+import { createEffect, on, onCleanup, onMount, type ParentProps } from 'solid-js';
 import type { LoadedPage } from './docs/shell/pages';
 import './site/theme';
 import MissingScreen from './screens/[...missing].screen';
@@ -8,7 +8,7 @@ import DocsScreen from './screens/docs/[...slug].screen';
 import HomeScreen from './screens/index.screen';
 import OgScreen from './screens/og.screen';
 import { routeHead } from './seo';
-import { markTraversal } from './docs/shell/navigation';
+import { isTraversal, markTraversal } from './docs/shell/navigation';
 import { OmpSite } from './site/OmpSite';
 
 /** URL and loaded page used by the static renderer before the client router starts. */
@@ -28,6 +28,19 @@ export function App(props: AppProps) {
          if (!traversal) window.dispatchEvent(new Event('scroll'));
          markTraversal(traversal);
       });
+      const routing = useIsRouting();
+      createEffect(
+         on(
+            routing,
+            isRouting => {
+               // Once a push has committed, record where its entry landed: the router
+               // records an entry's position only from scroll events. Traversals are
+               // skipped so the target's saved offset is not overwritten.
+               if (!isRouting && !isTraversal()) window.dispatchEvent(new Event('scroll'));
+            },
+            { defer: true },
+         ),
+      );
       const firstPath = location.pathname;
       let first = true;
       createEffect(() => {
