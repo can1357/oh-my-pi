@@ -646,6 +646,8 @@ export interface OpenAICompat {
 	strictResponsesPairing?: boolean;
 	/** Whether the Responses API accepts the `detail: "original"` image hint. Default: true for OpenAI, Azure OpenAI, and Codex; false for other hosts. Explicit overrides win. */
 	supportsImageDetailOriginal?: boolean;
+	/** Whether Responses requests send `stream_options.include_obfuscation: false`. Default: true for OpenAI. Explicit overrides win. */
+	supportsObfuscationOptOut?: boolean;
 	/** Whether the Responses API accepts the native `video_read` tool and `input_video_reference` user inputs. Default: rule-detected (`true` for GPT-6.3 Astra on Responses APIs). */
 	supportsVideoRead?: boolean;
 	/**
@@ -1275,6 +1277,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "thinkingKeep"
 			| "strictResponsesPairing"
 			| "supportsImageDetailOriginal"
+			| "supportsObfuscationOptOut"
 			| "supportsVideoRead"
 			| "supportsConfigurationUpdate"
 			| "supportsSteering"
