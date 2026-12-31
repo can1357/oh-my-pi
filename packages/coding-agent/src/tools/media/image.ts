@@ -111,6 +111,9 @@ interface ImageRequest {
 	size?: string;
 	count?: number;
 	outputFormat?: string;
+	// Render controls are parsed only after routing: hosted models take their own fields in `extra`.
+	background?: unknown;
+	quality?: unknown;
 	seed?: number;
 	guidanceScale?: number;
 	steps?: number;
@@ -231,6 +234,8 @@ const KNOWN_OPTION_KEYS = new Set([
 	"output_format",
 	"format",
 	"mime",
+	"background",
+	"quality",
 	"seed",
 	"guidanceScale",
 	"guidance_scale",
@@ -727,6 +732,8 @@ function readRequest(action: MediaImageAction, params: RawParams): ImageRequest 
 		size,
 		count,
 		outputFormat,
+		background: raw.background,
+		quality: raw.quality,
 		seed,
 		guidanceScale,
 		steps,
@@ -1838,6 +1845,9 @@ function buildHostedInput(
 ): HealResult {
 	const schema = entry.parsed;
 	const canonicalAdjustments = [...request.adjustments];
+	for (const key of ["background", "quality"] as const) {
+		if (request[key] !== undefined) canonicalAdjustments.push(`ignored ${key}: unknown option`);
+	}
 	const params: RawParams = {};
 	const bindings: FieldBinding<RawParams>[] = [];
 	const handled = new Set<string>(["model", "outputPath", "silent", "extra"]);
@@ -2136,12 +2146,21 @@ function toRoleImageInput(ref: ImageRef): ImageInput {
 	return { data: ref.data, mime_type: ref.mimeType };
 }
 
+function renderOption<T extends string>(value: unknown, label: string, choices: T[], unknown: Note): T | undefined {
+	const raw = stringOption(value, label)?.trim().toLowerCase();
+	if (!raw) return undefined;
+	const match = choices.find(choice => choice === raw);
+	if (!match) unknown(`${label}: expected ${choices.join(", ")}, got ${JSON.stringify(value)}`);
+	return match;
+}
+
 async function runRoleBasedImage(
 	action: MediaImageAction,
 	request: ImageRequest,
 	ctx: MediaContext,
 	callId: string,
 	signal: AbortSignal | undefined,
+	hostedImage: boolean,
 ): Promise<MediaActionOutcome> {
 	const adjustments = [...request.adjustments];
 
@@ -2209,6 +2228,13 @@ async function runRoleBasedImage(
 		style: request.style,
 		text: request.inImageText,
 		changes: request.changes,
+		// Ignoring a misspelled `transparent` would pay for an opaque picture.
+		background: renderOption(request.background, "background", ["auto", "opaque", "transparent"], message => {
+			throw new ToolError(message);
+		}),
+		quality: renderOption(request.quality, "quality", ["auto", "low", "medium", "high"], message =>
+			adjustments.push(`ignored ${message}`),
+		),
 		...(aspectRatio !== undefined && { aspect_ratio: aspectRatio }),
 		...(imageSize !== undefined && { image_size: imageSize }),
 		...(roleImages.length > 0 && { images: roleImages }),
@@ -2217,6 +2243,7 @@ async function runRoleBasedImage(
 		...(request.count !== undefined && { count: request.count }),
 		...(request.outputFormat !== undefined && { output_format: request.outputFormat }),
 		call_id: callId,
+		hosted_image: hostedImage,
 	};
 
 	const outcome = await generateImageMedia(params, ctx, signal);
@@ -2260,8 +2287,9 @@ async function runRoleBasedImage(
 		...(combined.length > 0 && { adjustments: combined }),
 		...(details.usage !== undefined && { usage: details.usage }),
 	};
+	const previews = outcome.content.filter(item => item.type === "image");
 	return {
-		content: [{ type: "text", text }, ...(await inlineImages(files))],
+		content: [{ type: "text", text }, ...(await inlineImages(files, previews))],
 		details: resultDetails,
 	};
 }
@@ -2527,11 +2555,11 @@ export async function runMediaImageAction(
 		if (available.image === undefined) {
 			throw new ToolError("No image model can run; log in to a provider that has one.");
 		}
-		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal);
+		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal, hostedImage);
 	}
 
 	if (available.image === "default") {
-		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal);
+		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal, hostedImage);
 	}
 	if (hostedImage) {
 		const model = pickDefaultModel(activeRequest, activeAction);

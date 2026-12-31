@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `media.image.gen` and `media.image.edit` accept `background` and `quality` on OpenAI image models. Use `background: "transparent"` for logos, icons and cutouts, including with a ChatGPT login. ([#24622](https://github.com/can1357/oh-my-pi/pull/24622) by [@camjac251](https://github.com/camjac251))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

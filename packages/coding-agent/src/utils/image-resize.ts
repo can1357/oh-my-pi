@@ -332,6 +332,56 @@ async function premultipliedPng(input: Uint8Array): Promise<Uint8Array | undefin
 	return translucent ? encodeRawPng(pixels, source.width, source.height, 4, 0) : undefined;
 }
 
+/**
+ * `input` stretched to exactly `width`×`height` as PNG when some pixel is translucent, keeping the color
+ * under transparent pixels out of the edges; `undefined` when every pixel is opaque.
+ */
+export async function resizeTranslucentPng(
+	input: Uint8Array,
+	width: number,
+	height: number,
+): Promise<Uint8Array | undefined> {
+	const premultiplied = mayHaveAlpha(input) ? await premultipliedPng(input) : undefined;
+	if (!premultiplied) return undefined;
+	const resized = await readRgba(new Bun.Image(premultiplied).resize(width, height));
+	if (!resized) throw new Error("resizeTranslucentPng: the resized image did not read back as RGB(A)");
+	unpremultiply(resized.pixels);
+	return encodeRawPng(resized.pixels, resized.width, resized.height, 4);
+}
+
+/** Behind a flattened picture: both light and dark edges stay visible on it. */
+const FLATTEN_GRAY = 0xc0;
+/**
+ * Alpha below which a pixel counts as see-through: far under the noise of an opaque picture stored with
+ * alpha (250 and up), while a one-pixel transparent edge still counts after the picture is halved.
+ */
+const CUTOUT_ALPHA = 0xc0;
+
+/**
+ * `input` drawn onto flat gray as an opaque PNG; `undefined` when no pixel is clearly see-through (see
+ * {@link CUTOUT_ALPHA}). For viewers that ignore alpha, such as vision models: they see the leftover color
+ * hidden under transparent pixels.
+ *
+ * @throws when the image cannot be decoded.
+ */
+export async function flattenTranslucentPng(input: Uint8Array): Promise<Uint8Array | undefined> {
+	if (!mayHaveAlpha(input)) return undefined;
+	const source = await readRgba(new Bun.Image(input));
+	if (!source) throw new Error("flattenTranslucentPng: the image did not read back as RGB(A)");
+	const { pixels } = source;
+	let seeThrough = false;
+	for (let i = 0; i < pixels.length; i += 4) {
+		const alpha = pixels[i + 3];
+		if (alpha === 255) continue;
+		seeThrough ||= alpha < CUTOUT_ALPHA;
+		for (let c = i; c < i + 3; c++) {
+			pixels[c] = Math.round((pixels[c] * alpha + FLATTEN_GRAY * (255 - alpha)) / 255);
+		}
+		pixels[i + 3] = 255;
+	}
+	return seeThrough ? encodeRawPng(pixels, source.width, source.height, 4) : undefined;
+}
+
 /** Undoes premultiplication on resampled RGBA; a channel the kernel's overshoot left above alpha clamps to full. */
 function unpremultiply(pixels: Uint8Array): void {
 	for (let i = 0; i < pixels.length; i += 4) {

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Image requests accept `background` and `quality` for OpenAI image models, and OpenAI Images API results report the size and quality that were rendered. ([#24622](https://github.com/can1357/oh-my-pi/pull/24622) by [@camjac251](https://github.com/camjac251))
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

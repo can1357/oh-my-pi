@@ -3,13 +3,17 @@ import * as path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import { type Api, type FetchImpl, type Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { refreshMediaKinds } from "@oh-my-pi/pi-coding-agent/stencil/media-roster";
+import { MEDIA_KINDS, refreshMediaKinds } from "@oh-my-pi/pi-coding-agent/stencil/media-roster";
+import { getEvalDocTopics } from "@oh-my-pi/pi-coding-agent/tools/eval-doc-topics";
 import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context";
 import { generateImageMedia, type ImageParams } from "@oh-my-pi/pi-coding-agent/tools/media-image";
+import { mediaAvailability } from "@oh-my-pi/pi-coding-agent/tools/media/availability";
+import { createMediaPrelude } from "@oh-my-pi/pi-coding-agent/tools/media/prelude-definition";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { hasFsCode, removeWithRetries, TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -384,6 +388,45 @@ describe("image requests by catalog model", () => {
 		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
 		expect(text).toContain("Model: gpt-image-2-codex (catalog entry openai-codex/gpt-image-2)");
 		expect(text).toContain("(1774x887, quality low)");
+	});
+
+	it("skips image models that would silently return an opaque picture", async () => {
+		const cutout = encodeRawPng(new Uint8Array(4 * 2 * 4), 4, 2, 4).toBase64();
+		const { run, requests } = imageClient(
+			{ models: [first, codexImage, codexCarrier], settings: imageRole(first, codexImage) },
+			() => codexResponse(completed([imageItem(cutout)])),
+		);
+		expect((await run({ background: "transparent" })).details.provider).toBe("openai-codex");
+		expect(requests).toHaveLength(1);
+
+		const onlyOpaque = imageClient({ models: [first], settings: imageRole(first) });
+		await expect(onlyOpaque.run({ background: "transparent" })).rejects.toThrow(
+			/deepinfra\/first-image \(no transparent background\)/,
+		);
+		expect(onlyOpaque.requests).toEqual([]);
+		expect((await onlyOpaque.run({ background: "opaque" })).details.provider).toBe("deepinfra");
+	});
+
+	it("offers transparent backgrounds only where a usable image model can return them", () => {
+		// Cloud's catalog also lists fal's GPT Image. Naming it runs the hosted job, which takes no `background`.
+		const fal = catalogModel("stencil", "fal/openai/gpt-image-2", "openai-images");
+		const stencil = [...getBundledModels("stencil").filter(model => modelKind(model) === "image"), fal];
+		const offered = (models: Model<Api>[], settings = Settings.isolated(), credentials = {}) => {
+			const available = mediaAvailability(settings, createRegistry(models, credentials), undefined, MEDIA_KINDS);
+			expect(available.image).toBe("default");
+			const prelude = createMediaPrelude({
+				available: () => available,
+				context: () => createContext({ models, fetch }),
+			});
+			return getEvalDocTopics({ preludes: [prelude] })["media.image"]!.includes('background: "transparent"');
+		};
+		expect(offered(stencil)).toBe(false);
+		expect(offered([...stencil, codexImage, codexCarrier])).toBe(true);
+		expect(offered([...stencil, codexImage, codexCarrier], undefined, { "openai-codex": undefined })).toBe(false);
+		// No chat model there can carry the image tool.
+		expect(offered([...stencil, codexImage])).toBe(false);
+		// As the image role it runs without a `model`, and then takes `background`.
+		expect(offered(stencil, imageRole(fal))).toBe(true);
 	});
 
 	it("fails when Codex returns no image", async () => {

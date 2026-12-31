@@ -6,11 +6,18 @@ export interface ImageInput {
 	mimeType: string;
 }
 
+export type ImageBackground = "auto" | "opaque" | "transparent";
+export type ImageQuality = "auto" | "low" | "medium" | "high";
+
 export interface ImageGenerationRequest {
 	prompt: string;
 	inputImages?: ImageInput[];
 	aspectRatio?: string;
 	imageSize?: string;
+	/** Background treatment. Check `canRequestImageBackground` first: other transports drop it. */
+	background?: ImageBackground;
+	/** Rendering quality for OpenAI image models. The ChatGPT/Codex backend accepts it but chooses its own. */
+	quality?: ImageQuality;
 	count?: number;
 }
 

@@ -14,6 +14,7 @@ import type {
 	MediaActionOutcome,
 	MediaAvailability,
 } from "@oh-my-pi/pi-coding-agent/tools/media/types";
+import { readRgba } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
@@ -1405,5 +1406,210 @@ describe("media.image role-based providers", () => {
 		await expect(
 			runImage("edit", { images: URL_IMAGE, model: "deepinfra/first-image" }, ROLE_ONLY, ctx),
 		).rejects.toThrow(/requires a prompt/);
+	});
+
+	/** A ChatGPT login whose image backend answers with `image`. */
+	function codexContext(image: Uint8Array, requests: Record<string, unknown>[] = []): MediaContext {
+		const models = [
+			catalogModel("openai-codex", "gpt-image-2", "openai-codex-responses"),
+			catalogModel("openai-codex", "gpt-5.5", "openai-codex-responses", "chat"),
+		];
+		const output = [
+			{
+				type: "image_generation_call",
+				result: image.toBase64(),
+				size: "4x2",
+				quality: "medium",
+				background: "transparent",
+			},
+		];
+		return roleContext(imageRole("openai-codex", "gpt-image-2"), models, async (_input, init) => {
+			requests.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+			const event = { type: "response.completed", response: { output } };
+			return new Response(`data: ${JSON.stringify(event)}\n\n`, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		});
+	}
+
+	/** Left half solid red, right half see-through with leftover green behind it. */
+	function halfCutout(): Uint8Array {
+		const pixels = new Uint8Array(4 * 2 * 4);
+		for (let i = 0; i < pixels.length; i += 4) pixels.set((i / 4) % 4 < 2 ? [255, 0, 0, 255] : [0, 255, 0, 0], i);
+		return encodeRawPng(pixels, 4, 2, 4);
+	}
+
+	async function middleRow(bytes: Uint8Array): Promise<number[][]> {
+		const { width, height, pixels } = (await readRgba(new Bun.Image(bytes)))!;
+		const start = (height >> 1) * width * 4;
+		return Array.from({ length: width }, (_, x) => Array.from(pixels.subarray(start + x * 4, start + x * 4 + 4)));
+	}
+
+	it.each(["png", "webp"])("cuts out to %s: the file stays transparent, the model sees it on gray", async ext => {
+		const requests: Record<string, unknown>[] = [];
+		const out = path.join(dir.path(), `cutout.${ext}`);
+		const result = await runImage(
+			"edit",
+			{
+				images: { data: PNG_BASE64, mimeType: "image/png" },
+				prompt: "cut out the truck",
+				background: "Transparent",
+				quality: "high",
+				size: "1536x1024",
+				outputPath: out,
+			},
+			BOTH,
+			codexContext(halfCutout(), requests),
+		);
+		expect(requests[0]).toMatchObject({ tools: [{ background: "transparent", quality: "high" }] });
+		expect(result.details.files[0]).toMatchObject({ path: out, width: 1536, height: 1024 });
+		// What was rendered, not what was asked for.
+		expect(result.content[0]).toMatchObject({ text: expect.stringContaining("(1536x1024, quality medium)") });
+
+		const saved = await middleRow(await Bun.file(out).bytes());
+		expect(saved[100]![0]).toBeGreaterThan(240);
+		expect(saved[100]![3]).toBeGreaterThan(240);
+		expect(saved[1400]![3]).toBeLessThan(16);
+		// Resizing must not pull the hidden green into the visible edge.
+		const visible = saved.filter(pixel => pixel[3]! > 64);
+		expect(Math.max(...visible.map(pixel => pixel[1]!))).toBeLessThan(32);
+
+		const previews = result.content.filter(item => item.type === "image");
+		expect(previews).toHaveLength(1);
+		const row = await middleRow(Buffer.from(previews[0]!.data, "base64"));
+		const [r, g, b, a] = row[Math.floor(row.length * 0.9)]!;
+		expect(a).toBe(255);
+		// The gray it is composited on, not the leftover green.
+		for (const channel of [r, g, b]) expect(Math.abs(channel! - 0xc0)).toBeLessThan(12);
+	});
+
+	it("fails a cutout that comes back opaque, keeping the picture away from outputPath", async () => {
+		// RGBA and labelled transparent by the provider, but every pixel is opaque.
+		const opaque = encodeRawPng(new Uint8Array(4 * 2 * 4).fill(255), 4, 2, 4);
+		const out = path.join(dir.path(), "logo.png");
+		const error = await runImage(
+			"gen",
+			{ prompt: "a logo", background: "transparent", outputPath: out },
+			ROLE_ONLY,
+			codexContext(opaque),
+		).then(
+			() => undefined,
+			(reason: Error) => reason,
+		);
+		expect(error?.message).toContain("The cutout failed");
+		expect(await Bun.file(out).exists()).toBe(false);
+		const kept = error!.message.match(/^No transparency: (.+)$/m)![1]!;
+		expect(await Bun.file(kept).bytes()).toEqual(new Uint8Array(opaque));
+		await fs.rm(kept);
+	});
+
+	/** The error of a `count: images.length` cutout whose Images API answers with `images`. */
+	async function failedBatch(...images: Uint8Array[]): Promise<string> {
+		const ctx = roleContext(
+			imageRole("gateway", "gpt-image-2"),
+			[catalogModel("gateway", "gpt-image-2", "openai-images")],
+			async () => Response.json({ data: images.map(image => ({ b64_json: image.toBase64() })) }),
+		);
+		const request = { prompt: "a logo", background: "transparent", count: images.length };
+		const error = await runImage("gen", request, ROLE_ONLY, ctx).then(
+			() => undefined,
+			(reason: Error) => reason,
+		);
+		return error?.message ?? "";
+	}
+
+	/** The files `message` lists under `label`, read and removed. */
+	async function listed(message: string, label: string): Promise<Uint8Array[]> {
+		const files = message.match(new RegExp(`^${label}: (.+)$`, "m"))?.[1]?.split(", ") ?? [];
+		const bytes = await Promise.all(files.map(file => Bun.file(file).bytes()));
+		await Promise.all(files.map(file => fs.rm(file)));
+		return bytes;
+	}
+
+	it("names the usable cutouts of a batch apart from the opaque and unreadable ones", async () => {
+		const opaque = encodeRawPng(new Uint8Array(4 * 2 * 4).fill(255), 4, 2, 4);
+		// A PNG header that promises alpha, without the pixels.
+		const broken = halfCutout().slice(0, 45);
+		const message = await failedBatch(halfCutout(), opaque, broken);
+		expect(await listed(message, "Transparent, ready to use")).toEqual([new Uint8Array(halfCutout())]);
+		expect(await listed(message, "No transparency")).toEqual([new Uint8Array(opaque)]);
+		expect(await listed(message, "Not checked, could not be decoded")).toEqual([new Uint8Array(broken)]);
+	});
+
+	it("does not take alpha noise for a cutout, but accepts a thin see-through edge", async () => {
+		const noisy = new Uint8Array(8 * 8 * 4).fill(255);
+		for (let i = 3; i < noisy.length; i += 8) noisy[i] = 250;
+		const noise = encodeRawPng(noisy, 8, 8, 4);
+		expect(await listed(await failedBatch(noise), "No transparency")).toEqual([new Uint8Array(noise)]);
+
+		const edged = new Uint8Array(64 * 64 * 4).fill(255);
+		for (let y = 0; y < 64; y++) edged[y * 64 * 4 + 3] = 0;
+		const out = path.join(dir.path(), "edge.png");
+		// Halving the picture leaves the one-pixel edge only partly see-through.
+		const request = { prompt: "a badge", background: "transparent", size: "32x32", outputPath: out };
+		const result = await runImage("gen", request, ROLE_ONLY, codexContext(encodeRawPng(edged, 64, 64, 4)));
+		expect(result.details.files[0]?.path).toBe(out);
+	});
+
+	it("refuses an unknown background before paying for the picture", async () => {
+		const requests: Record<string, unknown>[] = [];
+		const request = { prompt: "a logo", background: "transparant", outputPath: path.join(dir.path(), "logo.png") };
+		await expect(runImage("gen", request, ROLE_ONLY, codexContext(halfCutout(), requests))).rejects.toThrow(
+			/background: expected auto, opaque, transparent, got "transparant"/,
+		);
+		expect(requests).toEqual([]);
+	});
+
+	it("points to removeBg when no image model can return transparency and hosted ones are available", async () => {
+		const ctx = roleContext(
+			imageRole("deepinfra", "first-image"),
+			[catalogModel("deepinfra", "first-image", "openai-images")],
+			async () => {
+				throw new Error("no request expected");
+			},
+		);
+		const request = { prompt: "a logo", background: "transparent" };
+		await expect(runImage("gen", request, BOTH, ctx)).rejects.toThrow(
+			/no transparent background.*media\.image\.removeBg/,
+		);
+		await expect(runImage("gen", request, ROLE_ONLY, ctx)).rejects.toThrow(/^((?!removeBg).)*$/);
+	});
+
+	it.each([{ outputPath: "logo.jpg" }, { outputFormat: "jpeg" }])(
+		"refuses a transparent JPEG before paying for the picture: %j",
+		async output => {
+			const requests: Record<string, unknown>[] = [];
+			const request = { prompt: "a logo", background: "transparent", ...output };
+			await expect(runImage("gen", request, ROLE_ONLY, codexContext(halfCutout(), requests))).rejects.toThrow(
+				/JPEG cannot store a transparent background/,
+			);
+			expect(requests).toEqual([]);
+		},
+	);
+
+	it("reports a quality the role-based model cannot take or does not know", async () => {
+		const bodies: string[] = [];
+		const out = path.join(dir.path(), "fox.png");
+		const ctx = roleContext(
+			imageRole("deepinfra", "first-image"),
+			[catalogModel("deepinfra", "first-image", "openai-images")],
+			async (_input, init) => {
+				bodies.push(String(init?.body));
+				return imageJsonResponse();
+			},
+		);
+		const unsupported = await runImage("gen", { prompt: "a fox", quality: "high", outputPath: out }, ROLE_ONLY, ctx);
+		expect(adjustmentsOf(unsupported)).toEqual(["ignored quality: not supported by deepinfra/first-image"]);
+		expect(bodies[0]).not.toContain("quality");
+		const unknown = await runImage("gen", { prompt: "a fox", quality: "ultra", outputPath: out }, ROLE_ONLY, ctx);
+		expect(adjustmentsOf(unknown)).toEqual(['ignored quality: expected auto, low, medium, high, got "ultra"']);
+	});
+
+	it("keeps hosted routing and input when background and quality are set", async () => {
+		useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR, background: STR, quality: STR }));
+		const options = { prompt: "a fox", background: "transparent", quality: "high" };
+		const result = await runImage("gen", options, { ...HOSTED_ONLY, image: "explicit" });
+		expect(submitted()).toEqual({ model: "fal/flux-2-pro", input: { prompt: "a fox" } });
+		expect(adjustmentsOf(result)).toEqual(["ignored background: unknown option", "ignored quality: unknown option"]);
 	});
 });

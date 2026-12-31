@@ -2,12 +2,15 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
+	canRequestImageBackground,
 	type FetchImpl,
 	type GeneratedImage,
 	generateImage,
+	type ImageBackground,
 	type ImageContent,
 	type ImageGenerationRequest,
 	type ImageGenerationResult,
+	type ImageQuality,
 	isImageGenerationApi,
 	type Model,
 } from "@oh-my-pi/pi-ai";
@@ -22,8 +25,10 @@ import { settings, type Settings } from "../config/settings";
 import type { MediaContext } from "./media-context";
 import { journalCompletion } from "../session/model-usage-journal";
 import { resolveConfiguredModelTarget } from "../session/role-models";
+import { flattenTranslucentPng, resizeTranslucentPng } from "../utils/image-resize";
 import { mediaDestination } from "./media-files";
 import { withJobFollowUp } from "./media-job";
+import { type MediaAvailability, normalizeHostedModelId } from "./media/types";
 import { resolveReadPath, specialFileKind } from "./path-utils";
 import { ToolError } from "./tool-errors";
 
@@ -57,12 +62,16 @@ export interface ImageParams {
 	changes?: string[];
 	aspect_ratio?: string;
 	image_size?: string;
+	background?: ImageBackground;
+	quality?: ImageQuality;
 	images?: ImageInput[];
 	model?: string;
 	output_path?: string;
 	count?: number;
 	output_format?: string;
 	call_id?: string;
+	/** Whether hosted image actions such as `removeBg` can run too, so an error may point to them. */
+	hosted_image?: boolean;
 }
 
 /** What an image request made. */
@@ -202,14 +211,15 @@ function defaultImageCandidates(chain: RoleChainCandidate[], sessionModel: Model
 }
 
 /**
- * Whether an image request can be served now, from the candidates one would try: `default` when a request
- * without a `model` finds one, `explicit` when only naming a model does, `undefined` when none is usable.
+ * Whether an image request can be served now, from the candidates one would try: `image` is `default` when a
+ * request without a `model` finds one, `explicit` when only naming a model does, `undefined` when none is
+ * usable. `imageBackground` is whether one of them can return a transparent background.
  */
 export function imageAvailability(
 	settingsInstance: Settings,
 	registry: ModelRegistry,
 	sessionModel: Model | undefined,
-): "default" | "explicit" | undefined {
+): Pick<MediaAvailability, "image" | "imageBackground"> {
 	const offline = cfgOffline.get(settingsInstance);
 	const usable = (model: Model): boolean => {
 		if (offline && model.provider !== sessionModel?.provider) return false;
@@ -220,8 +230,16 @@ export function imageAvailability(
 	};
 	const pool = roleCandidatePool("image", settingsInstance, registry);
 	const defaults = defaultImageCandidates(resolveRoleChain("image", settingsInstance, pool), sessionModel, pool);
-	if (defaults.some(usable)) return "default";
-	return pool.some(usable) ? "explicit" : undefined;
+	const transparent = (model: Model): boolean => canRequestImageBackground(model) && usable(model);
+	return {
+		image: defaults.some(usable) ? "default" : pool.some(usable) ? "explicit" : undefined,
+		// Naming a `fal/` model runs the hosted job instead, which takes no `background`.
+		imageBackground:
+			defaults.some(transparent) ||
+			pool.some(
+				model => !normalizeHostedModelId(`${model.provider}/${model.id}`).startsWith("fal/") && transparent(model),
+			),
+	};
 }
 
 /**
@@ -238,9 +256,12 @@ async function atRequestedSize(
 	const bytes = Buffer.from(image.data, "base64");
 	const actual = await new Bun.Image(bytes).metadata();
 	if (actual.width === width && actual.height === height) return { image: { ...image, size: requested } };
-	const resized = new Bun.Image(bytes).resize(width, height);
-	const jpeg = image.mimeType === "image/jpeg";
-	const encoded = await (jpeg ? resized.jpeg({ quality: 92 }) : resized.png()).bytes();
+	let encoded = await resizeTranslucentPng(bytes, width, height);
+	const jpeg = !encoded && image.mimeType === "image/jpeg";
+	if (!encoded) {
+		const resized = new Bun.Image(bytes).resize(width, height);
+		encoded = await (jpeg ? resized.jpeg({ quality: 92 }) : resized.png()).bytes();
+	}
 	return {
 		image: {
 			...image,
@@ -301,8 +322,10 @@ async function encodeGeneratedImage(image: GeneratedImage, format: RasterFormat)
 async function buildToolResult(
 	model: Model,
 	generated: ImageGenerationResult,
-	requestedSize: string | undefined,
-	options: { outputPath?: string; cwd: string; outputFormat?: string; call?: string },
+	params: ImageParams,
+	cwd: string,
+	format: RasterFormat | undefined,
+	adjustments: string[],
 ): Promise<ImageOutcome> {
 	// Hosted backends may run a different model than the selected catalog entry; report what actually ran.
 	const ranModel = generated.model ?? model.id;
@@ -311,22 +334,52 @@ async function buildToolResult(
 			`${model.provider}/${ranModel} returned no image.${generated.text ? `\n\n${generated.text}` : ""}`,
 		);
 	}
-	const format = normalizeImageFormat(options.outputFormat) ?? outputPathFormat(options.outputPath);
-	const sizedImages = await Promise.all(generated.images.map(image => atRequestedSize(image, requestedSize)));
-	const adjustments = sizedImages.filter(entry => entry.resampled).map(entry => `size: resampled ${entry.resampled}`);
+	const sizedImages = await Promise.all(generated.images.map(image => atRequestedSize(image, params.image_size)));
+	for (const { resampled } of sizedImages) {
+		if (resampled) adjustments.push(`size: resampled ${resampled}`);
+	}
 	const result = {
 		...generated,
 		images: await Promise.all(
 			sizedImages.map(async ({ image }) => (format ? encodeGeneratedImage(image, format) : image)),
 		),
 	};
-	const destination = await mediaDestination(options.outputPath, options.cwd, options.call ?? "image");
+	// Decided from the final pixels: a provider may label an opaque picture transparent. Models ignore alpha and
+	// would judge the color hidden behind a cutout, so they see it on gray; the saved file keeps its transparency.
+	const previews =
+		params.background && params.background !== "opaque"
+			? await Promise.all(
+					result.images.map(({ data }) =>
+						flattenTranslucentPng(Buffer.from(data, "base64")).catch(() => "unreadable" as const),
+					),
+				)
+			: [];
+	const cutoutFailed =
+		params.background === "transparent" && previews.some(preview => !preview || preview === "unreadable");
+	// A failed cutout is paid for, so it is kept, but never where the caller wants a transparent file.
+	const destination = await mediaDestination(
+		cutoutFailed ? undefined : params.output_path,
+		cwd,
+		params.call_id ?? "image",
+	);
 	const imagePaths: string[] = [];
 	for (const [index, image] of result.images.entries()) {
 		const file = await destination("image", index, MIME_EXTENSIONS[image.mimeType] ?? ".png");
 		await fs.mkdir(path.dirname(file), { recursive: true });
 		await Bun.write(file, Buffer.from(image.data, "base64"));
 		imagePaths.push(file);
+	}
+	if (cutoutFailed) {
+		const listed = (label: string, matches: (preview: (typeof previews)[number]) => boolean): string => {
+			const files = imagePaths.filter((_path, index) => matches(previews[index]));
+			return files.length > 0 ? `\n${label}: ${files.join(", ")}` : "";
+		};
+		throw new ToolError(
+			`The cutout failed: not every picture from ${model.provider}/${ranModel} is a usable cutout. All are paid for and saved.` +
+				listed("Transparent, ready to use", preview => preview instanceof Uint8Array) +
+				listed("No transparency", preview => preview === undefined) +
+				listed("Not checked, could not be decoded", preview => preview === "unreadable"),
+		);
 	}
 	const modelLine =
 		ranModel === model.id ? `Model: ${ranModel}` : `Model: ${ranModel} (catalog entry ${model.provider}/${model.id})`;
@@ -336,8 +389,16 @@ async function buildToolResult(
 		const meta = [size, quality && `quality ${quality}`].filter(Boolean).join(", ");
 		lines.push(meta ? `  ${imagePath} (${meta})` : `  ${imagePath}`);
 	}
+	if (previews.some(preview => preview instanceof Uint8Array)) {
+		lines.push("Transparent areas are shown on gray here; the saved file is transparent.");
+	}
 	if (result.text) lines.push("", result.text.trim());
-	const images = result.images.map(({ data, mimeType }): ImageContent => ({ type: "image", data, mimeType }));
+	const images = result.images.map(({ data, mimeType }, index): ImageContent => {
+		const preview = previews[index];
+		return preview instanceof Uint8Array
+			? { type: "image", data: preview.toBase64(), mimeType: "image/png" }
+			: { type: "image", data, mimeType };
+	});
 	return {
 		content: [{ type: "text", text: lines.join("\n") }, ...images],
 		details: {
@@ -364,6 +425,10 @@ export function generateImageMedia(
 	signal: AbortSignal | undefined,
 ): Promise<ImageOutcome> {
 	return untilAborted(signal, async () => {
+		const format = normalizeImageFormat(params.output_format) ?? outputPathFormat(params.output_path);
+		if (params.background === "transparent" && format === "jpeg") {
+			throw new ToolError("JPEG cannot store a transparent background. Use PNG or WebP instead.");
+		}
 		const sessionId = ctx.sessionManager.getSessionId();
 		const requestSignal = ptree.combineSignals(signal, IMAGE_TIMEOUT);
 		const effectiveSettings = ctx.settings ?? settings;
@@ -398,6 +463,12 @@ export function generateImageMedia(
 					api: model.api,
 				});
 				skipped.push(`${label} (unsupported ${model.api})`);
+				continue;
+			}
+			// The same OpenAI transports accept both background and quality.
+			const supportsRenderOptions = canRequestImageBackground(model);
+			if (params.background === "transparent" && !supportsRenderOptions) {
+				skipped.push(`${label} (no transparent background)`);
 				continue;
 			}
 			if (!(await authenticated(model))) {
@@ -437,6 +508,14 @@ export function generateImageMedia(
 				imageSize: params.image_size,
 				count: params.count ?? 1,
 			};
+			const adjustments: string[] = [];
+			if (supportsRenderOptions) {
+				request.background = params.background;
+				request.quality = params.quality;
+			} else {
+				if (params.background) adjustments.push(`ignored background: not supported by ${label}`);
+				if (params.quality) adjustments.push(`ignored quality: not supported by ${label}`);
+			}
 			// The tool result's `details.usage` is display-only: session totals never sum it, so the request is
 			// journaled here. Usage only: the result already names the images. The context types its manager
 			// read-only; the session manager behind it journals, a worker child's snapshot view is skipped.
@@ -465,12 +544,7 @@ export function generateImageMedia(
 					timestamp: Date.now(),
 					duration: Math.round(performance.now() - started),
 				});
-				return buildToolResult(model, result, params.image_size, {
-					outputPath: params.output_path,
-					cwd: ctx.sessionManager.getCwd(),
-					outputFormat: params.output_format,
-					call: params.call_id,
-				});
+				return buildToolResult(model, result, params, ctx.sessionManager.getCwd(), format, adjustments);
 			} catch (error) {
 				// An unsettled job is billed: another candidate would pay for the image twice.
 				if (error instanceof MediaJobUnsettledError) throw withJobFollowUp(error);
@@ -486,9 +560,13 @@ export function generateImageMedia(
 		);
 		const failed = failures.length > 0 ? ` Failures: ${reasons.join("; ")}.` : "";
 		const suffix = skipped.length > 0 ? ` Skipped: ${skipped.join(", ")}.` : "";
+		const hint =
+			params.background === "transparent" && params.hosted_image && !candidates.some(canRequestImageBackground)
+				? " To cut out an existing picture, use `media.image.removeBg`."
+				: "";
 		throw new AggregateError(
 			failures,
-			`Image generation exhausted the resolved image chain${attempted ? `: ${attempted}` : ""}.${failed}${suffix}`,
+			`Image generation exhausted the resolved image chain${attempted ? `: ${attempted}` : ""}.${failed}${suffix}${hint}`,
 		);
 	});
 }
