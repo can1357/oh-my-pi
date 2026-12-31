@@ -97,7 +97,11 @@ import {
 	transformRequestBody,
 	withCodexRoutingFieldsFirst,
 } from "./openai-codex/request-transformer";
-import { applyCodexAccessPrograms, dropRejectedCodexAccessPrograms } from "./openai-codex/access-programs";
+import {
+	applyCodexAccessPrograms,
+	dropRejectedCodexAccessPrograms,
+	upgradeRejectedCodexAccessPrograms,
+} from "./openai-codex/access-programs";
 import {
 	type CodexAcceptedSteer,
 	type CodexSteerAck,
@@ -1572,7 +1576,12 @@ async function openInitialCodexEventStream(
 	try {
 		return await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	} catch (error) {
-		if (!dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) throw error;
+		// An entitlement rejection strips the program; a `cyber_policy` denial on
+		// a lower tier climbs to Daybreak Blue when the account is entitled to it.
+		const dropped = dropRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error);
+		if (!dropped && !upgradeRejectedCodexAccessPrograms(transformedBody, model, requestContext.accountId, error)) {
+			throw error;
+		}
 		return openCodexSseTransport(model, requestContext, requestSetup, options, websocketState, transformedBody);
 	}
 }
@@ -1655,20 +1664,29 @@ async function* streamCodexCompactionEvents(
 				return;
 			}
 			const failure = bufferedEvents.findLast(event => event.type === "error" || event.type === "response.failed");
-			if (
-				failure !== undefined &&
-				dropRejectedCodexAccessPrograms(
+			if (failure !== undefined) {
+				const failureError = createCodexProviderStreamError(failure);
+				const dropped = dropRejectedCodexAccessPrograms(
 					requestContext.transformedBody,
 					model,
 					requestContext.accountId,
-					createCodexProviderStreamError(failure),
-				)
-			) {
-				const replay = await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState);
-				if (websocketState) websocketState.lastTransport = replay.transport;
-				yield* drainCodexCompactionEvents(replay.eventStream, requestContext);
-				completed = true;
-				return;
+					failureError,
+				);
+				const upgraded =
+					!dropped &&
+					upgradeRejectedCodexAccessPrograms(
+						requestContext.transformedBody,
+						model,
+						requestContext.accountId,
+						failureError,
+					);
+				if (dropped || upgraded) {
+					const replay = await openCodexSseTransport(model, requestContext, requestSetup, options, websocketState);
+					if (websocketState) websocketState.lastTransport = replay.transport;
+					yield* drainCodexCompactionEvents(replay.eventStream, requestContext);
+					completed = true;
+					return;
+				}
 			}
 			// Apply metadata only once the WebSocket attempt succeeded: a discarded
 			// attempt must not leak its `x-codex-turn-state` into the session.
@@ -2767,6 +2785,14 @@ class CodexStreamProcessor {
 			await this.#reopenWebSocketStream(this.runtime.websocketState);
 			return true;
 		}
+		// A `cyber_policy` denial on a lower-tier request climbs to Daybreak Blue
+		// when the account is entitled to it. Try the upgrade before the drop:
+		// the upgrade only fires when the request did not already carry
+		// Daybreak Blue (a denial on a Daybreak request is a content refusal,
+		// not an entitlement gap, and must be surfaced unchanged).
+		if (await this.#tryUpgradeRejectedAccessPrograms(error)) {
+			return true;
+		}
 		if (await this.#tryDropRejectedAccessPrograms(error)) {
 			return true;
 		}
@@ -2927,6 +2953,44 @@ class CodexStreamProcessor {
 			signal: this.requestSetup.requestSignal,
 		});
 		await this.#reopenWebSocketStream(websocketState);
+		return true;
+	}
+
+	/**
+	 * Recover a `cyber_policy` denial by climbing the tier: replay the request
+	 * with Daybreak Blue when the account is entitled to it (see
+	 * `openai-codex/access-programs.ts`). The denial arrives before any output,
+	 * so the replay is always safe. Refused — and the error surfaced — when the
+	 * denial is not a `cyber_policy` one, when the account is not entitled to
+	 * Daybreak Blue, when the request already carried it (a denial there is a
+	 * content refusal, not an entitlement gap), or when the backend dropped the
+	 * program for this (account, model) earlier.
+	 */
+	async #tryUpgradeRejectedAccessPrograms(error: unknown): Promise<boolean> {
+		if (
+			hasVisibleAssistantContent(this.output) ||
+			this.options?.signal?.aborted ||
+			!upgradeRejectedCodexAccessPrograms(
+				this.requestContext.transformedBody,
+				this.model,
+				this.requestContext.accountId,
+				error,
+			)
+		) {
+			return false;
+		}
+		this.#closeOpenBlocksForReplay();
+		const websocketState = this.requestContext.websocketState;
+		if (websocketState) resetCodexWebSocketAppendState(websocketState);
+		this.runtime.resetAccumulators();
+		this.runtime.sawTerminalEvent = false;
+		resetOutputState(this.output);
+		this.firstTokenTime = undefined;
+		if (this.runtime.transport === "websocket" && websocketState) {
+			await this.#reopenWebSocketStream(websocketState);
+		} else {
+			await this.#reopenSseStream(websocketState);
+		}
 		return true;
 	}
 

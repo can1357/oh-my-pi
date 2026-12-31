@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Added
+
+- Codex `cyber_policy` denials now automatically retry once with the Daybreak Blue cyber tier for accounts entitled to it, instead of failing the turn.
+- OpenAI API requests to GPT-5.6 Sol on the official endpoint now send the `standard` cyber access program by default; `cyber_policy` denials there surface without a retry.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

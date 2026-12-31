@@ -23,6 +23,8 @@ const REJECTION_CODES: Readonly<Record<string, true>> = {
 };
 /** `…Cyber access program is not authorized…` and Astra's `Reduced refusals aren't available…`. */
 const REJECTION_PATTERN = /\baccess[ _]programs?\b|\breduced refusals\b/i;
+/** Codex `cyber_policy` denials that ask for a higher cyber tier than the one in flight. */
+const CYBER_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
 
 /** `${accountId}\0${modelId}` pairs whose program the backend rejected this process. */
 const droppedPrograms = new Set<string>();
@@ -41,6 +43,20 @@ export function configureCodexAccessPrograms(enabled: boolean): void {
 }
 
 /**
+ * Whether `error` is a Codex `cyber_policy` denial — the backend refused the
+ * in-flight cyber tier and is asking for a higher one. Distinct from an
+ * entitlement rejection: a `cyber_policy` denial means "try a higher tier",
+ * not "you are not allowed to use any program".
+ */
+function isCodexCyberPolicyError(error: unknown): boolean {
+	if (!(error instanceof Error)) return false;
+	const code = "code" in error && typeof error.code === "string" ? error.code : undefined;
+	// HTTP parsing promotes generic error.type to code; only specific codes rule out message fallback.
+	if (code !== undefined && code !== "invalid_request_error") return /\bcyber_policy\b/i.test(code);
+	return CYBER_POLICY_PATTERN.test(error.message);
+}
+
+/**
  * Request Daybreak Blue on `body` when `requested` (else the process default)
  * allows it, `accountId` may use it on `model`, and no earlier rejection
  * dropped it.
@@ -55,6 +71,42 @@ export function applyCodexAccessPrograms(
 	if (!model.accountAccess?.[accountId]?.cyberPrograms?.includes(DAYBREAK_BLUE)) return;
 	if (droppedPrograms.has(`${accountId}\0${model.id}`)) return;
 	body.access_programs = { cyber: DAYBREAK_BLUE };
+}
+
+/**
+ * Upgrade `body` from `standard` (or no program) to Daybreak Blue when `error`
+ * is a Codex `cyber_policy` denial and the account is entitled to Daybreak Blue
+ * on `model`. The backend refused the in-flight tier and is asking for a higher
+ * one, so replay the request with Daybreak Blue instead of surfacing the denial.
+ *
+ * This is the inverse of {@link dropRejectedCodexAccessPrograms}: rather than
+ * stripping the field, it raises it. Each request upgrades at most once — the
+ * replayed body then carries Daybreak Blue, and a denial there is a content
+ * refusal — and never once `droppedPrograms` shows the backend refusing the
+ * program for this (account, model): re-adding it would ping-pong between the
+ * drop and upgrade paths forever. A later request may upgrade again after a
+ * fresh denial.
+ */
+export function upgradeRejectedCodexAccessPrograms(
+	body: RequestBody,
+	model: Model<"openai-codex-responses">,
+	accountId: string | undefined,
+	error: unknown,
+): boolean {
+	// A `cyber_policy` denial on a Daybreak request is a content refusal, not an
+	// entitlement gap, and must be surfaced unchanged.
+	if (!isCodexCyberPolicyError(error)) return false;
+	if (body.access_programs?.cyber === DAYBREAK_BLUE) return false;
+	if (!accountId) return false;
+	if (!model.accountAccess?.[accountId]?.cyberPrograms?.includes(DAYBREAK_BLUE)) return false;
+	if (droppedPrograms.has(`${accountId}\0${model.id}`)) return false;
+	body.access_programs = { cyber: DAYBREAK_BLUE };
+	logger.warn("Codex cyber_policy denial; upgrading to Daybreak Blue", {
+		model: model.id,
+		accountId,
+		error: error instanceof Error ? error.message : String(error),
+	});
+	return true;
 }
 
 /**

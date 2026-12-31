@@ -1910,6 +1910,12 @@ export function buildParams(
 		applyOpenAIGatewayRouting(params, model.compat);
 	}
 
+	// GPT-5.6 Sol on the official OpenAI endpoint requests the standard cyber
+	// access program by default; API-provider `cyber_policy` denials are surfaced
+	// without replay (no account-entitlement gate on this provider).
+	if (model.provider === "openai" && model.id === "gpt-5.6-sol" && model.compat.officialEndpoint) {
+		applyOpenAIExtraBody(params, { access_programs: { cyber: "standard" } });
+	}
 	applyOpenAIExtraBody(params, options?.extraBody);
 	applyOpenAIResponsesPromptCachePolicy(params, model, options);
 
