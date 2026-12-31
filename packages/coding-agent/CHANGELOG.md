@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
+
 ### Fixed
 
 - Extension-registered `bash` tools (`createBashTool`) now accept `pty: true` and use the call's terminal UI: without one they run without a PTY and note `[pty unavailable; ran without]`, as the built-in bash tool does ([#22929](https://github.com/can1357/oh-my-pi/pull/22929) by [@JamieJ5926](https://github.com/JamieJ5926), refs [#20699](https://github.com/can1357/oh-my-pi/issues/20699))
