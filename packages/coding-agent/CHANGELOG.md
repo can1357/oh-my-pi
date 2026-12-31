@@ -4,7 +4,7 @@
 
 ### Added
 
-- Pick a model per media task with the `video`, `videoEdit`, `music`, `audio` and `mesh` entries of `modelRoles` ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
+- Pick a model per media task with the `video`, `videoEdit`, `music`, `sfx` and `mesh` entries of `modelRoles` ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 - Extensions can add media jobs and speech synthesis with `pi.registerProvider()` ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed

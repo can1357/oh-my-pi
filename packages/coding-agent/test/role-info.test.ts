@@ -56,7 +56,7 @@ describe("getRoleInfo", () => {
 		});
 		const { knownRoleIds, getRoleInfo: info } = createModelBrowserSource(settings);
 		const shown = knownRoleIds.filter(role => !info(role).hidden);
-		for (const role of ["music", "audio", "mesh", "videoEdit"]) {
+		for (const role of ["music", "sfx", "mesh", "videoEdit"]) {
 			expect(acceptedIds(role, settings)).toEqual([]);
 			expect(shown).not.toContain(role);
 		}

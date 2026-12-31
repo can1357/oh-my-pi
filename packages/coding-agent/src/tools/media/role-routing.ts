@@ -15,7 +15,7 @@ import { type MediaAvailability, type MediaContext, normalizeHostedModelId } fro
 /** A generation role never takes over a different operation such as stem separation or upscaling. */
 const ROLES: Readonly<Record<string, string>> = {
 	"audio.music": "music",
-	"audio.sfx": "audio",
+	"audio.sfx": "sfx",
 	"mesh.gen": "mesh",
 	"video.gen": "video",
 	"video.edit": "videoEdit",

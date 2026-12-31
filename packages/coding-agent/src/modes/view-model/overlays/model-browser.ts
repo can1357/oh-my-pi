@@ -38,7 +38,7 @@ export type ModelRole =
 	| "video"
 	| "videoEdit"
 	| "music"
-	| "audio"
+	| "sfx"
 	| "mesh"
 	| "judge";
 
@@ -61,7 +61,7 @@ export const MODEL_ROLE_IDS: ModelRole[] = [
 	"video",
 	"videoEdit",
 	"music",
-	"audio",
+	"sfx",
 	"mesh",
 	"judge",
 ];
@@ -88,7 +88,7 @@ export const KIND_ROLE_IDS: ModelRole[] = [
 	"video",
 	"videoEdit",
 	"music",
-	"audio",
+	"sfx",
 	"mesh",
 	"judge",
 ];

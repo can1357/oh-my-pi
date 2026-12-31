@@ -70,7 +70,7 @@ describe("media role dispatch", () => {
 				modelRoles: {
 					music: "@composer",
 					composer: "studio/audio/song",
-					audio: "studio/audio/foley",
+					sfx: "studio/audio/foley",
 					mesh: "studio/object",
 				},
 			}),

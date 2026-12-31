@@ -101,7 +101,7 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 	},
 	videoEdit: mediaJobRole("VIDEO EDIT", "Video editing"),
 	music: mediaJobRole("MUSIC", "Music"),
-	audio: mediaJobRole("AUDIO", "Sound effects"),
+	sfx: mediaJobRole("SFX", "Sound effects"),
 	mesh: mediaJobRole("MESH", "3D generation"),
 	judge: { tag: "JUDGE", name: "Judge", color: "muted", section: "kind", accepts: acceptsJudge },
 };

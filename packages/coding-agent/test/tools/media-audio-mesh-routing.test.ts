@@ -174,7 +174,7 @@ describe("backend selection", () => {
 		const details = await audio(
 			"music",
 			{ prompt: "slow waltz" },
-			{ roles: { music: "fal/elevenlabs/music, gone/song, acme/song", audio: "acme/noise" } },
+			{ roles: { music: "fal/elevenlabs/music, gone/song, acme/song", sfx: "acme/noise" } },
 		);
 		expect(details).toMatchObject({ provider: "acme", model: "acme/song", jobId: "acme/7" });
 		expect(submitted).toEqual([{ model: "song", input: { prompt: "slow waltz" } }]);
@@ -183,7 +183,7 @@ describe("backend selection", () => {
 
 	it("gives sound effects the audio role and meshes the mesh role", async () => {
 		register();
-		const roles = { music: "acme/song", audio: "acme/noise", mesh: "acme/words" };
+		const roles = { music: "acme/song", sfx: "acme/noise", mesh: "acme/words" };
 		expect((await audio("sfx", { prompt: "rain" }, { roles })).model).toBe("acme/noise");
 		expect((await mesh("gen", { input: "a teapot" }, { roles })).model).toBe("acme/words");
 	});
@@ -217,7 +217,7 @@ describe("backend selection", () => {
 
 	it("does not give other actions the role of the generation model", async () => {
 		register();
-		const roles = { music: "acme/song", audio: "acme/noise", mesh: "acme/shape" };
+		const roles = { music: "acme/song", sfx: "acme/noise", mesh: "acme/shape" };
 		await expect(audio("isolate", { input: "https://x.invalid/a.mp3" }, { roles })).rejects.toThrow("not available");
 		await expect(mesh("rig", { mesh: "https://x.invalid/a.glb" }, { roles })).rejects.toThrow("Stencil login");
 		expect(submitted).toEqual([]);
