@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Muse Code client attestation denials no longer rotate to other saved accounts or put valid logins into auth backoff ([#24847](https://github.com/can1357/oh-my-pi/pull/24847) by [@eggpeat](https://github.com/eggpeat)).
+- Streamed Responses errors now include the rejected `param` when provided, matching HTTP errors ([#24847](https://github.com/can1357/oh-my-pi/pull/24847) by [@eggpeat](https://github.com/eggpeat)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added
@@ -12,8 +17,6 @@
 
 ### Fixed
 
-- Muse Code client attestation denials no longer rotate to other saved accounts or put valid logins into auth backoff ([#24847](https://github.com/can1357/oh-my-pi/pull/24847) by [@eggpeat](https://github.com/eggpeat)).
-- Streamed Responses errors now include the rejected `param` when provided, matching HTTP errors ([#24847](https://github.com/can1357/oh-my-pi/pull/24847) by [@eggpeat](https://github.com/eggpeat)).
 - Direct Anthropic Fast mode turns now report the served priority tier, count as premium requests, and reflect Anthropic's 2x Fast mode pricing without attributing primary Fast speed to unattested server-side fallbacks ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
 - Several long replies streaming at once through `omp auth-gateway` to omp clients no longer use up its memory ([#24919](https://github.com/can1357/oh-my-pi/issues/24919))
 - `omp auth-gateway serve` now limits conversations kept between turns by memory (1 GB by default) as well as to 256, and drops the least recently used past it ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
