@@ -5,6 +5,7 @@
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
+- The default prompt now distinguishes “keep working, start with X” from a request to fix just X ([#24604](https://github.com/can1357/oh-my-pi/pull/24604) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.9.1] - 2026-12-30
 
