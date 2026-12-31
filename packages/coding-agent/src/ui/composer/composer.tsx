@@ -579,11 +579,14 @@ export class Composer {
 	#holdTyped:
 		| { readonly key: string; readonly length: number; readonly revision: number; readonly cursor: number }
 		| undefined;
-	readonly #predictions = signal<ComposerPredictions | undefined>(undefined);
+	readonly #predictions = signal<(ComposerPredictions & { retain(choices?: readonly string[]): boolean }) | undefined>(
+		undefined,
+	);
 	readonly #words = signal<ComposerWordCompletion | undefined>(undefined);
-	/** Keep the typed prefix when switching between matching alternatives after insertion. */
-	#insertedPrediction?: { choices: readonly string[]; index: number; prefix: string; text: string };
-	#predictionPopup?: { choices: readonly string[]; prefix: string };
+	/** The draft a prediction insert produced: equal to one of several, Tab lists them instead. */
+	#insertedPrediction: string | undefined;
+	/** The open popup lists predictions (accepting replaces the whole draft). */
+	#predictionPopup?: readonly string[];
 
 	readonly #completion: Signal<Completion | null> = signal<Completion | null>(null);
 	#completionRequest: AbortController | undefined;
@@ -1581,7 +1584,54 @@ export class Composer {
 
 	/** The prediction source (`undefined`: none). */
 	setPredictions(predictions: ComposerPredictions | undefined): void {
-		this.#predictions.set(predictions);
+		if (!predictions) {
+			this.#predictions.set(undefined);
+			return;
+		}
+		// Keep the prefix across alternative picks and undo, but never carry it into another offer.
+		let accepted: { original: readonly string[]; choices: readonly string[] } | undefined;
+		const projected = computed(() => {
+			const original = predictions.choices();
+			if (!original?.length) return;
+			const typed = this.#text();
+			if (!typed || typed.includes("\n")) return { original, choices: original };
+			// A chip can display a shorter label than the selector in the accepted text.
+			if (accepted?.original === original && (accepted.choices.includes(typed) || this.#document().atoms.length)) {
+				return accepted;
+			}
+			const folded = foldPrediction(typed);
+			let choices: string[] | undefined;
+			for (const [index, choice] of original.entries()) {
+				if (choice.startsWith(typed)) continue;
+				const end = predictionPrefixEnd(choice, folded);
+				if (end < 0) continue;
+				choices ??= original.slice();
+				choices[index] = typed + choice.slice(end);
+			}
+			return { original, choices: choices ?? original };
+		});
+		// Context messages can retire a cached preview without a reactive notification.
+		// Both keyboard acceptance and a late click must still see the live offer.
+		const current = () => {
+			const offer = projected();
+			if (!offer) return;
+			const live = predictions.choices();
+			if (live === offer.original) return offer;
+			if (live?.length === offer.original.length && live.every((choice, i) => choice === offer.original[i])) {
+				return offer;
+			}
+		};
+		this.#predictions.set({
+			choices: () => current()?.choices,
+			retain: choices => {
+				const offer = current();
+				if (!offer || (choices && choices !== offer.choices)) return false;
+				accepted = offer;
+				return true;
+			},
+			shown: () => predictions.shown(),
+			accepted: rank => predictions.accepted(rank),
+		});
 	}
 
 	/** A selection can end at the caret too, but inserting a suffix would replace it. */
@@ -1590,26 +1640,21 @@ export class Composer {
 		return !!range && range.from < range.to;
 	}
 
-	#offer() {
-		const source = this.#predictions();
-		const choices = source?.choices();
-		if (source && choices?.length) return { source, choices };
-	}
-
 	/** The prediction shown as ghost text: its index and the part not yet typed. */
-	readonly #shownPrediction = computed(() => {
-		const offer = this.#offer();
-		if (!offer || this.#completion() !== null || this.#hasSelection()) return;
-		const { choices } = offer;
+	readonly #shownPrediction = computed((): { index: number; suffix: string } | undefined => {
+		const choices = this.#predictions()?.choices();
+		if (!choices?.length || this.#completion() !== null || this.#hasSelection()) return undefined;
 		const typed = this.#text();
 		if (typed.includes("\n") || this.#cursor() !== typed.length) return undefined;
-		if (this.#insertedPrediction?.choices === choices && this.#insertedPrediction.text === typed) return;
-		const folded = foldPrediction(typed);
-		for (const [index, choice] of choices.entries()) {
-			const end = predictionPrefixEnd(choice, folded);
-			if (end >= 0 && end < choice.length) return { offer, index, suffix: choice.slice(end) };
-		}
+		if (choices.length > 1 && typed === this.#insertedPrediction && choices.includes(typed)) return undefined;
+		const index = choices.findIndex(choice => typed.length < choice.length && choice.startsWith(typed));
+		return index < 0 ? undefined : { index, suffix: choices[index]!.slice(typed.length) };
 	});
+
+	#acceptGhost(): boolean {
+		if (!this.#shownPrediction() || !this.#predictions.peek()?.retain()) return false;
+		return this.#acceptPrediction();
+	}
 
 	/** Whether Tab has nothing to accept here: an empty draft, no completion open and no prediction shown (reactive). */
 	tabIdle(): boolean {
@@ -1620,46 +1665,22 @@ export class Composer {
 	#acceptPrediction(): boolean {
 		const shown = this.#shownPrediction();
 		if (!shown) return false;
-		const { source, choices } = shown.offer;
-		// A context message can invalidate the cached preview without a reactive change to the source.
-		if (source.choices()?.[shown.index] !== choices[shown.index]) return false;
-		const prefix = this.#text();
-		batch(() => {
-			this.#insert(shown.suffix);
-			this.#insertedPrediction = { choices, index: shown.index, prefix, text: this.#text() };
-		});
-		source.accepted(shown.index);
+		this.#insert(shown.suffix);
+		this.#insertedPrediction = this.#text();
+		this.#predictions.peek()?.accepted(shown.index);
 		return true;
-	}
-
-	#alternatives() {
-		const choices = this.#offer()?.choices;
-		const typed = this.#text();
-		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return;
-		const inserted = this.#insertedPrediction;
-		if (inserted?.choices === choices && inserted.text === typed) return inserted;
-		const folded = foldPrediction(typed);
-		const exact = choices.indexOf(typed);
-		const index = exact >= 0 ? exact : choices.findIndex(choice => foldPrediction(choice) === folded);
-		if (index >= 0) return { choices, index, prefix: typed };
 	}
 
 	/** Over a draft equal to one of two or more predictions: list them all, that one selected. */
 	#listPredictions(): boolean {
-		const alternatives = this.#alternatives();
-		if (!alternatives) return false;
-		const { choices, prefix, index } = alternatives;
-		const folded = foldPrediction(prefix);
+		const choices = this.#predictions.peek()?.choices();
+		const typed = this.#text();
+		if (!choices || choices.length < 2 || typed.includes("\n") || this.#cursor() !== typed.length) return false;
+		const index = choices.indexOf(typed);
+		if (index < 0) return false;
 		this.#closeCompletion();
-		this.#predictionPopup = alternatives;
-		this.#completion.set({
-			items: choices.map(value => {
-				const end = predictionPrefixEnd(value, folded);
-				return { value, label: end < 0 ? value : prefix + value.slice(end) };
-			}),
-			prefix: "",
-			selected: index,
-		});
+		this.#predictionPopup = choices;
+		this.#completion.set({ items: choices.map(value => ({ value, label: value })), prefix: "", selected: index });
 		return true;
 	}
 
@@ -1725,10 +1746,11 @@ export class Composer {
 		if (open) return this.#predictionPopup || this.#replacing ? undefined : open.items[open.selected]?.hint;
 		const prediction = this.#shownPrediction();
 		if (prediction) return prediction.suffix;
-		const alternatives = this.#alternatives();
-		if (alternatives && !this.#hasSelection()) {
+		const choices = this.#predictions()?.choices();
+		const typed = this.#text();
+		if (choices && choices.length > 1 && !this.#hasSelection() && !typed.includes("\n") && choices.includes(typed)) {
 			const tab = actionKey("tui.input.tab");
-			if (tab) return ` ${tab} ${alternatives.choices.length - 1} more`;
+			if (tab) return ` ${tab} ${choices.length - 1} more`;
 		}
 		const provider = this.#autocomplete;
 		const hint = provider?.getInlineHint && untrack(() => provider.getInlineHint!(at.lines, at.line, at.col));
@@ -2369,16 +2391,15 @@ export class Composer {
 			return;
 		}
 		if (this.#predictionPopup) {
-			const { choices, prefix } = this.#predictionPopup;
-			const offer = this.#offer();
+			if (!this.#predictions.peek()?.retain(this.#predictionPopup)) {
+				this.#closeCompletion();
+				return;
+			}
 			this.#closeCompletion();
-			if (offer?.choices !== choices) return;
-			const text = item.label ?? value;
-			batch(() => {
-				this.#change(0, this.#text().length, text, text.length, "edit");
-				this.#insertedPrediction = { choices, index, prefix, text };
-			});
-			offer.source.accepted(index);
+			this.#change(0, this.#text().length, value, value.length, "edit");
+			this.#insertedPrediction = value;
+			const rank = this.#predictions.peek()?.choices()?.indexOf(value) ?? -1;
+			if (rank >= 0) this.#predictions.peek()?.accepted(rank);
 			return;
 		}
 		const provider = this.#autocomplete;
@@ -2788,11 +2809,11 @@ export class Composer {
 			return true;
 		}
 		if (tab) {
-			if (this.#acceptPrediction() || this.#listPredictions() || this.#acceptWord(true)) return true;
+			if (this.#acceptGhost() || this.#listPredictions() || this.#acceptWord(true)) return true;
 			void this.#complete(true);
 			return true;
 		}
-		if (right) return this.#acceptPrediction() || this.#acceptWord(false);
+		if (right) return this.#acceptGhost() || this.#acceptWord(false);
 		if (bindings.matches(key, "tui.editor.cursorUp")) return this.#historyUp();
 		if (bindings.matches(key, "tui.editor.cursorDown")) return this.#historyDown();
 		if (bindings.matches(key, "tui.editor.jumpForward")) this.#jump = "forward";

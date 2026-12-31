@@ -181,6 +181,42 @@ describe("prediction capitalization", () => {
 		expect(accepted).toEqual([0, 1, 2]);
 	});
 
+	test("a stale second match cannot insert just because the first choice is unchanged", () => {
+		const { composer, type } = make({ text: "Ru" });
+		let choices = ["inspect", "run tests"];
+		const accepted: number[] = [];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted: rank => accepted.push(rank) });
+		expect(rows(composer).join("")).toContain("n tests");
+		choices = ["inspect", "run lint"];
+		type("\t");
+		expect(composer.text()).toBe("Ru");
+		expect(accepted).toEqual([]);
+	});
+
+	test("a retired popup cannot insert its projected spelling", () => {
+		const { composer, type, sent } = make({ text: "Ru" });
+		let choices = ["run tests", "run lint"];
+		const accepted: number[] = [];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted: rank => accepted.push(rank) });
+		type("\t", "\t", "\x1b[B");
+		expect(composer.completing()).toBe(true);
+		choices = ["run tests", "review"];
+		type("\r");
+		expect(composer.text()).toBe("Run tests");
+		expect(accepted).toEqual([0]);
+		expect(sent).toEqual([]);
+	});
+
+	test("keeps the prefix when switching back from an unrelated alternative", () => {
+		const { composer, type } = make({ text: "FiX" });
+		const choices = ["fix tests", "show diff", "fix lint"];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		type("\t", "\t", "\x1b[B", "\r");
+		expect(composer.text()).toBe("show diff");
+		type("\t", "\x1b[B", "\r");
+		expect(composer.text()).toBe("FiX lint");
+	});
+
 	test("inserts just the suffix with Right even when folding expands the prefix", () => {
 		const { composer, type } = make({ text: "İD" });
 		const choices = ["İd lookup", "i\u0307d lint"];
