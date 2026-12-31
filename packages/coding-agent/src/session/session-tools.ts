@@ -1842,9 +1842,7 @@ export class SessionTools {
 		};
 		const masked = isRecord(args) && secrets !== undefined && secrets.prepareArguments(args, toolName) !== args;
 		const visible = isRecord(args) && secrets ? secrets.sanitizeArguments(args, toolName) : args;
-		const input = isRecord(visible)
-			? normalizeToolEventInput(toolName, resolveToolEventInput(tool, visible))
-			: visible;
+		const input = isRecord(visible) ? normalizeToolEventInput(tool, resolveToolEventInput(tool, visible)) : visible;
 		const label = secrets?.sanitizeText(title) ?? title;
 		report({
 			type: "tool_approval_requested",

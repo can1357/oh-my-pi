@@ -1215,8 +1215,10 @@ export async function finishChatSpan(
 	applyChatResponseAttributes(span, message, options.modelId);
 	applyUsageAttributes(span, message.usage);
 	applyGatewayAttributes(span, options.responseHeaders, options.baseUrl);
-	// A Stencil request opts into a maximum speed; a downgrade or missing echo must not be costed as that speed.
-	const usageTier = message.provider === "stencil" ? message.serviceTier : options.serviceTier;
+	// Stencil and direct Anthropic attest the served speed on the response; a downgrade or missing echo
+	// must not be costed or reported under the requested tier.
+	const usageTier =
+		message.provider === "stencil" || message.provider === "anthropic" ? message.serviceTier : options.serviceTier;
 	const cost = applyCostEstimate(telemetry, span, message, usageTier, options.stepNumber, options.modelId);
 	if (telemetry) {
 		await emitChatUsage(telemetry, span, {
