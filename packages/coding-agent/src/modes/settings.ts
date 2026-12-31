@@ -690,7 +690,7 @@ export const cfgTuiRenderEmbeds = register({
 		group: "Display",
 		label: "Render Embedded Images, Pages and Videos",
 		description:
-			"Show pictures and web pages (including remote addresses) inline on graphical terminals. Play local videos in Tern and show links elsewhere",
+			"Invite the agent to embed images and pages (including remote ones) and local videos. Videos play in Tern and link elsewhere",
 	},
 });
 

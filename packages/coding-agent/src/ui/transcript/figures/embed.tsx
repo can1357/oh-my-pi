@@ -30,6 +30,7 @@ import {
 } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { errorMessage } from "@oh-my-pi/pi-utils";
+import { ternShowsMedia } from "../../../tools/tern-media";
 import { readImageHeaderDimensions } from "../../../utils/image-resize";
 import { isVideoPath } from "../../../utils/video-preview";
 import { holdSettle } from "../../shell/transcript";
@@ -179,9 +180,18 @@ export function EmbedFigure(
 ): JSXNode {
 	const loaded = signal<Loaded>({ status: "idle" });
 	const svg = new SvgRaster(props);
-	const link = computed(() => {
+	const link = computed<EmbedLink | undefined>(() => {
 		const embed = read(props.embed);
-		return embed && embedLink(embed.src, props.host?.cwd() ?? process.cwd());
+		if (!embed) return undefined;
+		if (embed.kind === "video") {
+			// Don't resolve a network path against cwd or hand a remote share to the native player.
+			if (/^[/\\]{2}/.test(embed.src)) return undefined;
+			if (/^file:/i.test(embed.src)) {
+				const file = URL.parse(embed.src);
+				if (!file || file.hostname || file.pathname.startsWith("//")) return undefined;
+			}
+		}
+		return embedLink(embed.src, props.host?.cwd() ?? process.cwd());
 	});
 	const url = computed(() => link()?.url);
 	holdSettle(() => loaded().status === "pending");
@@ -249,8 +259,8 @@ export function EmbedFigure(
 			if (
 				target &&
 				"file" in target &&
-				!/^[/\\]{2}/.test(embed.src) &&
 				isVideoPath(target.file) &&
+				ternShowsMedia(target.file) &&
 				read(props.showImages) &&
 				nativeSupports("media")
 			) {

@@ -141,6 +141,17 @@ test("Tern groups an answer's consecutive images and keeps a loaded one as the t
 		expect(props[0]!.blob).toBe(loaded);
 	}));
 
+test("a video in a /btw reply has its own player outside the picture group", () =>
+	withPictureCard("btw", true, (card, record) => {
+		const answer = '<img src="shot.png">\n<video src="clip.mp4"></video>';
+		record.set(patchLatestBtwTurn(record(), { answer }));
+		const nodes = descendants(card());
+		const group = nodes.find(node => propsOf<{ role: string }>(node).role === "omp.embeds")!;
+		expect(descendants(group).some(node => node.kind === "media")).toBe(false);
+		const player = nodes.find(node => node.kind === "media")!;
+		expect(propsOf<{ path: string }>(player).path).toEndWith(`${path.sep}clip.mp4`);
+	}));
+
 test("turning embeds off updates a settled card", () =>
 	withPictureCard("btw", true, (card, _record, renderEmbeds) => {
 		renderEmbeds.set(false);

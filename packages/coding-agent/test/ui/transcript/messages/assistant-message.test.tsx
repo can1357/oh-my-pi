@@ -425,9 +425,11 @@ test("a video stays a link in a terminal and a code example stays literal", asyn
 	const message = assistant([{ type: "text", text }], 2);
 	const view = mountSixel(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />);
 	const rows = await view.draw();
-	expect(rows).toContain("clip.mp4");
-	expect(stripEscapes(rows)).toContain("Demo");
-	expect(stripEscapes(rows)).toContain('<video src="example.mp4"></video>');
+	expect(rows).toMatch(/\x1b\]8;;[^\x1b]*\/clip\.mp4\x1b\\/);
+	const visible = stripEscapes(rows);
+	expect(visible).toContain("▣ Demo");
+	expect(visible).not.toContain("clip.mp4");
+	expect(visible).toContain('<video src="example.mp4"></video>');
 });
 
 test("a Tern without media support gets a file link, and disabling embeds restores Markdown", async () => {
@@ -443,14 +445,26 @@ test("a Tern without media support gets a file link, and disabling embeds restor
 	expect(ui.node("md").p.text).toBe(text);
 });
 
-test("remote video addresses stay links in Tern", async () => {
+test("Tern leaves remote videos and unsupported containers out of the player", async () => {
 	const ui = await nativeShell();
 	await using _ = ui;
 	const url = "https://example.org/clip.mp4";
-	const text = `<video src="${url}" title="Demo"></video>`;
+	const sources = [url, "clip.mkv", "//host/share/clip.mp4", "file://host/share/clip.mp4"];
+	const text = sources.map(src => `<video src="${src}" title="Demo"></video>`).join("\n");
 	const message = assistant([{ type: "text", text }], 2);
-	ui.shell.transcript.append(() => <AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true }} />);
-	expect(ui.node("text", "embed:t0").p.spans).toEqual([{ t: "Demo", href: url }]);
+	const embedHost = { cwd: () => import.meta.dir };
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, finalized: true, renderEmbeds: true, embedHost }} />
+	));
+	const first = ui.node("text", "embed:t0");
+	const notes = ui.children(ui.get(first.parent!));
+	expect(notes.map(node => node.k)).toEqual(["text", "text", "text", "text"]);
+	expect(notes.map(node => node.p.spans)).toEqual([
+		[{ t: "Demo", href: url }],
+		[{ t: "Demo", href: new URL("clip.mkv", import.meta.url).href }],
+		[{ t: "Demo" }],
+		[{ t: "Demo" }],
+	]);
 });
 
 test("assistant embeds draw their image and page still, but do not load when images are turned off", async () => {
