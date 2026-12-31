@@ -5,6 +5,9 @@
 ### Fixed
 
 - Python eval cells now honor the session's output limits, preventing silent output loss and mismatched truncation metadata ([#25191](https://github.com/can1357/oh-my-pi/pull/25191) by [@eggpeat](https://github.com/eggpeat))
+### Changed
+
+- `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
 ## [19.9.1] - 2026-12-30
 
