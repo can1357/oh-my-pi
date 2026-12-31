@@ -5,6 +5,7 @@
  */
 import type { ToolCall, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as snapcompact from "@oh-my-pi/snapcompact";
+import { isReplacedAttempt } from "../session/messages";
 import { getReadableCompactionEntry } from "../session/session-context";
 import type { CompactionEntry, SessionEntry } from "../session/session-entries";
 import type { ToolSession } from "../tools";
@@ -63,7 +64,7 @@ export function* snapcompactArchiveItems({
 		const entry = branch[i];
 		if (entry.type !== "message") continue;
 		const message = entry.message;
-		if (message.role === "assistant" && !message.retryRecovery) {
+		if (message.role === "assistant" && !isReplacedAttempt(message)) {
 			for (const block of message.content) {
 				if (block.type === "toolCall" && !hiddenCalls.has(block.id)) yield { entryId: entry.id, call: block };
 			}

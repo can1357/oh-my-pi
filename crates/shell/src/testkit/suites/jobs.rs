@@ -188,6 +188,59 @@ fn reported_and_waited_jobs_leave_the_table() {
 	);
 }
 
+/// bash ignores the `!` of a background job, except that `set -e` spares it.
+#[test]
+fn a_negated_job_keeps_its_status() {
+	for (script, expected) in [
+		("! false & wait $!; echo st=$?", "st=1\n"),
+		("! ( exit 3 ) & wait $!; echo st=$?", "st=3\n"),
+		("! : | { exit 4; } & wait $!; echo st=$?", "st=4\n"),
+		("! false && : & wait $!; echo st=$?", "st=0\n"),
+		("{ ! :; } & wait $!; echo st=$?", "st=1\n"),
+		("set -e; ! { false; echo on; } & wait $!; echo st=$?", "on\nst=0\n"),
+	] {
+		let (out, err, status) = run(script);
+		assert_eq!((out.as_str(), err.as_str(), status), (expected, "", 0), "{script}");
+	}
+}
+
+/// bash forks once for `( … ) &`, so `$!` is the subshell's own pid. Failure
+/// modes of running it in the job's vproc: the status it starts with counts
+/// as its failure, the job reports one the subshell already reported (`ERR`),
+/// and its redirections are undone before its last output.
+#[test]
+fn a_background_subshell_is_the_job_itself() {
+	for (script, expected) in [
+		("( echo $BASHPID >/pid ) & p=$!; wait; [[ $(</pid) == \"$p\" ]] && echo same", "same\n"),
+		("( ( echo $BASHPID >/pid ) ) & p=$!; wait; [[ $(</pid) == \"$p\" ]] && echo same", "same\n"),
+		("( echo $BASH_SUBSHELL ) & wait; ( ( echo $BASH_SUBSHELL ) ) & wait", "1\n2\n"),
+		(
+			"set -e; if false; then :; else ( echo a; echo b ) & fi; wait $!; echo st=$?",
+			"a\nb\nst=0\n",
+		),
+		(
+			"set -E; trap 'echo err' ERR; if false; then :; else ( echo a ) & fi; wait $!; echo st=$?",
+			"a\nst=0\n",
+		),
+		("set -E; trap 'echo err' ERR; ( false; true ) & wait $!; echo st=$?", "err\nst=0\n"),
+		("set -E; trap 'echo err' ERR; ( false ) & wait; echo st=$?", "err\nst=0\n"),
+		("set -E; trap 'echo err' ERR; ( ! true ) & wait; echo st=$?", "st=0\n"),
+		("shopt -s lastpipe; set -o pipefail; false | ( exit 0 ) & wait $!; echo st=$?", "st=1\n"),
+		(
+			"( trap 'echo bye' EXIT; echo body; exit 3 ) >/out & wait $!; echo st=$?; echo \
+			 \"$(</out)\"",
+			"st=3\nbody\nbye\n",
+		),
+		(
+			"( set -u; echo \"$unset\" ) 2>/err & wait $!; echo st=$?; [[ -s /err ]] && echo reported",
+			"st=1\nreported\n",
+		),
+	] {
+		let (out, err, status) = run(script);
+		assert_eq!((out.as_str(), err.as_str(), status), (expected, "", 0), "{script}");
+	}
+}
+
 #[test]
 fn a_process_substitution_sets_the_last_background_pid() {
 	let (out, ..) = run("read x < <(exit 123); wait $!; echo $?");

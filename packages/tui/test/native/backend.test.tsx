@@ -1766,6 +1766,29 @@ describe("native events", () => {
 		]);
 	});
 
+	it("updates reactive text when the addressed control commits a numeric value without an item", async () => {
+		const value = signal(0.5);
+		const h = await mount(() => ({
+			main: [
+				<text key="bound" text={() => `Bound value: ${value()}`} />,
+				<el
+					key="control"
+					onChange={event => {
+						if (!("item" in event) && typeof event.value === "number") value.set(event.value);
+					}}
+				/>,
+			],
+		}));
+		h.tern.input({
+			type: "tsp",
+			verb: "e",
+			params: {},
+			body: '{"ev":"change","sf":"s:t","id":"main/control","value":0.6}',
+		});
+		h.settle();
+		expect(h.doc().tree("main/bound").p).toMatchObject({ text: "Bound value: 0.6" });
+	});
+
 	it("routes document editing, source and comment events to their distinct UI events", async () => {
 		const events: UiEvent[] = [];
 		const h = await mount(() => ({
