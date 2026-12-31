@@ -53,6 +53,11 @@ function acceptsJudge(model: Model): boolean {
 	return kind === "judge" || kind === "tiny" || kind === "chat";
 }
 
+/** A role whose models are media jobs, not catalog rows: the browser has nothing to list, so config.yml sets it. */
+function mediaJobRole(tag: string, name: string): ModelRoleInfo {
+	return { tag, name, color: "accent", section: "kind", hidden: true, accepts: () => false };
+}
+
 export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 	default: { tag: "DEFAULT", name: "Default", color: "success", section: "chat", accepts: acceptsChat },
 	smol: { tag: "SMOL", name: "Fast", color: "warning", section: "chat", accepts: acceptsChat },
@@ -87,6 +92,17 @@ export const MODEL_ROLES: Record<ModelRole, ModelRoleInfo> = {
 		section: "kind",
 		accepts: model => modelKind(model) === "stt",
 	},
+	video: {
+		tag: "VIDEO",
+		name: "Video generation",
+		color: "accent",
+		section: "kind",
+		accepts: model => modelKind(model) === "video",
+	},
+	videoEdit: mediaJobRole("VIDEO EDIT", "Video editing"),
+	music: mediaJobRole("MUSIC", "Music"),
+	audio: mediaJobRole("AUDIO", "Sound effects"),
+	mesh: mediaJobRole("MESH", "3D generation"),
 	judge: { tag: "JUDGE", name: "Judge", color: "muted", section: "kind", accepts: acceptsJudge },
 };
 
@@ -153,7 +169,7 @@ export function getRoleInfo(role: string, settings: Settings): RoleInfo {
 			tag: builtIn?.tag,
 			name: configured.name || builtIn?.name || role,
 			color: configured.color && isForegroundKey(configured.color) ? configured.color : builtIn?.color,
-			hidden: configured.hidden,
+			hidden: builtIn?.hidden || configured.hidden,
 			accepts: builtIn?.accepts ?? acceptsChat,
 			section: builtIn?.section ?? "chat",
 		};

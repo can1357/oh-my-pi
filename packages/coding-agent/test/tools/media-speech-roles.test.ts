@@ -177,18 +177,38 @@ describe("speech role", () => {
 		]);
 	});
 
-	it("speaks with no other vendor when the role cannot run", async () => {
-		const local = mockLocalSpeech();
-		// Not registered at all.
-		await expect(run("speak", { text: "Hi" }, roles({ speech: "acme/say" }))).rejects.toThrow(/acme\/say/);
-		// Registered, without a credential.
+	it("speaks on this device, with no other vendor, when the role cannot run", async () => {
+		mockLocalSpeech();
+		await auth.credentials.set("xai", [{ type: "api_key", key: "sk-xai" }]);
+		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+		const settings = roles({ speech: "acme/say" });
+		const local = "local/phonon-31m";
+		// Not registered at all, then registered without a credential.
+		expect((await run("speak", { text: "Hi" }, settings)).model).toBe(local);
 		register({ mediaJobs: jobs() });
-		await expect(run("speak", { text: "Hi" }, roles({ speech: "acme/say" }))).rejects.toThrow(/no credential/);
-		// A model of another kind.
-		register({ apiKey: "sk-acme", mediaJobs: jobs() });
-		await expect(run("speak", { text: "Hi" }, roles({ speech: "acme/clip" }))).rejects.toThrow(/acme\/clip/);
+		expect((await run("speak", { text: "Hi" }, settings)).model).toBe(local);
 		expect(submitted).toEqual([]);
-		expect(local).not.toHaveBeenCalled();
+		expect(requests).toEqual([]);
+	});
+
+	it("names why the role cannot run when nothing may stand in for it", async () => {
+		register({ mediaJobs: jobs() });
+		await auth.credentials.set("xai", [{ type: "api_key", key: "sk-xai" }]);
+		const settings = roles({ speech: "acme/say" }, { speech: [] });
+		await expect(run("speak", { text: "Hi" }, settings)).rejects.toThrow(/no credential/);
+		expect(requests).toEqual([]);
+	});
+
+	it("falls back to the default model of the role's own provider only", async () => {
+		const local = mockLocalSpeech();
+		await auth.credentials.set("xai", [{ type: "api_key", key: "sk-xai" }]);
+		await auth.credentials.set("xai-oauth", [{ type: "api_key", key: "sk-oauth" }]);
+		registry = new ModelRegistry(auth);
+		local.mockRejectedValue(new Error("no local voice"));
+		// mp3 orders omp's cloud defaults before the on-device one.
+		const speak = run("speak", { text: "Hi", format: "mp3" }, roles({ speech: "xai/retired-tts" }));
+		await expect(speak).rejects.toThrow();
+		expect(requests).toHaveLength(1);
 	});
 
 	it("does not run a second model after a job was sent, even a configured one", async () => {
@@ -217,15 +237,16 @@ describe("speech role", () => {
 		expect(submitted).toEqual([]);
 	});
 
-	it("goes from a failing speech hook to a configured fallback only", async () => {
-		const local = mockLocalSpeech();
+	it("goes from a failing speech hook to a configured fallback, or on-device without one", async () => {
+		mockLocalSpeech();
 		register(
 			voice(async () => {
 				throw Object.assign(new Error("overloaded"), { status: 503 });
 			}),
 		);
-		await expect(run("speak", { text: "Hi" }, roles({ speech: "acme/voice" }))).rejects.toThrow(/acme\/voice/);
-		expect(local).not.toHaveBeenCalled();
+		expect((await run("speak", { text: "Hi" }, roles({ speech: "acme/voice" }))).model).toBe("local/phonon-31m");
+		const only = roles({ speech: "acme/voice" }, { speech: [] });
+		await expect(run("speak", { text: "Hi" }, only)).rejects.toThrow(/acme\/voice/);
 		const chained = roles({ speech: "acme/voice" }, { speech: ["local/phonon-31m"] });
 		expect((await run("speak", { text: "Hi" }, chained)).model).toBe("local/phonon-31m");
 	});
@@ -272,10 +293,11 @@ describe("dictation role", () => {
 		expect(submitted).toEqual([]);
 	});
 
-	it("sends audio to no other vendor when the role cannot run or its request fails", async () => {
-		const local = spyOn(sttClient, "transcribe").mockResolvedValue("heard locally");
+	it("transcribes on this device, with no other vendor, when the role cannot run or its request fails", async () => {
+		spyOn(sttClient, "transcribe").mockResolvedValue("heard locally");
 		const audio = await writeClip();
-		await expect(run("transcribe", { audio }, roles({ dictation: "acme/hear" }))).rejects.toThrow(/acme\/hear/);
+		const local = "local/fluid-speech-pro";
+		expect((await run("transcribe", { audio }, roles({ dictation: "acme/hear" }))).model).toBe(local);
 		expect(requests).toEqual([]);
 
 		await auth.credentials.set("openai", [{ type: "api_key", key: "sk-openai" }]);
@@ -286,8 +308,8 @@ describe("dictation role", () => {
 			.find(model => model.provider === "openai" && model.api === "openai-transcriptions");
 		if (!openai) throw new Error("no bundled OpenAI transcription model");
 		const role = `${openai.provider}/${openai.id}`;
-		await expect(run("transcribe", { audio }, roles({ dictation: role }))).rejects.toThrow(role);
+		expect((await run("transcribe", { audio }, roles({ dictation: role }))).model).toBe(local);
+		await expect(run("transcribe", { audio }, roles({ dictation: role }, { dictation: [] }))).rejects.toThrow(role);
 		expect(new Set(requests.map(url => new URL(url).hostname))).toEqual(new Set([new URL(openai.baseUrl).hostname]));
-		expect(local).not.toHaveBeenCalled();
 	});
 });

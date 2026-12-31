@@ -3,6 +3,7 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getRoleInfo } from "@oh-my-pi/pi-coding-agent/config/model-roles";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { createModelBrowserSource } from "@oh-my-pi/pi-coding-agent/modes/model-browser-source";
 
 function makeModel(id: string, metadata: Partial<Pick<Model, "api" | "kind" | "webSearch">> = {}): Model {
 	return buildModel({
@@ -27,6 +28,7 @@ const fixtures = [
 	...(["tiny", "image", "search", "tts", "judge"] as const).map(kind => makeModel(kind, { kind })),
 	makeModel("local-dictation", { api: "local-inference", kind: "stt" }),
 	makeModel("cloud-dictation", { api: "openai-transcriptions", kind: "stt" }),
+	makeModel("video", { api: "openrouter-video", kind: "video" }),
 ];
 const chatKinds = ["chat", "explicit-chat", "grounded-chat"];
 
@@ -45,6 +47,22 @@ describe("getRoleInfo", () => {
 		expect(acceptedIds("speech", settings)).toEqual(["tts"]);
 		expect(acceptedIds("dictation", settings)).toEqual(["local-dictation", "cloud-dictation"]);
 		expect(acceptedIds("judge", settings)).toEqual(["chat", "explicit-chat", "grounded-chat", "tiny", "judge"]);
+	});
+
+	test("media job roles never offer chat models, and those without catalog models stay out of the browser", () => {
+		const settings = Settings.isolated({
+			modelRoles: { music: "studio/composer", video: "studio/video" },
+			modelTags: { music: { name: "Songs", color: "success" } },
+		});
+		const { knownRoleIds, getRoleInfo: info } = createModelBrowserSource(settings);
+		const shown = knownRoleIds.filter(role => !info(role).hidden);
+		for (const role of ["music", "audio", "mesh", "videoEdit"]) {
+			expect(acceptedIds(role, settings)).toEqual([]);
+			expect(shown).not.toContain(role);
+		}
+		expect(acceptedIds("video", settings)).toEqual(["video"]);
+		expect(shown).toContain("video");
+		expect(info("video").section).toBe("kind");
 	});
 
 	test("custom metadata overrides presentation without widening model acceptance", () => {

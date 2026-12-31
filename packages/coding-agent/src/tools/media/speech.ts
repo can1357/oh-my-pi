@@ -60,7 +60,7 @@ import {
 	snapToNumericEnum,
 } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
-import { resolveMediaRoute } from "./role-routing";
+import { resolveMediaRoute, roleProviders } from "./role-routing";
 import type { ModelSchemaEntry } from "./schema-cache";
 import { bindForm, type FieldBinding } from "./schema-fit";
 import {
@@ -3147,20 +3147,46 @@ function routedTarget(
 	return chosen === undefined ? undefined : selectTarget(chosen, action, available, ctx, settingsInstance);
 }
 
-/** `first`, then the other targets of its role's chain. */
-function withChain(first: SpeechTarget | undefined, chain: SpeechTarget[]): SpeechTarget[] {
-	if (!first) return chain;
+/**
+ * What to try for a request, best first: only an explicit `selector`, else the role's target and then `defaults`.
+ * `refusal` says why the role itself cannot run; what may stand in for it is in `targets`.
+ */
+function chooseTargets(
+	selector: string | undefined,
+	action: "speak" | "transcribe",
+	params: Params,
+	available: MediaAvailability,
+	ctx: MediaContext,
+	settingsInstance: Settings,
+	defaults: () => SpeechTarget[],
+): { targets: SpeechTarget[]; refusal?: ToolError } {
+	let first: SpeechTarget | undefined;
+	try {
+		first = routedTarget(selector, action, params, available, ctx, settingsInstance);
+	} catch (error) {
+		if (selector !== undefined || !(error instanceof ToolError)) throw error;
+		return { targets: defaults(), refusal: error };
+	}
+	if (!first) return { targets: defaults() };
+	if (selector !== undefined) return { targets: [first] };
 	const label = targetLabel(first);
-	return [first, ...chain.filter(target => targetLabel(target) !== label)];
+	return { targets: [first, ...defaults().filter(target => targetLabel(target) !== label)] };
 }
 
-/** Chain entries that may run: once the user sets the role, omp's own defaults never stand in for it. */
+/**
+ * Chain entries that may run. Once the user sets the role, omp's own defaults stand in for it only on this device or
+ * at a provider the role names: another one would bill an account the user did not choose.
+ */
 function configuredCandidates(
 	role: "speech" | "dictation",
 	settingsInstance: Settings,
 	candidates: RoleChainCandidate[],
 ): RoleChainCandidate[] {
-	return settingsInstance.getModelRole(role)?.trim() ? candidates.filter(candidate => candidate.explicit) : candidates;
+	if (!settingsInstance.getModelRole(role)?.trim()) return candidates;
+	const providers = roleProviders(role, settingsInstance);
+	// A selector without a provider names the one it resolved to.
+	for (const { explicit, model } of candidates) if (explicit) providers.add(model.provider);
+	return candidates.filter(({ model }) => model.api === "local-inference" || providers.has(model.provider));
 }
 
 function noTargetError(role: "speech" | "dictation", settingsInstance: Settings): ToolError {
@@ -3307,20 +3333,19 @@ async function runSpeak(
 	const text = textValue;
 	const opts = parseCommonOptions(params, outputPath);
 	const selector = readString(params, "model");
-	const routed = routedTarget(selector, "speak", params, available, ctx, settingsInstance);
-	let targets: SpeechTarget[];
-	if (routed && selector !== undefined) {
-		targets = [routed];
-	} else if (opts.referenceAudio !== undefined) {
+	const chosen = chooseTargets(selector, "speak", params, available, ctx, settingsInstance, () =>
+		defaultSpeakTargets(settingsInstance, ctx, opts, available),
+	);
+	let { targets } = chosen;
+	if (selector === undefined && opts.referenceAudio !== undefined) {
 		const role = settingsInstance.getModelRole("speech")?.trim();
-		const cloner = role
-			? withChain(routed, defaultSpeakTargets(settingsInstance, ctx, opts, available)).find(
-					target => target.kind === "hosted",
-				)
-			: undefined;
+		const cloner = role ? targets.find(target => target.kind === "hosted") : undefined;
 		if (role && !cloner) {
-			throw new ToolError(
-				`modelRoles.speech (${role}) cannot clone a voice from referenceAudio. Pass a cloning model as model, such as fal/chatterbox/text-to-speech.`,
+			throw (
+				chosen.refusal ??
+				new ToolError(
+					`modelRoles.speech (${role}) cannot clone a voice from referenceAudio. Pass a cloning model as model, such as fal/chatterbox/text-to-speech.`,
+				)
 			);
 		}
 		if (cloner?.kind === "hosted" && cloner.client) {
@@ -3329,10 +3354,8 @@ async function runSpeak(
 			requireHostedKinds(available, ["tts", "audio"], "referenceAudio (zero-shot voice cloning)", ctx);
 			targets = HOSTED_CLONE_FALLBACK.map(id => ({ kind: "hosted", id }));
 		}
-	} else {
-		targets = withChain(routed, defaultSpeakTargets(settingsInstance, ctx, opts, available));
 	}
-	if (targets.length === 0) throw noTargetError("speech", settingsInstance);
+	if (targets.length === 0) throw chosen.refusal ?? noTargetError("speech", settingsInstance);
 	const first = targets[0]!;
 	const cap =
 		selector !== undefined
@@ -3396,12 +3419,10 @@ async function runTranscribe(
 	}
 	const options = parseSttOptions(params);
 	const selector = readString(params, "model");
-	const routed = routedTarget(selector, "transcribe", params, available, ctx, settingsInstance);
-	const targets =
-		routed && selector !== undefined
-			? [routed]
-			: withChain(routed, defaultTranscribeTargets(settingsInstance, ctx, options, available));
-	if (targets.length === 0) throw noTargetError("dictation", settingsInstance);
+	const { targets, refusal } = chooseTargets(selector, "transcribe", params, available, ctx, settingsInstance, () =>
+		defaultTranscribeTargets(settingsInstance, ctx, options, available),
+	);
+	if (targets.length === 0) throw refusal ?? noTargetError("dictation", settingsInstance);
 	const failures: string[] = [];
 	const skipped: string[] = [];
 	let decodeError: string | undefined;

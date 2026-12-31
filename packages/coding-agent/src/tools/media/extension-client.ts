@@ -12,13 +12,13 @@ import {
 	type MediaModelDetail,
 	type MediaOutput,
 	MediaRefusal,
+	SUBMIT_TIMEOUT_MS,
 } from "../../stencil/media-client";
 import { MEDIA_KINDS, type MediaKind } from "../../stencil/media-roster";
 import type { MediaContext } from "../media-context";
 import { renderError, ToolError } from "../tool-errors";
 import {
 	type ExtensionMediaModel,
-	extensionTarget,
 	type ExtensionTarget,
 	type MediaHookOptions,
 	type MediaJobsDefinition,
@@ -195,16 +195,29 @@ export class ExtensionMediaClient implements MediaJobClient {
 		return url;
 	}
 
-	/** As with Stencil Cloud, takes no signal: the caller lets this finish and cancels the job it names. */
+	/**
+	 * As with Stencil Cloud, takes no signal: the caller lets this finish and cancels the job it names. A hook that
+	 * does not answer in time counts as unconfirmed.
+	 */
 	async submit(model: string, input: Record<string, unknown>): Promise<MediaJob> {
 		let sent = false as boolean;
 		try {
 			const job = await callMediaHook(
 				this.#ctx,
 				this.#key,
-				options => {
+				async options => {
 					sent = true;
-					return this.#jobs.submit({ model: this.#ownId(model), input }, options);
+					const expired = Promise.withResolvers<never>();
+					const timer = setTimeout(
+						() => expired.reject(new Error(`no answer within ${SUBMIT_TIMEOUT_MS / 1000} s`)),
+						SUBMIT_TIMEOUT_MS,
+					);
+					try {
+						const request = { model: this.#ownId(model), input };
+						return await Promise.race([this.#jobs.submit(request, options), expired.promise]);
+					} finally {
+						clearTimeout(timer);
+					}
 				},
 				// Any other failure may have started a job, which another try would pay for twice.
 				{ isAuthError: error => hookErrorStatus(error) === 401 },
@@ -294,12 +307,10 @@ export class ExtensionMediaClient implements MediaJobClient {
 }
 
 /**
- * Client for the extension provider a public model or job id names; `undefined` when it names none.
+ * Client for the extension provider of a model or job id.
  * @throws When that provider cannot run now: its ids never go to another service.
  */
-export function extensionClientFor(publicId: string, ctx: MediaContext): ExtensionMediaClient | undefined {
-	const target = extensionTarget(ctx.modelRegistry, publicId);
-	if (!target) return undefined;
+export function extensionClient(target: ExtensionTarget, ctx: MediaContext): ExtensionMediaClient {
 	const reason = unavailableReason(
 		target.provider,
 		target.jobs,

@@ -101,6 +101,53 @@ describe("media role dispatch", () => {
 		expect(() => select("audio.music", "studio/object")).toThrow(/audio/);
 	});
 
+	it.each([false, true])("leaves catalog ids that start with the extension's name alone (schema hook: %p)", hook => {
+		const row = {
+			input: ["text" as const],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 0,
+			maxTokens: 0,
+		};
+		registry.registerProvider(
+			"router",
+			{
+				apiKey: "sk-router",
+				baseUrl: "https://router.invalid/v1",
+				api: "openrouter-video",
+				models: [
+					{ id: "vendor/reel", name: "Reel", kind: "video", ...row },
+					{ id: "vendor/still", name: "Still", kind: "video", ...row },
+					{ id: "vendor/picture", name: "Picture", kind: "image", api: "openai-images", ...row },
+				],
+			},
+			"test-media-role",
+		);
+		const job = async () => {
+			throw new Error("routing must not run a job");
+		};
+		registry.registerProvider(
+			"vendor",
+			{
+				mediaJobs: {
+					keyless: true,
+					models: [{ id: "still", kind: "image", name: "Still", inputSchema: { type: "object" } }],
+					submit: job,
+					get: job,
+					...(hook && { schema: job }),
+				},
+			},
+			"test-media-role",
+		);
+		const { select } = session(Settings.isolated({ modelRoles: { video: "vendor/reel", image: "vendor/picture" } }));
+		expect(select("video.gen", "vendor/reel")).toBeUndefined();
+		expect(select("video.gen")).toEqual({ kind: "catalog", model: "router/vendor/reel" });
+		// The image role's own candidate and fallback policy applies to catalog models.
+		expect(select("image.gen")).toBeUndefined();
+		expect(select("image.gen", "vendor/picture")).toBeUndefined();
+		// An id the extension lists stays its own, whatever the catalog holds.
+		expect(select("image.gen", "vendor/still")).toMatchObject({ kind: "extension", provider: "vendor" });
+	});
+
 	it("does not switch billing accounts for an unknown role or a disabled backend", () => {
 		const unknown = session(Settings.isolated({ modelRoles: { music: "absent/song" } }));
 		expect(() => unknown.select("audio.music")).toThrow(/modelRoles.music/);

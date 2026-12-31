@@ -6,6 +6,7 @@ import type { Api, FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { SPEECH_FORMATS, type SpeechFormat, type Usage } from "@oh-my-pi/pi-catalog/types";
 import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isRecord } from "@oh-my-pi/pi-utils";
+import type { ModelRegistry } from "../../config/model-registry";
 import type { MediaKind } from "../../stencil/media-roster";
 
 /** What every media hook of an extension receives beside its request. */
@@ -105,12 +106,14 @@ export interface MediaJobsDefinition {
 	keyless?: boolean;
 	/**
 	 * Input JSON Schema of `model`, with `$ref`s inlined. Called when a model without `inputSchema` is first inspected
-	 * or run, never at startup. A provider with it also takes ids missing from `models`.
+	 * or run, never at startup. A provider with it also takes ids missing from `models`, unless `<provider>/<id>` is
+	 * the full id of a catalog model.
 	 */
 	schema?(model: string, options: MediaHookOptions): Promise<Record<string, unknown>>;
 	/**
 	 * Starts a job. Sent once, without `signal`: only status 401 repeats it, with another key. A 4xx status except 408
-	 * means that nothing ran; after any other error the agent is told that the job may still be billed.
+	 * means that nothing ran; after any other error, or no answer for two minutes, the agent is told that the job may
+	 * still be billed.
 	 */
 	submit(
 		request: { model: string; input: Record<string, unknown> },
@@ -212,4 +215,18 @@ export function extensionTarget(
 	const provider = selector.slice(0, slash);
 	const jobs = registry.getProviderMediaJobs(provider);
 	return jobs && { provider, jobs, id: selector.slice(slash + 1) };
+}
+
+/**
+ * The extension provider that runs model `selector`. An id it does not list belongs to the catalog model of that full
+ * id, if there is one: OpenRouter's ids start with a vendor's name, which can also be a provider's.
+ */
+export function extensionModelTarget(
+	registry: Pick<ModelRegistry, "getProviderMediaJobs" | "getAll">,
+	selector: string,
+): ExtensionTarget | undefined {
+	const target = extensionTarget(registry, selector);
+	if (!target || target.jobs.models.some(model => model.id === target.id)) return target;
+	const fullId = `${target.provider}/${target.id}`;
+	return registry.getAll("all").some(model => model.id === fullId) ? undefined : target;
 }

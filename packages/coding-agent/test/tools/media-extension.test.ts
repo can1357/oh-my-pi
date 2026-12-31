@@ -1,5 +1,5 @@
 /** `speech` and `mediaJobs` of `pi.registerProvider()` through eval's `media`: no real requests. */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import {
 	ModelRegistry,
@@ -11,6 +11,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import type { MediaContext } from "@oh-my-pi/pi-coding-agent/tools/media-context";
 import { mediaAvailability } from "@oh-my-pi/pi-coding-agent/tools/media/availability";
 import type {
+	ExtensionMediaJob,
 	ExtensionSpeechRequest,
 	MediaJobsDefinition,
 	SpeechDefinition,
@@ -189,6 +190,111 @@ describe("extension media jobs", () => {
 		status = 400;
 		expect(await submit()).toBe("acme: no luck");
 		expect(attempts).toBe(2);
+	});
+
+	it("gives up on a submit that never answers, once, saying that the job may be billed", async () => {
+		const sent = Promise.withResolvers<void>();
+		const answer = Promise.withResolvers<ExtensionMediaJob>();
+		const signals: unknown[] = [];
+		register({
+			apiKey: "sk-acme",
+			mediaJobs: clipJobs({
+				submit: (_request, { signal }) => {
+					signals.push(signal);
+					sent.resolve();
+					return answer.promise;
+				},
+			}),
+		});
+		vi.useFakeTimers();
+		try {
+			const outcome = runMediaJobAction(
+				"submit",
+				{ model: "acme/clip", input: { prompt: "waves" } },
+				context(),
+			).then(
+				() => "ran",
+				(error: Error) => error.message,
+			);
+			await sent.promise;
+			vi.advanceTimersByTime(120_000);
+			expect(await outcome).toMatch(/acme did not confirm the job, which may still run and be billed: .*120 s/);
+			expect(signals).toEqual([undefined]);
+			// Nobody waits for the late answer; its failure must not surface as an unhandled rejection.
+			answer.reject(new Error("too late"));
+			await Promise.resolve();
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("lists extension models with a note when hosted discovery fails", async () => {
+		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+		register({ apiKey: "sk-acme", mediaJobs: clipJobs() });
+		const down = context({
+			fetch: async () => Response.json({ error: { type: "internal", message: "outage" } }, { status: 500 }),
+		});
+		const { content, details } = await runMediaJobAction("models", {}, down);
+		expect(details).toMatchObject({
+			models: [{ id: "acme/clip" }, { id: "acme/still" }],
+			note: expect.stringContaining("outage"),
+		});
+		expect(content[0]).toMatchObject({ text: expect.stringMatching(/acme\/still[^]*Stencil Cloud[^]*outage/) });
+		await expect(runMediaJobAction("models", { query: "nothing-matches" }, down)).rejects.toThrow(/outage/);
+	});
+
+	it("reports an abort during hosted discovery instead of a partial list", async () => {
+		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+		register({ apiKey: "sk-acme", mediaJobs: clipJobs() });
+		const abort = new AbortController();
+		const aborting = context({
+			fetch: async () => {
+				abort.abort();
+				throw abort.signal.reason;
+			},
+		});
+		await expect(runMediaJobAction("models", {}, aborting, abort.signal)).rejects.toThrow(/abort/i);
+	});
+
+	it("leaves an unlisted id to the catalog model of that id, and its job ids to the extension", async () => {
+		const asked: string[] = [];
+		register(
+			{
+				apiKey: "sk-router",
+				baseUrl: "https://router.invalid/v1",
+				api: "openrouter-video",
+				models: [
+					{
+						id: "acme/reel",
+						name: "Reel",
+						kind: "video",
+						input: ["text"],
+						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+						contextWindow: 0,
+						maxTokens: 0,
+					},
+				],
+			},
+			"router",
+		);
+		register({
+			apiKey: "sk-acme",
+			mediaJobs: clipJobs({
+				schema: async model => {
+					asked.push(model);
+					return PROMPT_SCHEMA;
+				},
+			}),
+		});
+		const run = (model: string) => runMediaJobAction("run", { model, input: { prompt: "waves" } }, context());
+		await expect(run("acme/reel")).rejects.toThrow(/Stencil/);
+		expect(asked).toEqual([]);
+		expect((await run("acme/unlisted")).details).toMatchObject({ provider: "acme" });
+		expect(asked).toEqual(["unlisted"]);
+		expect((await runMediaJobAction("get", { id: "acme/reel" }, context())).details).toMatchObject({
+			provider: "acme",
+		});
 	});
 
 	it("lists extension models before hosted ones across pages", async () => {

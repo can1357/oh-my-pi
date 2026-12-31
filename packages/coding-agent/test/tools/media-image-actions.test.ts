@@ -1388,6 +1388,13 @@ describe("media.image extension providers", () => {
 		expect(jobs).toHaveLength(0);
 		expect(seen).toHaveLength(0);
 	});
+
+	it("still uses the hosted default when the role names another model on the same login", async () => {
+		useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR }));
+		const ctx = { ...(await hostedContext()), settings: imageRole("stencil", "retired-image") };
+		await runImage("gen", { prompt: "a fox", outputPath: outputPath() }, HOSTED_ONLY, ctx);
+		expect(submitted()?.model).toBe("fal/flux-2-pro");
+	});
 });
 
 describe("media.image role-based providers", () => {

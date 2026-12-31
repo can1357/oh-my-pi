@@ -14,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
 import { resolveProviderModelReference } from "@oh-my-pi/pi-coding-agent/config/model-resolver";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { MediaJobsDefinition } from "@oh-my-pi/pi-coding-agent/tools/media/extension-definition";
 
 function createContext(
 	chains: RetryFallbackResolutionContext["chains"],
@@ -316,6 +317,7 @@ describe("retry fallback route validation", () => {
 			find: (provider: string, id: string) => resolveProviderModelReference(provider, id, models),
 			hasProvider: (provider: string) => provider === "openrouter",
 			getProviderModels: (provider: string) => models.filter(candidate => candidate.provider === provider),
+			getProviderMediaJobs: () => undefined,
 			getAll: (): Model[] => {
 				throw new Error("Route validation must not compose the full catalog");
 			},
@@ -346,12 +348,22 @@ describe("retry fallback kind-role validation", () => {
 	const judgeModel: Model = { ...chatModel, id: "test-judge", name: "Test Judge", kind: "judge" };
 	const imageModel: Model = { ...chatModel, id: "test-image", name: "Test Image", kind: "image" };
 	const models = [chatModel, judgeModel, imageModel];
+	const unused = async () => {
+		throw new Error("validation must not run a job");
+	};
+	const studioJobs: MediaJobsDefinition = {
+		models: [{ id: "song", kind: "audio", name: "Composer", inputSchema: { type: "object" } }],
+		submit: unused,
+		get: unused,
+	};
 	const registry = {
 		getAll: (kind: ModelKind | "all" = "chat") =>
 			kind === "all" ? models : models.filter(model => (model.kind ?? "chat") === kind),
 		find: (provider: string, id: string) => models.find(model => model.provider === provider && model.id === id),
 		hasProvider: (provider: string) => models.some(model => model.provider === provider),
 		getProviderModels: (provider: string) => models.filter(model => model.provider === provider),
+		getProviderMediaJobs: (provider: string): MediaJobsDefinition | undefined =>
+			provider === "studio" ? studioJobs : undefined,
 	};
 
 	function warningsFor(chains: Record<string, string[]>, modelRoles: Record<string, string> = {}, pending = false) {
@@ -378,6 +390,11 @@ describe("retry fallback kind-role validation", () => {
 			expect.stringContaining(wrong),
 			expect.stringContaining(missing),
 		]);
+	});
+
+	it("accepts media job models, which are no catalog rows, for media roles only", () => {
+		expect(warningsFor({ music: ["studio/song", "fal/lyria2"] })).toEqual([]);
+		expect(warningsFor({ music: ["studio/gone"], judge: ["studio/song", "fal/lyria2"] })).toHaveLength(3);
 	});
 
 	it("validates provider-qualified kind-role entries without composing the full catalog", () => {

@@ -1,7 +1,4 @@
 Use `media.job` for model discovery, scheduling across cells, and operations without a specialized method. Hosted kinds here: {{ kinds }}.
-{% if extension_jobs %}
-Models of the user's extensions are listed first, as `<provider>/<id>`, and run only through `media.job`. Pass their ids unchanged.
-{% endif %}
 
 Shown for JS; Python uses snake_case keywords (`output_path`, `silent`).
 

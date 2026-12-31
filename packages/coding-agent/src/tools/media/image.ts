@@ -6,6 +6,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { FetchImpl } from "@oh-my-pi/pi-ai";
+import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { isRecord, parseImageMetadata, readImageMetadata } from "@oh-my-pi/pi-utils";
 import { MediaClient, type MediaJobClient } from "../../stencil/media-client";
 import { inlineImages } from "../media-files";
@@ -14,7 +15,7 @@ import { resolveReadPath } from "../path-utils";
 import { throwIfAborted, ToolError } from "../tool-errors";
 import { type HealResult, leaves, type RootSchema, type SchemaNode } from "./heal";
 import { runBoundHostedJob } from "./job-runner";
-import { resolveMediaRoute } from "./role-routing";
+import { resolveMediaRoute, roleProviders } from "./role-routing";
 import { getModelSchema, type ModelSchemaEntry } from "./schema-cache";
 import { bindForm, type FieldBinding, type FormBinder } from "./schema-fit";
 import {
@@ -2541,8 +2542,11 @@ export async function runMediaImageAction(
 	if (available.image === "default") {
 		return runRoleBasedImage(activeAction, activeRequest, ctx, callId, signal);
 	}
-	// The user chose a model: a hosted default would send the request to another company.
-	if (ctx.settings?.getModelRole("image")?.trim()) {
+	// The user chose a model: a hosted default would bill another company, unless the role names Stencil Cloud too.
+	if (
+		ctx.settings?.getModelRole("image")?.trim() &&
+		!(hostedImage && roleProviders("image", ctx.settings).has(STENCIL_PROVIDER))
+	) {
 		throw new ToolError("No model of modelRoles.image can run now; log in to its provider or pass `model`.");
 	}
 	if (hostedImage) {

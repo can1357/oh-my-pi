@@ -14,6 +14,8 @@ import {
 	revisionSpellingKey,
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
+import { extensionModelTarget } from "../tools/media/extension-definition";
+import { normalizeHostedModelId } from "../tools/media/types";
 
 import type { InitialRetryFallbackState } from "./agent-session-types";
 import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
@@ -289,7 +291,7 @@ function providerScopedPool(
  */
 export function validateRetryFallbackChains(
 	settings: Settings,
-	modelRegistry: Pick<ModelRegistry, "getAll" | "find" | "hasProvider" | "getProviderModels">,
+	modelRegistry: Pick<ModelRegistry, "getAll" | "find" | "hasProvider" | "getProviderModels" | "getProviderMediaJobs">,
 	warn: (message: string) => void,
 	options: { isDiscoveryPending?: (provider: string) => boolean } = {},
 ): void {
@@ -331,6 +333,13 @@ export function validateRetryFallbackChains(
 		}
 		// Compatibility is a catalog property, independent of credentials and enabled providers.
 		const kindRole = keyKind === "role" && isKindRole(key) ? getRoleInfo(key, settings) : undefined;
+		// Media roles also take the job models of extensions and Stencil Cloud, which are no catalog rows.
+		const isMediaJob = (pattern: string): boolean => {
+			if (key === "web" || key === "judge") return false;
+			if (normalizeHostedModelId(pattern).startsWith("fal/")) return true;
+			const target = extensionModelTarget(modelRegistry, pattern);
+			return !!target && (!!target.jobs.schema || target.jobs.models.some(model => model.id === target.id));
+		};
 		// Provider-qualified selectors are checked against their providers' slices
 		// first; the full catalog (expensive to compose) only backs a failed check,
 		// so warnings are unchanged while the happy path stays cheap.
@@ -346,6 +355,7 @@ export function validateRetryFallbackChains(
 			}
 			if (kindRole) {
 				const patterns = resolveConfiguredModelPatterns(selectorStr, settings);
+				if (patterns.some(isMediaJob)) continue;
 				if (resolvesForKindRole(selectorStr, providerScopedPool(modelRegistry, patterns))) continue;
 				kindRoleCatalog ??= modelRegistry.getAll("all");
 				if (resolvesForKindRole(selectorStr, kindRoleCatalog)) continue;

@@ -185,7 +185,6 @@ function surface({ image, speechTts, speechStt, openrouterVideo, kinds, extensio
 			speech_local: speechTts.includes("local-inference"),
 			stt_local: speechStt.includes("local-inference"),
 			kinds: MEDIA_KINDS.filter(kind => kinds.includes(kind) || extensionJobs?.includes(kind)).join(", "),
-			extension_jobs: !!extensionJobs?.length,
 		},
 	};
 }

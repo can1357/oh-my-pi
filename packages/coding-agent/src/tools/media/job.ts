@@ -8,8 +8,9 @@ import { peekStencilAuth } from "../../stencil/credential";
 import { MediaClient, type MediaJob, type MediaJobClient, type MediaModel } from "../../stencil/media-client";
 import { MEDIA_KINDS, type MediaKind } from "../../stencil/media-roster";
 import type { MediaContext } from "../media-context";
-import { ToolError } from "../tool-errors";
-import { extensionClientFor, listExtensionModels } from "./extension-client";
+import { renderError, ToolError } from "../tool-errors";
+import { extensionClient, listExtensionModels } from "./extension-client";
+import { extensionModelTarget, type ExtensionTarget, extensionTarget } from "./extension-definition";
 import { deliverHostedJob, prepareHostedInput, runHostedJob } from "./job-runner";
 import { getModelSchema } from "./schema-cache";
 import { formatAdjustmentsLine, type MediaActionOutcome, mediaOutputOption } from "./types";
@@ -38,7 +39,8 @@ export type ModelDescription = Omit<MediaModel, "id"> & {
 	schema: Record<string, unknown>;
 };
 
-type ModelPage = { models: MediaModel[]; nextCursor?: string };
+/** `note` says what is missing from `models`. */
+type ModelPage = { models: MediaModel[]; nextCursor?: string; note?: string };
 
 function jobOption(value: unknown, name: string): boolean {
 	if (value == null || value === true || value === 1) return true;
@@ -103,9 +105,9 @@ function hostedClient(ctx: MediaContext): MediaClient {
 	});
 }
 
-/** The service a model or job id belongs to. */
-function clientFor(id: string, ctx: MediaContext): MediaJobClient {
-	return extensionClientFor(id, ctx) ?? hostedClient(ctx);
+/** The service of a model or job id: the extension `target` it belongs to, else Stencil Cloud. */
+function clientFor(target: ExtensionTarget | undefined, ctx: MediaContext): MediaJobClient {
+	return target ? extensionClient(target, ctx) : hostedClient(ctx);
 }
 
 function requireString(params: Record<string, unknown>, key: string, what: string): string {
@@ -211,15 +213,26 @@ export async function mediaJobModels(
 			hosted = false;
 		}
 	}
+	let note: string | undefined;
 	if (hosted) {
-		const page = await hostedClient(ctx).listModels(
-			{ ...filter, cursor: hostedCursor, limit: limit - models.length },
-			signal,
-		);
-		models.push(...page.models);
-		nextCursor = page.nextCursor;
+		try {
+			const page = await hostedClient(ctx).listModels(
+				{ ...filter, cursor: hostedCursor, limit: limit - models.length },
+				signal,
+			);
+			models.push(...page.models);
+			nextCursor = page.nextCursor;
+		} catch (error) {
+			if (models.length === 0 || signal?.aborted) throw error;
+			note = `Stencil Cloud models could not be listed: ${renderError(error)}`;
+		}
 	}
-	return jobOutcome({ models, nextCursor }, modelListing(models, nextCursor), params.silent === true);
+	const listing = modelListing(models, nextCursor);
+	return jobOutcome(
+		{ models, nextCursor, ...(note !== undefined && { note }) },
+		note === undefined ? listing : `${listing}\n${note}`,
+		params.silent === true,
+	);
 }
 
 /** Inspect and summarize a hosted model's input schema (cached in memory). */
@@ -229,7 +242,7 @@ export async function mediaJobSchema(
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<ModelDescription>> {
 	const model = requireString(params, "model", "model");
-	const client = clientFor(model, ctx);
+	const client = clientFor(extensionModelTarget(ctx.modelRegistry, model), ctx);
 	const entry = await getModelSchema(client, model, signal);
 	const details: ModelDescription = {
 		model: entry.id,
@@ -252,7 +265,7 @@ async function startJob(
 	signal?: AbortSignal,
 ) {
 	const model = requireString(params, "model", "model");
-	const client = clientFor(model, ctx);
+	const client = clientFor(extensionModelTarget(ctx.modelRegistry, model), ctx);
 	const cwd = ctx.sessionManager.getCwd();
 	const heal = jobOption(params.heal, "heal");
 	const prepared = await prepareHostedInput(client, model, requireInput(params), { heal }, cwd, signal);
@@ -311,7 +324,7 @@ export async function mediaJobGet(
 	const wait = jobOption(params.wait, "wait");
 	const outputPath = mediaOutputOption(params);
 	const cwd = ctx.sessionManager.getCwd();
-	const client = clientFor(id, ctx);
+	const client = clientFor(extensionTarget(ctx.modelRegistry, id), ctx);
 	const found = await client.findJob(id, signal);
 	if (wait || found.status === "succeeded") {
 		const job = await client.wait(found, signal);
@@ -347,7 +360,7 @@ export async function mediaJobCancel(
 	signal?: AbortSignal,
 ): Promise<AgentToolResult<JobHandle>> {
 	const id = requireString(params, "id", "job id");
-	const client = clientFor(id, ctx);
+	const client = clientFor(extensionTarget(ctx.modelRegistry, id), ctx);
 	const job = await client.cancel(id, signal);
 	const details: JobHandle = {
 		jobId: job.id,

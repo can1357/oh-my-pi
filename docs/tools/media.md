@@ -52,7 +52,11 @@ modelRoles:
   dictation: studio/transcribe
 ```
 
-An explicit `model` wins. Otherwise the matching role can name one selector or an ordered list. Job routing skips unavailable entries before submission, not after a provider may have billed a job. `music` applies only to `media.audio.music`, `audio` only to `media.audio.sfx`. `video` applies only to `media.video.gen` and `videoEdit` only to `media.video.edit`; neither stands in for the other, and extending, upscaling, lip-syncing or interpolating a video uses neither. `mesh` applies only to `media.mesh.gen`. With no role, the existing input-based defaults apply:
+An explicit `model` wins. Otherwise the matching role can name one selector or an ordered list. Job routing skips unavailable entries before submission, not after a provider may have billed a job. `music` applies only to `media.audio.music`, `audio` only to `media.audio.sfx`. `video` applies only to `media.video.gen` and `videoEdit` only to `media.video.edit`; neither stands in for the other, and extending, upscaling, lip-syncing or interpolating a video uses neither. `mesh` applies only to `media.mesh.gen`.
+
+When no listed entry can run, `video` uses the default model of a provider the role names, `speech` and `dictation` that or the on-device model. `image` tries the other image models of the catalog, whichever provider they belong to, but no hosted `fal/` default unless the role names Stencil Cloud; if it lists an extension or `fal/` job model, it fails instead. `videoEdit`, `music`, `audio` and `mesh` fail. `/model` lists catalog models only, so set those four roles, and any extension or `fal/` job model, in `config.yml`.
+
+With no role, the existing input-based defaults apply:
 
 - `media.image.gen(prompt)` and `media.image.edit(images, prompt)` use the image role, the active provider's image candidates and configured fallbacks. For multiple references, identify `Image 1`, `Image 2`, etc. in the prompt. Dedicated operations like `removeBg(image)` use hosted models. `edit` with a `mask` uses inpainting.
 - `media.speech.speak(text)` uses the speech role, including local Phonon (English WAV), xAI, Xiaomi and OpenAI-compatible voices. `voice` and `speed` override local settings. For hosted speech, both `tts` and `audio` catalog entries can speak, including `fal/gemini-tts` and `fal/elevenlabs/tts/eleven-v3`. `transcribe(audio)` supports on-device dictation, compatible transcription providers and hosted recognizers. It returns `text` and available timing data. Spoken replies and `omp say` do not require eval.

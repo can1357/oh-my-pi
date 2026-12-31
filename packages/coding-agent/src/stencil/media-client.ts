@@ -17,7 +17,7 @@ import { ternStencilToken } from "./tern";
 /** Bound on one request that only reads or changes a record. */
 const REQUEST_TIMEOUT_MS = 30_000;
 /** Bound on one submission, which Cloud prices before it answers. */
-const SUBMIT_TIMEOUT_MS = 120_000;
+export const SUBMIT_TIMEOUT_MS = 120_000;
 /** Attempts at one submission; every one sends the same idempotency key, so at most one job runs. */
 const SUBMIT_ATTEMPTS = 4;
 const SUBMIT_RETRY_MS = 1_000;

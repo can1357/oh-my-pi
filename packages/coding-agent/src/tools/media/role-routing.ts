@@ -1,12 +1,14 @@
 /** Resolve an action's model before any schema fetch, file upload or billable request. */
 import { modelKind } from "@oh-my-pi/pi-catalog/types";
+import { STENCIL_PROVIDER } from "@oh-my-pi/pi-catalog/wire/stencil-cloud";
 import { cfgOffline } from "../../config/auxiliary-model-policy";
 import { resolveConfiguredModelPatterns, resolveModelRoleValue } from "../../config/model-resolver";
+import type { Settings } from "../../config/settings";
 import { cfgRetryFallbackChains } from "../../session/settings";
 import type { MediaKind } from "../../stencil/media-roster";
 import { ToolError } from "../tool-errors";
-import { type ExtensionMediaClient, extensionClientFor } from "./extension-client";
-import { extensionTarget } from "./extension-definition";
+import { type ExtensionMediaClient, extensionClient } from "./extension-client";
+import { extensionModelTarget } from "./extension-definition";
 import { type MediaAvailability, type MediaContext, normalizeHostedModelId } from "./types";
 
 /** A generation role never takes over a different operation such as stem separation or upscaling. */
@@ -36,6 +38,24 @@ function mediaKind(op: string): MediaKind {
 	return "audio";
 }
 
+/** The selectors `role` names, then those of its fallback chain. */
+function roleSelectors(role: string, settings: Settings): string[] {
+	return [settings.getModelRole(role), cfgRetryFallbackChains.get(settings)[role]].flatMap(value =>
+		resolveConfiguredModelPatterns(value, settings),
+	);
+}
+
+/** Providers `role` names: a default model there bills an account the user chose for the role. */
+export function roleProviders(role: string, settings: Settings): Set<string> {
+	const providers = new Set<string>();
+	for (const selector of roleSelectors(role, settings)) {
+		const slash = selector.indexOf("/");
+		if (normalizeHostedModelId(selector).startsWith("fal/")) providers.add(STENCIL_PROVIDER);
+		else if (slash > 0) providers.add(selector.slice(0, slash));
+	}
+	return providers;
+}
+
 /** No model and no matching role means the existing input-sensitive default is still in charge. */
 export function resolveMediaRoute(
 	op: string,
@@ -46,21 +66,19 @@ export function resolveMediaRoute(
 	const { settings, modelRegistry: registry } = ctx;
 	const explicit = typeof params.model === "string" ? params.model.trim() : "";
 	const role = ROLES[op];
-	const selector = explicit || (role && settings?.getModelRole(role)?.trim());
-	if (!selector) return undefined;
+	if (!explicit && !(role && settings?.getModelRole(role)?.trim())) return undefined;
 	const kind = mediaKind(op);
-	const selectors = resolveConfiguredModelPatterns(selector, settings);
-	if (!explicit && settings && role) {
-		const fallbacks = cfgRetryFallbackChains.get(settings)[role];
-		if (fallbacks?.length) selectors.push(...resolveConfiguredModelPatterns(fallbacks, settings));
-	}
+	const selectors =
+		!explicit && role && settings
+			? roleSelectors(role, settings)
+			: resolveConfiguredModelPatterns(explicit, settings);
 	// Keep the native catalog's local voice, dictation and image fallback policies intact.
 	const catalogRole = kind === "image" || kind === "tts" || kind === "stt";
 	if (
 		catalogRole &&
 		selectors.length &&
 		!selectors.some(id => {
-			const target = extensionTarget(registry, id);
+			const target = extensionModelTarget(registry, id);
 			if (target) {
 				return (
 					target.jobs.models.some(model => model.id === target.id) || !registry.find(target.provider, target.id)
@@ -84,7 +102,7 @@ export function resolveMediaRoute(
 			if (explicit) return undefined; // Keep the action's own login and offline diagnostics.
 			continue;
 		}
-		const target = extensionTarget(registry, id);
+		const target = extensionModelTarget(registry, id);
 		const entry = target?.jobs.models.find(model => model.id === target.id);
 		if (target && (entry || !registry.find(target.provider, target.id))) {
 			if (entry ? entry.kind !== kind : !target.jobs.schema) {
@@ -92,8 +110,7 @@ export function resolveMediaRoute(
 				continue;
 			}
 			try {
-				const client = extensionClientFor(id, ctx);
-				if (client) return { kind: "extension", model: id, client, provider: target.provider };
+				return { kind: "extension", model: id, client: extensionClient(target, ctx), provider: target.provider };
 			} catch (error) {
 				if (!(error instanceof ToolError)) throw error;
 				unavailable = error;

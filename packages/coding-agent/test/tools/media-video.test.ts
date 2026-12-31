@@ -1655,6 +1655,26 @@ describe("media.video", () => {
 				expect(env.submitted.map(job => job.model)).toEqual(["fal/seedvr/upscale/video"]);
 			});
 
+			it.each([
+				["OpenRouter only", OPENROUTER_ONLY],
+				["Stencil too", BOTH],
+			])("falls back to the default model of the role's own provider (%s)", async (_name, available) => {
+				const calls: OpenRouterCall[] = [];
+				const outcome = await env.run(
+					"gen",
+					{ prompt: "waves" },
+					{
+						available,
+						models: [acme, veo],
+						settings: role("openrouter/google/retired"),
+						fetch: openRouterFetch({ calls, submit: completed }),
+					},
+				);
+				expect(outcome.details).toMatchObject({ provider: "openrouter", model: "google/veo-3.1" });
+				expect(calls[0]?.authorization).toBe("Bearer key-openrouter");
+				expect(env.submitted).toHaveLength(0);
+			});
+
 			it("passes over an unknown provider only for another listed model", async () => {
 				const calls: OpenRouterCall[] = [];
 				const options = {
