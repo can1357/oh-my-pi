@@ -975,6 +975,79 @@ describe("BtwController", () => {
 			});
 		});
 
+		/**
+		 * A topic only main's saved history holds: its card comes back folded, and a settled follow-up makes it
+		 * the card the fold key acts on.
+		 */
+		async function savedFollowUp(
+			manager: SessionManager,
+			ctx: Ctx,
+			controller: BtwController,
+			main: { pending: PromiseWithResolvers<TurnResult>; turn: Turn },
+		) {
+			const store = await BtwHistoryStore.open(manager.getArtifactsDir()!);
+			await store.upsert({
+				id: "saved-topic",
+				leafId: null,
+				question: "Saved question?",
+				answer: "Saved answer",
+				status: "complete",
+				createdAt: 1_000,
+				updatedAt: 1_000,
+			});
+			await controller.placeNotes();
+			const saved = noteIn(ctx.shell);
+			expect(saved.folded).toBe(true);
+			saved.press("btw-reply");
+			expect(await controller.submitFollowUp("Follow up?")).toBe(true);
+			await waitFor(() => main.turn.mock.calls.length === 1);
+			main.pending.resolve(reply("Follow-up answer"));
+			await drain();
+			await controller.flush();
+			return saved;
+		}
+
+		it("folds main's saved card with a follow-up after returning from a parked subagent view", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, main, a } = crew(manager, true);
+				const saved = await savedFollowUp(manager, ctx, controller, main);
+				expect(saved.text()).toContain("Follow up?");
+
+				Object.assign(ctx, { focusedAgentId: a.id, viewSession: a.session });
+				ctx.shell.transcript.stage();
+				ctx.shell.transcript.commit({ parkExcept: new Set() });
+				expect(await controller.start("Alpha question?")).toBe(true);
+				await waitFor(() => a.turn.mock.calls.length === 1);
+				a.pending.resolve(reply("Alpha answer"));
+				await drain();
+				await controller.flush();
+				expect(noteIn(ctx.shell).text()).toContain("Alpha question?");
+
+				Object.assign(ctx, { focusedAgentId: undefined, viewSession: ctx.session });
+				ctx.shell.transcript.unpark();
+				await controller.placeNotes();
+				const restored = noteIn(ctx.shell);
+				expect(restored.text()).toContain("Follow up?");
+				expect(controller.handleFoldKey()).toBe(true);
+				expect(restored.folded).toBe(true);
+				expect(ctx.showStatus).not.toHaveBeenCalledWith("No aside or /btw answer to fold", expect.anything());
+			});
+		});
+
+		it("keeps a saved card with a follow-up foldable after a redraw", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, main } = crew(manager, true);
+				await savedFollowUp(manager, ctx, controller, main);
+
+				ctx.shell.transcript.clear();
+				await controller.placeNotes();
+				const redrawn = noteIn(ctx.shell);
+				expect(redrawn.text()).toContain("Follow up?");
+				expect(controller.handleFoldKey()).toBe(true);
+				expect(redrawn.folded).toBe(true);
+			});
+		});
+
 		it("cancels only the viewed session's question, and all of them when main's session ends", async () => {
 			await withManager(async manager => {
 				const { controller, main, a, b, view, stored } = crew(manager, false);

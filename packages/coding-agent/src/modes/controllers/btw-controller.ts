@@ -1164,12 +1164,22 @@ export class BtwController {
 				this.#mountCard(card, anchors.find(anchor => anchor.at > card.sentAt)?.block);
 			}
 		}
-		// The newest card may be one of the view just left: the fold key acts on this view's.
+		this.#retargetFoldKey();
+	}
+
+	/**
+	 * Points the fold key at this view's newest card on screen: the one it holds may be one of the view just
+	 * left, or one only `#placeNotes` knows. A target this view does not show stays when nothing else does,
+	 * since `#placeNotes` puts the hidden target back right after.
+	 */
+	#retargetFoldKey(): void {
 		const latest = this.#latestEntry.peek();
-		if (!latest || !this.#cardShown(latest)) {
-			const next = this.#cardOrder.peek().findLast(card => this.#cardShown(card));
-			if (next) this.#latestEntry.set(next);
+		if (latest && this.#cardShown(latest)) return;
+		let newest: SideCardView | undefined;
+		for (const card of new Set([...this.#cardOrder.peek(), ...this.#cards.values()])) {
+			if (this.#cardShown(card) && (!newest || card.sentAt >= newest.sentAt)) newest = card;
 		}
+		if (newest) this.#latestEntry.set(newest);
 	}
 
 	/** Whether `card` is in the transcript shown. */
