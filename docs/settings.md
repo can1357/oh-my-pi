@@ -1149,8 +1149,10 @@ If the composer is empty when a turn ends, omp can ask the active model to predi
 | Key                               | Type    | Default | Values                                                                                                                         |
 | --------------------------------- | ------- | ------- | ------------------------------------------------------------------------------------------------------------------------------ |
 | `composer.predictions`            | boolean | `true`  | Show the suggestion as ghost text. `Tab` or `Right` inserts it without sending it. Set to `false` to stop prediction requests. |
-| `composer.predictionAlternatives` | boolean | `false` | Ask for up to four suggestions in the same request instead of one. After inserting one, press `Tab` again to choose another.   |
+| `composer.predictionAlternatives` | boolean | `false` | Ask for up to four distinct suggestions in one request. Press `Down` in an empty composer or click the count to browse.       |
 | `composer.predictionTimeoutMs`    | number  | `15000` | How long to wait for a prediction, in milliseconds. The minimum is `1000`.                                                     |
+
+When there are alternatives, `Up` and `Down` move through the list. `Enter` or `Tab` inserts the highlighted message for editing. `Esc` closes the list without changing your draft. After inserting a suggestion, press `Tab` again to choose another. Browsing uses the suggestions already returned.
 
 ### Providers and services
 

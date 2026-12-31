@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- With `composer.predictionAlternatives` enabled, press `Down` in the empty composer or click the suggestion count to compare follow-ups before inserting one.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

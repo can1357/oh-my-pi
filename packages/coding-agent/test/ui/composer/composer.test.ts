@@ -103,6 +103,123 @@ describe("editing chords", () => {
 		}));
 });
 
+describe("browsing predicted follow-ups", () => {
+	const down = "\x1b[B";
+	const choices = ["run the tests", "check the rollback with the new rows still present", "show the diff"];
+
+	test("browsing leaves history and the draft alone until a choice is inserted", () => {
+		const { composer, type, sent } = make({ history: ["earlier request"] });
+		const accepted: number[] = [];
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted: rank => accepted.push(rank) });
+		type(UP, down);
+		expect(composer.text()).toBe("");
+		expect(composer.completing()).toBe(false);
+		type(down, down, "\x1b");
+		expect(composer.text()).toBe("");
+		expect(accepted).toEqual([]);
+		expect(rows(composer).join("")).toContain("2 more");
+		type(down, UP, "\r");
+		expect(composer.text()).toBe(choices[2]!);
+		type("\t", down, "\x1b");
+		expect(composer.text()).toBe(choices[2]!);
+		type("\t", down, "\t");
+		expect(composer.text()).toBe(choices[0]!);
+		expect(accepted).toEqual([2, 0]);
+		expect(sent).toEqual([]);
+	});
+
+	test("a narrow picker keeps the selected ending visible when suggestions share a prefix", () => {
+		const { composer, type, sent } = make();
+		const offers = ["staging", "production", "development", "the backup"].map(
+			name => `check the latest migration on ${name}`,
+		);
+		composer.setPredictions({ choices: () => offers, shown() {}, accepted() {} });
+		type(down, UP);
+		const frame = plainRows([...paintNode(corpusEnvironment("dark"), composer.node, 30, 7).rows]);
+		expect(frame.length).toBeLessThanOrEqual(7);
+		expect(frame.join("\n")).toContain("4 of 4");
+		expect(frame.join("\n")).toContain("the backup");
+		type("\r");
+		expect(composer.text()).toBe(offers[3]!);
+		expect(sent).toEqual([]);
+	});
+
+	test("the count and a wrapped continuation line are clickable in the terminal", () => {
+		const { composer, sent } = make();
+		composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+		const term = createTestTerminal(() => ({ dock: composer.node }), { columns: 36, rows: 12 });
+		const click = (text: string) => {
+			const screen = term.screen();
+			const row = screen.findIndex(line => line.includes(text));
+			expect(row).toBeGreaterThanOrEqual(0);
+			term.mouse({ row, col: screen[row]!.indexOf(text), button: "left", action: "press", mods: [] });
+		};
+		try {
+			term.focus(composer.field);
+			click("2 more");
+			click("still present");
+			expect(composer.text()).toBe(choices[1]!);
+			expect(sent).toEqual([]);
+		} finally {
+			term.dispose();
+		}
+	});
+
+	test("a retired suggestion cannot be inserted by a late native tap", () => {
+		setNativeRenderingForTest(true);
+		try {
+			const { composer, sent } = make();
+			const offers = signal<readonly string[]>(choices);
+			composer.setPredictions({ choices: offers, shown() {}, accepted() {} });
+			const line = composer.node.children().find(child => child.key() === "line")!;
+			const count = line.children().find(child => child.key() === "predictions")!;
+			bubbleEvent(pathTo([composer.node], count), {
+				type: "action",
+				key: "predictions",
+				act: "composer.predictions",
+				mods: [],
+			});
+			const list = () =>
+				composer.node
+					.children()
+					.find(child => child.kind === "overlay")!
+					.children()[0]!
+					.children()
+					.find(child => child.kind === "list")!;
+			const path = pathTo([composer.node], list());
+			offers.set(["new request", "other request"]);
+			expect(composer.completing()).toBe(false);
+			bubbleEvent(path, { type: "activate", key: "list", item: choices[1]! });
+			expect(composer.text()).toBe("");
+			typeKeys(composer, down);
+			bubbleEvent(pathTo([composer.node], list()), { type: "activate", key: "list", item: "other request" });
+			expect(composer.text()).toBe("other request");
+			expect(sent).toEqual([]);
+		} finally {
+			setNativeRenderingForTest(false);
+		}
+	});
+
+	test("only the rebound Down opens alternatives, never over a partial draft or a single choice", () =>
+		withKeybindings({ "tui.editor.cursorDown": "f2" }, () => {
+			const { composer, type } = make();
+			composer.setPredictions({ choices: () => choices, shown() {}, accepted() {} });
+			type(down);
+			expect(composer.completing()).toBe(false);
+			type("\x1bOQ", down, "\t");
+			expect(composer.text()).toBe(choices[1]!);
+			composer.setText("run");
+			type("\x1bOQ", "\x1b[C");
+			expect(composer.text()).toBe(choices[0]!);
+			composer.setText("");
+			composer.setPredictions({ choices: () => ["just this"], shown() {}, accepted() {} });
+			type("\x1bOQ");
+			expect(composer.completing()).toBe(false);
+			type("\t");
+			expect(composer.text()).toBe("just this");
+		}));
+});
+
 describe("raw field selection", () => {
 	test("Cmd+A replaces the multiline draft even when the composer intercepts a large paste", () => {
 		const { composer, type } = make({ text: "one\ntwo" });

@@ -17,7 +17,7 @@ import {
 import { WORD_COMPLETION_METHODS } from "./view-model/prompt/word-completion";
 import { DEFAULT_MAX_FPS, parseMaxFps } from "../config/frame-rate";
 import { parseSpinnerInterval } from "../config/spinner-interval";
-import { formatKeyHint, formatKeyHints } from "../ui/keys/hints";
+import { actionKey, formatKeyHint, formatKeyHints } from "../ui/keys/hints";
 import { setTightLayout } from "../ui/styles/terminal-padding";
 import { setColorBlindMode, setSymbolPreset, setThemeSlot } from "../ui/theme/service";
 import {
@@ -1657,7 +1657,8 @@ export const cfgComposerPredictionAlternatives = register({
 		group: "Input",
 		label: "Prediction Alternatives",
 		get description() {
-			return `Ask for up to four distinct predictions instead of one, most likely first. The ghost text shows the first one your draft matches; after inserting one, press ${formatKeyHint("tab")} again to pick another. The same single request returns a few more output tokens`;
+			const down = actionKey("tui.editor.cursorDown");
+			return `Ask for up to four distinct predictions in the same request, most likely first. With an empty draft, ${down ? `press ${down} or ` : ""}click the count to browse. Picking a suggestion inserts it without sending`;
 		},
 		condition: "composerPredictionsEnabled",
 	},
