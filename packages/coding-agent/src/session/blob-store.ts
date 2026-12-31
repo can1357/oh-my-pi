@@ -8,7 +8,7 @@ import {
 	isBlobRef,
 	parseBlobRef as parseCanonicalBlobRef,
 } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { isEexist, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { getBlobsDir, isEexist, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { BlobFiles } from "@oh-my-pi/pi-tui/native/blobs";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
@@ -354,6 +354,31 @@ export function terminalBlobFiles(store: BlobStore): BlobFiles {
 			return fsp.realpath(stored.path);
 		},
 	};
+}
+
+/** Originals past this many bytes are not kept: the transcript loads one whole to draw it. */
+const ORIGINAL_IMAGE_LIMIT = 16 * 1024 * 1024;
+
+/**
+ * Stores `bytes`, the picture an image block was shrunk from, and returns the ref for its
+ * `original`. `undefined` when it is too large or cannot be written: the transcript then shows the
+ * shrunk copy.
+ */
+export async function storeOriginalImage(bytes: Uint8Array): Promise<string | undefined> {
+	if (bytes.byteLength > ORIGINAL_IMAGE_LIMIT) return undefined;
+	try {
+		const data = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+		return (await new BlobStore(getBlobsDir()).put(data)).ref;
+	} catch (error) {
+		logger.warn("Failed to keep an image's original", { error: String(error) });
+		return undefined;
+	}
+}
+
+/** The bytes {@link storeOriginalImage} kept under `ref`; `null` once they are gone. */
+export function loadOriginalImage(ref: string): Buffer | null {
+	const hash = parseBlobRef(ref);
+	return hash ? new BlobStore(getBlobsDir()).getSync(hash) : null;
 }
 
 /**
