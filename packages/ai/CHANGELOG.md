@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- OpenCode Go's empty-workspace-balance 402 now triggers usage-limit fallback and credential rotation instead of being treated as an invalid request ([#25215](https://github.com/can1357/oh-my-pi/issues/25215)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

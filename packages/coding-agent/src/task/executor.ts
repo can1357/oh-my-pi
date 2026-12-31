@@ -408,19 +408,30 @@ function resolveSubagentRetryFallbackCandidates(
 function resolveSubagentInheritedRetryFallbackChain(
 	settings: Settings,
 	modelRegistry: ModelRegistry,
-	role: string | undefined,
+	{ id, role, allowedProvider }: { id: string; role?: string; allowedProvider?: string | null },
 ): string[] | undefined {
 	const configuredChains = cfgRetryFallbackChains.get(settings);
-	// An explicitly emptied role chain means "no fallbacks", not "inherit
-	// default" — mirrors expandDefaultRetryFallbackChains.
-	const fallbackChain = (role !== undefined ? configuredChains?.[role] : undefined) ?? configuredChains?.default;
+	// An explicitly emptied role chain means "no fallbacks", not "inherit default".
+	const chainKey = role !== undefined && configuredChains?.[role] != null ? role : "default";
+	const fallbackChain = configuredChains?.[chainKey];
 	if (!Array.isArray(fallbackChain) || !fallbackChain.every(entry => typeof entry === "string")) {
 		return undefined;
 	}
 	const disabledProviders = new Set(cfgDisabledProviders.get(settings));
-	return fallbackChain.filter(entry => {
-		const resolved = resolveModelOverride([entry], modelRegistry, settings);
-		return !resolved.model || !disabledProviders.has(resolved.model.provider);
+	if (disabledProviders.size === 0 && allowedProvider === undefined) return fallbackChain;
+	return fallbackChain.filter(selector => {
+		const provider = resolveModelOverride([selector], modelRegistry, settings).model?.provider;
+		const reason =
+			provider !== undefined && disabledProviders.has(provider)
+				? "disabled-provider"
+				: allowedProvider !== undefined && provider !== allowedProvider
+					? provider === undefined
+						? "unresolved-model"
+						: "offline-provider"
+					: undefined;
+		if (reason === undefined) return true;
+		logger.warn("Subagent retry fallback entry excluded", { id, role: chainKey, selector, reason });
+		return false;
 	});
 }
 
@@ -5862,11 +5873,11 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			const configuredModelPatterns = resolveConfiguredModelPatterns(modelPatterns, settings);
 			const inheritedRetryFallbackChain =
 				configuredModelPatterns.length === 1
-					? resolveSubagentInheritedRetryFallbackChain(
-							subagentSettings,
-							modelRegistry,
-							modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
-						)
+					? resolveSubagentInheritedRetryFallbackChain(subagentSettings, modelRegistry, {
+							id,
+							role: modelRole ?? resolveExplicitModelRole(modelPatterns, subagentSettings),
+							allowedProvider,
+						})
 					: undefined;
 			const {
 				model,
@@ -5952,13 +5963,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				candidates: resolveSubagentRetryFallbackCandidates(modelPatterns, modelRegistry, subagentSettings).filter(
 					candidate => allowedProvider === undefined || candidate.model.provider === allowedProvider,
 				),
-				inheritedFallbackChain:
-					allowedProvider === undefined
-						? inheritedRetryFallbackChain
-						: inheritedRetryFallbackChain?.filter(entry => {
-								const candidate = resolveModelOverride([entry], modelRegistry, subagentSettings).model;
-								return candidate?.provider === allowedProvider;
-							}),
+				inheritedFallbackChain: inheritedRetryFallbackChain,
 				model,
 				authFallbackUsed,
 			});

@@ -16,11 +16,11 @@ import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
 import type { RetryFallbackRole } from "@oh-my-pi/pi-coding-agent/session/retry-fallback-chains";
-import { cfgRetryFallbackChains } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgRetryFallbackChains, type RetrySettings } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { TurnRecovery, type TurnRecoveryHost } from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { type ExecutorOptions, runSubprocess } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
-import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
+import { __resetDirsFromEnvForTests, logger, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import {
 	executorOptions,
@@ -339,6 +339,48 @@ describe("subagent runtime model resolution", () => {
 		expect(chains?.["subagent:pre-expanded"]).toEqual(["task-provider/sonnet"]);
 	});
 
+	it.each([
+		{
+			policy: { disabledProviders: ["fallback"] },
+			excluded: [[FALLBACK, "disabled-provider"]],
+		},
+		{
+			policy: { "models.offline": true },
+			excluded: [
+				[FALLBACK, "offline-provider"],
+				["missing/model", "unresolved-model"],
+			],
+		},
+	])("explains why $policy excludes selectors from the child chain", async ({ policy, excluded }) => {
+		const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+		const backup = "primary/backup";
+		const { chains } = await spawnChild(
+			"filtered-chain",
+			[model("primary", "bad-runtime-model"), model("primary", "backup"), model("fallback", "working-model")],
+			{
+				modelOverride: [PRIMARY],
+				modelRole: "task",
+				parentActiveProvider: "primary",
+				settings: Settings.isolated({
+					modelRoles: { task: PRIMARY },
+					"retry.fallbackChains": { task: [FALLBACK, "missing/model", backup] },
+					...policy,
+				}),
+			},
+		);
+		expect(chains?.["subagent:filtered-chain"]).toEqual(
+			policy["models.offline"] ? [backup] : ["missing/model", backup],
+		);
+		for (const [selector, reason] of excluded) {
+			expect(warn).toHaveBeenCalledWith("Subagent retry fallback entry excluded", {
+				id: "filtered-chain",
+				role: "task",
+				selector,
+				reason,
+			});
+		}
+	});
+
 	it("does not inherit the default chain when multiple requested models collapse to one candidate", async () => {
 		const { chains, role } = await spawnChild("collapsed", [local, sol], {
 			modelOverride: ["missing/provider", "lm-studio/local-reviewer"],
@@ -445,7 +487,11 @@ describe("subagent runtime fallback on a real provider error", () => {
 	 * Spawns a real `pinned-worker` child whose role shares the `default` model. The primary
 	 * fails every request with a retryable error; `default`'s chain names a fallback that yields.
 	 */
-	async function runPinnedWorker(id: string, roleChain: string[] | undefined) {
+	async function runPinnedWorker(
+		id: string,
+		roleChain: readonly string[] | undefined,
+		options?: { failure: string; suppressed: string; fallbackOn: RetrySettings["fallbackOn"] },
+	) {
 		const authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("primary", "test-key");
 		authStorage.keys.setRuntime("fallback", "test-key");
@@ -453,7 +499,7 @@ describe("subagent runtime fallback on a real provider error", () => {
 		const primary = createMockModel({
 			provider: "primary",
 			id: "bad-runtime-model",
-			handler: () => ({ throw: OVERLOADED }),
+			handler: () => ({ throw: options?.failure ?? OVERLOADED }),
 		});
 		const fallback = createMockModel({
 			provider: "fallback",
@@ -463,7 +509,12 @@ describe("subagent runtime fallback on a real provider error", () => {
 					? { content: ["ok"] }
 					: { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "recovered" } }] },
 		});
-		const mocks = [primary, fallback];
+		const cooling = createMockModel({
+			provider: "primary",
+			id: "cooling-model",
+			handler: () => ({ throw: OVERLOADED }),
+		});
+		const mocks = [primary, cooling, fallback];
 		const find = modelRegistry.find.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "find").mockImplementation(
 			(provider, modelId) => mocks.find(m => m.provider === provider && m.id === modelId) ?? find(provider, modelId),
@@ -474,6 +525,7 @@ describe("subagent runtime fallback on a real provider error", () => {
 		);
 		const available = modelRegistry.getAvailable.bind(modelRegistry);
 		vi.spyOn(modelRegistry, "getAvailable").mockImplementation(kind => [...mocks, ...available(kind)]);
+		if (options) modelRegistry.suppressSelector(options.suppressed, Date.now() + 300_000);
 		try {
 			const result = await runSubprocess({
 				cwd: path.join(root, "home", "work"),
@@ -490,6 +542,7 @@ describe("subagent runtime fallback on a real provider error", () => {
 					"compaction.enabled": false,
 					"retry.baseDelayMs": 1,
 					"retry.maxRetries": 2,
+					...(options && { "retry.fallbackOn": options.fallbackOn, "retry.usageAwareFallback": true }),
 					"todo.enabled": false,
 					"todo.reminders": false,
 					"advisor.enabled": false,
@@ -500,7 +553,12 @@ describe("subagent runtime fallback on a real provider error", () => {
 				enableMCP: false,
 				enableIrc: false,
 			});
-			return { result, primaryRequests: primary.calls.length, fallbackRequests: fallback.calls.length };
+			return {
+				result,
+				primaryRequests: primary.calls.length,
+				coolingRequests: cooling.calls.length,
+				fallbackRequests: fallback.calls.length,
+			};
 		} finally {
 			authStorage.close();
 		}
@@ -513,6 +571,36 @@ describe("subagent runtime fallback on a real provider error", () => {
 		expect(result.exitCode).not.toBe(0);
 		expect(result.resolvedModelIsFallback).toBeFalsy();
 		expect(result.error).toContain(OVERLOADED);
+	});
+
+	const coolingSelector = "primary/cooling-model";
+	it.each([
+		{ outcome: "uses the later model", chain: [coolingSelector, FALLBACK], serves: true },
+		{ outcome: "returns the original error when the chain ends", chain: [coolingSelector], serves: false },
+	])("$outcome after an empty-balance 402 and a sibling's cooldown", async ({ chain, serves }) => {
+		const info = vi.spyOn(logger, "info").mockImplementation(() => {});
+		const failure =
+			"402 Your OpenCode Go limit is used up. Use balance is on, but the workspace balance is empty. (type=invalid_request_error)";
+		const { result, primaryRequests, coolingRequests } = await runPinnedWorker("GoBalance", chain, {
+			failure,
+			suppressed: coolingSelector,
+			fallbackOn: "usage-limit",
+		});
+		expect(primaryRequests).toBe(1);
+		expect(coolingRequests).toBe(0);
+		if (serves) {
+			expect(result.exitCode).toBe(0);
+			expect(result.resolvedModel).toBe(FALLBACK);
+		} else {
+			expect(result.exitCode).not.toBe(0);
+			expect(result.error).toContain(failure);
+		}
+		expect(info).toHaveBeenCalledWith("retry_fallback_skipped", {
+			role: "subagent:GoBalance",
+			from: PRIMARY,
+			candidate: coolingSelector,
+			reason: "cooldown",
+		});
 	});
 
 	it("recovers on the inherited default fallback when the role has no chain", async () => {

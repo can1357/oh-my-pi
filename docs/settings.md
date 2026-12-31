@@ -731,6 +731,8 @@ A prefixed wildcard such as `openrouter/google/*` can be used as a chain key or 
 
 A prompt whose active model has no usable credential walks the same chain before it is sent instead of failing with `No API key found`.
 
+Cooldowns stay in memory and are shared by the parent and its subagents when they use the same model registry. A cooled selector stays in the chain: the session logs `retry_fallback_skipped` with reason `cooldown` and checks the next entry. If a provider restriction leaves an inherited selector out of a subagent's chain, the spawn warning names the selector and the reason.
+
 Retry model fallback is not context promotion. `contextPromotion.enabled: false` only disables [context promotion](./models.md#context-promotion) to a model's `contextPromotionTarget`; set `retry.modelFallback: false` to stop `retry.fallbackChains` from switching the active model after provider errors. Same-model retries and compaction remain available.
 
 ### Tools and approvals

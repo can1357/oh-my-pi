@@ -579,6 +579,7 @@ const ERROR_KIND_LABELS: readonly [Flag, string][] = [
 ];
 
 const STATUS_MESSAGE_PATTERNS = [
+	/^(\d{3})\s+\{\s*(?:"|\})/,
 	/\bstatus(?:_code)?[:=]\s*(\d{3})\b/i,
 	/\bstatus\s+(\d{3})\b/i,
 	/\bHTTP\s+(\d{3})\b/i,

@@ -6,6 +6,10 @@
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
+### Fixed
+
+- Logs now explain when retry fallback skips a model on cooldown or leaves a configured selector out of a subagent's chain because of provider restrictions ([#25215](https://github.com/can1357/oh-my-pi/issues/25215)).
+
 ## [19.9.1] - 2026-12-30
 
 ### Added

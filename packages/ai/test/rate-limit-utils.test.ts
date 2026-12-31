@@ -326,6 +326,18 @@ describe("parseRateLimitReason", () => {
 });
 
 describe("isUsageLimit", () => {
+	const goEmptyBalance = "Your OpenCode Go limit is used up. Use balance is on, but the workspace balance is empty.";
+	const goErrorBody = JSON.stringify({ error: { message: goEmptyBalance, type: "invalid_request_error" } });
+	it.each([
+		["plain 402", `402 ${goEmptyBalance} (type=invalid_request_error)`, 402, true],
+		["JSON 402", `402 ${goErrorBody}`, 402, true],
+		["non-402 rejection", `400 ${goErrorBody}`, 400, false],
+		["unrelated JSON 402", `402 ${JSON.stringify({ error: { message: SUBSCRIPTION_REQUIRED } })}`, 402, false],
+	] as const)("classifies the OpenCode Go empty-balance response (%s)", (_, message, status, expected) => {
+		expect(isUsageLimit(new Error(message))).toBe(expected);
+		expect(isBillingCapUsageLimit(status, message)).toBe(expected);
+	});
+
 	it.each([
 		["DashScope TPM throttle", DASHSCOPE_THROTTLE, false],
 		["DashScope TPM throttle on a 429", withStatus(DASHSCOPE_THROTTLE, 429), false],
