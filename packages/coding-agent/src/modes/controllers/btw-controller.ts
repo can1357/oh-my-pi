@@ -1153,9 +1153,15 @@ export class BtwController {
 		const shown = new Set(blocks);
 		const missing = this.#cardOrder.peek().filter(card => !this.#cardShown(card, shown) && this.#returns(card));
 		if (missing.length === 0) return;
+		// A topic asked on a leaf this branch no longer has stays with its own branch, as `#placeNotes` leaves its
+		// history record: the card is kept for the return to that branch, never drawn on this one.
+		const onBranch = new Set(this.#sessionManager.getBranch().map(entry => entry.id));
 		const viewSession = this.#viewSession;
 		let anchors: { at: number; block: TranscriptBlock }[] | undefined;
+		let restored: SideCardView | undefined;
 		for (const card of missing) {
+			const leafId = card.record.peek().leafId;
+			if (leafId !== null && !onBranch.has(leafId)) continue;
 			card.session = viewSession;
 			const at = card.anchor ? blocks.indexOf(card.anchor) : -1;
 			if (at >= 0) this.#mountCard(card, blocks[at + 1]);
@@ -1164,10 +1170,11 @@ export class BtwController {
 				anchors ??= this.#messageAnchors(shown);
 				this.#mountCard(card, anchors.find(anchor => anchor.at > card.sentAt)?.block);
 			}
+			restored = card;
 		}
 		// The newest card may be one of the view just left: the fold key acts on this view's.
 		const latest = this.#latestEntry.peek();
-		if (!latest || !this.#cardShown(latest)) this.#latestEntry.set(missing.at(-1));
+		if (!latest || !this.#cardShown(latest)) this.#latestEntry.set(restored);
 	}
 
 	/** Whether `card` is in the transcript shown. */

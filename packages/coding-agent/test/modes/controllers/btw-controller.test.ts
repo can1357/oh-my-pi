@@ -2680,6 +2680,147 @@ describe("BtwController while working", () => {
 			expect(cardText(ctx, text)).toContain("Not sent");
 	});
 
+	it("keeps a queued message's unsent card out of a subagent's transcript, and back on main's once, through a /btw history open", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		Object.assign(ctx.sessionManager, { getBranch: () => [{ id: "leaf-1" }] });
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("also add new arrivals"))).toBe(true);
+		expect(await controller.askWhileWorking(said("and make it blue"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		controller.endWorkingSpan("stopped");
+		await controller.flush();
+		await drain();
+		expect(cardText(ctx, "and make it blue")).toContain("Not sent");
+
+		// /btw history for a subagent closes the view main's cards live in.
+		ctx.shell.transcript.clear();
+		focus(ctx, focusedSession(answering()));
+		expect(await controller.start("")).toBe(true);
+		expect(transcriptCards(ctx, "and make it blue")).toHaveLength(0);
+
+		// Back on main's rebuilt transcript: once, still unsent.
+		ctx.shell.transcript.clear();
+		Object.assign(ctx, { focusedAgentId: undefined, viewSession: session });
+		await controller.placeNotes();
+		expect(cardText(ctx, "and make it blue")).toContain("Not sent");
+	});
+
+	it("keeps an unsent card when the view is disposed without a session change", async () => {
+		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		Object.assign(ctx.sessionManager, { getBranch: () => [{ id: "leaf-1" }] });
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("also add new arrivals"))).toBe(true);
+		expect(await controller.askWhileWorking(said("and make it blue"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		controller.endWorkingSpan("stopped");
+		await controller.flush();
+		await drain();
+
+		await controller.dispose();
+		ctx.shell.transcript.clear();
+		await controller.placeNotes();
+		expect(cardText(ctx, "and make it blue")).toContain("Not sent");
+	});
+
+	it("keeps earlier runs' answered asides in a plain terminal through a view switch and a /btw history open", async () => {
+		const turn = vi.fn(async (_args: SpanTurnArgs) => reply("Fine."));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		Object.assign(ctx.sessionManager, { getBranch: () => [{ id: "leaf-1" }] });
+		const controller = track(new BtwController(ctx));
+
+		// Two runs, each with an answered aside.
+		expect(await controller.askWhileWorking(said("how's it going?"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		await controller.flush();
+		await drain();
+		controller.endWorkingSpan("finished");
+		expect(await controller.askWhileWorking(said("and now?"))).toBe(true);
+		await until(() => turn.mock.calls.length === 2);
+		await controller.flush();
+		await drain();
+		controller.endWorkingSpan("finished");
+
+		// /btw history for a subagent, then back to main's rebuilt transcript.
+		ctx.shell.transcript.clear();
+		focus(ctx, focusedSession(answering()));
+		expect(await controller.start("")).toBe(true);
+		ctx.shell.transcript.clear();
+		Object.assign(ctx, { focusedAgentId: undefined, viewSession: session });
+		await controller.placeNotes();
+		expect(transcriptCards(ctx, "how's it going?")).toHaveLength(1);
+		expect(transcriptCards(ctx, "and now?")).toHaveLength(1);
+	});
+
+	it("keeps answered asides off a branch rewound past their leaf after a view switch, and back on their own branch", async () => {
+		const turn = vi.fn(async (_args: SpanTurnArgs) => reply("Fine."));
+		const session = fakeSession(turn as unknown as Turn, { prompt: mainPrompt(), isStreaming: true });
+		const ctx = makeCtx(session);
+		const full = [
+			{ id: "leaf-1", type: "message", message: { text: "main before", timestamp: 5 } },
+			{ id: "leaf-2", type: "message", message: { text: "main between", timestamp: 20 } },
+			{ id: "leaf-3", type: "message", message: { text: "main after", timestamp: 35 } },
+			{ id: "leaf-4", type: "message", message: { text: "main last", timestamp: 50 } },
+		];
+		let branch = full;
+		Object.assign(ctx.sessionManager, { getBranch: () => branch });
+		const redraw = () => {
+			ctx.shell.transcript.clear();
+			for (const { message } of branch)
+				ctx.transcriptBlocks.set(
+					message as never,
+					ctx.present(() => jsx("md", { text: message.text })),
+				);
+		};
+		const controller = track(new BtwController(ctx));
+
+		// Two runs, each with an answered aside: at the second and at the fourth entry.
+		ctx.setTestLeafId("leaf-2");
+		expect(await controller.askWhileWorking(said("first aside"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		await controller.flush();
+		await drain();
+		controller.endWorkingSpan("finished");
+		ctx.setTestLeafId("leaf-4");
+		expect(await controller.askWhileWorking(said("second aside"))).toBe(true);
+		await until(() => turn.mock.calls.length === 2);
+		await controller.flush();
+		await drain();
+		controller.endWorkingSpan("finished");
+
+		// /btw history for a subagent, then back to main.
+		ctx.shell.transcript.clear();
+		focus(ctx, focusedSession(answering()));
+		expect(await controller.start("")).toBe(true);
+		Object.assign(ctx, { focusedAgentId: undefined, viewSession: session });
+		redraw();
+		await controller.placeNotes();
+		expect(transcriptCards(ctx, "first aside")).toHaveLength(1);
+		expect(transcriptCards(ctx, "second aside")).toHaveLength(1);
+
+		// /tree rewinds to before the first aside's leaf: neither aside was sent on this branch.
+		branch = full.slice(0, 1);
+		ctx.setTestLeafId("leaf-1");
+		redraw();
+		await controller.placeNotes();
+		expect(transcriptCards(ctx, "first aside")).toHaveLength(0);
+		expect(transcriptCards(ctx, "second aside")).toHaveLength(0);
+
+		// Back on the branch they were sent on.
+		branch = full;
+		ctx.setTestLeafId("leaf-4");
+		redraw();
+		await controller.placeNotes();
+		expect(transcriptCards(ctx, "first aside")).toHaveLength(1);
+		expect(transcriptCards(ctx, "second aside")).toHaveLength(1);
+	});
+
 	it("when main finishes while the first turn is still starting, sends each message exactly once, in order", async () => {
 		const turn = vi.fn((_args: SpanTurnArgs) => Promise.withResolvers<TurnResult>().promise);
 		const prompt = mainPrompt();
