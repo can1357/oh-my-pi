@@ -44,7 +44,7 @@ impl Interp<'_> {
 			let yes = self.with_topic(alias.clone(), |i| {
 				let test = match &call.slot {
 					Some(CallSlot::Block(b)) => match i.numeric_block(b) {
-						Some(v) => v, None => i.run_block(b, Cx::Scalar)?.scalar(),
+						Some(v) => v, None => i.block_value(b, Cx::Scalar)?.scalar(),
 					},
 					Some(CallSlot::Expression(e)) => i.eval_scalar(e)?,
 					_ => Value::Undef,
@@ -69,7 +69,7 @@ impl Interp<'_> {
 	fn map_values(&mut self, call: &Call) -> PResult<Ret> {
 		match &call.slot {
 			Some(CallSlot::Block(b)) => match self.numeric_block(b) {
-				Some(v) => Ok(Ret::One(v)), None => self.run_block(b, Cx::List),
+				Some(v) => Ok(Ret::One(v)), None => self.block_value(b, Cx::List),
 			},
 			Some(CallSlot::Expression(e)) => self.eval(e, Cx::List),
 			_ => Ok(Ret::empty()),
@@ -305,7 +305,33 @@ impl Interp<'_> {
 			&& let Some(order) = self.bounded_integer_order(keys, *descending)? {
 			return Ok((values, order));
 		}
-		let mut order: Vec<_> = (0..values.len()).collect();
+		if fast.is_none() && call.slot.is_some() {
+			// The comparator sees its operands through the current package's `$a` and `$b`.
+			let package = self.package();
+			let (a, b) = (self.glob(&format!("{package}::a")), self.glob(&format!("{package}::b")));
+			let saved = (a.scalar.borrow().clone(), b.scalar.borrow().clone());
+			let result = self.merge_order(values.len(), |this, x, y| {
+				a.scalar.replace(values[x].clone());
+				b.scalar.replace(values[y].clone());
+				this.compare_by(&values[x], &values[y], call.slot.as_ref(), cv.as_ref())
+			});
+			a.scalar.replace(saved.0);
+			b.scalar.replace(saved.1);
+			return result.map(|order| (values, order));
+		}
+		let order = self.merge_order(values.len(), |this, x, y| match &fast {
+			Some(fast) => Ok(fast.cmp(x, y)),
+			None => {
+				let (a, b) = (this.read_sv(&values[x])?, this.read_sv(&values[y])?);
+				Ok(this.stringify(&a)?.cmp(&this.stringify(&b)?))
+			}
+		})?;
+		Ok((values, order))
+	}
+
+	/// The stable order of `len` elements under `compare`.
+	fn merge_order(&mut self, len: usize, mut compare: impl FnMut(&mut Self, usize, usize) -> PResult<Ordering>) -> PResult<Vec<usize>> {
+		let mut order: Vec<_> = (0..len).collect();
 		let mut scratch = Vec::with_capacity(order.len());
 		let mut width = 1;
 		while width < order.len() {
@@ -315,9 +341,7 @@ impl Interp<'_> {
 				let mut l = 0;
 				let mut r = 0;
 				while let (Some(&a), Some(&b)) = (left.get(l), right.get(r)) {
-					let ordering = if let Some(fast) = &fast { fast.cmp(a, b) }
-					else { self.sort_compare(&values[a], &values[b], call.slot.as_ref(), cv.as_ref())? };
-					if ordering == Ordering::Greater { scratch.push(b); r += 1; }
+					if compare(self, a, b)? == Ordering::Greater { scratch.push(b); r += 1; }
 					else { scratch.push(a); l += 1; }
 				}
 				scratch.extend_from_slice(&left[l..]);
@@ -327,7 +351,7 @@ impl Interp<'_> {
 			scratch.clear();
 			width = width.saturating_mul(2);
 		}
-		Ok((values, order))
+		Ok(order)
 	}
 
 	/// Stable counting sort for dense integer keys; the comparator cannot run
@@ -398,31 +422,20 @@ impl Interp<'_> {
 		Some(descending)
 	}
 
-	fn sort_compare(&mut self, a: &Sv, b: &Sv, slot: Option<&CallSlot>, cv: Option<&Cv>) -> PResult<Ordering> {
+	/// Run a sort sub or block on `$a` and `$b`, already set to these elements.
+	fn compare_by(&mut self, a: &Sv, b: &Sv, slot: Option<&CallSlot>, cv: Option<&Cv>) -> PResult<Ordering> {
 		self.poll()?;
-		if slot.is_none() {
-			let a = self.read_sv(a)?;
-			let b = self.read_sv(b)?;
-			return Ok(self.stringify(&a)?.cmp(&self.stringify(&b)?));
-		}
-		let package = self.package();
-		let ga = self.glob(&format!("{package}::a"));
-		let gb = self.glob(&format!("{package}::b"));
-		let old_a = ga.scalar.replace(a.clone());
-		let old_b = gb.scalar.replace(b.clone());
 		let result = if let Some(cv) = cv {
 			let args = if cv.prototype.borrow().as_ref().is_some_and(|p| p.bytes == b"$$") { vec![a.clone(), b.clone()] } else { Vec::new() };
 			self.call_sub(cv, args, Cx::Scalar)
 		} else if let Some(CallSlot::Block(block)) = slot {
 			// A sort block is a sub body: `return` leaves the comparison with its value.
 			self.eval_contexts.push((Cx::Scalar, false));
-			let result = self.run_block(block, Cx::Scalar);
+			let result = self.block_value(block, Cx::Scalar);
 			self.eval_contexts.pop();
 			match result { Err(Flow::Return(v)) => Ok(v), other => other }
 		}
 		else { Err(self.die_msg("Undefined sort subroutine")) };
-		ga.scalar.replace(old_a);
-		gb.scalar.replace(old_b);
 		Ok(self.numify(&result?.scalar())?.to_f64().partial_cmp(&0.0).unwrap_or(Ordering::Equal))
 	}
 }

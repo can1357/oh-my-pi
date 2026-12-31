@@ -169,6 +169,8 @@ async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenO
 		extensionRoots: options.extensionRoots,
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
+		// Side turns pass one fixed request on, whatever they were asked.
+		sideStreamFn: createMockModel({ handler: { content: ["<inject>Check the footer.</inject>"] } }).stream,
 		agentId: id,
 	});
 	sessions.set(id, session);

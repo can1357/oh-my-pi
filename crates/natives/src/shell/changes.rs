@@ -24,7 +24,7 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder, gitconfig_excludes_path};
 use napi::{bindgen_prelude::Buffer, threadsafe_function::ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use omp_vcs::git::GitRepo;
-use omp_vfs::{ChangeCollector, ChangeSink, FileAccess, Fs, TouchRoute};
+use omp_vfs::{ChangeCollector, ChangeSink, FileAccess, Fs, TouchRoute, is_windows_device};
 use parking_lot::Mutex;
 
 use super::{
@@ -304,7 +304,8 @@ const fn access_rank(access: FileAccess) -> u8 {
 /// pipe), not a file whose content the work reads or writes. A path that
 /// cannot be inspected (a URL, an entry about to be created) is a file.
 fn is_stream(path: &Path) -> bool {
-	std::fs::metadata(path).is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
+	is_windows_device(path)
+		|| std::fs::metadata(path).is_ok_and(|meta| !meta.is_file() && !meta.is_dir())
 }
 
 impl ChangeSink for FileChangeSink {

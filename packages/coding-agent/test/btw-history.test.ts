@@ -64,6 +64,9 @@ describe("BtwHistoryStore", () => {
 		const newerB = record("newer-b", { createdAt: 10, updatedAt: 11 });
 		const newerA = record("newer-a", { createdAt: 10, updatedAt: 12, status: "error", error: "Connection lost" });
 		for (const entry of [first, newerB, newerA]) await store.upsert(entry);
+		// Thinking shows while omp runs, and is never written: older builds reject the key.
+		await store.upsert({ ...newerB, thinking: "Hmm" });
+		expect(store.getRecords().find(entry => entry.id === newerB.id)?.thinking).toBe("Hmm");
 		await store.upsert({ ...first, answer: "Revised answer", updatedAt: 20 });
 		await store.flush();
 		expect(await reopen()).toEqual([newerA, newerB, { ...first, answer: "Revised answer", updatedAt: 20 }]);

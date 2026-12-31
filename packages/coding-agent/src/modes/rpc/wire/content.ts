@@ -38,6 +38,10 @@ export const messageDefs = {
 			"detail?": "'auto' | 'low' | 'high' | 'original'",
 			"url?": "string",
 			"providerFile?": JSON_OBJECT,
+			"original?": doc(
+				"string",
+				"Ref (`blob:sha256:<hex>`) of the full-quality picture `data` was shrunk from, in the agent's blob store.",
+			),
 		},
 		"Inline image; also the shape hosts send with prompts.",
 	),
