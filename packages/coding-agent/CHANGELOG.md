@@ -9,6 +9,7 @@
 ### Fixed
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
+- GitHub searches now preserve the time of day for minute and hour offsets such as `30m` and `12h` ([#25218](https://github.com/can1357/oh-my-pi/pull/25218) by [@shoucandanghehe](https://github.com/shoucandanghehe)).
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 
 ## [19.9.1] - 2026-12-30
