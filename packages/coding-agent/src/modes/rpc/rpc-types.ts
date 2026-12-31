@@ -472,6 +472,8 @@ export type RpcSubagentSubscriptionLevel = "off" | "progress" | "events";
 
 export interface RpcSubagentSnapshot {
 	id: string;
+	/** Original agent creation time in Unix milliseconds, not the start of this turn. */
+	createdAt?: number;
 	index: number;
 	agent: string;
 	agentSource: AgentProgress["agentSource"];

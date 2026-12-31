@@ -115,6 +115,24 @@ describe("RPC subagent registry", () => {
 		]);
 	});
 
+	test("keeps original creation on live snapshots and backfills timestamp-less frames", () => {
+		const createdAt = 1_700_000_000_000;
+		const { frames, registry, lifecycle, progress } = tracked("progress");
+		lifecycle({ createdAt });
+		progress();
+		expect(registry.getSubagents()).toMatchObject([{ id: "SubagentA", createdAt }]);
+		// A repeated start and a terminal frame may omit the timestamp; the snapshot supplies it.
+		lifecycle();
+		expect(registry.getSubagents()).toMatchObject([{ id: "SubagentA", createdAt }]);
+		lifecycle({ status: "completed" });
+		expect(frames).toMatchObject([
+			{ payload: { status: "started", createdAt } },
+			{ type: "subagent_progress", payload: { createdAt } },
+			{ payload: { status: "started", createdAt } },
+			{ payload: { status: "completed", createdAt } },
+		]);
+	});
+
 	test.each<{ command: RpcSessionChangeCommand; session: Partial<RpcSessionChangeSession>; data: object }>([
 		{
 			command: { type: "new_session", parentSession: "/tmp/parent.jsonl" },

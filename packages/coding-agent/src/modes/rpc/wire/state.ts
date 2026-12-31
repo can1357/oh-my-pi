@@ -511,6 +511,7 @@ export const stateDefs = {
 			"Latest positions from the subagent's progress frames; absent until its session reports.",
 		),
 		"parentToolCallId?": "string",
+		"createdAt?": doc("number.integer", "Original agent creation time in Unix milliseconds, shared by all turns."),
 	},
 	SubagentMessages: doc(
 		{

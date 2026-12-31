@@ -186,6 +186,7 @@ export async function startExtensionAgent(
 			recentOutput: [...progress.recentOutput],
 		};
 		const payload: SubagentProgressPayload = {
+			createdAt: ref.createdAt,
 			index: 0,
 			agent,
 			agentSource: "user",
@@ -201,6 +202,7 @@ export async function startExtensionAgent(
 	const lifecycleFrame = (status: SubagentLifecyclePayload["status"]): void => {
 		const payload: SubagentLifecyclePayload = {
 			id,
+			createdAt: ref.createdAt,
 			agent,
 			agentSource: "user",
 			...(description ? { description } : {}),

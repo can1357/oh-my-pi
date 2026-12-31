@@ -305,6 +305,8 @@ export function isWaitingOnOwnWork(progress: AgentProgress | undefined): boolean
 export interface SingleResult {
 	index: number;
 	id: string;
+	/** Original agent creation time in Unix milliseconds, when known. */
+	createdAt?: number;
 	agent: string;
 	agentSource: AgentSource;
 	task: string;
