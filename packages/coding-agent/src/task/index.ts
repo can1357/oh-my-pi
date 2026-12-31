@@ -262,9 +262,11 @@ function renderDescription(options: TaskDescriptionOptions): string {
 /**
  * The model candidates an agent's override or frontmatter configures, in the order the spawn
  * tries them, with role aliases expanded (`@slow` names models, not the role's usual one).
- * `modelRole` is set only when the whole selector is one role alias. Static config only, so
- * the description stays prompt-cache stable; which candidate is available is decided at spawn.
- * Empty when the agent follows the caller's model.
+ * `modelRole` is set only when the whole selector is one role alias. Agents that follow the
+ * caller's model have no candidate list.
+ *
+ * The list reflects configuration only. Model selection happens at spawn, but the advertised
+ * tools reflect live availability when the description is rendered.
  */
 function configuredAgentModels(
 	agent: AgentDefinition,

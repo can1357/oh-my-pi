@@ -844,7 +844,7 @@ async function buildBuiltinToolPlan(
 		}
 	}
 	// Keep edit and its bash fallback consistent with this plan's names throughout reconciliation.
-	const editMode = cfgEditMode.get(session.settings);
+	const plan = { allowEval, editMode: cfgEditMode.get(session.settings), enableLsp };
 	const isToolAllowed = (name: string) => {
 		// Never in the default set. Explicitly activatable while goal.enabled and
 		// no goal record exists yet — /guided-goal enables it so the agent can
@@ -866,7 +866,7 @@ async function buildBuiltinToolPlan(
 		) {
 			return false;
 		}
-		return isBuiltinToolEnabled(session, name, allowEval, editMode, enableLsp);
+		return isBuiltinToolEnabled(session, name, plan);
 	};
 	if (includeYield && requestedTools && !requestedTools.includes("yield")) {
 		requestedTools.push("yield");

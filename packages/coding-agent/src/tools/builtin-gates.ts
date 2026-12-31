@@ -17,17 +17,15 @@ export function canUseTaskTool(session: Pick<ToolSession, "settings" | "taskDept
 export function isBuiltinToolEnabled(
 	session: Pick<ToolSession, "settings" | "cwd" | "taskDepth" | "enableLsp" | "modelRegistry" | "getActiveModel">,
 	name: string,
-	allowEval?: boolean,
-	editMode?: EditModeSetting,
-	enableLsp?: boolean,
+	plan?: { allowEval: boolean; editMode: EditModeSetting; enableLsp: boolean },
 ): boolean {
 	if (name === "find") return isFindEnabled(session);
 	if (name === "task") return canUseTaskTool(session);
-	if (name === "lsp" && (enableLsp ?? session.enableLsp) === false) return false;
+	if (name === "lsp" && (plan?.enableLsp ?? session.enableLsp) === false) return false;
 	if (name === "eval") {
-		if (allowEval !== undefined) return allowEval;
+		if (plan) return plan.allowEval;
 		const backends = resolveAdvertisedEvalBackends(session);
 		return backends.js || backends.python;
 	}
-	return settingsAllowTool(session.settings, name, editMode);
+	return settingsAllowTool(session.settings, name, plan?.editMode);
 }
