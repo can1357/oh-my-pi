@@ -2,8 +2,10 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { isRecord, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { rejectionOf } from "./helpers/rejection";
+
+const FIXTURE = path.join(import.meta.dir, "fixtures", "fork-rpc-agent.ts");
 
 describe("RPC local:// files", () => {
 	let client: RpcClient;
@@ -13,7 +15,7 @@ describe("RPC local:// files", () => {
 		temp = TempDir.createSync("omp-rpc-local-");
 		const directory = temp.path();
 		client = new RpcClient({
-			command: [process.execPath, path.join(import.meta.dir, "fixtures", "fork-rpc-agent.ts"), directory],
+			command: [process.execPath, FIXTURE, directory],
 			cwd: directory,
 			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1" },
 		});
@@ -43,7 +45,9 @@ describe("RPC local:// files", () => {
 
 		const root = await localRoot();
 		// Names a plain `local://${name}` address would misread.
-		const names = ["14.log", "plans/a b.md", "100%25.md", "a#b?c.md", " padded.md "];
+		const names = ["14.log", "plans/a b.md", "100%25.md", "a#b.md", "..notes.md", "plans/..draft.md"];
+		// Windows filenames cannot contain `?` or end with a space.
+		if (process.platform !== "win32") names.push("a?b.md", " padded.md ");
 		for (const [index, name] of names.entries()) await put(root, name, 1000 - index);
 
 		const files = await client.getLocalFiles();
@@ -70,11 +74,39 @@ describe("RPC local:// files", () => {
 			["link.md", /escapes/],
 			["../../outside.md", /./],
 			["skill://caveman", /./],
-			[7 as unknown as string, /`target` must be a string/],
 		] as const) {
 			expect(await rejectionOf(client.resolveLocalFile(target))).toMatchObject({
 				message: expect.stringMatching(message),
 			});
+		}
+	}, 30_000);
+
+	test("refuses a target that is not a string", async () => {
+		const child = Bun.spawn([process.execPath, FIXTURE, temp.path()], {
+			cwd: temp.path(),
+			env: { ...process.env, PI_CODING_AGENT_DIR: temp.path(), PI_NO_TITLE: "1" },
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "ignore",
+		});
+		try {
+			child.stdin.write(`${JSON.stringify({ id: "bad", type: "resolve_local_file", target: 7 })}\n`);
+			child.stdin.flush();
+			const answer = async () => {
+				for await (const frame of readJsonl<unknown>(child.stdout)) {
+					if (isRecord(frame) && frame.id === "bad") return frame;
+				}
+				return undefined;
+			};
+			expect(await withTimeout(answer(), 15_000, "No answer to resolve_local_file")).toMatchObject({
+				type: "response",
+				command: "resolve_local_file",
+				success: false,
+				error: expect.stringMatching(/`target` must be a string/),
+			});
+		} finally {
+			child.kill("SIGKILL");
+			await child.exited;
 		}
 	}, 30_000);
 
