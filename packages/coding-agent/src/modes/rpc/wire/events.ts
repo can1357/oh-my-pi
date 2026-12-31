@@ -166,7 +166,7 @@ export const eventDefs = {
 			name: doc("string", "The advisor's name, as listed in the session state's `advisors`."),
 			reviewing: "boolean",
 		},
-		"An advisor started or finished reviewing. It also finishes when it runs out of quota, stops after errors, is reset, or is turned off.",
+		"An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped.",
 	),
 	AdvisorCatchupStartEvent: doc(
 		{

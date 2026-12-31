@@ -982,7 +982,7 @@ Common event types:
 - `retry_fallback_applied`, `retry_fallback_succeeded`
 - `model_changed`, `thinking_level_changed`, `config_warnings_changed`
 - `advisor_cost_changed`, `advisor_yielded`
-- `advisor_reviewing_changed` (`name`, `reviewing`: that advisor started or finished reviewing; an advisor that runs out of quota, stops after errors, is reset, or is turned off also finishes)
+- `advisor_reviewing_changed` (`name`, `reviewing`: that advisor started or stopped reviewing; `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped)
 - `advisor_catchup_start` (`advisors`: the named advisors the run is parked on), `advisor_catchup_end`
 - `ttsr_triggered` (rule injection)
 - `todo_reminder`, `todo_auto_clear`, `todo_updated` (`phases`: the list after a change made outside the `todo` tool result, such as a `todo` call inside an eval cell, `/todo`, or `set_todos`)

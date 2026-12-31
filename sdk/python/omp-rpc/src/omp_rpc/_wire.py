@@ -1457,7 +1457,7 @@ class AdvisorYieldedEvent:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class AdvisorReviewingChangedEvent:
-    """An advisor started or finished reviewing. It also finishes when it runs out of quota, stops after errors, is reset, or is turned off."""
+    """An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped."""
     type: Literal["advisor_reviewing_changed"] = "advisor_reviewing_changed"
     name: str
     """The advisor's name, as listed in the session state's `advisors`."""
@@ -4693,7 +4693,7 @@ class WireClient:
         return self._listen("advisor_yielded", listener)
 
     def on_advisor_reviewing_changed(self, listener: Callable[[AdvisorReviewingChangedEvent], None]) -> Callable[[], None]:
-        """Subscribe to `advisor_reviewing_changed`: An advisor started or finished reviewing. It also finishes when it runs out of quota, stops after errors, is reset, or is turned off."""
+        """Subscribe to `advisor_reviewing_changed`: An advisor started or stopped reviewing. `false` means only that no review is active, not that one completed: the work can still be waiting for a later review, or have been dropped."""
         return self._listen("advisor_reviewing_changed", listener)
 
     def on_advisor_catchup_start(self, listener: Callable[[AdvisorCatchupStartEvent], None]) -> Callable[[], None]:

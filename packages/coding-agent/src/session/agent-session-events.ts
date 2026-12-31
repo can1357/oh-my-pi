@@ -97,8 +97,9 @@ export type AgentSessionEvent =
 	| { type: "config_warnings_changed" }
 	| { type: "advisor_cost_changed" }
 	| { type: "advisor_yielded" }
-	// The named advisor started or finished reviewing; it also finishes when it
-	// stops with reviews left (quota, repeated failures) or is reset or turned off.
+	// The named advisor started or stopped reviewing. `false` means only that no
+	// review is active, not that one completed: the work can still be waiting for
+	// a later review, or have been dropped.
 	| { type: "advisor_reviewing_changed"; name: string; reviewing: boolean }
 	// The primary loop is parked at a turn boundary until the listed advisors
 	// catch up on their review (`advisor.syncBacklog`); the matching end follows
