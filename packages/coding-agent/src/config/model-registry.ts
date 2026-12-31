@@ -477,6 +477,8 @@ type TaggedModel = Model<Api> & {
 /** Age past which a cached provider slice reads as stale. */
 const STANDARD_MODEL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 
+const STARTUP_MODEL_CACHE_PROVIDER_IDS_LOOKUP: ReadonlySet<string> = new Set(STARTUP_MODEL_CACHE_PROVIDER_IDS);
+
 /**
  * Records `state` on `row` under `key`. Non-enumerable: object spreads that
  * derive a new row from `row` must not carry its memo along.
@@ -773,6 +775,8 @@ export class ModelRegistry {
 	#runtimeDiscoveries = new Map<string, NonNullable<ProviderConfigInput["discoverModels"]>>();
 	#runtimeProvidersBySource: Map<string, Set<string>> = new Map();
 	#runtimeProviderSourceByName: Map<string, string> = new Map();
+	/** Runtime providers with more than request handlers registered: clearing one takes the full cleanup and a catalog rebuild. */
+	#fullCleanupProviders: Set<string> = new Set();
 	// Runtime model managers registered by extensions via fetchDynamicModels.
 	// Keyed by provider name; use the same SQLite cache path as builtins.
 	#runtimeModelManagers: Map<string, { options: ModelManagerOptions<Api>; sourceId: string }> = new Map();
@@ -1159,10 +1163,10 @@ export class ModelRegistry {
 				this.#unregisterProvider(change.name);
 				return;
 			case "clearSources":
-				this.#clearSourceRegistrations(change.sourceIds);
+				this.#clearSourceRegistrations(change.sourceIds, change.handlersOnly);
 				return;
 			case "syncSources":
-				this.#syncExtensionSources(change.activeSourceIds);
+				this.#syncExtensionSources(change.activeSourceIds, change.handlersOnly);
 				return;
 			case "reload":
 				this.#reloadStaticModels({ force: true });
@@ -3572,13 +3576,58 @@ export class ModelRegistry {
 		);
 	}
 
+	/**
+	 * `discovery` without the cache hits of built-in providers that have no
+	 * credential. Nothing can call their models, and building thousands of rows
+	 * for them is most of the work of a warm launch, so until something composes
+	 * the full catalog they stay in the model cache: their slice is pending
+	 * again, and the first reader loads it through {@link #getCachedStandardModels}.
+	 * Rows a provider just returned land as usual.
+	 */
+	#withoutUnavailableCacheHits(discovery: BuiltInDiscoveryResult): BuiltInDiscoveryResult {
+		if (this.#hasFullSnapshot || this.#owner) return discovery;
+		const isAvailable = this.#createProviderAvailabilityCheck();
+		const landed = new Set(this.#runtimeDiscoveredModels.map(model => model.provider));
+		const deferred = new Set<string>();
+		for (const provider of new Set(discovery.models.map(model => model.provider))) {
+			if (
+				this.#providerDiscoveryStates.get(provider)?.source !== "cache" ||
+				// Fetched by this pass; a lazy cache read since then may have rewritten the state.
+				discovery.replaceRuntimeProviders.has(provider) ||
+				!STARTUP_MODEL_CACHE_PROVIDER_IDS_LOOKUP.has(provider) ||
+				isCredentialScopedModelCacheProvider(provider) ||
+				this.#runtimeModelManagers.has(provider) ||
+				this.#replacedCacheProviders.has(provider) ||
+				landed.has(provider) ||
+				isAvailable(provider) ||
+				this.#hasStartupDiscoveryAuth(provider)
+			) {
+				continue;
+			}
+			deferred.add(provider);
+			// A slice read before this pass may predate the cached row the pass just read.
+			this.#cachedStandardModelsByProvider.delete(provider);
+			this.#cachedAuthoritativeProviders.delete(provider);
+			this.#pendingStandardCacheProviders.add(provider);
+			this.#invalidateProviderModelCache(provider);
+		}
+		if (deferred.size === 0) return discovery;
+		const kept = (provider: string) => !deferred.has(provider);
+		return {
+			models: discovery.models.filter(model => kept(model.provider)),
+			authoritativeProviders: new Set([...discovery.authoritativeProviders].filter(kept)),
+			replaceRuntimeProviders: discovery.replaceRuntimeProviders,
+		};
+	}
+
 	/** Prepares and lands discovery results, after every landing already under way. */
 	async #landDiscoveryPass(
 		configuredDiscoveryResults: readonly ConfiguredDiscoveryPassResult[],
-		builtInDiscovery: BuiltInDiscoveryResult,
+		allBuiltInDiscovery: BuiltInDiscoveryResult,
 		metrics: { rows: readonly Model<Api>[]; replace: boolean },
 		startup: StartupModelCachePass | undefined,
 	): Promise<void> {
+		const builtInDiscovery = this.#withoutUnavailableCacheHits(allBuiltInDiscovery);
 		// A pass whose fetch finished while an earlier one still prepares lands after it,
 		// preserving the land order of fetch completion.
 		const precedingLanding = this.#discoveryLandingTail;
@@ -5996,6 +6045,7 @@ export class ModelRegistry {
 	}
 
 	#clearRuntimeProviderState(providerName: string): void {
+		this.#fullCleanupProviders.delete(providerName);
 		this.#runtimeProviderApiKeys.delete(providerName);
 		this.#runtimeProviderOverrides.delete(providerName);
 		this.#independentRuntimeRoutes.delete(providerName);
@@ -6040,10 +6090,22 @@ export class ModelRegistry {
 	clearSourceRegistrations(sourceIds: string | Iterable<string>): void {
 		if (this.#ignoreMirrorLocalChange("clearSourceRegistrations")) return;
 		const ids = typeof sourceIds === "string" ? [sourceIds] : [...sourceIds];
-		this.#runtimeChange({ kind: "clearSources", sourceIds: ids }, () => this.#clearSourceRegistrations(ids));
+		const handlersOnly = this.#handlersOnlyProviders();
+		this.#runtimeChange({ kind: "clearSources", sourceIds: ids, handlersOnly }, () =>
+			this.#clearSourceRegistrations(ids, handlersOnly),
+		);
 	}
 
-	#clearSourceRegistrations(sourceIds: readonly string[]): void {
+	/**
+	 * Providers whose registrations only installed request handlers, which no model row is built from. A child session
+	 * rebinds its parent's extensions, so such a provider must not cost a catalog rebuild per child. Owner only: a
+	 * mirror gets the list with the change, as its copy of a config lacks the fields that stay on main.
+	 */
+	#handlersOnlyProviders(): string[] {
+		return [...this.#runtimeProviderSourceByName.keys()].filter(name => !this.#fullCleanupProviders.has(name));
+	}
+
+	#clearSourceRegistrations(sourceIds: readonly string[], handlersOnly: readonly string[]): void {
 		let cleared = false;
 		for (const sourceId of sourceIds) {
 			unregisterCustomApis(sourceId);
@@ -6052,18 +6114,23 @@ export class ModelRegistry {
 			if (!sourceProviders || sourceProviders.size === 0) {
 				continue;
 			}
-			// A mirror restores the owner's already-landed discovery layer after replay.
-			// Don't read every startup cache (and ask main for keys) just to discard it.
-			if (!this.#owner) this.#ensureFullSnapshot();
 			this.#runtimeProvidersBySource.delete(sourceId);
 			for (const providerName of sourceProviders) {
 				if (this.#runtimeProviderSourceByName.get(providerName) !== sourceId) {
 					continue;
 				}
 				this.#runtimeProviderSourceByName.delete(providerName);
+				if (handlersOnly.includes(providerName)) {
+					setProviderHooks(providerName, undefined);
+					this.#runtimeRegistrations = this.#runtimeRegistrations.filter(change => change.name !== providerName);
+					continue;
+				}
+				// A mirror restores the owner's already-landed discovery layer after replay.
+				// Don't read every startup cache (and ask main for keys) just to discard it.
+				if (!this.#owner) this.#ensureFullSnapshot();
 				this.#clearRuntimeProviderState(providerName);
+				cleared = true;
 			}
-			cleared = true;
 		}
 		if (cleared) {
 			this.#reloadStaticModels({ force: true, preserveRuntimeDiscovery: true });
@@ -6100,13 +6167,16 @@ export class ModelRegistry {
 	syncExtensionSources(activeSourceIds: string[]): void {
 		if (this.#ignoreMirrorLocalChange("syncExtensionSources")) return;
 		const ids = [...activeSourceIds];
-		this.#runtimeChange({ kind: "syncSources", activeSourceIds: ids }, () => this.#syncExtensionSources(ids));
+		const handlersOnly = this.#handlersOnlyProviders();
+		this.#runtimeChange({ kind: "syncSources", activeSourceIds: ids, handlersOnly }, () =>
+			this.#syncExtensionSources(ids, handlersOnly),
+		);
 	}
 
-	#syncExtensionSources(activeSourceIds: readonly string[]): void {
+	#syncExtensionSources(activeSourceIds: readonly string[], handlersOnly: readonly string[]): void {
 		const activeSources = new Set(activeSourceIds);
 		const inactiveSources = [...this.#registeredProviderSources].filter(sourceId => !activeSources.has(sourceId));
-		this.#clearSourceRegistrations(inactiveSources);
+		this.#clearSourceRegistrations(inactiveSources, handlersOnly);
 		for (const sourceId of inactiveSources) {
 			this.#registeredProviderSources.delete(sourceId);
 		}
@@ -6181,6 +6251,8 @@ export class ModelRegistry {
 			this.#runtimeProvidersBySource.set(sourceId, sourceProviders);
 			this.#runtimeProviderSourceByName.set(providerName, sourceId);
 		}
+		// Before any of its state lands: a registration that throws partway still needs the full cleanup.
+		if (!installsHandlersOnly(config)) this.#fullCleanupProviders.add(providerName);
 
 		if (config.streamSimple && config.api) {
 			const streamSimple = config.streamSimple;
@@ -6551,8 +6623,13 @@ type ModelRegistryMirrorChangeInput =
 			readonly sourceId: string | undefined;
 	  }
 	| { readonly kind: "unregister"; readonly name: string }
-	| { readonly kind: "clearSources"; readonly sourceIds: readonly string[] }
-	| { readonly kind: "syncSources"; readonly activeSourceIds: readonly string[] }
+	/** `handlersOnly`: the owner's {@link ModelRegistry.#handlersOnlyProviders}, so a mirror takes the same path. */
+	| { readonly kind: "clearSources"; readonly sourceIds: readonly string[]; readonly handlersOnly: readonly string[] }
+	| {
+			readonly kind: "syncSources";
+			readonly activeSourceIds: readonly string[];
+			readonly handlersOnly: readonly string[];
+	  }
 	/** A static (models.yml + cache) reload outside the other changes. */
 	| { readonly kind: "reload" }
 	/** A refresh invalidated credential-dependent projections without reloading the static or discovery inputs. */
@@ -6745,6 +6822,21 @@ export interface ProviderDiscoveryContext {
 	/** Base URL configured for the provider, if any. */
 	baseUrl?: string;
 	fetch: FetchImpl;
+}
+
+/** Fields of a provider registration that install a request handler and leave the provider's model rows alone. */
+const kHandlerFields: ReadonlySet<string> = new Set(["api", "streamSimple", "stream", "generateImage"]);
+
+/**
+ * Whether `config` sets handler fields only. An unknown field counts as one that may shape the catalog, and so does
+ * a prototype of its own: registration also reads the fields and getters a config inherits.
+ */
+function installsHandlersOnly(config: ProviderConfigInput): boolean {
+	const prototype: unknown = Object.getPrototypeOf(config);
+	if (prototype !== Object.prototype && prototype !== null) return false;
+	return Object.getOwnPropertyNames(config).every(
+		field => kHandlerFields.has(field) || config[field as keyof ProviderConfigInput] === undefined,
+	);
 }
 
 /** The config's rules as one directive record, without the optional directives this build does not know. */
