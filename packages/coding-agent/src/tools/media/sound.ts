@@ -61,15 +61,6 @@ const sectionSchema = type({
 	"+": "reject",
 });
 const styleList = type("string[]").atMostLength(5);
-const step = "1 <= number.integer <= 128";
-const guidanceScale = type("0 <= number <= 5");
-const samplingSchema = type({
-	"steps?": step,
-	"guidance?": guidanceScale.or(type({ until: step, scale: guidanceScale }).array()),
-	"noise?": "0 <= number <= 100",
-	"transcript?": type({ until: step, keep: "boolean" }).array(),
-	"+": "reject",
-});
 
 // Unknown options are refused: a misspelled one would cost a generation that ignores it.
 const requestOptions = {
@@ -83,7 +74,6 @@ const requestOptions = {
 	"transcriptMode?": "'transcript' | 'description'",
 	"sections?": sectionSchema.array().atLeastLength(1),
 	"seed?": "number.integer >= 0",
-	"sampling?": samplingSchema,
 	"retryId?": text,
 	"+": "reject",
 } as const;
@@ -208,26 +198,11 @@ function validateTimedRows(name: string, rows: readonly { start?: number; end?: 
 	}
 }
 
-function validatePhases(name: string, phases: readonly { until: number }[], steps: number | undefined): void {
-	if (steps === undefined) throw new ToolError(`${name} phases need sampling.steps.`);
-	let last = 0;
-	for (const { until } of phases) {
-		if (until <= last) throw new ToolError(`${name} phases must have increasing until values.`);
-		last = until;
-	}
-	if (last !== steps) throw new ToolError(`The last ${name} phase must end at sampling.steps (${steps}).`);
-}
-
-function validateRequest({ voice, transcript, transcriptMode, sections, sampling }: SoundParams): void {
+function validateRequest({ voice, transcript, transcriptMode, sections }: SoundParams): void {
 	if (voice !== undefined && !voice.trim()) throw new ToolError("voice cannot be empty.");
 	validateTimedRows("transcript", transcript);
 	validateTimedRows("sections", sections);
 	if (transcriptMode && !transcript) throw new ToolError("Omit transcriptMode when transcript is not set.");
-	if (sampling) {
-		const { steps, guidance, transcript: phases } = sampling;
-		if (Array.isArray(guidance)) validatePhases("sampling.guidance", guidance, steps);
-		if (phases) validatePhases("sampling.transcript", phases, steps);
-	}
 }
 
 /** Files a `fetch` call names, as the caller gave them. */
@@ -436,7 +411,6 @@ async function runSound(
 				transcript: request.transcript,
 				transcriptMode: request.transcriptMode,
 				seed: request.seed,
-				sampling: request.sampling,
 				voiceId: request.voice,
 				continueTaskId: earlier?.taskId,
 				retryTaskId: request.retryId,

@@ -3,7 +3,7 @@ Use `media.sound` for a clip that mixes speech, music and effects, for speech in
 Shown for JS; Python uses snake_case keywords (`output_path`, `transcript_mode`, `retry_id`).
 
 ## Methods
-- `await media.sound.gen(prompt, { duration, outputPath?, voice?, transcript?, transcriptMode?, sections?, genres?, instruments?, keywords?, language?, seed?, sampling?, retryId? })`
+- `await media.sound.gen(prompt, { duration, outputPath?, voice?, transcript?, transcriptMode?, sections?, genres?, instruments?, keywords?, language?, seed?, retryId? })`
   - `duration` is required: 0.1 to 180 seconds, in 0.1 s steps. In `prompt`, name foreground and background sounds, mood, distance, reverb, and how sounds enter or fade.
 - `await media.sound.extend(audio, prompt, { after?, outputPath?, … })`
   - Continue an unmodified clip `media.sound` saved, for `after` more seconds (default 15). Takes the options of `gen` except `duration` and `voice`. Saves the earlier clip and the new part as one file, up to 180 s in all.
@@ -35,7 +35,6 @@ await media.sound.extend(intro, "The quiet harbor; then a ship's horn far away",
 ## Notes
 - **Speech:** find a voice first: speech is refused without one. Spoken words go in `text`, directions in brackets. Always give lines `start` and `end`: a clip with untimed lines cannot be extended. Allow only the time the words take, about 15 characters a second: spare time gets filled with made-up words. For murmurs or laughter, use `transcriptMode: "description"` and write prose.
 - **`sections`:** `[{ description, label?, start?, end? }]` gives parts of the clip different content.
-- **`sampling`:** only when the user asks or a take needs tuning: `{ steps?, guidance?, noise?, transcript? }`. `guidance` is 0 to 5 or `[{ until, scale }]`, `transcript` is `[{ until, keep }]`; `until` must increase and end at `steps`.
 - **Levels vary:** check the peak with ffmpeg `volumedetect` and raise a copy. An edited file cannot be extended. To hear a clip, `read` it.
 - **Every generation counts against plan limits.** NEVER repeat a refused, failed or rate-limited request unchanged. On `duration_exceeded`, use less time and no `retryId`.
 - **After a lost connection, a timeout or a cancelled call,** check `clips()` before generating again. Only when the service calls a task unconfirmed, repeat the same request once within 10 minutes with its ID as `retryId`.

@@ -121,22 +121,13 @@ describe("OpenAI Sound client", () => {
 		expect(calls[0]).toMatchObject({ name: "sound.extend_audio", args: { voice_id: "voice_1", transcript } });
 	});
 
-	test("sends every tuning option in the service's own terms", async () => {
+	test("sends a described transcript and a retry in the service's own terms", async () => {
 		const { calls, client } = connect(() => reply({ content: clipContent }));
 		await client.generate({
 			description: "crowd",
 			seconds: 2,
 			transcript: [{ text: "a murmuring crowd" }],
 			transcriptMode: "description",
-			sampling: {
-				steps: 40,
-				guidance: [
-					{ until: 10, scale: 3 },
-					{ until: 40, scale: 1 },
-				],
-				noise: 0,
-				transcript: [{ until: 40, keep: true }],
-			},
 			retryTaskId: TASK,
 		});
 		expect(calls[0]!.args).toEqual({
@@ -144,15 +135,6 @@ describe("OpenAI Sound client", () => {
 			seconds: 2,
 			transcript: [{ text: "a murmuring crowd", throughout: true }],
 			transcript_mode: "description",
-			sampling: {
-				n_steps: 40,
-				audio_guidance: [
-					{ end_step: 10, scale: 3 },
-					{ end_step: 40, scale: 1 },
-				],
-				s_churn: 0,
-				cfg_keep_transcript_schedule: [{ end_step: 40, keep: true }],
-			},
 			retry_task_id: TASK,
 		});
 	});

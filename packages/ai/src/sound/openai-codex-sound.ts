@@ -6,16 +6,7 @@ import { withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { normalizeCodexBaseUrl } from "../usage/openai-codex-base-url";
 import { readOpenAIErrorEnvelope } from "../utils/openai-http";
-import type {
-	SoundClient,
-	SoundClip,
-	SoundLine,
-	SoundOptions,
-	SoundRequest,
-	SoundSampling,
-	SoundSection,
-	SoundVoice,
-} from "./types";
+import type { SoundClient, SoundClip, SoundLine, SoundOptions, SoundRequest, SoundSection, SoundVoice } from "./types";
 
 const HISTORY_LIMIT = 20;
 const SAVED_VOICES_PAGE_LIMIT = 10;
@@ -215,17 +206,6 @@ function encodeTiming({ start, end }: SoundLine | SoundSection): Record<string, 
 	return start === undefined && end === undefined ? { throughout: true } : { start, end };
 }
 
-function encodeSampling({ steps, guidance, noise, transcript }: SoundSampling): Record<string, unknown> {
-	return {
-		n_steps: steps,
-		audio_guidance: Array.isArray(guidance)
-			? guidance.map(phase => ({ end_step: phase.until, scale: phase.scale }))
-			: guidance,
-		s_churn: noise,
-		cfg_keep_transcript_schedule: transcript?.map(phase => ({ end_step: phase.until, keep: phase.keep })),
-	};
-}
-
 function encodeRequest(request: SoundRequest): Record<string, unknown> {
 	const { description, genres, instruments, keywords, language } = request;
 	return {
@@ -239,7 +219,6 @@ function encodeRequest(request: SoundRequest): Record<string, unknown> {
 		transcript: request.transcript?.map(line => ({ text: line.text, ...encodeTiming(line) })),
 		transcript_mode: request.transcriptMode,
 		seed: request.seed,
-		sampling: request.sampling && encodeSampling(request.sampling),
 		voice_id: request.voiceId,
 		retry_task_id: request.retryTaskId,
 	};

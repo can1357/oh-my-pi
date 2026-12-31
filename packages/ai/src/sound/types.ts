@@ -16,18 +16,6 @@ export interface SoundSection {
 	end?: number;
 }
 
-/** Denoising controls. A schedule's phases each run up to and including step `until`, in increasing order. */
-export interface SoundSampling {
-	/** Denoising steps per block. */
-	steps?: number;
-	/** How strongly the audio follows the request, for the whole run or per phase. */
-	guidance?: number | { until: number; scale: number }[];
-	/** Noise added while denoising. */
-	noise?: number;
-	/** Phases in which the unguided comparison also sees the transcript. */
-	transcript?: { until: number; keep: boolean }[];
-}
-
 export interface SoundRequest {
 	description: string;
 	/** Length of the new audio. */
@@ -41,7 +29,6 @@ export interface SoundRequest {
 	/** Whether transcript lines are words to speak (the default) or prose about what is heard. */
 	transcriptMode?: "transcript" | "description";
 	seed?: number;
-	sampling?: SoundSampling;
 	/** Voice that speaks the transcript. Exclusive with {@link continueTaskId}. */
 	voiceId?: string;
 	/** Task whose audio the clip continues. The returned audio holds only the new part. */

@@ -169,7 +169,6 @@ describe("media.sound", () => {
 		await Bun.write(inCwd("not-a-dir"), "x");
 		calls = [];
 
-		const guidance = (...until: number[]) => until.map(end => ({ until: end, scale: 1 }));
 		const badOptions: [Options, string][] = [
 			[{ outputPath: "not-a-dir/a.wav" }, "Cannot use the folder of outputPath"],
 			[{ duration: undefined }, "duration"],
@@ -183,10 +182,6 @@ describe("media.sound", () => {
 			[{ sections: [{ description: "x", start: 2, end: 1 }] }, "end > start"],
 			[{ transcript: [{ text: "Hi", from: 1 }] }, "from"],
 			[{ transcriptMode: "description" }, "Omit transcriptMode"],
-			[{ sampling: { guidance: guidance(10) } }, "need sampling.steps"],
-			[{ sampling: { steps: 20, guidance: guidance(10, 10) } }, "increasing until"],
-			[{ sampling: { steps: 20, guidance: guidance(10, 15) } }, "must end at sampling.steps (20)"],
-			[{ sampling: { steps: 20, transcript: [] } }, "must end at sampling.steps (20)"],
 		];
 		for (const [options, message] of badOptions) {
 			await expect(gen({ outputPath: "a.wav", ...options })).rejects.toThrow(message);
