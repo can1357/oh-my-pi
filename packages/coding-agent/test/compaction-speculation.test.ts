@@ -594,6 +594,44 @@ describe("async speculative compaction", () => {
 		expect(cleared.all).toEqual(fresh);
 	});
 
+	it("keeps a tool batch whole in the kept tail when its results are still being stored", async () => {
+		useModel("openai-codex", "gpt-5.6-sol");
+		const compactSpy = stubCompact(() => ({
+			preserveData: {
+				openaiRemoteCompaction: {
+					version: "v2",
+					provider: model.provider,
+					replacementHistory: [{ type: "compaction_summary", summary: "snapshot" }],
+					usedTokens: 1_000,
+				},
+			},
+		}));
+		const callIds = ["call-1", "call-2"];
+		const batch: AssistantMessage = {
+			...assistantMessage("", model),
+			content: callIds.map(id => ({ type: "toolCall", id, name: "read", arguments: {} })),
+			stopReason: "toolUse",
+		};
+		const [first, second] = callIds.map((toolCallId): ToolResultMessage => ({
+			role: "toolResult",
+			toolCallId,
+			toolName: "read",
+			content: [{ type: "text", text: `content of ${toolCallId}` }],
+			isError: false,
+			timestamp: Date.now(),
+		}));
+		sessionManager.appendMessage(batch);
+		sessionManager.appendMessage(first);
+		// A turn boundary does not wait for the journal: both tools are done, one result is stored.
+		await arm();
+		sessionManager.appendMessage(second);
+		await runThreshold();
+
+		const [{ messagesToSummarize, turnPrefixMessages, recentMessages }] = compactSpy.mock.calls[0];
+		expect([...messagesToSummarize, ...turnPrefixMessages, ...recentMessages]).not.toContainEqual(batch);
+		expect(sessionManager.buildSessionContext().messages.slice(-3)).toEqual([batch, first, second]);
+	});
+
 	it("routes speculative compaction through the session secret boundary", async () => {
 		model = { ...getBundledModel("openai", "gpt-5")!, contextWindow: CONTEXT_WINDOW };
 		authStorage.keys.setRuntime("openai", "test-key");

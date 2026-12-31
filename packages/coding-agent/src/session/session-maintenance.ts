@@ -525,9 +525,9 @@ const BRIDGE_SUMMARY_TOKENS = 5_000;
 
 /**
  * Index of the newest assistant message whose tool calls have not all been answered by a later tool result,
- * or -1. A bridge compaction runs while that call is pending: summarizing the message would record the call
- * as failed (the provider transform pairs it with a synthetic "No result provided"), and the request would no
- * longer match the prefix the cache holds.
+ * or -1. A background compaction can start while that call is pending (a bridge) or its results are still being
+ * stored (a turn boundary does not wait for the journal). Summarizing the message then would record the call as
+ * failed (the provider transform pairs it with a synthetic "No result provided") and part it from its results.
  */
 function findPendingToolCall<T>(items: readonly T[], messageOf: (item: T) => AgentMessage | undefined): number {
 	const answered = new Set<string>();
@@ -3271,11 +3271,11 @@ export class SessionMaintenance {
 		const settings = this.#compactionSettings;
 		const effectiveSettings = resolveMethodSettings(settings, method);
 		const fullBranch = this.#host.sessionManager.getModelBranch();
-		// A bridge runs while a tool call is pending: summarize what preceded the call, which is exactly the
-		// prefix its warm cache entry holds; the call and its coming result stay in the kept tail.
-		const pendingEntry = run.bridge
-			? findPendingToolCall(fullBranch, entry => (entry.type === "message" ? entry.message : undefined))
-			: -1;
+		// Summarize what preceded a call without a stored result; the call and its coming result stay in the
+		// kept tail. For a bridge that is exactly the prefix its warm cache entry holds.
+		const pendingEntry = findPendingToolCall(fullBranch, entry =>
+			entry.type === "message" ? entry.message : undefined,
+		);
 		const branch = pendingEntry < 0 ? fullBranch : fullBranch.slice(0, pendingEntry);
 		const snapshotLeafId = branch[branch.length - 1]?.id;
 		if (!snapshotLeafId) return clear();
