@@ -23,6 +23,7 @@ import type { DictationTarget } from "../../../stt";
 import { sanitizeDisplayLine } from "../../../extensibility/inventory/display-text";
 import { providerDisplayText } from "../../transcript/provider-text";
 import type { SideAnswerSecrets } from "./btw-answer";
+import type { SideThinkingDisplay } from "./btw-thinking";
 import { editLine } from "../settings/line-edit";
 import type { LineValue } from "./common";
 import { matchesSelectCancel, selectKeyId } from "../../../config/keybindings/matchers";
@@ -44,6 +45,8 @@ export interface BtwHistoryOptions {
 	readonly showImages?: Accessor<boolean>;
 	/** How the answers' figures draw; absent: they stay Markdown. */
 	readonly figures?: SideFigureOptions;
+	/** How the turns' thinking shows; absent: in full. */
+	readonly thinking?: SideThinkingDisplay;
 	readonly onClose: () => void;
 	readonly onCopy: (record: BtwHistoryRecord) => void;
 	readonly onCancel: (record: BtwHistoryRecord) => void;
