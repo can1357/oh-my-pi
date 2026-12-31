@@ -123,8 +123,8 @@ export class LeftoverProcessTracker {
 	async #listRoots(sessionId: string): Promise<LeftoverProcess[] | undefined> {
 		const leftovers = this.#listOutsideJobs(sessionId, []);
 		if (leftovers.length === 0) return leftovers;
-		// Services started by the bash tool carry the tag too: only consult the daemon when
-		// there is something to exclude them from.
+		// A job the bash tool started and then registered as a service still carries the tag: only
+		// consult the daemon when there is something to exclude it from.
 		let servicePids: number[];
 		try {
 			servicePids = await listRegisteredServicePids(AbortSignal.timeout(SERVICE_LIST_TIMEOUT_MS));

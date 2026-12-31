@@ -14,6 +14,7 @@
 
 use std::{fs::File, io::Read, path::PathBuf, sync::Arc};
 
+use gix_imara_diff::{Algorithm, Diff, InternedInput};
 use napi::{JsString, bindgen_prelude::*};
 use napi_derive::napi;
 use parking_lot::Mutex;
@@ -94,7 +95,7 @@ pub struct DiffStreamProgress {
 	pub too_large:           bool,
 }
 
-/// Exact line-diff output produced when a [`DiffStream`] finishes.
+/// Line-diff output produced when a [`DiffStream`] finishes.
 #[napi(object)]
 pub struct DiffStreamResult {
 	/// Line-token Myers runs used to align the complete files.
@@ -351,8 +352,9 @@ impl DiffStreamState {
 	}
 }
 
-/// Incrementally ingests old/new text and computes an exact line diff on a
-/// worker thread once both sides finish.
+/// Incrementally ingests old/new text and computes a line diff on a worker
+/// thread once both sides finish, with the limits of
+/// [`structured_patch_hunks`].
 ///
 /// Complete lines are observable during ingestion. Only equal leading lines
 /// are declared stable before EOF; future input can change Myers alignment
@@ -480,7 +482,7 @@ impl DiffStream {
 		}))
 	}
 
-	/// Compute exact Myers runs and unified hunks off the JavaScript thread.
+	/// Compute line runs and unified hunks off the JavaScript thread.
 	#[napi]
 	pub fn finish(&self, context: Option<u32>) -> Result<task::Promise<DiffStreamResult>> {
 		let state = self.state.lock();
@@ -558,6 +560,11 @@ fn stream_result(old_text: &[u16], new_text: &[u16], context: Option<u32>) -> Di
 /// Unified-diff hunks with jsdiff
 /// `structuredPatch(_, _, oldText, newText, _, _, { context }).hunks`
 /// semantics. `context` defaults to 4 like jsdiff.
+///
+/// Past 5,120 added plus removed lines, the hunks still turn the old text into
+/// the new one, but they can differ from jsdiff's. Files with moved or repeated
+/// blocks can then show noticeably more changed lines, and distant edits in
+/// them can end up in one hunk.
 #[napi]
 pub fn structured_patch_hunks(
 	old_text: JsString,
@@ -569,6 +576,60 @@ pub fn structured_patch_hunks(
 	Ok(hunks_and_runs(&old_text, &new_text, context).0)
 }
 
+/// Most added plus removed lines [`line_runs`] diffs exactly.
+const MAX_EXACT_EDITS: usize = 5_120;
+
+/// Line runs matching jsdiff up to [`MAX_EXACT_EDITS`]. The exact diff takes
+/// time quadratic in the edits, so larger ones use a Myers diff with cost
+/// limits like git's.
+fn line_runs(old: &[&[u16]], new: &[&[u16]]) -> Vec<Run> {
+	let mut input = InternedInput::default();
+	input.update_before(old.iter().copied());
+	input.update_after(new.iter().copied());
+	// Most large rewrites are known to be past the limit without the exact diff.
+	if min_edits(&input) <= MAX_EXACT_EDITS
+		&& let Some(runs) =
+			stencil_diff::diff_line_tokens_bounded(&input.before, &input.after, MAX_EXACT_EDITS)
+	{
+		return runs;
+	}
+	cost_limited_runs(&input)
+}
+
+/// A lower bound on the added plus removed lines of any diff: how often each
+/// line occurs more on one side than on the other.
+fn min_edits(input: &InternedInput<&[u16]>) -> usize {
+	let mut surplus = vec![0_i32; input.interner.num_tokens() as usize];
+	for token in &input.before {
+		surplus[token.0 as usize] += 1;
+	}
+	for token in &input.after {
+		surplus[token.0 as usize] -= 1;
+	}
+	surplus
+		.iter()
+		.map(|count| count.unsigned_abs() as usize)
+		.sum()
+}
+
+fn cost_limited_runs(input: &InternedInput<&[u16]>) -> Vec<Run> {
+	let mut runs = Vec::new();
+	let mut push = |count: u32, added, removed| {
+		if count > 0 {
+			runs.push(Run { count, added, removed });
+		}
+	};
+	let mut old_pos = 0;
+	for hunk in Diff::compute(Algorithm::Myers, input).hunks() {
+		push(hunk.before.start - old_pos, false, false);
+		push(hunk.before.end - hunk.before.start, false, true);
+		push(hunk.after.end - hunk.after.start, true, false);
+		old_pos = hunk.before.end;
+	}
+	push(input.before.len() as u32 - old_pos, false, false);
+	runs
+}
+
 fn hunks_and_runs(
 	old_text: &[u16],
 	new_text: &[u16],
@@ -576,7 +637,7 @@ fn hunks_and_runs(
 ) -> (Vec<PatchHunk>, Vec<Run>) {
 	let old = line_tokens_utf16(old_text);
 	let new = line_tokens_utf16(new_text);
-	let runs = diff_line_tokens(&old, &new);
+	let runs = line_runs(&old, &new);
 	let hunks = stencil_diff::structured_patch_hunk_rows(context, &old, &new, &runs)
 		.into_iter()
 		.map(|hunk| PatchHunk {
@@ -698,6 +759,35 @@ mod tests {
 		assert_eq!(stencil_diff::line_tokens(&text), text.split_inclusive('\n').collect::<Vec<_>>());
 		assert!(line_tokens_utf16(&[]).is_empty());
 		assert!(stencil_diff::line_tokens("").is_empty());
+	}
+
+	#[test]
+	fn line_runs_are_exact_up_to_the_edit_limit() {
+		let limited = |old: &[&[u16]], new: &[&[u16]]| {
+			let mut input = InternedInput::default();
+			input.update_before(old.iter().copied());
+			input.update_after(new.iter().copied());
+			cost_limited_runs(&input)
+		};
+		let lines: Vec<Vec<u16>> = (0..9_000).map(|i| u16s(&format!("line {i}\n"))).collect();
+		// The two diffs align reordered lines differently.
+		let old: Vec<&[u16]> = lines[..400].iter().map(Vec::as_slice).collect();
+		let mut new: Vec<&[u16]> = (0..400).map(|i| old[i * 171 % 400]).collect();
+		let reordered: u32 = diff_line_tokens(&old, &new)
+			.iter()
+			.filter(|run| run.added || run.removed)
+			.map(|run| run.count)
+			.sum();
+		// Every line only the new side has costs exactly one more edit.
+		let added = MAX_EXACT_EDITS - reordered as usize;
+		new.extend(lines[400..400 + added].iter().map(Vec::as_slice));
+		let exact = diff_line_tokens(&old, &new);
+		assert_ne!(exact, limited(&old, &new));
+		assert_eq!(line_runs(&old, &new), exact);
+
+		new.push(&lines[400 + added]);
+		assert_ne!(diff_line_tokens(&old, &new), limited(&old, &new));
+		assert_eq!(line_runs(&old, &new), limited(&old, &new));
 	}
 
 	#[test]

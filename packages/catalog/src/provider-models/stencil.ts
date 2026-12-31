@@ -1,9 +1,23 @@
+import * as logger from "@oh-my-pi/pi-utils/logger";
 import { apiRouteFor } from "../compat/behavior";
-import { providerBaseUrl, seedModels } from "../compat/providers";
-import { fetchOpenAICompatibleModels, type OpenAICompatibleModelRecord } from "../discovery/openai-compatible";
+import { providerBaseUrl, providerEntry, seedModels } from "../compat/providers";
+import {
+	DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS,
+	fetchOpenAICompatibleModels,
+	type OpenAICompatibleModelRecord,
+	withOpenAICompatibleDiscoveryTimeout,
+} from "../discovery/openai-compatible";
 import type { ModelManagerOptions } from "../model-manager";
 import { getBundledModels } from "../models";
-import type { Api, Model, ModelSpec, RemoteCompactionConfig } from "../types";
+import {
+	type Api,
+	KIND_API_KINDS,
+	type KindApiKind,
+	type Model,
+	type ModelSpec,
+	type RemoteCompactionConfig,
+} from "../types";
+import { discoveryFetch, isRecord } from "../utils";
 import { normalizeStencilCloudOrigin, STENCIL_PROVIDER, stencilModelBaseUrl } from "../wire/stencil-cloud";
 import { createReferenceResolver, toModelSpec } from "./bundled-references";
 import { resolveModelCacheProviderId } from "./cache-provider-id";
@@ -100,9 +114,96 @@ export function mapStencilModel(
 	};
 }
 
-/** Stencil Cloud: the `/v1/models` roster, the image models, and `/v1/systemone` judges for pass accounts. */
+/** Rows per `GET /v1/media/models` page: the most Cloud returns. */
+const MEDIA_PAGE_SIZE = "200";
+
+/** One `GET /v1/media/models` row as a runner of `kind` on `api`; `null` when the row is not of that kind. */
+function mapStencilMediaModel(entry: unknown, kind: KindApiKind, api: Api, origin: string): ModelSpec<Api> | null {
+	if (!isRecord(entry) || typeof entry.id !== "string" || !entry.id || entry.kind !== kind) return null;
+	return {
+		id: entry.id,
+		name: typeof entry.name === "string" && entry.name.trim() ? entry.name.trim() : entry.id,
+		api,
+		provider: STENCIL_PROVIDER,
+		baseUrl: stencilModelBaseUrl(api, origin),
+		kind,
+		// Cloud prices each request (per image, second or character); ModelCost has no such axis.
+		pricingStatus: "included",
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		reasoning: false,
+		supportsTools: false,
+		input: kind === "tts" ? ["text"] : ["text", "image"],
+		contextWindow: null,
+		maxTokens: null,
+	};
+}
+
+/** Whether a refused media listing says the deployment has media switched off, i.e. has no media models. */
+async function isMediaDisabled(response: Response): Promise<boolean> {
+	if (response.status !== 503) return false;
+	const body: unknown = await response.json().catch(() => undefined);
+	return isRecord(body) && isRecord(body.error) && body.error.type === "product_unavailable";
+}
+
+/**
+ * Every media model of `kind` the login can run, page by page. Best effort: a deployment without the
+ * route, or a failing page, ends the listing with the rows read so far, so the chat roster never
+ * depends on it.
+ */
+async function fetchStencilMediaModels(
+	kind: KindApiKind,
+	api: Api,
+	origin: string,
+	config: ModelManagerConfig | undefined,
+): Promise<ModelSpec<Api>[]> {
+	const models: ModelSpec<Api>[] = [];
+	const endpoint = `${origin}/v1/media/models`;
+	const headers: Record<string, string> = { Accept: "application/json" };
+	if (config?.apiKey) headers.Authorization = `Bearer ${config.apiKey}`;
+	const fetchImpl = discoveryFetch(config?.fetch);
+	try {
+		await withOpenAICompatibleDiscoveryTimeout(DEFAULT_OPENAI_COMPATIBLE_DISCOVERY_TIMEOUT_MS, async signal => {
+			const seen = new Set<string>();
+			let cursor: string | undefined;
+			do {
+				const query = new URLSearchParams({ kind, limit: MEDIA_PAGE_SIZE });
+				if (cursor !== undefined) {
+					if (seen.has(cursor)) throw new Error("next_cursor repeats");
+					seen.add(cursor);
+					query.set("cursor", cursor);
+				}
+				const response = await fetchImpl(`${endpoint}?${query}`, { headers, signal });
+				if (!response.ok) {
+					if (await isMediaDisabled(response)) return;
+					throw new Error(`HTTP ${response.status}`);
+				}
+				const page: unknown = await response.json();
+				if (!isRecord(page) || !Array.isArray(page.data)) throw new Error("no model list");
+				for (const entry of page.data) {
+					const model = mapStencilMediaModel(entry, kind, api, origin);
+					if (model) models.push(model);
+				}
+				cursor = typeof page.next_cursor === "string" && page.next_cursor ? page.next_cursor : undefined;
+			} while (cursor !== undefined);
+		});
+	} catch (error) {
+		logger.warn("Stencil Cloud media model discovery incomplete; keeping the other models", {
+			endpoint,
+			kind,
+			listed: models.length,
+			error: error instanceof Error ? error.message : String(error),
+		});
+	}
+	return models;
+}
+
+/**
+ * Stencil Cloud: the `/v1/models` roster, the image models, `/v1/systemone` judges for pass accounts, and
+ * the `/v1/media/models` rows of every kind the provider's `kind-apis` names a wire for.
+ */
 export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelManagerOptions<Api> {
 	const origin = normalizeStencilCloudOrigin(config?.baseUrl);
+	const kindApis = providerEntry(STENCIL_PROVIDER)?.kindApis;
 	return {
 		providerId: STENCIL_PROVIDER,
 		...(origin !== providerBaseUrl(STENCIL_PROVIDER) && {
@@ -113,14 +214,20 @@ export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelMa
 		dynamicInputAuthoritative: true,
 		dynamicReasoningAuthoritative: true,
 		fetchDynamicModels: async () => {
-			const discovered = await fetchOpenAICompatibleModels<Api>({
-				api: "openai-completions",
-				provider: STENCIL_PROVIDER,
-				baseUrl: `${origin}/v1`,
-				apiKey: config?.apiKey,
-				fetch: config?.fetch,
-				mapModel: (entry, defaults) => mapStencilModel(entry, defaults, origin),
-			});
+			const [discovered, ...media] = await Promise.all([
+				fetchOpenAICompatibleModels<Api>({
+					api: "openai-completions",
+					provider: STENCIL_PROVIDER,
+					baseUrl: `${origin}/v1`,
+					apiKey: config?.apiKey,
+					fetch: config?.fetch,
+					mapModel: (entry, defaults) => mapStencilModel(entry, defaults, origin),
+				}),
+				...KIND_API_KINDS.map(kind => {
+					const api = kindApis?.[kind];
+					return api ? fetchStencilMediaModels(kind, api, origin, config) : [];
+				}),
+			]);
 			// An empty roster stays empty, so the manager retries it soon instead of caching it as complete.
 			if (!discovered?.length) return discovered;
 			// Chat discovery lists neither System One nor the image models. System One requires a pass; images
@@ -130,6 +237,13 @@ export function stencilModelManagerOptions(config?: ModelManagerConfig): ModelMa
 				if (seed.api === "openai-images" || (hasPass && seed.api === "stencil-systemone")) {
 					discovered.push({ ...seed, baseUrl: stencilModelBaseUrl(seed.api, origin) });
 				}
+			}
+			// The curated rows win an id both listings carry.
+			const listed = new Set(discovered.map(model => model.id));
+			for (const model of media.flat()) {
+				if (listed.has(model.id)) continue;
+				listed.add(model.id);
+				discovered.push(model);
 			}
 			return discovered;
 		},
