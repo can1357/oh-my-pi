@@ -167,9 +167,12 @@ function bashEvents(project: string) {
 		"bash",
 		JSON.stringify({
 			i: "Appending one test byte",
-			command: "printf x >> effect; printf TOOL_ROUNDTRIP",
+			// `%s` keeps the marker out of the command, so only the finished output holds it.
+			command: "printf x >> effect; printf TOOL_%s ROUNDTRIP",
 			cwd: project,
-			timeout: 5,
+			// Bash moves a call to the background 1 s before its timeout. Past `promptTimeout`
+			// that cannot happen, so the next request always carries the finished result.
+			timeout: 60,
 			pty: false,
 		}),
 		"resp_tool",
