@@ -2,12 +2,6 @@
 
 ## [Unreleased]
 
-## [19.9.1] - 2026-12-30
-
-### Breaking Changes
-
-- `RunTrace.snapshotSince()` now returns a promise and serializes the update off the JS thread.
-
 ### Fixed
 
 - Fixed `computer` letter shortcuts such as `ctrl+c` being refused on Wayland while a Russian, Greek, Hebrew or other non-Latin layout is active beside a Latin one ([#24486](https://github.com/can1357/oh-my-pi/pull/24486) by [@will-bogusz](https://github.com/will-bogusz))
@@ -43,6 +37,15 @@
 - Sped up Linux accessibility queries with `ax()` and `find()`: reading a Chrome window takes about 15% less time, and reading a gedit window about 8% less ([#24458](https://github.com/can1357/oh-my-pi/pull/24458) by [@will-bogusz](https://github.com/will-bogusz)).
 - PTY runs now resolve with `cancelled` or `timedOut` instead of rejecting with a setup error when cancellation or a timeout occurs before the child process starts ([#24567](https://github.com/can1357/oh-my-pi/pull/24567) by [@Komzpa](https://github.com/Komzpa)).
 - Fixed built-in `pgrep` to include the calling host process when it matches and ancestors are not excluded ([#24473](https://github.com/can1357/oh-my-pi/pull/24473) by [@eggpeat](https://github.com/eggpeat)).
+
+## [19.9.1] - 2026-12-30
+
+### Breaking Changes
+
+- `RunTrace.snapshotSince()` now returns a promise and serializes the update off the JS thread.
+
+### Fixed
+
 - On Windows, file change tracking no longer opens named pipes and devices that a tracked program or shell command is about to open ([#24762](https://github.com/can1357/oh-my-pi/issues/24762)).
 - Pressing Enter now opens URLs typed by the `computer` tool into Helium's address bar on macOS ([#24950](https://github.com/can1357/oh-my-pi/pull/24950) by [@krax1337](https://github.com/krax1337)).
 - The embedded direnv builtin now reads a watch list from direnv releases before 2.32.3, which name the fields `Path`, `Modtime` and `Exists`. An `.envrc` whose `watch_file` ran one of those releases re-executed on every command instead of being reused ([#24972](https://github.com/can1357/oh-my-pi/pull/24972) by [@sjawhar](https://github.com/sjawhar)).
