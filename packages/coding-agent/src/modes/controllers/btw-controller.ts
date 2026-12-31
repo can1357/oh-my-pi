@@ -39,6 +39,7 @@ import type { SideFigureOptions } from "../../ui/overlays/panels/btw-figures";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-model";
 import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
+import type { SideThinkingDisplay } from "../../ui/overlays/panels/btw-thinking";
 import { btwQuestionText } from "../../ui/overlays/panels/btw-question";
 import { holdSettle, type OverlayHandle, type TranscriptBlock } from "../../ui/shell";
 import "../../ui/styles/apps/screen/look";
@@ -235,7 +236,13 @@ function sameLatestTurn(a: BtwHistoryRecord, b: BtwHistoryRecord): boolean {
 	if (getBtwTurnKey(a) !== getBtwTurnKey(b)) return false;
 	const x = getBtwLatestTurn(a);
 	const y = getBtwLatestTurn(b);
-	return x.status === y.status && x.answer === y.answer && x.updatedAt === y.updatedAt && x.error === y.error;
+	return (
+		x.status === y.status &&
+		x.answer === y.answer &&
+		x.thinking === y.thinking &&
+		x.updatedAt === y.updatedAt &&
+		x.error === y.error
+	);
 }
 
 function isCopyableRecord(record: BtwHistoryRecord): boolean {
@@ -302,6 +309,11 @@ export class BtwController {
 	) {}
 
 	readonly #showImages = () => this.ctx.figureDisplay.showImages();
+	readonly #thinkingDisplay: SideThinkingDisplay = {
+		hidden: () => this.ctx.hideThinkingBlock,
+		proseOnly: () => this.ctx.proseOnlyThinking,
+		expanded: () => this.ctx.expandThinkingBlocks,
+	};
 
 	/** How figures of answers from `manager`'s session draw: relative paths resolve in its directory. */
 	#figures(manager: AgentViewSessionManager): SideFigureOptions {
@@ -904,6 +916,7 @@ export class BtwController {
 			turnMeta: card.turnMeta,
 			showImages: this.#showImages,
 			figures: this.#figures(card.session.sessionManager),
+			thinking: this.#thinkingDisplay,
 			folded: card.folded,
 			foldKey: () => {
 				if (!card.folded() && this.#tabTarget() === card) {
@@ -1752,6 +1765,7 @@ export class BtwController {
 			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
 			showImages: this.ctx.shell.native() ? this.#showImages : undefined,
 			figures: this.ctx.shell.native() ? this.#figures(this.#sessionManager) : undefined,
+			thinking: this.#thinkingDisplay,
 			obfuscator: () => session && localObfuscator(session),
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
@@ -1844,7 +1858,9 @@ export class BtwController {
 		const request = this.#activeBtwRequest;
 		if (!request || !this.#isActiveRequest(request) || !isRunning(request.record)) return;
 		if (!this.ctx.shell.native()) {
-			request.panel?.setAnswer(getBtwLatestTurn(request.record).answer);
+			const latest = getBtwLatestTurn(request.record);
+			request.panel?.setThinking(latest.thinking ?? "");
+			request.panel?.setAnswer(latest.answer);
 			this.#visible = true;
 			this.#mountInline(request);
 		} else {
@@ -1864,6 +1880,7 @@ export class BtwController {
 				images: request.images,
 				showImages: this.#showImages,
 				figures: this.#figures(request.sessionManager),
+				thinking: this.#thinkingDisplay,
 				obfuscator: () => localObfuscator(request.session),
 				state: panel,
 				canFollowUp: () => this.canFollowUp(),
@@ -1970,6 +1987,14 @@ export class BtwController {
 				// The same eligibility as the block and the key: no instruction where a block could never be sent.
 				...flags,
 				conversationKey: request.conversationKey,
+				onThinkingDelta: delta => {
+					const latest = getBtwLatestTurn(request.record);
+					if (latest.status !== "running") return;
+					this.#updateRequest(request, { thinking: (latest.thinking ?? "") + delta, updatedAt: Date.now() });
+					if (!this.#isActiveRequest(request)) return;
+					if (!request.span && this.#visible) request.panel?.appendThinking(delta);
+					this.#publish(request);
+				},
 				onTextDelta: delta => {
 					const latest = getBtwLatestTurn(request.record);
 					if (latest.status !== "running") return;
