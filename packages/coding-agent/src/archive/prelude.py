@@ -23,11 +23,11 @@ def _make_archive():
         return normalized
 
     async def _call(action, params, silent):
-        response = await _omp_prelude("archive", {**_normalize(params), "action": action})
+        response = await _omp_prelude("archive", {**_normalize(params), "action": action, "silent": silent})
         if not isinstance(response, dict):
             raise RuntimeError("archive returned an invalid response")
         text = response.get("text")
-        if not silent and isinstance(text, str) and text:
+        if isinstance(text, str) and text:
             print(text)
         return response.get("details")
 

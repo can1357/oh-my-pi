@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -30,7 +30,7 @@ import {
 	recordSessionTitle,
 } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
-import { syncTranscripts } from "@oh-my-pi/pi-coding-agent/daemon/modules/transcripts";
+import * as transcripts from "@oh-my-pi/pi-coding-agent/daemon/modules/transcripts";
 import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -110,6 +110,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	HistoryStorage.close();
 	closeSessionIndex();
 	if (originalAgentDir) {
@@ -186,6 +187,20 @@ describe("archive prelude", () => {
 		expect(texts(await call({ action: "prompts", query: "chiv", project: lib }))).toEqual([]);
 	});
 
+	it("keeps the index lag warning but suppresses the listing on a silent search", async () => {
+		vi.spyOn(transcripts, "syncTranscripts").mockResolvedValue({ outcome: "busy", files: 0, messages: 0 });
+		const session = fileToolSession(app);
+		const result = await createArchivePrelude(session).invoke(
+			{ action: "search", query: "second recap", silent: true },
+			{ session, toolCallId: "silent-search" },
+		);
+		// Even the known recap has no indexed session file until the first sync.
+		expect(result.details).toEqual([]);
+		const warning = result.content.find(block => block.type === "text")?.text;
+		expect(warning).toContain("index is still catching up");
+		expect(warning).not.toContain("second recap");
+	});
+
 	it("searches session titles, recaps, and transcripts, newest session first", async () => {
 		const bench = writeSession(app, "app-bench", "2024-02-15T00:00:00.000Z", {
 			prompt: "run the edit benchmark",
@@ -195,7 +210,7 @@ describe("archive prelude", () => {
 		recordSessionTitle(oldApp, "Archive retention policy");
 		recordSessionTitle(libSession, "archive internals");
 		// The test runner never reaches the user's daemon, so this indexes on a worker thread here.
-		expect((await syncTranscripts()).outcome).toBe("synced");
+		expect((await transcripts.syncTranscripts()).outcome).toBe("synced");
 		const search = (params: Record<string, unknown>) => call<ArchiveSearchHit[]>({ action: "search", ...params });
 		const found = (hits: ArchiveSearchHit[]) =>
 			hits.map(hit => [hit.id, hit.matches.map(match => [match.source, match.text])]);
@@ -293,7 +308,7 @@ describe("archive activity", () => {
 			assistant(at(31), [toolCall("l1", "bash", { command: "make check" })]),
 		]);
 		// The test runner never reaches the user's daemon, so this indexes on a worker thread here.
-		expect((await syncTranscripts()).outcome).toBe("synced");
+		expect((await transcripts.syncTranscripts()).outcome).toBe("synced");
 	});
 
 	it("does not feed archived thinking to a restricted reader via archive listings, silent records or session URLs", async () => {

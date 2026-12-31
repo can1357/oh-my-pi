@@ -37,7 +37,8 @@ const recordLimit = "1 <= number.integer <= 10000";
 const project = "string > 0";
 const pattern = "string > 0";
 const tools = "string > 0 | (string > 0)[]";
-const windowed = { "since?": "string > 0", "until?": "string > 0", "+": "reject" } as const;
+const common = { "silent?": "boolean", "+": "reject" } as const;
+const windowed = { "since?": "string > 0", "until?": "string > 0", ...common } as const;
 const scoped = { "project?": project, "limit?": limit, ...windowed } as const;
 const detailLevel = type("'auto' | 'omit' | 'brief' | 'normal' | 'full'");
 const callFilter = {
@@ -52,7 +53,7 @@ const callFilter = {
 
 const paramsSchema = type({ action: "'projects'", "limit?": limit, ...windowed })
 	.or({ action: "'sessions' | 'recaps'", ...scoped })
-	.or({ action: "'session'", id: "string > 0", "limit?": limit, "+": "reject" })
+	.or({ action: "'session'", id: "string > 0", "limit?": limit, ...common })
 	.or({ action: "'prompts'", "query?": "string > 0", ...scoped })
 	.or({ action: "'search'", query: "string > 0", ...scoped })
 	.or({ action: "'calls'", ...callFilter, "limit?": recordLimit, ...windowed })
@@ -261,7 +262,8 @@ export function createArchivePrelude(session: ToolSession): HostEvalPreludeDefin
 				{ includeThinking: !!reader && readerIncludesThinking(reader) },
 				context.signal,
 			);
-			return { content: [{ type: "text", text: view.text }], details: view.records };
+			const text = [parsed.silent ? undefined : view.text, view.warning].filter(Boolean).join("\n");
+			return { content: [{ type: "text", text }], details: view.records };
 		},
 		status: describeArchiveCall,
 	};
