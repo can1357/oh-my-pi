@@ -52,6 +52,7 @@ import {
 	assistantHasVisibleContent,
 	assistantShowsError,
 	assistantUsageIsBilled,
+	isRoutineReconnect,
 	normalizeToolArgs,
 	splitAssistantMessageToolTimeline,
 } from "../../session/transcript/transcript-render-helpers";
@@ -2000,10 +2001,12 @@ export class EventController {
 		this.#seedHeldCompletionsFromPendingResults();
 		this.#resolveDisplaceableTodo();
 		this.#lastAssistantComponent = undefined;
+		this.#dropContinuedError(this.#pinnedError?.message);
 		// Restore terminal errors in transcript history when their banner clears.
 		// Recoverable empty-output attempts are discarded by session recovery and
 		// must stay hidden rather than resurfacing as a stale inline error.
-		if (this.#restorePinnedErrorInline) this.#pinnedErrorComponent?.errorPinned.set(false);
+		if (this.#restorePinnedErrorInline && this.#pinnedErrorComponent)
+			this.#showInlineError(this.#pinnedErrorComponent);
 		this.#pinnedErrorComponent = undefined;
 		this.#pinnedError = undefined;
 		this.#restorePinnedErrorInline = true;
@@ -2958,11 +2961,16 @@ export class EventController {
 				const recoverableEmptyOutput =
 					!event.message.errorMessage.startsWith("Retry budget exhausted") &&
 					AIError.is(AIError.classifyMessage(event.message), AIError.Flag.EmptyResponse);
+				// The session usually retries or continues a dropped connection, which this event
+				// cannot tell yet: `#handleAutoRetryStart` and `#dropContinuedError` discard the held
+				// error, `#revealHeldError` shows it once the run stops on it.
+				const held = AIError.isTransientStreamDropError(event.message.errorMessage);
 				lastAssistant.errorPinned.set(true);
+				lastAssistant.errorHeld.set(held);
 				this.#pinnedErrorComponent = lastAssistant;
 				this.#pinnedError = { message: event.message, text: event.message.errorMessage };
 				this.#restorePinnedErrorInline = !recoverableEmptyOutput;
-				if (!recoverableEmptyOutput) {
+				if (!recoverableEmptyOutput && !held) {
 					const usageLimit = AIError.is(AIError.classifyMessage(event.message), AIError.Flag.UsageLimit);
 					const model = this.ctx.viewSession.model;
 					this.#pinError(
@@ -3343,6 +3351,10 @@ export class EventController {
 	 */
 	async #handleAgentPause(event: Extract<AgentSessionEvent, { type: "agent_pause" }>): Promise<void> {
 		this.#dropStalePendingReply();
+		this.#dropContinuedError(
+			event.messages.findLast((message): message is AssistantMessage => message.role === "assistant"),
+		);
+		if (event.yielded || event.awaiting) this.#revealHeldError();
 		if (event.yielded) this.showAsyncWait();
 		// The plan-mode reconciler queues a model switch to apply once the current
 		// stream ends; the continuation must not run on the old model.
@@ -3357,6 +3369,7 @@ export class EventController {
 
 	async #handleAgentEnd(event: Extract<AgentSessionEvent, { type: "agent_end" }>): Promise<void> {
 		this.#dropStalePendingReply();
+		this.#revealHeldError();
 		const viewIsMain = this.ctx.viewSession === this.ctx.session;
 		// Only main's run waits on outside work; a focused worker's end must not consume that stop.
 		const stoppedWaiting = viewIsMain && this.#stoppedWaiting;
@@ -3746,12 +3759,15 @@ export class EventController {
 		// leaves no error in the transcript. The retry row names the reason;
 		// `auto_retry_end` marks the attempt recovered or superseded, or restores
 		// its error when the saga fails without accounting for it.
+		this.#lastAssistantComponent?.errorHeld.set(true);
 		const model = this.ctx.viewSession.model;
 		const provider = this.#pinnedError?.message.provider ?? model?.provider;
 		this.#pinnedErrorComponent = undefined;
 		this.#pinnedError = undefined;
 		this.#restorePinnedErrorInline = true;
 		this.ctx.clearPinnedError();
+		// The turn's own row stays up through the reconnect.
+		if (isRoutineReconnect(event.attempt, event.errorMessage)) return;
 		const usageLimit =
 			event.errorId !== undefined
 				? AIError.is(event.errorId, AIError.Flag.UsageLimit)
@@ -3799,7 +3815,7 @@ export class EventController {
 			pinnedError === event.finalError;
 		let stalePinnedErrorCleared = false;
 		if (!event.success && this.#pinnedErrorComponent && !terminalFailurePinned) {
-			this.#pinnedErrorComponent.errorPinned.set(false);
+			this.#showInlineError(this.#pinnedErrorComponent);
 			this.#pinnedErrorComponent = undefined;
 			this.#pinnedError = undefined;
 			this.#restorePinnedErrorInline = true;
@@ -3813,7 +3829,7 @@ export class EventController {
 			const recovered = component.message.peek();
 			if (recovered && retryError.retryRecovery) {
 				batch(() => {
-					component.errorPinned.set(false);
+					this.#showInlineError(component);
 					component.message.set({
 						...recovered,
 						retryRecovery: retryError.retryRecovery,
@@ -3831,7 +3847,7 @@ export class EventController {
 			// Attempts the saga did not account for (a cancelled wait, a failed
 			// local continuation) were hidden at `auto_retry_start`; show their errors.
 			for (const component of this.#retrySupersededAssistantQueue) {
-				if (component !== this.#pinnedErrorComponent) component.errorPinned.set(false);
+				if (component !== this.#pinnedErrorComponent) this.#showInlineError(component);
 			}
 		}
 		if (
@@ -3863,8 +3879,38 @@ export class EventController {
 	 * so a banner would repeat it.
 	 */
 	#pinError(text: string, message: AssistantMessage): void {
+		this.#pinnedErrorComponent?.errorHeld.set(false);
 		if (this.ctx.shell.native() && assistantShowsError(message)) return;
 		this.ctx.showPinnedError(text);
+	}
+
+	/** Lets `view` draw its turn-ending error: no banner repeats it and no recovery owns it any more. */
+	#showInlineError(view: AssistantView): void {
+		batch(() => {
+			view.errorPinned.set(false);
+			view.errorHeld.set(false);
+		});
+	}
+
+	/** Pins the held error of a dropped connection: the run stopped on it without recovering. */
+	#revealHeldError(): void {
+		const error = this.#pinnedError;
+		if (error && this.#pinnedErrorComponent?.errorHeld.peek()) this.#pinError(error.text, error.message);
+	}
+
+	/** Discards the pinned error when the session continued from `message`, the partial turn it ended. */
+	#dropContinuedError(message: AssistantMessage | undefined): void {
+		const view = this.#pinnedErrorComponent;
+		const shown = view?.message.peek();
+		if (!view || !shown || message?.retryRecovery?.status !== "continued") return;
+		batch(() => {
+			this.#showInlineError(view);
+			view.message.set({ ...shown, retryRecovery: message.retryRecovery });
+		});
+		this.#pinnedErrorComponent = undefined;
+		this.#pinnedError = undefined;
+		this.#restorePinnedErrorInline = true;
+		this.ctx.clearPinnedError();
 	}
 
 	async #handleRetryFallbackApplied(
