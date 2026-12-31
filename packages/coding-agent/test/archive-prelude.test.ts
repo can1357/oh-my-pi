@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,6 +18,9 @@ import type {
 	ArchiveSessionDetail,
 } from "@oh-my-pi/pi-coding-agent/archive/archive";
 import { createArchivePrelude } from "@oh-my-pi/pi-coding-agent/archive/prelude-definition";
+import { resetVmContext } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
+import { executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -30,7 +33,7 @@ import {
 	recordSessionTitle,
 } from "@oh-my-pi/pi-coding-agent/session/session-index";
 import { sessionDirForCwd } from "@oh-my-pi/pi-coding-agent/session/session-paths";
-import { syncTranscripts } from "@oh-my-pi/pi-coding-agent/daemon/modules/transcripts";
+import * as transcripts from "@oh-my-pi/pi-coding-agent/daemon/modules/transcripts";
 import { getConfigRootDir, removeSyncWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 
 const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -110,6 +113,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+	vi.restoreAllMocks();
 	HistoryStorage.close();
 	closeSessionIndex();
 	if (originalAgentDir) {
@@ -186,6 +190,36 @@ describe("archive prelude", () => {
 		expect(texts(await call({ action: "prompts", query: "chiv", project: lib }))).toEqual([]);
 	});
 
+	for (const language of ["js", "py"]) {
+		it(`returns silent archive records in ${language} and prints only the index lag warning`, async () => {
+			vi.spyOn(transcripts, "syncTranscripts").mockResolvedValue({ outcome: "busy", files: 0, messages: 0 });
+			const session = fileToolSession(app);
+			const prelude = createArchivePrelude(session);
+			session.getEvalPreludes = () => [prelude];
+			const options = { cwd: root, sessionId: crypto.randomUUID() };
+			const code =
+				language === "js"
+					? `const hits = await archive.search("second recap", { silent: true });
+const rows = await archive.sessions({ silent: 1 });
+print(hits.length, rows[0].id);
+const visible = await archive.sessions({ silent: null });`
+					: `hits = await archive.search("second recap", silent=True)
+rows = await archive.sessions(silent=True)
+print(len(hits), rows[0]["id"])
+visible = await archive.sessions(silent=None)`;
+			const result =
+				language === "js"
+					? await executeJs(code, { ...options, session }).finally(() => resetVmContext(options.sessionId))
+					: await executePython(code, { ...options, toolSession: session, kernelMode: "per-call" });
+			expect(result.exitCode, result.output).toBe(0);
+			// Before the first sync, search has no indexed hits but sessions still reads the files.
+			const [warning, records, ...listing] = result.output.trim().split("\n");
+			expect(warning).toContain("index is still catching up");
+			expect(records).toBe(`0 ${newApp}`);
+			expect(listing.join("\n")).toContain("second recap");
+		});
+	}
+
 	it("searches session titles, recaps, and transcripts, newest session first", async () => {
 		const bench = writeSession(app, "app-bench", "2024-02-15T00:00:00.000Z", {
 			prompt: "run the edit benchmark",
@@ -195,7 +229,7 @@ describe("archive prelude", () => {
 		recordSessionTitle(oldApp, "Archive retention policy");
 		recordSessionTitle(libSession, "archive internals");
 		// The test runner never reaches the user's daemon, so this indexes on a worker thread here.
-		expect((await syncTranscripts()).outcome).toBe("synced");
+		expect((await transcripts.syncTranscripts()).outcome).toBe("synced");
 		const search = (params: Record<string, unknown>) => call<ArchiveSearchHit[]>({ action: "search", ...params });
 		const found = (hits: ArchiveSearchHit[]) =>
 			hits.map(hit => [hit.id, hit.matches.map(match => [match.source, match.text])]);
@@ -293,7 +327,7 @@ describe("archive activity", () => {
 			assistant(at(31), [toolCall("l1", "bash", { command: "make check" })]),
 		]);
 		// The test runner never reaches the user's daemon, so this indexes on a worker thread here.
-		expect((await syncTranscripts()).outcome).toBe("synced");
+		expect((await transcripts.syncTranscripts()).outcome).toBe("synced");
 	});
 
 	it("does not feed archived thinking to a restricted reader via archive listings, silent records or session URLs", async () => {

@@ -97,6 +97,8 @@ export interface ArchiveSessionDetail extends ArchiveSession {
 /** Records plus the text rendering the prelude prints for them. */
 export interface ArchiveView<T> {
 	text: string;
+	/** Completeness warning, shown even when the caller suppresses the listing. */
+	warning?: string;
 	records: T;
 }
 
@@ -179,7 +181,7 @@ export async function archiveSearch(query: string, scope: ArchiveScope): Promise
 	const caughtUp = words ? await transcriptsCaughtUp() : true;
 	const records = words ? await searchSessions(words, scope) : [];
 	const subject = `${scopeLabel(scope)} matching ${JSON.stringify(query)}`;
-	let text = listing(records, `No sessions ${subject}.`, `Sessions ${subject}, newest first:`, hit => {
+	const text = listing(records, `No sessions ${subject}.`, `Sessions ${subject}, newest first:`, hit => {
 		// The session line already shows the title.
 		const shown = hit.matches.filter(match => match.source !== "title");
 		const lines = [sessionLine(hit, scope.cwd)];
@@ -190,8 +192,7 @@ export async function archiveSearch(query: string, scope: ArchiveScope): Promise
 		if (shown.length > SEARCH_MATCH_LINES) lines.push(`  … ${shown.length - SEARCH_MATCH_LINES} more`);
 		return lines;
 	});
-	if (!caughtUp) text += `\n${TRANSCRIPTS_LAG_NOTICE}`;
-	return { text, records };
+	return { text, records, warning: caughtUp ? undefined : TRANSCRIPTS_LAG_NOTICE };
 }
 
 /** The newest `scope.limit` sessions matching `words`, each with its matches. */
