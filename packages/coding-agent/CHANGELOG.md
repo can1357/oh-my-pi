@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `/prompt` shows what the model reads on its next request: the system prompt blocks verbatim, the active tools, a placeholder for the chat history, the slot for the next user message, and any skills hidden from the listing.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

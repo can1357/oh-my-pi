@@ -37,6 +37,7 @@ import {
 } from "../utils/changelog";
 import { jobDisplayLabel } from "../async/job-label";
 import { buildContextReportText } from "./helpers/context-report";
+import { buildSessionPromptView } from "./helpers/prompt-view";
 import { formatCoarseDuration } from "../modes/view-model/chrome/format";
 import { shortenEmbeddedPaths } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
@@ -753,6 +754,22 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			await runtime.output(await buildContextReportText(runtime));
 		},
 		handleTui: thenClear(ctx => ctx.handleContextCommand()),
+	},
+	{
+		name: "prompt",
+		inline: true,
+		icon: "prompt",
+		description: "Show what the model reads on its next request (system prompt, tools, history, input)",
+		acpDescription: "Show what the model receives",
+		handle: async (_command, runtime) => {
+			await runtime.output(buildSessionPromptView(runtime.session));
+		},
+		handleTui: thenClear(ctx => {
+			const session = ctx.commandSession();
+			if (!session) return;
+			const text = buildSessionPromptView(session);
+			ctx.showCommandReport({ title: "Prompt — what the model reads", body: () => reportTextView(text) });
+		}),
 	},
 	{
 		name: "extensions",
