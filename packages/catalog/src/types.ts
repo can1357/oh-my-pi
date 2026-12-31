@@ -109,7 +109,7 @@ export function runnerApiKind(api: Api): ModelKind | undefined {
 export const SPEECH_FORMATS = ["mp3", "wav", "pcm", "opus", "aac", "flac"] as const;
 export type SpeechFormat = (typeof SPEECH_FORMATS)[number];
 
-/** Catalog APIs `generate_image` runs through a pi-ai image client; the hosted Responses pair needs a carrier model. */
+/** Catalog APIs media generation runs through a pi-ai image client; the hosted Responses pair needs a carrier model. */
 export const IMAGE_GENERATION_APIS = [
 	"openai-images",
 	"openrouter-images",
@@ -125,7 +125,7 @@ const IMAGE_CHAT_TRANSPORT_KINDS: readonly ModelKind[] = ["chat", "tiny", "image
 
 /**
  * Kinds a model on `api` may declare: a runner api serves its own kind; a chat
- * transport serves `chat` and `tiny`, plus `image` when `generate_image` runs it
+ * transport serves `chat` and `tiny`, plus `image` when media generation runs it
  * (hosted Responses image tool and Gemini image models). `undefined` for
  * `local-inference`, which hosts several kinds chosen by the model itself.
  */
@@ -646,6 +646,8 @@ export interface OpenAICompat {
 	strictResponsesPairing?: boolean;
 	/** Whether the Responses API accepts the `detail: "original"` image hint. Default: true for OpenAI, Azure OpenAI, and Codex; false for other hosts. Explicit overrides win. */
 	supportsImageDetailOriginal?: boolean;
+	/** Whether Responses requests send `stream_options.include_obfuscation: false`. Default: true for OpenAI. Explicit overrides win. */
+	supportsObfuscationOptOut?: boolean;
 	/** Whether the Responses API accepts the native `video_read` tool and `input_video_reference` user inputs. Default: rule-detected (`true` for GPT-6.3 Astra on Responses APIs). */
 	supportsVideoRead?: boolean;
 	/**
@@ -1275,6 +1277,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "thinkingKeep"
 			| "strictResponsesPairing"
 			| "supportsImageDetailOriginal"
+			| "supportsObfuscationOptOut"
 			| "supportsVideoRead"
 			| "supportsConfigurationUpdate"
 			| "supportsSteering"
