@@ -1,8 +1,7 @@
 import { constants as fsConstants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
-import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
+import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { getBundledModels } from "@oh-my-pi/pi-catalog";
 import { $which, type FetchImpl, formatBytes, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import {
@@ -39,7 +38,7 @@ import {
 import { cfgImagesUrlsBackends, cfgImagesUrlsEnabled } from "../blob-broker/settings";
 import { createConfiguredUploader } from "../blob-broker/uploaders";
 import { Settings } from "../config/settings";
-import { applyUnpausedProviders, resolveEffectiveSettings } from "../session/auth-broker-config";
+import { discoverSessionAuthStorage } from "../session/auth-broker-config";
 
 export const IMAGES_ACTIONS = ["status", "doctor", "probe", "purge"] as const;
 export type ImagesAction = (typeof IMAGES_ACTIONS)[number];
@@ -219,12 +218,7 @@ const DEFAULT_DEPENDENCIES: ImagesCliDependencies = {
 	readSavings: readBlobBrokerSavingsStatus,
 	readProviderFileSnapshot: defaultReadProviderFileSnapshot,
 	loadProviderFileCache: indexPath => new ProviderFileCache(indexPath),
-	openAuthStorage: async () => {
-		applyUnpausedProviders(await resolveEffectiveSettings());
-		const storage = new AuthStorage(await openLocalAuthCredentialStore());
-		await storage.credentials.reload();
-		return storage;
-	},
+	openAuthStorage: () => discoverSessionAuthStorage(),
 	createProviderFileClient: (provider, credential, fetchImpl) => {
 		const create =
 			provider === "openai"
