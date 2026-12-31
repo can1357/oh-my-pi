@@ -30,6 +30,7 @@ export * from "./grep";
 export * from "./jfind";
 export type { AgentActivitySnapshot, CoordinationDetails, JobSnapshot } from "./details/wait";
 export * from "./learn";
+export * from "./list-models";
 export * from "./manage-skill";
 export * from "./memory-edit";
 export * from "./memory-recall";
