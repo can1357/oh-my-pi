@@ -31,6 +31,7 @@ describe("structured mention tokens", () => {
 			["mcp://test://notes/today", `${g("integration")} today`],
 			["help://eval/computer", `${currentTheme().symbols.symbol("cmd.computer")} Computer use`],
 			["help://eval/browser", `${currentTheme().symbols.symbol("cmd.globe")} Browser use`],
+			["help://eval/media", `${currentTheme().symbols.symbol("icon.camera")} Media generation`],
 			["ssh://prod-db/", `${g("ssh")} prod-db`],
 			["ssh://prod-db/var/log", `${g("ssh")} prod-db:var/log`],
 			["issue://99", `${g("issue")} #99`],

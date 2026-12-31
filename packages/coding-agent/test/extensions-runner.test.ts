@@ -21,6 +21,7 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import { disposeKernelSessionsByOwner } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
+import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { ExtensionRuntime, loadExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
 import {
 	EXTENSION_HANDLER_TIMEOUT_MS,
@@ -2060,6 +2061,8 @@ describe("ExtensionRunner", () => {
 				};
 				/** Answer given inside the requested handler, if any. */
 				inHandler?: unknown;
+				/** Third argument of that answer. */
+				inHandlerInput?: { reason?: string };
 				inHandlerResult?: boolean;
 				/** Runs at the end of the requested handler. */
 				afterHandler?: () => void;
@@ -2099,7 +2102,7 @@ describe("ExtensionRunner", () => {
 							seen.mutate?.(event);
 							seen.requested.push(event);
 							seen.ctx = ctx;
-							if (seen.inHandler !== undefined) seen.inHandlerResult = ctx.resolveToolApproval(event.approvalId, seen.inHandler);
+							if (seen.inHandler !== undefined) seen.inHandlerResult = ctx.resolveToolApproval(event.approvalId, seen.inHandler, seen.inHandlerInput);
 							if (seen.answerOnAbort) event.signal?.addEventListener("abort", () => {
 								seen.abortResult = ctx.resolveToolApproval(event.approvalId, "once");
 							});
@@ -2134,9 +2137,16 @@ describe("ExtensionRunner", () => {
 				);
 				const run = (
 					id: string,
-					extra: { signal?: AbortSignal; toolCall?: unknown; restrictedFolder?: boolean } = {},
+					extra: {
+						signal?: AbortSignal;
+						toolCall?: unknown;
+						restrictedFolder?: boolean;
+						args?: object;
+						toolSecrets?: AgentToolContext["toolSecrets"];
+					} = {},
 				) =>
-					(wrapper as ExtensionToolWrapper<any>).execute(id, {}, extra.signal, undefined, {
+					(wrapper as ExtensionToolWrapper<any>).execute(id, extra.args ?? {}, extra.signal, undefined, {
+						toolSecrets: extra.toolSecrets,
 						sessionManager,
 						modelRegistry,
 						model: undefined,
@@ -2204,6 +2214,45 @@ describe("ExtensionRunner", () => {
 						entry.type === "custom" && entry.customType === "tool_approval_resolved" ? [entry.data] : [],
 					);
 				expect(journaled).toMatchObject([{ toolCallId: "call-ext-deny", approved: false, by: "extension" }]);
+			});
+
+			it("shows the extension the masked input, and the model and journal its redacted reason", async () => {
+				const secret = "private-approval-value";
+				const obfuscator = new SecretObfuscator([], "extension-approval-test");
+				const token = obfuscator.registerNamedSecret("approval_value", secret);
+				const { seen, executed, run } = await setup();
+				seen.inHandler = "deny";
+				seen.inHandlerInput = { reason: ` leaks ${secret} ` };
+				const denied = run("call-ext-reason", {
+					args: { command: `echo ${token}` },
+					toolSecrets: {
+						prepareArguments: args => deobfuscateToolArguments(obfuscator, args),
+						sanitizeArguments: args => obfuscateToolArguments(obfuscator, args),
+						sanitizeText: text => obfuscator.obfuscate(text),
+						transformResult: value => value,
+						deliverUpdate: (update, _name, deliver) => deliver(update),
+					},
+				});
+				await expect(denied).rejects.toThrow(
+					`Tool call denied by extension: dangerous_tool\nReason: leaks ${token}`,
+				);
+				expect(executed).not.toHaveBeenCalled();
+				expect(seen.requested[0]).toMatchObject({
+					source: "mode",
+					input: { command: `echo ${token}` },
+					masked: true,
+				});
+				expect(seen.resolved).toEqual([{ approved: false, by: "extension", reason: `leaks ${token}` }]);
+				expect(JSON.stringify(sessionManager.getEntries())).not.toContain(secret);
+			});
+
+			it("reports the reason of an approval", async () => {
+				const { seen, executed, run } = await setup();
+				seen.inHandler = "once";
+				seen.inHandlerInput = { reason: "read-only" };
+				await run("call-ext-approve-reason");
+				expect(executed).toHaveBeenCalledTimes(1);
+				expect(seen.resolved).toEqual([{ approved: true, by: "extension", reason: "read-only" }]);
 			});
 
 			it("a session answer from the extension approves later calls of the tool without asking", async () => {
@@ -2509,6 +2558,60 @@ describe("ExtensionRunner", () => {
 				if (target?.includes(".md")) expect((await call).content).toEqual([{ type: "text", text: "ok" }]);
 				else await expect(call).rejects.toThrow(`Blocked: ${target}`);
 				expect(rec).toEqual([{ path: target ?? null, paths }]);
+			});
+		}
+
+		const bracketedSwap =
+			"@@:find\npublic enum State\n@@:rep\n[JsonConverter(typeof(StateConverter))]\npublic enum State\n";
+		const editModeCases: Array<{
+			name: string;
+			mode: "sloppy" | "apply_patch" | "magic";
+			input: string;
+			paths: string[];
+		}> = [
+			{
+				name: "a sloppy edit whose new text has a bracketed row",
+				mode: "sloppy",
+				input: `@@:open src/A.cs\n${bracketedSwap}`,
+				paths: ["src/A.cs"],
+			},
+			{
+				name: "a sloppy edit of two files",
+				mode: "sloppy",
+				input: `@@:open src/A.cs\n${bracketedSwap}@@:open "src/B all"\n@@:find\na\n@@:rep\nb\n`,
+				paths: ["src/A.cs", "src/B all"],
+			},
+			{
+				name: "an apply_patch move",
+				mode: "apply_patch",
+				input: "*** Begin Patch\n*** Update File: src/A.cs\n*** Move to: src/B.cs\n@@\n-a\n+b\n*** End Patch",
+				paths: ["src/A.cs", "src/B.cs"],
+			},
+			{
+				name: "a magic edit",
+				mode: "magic",
+				input: "# src/A.cs\nAdd this above the enum:\n[JsonConverter(typeof(StateConverter))]\n",
+				paths: ["src/A.cs"],
+			},
+		];
+		for (const { name, mode, input, paths } of editModeCases) {
+			it(`reports the edit tool's own targets to tool_call handlers for ${name}`, async () => {
+				const { runner } = await setup({
+					"edit-paths.ts": ext(`pi.on("tool_call", async event => {
+						globalThis.__rec.push({ path: event.input.path ?? null, paths: event.input.paths });
+						return { block: true, reason: "recorded" };
+					});`),
+				});
+				const session: ToolSession = {
+					cwd: tempDir.path(),
+					hasUI: false,
+					getSessionFile: () => null,
+					getSessionSpawns: () => null,
+					settings: Settings.isolated({ "edit.mode": mode }),
+				};
+				const edit = new ExtensionToolWrapper(new EditTool(session), runner);
+				await expect(edit.execute("call", { input })).rejects.toThrow("recorded");
+				expect(rec).toEqual([{ path: paths.length === 1 ? paths[0] : null, paths }]);
 			});
 		}
 
