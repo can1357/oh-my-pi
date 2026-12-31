@@ -646,6 +646,8 @@ async function restoreReusedBlob(moved: string, canonical: string, result: BlobG
 }
 
 async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string): Promise<BlobGcResult> {
+	// A session can publish a new reference after we read it, even if the scan outlasts the grace period.
+	const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
 	const blobDir = getBlobsDir(options.agentDir);
 	const sessionsRoot = getSessionsDir(options.agentDir);
 	const defaultRoots = [sessionsRoot, archiveSessionsRoot];
@@ -668,7 +670,6 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 		errors: [],
 	};
 
-	const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
 	for (const candidate of options.track.each("Scanning blobs", candidates)) {
 		if (referenced.has(candidate.hash)) continue;
 		if (candidate.mtimeMs > deleteBeforeMs) continue;
