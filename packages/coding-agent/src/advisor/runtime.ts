@@ -113,6 +113,8 @@ export interface AdvisorRuntimeHost {
 	 *  hard-stops), so the host can repaint UI that reflects whether the
 	 *  advisor is still going to comment on the current yield. */
 	notifyIdle?(): void;
+	/** Called when {@link AdvisorRuntime.reviewing} changes; the runtime already reports the new value. */
+	notifyReviewing?(reviewing: boolean): void;
 	/**
 	 * Whether primary assistant thinking blocks (`_thinking:_`) are included in
 	 * deltas rendered for this advisor. Defaults to `true`. Setting `false`
@@ -321,6 +323,8 @@ export class AdvisorRuntime {
 	 */
 	#held: PendingDelta[] = [];
 	#busy = false;
+	/** Last {@link reviewing} value the host was told. */
+	#notifiedReviewing = false;
 	#sessionTransitionPaused = false;
 	#promptInFlight: Promise<void> | undefined;
 	/** True while the drain awaits batch collection (context maintenance). */
@@ -432,6 +436,27 @@ export class AdvisorRuntime {
 	}
 
 	/**
+	 * True while a review is queued or running, including the wait before a retry.
+	 * The backlog alone does not tell: a quota pause or a halt can leave reviews
+	 * in it that nothing is working on.
+	 */
+	get reviewing(): boolean {
+		return this.#busy && this.#backlog > 0;
+	}
+
+	/** Tell the host when {@link reviewing} differs from what it was last told. */
+	#notifyReviewing(): void {
+		const reviewing = this.reviewing;
+		if (reviewing === this.#notifiedReviewing) return;
+		this.#notifiedReviewing = reviewing;
+		try {
+			this.host.notifyReviewing?.(reviewing);
+		} catch (err) {
+			logger.debug("advisor reviewing notification failed", { err: String(err) });
+		}
+	}
+
+	/**
 	 * Called after each primary turn ends. Renders the incremental delta and
 	 * queues it for the advisor model.
 	 *
@@ -475,6 +500,8 @@ export class AdvisorRuntime {
 			logger.warn("advisor delta render failed", { err: String(err) });
 		}
 		if (opts?.dispatch === false) {
+			// Rendering may have reset the context, which empties the backlog.
+			this.#notifyReviewing();
 			if (!rendered) return;
 			// The batch renders from `rawMessages` only when a later boundary
 			// dispatches it, after the primary's per-turn prune may have elided
@@ -520,6 +547,7 @@ export class AdvisorRuntime {
 			} catch {}
 		}
 		this.#notifyWaiters();
+		this.#notifyReviewing();
 		return true;
 	}
 
@@ -561,7 +589,11 @@ export class AdvisorRuntime {
 	#dispatch(latest: PendingDelta | undefined): void {
 		const parts = latest ? [...this.#held, latest] : this.#held;
 		this.#held = [];
-		if (parts.length === 0) return;
+		if (parts.length === 0) {
+			// Rendering may have reset the context, which empties the backlog.
+			this.#notifyReviewing();
+			return;
+		}
 		const last = parts[parts.length - 1]!;
 		this.#pending.push(
 			parts.length === 1
@@ -578,6 +610,8 @@ export class AdvisorRuntime {
 		this.#backlog++;
 		this.#notifyWaiters();
 		void this.#drain();
+		// A drain still unwinding from a reset picks this review up without starting anew.
+		this.#notifyReviewing();
 	}
 
 	/**
@@ -663,6 +697,7 @@ export class AdvisorRuntime {
 		try {
 			this.agent.abort("advisor disposed");
 		} catch {}
+		this.#notifyReviewing();
 	}
 
 	#clearSeenContext(): void {
@@ -799,6 +834,7 @@ export class AdvisorRuntime {
 		this.#refusalModelsTried.clear();
 		this.#failureNotified = false;
 		this.#resetAdvisorContext(true, true, reason);
+		this.#notifyReviewing();
 	}
 
 	/**
@@ -1415,6 +1451,7 @@ export class AdvisorRuntime {
 	async #drain(): Promise<void> {
 		if (this.#busy || this.#sessionTransitionPaused) return;
 		this.#busy = true;
+		this.#notifyReviewing();
 		try {
 			this.#syncModelIdentity();
 			while (!this.disposed && !this.#sessionTransitionPaused && this.#pending.length) {
@@ -1834,6 +1871,7 @@ export class AdvisorRuntime {
 			this.#iterationAbort = undefined;
 			this.#busy = false;
 			this.#collecting = false;
+			this.#notifyReviewing();
 			// Notify on EVERY path that lands the runtime in the yielded state —
 			// not just an empty backlog. The quota branch requeues the failed
 			// batch (backlog/pending stay non-empty) yet `yielded` is true via

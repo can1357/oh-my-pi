@@ -550,7 +550,7 @@ may also report `allowanceLeftPercent`, while wrap-up reports whether
 field is absent outside both stages. No event carries it, so re-read
 `get_state` while a run is active, after `agent_end`, and after slash commands.
 
-`advisorEnabled` reports whether the advisor setting is on for the session, including when it is on by default. `advisors` lists every configured advisor with its `name`, its `status` (`running`, `paused`, `quota_exhausted`, `error` or `no_model`) and, as `model: { provider, id }`, the model that reviews the turns. An entry with `model` has a live runtime attached; a runtime that failed or ran out of quota stays attached, so `model` is present while `status` is `error` or `quota_exhausted`. An entry without `model` has no live runtime and cannot review, so clients can derive whether any advisor is attached as `advisors.some(a => a.model)`. `paused` means the advisor is turned off in the roster (`enabled: false`); the process-wide `/pause` gate is not an advisor status. The list is empty while `advisorEnabled` is `false`. Re-read them after slash commands and after the `advisor_*` events. A role or settings change made outside the session emits no event.
+`advisorEnabled` reports whether the advisor setting is on for the session, including when it is on by default. `advisors` lists every configured advisor with its `name`, its `status` (`running`, `paused`, `quota_exhausted`, `error` or `no_model`) and, as `model: { provider, id }`, the model that reviews the turns. An entry with `model` has a live runtime attached; a runtime that failed or ran out of quota stays attached, so `model` is present while `status` is `error` or `quota_exhausted`. An entry without `model` has no live runtime and cannot review, so clients can derive whether any advisor is attached as `advisors.some(a => a.model)`. `reviewing` is `true` while a review is queued or running, including the wait before a retry, and `false` once the advisor runs out of quota or stops after errors, even with reviews left; `status: "running"` alone only means the advisor can review. `advisor_reviewing_changed` reports each change. `paused` means the advisor is turned off in the roster (`enabled: false`); the process-wide `/pause` gate is not an advisor status. The list is empty while `advisorEnabled` is `false`. Re-read them after slash commands and after the `advisor_*` events. A role or settings change made outside the session emits no event.
 
 `modelPresets` lists the saved model presets (`names`, sorted, project presets
 included) and the `active` one: `null` when the session is on none or has role
@@ -589,7 +589,7 @@ changes; re-read `get_state`.
 		"allowanceLeftPercent": 62
 	},
 	"advisorEnabled": true,
-	"advisors": [{ "name": "advisor", "status": "running", "model": { "provider": "...", "id": "..." } }],
+	"advisors": [{ "name": "advisor", "status": "running", "model": { "provider": "...", "id": "..." }, "reviewing": false }],
 	"autoCompactionEnabled": true,
 	"messageCount": 0,
 	"queuedMessageCount": 0,
@@ -982,6 +982,7 @@ Common event types:
 - `retry_fallback_applied`, `retry_fallback_succeeded`
 - `model_changed`, `thinking_level_changed`, `config_warnings_changed`
 - `advisor_cost_changed`, `advisor_yielded`
+- `advisor_reviewing_changed` (`name`, `reviewing`: that advisor started or finished reviewing; an advisor that runs out of quota, stops after errors, is reset, or is turned off also finishes)
 - `advisor_catchup_start` (`advisors`: the named advisors the run is parked on), `advisor_catchup_end`
 - `ttsr_triggered` (rule injection)
 - `todo_reminder`, `todo_auto_clear`, `todo_updated` (`phases`: the list after a change made outside the `todo` tool result, such as a `todo` call inside an eval cell, `/todo`, or `set_todos`)

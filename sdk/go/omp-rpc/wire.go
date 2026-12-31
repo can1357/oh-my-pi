@@ -2831,12 +2831,14 @@ func (v *AdvisorModel) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
-// One configured advisor: its name, runtime status, and resolved model.
+// One configured advisor: its name, runtime status, resolved model, and whether it is reviewing.
 type AdvisorInfo struct {
 	Name   string        `json:"name"`
 	Status AdvisorStatus `json:"status"`
 	// The model that reviews the turns. Present exactly when a live runtime is attached, including while `status` is `error` or `quota_exhausted`, where the advisor cannot review; absent when no runtime is attached.
 	Model *AdvisorModel `json:"model,omitempty"`
+	// A review is queued or running, including the wait before a retry. `false` when the advisor ran out of quota or stopped after errors, even with reviews left. `advisor_reviewing_changed` reports each change.
+	Reviewing bool `json:"reviewing"`
 }
 
 func (v *AdvisorInfo) UnmarshalJSON(data []byte) error {
@@ -2849,6 +2851,7 @@ func (v *AdvisorInfo) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("name", &out.Name)
 	d.required("status", &out.Status)
 	d.optional("model", &out.Model)
+	d.defaulted("reviewing", &out.Reviewing, `false`)
 	if d.err != nil {
 		return d.err
 	}
@@ -5105,6 +5108,35 @@ func (v AdvisorYieldedEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"advisor_yielded"`, nil)
 }
 
+// An advisor started or finished reviewing. It also finishes when it runs out of quota, stops after errors, is reset, or is turned off.
+type AdvisorReviewingChangedEvent struct {
+	// The advisor's name, as listed in the session state's `advisors`.
+	Name      string `json:"name"`
+	Reviewing bool   `json:"reviewing"`
+}
+
+func (v *AdvisorReviewingChangedEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorReviewingChangedEvent", v.decodeFrom)
+}
+
+func (v *AdvisorReviewingChangedEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorReviewingChangedEvent
+	d := fieldDecoder{raw: raw, owner: "AdvisorReviewingChangedEvent"}
+	d.constant("type", "advisor_reviewing_changed")
+	d.required("name", &out.Name)
+	d.required("reviewing", &out.Reviewing)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AdvisorReviewingChangedEvent) MarshalJSON() ([]byte, error) {
+	type plain AdvisorReviewingChangedEvent
+	return encodeObject(plain(v), `"type":"advisor_reviewing_changed"`, nil)
+}
+
 // The primary loop is parked at a turn boundary until its advisors catch up on review.
 type AdvisorCatchupStartEvent struct {
 	// Named advisors being waited on; the default advisor is not listed.
@@ -5415,43 +5447,44 @@ type RpcAgentEventVariant interface {
 	isRpcAgentEvent()
 }
 
-func (AgentStartEvent) isRpcAgentEvent()             {}
-func (AgentEndEvent) isRpcAgentEvent()               {}
-func (TurnStartEvent) isRpcAgentEvent()              {}
-func (TurnEndEvent) isRpcAgentEvent()                {}
-func (MessageStartEvent) isRpcAgentEvent()           {}
-func (MessageUpdateEvent) isRpcAgentEvent()          {}
-func (MessageEndEvent) isRpcAgentEvent()             {}
-func (ToolExecutionStartEvent) isRpcAgentEvent()     {}
-func (ToolExecutionUpdateEvent) isRpcAgentEvent()    {}
-func (ToolStreamUpdateEvent) isRpcAgentEvent()       {}
-func (ToolExecutionEndEvent) isRpcAgentEvent()       {}
-func (AutoCompactionStartEvent) isRpcAgentEvent()    {}
-func (AutoCompactionEndEvent) isRpcAgentEvent()      {}
-func (ManualCompactionStartEvent) isRpcAgentEvent()  {}
-func (ManualCompactionEndEvent) isRpcAgentEvent()    {}
-func (AutoRetryStartEvent) isRpcAgentEvent()         {}
-func (AutoRetryEndEvent) isRpcAgentEvent()           {}
-func (CacheWarmingStartEvent) isRpcAgentEvent()      {}
-func (CacheWarmingEndEvent) isRpcAgentEvent()        {}
-func (RetryFallbackAppliedEvent) isRpcAgentEvent()   {}
-func (RetryFallbackSucceededEvent) isRpcAgentEvent() {}
-func (ModelChangedEvent) isRpcAgentEvent()           {}
-func (ConfigWarningsChangedEvent) isRpcAgentEvent()  {}
-func (AdvisorCostChangedEvent) isRpcAgentEvent()     {}
-func (AdvisorYieldedEvent) isRpcAgentEvent()         {}
-func (AdvisorCatchupStartEvent) isRpcAgentEvent()    {}
-func (AdvisorCatchupEndEvent) isRpcAgentEvent()      {}
-func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
-func (TodoReminderEvent) isRpcAgentEvent()           {}
-func (TodoAutoClearEvent) isRpcAgentEvent()          {}
-func (TodoUpdatedEvent) isRpcAgentEvent()            {}
-func (IrcMessageEvent) isRpcAgentEvent()             {}
-func (NoticeEvent) isRpcAgentEvent()                 {}
-func (ThinkingLevelChangedEvent) isRpcAgentEvent()   {}
-func (GoalUpdatedEvent) isRpcAgentEvent()            {}
-func (QueueUpdateEvent) isRpcAgentEvent()            {}
-func (UnknownNotification) isRpcAgentEvent()         {}
+func (AgentStartEvent) isRpcAgentEvent()              {}
+func (AgentEndEvent) isRpcAgentEvent()                {}
+func (TurnStartEvent) isRpcAgentEvent()               {}
+func (TurnEndEvent) isRpcAgentEvent()                 {}
+func (MessageStartEvent) isRpcAgentEvent()            {}
+func (MessageUpdateEvent) isRpcAgentEvent()           {}
+func (MessageEndEvent) isRpcAgentEvent()              {}
+func (ToolExecutionStartEvent) isRpcAgentEvent()      {}
+func (ToolExecutionUpdateEvent) isRpcAgentEvent()     {}
+func (ToolStreamUpdateEvent) isRpcAgentEvent()        {}
+func (ToolExecutionEndEvent) isRpcAgentEvent()        {}
+func (AutoCompactionStartEvent) isRpcAgentEvent()     {}
+func (AutoCompactionEndEvent) isRpcAgentEvent()       {}
+func (ManualCompactionStartEvent) isRpcAgentEvent()   {}
+func (ManualCompactionEndEvent) isRpcAgentEvent()     {}
+func (AutoRetryStartEvent) isRpcAgentEvent()          {}
+func (AutoRetryEndEvent) isRpcAgentEvent()            {}
+func (CacheWarmingStartEvent) isRpcAgentEvent()       {}
+func (CacheWarmingEndEvent) isRpcAgentEvent()         {}
+func (RetryFallbackAppliedEvent) isRpcAgentEvent()    {}
+func (RetryFallbackSucceededEvent) isRpcAgentEvent()  {}
+func (ModelChangedEvent) isRpcAgentEvent()            {}
+func (ConfigWarningsChangedEvent) isRpcAgentEvent()   {}
+func (AdvisorCostChangedEvent) isRpcAgentEvent()      {}
+func (AdvisorYieldedEvent) isRpcAgentEvent()          {}
+func (AdvisorReviewingChangedEvent) isRpcAgentEvent() {}
+func (AdvisorCatchupStartEvent) isRpcAgentEvent()     {}
+func (AdvisorCatchupEndEvent) isRpcAgentEvent()       {}
+func (TtsrTriggeredEvent) isRpcAgentEvent()           {}
+func (TodoReminderEvent) isRpcAgentEvent()            {}
+func (TodoAutoClearEvent) isRpcAgentEvent()           {}
+func (TodoUpdatedEvent) isRpcAgentEvent()             {}
+func (IrcMessageEvent) isRpcAgentEvent()              {}
+func (NoticeEvent) isRpcAgentEvent()                  {}
+func (ThinkingLevelChangedEvent) isRpcAgentEvent()    {}
+func (GoalUpdatedEvent) isRpcAgentEvent()             {}
+func (QueueUpdateEvent) isRpcAgentEvent()             {}
+func (UnknownNotification) isRpcAgentEvent()          {}
 
 func (v RpcAgentEvent) MarshalJSON() ([]byte, error) {
 	return encodeVariant("RpcAgentEvent", v.Value)
@@ -5522,6 +5555,8 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_reviewing_changed":
+		value, err = decodeVariant[AdvisorReviewingChangedEvent](raw)
 	case "advisor_catchup_start":
 		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
 	case "advisor_catchup_end":
@@ -7801,6 +7836,7 @@ func (ModelChangedEvent) isRpcNotification()            {}
 func (ConfigWarningsChangedEvent) isRpcNotification()   {}
 func (AdvisorCostChangedEvent) isRpcNotification()      {}
 func (AdvisorYieldedEvent) isRpcNotification()          {}
+func (AdvisorReviewingChangedEvent) isRpcNotification() {}
 func (AdvisorCatchupStartEvent) isRpcNotification()     {}
 func (AdvisorCatchupEndEvent) isRpcNotification()       {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
@@ -7924,6 +7960,8 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_reviewing_changed":
+		value, err = decodeVariant[AdvisorReviewingChangedEvent](raw)
 	case "advisor_catchup_start":
 		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
 	case "advisor_catchup_end":
@@ -8021,6 +8059,7 @@ func (ModelChangedEvent) isRpcServerFrame()            {}
 func (ConfigWarningsChangedEvent) isRpcServerFrame()   {}
 func (AdvisorCostChangedEvent) isRpcServerFrame()      {}
 func (AdvisorYieldedEvent) isRpcServerFrame()          {}
+func (AdvisorReviewingChangedEvent) isRpcServerFrame() {}
 func (AdvisorCatchupStartEvent) isRpcServerFrame()     {}
 func (AdvisorCatchupEndEvent) isRpcServerFrame()       {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
@@ -8154,6 +8193,8 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_reviewing_changed":
+		value, err = decodeVariant[AdvisorReviewingChangedEvent](raw)
 	case "advisor_catchup_start":
 		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
 	case "advisor_catchup_end":

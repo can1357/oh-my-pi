@@ -247,7 +247,7 @@ export interface RpcSessionState {
 	/** The advisor setting is on for this session, even when no advisor model resolved. */
 	advisorEnabled: boolean;
 	/** Every configured advisor, including ones without a live runtime; empty while `advisorEnabled` is false. An entry with `model` has a live runtime attached (it can still report `error` or `quota_exhausted`); without `model` it cannot review. */
-	advisors: Array<Pick<AdvisorStatusOverviewEntry, "name" | "status" | "model">>;
+	advisors: Array<Pick<AdvisorStatusOverviewEntry, "name" | "status" | "model" | "reviewing">>;
 	tokensPerSecond: number | null;
 	messageCount: number;
 	queuedMessageCount: number;
