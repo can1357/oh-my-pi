@@ -9,6 +9,8 @@
 ### Fixed
 
 - Auto-learn captures on OpenAI Responses and OpenRouter Responses hosts that replay native history now keep inherited reasoning items so prompt caches stay reusable across captures ([#25214](https://github.com/can1357/oh-my-pi/pull/25214) by [@eggpeat](https://github.com/eggpeat)).
+- A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
+- In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 
 ## [19.9.1] - 2026-12-30
 
