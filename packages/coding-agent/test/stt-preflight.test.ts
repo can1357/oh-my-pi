@@ -21,6 +21,7 @@ const registry: STTControllerDependencies["registry"] = {
 	getAvailable: () => DICTATION_MODELS,
 	getAll: () => DICTATION_MODELS,
 	resolver: () => () => "test-key",
+	getProviderTranscribe: () => undefined,
 };
 
 const touch = (file: string) => Bun.write(file, "x");

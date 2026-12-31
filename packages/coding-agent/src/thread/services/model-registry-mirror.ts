@@ -7,8 +7,8 @@
  * keep their functions as remote callables; the ones a worker calls
  * synchronously (OAuth `getApiKey`, `modifyModels`) are `rpcSync`; a custom
  * `streamSimple` and a provider `stream` hook stay on main behind a
- * {@link MainStreamSimple}; `generateImage` and `webSearch` hooks run on main
- * (search against main's `AuthStorage` and registry); `usage` and `credentials`
+ * {@link MainStreamSimple}; `generateImage`, `transcribe` and `webSearch` hooks
+ * run on main (search against main's `AuthStorage` and registry); `usage` and `credentials`
  * stay on main, whose `AuthStorage` already serves them.
  *
  * Worker side: {@link fromWireMirrorBatch} rebuilds the configs (a custom API
@@ -35,6 +35,7 @@ import { type RemoteObject, registerRpcError, rpcSync } from "../rpc";
 import type {
 	MainGenerateImage,
 	MainStreamSimple,
+	MainTranscribe,
 	MainWebSearch,
 	ModelRegistryProtocol,
 	WireFetchResponse,
@@ -44,6 +45,7 @@ import type {
 	WireProviderConfig,
 	WireSearchParams,
 	WireStreamOptions,
+	WireTranscriptionOptions,
 	WorkerFetch,
 } from "./auth-protocol";
 import { ignoreSettle } from "./support";
@@ -55,6 +57,7 @@ type StreamSimple = NonNullable<ProviderConfigInput["streamSimple"]>;
 type ProviderOAuth = NonNullable<ProviderConfigInput["oauth"]>;
 type ProviderStream = NonNullable<ProviderConfigInput["stream"]>;
 type ProviderImage = NonNullable<ProviderConfigInput["generateImage"]>;
+type ProviderTranscribe = NonNullable<ProviderConfigInput["transcribe"]>;
 type ProviderSearch = NonNullable<ProviderConfigInput["webSearch"]>;
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -149,6 +152,12 @@ function generateImageOnMain(generateImage: ProviderImage): MainGenerateImage {
 		generateImage(model, request, fetchOnWorker ? { ...options, fetch: fetchThroughWorker(fetchOnWorker) } : options);
 }
 
+/** Run a provider `transcribe` hook here for a worker, over the worker's `fetch`. */
+function transcribeOnMain(transcribe: ProviderTranscribe): MainTranscribe {
+	return (model, request, { fetchOnWorker, ...options }) =>
+		transcribe(model, request, fetchOnWorker ? { ...options, fetch: fetchThroughWorker(fetchOnWorker) } : options);
+}
+
 /** Run a provider `webSearch` hook here for a worker, against this thread's `AuthStorage` and `registry`. */
 function webSearchOnMain(webSearch: ProviderSearch, registry: ModelRegistry): MainWebSearch {
 	return ({ fetchOnWorker, ...params }) =>
@@ -166,6 +175,7 @@ function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegist
 		streamSimple,
 		stream,
 		generateImage,
+		transcribe,
 		webSearch,
 		discoverModels: _discover,
 		usage: _usage,
@@ -184,6 +194,7 @@ function toWireProviderConfig(config: ProviderConfigInput, registry: ModelRegist
 		});
 	}
 	if (generateImage) wire.generateImageOnMain = generateImageOnMain(generateImage);
+	if (transcribe) wire.transcribeOnMain = transcribeOnMain(transcribe);
 	if (webSearch) wire.webSearchOnMain = webSearchOnMain(webSearch, registry);
 	return wire;
 }
@@ -308,6 +319,14 @@ function proxyGenerateImage(onMain: MainGenerateImage): ProviderImage {
 	};
 }
 
+/** Worker side: a provider `transcribe` hook that runs on main; this thread's `fetch` is bridged. */
+function proxyTranscribe(onMain: MainTranscribe): ProviderTranscribe {
+	return (model, request, { fetch, ...options }) => {
+		const wire: WireTranscriptionOptions = fetch ? { ...options, fetchOnWorker: workerFetch(fetch) } : options;
+		return onMain(model, request, wire);
+	};
+}
+
 /** Worker side: a provider `webSearch` hook that runs on main; thread-bound services stay here. */
 function proxyWebSearch(onMain: MainWebSearch): ProviderSearch {
 	return ({ authStorage: _authStorage, modelRegistry: _modelRegistry, fetch, ...params }) => {
@@ -317,7 +336,7 @@ function proxyWebSearch(onMain: MainWebSearch): ProviderSearch {
 }
 
 function fromWireProviderConfig(wire: WireProviderConfig): ProviderConfigInput {
-	const { streamOnMain, streamHookOnMain, generateImageOnMain, webSearchOnMain, ...rest } = wire;
+	const { streamOnMain, streamHookOnMain, generateImageOnMain, transcribeOnMain, webSearchOnMain, ...rest } = wire;
 	const config: ProviderConfigInput = rest;
 	if (streamOnMain) config.streamSimple = proxyStreamSimple(streamOnMain);
 	if (streamHookOnMain) {
@@ -325,6 +344,7 @@ function fromWireProviderConfig(wire: WireProviderConfig): ProviderConfigInput {
 		config.stream = stream;
 	}
 	if (generateImageOnMain) config.generateImage = proxyGenerateImage(generateImageOnMain);
+	if (transcribeOnMain) config.transcribe = proxyTranscribe(transcribeOnMain);
 	if (webSearchOnMain) config.webSearch = proxyWebSearch(webSearchOnMain);
 	return config;
 }

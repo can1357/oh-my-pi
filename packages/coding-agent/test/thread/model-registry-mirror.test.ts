@@ -356,6 +356,55 @@ describe("worker model registry mirror", () => {
 		expect(await probe.stream(registry, PROVIDER, "fetch-hold", 2, true)).toEqual(abortedInProcess);
 	});
 
+	it("transcribes from the worker with a handler registered only on main, over the worker's fetch and key", async () => {
+		registry.registerProvider(
+			PROVIDER,
+			{
+				baseUrl: "https://unit-runtime-mirror.example.invalid/v1",
+				api: "openai-transcriptions",
+				apiKey: "runtime-literal-key",
+				transcribe: async (_model, request, options) => {
+					const key =
+						typeof options.apiKey === "function"
+							? await options.apiKey({ lastChance: false, error: undefined })
+							: options.apiKey;
+					const response = await options.fetch!("https://fetch.example.invalid/ok", {
+						method: "POST",
+						headers: { "x-probe": "from-provider" },
+						body: "provider-payload",
+					});
+					const audio = request.audio instanceof Uint8Array ? [...request.audio].join() : "blob";
+					return {
+						text: `${key} ${audio} ${await response.text()}`,
+						usage: {
+							input: 0,
+							output: 0,
+							cacheRead: 0,
+							cacheWrite: 0,
+							totalTokens: 0,
+							cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+						},
+					};
+				},
+				models: [{ ...modelDefinition("listen"), kind: "stt", input: ["audio"] }],
+			},
+			SOURCE,
+		);
+		await flushToMirrors();
+
+		expect(await probe.transcribe(registry, PROVIDER, "listen", new Uint8Array([1, 2, 3]))).toEqual({
+			text: "worker-resolved-key 1,2,3 chunk-1;chunk-2;",
+			fetched: [
+				{
+					url: "https://fetch.example.invalid/ok",
+					method: "POST",
+					probeHeader: "from-provider",
+					body: "provider-payload",
+				},
+			],
+		});
+	});
+
 	it("adopts main's in-memory discovery results, including refreshes the worker asks main for", async () => {
 		expect(await probe.providerModels(registry, DYNAMIC_PROVIDER)).toBe("[]");
 		let fetches = 0;

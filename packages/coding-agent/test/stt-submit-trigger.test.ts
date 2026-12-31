@@ -17,6 +17,7 @@ const registry: STTControllerDependencies["registry"] = {
 	getAvailable: () => DICTATION_MODELS,
 	getAll: () => DICTATION_MODELS,
 	resolver: () => () => "test-key",
+	getProviderTranscribe: () => undefined,
 };
 
 describe("evaluateSubmitTrigger", () => {

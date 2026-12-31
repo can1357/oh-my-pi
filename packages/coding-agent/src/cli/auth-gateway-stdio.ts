@@ -108,6 +108,7 @@ export async function runAuthGatewayStdio(): Promise<void> {
 		storage,
 		resolveModel: stdioModelResolver(routed, registry),
 		listModels: () => GATEWAY_MODEL_KINDS.flatMap(kind => registry.getAvailable(kind)),
+		transcriptionHandler: provider => registry.getProviderTranscribe(provider),
 	});
 	const route = async (req: Request): Promise<Response> => {
 		// Spotlight's `model` names a Stencil Cloud model, not an omp model selector.

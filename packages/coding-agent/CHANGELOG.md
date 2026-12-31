@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `registerProvider` accepts `transcribe`, so an extension provider serves dictation, `media.speech.transcribe` and the `/v1/audio/transcriptions` route of an `omp auth-gateway` that loads it with its own speech-to-text transport ([#23413](https://github.com/can1357/oh-my-pi/pull/23413) by [@Xytronix](https://github.com/Xytronix))
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

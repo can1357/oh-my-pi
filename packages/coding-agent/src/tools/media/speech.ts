@@ -2826,6 +2826,7 @@ async function transcribeCloudModel(
 			...(timestampGranularities !== undefined && { timestampGranularities }),
 		},
 		{ apiKey: ctx.modelRegistry.resolver(model, ctx.sessionManager.getSessionId()), fetch: ctx.fetch, signal },
+		ctx.modelRegistry.getProviderTranscribe(model.provider),
 	);
 	const { data, raw } = normalizeCloudTranscript(result, language);
 	return buildTranscriptOutcome({

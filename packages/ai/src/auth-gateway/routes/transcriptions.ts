@@ -15,7 +15,8 @@ const ROUTE: UnaryGatewayRoute<transcriptions.TranscriptionParsedRequest, Transc
 			? `Model ${modelId} runs on-device only and cannot be served by the auth gateway`
 			: `Model ${modelId} does not support audio transcription`;
 	},
-	call: (model, parsed, options) => transcribeAudio(model, parsed.request, options),
+	call: (model, parsed, options, routeOptions) =>
+		transcribeAudio(model, parsed.request, options, routeOptions.transcriptionHandler?.(model.provider)),
 	encode: result => transcriptions.encodeResponse(result),
 };
 

@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { AuthStorage } from "@oh-my-pi/pi-ai";
 import * as transcription from "@oh-my-pi/pi-ai/transcription";
 import type { TranscriptionResult } from "@oh-my-pi/pi-ai/transcription";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
 import { cfgOffline } from "@oh-my-pi/pi-coding-agent/config/auxiliary-model-policy";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as asrClient from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import * as downloader from "@oh-my-pi/pi-coding-agent/stt/downloader";
@@ -29,7 +31,29 @@ function registryFor(model: Model) {
 		getAvailable: () => [model],
 		getAll: () => [model],
 		resolver: vi.fn(() => vi.fn().mockResolvedValue("cloud-key")),
+		getProviderTranscribe: () => undefined,
 	};
+}
+
+/** Registers `acme-voice` as an extension would, its speech-to-text model answering `text`. */
+function registerAcmeVoice(registry: ModelRegistry, text: string): void {
+	registry.registerProvider("acme-voice", {
+		baseUrl: "https://acme.invalid/v1",
+		apiKey: "sk-acme",
+		api: "openai-transcriptions",
+		transcribe: async () => ({ text, usage: ZERO_USAGE }),
+		models: [
+			{
+				id: "acme-listen",
+				name: "Acme Listen",
+				kind: "stt",
+				input: ["audio"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 0,
+				maxTokens: 0,
+			},
+		],
+	});
 }
 
 describe("STTController cloud transcription", () => {
@@ -212,5 +236,28 @@ describe("STTController cloud transcription", () => {
 		expect(stop).toHaveBeenCalledTimes(1);
 		expect(cloudTranscribe).not.toHaveBeenCalled();
 		expect(editor.commitVolatileText).toHaveBeenCalledWith("local transcript");
+	});
+
+	it("dictates through the transcription hook of the extension its own registry loaded", async () => {
+		settings.setModelRole("dictation", "acme-voice/acme-listen");
+		const ownStorage = await AuthStorage.create(":memory:");
+		const otherStorage = await AuthStorage.create(":memory:");
+		const own = new ModelRegistry(ownStorage);
+		const other = new ModelRegistry(otherStorage);
+		registerAcmeVoice(own, "own transcript");
+		// Registered last: a hook shared across registries would answer this session's dictation.
+		registerAcmeVoice(other, "other transcript");
+		try {
+			const { stt, editor, options, samples } = capture(cloud, { registry: own });
+			await stt.toggle(editor, options);
+			samples(new Float32Array([0.25]));
+			await stt.toggle(editor, options);
+			expect(editor.commitVolatileText).toHaveBeenCalledWith("own transcript");
+		} finally {
+			own.unregisterProvider("acme-voice");
+			other.unregisterProvider("acme-voice");
+			ownStorage.close();
+			otherStorage.close();
+		}
 	});
 });

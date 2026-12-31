@@ -81,6 +81,7 @@ import type {
 	ImageGenerationRequest,
 	ImageGenerationResult,
 } from "@oh-my-pi/pi-ai/images/types";
+import type { TranscriptionOptions, TranscriptionRequest, TranscriptionResult } from "@oh-my-pi/pi-ai/transcription";
 import type { ModelRefreshStrategy } from "@oh-my-pi/pi-catalog/model-manager";
 import type {
 	ModelRegistryMirrorBatch,
@@ -327,13 +328,15 @@ export type MainStreamSimple = (
  */
 export interface WireProviderConfig extends Omit<
 	ProviderConfigInput,
-	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage" | "credentials"
+	"streamSimple" | "stream" | "generateImage" | "transcribe" | "webSearch" | "discoverModels" | "usage" | "credentials"
 > {
 	streamOnMain?: MainStreamSimple;
 	/** The provider `stream` hook, run on main like {@link streamOnMain}. */
 	streamHookOnMain?: MainStreamSimple;
 	/** The provider `generateImage` hook, run on main with the worker's `fetch` bridged. */
 	generateImageOnMain?: MainGenerateImage;
+	/** The provider `transcribe` hook, run on main with the worker's `fetch` bridged. */
+	transcribeOnMain?: MainTranscribe;
 	/** The provider `webSearch` hook, run on main against main's `AuthStorage` and registry. */
 	webSearchOnMain?: MainWebSearch;
 }
@@ -349,6 +352,18 @@ export type MainGenerateImage = (
 	request: ImageGenerationRequest,
 	options: WireImageOptions,
 ) => Promise<ImageGenerationResult>;
+
+/** Transcription options as a main-side `transcribe` hook receives them; `fetch` crosses as {@link WorkerFetch}. */
+export interface WireTranscriptionOptions extends Omit<TranscriptionOptions, "fetch"> {
+	fetchOnWorker?: WorkerFetch;
+}
+
+/** A provider `transcribe` hook run on main for a worker. */
+export type MainTranscribe = (
+	model: Model<Api>,
+	request: TranscriptionRequest,
+	options: WireTranscriptionOptions,
+) => Promise<TranscriptionResult>;
 
 /**
  * Search parameters as a main-side `webSearch` hook receives them: main

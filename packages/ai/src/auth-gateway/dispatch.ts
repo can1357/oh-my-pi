@@ -19,6 +19,7 @@ import {
 import type { AuthApiKeyOptions, AuthStorage } from "../auth-storage";
 import { classifyGatewayError, type GatewayErrorClassification } from "../error/gateway";
 import { getProviderDefinition } from "../registry";
+import type { TranscriptionHandler } from "../transcription";
 import {
 	type Api,
 	type FetchImpl,
@@ -66,6 +67,11 @@ export interface AuthGatewayRouteOptions {
 	excludeProviders?: ReadonlySet<string>;
 	/** Megabytes of memory for conversations kept between turns. Default `AUTH_GATEWAY_SESSION_MEMORY_MB`. */
 	sessionMemoryMb?: number;
+	/**
+	 * The handler transcribing `provider`'s models in place of their api's transport (an extension
+	 * provider's `transcribe`), if any. Caller supplies this from the ModelRegistry behind `resolveModel`.
+	 */
+	transcriptionHandler?: (provider: string) => TranscriptionHandler | undefined;
 	/** Upstream transport for every provider call; defaults to global `fetch`. Test seam. */
 	fetch?: FetchImpl;
 	/**
