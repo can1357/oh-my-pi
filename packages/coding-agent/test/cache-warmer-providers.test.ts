@@ -13,6 +13,7 @@ import { withEnv } from "../../ai/test/helpers";
 import { encodeBedrockFrame as encodeBedrockTestFrame } from "../../ai/test/helpers/bedrock-stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { setRuntimeProviderRule } from "@oh-my-pi/pi-catalog/compat/cascade";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -404,5 +405,86 @@ describe("cache warmer provider replay behavior", () => {
 		const { warmer } = startWarmer(model, stream, { reasoning: Effort.High });
 		expect(warmer.status).toMatchObject({ state: "inactive", reason: "request cannot be refreshed" });
 		expect(stream).not.toHaveBeenCalled();
+	});
+
+	test("aborted Anthropic Fast-mode refresh preserves the provider-computed 2x cost", async () => {
+		const base = getBundledModel("anthropic", "claude-opus-5-6") as Model<"anthropic-messages">;
+		const model: Model<"anthropic-messages"> = {
+			...base,
+			promptCache: { ...base.promptCache, short: 10.001 },
+		};
+		const sse = (event: string, data: unknown) =>
+			encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+		const capture: WireCapture = { aborted: false, terminalMetadataSent: false };
+		const textStarted = Promise.withResolvers<void>();
+		setRuntimeProviderRule("anthropic", { "prompt-cache-refresh": "replay" });
+		try {
+			await withEnv({ ANTHROPIC_BASE_URL: undefined }, async () => {
+				const h = startWarmer(
+					model,
+					(target, context, options) => {
+						const terminalGate = Promise.withResolvers<void>();
+						const fetch: FetchImpl = async (input, init) => {
+							await captureRequest(capture, terminalGate, input, init);
+							const initial = [
+								sse("message_start", {
+									type: "message_start",
+									message: {
+										id: "msg_fast_abort",
+										type: "message",
+										role: "assistant",
+										model: target.id,
+										content: [],
+										stop_reason: null,
+										stop_sequence: null,
+										usage: {
+											input_tokens: 0,
+											output_tokens: 0,
+											cache_read_input_tokens: PROMPT_TOKENS,
+											cache_creation_input_tokens: 0,
+											speed: "fast",
+										},
+									},
+								}),
+								sse("content_block_start", {
+									type: "content_block_start",
+									index: 0,
+									content_block: { type: "text", text: "" },
+								}),
+							];
+							const terminal = sse("message_stop", { type: "message_stop" });
+							const body = gatedBody(capture, terminalGate, initial, terminal);
+							return new Response(body, { headers: { "content-type": "text/event-stream" } });
+						};
+						return afterConsumerAdvances(
+							streamSimple(target, context, { ...options, fetch }),
+							"text_start",
+							() => {
+								textStarted.resolve();
+							},
+						);
+					},
+					{ apiKey: "sk-ant-test", serviceTier: "priority" },
+				);
+				await advanceWarmTimer();
+				const reachedStream = await Promise.race([
+					textStarted.promise.then(() => true),
+					h.refreshEnded.then(() => false),
+				]);
+				expect(reachedStream).toBe(true);
+				h.warmer.cancel();
+				const ended = await h.refreshEnded;
+				expect(ended.outcome).toBe("aborted");
+				const expectedFastCacheReadCost = (PROMPT_TOKENS / 1_000_000) * model.cost.cacheRead * 2;
+				expect(h.warmed).toHaveLength(1);
+				expect(h.warmed[0]?.serviceTier).toBe("priority");
+				expect(h.warmed[0]?.usage.premiumRequests).toBe(1);
+				expect(h.warmed[0]?.usage.cost.cacheRead).toBeCloseTo(expectedFastCacheReadCost, 6);
+				expect(h.warmed[0]?.usage.cost.total).toBeCloseTo(expectedFastCacheReadCost, 6);
+				expect(ended.usage?.cost.total).toBeCloseTo(expectedFastCacheReadCost, 6);
+			});
+		} finally {
+			setRuntimeProviderRule("anthropic", undefined);
+		}
 	});
 });

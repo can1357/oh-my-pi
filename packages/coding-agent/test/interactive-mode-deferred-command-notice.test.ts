@@ -5,6 +5,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { type JSXNode, jsx } from "@oh-my-pi/pi-tui";
 import { showCommandMessage } from "../src/modes/controllers/command-controller-shared";
 import { DeferredCommand } from "../src/ui/dock/deferred";
+import { ExecRun } from "../src/ui/transcript/exec-run";
 import { renderRows, transcriptText } from "./helpers/mode-terminal";
 import { useModeHarness } from "./helpers/tcodingagen19";
 
@@ -77,6 +78,26 @@ describe("InteractiveMode deferred command preview", () => {
 		expect(notice()).toBe("");
 		expect(h.mode.shell.transcript.blocks()).toHaveLength(2);
 		expect(transcript().match(/Deferred Output/g)).toHaveLength(1);
+	});
+
+	it.each([
+		["a terminal", false],
+		["Tern", true],
+	])("mounts `!` runs and command panels in the order they were issued in %s", async (_where, native) => {
+		vi.spyOn(h.mode.shell, "native").mockReturnValue(native);
+		const run = (output: string) => {
+			const exec = new ExecRun({ kind: "bash", source: "echo" });
+			h.mode.presentExecRun(exec, { deferred: true });
+			exec.setComplete(0, false, { output });
+		};
+		h.mode.presentCommandOutput(panel("FIRST"));
+		run("SECOND");
+		h.mode.presentCommandOutput(panel("THIRD"));
+		run("FOURTH");
+
+		await endTurn();
+
+		expect(transcript().match(/FIRST|SECOND|THIRD|FOURTH/g)).toEqual(["FIRST", "SECOND", "THIRD", "FOURTH"]);
 	});
 
 	it("hides the preview on Esc without interrupting the turn and still mounts the output in order at the settle", async () => {

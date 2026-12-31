@@ -328,6 +328,43 @@ export function formatThinkingForDisplay(text: string, proseOnly: boolean): stri
 	return formatted;
 }
 
+/** The headlines of a thought that holds nothing else. */
+export interface ThinkingHeadlines {
+	/** Each headline's words, in order; empty while the first one has only typed its opening `**`. */
+	readonly titles: readonly string[];
+	/** The last title's closing `**` has not arrived. */
+	readonly open: boolean;
+}
+
+/**
+ * The headlines of display text made only of bold one-line paragraphs (OpenAI reasoning summaries:
+ * `**Checking the cache**`), or undefined once any line says something else. The last line may be
+ * cut anywhere, so every streamed prefix of a headline-only thought is headline-only too.
+ */
+export function thinkingHeadlines(text: string): ThinkingHeadlines | undefined {
+	const titles: string[] = [];
+	let open = false;
+	let cut = false;
+	for (let at = 0; at < text.length;) {
+		const end = text.indexOf("\n", at);
+		const line = text.slice(at, end === -1 ? text.length : end).trim();
+		at = end === -1 ? text.length : end + 1;
+		if (!line) continue;
+		if (cut) return undefined;
+		if (line === "*" || line === "**") {
+			cut = true;
+			continue;
+		}
+		if (!/^\*\*[^\s*]/.test(line)) return undefined;
+		const closed = line.length > 4 && line.endsWith("**");
+		const words = closed ? line.slice(2, -2).replace(/[\s.…]+$/u, "") : line.slice(2).replace(/\*$/, "").trimEnd();
+		if (words.includes("**")) return undefined;
+		cut = open = !closed;
+		if (words) titles.push(words);
+	}
+	return cut || titles.length > 0 ? { titles, open } : undefined;
+}
+
 /** Whether a formatted thinking block has non-placeholder content worth rendering. */
 export function hasDisplayableThinking(
 	text: string | null | undefined,

@@ -397,7 +397,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						toolCallId,
 						...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 						input: normalizeToolEventInput(
-							this.tool.name,
+							this.tool,
 							resolveToolEventInput(this.tool, this.#observableArgs(params, context)),
 						),
 					},
@@ -611,6 +611,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 								...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 								...(approvalCheck.reason ? { reason: approvalCheck.reason } : {}),
 								approvalMode,
+								...(resolved.policy === "prompt" && { source: resolved.source }),
+								input: normalizeToolEventInput(
+									this.tool,
+									resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
+								),
+								masked: privateApproval,
 								safetyChecks,
 							},
 							answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
@@ -676,10 +682,12 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				);
 			}
 
-			const { answer, by } = outcome;
+			const { answer, by, reason } = outcome;
 			if (answer === "deny") {
 				cancelPreflight();
-				throw new Error(`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}`);
+				throw new Error(
+					`Tool call denied by ${by === "extension" ? "extension" : "user"}: ${this.tool.name}${reason ? `\nReason: ${reason}` : ""}`,
+				);
 			}
 			if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
 			if (typeof answer === "object" && approvalGrants) {
@@ -703,7 +711,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						toolCallId,
 						...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 						input: normalizeToolEventInput(
-							toolName,
+							this.tool,
 							resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
 						),
 						masked: privateApproval,
@@ -758,7 +766,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 					toolCallId,
 					...(context?.parentToolCallId !== undefined && { parentToolCallId: context.parentToolCallId }),
 					input: normalizeToolEventInput(
-						this.tool.name,
+						this.tool,
 						resolveToolEventInput(this.tool, this.#observableArgs(effectiveParams, context)),
 					),
 					content: result.content,

@@ -66,7 +66,7 @@ async function tryRegistrations(
 	settings: Settings,
 ): Promise<void> {
 	try {
-		const registry = new ModelRegistry(storage, undefined, {
+		using registry = new ModelRegistry(storage, undefined, {
 			ignoreLocalModelConfig: true,
 			settings,
 			fetch: () => Promise.reject(new Error("no requests in a trial")),
