@@ -5122,6 +5122,7 @@ export class SessionManager {
 		timestamp?: number,
 		excludeFromContext?: boolean,
 		promptPrelude?: boolean,
+		opensTurn?: boolean,
 	): string {
 		const normalized = normalizeCustomMessagePayload<T>({
 			customType,
@@ -5142,6 +5143,7 @@ export class SessionManager {
 			attribution: normalized.attribution,
 			excludeFromContext: normalized.excludeFromContext,
 			promptPrelude,
+			opensTurn,
 			...fresh,
 			// Prefer the initiating message's own timestamp: without it the entry
 			// records the emission time, which on rebuild excludes provider

@@ -213,6 +213,46 @@ describe("AgentSession.restoreInterruptedTurn (omp --restore)", () => {
 
 	const largeHeredoc = `cat <<'EOF'\n${"echo payload-line\n".repeat(1_200)}EOF_SENTINEL\nEOF`;
 
+	it("answers an extension prompt exactly once after a crash before its first reply", async () => {
+		const manager = SessionManager.create(harness.dir.path(), harness.dir.join("sessions"));
+		const interrupted = harness.dir.join("interrupted.jsonl");
+		const { session } = open(
+			manager,
+			[],
+			[
+				reply("hi"),
+				async () => {
+					// Capture exactly what a hard kill leaves behind, before any assistant or exit record.
+					await manager.flush();
+					await Bun.write(interrupted, Bun.file(manager.getSessionFile()!));
+					return reply("original answer");
+				},
+			],
+		);
+		await session.prompt("say hi");
+		await session.sendCustomMessage(
+			{ customType: "relay", content: "build failed", display: true },
+			{ triggerTurn: true },
+		);
+		expect(hasRestorableTurn(manager.getBranch())).toBe(false);
+
+		const restored = await reopen(interrupted, [], [reply("checked the failure")]);
+		await restoreAndSettle(restored.session);
+		expect(JSON.stringify(restored.mock.calls[0]!.context.messages)).toContain("build failed");
+		await expect(restored.session.restoreInterruptedTurn()).resolves.toBe(false);
+		expect(restored.mock.calls).toHaveLength(1);
+	});
+
+	it("does not restart a finished turn for a passive extension note, even after an idle snapshot", async () => {
+		const manager = transcript(...answered);
+		const { session, mock } = open(manager);
+		await session.sendCustomMessage({ customType: "relay", content: "build failed", display: true });
+		await expect(session.restoreInterruptedTurn()).resolves.toBe(false);
+		snapshot(manager);
+		await expect(session.restoreInterruptedTurn()).resolves.toBe(false);
+		expect(mock.calls).toHaveLength(0);
+	});
+
 	it("goes on with a turn a crash cut off before its tool call started, running the call", async () => {
 		const executed: string[] = [];
 		// The process died before `probe` started: no start marker, no tool result, no session_exit record.

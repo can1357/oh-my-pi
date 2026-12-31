@@ -1813,6 +1813,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		  }
 		| undefined;
 	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
+	// Only the dispatched prompt opens the turn, not its preludes or messages folded into context.
+	readonly #customTurnOpeners = new WeakSet<AgentMessage>();
 
 	// Custom commands (TypeScript slash commands)
 	#customCommands: LoadedCustomCommand[] = [];
@@ -6068,6 +6070,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					message.timestamp,
 					message.role === "custom" ? message.excludeFromContext : undefined,
 					this.#promptPreludes.get(message),
+					this.#customTurnOpeners.has(message) || undefined,
 				);
 			}
 			if (message.role === "custom" && message.customType === "ttsr-injection") {
@@ -13033,6 +13036,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 			try {
+				if (message.role === "custom") this.#customTurnOpeners.add(message);
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
 					// `agent.prompt` claims streaming synchronously before its
 					// first await: this callback fires exactly when this run
@@ -14140,6 +14144,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#workPoolYieldItems.length === 0
 					? this.#startTurnObservation(prepared.length > 1 ? prepared : [message])
 					: undefined;
+			this.#customTurnOpeners.add(message);
 			const run = this.agent.prompt(prepared.length > 1 ? prepared : message);
 			// No dispatch-live wake here: an agent-initiated turn has no
 			// client promptTurn, so steers parked on a dispatching CLIENT
@@ -14320,6 +14325,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// queued matches the entry to them by it.
 			message.timestamp,
 			message.excludeFromContext,
+			undefined,
+			false,
 		);
 	}
 
