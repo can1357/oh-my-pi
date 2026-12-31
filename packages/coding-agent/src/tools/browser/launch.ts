@@ -1012,6 +1012,8 @@ export function buildHeadlessLaunchArgs(
 		`--window-size=${window.width},${window.height}`,
 		...RENDERER_PRIORITY_ARGS,
 	];
+	// Chromium 159 adds a search icon to the macOS menu bar for every running browser, headless included.
+	if (platform === "darwin") launchArgs.push("--disable-features=OmniboxEverywhere");
 	if (features.headless) launchArgs.push(headlessScreenInfo(window, platform));
 	// Unified headless Chrome still owns a hidden native window; some Windows
 	// builds compose it as a blank white window (Chromium 359921643). Park it
