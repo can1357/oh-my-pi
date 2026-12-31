@@ -887,8 +887,9 @@ function placeViews(output: string, views: readonly EvalViewEntry[]): EvalViewEn
 	});
 }
 
-/** The sink's summary re-based on the cell output the model sees, keeping what the sink dropped. */
+/** The sink's summary re-based on the cell output the model sees; middle-elided summaries stay as dumped so line ranges match the sink and artifact. */
 function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
+	if (raw.elidedBytes) return raw;
 	const outputLines = output.length > 0 ? output.split("\n").length : 0;
 	const outputBytes = Buffer.byteLength(output, "utf-8");
 	return {
@@ -898,8 +899,6 @@ function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
 		totalBytes: outputBytes + Math.max(0, raw.totalBytes - raw.outputBytes),
 		outputLines,
 		outputBytes,
-		elidedBytes: raw.elidedBytes,
-		elidedLines: raw.elidedLines,
 		artifactId: raw.artifactId,
 		artifactElidedBytes: raw.artifactElidedBytes,
 		artifactError: raw.artifactError,
