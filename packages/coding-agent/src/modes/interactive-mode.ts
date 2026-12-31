@@ -914,13 +914,13 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Session owning {@link todoPhases}; HUD visibility persists here, since `viewSession` flips before `reloadTodos`. */
 	#todoPhasesOwner?: AgentViewSession;
 	#todoHudHidden = false;
-	#hideThinkingBlock = false;
+	readonly #hideThinkingBlock = signal(false);
 	/** Ctrl+T: thinking hidden (blocks read {@link effectiveHideThinkingBlock}). */
 	get hideThinkingBlock(): boolean {
-		return this.#hideThinkingBlock;
+		return this.#hideThinkingBlock();
 	}
 	set hideThinkingBlock(hidden: boolean) {
-		this.#hideThinkingBlock = hidden;
+		this.#hideThinkingBlock.set(hidden);
 		this.#syncHideThinking();
 	}
 	#syncHideThinking(): void {
