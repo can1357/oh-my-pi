@@ -10,7 +10,7 @@
 
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
-- In Tern, the mouse wheel scrolls a subagent's transcript again when `tui.mouse` is on.
+- In Tern, the mouse wheel scrolls a subagent's transcript again when `tui.mouse` is on ([#25237](https://github.com/can1357/oh-my-pi/pull/25237) by [@Jorc0](https://github.com/Jorc0)).
 
 ## [19.9.1] - 2026-12-30
 
