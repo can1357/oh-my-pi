@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -6,29 +6,37 @@ import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/ag
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { toolSession } from "../helpers/ucodingagen7";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { sessionJsonl } from "../helpers/ucodingagen8";
 
 const received = new Map<string, IrcMessage[]>();
 let registry: AgentRegistryApi;
 
-function registerPeer(id: string, status: "running" | "idle" = "running"): void {
+function peerSession(id: string, status: "running" | "idle"): AgentSession {
 	const messages: IrcMessage[] = [];
 	received.set(id, messages);
+	return {
+		deliverIrcMessage: async (message: IrcMessage) => {
+			messages.push(message);
+			return status === "idle" ? "woken" : "injected";
+		},
+	} as AgentSession;
+}
+
+function registerPeer(id: string, status: "running" | "idle" = "running", sessionFile?: string): void {
 	registry.register({
 		id,
 		displayName: id,
 		kind: "sub",
 		parentId: "Main",
 		status,
-		session: {
-			deliverIrcMessage: async (message: IrcMessage) => {
-				messages.push(message);
-				return status === "idle" ? "woken" : "injected";
-			},
-		} as AgentSession,
+		sessionFile,
+		session: peerSession(id, status),
 	});
 }
 
@@ -133,7 +141,56 @@ describe("write agent:// messaging", () => {
 		expect(received.get("Scout")?.map(message => message.body)).toEqual(["found it"]);
 	});
 
-	it("holds a message for a spawned agent that has not started yet, counting it as sent", async () => {
+	it.each([
+		{ address: "older2047", foreign: undefined },
+		{ address: "Older2047", foreign: "older2047" },
+	])("delivers the first write to a cold Older2047 transcript via $address", async ({ address, foreign }) => {
+		using dir = TempDir.createSync("irc-cold-recipient-");
+		const root = dir.join("main.jsonl");
+		const child = dir.join("main", "Older2047.jsonl");
+		await Bun.write(root, sessionJsonl("main"));
+		await Bun.write(
+			child,
+			sessionJsonl("retained-worker", [
+				{ type: "session_init", id: "init", systemPrompt: "review", task: "old work", tools: ["read"] },
+			]),
+		);
+		if (foreign) registerPeer(foreign, "running", dir.join("foreign", `${foreign}.jsonl`));
+		const parkedSession = peerSession("Older2047", "idle");
+		AgentLifecycleManager.global().setPersistedSubagentReviverFactory(
+			async ref => (ref.sessionFile === child ? async () => parkedSession : undefined),
+			() => 0,
+		);
+		expect(registry.get("Older2047")).toBeUndefined();
+
+		const tool = new WriteTool({ ...makeSession(), cwd: dir.path(), getSessionFile: () => root });
+		const result = await tool.execute("wake", { path: `agent://${address}`, content: "resume the review" });
+		expect(result.details?.message?.receipts).toMatchObject([{ to: "Older2047", outcome: "revived" }]);
+		expect(received.get("Older2047")?.map(message => message.body)).toEqual(["resume the review"]);
+		if (foreign) expect(received.get(foreign)).toEqual([]);
+	});
+
+	it("acknowledges an exact queued agent before checking the saved caller's storage", async () => {
+		using dir = TempDir.createSync("irc-queued-recipient-");
+		const root = dir.join("main.jsonl");
+		const storage = new MemorySessionStorage();
+		storage.writeTextSync(root, sessionJsonl("main"));
+		registry.register({
+			id: "Main",
+			displayName: "Main",
+			kind: "main",
+			session: null,
+			sessionFile: root,
+			sessionStorage: storage,
+		});
+		const lookupStarted = Promise.withResolvers<string>();
+		const releaseLookup = Promise.withResolvers<void>();
+		const realExists = storage.exists.bind(storage);
+		const exists = spyOn(storage, "exists").mockImplementation(async file => {
+			lookupStarted.resolve("storage lookup");
+			await releaseLookup.promise;
+			return realExists(file);
+		});
 		const manager = new AsyncJobManager({});
 		const start = Promise.withResolvers<string>();
 		manager.register("task", "Queued", async () => start.promise, {
@@ -142,13 +199,19 @@ describe("write agent:// messaging", () => {
 			ownerId: "Main",
 			queued: true,
 		});
-		const session = { ...makeSession(), asyncJobManager: manager } as ToolSession;
+		const session = { ...makeSession(), cwd: dir.path(), getSessionFile: () => root, asyncJobManager: manager };
 		try {
-			const result = await new WriteTool(session).execute("early", { path: "agent://Queued", content: "use v2" });
+			const write = new WriteTool(session).execute("early", { path: "agent://Queued", content: "use v2" });
+			const first = await Promise.race([lookupStarted.promise, write.then(() => "queued")]);
+			releaseLookup.resolve();
+			const result = await write;
+			expect(first).toBe("queued");
 			expect(result.isError).toBeFalsy();
 			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject([{ to: "Queued" }]);
 			expect(IrcBus.global().take("Queued")).toMatchObject({ from: "Main", to: "Queued", body: "use v2" });
 		} finally {
+			releaseLookup.resolve();
+			exists.mockRestore();
 			start.resolve("done");
 			await manager.dispose();
 		}

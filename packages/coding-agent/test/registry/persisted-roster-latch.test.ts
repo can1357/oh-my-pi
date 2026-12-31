@@ -2,9 +2,10 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
-import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { ensurePersistedRoster } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
+import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { ensurePersistedRoster, resolveRosterRoot } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import { CURRENT_SESSION_VERSION } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { BunFile } from "bun";
 import { cleanupTempDirs, tempDir } from "../helpers/tcodingagen38";
 
@@ -92,6 +93,20 @@ const TWO_ROOTS = {
 afterEach(async () => {
 	vi.restoreAllMocks();
 	await cleanupTempDirs();
+});
+
+it("uses the main transcript fallback with an explicit filesystem backend", async () => {
+	const r = await roster(TWO_ROOTS);
+	r.registry.register({
+		id: MAIN_AGENT_ID,
+		displayName: MAIN_AGENT_ID,
+		kind: "main",
+		session: null,
+		sessionFile: r.at("a/main/Worker.jsonl"),
+	});
+
+	expect(await resolveRosterRoot(r.registry, undefined, new FileSessionStorage())).toBe(r.at("a/main.jsonl"));
+	expect(r.scans("a/main.jsonl")).toBe(0);
 });
 
 describe("persisted roster metadata fault settling", () => {

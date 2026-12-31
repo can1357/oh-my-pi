@@ -58,6 +58,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { localSession } from "../helpers/local-session";
 import { createSessionDefaults } from "../helpers/session-defaults";
+import { sessionJsonl } from "../helpers/ucodingagen8";
 
 const tempDirs: TempDir[] = [];
 /** Teardown for real sessions and stores, run before the temp dirs go. */
@@ -1456,9 +1457,42 @@ describe("cold revival replays the system prompt the last request sent", () => {
 		expect(warm.toolRequests.at(-1)).toBe(spawned.toolRequests.at(-1)!);
 	});
 
+	it("does not list an unscanned roster before the first warm-revived request", async () => {
+		const cwd = makeTempDir();
+		const root = path.join(cwd, "parent.jsonl");
+		const artifactsDir = path.join(cwd, "parent");
+		await fs.promises.mkdir(artifactsDir);
+		await spawn(artifactsDir, subagentPrompt);
+		// Give the child a root that did not exist at spawn and has never been scanned.
+		await Bun.write(root, sessionJsonl("parent"));
+		await Bun.write(
+			path.join(artifactsDir, "ColdPeer.jsonl"),
+			sessionJsonl("cold-peer", [
+				{ type: "session_init", id: "init", systemPrompt: "review", task: "older work", tools: ["read"] },
+			]),
+		);
+		const readdir = vi.spyOn(fs.promises, "readdir");
+		const listings = () => readdir.mock.calls.filter(([dir]) => dir === artifactsDir).length;
+		let listingsAtRequest: number | undefined;
+		const { live } = await parkAndRevive(subagentPrompt, {
+			hooks: {
+				beforeModelCall: async () => {
+					listingsAtRequest ??= listings();
+				},
+			},
+		});
+		await promptIdle(live, "resume old work");
+
+		const beforeDiscovery = listings();
+		const lookupRegistry = new AgentRegistry();
+		await registerPersistedSubagents(lookupRegistry, root);
+		expect(listings()).toBeGreaterThan(beforeDiscovery);
+		expect(lookupRegistry.get("ColdPeer")?.status).toBe("parked");
+		expect(listingsAtRequest).toBe(0);
+	});
+
 	it("warm-revives with the roster it was sent with, not a discarded rebuild's or a joined peer's", async () => {
 		const spawned = await spawn(makeTempDir(), subagentPrompt);
-		expect(spawned.requests.at(-1)!.join("\n")).toContain("(no other agents)");
 		registerPeer();
 		await spawned.session.proposeHeadRefresh(() => false);
 		expect(spawned.session.systemPrompt.join("\n")).not.toContain("`Peer`");
