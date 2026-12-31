@@ -18,6 +18,9 @@ import type {
 	ArchiveSessionDetail,
 } from "@oh-my-pi/pi-coding-agent/archive/archive";
 import { createArchivePrelude } from "@oh-my-pi/pi-coding-agent/archive/prelude-definition";
+import { resetVmContext } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
+import { executeJs } from "@oh-my-pi/pi-coding-agent/eval/js/executor";
+import { executePython } from "@oh-my-pi/pi-coding-agent/eval/py/executor";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { InternalUrlRouter } from "@oh-my-pi/pi-coding-agent/internal-urls/router";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -187,19 +190,35 @@ describe("archive prelude", () => {
 		expect(texts(await call({ action: "prompts", query: "chiv", project: lib }))).toEqual([]);
 	});
 
-	it("keeps the index lag warning but suppresses the listing on a silent search", async () => {
-		vi.spyOn(transcripts, "syncTranscripts").mockResolvedValue({ outcome: "busy", files: 0, messages: 0 });
-		const session = fileToolSession(app);
-		const result = await createArchivePrelude(session).invoke(
-			{ action: "search", query: "second recap", silent: true },
-			{ session, toolCallId: "silent-search" },
-		);
-		// Even the known recap has no indexed session file until the first sync.
-		expect(result.details).toEqual([]);
-		const warning = result.content.find(block => block.type === "text")?.text;
-		expect(warning).toContain("index is still catching up");
-		expect(warning).not.toContain("second recap");
-	});
+	for (const language of ["js", "py"]) {
+		it(`returns silent archive records in ${language} and prints only the index lag warning`, async () => {
+			vi.spyOn(transcripts, "syncTranscripts").mockResolvedValue({ outcome: "busy", files: 0, messages: 0 });
+			const session = fileToolSession(app);
+			const prelude = createArchivePrelude(session);
+			session.getEvalPreludes = () => [prelude];
+			const options = { cwd: root, sessionId: crypto.randomUUID() };
+			const code =
+				language === "js"
+					? `const hits = await archive.search("second recap", { silent: true });
+const rows = await archive.sessions({ silent: 1 });
+print(hits.length, rows[0].id);
+const visible = await archive.sessions({ silent: null });`
+					: `hits = await archive.search("second recap", silent=True)
+rows = await archive.sessions(silent=True)
+print(len(hits), rows[0]["id"])
+visible = await archive.sessions(silent=None)`;
+			const result =
+				language === "js"
+					? await executeJs(code, { ...options, session }).finally(() => resetVmContext(options.sessionId))
+					: await executePython(code, { ...options, toolSession: session, kernelMode: "per-call" });
+			expect(result.exitCode, result.output).toBe(0);
+			// Before the first sync, search has no indexed hits but sessions still reads the files.
+			const [warning, records, ...listing] = result.output.trim().split("\n");
+			expect(warning).toContain("index is still catching up");
+			expect(records).toBe(`0 ${newApp}`);
+			expect(listing.join("\n")).toContain("second recap");
+		});
+	}
 
 	it("searches session titles, recaps, and transcripts, newest session first", async () => {
 		const bench = writeSession(app, "app-bench", "2024-02-15T00:00:00.000Z", {

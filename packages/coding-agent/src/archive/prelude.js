@@ -6,7 +6,8 @@
 		for (const key in params) {
 			let value = params[key];
 			if (value === undefined) continue;
-			if (value instanceof Date) value = value.toISOString();
+			if (key === "silent") value = Boolean(value);
+			else if (value instanceof Date) value = value.toISOString();
 			else if (value instanceof RegExp) {
 				for (const flag of value.flags) if ("ims".includes(flag) && !flags.includes(flag)) flags += flag;
 				value = value.source;
@@ -20,7 +21,10 @@
 		if (options !== undefined && (options === null || typeof options !== "object" || Array.isArray(options))) {
 			throw new TypeError(`archive.${method}() expects an options object`);
 		}
-		const response = await globalThis.__omp_prelude__("archive", { ...normalize({ ...options, ...required }), action });
+		const response = await globalThis.__omp_prelude__("archive", {
+			...normalize({ ...options, ...required }),
+			action,
+		});
 		if (response && typeof response.text === "string" && response.text.length > 0) {
 			globalThis.__omp_log__("log", response.text);
 		}
