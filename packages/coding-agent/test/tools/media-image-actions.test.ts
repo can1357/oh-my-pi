@@ -1406,21 +1406,29 @@ describe("media.image extension providers", () => {
 		expect(jobs.map(job => job.input.image_url)).toEqual([URL_IMAGE]);
 	});
 
-	it("does not use a hosted default when the configured role cannot run", async () => {
+	it("does not use a hosted default when the extension model of the role cannot run", async () => {
 		const noKey = await extensionContext(imageRole("acme", "still"), "");
 		await expect(runImage("gen", { prompt: "a fox" }, HOSTED_ONLY, noKey)).rejects.toThrow(/acme has no credential/);
-		const catalogRole = { ...(await hostedContext()), settings: imageRole("deepinfra", "first-image") };
-		await expect(runImage("gen", { prompt: "a fox" }, HOSTED_ONLY, catalogRole)).rejects.toThrow(/modelRoles\.image/);
 		expect(jobs).toHaveLength(0);
 		expect(seen).toHaveLength(0);
 	});
 
-	it("still uses the hosted default when the role names another model on the same login", async () => {
-		useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR }));
-		const ctx = { ...(await hostedContext()), settings: imageRole("stencil", "retired-image") };
-		await runImage("gen", { prompt: "a fox", outputPath: outputPath() }, HOSTED_ONLY, ctx);
-		expect(submitted()?.model).toBe("fal/flux-2-pro");
-	});
+	it.each([
+		["openai", "gpt-image-2"],
+		["stencil", "retired-image"],
+	])(
+		"uses the hosted default when the role names only the catalog model %s/%s, which cannot run",
+		async (provider, id) => {
+			useSchema("fal/flux-2-pro", obj(["prompt"], { prompt: STR }));
+			const settings = Settings.isolated({
+				modelRoles: { image: `${provider}/${id}` },
+				"retry.fallbackChains": { image: [] },
+			});
+			const ctx = { ...(await hostedContext()), settings };
+			await runImage("gen", { prompt: "a fox", outputPath: outputPath() }, HOSTED_ONLY, ctx);
+			expect(submitted()?.model).toBe("fal/flux-2-pro");
+		},
+	);
 });
 
 describe("media.image role-based providers", () => {

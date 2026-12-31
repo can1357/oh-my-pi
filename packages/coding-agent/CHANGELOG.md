@@ -15,7 +15,6 @@
 - Mid-turn asides left undecided when the agent is stopped now stay in the transcript marked "Not sent" instead of being put back in the editor in front of your draft
 - The inline `^` model selector shows the thinking levels of the highlighted model as soon as it opens; `Shift+←/→` steps them ([#23744](https://github.com/can1357/oh-my-pi/pull/23744) by [@Unravl](https://github.com/Unravl))
 - `media.video.gen` now uses `modelRoles.video` even when Stencil Cloud video is available ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
-- `media.image` no longer falls back to a hosted `fal/` model when `modelRoles.image` cannot run, unless the role names Stencil Cloud ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 - `media.speech.speak` no longer falls back to xAI when `modelRoles.speech` cannot run, unless the role names xAI ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 - `referenceAudio` now clones on the first model of `modelRoles.speech` that can clone a voice, if there is one ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 
