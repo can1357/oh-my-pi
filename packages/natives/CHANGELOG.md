@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- `VcsGitRepo.commitReconciled` no longer takes the selection patch; remove that argument ([#25126](https://github.com/can1357/oh-my-pi/pull/25126) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.9.1] - 2026-12-30
 
 ### Breaking Changes

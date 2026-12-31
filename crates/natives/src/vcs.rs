@@ -1494,12 +1494,11 @@ impl VcsGitRepo {
 		&self,
 		message: String,
 		options: VcsCommitOptions,
-		selection: String,
 		signal: Option<Unknown>,
 	) -> Promise<VcsReconciledCommit> {
 		let options = options.into();
 		blocking("vcs.commitReconciled", self.inner.clone(), signal, move |r| {
-			let (sha, index_notes) = r.commit_reconciled(&message, &options, &selection)?;
+			let (sha, index_notes) = r.commit_reconciled(&message, &options)?;
 			Ok(VcsReconciledCommit { sha, index_notes })
 		})
 	}
