@@ -2,8 +2,18 @@
 
 ## [Unreleased]
 
+## [19.9.1] - 2026-12-30
+
+### Added
+
+- Auth brokers can take a login over from another store with `POST /v1/credential/adopt` (`AuthBrokerClient.adoptCredential`): the broker refreshes it first and says whether it now owns it
+- A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
+- Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
+
 ### Fixed
 
+- Direct Anthropic Fast mode turns now report the served priority tier, count as premium requests, and reflect Anthropic's 2x Fast mode pricing without attributing primary Fast speed to unattested server-side fallbacks ([#24985](https://github.com/can1357/oh-my-pi/pull/24985) by [@eggpeat](https://github.com/eggpeat)).
+- Several long replies streaming at once through `omp auth-gateway` to omp clients no longer use up its memory ([#24919](https://github.com/can1357/oh-my-pi/issues/24919))
 - `omp auth-gateway serve` now limits conversations kept between turns by memory (1 GB by default) as well as to 256, and drops the least recently used past it ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).
 - When a provider rejects an API key, auth broker clients can now retry with another stored key for that provider ([#24936](https://github.com/can1357/oh-my-pi/pull/24936) by [@DragonFSKY](https://github.com/DragonFSKY)).
 - Azure OpenAI Responses no longer replays a request after a transient HTTP error response that its transport already retried or chose not to retry ([#24960](https://github.com/can1357/oh-my-pi/pull/24960) by [@sjawhar](https://github.com/sjawhar))
@@ -26,9 +36,6 @@
 - DeepSeek V4.1 Flash and Muse Glimmer 1.5 on Stencil now generate edits in the edit tool’s required format, without leading Markdown fences or missing file headers.
 - Added `ContextSnapshot.archiveFrames` to show how many snapcompact archive frames were included in the request that produced a reply ([#24363](https://github.com/can1357/oh-my-pi/pull/24363) by [@will-bogusz](https://github.com/will-bogusz)).
 - Codex usage reports now show the purchased credit balance, whether those credits can still be used, and whether the plan reports any included usage remaining. These details are available through `UsageReport.credits`, the auth broker and gateway `/v1/usage` endpoint, and `omp usage --json` ([#23397](https://github.com/can1357/oh-my-pi/pull/23397) by [@will-bogusz](https://github.com/will-bogusz)).
-- Auth brokers can take a login over from another store with `POST /v1/credential/adopt` (`AuthBrokerClient.adoptCredential`): the broker refreshes it first and says whether it now owns it
-- A tool whose schema or description changes mid-conversation reaches Claude on the Anthropic API without breaking the prompt cache, as does one added mid-conversation on GPT-5.4 and later
-- Audio and video reach Gemini (Generative AI, Vertex and Interactions), and video reaches Chat Completions models that take it, instead of a placeholder or preview ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715))
 
 ### Fixed
 
@@ -2210,56 +2217,4 @@
 - Fixed Google Antigravity quota handling so requests rotate to another account with available usage instead of unnecessarily switching models.
 - Fixed Anthropic authentication for newer models by updating the Claude Code request fingerprint.
 
-## [18.1.0] - 2026-09-01
-
-### Added
-
-- Added an optional `completeSimple` callback that observes every result, including results from internal thinking-loop retries.
-- Added compatibility options for Anthropic-compatible proxies that reject `context_management` and OpenAI Responses proxies that provide incomplete reasoning-summary streams.
-- Added ClinePass API-key authentication via the official `CLINE_API_KEY` environment variable, with account validation, actionable subscription and quota errors, support for eligible ClinePass model rosters, and rolling quota-window reporting in `omp usage`.
-- Added Devin router-model support, including assignment of the concrete model before each request, routed-model metadata, credit usage reporting, and plan, quota-window, and account details through `omp usage`.
-
-### Changed
-
-- Provider behavior is now driven by each model's resolved compatibility, identity, thinking, and behavior policies rather than model-name matching, improving support for model-specific request formatting, vision, reasoning, routing, pricing, and quota handling.
-- Devin integrations now use the current released CLI identity and support parallel tool calls when the model declares that capability.
-
-### Fixed
-
-- Fixed OpenAI remote-compaction replay for persisted sessions, allowing sessions with previously stored compaction items to resume successfully.
-- Fixed Cursor Fable requests failing when advertised tools used JSON Schema composition keywords.
-- Fixed Z.AI (GLM Coding Plan) browser sign-in by using the registered CLI callback address.
-- Fixed OpenAI Codex/Responses tool results being lost when composite call identifiers could not be paired with the corresponding assistant call.
-- Fixed native OpenAI Responses history replay becoming stuck on malformed or truncated function-call arguments; invalid history items are now discarded so the session can recover.
-
-## [18.0.11] - 2026-08-29
-
-### Fixed
-
-- Fixed automatic session retries for Anthropic-compatible streams that end prematurely without a completion signal.
-- Fixed Gemini 3.x tool-call continuations through OpenAI-compatible endpoints.
-- Fixed credential fallback for HTTP 402 payment-required and deactivated-workspace responses, preventing them from being misclassified as quota exhaustion.
-- Fixed Perplexity email sign-in for accounts protected by authenticator-based two-factor authentication.
-- Fixed Qianfan API-key login validation for keys that cannot access the validation model.
-- Fixed Z.AI browser sign-in to report an occupied callback port before opening the browser.
-
-## [18.0.9] - 2026-08-28
-
-### Fixed
-
-- Improved OAuth sign-in flows, including a fallback message when the browser cannot automatically close the OAuth success tab.
-- Fixed Cloudflare AI Gateway onboarding and routing so gateway account and endpoint configuration is preserved correctly while gateway credentials are not sent as upstream OpenAI authorization headers.
-- Fixed Codex OAuth quota handling so chat and Spark usage remain independent, legacy shared quota limits continue to work, and incomplete usage reports are not incorrectly treated as unlimited.
-
-## [18.0.8] - 2026-08-27
-
-### Added
-
-- Added Z.AI GLM Coding Plan usage tracking: credit-based `CREDIT_LIMIT` windows (5h + weekly) now surface in `omp usage` and the status line with the plan tier (`plan: lite/pro/max`).
-
-### Fixed
-
-- Fixed Amazon Bedrock requests to OpenAI-schema models (the `gpt-5.x` SKUs) failing with HTTP 400 `unknown_parameter: 'thinking'` when reasoning was enabled, by sending `reasoning.effort` instead of Anthropic's `thinking` budget block for models the catalog marks as effort-controlled.
-- Fixed Cursor replay rejecting sessions with orphaned tool results while preserving their output as assistant context.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@40b3b53e305a](https://github.com/can1357/oh-my-pi/blob/40b3b53e305a102e6cd11916cbabb7744c56c124/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@5b5e355c785f](https://github.com/can1357/oh-my-pi/blob/5b5e355c785f5ce29f2fab43b15931dffb414e67/packages/ai/CHANGELOG.md).
