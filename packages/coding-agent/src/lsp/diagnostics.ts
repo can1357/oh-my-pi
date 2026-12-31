@@ -14,6 +14,7 @@ import {
 	waitForProjectLoaded,
 } from "./client";
 import { getLinterClient } from "./clients";
+import { LinterBoundError } from "./clients/biome-client";
 import { hasRootMarkerAncestor } from "./config";
 import { applyTextEditsToString } from "./edits";
 import { resolveFormatOptions } from "./format-options";
@@ -631,17 +632,19 @@ export async function getDiagnosticsForFile(
 	// custom `LinterClient.lint` (no signal at all) can otherwise block forever
 	// on a wedged server (issue #4910). A server that overruns its budget is
 	// rejected by `untilAborted`, lands as a rejected `allSettled` entry, and is
-	// simply skipped for this round — the edit still returns.
+	// listed as unreported for this round — the edit still returns, and the file
+	// reads as unverified, not clean.
+	const cutOff = new Set<number>();
 	const results = await Promise.allSettled(
-		servers.map(([serverName, serverConfig]) => {
+		servers.map(([serverName, serverConfig], index) => {
 			const budgetSignal = AbortSignal.timeout(pipelineBudgetMs);
 			const boundSignal = signal ? AbortSignal.any([signal, budgetSignal]) : budgetSignal;
-			return untilAborted(boundSignal, async () => {
+			const pipeline = untilAborted(boundSignal, async () => {
 				throwIfAborted(boundSignal);
 				// Use custom linter client if configured
 				if (serverConfig.createClient) {
 					const linterClient = getLinterClient(serverName, serverConfig, cwd);
-					const diagnostics = await linterClient.lint(absolutePath, boundSignal);
+					const diagnostics = await linterClient.lint(absolutePath, boundSignal, pipelineBudgetMs);
 					return { serverName, serverConfig, diagnostics };
 				}
 
@@ -660,12 +663,23 @@ export async function getDiagnosticsForFile(
 				});
 				return { serverName, serverConfig, diagnostics };
 			});
+			return pipeline.catch((error: unknown) => {
+				// Cut off by its budget, by the caller's signal (a deferred fetch's outer deadline arrives as one) or by
+				// a bound of its own: the server reported nothing.
+				if (error instanceof LinterBoundError || boundSignal.aborted) cutOff.add(index);
+				throw error;
+			});
 		}),
 	);
 
 	const unreported: string[] = [];
-	for (const result of results) {
-		if (result.status !== "fulfilled") continue;
+	for (const [index, result] of results.entries()) {
+		if (result.status !== "fulfilled") {
+			if (cutOff.has(index)) unreported.push(servers[index][0]);
+			continue;
+		}
+		// A linter that lints no project holding the file did not check it: it is neither clean nor pending.
+		if (result.value.diagnostics === null) continue;
 		// A server that sent no fresh report leaves the file unverified: counting it
 		// as a server that answered would report the file as clean.
 		if (result.value.diagnostics === undefined) {
@@ -765,7 +779,7 @@ export async function formatContent(
 			// Use custom linter client if configured
 			if (serverConfig.createClient) {
 				const linterClient = getLinterClient(serverName, serverConfig, cwd);
-				const formattedContent = await linterClient.format(absolutePath, content);
+				const formattedContent = await linterClient.format(absolutePath, content, signal);
 				return { content: formattedContent, failed: false, unsupported: false };
 			}
 

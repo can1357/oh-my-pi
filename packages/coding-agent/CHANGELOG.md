@@ -189,6 +189,10 @@
 - Fixed a Linux startup hang when an `ldd` wrapper took over terminal input during the update check ([#24605](https://github.com/can1357/oh-my-pi/issues/24605)).
 - Manual subagent effort changes can exceed `task.capEffortAtParent` and `task.maxEffort` and persist when a subagent is revived. Automatic and agent-initiated changes still respect those caps using the child model’s effort aliases. Model selectors, `/effort`, and model mentions now apply and display the actual tier each alias represents.
 
+### Fixed
+
+- After-write Biome lint and format no longer scan every folder under the session directory: a file outside every Biome project (no `biome.json` or `biome.jsonc` above it) starts no Biome, a file in a nested project runs from that project's root, and each Biome or SwiftLint run ends at 25 s (or the caller's longer budget), on Linux once its process tree holds more than 4 GiB, or when its caller aborts, killing every process it started; a lint ended that way is reported as failed instead of clean ([#24674](https://github.com/can1357/oh-my-pi/pull/24674) by [@sjawhar](https://github.com/sjawhar)).
+
 ## [19.8.15] - 2026-12-27
 
 ### Added

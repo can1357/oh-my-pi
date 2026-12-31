@@ -275,11 +275,22 @@ export interface Hover {
  * Can be implemented using LSP protocol or CLI tools.
  */
 export interface LinterClient {
-	/** Format file content. Returns formatted content. */
-	format(filePath: string, content: string): Promise<string>;
+	/** Format file content. Returns formatted content. An abort of `signal` ends the formatter and rejects. */
+	format(filePath: string, content: string, signal?: AbortSignal): Promise<string>;
 
-	/** Get diagnostics for a file. Content should already be written to disk. */
-	lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]>;
+	/**
+	 * Get diagnostics for a file. Content should already be written to disk. `budgetMs` is how long the caller waits
+	 * for the result: a client that bounds its own runs must not end one sooner. A run the client ends at a bound of
+	 * its own rejects, so that the caller does not read the file as clean. Resolves to null when the file is in no
+	 * project this server lints, and the caller skips the server for that file.
+	 */
+	lint(filePath: string, signal?: AbortSignal, budgetMs?: number): Promise<Diagnostic[] | null>;
+
+	/**
+	 * Whether this client lints `filePath`: false when the file is in no project it lints, as {@link lint} resolving to
+	 * null says. A client without it lints every file it is given.
+	 */
+	claims?(filePath: string): boolean;
 
 	/** Dispose of any resources (e.g., LSP connection) */
 	dispose?(): void;

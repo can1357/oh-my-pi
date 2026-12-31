@@ -12,6 +12,7 @@ import {
 	sendRequest,
 	workspaceDocumentPath,
 } from "./client";
+import { getLinterClient } from "./clients";
 import { DEFAULT_LSP_SOURCE_POLICY, getConfig, getServersForFile, type LspSourcePolicy } from "./config";
 import {
 	captureDiagnosticVersions,
@@ -503,6 +504,8 @@ async function runLspWritethrough(
 	let formatter: FileFormatResult | undefined;
 	let diagnostics: FileDiagnosticsResult | undefined;
 	let timedOut = false;
+	// Whether a custom formatter, which rewrites the file in place, returned before the operation ended.
+	let customFormatReturned = false;
 	let synced = false;
 	let operationSignal: AbortSignal | undefined;
 	// The overlay leads disk from the first sync below until the write commits;
@@ -539,6 +542,7 @@ async function runLspWritethrough(
 					minVersionsPromise,
 				]);
 				finalContent = formattedContent.content;
+				customFormatReturned = true;
 				minVersions = capturedVersions;
 				if (formattedContent.failed) {
 					formatter = FileFormatResult.FAILED;
@@ -608,6 +612,9 @@ async function runLspWritethrough(
 		});
 		synced = true;
 	} catch {
+		// A custom formatter cut off mid-run (its process is dead by now) may have left its own bytes on disk: the bytes
+		// this operation wrote are no longer known to be there, so write the final content again.
+		if (useCustomFormatter && !customFormatReturned) diskContent = undefined;
 		// The commit (and its hook) precedes the late fetch below, so that fetch
 		// cannot lint the file before the bytes and their metadata are final.
 		await commitFinalWrite();
@@ -651,12 +658,17 @@ async function runLspWritethrough(
 		});
 	}
 
-	if (formatter !== undefined) {
+	// A linter that lints no project holding the file did not check it: it is neither pending nor clean.
+	const checking = servers.filter(
+		([name, serverConfig]) =>
+			!serverConfig.createClient || getLinterClient(name, serverConfig, cwd).claims?.(dst) !== false,
+	);
+	if (formatter !== undefined && checking.length > 0) {
 		// Carries the formatter result. With diagnostics requested, none arrived in time
 		// (or they come later through the deferred channel): do not vouch for the file.
-		const unreported = enableDiagnostics ? servers.map(([name]) => name) : undefined;
+		const unreported = enableDiagnostics ? checking.map(([name]) => name) : undefined;
 		diagnostics ??= {
-			server: servers.map(([name]) => name).join(", "),
+			server: checking.map(([name]) => name).join(", "),
 			messages: [],
 			summary: unreported ? unreportedSummary(unreported) : "OK",
 			errored: false,
