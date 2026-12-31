@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
+
 ### Fixed
 
 - Keys typed during a `!` command's startup now reach the command's PTY instead of editing the draft, buffered until the PTY is ready ([#21727](https://github.com/can1357/oh-my-pi/issues/21727), [#22939](https://github.com/can1357/oh-my-pi/pull/22939) by [@JamieJ5926](https://github.com/JamieJ5926)).
