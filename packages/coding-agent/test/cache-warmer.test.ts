@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AssistantMessageEvent, ServiceTier, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
 import {
 	armClaudeCacheKeepalive,
 	resetClaudeCacheKeepaliveForTesting,
@@ -9,6 +9,7 @@ import {
 } from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import {
 	type CacheBridgeCompactor,
@@ -752,6 +753,7 @@ describe("cache warmer lifecycle", () => {
 		await drain();
 		const usage = h.warmed[0]?.message.usage;
 		expect(usage?.cacheRead).toBe(PROMPT_TOKENS);
+		expect(usage?.cost.total).toBeCloseTo(0.030003, 6);
 		expect(h.refreshes[1]).toEqual(
 			refreshEvent("end", "prewarm", { outcome: "aborted", usage, warmingStopReason: "cache warming disabled" }),
 		);
@@ -894,6 +896,59 @@ describe("cache warmer rent and buy-out", () => {
 			state: "inactive",
 			reason: "refresh spend reached the cost of losing the cache",
 		});
+	});
+
+	test("prices warming at the served tier, so Fast mode never changes how often it refreshes", async () => {
+		const opus = getBundledModel("anthropic", "claude-opus-5-6") as Model<"anthropic-messages">;
+		const refreshCost = (PROMPT_TOKENS * opus.cost.cacheRead) / 1e6;
+		const reply = (serviceTier: ServiceTier | undefined) =>
+			replyFrom(opus, {
+				...makeMessage(
+					makeUsage({ cacheRead: PROMPT_TOKENS }, serviceTier === "priority" ? refreshCost * 2 : refreshCost),
+				),
+				serviceTier,
+			});
+		const warm = async (
+			requested: ServiceTier | undefined,
+			response: ServiceTier | undefined,
+			refresh: ServiceTier | undefined,
+		) => {
+			let refreshes = 0;
+			const h = harness({
+				stream: () => {
+					refreshes++;
+					const message = reply(refresh);
+					return {
+						async *[Symbol.asyncIterator]() {
+							yield { type: "done", reason: "stop", message };
+						},
+						result: () => Promise.resolve(message),
+					};
+				},
+			});
+			start(h, { cacheRetention: "short", serviceTier: requested }, opus);
+			h.warmer.onResponse(reply(response));
+			await advance(SHORT_DELAY_MS, 60);
+			expect(h.warmer.status.reason).toBe("refresh spend reached the cost of losing the cache");
+			return refreshes;
+		};
+
+		const standard = await warm(undefined, undefined, undefined);
+		expect(standard).toBeGreaterThan(10);
+		expect(await warm("priority", "priority", "priority")).toBe(standard);
+		// Requested Fast, but the account does not offer it.
+		expect(await warm("priority", undefined, undefined)).toBe(standard);
+		// Fast capacity ran out after the response.
+		expect(await warm("priority", "priority", "default")).toBe(standard);
+
+		const h = harness({ bridge: bridge("armed", []) });
+		start(h, { cacheRetention: "short", serviceTier: "priority" }, opus);
+		const before = h.warmer.status.decision;
+		h.warmer.onResponse(reply("priority"));
+		const after = h.warmer.status.decision;
+		expect(after?.warmCost).toBeCloseTo((before?.warmCost ?? 0) * 2, 9);
+		expect(after?.missCost).toBeCloseTo((before?.missCost ?? 0) * 2, 9);
+		expect(after?.compactCost).toBeCloseTo((before?.compactCost ?? 0) * 2, 9);
 	});
 
 	test("compacts a minute before expiry once renting stops paying", async () => {
