@@ -15,6 +15,7 @@
 - A dropped omp pass connection (`websocket closed (1006)`) no longer stops the turn with "Request failed": omp reconnects and carries on, also when the reply had already started, and mentions it only if the connection keeps dropping.
 - In Tern, a failed request that omp is retrying no longer shows a "Request failed" card while the retry is pending.
 - Print mode no longer starts a background summary after its final answer only to discard it on exit ([#25249](https://github.com/can1357/oh-my-pi/pull/25249) by [@ryanskidmore](https://github.com/ryanskidmore)).
+- With Auto-Learn on, the agent no longer refuses to edit one of your own skills when you ask it to; it still leaves them alone unless asked ([#11346](https://github.com/can1357/oh-my-pi/issues/11346)) ([#24490](https://github.com/can1357/oh-my-pi/pull/24490) by [@wolfiesch](https://github.com/wolfiesch))
 
 ## [19.9.1] - 2026-12-30
 
