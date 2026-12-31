@@ -203,8 +203,6 @@ export interface SettingsGatedToolDelta {
 	readonly added: readonly { readonly name: string; readonly builtIn: boolean; readonly activate: boolean }[];
 	/** Names whose registry entries were removed. */
 	readonly removed: readonly string[];
-	/** A registered tool gave way to another of the same name (a new schema or description); it stays as enabled as it was. */
-	readonly replaced: boolean;
 	/** Tool command state after following `tools.commands`; undefined while mounting is off. */
 	readonly toolCommands: ToolCommandState | undefined;
 }
@@ -3283,7 +3281,7 @@ export class SessionTools {
 				this.#toolCommands = delta.toolCommands;
 				if (delta.toolCommands) delta.toolCommands.decorateExecution = tool => this.#wrapToolForAcpPermission(tool);
 			}
-			const hasDelta = toolCommandChanged || delta.replaced || delta.added.length > 0 || delta.removed.length > 0;
+			const hasDelta = toolCommandChanged || delta.added.length > 0 || delta.removed.length > 0;
 			if (!refreshPrompt && !hasDelta) return;
 			await this.#applyActiveToolsByName([...enabled]);
 		});
