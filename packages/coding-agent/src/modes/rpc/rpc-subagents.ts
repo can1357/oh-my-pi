@@ -240,10 +240,9 @@ export class RpcSubagentRegistry {
 		if (!hasSameOwner(payload, existing)) return;
 		const sessionFile = payload.sessionFile ?? existing?.sessionFile;
 		this.#rememberTranscriptSession(progress.id, sessionFile);
-		const createdAt = existing.createdAt ?? payload.createdAt;
 		this.#subagents.set(progress.id, {
 			id: progress.id,
-			createdAt,
+			createdAt: existing.createdAt,
 			index: payload.index,
 			agent: payload.agent,
 			agentSource: payload.agentSource,
@@ -258,10 +257,7 @@ export class RpcSubagentRegistry {
 			compactionBoundaries: payload.compactionBoundaries,
 		});
 		if (this.#subscriptionLevel !== "off") {
-			this.#output({
-				type: "subagent_progress",
-				payload: payload.createdAt === createdAt ? payload : { ...payload, createdAt },
-			});
+			this.#output({ type: "subagent_progress", payload: { ...payload, createdAt: existing.createdAt } });
 		}
 	}
 

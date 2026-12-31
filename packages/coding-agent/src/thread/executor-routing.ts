@@ -75,7 +75,6 @@ function lostRunResult(run: LostRun, error: string, startTime: number): SingleRe
 	}
 	emitSubagentFrame(run.eventBus, run.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, {
 		id: run.id,
-		createdAt: ref?.createdAt,
 		agent: run.agent.name,
 		parentToolCallId: run.parentToolCallId,
 		detached: run.detached,
@@ -88,7 +87,6 @@ function lostRunResult(run: LostRun, error: string, startTime: number): SingleRe
 	return {
 		index: run.index,
 		id: run.id,
-		createdAt: ref?.createdAt,
 		agent: run.agent.name,
 		agentSource: run.agent.source,
 		task: run.task,

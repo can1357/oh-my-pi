@@ -50,17 +50,6 @@ describe("registerPersistedSubagents mid-spawn stubs", () => {
 		else expect(registry.get("Worker")).toBeUndefined();
 	});
 
-	it.each([undefined, Date.parse(T) + 500])("restores creation time with agentCreatedAt=%p", async agentCreatedAt => {
-		using tempDir = TempDir.createSync("omp-persisted-created-at-");
-		await writeChild(tempDir.path(), [
-			header("worker"),
-			{ ...INIT, timestamp: "2026-08-13T17:14:49.125Z", agentCreatedAt },
-		]);
-		const registry = new AgentRegistry();
-		await registerPersistedSubagents(registry, path.join(tempDir.path(), "main.jsonl"));
-		expect(registry.get("Worker")?.createdAt).toBe(agentCreatedAt ?? Date.parse(T));
-	});
-
 	it("does not replace a live generation claimed while metadata is being read", async () => {
 		using tempDir = TempDir.createSync("omp-mid-spawn-claim-");
 		const childFile = await writeChild(tempDir.path(), [header("worker"), INIT]);

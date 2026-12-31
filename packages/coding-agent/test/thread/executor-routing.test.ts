@@ -433,8 +433,6 @@ describe("subagent runs routed into pooled workers", () => {
 	it("parks a finished worker-homed child and revives it in a worker for a follow-up turn and for an IRC message", async () => {
 		const first = await runSubprocess(runOptions("Parked", "ping"));
 		expect(first.output).toBe("pong");
-		const createdAt = AgentRegistry.global().get("Parked")!.createdAt;
-		expect(first.createdAt).toBe(createdAt);
 		// The run's IRC wake hold is released after the result without a session event, so the idle TTL can park it.
 		const mirror = mirrorOf(AgentRegistry.global().get("Parked")?.session);
 		await waitFor(() => !mirror.ircWakesPending);
@@ -443,7 +441,6 @@ describe("subagent runs routed into pooled workers", () => {
 		const parked = AgentRegistry.global().get("Parked");
 		expect(parked?.status).toBe("parked");
 		expect(parked?.session).toBeNull();
-		expect((await SessionManager.peekSessionInit(parked!.sessionFile!))?.init?.agentCreatedAt).toBe(createdAt);
 
 		// Warm revive: the worker's reviver crossed to main's lifecycle as a function.
 		const followUp = await runSubagentFollowUpTurn({
@@ -453,7 +450,6 @@ describe("subagent runs routed into pooled workers", () => {
 		});
 		expect(followUp.error).toBeUndefined();
 		expect(followUp.output).toBe("pong");
-		expect(followUp.createdAt).toBe(createdAt);
 		const revived = mirrorOf(AgentRegistry.global().get("Parked")?.session);
 		expect(pool.forThread(revived.home)?.alive).toBe(true);
 

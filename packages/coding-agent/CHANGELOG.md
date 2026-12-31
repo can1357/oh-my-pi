@@ -4,7 +4,7 @@
 
 ### Added
 
-- RPC clients can read a subagent's original `createdAt` time in Unix milliseconds from `get_subagents`, lifecycle and progress events, and saved task results ([#25289](https://github.com/can1357/oh-my-pi/pull/25289) by [@vlakam](https://github.com/vlakam))
+- RPC clients can read a subagent's `createdAt` time in Unix milliseconds from `get_subagents` and subagent lifecycle and progress events ([#25289](https://github.com/can1357/oh-my-pi/pull/25289) by [@vlakam](https://github.com/vlakam))
 
 ### Changed
 

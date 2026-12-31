@@ -612,6 +612,7 @@ describe("ExtensionContext.startAgent", () => {
 			return "Summary";
 		});
 		await settled;
+		const createdAt = AgentRegistry.global().get(id)!.createdAt;
 		const parentSessionFile = session!.sessionManager.getSessionFile()!;
 		const parent = session!.sessionManager;
 		parent.appendMessage(assistant("parent turn"));
@@ -622,6 +623,7 @@ describe("ExtensionContext.startAgent", () => {
 		const registry = AgentRegistry.global();
 		await registerPersistedSubagents(registry, parentSessionFile);
 		expect(registry.get(id)).toMatchObject({ kind: "sub", status: "parked", session: null, runsElsewhere: true });
+		expect(registry.get(id)?.createdAt).toBe(createdAt);
 		await expect(AgentLifecycleManager.global().ensureLive(id)).rejects.toThrow();
 	});
 

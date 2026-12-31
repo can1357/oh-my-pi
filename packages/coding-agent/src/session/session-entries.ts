@@ -478,8 +478,6 @@ export interface CredentialPinEntry extends SessionEntryBase {
  * records and a cold revive rebuilds the subagent from.
  */
 export interface PersistedSessionInit {
-	/** Original registry creation time in Unix milliseconds, retained across cold revival. */
-	agentCreatedAt?: number;
 	/** System prompt blocks exactly as sent to the model. */
 	systemPrompt: string[];
 	/** Initial task/user message */

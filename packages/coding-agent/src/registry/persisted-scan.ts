@@ -445,11 +445,7 @@ async function readPersistedAgentMetadata(
 				}
 				if (record.type !== "session_init") return;
 				hasSessionInit = true;
-				const agentCreatedAt =
-					typeof record.agentCreatedAt === "number" && Number.isSafeInteger(record.agentCreatedAt)
-						? record.agentCreatedAt
-						: undefined;
-				createdAt = agentCreatedAt ?? createdAt ?? timestampOf(record.timestamp);
+				createdAt ??= timestampOf(record.timestamp);
 				if (typeof record.task === "string") activity = summarizePersistedTask(record.task);
 				const systemPrompt = Array.isArray(record.systemPrompt)
 					? record.systemPrompt.join("\n\n")
@@ -483,10 +479,9 @@ async function readPersistedAgentMetadata(
 	// already degraded to an undefined file above.
 	if (statResult.error !== undefined) throw statResult.error;
 	const file = statResult.file;
-	const fileCreatedAt = file?.birthtimeMs;
 	return {
 		activity,
-		createdAt: createdAt ?? (fileCreatedAt === undefined ? undefined : Math.trunc(fileCreatedAt)),
+		createdAt: createdAt ?? file?.birthtimeMs,
 		lastActivity: file?.mtimeMs,
 		incomplete: !hasSessionInit && !hasConversation,
 		ranElsewhere,

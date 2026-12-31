@@ -816,7 +816,7 @@ export interface RpcSubagentLifecycleFrame {
 
 export interface RpcSubagentProgressFrame {
 	type: "subagent_progress";
-	payload: SubagentProgressPayload;
+	payload: SubagentProgressPayload & Pick<RpcSubagentSnapshot, "createdAt">;
 }
 
 export interface RpcSubagentEventFrame {

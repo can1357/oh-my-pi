@@ -296,7 +296,6 @@ describe("runSubprocess soft request budget", () => {
 		expect(result.aborted).toBe(true);
 		expect(result.abortReason).toMatch(/Soft request budget exceeded/);
 		expect(result.advisor).toBe(true);
-		expect(result.createdAt).toBe(ORIGINAL_CREATED_AT);
 		// Resumable stop, not a terminal kill: the ref stays adopted and live.
 		expectAdoptedIdle(id, fake);
 		for (const frame of rpc.frames) {

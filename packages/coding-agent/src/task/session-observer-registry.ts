@@ -9,8 +9,6 @@ export const TASK_SUBAGENT_LIFECYCLE_CHANNEL = "task:subagent:lifecycle";
 
 /** Payload emitted on TASK_SUBAGENT_PROGRESS_CHANNEL */
 export interface SubagentProgressPayload {
-	/** See {@link SubagentLifecyclePayload.createdAt}. */
-	createdAt?: number;
 	index: number;
 	agent: string;
 	agentSource: AgentSource;

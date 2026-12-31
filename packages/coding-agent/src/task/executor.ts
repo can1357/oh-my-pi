@@ -1646,7 +1646,6 @@ interface RunMonitorArgs {
 	parentToolCallId?: string;
 	detached?: boolean;
 	sessionFile?: string;
-	createdAt?: number;
 	/** Soft assistant-request budget; 0 disables the guard. */
 	softRequestBudget: number;
 	/** Whether crossing the soft budget injects a wrap-up steering notice. */
@@ -1666,8 +1665,6 @@ interface RunMonitorArgs {
  */
 interface SubagentRunMonitor {
 	readonly progress: AgentProgress;
-	/** Capture at registration: a one-shot agent may be unregistered before finalization. */
-	createdAt?: number;
 	/** Fires when the run was asked to stop (caller signal, timeout, budget, terminate). */
 	readonly abortSignal: AbortSignal;
 	readonly accumulatedUsage: Usage;
@@ -2201,7 +2198,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			progress: { ...progress },
 			compactionBoundaries,
 			sessionFile: args.sessionFile,
-			createdAt: monitor.createdAt,
 		};
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_PROGRESS_CHANNEL, progressPayload);
 		lastProgressEmitMs = Date.now();
@@ -2974,9 +2970,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		}
 	};
 
-	const monitor: SubagentRunMonitor = {
+	return {
 		progress,
-		createdAt: args.createdAt,
 		abortSignal,
 		accumulatedUsage,
 		hasUsage: () => hasUsage,
@@ -3092,7 +3087,6 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			}
 		},
 	};
-	return monitor;
 }
 
 interface DriveOutcome {
@@ -3858,7 +3852,6 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 			status: progress.status as SubagentRunEnd,
 			sessionFile: args.sessionFile,
 			index,
-			createdAt: monitor.createdAt,
 		};
 		emitSubagentFrame(args.eventBus, args.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settledPayload);
 	}
@@ -3868,7 +3861,6 @@ async function finalizeRunResult(args: FinalizeRunArgs): Promise<SingleResult> {
 		id,
 		agent: agent.name,
 		agentSource: agent.source,
-		createdAt: monitor.createdAt,
 		task,
 		assignment,
 		description: progress.description,
@@ -4167,7 +4159,8 @@ function emitSubagentStarted(
 		status: "started",
 		sessionFile: start.sessionFile,
 		index: start.index,
-		createdAt: start.createdAt,
+		// Legacy transcripts can fall back to a fractional filesystem birth time.
+		createdAt: start.createdAt === undefined ? undefined : Math.trunc(start.createdAt),
 	};
 	const emit = (frame: SubagentLifecyclePayload) =>
 		emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, frame);
@@ -4228,7 +4221,6 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 		subagentEventBus: options.subagentEventBus,
 		detached: true,
 		sessionFile,
-		createdAt,
 		softRequestBudget: 0,
 		softRequestBudgetNotice: false,
 		maxRuntimeMs: 0,
@@ -4253,7 +4245,6 @@ export function observeSubagentRun(session: AgentSession, options: ObserveSubage
 				status,
 				sessionFile,
 				index: 0,
-				createdAt,
 			};
 			emitSubagentFrame(options.eventBus, options.subagentEventBus, TASK_SUBAGENT_LIFECYCLE_CHANNEL, settled);
 		},
@@ -4391,7 +4382,6 @@ export function attachIrcWakeTurnMonitor(session: AgentSession, options: IrcWake
 			parentToolCallId: options.parentToolCallId,
 			detached: true,
 			sessionFile,
-			createdAt,
 			softRequestBudget,
 			softRequestBudgetNotice,
 			maxRuntimeMs,
@@ -4936,7 +4926,6 @@ async function driveFollowUpTurn(
 		parentToolCallId: options.parentToolCallId,
 		detached: true,
 		sessionFile,
-		createdAt,
 		softRequestBudget,
 		softRequestBudgetNotice,
 		maxRuntimeMs: options.maxRuntimeMs ?? 0,
@@ -6420,7 +6409,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			for (let parked = bus?.take(id); parked; parked = bus?.take(id)) await session.deliverIrcMessage(parked);
 			const runRef = registry.get(id);
 			if (runRef) {
-				monitor.createdAt = runRef.createdAt;
 				// Agent Hub kills bypass this run's caller signal: lifecycle.release()
 				// detaches the session and publishes an `aborted` tombstone directly.
 				// Bridge that exact registry generation back into the monitor so the
@@ -6462,10 +6450,10 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// Emit lifecycle start event
 			lifecycle = emitSubagentStarted(options, agent, {
 				id,
+				createdAt: runRef?.createdAt,
 				detached: options.detached,
 				sessionFile: subtaskSessionFile,
 				index,
-				createdAt: monitor.createdAt,
 			});
 
 			const subagentToolNames = session.getEnabledToolNames();
@@ -6489,7 +6477,6 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			session.sessionManager.appendSessionInit({
 				// Blocks as sent; the session appends a newer session_init whenever a model call's base changes.
 				systemPrompt: session.agent.state.systemPrompt,
-				agentCreatedAt: monitor.createdAt,
 				task,
 				context: sessionSpec.prompt.context || undefined,
 				tools: persistedSubagentTools,
