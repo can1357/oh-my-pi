@@ -688,9 +688,9 @@ export const cfgTuiRenderEmbeds = register({
 	ui: {
 		tab: "appearance",
 		group: "Display",
-		label: "Render Embedded Images and Pages",
+		label: "Render Embedded Images, Pages and Videos",
 		description:
-			"Invite the agent to show pictures with <img> and web pages with <iframe>, loading them (remote addresses included) to draw inline on terminals that show graphics",
+			"Show pictures and web pages (including remote addresses) inline on graphical terminals. Play local videos in Tern and show links elsewhere",
 	},
 });
 

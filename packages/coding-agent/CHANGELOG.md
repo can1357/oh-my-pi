@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Play local videos inline in Tern when a reply includes a standalone `<video src="clip.mp4"></video>`. Other terminals show a link.
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

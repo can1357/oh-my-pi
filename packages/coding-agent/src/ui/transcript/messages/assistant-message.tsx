@@ -10,7 +10,7 @@
  *   (once the block closes). A settled reply's ```svg fences become rasters
  *   in a terminal; a native terminal keeps them in its Markdown and draws
  *   them itself.
- * - A standalone `<img>` / `<iframe>` line leaves the Markdown as an embed:
+ * - A standalone `<img>` / `<iframe>` / `<video>` line leaves the Markdown as an embed:
  *   in a terminal once the reply settles, in a native terminal as soon as
  *   its tag closes (so a picture streams in at the size it keeps). There,
  *   consecutive pictures share a `col` (role `omp.embeds`) Tern lays out
@@ -130,7 +130,7 @@ export interface AssistantMessageModel {
 	readonly showImages?: Reactive<boolean>;
 	/** Lift accepted SVG code fences out of assistant Markdown. */
 	readonly renderSvg?: Reactive<boolean>;
-	/** Lift standalone HTML image and page embeds out of assistant Markdown. */
+	/** Lift standalone HTML images, pages and videos out of assistant Markdown. */
 	readonly renderEmbeds?: Reactive<boolean>;
 	/** Embed paths and the terminal's iframe capture, supplied by the interactive session. */
 	readonly embedHost?: EmbedHost;

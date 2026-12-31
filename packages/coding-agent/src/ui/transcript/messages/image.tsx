@@ -144,7 +144,7 @@ function inlineMediaMax(): TspImageProps["max"] {
 }
 
 /** A file preview, for callers whose native host supports `media`. */
-export function InlineMedia(props: { readonly path: Reactive<string>; readonly nodeKey: string }): JSXNode {
+export function InlineMedia(props: { readonly path: Reactive<string>; readonly nodeKey?: string }): JSXNode {
 	return <media key={props.nodeKey} path={props.path} max={inlineMediaMax} />;
 }
 

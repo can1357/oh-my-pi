@@ -1,8 +1,8 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * A reply's Markdown with its figures: ```` ```svg ```` fences drawn as
- * rasters, chartable tables followed by their chart, and HTML `<img>` /
- * `<iframe>` blocks as embeds; the prose between them stays Markdown.
+ * rasters, chartable tables followed by their chart, and standalone HTML
+ * images, pages and videos as embeds; the prose between them stays Markdown.
  *
  * While the reply streams it is one streaming `md` node (figures appear once
  * it settles). With images off, SVG fences and tables stay code and tables;
@@ -37,7 +37,7 @@ export interface FigureMarkdownOptions extends FigureOptions {
 }
 
 const SVG_FENCE = /^ {0,3}(?:`{3,}|~{3,})[ \t]*svg[ \t]*(?=[\r\n]|$)/m;
-const EMBED_LINE = /^ {0,3}<(?:img|iframe)\b/im;
+const EMBED_LINE = /^ {0,3}<(?:img|iframe|video)\b/im;
 
 /** Cheap check before lexing a reply; false positives stay Markdown. */
 export function mightHaveFigures(text: string, svg: boolean, embeds: boolean): boolean {
@@ -72,11 +72,9 @@ export function figureSegments(
 		if (trimmed) segments.push({ kind: "md", text: trimmed });
 		prose = "";
 	};
-	const addEmbed = (html: string): boolean => {
-		if (!EMBED_LINE.test(html) || !parseEmbed(html)) return false;
+	const addEmbed = (html: string): void => {
 		flush();
 		segments.push({ kind: "embed", html: html.trim() });
-		return true;
 	};
 	const tokens = lexMarkdown(text);
 	// Reference links can use definitions on either side of a figure.
@@ -94,7 +92,10 @@ export function figureSegments(
 			continue;
 		}
 		if (options.renderEmbeds !== false) {
-			if (token.type === "html" && addEmbed(token.raw)) continue;
+			if (token.type === "html" && EMBED_LINE.test(token.raw) && parseEmbed(token.raw)) {
+				addEmbed(token.raw);
+				continue;
+			}
 			if (token.type === "paragraph" && token.tokens && EMBED_LINE.test(token.raw)) {
 				// Lift only a standalone HTML tag, not an example inside an inline code span.
 				let start = 0;
@@ -103,14 +104,18 @@ export function figureSegments(
 					const end = at + inline.raw.length;
 					if (
 						inline.type === "html" &&
-						/^ {0,3}$/.test(token.raw.slice(token.raw.lastIndexOf("\n", at - 1) + 1, at)) &&
-						/^[ \t]*(?:\n|$)/.test(token.raw.slice(end)) &&
 						EMBED_LINE.test(inline.raw) &&
-						parseEmbed(inline.raw)
+						/^ {0,3}$/.test(token.raw.slice(token.raw.lastIndexOf("\n", at - 1) + 1, at))
 					) {
-						prose += token.raw.slice(start, at);
-						addEmbed(inline.raw);
-						start = end;
+						// The lexer gives <video> and </video> separate tokens. Consume the whole line together.
+						const newline = token.raw.indexOf("\n", end);
+						const lineEnd = newline < 0 ? token.raw.length : newline;
+						const html = token.raw.slice(at, lineEnd);
+						if (parseEmbed(html)) {
+							prose += token.raw.slice(start, at);
+							addEmbed(html);
+							start = lineEnd;
+						}
 					}
 					at = end;
 				}
