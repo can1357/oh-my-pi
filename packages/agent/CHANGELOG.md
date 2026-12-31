@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `agentPauseGate.userPaused` and `agentPauseGate.onUserPauseChange()` report the user pause apart from host holds.
+
 ## [19.9.1] - 2026-12-30
 
 ### Fixed

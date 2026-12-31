@@ -1,0 +1,169 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as path from "node:path";
+import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { rejectionOf } from "./helpers/rejection";
+
+const FIXTURE = path.join(import.meta.dir, "fixtures", "pause-rpc-agent.ts");
+
+describe("RPC set_paused", () => {
+	let temp: TempDir;
+	let client: RpcClient;
+	let changes: boolean[];
+
+	beforeEach(async () => {
+		temp = TempDir.createSync("omp-rpc-pause-");
+		client = new RpcClient({ command: [process.execPath, FIXTURE], cwd: temp.path(), env: env() });
+		await client.start();
+		changes = [];
+		client.onPausedChanged(paused => changes.push(paused));
+	});
+
+	afterEach(async () => {
+		await client.stop();
+		await temp.remove();
+	});
+
+	const env = () => ({ PI_CODING_AGENT_DIR: temp.path(), PI_NO_TITLE: "1" });
+
+	/** Resolves with the next session event `match` accepts. Subscribe before the action that causes it. */
+	function next(label: string, match: (event: AgentSessionEvent) => boolean): Promise<AgentSessionEvent> {
+		const seen = Promise.withResolvers<AgentSessionEvent>();
+		const unsubscribe = client.onSessionEvent(event => {
+			if (!match(event)) return;
+			unsubscribe();
+			seen.resolve(event);
+		});
+		return withTimeout(seen.promise, 15_000, `Timed out waiting for ${label}`);
+	}
+
+	const roles = async () => (await client.getMessages()).map(message => message.role);
+
+	/** Pause while a model call runs, then let it answer with a tool call. Resolves with the turn held before that tool. */
+	async function pauseBeforeTool(): Promise<void> {
+		const running = next("the model call", event => event.type === "notice" && event.source === "pausetest");
+		await client.prompt("work");
+		await running;
+		expect(await client.setPaused(true)).toBe(true);
+
+		const answered = next("the answer", event => event.type === "message_end" && event.message.role === "assistant");
+		await client.prompt("/pausetest-answer");
+		await answered;
+	}
+
+	test("lets a running model call finish, holds its tool, and goes on after the resume", async () => {
+		expect((await client.getState()).paused).toBe(false);
+		await pauseBeforeTool();
+
+		expect(await client.getState()).toMatchObject({ paused: true, isStreaming: true });
+		expect(await roles()).not.toContain("toolResult");
+
+		const ended = next("the end of the turn", event => event.type === "agent_end");
+		expect(await client.setPaused(false)).toBe(false);
+		await ended;
+		expect((await roles()).slice(-3)).toEqual(["assistant", "toolResult", "assistant"]);
+		expect((await client.getState()).paused).toBe(false);
+		expect(changes).toEqual([true, false]);
+	}, 30_000);
+
+	test("abort ends a held turn and keeps the pause, which then holds the next prompt", async () => {
+		await pauseBeforeTool();
+		await client.abort();
+		expect(await client.getState()).toMatchObject({ paused: true, isStreaming: false });
+
+		const before = await roles();
+		await client.prompt("hello");
+		expect(await client.getState()).toMatchObject({ paused: true, isStreaming: true });
+		// The turn has not started, so its prompt is not in the transcript yet.
+		expect(await roles()).toEqual(before);
+
+		const ended = next("the end of the turn", event => event.type === "agent_end");
+		await client.setPaused(false);
+		await ended;
+		expect(await roles()).toEqual([...before, "user", "assistant"]);
+	}, 30_000);
+
+	test("keeps a held prompt in the transcript when it is aborted", async () => {
+		await client.setPaused(true);
+		await client.prompt("hello");
+		await client.abort();
+		expect(await roles()).toEqual(["user", "assistant"]);
+	}, 30_000);
+
+	test("does not report omp's own hold, and reports a resume made during one", async () => {
+		await client.prompt("/pausetest-hold");
+		expect((await client.getState()).paused).toBe(false);
+
+		await client.setPaused(true);
+		await client.setPaused(true);
+		expect(await client.setPaused(false)).toBe(false);
+		expect((await client.getState()).paused).toBe(false);
+		await client.prompt("/pausetest-release");
+		await client.getState();
+		expect(changes).toEqual([true, false]);
+	}, 30_000);
+
+	test("refuses a value that is not a boolean", async () => {
+		expect(await rejectionOf(client.setPaused("no" as unknown as boolean))).toMatchObject({
+			message: expect.stringMatching(/requires boolean paused/),
+		});
+		expect((await client.getState()).paused).toBe(false);
+	}, 30_000);
+
+	test.each(["model call", "tool"])(
+		"exits when the client disconnects with a %s held",
+		async held => {
+			const child = Bun.spawn([process.execPath, FIXTURE], {
+				cwd: temp.path(),
+				env: { ...process.env, ...env() },
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "ignore",
+			});
+			try {
+				const lines = child.stdout.pipeThrough(new TextDecoderStream()).getReader();
+				let text = "";
+				const until = (part: string) =>
+					withTimeout(
+						(async () => {
+							while (!text.includes(part)) {
+								const { value, done } = await lines.read();
+								if (done) throw new Error(`stdout closed before ${part}`);
+								text += value;
+							}
+						})(),
+						15_000,
+						`Timed out waiting for ${part}`,
+					);
+				const send = (command: object) => {
+					child.stdin.write(`${JSON.stringify(command)}\n`);
+					child.stdin.flush();
+				};
+
+				await until('"type":"ready"');
+				if (held === "tool") {
+					send({ type: "prompt", message: "work" });
+					await until("model call running");
+					send({ type: "set_paused", paused: true });
+					send({ type: "prompt", message: "/pausetest-answer" });
+					await until('"stopReason":"toolUse"');
+				} else {
+					send({ type: "set_paused", paused: true });
+					send({ type: "prompt", message: "hello" });
+					await until('"type":"agent_start"');
+				}
+
+				child.stdin.end();
+				// Dispose needs the output read to the end.
+				void (async () => {
+					while (!(await lines.read()).done);
+				})();
+				expect(await withTimeout(child.exited, 15_000, "omp stayed alive after the disconnect")).toBe(0);
+			} finally {
+				child.kill("SIGKILL");
+			}
+		},
+		45_000,
+	);
+});

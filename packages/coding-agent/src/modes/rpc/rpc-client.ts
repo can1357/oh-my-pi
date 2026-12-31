@@ -50,6 +50,7 @@ import type {
 	RpcLoopUpdatedFrame,
 	RpcNavigateTreeResult,
 	RpcOpenSessionResult,
+	RpcPausedChangedFrame,
 	RpcPromptResultFrame,
 	RpcRemoveQueuedMessageResult,
 	RpcResponse,
@@ -297,6 +298,10 @@ function isRpcLoopUpdatedFrame(value: unknown): value is RpcLoopUpdatedFrame {
 	return isRecord(value) && value.type === "loop_updated" && (value.loop === null || isRecord(value.loop));
 }
 
+function isRpcPausedChangedFrame(value: unknown): value is RpcPausedChangedFrame {
+	return isRecord(value) && value.type === "paused_changed" && typeof value.paused === "boolean";
+}
+
 function isRpcBtwRecordFrame(value: unknown): value is RpcBtwRecordFrame {
 	return isRecord(value) && value.type === "btw_record" && isRecord(value.record);
 }
@@ -367,6 +372,7 @@ export class RpcClient {
 	#btwDeltaListeners = new Set<(frame: RpcBtwDeltaFrame) => void>();
 	#btwRecordListeners = new Set<(record: RpcBtwHistoryRecord, inject?: string) => void>();
 	#loopUpdatedListeners = new Set<(loop: RpcLoopUpdatedFrame["loop"]) => void>();
+	#pausedChangedListeners = new Set<(paused: boolean) => void>();
 	#promptResultListeners = new Set<RpcPromptResultListener>();
 	#sessionSettledListeners = new Set<RpcSessionSettledListener>();
 	#liveListeners = new Set<RpcLiveListener>();
@@ -697,6 +703,12 @@ export class RpcClient {
 		return () => this.#loopUpdatedListeners.delete(listener);
 	}
 
+	/** Subscribe to `paused_changed` frames: the user pause went on or off. */
+	onPausedChanged(listener: (paused: boolean) => void): () => void {
+		this.#pausedChangedListeners.add(listener);
+		return () => this.#pausedChangedListeners.delete(listener);
+	}
+
 	/**
 	 * Subscribe to `btw_record` frames: a side question's full record on every lifecycle change,
 	 * plus the steering prompt parsed from a completed `inject` turn's `<inject>` block.
@@ -907,6 +919,7 @@ export class RpcClient {
 			modelPresets: state.modelPresets ?? { names: [], active: null },
 			compactionBoundaries: state.compactionBoundaries ?? null,
 			goal: state.goal ?? null,
+			paused: state.paused === true,
 			tokensPerSecond:
 				typeof state.tokensPerSecond === "number" && Number.isFinite(state.tokensPerSecond)
 					? state.tokensPerSecond
@@ -930,6 +943,15 @@ export class RpcClient {
 	async setSlowMode(enabled: boolean): Promise<boolean> {
 		const response = await this.#send({ type: "set_slow_mode", enabled });
 		return this.#getData<{ enabled: boolean }>(response).enabled;
+	}
+
+	/**
+	 * Pause or resume every agent in the process, as `/pause` does. Agents hold before their next
+	 * model call or tool; what already started runs to its end. Resolves with whether the pause is on.
+	 */
+	async setPaused(paused: boolean): Promise<boolean> {
+		const response = await this.#send({ type: "set_paused", paused });
+		return this.#getData<{ paused: boolean }>(response).paused;
 	}
 
 	/**
@@ -1754,6 +1776,11 @@ export class RpcClient {
 
 		if (isRpcLoopUpdatedFrame(data)) {
 			for (const listener of this.#loopUpdatedListeners) listener(data.loop);
+			return;
+		}
+
+		if (isRpcPausedChangedFrame(data)) {
+			for (const listener of this.#pausedChangedListeners) listener(data.paused);
 			return;
 		}
 
