@@ -142,7 +142,7 @@ export interface PresenterHost {
 	 * Where blocks mount (`transcript`), the host whose scrollback a changed presentation replays
 	 * (none: no scrollback), and where a block opens a page of its own (a bash card's inspector).
 	 */
-	readonly shell: Pick<Shell, "transcript" | "host" | "overlays" | "size">;
+	readonly shell: Pick<Shell, "transcript" | "host" | "native" | "overlays" | "size">;
 	readonly viewSession: AgentViewSession;
 	/** Current view's local obfuscator, when available. Not needed to mask unknown placeholders. */
 	readonly obfuscator?: () => SecretObfuscator | undefined;
@@ -918,7 +918,12 @@ export class TranscriptPresenter {
 			},
 			setArgsComplete: () => call.setArgsComplete(),
 			setExecutionStarted: (_toolCallId, at) => call.setExecutionStarted(at),
-			parkAsBackground: () => call.parkAsBackground(),
+			parkAsBackground: () => {
+				call.parkAsBackground();
+				// Plain terminals need to retire the card for later rows to reach scrollback.
+				// Tern can patch it until the last job frame; settling now forces a full resend per update.
+				if (!this.#host.shell.native()) this.#settle(block);
+			},
 			seal: () => {
 				call.seal();
 				this.#settle(block);
@@ -1176,11 +1181,15 @@ export class TranscriptPresenter {
 		return { block, record: recorded => message.set(recorded) };
 	}
 
-	/** Move the runs deferred while the agent streamed into the transcript. */
-	flushPendingExecRuns(): void {
-		const runs = this.#pendingRuns;
-		this.#pendingRuns = [];
-		this.#host.pendingShellRuns.clear();
+	/** Runs deferred while the agent streams. */
+	get pendingExecRunCount(): number {
+		return this.#pendingRuns.length;
+	}
+
+	/** Move the runs deferred while the agent streamed into the transcript: all, or the `count` oldest. */
+	flushPendingExecRuns(count = this.#pendingRuns.length): void {
+		const runs = this.#pendingRuns.splice(0, count);
+		if (this.#pendingRuns.length === 0) this.#host.pendingShellRuns.clear();
 		for (const pending of runs) this.#mountRun(pending);
 	}
 

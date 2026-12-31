@@ -132,6 +132,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"alwaysSendMaxTokens?": "boolean",
 		"strictResponsesPairing?": "boolean",
 		"supportsImageDetailOriginal?": "boolean",
+		"supportsObfuscationOptOut?": "boolean",
 		"supportsConfigurationUpdate?": "boolean",
 		"supportsSteering?": "boolean",
 		"uncachedInstructions?": "boolean",
