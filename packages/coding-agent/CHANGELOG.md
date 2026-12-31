@@ -4,7 +4,8 @@
 
 ### Added
 
-- Pick a provider with `modelRoles.music` for music, `audio` for sound effects, `mesh` for 3D generation, `video` for video generation and `videoEdit` for video editing. Extensions can register media jobs and speech synthesis through `pi.registerProvider()` ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix)).
+- Pick a model per media task with the `video`, `videoEdit`, `music`, `audio` and `mesh` entries of `modelRoles` ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
+- Extensions can add media jobs and speech synthesis with `pi.registerProvider()` ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
@@ -13,8 +14,10 @@
 - With `steeringTarget: aside`, messages to a focused, working subagent are now answered as asides too, and steer that subagent only when it must act; press `Enter` twice quickly to steer it directly
 - Mid-turn asides left undecided when the agent is stopped now stay in the transcript marked "Not sent" instead of being put back in the editor in front of your draft
 - The inline `^` model selector shows the thinking levels of the highlighted model as soon as it opens; `Shift+←/→` steps them ([#23744](https://github.com/can1357/oh-my-pi/pull/23744) by [@Unravl](https://github.com/Unravl))
-- `modelRoles.video` now picks the model for `media.video.gen` even when Stencil Cloud video is available, where it was ignored. If that model cannot run, the request uses the default model of a provider the role names or fails, instead of going to another provider ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix)).
-- When a configured `modelRoles.image` cannot run and no other image model of the catalog can, the request fails instead of using a hosted `fal/` default, unless the role names Stencil Cloud. A `speech` role that cannot run falls back to the on-device voice, and to xAI only if it names xAI ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix)).
+- `media.video.gen` now uses `modelRoles.video` even when Stencil Cloud video is available ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
+- `media.image` no longer falls back to a hosted `fal/` model when `modelRoles.image` cannot run, unless the role names Stencil Cloud ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
+- `media.speech.speak` no longer falls back to xAI when `modelRoles.speech` cannot run, unless the role names xAI ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
+- `referenceAudio` now clones on the model `modelRoles.speech` names when that model can clone a voice ([#25287](https://github.com/can1357/oh-my-pi/pull/25287) by [@Xytronix](https://github.com/Xytronix))
 
 ### Fixed
 
