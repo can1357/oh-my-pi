@@ -76,17 +76,16 @@ impl FileRead {
 
 /// Writes `after_lf` into `out` in the line endings `before_raw` had, one line
 /// at a time. `before_lf` is `before_raw` with CRLF normalized to LF. A line
-/// the edit did not change keeps its own ending. A changed line keeps the
-/// ending of the removed line at the same index, else the first ending its
-/// removed run had, else the nearest original ending. An inserted line takes
-/// the nearest original ending. A line with no newline is written with none.
+/// the edit left in place keeps its own ending. An added or replaced line takes
+/// the file's first ending, as upstream writes every line. A line with no
+/// newline is written with none.
 ///
 /// A copy of a line is ambiguous when the edit removed or added an identical
 /// line next to it and the copies disagree on their endings: nothing says
 /// which copy survived. Every copy of such a token in the edited window gets
-/// the file's first ending, which is what upstream writes. Lines whose copies
-/// agree keep their endings. The window is the changed region plus the runs
-/// of changed tokens around it, so the work stays linear in the edit size.
+/// the file's first ending. Lines whose copies agree keep their endings.
+/// The window is the changed region plus the runs of changed tokens around
+/// it, so the work stays linear in the edit size.
 fn restore_untouched_line_endings(
 	before_raw: &str,
 	before_lf: &str,
@@ -114,61 +113,27 @@ fn restore_untouched_line_endings(
 		.take_while(|(old_line, new_line)| old_line == new_line)
 		.count();
 	let (old_end, new_end) = (old.len() - suffix, new.len() - suffix);
-	let mut kept = vec![""; new.len()];
+	let file_ending = first_ending(&endings);
+	// Added and replaced lines take the file's first ending. Untouched lines
+	// keep their own below.
+	let mut kept = vec![file_ending; new.len()];
 	for index in 0..prefix {
 		kept[index] = endings[index];
 	}
-	let mut runs = diff_line_tokens(&old[prefix..old_end], &new[prefix..new_end])
-		.into_iter()
-		.peekable();
 	let (mut old_at, mut new_at) = (prefix, prefix);
-	while let Some(run) = runs.next() {
-		if !run.added && !run.removed {
-			let count = run.count as usize;
+	for run in diff_line_tokens(&old[prefix..old_end], &new[prefix..new_end]) {
+		let count = run.count as usize;
+		if run.removed {
+			old_at += count;
+		} else if run.added {
+			new_at += count;
+		} else {
 			for offset in 0..count {
 				kept[new_at + offset] = endings[old_at + offset];
 			}
 			old_at += count;
 			new_at += count;
-			continue;
 		}
-		// Consecutive removed and added runs are one changed hunk.
-		let (mut removed_len, mut added_len) = (0, 0);
-		let mut hunk = run;
-		loop {
-			let count = hunk.count as usize;
-			if hunk.removed {
-				removed_len += count;
-			} else {
-				added_len += count;
-			}
-			let Some(next) = runs.next_if(|next| next.added || next.removed) else {
-				break;
-			};
-			hunk = next;
-		}
-		let removed = old_at..old_at + removed_len;
-		let added = new_at..new_at + added_len;
-		old_at = removed.end;
-		let removed_endings = &endings[removed];
-		let first_removed = removed_endings
-			.iter()
-			.copied()
-			.find(|ending| !ending.is_empty());
-		for (offset, index) in added.clone().enumerate() {
-			let line = new[index];
-			kept[index] = if line.ends_with('\n') {
-				removed_endings
-					.get(offset)
-					.copied()
-					.filter(|ending| !ending.is_empty())
-					.or(first_removed)
-					.unwrap_or_else(|| nearest_ending(&endings, old_at))
-			} else {
-				""
-			};
-		}
-		new_at = added.end;
 	}
 	for offset in 0..suffix {
 		kept[new_end + offset] = endings[old_end + offset];
@@ -200,7 +165,6 @@ fn restore_untouched_line_endings(
 			mixed.insert(token);
 		}
 	}
-	let file_ending = nearest_ending(&endings, 0);
 	for index in prefix - back..new_end + forward {
 		if mixed.contains(new[index]) {
 			kept[index] = file_ending;
@@ -221,11 +185,11 @@ fn line_ending_of(line: &str) -> &'static str {
 	}
 }
 
-fn nearest_ending<'a>(endings: &[&'a str], at: usize) -> &'a str {
-	endings[..at]
+/// The file's first line ending. Upstream writes this one for every line; LF
+/// when no line has one.
+fn first_ending<'a>(endings: &[&'a str]) -> &'a str {
+	endings
 		.iter()
-		.rev()
-		.chain(endings[at..].iter())
 		.copied()
 		.find(|ending| !ending.is_empty())
 		.unwrap_or("\n")
@@ -630,14 +594,15 @@ mod tests {
 		let after_lf = before_lf.replace("line 21\n", "CHANGED\n");
 		let mut out = String::new();
 		restore_untouched_line_endings(&before_raw, &before_lf, &after_lf, &mut out);
+		// The replaced line takes the file's first ending; every other line keeps its own.
 		let expected: String = (0..40)
 			.map(|i| {
-				let body = if i == 21 {
-					"CHANGED".to_owned()
+				let (body, crlf) = if i == 21 {
+					("CHANGED".to_owned(), true)
 				} else {
-					format!("line {i}")
+					(format!("line {i}"), i % 2 == 0)
 				};
-				format!("{body}{}", if i % 2 == 0 { "\r\n" } else { "\n" })
+				format!("{body}{}", if crlf { "\r\n" } else { "\n" })
 			})
 			.collect();
 		assert_eq!(out, expected);
@@ -686,10 +651,26 @@ mod tests {
 	}
 
 	#[test]
-	fn restore_untouched_line_endings_inserting_a_duplicate_with_one_ending_keeps_it() {
+	fn restore_untouched_line_endings_inserting_a_duplicate_keeps_the_matched_ending() {
+		// Only one "y" existed, so the surviving copy is unambiguous and keeps its
+		// LF; the inserted copy takes the file's first ending, CRLF.
 		let mut out = String::new();
 		restore_untouched_line_endings("x\r\ny\nz\r\n", "x\ny\nz\n", "x\ny\ny\nz\n", &mut out);
-		assert_eq!(out, "x\r\ny\ny\nz\r\n");
+		assert_eq!(out, "x\r\ny\ny\r\nz\r\n");
+	}
+
+	#[test]
+	fn restore_untouched_line_endings_added_line_takes_the_first_ending_not_a_neighbours() {
+		// `echo done` is replaced by `pwd` + `echo done`. The shebang's LF is the
+		// file's first ending, so `pwd` gets LF; the comment keeps its CRLF.
+		let mut out = String::new();
+		restore_untouched_line_endings(
+			"#!/bin/sh\n# copied comment\r\necho done\n",
+			"#!/bin/sh\n# copied comment\necho done\n",
+			"#!/bin/sh\n# copied comment\npwd\necho done\n",
+			&mut out,
+		);
+		assert_eq!(out, "#!/bin/sh\n# copied comment\r\npwd\necho done\n");
 	}
 
 	#[test]

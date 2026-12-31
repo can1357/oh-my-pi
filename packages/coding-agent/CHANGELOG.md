@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the edit tool moving the line ending of an untouched line onto a duplicate of that line in a mixed CRLF and LF file, so each untouched line keeps its own ending ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926)).
+- Fixed the edit tool rewriting every line of a mixed CRLF and LF file with the file's first line ending: untouched lines now keep their own ending, and added or replaced lines still take the first one ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926)).
 ### Added
 
 - `omp auth-gateway serve --session-memory=<MB>` sets how much memory the gateway uses for conversations kept between turns, for running it on small devices ([#24772](https://github.com/can1357/oh-my-pi/issues/24772)).

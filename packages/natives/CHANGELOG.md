@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed the edit tool rewriting every line of a mixed CRLF and LF file with the file's first line ending, so each untouched line now keeps its own ending ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926))
+- Fixed the edit tool rewriting every line of a mixed CRLF and LF file with the file's first line ending, untouched lines now keep their own ending, and added or replaced lines still take the first one ([#20390](https://github.com/can1357/oh-my-pi/pull/20390) by [@JamieJ5926](https://github.com/JamieJ5926))
 ### Breaking Changes
 
 - `RunTrace.snapshotSince()` now returns a promise and serializes the update off the JS thread.
