@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Kept new transcript rows from disappearing in Tern when it trimmed an older row at the same time
+- Kept new transcript rows from disappearing in Tern when it trimmed an older row at the same time ([#25204](https://github.com/can1357/oh-my-pi/pull/25204) by [@Xytronix](https://github.com/Xytronix))
 
 ## [19.9.1] - 2026-12-30
 
