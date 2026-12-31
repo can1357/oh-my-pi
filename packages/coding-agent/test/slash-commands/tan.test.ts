@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { tuiSlash } from "../helpers/codingagen-29";
@@ -21,10 +23,17 @@ describe("/tan slash command", () => {
 	])("%s without sending a prompt", async (_name, input, hosted, message) => {
 		const output = vi.fn();
 		const runTanCommand = vi.fn(async (_work: string) => {});
-		const result = await executeAcpBuiltinSlashCommand(input, {
+		const runtime: SlashCommandRuntime = {
+			session: {} as SlashCommandRuntime["session"],
+			sessionManager: SessionManager.inMemory("/tmp"),
+			settings: Settings.isolated(),
+			cwd: "/tmp",
 			output,
-			...(hosted && { runTanCommand }),
-		} as unknown as SlashCommandRuntime);
+			refreshCommands: async () => {},
+			reloadPlugins: async () => {},
+			runTanCommand: hosted ? runTanCommand : undefined,
+		};
+		const result = await executeAcpBuiltinSlashCommand(input, runtime);
 		expect(result).toEqual({ consumed: true, failed: true });
 		expect(output).toHaveBeenCalledWith(message);
 		expect(runTanCommand).not.toHaveBeenCalled();

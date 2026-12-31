@@ -1945,6 +1945,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 
 	// Shutdown request flag (wrapped in object to allow mutation with const)
 	const shutdownState = { requested: false };
+	/** Set as soon as stdin closes: accepted commands still drain, but no `/tan` may start. */
+	let clientDisconnected = false;
 
 	/**
 	 * Extension UI context that uses the RPC protocol.
@@ -2313,7 +2315,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 		plan: !options.headless,
 		loop: true,
 		goal: true,
-		tan: true,
+		// Without the bus no subagent command can reach the tan.
+		tan: subagentEventBus !== undefined,
 	};
 	const getAvailableCommands = async () => buildAvailableSlashCommands(session, hostFeatures);
 	const emitAvailableCommandsUpdate = async () => {
@@ -2441,27 +2444,42 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 								}),
 							startGuidedGoal: initial =>
 								goalController.startGuided(initial, { queued: command.streamingBehavior !== undefined }),
-							runTanCommand: async work => {
-								const controller = new TanCommandController({
-									session,
-									sessionManager: session.sessionManager,
-									settings: session.settings,
-									mcpManager: options.mcpManager,
-									eventBus: options.eventBus,
-									subagentEventBus,
-									// The host draws the tan from its subagent frames and its transcript rows.
-									dispatchTangent: () => ({ start: () => {}, [Symbol.dispose]: () => {} }),
-									showStatus: status => output({ type: "command_output", text: status }),
-									showError: message => output({ type: "notice", level: "error", message, source: "tan" }),
-								});
-								await controller.start(work, images, {
-									signal: builtinAbort.signal,
-									isCurrent: async () =>
-										(await isCurrent()) &&
-										!builtinAbort.signal.aborted &&
-										session.sessionManager.getSessionId() === transcriptId,
-								});
-							},
+							runTanCommand: hostFeatures.tan
+								? async work => {
+										const controller = new TanCommandController({
+											session,
+											sessionManager: session.sessionManager,
+											settings: session.settings,
+											mcpManager: options.mcpManager,
+											eventBus: options.eventBus,
+											subagentEventBus,
+											showStatus: status => output({ type: "command_output", text: status }),
+											showError: message =>
+												output({ type: "notice", level: "error", message, source: "tan" }),
+										});
+										await controller.start(work, images, {
+											signal: builtinAbort.signal,
+											pendingChange: () =>
+												clearingContext ??
+												(session.isSessionTransitioning ? session.waitForSessionTransition() : undefined),
+											refusal: () => {
+												// The clone has the parent's tools but not its plan mode, which keeps `write` off the working tree.
+												if (session.getPlanModeState()?.enabled)
+													return "/tan is not available in plan mode.";
+												const current =
+													inputGate.isCurrent(command) &&
+													!clientDisconnected &&
+													!shutdownState.requested &&
+													!builtinAbort.signal.aborted &&
+													session.sessionId === sessionId &&
+													session.sessionManager.getSessionId() === transcriptId;
+												return current
+													? undefined
+													: "/tan was not started: it was cancelled, or the session changed.";
+											},
+										});
+									}
+								: undefined,
 							runCommandInBackground: task => {
 								backgroundedBuiltin = true;
 								shutdownCoordinator.track(task().finally(() => builtinCommandAborts.delete(builtinAbort)));
@@ -3609,6 +3627,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	heldFrames = undefined;
 	for (const parsed of held) inputDispatcher.dispatch(parsed);
 	await inputRead;
+	clientDisconnected = true;
 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests
 	// first so active/queued commands can settle, then drain accepted work.

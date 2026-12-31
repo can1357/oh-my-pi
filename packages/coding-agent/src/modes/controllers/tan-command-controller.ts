@@ -40,8 +40,10 @@ const TAN_NAME_SYSTEM_PROMPT = prompt.render(tanNamePrompt);
 export interface TanFence {
 	/** Aborted when the host cancels the command; ends the wait for the name. */
 	signal: AbortSignal;
-	/** Whether the input that asked for the tan still stands; asked right before its job is registered. */
-	isCurrent(): Promise<boolean>;
+	/** The session change or context clear in flight, whose outcome decides whether the tan may start. */
+	pendingChange(): Promise<void> | undefined;
+	/** Why the tan must not start, if so. Read with no await before the job is registered, so nothing slips in between. */
+	refusal(): string | undefined;
 }
 
 /** What a `/tan` dispatch needs of the mode it runs in: the terminal, or RPC. */
@@ -53,10 +55,11 @@ export type TanHost = Pick<
 	| "mcpManager"
 	| "eventBus"
 	| "subagentEventBus"
-	| "dispatchTangent"
 	| "showStatus"
 	| "showError"
->;
+> &
+	// Only the terminal draws a card while the tan is dispatched.
+	Partial<Pick<InteractiveModeContext, "dispatchTangent">>;
 
 /** How long dispatch waits on the small model for a name before falling back to a random one. */
 const TAN_NAME_TIMEOUT_MS = 30_000;
@@ -175,6 +178,12 @@ export class TanCommandController {
 			return false;
 		}
 
+		const refused = fence?.refusal();
+		if (refused) {
+			this.ctx.showError(refused);
+			return false;
+		}
+
 		const session = this.ctx.session;
 
 		const model = session.model;
@@ -257,7 +266,7 @@ export class TanCommandController {
 		const naming = generateTanName(session, trimmedWork, fence?.signal);
 		// Tern draws the card now, its name pending; the job keeps the dispatch's clock.
 		const startTime = Date.now();
-		using card = this.ctx.dispatchTangent(trimmedWork, startTime);
+		using card = this.ctx.dispatchTangent?.(trimmedWork, startTime);
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
@@ -293,9 +302,12 @@ export class TanCommandController {
 			cloneManager.adoptArtifactManager(parentArtifactManager);
 			cloneManager.appendCustomEntry(TAN_FORK_BOUNDARY_CUSTOM_TYPE, cloneManager.getSessionId());
 
-			// Hosts keep taking input while the tan is named: an abort, a context clear or a session change takes it back.
-			if (fence && !(await fence.isCurrent())) {
-				throw new Error("/tan was not started: it was cancelled, or the session changed.");
+			// Hosts keep taking input while the tan is named. A session change cancels the old session's jobs before it
+			// replaces the transcript, so a job registered in between would outlive it: wait for the outcome first.
+			if (fence) {
+				for (let change = fence.pendingChange(); change; change = fence.pendingChange()) await change;
+				const takenBack = fence.refusal();
+				if (takenBack) throw new Error(takenBack);
 			}
 
 			jobId = manager.register(
@@ -536,7 +548,7 @@ export class TanCommandController {
 				},
 				{ ownerId, agentId: cloneId, request: trimmedWork, startTime },
 			);
-			card.start(cloneId);
+			card?.start(cloneId);
 		} catch (error) {
 			if (cloneFile) await removeCloneSession(cloneFile);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));

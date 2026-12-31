@@ -2,6 +2,7 @@ import * as path from "node:path";
 import { createMockModel, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { claimRpcInput } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { runRpcMode } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -13,7 +14,19 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 // answers, saying whether it carried an image. A name request containing "held name" never resolves
 // until `/tantest-release-name`.
 // TAN_RPC_IN_MEMORY="1": the session is not persisted.
+// TAN_RPC_NO_BUS="1": the host passes no subagent bus.
+// TAN_RPC_HOLD_SWITCH="1": `new_session` cancels the old session's jobs, then lets the held name resolve and gives
+// the tan its chance to start before the transcript is replaced.
+// TAN_RPC_HOLD_RENAME="1": stdin closes only once a held name is asked for; `set_session_name` waits for that, then
+// does the same.
 const cwd = process.cwd();
+
+function nextMacrotask(): Promise<void> {
+	const { promise, resolve } = Promise.withResolvers<void>();
+	setImmediate(resolve);
+	return promise;
+}
+
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const settings = await Settings.init({
@@ -70,8 +83,57 @@ const { session } = await createAgentSession({
 		},
 	],
 });
+const naming = Promise.withResolvers<void>();
 session.generateTitle = async context => {
-	if (context.includes("held name")) await releaseName.promise;
+	if (context.includes("held name")) {
+		naming.resolve();
+		await releaseName.promise;
+	}
 	return null;
 };
-await runRpcMode(session, { eventBus, subagentEventBus });
+
+// The tan checks whether it may start right after its transcript is forked.
+const forked = Promise.withResolvers<void>();
+const forkFrom = SessionManager.forkFrom.bind(SessionManager);
+SessionManager.forkFrom = async (...args) => {
+	try {
+		return await forkFrom(...args);
+	} finally {
+		forked.resolve();
+	}
+};
+async function letTanTry(): Promise<void> {
+	releaseName.resolve();
+	await forked.promise;
+	await nextMacrotask();
+}
+if (Bun.env.TAN_RPC_HOLD_SWITCH === "1") {
+	const newSession = session.sessionManager.newSession.bind(session.sessionManager);
+	session.sessionManager.newSession = async (...args) => {
+		await letTanTry();
+		return newSession(...args);
+	};
+}
+const inputClosed = Promise.withResolvers<void>();
+if (Bun.env.TAN_RPC_HOLD_RENAME === "1") {
+	const setSessionName = session.setSessionName.bind(session);
+	session.setSessionName = async (...args) => {
+		await inputClosed.promise;
+		await nextMacrotask();
+		await letTanTry();
+		return setSessionName(...args);
+	};
+}
+const input = claimRpcInput().pipeThrough(
+	new TransformStream<Uint8Array, Uint8Array>({
+		flush: async () => {
+			if (Bun.env.TAN_RPC_HOLD_RENAME === "1") await naming.promise;
+			inputClosed.resolve();
+		},
+	}),
+);
+await runRpcMode(session, {
+	eventBus,
+	subagentEventBus: Bun.env.TAN_RPC_NO_BUS === "1" ? undefined : subagentEventBus,
+	input,
+});

@@ -8,6 +8,7 @@
 
 ### Changed
 
+- `/tan` is now a built-in command name in RPC and ACP, so a plugin command called `tan` no longer runs there; ACP answers that `/tan` is not available instead of sending it to the model ([#25247](https://github.com/can1357/oh-my-pi/pull/25247) by [@pasquale95](https://github.com/pasquale95))
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.
 
 ### Fixed

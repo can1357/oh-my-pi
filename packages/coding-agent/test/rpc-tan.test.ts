@@ -5,7 +5,7 @@ import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { RpcClient } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
 import type { SubagentLifecyclePayload } from "@oh-my-pi/pi-coding-agent/task/types";
-import { removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
+import { isRecord, removeWithRetries, withTimeout } from "@oh-my-pi/pi-utils";
 
 /** A 1x1 PNG. */
 const PIXEL = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWmjnwAAAABJRU5ErkJggg==";
@@ -29,15 +29,31 @@ function collector<T>(label: string) {
 	};
 }
 
+const FIXTURE = [process.execPath, path.join(import.meta.dir, "fixtures", "tan-rpc-agent.ts")];
+const REFUSAL = "/tan was not started: it was cancelled, or the session changed.";
+const PLAN_REFUSAL = "/tan is not available in plan mode.";
+
 interface TanRow {
-	customType: string;
-	details: { agentId: string; work: string; report?: string; failed?: boolean };
+	customType: "background-tan-dispatch" | "tan-result";
+	agentId: string;
+	work: string;
+	report?: string;
+	failed?: boolean;
 }
 
-const isTanRow = (message: AgentMessage): boolean =>
-	message.role === "custom" &&
-	(message.customType === "background-tan-dispatch" ||
-		(message.customType === "tan-result" && message.display !== false));
+/** The tan row a message shows the user, with the details it carries checked; `undefined` for any other message. */
+function tanRow(message: AgentMessage): TanRow | undefined {
+	if (message.role !== "custom" || !message.display) return undefined;
+	const { customType } = message;
+	const details: unknown = message.details;
+	if (customType !== "background-tan-dispatch" && customType !== "tan-result") return undefined;
+	if (!isRecord(details)) throw new Error(`${customType} carries no details`);
+	const { agentId, work, report, failed } = details;
+	if (typeof agentId !== "string" || typeof work !== "string") throw new Error(`${customType} names no agent or work`);
+	if (customType === "background-tan-dispatch") return { customType, agentId, work };
+	if (typeof report !== "string" || typeof failed !== "boolean") throw new Error("tan-result carries no outcome");
+	return { customType, agentId, work, report, failed };
+}
 
 describe("RPC /tan", () => {
 	let client: RpcClient | undefined;
@@ -50,10 +66,25 @@ describe("RPC /tan", () => {
 		directory = undefined;
 	});
 
+	/** Sends `commands`, closes stdin, and returns every frame written until the process exits. */
+	async function runToEnd(commands: object[], env: Record<string, string>): Promise<Record<string, unknown>[]> {
+		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-tan-"));
+		const child = Bun.spawn(FIXTURE, {
+			cwd: directory,
+			env: { ...process.env, PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1", ...env },
+			stdin: new Blob([commands.map(command => `${JSON.stringify(command)}\n`).join("")]),
+			stdout: "pipe",
+			stderr: "ignore",
+			timeout: 20_000,
+		});
+		const lines = (await new Response(child.stdout).text()).split("\n").filter(Boolean);
+		return lines.map(line => JSON.parse(line)).filter(isRecord);
+	}
+
 	async function start(env: Record<string, string> = {}) {
 		directory = await fs.mkdtemp(path.join(os.tmpdir(), "omp-rpc-tan-"));
 		const rpc = new RpcClient({
-			command: [process.execPath, path.join(import.meta.dir, "fixtures", "tan-rpc-agent.ts")],
+			command: FIXTURE,
 			cwd: directory,
 			env: { PI_CODING_AGENT_DIR: directory, PI_NO_TITLE: "1", ...env },
 		});
@@ -67,7 +98,8 @@ describe("RPC /tan", () => {
 		rpc.onSubagentLifecycle(payload => lifecycle.push(payload));
 		rpc.onSessionEvent(event => {
 			if (event.type === "notice" && event.source === "tan") errors.push(event.message);
-			if (event.type === "message_end" && isTanRow(event.message)) rows.push(event.message as unknown as TanRow);
+			const row = event.type === "message_end" ? tanRow(event.message) : undefined;
+			if (row) rows.push(row);
 		});
 		return { rpc, lifecycle, errors, rows };
 	}
@@ -85,13 +117,20 @@ describe("RPC /tan", () => {
 		expect(settled).toMatchObject({ id: started!.id, status: "completed" });
 
 		const [dispatch, result] = await rows.take(2);
-		expect(dispatch).toMatchObject({ customType: "background-tan-dispatch", details: { agentId: started!.id } });
-		expect(result).toMatchObject({
+		expect(dispatch).toEqual({
+			customType: "background-tan-dispatch",
+			agentId: started!.id,
+			work: "write the notes",
+		});
+		expect(result).toEqual({
 			customType: "tan-result",
-			details: { agentId: started!.id, work: "write the notes", report: "Report.", failed: false },
+			agentId: started!.id,
+			work: "write the notes",
+			report: "Report.",
+			failed: false,
 		});
 		// A host reloading the transcript reads the same rows.
-		expect((await rpc.getMessages()).filter(isTanRow)).toHaveLength(2);
+		expect((await rpc.getMessages()).filter(message => tanRow(message))).toHaveLength(2);
 	}, 30_000);
 
 	test("runs two tans beside a streaming main turn, passing images to the clone", async () => {
@@ -108,7 +147,7 @@ describe("RPC /tan", () => {
 		await rpc.abort();
 		const reports = (await rows.take(4))
 			.filter(row => row.customType === "tan-result")
-			.map(row => [row.details.work, row.details.report]);
+			.map(row => [row.work, row.report]);
 		expect(reports.sort()).toEqual([
 			["first", "Report with image."],
 			["second", "Report."],
@@ -142,8 +181,7 @@ describe("RPC /tan", () => {
 		// Answered while the tan is still being named: the input queue is free.
 		expect((await rpc.getState()).isStreaming).toBe(false);
 		await rpc.abort();
-		const refusal = "/tan was not started: it was cancelled, or the session changed.";
-		expect(await errors.take(1)).toEqual([refusal]);
+		expect(await errors.take(1)).toEqual([REFUSAL]);
 
 		// A clear keeps the session file, so only the input fence can take this one back.
 		await rpc.prompt("/tan held name two");
@@ -151,9 +189,58 @@ describe("RPC /tan", () => {
 		await rpc.prompt("/tan held name three");
 		await rpc.newSession();
 		await rpc.prompt("/tantest-release-name");
-		expect(await errors.take(3)).toEqual([refusal, refusal, refusal]);
+		expect(await errors.take(3)).toEqual([REFUSAL, REFUSAL, REFUSAL]);
 		expect(lifecycle.items).toEqual([]);
 		expect(rows.items).toEqual([]);
 		expect(await rpc.getMessages()).toEqual([]);
+	}, 30_000);
+
+	test("never starts when its name resolves inside a session change", async () => {
+		const { rpc, lifecycle, errors } = await start({ TAN_RPC_HOLD_SWITCH: "1" });
+		await rpc.prompt("/tan held name");
+		await rpc.newSession();
+		expect(await errors.take(1)).toEqual([REFUSAL]);
+		expect(lifecycle.items).toEqual([]);
+	}, 30_000);
+
+	test("never starts once stdin closed, while accepted commands still drain", async () => {
+		const frames = await runToEnd(
+			[
+				{ type: "prompt", message: "/tan held name" },
+				{ type: "set_session_name", name: "drained" },
+				{ type: "prompt", message: "/tan accepted before the close" },
+			],
+			{ TAN_RPC_HOLD_RENAME: "1" },
+		);
+		const refused = frames.filter(frame => frame.type === "notice" && frame.source === "tan");
+		expect(refused.map(frame => frame.message)).toEqual([REFUSAL, REFUSAL]);
+		expect(frames).toContainEqual(expect.objectContaining({ command: "set_session_name", success: true }));
+		expect(JSON.stringify(frames)).not.toContain("background-tan-dispatch");
+	}, 30_000);
+
+	test("is refused in plan mode, also when planning starts while the tan is named", async () => {
+		const { rpc, lifecycle, errors } = await start();
+		await rpc.prompt("/tan held name");
+		await rpc.prompt("/plan on");
+		await rpc.prompt("/tan write a file");
+		expect(await errors.take(1)).toEqual([PLAN_REFUSAL]);
+		await rpc.prompt("/tantest-release-name");
+		expect(await errors.take(2)).toEqual([PLAN_REFUSAL, PLAN_REFUSAL]);
+		expect(lifecycle.items).toEqual([]);
+
+		await rpc.prompt("/plan off");
+		await rpc.prompt("/tan write the notes");
+		expect(statuses(await lifecycle.take(2))).toEqual(["completed", "started"]);
+	}, 30_000);
+
+	test("is neither listed nor run by a host without a subagent bus", async () => {
+		const frames = await runToEnd(
+			[{ type: "get_available_commands" }, { type: "prompt", message: "/tan write the notes" }],
+			{ TAN_RPC_NO_BUS: "1" },
+		);
+		const listed = frames.find(frame => frame.command === "get_available_commands");
+		expect(listed).toMatchObject({ success: true });
+		expect(JSON.stringify(listed)).not.toContain('"name":"tan"');
+		expect(frames).toContainEqual({ type: "command_output", text: "/tan is not available in this mode." });
 	}, 30_000);
 });
