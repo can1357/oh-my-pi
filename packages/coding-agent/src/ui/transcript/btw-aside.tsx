@@ -29,6 +29,7 @@ import {
 	resolveBtwInject,
 } from "../../session/btw-history-model";
 import { splitBtwInject } from "../../session/btw-inject";
+import type { BtwInjectDetails } from "../../session/transcript/messages";
 import {
 	BtwAnswerBody,
 	type SideAnswerSecrets,
@@ -327,17 +328,38 @@ export function BtwToAgent(props: {
 	);
 }
 
-/** `btw → main` messages a side card shows, each with whether the transcript has that card or puts it back. */
-const asideCards = new WeakMap<object, () => boolean>();
+/**
+ * `btw → main` requests a side card shows, per owning transcript and keyed by the correlation id their `details`
+ * carry, each with whether that transcript has the card or puts it back. Keyed by id, not by message: a
+ * worker-homed agent's messages reach the transcript as structured clones, so the object the request was queued
+ * as is never the one drawn. Scoped per transcript so secondary views without the card (e.g. Rewind) still draw
+ * the saved request.
+ */
+const asideCards = new WeakMap<object, Map<string, () => boolean>>();
 
-/** Records that `message` (a queued `btw → main` request) shows in a side card while `shown` holds. */
-export function showInAsideCard(message: object, shown: () => boolean): void {
-	asideCards.set(message, shown);
+/** Records that the `btw → main` request carrying `asideId` shows in a side card of `owner` while `shown` holds. */
+export function showInAsideCard(owner: object, asideId: string, shown: () => boolean): void {
+	let cards = asideCards.get(owner);
+	if (!cards) {
+		cards = new Map();
+		asideCards.set(owner, cards);
+	}
+	cards.set(asideId, shown);
 }
 
-/** Whether a side card already shows `message`: main's transcript then draws nothing for it. */
-export function shownInAsideCard(message: object): boolean {
-	return asideCards.get(message)?.() ?? false;
+/** Forgets `asideId`'s card from `owner`: a request with no card on screen draws in that transcript again. */
+export function forgetAsideCard(owner: object, asideId: string): void {
+	const cards = asideCards.get(owner);
+	if (!cards) return;
+	cards.delete(asideId);
+	if (cards.size === 0) asideCards.delete(owner);
+}
+
+/** Whether a side card of `owner` already shows the `btw → main` request `message`: `owner` then draws nothing for it. */
+export function shownInAsideCard(message: { details?: unknown }, owner: object | undefined): boolean {
+	if (!owner) return false;
+	const asideId = (message.details as BtwInjectDetails | undefined)?.asideId;
+	return typeof asideId === "string" && (asideCards.get(owner)?.get(asideId)?.() ?? false);
 }
 
 /**

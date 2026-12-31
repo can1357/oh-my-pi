@@ -621,7 +621,7 @@ export class TranscriptPresenter {
 				return block;
 			}
 		}
-		const face = messageFace(message, this.#host.messages, options);
+		const face = messageFace(message, this.#host.messages, { ...options, transcript });
 		if (!face) return undefined;
 		const { display } = this.#host;
 		const presented = face.presented;

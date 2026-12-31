@@ -33,6 +33,17 @@ export const SKILL_PROMPT_MESSAGE_TYPE = "skill-prompt";
  */
 export const BTW_INJECT_MESSAGE_TYPE = "btw-inject";
 
+/** `details` of a {@link BTW_INJECT_MESSAGE_TYPE} message: the agent it went to, and the aside turn it came from. */
+export interface BtwInjectDetails {
+	/** The subagent it went to; absent for main. */
+	agent?: string;
+	/**
+	 * The aside turn whose card shows this request. A worker's messages reach the transcript as copies, so the card
+	 * is matched by this id, never by object identity.
+	 */
+	asideId?: string;
+}
+
 export const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
 
 export const BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE = "background-tan-dispatch";

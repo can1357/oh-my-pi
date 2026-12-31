@@ -5,7 +5,7 @@ import { type MessageFaceEnv, messageFace } from "../../../src/modes/interactive
 import { BTW_INJECT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
 import "@oh-my-pi/pi-coding-agent/ui/styles/messages/index";
 import { nodeText } from "../../helpers/btw-ui";
-import { showInAsideCard } from "../../../src/ui/transcript/btw-aside";
+import { forgetAsideCard, showInAsideCard } from "../../../src/ui/transcript/btw-aside";
 
 describe("a /btw request in main's transcript", () => {
 	it("reads as `btw → main` behind the side answer's rail, not as a user bubble", () => {
@@ -35,11 +35,25 @@ describe("a /btw request in main's transcript", () => {
 			attribution: "user",
 			timestamp: 1,
 		};
+		const transcript = {};
 		let onScreen = true;
-		showInAsideCard(message, () => onScreen);
-		expect(messageFace(message, {} as MessageFaceEnv)).toBeUndefined();
+		showInAsideCard(transcript, "aside-1", () => onScreen);
+		expect(messageFace(message, {} as MessageFaceEnv, { transcript })).toBeDefined();
+		// The card that shows it is matched by the id the request carries, also across a worker's copy of it.
+		const carried = { ...message, details: { asideId: "aside-1" } } as AgentMessage;
+		expect(messageFace(carried, {} as MessageFaceEnv, { transcript })).toBeUndefined();
+		expect(messageFace({ ...carried } as AgentMessage, {} as MessageFaceEnv, { transcript })).toBeUndefined();
+		// Another transcript (e.g. Rewind) does not carry the card, so it still draws the saved request.
+		expect(messageFace(carried, {} as MessageFaceEnv, { transcript: {} })).toBeDefined();
+		expect(messageFace(carried, {} as MessageFaceEnv)).toBeDefined();
 		// A rebuild dropped the card: the request must still show in main's transcript.
 		onScreen = false;
-		expect(messageFace(message, {} as MessageFaceEnv)).toBeDefined();
+		expect(messageFace(carried, {} as MessageFaceEnv, { transcript })).toBeDefined();
+		forgetAsideCard(transcript, "aside-1");
+		expect(
+			messageFace({ ...carried, details: { asideId: "aside-1" } } as AgentMessage, {} as MessageFaceEnv, {
+				transcript,
+			}),
+		).toBeDefined();
 	});
 });

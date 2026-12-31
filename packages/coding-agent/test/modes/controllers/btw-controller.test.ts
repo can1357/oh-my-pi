@@ -7,6 +7,8 @@ import * as path from "node:path";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BTW_INJECT_MESSAGE_TYPE, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import { type MessageFaceEnv, messageFace } from "../../../src/modes/interactive/messages";
 import {
 	ASIDE_STALE_MS,
 	ASIDE_STALE_TURNS,
@@ -22,7 +24,7 @@ import { BTW_INJECT_LABEL, BTW_INJECTED_LABEL } from "@oh-my-pi/pi-coding-agent/
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import { BtwHistoryStore } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
+import { Shell, Transcript, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
 import { isSettled, isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
@@ -1675,6 +1677,40 @@ describe("BtwController while working", () => {
 		expect(folded).not.toContain("Passing it on.");
 		expect(folded).toContain("Also add the new arrivals.");
 		expect(folded.split("\n")).toHaveLength(1);
+	});
+
+	it("keeps a worker-homed agent's request out of the transcript that already shows it in a card", async () => {
+		const pending = Promise.withResolvers<TurnResult>();
+		const turn = vi.fn((_args: SpanTurnArgs) => pending.promise);
+		const prompt = mainPrompt();
+		const session = fakeSession(turn as unknown as Turn, { prompt, isStreaming: true });
+		const ctx = makeCtx(session);
+		setNative(ctx.shell, true);
+		const controller = track(new BtwController(ctx));
+
+		expect(await controller.askWhileWorking(said("check the footer"))).toBe(true);
+		await until(() => turn.mock.calls.length === 1);
+		turn.mock.calls[0]![0].onTextDelta?.("<inject>Check the footer.</inject>");
+		await until(() => prompt.mock.calls.length === 1);
+		const queued = session.queuedMessages.at(-1) as { details?: { asideId?: string } };
+		const asideId = queued.details?.asideId;
+		expect(typeof asideId).toBe("string");
+		consumeQueued(session);
+		await drain();
+		// A worker sends its messages back as structured clones: the copy carries the id, never the object.
+		const sent = { role: "custom", timestamp: 1, ...structuredClone(queued) } as AgentMessage;
+		const copy = structuredClone(sent) as AgentMessage;
+		expect(copy).not.toBe(sent);
+		const env = {} as MessageFaceEnv;
+		expect(messageFace(sent, env, { transcript: ctx.shell.transcript })).toBeUndefined();
+		expect(messageFace(copy, env, { transcript: ctx.shell.transcript })).toBeUndefined();
+		// A separate transcript without the card (e.g. Rewind) still shows the saved request.
+		expect(messageFace(sent, env, { transcript: new Transcript() })).toBeDefined();
+		// Another request's card does not stand in for this one.
+		const other = { ...structuredClone(sent), details: { asideId: "aside-other" } } as AgentMessage;
+		expect(messageFace(other, env, { transcript: ctx.shell.transcript })).toBeDefined();
+		pending.resolve(reply("<inject>Check the footer.</inject> On it."));
+		await controller.flush();
 	});
 
 	it("settles a card placed while its answer streams once its answer and request are final", async () => {
