@@ -942,6 +942,39 @@ describe("BtwController", () => {
 			});
 		}
 
+		it("folds main's visible card after returning from a parked subagent view", async () => {
+			await withManager(async manager => {
+				const { ctx, controller, main, a } = crew(manager, true);
+				expect(await controller.start("Main question?")).toBe(true);
+				await waitFor(() => main.turn.mock.calls.length === 1);
+				main.pending.resolve(reply("Main answer"));
+				await drain();
+				await controller.flush();
+				expect(noteIn(ctx.shell).folded).toBe(false);
+
+				// Focus Alpha while Main's exact transcript blocks are parked, as the focus controller does.
+				Object.assign(ctx, { focusedAgentId: a.id, viewSession: a.session });
+				ctx.shell.transcript.stage();
+				ctx.shell.transcript.commit({ parkExcept: new Set() });
+				expect(await controller.start("Alpha question?")).toBe(true);
+				await waitFor(() => a.turn.mock.calls.length === 1);
+				a.pending.resolve(reply("Alpha answer"));
+				await drain();
+				await controller.flush();
+				expect(noteIn(ctx.shell).text()).toContain("Alpha question?");
+
+				// Returning Main unparks those same blocks before placeNotes runs.
+				Object.assign(ctx, { focusedAgentId: undefined, viewSession: ctx.session });
+				ctx.shell.transcript.unpark();
+				await controller.placeNotes();
+				const restored = noteIn(ctx.shell);
+				expect(restored.text()).toContain("Main question?");
+				expect(controller.handleFoldKey()).toBe(true);
+				expect(restored.folded).toBe(true);
+				expect(ctx.showStatus).not.toHaveBeenCalledWith("No aside or /btw answer to fold", expect.anything());
+			});
+		});
+
 		it("cancels only the viewed session's question, and all of them when main's session ends", async () => {
 			await withManager(async manager => {
 				const { controller, main, a, b, view, stored } = crew(manager, false);

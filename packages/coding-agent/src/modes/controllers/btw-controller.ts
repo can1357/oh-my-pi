@@ -1152,7 +1152,6 @@ export class BtwController {
 		const blocks = untrack(this.ctx.shell.transcript.blocks);
 		const shown = new Set(blocks);
 		const missing = this.#cardOrder.peek().filter(card => !this.#cardShown(card, shown) && this.#returns(card));
-		if (missing.length === 0) return;
 		const viewSession = this.#viewSession;
 		let anchors: { at: number; block: TranscriptBlock }[] | undefined;
 		for (const card of missing) {
@@ -1167,7 +1166,10 @@ export class BtwController {
 		}
 		// The newest card may be one of the view just left: the fold key acts on this view's.
 		const latest = this.#latestEntry.peek();
-		if (!latest || !this.#cardShown(latest)) this.#latestEntry.set(missing.at(-1));
+		if (!latest || !this.#cardShown(latest)) {
+			const next = this.#cardOrder.peek().findLast(card => this.#cardShown(card));
+			if (next) this.#latestEntry.set(next);
+		}
 	}
 
 	/** Whether `card` is in the transcript shown. */
