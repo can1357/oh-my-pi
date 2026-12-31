@@ -2,6 +2,7 @@
 
 provider "xai" {
 	default-model "grok-4.6"
+	native-tool-calls #true
 	env "XAI_API_KEY"
 	kind-apis {
 		image "openai-images"

@@ -200,3 +200,10 @@ export const cfgExtensionTranscriptPresenters = register({
 			"Let extensions draw transcript blocks such as tool calls in full, as one compact row, or hidden; the session, exports and model context are unchanged",
 	},
 });
+
+/** Allow `omp plugin doctor` to import and initialize enabled plugins' extension modules. */
+export const cfgPluginsDoctorLoadExtensions = register({
+	id: "plugins.doctor.loadExtensions",
+	type: "boolean",
+	default: false,
+});

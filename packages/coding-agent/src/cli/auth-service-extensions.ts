@@ -14,10 +14,13 @@ export interface AuthServiceExtensionFlags {
  * An unreadable extension path, a plugin with a malformed manifest or an invalid provider is skipped with a warning,
  * and an extension that fails to load is logged, so one broken extension cannot stop either service.
  */
-export function authServiceExtensionDiscovery(flags: AuthServiceExtensionFlags): ExtensionDiscoveryOptions {
+export function authServiceExtensionDiscovery(
+	flags: AuthServiceExtensionFlags,
+	allowDiscovery: boolean,
+): ExtensionDiscoveryOptions {
 	return {
 		additionalExtensionPaths: flags.extensions,
-		disableExtensionDiscovery: flags.noExtensions,
+		disableExtensionDiscovery: flags.noExtensions || !allowDiscovery,
 		includeAmbientHooks: false,
 		skipInvalid: true,
 	};

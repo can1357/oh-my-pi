@@ -872,9 +872,19 @@ describe("ModelRegistry runtime discovery", () => {
 			const before = fetch.to(CODEX_MODELS).length;
 			expect(before).toBeGreaterThan(0);
 
+			// A live registry on the same storage hears of the added account after the disposed one would, so once it
+			// has tagged that account a discovery by the disposed one would have fetched too.
+			const live = newRegistry(codexRoutes());
+			await live.refreshProvider("openai-codex", "online");
+			const discovered = Promise.withResolvers<void>();
+			const follower = live.subscribeMirror(() => {
+				if (live.find("openai-codex", "gpt-6.1-sol")?.accountAccess?.["acct-second"]) discovered.resolve();
+			});
+
 			registry.dispose();
 			await authStorage.credentials.set("openai-codex", [login("acct-first"), login("acct-second")]);
-			await Bun.sleep(20);
+			await discovered.promise;
+			follower.unsubscribe();
 			expect(fetch.to(CODEX_MODELS)).toHaveLength(before);
 		});
 	});
@@ -2388,6 +2398,7 @@ describe("ModelRegistry runtime discovery", () => {
 		type: "openai-models-list" | "proxy" | "litellm",
 		referenceProvider: string,
 		compat: OpenAICompat,
+		input: Model["input"] = ["text"],
 	): Promise<Model> {
 		const reference = buildModel({
 			id: "host-pinned-model",
@@ -2396,7 +2407,7 @@ describe("ModelRegistry runtime discovery", () => {
 			api: "openai-completions",
 			baseUrl: "https://pinned-host.example/v1",
 			reasoning: true,
-			input: ["text"],
+			input,
 			cost: ZERO_COST,
 			contextWindow: 128_000,
 			maxTokens: 16_384,
@@ -2436,6 +2447,19 @@ describe("ModelRegistry runtime discovery", () => {
 			expect(await sentReasoningEffort(model, { reasoning: Effort.High })).toBe(expected);
 		},
 	);
+
+	// Forwarding audio and video is the host's contract too; text and images describe the model.
+	test.each([
+		["openai-models-list", "pinned-host", ["text", "image"]],
+		["proxy", "pinned-host", ["text", "image"]],
+		["litellm", "pinned-host", ["text", "image"]],
+		["openai-models-list", "custom", ["text", "image", "audio", "video"]],
+		["proxy", "custom", ["text", "image", "audio", "video"]],
+		["litellm", "custom", ["text", "image", "audio", "video"]],
+	] as const)("%s discovery from a %s reference takes %p input", async (type, referenceProvider, expected) => {
+		const model = await discoverWithReference(type, referenceProvider, {}, ["text", "image", "audio", "video"]);
+		expect(model.input).toEqual([...expected]);
+	});
 
 	// A reference's `reasoningEffortMap` rewrites tiers on its own host's wire only.
 	test.each([
@@ -2517,6 +2541,62 @@ describe("ModelRegistry runtime discovery", () => {
 			compat: { supportsReasoningEffort: true },
 		});
 		expect(await sentReasoningEffort(advertised!, { reasoning: Effort.High })).toBe("high");
+	});
+
+	test.each(["openai-models-list", "proxy"] as const)(
+		"%s discovery sends both minimal and max when a custom route advertises them",
+		async type => {
+			const levels = ["max", "low", "none", "minimal", "high"];
+			const [flat, nested] = await discoverRows(
+				[
+					{ id: "acme-flat", supported_reasoning_levels: levels, default_reasoning_level: "minimal" },
+					{ id: "acme-nested", reasoning: { supported_efforts: levels, default_effort: "minimal" } },
+				],
+				type,
+			);
+
+			for (const model of [flat, nested]) {
+				expect(model.thinking).toMatchObject({
+					efforts: [Effort.Minimal, Effort.Low, Effort.High, Effort.Max],
+					defaultLevel: Effort.Minimal,
+				});
+				expect(await sentReasoningEffort(model, { reasoning: Effort.Minimal }, true)).toBe("minimal");
+				expect(await sentReasoningEffort(model, { reasoning: Effort.Max }, true)).toBe("max");
+				expect(await sentReasoningEffort(model, { disableReasoning: true })).toBe("none");
+			}
+		},
+	);
+
+	test("discovery respects model-specific minimal support across GPT generations", async () => {
+		const [classic, ...restricted] = await discoverRows(
+			["gpt-5.1", "gpt-5.2", "gpt-5.4", "gpt-5.6", "openai/gpt-6.1-sol"].map(id => ({
+				id,
+				supported_reasoning_levels: ["minimal", "low", "high"],
+				default_reasoning_level: "minimal",
+				reasoning_effort_map: { medium: "minimal" },
+			})),
+		);
+		expect(classic.thinking?.defaultLevel).toBe(Effort.Minimal);
+		expect(await sentReasoningEffort(classic, { reasoning: Effort.Minimal }, true)).toBe("minimal");
+		expect(restricted).toHaveLength(4);
+		for (const model of restricted) {
+			expect(model.thinking?.efforts).toEqual([Effort.Low, Effort.High]);
+			expect(model.thinking?.defaultLevel).not.toBe(Effort.Minimal);
+			expect(model.thinking?.effortMap?.medium).toBeUndefined();
+			expect(await sentReasoningEffort(model, { reasoning: Effort.Minimal }, true)).toBe("low");
+		}
+	});
+
+	test("discovery only maps requests to efforts advertised by the route", async () => {
+		const [model] = await discoverRows([
+			{
+				id: "acme-limited",
+				supported_reasoning_levels: ["low", "high"],
+				reasoning_effort_map: { medium: "max", xhigh: "high" },
+			},
+		]);
+		expect(model.thinking?.effortMap).toEqual({ xhigh: "high" });
+		expect(await sentReasoningEffort(model, { reasoning: Effort.Medium }, true)).not.toBe("max");
 	});
 
 	test("openai-models-list discovery reads advertised reasoning ladders from the reasoning object shape", async () => {

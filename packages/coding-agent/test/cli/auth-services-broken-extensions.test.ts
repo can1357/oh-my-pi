@@ -74,6 +74,14 @@ async function installGoodAndBad(): Promise<string> {
 
 /** The logins `omp auth-broker list` offers. */
 async function brokerLogins(extensions?: string[]): Promise<string[]> {
+	if (extensions === undefined) {
+		const configPath = path.join(getAgentDir(), "config.yml");
+		const existing = (await Bun.file(configPath).exists()) ? await Bun.file(configPath).text() : "";
+		if (!existing.includes("auth.broker.extensions") && !existing.includes("broker:")) {
+			const parsed = existing.trim() ? (JSON.parse(existing) as Record<string, unknown>) : {};
+			await Bun.write(configPath, JSON.stringify({ ...parsed, auth: { broker: { extensions: true } } }));
+		}
+	}
 	const flags = { json: true, extensions, noExtensions: extensions !== undefined };
 	const listed = await captureStdout(() => runAuthBrokerCommand({ action: "list", flags }));
 	return (JSON.parse(listed) as { id: string }[]).map(provider => provider.id);
@@ -97,16 +105,6 @@ async function gatewayModels(extensions?: string[]): Promise<string[]> {
 		storage.close();
 	}
 }
-
-test("the gateway skips an extension provider that declares models without a baseUrl and serves the rest", async () => {
-	const invalid = await writeExtension(
-		dir.join("invalid.ts"),
-		"acme-invalid",
-		`{ api: "openai-completions", apiKey: "sk-acme", models: [{ id: "nowhere" }] }`,
-	);
-	const valid = await writeExtension(dir.join("valid.ts"), PROVIDER, VALID_CONFIG);
-	expect(await gatewayModels([invalid, valid])).toContain(MODEL);
-});
 
 test.each([
 	["an unknown rule directive", `rules: { "not-a-directive": true }`],

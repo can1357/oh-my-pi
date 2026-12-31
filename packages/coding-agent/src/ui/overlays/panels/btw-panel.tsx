@@ -7,18 +7,22 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { type Accessor, type JSXNode, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { BtwAnswerBody } from "./btw-answer";
+import { BtwAnswerBody, type SideAnswerSecrets } from "./btw-answer";
+import { type SideFigureOptions, SideFigures } from "./btw-figures";
 import { BtwImages } from "./btw-question";
+import { SideThinking, type SideThinkingDisplay, SideThinkingView } from "./btw-thinking";
 import { Hints, type KeyHint } from "./common";
 import { matchesAppInterrupt } from "../../../config/keybindings/matchers";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import { interruptKbd } from "../../keys/hints";
+import { providerDisplayText } from "../../transcript/provider-text";
 
 export type BtwPanelStatus = "streaming" | "complete" | "branching" | "aborted" | "error";
 
 /** The panel's live state, driven by the btw controller; frozen once closed. */
 export class BtwPanelState {
 	readonly answer = signal("");
+	readonly thinking = signal("");
 	readonly status = signal<BtwPanelStatus>("streaming");
 	readonly error = signal<string | undefined>(undefined);
 	readonly copied = signal(false);
@@ -39,6 +43,8 @@ export class BtwPanelState {
 		this.answer.set(this.answer() + delta);
 		this.copied.set(false);
 	}
+	appendThinking = (delta: string): void => this.#set(this.thinking, this.thinking.peek() + delta);
+	setThinking = (text: string): void => this.#set(this.thinking, text);
 	setAnswer = (text: string): void => this.#set(this.answer, text);
 	markComplete = (): void => this.#set(this.status, "complete");
 	markCopied = (): void => this.#set(this.copied, true);
@@ -59,7 +65,12 @@ export interface BtwPanelProps {
 	readonly question: string;
 	readonly images?: readonly ImageContent[];
 	readonly showImages?: Accessor<boolean>;
+	/** How the answer's figures draw; absent: they stay Markdown. */
+	readonly figures?: SideFigureOptions;
+	/** How the thinking shows; absent: in full. */
+	readonly thinking?: SideThinkingDisplay;
 	readonly state: BtwPanelState;
+	readonly obfuscator?: SideAnswerSecrets;
 	canFollowUp(): boolean;
 	/** Absent: branching is always offered. */
 	canBranch?(): boolean;
@@ -127,22 +138,50 @@ function headSpans(title: string | undefined, question: string): TspSpan[] {
 
 export function BtwPanel(props: BtwPanelProps): JSXNode {
 	const { state } = props;
+	const figures = props.figures && new SideFigures(props.figures);
+	const thinkingView = new SideThinkingView(props.thinking);
+	const shown = (text: string): string => providerDisplayText(text, props.obfuscator?.());
 	// The native head keeps the title the panel opened with.
-	const head = headSpans(untrack(state.title), props.question);
+	const opened = untrack(state.title);
+	const head = headSpans(opened === undefined ? undefined : shown(opened), shown(props.question));
 	const body = (): JSXNode => {
 		const status = state.status();
 		const answer = state.answer();
 		if (status === "error")
 			return <text wrap="word" spans={[{ s: "error", t: sanitizeErrorLine(state.error() ?? "") }]} />;
-		if (answer.trim() === "") {
-			const text =
+		const answered = answer.trim() !== "";
+		thinkingView.track();
+		const text = thinkingView.text(state.thinking());
+		const thinking = text !== undefined && (
+			<SideThinking
+				view={thinkingView}
+				text={text}
+				stream={status === "streaming"}
+				answered={answered}
+				scope=""
+				obfuscator={props.obfuscator}
+			/>
+		);
+		if (!answered) {
+			if (thinking && status === "streaming") return thinking;
+			const note =
 				status === "streaming"
 					? `${currentTheme().symbols.symbol("status.pending")} Waiting for response…`
 					: "No text returned.";
-			return <text spans={[{ s: "dim", t: text }]} />;
+			return [thinking, <text spans={[{ s: "dim", t: note }]} />];
 		}
 		const inject = props.canInject ? (state.injected() ? "sent" : "pending") : undefined;
-		return <BtwAnswerBody answer={answer} inject={inject} stream={status === "streaming"} />;
+		return [
+			thinking,
+			<BtwAnswerBody
+				answer={answer}
+				fallbackInjectText={props.question}
+				inject={inject}
+				stream={status === "streaming"}
+				obfuscator={props.obfuscator}
+				figures={figures}
+			/>,
+		];
 	};
 	return (
 		<col
@@ -153,7 +192,7 @@ export function BtwPanel(props: BtwPanelProps): JSXNode {
 				const title = state.title();
 				// Only the default title carries the copy badge.
 				const copied = title === undefined && state.copied() && state.status() === "complete";
-				return { title: title ?? `/btw ${props.question}`, copied };
+				return { title: shown(title ?? `/btw ${props.question}`), copied };
 			}}
 			onKey={key => {
 				const status = untrack(state.status);

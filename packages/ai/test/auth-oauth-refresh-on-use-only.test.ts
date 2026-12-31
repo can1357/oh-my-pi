@@ -89,6 +89,20 @@ test("the broker sweep leaves a login that refreshes only on use to its next req
 	expect(exchanges).toEqual([`${EAGER}:eager`]);
 });
 
+test("an explicit refresh rotates a login that refreshes only on use, which the sweep left alone", async () => {
+	const storage = await openStorage();
+	await storage.credentials.set(ON_USE, login("pooled", Date.now() + 60_000));
+	const stored = () => storage.credentials.list(ON_USE).map(({ credential }) => credential);
+	const before = stored();
+
+	await new AuthBrokerRefresher({ storage }).tick();
+	expect(stored()).toEqual(before);
+
+	await storage.oauth.refresh(storage.credentials.list(ON_USE)[0]!.id);
+	expect(exchanges).toEqual([`${ON_USE}:pooled`]);
+	expect(stored()).toMatchObject([{ access: "fresh-pooled" }]);
+});
+
 test("the broker announces no sweep rotation for a login that refreshes only on use", async () => {
 	const storage = await openStorage();
 	await storage.credentials.set(ON_USE, login("pooled", Date.now() + 2 * 60_000));

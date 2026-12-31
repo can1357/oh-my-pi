@@ -39,6 +39,10 @@ const SKIPPED_PART = new RegExp(
 const POSIX_PARENT = /(?:^|\/)\.\.(?:\/|$)/;
 const POLICY_FILE = new RegExp(`${SEP}\\.git(?:ignore)?(?:${SEP})?$`, FOLD_CASE ? "i" : "");
 const GIT_MARKER = new RegExp(`${SEP}\\.git(?:${SEP})?$`, FOLD_CASE ? "i" : "");
+// A Windows named pipe or device (`\\.\pipe\x`, `\\server\pipe\x`, `\\.\COM1`), but not a file named
+// through a drive, volume or share (`\\.\C:\file`). `is_windows_device` in crates/vfs decides the same.
+const WINDOWS_DEVICE =
+	/^\\\\(?:[.?]\\(?!(?:[a-z]:|volume\{[^\\]*|(?:globalroot\\device\\)?harddiskvolume[^\\]*|unc\\[^\\]+\\(?!pipe(?:\\|$))[^\\]+)(?:\\|$))|[^\\]+\\pipe\\)/i;
 
 // What each write function is about to change, from its arguments (and `this`, for a Bun file):
 // A directory is walked by the host.
@@ -87,11 +91,28 @@ function install(getRoute) {
 	wrap(fs, "createWriteStream", args => (writes(streamFlags(args[1])) ? first(args) : []));
 	if (typeof Bun !== "undefined") {
 		wrap(Bun, "write", args => [bunPath(args[0])]);
-		const file = Object.getPrototypeOf(Bun.file("."));
-		for (const name of ["write", "writer", "delete", "unlink"]) wrap(file, name, (_args, self) => [bunPath(self)]);
+		wrapBunFiles();
 	}
 	// Node: ESM importers of `node:fs` see the wrappers too. Bun's namespaces stay snapshots.
 	require("node:module").syncBuiltinESMExports?.();
+}
+
+/**
+ * Log writes made through `Bun.file()` objects. Their shared prototype takes the wrappers, except in an
+ * ahead-of-time compiled executable, where built-in prototypes are read-only: there every file
+ * `Bun.file` returns gets a prototype holding the wrappers between it and the built-in one.
+ */
+function wrapBunFiles() {
+	const base = Object.getPrototypeOf(Bun.file("."));
+	const layer = Object.create(base);
+	const methods = ["write", "writer", "delete", "unlink"].filter(name => typeof base[name] === "function");
+	for (const name of methods) wrap(layer, name, (_args, self) => [bunPath(self)]);
+	if (methods.every(name => Reflect.set(base, name, layer[name]))) return;
+	const open = Bun.file;
+	Bun.file = function file(...args) {
+		const opened = Reflect.apply(open, this, args);
+		return Object.getPrototypeOf(opened) === base ? Object.setPrototypeOf(opened, layer) : opened;
+	};
 }
 
 /** `namespace` (the module `specifier` named) as code should see it: for `node:fs`, with the wrappers. */
@@ -382,7 +403,7 @@ function byteKey(text) {
 	return Buffer.byteLength(text) === text.length ? text : Buffer.from(text).toString("latin1");
 }
 
-/** An absolute host path key; undefined for descriptors and non-path arguments. */
+/** An absolute host path key; undefined for descriptors, Windows devices and non-path arguments. */
 function hostPath(value) {
 	if (value instanceof URL) {
 		if (value.protocol !== "file:") return undefined;
@@ -391,7 +412,11 @@ function hostPath(value) {
 	if (Buffer.isBuffer(value)) value = value.toString(FOLD_CASE ? "utf8" : "latin1");
 	else if (typeof value !== "string") return undefined;
 	else if (!FOLD_CASE) value = byteKey(value);
-	if (FOLD_CASE) return path.resolve(value);
+	if (FOLD_CASE) {
+		// Inspecting a pipe opens it, which can take its only instance before the caller connects.
+		const file = path.resolve(value);
+		return WINDOWS_DEVICE.test(file) ? undefined : file;
+	}
 	if (!path.isAbsolute(value)) {
 		// process.cwd() decodes UTF-8. Recover the actual directory bytes if that may have been lossy.
 		const cwd = process.cwd();

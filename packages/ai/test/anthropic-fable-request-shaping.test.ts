@@ -327,7 +327,7 @@ describe("Anthropic adaptive-only thinking disable", () => {
 				provider: "stencil",
 				baseUrl: "https://cloud.stencil.so",
 			}),
-			undefined,
+			"adaptive",
 			"low",
 		],
 		[makeAnthropicModel("claude-3-7-sonnet-20250219"), "disabled", undefined],

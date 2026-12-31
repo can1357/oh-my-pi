@@ -1,5 +1,6 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import { EventEmitter } from "node:events";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -65,6 +66,7 @@ import type {
 	HoldOptions as NativeHoldOptions,
 	PointerOptions,
 } from "@oh-my-pi/pi-natives";
+import { consumeWorkerInbox, installWorkerInbox } from "@oh-my-pi/pi-utils/worker-host";
 
 type Outbound<K extends ComputerWorkerOutbound["type"]> = Extract<ComputerWorkerOutbound, { type: K }>;
 type RunResult = Outbound<"result">;
@@ -2373,6 +2375,72 @@ describe("computer worker round trips", () => {
 		const reply = await transport.next("capabilities", message => message.id === "race-caps");
 		expect(reply.ok && reply.capabilities).toEqual(capabilities);
 		expect(creations).toBe(1);
+	});
+
+	// The CLI host buffers the supervisor's messages until the computer worker module binds its handler, then replays
+	// them inside `onMessage`. If a close queued there broke the core, the worker would die of an unhandled rejection
+	// and the supervisor would wait out its close timeout for a `closed` that never comes.
+	it("answers a close replayed before the constructor returns, and a run queued behind it as closed", async () => {
+		const port = new EventEmitter();
+		const inbox = installWorkerInbox(port);
+		// The core binds this inbox through its transport; leave none pending for a later worker in this process.
+		consumeWorkerInbox();
+		port.emit("message", { type: "close" } satisfies ComputerWorkerInbound);
+		port.emit("message", {
+			type: "run",
+			id: "after-close",
+			code: "1",
+			timeoutMs: 1_000,
+			session: snapshot(),
+			escape: escapeScope(),
+		} satisfies ComputerWorkerInbound);
+
+		const outbound: ComputerWorkerOutbound[] = [];
+		const events: string[] = [];
+		const fatal: unknown[] = [];
+		const settled = Promise.withResolvers<void>();
+		const onFatal = (reason: unknown): void => {
+			fatal.push(reason);
+			settled.resolve();
+		};
+		process.on("unhandledRejection", onFatal);
+		process.on("uncaughtException", onFatal);
+		try {
+			new ComputerWorkerCore(
+				{
+					send(message) {
+						outbound.push(message);
+						events.push(message.type);
+					},
+					onMessage(handler) {
+						const unbind = inbox.bind(data => handler(data as ComputerWorkerInbound));
+						return () => {
+							events.push("unsubscribe");
+							unbind();
+						};
+					},
+					close() {
+						events.push("close");
+						settled.resolve();
+					},
+				},
+				() => new FakeNativeSession(),
+			);
+			await settled.promise;
+			// Nothing marks the end of what a closed core might still send, so wait out several macrotasks.
+			await Bun.sleep(100);
+		} finally {
+			process.off("unhandledRejection", onFatal);
+			process.off("uncaughtException", onFatal);
+		}
+
+		expect(fatal.map(String)).toEqual([]);
+		// The supervisor terminates the worker once `closed` arrives, so it must go out before the transport closes.
+		expect(events.filter(event => event === "closed" || event === "close")).toEqual(["closed", "close"]);
+		expect(events.filter(event => event === "unsubscribe")).toEqual(["unsubscribe"]);
+		expect(outbound.filter(message => message.type === "result")).toMatchObject([
+			{ id: "after-close", ok: false, error: { message: "Computer worker is closed" } },
+		]);
 	});
 });
 

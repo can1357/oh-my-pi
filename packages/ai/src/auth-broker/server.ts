@@ -25,6 +25,7 @@ import type {
 	CredentialBlocksDeleteResponse,
 	CredentialDisableResponse,
 	CredentialRefreshResponse,
+	CredentialAdoptResponse,
 	CredentialUploadResponse,
 	DisabledCredentialsResponse,
 	HealthzResponse,
@@ -53,6 +54,7 @@ import {
 	credentialBlockRequestSchema,
 	credentialDisableIfMatchesRequestSchema,
 	credentialDisableRequestSchema,
+	credentialAdoptRequestSchema,
 	credentialUploadRequestSchema,
 } from "./wire-schemas";
 
@@ -193,6 +195,7 @@ const STATIC_ROUTES: Record<string, true> = {
 	"/v1/usage/stale": true,
 	"/v1/credentials/disabled": true,
 	"/v1/credential": true,
+	"/v1/credential/adopt": true,
 };
 
 /** Only known routes reach logs verbatim; unknown paths may carry caller-supplied secrets. */
@@ -1111,6 +1114,24 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						logger.warn("auth-broker credential blocks delete failed", { id, peer, error: message });
 						const status = message.includes("No credential with id") ? 404 : 500;
 						return json(status, { error: message });
+					}
+				}
+				if (req.method === "POST" && pathname === "/v1/credential/adopt") {
+					const parsed = await parseBody(req, credentialAdoptRequestSchema);
+					if (!parsed.ok) return parsed.response;
+					const { provider, credential, sourceLease } = parsed.data;
+					try {
+						const response: CredentialAdoptResponse = await opts.storage.oauth.adopt(
+							provider,
+							credential,
+							sourceLease,
+						);
+						logger.info("auth-broker credential adoption", { provider, peer, ...response });
+						return json(200, response);
+					} catch (error) {
+						const message = error instanceof Error ? error.message : String(error);
+						logger.warn("auth-broker credential adoption undecided", { provider, peer, error: message });
+						return json(500, { error: message });
 					}
 				}
 				if (req.method === "POST" && pathname === "/v1/credential") {

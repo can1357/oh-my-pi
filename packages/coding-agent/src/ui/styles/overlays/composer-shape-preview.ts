@@ -11,6 +11,7 @@ import { sgrPair } from "@oh-my-pi/pi-tui/text/ansi";
 import { spaces, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { PREVIEW_PROMPT, type ComposerShapePreviewLook } from "../../overlays/composer-shape-preview";
+import type { StatusChrome } from "../../status/status-line";
 import {
 	type ComposerChromeContext,
 	type ComposerStatusContent,
@@ -25,6 +26,14 @@ export interface PreviewStatus {
 	top(attachment: StatusAttachment, width: number): ComposerStatusContent | undefined;
 	/** The bottom bar with `groups` at `width` cells ("" when nothing shows). */
 	bottom(groups: "full" | "left", width: number): string;
+}
+
+/** `chrome` bound to the paint `cx`. */
+export function previewStatus(cx: PaintContext, chrome: StatusChrome): PreviewStatus {
+	return {
+		top: (attachment, width) => chrome.composerStatus(cx, attachment, width),
+		bottom: (groups, width) => chrome.bottomBar(cx, groups, width),
+	};
 }
 
 /** Narrowest preview. */
@@ -95,11 +104,7 @@ export function composerShapePreviewRows(theme: Theme, id: string, width: number
 function paintPreview(node: UiNode, cx: PaintContext): Block {
 	const props = node.props() as { term?: ComposerShapePreviewLook };
 	const look = props.term;
-	const chrome = look?.status;
-	const status: PreviewStatus | undefined = chrome && {
-		top: (attachment, width) => chrome.composerStatus(cx, attachment, width),
-		bottom: (groups, width) => chrome.bottomBar(cx, groups, width),
-	};
+	const status = look?.status && previewStatus(cx, look.status);
 	const rows = look ? composerShapePreviewRows(cx.theme, look.shape, cx.width, status) : [];
 	return { rows: ["", cx.theme.style("muted", "Preview:"), ...rows] };
 }

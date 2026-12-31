@@ -54,10 +54,12 @@ import {
 	type Message,
 	type MessageAttribution,
 	type Model,
+	type NeuronDose,
 	type ProviderInputTransformation,
 	type ReasoningSummary,
 	OPENAI_MAX_OUTPUT_TOKENS,
 	getPremiumServiceTierRequests,
+	getServiceTierCostMultiplier,
 	parseServiceTier,
 	type ServiceTier,
 	type StopReason,
@@ -444,34 +446,7 @@ export function applyOpenAIServiceTier(
 	params.service_tier = serviceTier;
 }
 
-/**
- * Standard OpenAI Responses service-tier cost multipliers. The non-Codex
- * Responses path bills the tier it was served (or requested): Flex processing is
- * half price; Priority (Fast mode) is a 2x premium. Codex bills the same tiers
- * with its own table (Fast is 2.5x, or 2x on GPT-6.2) and applies that separately.
- * `ultrafast` has no API-generic default — only models with a published
- * ultrafast price carry a `serviceTierCost.ultrafast` entry (GPT-6 Astra and
- * GPT-6.1 Sol at 6x, GPT-6.2 at 3x) and everything else stays at 1x rather than
- * an invented multiplier.
- */
-function getOpenAIResponsesServiceTierCostMultiplier(
-	model: Pick<Model, "serviceTierCost">,
-	tier: string | null | undefined,
-): number {
-	const resolvedMultiplier =
-		tier === "flex" || tier === "priority" || tier === "ultrafast" ? model.serviceTierCost?.[tier] : undefined;
-	if (resolvedMultiplier !== undefined) return resolvedMultiplier;
-	switch (tier) {
-		case "flex":
-			return 0.5;
-		case "priority":
-			return 2;
-		default:
-			return 1;
-	}
-}
-
-/** Multiplies every cost component by `multiplier` and re-totals them; shared by the Codex and standard service-tier pricing. */
+/** Multiplies every cost component by `multiplier` and re-totals them. */
 export function scaleUsageCost(usage: Usage, multiplier: number): void {
 	usage.cost.input *= multiplier;
 	usage.cost.output *= multiplier;
@@ -508,7 +483,7 @@ export function applyOpenAIResponsesServiceTierCost(
 	// requested tier when the response omits the echo entirely.
 	const served = parseServiceTier(responseServiceTier) ?? requestServiceTier ?? undefined;
 	usage.premiumRequests ??= getPremiumServiceTierRequests(served, model);
-	const multiplier = getOpenAIResponsesServiceTierCostMultiplier(model, served);
+	const multiplier = getServiceTierCostMultiplier(model, served);
 	if (multiplier === 1) return served;
 	scaleUsageCost(usage, multiplier);
 	return served;
@@ -1034,6 +1009,8 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 	top_k?: number;
 	min_p?: number;
 	repetition_penalty?: number;
+	/** Stencil Cloud's name for {@link StreamOptions.doses}. */
+	steering?: readonly NeuronDose[];
 	thinking?: { type: "enabled" | "disabled"; effort?: string; keep?: "all"; clear_thinking?: false };
 	enable_thinking?: boolean;
 	preserve_thinking?: boolean;
@@ -1580,6 +1557,7 @@ export function isCompiledGrammarTooLargeStrictError(
 
 interface StrictToolsRetryContext {
 	model: OpenAIModelIdentity;
+	/** A tool went out `strict` or with an argument grammar. */
 	strictToolsApplied: boolean;
 	tools: Tool[] | undefined;
 }
@@ -1628,7 +1606,7 @@ export function shouldRetryWithoutStrictTools(
 		.filter((value): value is string => typeof value === "string" && value.trim().length > 0)
 		.join("\n");
 	if (
-		/wrong_api_format|mixed values for 'strict'|tool[s]?\b.*strict|\bstrict\b.*tool|tool parameters? schema|invalid schema for function|structured[_ -]?outputs?\b[^\n]*(?:not (?:supported|available|enabled)|unsupported)|(?:not support|unsupported)[^\n]*structured[_ -]?outputs?\b/i.test(
+		/wrong_api_format|x-grammar|mixed values for 'strict'|tool[s]?\b.*strict|\bstrict\b.*tool|tool parameters? schema|invalid schema for function|structured[_ -]?outputs?\b[^\n]*(?:not (?:supported|available|enabled)|unsupported)|(?:not support|unsupported)[^\n]*structured[_ -]?outputs?\b/i.test(
 			messageParts,
 		)
 	) {
@@ -4898,8 +4876,14 @@ export function hasExecutableIncompleteResponsesToolCalls(output: AssistantMessa
 		// compatibility encoder force-closes still-open calls before forwarding an
 		// upstream `length` stop. Only an explicit arguments/input-done event sets
 		// this marker; an open ordinary call can instead prove completion with its
-		// retained strict-complete JSON.
-		if (pending[kStreamingArgumentsDone]) continue;
+		// retained strict-complete JSON. The encoder also sends a cut function
+		// call's streamed text as its arguments-done, so the marker proves such a
+		// call finished only when those arguments parsed; it sends no input-done
+		// for a custom call the stop may have cut.
+		if (pending[kStreamingArgumentsDone]) {
+			if (pending.customWireName === undefined && "__parseError" in pending.arguments) return false;
+			continue;
+		}
 		if (pending.customWireName !== undefined || rawArguments === undefined) return false;
 		if (classifyJsonPrefix(rawArguments) !== "complete") return false;
 	}
