@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Truncated `eval` and Python output notices now report the kept head and tail line ranges and elided middle count instead of a wrong tail-only range ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat)).
+
 ### Changed
 
 - `/btw` and mid-turn asides now show the model's thinking in the usual thinking color, following your thinking display settings. It is not kept in the saved `/btw` history.

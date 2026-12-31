@@ -202,6 +202,8 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			totalBytes: summary.totalBytes,
 			outputLines: summary.outputLines,
 			outputBytes: summary.outputBytes,
+			elidedBytes: summary.elidedBytes,
+			elidedLines: summary.elidedLines,
 			displayOutputs,
 		};
 	} catch (error) {
@@ -237,6 +239,8 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 				totalBytes: summary.totalBytes,
 				outputLines: summary.outputLines,
 				outputBytes: summary.outputBytes,
+				elidedBytes: summary.elidedBytes,
+				elidedLines: summary.elidedLines,
 				displayOutputs,
 			};
 		}
@@ -270,6 +274,8 @@ export async function executeJs(code: string, options: JsExecutorOptions): Promi
 			totalBytes: summary.totalBytes,
 			outputLines: summary.outputLines,
 			outputBytes: summary.outputBytes,
+			elidedBytes: summary.elidedBytes,
+			elidedLines: summary.elidedLines,
 			displayOutputs,
 		};
 	} finally {

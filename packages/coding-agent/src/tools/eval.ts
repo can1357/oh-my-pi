@@ -898,6 +898,8 @@ function summarizeFinal(output: string, raw: OutputSummary): OutputSummary {
 		totalBytes: outputBytes + Math.max(0, raw.totalBytes - raw.outputBytes),
 		outputLines,
 		outputBytes,
+		elidedBytes: raw.elidedBytes,
+		elidedLines: raw.elidedLines,
 		artifactId: raw.artifactId,
 		artifactElidedBytes: raw.artifactElidedBytes,
 		artifactError: raw.artifactError,

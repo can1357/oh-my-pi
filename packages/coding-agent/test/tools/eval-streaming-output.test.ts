@@ -5,6 +5,7 @@ import * as path from "node:path";
 import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as evalIndex from "@oh-my-pi/pi-coding-agent/eval";
+import { disposeVmContextsByOwner } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import type { EvalToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/eval";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
@@ -80,6 +81,52 @@ describe("EvalTool live stdout streaming", () => {
 		expect(result.details?.meta?.truncation).toBeUndefined();
 		expect(formatOutputNotice(result.details?.meta)).toContain("Some lines truncated to 8 bytes");
 	});
+
+	it.each([{ isError: false }, { isError: true }])(
+		"preserves middle-elision metadata and footer ranges when eval output overflows (isError=$isError)",
+		async ({ isError }) => {
+			const dir = await fs.mkdtemp(path.join(os.tmpdir(), "eval-middle-elision-"));
+			const sessionManager = SessionManager.inMemory(dir);
+			const ownerId = `eval-middle-elision-${crypto.randomUUID()}`;
+			try {
+				const settings = Settings.isolated();
+				const session = toolSession(dir, { settings, getEvalKernelOwnerId: () => ownerId });
+				let nextId = 1;
+				session.allocateOutputArtifact = async () => {
+					const id = String(nextId++);
+					return { path: path.join(dir, `${id}.log`), id };
+				};
+				const code = [
+					`for (let i = 1; i <= 1500; i++) console.log(String(i).padStart(4, "0") + ":" + "a".repeat(54));`,
+					isError ? `throw new Error("boom");` : "",
+				].join("\n");
+				const tool = wrapToolWithMetaNotice(new EvalTool(session));
+				const context = { sessionManager, settings } as unknown as AgentToolContext;
+				const result = await tool.execute("call-middle", { language: "js", code }, undefined, undefined, context);
+				const text = result.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+				const truncation = result.details?.meta?.truncation;
+
+				expect(Boolean(result.isError)).toBe(isError);
+				expect(truncation?.direction).toBe("middle");
+				expect(truncation?.truncatedBy).toBe("middle");
+				expect(truncation?.elidedBytes).toBeGreaterThan(0);
+				expect(truncation?.elidedLines).toBeGreaterThan(0);
+				const head = truncation?.headRange;
+				const tail = truncation?.tailRange;
+				expect(head?.start).toBe(1);
+				expect(tail?.end).toBe(truncation?.totalLines);
+				expect(head!.end + truncation!.elidedLines! + (tail!.end - tail!.start + 1)).toBe(truncation!.totalLines);
+				expect(text).toContain(
+					`Showing lines ${head!.start}-${head!.end} and ${tail!.start}-${tail!.end} of ${truncation!.totalLines}; ${truncation!.elidedLines} middle lines`,
+				);
+				expect(text).not.toContain("limit). Read local://");
+			} finally {
+				await disposeVmContextsByOwner(ownerId);
+				await sessionManager.close();
+				await removeWithRetries(dir);
+			}
+		},
+	);
 
 	it.each([
 		{ scenario: "without window truncation", bytes: 50, respilled: false, cancelled: false },
