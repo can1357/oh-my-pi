@@ -6947,7 +6947,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// continue from where it stopped. Replay would duplicate committed text
 				// and a trailing assistant prefill is rejected.
 				maintenanceRoute("committed-text-stream-stall-continued");
+				// `message_end` gave `msg` out as a snapshot; `agent_pause` carries the loop's own copy.
+				if (fallbackAssistant) fallbackAssistant.retryRecovery = msg.retryRecovery;
 				endLoop({ continuing: true });
+				await this.#recovery.persistContinuedTurn(msg);
 				return;
 			}
 			const resumeResolvedStreamStall = resolvedInterruptedToolTurn === "stream-stall";
@@ -18152,6 +18155,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		let providerReplyText = "";
 		let emittedReplyText = "";
+		let thinkingText = "";
+		let emittedThinkingLength = 0;
+		let thinkingBlock: string | undefined;
+		// `settled`: the block ended, so what looks like a half-received secret placeholder is its text.
+		const deliverThinking = async (settled: boolean) => {
+			const ready =
+				settled || !this.#obfuscator?.hasSecrets()
+					? thinkingText
+					: stripPendingSecretPlaceholderSuffix(thinkingText);
+			if (ready.length <= emittedThinkingLength) return;
+			const delta = ready.slice(emittedThinkingLength);
+			emittedThinkingLength = ready.length;
+			await args.onThinkingDelta?.(delta);
+		};
 		let assistantMessage: AssistantMessage | undefined;
 		// Reported where the provider settles the request, before any later step can throw it away.
 		const reportUsage = (message: AssistantMessage) => {
@@ -18177,6 +18194,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				const source = await this.#sideStreamFn(model, context, options);
 				const stream = obfuscateProviderStream(this.#obfuscator, source);
 				for await (const event of stream) {
+					if (event.type === "thinking_delta") {
+						if (args.onThinkingDelta && event.delta) {
+							const block = `${round}:${event.contentIndex}`;
+							if (thinkingBlock !== undefined && thinkingBlock !== block) thinkingText += "\n\n";
+							thinkingBlock = block;
+							thinkingText += event.delta;
+							await deliverThinking(false);
+						}
+						continue;
+					}
+					if (event.type === "thinking_end") {
+						await deliverThinking(true);
+						continue;
+					}
 					if (event.type === "text_delta") {
 						providerReplyText += event.delta;
 						if (args.onTextDelta) {
@@ -18202,6 +18233,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 						const rawContent = Array.isArray(event.message.content) ? event.message.content : [];
 						roundMessage = { ...event.message, content: rawContent };
 						reportUsage(roundMessage);
+						await deliverThinking(true);
 						break;
 					}
 					if (event.type === "error") {
