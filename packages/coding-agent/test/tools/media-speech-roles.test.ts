@@ -9,6 +9,7 @@ import type { MediaKind } from "@oh-my-pi/pi-coding-agent/stencil/media-roster";
 import { sttClient } from "@oh-my-pi/pi-coding-agent/stt/asr-client";
 import { mediaAvailability } from "@oh-my-pi/pi-coding-agent/tools/media/availability";
 import type { MediaJobsDefinition, SpeechDefinition } from "@oh-my-pi/pi-coding-agent/tools/media/extension-definition";
+import { mediaSchemaCache } from "@oh-my-pi/pi-coding-agent/tools/media/schema-cache";
 import { runMediaSpeechAction } from "@oh-my-pi/pi-coding-agent/tools/media/speech";
 import { ttsClient } from "@oh-my-pi/pi-coding-agent/tts/tts-client";
 import { encodeWav } from "@oh-my-pi/pi-coding-agent/tts/wav";
@@ -22,6 +23,9 @@ let auth: AuthStorage;
 let registry: ModelRegistry;
 let submitted: Submitted[];
 let requests: string[];
+/** Jobs sent to Stencil Cloud, which refuses them all, and the models whose schema it serves. */
+let hostedJobs: Submitted[];
+let hostedSchemas: Record<string, Record<string, unknown>>;
 
 beforeEach(() => {
 	dir = TempDir.createSync("@omp-media-speech-roles-");
@@ -29,9 +33,12 @@ beforeEach(() => {
 	registry = new ModelRegistry(auth);
 	submitted = [];
 	requests = [];
+	hostedJobs = [];
+	hostedSchemas = {};
 });
 
 afterEach(() => {
+	for (const id in hostedSchemas) mediaSchemaCache.invalidate(id);
 	vi.restoreAllMocks();
 	registry.clearSourceRegistrations("ext-acme");
 	auth.close();
@@ -100,8 +107,13 @@ function voice(synthesize: SpeechDefinition["synthesize"]): ProviderConfigInput 
 	};
 }
 
-const refuseRequests: FetchImpl = async input => {
+const refuseRequests: FetchImpl = async (input, init) => {
 	requests.push(String(input));
+	const { pathname } = new URL(String(input));
+	const id = decodeURIComponent(pathname.replace("/v1/media/models/", ""));
+	const properties = hostedSchemas[id];
+	if (properties) return Response.json({ id, input_schema: { type: "object", properties } });
+	if (pathname === "/v1/media/jobs") hostedJobs.push(JSON.parse(String(init?.body)));
 	return new Response("refused", { status: 400 });
 };
 
@@ -178,6 +190,44 @@ describe("speech role", () => {
 			expect(local).not.toHaveBeenCalled();
 		},
 	);
+
+	const text = { type: "string" };
+	const sample = "https://example.com/clip.wav";
+	const embedding = "https://example.com/voice.safetensors";
+	const speakers = {
+		type: "array",
+		items: { type: "object", properties: { preset: text, audio_url: text } },
+	};
+
+	it.each([
+		["fal/f5-tts", { gen_text: text, ref_audio_url: text }, sample, { gen_text: "Hi", ref_audio_url: sample }],
+		["fal/chatterbox/text-to-speech/multilingual", { text, voice: text }, sample, { text: "Hi", voice: sample }],
+		["fal/vibevoice", { script: text, speakers }, sample, { script: "Hi", speakers: [{ audio_url: sample }] }],
+		[
+			"fal/qwen-3-tts/text-to-speech/1.7b",
+			{ text, speaker_voice_embedding_file_url: text },
+			embedding,
+			{ text: "Hi", speaker_voice_embedding_file_url: embedding },
+		],
+	])("clones on the hosted model %s the role names", async (model, schema, referenceAudio, input) => {
+		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+		hostedSchemas = { [model]: schema, "fal/chatterbox/text-to-speech": { text, audio_url: text } };
+		await expect(run("speak", { text: "Hi", referenceAudio }, roles({ speech: model }), ["tts"])).rejects.toThrow();
+		expect(hostedJobs).toEqual([{ model, input }]);
+	});
+
+	it.each([
+		["fal/gemini-tts", { prompt: text, voice: text }],
+		["fal/minimax/voice-design", { prompt: text, preview_text: text, audio_url: text }],
+		["fal/qwen-3-tts/text-to-speech/1.7b", { text, speaker_voice_embedding_file_url: text }],
+	])("clones on the default hosted model when %s cannot clone from audio", async (model, schema) => {
+		await auth.credentials.set("stencil", [{ type: "api_key", key: "sk-omp-test" }]);
+		const chatterbox = "fal/chatterbox/text-to-speech";
+		hostedSchemas = { [model]: schema, [chatterbox]: { text, audio_url: text } };
+		const speak = run("speak", { text: "Hi", referenceAudio: sample }, roles({ speech: model }), ["tts"]);
+		await expect(speak).rejects.toThrow();
+		expect(hostedJobs).toEqual([{ model: chatterbox, input: { text: "Hi", audio_url: sample } }]);
+	});
 
 	it("lets an explicit catalog model override an extension role", async () => {
 		mockLocalSpeech();

@@ -87,6 +87,14 @@ const HOSTED_TTS_FALLBACK = ["fal/elevenlabs/tts/eleven-v3", "fal/gemini-tts"] a
 const HOSTED_CLONE_FALLBACK = ["fal/chatterbox/text-to-speech", "fal/f5-tts", "fal/zonos2"] as const;
 /** Schema fields that take the voice sample to clone, preferred first. */
 const REFERENCE_FIELDS = ["reference_audio_url", "ref_audio_url", "audio_url"] as const;
+/** Takes a speaker embedding made from a voice sample, not the sample itself. */
+const EMBEDDING_FIELD = "speaker_voice_embedding_file_url";
+const EMBEDDING_FILE = /\.safetensors(?:$|[?#])/i;
+const CHATTERBOX_MULTILINGUAL = "fal/chatterbox/text-to-speech/multilingual";
+const VOICE_DESIGN_MODELS: Readonly<Record<string, true>> = {
+	"fal/minimax/voice-design": true,
+	"fal/qwen-3-tts/voice-design/1.7b": true,
+};
 const HOSTED_DIALOGUE_FALLBACK = [
 	"fal/elevenlabs/text-to-dialogue/eleven-v3",
 	"fal/gemini-tts",
@@ -1216,6 +1224,16 @@ async function cleanupMaterialized(files: readonly MaterializedFile[]): Promise<
 	}
 }
 
+/** The input field through which a model clones the voice of `referenceAudio`; undefined when it cannot. */
+function cloneField({ id, parsed: { fields } }: ModelSchemaEntry): string | undefined {
+	const modelId = normalizeHostedModelId(id);
+	if (Object.hasOwn(VOICE_DESIGN_MODELS, modelId)) return undefined;
+	if (modelId === CHATTERBOX_MULTILINGUAL) return "voice";
+	if (fields[EMBEDDING_FIELD] !== undefined) return EMBEDDING_FIELD;
+	if (fields.speakers !== undefined && fields.script !== undefined) return "speakers";
+	return REFERENCE_FIELDS.find(key => fields[key] !== undefined);
+}
+
 function buildHostedSpeak(
 	entry: ModelSchemaEntry,
 	text: string,
@@ -1238,8 +1256,8 @@ function buildHostedSpeak(
 		);
 	};
 	const isMinimax = has("voice_setting") && has("audio_setting");
-	const isChatterboxMulti = modelId === "fal/chatterbox/text-to-speech/multilingual";
-	const isVoiceDesign = modelId === "fal/minimax/voice-design" || modelId === "fal/qwen-3-tts/voice-design/1.7b";
+	const isChatterboxMulti = modelId === CHATTERBOX_MULTILINGUAL;
+	const isVoiceDesign = Object.hasOwn(VOICE_DESIGN_MODELS, modelId);
 	const isDialogueInputs = has("inputs");
 	const isVibevoiceMulti = has("speakers") && has("script");
 	const textField = ["text", "gen_text", "preview_text", "script", "prompt", "inputs"].find(has);
@@ -1271,28 +1289,22 @@ function buildHostedSpeak(
 	}
 
 	if (!isDialogueInputs) raw[textField] = text;
-	const referenceField = REFERENCE_FIELDS.find(has);
+	const referenceField = cloneField(entry);
 	const requiresReference = REFERENCE_FIELDS.some(key => schema.required.includes(key));
 	if (referenceAudio !== undefined) {
-		if (isChatterboxMulti) {
-			raw.voice = referenceAudio;
-			fileHints.push("voice");
-		} else if (has("speaker_voice_embedding_file_url")) {
-			if (!/\.safetensors(?:$|[?#])/i.test(opts.referenceAudio ?? referenceAudio)) {
-				throw new ToolError(
-					`${modelId} takes a .safetensors speaker embedding as referenceAudio, not audio. Run fal/qwen-3-tts/clone-voice/1.7b via media.job.run, or use a one-step cloning model such as fal/chatterbox/text-to-speech or fal/f5-tts.`,
-				);
-			}
-			raw.speaker_voice_embedding_file_url = referenceAudio;
-		} else if (isVibevoiceMulti) {
-			// Handled with the speakers array.
-		} else if (referenceField) {
-			raw[referenceField] = referenceAudio;
-		} else {
+		if (referenceField === undefined) {
 			throw new ToolError(
 				`${modelId} does not accept referenceAudio (zero-shot voice cloning). Use fal/chatterbox/text-to-speech, fal/f5-tts, or fal/zonos2, or omit referenceAudio.`,
 			);
 		}
+		if (referenceField === EMBEDDING_FIELD && !EMBEDDING_FILE.test(opts.referenceAudio ?? referenceAudio)) {
+			throw new ToolError(
+				`${modelId} takes a .safetensors speaker embedding as referenceAudio, not audio. Run fal/qwen-3-tts/clone-voice/1.7b via media.job.run, or use a one-step cloning model such as fal/chatterbox/text-to-speech or fal/f5-tts.`,
+			);
+		}
+		// The speakers array is built with the voices below.
+		if (referenceField !== "speakers") raw[referenceField] = referenceAudio;
+		if (isChatterboxMulti) fileHints.push("voice");
 	} else if (requiresReference) {
 		throw new ToolError(
 			`${modelId} needs referenceAudio (a voice sample audio file or https URL) for zero-shot cloning.`,
@@ -2666,7 +2678,7 @@ async function speakHostedModel(
 		if (rawReference !== undefined) {
 			const isEmbedding =
 				modelId.startsWith("fal/qwen-3-tts/text-to-speech/") &&
-				/\.safetensors(?:$|[?#])/i.test(rawReference) &&
+				EMBEDDING_FILE.test(rawReference) &&
 				!/^https?:\/\//i.test(rawReference) &&
 				!/^data:/i.test(rawReference);
 			if (isEmbedding) {
@@ -3334,14 +3346,19 @@ async function runSpeak(
 	if (selector === undefined && opts.referenceAudio !== undefined) {
 		// An extension that cannot run now says why: another service never gets its request.
 		if (chosen.refusal) throw chosen.refusal;
-		const role = targets[0];
-		let clones = false;
-		if (role?.kind === "hosted" && role.client) {
-			const { fields } = (await getModelSchema(role.client, role.id, signal)).parsed;
-			clones = REFERENCE_FIELDS.some(key => fields[key] !== undefined);
+		let cloning: SpeechTarget | undefined;
+		if (hasExplicitRole(settingsInstance, "speech")) {
+			for (const target of targets) {
+				if (target.kind !== "hosted") continue;
+				const field = cloneField(await getModelSchema(target.client ?? mediaClientFor(ctx), target.id, signal));
+				if (field === undefined || (field === EMBEDDING_FIELD && !EMBEDDING_FILE.test(opts.referenceAudio)))
+					continue;
+				cloning = target;
+				break;
+			}
 		}
-		if (role && clones) {
-			targets = [role];
+		if (cloning) {
+			targets = [cloning];
 		} else {
 			requireHostedKinds(available, ["tts", "audio"], "referenceAudio (zero-shot voice cloning)", ctx);
 			targets = HOSTED_CLONE_FALLBACK.map(id => ({ kind: "hosted", id }));
